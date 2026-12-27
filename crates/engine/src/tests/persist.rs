@@ -685,7 +685,7 @@ fn a_paint_stroke_on_a_shape_mask_saves_while_the_upgrade_is_deferred() {
     assert_eq!(s.unsaved(), None, "a whole-mask Invert is saved as before");
     let e = s.execute("mask.brushStroke", &json!({"points": [[0.2, 0.2]]})).unwrap_err();
     assert!(matches!(e, EngineError::NotSaved(_)), "{e:?}");
-    assert!(s.develop_of(id).unwrap().masks[0].inverted_prefixes.len() == 1, "applied in memory");
+    assert!(!s.develop_of(id).unwrap().masks[0].inverted_prefixes.is_empty(), "applied in memory");
     assert!(open(&store.crash_copy(), false).develop_of(id).unwrap().masks[0].inverted_prefixes.is_empty(), "not on disk");
 }
 

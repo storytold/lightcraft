@@ -1509,12 +1509,12 @@ mod tests {
                 s.set_develop(id, d, "Empty").unwrap();
                 s.execute("mask.invert", &json!({})).unwrap();
                 let m = s.develop_of(id).unwrap().masks[0].clone();
-                assert!(!m.invert && m.components.is_empty() && m.inverted_prefixes.iter().eq([&0]), "{m:?}");
+                assert!(!m.invert && m.components.is_empty() && m.inverted_prefixes == [0].into(), "{m:?}");
                 let r = s.execute("mask.addComponent", &json!({"kind": kind, "op": op})).unwrap();
                 assert_eq!(r["pending"], true, "{kind} {op}: {r}");
                 let m = s.develop_of(id).unwrap().masks[0].clone();
                 assert_eq!(m.components.len(), 1, "{kind} {op}: {m:?}");
-                assert!(!m.invert && m.inverted_prefixes.iter().eq([&0]), "{kind} {op}: the inversion is before the shape: {m:?}");
+                assert!(!m.invert && m.inverted_prefixes == [0].into(), "{kind} {op}: the inversion is before the shape: {m:?}");
                 assert!(s.segmenter.subjects.contains_key(&(id, m.id, 0)), "{kind} {op}: the request is for component 0");
             }
         }
@@ -1540,7 +1540,7 @@ mod tests {
             assert!(before.invert && before.components.len() == 1 && before.inverted_prefixes.is_empty(), "{before:?}");
             s.execute("mask.addComponent", &json!({"kind": kind, "op": "intersect"})).unwrap();
             let m = s.develop_of(id).unwrap().masks[0].clone();
-            assert!(!m.invert && m.components.len() == 2 && m.inverted_prefixes.iter().eq([&1]), "{kind}: {m:?}");
+            assert!(!m.invert && m.components.len() == 2 && m.inverted_prefixes == [1].into(), "{kind}: {m:?}");
             let mut polled = Polled::default();
             s.drop_waiting((id, m.id, 1), SubjectFill { request: 1, invert: Some(kind == "background"), at: None, new_mask: false }, &mut polled);
             assert!(polled.messages.is_empty(), "{:?}", polled.messages);

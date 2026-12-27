@@ -558,9 +558,11 @@ fn a_first_shape_on_an_inverted_empty_mask_matches_cpu() {
     }
 }
 
-/// Review of #5582 d7, finding 2: a first shape that combines with the empty selection by its operation (what removing
-/// the shape between two inversions at the start leaves, `Mask::first_by_op`) renders on the GPU as on the CPU: an Add
-/// gives the gradient, a Subtract or Intersect nothing, and a shape after it combines with that.
+/// Review of #5582 d7 and d8, finding 1: a first shape that combines with the empty selection by its operation (two
+/// Inverts that came together before it, `[0, 0]`, what removing the shape between two inversions at the start leaves)
+/// renders on the GPU as on the CPU: an Add gives the gradient, a Subtract or Intersect nothing, and a shape after it
+/// combines with that. So do two that came together between the shapes (`[1, 1]`: no complement) and one more after
+/// them (`[0, 0, 1]`).
 #[test]
 fn a_first_shape_combined_by_its_operation_matches_cpu() {
     if !gpu() {
@@ -576,11 +578,13 @@ fn a_first_shape_combined_by_its_operation_matches_cpu() {
             invert: false,
             shape: MaskShape::Linear { start: Point::new(0.0, 0.0), end },
         };
-        let mut m = Mask { id: 1, first_by_op: true, ..Default::default() };
-        m.adjust.exposure = 1.5;
-        m.components = vec![gradient(op, Point::new(1.0, 0.0)), gradient(MaskOp::Add, Point::new(0.0, 1.0))];
-        let s = DevelopSettings { masks: vec![m], ..Default::default() };
-        check(&format!("first shape combined by its operation {op:?}"), &src, &SourceInfo::default(), &s, &req);
+        for inverts in [vec![0, 0], vec![1, 1], vec![0, 0, 1]] {
+            let mut m = Mask { id: 1, inverted_prefixes: inverts.clone().into(), ..Default::default() };
+            m.adjust.exposure = 1.5;
+            m.components = vec![gradient(op, Point::new(1.0, 0.0)), gradient(MaskOp::Subtract, Point::new(0.0, 1.0))];
+            let s = DevelopSettings { masks: vec![m], ..Default::default() };
+            check(&format!("first shape {op:?} after Inverts at {inverts:?}"), &src, &SourceInfo::default(), &s, &req);
+        }
     }
 }
 

@@ -4945,9 +4945,9 @@ fn grain_size_is_enabled_by_an_inverted_mask_without_shapes() {
         d.grain.amount = 0.0;
         d.masks[0].components.clear();
         d.masks[0].invert = false;
-        d.masks[0].inverted_prefixes.clear();
+        d.masks[0].inverted_prefixes = Default::default();
         if whole_frame {
-            d.masks[0].inverted_prefixes.insert(0);
+            d.masks[0].inverted_prefixes.add(0);
         }
         assert_eq!(d.masks[0].selects(), whole_frame);
         h.app.session.set_develop(id, d, "Empty mask").unwrap();

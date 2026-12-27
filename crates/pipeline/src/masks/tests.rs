@@ -496,7 +496,7 @@ fn the_first_shape_on_an_inverted_empty_mask_combines_with_the_whole_frame() {
         let mut m = Mask::default();
         m.toggle_invert();
         m.append_component(gradient(op));
-        assert!(!m.invert && m.inverted_prefixes.iter().eq([&0]), "{op:?}: the inversion is before the first shape: {m:?}");
+        assert!(!m.invert && m.inverted_prefixes == [0].into(), "{op:?}: the inversion is before the first shape: {m:?}");
         let got = evaluate_one(&m, &f, 8, 8, &img, &l, 0.0, None).data;
         for (g, c) in got.iter().zip(&coverage) {
             assert!((g - expected(*c)).abs() < 1e-6, "{op:?} at coverage {c}: {g} vs {}", expected(*c));
@@ -526,40 +526,109 @@ fn deleting_the_shape_between_two_inversions_at_the_start_keeps_the_selection() 
     let sum = |m: &Mask| evaluate_one(m, &f, 8, 8, &img, &l, 0.0, None).data.iter().sum::<f32>();
     assert_eq!(sum(&m), 0.0);
     m.remove_component(0);
-    assert!(m.inverted_prefixes.is_empty() && m.first_by_op, "{m:?}");
+    assert_eq!(m.inverted_prefixes, [0, 0].into(), "two Inverts came before the shape left: {m:?}");
     assert_eq!(sum(&m), 0.0, "{m:?}");
+}
+
+/// Review of #5582 d8, finding 1: radial A, Invert, radial B, Invert, radial C Subtract. Deleting A and B leaves "Invert,
+/// Invert, C Subtract", which selects nothing, in either order. Before, deleting B first cancelled its two Inverts
+/// between the shapes without a trace, and deleting A then left C used as is: the mask selected C.
+#[test]
+fn deleting_two_shapes_in_either_order_leaves_the_same_selection() {
+    let f = frame(8, 8);
+    let (img, l) = (Rgb32f::new(8, 8), Plane::new(8, 8));
+    let radial = |op, x| MaskComponent {
+        from_stroke: false,
+        name: None,
+        op,
+        invert: false,
+        shape: MaskShape::Radial { center: Point::new(x, 0.5), rx: 0.3, ry: 0.3, angle: 0.0, feather: 0.0, invert: false },
+    };
+    let mut m = Mask::default();
+    m.append_component(radial(MaskOp::Add, 0.3));
+    m.toggle_invert();
+    m.append_component(radial(MaskOp::Add, 0.5));
+    m.toggle_invert();
+    m.append_component(radial(MaskOp::Subtract, 0.7));
+    let sum = |m: &Mask| evaluate_one(m, &f, 8, 8, &img, &l, 0.0, None).data.iter().sum::<f32>();
+    let (mut a_first, mut b_first) = (m.clone(), m);
+    a_first.remove_component(0);
+    a_first.remove_component(0);
+    b_first.remove_component(1);
+    b_first.remove_component(0);
+    assert_eq!(a_first, b_first);
+    assert_eq!(sum(&a_first), 0.0, "{a_first:?}");
 }
 
 use proptest::strategy::Strategy as _;
 
-/// One step of building a mask in [`removing_any_shape_leaves_the_mask_without_it`].
+/// A step of [`a_mask_renders_what_its_list_says_through_any_edits`], on the mask and on its model.
 #[derive(Clone, Debug)]
-enum Build {
+enum Step {
+    /// Invert Mask.
     Invert,
-    /// A shape (one of three gradients), its operation and its own inversion.
+    /// Add a shape (one of three gradients) with its operation and its own inversion.
+    Shape(usize, MaskOp, bool),
+    /// Delete a shape (its index, modulo the number of shapes).
+    Remove(usize),
+    /// Duplicate a shape (likewise).
+    Duplicate(usize),
+    /// The mask through its JSON, as a paste, a preset or a merge brings it (`DevelopSettings::from_untrusted_json`).
+    Paste,
+}
+
+/// An item of the list a mask is in the model of `lightcraft_develop::Inversions`.
+#[derive(Clone, Debug)]
+enum Item {
+    Invert,
     Shape(usize, MaskOp, bool),
 }
 
-/// The selection a list of steps makes, read as an expression on the empty selection: each Invert complements what is
-/// built so far, each shape combines with it by its operation. The first shape is used as is (whatever its operation)
-/// unless an Invert came before it that was not made while the mask had no shapes: those only choose a start (nothing,
-/// or the whole frame). A step is `(build step, made while the mask had no shapes)`; two Inverts in a row were never
-/// made (they leave the mask as it was).
-fn expression(steps: &[(Build, bool)], planes: &[Vec<f32>; 3]) -> Vec<f32> {
-    let n = planes[0].len();
-    let (mut a, mut whole, mut by_op, mut first) = (vec![0.0f32; n], false, false, true);
-    for (step, on_empty) in steps {
-        match step {
-            Build::Invert => {
+/// The model's list after `step`, written as `Inversions` says: Invert Mask adds or takes away an Invert after the
+/// last shape (only how many there are, odd or even, counts there); a shape is added at the end; a deleted shape leaves
+/// the list without it; a duplicate comes right after its shape; a paste changes nothing.
+fn model(list: &mut Vec<Item>, step: &Step) {
+    let shapes: Vec<usize> = list.iter().enumerate().filter(|(_, it)| matches!(it, Item::Shape(..))).map(|(i, _)| i).collect();
+    match step {
+        Step::Invert => match list.last() {
+            Some(Item::Invert) => drop(list.pop()),
+            _ => list.push(Item::Invert),
+        },
+        Step::Shape(k, op, inv) => list.push(Item::Shape(*k, *op, *inv)),
+        Step::Remove(j) if !shapes.is_empty() => {
+            list.remove(shapes[j % shapes.len()]);
+        }
+        Step::Duplicate(j) if !shapes.is_empty() => {
+            let at = shapes[j % shapes.len()];
+            let copy = list[at].clone();
+            list.insert(at + 1, copy);
+        }
+        Step::Remove(_) | Step::Duplicate(_) | Step::Paste => {}
+    }
+    // the Inverts after the last shape: only odd or even
+    let trailing = list.iter().rev().take_while(|it| matches!(it, Item::Invert)).count();
+    list.truncate(list.len() - trailing);
+    if trailing % 2 == 1 {
+        list.push(Item::Invert);
+    }
+}
+
+/// What the model's list selects: read from the empty selection, each Invert complements what is built so far and each
+/// shape combines with it by its operation, except a first shape no Invert came before, which is used as is.
+fn selection(list: &[Item], planes: &[Vec<f32>; 3]) -> Vec<f32> {
+    let mut a = vec![0.0f32; planes[0].len()];
+    let (mut first, mut inverted) = (true, false);
+    for it in list {
+        match it {
+            Item::Invert => {
                 a.iter_mut().for_each(|v| *v = 1.0 - *v);
-                whole = !whole;
-                by_op = if *on_empty { whole } else { true };
+                inverted = true;
             }
-            Build::Shape(k, op, inv) => {
+            Item::Shape(k, op, inv) => {
                 for (v, &c) in a.iter_mut().zip(&planes[*k]) {
                     let c = if *inv { 1.0 - c } else { c };
                     *v = match op {
-                        _ if first && !by_op => c,
+                        _ if first && !inverted => c,
                         MaskOp::Add => v.max(c),
                         MaskOp::Subtract => *v * (1.0 - c),
                         MaskOp::Intersect => *v * c,
@@ -572,24 +641,25 @@ fn expression(steps: &[(Build, bool)], planes: &[Vec<f32>; 3]) -> Vec<f32> {
     a
 }
 
+fn any_step() -> impl proptest::strategy::Strategy<Value = Step> {
+    use proptest::strategy::Just;
+    let op = proptest::prop_oneof![Just(MaskOp::Add), Just(MaskOp::Subtract), Just(MaskOp::Intersect)];
+    proptest::prop_oneof![
+        3 => Just(Step::Invert),
+        4 => (0..3usize, op, proptest::bool::ANY).prop_map(|(k, op, inv)| Step::Shape(k, op, inv)),
+        4 => (0..8usize).prop_map(Step::Remove),
+        1 => (0..8usize).prop_map(Step::Duplicate),
+        1 => Just(Step::Paste),
+    ]
+}
+
 proptest::proptest! {
-    /// Review of #5582 d7: after removing any shape, a mask built from Add, Subtract, Intersect and Invert renders what
-    /// it would without that shape (the expression with the shape left out), at fractional coverage, wherever the
-    /// shape stood among the inversions.
+    #![proptest_config(proptest::prelude::ProptestConfig { cases: 512, ..Default::default() })]
+    /// Review of #5582 d7 and d8: a mask built and changed by any steps (shapes of each operation, inverted or not,
+    /// Invert Mask, any number of deletes in any order, duplicates and pastes between them) renders, after every step,
+    /// what the model's list says (`lightcraft_develop::Inversions`), at fractional coverage.
     #[test]
-    fn removing_any_shape_leaves_the_mask_without_it(
-        steps in proptest::collection::vec(
-            proptest::prop_oneof![
-                proptest::strategy::Just(Build::Invert),
-                (0..3usize, proptest::prop_oneof![
-                    proptest::strategy::Just(MaskOp::Add),
-                    proptest::strategy::Just(MaskOp::Subtract),
-                    proptest::strategy::Just(MaskOp::Intersect)
-                ], proptest::bool::ANY).prop_map(|(k, op, inv)| Build::Shape(k, op, inv)),
-            ],
-            1..9,
-        )
-    ) {
+    fn a_mask_renders_what_its_list_says_through_any_edits(steps in proptest::collection::vec(any_step(), 1..16)) {
         use proptest::prelude::*;
         let f = frame(8, 8);
         let (img, l) = (Rgb32f::new(8, 8), Plane::new(8, 8));
@@ -603,28 +673,26 @@ proptest::proptest! {
         };
         let eval = |m: &Mask| evaluate_one(m, &f, 8, 8, &img, &l, 0.0, None).data;
         let planes = [0, 1, 2].map(|k| eval(&Mask { components: vec![component(k, MaskOp::Add, false)], ..Default::default() }));
-        let mut m = Mask::default();
-        let mut made = Vec::new();
-        for step in &steps {
-            // (Invert twice with no shape between is no Invert: the mask is as before)
-            match (step, made.last()) {
-                (Build::Invert, Some((Build::Invert, _))) => drop(made.pop()),
-                _ => made.push((step.clone(), m.components.is_empty())),
-            }
+        let (mut m, mut list) = (Mask::default(), Vec::new());
+        for (i, step) in steps.iter().enumerate() {
+            let n = m.components.len();
             match *step {
-                Build::Invert => m.toggle_invert(),
-                Build::Shape(k, op, inv) => m.append_component(component(k, op, inv)),
+                Step::Invert => m.toggle_invert(),
+                Step::Shape(k, op, inv) => m.append_component(component(k, op, inv)),
+                Step::Remove(j) if n > 0 => m.remove_component(j % n),
+                Step::Duplicate(j) if n > 0 => m.duplicate_component(j % n),
+                Step::Paste => {
+                    let settings = lightcraft_develop::DevelopSettings { masks: vec![m.clone()], ..Default::default() };
+                    let pasted = lightcraft_develop::DevelopSettings::from_untrusted_json(&settings.to_json()).unwrap();
+                    prop_assert_eq!(&pasted.masks[0], &m, "a paste keeps the mask as it is");
+                    m = pasted.masks[0].clone();
+                }
+                Step::Remove(_) | Step::Duplicate(_) => {}
             }
-        }
-        let close = |got: &[f32], want: &[f32]| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6);
-        prop_assert!(close(&eval(&m), &expression(&made, &planes)), "as built: {m:?}");
-        let shapes: Vec<usize> = made.iter().enumerate().filter(|(_, (s, _))| matches!(s, Build::Shape(..))).map(|(i, _)| i).collect();
-        for (j, &at) in shapes.iter().enumerate() {
-            let mut without = m.clone();
-            without.remove_component(j);
-            let mut rest = made.clone();
-            rest.remove(at);
-            prop_assert!(close(&eval(&without), &expression(&rest, &planes)), "shape {j} removed from {m:?}: {without:?}");
+            model(&mut list, step);
+            let (got, want) = (eval(&m), selection(&list, &planes));
+            let close = got.len() == want.len() && got.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1e-6);
+            prop_assert!(close, "after step {} of {:?}: {:?} renders {:?}, the list {:?} says {:?}", i, steps, m, got, list, want);
         }
     }
 }

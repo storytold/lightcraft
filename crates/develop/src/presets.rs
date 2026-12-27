@@ -628,9 +628,7 @@ fn add_masks(out: &mut DevelopSettings, masks: &[Value], amount: f64) -> usize {
         // stroke started a brush (`from_stroke`) changes nothing that renders, and an older build drops it.
         if by_name.get(&m.name).is_some_and(|ix| {
             ix.iter().any(|&i| {
-                out.masks.get(i).is_some_and(|q| {
-                    q.inverted_prefixes == m.inverted_prefixes && q.first_by_op == m.first_by_op && same_shapes(&q.components, &m.components)
-                })
+                out.masks.get(i).is_some_and(|q| q.selection_inversions() == m.selection_inversions() && same_shapes(&q.components, &m.components))
             })
         }) {
             continue;
@@ -663,7 +661,7 @@ mod tests {
         let mut settings = p.apply(&DevelopSettings::default(), 1.0);
         let mask = &mut settings.masks[0];
         mask.append_component(mask.components[0].clone());
-        assert!(!mask.inverted_prefixes.contains(&1), "adding a shape unexpectedly inverted the original");
+        assert!(!mask.inverted_prefixes.any_at(1), "adding a shape unexpectedly inverted the original");
         mask.append_component(mask.components[0].clone());
         assert!(mask.inverted_prefixes.is_empty());
     }
@@ -695,7 +693,7 @@ mod tests {
         mask.invert = true;
         mask.append_component(component);
         let inverted = json!(mask);
-        mask.inverted_prefixes.clear();
+        mask.inverted_prefixes = Default::default();
         let mut settings = DevelopSettings::default();
         add_masks(&mut settings, &[json!(mask), inverted.clone(), inverted], 1.0);
         assert_eq!(settings.masks.len(), 2);
@@ -731,6 +729,19 @@ mod tests {
         add_masks(&mut settings, &[json!(boundary)], 1.0);
         assert_eq!(settings.masks.len(), 2, "{:?}", settings.masks);
         assert_eq!(settings.masks[1].inverted_prefixes, boundary.inverted_prefixes);
+
+        // Inverts that came together (a shape between them deleted) and select what none would: the same selection, so
+        // skipped (between the shapes, and before a first Add); before a first Subtract they select nothing: added
+        let subtract = crate::MaskComponent { op: crate::MaskOp::Subtract, ..boundary.components[0].clone() };
+        let first_subtract = crate::Mask { components: vec![subtract, boundary.components[1].clone()], ..crate::Mask::default() };
+        for (have, inverts, added) in [(&plain, vec![1, 1], false), (&plain, vec![0, 0], false), (&first_subtract, vec![0, 0], true)] {
+            let mut two = have.clone();
+            two.components.resize(2, have.components[0].clone());
+            let mut settings = DevelopSettings { masks: vec![two.clone()], ..DevelopSettings::default() };
+            let preset = crate::Mask { inverted_prefixes: inverts.clone().into(), ..two };
+            add_masks(&mut settings, &[json!(preset)], 1.0);
+            assert_eq!(settings.masks.len(), 1 + usize::from(added), "{inverts:?} {:?}", settings.masks);
+        }
     }
 
     /// Copying the Channel Mixer group carries the channel mixer, and pasting an untouched one resets a mixed photo,

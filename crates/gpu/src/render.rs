@@ -2350,10 +2350,10 @@ fn masks(
         let mframe = plan.frame.for_mask(m.on_photo);
         let frame = &*mframe;
         let warped = frame.mask_warp().is_some();
-        // (as `masks::evaluate_one`: used as is unless it combines with the empty plane by its op, `Mask::first_by_op`)
-        let mut first = !m.first_by_op;
+        // (as `masks::evaluate_one`: used as is unless an Invert came before it, `Mask::first_as_is`)
+        let mut first = m.first_as_is();
         for (index, comp) in m.components.iter().enumerate() {
-            if m.inverted_prefixes.contains(&index) {
+            if m.inverted_prefixes.complements(index) {
                 // Complement the accumulated coverage only. Refine and amount
                 // still apply once, after every component has been combined.
                 // At 0 the plane is still zero: the mask starts from the whole
@@ -2499,7 +2499,7 @@ fn masks(
             let k = [n as u32, 0, mi as u32, op];
             cx.run("combine", &k, &[None, None, None, Some(cbuf), Some(&alpha)], groups1(n));
         }
-        if m.components.is_empty() && m.inverted_prefixes.contains(&0) {
+        if m.components.is_empty() && m.inverted_prefixes.complements(0) {
             // no shapes after a boundary at 0: the whole frame (`masks::evaluate_one`)
             cx.run("finalize", &[n as u32, 0, mi as u32, 1, 1f32.to_bits()], &[None, None, None, Some(&comp_plane), Some(&alpha)], groups1(n));
         }

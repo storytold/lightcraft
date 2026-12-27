@@ -179,6 +179,14 @@
   Classic. Effect presets carry it, and Lightroom's `LocalGrain` is imported. Photos without local grain render as
   before.
 
+### Invert between a mask's parts
+- Invert Mask now inverts what the mask selects so far, and a part added after it combines with that (issue #2677):
+  a radial, Invert, then a brush paints onto the inverted selection instead of being inverted with it. The Masking
+  panel marks where it happened ("Inverted above"). A brush stroke never takes from the visible selection when
+  painting and never adds to it when erasing, on an inverted mask or one with shapes, also when ⌥ (Alt) changes its
+  mode mid-stroke. Deleting parts leaves what the mask would be without them, in any order. A library with such a
+  mask needs this version (library format 37); masks without an Invert between parts render and save as before.
+
 ### Mask section eyes
 - The Light, Color, Effects, Detail and Point Color groups of the selected mask each have an eye on their header, like
   the Edit panel's (`mask.sectionEnabled` for agents and scripts). It switches that group's adjustments off without

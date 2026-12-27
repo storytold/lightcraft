@@ -1590,10 +1590,10 @@ pub enum MaskOp {
     Intersect,
 }
 
-/// Which `mask.brushStroke` of this session placed a stroke or made a mask: the `stroke` number it returned, which the
-/// same stroke sends back as it grows (`continue`) to take exactly its own preview away. Session memory only: never
-/// saved (the library, XMP, presets and the web wire skip it), gone on reload, and never compared: two strokes or masks
-/// that differ only in it are equal.
+/// Which `mask.brushStroke` of this session placed a stroke: the `stroke` number it returned, which the same stroke
+/// sends back as it grows (`continue`) to take exactly its own preview away. Session memory only: never saved (the
+/// library, XMP, presets and the web wire skip it), gone on reload, and never compared: two strokes that differ only
+/// in it are equal. (A mask such a stroke made is the session's to know, not the mask's: see the engine's `LiveMade`.)
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LiveMark(pub Option<u64>);
 
@@ -1830,6 +1830,106 @@ pub struct MaskComponent {
     pub from_stroke: bool,
 }
 
+/// The Inverts of a mask between its shapes ([`Mask::inverted_prefixes`]): how many came before shape `p` (position
+/// `p`, a count of shapes; on a mask with no shapes, position 0).
+///
+/// The model. A mask is a list read left to right from the empty selection: each Invert complements what is built so
+/// far, each shape combines with it by its operation, except that the first shape is used as is (whatever its
+/// operation) when no Invert came before it. Inverts after the last shape are the mask's own Invert
+/// ([`Mask::invert`]; with no shapes, a boundary at 0, see [`Mask::toggle_invert`]): only whether there is an odd
+/// number of them counts, and adding a shape turns an odd number into one Invert before it. Removing a shape leaves
+/// the list without it ([`Mask::remove_component`]): the Inverts on its two sides come together. So any number of
+/// removals, in any order, gives what the list without those shapes says.
+///
+/// What a count does is all that is kept of it, so one list has one form: an odd count complements (stored as 1); an
+/// even one complements nothing but still says that an Invert came there (stored as 2), which matters once that
+/// position comes before the first shape (the first shape then combines with the empty selection by its operation,
+/// [`Mask::first_as_is`]); none is not stored. Two counts that come together add up. Saved as a list with a position
+/// once per Invert (`[0, 0, 2]`): a list without repeats is how earlier builds of this format saved a set of
+/// boundaries, and it reads the same.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "Vec<usize>", into = "Vec<usize>")]
+pub struct Inversions(std::collections::BTreeMap<usize, u8>);
+
+impl Inversions {
+    /// A count as it is kept: 1 odd, 2 even and not none.
+    fn kept(count: usize) -> u8 {
+        if count % 2 == 1 { 1 } else { 2 }
+    }
+
+    /// Whether any Invert came at position `p`.
+    pub fn any_at(&self, p: usize) -> bool {
+        self.0.contains_key(&p)
+    }
+
+    /// Whether the Inverts at position `p` complement the selection built so far (an odd number of them).
+    pub fn complements(&self, p: usize) -> bool {
+        self.0.get(&p) == Some(&1)
+    }
+
+    /// The positions where the selection is complemented, in order.
+    pub fn complemented(&self) -> impl DoubleEndedIterator<Item = usize> + '_ {
+        self.0.iter().filter(|(_, c)| **c == 1).map(|(p, _)| *p)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// One more Invert at position `p`.
+    pub fn add(&mut self, p: usize) {
+        let count = self.0.remove(&p).map_or(0, usize::from);
+        self.0.insert(p, Self::kept(count.saturating_add(1)));
+    }
+
+    /// Takes away the Inverts at position `p`: whether they complemented.
+    fn take(&mut self, p: usize) -> bool {
+        self.0.remove(&p) == Some(1)
+    }
+
+    /// Shape `index` is gone: the Inverts before it and after it come together, and later positions move down one.
+    fn remove_shape(&mut self, index: usize) {
+        let mut out = std::collections::BTreeMap::new();
+        for (p, c) in std::mem::take(&mut self.0) {
+            let at = if p > index { p - 1 } else { p };
+            let sum = out.remove(&at).map_or(0, usize::from).saturating_add(usize::from(c));
+            out.insert(at, Self::kept(sum));
+        }
+        self.0 = out;
+    }
+
+    /// A shape was put right after shape `index`, with no Invert before it: later positions move up one.
+    fn insert_shape_after(&mut self, index: usize) {
+        self.0 = std::mem::take(&mut self.0).into_iter().map(|(p, c)| (if p > index { p.saturating_add(1) } else { p }, c)).collect();
+    }
+
+    /// Only positions before a shape have meaning, and 0 on a mask with no shapes (`len` of them), where only whether
+    /// the count is odd does ([`Inversions`]: those Inverts come after the last shape).
+    fn settle(&mut self, len: usize) {
+        self.0.retain(|&p, c| p < len || (p == 0 && *c == 1));
+    }
+}
+
+impl From<Vec<usize>> for Inversions {
+    fn from(positions: Vec<usize>) -> Self {
+        let mut out = Self::default();
+        positions.into_iter().for_each(|p| out.add(p));
+        out
+    }
+}
+
+impl<const N: usize> From<[usize; N]> for Inversions {
+    fn from(positions: [usize; N]) -> Self {
+        Self::from(positions.to_vec())
+    }
+}
+
+impl From<Inversions> for Vec<usize> {
+    fn from(i: Inversions) -> Self {
+        i.0.into_iter().flat_map(|(p, c)| std::iter::repeat_n(p, usize::from(c))).collect()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Mask {
@@ -1837,21 +1937,14 @@ pub struct Mask {
     pub name: String,
     pub visible: bool,
     pub invert: bool,
-    /// Component counts at which to complement the accumulated selection before
-    /// combining the next shape. Absent on older masks, whose inversion stays last.
-    /// A boundary at 0 complements the empty selection: the mask starts from the whole
-    /// frame and its first shape combines with that by its operation (Add keeps the
-    /// whole frame, Intersect gives the shape, Subtract its complement). On a mask with no
-    /// components a boundary at 0 is how a selection of the whole frame is saved
-    /// ([`Mask::toggle_invert`]); `invert` alone there selects nothing, as such masks always rendered.
-    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
-    pub inverted_prefixes: std::collections::BTreeSet<usize>,
-    /// The first shape combines with the empty selection by its operation (a Subtract or Intersect there takes from
-    /// nothing) instead of being used as is: an Invert came before it that a boundary no longer shows, because
-    /// removing the shape between two inversions at the start cancelled them ([`Mask::remove_component`]). Without a
-    /// boundary at 0 it is what "starts from nothing" means; with one it changes nothing.
-    #[serde(skip_serializing_if = "is_false")]
-    pub first_by_op: bool,
+    /// The Inverts before each shape ([`Inversions`], where the model is written down). Absent on older masks, whose
+    /// inversion stays last. One that complements at 0 complements the empty selection: the mask starts from the
+    /// whole frame and its first shape combines with that by its operation (Add keeps the whole frame, Intersect gives
+    /// the shape, Subtract its complement). On a mask with no components a boundary at 0 is how a selection of the
+    /// whole frame is saved ([`Mask::toggle_invert`]); `invert` alone there selects nothing, as such masks always
+    /// rendered.
+    #[serde(skip_serializing_if = "Inversions::is_empty")]
+    pub inverted_prefixes: Inversions,
     pub components: Vec<MaskComponent>,
     pub adjust: LocalAdjustments,
     /// Refine Edges 0..100: the mask's edges snap to the photo's (guided filter).
@@ -1875,9 +1968,6 @@ pub struct Mask {
     /// unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub point_colors: Vec<PointColor>,
-    /// The `mask.brushStroke` that made the mask ([`LiveMark`]).
-    #[serde(skip)]
-    pub live: LiveMark,
 }
 
 impl Mask {
@@ -1952,15 +2042,13 @@ impl Default for Mask {
             name: "Mask 1".into(),
             visible: true,
             invert: false,
-            inverted_prefixes: Default::default(),
-            first_by_op: false,
+            inverted_prefixes: Inversions::default(),
             components: Vec::new(),
             adjust: LocalAdjustments::default(),
             refine: 0.0,
             on_photo: true,
             disabled_sections: Vec::new(),
             point_colors: Vec::new(),
-            live: LiveMark(None),
         }
     }
 }
@@ -1971,8 +2059,18 @@ impl Mask {
     /// ([`Mask::selects`]). A stale entry at the end of an imported mask must not spring into
     /// effect on a later Add.
     pub(crate) fn retain_interior_inversions(&mut self) {
-        let len = self.components.len();
-        self.inverted_prefixes.retain(|&n| n == 0 || n < len);
+        self.inverted_prefixes.settle(self.components.len());
+    }
+
+    /// The Inverts as they change what the mask selects now: those that complement, and an even count before a first
+    /// shape that is not an Add (combined with the empty selection by its operation it selects nothing; an Add
+    /// selects itself, as when used as is). Two masks with the same shapes select the same exactly when these are
+    /// equal: the one place that compares inversions by what they select (preset dedupe, the catalog format guard).
+    pub fn selection_inversions(&self) -> Inversions {
+        let mut out = self.inverted_prefixes.clone();
+        let first_by_op_selects_less = self.components.first().is_some_and(|c| c.op != MaskOp::Add);
+        out.0.retain(|&p, c| *c == 1 || (p == 0 && first_by_op_selects_less));
+        out
     }
 
     /// Invert what the mask selects (Invert Mask). A mask with shapes complements its whole
@@ -1984,9 +2082,9 @@ impl Mask {
         if self.components.is_empty() {
             let all = self.selects();
             self.invert = false;
-            self.inverted_prefixes.clear();
+            self.inverted_prefixes = Inversions::default();
             if !all {
-                self.inverted_prefixes.insert(0);
+                self.inverted_prefixes.add(0);
             }
         } else {
             self.invert = !self.invert;
@@ -2006,15 +2104,19 @@ impl Mask {
     /// it by its operation: Add keeps the whole frame, Intersect gives the shape and
     /// Subtract its complement. The selection of the whole frame on a mask with no shapes is that
     /// boundary at 0 already ([`Mask::toggle_invert`]); `invert` alone there selects nothing
-    /// ([`Mask::selects`]) and is dropped, so the shape is used as is.
+    /// ([`Mask::selects`]) and is dropped, so the shape is used as is. Every Invert of a mask with no shapes comes after
+    /// the last one ([`Inversions`]): whether it selects the whole frame is all that is kept of them.
     pub fn append_component(&mut self, component: MaskComponent) {
-        if self.invert && self.components.is_empty() && !self.inverted_prefixes.contains(&0) {
-            self.invert = false;
+        if self.components.is_empty() {
+            let whole = self.selects();
+            self.inverted_prefixes = Inversions::default();
+            if whole {
+                self.inverted_prefixes.add(0);
+            }
+        } else if self.invert {
+            self.inverted_prefixes.add(self.components.len());
         }
-        if self.invert {
-            self.inverted_prefixes.insert(self.components.len());
-            self.invert = false;
-        }
+        self.invert = false;
         self.components.push(component);
     }
 
@@ -2027,7 +2129,8 @@ impl Mask {
         if self.invert && !self.components.is_empty() {
             return self.components.len();
         }
-        self.inverted_prefixes.range(..=self.components.len()).next_back().copied().unwrap_or(0)
+        let len = self.components.len();
+        self.inverted_prefixes.complemented().rfind(|&p| p <= len).unwrap_or(0)
     }
 
     /// Whether the mask selects anything the renderer must evaluate: it has components, or it has
@@ -2037,7 +2140,7 @@ impl Mask {
     /// renders as it did (#5582). Rendering, the overlays and stroke routing
     /// ([`Mask::new_stroke_brush`]) all read an empty mask this way.
     pub fn selects(&self) -> bool {
-        !self.components.is_empty() || (self.inverted_prefixes.contains(&0) && !self.invert)
+        !self.components.is_empty() || (self.inverted_prefixes.complements(0) && !self.invert)
     }
 
     /// The index of the last Brush component at or after [`Mask::visible_group_start`]: the brush a
@@ -2048,10 +2151,11 @@ impl Mask {
         (start..self.components.len()).rev().find(|&k| matches!(self.components.get(k).map(|c| &c.shape), Some(MaskShape::Brush { .. })))
     }
 
-    /// Whether the first component is used as is, whatever its operation: it is unless a boundary
-    /// at 0 starts the mask from the whole frame, which it then combines with, or [`Mask::first_by_op`].
-    fn first_as_is(&self) -> bool {
-        !self.inverted_prefixes.contains(&0) && !self.first_by_op
+    /// Whether the first component is used as is, whatever its operation: it is unless an Invert came before it
+    /// ([`Inversions`]), complementing the empty selection into the whole frame or not (two that came together), which
+    /// it then combines with by its operation. The renderers (CPU and GPU) and stroke routing read it here.
+    pub fn first_as_is(&self) -> bool {
+        !self.inverted_prefixes.any_at(0)
     }
 
     /// Whether painting into component `k` grows what the mask selects (as the renderer combines
@@ -2064,7 +2168,8 @@ impl Mask {
     /// Whether painting into component `k` grows the visible selection: [`Mask::grows_selection`],
     /// reversed by each inversion over it (a boundary after it, and the whole-mask [`Mask::invert`]).
     fn grows_visible(&self, k: usize) -> bool {
-        let boundaries = self.inverted_prefixes.range(k.saturating_add(1)..=self.components.len()).count();
+        let len = self.components.len();
+        let boundaries = self.inverted_prefixes.complemented().filter(|&p| p > k && p <= len).count();
         let reversed = (boundaries % 2 == 1) != self.invert;
         self.grows_selection(k) != reversed
     }
@@ -2164,15 +2269,9 @@ impl Mask {
         }
     }
 
-    /// Whether `mask.brushStroke` number `n` made the mask and nothing is in it now but empty brushes.
-    pub fn made_live_and_empty(&self, n: u64) -> bool {
-        self.live.0 == Some(n) && self.brush_strokes().next().is_none() && self.components.iter().all(|c| matches!(c.shape, MaskShape::Brush { .. }))
-    }
-
     /// A copy forgets which `mask.brushStroke` placed its strokes ([`LiveMark`]): a later send of that stroke takes
     /// back the original only.
     pub fn forget_live(&mut self) {
-        self.live = LiveMark(None);
         for c in &mut self.components {
             c.forget_live();
         }
@@ -2182,51 +2281,36 @@ impl Mask {
     pub fn duplicate_component(&mut self, index: usize) {
         let Some(mut copy) = self.components.get(index).cloned() else { return };
         copy.forget_live();
-        self.inverted_prefixes = self.inverted_prefixes.iter().map(|&n| if n > index { n.saturating_add(1) } else { n }).collect();
+        self.inverted_prefixes.insert_shape_after(index);
         self.components.insert(index + 1, copy);
     }
 
-    /// Removing the only shape between two inversions cancels them. If an
-    /// inversion now ends the expression, put it back on the whole mask. One
-    /// now before the first shape stays there: the mask starts from the whole
-    /// frame, as appending to an inverted mask with no shapes makes it. Two that
-    /// cancel there leave the empty selection the first shape combines with by its
-    /// operation ([`Mask::first_by_op`]), not one it is used as is in: what is left
-    /// selects what it would without the removed shape.
+    /// The mask without shape `index`, as the model of [`Inversions`] says: the Inverts on its two sides come
+    /// together (two that complement cancel, but still came before the next shape). Those that now end the list are
+    /// the whole mask's Invert; with no shape left, a whole frame they select is stored as a boundary at 0
+    /// ([`Mask::toggle_invert`]): `invert` alone would select nothing.
     pub fn remove_component(&mut self, index: usize) {
         if index >= self.components.len() {
             return;
         }
         self.components.remove(index);
-        if index == 0 && self.inverted_prefixes.contains(&1) {
-            // an Invert stays before the new first shape, as a boundary at 0 or as `first_by_op`
-            self.first_by_op = true;
+        self.inverted_prefixes.remove_shape(index);
+        let len = self.components.len();
+        if self.inverted_prefixes.take(len) {
+            self.invert = !self.invert;
         }
-        for n in std::mem::take(&mut self.inverted_prefixes) {
-            let count = if n > index { n - 1 } else { n };
-            if count == self.components.len() {
-                self.invert = !self.invert;
-            } else if !self.inverted_prefixes.insert(count) {
-                self.inverted_prefixes.remove(&count);
-            }
-        }
-        // with no shape left, a whole frame the expression selected is stored as a boundary at 0
-        // ([`Mask::toggle_invert`]): `invert` alone would select nothing
-        if self.components.is_empty() && self.invert {
+        if len == 0 && self.invert {
             self.invert = false;
-            self.inverted_prefixes.insert(0);
-        }
-        if self.components.is_empty() {
-            self.first_by_op = false;
+            self.inverted_prefixes.add(0);
         }
     }
 }
 
 impl DevelopSettings {
-    /// Whether a mask or brush stroke carries a [`LiveMark`]: such a value is this session's own and is never shared
+    /// Whether a brush stroke carries a [`LiveMark`]: such a value is this session's own and is never shared
     /// with an equal one (which may carry another mark, or none).
     pub fn has_live_marks(&self) -> bool {
-        self.masks.iter().any(|m| m.live.0.is_some() || m.brush_strokes().any(|st| st.live.0.is_some()))
+        self.masks.iter().any(|m| m.brush_strokes().any(|st| st.live.0.is_some()))
     }
 
     /// Calls `f` for every segmentation grid stored in these settings (the `seg` and `detail`

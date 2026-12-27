@@ -1233,9 +1233,10 @@ fn older_catalogs_already_carrying_mask_effects_require_an_upgrade() {
     }
 }
 
-/// A develop edit for each field format 37 needs a snapshot for: an Invert between components, an erase whose
-/// coverage adds up and a piece of a ⇧-click line of erase strokes.
-fn mask_boundary_settings() -> [Arc<DevelopSettings>; 3] {
+/// A develop edit for each field format 37 needs a snapshot for: an Invert between components, two Inverts that came
+/// together before a first Subtract shape (it then selects nothing), an erase whose coverage adds up and a piece of a
+/// ⇧-click line of erase strokes.
+fn mask_boundary_settings() -> [Arc<DevelopSettings>; 4] {
     use lightcraft_develop::{BrushStroke, MaskComponent, MaskOp, MaskShape};
     let brush = |stroke| MaskComponent {
         from_stroke: true,
@@ -1247,6 +1248,7 @@ fn mask_boundary_settings() -> [Arc<DevelopSettings>; 3] {
     let with = |mask: Mask| Arc::new(DevelopSettings { masks: vec![mask], ..DevelopSettings::default() });
     [
         with(Mask { inverted_prefixes: [0].into(), ..Mask::default() }),
+        with(Mask { inverted_prefixes: [0, 0].into(), components: vec![brush(BrushStroke::default())], ..Mask::default() }),
         with(Mask { components: vec![brush(BrushStroke { accumulate: true, ..BrushStroke::default() })], ..Mask::default() }),
         with(Mask { components: vec![brush(BrushStroke { erase: true, joins_previous: true, ..BrushStroke::default() })], ..Mask::default() }),
     ]
@@ -1298,9 +1300,16 @@ fn mask_boundaries_wait_for_a_durable_upgrade_from(version: u32) {
         }
     }
     assert_eq!(files.get(LOG), before);
-    // a mask without any of them is nothing new, nor is a brush a stroke started: both are appended
-    let plain = Arc::new(DevelopSettings { masks: vec![Mask { invert: true, ..Mask::default() }], ..DevelopSettings::default() });
-    for settings in [plain, stroke_brush_settings()] {
+    // a mask without any of them is nothing new, nor is a brush a stroke started, nor are Inverts that came together
+    // and select as none would (between shapes, or before a first Add): all are appended
+    let with = |mask: Mask| Arc::new(DevelopSettings { masks: vec![mask], ..DevelopSettings::default() });
+    let plain = with(Mask { invert: true, ..Mask::default() });
+    let cancelled = |inverts: [usize; 2]| {
+        let mut s = (*stroke_brush_settings()).clone();
+        s.masks[0].inverted_prefixes = inverts.into();
+        Arc::new(s)
+    };
+    for settings in [plain, stroke_brush_settings(), cancelled([1, 1]), cancelled([0, 0])] {
         let op = Op::SetDevelop { id, settings, label: "Mask".into(), edited: None };
         assert!(!journal.needs_snapshot_for(std::slice::from_ref(&op)), "{op:?}");
         journal.append(&[op]).unwrap();

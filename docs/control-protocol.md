@@ -335,11 +335,12 @@ later paint strokes go into an Add one and later erase strokes into a Subtract o
 a brush do). The pieces a tapered ⇧-click line is cut into are marked `joins_previous` after the first, in any brush,
 and the line takes or adds once where they overlap, as one stroke does. Every `mask.brushStroke` answers with a
 `stroke` number. The stroke sent again as it grows, with `continue` set to that number, takes its own last version
-back (the strokes that number placed on the active photo, wherever they are now, and a brush or mask it started that
-holds nothing else; the number lives on the strokes for the session and is never saved) and goes where it now
-belongs, so an erase that began as paint (⌥ pressed mid-stroke) ends in the brush an erase goes into. Everything else
-stays as it is, whoever changed it meanwhile: another sender's strokes, on this mask or another, and an AI result
-landing on the mask. `continue: true` (no number) takes back the last stroke sent in this session to the mask this one
+back (the strokes that number placed on the active photo, wherever they are now, a brush it started that holds
+nothing else, and a mask it made that nothing else has changed since; the number lives on the strokes for the session
+and is never saved) and goes where it now belongs, so an erase that began as paint (⌥ pressed mid-stroke) ends in the
+brush an erase goes into. Everything else stays as it is, whoever changed it meanwhile: another sender's strokes, on
+this mask or another, and an AI result landing on the mask. A mask the stroke made stays too once anything else has
+changed it (its sliders, name, Refine, sections, components, Invert, an AI result, a paste, a sync, Undo or Redo). `continue: true` (no number) takes back the last stroke sent in this session to the mask this one
 goes to that is still there (none: the stroke is placed as new). Any other stroke starts another brush, so painting after an erase never takes from the visible selection, and erasing
 after painting never adds to it: painting over an erased spot selects it again. The same holds for every brush a
 stroke starts on a mask that already has components, inverted or not: on a radial, an erase starts a Subtract
@@ -349,9 +350,12 @@ that way: its adjustment applies to the whole photo. It is saved as an inversion
 component (`inverted_prefixes: [0]`), and a stroke or shape added to it combines with the whole frame: an erase
 unselects its spot, and a paint stroke leaves the whole photo selected. A mask with no components and only
 `invert: true` (as earlier versions saved one) selects nothing, as it always rendered, and so does an uninverted
-mask with no components. Deleting a component takes it out of the expression: the inversions just before and after it
-cancel, and where they met before the first shape what is left still starts from nothing and combines with it by
-its operation (`first_by_op`), so a Subtract or Intersect there selects nothing. Picking
+mask with no components. A mask reads from the empty selection, left to right: each Invert complements what is built
+so far, each component combines with it by its operation, and the first component is used as is unless an Invert came
+before it. Deleting a component takes it out of that list: the Inverts just before and after it come together (two
+cancel), so deleting several in any order leaves what the list without them says. `inverted_prefixes` holds a
+position once per Invert before that component (`[0, 0]`: two that cancelled before the first, which then combines
+with nothing by its operation, so a Subtract or Intersect there selects nothing). Picking
 such a brush's operation (even the one it has) or inverting it (`mask.component`) makes it yours. A brush you made (a brush mask, or Add, Subtract or Intersect →
 Brush with `mask.addComponent`) is painted as it always was: a stroke takes that brush's operation and inversion. A
 painting stroke into an uninverted Add brush grows the visible selection, and into an uninverted Subtract brush

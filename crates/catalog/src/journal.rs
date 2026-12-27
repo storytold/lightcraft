@@ -246,7 +246,7 @@ pub const FORMATS: &[Format] = &[
         37,
         "Invert between a mask's components, and erases whose coverage adds up (#2677)",
         FIELDS,
-        "`Mask.inverted_prefixes`, `Mask.first_by_op`, `BrushStroke.accumulate`, `BrushStroke.joins_previous` (develop settings); `MaskComponent.from_stroke` came with it but needs no snapshot: it only says where later strokes go, and a reader that drops it renders the same selection",
+        "`Mask.inverted_prefixes`, `BrushStroke.accumulate`, `BrushStroke.joins_previous` (develop settings); `MaskComponent.from_stroke` came with it but needs no snapshot: it only says where later strokes go, and a reader that drops it renders the same selection",
     ),
 ];
 
@@ -628,16 +628,15 @@ fn has_mask_effects(op: &Op) -> bool {
     any_settings(op, settings_have_mask_effects)
 }
 
-/// A mask with an inversion boundary between its components (`Mask.inverted_prefixes`, and `Mask.first_by_op`, where two
-/// of them cancelled before the first), paint whose coverage adds
-/// up (`BrushStroke.accumulate`) or a ⇧-click line that combines with its brush once (`BrushStroke::continues_line`):
+/// A mask with an inversion boundary between its components that changes what it selects (`Mask.inverted_prefixes`, as
+/// `Mask::selection_inversions` reads them: Inverts that came together and cancel between shapes don't), paint whose
+/// coverage adds up (`BrushStroke.accumulate`) or a ⇧-click line that combines with its brush once (`BrushStroke::continues_line`):
 /// a reader that drops them renders another selection (the pieces of a paint line render the same in such a reader).
 /// `MaskComponent.from_stroke` is not among them: it changes nothing that renders, only where this build puts later
 /// strokes, and an older build paints into such a brush as into any other.
 fn settings_have_mask_boundaries(s: &lightcraft_develop::DevelopSettings) -> bool {
     s.masks.iter().any(|m| {
-        !m.inverted_prefixes.is_empty()
-            || m.first_by_op
+        !m.selection_inversions().is_empty()
             || m.components.iter().any(|c| {
                 matches!(&c.shape, lightcraft_develop::MaskShape::Brush { strokes } if strokes.iter().any(|st| st.accumulate || st.continues_line()))
             })

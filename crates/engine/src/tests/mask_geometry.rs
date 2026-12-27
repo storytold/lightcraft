@@ -461,12 +461,14 @@ fn inverted_groups_survive_component_edits_and_reload() {
     mask.remove_component(1);
     mask.remove_component(2);
     assert_eq!(mask, before);
-    // Removing a shape between two complements cancels both.
+    // Removing a shape between two complements cancels both: nothing is complemented there, but the two Inverts stay
+    // recorded before the shape after them (they matter once the shapes before them are deleted too).
     s.execute("mask.invert", &json!({})).unwrap();
     s.execute("mask.addComponent", &json!({"kind":"linear"})).unwrap();
     s.execute("mask.component", &json!({"component":3,"action":"delete"})).unwrap();
     let mask = active_dev(&s).masks.remove(0);
-    assert!(mask.inverted_prefixes.is_empty() && !mask.invert);
+    assert!(mask.selection_inversions().is_empty() && !mask.invert, "{mask:?}");
+    assert_eq!(mask.inverted_prefixes, [3, 3].into());
 }
 
 #[test]
@@ -924,7 +926,7 @@ fn painting_after_an_inversion_boundary_never_shrinks_the_selection() {
     s.execute("mask.invert", &json!({})).unwrap();
     s.execute("mask.addComponent", &json!({"kind": "linear", "start": [0.0, 0.0], "end": [0.0, 0.1]})).unwrap();
     let mask = active_dev(&s).masks.remove(0);
-    assert!(!mask.invert && mask.inverted_prefixes.contains(&1), "the inversion is now a boundary: {mask:?}");
+    assert!(!mask.invert && mask.inverted_prefixes.complements(1), "the inversion is now a boundary: {mask:?}");
     // the first stroke's spot, unselected after Invert, and a spot already selected
     for (at, px) in [([0.2, 0.2], 4 * 20 + 4), ([0.8, 0.8], 16 * 20 + 16)] {
         let before = alpha(&s);
@@ -987,7 +989,7 @@ fn painting_after_a_whole_mask_invert_grows_the_selection() {
     // a stroke on the first brush's spot, sent while painted and again as it grows
     s.execute("mask.brushStroke", &json!({"points": [[0.2, 0.2]], "size": 0.15, "feather": 0})).unwrap();
     let mask = active_dev(&s).masks.remove(0);
-    assert!(!mask.invert && mask.inverted_prefixes.contains(&1), "the inversion is now a boundary: {mask:?}");
+    assert!(!mask.invert && mask.inverted_prefixes.complements(1), "the inversion is now a boundary: {mask:?}");
     assert_eq!(brushes(&s), [0, 1], "a new brush past the inversion takes the stroke");
     assert_eq!(mask.components[1].op, MaskOp::Add);
     let after = alpha(&s);
@@ -1060,7 +1062,7 @@ fn erasing_after_a_whole_mask_invert_takes_from_the_selection() {
             assert!(*a <= *b + 1e-6, "duplicate {duplicate}: an erase never grows the selection: ({x}, {y}) {b} → {a}");
         }
         let mask = active_dev(&s).masks.remove(k);
-        assert!(!mask.invert && mask.inverted_prefixes.contains(&1), "duplicate {duplicate}: the inversion is now a boundary: {mask:?}");
+        assert!(!mask.invert && mask.inverted_prefixes.complements(1), "duplicate {duplicate}: the inversion is now a boundary: {mask:?}");
         assert_eq!(mask.components.len(), 2, "duplicate {duplicate}");
         assert_eq!(mask.components[1].op, MaskOp::Subtract, "duplicate {duplicate}: the erase starts a Subtract brush");
         match &mask.components[1].shape {
@@ -1412,7 +1414,7 @@ fn painting_an_inverted_mask_with_no_shapes_unselects_nothing() {
     assert_eq!(lost, 0, "the stroke sent again unselected {lost} pixels: {:?}", active_dev(&s).masks[0]);
     let mask = active_dev(&s).masks.remove(0);
     assert_eq!(mask.components.len(), 1, "one brush for the stroke: {mask:?}");
-    assert!(!mask.invert && mask.inverted_prefixes.iter().eq([&0]), "the inversion is before the brush: {mask:?}");
+    assert!(!mask.invert && (mask.inverted_prefixes == [0].into()), "the inversion is before the brush: {mask:?}");
     stroke_keeps_the_invariant(&mut s, json!([[0.5, 0.5]]), true, json!({}), "erase after it");
 }
 
@@ -1986,6 +1988,72 @@ fn a_live_stroke_that_made_its_mask_makes_it_once() {
     let masks = active_dev(&s).masks;
     assert_eq!(masks.iter().map(|m| m.id).collect::<Vec<_>>(), [4242]);
     assert_eq!(strokes_of(&masks[0]).len(), 1);
+}
+
+/// Review of #5582 d8, finding 2: a mask a live stroke made is the stroke's only until anything else changes it. After
+/// another change of that mask (by a command, an AI result or an Undo) the stroke moving to another mask takes back
+/// only its own strokes: the mask stays, with what the change gave it. Before, the mask was deleted with the change.
+#[test]
+fn a_made_mask_someone_else_changed_stays_when_the_stroke_moves() {
+    type Change = fn(&mut Session, u32);
+    let changes: [(&str, Change); 9] = [
+        ("adjust", |s, m| {
+            s.execute("mask.adjust", &json!({"id": m, "values": {"exposure": 1.5}})).unwrap();
+        }),
+        ("rename", |s, m| {
+            s.execute("mask.rename", &json!({"id": m, "name": "Sky"})).unwrap();
+        }),
+        ("refine", |s, m| {
+            s.execute("mask.refine", &json!({"id": m, "value": 40})).unwrap();
+        }),
+        ("section", |s, m| {
+            s.execute("mask.sectionEnabled", &json!({"id": m, "section": "tone", "enabled": false})).unwrap();
+        }),
+        ("invert", |s, m| {
+            s.execute("mask.invert", &json!({"id": m})).unwrap();
+        }),
+        ("component", |s, m| {
+            s.execute("mask.addComponent", &json!({"id": m, "kind": "radial", "op": "add"})).unwrap();
+        }),
+        ("ai result", |s, m| {
+            let id = s.active().unwrap();
+            let mut d = active_dev(s);
+            d.masks.iter_mut().filter(|x| x.id == m).for_each(|x| x.adjust.clarity = 30.0);
+            s.set_develop(id, d, "Find Subject").unwrap();
+        }),
+        ("undo", |s, m| {
+            // the mask as the stroke's first send left it, by Undo of its second send
+            s.execute("mask.brushStroke", &json!({"id": m, "points": [[0.2, 0.2], [0.3, 0.2]], "size": 0.1, "continue": true})).unwrap();
+            s.execute("edit.undo", &json!({})).unwrap();
+        }),
+        ("redo", |s, m| {
+            s.execute("mask.adjust", &json!({"id": m, "values": {"exposure": 1.5}})).unwrap();
+            s.execute("edit.undo", &json!({})).unwrap();
+            s.execute("edit.redo", &json!({})).unwrap();
+        }),
+    ];
+    for (what, change) in changes {
+        let mut s = Session::with_demo();
+        let n = send_stroke(&mut s, json!({"points": [[0.2, 0.2], [0.25, 0.2]], "size": 0.1}));
+        let made = s.active_mask.unwrap();
+        change(&mut s, made);
+        let changed = mask_of(&s, made);
+        s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+        let other = s.active_mask.unwrap();
+        s.execute("mask.brushStroke", &json!({"points": [[0.2, 0.2], [0.35, 0.2]], "size": 0.1, "continue": n})).unwrap();
+        let kept = active_dev(&s).masks.into_iter().find(|m| m.id == made);
+        let kept = kept.unwrap_or_else(|| panic!("{what}: the made mask was deleted with the change"));
+        assert!(strokes_of(&kept).iter().all(|st| st.live.0 != Some(n)), "{what}: the stroke left it");
+        assert_eq!((kept.name.as_str(), kept.adjust), (changed.name.as_str(), changed.adjust), "{what}");
+        assert_eq!(strokes_of(&mask_of(&s, other)).len(), 1, "{what}: the stroke went to the mask now selected");
+    }
+    // nothing else changed it: the mask goes with the stroke's preview, as before
+    let mut s = Session::with_demo();
+    let n = send_stroke(&mut s, json!({"points": [[0.2, 0.2], [0.25, 0.2]], "size": 0.1}));
+    let made = s.active_mask.unwrap();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    s.execute("mask.brushStroke", &json!({"points": [[0.2, 0.2], [0.35, 0.2]], "size": 0.1, "continue": n})).unwrap();
+    assert!(active_dev(&s).masks.iter().all(|m| m.id != made));
 }
 
 /// Another mask selected between two sends: the preview is taken back from the first mask, which is left exactly as it

@@ -15,8 +15,8 @@
 //! **Equal means the same down to the JSON.** `==` takes -0.0 for 0.0, which the saved form, a
 //! photo's fingerprint and the preview-cache key tell apart. Two values are shared only when
 //! they are `==` and neither holds a negative zero. Settings holding a negative zero are left
-//! alone: never shared, never what others share. So are settings whose strokes or masks carry
-//! a `LiveMark` (which `==` doesn't compare): the mark says which brush stroke of this session
+//! alone: never shared, never what others share. So are settings whose brush strokes carry a
+//! `LiveMark` (which `==` doesn't compare): the mark says which brush stroke of this session
 //! placed them, and an equal value with another mark, or none, must not take their place.
 //!
 //! What is held to compare with: the defaults, and on each thread the last few values seen (a

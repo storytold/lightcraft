@@ -167,6 +167,19 @@ pub const REDO_WITHOUT_TRASH: &str = "_withoutTrash";
 /// The most undo steps the history keeps; a commit past it drops the oldest.
 const UNDO_LIMIT: usize = 1000;
 
+/// A mask `mask.brushStroke` number `stroke` made on photo `photo`, while it is still that stroke's: nothing but the
+/// stroke's own sends has changed it. A later send of the stroke that goes elsewhere then takes the mask away with its
+/// preview, so the gesture leaves no mask of its own behind. The first change of the mask by anything else ends the
+/// claim, in the one place every change of a photo's settings passes (`Session::apply_through`), and the mask then
+/// stays, like any mask someone else has touched. Kept by the session, not in the settings: nothing that copies
+/// settings (Undo history, a paste, a sync, a virtual copy, an equal shared value) can carry it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LiveMade {
+    pub(crate) stroke: u64,
+    pub(crate) photo: PhotoId,
+    pub(crate) mask: u32,
+}
+
 /// [`Session::before_step`]: the commit count, the length of the queue of ops not yet written to the library's log, and
 /// the history the step's commit would drop, set aside until the step is kept ([`Session::step_kept`]) or taken back
 /// ([`Session::take_back`]).
@@ -896,6 +909,10 @@ pub struct Session {
     /// The number the last new `mask.brushStroke` was given: it marks what that stroke places
     /// (`lightcraft_develop::LiveMark`), so its `continue` takes exactly that back.
     pub(crate) live_stroke_serial: u64,
+    /// The masks live strokes made that are still theirs ([`LiveMade`]).
+    pub(crate) live_made: Vec<LiveMade>,
+    /// The `mask.brushStroke` whose own edit is being applied: its masks stay its own ([`LiveMade`]).
+    pub(crate) live_send: Option<u64>,
     /// AI masks (SAM 3): the model and the last photo prepared for it.
     pub segmenter: segment::Segmenter,
     /// Selected spot (Remove panel), by index into the active photo's spots.
@@ -1202,6 +1219,8 @@ impl Session {
             starting_waiting: false,
             active_mask: None,
             live_stroke_serial: 0,
+            live_made: Vec::new(),
+            live_send: None,
             segmenter: segment::Segmenter::default(),
             active_spot: None,
             library: None,
@@ -1780,6 +1799,18 @@ impl Session {
                             }
                         }
                         self.track_decode_change(p, settings, &mut invalidated, &mut forget_measurements);
+                        // the one place every change of a photo's settings passes (every command, an AI result, a
+                        // paste, a sync, Undo and Redo): a mask a live stroke made stops being the stroke's when
+                        // anything else changes it, or removes it
+                        fn mask_of(masks: &[lightcraft_develop::Mask], id: u32) -> Option<&lightcraft_develop::Mask> {
+                            masks.iter().find(|m| m.id == id)
+                        }
+                        let own = self.live_send;
+                        self.live_made.retain(|c| {
+                            c.photo != *id
+                                || Some(c.stroke) == own
+                                || mask_of(&p.develop.masks, c.mask).is_some_and(|m| Some(m) == mask_of(&settings.masks, c.mask))
+                        });
                     }
                 }
                 Op::Relink { id, kind, .. } => {

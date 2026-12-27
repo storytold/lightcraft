@@ -549,7 +549,7 @@ fn component_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &lightcraft_dev
     let t = Tokens::get(ui.ctx());
     for (i, c) in m.components.iter().enumerate() {
         // where Invert turned the selection built so far into its complement before this shape was combined
-        if m.inverted_prefixes.contains(&i) {
+        if m.inverted_prefixes.complements(i) {
             // a label like the panel's other notes, so a screen reader reads it with the rows (cut short with …
             // when the panel is narrow)
             let text = egui::RichText::new(crate::i18n::tr("Inverted above")).small().color(t.text_label);

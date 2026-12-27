@@ -504,7 +504,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 let stroke = BrushStroke { live: LiveMark(Some(id)), ..stroke };
                 let mut connected = false;
                 let adjust = super::mask_effects::new_mask_adjust(s, "brush");
-                let mut out = masks_edit(s, "mask.brushStroke", "Brush", |masks, active| {
+                let photo = s.active();
+                // a mask an earlier send of this stroke made, still its own (`LiveMade`)
+                let made = again.and_then(|n| s.live_made.iter().find(|c| c.stroke == n && Some(c.photo) == photo)).map(|c| c.mask);
+                let (mut made_now, mut went_to) = (None, None);
+                s.live_send = Some(id);
+                let out = masks_edit(s, "mask.brushStroke", "Brush", |masks, active| {
                     if let Some(n) = again {
                         masks.iter_mut().for_each(|m| m.take_back_live(n));
                     }
@@ -512,11 +517,13 @@ pub fn specs() -> Vec<CommandSpec> {
                         Some(i) => i,
                         None => {
                             let next = lightcraft_develop::next_mask_id(masks);
-                            masks.push(Mask { id: next, name: format!("Mask {next}"), adjust, live: LiveMark(Some(id)), ..Default::default() });
+                            masks.push(Mask { id: next, name: format!("Mask {next}"), adjust, ..Default::default() });
                             *active = Some(next);
+                            made_now = Some(next);
                             masks.len() - 1
                         }
                     };
+                    went_to = masks.get(i).map(|m| m.id);
                     let m = &mut masks[i];
                     // the previous stroke's end and its brush values (not its points), also from a brush
                     // before an inversion: the line starts where the last stroke ended
@@ -562,10 +569,25 @@ pub fn specs() -> Vec<CommandSpec> {
                             m.append_component(MaskComponent { from_stroke, name: None, op, invert: false, shape: MaskShape::Brush { strokes } });
                         }
                     }
-                    // a mask an earlier send made that the stroke no longer goes to
-                    masks.retain(|m| !m.made_live_and_empty(id));
+                    // a mask an earlier send made, that nothing else has changed since, and that the stroke no longer goes
+                    // to: it held nothing but this stroke, which is taken back
+                    if let Some(made) = made.filter(|&m| went_to != Some(m)) {
+                        masks.retain(|m| m.id != made);
+                        if *active == Some(made) {
+                            *active = went_to;
+                        }
+                    }
                     Ok(())
-                })?;
+                });
+                s.live_send = None;
+                let mut out = out?;
+                if let (Some(photo), Some(mask)) = (photo, made_now) {
+                    s.live_made.push(crate::LiveMade { stroke: id, photo, mask });
+                }
+                // a made mask this send took away is no longer anyone's
+                if let Some(gone) = made.filter(|&m| went_to != Some(m)) {
+                    s.live_made.retain(|c| !(c.mask == gone && Some(c.photo) == photo));
+                }
                 if let Some(o) = out.as_object_mut() {
                     o.insert("connected".into(), json!(connected));
                     o.insert("stroke".into(), json!(id));

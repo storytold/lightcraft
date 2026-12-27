@@ -411,21 +411,8 @@ pub fn alpha_key(m: &Mask, keys: AlphaKeys, ev: f32) -> u64 {
     use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, Hash, Hasher};
     // (a field added to `Mask` or `MaskComponent` fails to compile here until it is decided
     // whether the alpha reads it)
-    let Mask {
-        id: _,
-        name: _,
-        visible: _,
-        invert,
-        inverted_prefixes,
-        first_by_op,
-        components,
-        adjust,
-        refine,
-        on_photo,
-        disabled_sections: _,
-        point_colors: _,
-        live: _,
-    } = m;
+    let Mask { id: _, name: _, visible: _, invert, inverted_prefixes, components, adjust, refine, on_photo, disabled_sections: _, point_colors: _ } =
+        m;
     let (image, exposure) = reads(m);
     let mut h = BuildHasherDefault::<DefaultHasher>::default().build_hasher();
     keys.geo.hash(&mut h);
@@ -433,7 +420,7 @@ pub fn alpha_key(m: &Mask, keys: AlphaKeys, ev: f32) -> u64 {
     exposure.then_some(ev.to_bits()).hash(&mut h);
     (refine.to_bits(), invert, adjust.amount.to_bits(), on_photo).hash(&mut h);
     // where Invert complemented the selection built so far, as `evaluate_one` reads it
-    (inverted_prefixes, first_by_op).hash(&mut h);
+    inverted_prefixes.hash(&mut h);
     // each component's op, invert and shape, as `evaluate_one` reads them (not its name)
     components.len().hash(&mut h);
     for c in components {
@@ -519,10 +506,10 @@ pub(crate) fn evaluate_one_with(
     // its coordinates on the photo before the warp, or (an old mask) on the corrected frame
     let frame = &*frame.for_mask(m.on_photo);
     let mut alpha = Plane::new(w, h);
-    // the first shape is used as is, unless it combines with the empty selection by its operation (`Mask::first_by_op`)
-    let mut first = !m.first_by_op;
+    // the first shape is used as is, unless an Invert came before it (`Mask::first_as_is`)
+    let mut first = m.first_as_is();
     for (index, comp) in m.components.iter().enumerate() {
-        if m.inverted_prefixes.contains(&index) {
+        if m.inverted_prefixes.complements(index) {
             // complement the selection built so far; at 0 that is the empty one, so the mask
             // starts from the whole frame and its first shape combines with it by its operation
             alpha.data.iter_mut().for_each(|v| *v = 1.0 - *v);
@@ -544,7 +531,7 @@ pub(crate) fn evaluate_one_with(
         }
         first = false;
     }
-    if m.components.is_empty() && m.inverted_prefixes.contains(&0) {
+    if m.components.is_empty() && m.inverted_prefixes.complements(0) {
         // no shapes after a boundary at 0: the whole frame (`Mask::selects`)
         alpha.data.iter_mut().for_each(|v| *v = 1.0 - *v);
     }
