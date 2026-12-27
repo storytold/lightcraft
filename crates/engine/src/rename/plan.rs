@@ -225,7 +225,6 @@ impl Session {
             }
         }
         let n = ops.len();
-        let op = Op::Batch { ops };
         let moves: Vec<(String, String)> = plans
             .iter()
             .filter_map(|pl| match (&pl.from_path, &pl.to_path) {
@@ -234,6 +233,8 @@ impl Session {
             })
             .collect();
         let (shares, displaces) = self.stem_shares(fs, &moves);
+        ops.extend(self.moved_sidecar_records(fs, &moves, &shares));
+        let op = Op::Batch { ops };
         let steps = self.commits();
         if let Err(e) = move_all_guarded(fs, &moves, &shares, &displaces) {
             let message = self.follow_stuck(&op, e, true).0;
@@ -270,6 +271,20 @@ impl Session {
         }
         self.keep_stem_shares(steps, shares);
         Ok(n)
+    }
+
+    /// The ops that make the record of the sidecar read into each photo ([`crate::sidecar::sidecar_read`]) follow that
+    /// sidecar through `moves`: its name can go from the stem's to the file's own. Undo puts the names and the record back.
+    fn moved_sidecar_records(&self, fs: &dyn MoveFs, moves: &[(String, String)], shares: &StemShares) -> Vec<Op> {
+        let to: HashMap<&str, &str> = moves.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        let record = |p: &std::sync::Arc<Photo>| {
+            let Source::File { path: from } = &p.source else { return None };
+            let to = *to.get(from.as_str())?;
+            crate::sidecar::sidecar_moved(p, |read| {
+                super::moves::sidecar_after_move(fs, from, to, share_of(shares, from, to).unwrap_or_default(), read)
+            })
+        };
+        self.catalog.photos().filter_map(record).collect()
     }
 
     /// Keep `shares` with the undo step committed since `steps` commits, if one was, so its undo

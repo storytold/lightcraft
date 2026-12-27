@@ -255,7 +255,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
         }
     }
     let sidecar = sidecar.map(|sc| crate::sidecar::SidecarData {
-        beside_file: sc.beside_file.filter(|read| sidecars_came_along(&path, &stored, placed.as_ref(), read.naming())),
+        beside_file: sc.beside_file.and_then(|read| sidecar_after_transfer(&path, &stored, placed.as_ref(), read)),
         ..sc
     });
     // (without a hash from the probe: the transfer compared the two files, so a copy has the original's; a DNG does not)
@@ -285,14 +285,26 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     }))
 }
 
-/// Whether a sidecar named as the one `read` beside `path` is that one beside `stored` too: the file stayed where it
-/// was, or a move brought its sidecars and found no other of that naming there (a save to one of the other naming doesn't
-/// count as read anyway). A copy leaves them at the source, so one at the destination has not been read.
-fn sidecars_came_along(path: &str, stored: &str, placed: Option<&crate::import_move::Placed>, read: crate::sidecar::SidecarNaming) -> bool {
+/// Which sidecar beside `stored` is the one `read` beside `path`: the same when the file stayed where it was, and the one a
+/// move made of it, whose name can be spelled another way (`photo.nef.xmp` beside `photo.NEF` arrives as
+/// `photo.NEF.xmp`), when the move found no other of that naming there (a save to one of the other naming doesn't count as
+/// read anyway). `None` after a copy, which leaves them at the source: one at the destination has not been read.
+fn sidecar_after_transfer(
+    path: &str,
+    stored: &str,
+    placed: Option<&crate::import_move::Placed>,
+    read: crate::sidecar::SidecarEnding,
+) -> Option<crate::sidecar::SidecarEnding> {
     use crate::import_move::{compare_key, sidecars_of};
-    let moved = |sc: &Path, p: &crate::import_move::Placed| p.sidecars.iter().any(|m| compare_key(&m.dst) == compare_key(sc));
-    let other_naming = |stem_named: bool| stem_named != (read == crate::sidecar::SidecarNaming::Stem);
-    placed.map_or(stored == path, |p| sidecars_of(Path::new(stored)).iter().all(|(sc, stem_named)| other_naming(*stem_named) || moved(sc, p)))
+    let Some(placed) = placed else { return (stored == path).then_some(read) };
+    let moved = |sc: &Path| placed.sidecars.iter().any(|m| compare_key(&m.dst) == compare_key(sc));
+    let other_naming = |stem_named: bool| stem_named != (read.naming() == crate::sidecar::SidecarNaming::Stem);
+    if !sidecars_of(Path::new(stored)).iter().all(|(sc, stem_named)| other_naming(*stem_named) || moved(sc)) {
+        return None;
+    }
+    let beside = compare_key(&read.beside(path)?);
+    let there = placed.sidecars.iter().find(|m| compare_key(&m.src) == beside)?;
+    crate::sidecar::SidecarEnding::of(&there.dst, stored)
 }
 
 /// The backup copy of a file an import put at `stored` inside `root` — with a Move's sidecars beside

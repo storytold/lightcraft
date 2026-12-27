@@ -57,6 +57,16 @@ pub(crate) enum StemShare {
 }
 
 impl StemShare {
+    /// The stem sidecar at the old name is another file's: it stays there.
+    fn leaves_stem(self) -> bool {
+        matches!(self, StemShare::Sibling | StemShare::Promoted | StemShare::UncopiedAlone)
+    }
+
+    /// The stem sidecar goes along under the file's own `<file>.xmp` name.
+    fn demotes(self) -> bool {
+        matches!(self, StemShare::Demoted | StemShare::DemotedAlone)
+    }
+
     /// The share of the move from `b` to `a`, given the share of the move from `a` to `b`.
     pub(crate) fn reversed(self) -> StemShare {
         match self {
@@ -101,6 +111,26 @@ pub(crate) fn overlay_shares(shares: &mut StemShares, decided: &StemShares) {
 /// Whether `from` has a stem-named sidecar on `fs`.
 pub(crate) fn has_stem_packet(fs: &dyn MoveFs, from: &str) -> bool {
     packet_path(fs, from, SidecarNaming::Stem).is_some()
+}
+
+/// What the sidecar `read` of the file `from` ends with once [`move_recorded`] has moved both to `to`; `None` when that
+/// sidecar isn't one that goes along: another file's stem sidecar, or a spelling of the name that the move doesn't know.
+pub(super) fn sidecar_after_move(
+    fs: &dyn MoveFs,
+    from: &str,
+    to: &str,
+    share: StemShare,
+    read: &crate::sidecar::SidecarEnding,
+) -> Option<crate::sidecar::SidecarEnding> {
+    let naming = read.naming();
+    if naming == SidecarNaming::Stem && share.leaves_stem() {
+        return None;
+    }
+    let beside = read.beside(from)?;
+    let moving: Vec<PathBuf> = sidecars(from).into_iter().filter(|(_, n, _)| *n == naming).map(|(sc, _, _)| sc).collect();
+    // (the disk is asked only about a spelling that isn't one of them)
+    let known = moving.contains(&beside) || moving.iter().any(|sc| fs.same_file(sc, &beside));
+    known.then(|| read.moved_to(to, share.demotes()))
 }
 
 /// The sidecar on disk, keeping its extension's spelling for recovery messages.
@@ -253,7 +283,7 @@ fn move_recorded(
             !delivered.get(&folded_path(&sc.to_string_lossy())).is_some_and(|paths| paths.iter().any(|p| p == sc || fs.same_file(p, sc)))
         });
     }
-    let leaves_stem = matches!(share, StemShare::Sibling | StemShare::Promoted | StemShare::UncopiedAlone);
+    let leaves_stem = share.leaves_stem();
     let stem_paths: Vec<PathBuf> = all.iter().filter(|(_, naming, _)| *naming == SidecarNaming::Stem).map(|(sc, _, _)| sc.clone()).collect();
     let mut own: Vec<(PathBuf, SidecarNaming, bool)> =
         all.into_iter().filter(|(sc, naming, _)| !leaves_stem || (*naming != SidecarNaming::Stem && !stem_paths.contains(sc))).collect();
@@ -288,7 +318,7 @@ fn move_recorded(
         |wanted: SidecarNaming| own.iter().filter(|sc| sc.1 == wanted && present(sc)).map(|sc| sc.0.clone()).collect::<HashSet<PathBuf>>();
     let (stem_packets, own_packets) = (present_paths(SidecarNaming::Stem), present_paths(SidecarNaming::Full));
     // (on a case-insensitive volume one packet can be present under both spellings: that is still one packet)
-    let demoted = matches!(share, StemShare::Demoted | StemShare::DemotedAlone);
+    let demoted = share.demotes();
     if demoted && stem_packets.iter().any(|s| own_packets.iter().any(|o| o != s && !fs.same_file(o, s))) {
         return Err(fail(format!(
             "rename {from}: its stem sidecar and its own sidecar would both become the sidecar of {to}; move one of them aside first"
@@ -628,20 +658,28 @@ pub(crate) fn rest_after_move_back(rest: Op, moved_back: &std::result::Result<()
     Op::Batch { ops: corrections }
 }
 
-/// Final `SetFile` per photo (nested batches included), filtered by destination only afterward.
+/// Final `SetFile` per photo (nested batches included), filtered by destination only afterward, and with it what the batch
+/// records of the photo's sidecar ([`crate::sidecar::sidecar_moved`]).
 pub(super) fn set_file_ops_to(op: &Op, to: &HashSet<&str>, out: &mut Vec<Op>) {
     let mut pending = vec![op];
     let mut order = Vec::new();
     let mut final_ops = HashMap::new();
+    let mut records = HashMap::new();
     while let Some(op) = pending.pop() {
         match op {
             Op::Batch { ops } => pending.extend(ops.iter().rev()),
             Op::SetFile { id, .. } if final_ops.insert(*id, op).is_none() => order.push(*id),
+            Op::SetSidecarReadProfile { id, .. } => {
+                records.insert(*id, op);
+            }
             _ => {}
         }
     }
-    out.extend(order.into_iter().filter_map(|id| {
-        let op = final_ops.get(&id).copied()?;
-        matches!(op, Op::SetFile { source: Source::File { path }, .. } if to.contains(path.as_str())).then(|| op.clone())
-    }));
+    let moved = |op: &Op| matches!(op, Op::SetFile { source: Source::File { path }, .. } if to.contains(path.as_str()));
+    for id in order {
+        if let Some(op) = final_ops.get(&id).filter(|op| moved(op)) {
+            out.push((*op).clone());
+            out.extend(records.get(&id).map(|op| (*op).clone()));
+        }
+    }
 }

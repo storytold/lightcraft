@@ -111,9 +111,19 @@ impl SidecarEnding {
         if self.photo_extension().is_some() { SidecarNaming::Full } else { SidecarNaming::Stem }
     }
 
+    /// That of the sidecar when it goes along with its photo to `to`: a full name takes the extension the photo has
+    /// there, and with `demoted` a stem name becomes a full one ([`crate::rename::StemShare::Demoted`]).
+    pub(crate) fn moved_to(&self, to: &str, demoted: bool) -> Self {
+        let sidecar = self.0.rsplit_once('.').map_or("xmp", |(_, sidecar)| sidecar);
+        match Path::new(to).extension() {
+            Some(ext) if demoted || self.naming() == SidecarNaming::Full => Self(format!(".{}.{sidecar}", ext.to_string_lossy())),
+            _ => Self(format!(".{sidecar}")),
+        }
+    }
+
     /// The sidecar with this ending beside `original`; `None` when it would be another photo's, as `IMG_1.CR3.xmp` is
     /// beside `IMG_1.dng`.
-    fn beside(&self, original: &str) -> Option<PathBuf> {
+    pub(crate) fn beside(&self, original: &str) -> Option<PathBuf> {
         let original = Path::new(original);
         let extension = original.extension().unwrap_or_default();
         let ours = self.photo_extension().is_none_or(|ext| extension.to_string_lossy().to_lowercase() == ext.to_lowercase());
@@ -1542,8 +1552,21 @@ pub(crate) fn sidecar_read(p: &Photo) -> Option<(&str, Option<SidecarEnding>)> {
 
 /// What [`sidecar_read`] reads back for a packet read now into `p`, with the profile it has.
 pub(crate) fn read_record(p: &Photo, beside_file: Option<&SidecarEnding>) -> String {
-    let profile = &p.develop.profile.id;
-    beside_file.map_or_else(|| profile.clone(), |ending| format!("{}/{profile}", ending.0))
+    record(&p.develop.profile.id, beside_file)
+}
+
+fn record(profile: &str, beside_file: Option<&SidecarEnding>) -> String {
+    beside_file.map_or_else(|| profile.to_string(), |ending| format!("{}/{profile}", ending.0))
+}
+
+/// The op for `p` when LightCraft moves its file and `goes_along` tells what becomes of the sidecar that was read: its
+/// ending beside the file's new name, or `None` when it stays behind and one found there has not been read. No op when
+/// the record stays as it is.
+pub(crate) fn sidecar_moved(p: &Photo, goes_along: impl FnOnce(&SidecarEnding) -> Option<SidecarEnding>) -> Option<Op> {
+    let (profile, ending) = sidecar_read(p)?;
+    let ending = ending?;
+    let there = goes_along(&ending);
+    (there.as_ref() != Some(&ending)).then(|| Op::SetSidecarReadProfile { id: p.id, profile: Some(record(profile, there.as_ref())) })
 }
 
 /// The op for `p` when it is pointed at the file `path`, which LightCraft did not move it to (or a conversion wrote): a
