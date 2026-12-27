@@ -427,6 +427,31 @@ fn set_develop_values_and_settings() {
     assert!(call_tool(&mut b, "set_develop", &json!({"values": {"no.such": 1}})).is_error);
 }
 
+/// An edit that takes the photo out of the view shown moves the selection on; one call still edits and reads one photo.
+#[test]
+fn set_develop_stays_on_its_photo_when_the_first_edit_takes_it_out_of_the_view() {
+    for named in [true, false] {
+        let mut b = Headless::demo();
+        b.session.execute("library.filter", &json!({"edited": false})).unwrap();
+        let view = b.session.visible_cloned();
+        let (photo, next) = (view[0], view[1]);
+        let mut args = json!({"values": {"light.exposure": 1.25}, "settings": {"light": {"contrast": 30.0}}});
+        if named {
+            args["id"] = json!(photo.0);
+        } else {
+            b.session.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+        }
+        let r = call_tool(&mut b, "set_develop", &args);
+        assert!(!r.is_error, "{r:?}");
+        assert_eq!(r.structured.as_ref().unwrap()["controls"][0]["value"], 1.25, "the values read back are the photo's");
+        assert!(!b.session.visible_cloned().contains(&photo));
+        let d = b.session.develop_of(photo).unwrap();
+        assert_eq!((d.light.exposure, d.light.contrast), (1.25, 30.0));
+        assert!(!b.session.catalog.photo(next).unwrap().is_edited(), "the photo after it is untouched");
+        assert_eq!(b.session.active(), Some(photo));
+    }
+}
+
 #[test]
 fn crop_needs_a_rect_angle_or_reset() {
     let mut b = Headless::demo();

@@ -643,6 +643,20 @@ fn activate(b: &mut dyn Backend, args: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// The selection, for [`keep_selection`].
+fn selection(b: &mut dyn Backend) -> Result<Value, String> {
+    Ok(exec(b, "library.state", json!({}))?["selection"].clone())
+}
+
+/// Make `kept` the selection again when an edit moved it on: one that takes the active photo out of the view shown makes
+/// the photo after it active, and a tool that does more than one thing to a photo is not done with it yet.
+fn keep_selection(b: &mut dyn Backend, kept: &Value) -> Result<(), String> {
+    if selection(b)?["active"] != kept["active"] {
+        exec(b, "library.select", json!({"ids": kept["ids"], "active": kept["active"]}))?;
+    }
+    Ok(())
+}
+
 /// Where the backend writes a render or screenshot for us to read back: `<tag>.png` in a new
 /// `lightcraft-mcp-<pid>-<random>` folder in the temp dir, private to this user on Unix (0700).
 /// Straight in a shared /tmp, other users could read the PNG, and a name they took first made the
@@ -955,8 +969,10 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
                 if values.is_none() && settings.is_none() {
                     return Err("give `values` ({controlId: number}) and/or `settings` (partial develop JSON)".to_string());
                 }
+                let kept = selection(b)?;
                 if let Some(v) = values {
                     exec(b, "develop.set", json!({"values": v}))?;
+                    keep_selection(b, &kept)?;
                 }
                 if let Some(st) = settings {
                     let mut p = json!({"settings": st});
@@ -964,6 +980,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
                         p["label"] = l.clone();
                     }
                     exec(b, "develop.merge", p)?;
+                    keep_selection(b, &kept)?;
                 }
                 // Echo the resulting values of the touched sliders.
                 let controls = exec(b, "develop.controls", json!({}))?;
