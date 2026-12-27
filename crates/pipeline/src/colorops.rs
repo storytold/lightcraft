@@ -4,11 +4,23 @@ use std::ops::Deref;
 
 use lightcraft_color::Mat3;
 use lightcraft_color::perceptual::{oklab_from_2020, oklab_to_2020};
-use lightcraft_develop::{Calibration, ChannelMixer, DevelopSettings, MixRow, Process};
+use lightcraft_develop::{Calibration, ChannelMixer, DevelopSettings, MAX_POINT_COLORS, MixRow, PointColor, Process};
 
 pub use craft_develop::colorops::{
     CALIB_HUE, CALIB_SAT, POINT_WORDS, PointK, SHADOW_TINT, WheelK, band_hues, band_weights, calibrate, oklch_hue_of_srgb_hue,
 };
+
+/// The samples of a mask's Point Color that change something, resolved for the per-pixel stage.
+pub(crate) fn mask_point_ks(points: &[PointColor]) -> Vec<PointK> {
+    points.iter().take(MAX_POINT_COLORS).filter(|p| !p.is_neutral()).map(|p| PointK::new(&crate::bridge::to_craft_point_color(p))).collect()
+}
+
+/// `lch` (OkLCh, hue in radians), the colour entering a mask's Point Color stage, moved by the mask's samples `points`
+/// one after another as the render folds them, before the mask's alpha mixes the result in: what a further sample of
+/// the mask sees.
+pub fn mask_point_input(points: &[PointColor], lch: [f32; 3]) -> [f32; 3] {
+    mask_point_ks(points).iter().fold(lch, |lch, k| k.apply(lch))
+}
 
 /// The operation whose input a targeted adjustment or picker needs.
 #[derive(Clone, Copy, PartialEq)]
@@ -17,6 +29,8 @@ pub enum ColorInput {
     /// A new Point Color entry follows any existing entries.
     Point,
     Bw,
+    /// The masks' own Point Color: after the photo's colour tools, and the Point Color the masks in the settings hold.
+    MaskPoint,
 }
 
 /// OkLCh from mean OkLab over a 3×3 footprint of the SDR proxy, at normalized photo coordinates.
@@ -35,7 +49,7 @@ pub fn sample(
     let rendition = crate::settings_for(&effective, &req);
     crate::check_brush_budget(src, info, &rendition, &req)?;
     let plan = crate::plan(src, info, &rendition, &req);
-    let p = crate::prepare_cpu(&crate::Src::Borrowed(src), info, &plan, &req, None, &mut None);
+    let p = crate::prepare_for_finish(src, info, &plan, &req);
     let (w, h) = (plan.w, plan.h);
     let mut fp = FinishParams::new(FinishParamsInput {
         settings: &plan.settings,
@@ -52,13 +66,17 @@ pub fn sample(
     // Truncate after profile expansion, which can itself add curves, mixer edits and grading.
     let ops = &mut fp.ops.ops;
     ops.bw = None;
-    ops.grading = None;
+    if input != ColorInput::MaskPoint {
+        ops.grading = None;
+    }
     if input == ColorInput::Point {
         ops.vibrance = 0.;
         ops.saturation = 0.;
     }
-    // V18's Colour Grading acts after every probe's target
-    fp.ops.measured_grading = None;
+    // V18's Colour Grading acts after every target except a mask's Point Color
+    if input != ColorInput::MaskPoint {
+        fp.ops.measured_grading = None;
+    }
     let pixels = finish_with(&p, &fp, false, Stop::Color(input), |_, _, rgb| rgb);
     let q = plan.frame.norm_to_out(w, h).apply(pos);
     let mut lab = [0.; 3];

@@ -21,7 +21,7 @@
 //! label, any metadata (title, caption, keywords, location, copyright…), capture time, crop,
 //! rename or relink, culling scores, file content — keeps it. A raw's as-shot white balance read
 //! again from its file by a decode is the app's own bookkeeping: the baseline follows it (the op
-//! says so, from format 34; an older build's write replays as that build applied it).
+//! says so, from format 36; an older build's write replays as that build applied it).
 //! Records without a fingerprint
 //! (browsed before fingerprints existed) are judged by their data alone and kept unless every
 //! user-editable field is still empty / default: no rating, flag or label; develop settings equal

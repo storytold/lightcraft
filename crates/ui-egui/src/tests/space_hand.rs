@@ -166,7 +166,7 @@ fn space_held_click_zooms_to_the_point_clicked_and_back() {
     pointer(&mut h, json!([{"kind": "move", "x": 0.25, "y": 0.3}]));
     assert_eq!(h.last_cursor, egui::CursorIcon::ZoomIn, "at Fit the hand zooms in");
     click(&mut h, (0.25, 0.3));
-    assert_eq!(h.app.ui.zoom, Zoom::Percent(h.app.ui.click_zoom as f32));
+    assert_eq!(h.app.ui.zoom, Zoom::Percent(100.0));
     let (u, v) = h.app.ui.pan;
     assert!((u - 0.25).abs() < 0.02 && (v - 0.3).abs() < 0.02, "zoomed to {:?}, not the point clicked", h.app.ui.pan);
     // zoomed in, a click goes back to Fit
@@ -197,7 +197,7 @@ fn a_click_down_and_up_within_one_frame_is_not_a_tap() {
     // one-press rule): the release that came with it reaches the next frame
     h.step();
     h.step();
-    let zoomed = Zoom::Percent(h.app.ui.click_zoom as f32);
+    let zoomed = Zoom::Percent(100.0);
     assert_eq!(h.app.ui.zoom, zoomed, "the click did not zoom");
     space(&mut h, "up");
     assert!(h.app.space_hand.is_none());

@@ -212,7 +212,7 @@ fn point_controls_both_sizing_modes_publish_no_targets_or_actions_even_with_focu
     let mut reg = (Vec::new(), Vec::new());
     for _ in 0..4 {
         reg = frame(&ctx, Vec::new(), |ui| {
-            clicked |= point_color_swatches(ui, &[Color32::RED], 0).is_some();
+            clicked |= point_color_swatches(ui, "pointColor", &[Color32::RED], 0).is_some();
             point_color_visualize(ui, &mut visualize);
         });
     }
@@ -223,7 +223,7 @@ fn point_controls_both_sizing_modes_publish_no_targets_or_actions_even_with_focu
                 frame(&ctx, vec![key(pressed, Key::Space)], |ui| {
                     take_registries(&ctx);
                     let mut body = |ui: &mut egui::Ui| {
-                        clicked |= point_color_swatches(ui, &[Color32::RED], 0).is_some();
+                        clicked |= point_color_swatches(ui, "pointColor", &[Color32::RED], 0).is_some();
                         point_color_visualize(ui, &mut visualize);
                     };
                     if native {
@@ -248,7 +248,7 @@ fn point_controls_disabled_components_ignore_pointer_and_keys() {
     let (mut visualize, mut clicked) = (false, false);
     let mut draw = |ui: &mut egui::Ui| {
         ui.add_enabled_ui(false, |ui| {
-            clicked |= point_color_swatches(ui, &[Color32::RED], 0).is_some();
+            clicked |= point_color_swatches(ui, "pointColor", &[Color32::RED], 0).is_some();
             point_color_visualize(ui, &mut visualize);
         });
     };
