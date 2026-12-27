@@ -352,6 +352,8 @@ fn thumbnails_in_a_folder_chosen_from_the_window_are_read_without_a_write_first(
     let key = lightcraft_preview::hash_bytes(b"kept there");
     assert!(s.media.rendered.disk().unwrap().put(key, &img));
     s.execute(C, &json!({"reset": true, "existing": "leave"})).unwrap();
+    // (the low-disk alert was given this session: no free-space read looks at the folder after the change)
+    assert!(s.note_disk_space(lightcraft_engine::disk_space::DiskSpace { available: 1, total: 1 << 40 }));
     let mut h = Headless::new(LightcraftApp::new(s, Services { png: None, ..Default::default() }), [1000.0, 700.0], 1.0);
     let r = h.request("engine.execute", json!({"command": C, "params": {"path": chosen.to_string_lossy(), "existing": "leave"}}), T);
     assert_eq!(r["ok"], true, "{r}");

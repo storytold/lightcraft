@@ -1885,6 +1885,8 @@ fn a_chosen_folder_is_used_only_while_it_is_proven_ours() {
             _ => {
                 assert!(d.refused().is_some(), "{state}");
                 assert!(d.take_refusal().is_some(), "{state}: told");
+                // (another look finds the same: not told again)
+                assert!(!d.put(key(3), &gradient(8, 8, 3)));
                 assert_eq!(d.take_refusal(), None, "{state}: told once");
             }
         }
