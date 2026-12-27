@@ -56,6 +56,22 @@ fn app_in(dir: &std::path::Path) -> LightcraftApp {
 }
 
 #[test]
+fn a_damaged_catalog_does_not_discard_preview_work_in_the_open_library() {
+    let dir = temp("switch-damaged");
+    let mut app = app_in(&dir);
+    let other = dir.join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("catalog.snap"), b"{").unwrap();
+    assert!(app.session.check_library(&other).is_ok(), "the damage only shows up at open");
+    let build = lightcraft_engine::activity::Request { command: "library.buildPreviews".into(), params: json!({"edge": 4096}) };
+    let (id, _) = app.session.activity.enqueue("previews", "Building previews", build).unwrap();
+    app.run("app.openLibrary", json!({"path": other})).unwrap_err();
+    assert!(app.session.activity.waiting().iter().any(|task| task.id == id));
+    drop(app);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn switching_libraries_dismisses_the_previous_lightroom_result() {
     let dir = temp("switch-lightroom-result");
     let mut app = app_in(&dir);
@@ -254,7 +270,7 @@ fn reference_photo_ids_do_not_cross_library_boundaries() {
     app.run("library.select", json!({"ids": [old_reference.0]})).unwrap();
     app.run("photo.setReference", json!({})).unwrap();
     app.run("view.reference", json!({})).unwrap();
-    let held = lightcraft_catalog::LibraryLock::acquire(&second, "another program").unwrap();
+    let held = crate::tests_fixtures::lock_as_another_process(&second, "another program");
     assert!(app.run("app.openLibrary", json!({"path": second.to_string_lossy()})).is_err());
     assert_eq!(app.ui.reference, Some(old_reference.0), "a refused switch keeps the live pin");
     assert_eq!(app.ui.view, crate::state::ViewMode::Reference);
@@ -284,9 +300,9 @@ fn switching_to_a_locked_library_keeps_the_current_one_open() {
     app.run("app.openLibrary", json!({"path": dir.join("first").to_string_lossy()})).unwrap();
     // "another program" holds Other's lock
     let other = dir.join("Other");
-    let held = lightcraft_catalog::LibraryLock::acquire(&other, "someone else").unwrap();
+    let held = crate::tests_fixtures::lock_as_another_process(&other, "someone else");
     let e = app.run("app.openLibrary", json!({"path": other.to_string_lossy()})).unwrap_err();
-    assert!(e.contains("already open"), "{e}");
+    assert!(e.contains("already open in someone else"), "{e}");
     assert!(app.session.library.as_ref().unwrap().dir.ends_with("first"), "the current library stays");
     assert!(app.session.library.as_ref().unwrap().on_disk);
     assert!(app.ui.settings.library_path.ends_with("first"));
@@ -499,11 +515,16 @@ fn shortcuts_wait_while_a_library_is_opening() {
     let mut frames = 0;
     while first_open(&h) {
         assert!(h.app.opening_library.is_some(), "the open is still waiting");
-        press(&mut h, egui::Key::Num5);
+        // (Tab and Right ahead of the rating key: a batch cut at the Tab must not keep the key for after the wait)
+        for key in [egui::Key::Tab, egui::Key::ArrowRight, egui::Key::Num5] {
+            press(&mut h, key);
+        }
         h.step();
         frames += 1;
         assert!(frames < 10, "the library never opened");
     }
+    h.step();
+    h.step();
     // the last of those keys came in the frame that opened the new library
     assert!(!first_open(&h), "the new library is open: {:?}", h.app.ui.toast.as_ref().map(|t| &t.0));
     assert!(h.app.opening_library.is_none());
@@ -553,7 +574,7 @@ fn a_successful_command_open_wins_over_an_older_waiting_one() {
 
     // a command that fails leaves A waiting, and A opens
     wait_for(&mut h, &a);
-    let held = lightcraft_catalog::LibraryLock::acquire(&locked, "someone else").unwrap();
+    let held = crate::tests_fixtures::lock_as_another_process(&locked, "someone else");
     let r = h.request("engine.execute", json!({"command": "app.openLibrary", "params": {"path": locked.to_string_lossy()}}), t);
     assert_ne!(r["ok"], true, "the locked library is refused: {r}");
     assert!(h.app.opening_library.is_some(), "the refusal keeps the waiting open");

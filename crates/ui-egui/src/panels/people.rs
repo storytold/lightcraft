@@ -26,6 +26,15 @@ const NAME_H: f32 = 26.0;
 /// The unnamed-faces heading and its hints.
 const SECTION_H: f32 = 70.0;
 
+/// The people to offer for `typed` (trimmed, lower case) in a name box: the names that start with it, then those that have
+/// it further in ("Doe, Jane" for "jane"), each in the order given.
+pub(crate) fn names_matching<'a>(people: &'a [String], typed: &str) -> Vec<&'a String> {
+    let found = people.iter().filter_map(|p| Some((p.to_lowercase().find(typed)? == 0, p)));
+    let (mut names, inside): (Vec<_>, Vec<_>) = found.partition(|(first, _)| *first);
+    names.extend(inside);
+    names.into_iter().map(|(_, p)| p).collect()
+}
+
 /// `thumb` (the thumbnail slider, 90 to 480) as a position between `low` and `high`.
 fn between(thumb: f32, low: f32, high: f32) -> f32 {
     let f = (thumb - 90.0) / (480.0 - 90.0);
@@ -238,13 +247,13 @@ fn card(app: &mut LightcraftApp, ui: &mut egui::Ui, person: &Person, r: Rect, ed
         p.image(tex.id(), face, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     }
     // how many photos they are in, on the picture
-    let g = p.layout_no_wrap(badge_count(person.count), Tokens::role(ui, TypeRole::Caption), Color32::WHITE);
+    let g = p.layout_no_wrap(badge_count(person.count), Tokens::role(ui, TypeRole::Caption), t.photo_mark);
     let pill = Rect::from_min_size(
         pos2((face.right() - g.size().x - 14.0).max(face.left() + 2.0), face.bottom() - g.size().y - 11.0),
         g.size() + vec2(10.0, 6.0),
     );
-    p.rect_filled(pill, 4.0, Color32::from_black_alpha(175));
-    p.galley(pill.min + vec2(5.0, 3.0), g, Color32::WHITE);
+    p.rect_filled(pill, 4.0, t.shade(175));
+    p.galley(pill.min + vec2(5.0, 3.0), g, t.photo_mark);
     if selected {
         super::grid::selection_ring(p, &t, face, lightcraft_engine::SelectionState::Active);
     } else if resp.hovered() {
@@ -282,6 +291,13 @@ mod tests {
         assert_eq!((badge_count(6110), badge_count(1), badge_count(999_999)), ("6110".to_string(), "1".to_string(), "999999".to_string()));
         assert_eq!(photo_count_text(6110), "6110 photos");
         assert_eq!(photo_count_text(1), "1 photo");
+    }
+
+    #[test]
+    fn a_name_is_offered_wherever_it_has_what_is_typed_and_first_when_it_starts_with_it() {
+        let people = ["Ann Smith", "Doe, Jane", "Jane Roe", "Zoë Janeway"].map(String::from);
+        assert_eq!(names_matching(&people, "jane"), ["Jane Roe", "Doe, Jane", "Zoë Janeway"]);
+        assert!(names_matching(&people, "janet").is_empty());
     }
 
     #[test]

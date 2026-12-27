@@ -202,13 +202,14 @@ pub(super) fn person_rename_plan(cat: &lightcraft_catalog::Catalog, from: &str, 
 
 /// The body of the Rename dialog.
 pub(super) fn rename_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let Dialog::Rename { template, start } = dlg else { return };
     let n = app.session.selected().len();
     ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n)).color(t.text_dim));
     // The template is the framework's text field; a tag from the Tags list goes in at its caret.
     let template_id = egui::Id::unique("rename-template");
     let tags_open = field(ui, "Template", |ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = gap.inline;
         let mut open = false;
         super::frame::trailing_button_row(ui, |ui| {
             open = tags_toggle(ui);
@@ -222,7 +223,7 @@ pub(super) fn rename_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
     }
     crate::import::unknown_tags_warning(ui, template);
     field(ui, crate::i18n::tr_ctx(crate::i18n::RENAME_DIALOG_CONTEXT, "Presets"), |ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = gap.inline;
         for (i, (label, tpl)) in
             [("Name", "{name}"), ("Date–Name", "{date}_{name}"), ("Title–Seq", "{title}-{seq:3}"), ("Custom–Seq", "Photo-{seq:3}")].iter().enumerate()
         {

@@ -10,7 +10,7 @@ use craft::theme::TypeRole;
 /// Keep a focus stop one row beyond each edge for Tab and Shift+Tab.
 /// Only visible thumbnails need painting or a cache entry.
 pub(super) fn grid(app: &mut LightcraftApp, ui: &mut egui::Ui) {
-    let ids = app.session.visible_shared().1;
+    let (generation, ids) = app.session.visible_shared();
     if ids.is_empty() {
         announce_live(&ui.label(crate::i18n::tr("No photos to show")));
         return;
@@ -22,7 +22,7 @@ pub(super) fn grid(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let active = app.session.active();
     let follow = thumbnails::follow_active(ui.ctx(), egui::Id::unique("second-grid-follow"), thumbnails::Seen::strip(app));
     // this grid has no date headers, so a new order only brings the active photo into view
-    let scroll_to = active.filter(|_| follow != thumbnails::Follow::Stay).and_then(|id| ids.iter().position(|&p| p == id));
+    let scroll_to = active.filter(|_| follow != thumbnails::Follow::Stay).and_then(|id| app.session.visible_position(generation, &ids, id));
     scroll.show(ui, |ui| {
         let rows = ids.len().div_ceil(columns);
         let pitch = edge + ui.spacing().item_spacing.y;
@@ -43,20 +43,20 @@ pub(super) fn grid(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
         crate::panels::scroll_focus::reveal_focus(ui, egui::Id::unique("second-grid-focus"));
     });
-    // The main grid evicts from this cache every frame. In other views (the loupe only
-    // evicts as it steps) this grid can be the only one scrolling through a library, so
-    // it evicts, keeping what the main window shows.
+    // When the main grid isn't open, this grid can be the only view scrolling through
+    // the library. Trim here too, keeping the loupe's neighbours and both windows' requests.
     let main_grid = !app.ui.fullscreen && matches!(app.ui.view, crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid);
-    if !main_grid && app.renderer.thumb_textures() > 600 {
-        let mut keep = app.renderer.thumbs_in_use.clone();
-        if let Some(id) = active.filter(|_| app.ui.fullscreen || app.ui.view == crate::state::ViewMode::Detail) {
-            keep.extend(detail::thumbs_around(app, id));
-        }
-        app.renderer.evict_thumbs(&keep, 600);
+    if !main_grid && app.renderer.thumbs_over_limit() {
+        let keep = active
+            .filter(|_| app.ui.fullscreen || app.ui.view == crate::state::ViewMode::Detail)
+            .map_or_else(Default::default, |id| detail::thumbs_around(app, id));
+        app.renderer.evict_thumbs(&keep);
     }
 }
 
-fn pair(app: &mut LightcraftApp) -> Option<(PhotoId, PhotoId)> {
+/// The Compare pair the next draw shows: the stored pair while it still holds the active photo, is
+/// selected and is live, else one chosen from the selection (and stored).
+pub(super) fn pair(app: &mut LightcraftApp) -> Option<(PhotoId, PhotoId)> {
     if let Some((a, b)) = app.ui.second_compare
         && app.session.active().is_some_and(|id| id == a || id == b)
         && [a, b].into_iter().all(|id| app.session.selection.contains(id) && compare::live(app, id))
@@ -101,11 +101,15 @@ pub(super) fn tiles(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 
 fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, cell: Rect, slot: Option<Slot>) {
     let Some(photo) = app.session.catalog.photo(id) else { return };
-    let spoken = thumbnails::photo_spoken(&app.session.catalog, photo);
+    let mut spoken = thumbnails::photo_spoken(&app.session.catalog, photo);
     let painted = (slot.is_some() || ui.is_rect_visible(cell)).then(|| photo.clone()).map(|photo| {
         let status = paint_tile(app, ui, &photo, cell, slot);
         (photo, status)
     });
+    // (asked once the tile is painted, which is what requests its thumbnail; a render's wait has a pill of its own)
+    if matches!(painted, Some((_, Painted::Thumbnail { .. }))) && thumbnails::thumb_loading(app, id) {
+        spoken.push_str(&format!(", {}", crate::i18n::tr("Thumbnail loading")));
+    }
     // A release can already be in this frame's input when the library changes.
     let key = ("second-photo", app.session.library_generation(), id.0);
     let hit = host::target(ui, key, cell, host::Target::new(spoken).selected(app.session.selection.contains(id)));

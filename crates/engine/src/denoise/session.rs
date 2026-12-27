@@ -189,6 +189,28 @@ impl Session {
         })
     }
 
+    /// A lossless conversion leaves the raw data as they were under a new content identity: the photo keeps the
+    /// denoised picture its model made, which is renamed to the new identity. The old product stays for Undo.
+    pub(crate) fn denoise_carry_over(&mut self, before: &Photo, after: &Photo) {
+        if !eligible(before) || !eligible(after) {
+            return;
+        }
+        let Some(dir) = self.denoise_products_dir() else { return };
+        let Ok(active) = self.denoise_resolve(&before.develop) else { return };
+        let (from_key, to_key) = (
+            product_key(&active.fingerprint, before, hot_pixel_share(&before.develop)),
+            product_key(&active.fingerprint, after, hot_pixel_share(&after.develop)),
+        );
+        let (from, to) = (product_path(&dir, &from_key), product_path(&dir, &to_key));
+        if from_key == to_key || product::is_current(&to, &to_key) || !product::is_current(&from, &from_key) {
+            return;
+        }
+        if product::rekey(&from, &to, &from_key, &to_key).is_ok() {
+            self.denoise.products.insert(to_key);
+            self.denoise.dirty = true;
+        }
+    }
+
     fn denoise_spec(&self, p: &Photo) -> Option<(DenoiseSpec, String)> {
         let (dir, active) = (self.denoise_products_dir()?, self.denoise_resolve(&p.develop).ok()?);
         let key = product_key(&active.fingerprint, p, hot_pixel_share(&p.develop));

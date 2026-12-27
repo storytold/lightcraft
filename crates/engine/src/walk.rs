@@ -149,7 +149,7 @@ fn spelled(path: &Path) -> PathBuf {
 
 /// Returns whether `a` and `b` have equal or case-equivalent names in the same canonical parent folder
 /// and identify the same entry without following its link target ([`same_entry`]).
-fn same_link(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_link(a: &Path, b: &Path) -> bool {
     let (Some(x), Some(y)) = (a.file_name(), b.file_name()) else { return false };
     let folder = |p: &Path| p.parent().and_then(|p| std::fs::canonicalize(p).ok());
     let Some(holder) = folder(a) else { return false };
@@ -330,6 +330,37 @@ pub(crate) fn files_in_noting_except(
 /// trip on a network share) and handing it over when it is old enough to show a later change.
 pub fn files_in_noting_timed(root: &Path, library: Option<&Path>, limits: Limits, keep: impl FnMut(&Path) -> bool, note: NoteFolder) -> Walked {
     walk(root, library, limits, keep, |_| true, Some((note, true)), None)
+}
+
+/// What [`list_folder`] read, as a [`NoteFolder`] takes it: the entries, whether that is all of them, and the folder's time.
+pub(crate) type Listing = (Vec<(std::ffi::OsString, EntryKind)>, bool, Option<std::time::SystemTime>);
+
+/// The names in folder `dir` alone, with no question to the disk about any of them: no folder is entered, and a link is
+/// named without a look at where it leads. `None` when it can't be listed, or `cancel` was set meanwhile.
+pub(crate) fn list_folder(dir: &Path, cancel: &std::sync::atomic::AtomicBool) -> Option<Listing> {
+    let modified = settled_time(dir);
+    let mut names = Vec::new();
+    let mut complete = true;
+    for entry in std::fs::read_dir(dir).ok()? {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        if names.len() >= MAX_ENTRIES {
+            complete = false;
+            break;
+        }
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
+        let kind = match entry.file_type() {
+            Ok(t) if t.is_file() => EntryKind::File(None),
+            Ok(t) if t.is_dir() => EntryKind::Folder,
+            _ => EntryKind::Other,
+        };
+        names.push((entry.file_name(), kind));
+    }
+    Some((names, complete, modified))
 }
 
 fn walk(

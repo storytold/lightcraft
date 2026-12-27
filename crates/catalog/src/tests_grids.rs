@@ -67,7 +67,7 @@ fn object_mask(id: u32, seg: SegMask) -> Mask {
 /// an edit) and the shared grid's bytes.
 fn masked_catalog(steps: usize) -> (Catalog, Vec<Op>, PhotoId, String) {
     let seg = SegMask::from_logits(64, &vec![0.5f32; 64 * 64]);
-    let blob = seg.data.clone();
+    let blob = seg.data.to_string();
     let mut c = Catalog::new();
     let id = c.alloc_photo_id();
     let add = Op::AddPhoto { photo: Box::new(Photo::new(id, Source::File { path: "/p/1.jpg".into() }, "1.jpg", "JPEG", 60, 40, "2026-01-01")) };
@@ -112,7 +112,7 @@ fn snapshot_deduplicates_shared_grid() {
     assert_eq!(p.history.len(), 20);
     for h in &p.history {
         let MaskShape::Object { seg: Some(seg), .. } = &h.settings.masks[0].components[0].shape else { panic!("an Object mask") };
-        assert_eq!((seg.data.as_str(), seg.grid), (blob.as_str(), None), "every step's grid is back inline");
+        assert_eq!((&*seg.data, seg.grid), (blob.as_str(), None), "every step's grid is back inline");
     }
 }
 
@@ -153,6 +153,30 @@ fn log_records_keep_their_grids_inline() {
     assert_eq!(loaded.to_snapshot(), live.to_snapshot());
 }
 
+/// #5998: settings that differ but refer to one grid of a snapshot share its bytes, so a snapshot can't expand into a
+/// copy per reference.
+#[test]
+fn different_settings_referring_to_one_grid_share_its_bytes() {
+    let (live, _, id, _) = masked_catalog(3);
+    let m = MemStore::new();
+    let mut journal = open(&m).0;
+    journal.snapshot(&live).unwrap();
+    // the original is gone first: a loaded value equal to one still held would be that one
+    drop(live);
+    let (_, loaded, _) = open(&m);
+    let p = loaded.photo(id).unwrap();
+    let data: Vec<Arc<str>> = p
+        .history
+        .iter()
+        .map(|h| match &h.settings.masks[0].components[0].shape {
+            MaskShape::Object { seg: Some(seg), .. } => seg.data.clone(),
+            _ => panic!("an Object mask"),
+        })
+        .collect();
+    assert!(data.len() > 1 && !data[0].is_empty(), "{}", data.len());
+    assert!(data.iter().all(|d| Arc::ptr_eq(d, &data[0])), "each step holds its own copy of the grid");
+}
+
 /// A reference that points past the shared table is cleared (the mask renders nothing, like any
 /// damaged grid); a good reference resolves back to the full grid.
 #[test]
@@ -176,10 +200,10 @@ fn shared_grid_references_resolve_or_are_repaired() {
     assert!(report.repaired[0].contains("pointed past the shared table"), "{:?}", report.repaired);
     let p = damaged.photo(id).unwrap();
     let MaskShape::Object { seg: Some(seg), .. } = &p.develop.masks[0].components[0].shape else { panic!("an Object mask") };
-    assert_eq!((seg.data.as_str(), seg.grid), ("", None), "the dangling reference is cleared, never a crash");
+    assert_eq!((&*seg.data, seg.grid), ("", None), "the dangling reference is cleared, never a crash");
     // the history step's inline grid is untouched
     let MaskShape::Object { seg: Some(seg), .. } = &p.history[0].settings.masks[0].components[0].shape else { panic!("an Object mask") };
-    assert_eq!(seg.data, blob);
+    assert_eq!(&*seg.data, blob.as_str());
 
     // a good reference resolves (the normal way a snapshot in this format reads, so it is not
     // reported as a repair): the mask reads exactly as it was written
@@ -221,7 +245,7 @@ fn background_snapshot_deduplicates_shared_grid() {
 #[test]
 fn versions_share_the_grid_too() {
     let seg = SegMask::from_logits(32, &vec![1.0f32; 32 * 32]);
-    let blob = seg.data.clone();
+    let blob = seg.data.to_string();
     let id = PhotoId(1);
     let add = Op::AddPhoto { photo: Box::new(Photo::new(id, Source::Demo { scene: 0 }, "d.jpg", "JPEG", 60, 40, "2026-01-01")) };
     let settings = Arc::new(settings_with_seg(seg, 0.5));
@@ -276,8 +300,8 @@ fn import_look_masks_share_the_table_and_resolve_on_load() {
     drop(j);
     let snap_bytes = m.get(SNAPSHOT).unwrap();
     let body = std::str::from_utf8(&snap_bytes).unwrap();
-    assert_eq!(body.match_indices(&shared.data).count(), 1, "the grid of the look and of the edit is stored once");
-    assert_eq!(body.match_indices(&look_only.data).count(), 1);
+    assert_eq!(body.match_indices(&*shared.data).count(), 1, "the grid of the look and of the edit is stored once");
+    assert_eq!(body.match_indices(&*look_only.data).count(), 1);
 
     let (_, loaded, report) = open(&m);
     assert_eq!(report.repaired, Vec::<String>::new(), "{:?}", report.repaired);
@@ -286,7 +310,7 @@ fn import_look_masks_share_the_table_and_resolve_on_load() {
     assert_eq!(look_masks.len(), 2);
     for (mask, want) in look_masks.iter().zip([&shared, &look_only]) {
         let MaskShape::Object { seg: Some(seg), .. } = &mask.components[0].shape else { panic!("an Object mask") };
-        assert_eq!((seg.data.as_str(), seg.grid), (want.data.as_str(), None), "the look's grid is back inline");
+        assert_eq!((&*seg.data, seg.grid), (&*want.data, None), "the look's grid is back inline");
     }
     assert_eq!(loaded.to_snapshot(), live.to_snapshot());
     let v: serde_json::Value = serde_json::from_str(body).unwrap();
@@ -327,7 +351,7 @@ fn stray_grid_from_a_document_is_not_written_as_a_reference() {
     let (_, loaded, report) = open(&m);
     assert_eq!(report.repaired, Vec::<String>::new(), "{:?}", report.repaired);
     let MaskShape::Object { seg: Some(seg), .. } = &loaded.photo(two).unwrap().develop.masks[0].components[0].shape else { panic!("an Object mask") };
-    assert_eq!((seg.data.as_str(), seg.grid), ("", None), "the stray reference is not resolved to photo one's grid");
+    assert_eq!((&*seg.data, seg.grid), ("", None), "the stray reference is not resolved to photo one's grid");
     assert_eq!(loaded.to_snapshot(), live.to_snapshot());
 }
 
@@ -356,11 +380,11 @@ fn empty_shared_grid_table_clears_dangling_references() {
     assert!(report.repaired[0].contains("pointed past the shared table"), "{:?}", report.repaired);
     let p = damaged.photo(id).unwrap();
     let MaskShape::Object { seg: Some(seg), .. } = &p.develop.masks[0].components[0].shape else { panic!("an Object mask") };
-    assert_eq!((seg.data.as_str(), seg.grid), ("", None), "the dangling reference is cleared even with an empty table");
+    assert_eq!((&*seg.data, seg.grid), ("", None), "the dangling reference is cleared even with an empty table");
 
     // the history step carries its grid inline: nothing there to resolve, left as it was
     let MaskShape::Object { seg: Some(seg), .. } = &p.history[0].settings.masks[0].components[0].shape else { panic!("an Object mask") };
-    assert_eq!(seg.data, blob, "the history step's inline grid is untouched");
+    assert_eq!(&*seg.data, blob.as_str(), "the history step's inline grid is untouched");
 }
 
 /// A snapshot that omits the shared grid table entirely (no `grids` key) but whose masks still
@@ -384,11 +408,11 @@ fn omitted_shared_grid_table_clears_dangling_references() {
     assert!(report.repaired[0].contains("pointed past the shared table"), "{:?}", report.repaired);
     let p = damaged.photo(id).unwrap();
     let MaskShape::Object { seg: Some(seg), .. } = &p.develop.masks[0].components[0].shape else { panic!("an Object mask") };
-    assert_eq!((seg.data.as_str(), seg.grid), ("", None), "the dangling reference is cleared even with no table");
+    assert_eq!((&*seg.data, seg.grid), ("", None), "the dangling reference is cleared even with no table");
 
     // the history step carries its grid inline: nothing there to resolve, left as it was
     let MaskShape::Object { seg: Some(seg), .. } = &p.history[0].settings.masks[0].components[0].shape else { panic!("an Object mask") };
-    assert_eq!(seg.data, blob, "the history step's inline grid is untouched");
+    assert_eq!(&*seg.data, blob.as_str(), "the history step's inline grid is untouched");
 }
 
 /// Equal settings that refer to the same grid in a snapshot's table are held once after the

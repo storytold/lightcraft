@@ -38,6 +38,7 @@ pub mod slideshow;
 pub mod spot_outline;
 pub mod strip;
 pub mod topbar;
+pub mod trash_files;
 pub mod unnamed;
 
 use craft::theme::TypeRole;
@@ -126,9 +127,9 @@ fn toast_id() -> egui::Id {
 }
 
 /// What the HUD toast shows at `now` (seconds of app time) and when it ends: the toast, then the warning that a
-/// command's photo could not be read, then the photos a Read Metadata from File couldn't read, on separate lines, each
-/// only while it has not expired. They are set apart so a toast set while a warning shows neither replaces it nor cuts
-/// it short.
+/// command's photo could not be read, then the photos whose metadata couldn't be read from or saved to file, on separate
+/// lines, each only while it has not expired. They are set apart so a toast set while a warning shows neither replaces
+/// it nor cuts it short.
 pub(crate) fn shown_toast(ui: &crate::state::UiState, now: f64) -> Option<(String, f64)> {
     fn line(t: &Option<(String, f64)>) -> Option<(&str, f64)> {
         t.as_ref().map(|(text, until)| (text.as_str(), *until))
@@ -281,9 +282,7 @@ fn toast_layout(
     // long messages (a save warning, the web build's notices) wrap within the canvas
     let wrap = (canvas.width() - TOAST_WRAP_MARGIN - TOAST_CLOSE - TOAST_CLOSE_GAP).clamp(TOAST_WRAP_MIN, TOAST_WRAP_MAX);
     // A neutral toast always sits on a dark photo overlay, even when the surrounding chrome uses dark ink.
-    let (background, foreground) = label
-        .map(crate::theme::label_toast_colors)
-        .unwrap_or_else(|| (egui::Color32::from_black_alpha(TOAST_BACKGROUND_ALPHA), Tokens::default().text));
+    let (background, foreground) = label.map(crate::theme::label_toast_colors).unwrap_or_else(|| (t.shade(TOAST_BACKGROUND_ALPHA), t.photo_text));
     let foreground = foreground.gamma_multiply(fade);
     let background = background.gamma_multiply(fade);
     let galley = ctx.fonts_mut(|f| {
@@ -327,7 +326,12 @@ fn toast_paint(
 /// Paint a centred, dimmed message (empty states). Each line wraps to the area, so a long one (a
 /// translation, an album named in it) is not cut off at its edges.
 pub fn empty_message(ui: &egui::Ui, rect: Rect, title: &str, body: &str) {
-    let t = Tokens::get(ui.ctx());
+    empty_message_in(ui, &Tokens::get(ui.ctx()), rect, title, body);
+}
+
+/// `empty_message` in the text colours of `t`, for a canvas whose colour is not the theme's (the
+/// Detail view's Loupe Background).
+pub fn empty_message_in(ui: &egui::Ui, t: &Tokens, rect: Rect, title: &str, body: &str) {
     let p = ui.painter();
     let wrap = (rect.width() - 32.0).max(120.0);
     let lay = |text: &str, font: egui::FontId, color: egui::Color32| {
@@ -356,6 +360,19 @@ pub struct EmptyAction {
 /// centred in `rect` as one. Returns the command of the button clicked this frame.
 pub fn empty_state(ui: &mut egui::Ui, rect: Rect, title: &str, body: &str, actions: &[EmptyAction], hint: Option<&str>) -> Option<&'static str> {
     let t = Tokens::get(ui.ctx());
+    empty_state_in(ui, &t, rect, [title, body], actions, hint)
+}
+
+/// `empty_state` with its text in the colours of `t`, for a canvas whose colour is not the theme's
+/// (the Detail view's Loupe Background). The buttons keep their own fills.
+pub fn empty_state_in(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    rect: Rect,
+    [title, body]: [&str; 2],
+    actions: &[EmptyAction],
+    hint: Option<&str>,
+) -> Option<&'static str> {
     let wrap = (rect.width() - 48.0).max(80.0);
     let centred = |ui: &egui::Ui, text: &str, font: egui::FontId, color: egui::Color32| {
         let mut job = egui::text::LayoutJob::simple(text.to_string(), font, color, wrap);

@@ -1,5 +1,7 @@
 //! What a screen reader is told about a filmstrip thumbnail: the same name as the grid's cell for
 //! the same photo (file, rating, flag, label) and whether it is selected, not just the file name.
+use std::time::{Duration, Instant};
+
 use egui::accesskit::Role;
 use egui::vec2;
 use egui_kittest::{Harness, kittest::NodeT};
@@ -39,7 +41,24 @@ fn harness(view: ViewMode) -> (Harness<'static, LightcraftApp>, Vec<String>) {
             app,
         );
     h.run_steps(10);
+    settle_thumbnails(&mut h);
     (h, files)
+}
+
+/// Steps until no cell's name says its thumbnail is still loading: thumbnails render on worker
+/// threads, so how many are in after a fixed number of frames depends on the machine.
+fn settle_thumbnails(h: &mut Harness<'_, LightcraftApp>) {
+    let started = Instant::now();
+    loop {
+        let names = cells(h);
+        let loading: Vec<&String> = names.iter().filter(|c| c.ends_with(", Thumbnail loading")).collect();
+        if !names.is_empty() && loading.is_empty() {
+            return;
+        }
+        assert!(started.elapsed() < Duration::from_secs(120), "the thumbnails finish loading: {loading:?} of {names:?}");
+        h.state_mut().renderer.wait_for_worker(Duration::from_millis(50));
+        h.run_steps(1);
+    }
 }
 
 /// The names of the cells the screen reader meets (list items).

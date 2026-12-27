@@ -115,6 +115,17 @@ impl LightcraftApp {
         }
     }
 
+    /// Whether a batch may be cut at a Tab press (#7023). Not while a dialog, a prompt, the blocking library window,
+    /// an update prompt or a library waiting to open owns the keyboard: their barriers drop the keys they do not let
+    /// through, which the part held back for a later pass would escape, and reach whatever has the keyboard then.
+    fn tab_split_allowed(&self) -> bool {
+        self.ui.dialog.is_none()
+            && !panels::notices::blocks_input(self)
+            && !panels::library_problem::blocks_dialog_input(self)
+            && !crate::updates_ui::blocks_input(self)
+            && !crate::library_open::blocks_input(self)
+    }
+
     /// A file dropped by the host, kept for the next UI pass (web hosts consume their own queue).
     fn queue_dropped_files(&mut self, raw: &mut egui::RawInput) {
         if !raw.dropped_files.is_empty() {
@@ -138,7 +149,14 @@ impl LightcraftApp {
         // A hidden tick must still discard its Back/Forward presses in take_side_buttons.
         // The host replays the other events, so split them when a visible pass can draw.
         if raw.viewports.get(&raw.viewport_id).and_then(egui::ViewportInfo::visible) != Some(false)
-            && let Some(end) = crate::shortcuts::folder_branch_batch_end(self, ctx, raw.events.iter())
+            && let Some(end) = [
+                crate::shortcuts::folder_branch_batch_end(self, ctx, raw.events.iter()),
+                // a Left/Right press and a Tab press are not in one pass: the Tab moves the focus the press goes by (#7023)
+                self.tab_split_allowed().then(|| crate::shortcuts::tab_batch_end(raw.events.iter())).flatten(),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
         {
             self.after_folder_shortcut = raw.events.split_off(end);
             ctx.request_repaint();
@@ -151,8 +169,10 @@ impl LightcraftApp {
         // The framework routes Escape to its captured press or focused control and removes it
         // from egui input. The app's drop targets must see that cancellation too, before a
         // primary release in the same pass can commit a drop. Keep the key for the framework.
-        self.drop_cancel_requested |= self.ui.drag_active()
-            && raw.events.iter().any(|event| matches!(event, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. }));
+        let escape = raw.events.iter().any(|event| matches!(event, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. }));
+        let area = matches!(self.gesture, Some(panels::detail::Gesture::ColorArea { .. }));
+        self.drop_cancel_requested |= (self.ui.drag_active() || area) && escape;
+        self.text_save_escape |= escape;
         // Decide the app-owned bare panel shortcut before the framework's Tab traversal. Then
         // retain clipboard events on the actual input egui gets for the shortcut pass.
         crate::shortcuts::reserve_panel_tab(ctx, raw);
@@ -294,8 +314,16 @@ impl LightcraftApp {
                 (r, q) => r.or(q).unwrap_or(self.synthetic.len()),
             }
         };
-        let n = crate::shortcuts::folder_branch_batch_end(self, ctx, raw.events.iter().chain(&self.synthetic[..n]))
-            .map_or(n, |end| end.saturating_sub(raw.events.len()));
+        // The host's events come first in the pass, so a synthetic Left/Right press and a host Tab press (or the other
+        // way round) are split like two host ones (#7023).
+        let n = [
+            crate::shortcuts::folder_branch_batch_end(self, ctx, raw.events.iter().chain(&self.synthetic[..n])),
+            self.tab_split_allowed().then(|| crate::shortcuts::tab_batch_end(raw.events.iter().chain(&self.synthetic[..n]))).flatten(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .map_or(n, |end| end.saturating_sub(raw.events.len()));
         if n == 0 {
             // A host action got this pass. Leave the synthetic shortcut and its completion in
             // the injection queue until the sidebar has drawn.

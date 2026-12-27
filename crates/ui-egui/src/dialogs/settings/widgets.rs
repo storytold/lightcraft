@@ -61,7 +61,8 @@ pub(super) fn field(ui: &mut egui::Ui, field: crate::text_field::TextField<'_>) 
 }
 
 pub(crate) fn heading(ui: &mut egui::Ui, t: &Tokens, text: &str) {
-    ui.add_space(4.0);
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    ui.add_space(gap.row);
     // `text` is the heading's English name (its message key). It is shown translated and
     // registered as `heading:{text}` whatever the language, where a section starts: for the
     // filter, scripts and tests that look for one.
@@ -88,7 +89,8 @@ pub(crate) fn row<R>(ui: &mut egui::Ui, t: &Tokens, label: &str, add: impl FnOnc
         // first control, so a row with many choices grows down and never widens the window.
         let wrapped = egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true);
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 24.0), wrapped, |ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
+            let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+            ui.spacing_mut().item_spacing.y = gap.row;
             add(ui)
         })
         .inner
@@ -123,7 +125,8 @@ pub(crate) fn check(ui: &mut egui::Ui, id: &str, value: &mut bool, label: &str) 
 /// Mutually exclusive buttons (`button:{id}-{index}`).
 pub(crate) fn choices<V: PartialEq + Copy>(ui: &mut egui::Ui, id: &str, options: &[(V, &str)], value: &mut V) -> bool {
     let mut changed = false;
-    ui.spacing_mut().item_spacing.x = 4.0;
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    ui.spacing_mut().item_spacing.x = gap.inline;
     for (i, (v, l)) in options.iter().enumerate() {
         if crate::widgets::text_button(ui, &format!("{id}-{i}"), l, *value == *v).clicked() && *value != *v {
             *value = *v;

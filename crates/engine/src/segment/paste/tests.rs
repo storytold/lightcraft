@@ -148,7 +148,7 @@ fn paste_bounds_inference_work_before_cloning_the_clipboard_for_all_targets() {
     let before = s.develop_of(target).unwrap();
     let partial = s.clipboard.clone().unwrap();
     let ids = vec![target; MAX_SELECTIONS];
-    let err = s.paste_settings(&ids, None, partial, "Paste Settings").unwrap_err();
+    let err = s.paste_settings(&ids, None, partial, "Paste Settings", None).unwrap_err();
     assert!(err.to_string().contains("fewer photos"), "{err}");
     assert_eq!(s.develop_of(target).unwrap(), before);
     assert!(s.activity.list().is_empty());
@@ -391,6 +391,42 @@ fn a_second_paste_queues_without_replacing_the_running_paste() {
         assert_eq!(s.develop_of(second).unwrap(), before[1]);
         assert_eq!(s.commits(), commits);
     }
+}
+
+/// The app says that a mask is past the photo's limit when its description was found, not when a paste finishing in the
+/// background brought it.
+#[cfg(feature = "sam")]
+#[test]
+fn a_described_mask_past_the_limit_is_told_apart_from_a_finished_paste() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    // (a catalog size with room for few masks)
+    let size = lightcraft_catalog::Op::SetContent {
+        id,
+        width: 16_000,
+        height: 9_000,
+        file_size: 1,
+        content_hash: None,
+        preview_only: None,
+        preview_checked: String::new(),
+    };
+    s.catalog.apply(size).unwrap();
+    let mut full = settings();
+    let copy = |id| Mask { id, ..settings().masks[0].clone() };
+    full.masks = (1..=s.max_masks(id).unwrap() as u32 + 1).map(copy).collect();
+    let mut paste = Pending::new(&s, vec![(id, full)], "Paste Settings").unwrap();
+    complete(&mut paste);
+    s.segmenter.paste = Some(paste);
+    let polled = s.segment_poll();
+    assert!(polled.changed && !polled.past_limit, "{polled:?}");
+    assert_eq!(s.masks_past_limit(id).len(), 1);
+
+    let tag = Tag::NewPrompt { photo: id, mask: None, op: "add".into(), name: None, text: "sky".into(), invert: false };
+    let found = worker::Outcome { tag, ..outcome(Ok(Some(SegMask::from_logits(1, &[7.0])))) };
+    s.segmenter.results.0.send(found).unwrap();
+    let polled = s.segment_poll();
+    assert!(polled.changed && polled.past_limit, "{polled:?}");
+    assert_eq!(s.masks_past_limit(id).len(), 2);
 }
 
 #[cfg(feature = "sam")]
@@ -888,4 +924,43 @@ fn identical_selections_on_the_same_look_ask_the_model_once() {
     d.light.exposure += 1.0;
     let (relit, _) = run(&mut s, &d);
     assert!(relit > 0, "a different look reused selections computed for another model input");
+}
+
+/// A new version of the photo's profile, imported while a paste runs, is another picture to the model: what it finds
+/// there must not be remembered for the version before it.
+#[cfg(feature = "sam")]
+#[test]
+fn a_profile_imported_between_two_selections_gets_its_own_answers() {
+    use crate::tests::look_profiles::{bw_table, look_xmp};
+    let model = DamagedModel::new();
+    let (mut s, _, target) = copied();
+    s.segmenter.dir = Some(model.0.clone());
+    let swapped = lightcraft_pipeline::color_table::decode::encode::table(17, |c| [c[1], c[0], c[2]], (0, 1, 0, 0.0, 2.0));
+    let [old, new] = [("old.xmp", bw_table()), ("new.xmp", swapped)].map(|(name, table)| {
+        let path = model.0.join(name);
+        std::fs::write(&path, look_xmp("Tabled", Some("Paste Input Pack"), "0DD8", "", Some(&table))).unwrap();
+        path.to_string_lossy().to_string()
+    });
+    let import = |s: &mut Session, path: &str| s.execute("profile.import", &json!({"paths": [path]})).unwrap();
+    import(&mut s, &old);
+    let mut d = settings();
+    d.profile.id = s.lut_profiles.iter().find(|p| p.name == "Tabled").map(|p| p.id.clone()).unwrap();
+    // Runs a paste of the two AI selections, importing `between` after each answer: how often the model was asked.
+    let run = |s: &mut Session, between: Option<&str>| {
+        let mut pending = Pending::new(s, vec![(target, d.clone())], "Paste Settings").unwrap();
+        let mut asked = 0;
+        loop {
+            pending.submit_next(s).unwrap();
+            let Some(flight) = pending.flight.take() else { break asked };
+            asked += 1;
+            pending.answer(s, flight, outcome(Ok(Some(SegMask::from_logits(1, &[asked as f32]))))).unwrap();
+            if let Some(path) = between {
+                import(s, path);
+            }
+        }
+    };
+    assert_eq!(run(&mut s, Some(&new)), 2);
+    import(&mut s, &old);
+    assert_eq!(run(&mut s, None), 1, "only the first selection was made on the old version");
+    assert_eq!(run(&mut s, None), 0, "both are known now");
 }

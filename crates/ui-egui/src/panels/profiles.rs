@@ -100,7 +100,6 @@ fn show_with_thumbnail(
     divider(ui);
     // the applied profile and its amount
     let (cr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
-    let name = app.session.profile_info(&d.profile.id).map(|(name, _)| name).unwrap_or("Color");
     ui.painter().text(
         pos2(cr.left() + 24.0, cr.center().y),
         Align2::LEFT_CENTER,
@@ -109,17 +108,16 @@ fn show_with_thumbnail(
         t.text_dim,
     );
     // a long name is cut short (with …) at the panel's edge
-    let g = one_line(
-        ui.painter(),
-        crate::i18n::profile_label(&d.profile.id, name),
-        Tokens::role(ui, TypeRole::Body),
-        t.text_label,
-        cr.width() - 84.0 - 24.0,
-    );
+    let g =
+        one_line(ui.painter(), &applied_profile_label(app, &d.profile.id), Tokens::role(ui, TypeRole::Body), t.text_label, cr.width() - 84.0 - 24.0);
     ui.painter().galley(pos2(cr.left() + 84.0, cr.center().y - g.size().y / 2.0), g, t.text_label);
-    if d.profile.id != "lc.color" {
+    missing_look_notice(app, ui, id);
+    if shows_profile_amount(app, &d.profile.id) {
         super::edit::control(app, ui, &d, "profile.amount", true);
-        ui.add_space(6.0);
+        let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+        ui.add_space(gap.stack);
+    } else {
+        super::edit::end_hidden_drag(app, "profile.amount");
     }
     divider(ui);
     // (title, cell tag, imported LUT folder, profiles)
@@ -137,6 +135,10 @@ fn show_with_thumbnail(
             false,
             PROFILES.iter().filter(|p| p.group == g).map(|p| (p.id.to_string(), p.name.to_string(), p.group.to_string())).collect(),
         ));
+    }
+    let looks = app.session.catalog.photo(id).map(|p| lightcraft_engine::camera_looks::for_photo(p)).unwrap_or_default();
+    if let Some(first) = looks.first() {
+        sections.push((&first.group, "", false, looks.iter().map(|l| (l.id.clone(), l.name.clone(), l.group.clone())).collect()));
     }
     // imported profile groups: LUT folders, then camera profiles (those made for another camera than this photo's left
     // out)
@@ -212,7 +214,7 @@ fn show_with_thumbnail(
         if after < nrows {
             ui.allocate_space(vec2(ui.available_width(), (nrows - after) as f32 * row_h));
         }
-        ui.add_space(6.0);
+        ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.stack);
     }
     // Keep the last focused cell built until another cell claims keyboard focus: Tab from tile
     // to star (or a scroll that leaves the band) must not drop the stop or its a11y node.
@@ -224,7 +226,7 @@ fn show_with_thumbnail(
     // A screenful of profile tiles must stay in the texture cache; without this the LRU past
     // VARIANT_TEXTURES evicts and re-requests the same cells every frame.
     app.renderer.want_variants(shown);
-    ui.add_space(30.0);
+    ui.add_space(craft::theme::Space::S32.px());
     let last_hover_id = egui::Id::unique("last-profile-hover");
     let pointer_in_profiles = ui.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|pos| ui.max_rect().contains(pos));
     if pointer_in_profiles {
@@ -238,7 +240,7 @@ fn show_with_thumbnail(
                 Some((p_name, _)) => {
                     let s = with_profile_id(&d, &saved_profile_id);
                     app.hover_preview = Some(HoverPreview {
-                        label: crate::i18n::tr_format!("Profile: {}", crate::i18n::profile_label(&saved_profile_id, p_name)),
+                        label: crate::i18n::tr_format!("Profile: {}", crate::i18n::profile_label_alone(&saved_profile_id, p_name)),
                         settings: s,
                     });
                 }
@@ -271,6 +273,37 @@ fn profile_group_header_response(ui: &mut egui::Ui, title: &str, imported: bool,
     }
     // Keep the existing expansion timing: this frame's body follows its starting open state.
     (open, out.response)
+}
+
+/// Says so when photo `id` shows its starting look instead of the measured look its settings name
+/// ([`lightcraft_engine::Session::missing_look`]).
+pub(super) fn missing_look_notice(app: &LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    let Some(why) = app.session.missing_look(id) else { return };
+    let t = Tokens::get(ui.ctx());
+    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 0, bottom: 12 }).show(ui, |ui| {
+        let r = ui.add(
+            egui::Label::new(egui::RichText::new(crate::i18n::missing_look_text(&why)).font(Tokens::role(ui, TypeRole::Label)).color(t.accent))
+                .wrap(),
+        );
+        crate::widgets::register(ui, "profileNotice", r.rect);
+    });
+}
+
+/// The name a photo's profile setting `id` shows as, in the Edit panel's Profile row and the profile browser's header:
+/// "Missing Profile" for one this library can't render with ([`lightcraft_engine::Session::profile_is_missing`]),
+/// not a name it doesn't render as.
+pub(crate) fn applied_profile_label<'a>(app: &'a LightcraftApp, id: &str) -> std::borrow::Cow<'a, str> {
+    if app.session.profile_is_missing(id) {
+        return crate::i18n::tr("Missing Profile").into();
+    }
+    // (an empty id renders as Color)
+    app.session.profile_info(id).map_or_else(|| crate::i18n::tr("Color").into(), |(name, _)| crate::i18n::profile_label_alone(id, name))
+}
+
+/// Whether the Edit panel and the profile browser offer an Amount for the photo's profile setting `id`: not for Color,
+/// and not for a missing profile, which the photo renders without.
+pub(crate) fn shows_profile_amount(app: &LightcraftApp, id: &str) -> bool {
+    id != "lc.color" && !app.session.profile_is_missing(id)
 }
 
 /// Right-click menu of an imported profile group's header: rename it, or delete it with its profiles.
@@ -453,7 +486,9 @@ fn cell_ui(
     let face = craft::ui::primitives::PaintSlot::reserve(ui.painter());
     // what is said of an imported profile (its colour table, and why; the camera it is for): in the tile's accessible
     // description and on hover, with a warning mark in its corner when the profile loses something
-    let note = app.session.imported_profile_report(p_id).as_ref().and_then(profile_tile_note);
+    let note = app.session.imported_profile_report(p_id).as_ref().and_then(profile_tile_note).or_else(|| {
+        lightcraft_engine::camera_looks::find(p_id).map(|look| TileNote { text: crate::i18n::tr(&look.description).to_owned(), warns: false })
+    });
     let controls = profile_cell_controls(ui, tag, p_id, p_name, cell, star, applied, fav, note.as_ref().map(|n| n.text.as_str()));
     let painted = craft::ui::primitives::PaintSlot::reserve(ui.painter());
     let hovered = controls.tile.hovered() || controls.star.hovered();
@@ -477,16 +512,17 @@ fn cell_ui(
     }
     let name_color = if applied { t.text } else { t.text_label };
     // cut short (with …) to the cell, so it never runs into its neighbour; the full name on hover
-    let g = one_line(painter, crate::i18n::profile_label(p_id, p_name), Tokens::role(ui, TypeRole::Label), name_color, cell.width() - 2.0);
+    let label = if tag.is_empty() { crate::i18n::profile_label(p_id, p_name).into() } else { crate::i18n::profile_label_alone(p_id, p_name) };
+    let g = one_line(painter, &label, Tokens::role(ui, TypeRole::Label), name_color, cell.width() - 2.0);
     painter.galley(pos2(cell.left() + 2.0, thumb.bottom() + 12.0 - g.size().y / 2.0), g, name_color);
     // favourite star (always shown when set, on hover otherwise)
     if fav || hovered || controls.star_focus_visible {
-        painter.circle_filled(star.center(), 10.0, Color32::from_black_alpha(110));
-        crate::rating::paint_star(painter, star.shrink(4.0), fav, if fav || over_star { t.star } else { Color32::WHITE });
+        painter.circle_filled(star.center(), 10.0, t.shade(110));
+        crate::rating::paint_star(painter, star.shrink(4.0), fav, if fav || over_star { t.star } else { t.photo_mark });
     }
     if real && hovered && !applied && !over_star {
         app.hover_preview =
-            Some(HoverPreview { label: crate::i18n::tr_format!("Profile: {}", crate::i18n::profile_label(p_id, p_name)), settings: s.clone() });
+            Some(HoverPreview { label: crate::i18n::tr_format!("Profile: {}", crate::i18n::profile_label_alone(p_id, p_name)), settings: s.clone() });
         ui.data_mut(|m| m.insert_temp(egui::Id::unique("last-profile-hover"), (id, p_id.to_string())));
     } else if real && hovered && applied {
         // resting on the applied profile shows it (no preview), not the last other profile hovered
@@ -494,11 +530,8 @@ fn cell_ui(
     }
     // Move only this cell's original face, not either SDK focus ring, into its reserved layer slot.
     face.extend(ui.ctx(), painted.take_after(ui.ctx()));
-    let mut tooltip = format!(
-        "{} ({})",
-        crate::i18n::profile_label(p_id, p_name),
-        crate::i18n::builtin_label(p_group, lightcraft_engine::presets::profile(p_id).is_some())
-    );
+    let mut tooltip =
+        format!("{} ({})", crate::i18n::profile_label(p_id, p_name), crate::i18n::builtin_label(p_group, crate::i18n::is_builtin_profile(p_id)));
     if let Some(note) = &note {
         // a warning mark in the tile's corner (sized like the favourite star's, in the theme's caution colour on its
         // chrome) when the profile loses something; the note under the name on hover either way
@@ -528,7 +561,8 @@ pub(crate) fn profile_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, t
     }
     Menu::context(crate::i18n::profile_label(p_id, p_name).to_string(), tile).id_salt(("profile-context-menu", tile.id)).show(ui, |ui, _| {
         // (worked out only while the menu is open: the browser draws one of these per tile, every frame)
-        let imported = lightcraft_engine::presets::profile(p_id).is_none();
+        // (a measured camera look ships with the app, like the built-in profiles)
+        let imported = !crate::i18n::is_builtin_profile(p_id);
         let fav = app.session.profile_favorites.iter().any(|f| f == p_id);
         if MenuItem::new(crate::i18n::tr(if fav { "Remove from Favorites" } else { "Add to Favorites" })).show(ui).ran
             && let Err(e) = app.run("profile.favorite", json!({"id": p_id}))
@@ -668,7 +702,11 @@ fn profile_cell_controls(
     use craft::ui::contract::{Props as _, Show as _};
     let tile_key = if tag.is_empty() { format!("profileCell:{p_id}") } else { format!("profileCell:{tag}:{p_id}") };
     let star_key = format!("profileStar:{}{}", if tag.is_empty() { "" } else { "fav:" }, p_id);
-    let label = crate::i18n::profile_label(p_id, p_name).to_string();
+    let label = if tag.is_empty() {
+        crate::i18n::profile_label(p_id, p_name).to_string()
+    } else {
+        crate::i18n::profile_label_alone(p_id, p_name).into_owned()
+    };
     let tile = cell_action::ProfileCellAction::new(ui)
         .id_salt(("profile-tile", tile_key.as_str()))
         .label(label.clone())

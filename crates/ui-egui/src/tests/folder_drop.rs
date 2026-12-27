@@ -1,7 +1,8 @@
 //! Photos dragged from the grid onto a Folders row move there on disk: the row lights up, the
 //! dragged label says where they will go, a closed folder held under the pointer opens, and a
 //! release asks first (unless the person said not to), then moves the files (one undo step).
-//! Photos that can't go there, or are there already, say so and stay where they are.
+//! Photos that can't go there, or are there already, say so and stay where they are. A folder's
+//! menu does the same with Move Selected Photos Here, grayed out until photos are selected.
 
 use std::path::{Path, PathBuf};
 
@@ -444,20 +445,17 @@ fn cancelling_the_question_moves_nothing() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Issue #3822: the folder rows are read for the second drop only once the sidebar settled. The
-/// first move changes the Missing Photos count, which a worker takes: a count that was running
-/// when the photo moved finds its old place empty and adds the Missing Photos row, and the
-/// recount takes it away again. Each moves every folder row below it, so on a busy machine a drop
-/// aimed at the row read before the count landed went to the folder above. The slow count here
-/// doesn't make the drop miss by itself: it makes the rows move after the first move on every
-/// run, and the test checks that `home` stays put once the sidebar settled.
+/// Issue #3822: a slow probe of a moved photo must leave the folder rows in place for the
+/// second drop. An erroneous Missing Photos row would move the intended target down.
 #[test]
 fn dont_ask_again_moves_the_next_drop_at_once() {
     let count = std::time::Duration::from_secs(1);
     let (root, trip, home) = folders("dont-ask");
     std::fs::copy(trip.join("beach.png"), trip.join("dunes.png")).unwrap();
     let photos = [(trip.join("beach.png"), false), (trip.join("dunes.png"), false), (home.join("garden.png"), false)];
-    let mut h = app_prepared(&photos, |app| app.missing_count_test_delay = Some(count));
+    let mut h = app_prepared(&photos, |app| super::missing_count::slow_file_probe(app, count));
+    let timeout = std::time::Duration::from_secs(120);
+    assert!(h.step_until(timeout, Headless::file_checks_done));
     click(&mut h, &format!("libraryFolderToggle:{}", folder_key(&root)));
     let target = folder_row(&h, &home).unwrap();
     let beach = id_of(&h, "beach.png");
@@ -471,7 +469,8 @@ fn dont_ask_again_moves_the_next_drop_at_once() {
     // the next drop goes at once
     let dunes = id_of(&h, "dunes.png");
     h.app.session.selection = lightcraft_engine::Selection::single(lightcraft_catalog::PhotoId(dunes));
-    assert!(h.settle(std::time::Duration::from_secs(120)), "the sidebar settles after the move");
+    assert!(h.step_until(timeout, Headless::file_checks_done), "the moved file is checked");
+    assert!(h.settle(timeout), "the sidebar settles after the move");
     let target = folder_row(&h, &home).unwrap();
     // nothing moves the folder rows once settled, however long the count takes
     let t0 = std::time::Instant::now();
@@ -599,5 +598,47 @@ fn two_folders_with_one_name_are_told_apart_in_the_label_the_question_and_the_to
     click(&mut h, "button:dialogOk");
     assert!(toast(&h).starts_with("Moved 1 file to “home (") && toast(&h).contains("/b)”"), "{}", toast(&h));
     assert!(b.join("beach.png").is_file(), "moved into the one that was asked about");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Move Selected Photos Here stays in a folder's menu with nothing selected, grayed out (a click
+/// moves nothing), so the menu keeps its shape; once a photo is selected it moves its file there.
+#[test]
+fn move_selected_photos_here_is_grayed_out_until_photos_are_selected() {
+    let (root, trip, home) = folders("menu-move");
+    let mut h = app(&[(trip.join("beach.png"), false), (home.join("garden.png"), false)]);
+    click(&mut h, &format!("libraryFolderToggle:{}", folder_key(&root)));
+    let garden = id_of(&h, "garden.png");
+    let menu_item = |h: &mut Headless| {
+        let at = folder_row(h, &trip).unwrap().center();
+        let r = h.request("ui.click", json!({"x": at.x, "y": at.y, "button": "right"}), std::time::Duration::from_secs(10));
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        h.step();
+        let r = h.request("ui.clickWidget", json!({"id": "folderMovePhotosHere"}), std::time::Duration::from_secs(10));
+        assert_eq!(r["ok"], true, "listed: {r}");
+        h.step();
+        h.step();
+    };
+    h.app.run("library.select", json!({"ids": []})).unwrap();
+    h.app.ui.toast = None;
+    menu_item(&mut h);
+    // an enabled row would try and say "no photos to move"; a grayed-out one says nothing
+    assert!(h.app.ui.toast.is_none(), "a grayed-out row does nothing: {}", toast(&h));
+    assert!(home.join("garden.png").is_file() && !trip.join("garden.png").exists(), "grayed out: nothing moved");
+    // close the menu, then select the photo and open it again
+    let r = h.request("ui.key", json!({"key": "Escape"}), std::time::Duration::from_secs(10));
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    h.app.run("library.select", json!({"ids": [garden], "active": garden})).unwrap();
+    h.step();
+    menu_item(&mut h);
+    assert!(trip.join("garden.png").is_file() && !home.join("garden.png").exists(), "the selected photo's file moved");
+    let path = h.app.session.catalog.photo(lightcraft_catalog::PhotoId(garden)).map(|p| p.source.clone());
+    assert!(
+        matches!(&path, Some(lightcraft_catalog::Source::File { path }) if Path::new(path) == trip.join("garden.png")),
+        "the library follows the file: {path:?}"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }

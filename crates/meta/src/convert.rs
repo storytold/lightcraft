@@ -76,6 +76,7 @@ pub(crate) fn from_craft(m: craft_metadata::Metadata) -> Metadata {
         label: m.label,
         regions: m.regions.into_iter().map(region_from_craft).collect(),
         focus: m.focus.map(focus_from_craft),
+        fuji_recipe: m.fuji_recipe,
         film: Default::default(),
     }
 }

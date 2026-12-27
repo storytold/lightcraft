@@ -91,6 +91,179 @@ fn moving_in_another_sort_switches_to_custom() {
     assert_eq!(shown(&mut s), vec![o[1], o[2], o[3], o[4], o[0]]);
 }
 
+/// Undoing the move that switched the view to Custom Order shows the album as it was before it, in the
+/// sort it had; redoing it switches again (#6373).
+#[test]
+fn undoing_the_move_that_switched_to_custom_brings_the_sort_back() {
+    let mut s = Session::with_demo();
+    album(&mut s);
+    s.execute("library.sort", &json!({"key": "fileName", "ascending": false})).unwrap();
+    let sort = s.sort;
+    let before = shown(&mut s);
+    s.execute("album.orderPhotos", &json!({"ids": [before[0]]})).unwrap();
+    let moved = shown(&mut s);
+    assert_ne!(moved, before);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.sort, sort);
+    assert_eq!(shown(&mut s), before);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.sort.key, SortKey::Custom);
+    assert_eq!(shown(&mut s), moved);
+}
+
+/// A command that folds its steps into one (a Lightroom catalog import, which folds every step since it began)
+/// keeps the move that switched to Custom Order apart, so undoing them still brings the sort back.
+#[test]
+fn a_folded_group_keeps_the_sort_switch_apart() {
+    let mut s = Session::with_demo();
+    album(&mut s);
+    s.execute("library.sort", &json!({"key": "fileName", "ascending": true})).unwrap();
+    let sort = s.sort;
+    let steps = s.undo.len();
+    let o = shown(&mut s);
+    s.execute("album.orderPhotos", &json!({"ids": [o[0]]})).unwrap();
+    s.execute("photo.rate", &json!({"ids": [o[1]], "rating": 3})).unwrap();
+    s.merge_undo(s.undo.len() - steps, "Import");
+    while s.undo.len() > steps {
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    assert_eq!(s.sort, sort);
+    assert_eq!(shown(&mut s), o);
+}
+
+/// A copy of a demo photo as a new one, added in a step of its own (a batch of an import).
+fn add_photo(s: &mut Session) -> PhotoId {
+    let mut photo = (**s.catalog.photos().next().unwrap()).clone();
+    photo.id = s.catalog.alloc_photo_id();
+    let id = photo.id;
+    s.commit("Add 1 Photo", lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    id
+}
+
+/// An import whose batches come before and after a move that switched to Custom Order is still one step, and the move
+/// one of its own (#6459). Before, nothing was folded, and the import took one undo per batch.
+#[test]
+fn a_sort_switch_between_the_batches_of_an_import_leaves_it_one_step() {
+    let mut s = Session::with_demo();
+    album(&mut s);
+    s.execute("library.sort", &json!({"key": "fileName", "ascending": true})).unwrap();
+    let (sort, before, photos, steps) = (s.sort, shown(&mut s), s.catalog.photos().count(), s.undo.len());
+    add_photo(&mut s);
+    s.execute("album.orderPhotos", &json!({"ids": [before[0]]})).unwrap();
+    let moved = shown(&mut s);
+    assert_ne!(moved, before);
+    add_photo(&mut s);
+    add_photo(&mut s);
+    s.merge_undo(s.undo.len() - steps, "Add 3 Photos");
+    assert_eq!(s.undo.len(), steps + 2);
+    let imported = s.catalog.to_snapshot();
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photos().count(), photos, "one undo takes the whole import back");
+    assert_eq!((s.sort.key, shown(&mut s)), (SortKey::Custom, moved.clone()), "and leaves the move");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((s.sort, shown(&mut s)), (sort, before), "the next one takes the move back, sort included");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!((s.sort.key, shown(&mut s)), (SortKey::Custom, moved));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.catalog.to_snapshot(), imported);
+}
+
+/// The move goes past the import's steps only where they don't change its album: an import into that album on one side
+/// of the move is folded on that side, and one on both sides stays apart, each step undone in its order (#6459).
+#[test]
+fn a_sort_switch_keeps_its_place_among_steps_that_change_its_album() {
+    // (batches before the move, after it, and the steps left, newest first)
+    let cases: [(usize, usize, &[&str]); 3] =
+        [(2, 0, &["Custom Order", "Import"]), (0, 2, &["Import", "Custom Order"]), (1, 1, &["Add to Album", "Custom Order", "Add to Album"])];
+    for (first, then, expected) in cases {
+        let mut s = Session::with_demo();
+        let (a, _) = album(&mut s);
+        s.execute("library.sort", &json!({"key": "fileName", "ascending": true})).unwrap();
+        let (sort, steps, start) = (s.sort, s.undo.len(), s.catalog.to_snapshot());
+        let mut others: Vec<u64> =
+            s.catalog.photos().map(|p| p.id.0).filter(|id| !s.catalog.album(AlbumId(a)).unwrap().photos.contains(&PhotoId(*id))).collect();
+        let mut add = |s: &mut Session| {
+            s.execute("album.addPhotos", &json!({"id": a, "ids": [others.pop().unwrap()]})).unwrap();
+            s.undo.last_mut().unwrap().label = "Add to Album".into();
+        };
+        (0..first).for_each(|_| add(&mut s));
+        let o = shown(&mut s);
+        s.execute("album.orderPhotos", &json!({"ids": [o[0]]})).unwrap();
+        s.undo.last_mut().unwrap().label = "Custom Order".into();
+        (0..then).for_each(|_| add(&mut s));
+        let end = s.catalog.to_snapshot();
+        s.merge_undo(s.undo.len() - steps, "Import");
+        let left: Vec<&str> = s.undo.iter().skip(steps).rev().map(|e| e.label.as_str()).collect();
+        assert_eq!(left, expected, "{first} before, {then} after");
+        for _ in expected {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        assert_eq!((s.sort, s.catalog.to_snapshot()), (sort, start), "{first} before, {then} after: undone");
+        for _ in expected {
+            s.execute("edit.redo", &json!({})).unwrap();
+        }
+        assert_eq!(s.catalog.to_snapshot(), end, "{first} before, {then} after: redone");
+    }
+}
+
+/// Two moves that each switched the sort are not folded into a step without one.
+#[test]
+fn sort_switches_alone_stay_as_they_are() {
+    let mut s = Session::with_demo();
+    album(&mut s);
+    let steps = s.undo.len();
+    for i in 0..2 {
+        s.execute("library.sort", &json!({"key": "fileName", "ascending": true})).unwrap();
+        let o = shown(&mut s);
+        s.execute("album.orderPhotos", &json!({"ids": [o[i]]})).unwrap();
+    }
+    assert!(s.undo.len() == steps + 2 && s.undo.iter().skip(steps).all(|e| e.sort.is_some()));
+    s.merge_undo(2, "Import");
+    assert_eq!(s.undo.len(), steps + 2);
+}
+
+/// A sort chosen after the move is the person's: undoing the move leaves it.
+#[test]
+fn undoing_the_move_keeps_a_sort_chosen_since() {
+    let mut s = Session::with_demo();
+    album(&mut s);
+    s.execute("library.sort", &json!({"key": "fileName", "ascending": true})).unwrap();
+    let o = shown(&mut s);
+    s.execute("album.orderPhotos", &json!({"ids": [o[0]]})).unwrap();
+    s.execute("library.sort", &json!({"key": "rating"})).unwrap();
+    let chosen = s.sort;
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.sort, chosen);
+}
+
+/// The sort is one value for the whole session: undoing or redoing a move made in album A leaves the sort
+/// alone while another source is shown.
+#[test]
+fn undoing_the_move_leaves_the_sort_when_another_source_is_shown() {
+    let mut s = Session::with_demo();
+    let (a, _) = album(&mut s);
+    // (made first: `album.create` is an undo step of its own, and the move must be the one undone below)
+    let b = s.execute("album.create", &json!({"name": "Other"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("library.sort", &json!({"key": "fileName", "ascending": false})).unwrap();
+    let o = shown(&mut s);
+    let saved_before = s.catalog.album_photo_order(AlbumId(a));
+    s.execute("album.orderPhotos", &json!({"ids": [o[0]]})).unwrap();
+    let saved_after = s.catalog.album_photo_order(AlbumId(a));
+    assert_ne!(saved_after, saved_before);
+    let custom = s.sort;
+    assert_eq!(custom.key, SortKey::Custom);
+    for source in [json!({"kind": "all"}), json!({"kind": "album", "id": b})] {
+        s.execute("library.source", &source).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.catalog.album_photo_order(AlbumId(a)), saved_before, "the undo took back the move");
+        assert_eq!(s.sort, custom, "undo in another source leaves the sort");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.catalog.album_photo_order(AlbumId(a)), saved_after, "the redo brought the move back");
+        assert_eq!(s.sort, custom, "redo in another source leaves the sort");
+    }
+}
+
 #[test]
 fn set_photo_order_lists_the_rest_after_and_persists() {
     let dir = std::env::temp_dir().join(format!("lc-custom-order-{}", std::process::id()));

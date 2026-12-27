@@ -86,17 +86,20 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             .font(Tokens::role(ui, TypeRole::Caption))
             .color(t.text_dim),
     );
-    ui.add_space(4.0);
+    ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.row);
 
     let needle = search.trim().to_lowercase();
     let mut rows: Vec<(&'static Bindable, Option<String>)> = shortcuts::bindable()
         .iter()
         .map(|b| (b, shortcuts::binding(&app.ui.settings.keymap, b.id, b.default).map(str::to_string)))
-        .filter(|(b, sc)| show_all || sc.is_some() || app.recording_shortcut.as_deref() == Some(b.id))
+        // A search is for finding a command, bound or not; the checkbox only limits the
+        // unfiltered list. Without this an exact search misses every unbound command.
+        .filter(|(b, sc)| !needle.is_empty() || show_all || sc.is_some() || app.recording_shortcut.as_deref() == Some(b.id))
         .filter(|(b, sc)| {
             needle.is_empty()
                 || crate::i18n::command_label(b.id, b.label).to_lowercase().contains(&needle)
                 || b.id.to_lowercase().contains(&needle)
+                || shortcuts::search_aliases(b.id).iter().any(|alias| alias.to_lowercase().contains(&needle))
                 || sc.as_deref().is_some_and(|sc| sc.to_lowercase().contains(&needle) || menu_text(sc, mac).to_lowercase().contains(&needle))
         })
         .collect();
@@ -158,7 +161,7 @@ fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, b: &Bindable, sc:
         }
     }
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.spacing_mut().item_spacing.x = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.tight;
         let shown =
             Button::new(crate::i18n::tr("Remove shortcut").to_owned()).painted("×").id_salt(("shortcutClear", b.id)).enabled(sc.is_some()).show(ui);
         let clicked = !measuring(ui) && shown.clicked();
@@ -252,7 +255,7 @@ fn fixed_keys(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, mac: bool, nee
     if fixed.is_empty() {
         return;
     }
-    ui.add_space(8.0);
+    ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.item);
     ui.label(RichText::new(crate::i18n::tr("Fixed keys")).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
     // keys saved for commands this build knows: an entry for an unknown command takes no key
     let taken: Vec<_> = shortcuts::saved_keys(&app.ui.settings.keymap).map(|(_, k)| k).collect();

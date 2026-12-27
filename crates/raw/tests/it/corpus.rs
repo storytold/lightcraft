@@ -19,8 +19,6 @@ fn corpus_root() -> PathBuf {
 
 /// Variants known not to decode yet (see the crate docs): matched against the lower-case file name.
 const KNOWN_UNSUPPORTED: &[&str] = &[
-    "orf-olympus-em1.orf", // Compressed Olympus sensor decoding withdrawn pending provenance resolution.
-    "orf-olympus-em10iii.orf",
     "cr3-",                       // Unverified CRX coding variants; exact supported cases live in cr3_corpus.rs.
     "-he.nef",                    // Nikon High Efficiency (HE / HE★) NEF, issue #193
     "sraw",                       // Canon sRAW / mRAW
@@ -209,6 +207,26 @@ fn corpus_cr2_as_shot_white_balance() {
         seen += 1;
     }
     eprintln!("CR2 as-shot WB checked on {seen} files");
+}
+
+/// The raw exposure bias Fujifilm RAFs record in their header (record `0x9650`, ExifTool’s `RawExposureBias`), which
+/// the decoder gives as its negative, the baseline exposure: the fitted X-T5 looks are scaled by it.
+#[test]
+fn corpus_raf_exposure_bias() {
+    let dir = corpus_root().join("raw");
+    let mut seen = 0;
+    for (name, bias) in
+        [("raf-fujifilm-x-t3.raf", -0.72), ("raf-fuji-xh2-6001.raf", -0.72), ("raf-fuji-xe5-8509.raf", -1.72), ("raf-fuji-xt5-6122.raf", -0.72)]
+    {
+        let Ok(bytes) = std::fs::read(dir.join(name)) else {
+            lightcraft_testkit::skip!(Corpus, "{name} absent");
+            continue;
+        };
+        let raw = lightcraft_raw::decode(&bytes).unwrap();
+        assert!((raw.color.baseline_exposure + bias).abs() < 1e-9, "{name}: {}", raw.color.baseline_exposure);
+        seen += 1;
+    }
+    eprintln!("RAF raw exposure biases checked on {seen} files");
 }
 
 /// raw.pixls.us has the same D5100 scene as 14-bit lossless compressed and uncompressed NEF: the Huffman decode must

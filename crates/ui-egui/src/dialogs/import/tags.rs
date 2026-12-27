@@ -109,7 +109,7 @@ pub(super) fn tag_help_with(
 ) {
     use lightcraft_engine::rename::{DATE_DIRECTIVES, TEMPLATE_NOTES, TOKENS, token_example};
     let t = Tokens::get(ui.ctx());
-    egui::Frame::new().fill(t.inset).corner_radius(4.0).inner_margin(6.0).show(ui, |ui| {
+    egui::Frame::new().fill(t.inset).corner_radius(4.0).inner_margin(craft::ui::runtime::env::Env::of(ui).tokens.space.pad.control).show(ui, |ui| {
         ui.label(
             egui::RichText::new(crate::i18n::tr("Click a tag to insert it. Examples are for IMG_0042.CR3 taken 14 Jan 2026, 05:58:48."))
                 .color(t.text_dim)

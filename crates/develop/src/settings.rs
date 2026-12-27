@@ -139,8 +139,7 @@ pub enum Process {
     /// clipping: past half of white a brightening gain follows a shoulder that keeps every lighter tone lighter and
     /// puts white on white, and what is already above white grows with the gain, so raising Exposure never darkens
     /// a pixel (`lightcraft_pipeline::finish::expose`, issue #4586); V1 to V19 multiply by the gain.
-    /// `ProcessVersion(20)` and `ProcessVersion(21)` name no process here (pull requests #5557 and #5563 claim
-    /// them): a saved 20 or 21 renders as V19.
+    /// `ProcessVersion(20)` and `ProcessVersion(21)` name no process: a saved 20 or 21 renders as V19.
     V22,
     /// V22, with an imported camera profile's own tone curve (a `.dcp`'s `ProfileToneCurve`) applied hue preserving
     /// on linear ProPhoto channels, as Adobe applies it, instead of on luminance
@@ -151,14 +150,37 @@ pub enum Process {
     /// render Paint like Color.
     V24,
     /// V24 with a positive cone-response floor for Bradford white balance at extreme tint (issue #5615).
-    /// `ProcessVersion(25)` is reserved by pull request #5439 and renders as V24 in this build.
+    /// `ProcessVersion(25)` names no process and renders as V24 in this build.
     V26,
+    /// V26 with the fitted camera chroma constrained along each colour ray (#3865).
+    /// `ProcessVersion(27)` names no process and renders as V26 in this build.
+    V28,
+    /// V28 with a guided patch dark channel and a gentler Dehaze response (#1237).
+    /// Process 29 is reserved by #5563 and renders as V28 in this build.
+    V30,
+    /// V30, with global Blacks on a raw (outside the ProRAW chain, with its own camera curve, the fitted
+    /// default curve or the generic curve) moving the shadows in even steps: one operator after the tone map and
+    /// Contrast that scales the fitted Blacks displacements in proportion to the slider
+    /// (`lightcraft_pipeline::light_v3`, issue #1371); V1 to V30 keep their Blacks.
+    V31,
+    /// V31, with local Moiré and positive local Noise blurring each pixel's chromaticity weighted by its luminance over
+    /// the luminance around it (`lightcraft_pipeline::local::chroma_plane`, issue #2866), so dark noisy pixels no longer
+    /// tint the shadows of a mask; V1 to V31 average every pixel's chromaticity alike.
+    /// Processes 32 to 36 are taken by open work and render as V31 in this build.
+    V37,
+    /// V37, with Vibrance on a raw acting on the scene's light right before the tone curve, by a rule measured
+    /// against Lightroom (`lightcraft_pipeline::vibrance_stage`, `docs/vibrance-stage.md`, issue #521); V1 to V37
+    /// scale OkLCh chroma after the tone map.
+    /// Processes 38 to 40 are taken by open work and render as V37 in this build.
+    V41,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
-    /// render as V10; 20 and 21 name none and render as V19; 25 names none and renders as V24).
-    pub const ALL: [Process; 20] = [
+    /// render as V10; 20 and 21 name none and render as V19; 25 names none and renders as V24; 27 names none and
+    /// renders as V26; 29 names none and renders as V28; 32 to 36 name none and render as V31; 38 to 40
+    /// name none and render as V37).
+    pub const ALL: [Process; 25] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -179,8 +201,13 @@ impl Process {
         Process::V23,
         Process::V24,
         Process::V26,
+        Process::V28,
+        Process::V30,
+        Process::V31,
+        Process::V37,
+        Process::V41,
     ];
-    pub const LATEST: Process = Process::V26;
+    pub const LATEST: Process = Process::V41;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -204,6 +231,11 @@ impl Process {
             Process::V23 => ProcessVersion(23),
             Process::V24 => ProcessVersion(24),
             Process::V26 => ProcessVersion(26),
+            Process::V28 => ProcessVersion(28),
+            Process::V30 => ProcessVersion(30),
+            Process::V31 => ProcessVersion(31),
+            Process::V37 => ProcessVersion(37),
+            Process::V41 => ProcessVersion(41),
         }
     }
 }
@@ -224,6 +256,9 @@ pub struct DevelopSettings {
     /// `hash64` (and every cached preview stays valid).
     #[serde(skip_serializing_if = "Negative::is_default")]
     pub negative: Negative,
+    /// Fit this RAW's colour to its infrared preview. This belongs to the photo, not a creative profile.
+    #[serde(skip_serializing_if = "is_false")]
+    pub infrared: bool,
     pub profile: Profile,
     pub treatment: Treatment,
     pub wb: WhiteBalance,
@@ -269,6 +304,7 @@ impl Default for DevelopSettings {
             version: SCHEMA_VERSION,
             process: ProcessVersion::LATEST,
             negative: Negative::default(),
+            infrared: false,
             profile: Profile::default(),
             treatment: Treatment::Color,
             wb: WhiteBalance::default(),
@@ -762,8 +798,19 @@ impl Default for ToneCurve {
 }
 
 impl ToneCurve {
+    /// Fewer than two distinct x values (counted as the spline counts them: finite points sorted by x,
+    /// those within 1e-9 of the one before merged, which it draws as the identity), or points on the
+    /// diagonal that reach both corners. Ends moved in along the diagonal are not: the curve holds flat
+    /// below the black point and above the white one.
     pub fn point_curve_is_identity(pts: &[Point]) -> bool {
-        pts.is_empty() || pts.iter().all(|p| (p.x - p.y).abs() < 1e-9)
+        let mut p: Vec<&Point> = pts.iter().filter(|p| p.x.is_finite() && p.y.is_finite()).collect();
+        p.sort_by(|a, b| a.x.total_cmp(&b.x));
+        p.dedup_by(|a, b| (a.x - b.x).abs() < 1e-9);
+        if p.len() < 2 {
+            return true;
+        }
+        let (lo, hi) = (p[0].x, p[p.len() - 1].x);
+        p.iter().all(|p| (p.x - p.y).abs() < 1e-9) && lo <= 1e-9 && hi >= 1.0 - 1e-9
     }
 }
 
@@ -1167,6 +1214,64 @@ impl Default for Optics {
     }
 }
 
+/// Detail and local-contrast settings the camera itself recorded in the raw file, on Camera Raw's slider scale: the
+/// `camera-raw-defaults` (`crd:`) XMP that Nikon Z bodies write from their Picture Control and noise reduction
+/// (issue #6397). Camera/file data like [`EmbeddedLens`], read from the file at import and, when the Import setting
+/// asks for it, applied over the camera defaults to make the photo's import look. Nothing is stored on the photo
+/// record. `None` fields keep LightCraft's own raw default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CameraDetail {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sharpen_amount: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sharpen_radius: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sharpen_detail: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sharpen_masking: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nr_luminance: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nr_detail: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nr_contrast: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nr_color: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nr_color_detail: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nr_color_smoothness: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clarity: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub texture: Option<f64>,
+}
+
+impl CameraDetail {
+    /// The recorded values over `s`, each kept within its slider's range.
+    pub fn apply_to(&self, s: &mut DevelopSettings) {
+        let set = |slot: &mut f64, v: Option<f64>, id: &str| {
+            if let Some(v) = v.filter(|v| v.is_finite()) {
+                *slot = crate::controls::find(id).map_or(v, |c| c.clamp(v));
+            }
+        };
+        let d = &mut s.detail;
+        set(&mut d.sharpen_amount, self.sharpen_amount, "detail.sharpenAmount");
+        set(&mut d.sharpen_radius, self.sharpen_radius, "detail.sharpenRadius");
+        set(&mut d.sharpen_detail, self.sharpen_detail, "detail.sharpenDetail");
+        set(&mut d.sharpen_masking, self.sharpen_masking, "detail.sharpenMasking");
+        set(&mut d.nr_luminance, self.nr_luminance, "detail.nrLuminance");
+        set(&mut d.nr_detail, self.nr_detail, "detail.nrDetail");
+        set(&mut d.nr_contrast, self.nr_contrast, "detail.nrContrast");
+        set(&mut d.nr_color, self.nr_color, "detail.nrColor");
+        set(&mut d.nr_color_detail, self.nr_color_detail, "detail.nrColorDetail");
+        set(&mut d.nr_color_smoothness, self.nr_color_smoothness, "detail.nrColorSmoothness");
+        set(&mut s.effects.clarity, self.clarity, "effects.clarity");
+        set(&mut s.effects.texture, self.texture, "effects.texture");
+    }
+}
+
 /// Lens corrections embedded in the file, converted to the oriented, default-cropped image: a DNG's `OpcodeList3`
 /// (`WarpRectilinear`, `FixVignetteRadial`), or a raw reader's equivalent of the camera's own correction (Panasonic /
 /// Leica RW2 distortion, `lightcraft_raw`'s `vendor/rw2.rs`). This is camera/file data (stored on the photo record, not in the develop
@@ -1435,7 +1540,11 @@ pub struct LocalAdjustments {
     /// Colour overlay (hue degrees, saturation 0..100); sat 0 = none.
     pub color_hue: f64,
     pub color_sat: f64,
-    /// Local vignette/grain are not in Lightroom; we keep the struct extensible.
+    /// Film grain amount 0..100 inside the mask (added to the global Grain amount). Size, roughness and
+    /// seed stay the global ones. Skipped from JSON at 0, so older settings and render caches are unchanged.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub grain: f64,
+    /// Local vignette is not in Lightroom; we keep the struct extensible.
     pub amount: f64,
 }
 
@@ -1466,6 +1575,7 @@ impl Default for LocalAdjustments {
             lens_blur_transition: 0.0,
             color_hue: 0.0,
             color_sat: 0.0,
+            grain: 0.0,
             amount: 100.0,
         }
     }
@@ -1653,6 +1763,66 @@ pub struct Mask {
     /// edit converts an old one (`lightcraft_pipeline::mask_space::attach`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub on_photo: bool,
+    /// Sections of this mask whose eye is off (Lightroom Classic's per-section eye): their adjustments are kept
+    /// but render as neutral, see [`Mask::effective`]. Names in [`Mask::SECTIONS`]. Skipped from JSON when empty,
+    /// so older settings and render caches are unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_sections: Vec<String>,
+    /// This mask's own Point Color samples (Lightroom Classic's mask "Point Color" section), the same samples as the
+    /// photo's [`DevelopSettings::point_colors`] (at most [`MAX_POINT_COLORS`]): applied inside the mask, weighted by
+    /// its alpha, after the colour tools. Skipped from JSON while empty, so older settings and render caches are
+    /// unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub point_colors: Vec<PointColor>,
+}
+
+impl Mask {
+    /// The section names a mask's eyes can switch off.
+    pub const SECTIONS: [&'static str; 5] = ["tone", "color", "pointColor", "effects", "detail"];
+
+    /// True when the section's eye is on (every section is, by default).
+    pub fn section_enabled(&self, section: &str) -> bool {
+        !self.disabled_sections.iter().any(|s| s == section)
+    }
+
+    /// Switches a section's eye; the adjustments in it are kept either way.
+    pub fn set_section_enabled(&mut self, section: &str, on: bool) {
+        self.disabled_sections.retain(|s| s != section);
+        if !on {
+            self.disabled_sections.push(section.to_string());
+        }
+    }
+
+    /// This mask as rendered: the fields of every section whose eye is off are neutral (the stored values stay).
+    /// Sections of the sliders in [`LocalAdjustments`]: tone = exposure, contrast, highlights, shadows, whites,
+    /// blacks; color = temp, tint, hue, saturation, color_hue, color_sat; effects = texture, clarity, dehaze,
+    /// grain; detail = sharpness, noise, moire, defringe; pointColor = `point_colors`. `amount` (the
+    /// mask's strength) belongs to no section.
+    pub fn effective(&self) -> std::borrow::Cow<'_, Mask> {
+        if self.disabled_sections.is_empty() {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut m = self.clone();
+        let d = LocalAdjustments::default();
+        let a = &mut m.adjust;
+        if !self.section_enabled("tone") {
+            (a.exposure, a.contrast, a.highlights, a.shadows, a.whites, a.blacks) =
+                (d.exposure, d.contrast, d.highlights, d.shadows, d.whites, d.blacks);
+        }
+        if !self.section_enabled("color") {
+            (a.temp, a.tint, a.hue, a.saturation, a.color_hue, a.color_sat) = (d.temp, d.tint, d.hue, d.saturation, d.color_hue, d.color_sat);
+        }
+        if !self.section_enabled("effects") {
+            (a.texture, a.clarity, a.dehaze, a.grain) = (d.texture, d.clarity, d.dehaze, d.grain);
+        }
+        if !self.section_enabled("detail") {
+            (a.sharpness, a.noise, a.moire, a.defringe) = (d.sharpness, d.noise, d.moire, d.defringe);
+        }
+        if !self.section_enabled("pointColor") {
+            m.point_colors.clear();
+        }
+        std::borrow::Cow::Owned(m)
+    }
 }
 
 fn is_zero(v: &f64) -> bool {
@@ -1661,6 +1831,14 @@ fn is_zero(v: &f64) -> bool {
 
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+impl Mask {
+    /// True when none of the mask's Point Color samples changes anything (a sample with no shift and no variance is
+    /// neutral): the cheap test that keeps photos without a mask point colour on the old path.
+    pub fn point_colors_are_neutral(&self) -> bool {
+        self.point_colors.iter().all(PointColor::is_neutral)
+    }
 }
 
 impl Default for Mask {
@@ -1674,6 +1852,8 @@ impl Default for Mask {
             adjust: LocalAdjustments::default(),
             refine: 0.0,
             on_photo: true,
+            disabled_sections: Vec::new(),
+            point_colors: Vec::new(),
         }
     }
 }
@@ -1807,7 +1987,7 @@ impl Default for RedEye {
 
 /// Lens Blur: a shallow depth of field added after the fact (`lightcraft_pipeline::lens_blur`).
 /// What stays sharp is the photo's subject, or the selection of the mask [`LensBlur::focus_mask`]
-/// names; everything else gets disc-shaped (bokeh) blur up to [`LensBlur::amount`].
+/// names; everything else gets bokeh blur ([`LensBlur::bokeh`]) up to [`LensBlur::amount`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LensBlur {
@@ -1847,6 +2027,50 @@ pub struct LensBlur {
     /// the shape's preset, in the middle of the crop.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub area: Option<FocusArea>,
+    /// The shape out-of-focus highlights take (Lightroom's Bokeh). Omitted while a circle, so
+    /// settings without it keep their JSON (and hash).
+    #[serde(skip_serializing_if = "Bokeh::is_circle")]
+    pub bokeh: Bokeh,
+}
+
+/// The shape of [`LensBlur`]'s out-of-focus highlights, as Lightroom's Bokeh.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Bokeh {
+    /// A disc with a bright rim and a softer middle.
+    Bubble,
+    /// A pentagon, as a lens stopped down with five aperture blades.
+    Blades5,
+    /// A doughnut, as a mirror lens.
+    Ring,
+    /// A disc that narrows towards the frame's edges into an almond along them, as a lens
+    /// vignetting its own aperture.
+    CatEye,
+    /// A disc. Also what a shape this build doesn't know reads as (so it is last: serde's
+    /// `other`).
+    #[default]
+    #[serde(other)]
+    Circle,
+}
+
+impl Bokeh {
+    pub const ALL: [Bokeh; 5] = [Bokeh::Circle, Bokeh::Bubble, Bokeh::Blades5, Bokeh::Ring, Bokeh::CatEye];
+
+    /// Whether this is the default (Circle), for skipping it in the JSON.
+    fn is_circle(&self) -> bool {
+        *self == Bokeh::Circle
+    }
+
+    /// The name shown on the shape's button (translated by the UI).
+    pub fn label(self) -> &'static str {
+        match self {
+            Bokeh::Circle => "Circle",
+            Bokeh::Bubble => "Bubble",
+            Bokeh::Blades5 => "5-Blade",
+            Bokeh::Ring => "Ring",
+            Bokeh::CatEye => "Cat Eye",
+        }
+    }
 }
 
 /// A fixed focus shape on the photo: an upright ellipse.
@@ -1954,6 +2178,7 @@ impl Default for LensBlur {
             transition: Self::DEFAULT_TRANSITION,
             shape: FocusShape::Auto,
             area: None,
+            bokeh: Bokeh::Circle,
         }
     }
 }

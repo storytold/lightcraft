@@ -56,7 +56,7 @@ impl DevelopSettings {
 
     /// [`Self::to_json`] with the defaults it leaves out stated explicitly, for JSON that is copied, merged, scaled
     /// or compared key by key (copy / paste, presets, Auto Sync): Remove Hot Pixels, AI Denoise, AI Defringe, Lens
-    /// Blur, and the channel mixer when it is the identity. A merge needs to see a default value when copying it must
+    /// Blur (its bokeh shape included), and the channel mixer when it is the identity. A merge needs to see a default value when copying it must
     /// clear the target's setting, and a partial `channel_mixer` would otherwise zero the coefficients it doesn't name,
     /// a mix returning to the identity would not sync, and a preset applied at an amount would not find its base value
     /// (issue #2158). The stored JSON leaves these defaults out so existing settings keep their hashes.
@@ -86,6 +86,8 @@ impl DevelopSettings {
             lens_blur.insert("blur_strokes".into(), serde_json::json!(b.blur_strokes));
             lens_blur.insert("shape".into(), serde_json::json!(b.shape));
             lens_blur.insert("area".into(), serde_json::json!(b.area));
+            // a Circle bokeh is left out too: copying it over another shape must turn that back into a circle
+            lens_blur.insert("bokeh".into(), serde_json::json!(b.bokeh));
         }
         if let (Some(o), Ok(m)) = (v.as_object_mut(), serde_json::to_value(self.channel_mixer)) {
             o.entry("channel_mixer").or_insert(m);
@@ -233,7 +235,7 @@ impl DevelopSettings {
     /// Calibration the pipeline switches off where it applies them. Borrowed when every section is on.
     pub fn effective(&self) -> std::borrow::Cow<'_, DevelopSettings> {
         let off = |section: &str| !self.section_enabled(section);
-        if !(off("light") || off("color") || off("detail")) {
+        if !(off("light") || off("color") || off("detail") || self.masks.iter().any(|m| !m.disabled_sections.is_empty())) {
             return std::borrow::Cow::Borrowed(self);
         }
         let mut d = self.clone();
@@ -249,6 +251,12 @@ impl DevelopSettings {
         }
         if off("detail") {
             d.reset_section(Section::Detail);
+        }
+        // a mask's own section eyes (its stored values stay in `self`)
+        for m in &mut d.masks {
+            if !m.disabled_sections.is_empty() {
+                *m = m.effective().into_owned();
+            }
         }
         std::borrow::Cow::Owned(d)
     }
@@ -377,6 +385,7 @@ impl DevelopSettings {
                     || a.blur_strokes != b.blur_strokes
                     || a.shape != b.shape
                     || a.area != b.area
+                    || a.bokeh != b.bokeh
             }
             _ => false,
         }
@@ -416,6 +425,22 @@ mod tests_process;
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A point curve is the identity as the spline draws it: fewer than two distinct x values (points within 1e-9
+    /// merge), or points on the diagonal that reach both corners.
+    #[test]
+    fn a_point_curve_is_the_identity_when_the_spline_draws_it_so() {
+        let id =
+            |v: &[(f64, f64)]| ToneCurve::point_curve_is_identity(&v.iter().map(|&(x, y)| lightcraft_geom::Point::new(x, y)).collect::<Vec<_>>());
+        assert!(id(&[]) && id(&[(0.3, 0.7)]));
+        assert!(id(&[(0.5, 0.5), (0.5, 0.5)]) && id(&[(0.0, 0.0), (0.0, 0.0)]));
+        assert!(id(&[(0.5, 0.5), (0.5 + 5e-10, 0.5 + 5e-10)]), "within the spline's tolerance: one point");
+        assert!(id(&[(1.0, 1.0), (0.0, 0.0)]), "order does not matter");
+        assert!(id(&[(0.0, 0.0), (0.5, 0.5), (1.0, 1.0)]));
+        assert!(!id(&[(0.2, 0.2), (0.8, 0.8)]), "ends moved in");
+        assert!(!id(&[(0.5, 0.5), (0.5 + 2e-9, 0.5 + 2e-9)]), "two distinct points that stop short of the corners");
+        assert!(!id(&[(0.0, 0.0), (1.0, 0.9)]), "off the diagonal");
+    }
 
     /// Remove Hot Pixels (#1345) is on for a newly imported raw and off for everything else, and an edit saved
     /// before the box existed reads as off, so it renders as it did.
@@ -571,6 +596,26 @@ mod tests {
     }
 
     #[test]
+    fn a_circle_bokeh_is_not_serialized_so_existing_hashes_stay() {
+        let mut s = DevelopSettings::default();
+        s.lens_blur.enabled = true;
+        s.lens_blur.amount = 40.0;
+        assert!(s.to_json()["lens_blur"].get("bokeh").is_none(), "Circle must not change the settings JSON or hash64");
+        for b in Bokeh::ALL.into_iter().skip(1) {
+            let mut shaped = s.clone();
+            shaped.lens_blur.bokeh = b;
+            assert!(shaped.to_json()["lens_blur"].get("bokeh").is_some(), "{b:?}");
+            assert_ne!(shaped.hash64(), s.hash64(), "{b:?}");
+            assert_eq!(DevelopSettings::from_json(&shaped.to_json()).unwrap(), shaped);
+        }
+        let read = |v: &str| s.merged(&json!({"lens_blur": {"bokeh": v}})).unwrap().lens_blur.bokeh;
+        assert_eq!(read("blades5"), Bokeh::Blades5);
+        assert_eq!(read("catEye"), Bokeh::CatEye);
+        // a shape this build doesn't know is a circle
+        assert_eq!(read("heart"), Bokeh::Circle);
+    }
+
+    #[test]
     fn hdr_peak_is_finite_for_a_non_finite_headroom() {
         let mut h = Hdr { enabled: true, max_ev: f64::NAN, ..Hdr::default() };
         assert_eq!(h.peak(), (Hdr::DEFAULT_MAX_EV as f32).exp2());
@@ -633,6 +678,67 @@ mod tests {
         let mut bad = v.clone();
         bad["masks"][0]["components"][0]["shape"]["samples"] = json!([[0.1, 0.2]]);
         assert!(DevelopSettings::from_json(&bad).is_err());
+    }
+
+    /// A mask's section eyes (Lightroom Classic): off = neutral in the effective copy only, never serialised when all are on.
+    #[test]
+    fn mask_sections_are_neutral_when_off_and_keep_their_values() {
+        let mut s = DevelopSettings::default();
+        let adjust = LocalAdjustments {
+            exposure: 1.0,
+            temp: 20.0,
+            color_sat: 50.0,
+            clarity: 30.0,
+            grain: 40.0,
+            sharpness: 10.0,
+            amount: 80.0,
+            ..Default::default()
+        };
+        s.masks.push(Mask { id: 1, adjust, ..Default::default() });
+        s.masks.push(Mask { id: 2, adjust, ..Default::default() });
+        // all eyes on: no key in the JSON, borrowed copy, older JSON loads
+        let v = s.to_json();
+        assert!(v["masks"][0].get("disabled_sections").is_none(), "{}", v["masks"][0]);
+        assert!(matches!(s.effective(), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(DevelopSettings::from_json(&v).unwrap(), s);
+        let on_hash = s.hash64();
+        // tone off on mask 1 only
+        s.masks[0].set_section_enabled("tone", false);
+        assert_ne!(s.hash64(), on_hash, "the eye is part of the cache key");
+        let e = s.effective();
+        assert_eq!(e.masks[0].adjust.exposure, 0.0);
+        assert_eq!(e.masks[1].adjust.exposure, 1.0);
+        let rest = LocalAdjustments { exposure: 0.0, ..adjust };
+        assert_eq!(e.masks[0].adjust, rest, "only the tone fields change");
+        assert_eq!(s.masks[0].adjust.exposure, 1.0, "the stored value stays");
+        assert_eq!(DevelopSettings::from_json(&s.to_json()).unwrap(), s);
+        // each section reaches its own fields; amount belongs to none
+        for (section, f) in [
+            ("color", (|a: &LocalAdjustments| (a.temp, a.color_sat)) as fn(&LocalAdjustments) -> (f64, f64)),
+            ("effects", |a| (a.clarity, a.grain)),
+            ("detail", |a| (a.sharpness, 0.0)),
+        ] {
+            let mut m = Mask { adjust, ..Default::default() };
+            m.set_section_enabled(section, false);
+            assert_eq!(f(&m.effective().adjust), (0.0, 0.0), "{section}");
+            assert_eq!(m.effective().adjust.amount, 80.0);
+            assert_eq!(m.effective().adjust.exposure, 1.0, "{section} leaves tone");
+        }
+        // pointColor clears the mask's own samples, no slider
+        let mut m = Mask { adjust, ..Default::default() };
+        m.point_colors.push(PointColor { hue_shift: 40.0, ..Default::default() });
+        m.set_section_enabled("pointColor", false);
+        assert_eq!(m.effective().adjust, adjust);
+        assert!(m.effective().point_colors.is_empty());
+        assert_eq!(m.point_colors.len(), 1, "the stored samples stay");
+        // back on: same JSON and hash as before
+        s.masks[0].set_section_enabled("tone", true);
+        assert_eq!(s.hash64(), on_hash);
+        assert!(matches!(s.effective(), std::borrow::Cow::Borrowed(_)));
+        // the global section eyes still combine with a mask's
+        s.masks[0].set_section_enabled("tone", false);
+        s.set_section_enabled("detail", false);
+        assert_eq!(s.effective().masks[0].adjust.exposure, 0.0);
     }
 
     #[test]
@@ -720,6 +826,18 @@ mod tests {
         let pasted = target.merged(&DevelopSettings::default().to_json_for_merge()).unwrap();
         assert_eq!((pasted.optics.ai_defringe, pasted.optics.ai_defringe_on), (0.0, None));
         assert!(!pasted.optics.ai_defringe_enabled());
+    }
+
+    #[test]
+    fn copying_a_circle_bokeh_over_a_ring_makes_it_a_circle() {
+        let mut target = DevelopSettings::default();
+        target.lens_blur.bokeh = Bokeh::Ring;
+        let source = DevelopSettings::default();
+        assert!(source.to_json()["lens_blur"].get("bokeh").is_none(), "the stored JSON still leaves a circle out");
+        let pasted = target.merged(&source.to_json_for_merge()).unwrap();
+        assert_eq!(pasted.lens_blur.bokeh, Bokeh::Circle);
+        let group = presets::extract_groups(&source, &[presets::SettingsGroup::LensBlur]);
+        assert_eq!(presets::apply_partial(&target, &group, 1.0).lens_blur.bokeh, Bokeh::Circle);
     }
 
     #[test]
@@ -853,6 +971,13 @@ mod tests {
         straight.curve.master =
             vec![lightcraft_geom::Point::new(0.0, 0.0), lightcraft_geom::Point::new(0.5, 0.5), lightcraft_geom::Point::new(1.0, 1.0)];
         assert!(marked(&straight).is_empty());
+
+        // a bokeh shape alone is a Lens Blur edit, and going back to Circle clears it
+        let mut ringed = base.clone();
+        ringed.lens_blur.bokeh = Bokeh::Ring;
+        assert_eq!(marked(&ringed), ["lensBlur"]);
+        ringed.lens_blur.bokeh = Bokeh::Circle;
+        assert!(marked(&ringed).is_empty());
 
         // a switch left explicitly off at amount 0 renders as the unset one
         let mut switched = base.clone();

@@ -1137,6 +1137,9 @@ mod auto_wb_follows {
         s.execute("develop.set", &json!({"control": "negative.temp", "value": 10})).unwrap();
         assert_eq!(s.develop_of(id).unwrap().wb, custom, "still unreadable: the shown one stays");
         super::super::autosync_wb::raw_as_shot(&mut s, id, 5200.0, 4.0, false, 1.3);
+        s.execute("develop.set", &json!({"control": "negative.temp", "value": 20})).unwrap();
+        assert_eq!(s.develop_of(id).unwrap().wb, custom, "a failed read is not tried again at once");
+        age_failed_auto_read(&mut s);
         s.execute("develop.set", &json!({"control": "negative.temp", "value": 40})).unwrap();
         let shown = s.develop_of(id).unwrap().wb;
         assert_eq!(shown.mode, lightcraft_develop::WbMode::Auto);
@@ -1154,10 +1157,71 @@ mod auto_wb_follows {
         s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}, "wb": {"mode": "auto"}}})).unwrap();
         assert_eq!(s.develop_of(id).unwrap().wb, custom, "the preview could not work Auto out");
         super::super::autosync_wb::raw_as_shot(&mut s, id, 5200.0, 4.0, false, 1.3);
+        age_failed_auto_read(&mut s);
         s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
         let shown = s.develop_of(id).unwrap().wb;
         assert_eq!(shown.mode, lightcraft_develop::WbMode::Auto);
         assert_ne!(shown, custom, "worked out from the pixels now available");
+    }
+
+    /// The drag's failed read of the pending Auto is old enough to be tried again.
+    fn age_failed_auto_read(s: &mut Session) {
+        let old = web_time::Instant::now().checked_sub(crate::presets::AUTO_WB_RETRY * 2).expect("an instant in the past");
+        s.interaction.as_mut().expect("a drag").auto_failed_at = Some(old);
+    }
+
+    /// A pending Auto that cannot be read is not read again on every later step of the drag: it is tried again once
+    /// the failed read is old enough, and a step that leaves the conversion alone reads nothing else.
+    #[test]
+    fn a_failed_pending_auto_is_not_read_again_on_every_step() {
+        let (mut s, id) = unreadable_auto();
+        s.execute("develop.wb", &json!({"mode": "custom", "temp": 4300.0, "tint": -7.0})).unwrap();
+        let custom = s.develop_of(id).unwrap().wb;
+        let loads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = loads.clone();
+        s.media.file_loader = Some(std::sync::Arc::new(move |_, _, _| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("gone".to_string())
+        }));
+        s.execute("develop.beginInteraction", &json!({"label": "Convert"})).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}, "wb": {"mode": "auto"}}})).unwrap();
+        let after_merge = loads.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(after_merge > 0, "the merge tried to read the photo");
+        for step in 1..=5 {
+            s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.1 * f64::from(step)})).unwrap();
+        }
+        assert_eq!(loads.load(std::sync::atomic::Ordering::SeqCst), after_merge, "the steps did not read the photo again");
+        assert_eq!(s.develop_of(id).unwrap().wb, custom);
+        age_failed_auto_read(&mut s);
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.7})).unwrap();
+        assert!(loads.load(std::sync::atomic::Ordering::SeqCst) > after_merge, "tried again once the failed read was old");
+    }
+
+    /// A drag that changes the conversion of a photo on Auto needs a new Auto on every step: once the photo could not be
+    /// read, the next steps keep the shown white balance without reading it.
+    #[test]
+    fn a_drag_of_the_conversion_does_not_read_an_unreadable_photo_on_every_step() {
+        let (mut s, id) = unreadable_auto();
+        let shown = s.develop_of(id).unwrap().wb;
+        assert_eq!(shown.mode, lightcraft_develop::WbMode::Auto);
+        let loads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = loads.clone();
+        s.media.file_loader = Some(std::sync::Arc::new(move |_, _, _| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("gone".to_string())
+        }));
+        s.execute("develop.beginInteraction", &json!({"label": "Convert"})).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}}})).unwrap();
+        let first = loads.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(first > 0, "the first step tried to read the photo");
+        for on in [false, true, false, true] {
+            s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": on}}})).unwrap();
+        }
+        assert_eq!(loads.load(std::sync::atomic::Ordering::SeqCst), first, "the steps did not read the photo again");
+        assert_eq!(s.develop_of(id).unwrap().wb, shown);
+        age_failed_auto_read(&mut s);
+        s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": false}}})).unwrap();
+        assert!(loads.load(std::sync::atomic::Ordering::SeqCst) > first, "tried again once the failed read was old");
     }
 
     /// White balance numbers a merge sets on an Auto photo are a preview inside a drag: cancelling it brings the

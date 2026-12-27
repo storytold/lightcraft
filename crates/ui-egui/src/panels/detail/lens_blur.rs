@@ -3,7 +3,8 @@
 
 use super::geometry::CanvasMap;
 use super::masks::{frame_long_norm, pen_force, pin, record_pressure};
-use super::{Color32, DevelopSettings, Gesture, LightcraftApp, Point, Pos2, Rect, Stroke, json, register, vec2};
+use super::{DevelopSettings, Gesture, LightcraftApp, Point, Pos2, Rect, Stroke, json, register, vec2};
+use crate::theme::Tokens;
 
 /// Lens Blur's fixed focus shape on the photo (Edit Shape): its outline, a centre pin that moves
 /// it (or drag anywhere inside), and handles on its right and bottom edges that stretch it
@@ -12,6 +13,7 @@ pub(super) fn lens_blur_shape_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui
     let Some(area) = d.lens_blur.focus_area(d.crop_center()) else { return };
     let clip = app.canvas_rect.unwrap_or(map.rect);
     let p = &ui.painter_at(clip);
+    let t = Tokens::get(ui.ctx());
     let l = frame_long_norm(map);
     let at = |dx: f64, dy: f64| map.screen(Point::new(area.center.x + dx * l.0, area.center.y + dy * l.1));
     let outline: Vec<Pos2> = (0..72)
@@ -21,13 +23,13 @@ pub(super) fn lens_blur_shape_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui
         })
         .collect();
     // a dark keyline under a light line: visible over bright and dark photos alike
-    p.add(egui::Shape::closed_line(outline.clone(), Stroke::new(3.0, Color32::from_black_alpha(140))));
-    p.add(egui::Shape::closed_line(outline, Stroke::new(1.5, Color32::from_white_alpha(235))));
+    p.add(egui::Shape::closed_line(outline.clone(), Stroke::new(3.0, t.shade(140))));
+    p.add(egui::Shape::closed_line(outline, Stroke::new(1.5, t.mark(235))));
     let (c, hx, hy) = (at(0.0, 0.0), at(area.rx, 0.0), at(0.0, area.ry));
     pin(p, c, true);
     for h in [hx, hy] {
-        p.circle_filled(h, 5.5, Color32::WHITE);
-        p.circle_stroke(h, 5.5, Stroke::new(1.5, Color32::from_black_alpha(160)));
+        p.circle_filled(h, 5.5, t.photo_mark);
+        p.circle_stroke(h, 5.5, Stroke::new(1.5, t.shade(160)));
     }
     for (name, q) in [("center", c), ("width", hx), ("height", hy)] {
         register(ui, format!("lensBlurArea:{name}"), Rect::from_center_size(q, vec2(14.0, 14.0)));
@@ -89,12 +91,13 @@ pub(super) fn lens_blur_brush_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui
     let long = map.per_long() as f64;
     let clip = app.canvas_rect.unwrap_or(map.rect);
     let p = &ui.painter_at(clip);
+    let t = Tokens::get(ui.ctx());
     let focus = app.ui.tool == "lensBlurFocus";
     let r = (app.ui.brush_size as f64 * long) as f32;
     if let Some(h) = resp.hover_pos() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::None);
-        p.circle_stroke(h, r, Stroke::new(1.0, Color32::WHITE));
-        p.circle_stroke(h, r * (1.0 - app.ui.brush_feather / 100.0).max(0.05), Stroke::new(1.0, Color32::from_white_alpha(120)));
+        p.circle_stroke(h, r, Stroke::new(1.0, t.photo_mark));
+        p.circle_stroke(h, r * (1.0 - app.ui.brush_feather / 100.0).max(0.05), Stroke::new(1.0, t.mark(120)));
     }
     if let Some(q) = resp.interact_pointer_pos()
         && (resp.drag_started() || resp.dragged() || resp.clicked())

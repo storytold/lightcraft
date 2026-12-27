@@ -226,7 +226,8 @@ pub(super) fn map_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         }
     });
     ui.data_mut(|m| m.insert_temp(id, d));
-    ui.add_space(8.0);
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    ui.add_space(gap.item);
     esri_key(app, ui, t);
 }
 

@@ -52,22 +52,29 @@ fn a_draft_reuses_its_text_and_keeps_its_original_targets_on_commit() {
     let next = Arc::from([PhotoId(20)]);
     let mut buffer = None;
     ctx.run_ui(egui::RawInput::default(), |ui| {
-        let (_, committed) = edit_field(ui, id, "", true, &original, |ui, text| {
+        let response = edit_field(ui, id, "", true, &original, |ui, text, _| {
             text.push_str("Shared title");
             buffer = Some(text.as_ptr());
-            TextFieldResponse { response: ui.label("Title"), ending: None, editing: true, left_by_tab: false }
+            TextFieldResponse { response: ui.label("Title"), ending: None, editing: true, left_by_tab: false, save: None }
         });
-        assert!(committed.is_none());
+        assert!(response.save.is_none());
     })
     .drop_without_applying_deltas();
     ctx.run_ui(egui::RawInput::default(), |ui| {
-        let (_, committed) = edit_field(ui, id, "Next title", false, &next, |ui, text| {
+        let response = edit_field(ui, id, "Next title", false, &next, |ui, text, edit| {
             assert_eq!(Some(text.as_ptr()), buffer);
-            TextFieldResponse { response: ui.label("Title"), ending: Some(Ending::Return), editing: false, left_by_tab: false }
+            assert!(Arc::ptr_eq(&edit.targets, &original));
+            TextFieldResponse {
+                response: ui.label("Title"),
+                ending: Some(Ending::Return),
+                editing: false,
+                left_by_tab: false,
+                save: edit.save("title", text),
+            }
         });
-        let edit = committed.unwrap();
-        assert_eq!(edit.text, "Shared title");
-        assert!(Arc::ptr_eq(&edit.targets, &original));
+        let save = response.save.unwrap();
+        assert_eq!(save.params["title"], "Shared title");
+        assert_eq!(save.params["ids"], serde_json::json!([7, 11]));
     })
     .drop_without_applying_deltas();
 }

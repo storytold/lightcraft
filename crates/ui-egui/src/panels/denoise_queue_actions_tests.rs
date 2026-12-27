@@ -211,7 +211,7 @@ fn photos_queue_and_stop_real_owner_focus_keyboard_and_accessible_names() {
         for key in [Key::Enter, Key::Space] {
             let mut f = Frames::new(Some((0, 8)), 0);
             f.settle();
-            let label = if id == QUEUE { tr("Denoise all photos with an Amount") } else { tr("Stop") };
+            let label = if id == QUEUE { tr("Denoise all photos with AI Denoise above 0") } else { tr("Stop") };
             assert!(f.nodes.iter().any(|node| node.label() == Some(label) && node.role() == egui::accesskit::Role::Button));
             f.focus(id);
             f.key(key);
