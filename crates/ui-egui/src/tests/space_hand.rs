@@ -750,3 +750,85 @@ fn the_latest_swipe_in_a_frame_chooses_its_own_axis() {
         assert!((x - pan.0).abs() < 0.00001 && (y - pan.1).abs() < 0.00001, "zoom drifted off centre");
     }
 }
+
+fn modified_scroll(unit: egui::MouseWheelUnit, dx: f32, dy: f32, modifiers: egui::Modifiers) -> egui::Event {
+    egui::Event::MouseWheel { unit, delta: egui::vec2(dx, dy), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers }
+}
+
+#[test]
+fn brush_leaves_sideways_and_option_scroll_to_the_photo() {
+    use egui::MouseWheelUnit::{Line, Point};
+    for (unit, dx) in [(Line, 1.0), (Point, 16.0)] {
+        for modifiers in [egui::Modifiers::NONE, egui::Modifiers::ALT] {
+            let mut h = over_brush();
+            space(&mut h, "down");
+            h.time += 0.5;
+            space(&mut h, "up");
+            let (pan, zoom, size) = (h.app.ui.pan, h.app.ui.zoom, h.app.ui.remove_size);
+            h.events.push(modified_scroll(unit, dx, 0.0, modifiers));
+            h.step();
+            assert_eq!(h.app.ui.pan.0 != pan.0, !modifiers.alt);
+            assert_eq!(h.app.ui.pan.1 != pan.1, modifiers.alt);
+            assert_eq!((h.app.ui.zoom, h.app.ui.remove_size), (zoom, size));
+        }
+    }
+}
+
+#[test]
+fn hand_uses_the_effective_point_scroll_axis() {
+    for (dx, dy, modifiers) in [(0.0, 16.0, egui::Modifiers::SHIFT), (16.0, 0.0, egui::Modifiers::ALT)] {
+        let mut h = over_brush();
+        space(&mut h, "down");
+        let (pan, zoom) = (h.app.ui.pan, h.app.ui.zoom);
+        h.events.push(modified_scroll(egui::MouseWheelUnit::Point, dx, dy, modifiers));
+        h.step();
+        assert_eq!(h.app.ui.pan.0 != pan.0, modifiers.shift);
+        assert_eq!(h.app.ui.zoom != zoom, modifiers.alt);
+    }
+}
+
+#[test]
+fn opposite_notches_across_space_up_zoom_and_resize_independently() {
+    use egui::{MouseWheelSource::Wheel, TouchPhase::Move};
+    let run = |both| {
+        let mut h = over_brush();
+        let size = h.app.ui.remove_size;
+        space(&mut h, "down");
+        h.events.extend([scroll(1.0, Move, Wheel), space_key(false)]);
+        if both {
+            h.events.push(scroll(-1.0, Move, Wheel));
+        }
+        h.step();
+        assert_eq!(h.app.ui.remove_size < size, both);
+        let first = h.app.ui.zoom;
+        assert!(matches!(first, Zoom::Percent(z) if z > 200.0));
+        for _ in 0..24 {
+            h.step();
+        }
+        (first, h.app.ui.zoom)
+    };
+    assert_eq!(run(true), run(false));
+}
+
+#[test]
+fn unlabelled_hand_glide_does_not_spend_a_new_tap_or_resize_after_it() {
+    use egui::{MouseWheelSource::Unknown, TouchPhase::Move};
+    let mut h = over_brush();
+    let size = h.app.ui.remove_size;
+    h.events.extend([space_key(true), scroll(18.0, Move, Unknown)]);
+    h.step();
+    h.events.push(space_key(false));
+    h.step();
+    h.events.extend([space_key(true), scroll(6.0, Move, Unknown)]);
+    h.step();
+    h.events.extend([scroll(4.0, Move, Unknown), space_key(false)]);
+    h.step();
+    assert_eq!(h.app.ui.zoom, Zoom::Fit);
+    h.events.push(scroll(2.0, Move, Unknown));
+    h.step();
+    assert_eq!((h.app.ui.zoom, h.app.ui.remove_size), (Zoom::Fit, size));
+    h.time += 0.5;
+    h.events.push(scroll(12.0, Move, Unknown));
+    h.step();
+    assert!(h.app.ui.remove_size > size);
+}

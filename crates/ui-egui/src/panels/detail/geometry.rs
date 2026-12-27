@@ -221,6 +221,51 @@ pub(crate) fn forget_scroll(ctx: &egui::Context) {
     ctx.data_mut(|d| d.remove::<Scroll>(scroll_id()));
 }
 
+// A tap dismisses the glide, but its remaining point moves must still stay out of the brush.
+pub(crate) fn dismiss_scroll(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        if let Some(mut scroll) = d.get_temp::<Scroll>(scroll_id()) {
+            if !matches!(scroll.mode, WheelMode::HandZoom | WheelMode::HandPan | WheelMode::Outside) {
+                scroll.contact = None;
+            }
+            scroll.mode = WheelMode::Outside;
+            d.insert_temp(scroll_id(), scroll);
+        }
+    });
+}
+
+fn continuing_hand(old: Option<Scroll>, events: &[egui::Event], now: f64) -> bool {
+    use egui::{Event::MouseWheel, MouseWheelSource, MouseWheelUnit, TouchPhase};
+    let Some(Scroll { mode: WheelMode::HandPan | WheelMode::HandZoom | WheelMode::Outside, contact: Some((source, time)), .. }) = old else {
+        return false;
+    };
+    (source == MouseWheelSource::Trackpad || now - time <= 0.150)
+        && events
+            .iter()
+            .filter(|e| matches!(e, MouseWheel { .. }))
+            .all(|e| matches!(e, MouseWheel { unit: MouseWheelUnit::Point, phase: TouchPhase::Move, source: current, .. } if *current == source))
+}
+
+pub(crate) fn hand_navigation(ctx: &egui::Context, before_release: bool) -> bool {
+    let old = ctx.data(|d| d.get_temp::<Scroll>(scroll_id())).filter(|s| s.target == egui::Id::unique("loupe"));
+    ctx.input(|i| {
+        let events = if before_release {
+            let Some(up) = i.events.iter().position(crate::space_hand::space_up) else { return false };
+            &i.events[..up]
+        } else {
+            &i.events[..]
+        };
+        let continuing = continuing_hand(old, events, i.time);
+        events.iter().any(|e| match e {
+            egui::Event::MouseWheel { delta, .. } => {
+                !continuing && crate::space_hand::fresh_scroll(e) && delta.is_finite() && *delta != egui::Vec2::ZERO
+            }
+            egui::Event::Zoom(factor) => factor.is_finite() && *factor > 0.0 && *factor != 1.0,
+            _ => false,
+        })
+    })
+}
+
 /// Choose the recipient once, before the brush consumes any events. The hand
 /// and split panes share one photo. Each Compare or Reference tile is its own target.
 pub(crate) fn wheel_mode(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Response, brush: bool) -> Option<WheelMode> {
@@ -235,6 +280,7 @@ pub(crate) fn wheel_mode(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Respon
         return None;
     }
     let previous = old.map_or(Outside, |s| s.mode);
+    let options = ui.ctx().options(|o| o.input_options);
     let next = ui.input(|i| {
         let last = i.raw.events.iter().rev().find(|e| matches!(e, MouseWheel { .. }))?;
         let contact = match last {
@@ -258,17 +304,12 @@ pub(crate) fn wheel_mode(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Respon
         // Keep a trackpad gesture until finger lift. Browsers send point moves
         // without phases, so use egui's 150 ms scroll timeout for those only.
         // Never delay a line/page notch after Space-up.
-        let continuing = old.and_then(|s| s.contact).is_some_and(|(source, time)| {
-            (source == Source::Trackpad || i.time - time <= 0.150)
-                && fresh
-                    .clone()
-                    .all(|e| matches!(e, MouseWheel { unit: Unit::Point, phase: TouchPhase::Move, source: current, .. } if *current == source))
-        });
+        let continuing = continuing_hand(old, &i.raw.events, i.time);
         let hand = app.space_hand.is_some();
-        let mode = if continuing && matches!(previous, HandPan | HandZoom) {
+        let mode = if continuing {
             previous
         } else if brush && !hand {
-            Brush
+            if fresh.clone().any(|e| super::brush::brush_delta(e, 1.0).is_some()) { Brush } else { Pan }
         } else if fresh.clone().all(|e| matches!(e, MouseWheel { unit: Unit::Line | Unit::Page, .. })) {
             // A tilt or two cancelling notches can arrive during an ordinary
             // wheel zoom. Its smoothed vertical remainder still belongs to it.
@@ -280,12 +321,16 @@ pub(crate) fn wheel_mode(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Respon
                 Pan
             }
         } else if hand
-            && let Some(delta) = fresh.find_map(|e| match e {
-                MouseWheel { delta, .. } if delta.is_finite() && *delta != egui::Vec2::ZERO => Some(*delta),
+            && let Some(vertical) = fresh.find_map(|e| match e {
+                MouseWheel { delta, modifiers, .. } if delta.is_finite() && *delta != egui::Vec2::ZERO => {
+                    let horizontal = modifiers.matches_any(options.horizontal_scroll_modifier);
+                    let vertical = modifiers.matches_any(options.vertical_scroll_modifier);
+                    Some(if horizontal != vertical { vertical } else { delta.y.abs() > delta.x.abs() })
+                }
                 _ => None,
             })
         {
-            if delta.y.abs() > delta.x.abs() { HandZoom } else { HandPan }
+            if vertical { HandZoom } else { HandPan }
         } else {
             Pan
         };

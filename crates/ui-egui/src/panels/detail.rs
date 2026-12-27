@@ -33,7 +33,7 @@ mod wb_loupe;
 mod window;
 
 use brush::{brush_drag, brush_wheel};
-pub(crate) use brush::{settle_wheel_edit, stop_brush_glide};
+pub(crate) use brush::{prepare_brush_wheel, settle_wheel_edit};
 pub(crate) use crop::CropOwner;
 #[cfg(test)]
 pub(crate) use crop::crop_angle_label;
@@ -55,8 +55,8 @@ pub use geometry::CanvasMap;
 pub(crate) use geometry::focus_box;
 use geometry::{animated_rect, middle_pan};
 pub(crate) use geometry::{
-    fit_rect, fit_texture_rect, focus_pan, forget_scroll, navigate_gesture, output_px, pan_image, render_size, snap_fit_rect, texture_side,
-    wheel_mode,
+    dismiss_scroll, fit_rect, fit_texture_rect, focus_pan, hand_navigation, navigate_gesture, output_px, pan_image, render_size, snap_fit_rect,
+    texture_side, wheel_mode,
 };
 use info::camera_preview_badge;
 use info::{
@@ -245,6 +245,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // release, just as the loupe owns it on the first frame of a hold.
     let hand = ui.ctx().read_response(crate::space_hand::hand_id());
     let wheel_target = hand.as_ref().unwrap_or(&resp);
+    crate::space_hand::note_scroll(app, ui.ctx(), wheel_target);
     let mode = wheel_mode(app, ui, wheel_target, brush::brush_in_use(app, right));
     brush_wheel(app, ui, wheel_target, right, mode == Some(geometry::WheelMode::Brush));
     let navigating = areas.iter().any(|&view_area| {
@@ -460,7 +461,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         tool_interaction(app, ui, &resp, &tv, &Views { img_rect, target_rect, before_img, before_target, areas: &areas, main_area, canvas });
     }
     // Space held over a tool: the view's hand takes the pointer from it (#1895)
-    crate::space_hand::interact(app, ui, canvas, (main_area, img_rect), split.then(|| (areas[0], before_img)), wheel_target);
+    crate::space_hand::interact(app, ui, canvas, (main_area, img_rect), split.then(|| (areas[0], before_img)));
     // drawn and hit-tested above the loupe and its tools: clicks on it pan
     let nav = navigator(app, ui, (canvas, main_area), img_rect, id);
     // what is on screen isn't the render on its way (a stand-in, the last render after an edit,
