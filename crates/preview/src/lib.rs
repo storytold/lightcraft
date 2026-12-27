@@ -139,9 +139,13 @@ impl PreviewCache {
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned()
     }
 
-    /// Drop the memory LRU's copy of `key`; one on disk stays.
-    pub fn forget_memory(&self, key: Hash128) {
-        self.mem.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    /// Drop the memory LRU's copy of `key` for a job that captured `generation` (see [`Self::put_memory_at`]); one on
+    /// disk stays.
+    pub fn forget_memory_at(&self, generation: u64, key: Hash128) {
+        let current = self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *current == Some(generation) {
+            self.mem.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        }
     }
 
     /// Keep `img` in memory only (it is never written to disk): for pictures that are cheap

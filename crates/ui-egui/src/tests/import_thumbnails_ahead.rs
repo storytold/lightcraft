@@ -2,7 +2,6 @@
 //! scrolling comes to next (issue #3786).
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -29,9 +28,10 @@ struct Card {
     background: Arc<Mutex<BTreeSet<usize>>>,
     /// The files being read.
     running: Arc<Mutex<BTreeSet<usize>>>,
-    /// Locked for writing, it holds back the reads of this file and those after it.
-    below: Arc<RwLock<()>>,
-    below_from: Arc<AtomicUsize>,
+    /// Locked for writing, it holds back the reads that are background work: those of tiles out of view.
+    out_of_view: Arc<RwLock<()>>,
+    /// Locked for writing, it holds back the reads of the first two files.
+    first_two: Arc<RwLock<()>>,
     /// Locked for writing, it holds every read back.
     gate: Arc<RwLock<()>>,
     candidates: Vec<ImportCandidate>,
@@ -45,11 +45,11 @@ impl Card {
         let background: Arc<Mutex<BTreeSet<usize>>> = Arc::default();
         let gate: Arc<RwLock<()>> = Arc::default();
         let running: Arc<Mutex<BTreeSet<usize>>> = Arc::default();
-        let below: Arc<RwLock<()>> = Arc::default();
-        let below_from = Arc::new(AtomicUsize::new(usize::MAX));
+        let out_of_view: Arc<RwLock<()>> = Arc::default();
+        let first_two: Arc<RwLock<()>> = Arc::default();
         let read = {
             let (reads, edges, background, gate) = (reads.clone(), edges.clone(), background.clone(), gate.clone());
-            let (running, below, below_from) = (running.clone(), below.clone(), below_from.clone());
+            let (running, out_of_view, first_two) = (running.clone(), out_of_view.clone(), first_two.clone());
             Arc::new(move |path: &str, edge: usize| {
                 let file = path.parse().unwrap();
                 if lightcraft_engine::memory::is_background() {
@@ -59,8 +59,11 @@ impl Card {
                 edges.lock().unwrap().push(edge);
                 running.lock().unwrap().insert(file);
                 drop(gate.read());
-                if file >= below_from.load(Ordering::SeqCst) {
-                    drop(below.read());
+                if lightcraft_engine::memory::is_background() {
+                    drop(out_of_view.read());
+                }
+                if file < 2 {
+                    drop(first_two.read());
                 }
                 running.lock().unwrap().remove(&file);
             })
@@ -92,11 +95,29 @@ impl Card {
         app.renderer = Renderer::with_worker_threads(workers);
         // (not the process-wide memory budget's share: other tests lower that)
         app.renderer.import_kept_override = Some(192 << 20);
-        Self { h: Headless::new(app, [1300.0, 1000.0], scale), reads, edges, background, running, below, below_from, gate, candidates }
+        Self { h: Headless::new(app, [1300.0, 1000.0], scale), reads, edges, background, running, out_of_view, first_two, gate, candidates }
     }
 
     fn open(&mut self) {
         self.h.app.ui.dialog = Some(Dialog::Import { opts: Box::new(ImportDialog::new(self.candidates.clone())) });
+    }
+
+    /// [`Self::open`] with its only worker held at the first file, whenever that worker gets to run.
+    fn open_at_first(&mut self) {
+        self.open();
+        while self.reads().is_empty() {
+            self.h.step();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.frames();
+    }
+
+    /// Run frames for a while, whatever still loads.
+    fn frames(&mut self) {
+        for _ in 0..50 {
+            self.h.step();
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn settle(&mut self) {
@@ -128,6 +149,13 @@ impl Card {
     /// The tiles drawn: the rows in view and one beside them.
     fn drawn(&self) -> BTreeSet<usize> {
         self.h.app.widgets.iter().filter_map(|(id, _)| id.strip_prefix("import:")?.parse().ok()).collect()
+    }
+
+    /// The tiles of the last row drawn, which is below the view.
+    fn last_row(&self) -> Vec<usize> {
+        let tiles = || self.h.app.widgets.iter().filter_map(|(id, rect)| Some((id.strip_prefix("import:")?.parse().ok()?, rect.min.y)));
+        let last = tiles().map(|(_, top)| top).fold(f32::MIN, f32::max);
+        tiles().filter(|(_, top)| *top == last).map(|(tile, _)| tile).collect()
     }
 
     fn picture(&self, tile: u32) -> usize {
@@ -189,10 +217,7 @@ fn import_thumbnails_in_view_load_before_the_rows_ahead() {
     let mut card = Card::new(MediaKind::Raw, 1000, 1.0, 1);
     let gate = card.gate.clone();
     let closed = gate.write().unwrap();
-    card.open();
-    for _ in 0..20 {
-        card.h.step();
-    }
+    card.open_at_first();
     let top = card.drawn();
     card.request("ui.hoverWidget", json!({"id": "import:0"}));
     card.scroll(-4000.0);
@@ -247,17 +272,15 @@ fn import_thumbnails_ahead_never_take_every_worker() {
     let gate = card.gate.clone();
     let closed = gate.write().unwrap();
     card.h.app.renderer.import_kept_override = Some(192 << 20);
-    for _ in 0..50 {
-        card.h.step();
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    card.frames();
     let ahead = card.reads().len() - shown;
     assert!(ahead > 0 && ahead < workers, "{ahead} of {workers} workers");
     drop(closed);
     card.settle();
 }
 
-/// Tiles whose files were asked for while in view count as rows ahead once larger tiles leave them below it.
+/// Tiles whose files were asked for while in view count as rows ahead once larger tiles leave them below it, those of the
+/// row drawn below the view too.
 #[test]
 fn import_thumbnails_no_longer_in_view_count_as_rows_ahead() {
     let workers = 4;
@@ -265,26 +288,41 @@ fn import_thumbnails_no_longer_in_view_count_as_rows_ahead() {
     let gate = card.gate.clone();
     let closed = gate.write().unwrap();
     card.open();
-    for _ in 0..50 {
-        card.h.step();
-    }
+    card.frames();
     card.request("engine.execute", json!({"command": "view.importThumbSize", "params": {"size": 200.0}}));
-    for _ in 0..50 {
-        card.h.step();
-    }
-    // the tiles drawn load, and what is read below them is held: whatever may be read at once is
-    let (started, drawn) = (card.reads(), card.drawn());
-    let below = card.below.clone();
-    let held = below.write().unwrap();
-    card.below_from.store(drawn.last().unwrap() + 1, Ordering::SeqCst);
+    card.frames();
+    // the tiles in view load, and the reads of the others are held: whatever may be read at once is
+    let started = card.reads();
+    let out_of_view = card.out_of_view.clone();
+    let held = out_of_view.write().unwrap();
     drop(closed);
-    for _ in 0..100 {
-        card.h.step();
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    card.frames();
+    card.frames();
     let ahead: Vec<usize> = card.running.lock().unwrap().iter().copied().filter(|i| !started.contains(i)).collect();
-    assert!(!ahead.is_empty() && ahead.len() <= workers / 2, "{ahead:?} below {drawn:?} at once");
+    assert!(!ahead.is_empty() && ahead.len() <= workers / 2, "{ahead:?} at once, with {:?} drawn", card.drawn());
     drop(held);
+    card.settle();
+}
+
+/// Files still being read for tiles scrolled away count as rows ahead: they take workers from the tiles in view too.
+#[test]
+fn import_thumbnails_scrolled_away_while_read_count_as_rows_ahead() {
+    let workers = 4;
+    let mut card = Card::new(MediaKind::Raw, 1000, 1.0, workers);
+    let (first_two, out_of_view) = (card.first_two.clone(), card.out_of_view.clone());
+    let (slow, held) = (first_two.write().unwrap(), out_of_view.write().unwrap());
+    card.open();
+    while !(0..2).all(|file| card.running.lock().unwrap().contains(&file)) {
+        card.h.step();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    card.request("ui.hoverWidget", json!({"id": "import:0"}));
+    card.scroll(-4000.0);
+    card.frames();
+    let (running, drawn) = (card.running.lock().unwrap().clone(), card.drawn());
+    assert!(running.contains(&0) && !drawn.contains(&0));
+    assert!(running.len() <= workers / 2, "{running:?} at once, with {drawn:?} drawn");
+    drop((slow, held));
     card.settle();
 }
 
@@ -322,19 +360,15 @@ fn import_thumbnails_are_background_work_by_where_the_tile_is_now() {
     let mut card = Card::new(MediaKind::Raw, 1000, 1.0, 1);
     let gate = card.gate.clone();
     let closed = gate.write().unwrap();
-    card.open();
-    for _ in 0..20 {
-        card.h.step();
-    }
-    let top = card.drawn();
+    card.open_at_first();
+    let below = card.last_row();
     card.request("ui.hoverWidget", json!({"id": "import:0"}));
-    // (the first row ahead is asked for already; the view moves to it)
+    // (the first of that row is asked for already; the view moves to it)
     card.scroll(-400.0);
     let drawn = card.drawn();
     drop(closed);
     card.settle();
     let background = card.background.lock().unwrap().clone();
-    let asked_ahead = top.last().unwrap() + 1;
-    assert!(drawn.contains(&asked_ahead) && !background.contains(&asked_ahead), "{asked_ahead} of {drawn:?}: {background:?}");
+    assert!(below.iter().all(|i| drawn.contains(i) && !background.contains(i)), "{below:?} of {drawn:?}: {background:?}");
     assert!(background.iter().any(|i| i > drawn.last().unwrap()), "the rows ahead are background work: {background:?}");
 }

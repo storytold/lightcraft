@@ -2,7 +2,7 @@ use craft::theme::TypeRole;
 use craft::ui::contract::{Props as _, Show as _};
 use serde_json::json;
 
-use crate::render::IMPORT_PRIORITY;
+use crate::render::{IMPORT_AHEAD_PRIORITY, IMPORT_PRIORITY};
 
 use super::controls::{self, button, choice, register};
 use super::tags::{import_unknown_tags_warning, tag_field_width, tag_help_with, tag_toggle};
@@ -181,8 +181,8 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
 
 /// Load the thumbnails near the view, in the order they are looked at: the rows in view from the top, then up to two
 /// screens of the rows the scrolling comes to next, nearest first. `near` has the tiles drawn (the rows in view and
-/// one beside them), `viewport` the part of the grid in view. Work for tiles farther away is dropped. Only a few of the rows
-/// ahead are asked for at a time ([`Renderer::import_ahead`](crate::render::Renderer::import_ahead)); the frame that
+/// one beside them), `viewport` the part of the grid in view. Work for tiles farther away is dropped. Only a few of the tiles
+/// out of view are asked for at a time ([`Renderer::show_imports`](crate::render::Renderer::show_imports)); the frame that
 /// shows one asks for the next.
 fn load_near(
     app: &mut LightcraftApp,
@@ -210,12 +210,14 @@ fn load_near(
     let beside: Vec<usize> = if up { above.chain(below).collect() } else { below.chain(above).collect() };
     let in_view = view.len();
     let order: Vec<u32> = view.chain(beside).filter_map(|i| u32::try_from(i).ok()).collect();
-    app.renderer.uncounted_imports_back(&near);
-    for &i in &order {
-        if near.insert(i)
-            && let Some(c) = d.candidates.get(i as usize)
-        {
-            app.renderer.import_ahead(&mut app.session, c, i, edge, largest);
+    let mut left = app.renderer.show_imports(order.get(..in_view).unwrap_or_default());
+    for (at, &i) in order.iter().enumerate() {
+        near.insert(i);
+        let Some(c) = d.candidates.get(i as usize) else { continue };
+        if at < in_view {
+            app.renderer.import_preview(&mut app.session, c, i, edge, largest, IMPORT_PRIORITY);
+        } else if left > 0 && app.renderer.import_preview(&mut app.session, c, i, edge, largest, IMPORT_AHEAD_PRIORITY) {
+            left -= 1;
         }
     }
     app.renderer.retain_imports(&near);
@@ -811,13 +813,8 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
     });
     let p = ui.painter();
     p.rect_filled(img, 3.0, t.skeleton);
-    // thumbnail (background job; the grid only asks for the cells in view)
+    // thumbnail (background job: `load_near` asks for it)
     let slot = Slot::Import(slot_index);
-    let edge = thumb_edge(img.width(), ui.ctx().pixels_per_point());
-    if !controls::measuring(ui) {
-        let largest = thumb_edge(THUMB_SIZE_MAX, ui.ctx().pixels_per_point());
-        app.renderer.import_preview(&mut app.session, &c, slot_index, edge, largest, IMPORT_PRIORITY);
-    }
     if let Some(tex) = app.renderer.textures.get(&slot) {
         let [tw, th] = tex.size;
         let s = ((img.width() - 8.0) / tw as f32).min((img.height() - 8.0) / th as f32);
