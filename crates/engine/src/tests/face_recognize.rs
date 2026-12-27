@@ -838,7 +838,9 @@ fn converting_to_dng_keeps_the_faces() {
 
 /// The face scan reads a picture file as it is instead of developing it with default settings. For a picture larger than
 /// the scan looks at, both give the same picture, so the faces are found and embedded from the same pixels as before. (A
-/// smaller one is left at its own size, like a raw's embedded preview; developing it enlarged it first.)
+/// smaller one is left at its own size, like a raw's embedded preview; developing it enlarged it first.) That holds for a
+/// photo turned by its Exif, for one whose XMP alone states a turn (which is shown as stored) and for a transparent one
+/// (which is shown on white).
 #[test]
 fn a_picture_file_read_for_the_scan_is_the_picture_default_settings_develop() {
     let d = temp("plain-scan");
@@ -853,23 +855,40 @@ fn a_picture_file_read_for_the_scan_is_the_picture_default_settings_develop() {
         })
         .collect();
     let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
-    let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
-    let path = d.join("photos").join("picture.png");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, bytes).unwrap();
-    let path = path.to_string_lossy().into_owned();
-    let r = s.execute("library.import", &json!({"paths": [path]})).unwrap();
-    let id = PhotoId(r["imported"][0].as_u64().unwrap());
+    let mut see_through = img.clone();
+    for (i, px) in see_through.data.iter_mut().enumerate() {
+        px[3] = ((i / w) * 255 / h) as u8;
+    }
+    let turned = lightcraft_codecs::exif::minimal_exif(6);
+    let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:tiff="http://ns.adobe.com/tiff/1.0/" tiff:Orientation="6"/></rdf:RDF></x:xmpmeta>"#;
+    let plain_meta = lightcraft_codecs::EncodeMeta::default();
+    let png = |img: &lightcraft_raster::Rgba8| lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(img), &plain_meta).unwrap();
+    let jpeg = |meta: lightcraft_codecs::EncodeMeta| {
+        lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 100, Default::default(), &meta).unwrap()
+    };
     let edge = crate::faces_worker::EDGE;
-    let photo = (**s.catalog.photo(id).unwrap()).clone();
-    let (file, load, whole) = s.scan_preview_of(&photo).expect("a picture file is read without developing it");
-    assert!(whole, "the file is the whole photo, however small");
-    let plain = load(&file, edge).unwrap();
-    let rendered = s.preview_job(id, edge, edge, false, &lightcraft_develop::DevelopSettings::default()).unwrap().run().rendered.unwrap().image;
-    assert_eq!((plain.width, plain.height), (rendered.width, rendered.height));
-    assert_eq!(plain.width.max(plain.height), edge, "fitted to what the scan looks at");
-    let worst = plain.data.iter().zip(&rendered.data).flat_map(|(a, b)| (0..3).map(move |c| a[c].abs_diff(b[c]))).max().unwrap();
-    assert!(worst <= 3, "the two pictures differ by up to {worst} of 255");
+    std::fs::create_dir_all(d.join("photos")).unwrap();
+    for (name, bytes, upright) in [
+        ("picture.png", png(&img), false),
+        ("turned.jpg", jpeg(lightcraft_codecs::EncodeMeta { exif: Some(&turned), ..plain_meta }), true),
+        ("turned-in-xmp-only.jpg", jpeg(lightcraft_codecs::EncodeMeta { xmp: Some(xmp), ..plain_meta }), false),
+        ("see-through.png", png(&see_through), false),
+    ] {
+        let path = d.join("photos").join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let r = s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+        let id = PhotoId(r["imported"][0].as_u64().unwrap());
+        let photo = (**s.catalog.photo(id).unwrap()).clone();
+        let (file, load, whole) = s.scan_preview_of(&photo).expect("a picture file is read without developing it");
+        assert!(whole, "{name}: the file is the whole photo, however small");
+        let plain = load(&file, edge).unwrap();
+        let rendered = s.preview_job(id, edge, edge, false, &lightcraft_develop::DevelopSettings::default()).unwrap().run().rendered.unwrap().image;
+        assert_eq!((plain.width, plain.height), (rendered.width, rendered.height), "{name}");
+        assert_eq!(plain.width < plain.height, upright, "{name}");
+        assert_eq!(plain.width.max(plain.height), edge, "{name}: fitted to what the scan looks at");
+        let worst = plain.data.iter().zip(&rendered.data).flat_map(|(a, b)| (0..3).map(move |c| a[c].abs_diff(b[c]))).max().unwrap();
+        assert!(worst <= 3, "{name}: the two pictures differ by up to {worst} of 255");
+    }
     drop(s);
     let _ = std::fs::remove_dir_all(&d);
 }

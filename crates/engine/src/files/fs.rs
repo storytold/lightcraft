@@ -1,7 +1,7 @@
 use super::load::{load_vec, load_vec_pair, load_vec_reduced};
 use super::preview::{fit_box, fs_preview_loader, preview_orientation};
 use super::probe::probe_bytes;
-use super::{Arc, DenoiseSpec, FileLoader, FileProbe, Filter, PairLoader, ReducedLoader, fit};
+use super::{Arc, DenoiseSpec, FileLoader, FileProbe, Filter, Orientation, PairLoader, ReducedLoader, fit};
 use crate::media::RawDecode;
 
 /// The file's first [`lightcraft_raw::PREVIEW_PREFIX`] bytes (or the whole file when it is shorter),
@@ -113,6 +113,27 @@ fn fs_load<T>(path: &str, max_edge: usize, load: impl FnOnce(Vec<u8>) -> Result<
     r
 }
 
+/// A picture file as default develop settings show it: turned by the orientation its decoder reports alone (a HEIC is
+/// decoded upright, and what its Exif says would turn it again; one only the XMP states is not applied), and flattened
+/// onto white where it is transparent.
+fn plain_image_srgb(bytes: &[u8], max_edge: usize) -> Option<lightcraft_raster::Rgba8> {
+    let edge = u32::try_from(max_edge).unwrap_or(u32::MAX);
+    if let Ok(Some((image, orientation))) = lightcraft_codecs::decode_jpeg_srgb8_fit(bytes, edge, edge) {
+        return Some(image.oriented(Orientation::from_exif(orientation)));
+    }
+    let mut d = lightcraft_codecs::decode(bytes, fit_box(max_edge)).ok()?;
+    if let Some(alpha) = d.alpha.take() {
+        for (p, a) in d.image.data.iter_mut().zip(&alpha.data) {
+            let a = a.clamp(0.0, 1.0);
+            *p = p.map(|c| c * a + (1.0 - a));
+        }
+    }
+    if d.image.width.max(d.image.height) > max_edge {
+        d.image = fit(&d.image, max_edge, max_edge, Filter::Box);
+    }
+    Some(d.to_srgb8().oriented(Orientation::from_exif(d.orientation)))
+}
+
 /// The filesystem hook for a picture file that needs no developing (a JPEG, a PNG, a TIFF: anything but a raw), for the
 /// face scan: the file as it is, upright, 8-bit sRGB, no larger than `max_edge` and never enlarged (a render enlarges
 /// a small picture to the size asked for, which adds nothing to find a face by). It skips the develop pipeline, which
@@ -129,7 +150,7 @@ pub fn fs_plain_loader() -> crate::media::PreviewLoader {
         if lightcraft_raw::probe(&bytes).is_some() {
             return None;
         }
-        quick_image_srgb(&bytes, &bytes, false, max_edge)
+        plain_image_srgb(&bytes, max_edge)
     })
 }
 
