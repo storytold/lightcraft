@@ -1270,8 +1270,9 @@ impl Session {
 struct SmartJob {
     /// The photos a verified build of this job's proxy teaches ([`smart_whites_by_path`]).
     whites: Arc<[SmartWhiteTarget]>,
-    /// Only the opening refresh checks for online-only originals. An explicit build may fetch them.
-    refresh_check: Option<fn(&Path) -> bool>,
+    refresh_only: bool,
+    /// Whether an original is online only: a refresh leaves it alone, since reading it downloads it.
+    online_only: fn(&Path) -> bool,
     id: lightcraft_catalog::PhotoId,
     path: crate::smart::PreviewPath,
     source: Option<crate::media::SourceRef>,
@@ -1541,6 +1542,10 @@ const ORIGINAL_DIFFERS: &str = "the original changed on disk; use Reload from Di
 #[cfg(not(target_arch = "wasm32"))]
 const ORIGINAL_UNAVAILABLE: &str = "original unavailable; reconnect it and use Build Smart Previews";
 
+/// What a refresh nobody asked for says of an original that is only in the cloud.
+#[cfg(not(target_arch = "wasm32"))]
+const ORIGINAL_ONLINE_ONLY: &str = "the original is online only";
+
 /// Decode a job's source. With `hash` (a reading is to be learned from it), the original must still hold that content.
 #[cfg(not(target_arch = "wasm32"))]
 fn load_original(source: crate::media::SourceRef, hash: Option<&str>) -> std::result::Result<crate::media::DecodedSource, String> {
@@ -1574,8 +1579,8 @@ struct SmartCounts {
     /// Of those, proxies written by an older camera-look fit (or, for raws, raw decode) that were rebuilt from their
     /// online originals.
     refreshed: usize,
-    /// Of those kept as they were: out of date, but the original can't be read now (offline), so
-    /// the stored look stays and the next run with the original online rebuilds them.
+    /// Of those kept as they were: out of date, but the original can't be read now (offline), or a refresh would
+    /// download it (online only), so the stored look stays and the next build with the original there rebuilds them.
     stale_kept: usize,
     /// Of those kept as they were: written by a newer build (a look, encode or raw decode version above this build's).
     newer_kept: usize,
@@ -1891,8 +1896,8 @@ fn build_smart_once(
     state: Option<(&PreviewBuild, &TaskGuard)>,
     n: &mut SmartCounts,
 ) -> std::result::Result<SmartLook, String> {
-    let SmartJob { path, source, ages, availability, refresh_check, whites, .. } = job;
-    let (ages, refresh_only) = (*ages, refresh_check.is_some());
+    let SmartJob { path, source, ages, availability, refresh_only, online_only, whites, .. } = job;
+    let (ages, refresh_only) = (*ages, *refresh_only);
     let hash = whites.first().map(|target| target.hash.as_str());
     // A retired folder gets nothing: do not decode an original only to throw the result away at the lock.
     folder.check()?;
@@ -1918,16 +1923,10 @@ fn build_smart_once(
     let mut mismatch = false;
     let mut differs = false;
     let prepared = (!newer_target && (!valid || stale)).then(|| {
-        // Even verifying the hash opens the original, which can recall a placeholder.
-        let original = source
-            .clone()
-            .and_then(original_only)
-            .filter(|s| match s {
-                crate::media::SourceRef::File { path, .. } => !refresh_check.is_some_and(|check| check(Path::new(path))),
-                _ => true,
-            })
-            .ok_or_else(|| ORIGINAL_UNAVAILABLE.to_string())
-            .and_then(|s| load_original(s, hash));
+        let original = source.clone().and_then(original_only).ok_or_else(|| ORIGINAL_UNAVAILABLE.to_string()).and_then(|s| match &s {
+            crate::media::SourceRef::File { path, .. } if refresh_only && online_only(Path::new(path)) => Err(ORIGINAL_ONLINE_ONLY.into()),
+            _ => load_original(s, hash),
+        });
         unavailable = original.is_err();
         differs = original.as_ref().is_err_and(|e| e == ORIGINAL_DIFFERS);
         original.and_then(|src| {
@@ -2031,7 +2030,8 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
         let source = (!discard).then(|| s.media.origin_ref_of(&ph, crate::media::SourceLevel::Preview.max_edge()));
         jobs.push(SmartJob {
             whites: whites.get(path.write_path()).cloned().unwrap_or_default(),
-            refresh_check: None,
+            refresh_only: false,
+            online_only: s.media.online_only,
             id,
             path,
             source,
@@ -2121,7 +2121,8 @@ fn pending_discard_retains_the_proxy_an_unselected_photo_regains_on_undo() {
 /// Refresh existing proxies for the Compact encoding, preview-fitted look, and raw-source versions.
 /// Every file photo can need an encoding refresh. Vendor raws and DNGs can need a look refresh,
 /// and photos developed from sensor data can need a raw-source refresh. A worker checks the
-/// versions and reads available originals. Offline originals keep their existing proxies.
+/// versions and reads available originals. Photos with an offline or online-only original keep their existing proxies
+/// (reading an online-only one would download it).
 /// The folder is never created and no missing proxy is built.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::thread::JoinHandle<()>> {
@@ -2138,7 +2139,8 @@ pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::threa
             let path = crate::smart::PreviewPath::new(&dir, p);
             SmartJob {
                 whites: whites.get(path.write_path()).cloned().unwrap_or_default(),
-                refresh_check: Some(s.media.online_only),
+                refresh_only: true,
+                online_only: s.media.online_only,
                 id: p.id,
                 path,
                 source: Some(s.media.origin_ref_of(p, max_edge)),
@@ -2177,7 +2179,7 @@ fn refresh_stale(dir: &Path, jobs: Vec<SmartJob>, folder: &FolderEpoch) {
                 return;
             }
             Ok(n) => log::info!(
-                "smart previews: {} refreshed to the current camera look and raw decode, {} kept (original offline)",
+                "smart previews: {} refreshed to the current camera look and raw decode, {} kept (original offline or online only)",
                 n.refreshed,
                 n.stale_kept
             ),
@@ -2595,7 +2597,8 @@ mod smart_provenance_tests {
     fn job(dir: &Path, photo: &Photo, source: SourceRef, ages: Ages) -> SmartJob {
         SmartJob {
             whites: Default::default(),
-            refresh_check: None,
+            refresh_only: false,
+            online_only: |_| false,
             id: photo.id,
             path: PreviewPath::new(dir, photo),
             source: Some(source),
@@ -2701,7 +2704,7 @@ mod smart_provenance_tests {
         let photo = rendered_photo(&dir, 1, "original.jpg");
         let source = crate::media::DecodedSource::new(Arc::new(lightcraft_raster::Rgb32f::new(32, 24)), None);
         let mut queued = job(&dir, &photo, SourceRef::Loaded(Box::new(source)), Ages::of(&photo));
-        queued.refresh_check = Some(crate::cloud_files::path_is_placeholder);
+        queued.refresh_only = true;
         let path = queued.path.write_path().to_owned();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"incomplete").unwrap();
