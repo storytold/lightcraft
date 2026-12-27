@@ -261,7 +261,8 @@ filter, a search, Picks or a smart album shows it no more), `engine.execute` mak
 before it at the end, or none when the view is empty. This holds for every command, whether or not the call names its
 photos (`photo.rate`, `photo.setMeta`, `faces.setName`, ...). A held view (View > Hold View Until Refreshed) still shows
 the photo, so nothing moves. Nothing moves in Compare and Survey either, which keep showing the photo. A slider drag that
-takes the photo out of the view moves on when the drag ends.
+takes the photo out of the view moves on when the drag ends, to the photo that follows it in the sort order then in use.
+`library.select` always leaves the photo it names active, also when it ends such a drag.
 
 ### When the library can't be saved
 

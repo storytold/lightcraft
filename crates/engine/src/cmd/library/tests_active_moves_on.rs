@@ -225,6 +225,55 @@ fn a_filter_chosen_during_a_drag_leaves_its_photo_active_until_an_edit_takes_it_
 }
 
 #[test]
+fn a_sort_chosen_during_a_drag_decides_which_photo_is_next() {
+    // turned round while the photo is still in the view, and after the drag took it out: 3 follows 4 either way
+    for edit_first in [false, true] {
+        let mut s = tagged();
+        s.execute("library.filter", &json!({"edited": false})).unwrap();
+        open(&mut s, 4);
+        s.begin_interaction("Exposure").unwrap();
+        let edit = |s: &mut Session| s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.4})).unwrap();
+        if edit_first {
+            edit(&mut s);
+        }
+        s.execute("library.sort", &json!({"key": "fileName", "ascending": false})).unwrap();
+        if !edit_first {
+            edit(&mut s);
+        }
+        assert_eq!(s.selection, Selection::single(PhotoId(4)), "a drag in progress keeps its photo");
+        s.end_interaction().unwrap();
+        assert_eq!(s.selection, Selection::single(PhotoId(3)), "edited first: {edit_first}");
+    }
+}
+
+#[test]
+fn a_direct_edit_takes_the_photo_out_of_a_filter_chosen_during_the_drag_and_moves_on() {
+    let mut s = tagged();
+    open(&mut s, 4);
+    s.begin_interaction("Exposure").unwrap();
+    s.execute("library.filter", &json!({"edited": false})).unwrap();
+    let mut d = (*s.develop_of(PhotoId(4)).unwrap()).clone();
+    d.light.exposure = 0.4;
+    s.set_develop(PhotoId(4), d, "Exposure").unwrap();
+    assert!(!s.visible_cloned().contains(&PhotoId(4)));
+    s.end_interaction().unwrap();
+    assert_eq!(s.selection, Selection::single(PhotoId(5)));
+}
+
+#[test]
+fn selecting_the_photo_a_drag_took_out_of_the_view_keeps_it() {
+    let mut s = tagged();
+    s.execute("library.filter", &json!({"edited": false})).unwrap();
+    open(&mut s, 4);
+    s.begin_interaction("Exposure").unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.4})).unwrap();
+    open(&mut s, 4);
+    assert!(s.interaction.is_none(), "selecting ends the drag");
+    assert!(!s.visible_cloned().contains(&PhotoId(4)));
+    assert_eq!(s.selection, Selection::single(PhotoId(4)), "the photo the call named");
+}
+
+#[test]
 fn a_selection_hands_on_to_the_nearest_survivor_after_the_photo_or_else_before_it() {
     let mut s = tagged();
     s.execute("library.filter", &json!({"person": "Ann"})).unwrap();

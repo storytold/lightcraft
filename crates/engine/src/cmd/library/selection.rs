@@ -236,7 +236,8 @@ pub(crate) fn watch_active(s: &mut Session) -> Option<ViewBefore> {
 /// search, Picks or a smart album shows it no more) goes on from its place, as after a delete: the photo after it is
 /// active, or the one before it at the end, or nothing for an empty view. A held view still shows the photo, so nothing
 /// moves. Nothing moves either when the command changed no photo, moved the selection itself, or left a slider drag open,
-/// or while Compare or Survey shows the photo ([`Session::keeps_active`]).
+/// or while Compare or Survey shows the photo ([`Session::keeps_active`]). `library.select` doesn't ask this rule: the
+/// photo it names stays, whatever the view shows.
 /// Returns whether the selection moved. Idempotent: the photo it moved to is in the view.
 pub(crate) fn move_on_if_left(s: &mut Session, before: Option<ViewBefore>) -> bool {
     let Some((active, view, revision)) = before else { return false };

@@ -285,11 +285,13 @@ pub struct Interaction {
     /// `requested_wb` is an Auto that no preview worked out (its reads failed, or none was made) while the preview
     /// shows another white balance: the end works it out on the final positive, whether or not the conversion changed.
     pub auto_unresolved: bool,
-    /// The view and catalog revision when the drag began, or when the view was last asked something else (see
-    /// [`Session::drag_view`]): what [`cmd::library::move_on_if_left`] needs when it ends.
+    /// The view and catalog revision when the drag began, or when the view was last asked something else, in the order
+    /// it is sorted in now (see [`Session::drag_view`]): what [`cmd::library::move_on_if_left`] needs when it ends.
     pub(crate) view: cmd::library::ViewBefore,
     /// What `view` was asked for ([`Session::view_asked`]).
     view_asked: String,
+    /// The order `view` is in.
+    view_sort: Sort,
 }
 
 /// Whether `op` sets photo `id`'s develop settings, itself or inside a batch.
@@ -1011,8 +1013,11 @@ impl Session {
         }
         if self.depth == 0 {
             // whatever the command returned: its change is in the catalog (a failed save keeps it), so the view
-            // it took the open photo out of is gone and the selection goes on from there
-            cmd::library::move_on_if_left(self, watch);
+            // it took the open photo out of is gone and the selection goes on from there. Except when the command chose
+            // the photo: it stays, also when it is the one a drag that the command ended had taken out of the view
+            if id != "library.select" || r.is_err() {
+                cmd::library::move_on_if_left(self, watch);
+            }
             self.note_left(was_active);
         }
         if r.is_ok()
@@ -1781,6 +1786,9 @@ impl Session {
         let settings = Arc::new(self.fit_constrained_crop(id, requested.clone()));
         let crop_edited = self.develop_of(id).is_some_and(|d| d.crop.geometry != requested.crop.geometry);
         if self.interaction.as_ref().is_some_and(|i| i.photo == id) {
+            // a filter chosen since the last look at the view: looked at before this preview can take the photo out of
+            // it, so the end of the drag knows its place there (an edit through `execute` has done so already)
+            self.drag_view();
             // a preview shows the Auto white balance of the positive it draws (about 2 ms on a thumbnail, so on every step);
             // it is compared with the preview shown now, whose stored white balance is the one `settings` carries
             let shown_now = self.develop_of(id).unwrap_or_default();
@@ -2236,19 +2244,38 @@ impl Session {
 
     /// The view the selection moves on from when the open drag ends: the one the drag began in. After another filter or
     /// source was chosen during the drag it is the view as it is now, so a photo which that choice left out stays active,
-    /// as it does without a drag, and a photo that a later edit takes out moves on in the new view.
+    /// as it does without a drag, and a photo that a later edit takes out moves on in the new view. Another sort puts the
+    /// same photos in its order, a photo the drag already took out of the view among them: its neighbours are the ones
+    /// now on screen.
     pub(crate) fn drag_view(&mut self) -> Option<cmd::library::ViewBefore> {
         let asked = self.view_asked();
+        let sort = self.sort;
         let i = self.interaction.as_ref()?;
-        if i.view_asked == asked {
+        let view = if i.view_asked != asked {
+            let photo = i.photo;
+            (photo, self.visible_shared().1, self.catalog.revision)
+        } else if i.view_sort != sort {
+            let (photo, ids, revision) = i.view.clone();
+            (photo, self.in_view_order(&ids), revision)
+        } else {
             return Some(i.view.clone());
-        }
-        let photo = i.photo;
-        let view = (photo, self.visible_shared().1, self.catalog.revision);
+        };
         if let Some(i) = self.interaction.as_mut() {
-            (i.view, i.view_asked) = (view.clone(), asked);
+            (i.view, i.view_asked, i.view_sort) = (view.clone(), asked, sort);
         }
         Some(view)
+    }
+
+    /// `ids` in the order the view shows them now (as `visible_unnarrowed` puts them).
+    fn in_view_order(&self, ids: &[PhotoId]) -> Arc<[PhotoId]> {
+        // (Recently Added has an order of its own, whatever the sort)
+        if self.source == LibrarySource::RecentlyAdded {
+            return ids.into();
+        }
+        let mut photos: Vec<_> = ids.iter().filter_map(|id| self.catalog.photo(*id)).collect();
+        photos.sort_by(|a, b| self.sort.order(a, b));
+        let sorted: Vec<PhotoId> = photos.iter().map(|p| p.id).collect();
+        if self.source == LibrarySource::RecentlyDeleted { sorted.into() } else { self.catalog.arrange_stacks(&sorted).into() }
     }
 
     pub fn begin_interaction(&mut self, label: &str) -> Result<()> {
@@ -2288,6 +2315,7 @@ impl Session {
             superseded: None,
             view,
             view_asked: self.view_asked(),
+            view_sort: self.sort,
         });
         Ok(())
     }
