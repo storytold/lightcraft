@@ -1399,7 +1399,8 @@ impl Session {
     fn view_identity(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        format!("{:?}|{:?}|{:?}|{:?}|{:?}|{:?}", self.source, self.filter, self.sort, self.browse, self.library_folder, self.narrow).hash(&mut h);
+        format!("{:?}|{:?}|{:?}|{:?}|{:?}|{:?}", self.source, self.filter, self.chosen_sort(), self.browse, self.library_folder, self.narrow)
+            .hash(&mut h);
         h.finish()
     }
 

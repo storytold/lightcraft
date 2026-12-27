@@ -321,7 +321,8 @@ fn browse_order_until(files: &mut [String], sort: &lightcraft_catalog::Sort, can
             !cancel.load(Relaxed)
         }
         SortKey::FileSize => by_key(files, &|f| std::fs::metadata(f).ok().map(|m| m.len())),
-        SortKey::Random => !cancel.load(Relaxed),
+        // nothing on disk has been deleted from the library
+        SortKey::Random | SortKey::DeleteDate => !cancel.load(Relaxed),
     }
 }
 
