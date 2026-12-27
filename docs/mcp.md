@@ -408,8 +408,8 @@ Exporting such a photo renders the camera's JPEG, with its picture style and whi
 refuses an export that includes one: nothing is written, and the error names the photos (the first five, and how many
 more). Pass `allowPreviewOnly: true` to export them from the preview, after asking the user. It holds for that one call:
 no preset, nor Export with Previous, keeps it. `format: "original"` copies the raw file and needs no permission;
-`format: "dng"` never uses the preview: such a photo fails on its own, and the others of the batch are written. The
-command line takes it as `lightcraft-cli render … --opt allowPreviewOnly=true`. If the original may be readable by now,
+`format: "dng"` never uses the preview: such a photo fails on its own if its raw data still can't be decoded, and the
+others of the batch are written. The command line takes it as `lightcraft-cli render … --opt allowPreviewOnly=true`. If the original may be readable by now,
 reload it first (`photo.reload`).
 
 When a sample file could help a later version decode such a raw (a variant the decoder doesn't
