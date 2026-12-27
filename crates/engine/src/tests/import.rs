@@ -5037,6 +5037,42 @@ fn refresh_online_previews(case: &mut SmartLookCase, old_bytes: &[u8], png_bytes
     assert_eq!(crate::smart::decode(&std::fs::read(&case.file).unwrap()).unwrap().1, None, "this fit gives no curve: none is kept");
 }
 
+/// Issue #7148: the refresh when a library opens leaves an original that is only in the cloud alone, since reading it
+/// downloads it. Build Smart Previews, which the user asks for, reads it.
+#[test]
+fn the_opening_refresh_does_not_read_an_online_only_original() {
+    use std::sync::atomic::Ordering;
+    let mut case = SmartLookCase::new("ARW");
+    case.session.execute("library.smartPreviews", &json!({})).unwrap();
+    // (a damaged preview is rebuilt by the refresh too, when its original is here)
+    for damaged in [false, true] {
+        if damaged {
+            std::fs::write(&case.file, b"cut short").unwrap();
+        } else {
+            edit_smart_header(&case.file, |h| h["look_version"] = json!(0));
+        }
+        std::fs::write(case.dir.join("look-version"), b"0\n").unwrap();
+        let kept = std::fs::read(&case.file).unwrap();
+        for online_only in [true, false] {
+            case.session.media.online_only = if online_only { |p| p.ends_with("a.dng") } else { |_| false };
+            case.session.media.forget(case.id);
+            case.calls.store(0, Ordering::SeqCst);
+            std::fs::write(case.dir.join("look-version"), b"0\n").unwrap();
+            crate::cmd::previews::refresh_stale_smart_previews(&mut case.session).unwrap().join().unwrap();
+            assert_eq!(case.calls.load(Ordering::SeqCst), usize::from(!online_only), "damaged: {damaged}");
+            assert_eq!(std::fs::read(&case.file).unwrap() == kept, online_only, "damaged: {damaged}");
+        }
+    }
+    edit_smart_header(&case.file, |h| h["look_version"] = json!(0));
+    case.session.media.online_only = |_| true;
+    case.session.media.forget(case.id);
+    case.calls.store(0, Ordering::SeqCst);
+    let r = case.session.execute("library.smartPreviews", &json!({})).unwrap();
+    assert_eq!((r["refreshed"].as_u64(), case.calls.load(Ordering::SeqCst)), (Some(1), 1), "{r}");
+    let _ = std::fs::remove_dir_all(&case.src);
+    let _ = std::fs::remove_dir_all(&case.lib);
+}
+
 /// Issue #1534 (review): a proxy's encoding version is migrated independently of the per-file
 /// camera look. A DNG keeps an absolute white balance, so it never takes that look; at head its
 /// existing proxy was kept at an older encoding even with its original online, so the decoder
