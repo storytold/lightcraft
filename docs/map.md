@@ -12,7 +12,9 @@ valid GPS position as pins. A position that is out of range or not a number coun
 - **Pins and clusters.** Pins closer than about 60 points merge into a cluster with their count. The
   groups are cells anchored to the world, not the screen, and each zoom's cells nest in the one above, so
   panning never regroups the pins and zooming in only splits clusters. Positions are projected once per
-  change of the photo list; clustering then costs one hash lookup per photo in view (see Performance).
+  change of the photo list; clustering then costs one hash lookup per photo in view (see Performance), and
+  only when the view, the listed photos that have a position (which they are, their order or where they are)
+  or whether the pins are shown (Hide Pins, the Untagged filter) changed: a still map reuses its last grouping.
 - **Selection.** Selected photos' pins are yellow. A cluster holding selected photos is yellow and carries a
   small blue bubble with how many of its photos are selected. A click on a pin selects its photo; a click on
   a cluster selects all its photos, the first one active. The filmstrip shows them selected and scrolls to
@@ -95,7 +97,7 @@ As in Lightroom Classic's Map module:
 `map.state` reports the view (`lat`, `lon`, `zoom`, `maxZoom`, `source`, `offline`, `attribution`), the map
 canvas, whether the filmstrip is drawn, every pin or cluster drawn in the last frame (`pins`: `ids`, `count`,
 `selected`, screen `x` / `y`, `lat` / `lon`; at most 500 listed, `clusterCount` counts them all),
-`clusterMs`, `withGps` / `withoutGps`, `lockMarkers`, `movingPin` (`{id, x, y}` while a pin is dragged),
+`clusterMs` (near 0 on a frame that reused the last grouping), `withGps` / `withoutGps`, `lockMarkers`, `movingPin` (`{id, x, y}` while a pin is dragged),
 `hovered` (the hovered pin's photos), `hoverCard` (`{ids, index}`: the card shown) and `hoverPhoto` (the photo on it), `stripHover` (`{id, x, y}`: the photo hovered in the filmstrip and its pin) and `drop` (`{count, x, y, lat, lon}` while photos are carried over the
 map). Widgets: `map:canvas`, `map:pin:<first photo id>`, `map:fit`, `map:lockMarkers`, `map:withoutGps`,
 `map:hoverThumb`, `icon:map:hoverThumb:<prev|next>`, `map:pinMenu:<addGps|pasteCoordinates|copyCoordinates|createAlbum|removeGps>`, `map:attribution`.
