@@ -991,7 +991,7 @@ pub(crate) fn request_thumb_unless(
     {
         return None;
     }
-    let Some(job) = app.session.thumb_job(id, size) else { return None };
+    let job = app.session.thumb_job(id, size)?;
     #[cfg(test)]
     {
         app.renderer.thumb_jobs_built += 1;

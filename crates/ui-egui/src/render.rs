@@ -2918,6 +2918,21 @@ impl Renderer {
         self.failed.insert(slot, (key, e, self.catalog_rev, photo));
     }
 
+    /// How the look-ahead's attempt in `slot` went, if `r` was one and the slot's own request (`current`);
+    /// an online-only answer gone stale is asked for again, see [`ahead::Attempts::finished`].
+    fn note_ahead_outcome(&mut self, slot: Slot, r: &RenderResult, deferred: bool, current: bool) {
+        if !current {
+            return;
+        }
+        let outcome = match &r.rendered {
+            Ok(_) => Some(ahead::Outcome::Done),
+            Err(e) if e == lightcraft_engine::media::ONLINE_ONLY && self.online_only_is_stale(r.photo, r.request_id) => None,
+            Err(_) if deferred => Some(ahead::Outcome::Unreadable),
+            Err(_) => Some(ahead::Outcome::Failed),
+        };
+        self.ahead.finished(slot, r.request_id, outcome);
+    }
+
     /// Turn finished jobs into textures. Returns true if anything changed.
     fn collect(&mut self, ctx: &egui::Context, session: &mut Session, inline_ms: f64) -> bool {
         let finished = self.take_finished(inline_ms);
@@ -2967,16 +2982,7 @@ impl Renderer {
             };
             // (a look-ahead thumbnail asked for without the render to fall back to)
             let deferred = self.take_deferred_fallback(slot, r.request_id);
-            if ours {
-                // how the look-ahead's attempt went, if this was one (an online-only answer gone stale is asked again)
-                let outcome = match &r.rendered {
-                    Ok(_) => Some(ahead::Outcome::Done),
-                    Err(e) if e == lightcraft_engine::media::ONLINE_ONLY && self.online_only_is_stale(r.photo, r.request_id) => None,
-                    Err(_) if deferred => Some(ahead::Outcome::Unreadable),
-                    Err(_) => Some(ahead::Outcome::Failed),
-                };
-                self.ahead.finished(slot, r.request_id, outcome);
-            }
+            self.note_ahead_outcome(slot, &r, deferred, ours);
             if slot.is_view() {
                 self.shown_ids.insert(slot, r.request_id);
             }
