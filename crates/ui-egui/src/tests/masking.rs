@@ -2149,6 +2149,12 @@ fn answered_again(h: &mut Headless, rx: &std::sync::mpsc::Receiver<serde_json::V
     false
 }
 
+/// How many editor lookups (#4609) are running: each shows as an `editorLookup` activity row
+/// from the moment it starts until its result is taken.
+fn lookups_running(h: &Headless) -> usize {
+    h.app.session.activity.list().iter().filter(|row| row.kind == "editorLookup").count()
+}
+
 /// Edit In and Open Original whose editor lookup is slow (#4609: in the Flatpak it asks the
 /// computer outside the sandbox, on a disk that may hang): the lookup runs off the interface
 /// thread, which keeps answering meanwhile, and the action goes on with the editor it found, on the
@@ -2201,9 +2207,7 @@ fn a_slow_editor_lookup_keeps_the_window_answering() {
     let frames = h.frames();
     // the window goes on drawing and answering: another request is answered, and changes the selection
     exec(&mut h, "library.select", json!({"ids": [demos[1].0]}));
-    for _ in 0..3 {
-        h.step();
-    }
+    assert!(h.step_until(T, |h| lookups_running(h) == 1), "the editor is being looked for");
     assert!(h.frames() > frames, "frames ran while the editor was looked for");
     assert_eq!(h.app.session.selected(), vec![lightcraft_catalog::PhotoId(demos[1].0)], "the request was answered meanwhile");
     assert!(rx.try_recv().is_err(), "not answered before the editor is found");
@@ -2224,9 +2228,7 @@ fn a_slow_editor_lookup_keeps_the_window_answering() {
     h.app.ui.toast = None;
     let r = h.app.run("photo.openOriginalInExternal", json!({"ids": [original.0]})).unwrap();
     assert_eq!(r["pending"], true, "{r}");
-    for _ in 0..3 {
-        h.step();
-    }
+    assert!(h.step_until(T, |h| lookups_running(h) == 1), "the editor is being looked for");
     assert!(opened.lock().unwrap().is_empty() && h.app.ui.toast.is_none(), "nothing told before the editor is found");
     release_tx.send(()).unwrap();
     assert!(h.step_until(T, |h| h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("opened in the other editor"))));
@@ -2251,9 +2253,7 @@ fn a_slow_editor_lookup_keeps_the_window_answering() {
     let rx =
         h.send("engine.execute", json!({"command": "photo.editInExternal", "params": {"ids": [demos[0].0], "dir": dir.to_string_lossy()}})).unwrap();
     let rx2 = h.send("engine.execute", json!({"command": "photo.openOriginalInExternal", "params": {"ids": [original.0]}})).unwrap();
-    for _ in 0..3 {
-        h.step();
-    }
+    assert!(h.step_until(T, |h| lookups_running(h) == 2), "both look for the editor");
     let stores = lightcraft_engine::library::LibraryStores {
         dir: "other".into(),
         catalog: Box::new(lightcraft_catalog::MemStore::new()),
@@ -2353,9 +2353,7 @@ fn an_editor_lookup_edits_only_the_photos_still_there() {
     opened.lock().unwrap().clear();
     exec(&mut h, "library.select", json!({"ids": [demos[2].0]}));
     let rx = h.send("engine.execute", params.clone()).unwrap();
-    for _ in 0..3 {
-        h.step();
-    }
+    assert!(h.step_until(T, |h| lookups_running(h) == 1), "the editor is being looked for");
     exec(&mut h, "photo.deletePermanently", json!({"ids": [demos[2].0]}));
     assert!(h.app.session.active().is_some(), "the removal selected another photo, which is not what was asked for");
     let n = h.app.session.catalog.len();
@@ -2395,9 +2393,7 @@ fn open_original_while_imports_are_undone(
         exec(h, "library.select", json!({"ids": [a.0.0, b.0.0]}));
         let given = if named { json!({"ids": [a.0.0, b.0.0]}) } else { json!({}) };
         let rx = h.send("engine.execute", json!({"command": "photo.openOriginalInExternal", "params": given})).unwrap();
-        for _ in 0..3 {
-            h.step();
-        }
+        assert!(h.step_until(T, |h| lookups_running(h) == 1), "the editor is being looked for");
         // (b was imported last)
         exec(h, "edit.undo", json!({}));
         assert!(h.app.session.catalog.photo(b.0).is_none(), "the undo took b out");
@@ -2415,9 +2411,7 @@ fn open_original_while_imports_are_undone(
         assert!(h.app.session.catalog.photo(b.0).is_some(), "the redo brought b back");
     }
     let rx = h.send("engine.execute", json!({"command": "photo.openOriginalInExternal", "params": {"ids": [b.0.0]}})).unwrap();
-    for _ in 0..3 {
-        h.step();
-    }
+    assert!(h.step_until(T, |h| lookups_running(h) == 1), "the editor is being looked for");
     exec(h, "edit.undo", json!({}));
     let gone = h.app.run("photo.openOriginalInExternal", json!({"ids": [b.0.0]})).unwrap_err();
     assert!(gone.contains("no such photo"), "{gone}");
@@ -2428,9 +2422,7 @@ fn open_original_while_imports_are_undone(
     assert_eq!(r["error"].as_str(), Some(gone.as_str()), "refused as a photo named that isn't there: {r}");
     exec(h, "library.select", json!({"ids": [a.0.0]}));
     let rx = h.send("engine.execute", json!({"command": "photo.openOriginalInExternal", "params": {}})).unwrap();
-    for _ in 0..3 {
-        h.step();
-    }
+    assert!(h.step_until(T, |h| lookups_running(h) == 1), "the editor is being looked for");
     exec(h, "edit.undo", json!({}));
     assert!(h.app.session.catalog.photo(a.0).is_none(), "the undo took a out");
     release_tx.send(()).unwrap();
@@ -3034,6 +3026,110 @@ fn open_original_refuses_anything_that_is_not_a_photo_file() {
     assert_eq!(handed.len(), 1);
     assert_eq!(handed[0].len(), 1, "{handed:?}");
     assert!(std::path::Path::new(&handed[0][0]).is_absolute() && handed[0][0].ends_with("DSC_0001.NEF"), "{handed:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+    h.settle(SETTLE);
+}
+
+/// Open Original refuses a call with nothing to open on its photos before it looks at the editor,
+/// as it always did: no photo, too many, only a demo photo, only a missing file, only an id the
+/// library doesn't have are refused with that reason whatever the editor is (none to check, one
+/// that isn't installed, a foreign `app`), and in the Flatpak (#4609) no host lookup starts and
+/// the caller is answered at once, not told `pending`.
+#[test]
+fn open_original_refuses_on_the_photos_before_the_editor() {
+    use lightcraft_catalog::{Op, Photo, Source};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Clone, Copy, Debug)]
+    enum Editor {
+        /// No editor check (the browser build): the editor is never looked at.
+        Unchecked,
+        NotInstalled,
+        /// `app` names a program other than the one set in Settings.
+        ForeignApp,
+        /// The Flatpak: the editor is looked for on the host, slowly.
+        HostLookup,
+    }
+    const NOT_INSTALLED: &str = "PROBE editor isn't installed";
+    let dir = std::env::temp_dir().join(format!("lc-ui-refuse-order-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let opened: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let (mode, lookups) = (std::sync::Arc::new(AtomicUsize::new(0)), std::sync::Arc::new(AtomicUsize::new(0)));
+    let (o, m, l) = (opened.clone(), mode.clone(), lookups.clone());
+    let services = Services {
+        png: None,
+        check_editor: Some(Box::new(move |_: &str| match m.load(Ordering::SeqCst) {
+            1 => Err(NOT_INSTALLED.to_string()),
+            2 => {
+                let (o, l) = (o.clone(), l.clone());
+                Ok(crate::EditorCheck::Lookup(Box::new(move || {
+                    l.fetch_add(1, Ordering::SeqCst);
+                    Ok(Some(Box::new(RecordingEditor(o)) as Box<dyn crate::FoundEditor>))
+                })))
+            }
+            _ => Ok(crate::EditorCheck::Found(Some(Box::new(RecordingEditor(o.clone()))))),
+        })),
+        ..Default::default()
+    };
+    let mut session = lightcraft_engine::Session::with_demo().with_fs();
+    let demo = session.catalog.photos().next().expect("a demo photo").id.0;
+    let missing = session.catalog.alloc_photo_id();
+    let gone = dir.join("DSC_0404.NEF").to_string_lossy().into_owned();
+    let p = Photo::new(missing, Source::File { path: gone }, "DSC_0404.NEF", "NEF", 60, 40, "2026-01-01T10:00:00");
+    session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let app = LightcraftApp::new(session, services);
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.app.ui.settings.external_editor = "/opt/studio/retoucher".into();
+    let too_many: Vec<u64> = (0..51).map(|i| 900_000 + i).collect();
+    // (selection, params, what the refusal says): selected `Some(ids)` before the call
+    let rows: [(&str, Option<Vec<u64>>, serde_json::Value, &str); 7] = [
+        ("no photo", Some(vec![]), json!({}), "no photo selected"),
+        ("too many", None, json!({"ids": too_many}), "open at most"),
+        ("demo, named", None, json!({"ids": [demo]}), "nothing to open: a demo photo"),
+        ("demo, active", Some(vec![demo]), json!({}), "nothing to open: a demo photo"),
+        ("missing file, named", None, json!({"ids": [missing.0]}), "nothing to open: "),
+        ("missing file, active", Some(vec![missing.0]), json!({}), "nothing to open: "),
+        ("unknown id", None, json!({"ids": [987_654]}), "nothing to open: no such photo"),
+    ];
+    for (row, selected, params, says) in rows {
+        let mut first: Option<String> = None;
+        for editor in [Editor::Unchecked, Editor::NotInstalled, Editor::ForeignApp, Editor::HostLookup] {
+            let case = format!("{row} x {editor:?}");
+            match &selected {
+                Some(ids) if ids.is_empty() => h.app.session.selection = Default::default(),
+                Some(ids) => {
+                    exec(&mut h, "library.select", json!({"ids": ids}));
+                }
+                None => {}
+            }
+            let kept = if matches!(editor, Editor::Unchecked) { h.app.services.check_editor.take() } else { None };
+            mode.store(
+                match editor {
+                    Editor::NotInstalled => 1,
+                    Editor::HostLookup => 2,
+                    _ => 0,
+                },
+                Ordering::SeqCst,
+            );
+            let mut params = params.clone();
+            if matches!(editor, Editor::ForeignApp) {
+                params["app"] = json!("/opt/other");
+            }
+            let r = h.request("engine.execute", json!({"command": "photo.openOriginalInExternal", "params": params}), T);
+            if kept.is_some() {
+                h.app.services.check_editor = kept;
+            }
+            assert_eq!(r["ok"], false, "{case}: {r}");
+            assert!(r["result"].get("pending").is_none(), "{case}: answered at once: {r}");
+            let error = r["error"].as_str().unwrap_or_default().to_string();
+            assert!(error.contains(says), "{case}: refused on the photos: {error}");
+            assert!(!error.contains("isn't installed") && !error.contains("Edit In opens only"), "{case}: the editor came first: {error}");
+            assert_eq!(*first.get_or_insert_with(|| error.clone()), error, "{case}: the same refusal as with no editor to check");
+            assert_eq!(lookups.load(Ordering::SeqCst), 0, "{case}: no host lookup started");
+            assert_eq!(lookups_running(&h), 0, "{case}: no lookup activity");
+        }
+    }
+    assert!(opened.lock().unwrap().is_empty(), "nothing opened");
     let _ = std::fs::remove_dir_all(&dir);
     h.settle(SETTLE);
 }

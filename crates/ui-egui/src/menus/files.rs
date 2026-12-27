@@ -594,20 +594,16 @@ pub(super) fn open_original_in(app: &mut LightcraftApp, ctx: &egui::Context, p: 
 
 fn open_original_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value) -> Result<Value, String> {
     let photos = pin_originals(app, p)?;
+    // the files first, then the editor: nothing to open is refused with why, whatever the editor
+    let (files, skipped) = originals(app, &photos)?;
     let editor = requested_editor(p, app.ui.settings.external_editor.clone(), &app.ui.settings)?;
     // looked for once: the files open in what this found
     match app.services.check_editor.as_ref().map(|check| check(&editor)).transpose()? {
-        None => {
-            let (files, skipped) = originals(app, &photos)?;
-            open_originals_with(app, ctx, files, skipped, editor, None)
-        }
-        Some(crate::EditorCheck::Found(found)) => {
-            let (files, skipped) = originals(app, &photos)?;
-            open_originals_with(app, ctx, files, skipped, editor, found)
-        }
+        None => open_originals_with(app, ctx, files, skipped, editor, None),
+        Some(crate::EditorCheck::Found(found)) => open_originals_with(app, ctx, files, skipped, editor, found),
         Some(crate::EditorCheck::Lookup(lookup)) => {
-            // the photos are pinned now; their files are found once the editor is (a photo renamed, moved, gone
-            // offline or removed meanwhile is taken as it is then)
+            // only the photos cross the wait: their files are found again once the editor is (a photo renamed,
+            // moved, gone offline or removed meanwhile is taken as it is then)
             let pending = json!({"app": editor});
             look_up_then(app, lookup, pending, move |app, ctx, found| {
                 let r = found.and_then(|found| {
@@ -743,8 +739,7 @@ const NO_SUCH_PHOTO: &str = "no such photo";
 
 /// The photos Open Original (`p`) acts on: those it names, else those selected now (a call that
 /// goes on once its editor is found acts on what was selected when it was asked for). Refused
-/// now, before anything is looked for, with none, too many, or none in the library; their files are
-/// worked out later ([`originals`]).
+/// with none or too many; their files are worked out by [`originals`].
 fn pin_originals(app: &LightcraftApp, p: &Value) -> Result<PinnedPhotos, String> {
     let mut ids = app.session.targets(p).map_err(|e| e.to_string())?;
     ids.dedup();
@@ -754,12 +749,7 @@ fn pin_originals(app: &LightcraftApp, p: &Value) -> Result<PinnedPhotos, String>
     if ids.len() > MAX_ORIGINALS {
         return Err(format!("{} photos selected: open at most {MAX_ORIGINALS} originals at a time", ids.len()));
     }
-    let photos = PinnedPhotos { ids, named: names_photos(p) };
-    if !photos.ids.iter().any(|id| app.session.catalog.photo(*id).is_some()) {
-        // only photos the library doesn't have (named): refused now, as when nothing is looked for
-        return Err(originals(app, &photos).err().unwrap_or_else(|| NO_PHOTO.to_string()));
-    }
-    Ok(photos)
+    Ok(PinnedPhotos { ids, named: names_photos(p) })
 }
 
 /// Photos an action was asked for ([`pin_originals`]): named by the caller, or taken from the selection.
