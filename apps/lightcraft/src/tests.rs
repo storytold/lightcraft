@@ -621,27 +621,8 @@ fn click_zoom_migration_reports_one_failure_and_retries_before_rollback() {
     assert!(writer.migration);
     app.notices.clear();
     writer.path = Some(path.clone());
-    // The settings stay readable with their legacy content, so only the write fails: Windows holds the file open
-    // without delete sharing; Unix makes the folder read-only, so the temp file can't be created in it.
-    #[cfg(windows)]
-    let blocker = {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        // (shared for reading and writing, not for deleting)
-        std::fs::OpenOptions::new().read(true).share_mode(3).open(&path).unwrap()
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let root = std::fs::write(d.join("probe"), "x").is_ok();
-        let _ = std::fs::remove_file(d.join("probe"));
-        if root {
-            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
-            std::fs::remove_dir_all(d).unwrap();
-            lightcraft_testkit::skip!(System, "running as root: a read-only folder can still be written");
-            return;
-        }
-    }
+    // The settings stay readable with their legacy content: only the write fails.
+    let fault = lightcraft_engine::catalog::safe_file::fail_writes_after(0);
     writer.finish_migration(&mut app, false);
     assert!(writer.failing);
     writer.finish_migration(&mut app, false);
@@ -649,13 +630,7 @@ fn click_zoom_migration_reports_one_failure_and_retries_before_rollback() {
     assert!(app.notices[0].text.contains("saving the app settings failed"), "{}", app.notices[0].text);
     assert!(writer.migration);
     assert_eq!(std::fs::read(&path).unwrap(), br#"{"clickZoom":"lastUsed","settings":{"libraryPath":"my-library"}}"#);
-    #[cfg(windows)]
-    drop(blocker);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    drop(fault);
     // A second instance saved a different library while our startup write was blocked.
     std::fs::write(&path, br#"{"clickZoom":"lastUsed","settings":{"libraryPath":"new-library"},"extra":42}"#).unwrap();
     app.notices.clear();
