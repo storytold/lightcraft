@@ -5899,57 +5899,218 @@ fn labels(p: &Photo) -> Vec<&str> {
     p.history.iter().map(|h| h.label.as_str()).collect()
 }
 
-/// Review of #6885: settings LightCraft saved in a photo's sidecar (`lc:settings`) are a person's edits. Read back into
-/// a new or rebuilt library, by an import or a browse in Local, they leave a History step ("Settings from XMP", over
-/// the Import step holding the import look), so a later catalog import without "update existing" keeps them and counts
-/// them. A sidecar LightCraft saved for a photo nobody edited (its import look) leaves no step, and the catalog's
-/// settings replace it. Before, the read left no step and the catalog's settings replaced the person's, unreported.
+/// Where a photo's settings came from, for [`who_made_a_photos_settings_decides_what_a_catalog_import_keeps`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Origin {
+    /// Another app's XMP sidecar (Exposure +1).
+    TheirSidecar,
+    /// Another app's sidecar, browsed in Local.
+    TheirSidecarBrowsed,
+    /// A sidecar LightCraft saved after a person set Exposure +1 (`lc:edited` True).
+    OurSidecarEdited,
+    /// A sidecar LightCraft saved over another app's (Exposure +1) for a photo nobody edited, after a rating
+    /// (`lc:edited` False): review finding 1.
+    OurSidecarNotEdited,
+    /// [`Origin::OurSidecarEdited`] as an earlier version saved it, without `lc:edited`.
+    OurSidecarUnsaid,
+    /// An earlier import of the same catalog (Exposure +1 there then).
+    Catalog,
+    /// A record an earlier version wrote: Exposure +1, an edit time and no History: review finding 2.
+    OlderRecord,
+    /// A person here, on a photo imported with no sidecar.
+    Person,
+    /// Nobody: a photo imported with no sidecar, which has its import look.
+    ImportLook,
+}
+
+/// Review of #6885 (issue #3434): who made a photo's settings is written down where they are written, and what isn't is
+/// unknown. A catalog import (Exposure -0.5, without "update existing") keeps and counts settings a person made here or
+/// that the record can't tell, and gives every other photo the catalog's. Each origin is tried with the catalog import
+/// alone into a new library (where its file step reads the file) and after the file was imported first, as an
+/// interrupted import that is run again, or a browse, leaves it.
 #[test]
-fn lightcrafts_own_sidecar_settings_read_into_a_new_library_stay_a_persons_edits() {
-    for (case, edit, local) in [("import", true, false), ("browse", true, true), ("import look only", false, false)] {
-        let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-6885-own-{}-{}", case.replace(' ', "-"), std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("Photos")).unwrap();
-        std::fs::write(dir.join("Photos/test.ARW"), b"original").unwrap();
-        let source = catalog_naming(&dir, "test.ARW", -0.5, None);
-        let path = read(&source).unwrap().photos[0].path.clone();
-        // the library that saved the sidecar: the photo as an import gave it, edited there or not
+fn who_made_a_photos_settings_decides_what_a_catalog_import_keeps() {
+    use Origin::*;
+    for (origin, kept) in [
+        (TheirSidecar, false),
+        (TheirSidecarBrowsed, false),
+        (OurSidecarEdited, true),
+        (OurSidecarNotEdited, false),
+        (OurSidecarUnsaid, true),
+        (Catalog, false),
+        (OlderRecord, true),
+        (Person, true),
+        (ImportLook, false),
+    ] {
+        for file_first in [false, true] {
+            if !file_first && matches!(origin, TheirSidecarBrowsed | Catalog | OlderRecord | Person) {
+                continue; // (these are records the library already has)
+            }
+            let case = format!("{origin:?}, file imported first {file_first}");
+            let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-6885-origin-{origin:?}-{file_first}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("Photos")).unwrap();
+            std::fs::write(dir.join("Photos/test.ARW"), b"original").unwrap();
+            let path = dir.join("Photos/test.ARW").to_string_lossy().into_owned();
+            origin_sidecar(origin, &path, &dir.join("Photos/test.xmp"), &case);
+            let mut s = arw_session();
+            let id = file_first.then(|| import_file(&mut s, &path, origin == TheirSidecarBrowsed));
+            origin_record(&mut s, origin, id, &dir, &case);
+            if let Some(id) = id {
+                let p = s.catalog.photo(id).unwrap();
+                assert!(p.develop.light.exposure > 0.0 || matches!(origin, Catalog | ImportLook), "{case}: the settings before the import");
+                if !kept {
+                    // History starts as soon as the photo is imported, at the settings it was given
+                    assert_eq!(labels(p), [lightcraft_catalog::IMPORT_STEP], "{case}");
+                    assert_eq!(*p.history[0].settings, *p.develop, "{case}");
+                }
+                assert_eq!(p.settings_by() != lightcraft_catalog::SettingsBy::NoOne, kept, "{case}: {:?}", labels(p));
+            }
+            let r = import_catalog(&mut s, &catalog_naming(&dir, "test.ARW", -0.5, None));
+            let p = s.catalog.photos().find(|p| p.file_name == "test.ARW").unwrap();
+            assert_eq!(p.develop.light.exposure > 0.0, kept, "{case}: whose settings: {} {r}", p.develop.light.exposure);
+            assert_eq!(r["preservedExistingEdits"], u64::from(kept), "{case}: counted: {r}");
+            if !kept {
+                // the catalog's settings, where History starts: going back to the Import step gives them
+                assert_eq!(labels(p), [lightcraft_catalog::IMPORT_STEP], "{case}");
+                assert_eq!(*p.history[0].settings, *p.develop, "{case}");
+            }
+            if matches!(origin, OurSidecarEdited) {
+                assert_eq!(labels(p), [lightcraft_catalog::IMPORT_STEP, crate::sidecar::SETTINGS_FROM_XMP], "{case}");
+                assert!(p.history[0].settings.light.exposure <= 0.0, "{case}: the Import step holds the import look");
+            }
+            if matches!(origin, OurSidecarUnsaid | OlderRecord) {
+                assert!(p.history.is_empty(), "{case}: still doesn't say: {:?}", labels(p));
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+}
+
+/// Writes the sidecar of `origin` beside the photo at `path` (to `xmp`), as the app that wrote it left it.
+fn origin_sidecar(origin: Origin, path: &str, xmp: &Path, case: &str) {
+    use Origin::*;
+    let their_sidecar = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="+1.00"/>
+</rdf:RDF></x:xmpmeta>"#;
+    // the sidecar, as the app that wrote it left it
+    if matches!(origin, TheirSidecar | TheirSidecarBrowsed | OurSidecarNotEdited) {
+        std::fs::write(xmp, their_sidecar).unwrap();
+    }
+    if matches!(origin, OurSidecarEdited | OurSidecarNotEdited | OurSidecarUnsaid) {
         let mut old = arw_session();
-        let first = import_file(&mut old, &path, false);
-        let mut saved = (**old.catalog.photo(first).unwrap()).clone();
-        let d = Arc::make_mut(&mut saved.develop);
-        if edit {
+        let first = import_file(&mut old, path, false);
+        if origin == OurSidecarNotEdited {
+            assert!(old.catalog.photo(first).unwrap().develop.light.exposure > 0.0, "{case}: the other app's settings");
+            old.selection = crate::Selection { ids: vec![first], active: Some(first) };
+            old.execute("photo.rate", &json!({"rating": 3})).unwrap();
+        } else {
+            let mut d = (*old.catalog.photo(first).unwrap().develop).clone();
             d.light.exposure = 1.0;
-        } else {
-            // (As Shot numbers that differ from this read's, as after a decoder update: still the import look)
-            assert_eq!(d.wb.mode, lightcraft_develop::WbMode::AsShot);
-            d.wb.temp += 200.0;
+            old.set_develop(first, d, "Exposure").unwrap();
         }
-        std::fs::write(dir.join("Photos/test.xmp"), crate::sidecar::sidecar_packet(&saved, &old.catalog)).unwrap();
-        // a new library from the same folder
-        let mut s = arw_session();
-        let id = import_file(&mut s, &path, local);
-        let p = s.catalog.photo(id).unwrap();
-        if edit {
-            assert_eq!(labels(p), [lightcraft_catalog::IMPORT_STEP, crate::sidecar::SETTINGS_FROM_XMP], "{case}");
-            assert!(p.history[0].start, "{case}: the step below holds where the photo started");
-            assert_eq!(p.history[0].settings.light.exposure, p.import_defaults().light.exposure, "{case}: the import look");
-            assert_eq!(*p.history[1].settings, *p.develop, "{case}: the settings read");
-            assert!(p.edited_here(), "{case}");
-        } else {
-            assert!(p.history.is_empty(), "{case}: no step for the import look: {:?}", labels(p));
+        old.save_sidecar(first).unwrap();
+        let text = std::fs::read_to_string(xmp).unwrap();
+        let said = crate::sidecar::parse_sidecar(&text, crate::crs::Target::RawAbsolute).unwrap().settings_edited;
+        assert_eq!(said, Some(origin != OurSidecarNotEdited), "{case}: {text}");
+        if origin == OurSidecarUnsaid {
+            let unsaid = text.replace("<lc:edited>True</lc:edited>", "");
+            assert_ne!(unsaid, text);
+            std::fs::write(xmp, unsaid).unwrap();
         }
-        let r = import_catalog(&mut s, &source);
-        let p = s.catalog.photo(id).unwrap();
-        if edit {
-            assert!(p.develop.light.exposure > 0.0, "{case}: the person's Exposure stays: {r}");
-            assert_eq!(r["preservedExistingEdits"], 1, "{case}: and is reported kept: {r}");
-        } else {
-            assert!(p.develop.light.exposure < 0.0, "{case}: the catalog's Exposure: {r}");
+    }
+}
+
+/// Gives library photo `id` (the file imported first, if it was) the settings `origin` stands for.
+fn origin_record(s: &mut crate::Session, origin: Origin, id: Option<PhotoId>, dir: &Path, case: &str) {
+    use Origin::*;
+    match (origin, id) {
+        (Catalog, _) => {
+            let r = import_catalog(s, &catalog_naming(dir, "test.ARW", 1.0, None));
             assert_eq!(r["preservedExistingEdits"], 0, "{case}: {r}");
         }
-        std::fs::remove_dir_all(dir).unwrap();
+        (OlderRecord, Some(id)) => {
+            let mut d = (*s.catalog.photo(id).unwrap().develop).clone();
+            d.light.exposure = 1.0;
+            s.catalog
+                .apply(Op::Batch {
+                    ops: vec![
+                        Op::SetDevelop { id, settings: Arc::new(d), label: "older".into(), edited: Some("before".into()) },
+                        Op::SetHistory { id, history: Vec::new() },
+                    ],
+                })
+                .unwrap();
+        }
+        (Person, Some(id)) => {
+            let mut d = (*s.catalog.photo(id).unwrap().develop).clone();
+            d.light.exposure = 1.0;
+            s.set_develop(id, d, "Exposure").unwrap();
+        }
+        _ => {}
     }
+}
+
+/// Review of #6885: a sidecar LightCraft saves says whether a person made the settings beside them, at every save and
+/// over another app's sidecar, whose own properties stay. A photo whose record doesn't say leaves it unsaid, and a save
+/// that doesn't write the word (as an earlier version's) removes it with the settings it was written beside.
+#[test]
+fn a_saved_sidecar_says_who_made_its_settings() {
+    let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-6885-mark-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("test.ARW"), b"original").unwrap();
+    let xmp = dir.join("test.xmp");
+    std::fs::write(
+        &xmp,
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" xmlns:lc="{}" crs:Exposure2012="+1.00" crs:Clarity2012="+7" lc:edited="True"/>
+</rdf:RDF></x:xmpmeta>"#,
+            lightcraft_meta::LC_NS
+        ),
+    )
+    .unwrap();
+    let mut s = arw_session();
+    let id = import_file(&mut s, dir.join("test.ARW").to_str().unwrap(), false);
+    let mark = |s: &crate::Session| {
+        let text = std::fs::read_to_string(&xmp).unwrap();
+        assert!(text.contains("crs:Clarity2012"), "the other app's properties stay: {text}");
+        crate::sidecar::parse_sidecar(&text, crate::crs::Target::RawAbsolute)
+            .unwrap()
+            .settings_edited
+            .map(|e| (e, s.catalog.photo(id).unwrap().settings_by()))
+    };
+    // (a stray mark beside no settings of ours: another app's settings, read as nobody's)
+    assert_eq!(s.catalog.photo(id).unwrap().settings_by(), lightcraft_catalog::SettingsBy::NoOne);
+    s.save_sidecar(id).unwrap();
+    assert_eq!(mark(&s), Some((false, lightcraft_catalog::SettingsBy::NoOne)));
+    let mut d = (*s.catalog.photo(id).unwrap().develop).clone();
+    d.light.exposure = 0.3;
+    s.set_develop(id, d, "Exposure").unwrap();
+    s.save_sidecar(id).unwrap();
+    assert_eq!(mark(&s), Some((true, lightcraft_catalog::SettingsBy::Person)));
+    // a record that doesn't say (as an earlier version wrote it) writes nothing about it
+    s.catalog.apply(Op::SetHistory { id, history: Vec::new() }).unwrap();
+    s.save_sidecar(id).unwrap();
+    assert_eq!(mark(&s), None);
+    // an earlier version's save (no mark among its own properties, `lc:*`) leaves none behind
+    s.catalog
+        .apply(Op::SetHistory {
+            id,
+            history: vec![lightcraft_catalog::HistoryStep {
+                label: "Edit".into(),
+                settings: s.catalog.photo(id).unwrap().develop.clone(),
+                start: false,
+            }],
+        })
+        .unwrap();
+    s.save_sidecar(id).unwrap();
+    let marked = std::fs::read_to_string(&xmp).unwrap();
+    let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(2), ..Default::default() }, &[("settings", "{}")]);
+    let merged =
+        lightcraft_meta::merge_xmp(&marked, &fresh, lightcraft_meta::MergeRules { owned: crate::sidecar::OWNED, owned_if_present: &[] }).unwrap();
+    assert!(marked.contains("lc:edited") && !merged.contains("lc:edited"), "{merged}");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Review of #6885: Duplicate makes a photo of its own with the original's settings. An edited original's settings stay
@@ -5979,7 +6140,7 @@ fn a_duplicates_edits_stay_a_persons_at_a_catalog_import() {
         if edit {
             assert_eq!(labels(p), ["Duplicate"]);
         } else {
-            assert!(p.history.is_empty(), "nothing to keep: {:?}", labels(p));
+            assert_eq!(labels(p), [lightcraft_catalog::IMPORT_STEP], "nothing to keep");
         }
         let r = import_catalog(&mut s, &source);
         let p = s.catalog.photo(copy).unwrap();
@@ -6016,7 +6177,8 @@ fn a_catalog_copy_of_an_edited_master_takes_a_reimport() {
     let r = import_catalog(&mut s, &catalog_naming(&dir, "test.ARW", 0.3, Some(-0.5)));
     let copy = s.catalog.photos().find(|p| p.copy_of == Some(master)).unwrap_or_else(|| panic!("a virtual copy: {r}")).id;
     let p = s.catalog.photo(copy).unwrap();
-    assert!(p.history.is_empty() && p.history_cursor.is_none(), "not the master's steps: {:?}", labels(p));
+    assert!(labels(p) == [lightcraft_catalog::IMPORT_STEP] && p.history_cursor.is_none(), "not the master's steps: {:?}", labels(p));
+    assert_eq!(*p.history[0].settings, *p.develop, "its History starts at the catalog's settings");
     assert!(p.develop.light.exposure < 0.0, "{r}");
     assert_eq!(s.catalog.photo(master).unwrap().develop.light.contrast, 40.0, "{r}");
     // edited again in the other app

@@ -1390,12 +1390,18 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         q.copy_name = None;
         // a duplicate of a photo in Recently Deleted is there too, from the moment it is made
         q.deleted_at = q.deleted.then(|| (s.clock)());
-        q.history = if ph.edited_here() {
-            vec![lightcraft_catalog::HistoryStep { label: "Duplicate".into(), settings: q.develop.clone(), start: false }]
-        } else {
-            Vec::new()
-        };
-        q.history_cursor = None;
+        // (and says who made its settings as the original does)
+        match ph.settings_by() {
+            lightcraft_catalog::SettingsBy::Person => {
+                q.history = vec![lightcraft_catalog::HistoryStep { label: "Duplicate".into(), settings: q.develop.clone(), start: false }];
+                q.history_cursor = None;
+            }
+            lightcraft_catalog::SettingsBy::NoOne => q.start_history(),
+            lightcraft_catalog::SettingsBy::Unknown => {
+                q.history.clear();
+                q.history_cursor = None;
+            }
+        }
         q.versions.retain(|v| !v.auto);
         let mut ops = vec![Op::AddPhoto { photo: Box::new(q) }];
         for a in s.catalog.albums().filter(|a| !a.is_smart() && !a.folder && a.photos.contains(&id)) {

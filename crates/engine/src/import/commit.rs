@@ -367,7 +367,11 @@ pub(crate) fn start_from_file(
     p.captured = captured;
     *kept = apply_import_defaults_with(s, look, p, camera_detail.as_ref());
     auto.after_defaults(s, look, p);
-    let sc = sidecar.map(|sc| sc.resolve_label(&s.catalog)).filter(|sc| *sc != crate::sidecar::SidecarData::default())?;
+    let Some(sc) = sidecar.map(|sc| sc.resolve_label(&s.catalog)).filter(|sc| *sc != crate::sidecar::SidecarData::default()) else {
+        // (History starts at the settings import gave it: nobody here made them, #3434)
+        p.start_history();
+        return None;
+    };
     // the photo is upright as the file's own orientation turns it, when the file states one
     // (after the check above: an orientation alone isn't a sidecar that said something)
     // (regions read as drawn on the photo as stored turn only by an orientation the photo is shown by)
@@ -376,7 +380,7 @@ pub(crate) fn start_from_file(
     let before = p.develop.profile.clone();
     let start = p.develop.clone();
     let merged = auto.stage(s, p, WbNamed::by_sidecar(&sc), |p| crate::sidecar::merge_into(p, &sc, &s.lut_profiles, now));
-    crate::sidecar::list_own_settings(p, &sc, merged, start);
+    crate::sidecar::start_history_after_read(p, &sc, merged, start);
     *kept = crate::presets::still_kept(*kept, &before, &p.develop.profile, merged.kept_own_profile);
     Some(sc)
 }

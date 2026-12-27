@@ -82,14 +82,20 @@ into that record's photo.
 Virtual copies count as added records too; reimport reports zero additions when all
 records already exist. Existing LightCraft
 edits are preserved by default; `updateExisting=true` explicitly replaces them. An edit is a change
-made in LightCraft, which History lists (a lens profile chosen by hand counts too). LightCraft's own
-settings read back from a photo's XMP (an import, a browse in Local or Synchronize Folder) are listed
-as "Settings from XMP" when they are more than the import look, and a Duplicate of an edited photo
-starts with a "Duplicate" step, so both count. Another app's settings a photo has only from its own
-file (its embedded XMP or XMP sidecar) or from an earlier catalog import are not such edits, whatever
-else (a rating, a label) changed since: the catalog's settings replace them, and
-`preservedExistingEdits` doesn't count them. A virtual copy the import adds starts with an empty
-History, not its master's. A cached XMP packet that gives such a photo a develop
+made in LightCraft, which History lists (a lens profile chosen by hand counts too). History starts with
+an Import step when an import, a browse or a catalog import puts settings on a new photo: that step
+alone says nobody edited the settings here. An XMP sidecar LightCraft saves says beside its settings
+whether a person edited them (`lc:edited`, True or False). LightCraft's settings a person edited, read
+back from a photo's XMP (an import, a browse in Local or Synchronize Folder), are listed as "Settings
+from XMP" when they are more than the import look, and a Duplicate of an edited photo starts with a
+"Duplicate" step, so both count. Another app's settings a photo has only from its own file (its
+embedded XMP or XMP sidecar), LightCraft's settings nobody edited, and those an earlier catalog import
+gave are not such edits, whatever else (a rating, a label) changed since: the catalog's settings
+replace them, and `preservedExistingEdits` doesn't count them. A photo that can't say who made its
+settings is kept and counted in `preservedExistingEdits`, as before: one saved by an earlier version
+with settings and no History, or one read from a sidecar an earlier version saved (no `lc:edited`).
+Run the import again with `updateExisting=true` to give it the catalog's. A virtual copy the import
+adds starts with the Import step, not its master's History. A cached XMP packet that gives such a photo a develop
 setting goes on its import look, so a slider its file set and the packet leaves out doesn't stay; a
 packet with no usable setting leaves the file's look. Persistent import
 identity prevents reimport from duplicating virtual copies and collections. One undo step reverses

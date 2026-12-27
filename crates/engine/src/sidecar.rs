@@ -207,6 +207,10 @@ pub struct SidecarData {
     /// `xmp:CreateDate` (first found). Used only when the file itself has no capture time.
     pub captured: Option<String>,
     pub develop: Option<DevelopPatch>,
+    /// Whether a person made our own settings (`lc:edited`, written beside `lc:settings`): `Some(true)` a person in
+    /// LightCraft, `Some(false)` nobody (they are what an import or a catalogue gave the photo), `None` not said (a
+    /// sidecar of an earlier version, or of a photo whose record doesn't say, [`lightcraft_catalog::SettingsBy`]).
+    pub settings_edited: Option<bool>,
     /// Actionable diagnostics for foreign develop settings that were not fully carried over.
     /// These are surfaced in the photo import report and never persisted in the catalog.
     pub warnings: Vec<crate::import::ImportWarning>,
@@ -276,6 +280,11 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
         orientation: m.orientation.filter(|_| stored_regions || hint.flatten().is_some()),
         captured: m.capture_time.map(|d| d.to_iso()),
         look: crate::profile_refs::look_ref(&d.properties),
+        settings_edited: lc("edited").and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        }),
         ..Default::default()
     };
     if let Some(r) = m.rating {
@@ -497,27 +506,33 @@ fn merge_develop(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profil
     Merged { develop: true, kept_own_profile }
 }
 
-/// Lists in photo `p`'s History the settings an import or a browse read (`merged`) from its XMP, when they are our own
-/// (`lc:settings`, `sc`): those exist only because LightCraft saved them from a library photo, so they are a person's
-/// edits, and History lists every one ([`Photo::edited_here`], #3434). The step below holds `before`, where the photo
-/// started. Settings that are the import look are no edit, and a read that changed nothing (the same sidecar again)
-/// adds nothing. Read Metadata from File adds a step of its own for any settings ([`Session::sidecar_op`]); another
-/// app's settings, and the packet a catalogue import reads, add none.
-pub(crate) fn list_own_settings(p: &mut Photo, sc: &SidecarData, merged: Merged, before: Arc<DevelopSettings>) {
-    if !merged.develop || !matches!(sc.develop, Some(DevelopPatch::Full(_))) || !p.is_edited() {
-        return;
+/// Starts the History of `p`, a new record an import or a browse just gave its file's settings (`merged` read from its
+/// XMP `sc`, on top of `before`), with what the record must say about who made them ([`Photo::settings_by`], #3434):
+/// - LightCraft's own settings (`lc:settings`) a person made, as the sidecar says (`lc:edited` true): the Import step
+///   holding `before`, and a "Settings from XMP" step holding the settings read;
+/// - LightCraft's own settings the sidecar doesn't say who made (a sidecar of an earlier version): no step, so the
+///   record says it doesn't know, as one an earlier version wrote, and a catalogue import keeps and counts them;
+/// - anything else (another app's settings, ours that nobody made, settings that are the import look):
+///   the Import step alone, holding the settings the photo has.
+///
+/// Read Metadata from File adds a step of its own for any settings ([`Session::sidecar_op`]).
+pub(crate) fn start_history_after_read(p: &mut Photo, sc: &SidecarData, merged: Merged, before: Arc<DevelopSettings>) {
+    let own = (matches!(sc.develop, Some(DevelopPatch::Full(_))) && merged.develop && p.is_edited()).then_some(sc.settings_edited);
+    match own {
+        Some(Some(true)) => {
+            p.history =
+                vec![HistoryStep::import_start(before), HistoryStep { label: SETTINGS_FROM_XMP.into(), settings: p.develop.clone(), start: false }];
+            p.history_cursor = None;
+        }
+        Some(None) => {
+            p.history.clear();
+            p.history_cursor = None;
+        }
+        Some(Some(false)) | None => p.start_history(),
     }
-    // (as any new edit: one made from an earlier step drops the steps after it)
-    if let Some(c) = p.history_cursor.take() {
-        p.history.truncate(c.saturating_add(1));
-    }
-    if p.history.is_empty() {
-        p.history.push(HistoryStep { label: lightcraft_catalog::IMPORT_STEP.into(), settings: before, start: true });
-    }
-    p.history.push(HistoryStep { label: SETTINGS_FROM_XMP.into(), settings: p.develop.clone(), start: false });
 }
 
-/// The History step a read of LightCraft's own settings from a photo's XMP adds ([`list_own_settings`]).
+/// The History step a read of LightCraft's own settings a person made, from a photo's XMP, adds ([`start_history_after_read`]).
 pub const SETTINGS_FROM_XMP: &str = "Settings from XMP";
 
 /// The develop settings of `sc` as this library reads them: our own settings (`lc:settings`) name a profile by the id
@@ -1087,6 +1102,12 @@ pub fn sidecar_packet_with(
         Flag::Reject => "reject",
     };
     let mut lc = vec![("settings", settings.as_str()), ("flag", flag)];
+    // who made those settings, as the record says: a record that doesn't say leaves it unsaid (#3434)
+    match p.settings_by() {
+        lightcraft_catalog::SettingsBy::Person => lc.push(("edited", "True")),
+        lightcraft_catalog::SettingsBy::NoOne => lc.push(("edited", "False")),
+        lightcraft_catalog::SettingsBy::Unknown => {}
+    }
     if !remove_location && !p.meta.location.trim().is_empty() {
         lc.push(("location", p.meta.location.as_str()));
     }
