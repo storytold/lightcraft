@@ -1,4 +1,4 @@
-//! Process V18's mixer stage ([`lightcraft_develop::Process::V18`]): from V34 Calibration's red, green and blue
+//! Process V18's mixer stage ([`lightcraft_develop::Process::V18`]): from V45 Calibration's red, green and blue
 //! primaries, then the colour mixer. `docs/mixer-stage.md` records
 //! how the model was measured and fitted.
 //!
@@ -15,8 +15,8 @@
 //! - The mixer acts before the tone curves.
 //!
 //! The stage runs after the tone map and Process V4's calibrated Contrast and Blacks, before the curve stage
-//! ([`crate::curve_stage`]). It replaces the mixer of V17 and earlier in [`crate::colorops::ColorOps`] and, from V34, the
-//! calibration matrix of V1 to V31 before the tone map (`FinishParams::calib`); Calibration's Shadows tint stays V17's.
+//! ([`crate::curve_stage`]). It replaces the mixer of V17 and earlier in [`crate::colorops::ColorOps`] and, from V45, the
+//! calibration matrix of V1 to V41 before the tone map (`FinishParams::calib`); Calibration's Shadows tint stays V17's.
 
 use lightcraft_color::perceptual::{lab_to_lch, lch_to_lab, oklab_from_2020, oklab_to_2020};
 use lightcraft_develop::{DevelopSettings, Process, Treatment};
@@ -176,11 +176,11 @@ fn level(keys: &[f32; 3], x: f32) -> (usize, usize, f32) {
     }
 }
 
-/// Calibration's primaries as the stage applies them, on linear Rec.2020: from V34, with the section on and a primary
-/// set (`None` otherwise). V18 to V31 keep V17's calibration matrix before the tone map
+/// Calibration's primaries as the stage applies them, on linear Rec.2020: from V45, with the section on and a primary
+/// set (`None` otherwise). V18 to V41 keep V17's calibration matrix before the tone map
 /// (`colorops::scene_colour_matrix`).
 pub fn primaries_matrix(s: &DevelopSettings) -> Option<[[f32; 3]; 3]> {
-    if s.process.process() < Process::V34 || !s.section_enabled("calibration") {
+    if s.process.process() < Process::V45 || !s.section_enabled("calibration") {
         return None;
     }
     let mut primaries = [0.0f64; CAL_SLIDERS];
@@ -191,9 +191,9 @@ pub fn primaries_matrix(s: &DevelopSettings) -> Option<[[f32; 3]; 3]> {
 }
 
 impl MixerStage {
-    /// The stage for `s`: `None` before V18, or when the mixer and (from V34) calibration's primaries are neutral. A
+    /// The stage for `s`: `None` before V18, or when the mixer and (from V45) calibration's primaries are neutral. A
     /// B&W photo (B&W treatment or a monochrome profile, as `craft_develop::colorops::is_bw`) converts through its B&W
-    /// mix in the colour stage: its colour mixer sliders are not shown and must not change the render, but from V34
+    /// mix in the colour stage: its colour mixer sliders are not shown and must not change the render, but from V45
     /// calibration's primaries still act before that mix, as V17's calibration matrix does.
     pub fn new(s: &DevelopSettings) -> Option<MixerStage> {
         let bw = s.treatment == Treatment::Bw || s.profile.id == "lc.mono" || s.profile.id.starts_with("lc.bw.");
@@ -263,9 +263,9 @@ mod tests {
     use super::*;
     use lightcraft_develop::{Hsl, ProcessVersion};
 
-    /// Default settings on process V34, the first with Calibration's primaries in the stage.
-    fn v34() -> DevelopSettings {
-        DevelopSettings { process: Process::V34.version(), ..Default::default() }
+    /// Default settings on process V45, the first with Calibration's primaries in the stage.
+    fn v45() -> DevelopSettings {
+        DevelopSettings { process: Process::V45.version(), ..Default::default() }
     }
 
     /// OkLCh of a linear Rec.2020 colour (`h` in radians).
@@ -344,8 +344,8 @@ mod tests {
 
     #[test]
     fn only_v18_with_a_mixer_or_calibration_gets_the_stage() {
-        assert!(MixerStage::new(&v34()).is_none());
-        let mut s = v34();
+        assert!(MixerStage::new(&v45()).is_none());
+        let mut s = v45();
         s.calibration.shadows_tint = 30.0;
         assert!(MixerStage::new(&s).is_none(), "the shadows tint keeps the earlier operator");
         s.calibration.blue_hue = -20.0;
@@ -358,13 +358,13 @@ mod tests {
         assert!(MixerStage::new(&s).is_none());
     }
 
-    /// V18 to V31 keep Calibration's primaries as the matrix before the tone map: the stage carries the mixer only,
-    /// and the scene colour matrix carries the primaries. From V34 it is the other way round.
+    /// V18 to V41 keep Calibration's primaries as the matrix before the tone map: the stage carries the mixer only,
+    /// and the scene colour matrix carries the primaries. From V45 it is the other way round.
     #[test]
-    fn calibration_joins_the_stage_from_v34() {
-        let mut s = v34();
+    fn calibration_joins_the_stage_from_v45() {
+        let mut s = v45();
         s.calibration.blue_hue = -20.0;
-        for p in [Process::V18, Process::V28, Process::V30, Process::V31] {
+        for p in [Process::V18, Process::V28, Process::V30, Process::V31, Process::V37, Process::V41] {
             s.process = p.version();
             assert!(MixerStage::new(&s).is_none(), "{p:?}: calibration alone gets no stage");
             assert!(crate::colorops::scene_colour_matrix(&s).is_some(), "{p:?}: the matrix before the tone map");
@@ -372,19 +372,39 @@ mod tests {
             m.mixer.orange.sat = 30.0;
             assert!(MixerStage::new(&m).is_some_and(|st| st.calibration.is_none() && st.table.is_some()), "{p:?}");
         }
-        for reserved in [29, 32, 33] {
+        for reserved in [29, 32, 33, 42, 43, 44] {
             s.process = ProcessVersion(reserved);
             assert!(MixerStage::new(&s).is_none(), "{reserved} is reserved and renders as an earlier process");
         }
-        s.process = Process::V34.version();
+        s.process = Process::V45.version();
         assert!(MixerStage::new(&s).is_some_and(|st| st.calibration.is_some()));
         assert!(crate::colorops::scene_colour_matrix(&s).is_none(), "the primaries no longer act before the tone map");
+    }
+
+    /// `main` saves edits on V41 (and V37 before it): their Calibration keeps the matrix before the tone map, as on
+    /// V31, until Update to Current Process moves them to V45.
+    #[test]
+    fn photos_saved_on_v41_keep_their_calibration_until_updated() {
+        use crate::{RenderRequest, SourceInfo, render};
+        let src = lightcraft_raster::Rgb32f::from_fn(96, 64, |x, y| {
+            let v = 0.02 + 0.01 * x as f32;
+            [v * 1.3, v * (0.5 + y as f32 / 64.0), v * 0.6]
+        });
+        let shot = |p: Process| {
+            let mut s = DevelopSettings { process: p.version(), ..Default::default() };
+            (s.calibration.red_hue, s.calibration.blue_sat) = (40.0, -50.0);
+            render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(96, 64)).image
+        };
+        for p in [Process::V37, Process::V41] {
+            assert!(shot(p) == shot(Process::V31), "{p:?} renders Calibration as V31");
+        }
+        assert!(shot(Process::V45) != shot(Process::V41), "V45 moves the primaries to the mixer stage");
     }
 
     /// A B&W photo converts through its B&W mix: the colour mixer's sliders, kept from colour mode, leave it alone.
     #[test]
     fn a_bw_photo_gets_no_stage() {
-        let mut s = v34();
+        let mut s = v45();
         s.mixer.orange.sat = 30.0;
         assert!(MixerStage::new(&s).is_some());
         s.treatment = Treatment::Bw;
@@ -397,12 +417,12 @@ mod tests {
     /// Calibration's primaries act before the B&W mix, so a B&W photo keeps them while its mixer sliders drop out.
     #[test]
     fn a_bw_photo_keeps_calibration() {
-        let mut s = v34();
+        let mut s = v45();
         s.treatment = Treatment::Bw;
         s.mixer.orange.sat = 30.0;
         s.calibration.blue_sat = 60.0;
         let bw = MixerStage::new(&s).expect("calibration stays in B&W");
-        let mut c = v34();
+        let mut c = v45();
         c.calibration.blue_sat = 60.0;
         let calibration_only = MixerStage::new(&c).expect("stage");
         let orange = colour(0.6, 0.12, 60.0);
@@ -415,7 +435,7 @@ mod tests {
     #[test]
     fn calibration_moves_its_primary_and_leaves_grey() {
         let one = |f: &dyn Fn(&mut DevelopSettings)| {
-            let mut s = v34();
+            let mut s = v45();
             f(&mut s);
             MixerStage::new(&s).expect("stage")
         };
@@ -429,7 +449,7 @@ mod tests {
         let red = colour(0.55, 0.15, 25.0);
         assert!(hue_shift(red, one(&|s| s.calibration.red_hue = 50.0).apply(red)) > 2.0);
         // the section switch turns calibration off with it
-        let mut s = v34();
+        let mut s = v45();
         s.calibration.blue_sat = 60.0;
         s.disabled_sections.push("calibration".into());
         assert!(MixerStage::new(&s).is_none());
@@ -437,7 +457,7 @@ mod tests {
 
     #[test]
     fn calibration_acts_on_a_dark_colour_as_on_the_same_colour_brighter() {
-        let mut s = v34();
+        let mut s = v45();
         s.calibration.blue_sat = 80.0;
         let stage = MixerStage::new(&s).expect("stage");
         // a deep blue in the shadows (OkLab L about 0.14) and the same colour with 64 times the light (4× the L)
@@ -451,7 +471,7 @@ mod tests {
 
     #[test]
     fn a_band_moves_its_own_colours_and_leaves_the_others() {
-        let mut s = v34();
+        let mut s = v45();
         s.mixer.orange = Hsl { hue: 0.0, sat: -60.0, lum: 0.0 };
         let st = MixerStage::new(&s).expect("stage");
         // the Orange band's centre sits near OkLab hue 51
@@ -465,13 +485,13 @@ mod tests {
 
     #[test]
     fn hue_and_luminance_follow_the_measured_direction() {
-        let mut s = v34();
+        let mut s = v45();
         s.mixer.blue.hue = -100.0;
         let st = MixerStage::new(&s).expect("stage");
         let blue = colour(0.6, 0.1, 255.0);
         // Blue Hue −100 turns blue towards aqua (lower OkLab hue)
         assert!(hue_shift(blue, st.apply(blue)) < -10.0, "{}", hue_shift(blue, st.apply(blue)));
-        let mut s = v34();
+        let mut s = v45();
         s.mixer.green.lum = -80.0;
         let st = MixerStage::new(&s).expect("stage");
         let green = colour(0.7, 0.1, 140.0);
@@ -481,7 +501,7 @@ mod tests {
     #[test]
     fn amounts_interpolate_and_grow_with_the_slider() {
         let shift = |v: f64| {
-            let mut s = v34();
+            let mut s = v45();
             s.mixer.yellow.hue = v;
             let st = MixerStage::new(&s).expect("stage");
             let c = colour(0.85, 0.1, 100.0);
@@ -495,7 +515,7 @@ mod tests {
     #[test]
     fn sliders_combine_on_the_same_input() {
         let one = |f: &dyn Fn(&mut DevelopSettings)| {
-            let mut s = v34();
+            let mut s = v45();
             f(&mut s);
             MixerStage::new(&s).expect("stage")
         };
@@ -514,7 +534,7 @@ mod tests {
 
     #[test]
     fn near_neutral_colours_keep_their_lightness() {
-        let mut s = v34();
+        let mut s = v45();
         s.mixer.red.lum = 100.0;
         s.mixer.blue.sat = 60.0;
         let st = MixerStage::new(&s).expect("stage");

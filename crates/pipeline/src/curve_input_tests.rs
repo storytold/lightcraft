@@ -264,12 +264,12 @@ fn v18_key_leaves_out_the_tools_after_the_curve_stage() {
     }
 }
 
-/// Under V18 the colour mixer runs before the curve stage, and Calibration's primaries too (V18 to V31 as the matrix
-/// before the tone map, from V34 in the mixer stage), so each changes both the sample and its key.
+/// Under V18 the colour mixer runs before the curve stage, and Calibration's primaries too (V18 to V41 as the matrix
+/// before the tone map, from V45 in the mixer stage), so each changes both the sample and its key.
 #[test]
 fn v18_key_keeps_the_mixer_before_the_curve_stage() {
     use lightcraft_develop::Process;
-    for process in [Process::V18, Process::V34] {
+    for process in [Process::V18, Process::V45] {
         let base = DevelopSettings { process: process.version(), ..DevelopSettings::default() };
         let mut mixed = base.clone();
         mixed.mixer.orange.sat = 70.0;
@@ -327,4 +327,20 @@ fn proraw_whites_moves_the_input_histogram_once() {
     let (moved_in, moved_out) = (i1 - i0, o1 - o0);
     assert!(moved_out > 1.0, "Whites brightens the ProRAW render: {o0} -> {o1}");
     assert!(moved_in < 1.15 * moved_out, "the input histogram moves {moved_in} bins for the render's {moved_out}");
+}
+
+/// From V41 a raw's Vibrance runs before the tone map, so it changes both the curves' input and its key (#521).
+#[test]
+fn v41_key_keeps_vibrance_before_the_tone_map() {
+    use lightcraft_develop::Process;
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let histogram = |s: &DevelopSettings, ch| render(&source(), &raw, s, &RenderRequest::fit(128, 32), None, ch).unwrap().histogram;
+    for ch in [CurveInput::Parametric, CurveInput::Master, CurveInput::Red] {
+        let base = DevelopSettings { process: Process::V41.version(), ..DevelopSettings::default() };
+        let mut vivid = base.clone();
+        vivid.color.vibrance = 80.0;
+        let same_key = ch.settings_key(&base) == ch.settings_key(&vivid);
+        let same_sample = histogram(&base, ch) == histogram(&vivid, ch);
+        assert!(!same_key && !same_sample, "{ch:?}: key {same_key}, sample {same_sample}");
+    }
 }

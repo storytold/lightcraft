@@ -2521,5 +2521,6 @@
   "Force Quit": "Pakota lopetus",
   "Cancel Quit": "Peru lopetus",
   "Waiting for Trash to finish": "Odotetaan roskakoritoiminnon valmistumista",
-  "Wait for Move Files to Trash to finish before switching libraries": "Odota, että tiedostot on siirretty roskakoriin, ennen kuin vaihdat kirjastoa"
+  "Wait for Move Files to Trash to finish before switching libraries": "Odota, että tiedostot on siirretty roskakoriin, ennen kuin vaihdat kirjastoa",
+  "the craft-fonts families": "craft-fonts-kirjasinperheet"
 }

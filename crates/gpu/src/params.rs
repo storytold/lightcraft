@@ -40,6 +40,11 @@ const FIELDS: &[(&str, usize)] = &[
     ("MGRADE", 1),
     ("MGRADE_OFF", 1),
     ("RGB_TONE", 1),
+    // process V41's Vibrance before the tone map (0 = off)
+    ("VSTAGE", 1),
+    ("VSTAGE_GAIN", 1),
+    ("VSTAGE_FADE", 1),
+    ("VSTAGE_DARKEN", 1),
     ("HS_RANGE", 1),
     ("HS_RANGE_LO", 1),
     ("HS_RANGE_HI", 1),
@@ -364,7 +369,7 @@ fn haze_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams, haze: Optio
 ///
 /// A curve whose length is not [`CURVE_N`] fails the render ([`FailKind::Fatal`]) and returns an
 /// empty parameter block with a truncated aux table, which the caller discards (CPU fallback).
-/// Process V18's mixer stage into `aux`: from V34 Calibration's matrix (9 values, row major), then the mixer's table
+/// Process V18's mixer stage into `aux`: from V45 Calibration's matrix (9 values, row major), then the mixer's table
 /// after its 9 chroma and 3 lightness keys. Returns where each starts.
 fn mixer_stage_aux(aux: &mut Vec<f32>, fp: &FinishParams) -> (usize, usize) {
     let cal_off = aux.len();
@@ -507,6 +512,12 @@ pub fn finish_block(
     p.u("MGRADE", mgrade.map_or(0, |g| 1 + g.wheels.len() as u32));
     p.u("MGRADE_OFF", mgrade_off as u32);
     p.b("RGB_TONE", fp.rgb_tone);
+    if let Some(v) = &fp.vibrance {
+        p.f("VSTAGE", v.amount);
+        p.f("VSTAGE_GAIN", v.gain);
+        p.f("VSTAGE_FADE", v.fade);
+        p.f("VSTAGE_DARKEN", v.darken);
+    }
     p.b("HS_RANGE", fp.hs_range.is_some());
     p.f("HS_RANGE_LO", fp.hs_range.map_or(0.0, |r| r.lo));
     p.f("HS_RANGE_HI", fp.hs_range.map_or(0.0, |r| r.hi));
