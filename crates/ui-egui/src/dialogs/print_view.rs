@@ -725,13 +725,7 @@ fn settings(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, 
     // main's density: the SDK rows are a little taller than the old native ones, so a 5 pt gap pushed the last
     // margin row (Bottom) out of the column
     ui.spacing_mut().item_spacing.y = gap.tight;
-    let photo_suffix = if crate::i18n::language() == crate::i18n::Locale::Et {
-        if photos == 1 { "" } else { "t" }
-    } else if photos == 1 {
-        ""
-    } else {
-        "s"
-    };
+    let photo_suffix = crate::i18n::plural_s(photos);
     ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} photo{}", photo_suffix, n = photos)).color(t.text_dim));
 
     let close = templates_section(app, ui, t, pu);
