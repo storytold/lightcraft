@@ -78,13 +78,14 @@ pub fn settle(p: &Photo, before: &DevelopSettings, after: &mut DevelopSettings, 
 }
 
 /// [`settle`] with no source photo, as for a preset: a correction `patch` states is another
-/// photo's, so this one keeps its own while the mode stays.
+/// photo's, so this one keeps its own while the mode stays (unless Guided guides changed).
 pub fn settle_preset(before: &DevelopSettings, after: &mut DevelopSettings, patch: &Value) {
     if patch.pointer("/geometry/upright_transform").is_none() {
         return settle_edit(before, after);
     }
     let g = &mut after.geometry;
-    g.upright_transform = if g.upright == before.geometry.upright {
+    let guided_guides_changed = g.upright == lightcraft_develop::Upright::Guided && g.guides != before.geometry.guides;
+    g.upright_transform = if g.upright == before.geometry.upright && !guided_guides_changed {
         before.geometry.upright_transform.map(|h| lightcraft_pipeline::upright::turned(&h, turn(before.orientation, after.orientation)))
     } else {
         None
@@ -92,11 +93,12 @@ pub fn settle_preset(before: &DevelopSettings, after: &mut DevelopSettings, patc
 }
 
 /// A change of a photo's own settings (`before` to `after`) that doesn't state a correction: one
-/// that turns the photo turns the correction it keeps; one that changes the Upright mode drops it
-/// to be solved again.
+/// that turns the photo turns the correction it keeps; one that changes the Upright mode (or
+/// Guided guides) drops it to be solved again.
 pub fn settle_edit(before: &DevelopSettings, after: &mut DevelopSettings) {
     let g = &mut after.geometry;
-    if g.upright != before.geometry.upright {
+    let guided_guides_changed = g.upright == lightcraft_develop::Upright::Guided && g.guides != before.geometry.guides;
+    if g.upright != before.geometry.upright || guided_guides_changed {
         g.upright_transform = None;
     } else if after.orientation != before.orientation {
         g.upright_transform = g.upright_transform.map(|h| lightcraft_pipeline::upright::turned(&h, turn(before.orientation, after.orientation)));

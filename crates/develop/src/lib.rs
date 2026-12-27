@@ -18,6 +18,27 @@ pub use settings::*;
 
 use serde_json::Value;
 
+/// Maximum magnitudes reachable by rotating legal keystone slider values (vertical/horizontal in ±100,
+/// rotate in ±10, KEYSTONE_MAX = 0.5 rad): ~111.36 and ~24.68°.
+const ROTATED_KEYSTONE_LIMIT: f64 = 112.0;
+const ROTATED_ROTATE_LIMIT: f64 = 25.0;
+
+/// Restore finite `geometry.vertical`, `geometry.horizontal`, and `geometry.rotate` values from a
+/// stored-settings JSON object within the envelope reachable by rotating legal slider values, so
+/// Copy/Paste/Sync transfers preserve generated perspective corrections without loosening explicit
+/// slider edits.
+pub fn preserve_rotated_geometry(dst: &mut Geometry, geometry: &serde_json::Map<String, Value>) {
+    if let Some(v) = geometry.get("vertical").and_then(Value::as_f64).filter(|v| v.is_finite()) {
+        dst.vertical = v.clamp(-ROTATED_KEYSTONE_LIMIT, ROTATED_KEYSTONE_LIMIT);
+    }
+    if let Some(v) = geometry.get("horizontal").and_then(Value::as_f64).filter(|v| v.is_finite()) {
+        dst.horizontal = v.clamp(-ROTATED_KEYSTONE_LIMIT, ROTATED_KEYSTONE_LIMIT);
+    }
+    if let Some(v) = geometry.get("rotate").and_then(Value::as_f64).filter(|v| v.is_finite()) {
+        dst.rotate = v.clamp(-ROTATED_ROTATE_LIMIT, ROTATED_ROTATE_LIMIT);
+    }
+}
+
 /// The settings sections behind an Edit-panel section (its eye switches them all off); none for an unknown panel.
 pub fn panel_sections(panel: &str) -> &'static [Section] {
     match panel {
@@ -130,15 +151,11 @@ impl DevelopSettings {
     /// `geometry.vertical` and `geometry.rotate` keep the slightly wider envelope produced by
     /// rotating legal keystone slider values.
     pub fn from_untrusted_json(v: &Value) -> Result<DevelopSettings, serde_json::Error> {
-        // Maximum magnitudes reachable by rotating legal slider values (vertical/horizontal in ±100,
-        // rotate in ±10, KEYSTONE_MAX = 0.5 rad): ~111.36 and ~24.68°.
-        const ROTATED_VERTICAL_LIMIT: f64 = 112.0;
-        const ROTATED_ROTATE_LIMIT: f64 = 25.0;
         let mut s = DevelopSettings::from_json(v)?;
         let (vertical, rotate) = (s.geometry.vertical, s.geometry.rotate);
         s.keep_in_range(&DevelopSettings::default());
         if vertical.is_finite() {
-            s.geometry.vertical = vertical.clamp(-ROTATED_VERTICAL_LIMIT, ROTATED_VERTICAL_LIMIT);
+            s.geometry.vertical = vertical.clamp(-ROTATED_KEYSTONE_LIMIT, ROTATED_KEYSTONE_LIMIT);
         }
         if rotate.is_finite() {
             s.geometry.rotate = rotate.clamp(-ROTATED_ROTATE_LIMIT, ROTATED_ROTATE_LIMIT);

@@ -831,20 +831,20 @@ impl Session {
     ) -> (DevelopSettings, bool) {
         // A rotated Guided photo's stored transform is in its own centred-pixel frame;
         // clear it on carried geometry so the recipient re-solves from the guides.
-        let clear_guided = |d: &mut DevelopSettings| {
-            if d.geometry.upright == lightcraft_develop::Upright::Guided
-                && partial.get("geometry").and_then(Value::as_object).is_some_and(|g| g.contains_key("upright_transform"))
-            {
+        let settle_carried_geometry = |d: &mut DevelopSettings| {
+            let Some(g) = partial.get("geometry").and_then(Value::as_object) else { return };
+            if d.geometry.upright == lightcraft_develop::Upright::Guided && g.contains_key("upright_transform") {
                 d.geometry.upright_transform = None;
             }
+            lightcraft_develop::preserve_rotated_geometry(&mut d.geometry, g);
         };
         let mut asked = lightcraft_develop::apply_partial(current, partial, 1.0);
-        clear_guided(&mut asked);
+        settle_carried_geometry(&mut asked);
         if !profile_left_out(partial, source, &|id| self.profile_fits_photo(id, photo)) {
             return (asked, false);
         }
         let mut fitted = lightcraft_develop::apply_partial(current, &without_profile(partial), 1.0);
-        clear_guided(&mut fitted);
+        settle_carried_geometry(&mut fitted);
         let kept = kept_own_profile(&current.profile, &asked.profile, &fitted.profile);
         if kept {
             self.note_kept_own_profile(photo);

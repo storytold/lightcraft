@@ -1843,7 +1843,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 if let Some(only) = groups_param(p, c)? {
                     // the clipboard holds whole groups: rebuild it with just the chosen (copied) ones
                     let only: Vec<_> = only.into_iter().filter(|g| s.copy_groups.contains(g)).collect();
-                    let full = lightcraft_develop::apply_partial(&DevelopSettings::default(), &clip, 1.0);
+                    let mut full = lightcraft_develop::apply_partial(&DevelopSettings::default(), &clip, 1.0);
+                    if let Some(g) = clip.get("geometry").and_then(Value::as_object) {
+                        lightcraft_develop::preserve_rotated_geometry(&mut full.geometry, g);
+                    }
                     clip = lightcraft_develop::extract_groups(&full, &only);
                 }
                 let ids = s.targets(p)?;
