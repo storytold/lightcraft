@@ -1,3 +1,4 @@
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use lightcraft_catalog::{Op, Photo, PhotoId, Source};
@@ -102,6 +103,53 @@ fn the_list_has_only_the_people_of_the_album_shown() {
     assert!(text.contains("Ann Lee (1)"), "one of Ann Lee's two photos is in the album: {text}");
     ask(&mut h, "engine.execute", json!({"command": "library.source", "params": {"kind": "all"}}));
     assert_eq!(offered(&h), ["Ann Lee", "Bob", "Cid"]);
+}
+
+fn photo_of(id: u64, name: &str, path: &str) -> Photo {
+    let mut p = Photo::new(PhotoId(id), Source::File { path: path.into() }, path, "JPEG", 64, 64, "2026-11-19T00:00:00");
+    p.meta.regions.push(lightcraft_meta::Region {
+        rect: lightcraft_meta::Rect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.5 },
+        kind: lightcraft_meta::RegionKind::Face,
+        name: Some(name.into()),
+        description: None,
+    });
+    p
+}
+
+fn counted(caches: &mut crate::Caches, s: &lightcraft_engine::Session) -> Vec<(String, usize)> {
+    caches.people_in_view(s).iter().map(|p| (p.name.clone(), p.count)).collect()
+}
+
+#[test]
+fn missing_photos_offers_the_people_of_the_missing_photos_and_follows_their_files() {
+    let mut s = lightcraft_engine::Session::new();
+    s.media.availability.set_probe(Arc::new(|path: &str| !path.starts_with("gone")));
+    for (id, name, path) in [(1, "Ann", "gone1.jpg"), (2, "Ann", "here2.jpg"), (3, "Bob", "here3.jpg")] {
+        s.commit("setup", Op::AddPhoto { photo: Box::new(photo_of(id, name, path)) }).unwrap();
+    }
+    s.execute("library.source", &json!({"kind": "missing"})).unwrap();
+    let mut caches = crate::Caches::default();
+    assert_eq!(counted(&mut caches, &s), [("Ann".to_string(), 1)]);
+    s.media.availability.set_probe(Arc::new(|_: &str| true));
+    assert!(counted(&mut caches, &s).is_empty(), "the file is back");
+}
+
+#[test]
+fn the_people_of_a_smart_album_of_the_last_days_follow_the_clock() {
+    let mut s = lightcraft_engine::Session::new();
+    let now = Arc::new(Mutex::new("2026-11-20T12:00:00".to_string()));
+    let clock = now.clone();
+    s.clock = Box::new(move || clock.lock().unwrap().clone());
+    let mut p = photo_of(1, "Ann", "a.jpg");
+    p.captured = Some("2026-11-19T12:00:00".into());
+    s.commit("setup", Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let rules = json!({"ruleSet": {"rules": [{"field": "captureDate", "op": "inLast", "value": 7}]}});
+    let id = s.execute("album.createSmart", &json!({"name": "Recent", "rules": rules})).unwrap()["id"].clone();
+    s.execute("library.source", &json!({"kind": "album", "id": id})).unwrap();
+    let mut caches = crate::Caches::default();
+    assert_eq!(counted(&mut caches, &s), [("Ann".to_string(), 1)]);
+    *now.lock().unwrap() = "2026-12-20T12:00:00".into();
+    assert!(counted(&mut caches, &s).is_empty());
 }
 
 #[test]

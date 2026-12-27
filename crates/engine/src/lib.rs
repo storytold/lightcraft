@@ -2484,7 +2484,23 @@ impl Session {
     /// The people named on faces in the photos of the source shown (an album, a folder, Picks…) that the filter bar's
     /// other filters let through, with photo counts: whom the filter bar can narrow the view to.
     pub fn people_in_view(&self) -> Vec<lightcraft_catalog::Person> {
-        self.catalog.people_in(&self.view_filter(self.source, &self.filter))
+        lightcraft_catalog::rules::set_now(Some((self.clock)()));
+        let f = self.view_filter(self.source, &self.filter);
+        if self.source == LibrarySource::Missing {
+            // as the view: of what the query lets through, only the photos whose file is gone
+            let (cat, avail) = (&self.catalog, &self.media.availability);
+            return cat.people_in_where(&f, |p| cmd::missing::is_missing(cat, avail, p.id));
+        }
+        self.catalog.people_in(&f)
+    }
+
+    /// What [`Session::people_in_view`] depends on besides the library, the source and the filter: the files found
+    /// gone for Missing Photos, and the minute while the view asks about "the last N days".
+    pub fn people_in_view_stamp(&self) -> (u64, Option<String>) {
+        let gone = if self.source == LibrarySource::Missing { self.media.availability.gone_generation() } else { 0 };
+        let clocked = filter_depends_on_clock(&self.filter, &self.catalog)
+            || matches!(self.source, LibrarySource::Album(a) if filter_depends_on_clock(&Filter { album: Some(a), ..Default::default() }, &self.catalog));
+        (gone, clocked.then(|| clock_minute(&(self.clock)()).to_owned()))
     }
 
     /// Let go of what a held view kept: the view shows what matches now ([`Session::hold_view`]).

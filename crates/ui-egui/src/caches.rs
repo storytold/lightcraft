@@ -73,8 +73,10 @@ const READS_KEYWORDS: lightcraft_catalog::Aspects =
 
 const READS_PEOPLE: lightcraft_catalog::Aspects = READS_META.with(lightcraft_catalog::Aspects::ANALYSIS);
 
-/// The source shown (with the folder of a folder source) and the filters besides the people.
-pub(crate) type Shown = (lightcraft_engine::LibrarySource, Option<lightcraft_engine::Browse>, Option<String>, lightcraft_catalog::Filter);
+/// The source shown (with the folder of a folder source), the filters besides the people, and what else the
+/// view depends on ([`lightcraft_engine::Session::people_in_view_stamp`]).
+pub(crate) type Shown =
+    (lightcraft_engine::LibrarySource, Option<lightcraft_engine::Browse>, Option<String>, lightcraft_catalog::Filter, (u64, Option<String>));
 
 const READS_CAPTURED: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRESENCE.with(lightcraft_catalog::Aspects::CAPTURED);
 
@@ -234,9 +236,10 @@ impl Caches {
             }
         }
     }
-    /// [`lightcraft_engine::Session::people_in_view`], kept until the library, the source or another filter changes.
+    /// [`lightcraft_engine::Session::people_in_view`], kept until the library, the source, another filter,
+    /// the files found gone (Missing Photos) or the minute (a view of "the last N days") changes.
     pub fn people_in_view(&mut self, s: &lightcraft_engine::Session) -> std::sync::Arc<Vec<lightcraft_catalog::Person>> {
-        let key = (s.source, s.browse.clone(), s.library_folder.clone(), s.filter.without_people());
+        let key = (s.source, s.browse.clone(), s.library_folder.clone(), s.filter.without_people(), s.people_in_view_stamp());
         match &self.people_in_view {
             Some((r, k, t)) if *r == s.catalog.revision && *k == key => t.clone(),
             _ => {

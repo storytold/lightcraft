@@ -892,10 +892,19 @@ impl Catalog {
     /// People view offers while other filters (a date, a rating, an album…) are active, so picking
     /// a person never ends in an empty grid.
     pub fn people_in(&self, filter: &Filter) -> Vec<Person> {
+        self.people_in_where(filter, |_| true)
+    }
+
+    /// [`Self::people_in`] among the photos `keep` keeps too (asked only about photos with people): for a view
+    /// that shows less than its filter lets through.
+    pub fn people_in_where(&self, filter: &Filter, keep: impl Fn(&Photo) -> bool) -> Vec<Person> {
         let filter = filter.without_people();
         let mut m: std::collections::HashMap<String, (Person, f64)> = Default::default();
         let prepared = filter.prepare(self);
         for p in self.photos().filter(|p| filter.matches_in(p, self, &prepared)) {
+            if p.people().is_empty() || !keep(p) {
+                continue;
+            }
             let mut seen: Vec<String> = Vec::new();
             for r in p.meta.regions.iter().filter(|r| r.kind == lightcraft_meta::RegionKind::Face) {
                 let Some(name) = r.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) else { continue };
