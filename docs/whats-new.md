@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+### Lightroom Upright comes across
+- Photos edited in Lightroom with Upright Auto, Full, Level or Vertical now keep the correction Lightroom saved
+  with the edit instead of being analysed again (issue #205), so they open framed as they are in Lightroom. Upright
+  Auto matches Lightroom's exports to under a pixel; Full, Level and Vertical use the same saved correction but
+  haven't been compared with exports yet. Not covered yet: Transform sliders or a straightened crop on top of
+  Upright, and Lightroom's lens profile corrections (details in docs/xmp-interop.md, *Saved Upright geometry*).
+  This works for XMP sidecars and DNG files with the edit inside, on import, with Photo ▸ Read Metadata from File
+  and with Synchronize Folder. Lightroom Classic catalogs still have it worked out again for now, and the import
+  says so.
+- Rotate Left and Rotate Right turn an Upright correction with the photo. It used to stay as it was, so the photo
+  came out skewed after a turn. Settings JSON that changes the rotation (Apply Settings JSON, MCP `set_develop`, the
+  CLI) turns it the same way, also when the settings are sent back whole, again after each change or with their
+  numbers rounded.
+- An Upright correction stays with its photo: it is the analysis of that one image. Paste, Sync and Auto Sync give a
+  virtual copy the correction turned its way. Other photos get the rest of the Geometry settings (the Upright mode,
+  the Transform sliders, guides) and keep their own correction, or work out their own when the mode changes; Lightroom
+  community experts report that Lightroom's Sync with only Upright Mode checked works out each photo too. Presets keep
+  the mode, never a correction. LightCraft used to copy its own correction to other photos as it was, which applied
+  one scene's correction to another.
+- A crop read from an XMP sidecar now lands where Lightroom put it on photos shown on their side (portrait raws),
+  and straightened crops keep Lightroom's frame. A portrait crop used to cut the wrong side of the photo.
+  Synchronize Folder reads sidecars the same way, and its report lists what a sidecar couldn't carry over.
+- Lightroom's Upright values 2, 3 and 4 now read as Full, Level and Vertical. They used to come in as Level,
+  Vertical and Full.
+- Guided Upright doesn't come across yet (Lightroom's guides aren't read), and the import report says so. The
+  report no longer lists Lightroom's Upright analysis fields as adjustments that weren't imported.
+
 ### The import review keeps up with big scans
 - The import review no longer copies its whole list of files on every frame, and its counts and file type buttons
   no longer build a piece of text per file when the file's type is already in upper case (a lower-case extension,
@@ -104,6 +131,14 @@
   has none of its own in Lightroom. Such a copy showed up under keywords it never had, in filters, smart albums and
   exported metadata. Copies already in the library are unchanged: remove the keywords there if a copy has them.
 - If the catalog's keywords or captions could not be read at all, a new copy still takes them from its original.
+
+### Vibrance on raw photos acts much as in Lightroom (process 41)
+- To the right, Vibrance on a raw photo now lifts muted colours clearly more and holds back on skin tones. To the left, it
+  takes more colour out of coloured areas and darkens them (#521). It was compared with Lightroom on photos with a camera
+  profile that has no tone curve of its own, such as Adobe Standard; other raws use the same rule.
+- Black & white photos, Apple ProRAW, JPEGs and other finished images, and photos with a measured camera look keep the
+  Vibrance they had. This is rendering process 41: photos you already edited keep their look until you choose Photo ▸
+  Update to Current Process. See [Vibrance on a raw](vibrance-stage.md).
 
 ### Local Moiré and Noise keep the colour of dark areas (process 37)
 - In a mask, Moiré and positive Noise smooth colour without tinting noisy shadows: very dark, noisy areas used to
@@ -257,6 +292,11 @@
 - In a folder whose files you may change but not list, renaming `img.jpg` to `IMG.jpg` gave `IMG-1.jpg`. It gives
   `IMG.jpg` now, unless the file has more than one name on disk (hard links) or its drive gives no full 128-bit file
   id: then LightCraft can't tell and still numbers the name (issue #6854).
+
+### Build Previews goes on after a camera profile is saved
+- A camera profile saved while previews were being built, for example by a calibration running at the same time, made
+  every raw photo still to come fail, each after it had been read and rendered in full. These photos are now set
+  aside unread and built with the new profile right after (issue #6983).
 
 ### Cancelling a quit keeps the photos that wait to be imported
 - With tasks running and changes that can't be saved, LightCraft asks twice before it quits. **Quit Anyway** at the first
