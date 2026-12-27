@@ -149,7 +149,8 @@ fn settings_draws_while_the_thumbnail_cache_in_use_is_counted_or_written() {
         assert!(t0.elapsed() < T, "never counted");
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(disk.known_size(), Some(lightcraft_preview::DiskCache::chosen(&chosen, 1 << 30).size()));
+    let word = lightcraft_preview::disk::owner_word(&chosen).unwrap().unwrap();
+    assert_eq!(disk.known_size(), Some(lightcraft_preview::DiskCache::chosen(&chosen, 1 << 30, &word).size()));
 }
 
 /// A change asked to `wait` over the control channel runs its move on a worker: the window keeps
@@ -224,10 +225,56 @@ fn settings_says_when_the_chosen_thumbnail_folder_is_away() {
         h.step();
     }
     assert!(!h.painted_text().iter().any(|t| t.contains("Counting")), "{:?}", h.painted_text());
+    // (the folder is emptied on a worker: said when that ends)
     let r = h.app.run("library.clearPreviews", json!({}));
-    assert!(r.as_ref().is_err_and(|e| e.contains("not available")), "{r:?}");
-    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
-    assert!(toast.contains("not available") && !toast.starts_with('✓'), "{toast}");
+    assert!(r.is_ok(), "{r:?}");
+    let toast = |h: &Headless| h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(h.step_until(T, |h| toast(h).contains("not available")), "{}", toast(&h));
+    assert!(!toast(&h).starts_with('✓'), "{}", toast(&h));
+}
+
+/// Discard Preview Cache with a chosen thumbnail folder, from the control channel, discards the
+/// previews in memory at once and deletes the folder's thumbnails on a worker: the window keeps
+/// drawing while a write into the folder (a sleeping share) is held, and the caller is answered when
+/// the thumbnails are gone, the held one too. Library Info answers meanwhile without counting the
+/// folder (issue #903).
+#[test]
+fn discarding_previews_in_a_chosen_folder_runs_off_the_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let (lib, chosen) = (dir.path().join("lib"), dir.path().join("thumbs"));
+    std::fs::create_dir_all(&chosen).unwrap();
+    let mut s = lightcraft_engine::Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute(C, &json!({"path": chosen.to_string_lossy(), "existing": "leave"})).unwrap();
+    let img = Arc::new(lightcraft_raster::Rgba8 { width: 4, height: 4, data: vec![[1, 2, 3, 255]; 16] });
+    let key = lightcraft_preview::hash_bytes(b"there");
+    assert!(s.media.rendered.disk().unwrap().put(key, &img));
+    assert!(s.media.rendered.get(key).is_some(), "held in memory too");
+    // a write into the folder that does not end until it is let go
+    let open = Arc::new(AtomicBool::new(false));
+    let (entered, inside) = std::sync::mpsc::channel();
+    let hold = held_until(&open, entered);
+    s.media.rendered.disk().unwrap().set_gate(Arc::new(move || {
+        hold();
+        true
+    }));
+    let cache = s.media.rendered.clone();
+    let generation = cache.generation();
+    let writer = std::thread::spawn(move || cache.put_at(generation, lightcraft_preview::hash_bytes(b"held"), img));
+    inside.recv_timeout(T).unwrap();
+    let mut h = Headless::new(LightcraftApp::new(s, Services { png: None, ..Default::default() }), [1000.0, 700.0], 1.0);
+    let rx = h.send("engine.execute", json!({"command": "library.clearPreviews", "params": {}})).unwrap();
+    frames_without_answer(&mut h, &rx, 20);
+    assert_eq!(h.app.session.media.rendered.mem_usage().0, 0, "the previews in memory are discarded at once");
+    let info = h.request("engine.execute", json!({"command": "library.info", "params": {}}), T);
+    assert!(info["result"]["cache"]["disk"]["bytes"].is_null(), "not counted on the window: {info}");
+    frames_without_answer(&mut h, &rx, 5);
+    assert!(!writer.is_finished(), "the write was let go early");
+    open.store(true, Ordering::SeqCst);
+    let reply = answer(&mut h, &rx);
+    assert!(writer.join().unwrap());
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(lightcraft_preview::disk::stats(&chosen, lightcraft_preview::disk::Place::Chosen).0, 0, "the held write too: {reply}");
 }
 
 /// A request over the control channel that only asks where the thumbnail cache folder is runs its

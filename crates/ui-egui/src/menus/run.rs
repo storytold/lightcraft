@@ -642,6 +642,13 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
         // the photos are read in the background (the first search reads the whole library)
         return Some(crate::find_similar::command(app, p));
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if id == "library.clearPreviews"
+        && let Some(r) = crate::thumbs_folder::discard_command(app)
+    {
+        // a folder chosen for the thumbnail cache (a share, say) is emptied in the background
+        return Some(r);
+    }
     // the rating and color-label keys are commands of their own: they run what the Photo menu's rows run
     if let Some((command, mut params)) = crate::shortcuts::culling_command(id) {
         // the caller's own keys (`ids`) go along; the rating or color the command stands for stays its own

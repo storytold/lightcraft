@@ -88,9 +88,10 @@ pub type WriteGate = Arc<dyn Fn() -> bool + Send + Sync>;
 
 pub struct DiskCache {
     dir: PathBuf,
-    /// Whether a missing `dir` may be made (when its parent is there), and old names are read: only
-    /// in the library's own folder. Never for a folder the user chose: see [`DiskCache::chosen`].
-    make_dir: bool,
+    /// For a folder the person chose ([`DiskCache::chosen`]): the mark that proves it is this
+    /// library's ([`Owner`]). `None` for the library's own folder, which is made when missing and
+    /// whose old names are read.
+    owner: Option<Owner>,
     /// Bytes the cache may hold (changed in place by [`DiskCache::set_budget`]).
     budget: AtomicU64,
     /// Bytes on disk (`None` until first scanned). Also serializes a write's file replacement and
@@ -114,52 +115,63 @@ pub struct DiskCache {
     pruned: AtomicBool,
     /// The thumbnails read in this session: a full cache lets them go last ([`Self::prune`]).
     read: Mutex<std::collections::HashSet<u128>>,
-    /// Asked before anything in the folder is written, renamed or removed (issue #3240).
+    /// Asked before anything in the library's own folder is written, renamed or removed (issue #3240).
     gate: OnceLock<WriteGate>,
-    /// A [`Self::chosen`] folder's rule ([`DiskCache::set_admit`]), asked once each time the folder
-    /// appears ([`DiskCache::look`]).
-    admit: OnceLock<Admit>,
-    /// What [`DiskCache::look`] found of a chosen folder since it last appeared. Its lock is held
-    /// only to read or store it, never across file system work or the rule: the window reads it
-    /// every frame ([`DiskCache::take_refusal`]).
+    /// What the last [`DiskCache::look`] at a chosen folder found. Its lock is held only to read or
+    /// store it, never across file system work: the window reads it every frame
+    /// ([`DiskCache::take_refusal`]).
     seen: Mutex<Seen>,
-    /// The folder at the path has not been allowed by the rule: refused, or not asked about yet in
-    /// this appearance. Reads miss too (looked at without the lock and without the file system).
+    /// Numbers the looks, so that a slow look's answer never replaces a later one's.
+    looks: AtomicU64,
+    /// The chosen folder is not proven this library's by the last look (it starts so, and a look
+    /// that finds it away or not marked as ours shuts it again): nothing in it is read either.
+    /// Read without the lock and without the file system.
     shut: AtomicBool,
     /// Tests: called where a slow share holds the cache ([`DiskCache::set_hold`]).
     #[cfg(any(test, feature = "test-support"))]
     hold: OnceLock<Hold>,
 }
 
-/// The rule a [`DiskCache::chosen`] folder must meet to be used ([`DiskCache::set_admit`]): why
-/// the folder (the path given) is refused, or `None`.
-pub type Admit = Arc<dyn Fn(&Path) -> Option<String> + Send + Sync>;
+/// The file that proves a chosen folder is a library's thumbnail cache folder (issue #903): it
+/// holds the library's word ([`new_word`], kept in the library's preferences beside the folder's
+/// path). Written only when the person chooses the folder ([`DiskCache::claim`]); never removed.
+pub const OWNER: &str = ".lightcraft-thumbs-owner";
+const OWNER_NOTE: &str = "# The word above names the LightCraft library whose thumbnail cache this folder is. Without it, or with another word, LightCraft neither reads nor changes anything here.\n";
+/// Most bytes of an owner file that are read: a word and the note.
+const OWNER_BYTES: u64 = 4 << 10;
+
+/// The proof that a [`DiskCache::chosen`] folder is this library's.
+struct Owner {
+    /// The library's word ([`OWNER`]): the folder is ours only while its owner file holds it.
+    word: String,
+    /// The person has just chosen the folder ([`DiskCache::claim`]): the next look marks it as ours
+    /// when it holds no owner file. [`CLAIM_TAG`] also declares it a cache ([`TAG`]).
+    claim: std::sync::atomic::AtomicU8,
+}
+
+const CLAIM_NONE: u8 = 0;
+const CLAIM: u8 = 1;
+const CLAIM_TAG: u8 = 2;
 
 /// What [`DiskCache::look`] found of the cache's folder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Look {
-    /// It is there and may be used (always, for the library's own folder).
+    /// It is there and proven ours (always, for the library's own folder): it may be used.
     Usable,
     /// A chosen folder that is not there now (its drive unplugged, a share not mounted).
     Away,
-    /// A chosen folder that is there but the rule refuses ([`Admit`]): why.
+    /// A chosen folder that is there but not proven this library's ([`OWNER`]): why. Nothing in it
+    /// is read, written or removed.
     Refused(String),
-    /// A chosen folder that has just appeared, which another look is asking the rule about now (or
-    /// which changed while this one asked): not used until it has an answer.
-    Checking,
 }
 
-/// What [`DiskCache::look`] found of a chosen folder since it last appeared.
+/// What the last [`DiskCache::look`] at a chosen folder found.
 #[derive(Default)]
 struct Seen {
-    /// The folder last found at the path (`None`: not there, or not looked at yet).
-    id: Option<FolderId>,
-    /// Counts the changes of `id`: an answer the rule gave for an earlier one is dropped.
-    appearance: u64,
-    /// The rule's answer for `id` (`Some(None)`: allowed), `None` until it has given one.
-    answer: Option<Option<String>>,
-    /// A look is asking the rule about `id` now: no other look asks too.
-    asking: bool,
+    /// The number of the look that stored this ([`DiskCache::looks`]).
+    look: u64,
+    /// The refusal last found, while the folder is still refused: said once, not at every look.
+    said: Option<String>,
     /// A refusal not yet taken ([`DiskCache::take_refusal`]).
     news: Option<String>,
 }
@@ -245,7 +257,7 @@ impl DiskCache {
     pub fn new(dir: &Path, budget: u64) -> DiskCache {
         DiskCache {
             dir: dir.to_path_buf(),
-            make_dir: true,
+            owner: None,
             budget: AtomicU64::new(budget),
             total: Mutex::new(None),
             shown: AtomicU64::new(UNKNOWN),
@@ -257,32 +269,36 @@ impl DiskCache {
             pruned: AtomicBool::new(false),
             read: Mutex::new(Default::default()),
             gate: OnceLock::new(),
-            admit: OnceLock::new(),
             seen: Mutex::new(Seen::default()),
+            looks: AtomicU64::new(0),
             shut: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
             hold: OnceLock::new(),
         }
     }
 
-    /// A cache in a folder the user chose (on another drive, perhaps), which is never made: while
-    /// it is missing (its drive unplugged) nothing is written and every read misses, and nothing
-    /// appears at the drive's mount point instead (issue #903). Nor is it tidied: no mark is
-    /// written into a folder that may hold the person's files ([`DiskCache::needs_tidying`]).
-    pub fn chosen(dir: &Path, budget: u64) -> DiskCache {
-        DiskCache { make_dir: false, ..DiskCache::new(dir, budget) }
+    /// A cache in a folder the user chose (on another drive, perhaps) for the library whose word is
+    /// `word` (issue #903). It is used only while it is proven this library's: its owner file
+    /// ([`OWNER`]) holds `word`. Until a look has found that, and whenever one finds the folder away
+    /// or not marked so (another drive at its path, a folder that came back as another library's, a
+    /// prefs.json copied from elsewhere), nothing in it is read, written, pruned or removed. It is
+    /// never made: while it is missing every read misses and nothing appears at the drive's mount
+    /// point instead. Nor is it tidied ([`DiskCache::needs_tidying`]).
+    pub fn chosen(dir: &Path, budget: u64, word: &str) -> DiskCache {
+        let owner = Owner { word: word.to_string(), claim: std::sync::atomic::AtomicU8::new(CLAIM_NONE) };
+        DiskCache { owner: Some(owner), shut: AtomicBool::new(true), ..DiskCache::new(dir, budget) }
     }
 
     /// A cache in `dir` of `place`, for listing it.
     fn at(dir: &Path, place: Place) -> DiskCache {
         match place {
             Place::Library => DiskCache::new(dir, 0),
-            Place::Chosen => DiskCache::chosen(dir, 0),
+            Place::Chosen => DiskCache::chosen(dir, 0, ""),
         }
     }
 
     fn place(&self) -> Place {
-        if self.make_dir { Place::Library } else { Place::Chosen }
+        if self.owner.is_none() { Place::Library } else { Place::Chosen }
     }
 
     pub fn dir(&self) -> &Path {
@@ -331,93 +347,99 @@ impl DiskCache {
         let _ = self.gate.set(gate);
     }
 
-    /// Ask `admit` when this [`Self::chosen`] cache's folder is first seen, and again each time it
-    /// appears after being away or as another folder (another drive mounted at its path): a folder
-    /// it refuses is not used (nothing is read, written, pruned or removed there, as when it is
-    /// away) until it appears again as one it allows. The library gives one that refuses a folder
-    /// in a library's folder (issue #903): a chosen folder that was missing when the library opened
-    /// may come back inside another library. Set once, where the cache is made.
-    pub fn set_admit(&self, admit: Admit) {
-        let _ = self.admit.set(admit);
+    /// The person has just chosen this [`Self::chosen`] cache's folder: the next look writes the
+    /// owner file into it ([`OWNER`]) when it holds none, so it is proven ours from then on (`tag`:
+    /// the folder was made for the cache, and is declared one, [`TAG`]). Nothing is written here:
+    /// the look runs where the folder may be waited on (a write, the job, the status probe).
+    pub fn claim(&self, tag: bool) {
+        if let Some(owner) = &self.owner {
+            owner.claim.store(if tag { CLAIM_TAG } else { CLAIM }, Ordering::Release);
+        }
     }
 
-    /// Whether the folder may be used now: for the library's own folder always (nothing is looked
-    /// at); a [`Self::chosen`] one is looked at (one `stat`, as a write does anyway), and the rule
-    /// ([`Self::set_admit`]) is asked once each time it appears: when first seen, after it was away
-    /// and when its path leads to another folder than before. Its answer stands until then.
+    /// Make a [`Self::claim`] still waiting: a look, when no look has made it yet.
+    pub fn finish_claim(&self) {
+        if self.owner.as_ref().is_some_and(|o| o.claim.load(Ordering::Acquire) != CLAIM_NONE) {
+            self.look();
+        }
+    }
+
+    /// Whether the folder may be used now, the one question every read, write, prune, count,
+    /// clear and transfer of a chosen folder goes by: for the library's own folder always (nothing
+    /// is looked at); a [`Self::chosen`] one is ours only while its owner file holds the library's
+    /// word ([`is_ours`]: one small read). A claim the person made ([`Self::claim`]) writes the owner
+    /// file first when there is none.
     ///
-    /// The folder is looked at and the rule asked with no lock held, then the answer is stored: a
-    /// look stuck on a sleeping share holds up nobody but its caller. Until the rule has answered
-    /// for the folder now at the path, other looks get [`Look::Checking`] (no write goes into a
-    /// folder not asked about, and one look asks); an answer given for a folder that is no longer
-    /// the one at the path is dropped.
+    /// The folder is looked at with no lock held, then the answer is published for reads
+    /// ([`Self::refused`], and the shut reads) unless a later look published already: a look stuck
+    /// on a sleeping share holds up nobody but its caller.
     pub fn look(&self) -> Look {
-        if self.make_dir {
-            return Look::Usable;
-        }
+        let Some(owner) = &self.owner else { return Look::Usable };
         self.held("look");
-        let found = dir_id(&self.dir);
-        let appearance = {
-            let mut seen = self.seen();
-            if seen.id != found {
-                (seen.id, seen.answer, seen.asking) = (found.clone(), None, false);
-                seen.appearance = seen.appearance.wrapping_add(1);
-                // (a folder not asked about yet is not read; one that is not there can't be)
-                self.shut.store(found.is_some(), Ordering::Release);
+        let number = self.looks.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let found = match is_ours(&self.dir, &owner.word) {
+            Look::Refused(_)
+                if owner.claim.load(Ordering::Acquire) != CLAIM_NONE
+                    && self.dir.is_absolute()
+                    && owner_word(&self.dir).is_ok_and(|w| w.is_none()) =>
+            {
+                match mark(&self.dir, &owner.word) {
+                    Ok(()) => {
+                        if owner.claim.swap(CLAIM_NONE, Ordering::AcqRel) == CLAIM_TAG {
+                            tag(&self.dir);
+                        }
+                        is_ours(&self.dir, &owner.word)
+                    }
+                    Err(e) => Look::Refused(format!("{} could not be marked as this library's thumbnail cache folder: {e}", self.dir.display())),
+                }
             }
-            if found.is_none() {
-                return Look::Away;
-            }
-            if let Some(answer) = &seen.answer {
-                return answer.clone().map_or(Look::Usable, Look::Refused);
-            }
-            if seen.asking {
-                return Look::Checking;
-            }
-            seen.asking = true;
-            seen.appearance
+            found => found,
         };
-        let why = self.admit.get().and_then(|admit| admit(&self.dir));
-        let now = dir_id(&self.dir);
         let mut seen = self.seen();
-        // (the folder went or changed while the rule was asked: the next look asks about the one there)
-        if seen.appearance != appearance {
-            return Look::Checking;
+        if number < seen.look {
+            return found;
         }
-        seen.asking = false;
-        if now != found {
-            return Look::Checking;
+        seen.look = number;
+        self.shut.store(found != Look::Usable, Ordering::Release);
+        match &found {
+            Look::Refused(why) if seen.said.as_ref() != Some(why) => {
+                seen.said = Some(why.clone());
+                seen.news = Some(why.clone());
+            }
+            Look::Refused(_) => {}
+            _ => seen.said = None,
         }
-        if why.is_some() {
-            seen.news.clone_from(&why);
-        }
-        seen.answer = Some(why.clone());
-        self.shut.store(why.is_some(), Ordering::Release);
-        why.map_or(Look::Usable, Look::Refused)
+        found
     }
 
     fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
         self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Why the rule refused the folder at a [`Self::look`] since this was last asked (each refusal
-    /// is given once), or `None`: for the library to say so, as it does when it opens. Never waits
-    /// on the folder.
+    /// Why a [`Self::look`] found the folder not proven ours since this was last asked (each
+    /// refusal is given once, until the folder is proven ours or away again), or `None`: for the
+    /// library to say so, as it does when it opens. Never waits on the folder.
     pub fn take_refusal(&self) -> Option<String> {
         self.seen().news.take()
     }
 
-    /// Why the folder is not used, when the rule refused it at the last [`Self::look`] (nothing is
-    /// looked at here, and nothing waits on the folder).
+    /// Why the folder is not used, when the last [`Self::look`] found it there but not proven ours
+    /// (nothing is looked at here, and nothing waits on the folder).
     pub fn refused(&self) -> Option<String> {
         if !self.shut.load(Ordering::Acquire) {
             return None;
         }
-        self.seen().answer.clone().flatten()
+        self.seen().said.clone()
     }
 
-    /// Whether the folder may be changed now: there is no gate, or it says so.
+    /// Whether the folder may be changed now: there is no gate or it says so, and a chosen folder is
+    /// proven ours by a [`Self::look`] now.
     fn writable(&self) -> bool {
+        self.gated() && (self.owner.is_none() || self.look() == Look::Usable)
+    }
+
+    /// Whether there is no gate ([`Self::set_gate`]), or it says the folder may be changed.
+    fn gated(&self) -> bool {
         self.gate.get().is_none_or(|g| g())
     }
 
@@ -440,7 +462,7 @@ impl DiskCache {
     /// The file's bytes: under its name, or under the name it had before ([`OLD_EXT`]), which
     /// it then no longer has.
     fn read(&self, key: Hash128) -> Option<(PathBuf, Entry)> {
-        // (a chosen folder the rule refused is not read either)
+        // (a chosen folder not proven ours by the last look is not read)
         if self.shut.load(Ordering::Acquire) {
             return None;
         }
@@ -605,10 +627,8 @@ impl DiskCache {
     /// in a folder that is there, so a chosen folder on a drive that went away is not made again on
     /// the system drive (the write is skipped). Whether the shard is a real folder now.
     fn make_shard(&self, shard: &Path) -> bool {
-        if !self.make_dir {
-            if self.look() != Look::Usable {
-                return false;
-            }
+        // (a chosen folder was proven ours by the write's look at the gate)
+        if self.owner.is_some() {
             let _ = std::fs::create_dir(shard);
             return is_real_dir(shard);
         }
@@ -628,14 +648,14 @@ impl DiskCache {
     /// a share that is not mounted). Its listing says nothing of what it holds. (Whether it may be
     /// used is [`Self::look`].)
     fn away(&self) -> bool {
-        !self.make_dir && !self.dir.is_dir()
+        self.owner.is_some() && !self.dir.is_dir()
     }
 
     /// The listing every count, prune and clear goes by, with how many folders or entries could
     /// not be listed (the cache's folder itself among them: a share that answers a look but not a
     /// listing); `None` when the cache is [`Self::chosen`] and its folder is not there before or
-    /// after it is listed (a drive unplugged meanwhile), or the rule refuses it or has not answered
-    /// yet ([`Self::look`]: it is not listed then; the error says which). Neither is ever taken for an empty folder:
+    /// after it is listed (a drive unplugged meanwhile), or is not proven ours ([`Self::look`]: it is
+    /// not listed then; the error says which). Neither is ever taken for an empty folder:
     /// a missing chosen folder's bytes are never remembered as 0 and nothing is said to be cleared
     /// there, and a listing that missed anything ([`Listing::complete`]) is no total.
     fn listed(&self) -> Result<Listing, Look> {
@@ -735,7 +755,7 @@ impl DiskCache {
     /// nor looked through by one ([`TIDIED`]), and not a folder the person chose
     /// ([`DiskCache::chosen`]: the cache writes no mark there). Cheap: asked when a library opens.
     pub fn needs_tidying(&self) -> bool {
-        self.make_dir && self.dir.is_dir() && !self.dir.join(TAG).exists() && !self.dir.join(TIDIED).exists()
+        self.owner.is_none() && self.dir.is_dir() && !self.dir.join(TAG).exists() && !self.dir.join(TIDIED).exists()
     }
 
     /// Take over the thumbnails cached under the name of before: each `<32 hex>.jpg` of the
@@ -944,10 +964,10 @@ impl DiskCache {
     /// nothing more.
     pub fn clear(&self) -> Cleared {
         const NOT_THERE: &str = "the folder is not available";
-        const CHECKING: &str = "the folder has just appeared and is being checked: try again";
         const GATE: &str = "the folder is not the one the library was opened with, or does not answer";
         let mut c = Cleared::default();
-        if !self.writable() {
+        // (a chosen folder is asked about by the listing's look)
+        if !self.gated() {
             c.stopped = Some(GATE.into());
             return c;
         }
@@ -955,10 +975,6 @@ impl DiskCache {
             Ok(listing) => listing,
             Err(Look::Refused(why)) => {
                 c.stopped = Some(why);
-                return c;
-            }
-            Err(Look::Checking) => {
-                c.stopped = Some(CHECKING.into());
                 return c;
             }
             Err(_) => {
@@ -1015,18 +1031,96 @@ fn is_real_dir(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
 }
 
-/// The identity of `p` ([`FolderId`]) when it is a folder (through links), else `None`: one look
-/// (off Unix, and the path resolved).
-fn dir_id(p: &Path) -> Option<FolderId> {
-    let m = std::fs::metadata(p).ok().filter(std::fs::Metadata::is_dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some(FolderId::Node(m.dev(), m.ino()))
+/// A new library word for [`OWNER`]: 32 hex digits from the system's random seed, the time and the
+/// process (not a secret: it only has to differ from every other library's).
+pub fn new_word() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let part = || {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+        h.write_u32(std::process::id());
+        h.write_u64(N.fetch_add(1, Ordering::Relaxed));
+        h.finish()
+    };
+    format!("{:016x}{:016x}", part(), part())
+}
+
+/// Whether a word could be one of [`new_word`]'s (the first line of an owner file).
+fn is_word(w: &str) -> bool {
+    (16..=64).contains(&w.len()) && w.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// The word in the owner file of folder `dir` ([`OWNER`]): `Ok(None)` when it has none (or one that
+/// holds no word), an error when it can't be read. Reads at most a few KiB, through no link.
+pub fn owner_word(dir: &Path) -> std::io::Result<Option<String>> {
+    use std::io::Read;
+    let p = dir.join(OWNER);
+    let f = match open_entry(&p) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !f.metadata()?.is_file() {
+        return Ok(None);
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::canonicalize(p).ok().map(|resolved| FolderId::Path(resolved, m.created().ok()))
+    let mut text = String::new();
+    // (not text: no word)
+    if f.take(OWNER_BYTES).read_to_string(&mut text).is_err() {
+        return Ok(None);
+    }
+    Ok(text.lines().next().map(str::trim).filter(|w| is_word(w)).map(str::to_string))
+}
+
+/// Whether folder `dir` is the thumbnail cache folder of the library whose word is `word` (issue
+/// #903): it is an absolute path to a folder that is there ([`Look::Away`] when not), and its owner
+/// file ([`OWNER`]) holds `word` ([`Look::Refused`] with why when it holds another, none, or can't be
+/// read). The one rule every use of a chosen folder goes by ([`DiskCache::look`]), and every move
+/// or delete of the thumbnails in one.
+pub fn is_ours(dir: &Path, word: &str) -> Look {
+    if !dir.is_absolute() {
+        return Look::Refused(format!("{} is not an absolute path", dir.display()));
+    }
+    if !dir.is_dir() {
+        return Look::Away;
+    }
+    match owner_word(dir) {
+        Ok(Some(w)) if is_word(word) && w == word => Look::Usable,
+        Ok(Some(_)) => Look::Refused(format!("{} is the thumbnail cache folder of another LightCraft library", dir.display())),
+        Ok(None) => Look::Refused(format!(
+            "{} has no mark that it is this library's thumbnail cache folder (another drive or folder may be at its path now)",
+            dir.display()
+        )),
+        // (gone between the two looks: away)
+        Err(_) if !dir.is_dir() => Look::Away,
+        Err(e) => Look::Refused(format!("{}: whose thumbnail cache folder it is can't be read: {e}", dir.display())),
+    }
+}
+
+/// Mark folder `dir` as the thumbnail cache folder of the library whose word is `word` ([`OWNER`]):
+/// a new file, never one written over (one there already is an error unless it holds `word`).
+pub fn mark(dir: &Path, word: &str) -> std::io::Result<()> {
+    if !is_word(word) {
+        return Err(std::io::Error::other("the library has no word to mark it with"));
+    }
+    let p = dir.join(OWNER);
+    let made = std::fs::OpenOptions::new().write(true).create_new(true).open(&p);
+    match made {
+        Ok(mut f) => {
+            let written = std::io::Write::write_all(&mut f, format!("{word}\n{OWNER_NOTE}").as_bytes());
+            if let Err(e) = written {
+                // (a mark half written is no mark: taken away, so a later claim can write it whole)
+                drop(f);
+                let _ = std::fs::remove_file(&p);
+                return Err(e);
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => match owner_word(dir)? {
+            Some(w) if w == word => Ok(()),
+            _ => Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "it has another owner file")),
+        },
+        Err(e) => Err(e),
     }
 }
 
@@ -1144,16 +1238,13 @@ fn open() -> bool {
 }
 
 /// What identifies a folder ([`folder_id`]): on Unix its device and inode, which also sees
-/// through a bind mount; elsewhere its resolved path (through links and junctions) and when the
-/// folder was made, so that another drive's folder at the same path (another drive given the same
-/// letter) is another folder. A file system that does not keep when a folder was made gives `None`
-/// there: the path alone tells its folders apart then.
+/// through a bind mount; elsewhere its resolved path (through links and junctions).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FolderId {
     #[cfg_attr(not(unix), allow(dead_code))]
     Node(u64, u64),
     #[cfg_attr(unix, allow(dead_code))]
-    Path(PathBuf, Option<std::time::SystemTime>),
+    Path(PathBuf),
 }
 
 #[cfg(test)]
@@ -1178,10 +1269,7 @@ fn folder_id(p: &Path) -> Option<Option<FolderId>> {
         FolderId::Node(m.dev(), m.ino())
     });
     #[cfg(not(unix))]
-    let id = std::fs::canonicalize(p).map(|resolved| {
-        let made = std::fs::metadata(&resolved).ok().and_then(|m| m.created().ok());
-        FolderId::Path(resolved, made)
-    });
+    let id = std::fs::canonicalize(p).map(FolderId::Path);
     match id {
         Ok(id) => Some(Some(id)),
         Err(e) if gone(&e) => Some(None),

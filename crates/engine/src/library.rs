@@ -561,6 +561,9 @@ struct PrefsFile {
     /// Folder for the thumbnail cache (default: `thumbs` in the library).
     #[serde(skip_serializing_if = "Option::is_none")]
     thumbs_dir: Option<String>,
+    /// The library's word, which a chosen thumbnail cache folder's owner file holds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thumbs_owner: Option<String>,
     /// Days after which untouched Local records of unbrowsed folders are forgotten (missing =
     /// the default, 0 = never).
     forget_local_days: Option<u32>,
@@ -967,40 +970,31 @@ impl Session {
     }
 
     /// Attach the thumbnail cache of the library opening from `dir` (`gate`: its own folder's,
-    /// [`disk_gate`]), and say what is wrong with a chosen folder, if anything. The rule a chosen
-    /// folder must meet is the chosen cache's: its first look is made here (a folder that is there
-    /// is asked about now; one that is not is asked about when it appears, and is refused now only
-    /// by its path), and it asks again each time the folder appears ([`lightcraft_preview::DiskCache::look`]).
+    /// [`disk_gate`]), and say what is wrong with a chosen folder, if anything. A chosen folder is
+    /// used only while it is proven the library's (its owner file holds the library's word,
+    /// [`lightcraft_preview::disk::is_ours`]): its first look is made here, and every use looks
+    /// again ([`lightcraft_preview::DiskCache::look`]).
     fn open_thumb_cache(&mut self, dir: &Path, gate: Option<lightcraft_preview::WriteGate>) -> Option<LibraryWarning> {
-        use crate::cmd::previews::{thumbs_admit, thumbs_refused, thumbs_refused_warning, thumbs_unavailable};
+        use crate::cmd::previews::{thumbs_refused_warning, thumbs_unavailable};
         use lightcraft_preview::disk::Look;
-        match self.thumbs_dir.clone() {
+        let text = match self.thumbs_dir.clone() {
             // (a folder of the person's choosing is not the library's: the library's gate is not asked)
-            Some(chosen) if chosen.is_absolute() => {
-                self.media.attach_chosen_disk_cache(&chosen, self.cache_bytes(), thumbs_admit(dir));
+            Some(chosen) => {
+                let word = self.thumbs_owner.clone().unwrap_or_default();
+                self.media.attach_chosen_disk_cache(&chosen, self.cache_bytes(), &word);
                 let looked = self.media.rendered.disk().map(|d| (d.look(), d.take_refusal()));
-                self.thumbs_refused = match looked {
-                    Some((Look::Refused(why), _)) => Some(why),
-                    Some((Look::Away, _)) => thumbs_refused(&chosen, dir),
+                match looked {
+                    Some((Look::Refused(why), _)) => Some(thumbs_refused_warning(&why)),
+                    Some((Look::Away, _)) => Some(thumbs_unavailable(&chosen)),
                     _ => None,
-                };
-                // (one the rule refuses: reported, unused)
-                if self.thumbs_refused.is_some() {
-                    self.media.detach_disk_cache();
                 }
             }
-            Some(chosen) => {
-                self.thumbs_refused = thumbs_refused(&chosen, dir);
-                self.media.detach_disk_cache();
+            None => {
+                self.media.attach_disk_cache(&dir.join("thumbs"), self.cache_bytes(), gate);
+                None
             }
-            None => self.media.attach_disk_cache(&dir.join("thumbs"), self.cache_bytes(), gate),
-        }
-        self.tidy_thumbnail_cache();
-        let text = match (&self.thumbs_dir, &self.thumbs_refused) {
-            (Some(_), Some(why)) => Some(thumbs_refused_warning(why)),
-            (Some(d), None) => thumbs_unavailable(d),
-            (None, _) => None,
         };
+        self.tidy_thumbnail_cache();
         text.map(|text| LibraryWarning { kind: LibraryWarningKind::ThumbnailFolder, text })
     }
 
@@ -1408,11 +1402,9 @@ impl Session {
         // A chosen thumbnail cache folder that is gone (drive unplugged, share not mounted) is
         // reported, and stays the cache's folder: thumbnails are kept in memory only until it is
         // back. Nothing is written to the library's drive instead, and the folder is not made again.
-        // One that the command choosing it would refuse (relative, in a library's folder: edited
-        // into prefs.json, copied from another library, or allowed by an earlier version) is
-        // reported with why, and not used at all. The rule is the chosen cache's: it asks it when
-        // it first sees the folder (below, for one that is there now) and each time the folder
-        // appears again, so one that is missing now is asked about when it is back.
+        // One that is not proven the library's (its owner file does not hold the library's word: a
+        // relative path, another drive at its path, a folder of another library, a prefs.json
+        // copied from elsewhere) is reported with why, and nothing in it is used until it is.
         // (the library's own `thumbs` named by its path is the default, as for the command)
         let own = dir.join("thumbs");
         self.thumbs_dir = prefs
@@ -1420,7 +1412,7 @@ impl Session {
             .filter(|d| on_disk && !d.trim().is_empty())
             .map(PathBuf::from)
             .filter(|d| *d != own && !(d.is_absolute() && lightcraft_preview::folder::same_file(d, &own)));
-        self.thumbs_refused = None;
+        self.thumbs_owner = prefs.thumbs_owner.filter(|w| on_disk && !w.trim().is_empty());
         // (a move or delete still running for the library before stops: its cache is retired below)
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -2128,6 +2120,7 @@ impl Session {
             verify_preview_edges: (self.cache_mb == 0 && self.prep.verify_on_automatic).then_some(true),
             smart_previews_dir: self.smart_previews_dir.as_ref().map(|d| d.to_string_lossy().to_string()),
             thumbs_dir: self.thumbs_dir.as_ref().map(|d| d.to_string_lossy().to_string()),
+            thumbs_owner: self.thumbs_owner.clone(),
             forget_local_days: Some(self.forget_local_days),
             slideshow: self.slideshow.clone(),
             slide_layout: self.slide_layout.clone(),
@@ -2382,8 +2375,8 @@ impl Session {
     /// [`Session::take_library_warnings`] with what each one is about, so a front end can head it
     /// (issue #5658). Shares the same cursor: each warning is handed out once by either.
     pub fn take_library_notices(&mut self) -> Vec<LibraryWarning> {
-        // a chosen thumbnail cache folder the cache refused when it appeared again (missing when the
-        // library opened, back inside a library): said as when the library opens with it
+        // a chosen thumbnail cache folder a look found not proven the library's after it opened
+        // (missing then, back as another drive's or library's folder): said as when it opens with it
         let late =
             self.thumbs_dir.as_ref().and_then(|chosen| self.media.rendered.disk().filter(|d| d.dir() == chosen)).and_then(|d| d.take_refusal());
         let Some(lib) = self.library.as_mut() else { return vec![] };
@@ -2466,16 +2459,6 @@ impl Session {
         Some(self.thumbs_dir.clone().unwrap_or_else(|| lib.thumbs_dir()))
     }
 
-    /// Why the thumbnail cache folder chosen for the library is not used: the rule refused it when
-    /// the library opened, or when the cache in use saw it appear again ([`Session::thumbs_dir`]);
-    /// `None` otherwise. Nothing is looked at.
-    pub(crate) fn thumbs_refusal(&self) -> Option<String> {
-        let chosen = self.thumbs_dir.as_ref()?;
-        self.thumbs_refused
-            .clone()
-            .or_else(|| self.media.rendered.disk().filter(|d| d.dir() == chosen).and_then(lightcraft_preview::DiskCache::refused))
-    }
-
     /// Attach the thumbnail disk cache in the folder chosen for the library (retiring the one in use:
     /// its writes in flight finish first, later ones are refused), else in its own `thumbs`.
     #[cfg(not(target_arch = "wasm32"))]
@@ -2483,10 +2466,7 @@ impl Session {
         let bytes = self.cache_bytes();
         let Some(lib) = self.library.as_ref().filter(|l| l.on_disk) else { return };
         match &self.thumbs_dir {
-            Some(chosen) if self.thumbs_refused.is_none() && chosen.is_absolute() => {
-                self.media.attach_chosen_disk_cache(chosen, bytes, crate::cmd::previews::thumbs_admit(&lib.dir))
-            }
-            Some(_) => self.media.detach_disk_cache(),
+            Some(chosen) => self.media.attach_chosen_disk_cache(chosen, bytes, self.thumbs_owner.as_deref().unwrap_or_default()),
             None => self.media.attach_disk_cache(&lib.thumbs_dir(), bytes, disk_gate(lib.folder.as_ref())),
         }
     }
@@ -2524,11 +2504,10 @@ impl Session {
         }
         if let Some(lib) = self.library.as_ref().filter(|l| l.on_disk) {
             match self.thumbs_dir.clone() {
-                Some(chosen) if self.thumbs_refused.is_none() && chosen.is_absolute() => {
-                    let admit = crate::cmd::previews::thumbs_admit(&lib.dir);
-                    self.media.set_chosen_disk_cache_bytes(&chosen, self.cache_bytes(), admit)
+                Some(chosen) => {
+                    let word = self.thumbs_owner.clone().unwrap_or_default();
+                    self.media.set_chosen_disk_cache_bytes(&chosen, self.cache_bytes(), &word)
                 }
-                Some(_) => {}
                 None => {
                     let (dir, gate) = (lib.thumbs_dir(), disk_gate(lib.folder.as_ref()));
                     self.media.set_disk_cache_bytes(&dir, self.cache_bytes(), gate);

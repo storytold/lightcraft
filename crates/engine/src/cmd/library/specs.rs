@@ -2031,9 +2031,15 @@ pub fn specs() -> Vec<CommandSpec> {
             let (sources_n, sources_bytes) = s.media.source_usage();
             let disk = s.media.rendered.disk().map(|d| {
                 use std::sync::atomic::Ordering::Relaxed;
+                // a folder chosen for the cache (on a share, say) is not counted here, on the caller's
+                // thread (the window's, from the control channel): its bytes as known, or null (issue #903)
+                let bytes = match s.thumbs_dir.is_some() {
+                    true => json!(d.known_size()),
+                    false => json!(d.size()),
+                };
                 json!({
                     "path": d.dir().display().to_string(),
-                    "bytes": d.size(),
+                    "bytes": bytes,
                     "hits": d.hits.load(Relaxed),
                     "misses": d.misses.load(Relaxed),
                     "writes": d.writes.load(Relaxed),
@@ -2082,17 +2088,9 @@ pub fn specs() -> Vec<CommandSpec> {
             ok()
         }),
         cmd!("library.clearPreviews", "Discard Preview Cache", ["File"], None, "{}", always, |s, _| {
-            // (a move of thumbnails into the folder would bring them back after the discard)
-            #[cfg(not(target_arch = "wasm32"))]
-            if let Some(busy) = crate::cmd::previews::thumbs_moving_in(s) {
-                return Err(crate::EngineError::Other(busy));
-            }
-            let cleared = s.media.rendered.clear();
-            s.media.clear_sources();
-            s.forget_preview_sizes();
-            // (what could be cleared is; what was not is said, never as success, issue #903)
-            match s.media.rendered.disk().filter(|_| !cleared.complete()) {
-                Some(d) => Err(crate::EngineError::Other(crate::cmd::previews::not_cleared(d.dir(), &cleared))),
+            // (the window runs a chosen folder's part on a worker: `clear_previews_job`; here it runs in place)
+            match crate::cmd::previews::clear_previews_job(s)? {
+                Some(rest) => rest(),
                 None => ok(),
             }
         }),

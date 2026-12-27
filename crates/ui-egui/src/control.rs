@@ -599,6 +599,15 @@ fn on_worker(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: &Va
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
+    if id == "library.clearPreviews"
+        && let Some(started) = crate::thumbs_folder::ask_discard(app, req.reply.clone())
+    {
+        // a folder chosen for the thumbnail cache (a share, say) is emptied on a worker: answered
+        // when that ends
+        ctx.request_repaint();
+        return Some(started);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     if id == "library.thumbnailCacheLocation"
         && let Some(started) = crate::thumbs_folder::ask(app, params, req.reply.clone())
     {

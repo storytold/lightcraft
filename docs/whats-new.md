@@ -8,14 +8,20 @@
   on it. Use Library Folder goes back to `thumbs` in the library.
 - The new folder is used at once. Thumbnails already cached can be left where they are, or moved or deleted in the
   background, with a row in the activity stack that can stop it. A part of the old folder that is also part of the
-  new one (through a link or a mount) is left as it is. A folder made for a change that then fails (the library's
-  settings can't be saved, say) stays, empty and marked as a cache. If the chosen folder is missing when the library
-  opens, LightCraft says so and keeps thumbnails in memory only; nothing is written to the library's drive instead.
-  While it is missing, Settings says so on its In use row, and Discard Preview Cache discards the previews in memory
-  and says that the folder's thumbnails were not deleted. A folder saved for the library that could not be chosen
-  (inside a library's folder, or not an absolute path) is reported with why and not used; so is a missing folder
-  that comes back inside a library. Discard Preview Cache says how many files it could not delete or list, and is
-  refused while thumbnails are being moved into the folder.
+  new one (through a link or a mount) is left as it is.
+- Choosing a folder marks it as the library's: a small file in it (`.lightcraft-thumbs-owner`) holds a word that is
+  also saved with the library. LightCraft reads, writes, prunes, moves or deletes thumbnails in a chosen folder only
+  while that file is there with that word, so another drive at the same path or another library's folder never has
+  its files touched. Two libraries share a folder only when one's settings were copied from the other's; a Delete
+  or Discard in one then empties it for both, and each renders what it needs again. A folder without the mark (a
+  backup restored without it, say) is reported and not used until you choose it again in Settings; a folder marked
+  as another library's can't be chosen. A folder made for a change that then fails (the library's settings can't
+  be saved, say) stays, empty, and the message says so.
+- If the chosen folder is missing when the library opens, LightCraft says so and keeps thumbnails in memory only;
+  nothing is written to the library's drive instead. While it is missing, Settings says so on its In use row.
+  Discard Preview Cache discards the previews in memory at once and deletes a chosen folder's thumbnails in the
+  background; it says how many files it could not delete or list, and is refused while thumbnails are being moved
+  into the folder.
 - Automation and the command line use `library.thumbnailCacheLocation {path?, reset?, existing?: move|leave|discard,
   wait?}`. The web version keeps its thumbnails in the browser and has no such setting.
 ### Lightroom Upright comes across

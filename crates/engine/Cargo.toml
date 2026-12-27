@@ -93,6 +93,8 @@ craft-heif = { workspace = true, features = ["testdata"] }
 libc = { workspace = true }
 craft-tiff = { workspace = true }
 crc32fast = { workspace = true }
+# `DiskCache::set_hold`: a look at a chosen thumbnail folder held where a sleeping share would hold it
+lightcraft-preview = { workspace = true, features = ["test-support"] }
 
 # the user's id, for the Trash a disk keeps (safe calls: this crate forbids `unsafe`)
 [target.'cfg(unix)'.dependencies]

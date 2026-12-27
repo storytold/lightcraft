@@ -2426,14 +2426,15 @@ fn smart_location(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(r)
 }
 
-/// The rule every thumbnail cache folder chosen for a library meets (issue #903), the one the
-/// command that chooses it ([`thumbs_change_job`]) and opening the library with it go by: why
-/// `dir`, chosen for the library in `lib_dir`, is refused, or `None`. A relative path (one written
-/// into prefs.json by hand would depend on where the app was started) and a folder in a library's
-/// folder (this one's or another's, or a folder inside one, as its `thumbs` or `Smart Previews`,
-/// however it is named) are refused: the cache's folders would sit among a library's files, and
-/// its writes, pruning and Discard would go through them. Only paths and the folders above `dir`
-/// are looked at (whether one is a library): nothing is listed or written.
+/// What the person may choose as a library's thumbnail cache folder (issue #903), asked by the
+/// command that chooses it ([`thumbs_change_job`]), before the folder is marked as the library's:
+/// why `dir`, chosen for the library in `lib_dir`, is refused, or `None`. A relative path and a
+/// folder in a library's folder (this one's or another's, or a folder inside one, as its `thumbs`
+/// or `Smart Previews`, however it is named) are refused: the cache's folders would sit among a
+/// library's files. Only paths and the folders above `dir` are looked at (whether one is a
+/// library): nothing is listed or written. Once chosen, a folder is used only while its owner file
+/// proves it the library's ([`lightcraft_preview::disk::is_ours`]), which this need not ask again.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn thumbs_refused(dir: &std::path::Path, lib_dir: &std::path::Path) -> Option<String> {
     if !dir.is_absolute() {
         return Some(format!("{} is not an absolute path", dir.display()));
@@ -2442,29 +2443,74 @@ pub(crate) fn thumbs_refused(dir: &std::path::Path, lib_dir: &std::path::Path) -
     Some(format!("{} is in the LightCraft library {}: choose a folder of its own for the thumbnail cache", dir.display(), library.display()))
 }
 
-/// [`thumbs_refused`] for the library in `lib_dir`, as the rule its chosen thumbnail cache asks each
-/// time its folder appears ([`lightcraft_preview::DiskCache::set_admit`]).
-pub(crate) fn thumbs_admit(lib_dir: &std::path::Path) -> lightcraft_preview::disk::Admit {
-    let lib_dir = lib_dir.to_path_buf();
-    std::sync::Arc::new(move |dir: &std::path::Path| thumbs_refused(dir, &lib_dir))
-}
-
-/// The library warning for a chosen thumbnail cache folder that [`thumbs_refused`] refuses (`why`).
+/// The library warning for a chosen thumbnail cache folder that is there but not proven the
+/// library's (`why`, [`lightcraft_preview::disk::is_ours`]).
 pub(crate) fn thumbs_refused_warning(why: &str) -> String {
     format!(
-        "The thumbnail cache folder chosen for this library can't be used: {why}. Thumbnails are kept in memory only until you choose another folder in Settings (or Use Library Folder); nothing in it is written, moved or deleted"
+        "The thumbnail cache folder chosen for this library can't be used: {why}. Nothing in it is read, written, moved or deleted, and thumbnails are kept in memory only until it is this library's folder again, or you choose a folder in Settings (or Use Library Folder)"
     )
 }
 
-/// Why the thumbnail cache folder `dir` chosen for a library can't be used now, as the library
-/// warning says it (issue #903); `None` when it can. Thumbnails then stay in memory only: nothing
-/// is written anywhere else. (A folder [`thumbs_refused`] refuses is said by [`thumbs_refused_warning`].)
-pub(crate) fn thumbs_unavailable(dir: &std::path::Path) -> Option<String> {
-    (!dir.is_dir()).then(|| {
-        format!(
-            "The thumbnail cache folder {} is not available (drive disconnected?): thumbnails are kept in memory only until it is back or you choose another folder in Settings",
-            dir.display()
-        )
+/// What the library says of the thumbnail cache folder `dir` chosen for it when it is not there
+/// (issue #903). Thumbnails then stay in memory only: nothing is written anywhere else.
+pub(crate) fn thumbs_unavailable(dir: &std::path::Path) -> String {
+    format!(
+        "The thumbnail cache folder {} is not available (drive disconnected?): thumbnails are kept in memory only until it is back or you choose another folder in Settings",
+        dir.display()
+    )
+}
+
+/// Discard Preview Cache (`library.clearPreviews`) in two parts, so the window never waits on a
+/// chosen thumbnail cache folder (a sleeping share, issue #903): this one, on the session's
+/// thread, discards the previews in memory at once; for a chosen folder it returns the rest, which
+/// deletes the folder's thumbnails on any thread, with a row in the activity stack, and gives the
+/// command's answer. The library's own folder is cleared here, as it always was (`None`).
+pub fn clear_previews_job(s: &mut Session) -> Result<Option<Box<dyn FnOnce() -> Result<Value> + Send>>> {
+    // (a move of thumbnails into the folder would bring them back after the discard)
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(busy) = thumbs_moving_in(s) {
+        return Err(crate::EngineError::Other(busy));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(dir) = s.thumbs_dir.clone().filter(|_| s.media.rendered.disk().is_some()) {
+        return Ok(Some(discard_chosen(s, dir)));
+    }
+    let cleared = s.media.rendered.clear();
+    s.media.clear_sources();
+    s.forget_preview_sizes();
+    // (what could be cleared is; what was not is said, never as success)
+    match s.media.rendered.disk().filter(|_| !cleared.complete()) {
+        Some(d) => Err(crate::EngineError::Other(not_cleared(d.dir(), &cleared))),
+        None => Ok(None),
+    }
+}
+
+/// [`clear_previews_job`] for the chosen folder `dir`: a fresh cache of the folder takes the place
+/// of the one in use at once (nothing in memory, a new generation), so nothing here waits for a
+/// read or write of the folder in flight; the rest retires the one in use (that waits for them, and
+/// none comes after) and then deletes the folder's thumbnails.
+#[cfg(not(target_arch = "wasm32"))]
+fn discard_chosen(s: &mut Session, dir: PathBuf) -> Box<dyn FnOnce() -> Result<Value> + Send> {
+    let old = s.media.unhook_rendered();
+    s.attach_thumb_cache();
+    s.media.clear_sources();
+    s.forget_preview_sizes();
+    let cache = s.media.rendered.clone();
+    let row = s.activity.start("thumbnailFolder", "Deleting thumbnails", Cancel::No);
+    row.detail(&dir.to_string_lossy());
+    Box::new(move || {
+        // (a mark the folder's change asked for and the cache used before has not written yet)
+        if let Some(d) = old.disk() {
+            d.finish_claim();
+        }
+        old.retire();
+        drop(old);
+        let cleared = cache.disk().map(lightcraft_preview::DiskCache::clear).unwrap_or_default();
+        drop(row);
+        match cleared.complete() {
+            true => super::ok(),
+            false => Err(crate::EngineError::Other(not_cleared(&dir, &cleared))),
+        }
     })
 }
 
@@ -2510,7 +2556,8 @@ pub(crate) fn thumbs_moving_in(s: &Session) -> Option<String> {
 
 /// Whether the thumbnail cache folder `dir` can be read now: an absolute path to a folder. A
 /// relative one written into prefs.json by hand would depend on where the app was started, so it
-/// counts as not there ([`thumbs_unavailable`] says why).
+/// counts as not there.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn thumbs_there(dir: &std::path::Path) -> bool {
     dir.is_absolute() && dir.is_dir()
 }
@@ -2526,6 +2573,7 @@ fn thumbs_place(s: &Session) -> lightcraft_preview::disk::Place {
 /// Whether `dir` is inside a LightCraft library's folder (any library's: its own folders, as its
 /// `thumbs` or `Smart Previews`, or the library folder itself), however it is named. At most 64
 /// folders up are looked at.
+#[cfg(not(target_arch = "wasm32"))]
 fn inside_a_library(dir: &std::path::Path) -> Option<std::path::PathBuf> {
     lightcraft_preview::folder::resolved(dir)
         .unwrap_or_else(|| dir.to_path_buf())
@@ -2628,23 +2676,16 @@ pub fn thumbs_status_job(s: &Session) -> (Value, impl FnOnce() -> Value + Send +
         "reason": null,
         "job": s.thumbs_job.as_ref().map(|j| j.json()),
     });
-    let (chosen, place, refused) = (s.thumbs_dir.clone(), thumbs_place(s), s.thumbs_refused.clone());
+    let (chosen, place) = (s.thumbs_dir.clone(), thumbs_place(s));
     let cache = s.media.rendered.clone();
     let probe = move || {
         use lightcraft_preview::disk::Look;
         let (available, reason) = match (&chosen, &dir) {
-            // (a folder the rule refused when the library opened is not used: not available, whatever is there)
-            (Some(_), _) if refused.is_some() => (false, refused),
-            // the cache in use looks (and asks the rule when the folder has appeared since it last looked)
+            // the cache in use looks: is the folder there and proven the library's
             (Some(chosen), _) => match cache.disk().filter(|d| d.dir() == chosen).map(lightcraft_preview::DiskCache::look) {
                 Some(Look::Usable) => (true, None),
                 Some(Look::Refused(why)) => (false, Some(why)),
-                // (another look is asking the rule about the folder that has just appeared)
-                Some(Look::Checking) => (false, Some(format!("{} has just appeared and is being checked: ask again", chosen.display()))),
-                Some(Look::Away) | None => {
-                    let away = thumbs_unavailable(chosen);
-                    (away.is_none(), away)
-                }
+                Some(Look::Away) | None => (false, Some(thumbs_unavailable(chosen))),
             },
             (None, dir) => (dir.is_some(), None),
         };
@@ -2693,9 +2734,9 @@ struct ThumbsFrom {
     current: PathBuf,
     chosen: Option<PathBuf>,
     place: lightcraft_preview::disk::Place,
-    /// The folder in use is one [`thumbs_refused`] refuses (it was opened with the library): it is
-    /// not used, and its files are never moved or deleted.
-    refused: bool,
+    /// The library's word ([`Session::thumbs_owner`]): a chosen folder is the library's only while
+    /// its owner file holds it, and only then are its thumbnails moved or deleted.
+    word: Option<String>,
     wait: bool,
 }
 
@@ -2709,6 +2750,14 @@ pub struct ThumbsChecked {
     /// The folder in use, chosen again by another name: only the setting changes.
     same: bool,
     existing: crate::smart::Existing,
+    /// The library's word once the change is made: its word, or a new one when it has none yet.
+    word: String,
+    /// The chosen folder holds no owner file yet: the cache marks it as the library's when the
+    /// change is made ([`lightcraft_preview::DiskCache::claim`]), never before.
+    claim: bool,
+    /// The check made the chosen folder (it was not there): said when the change is then refused,
+    /// and declared a cache folder when it is made.
+    made: Option<PathBuf>,
     /// The transfer's gate ([`lightcraft_preview::disk::Control::gate`]).
     gate: Box<dyn Fn() -> bool + Send + Sync>,
 }
@@ -2759,7 +2808,7 @@ pub fn thumbs_change_job(s: &Session, p: &Value) -> Result<Option<impl FnOnce() 
         current,
         chosen: s.thumbs_dir.clone(),
         place: thumbs_place(s),
-        refused: s.thumbs_refusal().is_some(),
+        word: s.thumbs_owner.clone(),
         wait: p.get("wait").and_then(Value::as_bool).unwrap_or(false),
     };
     let library_gate = s.library.as_ref().and_then(crate::library::Library::thumbs_gate);
@@ -2778,30 +2827,54 @@ fn thumbs_change_check(
     library_gate: Option<lightcraft_preview::WriteGate>,
 ) -> Result<ThumbsChecked> {
     use crate::smart::Existing;
-    use lightcraft_preview::disk;
+    use lightcraft_preview::disk::{self, Look};
     use lightcraft_preview::folder::{same_file, within};
     const C: &str = "library.thumbnailCacheLocation";
     let current = &from.current;
     // the library's own `thumbs`, named another way (a link, another letter case), is the default
     let (new_dir, custom) = if custom.is_some() && same_file(&new_dir, &default) { (default.clone(), None) } else { (new_dir, custom) };
     let current_there = thumbs_there(current);
-    // the one rule a chosen folder meets, also when it is the folder in use chosen again (one the
-    // library was opened with, which the rule refuses, is not taken into use that way)
+    // what the person may choose (also the folder in use chosen again)
     if custom.is_some()
         && let Some(why) = thumbs_refused(&new_dir, &lib_dir)
     {
         return Err(bad(C, why));
     }
+    // A chosen folder is the library's only while its owner file holds the library's word. One
+    // that holds none is marked when the change is made (choosing a folder is what makes it the
+    // library's: one whose mark was lost, or a restored backup, is taken again this way); one
+    // marked as another library's is never taken, so no library empties, moves into or prunes
+    // another's folder.
+    let word = from.word.clone().filter(|w| !w.trim().is_empty()).unwrap_or_else(disk::new_word);
+    let claim = match custom.as_ref().map(|_| disk::owner_word(&new_dir)) {
+        None => false,
+        Some(Ok(None)) => true,
+        Some(Ok(Some(w))) if w == word => false,
+        Some(Ok(Some(_))) => {
+            return Err(bad(
+                C,
+                format!("{} is the thumbnail cache folder of another LightCraft library: choose a folder of its own", new_dir.display()),
+            ));
+        }
+        Some(Err(e)) => return Err(bad(C, format!("{}: whose thumbnail cache folder it is can't be read: {e}", new_dir.display()))),
+    };
+    // whether the folder in use is the library's (the library's own folder always; a chosen one by
+    // its owner file): only then are its thumbnails moved, deleted or looked for
+    let current_ours = || match (from.place, from.word.as_deref()) {
+        (disk::Place::Library, _) => Look::Usable,
+        (disk::Place::Chosen, w) => disk::is_ours(current, w.unwrap_or_default()),
+    };
     // The folder in use chosen again, however it is named: no file is moved or deleted, since each
     // would be its own destination. Only the setting changes (its spelling, or back to the default),
-    // and the folder's state is looked at again: a fresh cache is attached, which counts its files
-    // anew. A chosen folder that is missing now is not made again here.
+    // the folder is marked as the library's when it is not, and its state is looked at again: a
+    // fresh cache is attached, which counts its files anew. A chosen folder that is missing now is
+    // not made again here.
     if new_dir == *current || (current_there && same_file(&new_dir, current)) {
         if !current_there && from.chosen.is_some() {
             return Err(bad(C, format!("{} is not available — reconnect the drive or choose another folder", current.display())));
         }
         let gate: Box<dyn Fn() -> bool + Send + Sync> = Box::new(|| false);
-        return Ok(ThumbsChecked { from, custom, same: true, existing: Existing::Leave, gate });
+        return Ok(ThumbsChecked { from, custom, same: true, existing: Existing::Leave, word, claim, made: None, gate });
     }
     // a chosen folder inside the one in use could be listed, moved and pruned as part of it. Not the
     // library's own `thumbs`: going back to it always works (also from a folder that holds the
@@ -2818,22 +2891,27 @@ fn thumbs_change_check(
         return Err(bad(C, format!("{} is not available — reconnect the drive or choose another folder", new_dir.display())));
     }
     let existing = match existing {
-        // a folder in use that the rule refuses (written into prefs.json by hand, or allowed by an
-        // earlier version: a relative one, one in a library's folder) is not the cache's: its
-        // files are never moved or deleted
-        Some(Existing::Move | Existing::Discard) if from.refused || !current.is_absolute() => {
-            return Err(bad(
-                C,
-                format!(
-                    "the thumbnail cache folder in use, {}, can't be used (it is not an absolute path, or it is in a LightCraft library): its thumbnails can't be moved or deleted (pass existing = leave)",
-                    current.display()
-                ),
-            ));
-        }
+        // a folder in use that is not proven the library's (another drive at its path, another
+        // library's folder, a relative path): its files are never moved or deleted
+        Some(x @ (Existing::Move | Existing::Discard)) => match current_ours() {
+            Look::Usable => x,
+            Look::Away => {
+                return Err(bad(
+                    C,
+                    format!(
+                        "the thumbnail cache folder in use, {}, is not available: its thumbnails can't be moved or deleted (pass existing = leave)",
+                        current.display()
+                    ),
+                ));
+            }
+            Look::Refused(why) => {
+                return Err(bad(C, format!("{why}: the thumbnails in the folder in use can't be moved or deleted (pass existing = leave)")));
+            }
+        },
         Some(x) => x,
         // (stops at the first thumbnail: the folder is not listed here; not asked when the caller
         // has chosen already)
-        None if !from.refused && current_there && disk::any(current, from.place) => {
+        None if current_there && current_ours() == Look::Usable && disk::any(current, from.place) => {
             return Err(bad(C, format!("thumbnails are cached in {}: pass existing = move, leave or discard", current.display())));
         }
         None => Existing::Leave,
@@ -2841,30 +2919,42 @@ fn thumbs_change_check(
     // (an explicit Move or Delete is kept when the folder looked empty: a write in flight may
     // still land there before the cache in use is retired)
     // the new place must work before anything changes; there is no fallback to another drive. A
-    // folder made here stays when the change is then refused (it can't be written, the preferences
-    // can't be saved, the session changed): empty and tagged as a cache, and taken as it is by the
-    // next change that chooses it. Nothing removes it later, so nothing can take it from under a
-    // change that uses it by then.
-    let made = !new_dir.exists();
-    crate::smart::check_writable(&new_dir).map_err(|e| bad(C, e))?;
-    if made {
-        // made for the cache: backup programs may leave it out
-        disk::tag(&new_dir);
-    }
-    // The transfer is bound to the folders it starts on: when a path leads to another folder later
-    // (a drive unplugged and another mounted in its place), it stops before touching that one. The
-    // old folder always; the new one for a move (a delete never writes there). The library's own
-    // `thumbs` at the end that is touched is also bound to the folder the library was opened from
-    // (issue #3240). A folder that can't be opened now gives a closed gate: nothing is touched.
+    // folder made here is only made: it is marked as the library's and declared a cache when the
+    // change is made, and a refusal says it was made and left, empty.
+    let made = (!new_dir.exists()).then(|| new_dir.clone());
+    crate::smart::check_writable(&new_dir).map_err(|e| bad(C, format!("{e}{}", made_note(made.as_deref()))))?;
+    // The transfer is bound to the folders it starts on, and stops before touching one that is not
+    // that folder any more: a chosen one by its owner file (the library's word: another drive at
+    // its path has none), the library's own `thumbs` by its identity and the folder the library was
+    // opened from (issue #3240). The old folder always; the new one for a move (a delete never
+    // writes there). A folder that can't be opened now gives a closed gate: nothing is touched.
+    let bound = |dir: &Path, chosen_by: Option<String>| -> Box<dyn Fn() -> bool + Send + Sync> {
+        match chosen_by {
+            Some(word) => {
+                let dir = dir.to_path_buf();
+                Box::new(move || disk::is_ours(&dir, &word) == Look::Usable)
+            }
+            None => {
+                let opened = lightcraft_catalog::OpenedFolder::at(dir);
+                Box::new(move || opened.as_ref().is_ok_and(|f| f.check().is_ok()))
+            }
+        }
+    };
     let library_gate = library_gate.filter(|_| from.place == disk::Place::Library || (custom.is_none() && existing == Existing::Move));
-    let to_gate = (existing == Existing::Move).then(|| lightcraft_catalog::OpenedFolder::at(&new_dir));
-    let from_gate = (existing != Existing::Leave).then(|| lightcraft_catalog::OpenedFolder::at(current));
+    // (the new folder is marked with `word` when the change is made, before the move starts)
+    let to_gate = (existing == Existing::Move).then(|| bound(&new_dir, custom.is_some().then(|| word.clone())));
+    let from_gate =
+        (existing != Existing::Leave).then(|| bound(current, (from.place == disk::Place::Chosen).then(|| from.word.clone().unwrap_or_default())));
     let gate = Box::new(move || {
-        from_gate.as_ref().is_some_and(|f| f.as_ref().is_ok_and(|f| f.check().is_ok()))
-            && to_gate.as_ref().is_none_or(|t| t.as_ref().is_ok_and(|f| f.check().is_ok()))
-            && library_gate.as_ref().is_none_or(|g| g())
+        from_gate.as_ref().is_some_and(|f| f()) && to_gate.as_ref().is_none_or(|t| t()) && library_gate.as_ref().is_none_or(|g| g())
     });
-    Ok(ThumbsChecked { from, custom, same: false, existing, gate })
+    Ok(ThumbsChecked { from, custom, same: false, existing, word, claim, made, gate })
+}
+
+/// What a refused change of the thumbnail cache folder adds when its check made the folder.
+#[cfg(not(target_arch = "wasm32"))]
+fn made_note(made: Option<&Path>) -> String {
+    made.map(|d| format!(" ({} was made for it and is left as it is, empty)", d.display())).unwrap_or_default()
 }
 
 /// The last part of [`thumbs_change_job`]: make the change the check found can be made, unless
@@ -2955,25 +3045,41 @@ pub fn thumbs_change_make(s: &mut Session, checked: ThumbsChecked) -> Result<Thu
     use crate::smart::Existing;
     use lightcraft_preview::disk;
     const C: &str = "library.thumbnailCacheLocation";
-    let ThumbsChecked { from, custom, same, existing, gate } = checked;
+    let ThumbsChecked { from, custom, same, existing, word, claim, made, gate } = checked;
+    let note = made_note(made.as_deref());
     let unchanged = s.library_generation() == from.library
         && s.thumb_cache_dir().as_ref() == Some(&from.current)
         && s.thumbs_dir == from.chosen
+        && s.thumbs_owner == from.word
         && !s.thumbs_job.as_ref().is_some_and(|j| j.running());
     if !unchanged {
-        return Err(bad(C, "the thumbnail cache folder changed while the new one was being checked: try again"));
+        return Err(bad(C, format!("the thumbnail cache folder changed while the new one was being checked: try again{note}")));
     }
     // an earlier job that ended since the last command is taken in before a new one replaces it
     s.settle_thumbs_job();
-    let before = (s.thumbs_dir.clone(), s.thumbs_refused.take());
+    let before = (s.thumbs_dir.clone(), s.thumbs_owner.clone());
+    // (the word stays with the library after it goes back to its own folder: a folder it used
+    // before is still its own)
+    if custom.is_some() {
+        s.thumbs_owner = Some(word);
+    }
     s.thumbs_dir = custom;
-    s.save_prefs_or_undo(|s| (s.thumbs_dir, s.thumbs_refused) = before)?;
+    s.save_prefs_or_undo(|s| (s.thumbs_dir, s.thumbs_owner) = before).map_err(|e| match note.is_empty() {
+        true => e,
+        false => crate::EngineError::Other(format!("{e}{note}")),
+    })?;
     // the cache in use is taken off the session before the new one is attached, so attaching it
     // does not wait for the old one's writes
     let old = s.media.unhook_rendered();
     s.attach_thumb_cache();
+    // the change is made: the chosen folder is marked as the library's (and declared a cache when
+    // it was made for it) by the new cache's first look, off this thread
+    let claimed = claim.then(|| s.media.rendered.clone());
+    if let Some(d) = claimed.as_ref().and_then(|c| c.disk()) {
+        d.claim(made.is_some());
+    }
     if same {
-        retire_later(old);
+        retire_later(old, claimed);
         let mut r = thumbs_status_job(s).0;
         r["handled"] = json!(0);
         r["same"] = json!(true);
@@ -2988,7 +3094,7 @@ pub fn thumbs_change_make(s: &mut Session, checked: ThumbsChecked) -> Result<Thu
     }
     let action = match existing {
         Existing::Leave => {
-            retire_later(old);
+            retire_later(old, claimed);
             let mut r = thumbs_status_job(s).0;
             r["handled"] = json!(0);
             return Ok(ThumbsApplied::Made(r));
@@ -3024,6 +3130,11 @@ pub fn thumbs_change_make(s: &mut Session, checked: ThumbsChecked) -> Result<Thu
             // the writes in flight into the old folder end first, and none comes after
             old.retire();
             drop(old);
+            // (the new folder is marked as the library's first, when the change chose it: the
+            // move's gate asks for the mark)
+            if let Some(d) = claimed.as_ref().and_then(|c| c.disk()) {
+                d.finish_claim();
+            }
             #[cfg(test)]
             if let Some(hold) = hold {
                 let _ = hold.recv();
@@ -3090,10 +3201,17 @@ impl Drop for ThumbsJobEnd {
 /// Retire the thumbnail cache used before on a thread of its own: that waits for its writes in
 /// flight, which a sleeping share can hold. Where no thread can be started it is not retired: a
 /// render still holding it may then write one more thumbnail into the folder left, which is kept
-/// as it is anyway.
+/// as it is anyway. Then `claimed`, the cache of a folder the change chose, marks it as the
+/// library's (its look; without that thread its first write does it).
 #[cfg(not(target_arch = "wasm32"))]
-fn retire_later(old: Arc<lightcraft_preview::PreviewCache>) {
-    if std::thread::Builder::new().name("lc-thumbs-retire".into()).spawn(move || old.retire()).is_err() {
+fn retire_later(old: Arc<lightcraft_preview::PreviewCache>, claimed: Option<Arc<lightcraft_preview::PreviewCache>>) {
+    let retire = move || {
+        old.retire();
+        if let Some(d) = claimed.as_ref().and_then(|c| c.disk()) {
+            d.finish_claim();
+        }
+    };
+    if std::thread::Builder::new().name("lc-thumbs-retire".into()).spawn(retire).is_err() {
         log::warn!("thumbnail cache: could not start a thread to retire the cache used before");
     }
 }

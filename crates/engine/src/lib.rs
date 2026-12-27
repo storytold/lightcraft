@@ -1071,10 +1071,11 @@ pub struct Session {
     /// Where the thumbnail cache is kept when not in the library's `thumbs` folder (persisted in
     /// prefs.json; see [`Session::thumb_cache_dir`], issue #903).
     pub thumbs_dir: Option<std::path::PathBuf>,
-    /// Why `thumbs_dir` is not used, when the rule every chosen folder meets refuses it
-    /// ([`crate::cmd::previews::thumbs_refused`]: found when the library opened with it; a change
-    /// that the command makes meets the rule). Thumbnails are then kept in memory only.
-    pub(crate) thumbs_refused: Option<String>,
+    /// The library's word, which proves a chosen thumbnail cache folder is its own (the folder's
+    /// owner file holds it, [`lightcraft_preview::disk::OWNER`]): made when the library first
+    /// chooses a folder, and kept with the library's preferences, also after it goes back to its
+    /// own folder (a folder it used before is still its own).
+    pub(crate) thumbs_owner: Option<String>,
     /// The move or delete of the thumbnails left in the folder before (runs in the background).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) thumbs_job: Option<std::sync::Arc<crate::cmd::previews::ThumbsJob>>,
@@ -1289,7 +1290,7 @@ impl Session {
             slide_backdrop: Default::default(),
             smart_previews_dir: None,
             thumbs_dir: None,
-            thumbs_refused: None,
+            thumbs_owner: None,
             #[cfg(not(target_arch = "wasm32"))]
             thumbs_job: None,
             #[cfg(all(test, not(target_arch = "wasm32")))]

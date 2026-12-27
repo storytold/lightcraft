@@ -4,7 +4,8 @@
 //! the UI thread when it ends, without waiting for a write to the old folder in flight (see
 //! [`lightcraft_engine::cmd::previews::thumbs_change_job`]). A move or delete asked to `wait` for
 //! runs on a worker too, and is answered when it ends; so is a request from the control channel
-//! that only asks where the folder is (whether it is there is looked at on a worker).
+//! that only asks where the folder is (whether it is there is looked at on a worker), and Discard
+//! Preview Cache with a chosen folder (its thumbnails are deleted on a worker, [`discard`]).
 
 use std::sync::mpsc::Sender;
 
@@ -20,6 +21,81 @@ const STATUS: &str = "Thumbnail Cache Status";
 /// The name of the task that runs a move or delete asked to `wait` for (its activity row is the
 /// job's own, kind `thumbnailFolder`).
 const WAITED: &str = "Thumbnail Cache Move";
+
+/// The name of the task that deletes a chosen folder's thumbnails for Discard Preview Cache (its
+/// activity row is the engine's, kind `thumbnailFolder`).
+const DISCARD: &str = "Discard Preview Cache";
+
+/// Discard Preview Cache when the library keeps its thumbnails in a folder chosen for it (issue
+/// #903): the previews in memory go at once, and the folder's thumbnails are deleted on a worker
+/// (the folder may be on a sleeping share: the window never waits on it). `done` gets the
+/// command's answer on the UI thread when that ends (`Some(Ok(()))`: started), or never when it was
+/// refused at once (`Some(Err(why))`). `None`: the library keeps them in its own folder, which the
+/// command clears in place, as it always did.
+pub(crate) fn discard(
+    app: &mut LightcraftApp,
+    done: impl FnOnce(&mut LightcraftApp, &egui::Context, Result<Value, String>) + Send + 'static,
+) -> Option<Result<(), String>> {
+    app.session.thumbs_dir.as_ref()?;
+    let rest = match lightcraft_engine::cmd::previews::clear_previews_job(&mut app.session) {
+        Ok(Some(rest)) => rest,
+        Ok(None) => return None,
+        Err(e) => return Some(Err(e.to_string())),
+    };
+    let started = crate::tasks::spawn(
+        app,
+        DISCARD,
+        None,
+        move || lightcraft_engine::guard::catch(DISCARD, rest),
+        move |app, ctx, ended| {
+            let r = match ended {
+                Ok(Ok(v)) => Ok(v),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(panicked) => Err(panicked),
+            };
+            done(app, ctx, r);
+        },
+    );
+    // (not started: the previews in memory were discarded, the folder's thumbnails stay)
+    Some(started.map_err(|e| {
+        format!("library.clearPreviews: the previews in memory were discarded, but the thumbnails in the folder could not be deleted: {e}")
+    }))
+}
+
+/// [`discard`] from a menu, a shortcut or Settings: what it ends with is said as the command's
+/// end always is (a toast).
+pub(crate) fn discard_command(app: &mut LightcraftApp) -> Option<Result<Value, String>> {
+    const ID: &str = "library.clearPreviews";
+    let started = discard(app, |app, _, r| app.after_command(ID, &Value::Null, &r.map_err(crate::CommandError::from)))?;
+    Some(match started {
+        Ok(()) => Ok(serde_json::json!({"pending": true})),
+        Err(e) => {
+            let r = Err(e.clone());
+            app.after_command(ID, &Value::Null, &r.map_err(crate::CommandError::from));
+            Err(e)
+        }
+    })
+}
+
+/// Discard Preview Cache from the control channel with a chosen folder ([`discard`]): answered
+/// when the folder's thumbnails are deleted. `None`: run in place, as always.
+pub(crate) fn ask_discard(app: &mut LightcraftApp, reply: Sender<Value>) -> Option<Outcome> {
+    const ID: &str = "library.clearPreviews";
+    let started = discard(app, move |app, _, r| {
+        let answer = match &r {
+            Ok(v) => control::success(v.clone()),
+            Err(e) => control::failure(e),
+        };
+        // (a caller that gave up: the person is told what happened instead)
+        if reply.send(answer).is_err() {
+            app.after_command(ID, &Value::Null, &r.map_err(crate::CommandError::from));
+        }
+    })?;
+    Some(match started {
+        Ok(()) => Outcome::Later,
+        Err(e) => Outcome::Done(control::failure(e)),
+    })
+}
 
 /// Whether a change of the thumbnail cache folder is being checked.
 pub(crate) fn checking(app: &LightcraftApp) -> bool {

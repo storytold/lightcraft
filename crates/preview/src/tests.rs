@@ -4,6 +4,21 @@ use lightcraft_raster::Rgba8;
 
 use super::*;
 
+/// The word of the library the tests' chosen folders are marked for.
+const WORD: &str = "0123456789abcdef0123456789abcdef";
+
+/// A chosen cache in `dir` for the tests' library, the folder marked as that library's when it is
+/// there now (a chosen folder is used only while it is proven so), and looked at once, as the
+/// library does when it opens.
+fn ours(dir: &std::path::Path, budget: u64) -> DiskCache {
+    if dir.is_dir() {
+        disk::mark(dir, WORD).unwrap();
+    }
+    let d = DiskCache::chosen(dir, budget, WORD);
+    d.look();
+    d
+}
+
 #[test]
 fn cleared_generation_cannot_read_or_repopulate_memory_or_disk() {
     let dir = std::env::temp_dir().join(format!("lc-thumbnail-generation-{}-{}", std::process::id(), next_tick()));
@@ -170,14 +185,16 @@ fn disk_cache_makes_its_own_folder_but_never_a_chosen_one() {
     assert!(DiskCache::new(&own, 1 << 20).put(k, &img));
     assert!(DiskCache::new(&own, 1 << 20).get(k).is_some(), "the library's own folder is made");
     let unplugged = root.join("unplugged").join("thumbs");
-    assert!(!DiskCache::chosen(&unplugged, 1 << 20).put(k, &img));
+    assert!(!ours(&unplugged, 1 << 20).put(k, &img));
     assert!(!root.join("unplugged").exists(), "nothing at the mount point");
     let chosen = root.join("chosen");
-    let d = DiskCache::chosen(&chosen, 1 << 20);
+    let d = ours(&chosen, 1 << 20);
     assert!(!d.put(k, &img));
     assert!(!chosen.exists(), "a chosen folder is not made");
     assert!(d.get(k).is_none());
     std::fs::create_dir(&chosen).unwrap();
+    assert!(!d.put(k, &img), "a folder at its path that is not marked as the library's is not used");
+    super::disk::mark(&chosen, WORD).unwrap();
     assert!(d.put(k, &img), "written once it is back");
     assert_eq!(super::disk::stats(&chosen, super::disk::Place::Chosen).0, 1);
     let _ = std::fs::remove_dir_all(&root);
@@ -265,7 +282,7 @@ fn a_file_named_like_an_old_thumbnail_in_a_chosen_folder_is_never_the_caches() {
     std::fs::write(&theirs, encode_jpeg(&gradient(8, 8, 5)).unwrap()).unwrap();
     let none = Control::none();
     assert!(!any(&chosen, Place::Chosen) && stats(&chosen, Place::Chosen).0 == 0, "not counted");
-    let d = DiskCache::chosen(&chosen, 1);
+    let d = ours(&chosen, 1);
     assert!(d.get(k).is_none(), "not read as a thumbnail");
     d.prune();
     d.clear();
@@ -287,8 +304,8 @@ fn a_chosen_cache_folder_is_never_tidied() {
     let folder = root.join("chosen");
     std::fs::create_dir_all(&folder).unwrap();
     assert!(DiskCache::new(&folder, 1 << 20).needs_tidying(), "the library's own folder is");
-    assert!(!DiskCache::chosen(&folder, 1 << 20).needs_tidying());
-    assert!(!DiskCache::chosen(&root.join("missing"), 1 << 20).needs_tidying());
+    assert!(!ours(&folder, 1 << 20).needs_tidying());
+    assert!(!ours(&root.join("missing"), 1 << 20).needs_tidying());
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -380,7 +397,7 @@ fn a_move_replaces_a_damaged_copy_in_the_new_folder() {
     }
     let h = move_all(&from, Place::Library, &to, &Control::none());
     assert_eq!((h.done, h.failed_count), (5, 0), "{h:?}");
-    let moved = DiskCache::chosen(&to, 1 << 30);
+    let moved = ours(&to, 1 << 30);
     for k in [k1, k2, k3, k4, k5] {
         assert!(moved.get(k).is_some(), "{k} reads after the move");
         assert!(!src(k).exists(), "{k} is not left behind");
@@ -1471,10 +1488,10 @@ fn a_gate_that_closes_during_the_takeover_stops_it() {
 fn a_missing_chosen_folder_is_counted_once_it_is_back() {
     let root = temp_dir("missing-size");
     let dir = root.join("chosen");
-    let away = DiskCache::chosen(&dir, 1 << 20);
+    let away = ours(&dir, 1 << 20);
     assert_eq!(away.size(), 0);
     std::fs::create_dir_all(&dir).unwrap();
-    assert!(DiskCache::chosen(&dir, 1 << 20).put(hash_bytes(b"back"), &gradient(8, 8, 3)));
+    assert!(ours(&dir, 1 << 20).put(hash_bytes(b"back"), &gradient(8, 8, 3)));
     assert!(away.size() > 0, "the thumbnail in the folder that came back is counted");
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -1488,7 +1505,7 @@ fn clearing_a_missing_chosen_folder_is_said_and_forgets_nothing() {
     let root = temp_dir("clear-away");
     let (dir, aside) = (root.join("chosen"), root.join("aside"));
     std::fs::create_dir_all(&dir).unwrap();
-    let d = DiskCache::chosen(&dir, 1 << 20);
+    let d = ours(&dir, 1 << 20);
     assert!(d.put(hash_bytes(b"kept"), &gradient(8, 8, 1)));
     let held = d.size();
     assert!(held > 0);
@@ -1497,7 +1514,7 @@ fn clearing_a_missing_chosen_folder_is_said_and_forgets_nothing() {
     d.prune();
     assert_eq!(d.known_size(), Some(held), "neither the clear nor the prune took the missing folder for an empty one");
     std::fs::rename(&aside, &dir).unwrap();
-    let on_disk = DiskCache::chosen(&dir, 1 << 20).size();
+    let on_disk = ours(&dir, 1 << 20).size();
     assert!(on_disk > 0, "the thumbnail is still there");
     assert_eq!(d.size(), on_disk);
     // a count while it is missing is not kept either: the folder is counted as it is once back
@@ -1508,7 +1525,7 @@ fn clearing_a_missing_chosen_folder_is_said_and_forgets_nothing() {
     assert_eq!(d.size(), on_disk);
     // and with the folder there, a clear is one
     assert!(d.clear().complete());
-    assert_eq!((d.size(), DiskCache::chosen(&dir, 1 << 20).size()), (0, 0));
+    assert_eq!((d.size(), ours(&dir, 1 << 20).size()), (0, 0));
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -1520,7 +1537,7 @@ fn a_chosen_folder_gone_while_it_is_listed_is_not_counted() {
     let root = temp_dir("listed-away");
     let (dir, aside) = (root.join("chosen"), root.join("aside"));
     std::fs::create_dir_all(&dir).unwrap();
-    assert!(DiskCache::chosen(&dir, 1 << 20).put(hash_bytes(b"one"), &gradient(8, 8, 1)));
+    assert!(ours(&dir, 1 << 20).put(hash_bytes(b"one"), &gradient(8, 8, 1)));
     // a cache's first listing takes the folder away once it has been made (where an unplugged drive would)
     let pull = |d: &DiskCache| {
         let (dir, aside) = (dir.clone(), aside.clone());
@@ -1531,18 +1548,18 @@ fn a_chosen_folder_gone_while_it_is_listed_is_not_counted() {
             }
         }));
     };
-    let d = DiskCache::chosen(&dir, 1 << 20);
+    let d = ours(&dir, 1 << 20);
     pull(&d);
     assert!(!d.clear().complete(), "a folder gone while it was listed is not cleared");
     std::fs::rename(&aside, &dir).unwrap();
-    let on_disk = DiskCache::chosen(&dir, 1 << 20).size();
+    let on_disk = ours(&dir, 1 << 20).size();
     assert!(on_disk > 0, "the thumbnail is still there");
-    let c = DiskCache::chosen(&dir, 1 << 20);
+    let c = ours(&dir, 1 << 20);
     pull(&c);
     assert_eq!(c.size(), 0);
     std::fs::rename(&aside, &dir).unwrap();
-    assert!(DiskCache::chosen(&dir, 1 << 20).put(hash_bytes(b"two"), &gradient(8, 8, 2)));
-    let on_disk = DiskCache::chosen(&dir, 1 << 20).size();
+    assert!(ours(&dir, 1 << 20).put(hash_bytes(b"two"), &gradient(8, 8, 2)));
+    let on_disk = ours(&dir, 1 << 20).size();
     assert!(c.size() == on_disk && d.size() == on_disk, "the folder is counted as it is now");
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -1712,7 +1729,7 @@ fn a_shard_of_the_same_identity_is_kept_and_an_unknown_one_fails() {
                 if unknown.as_ref().is_some_and(|(n, under)| *n == name && p.parent() == Some(under.as_path())) {
                     return None;
                 }
-                Some(Some(if Some(&name) == same.as_ref() { FolderId::Path(name.into(), None) } else { FolderId::Path(p.to_path_buf(), None) }))
+                Some(Some(if Some(&name) == same.as_ref() { FolderId::Path(name.into()) } else { FolderId::Path(p.to_path_buf()) }))
             })
         };
     let none = super::disk::Control::none();
@@ -1759,9 +1776,9 @@ fn a_count_that_missed_a_shard_is_not_made_again_by_every_write() {
     let (_, kb) = two_shards();
     let shard = kb.to_string()[..2].to_string();
     let unlistable = |p: std::path::PathBuf| super::disk::UNLISTABLE.with(|u| *u.borrow_mut() = vec![p]);
-    assert!(DiskCache::chosen(&dir, 1 << 30).put(kb, &gradient(8, 8, 2)));
+    assert!(ours(&dir, 1 << 30).put(kb, &gradient(8, 8, 2)));
     unlistable(dir.join(&shard));
-    check(DiskCache::chosen(&dir, 1 << 30));
+    check(ours(&dir, 1 << 30));
     // the library's own folder too
     let own = root.join("library-thumbs");
     assert!(DiskCache::new(&own, 1 << 30).put(kb, &gradient(8, 8, 2)));
@@ -1799,86 +1816,172 @@ fn a_count_that_missed_a_shard_is_not_made_again_by_every_write() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// A chosen folder is asked about (the rule the library gives) when the cache first sees it, and
-/// again each time it appears: after it was away, or when its path leads to another folder with no
-/// look while it was away. A refused one is neither written, read, pruned nor cleared, its refusal
-/// is told once, and a folder that appears as one the rule allows is used again (issue #903).
+/// Every way the cache touches a chosen folder (read, size read, write, prune, count, clear) against
+/// every state of the folder at its path (issue #903): only a folder proven this library's by its
+/// owner file is used. One that is away, holds another library's word, holds thumbnails and no
+/// word, or came back as another folder at the path (a drive swapped with no look in between) is
+/// neither read, written, pruned, counted nor cleared, and its refusal is told once.
 #[test]
-fn a_chosen_folder_is_asked_about_each_time_it_appears() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    let root = temp_dir("chosen-appears");
+fn a_chosen_folder_is_used_only_while_it_is_proven_ours() {
+    let root = temp_dir("owner-table");
     let dir = root.join("drive").join("thumbs");
-    let d = DiskCache::chosen(&dir, 1 << 30);
-    let (asked, refuse) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(true)));
-    let (a, r) = (asked.clone(), refuse.clone());
-    d.set_admit(Arc::new(move |_| {
-        a.fetch_add(1, Ordering::SeqCst);
-        r.load(Ordering::SeqCst).then(|| "it is in a library".to_string())
-    }));
     let key = |i: u8| hash_bytes(&[i, 7]);
-    assert!(!d.put(key(0), &gradient(8, 8, 0)));
-    assert_eq!((asked.load(Ordering::SeqCst), d.look()), (0, disk::Look::Away), "nothing is asked of a folder that is not there");
-    // appears, refused
-    std::fs::create_dir_all(&dir).unwrap();
-    for i in 1..4 {
-        assert!(!d.put(key(i), &gradient(8, 8, i)), "written into a refused folder");
+    // a folder at the path, as `state` makes it, holding a thumbnail of key 9 and one unreadable file of key 8
+    let make = |state: &str| {
+        let _ = std::fs::remove_dir_all(root.join("drive"));
+        std::fs::create_dir_all(&dir).unwrap();
+        match state {
+            "ours" => disk::mark(&dir, WORD).unwrap(),
+            "another word" => disk::mark(&dir, "fedcba9876543210fedcba9876543210").unwrap(),
+            _ => {}
+        }
+        assert!(DiskCache::new(&dir, 1 << 30).put(key(9), &gradient(8, 8, 9)));
+        let bad = thumb_in(&dir, key(8));
+        std::fs::create_dir_all(bad.parent().unwrap()).unwrap();
+        std::fs::write(&bad, b"not a picture").unwrap();
+    };
+    for state in ["ours", "away", "another word", "no word", "came back as another"] {
+        let _ = std::fs::remove_dir_all(root.join("drive"));
+        let d = DiskCache::chosen(&dir, 1 << 30, WORD);
+        match state {
+            "away" => {
+                let _ = std::fs::remove_dir_all(root.join("drive"));
+            }
+            "came back as another" => {
+                // proven ours and in use; then another folder at the path, with no look in between
+                make("ours");
+                assert_eq!(d.look(), disk::Look::Usable);
+                assert!(d.get(key(9)).is_some());
+                std::fs::rename(root.join("drive"), root.join("drive-before")).unwrap();
+                make("no word");
+            }
+            other => make(other),
+        }
+        // (the first look, as the library makes when it opens; a folder that came back as another
+        // was looked at before it changed, so its reads are still open)
+        if state != "came back as another" {
+            d.look();
+        }
+        let used = state == "ours";
+        // a read that finds a file it can't decode removes it only in a folder proven ours now
+        let _ = d.get(key(8));
+        if state != "away" {
+            assert_eq!(!thumb_in(&dir, key(8)).exists(), used, "{state}: an unreadable file removed by a read");
+        }
+        assert_eq!(d.put(key(1), &gradient(8, 8, 1)), used, "{state}: write");
+        assert_eq!(d.get(key(9)).is_some(), used, "{state}: read");
+        assert_eq!(d.dims(key(9)).is_some(), used, "{state}: size read");
+        assert_eq!(d.size() > 0, used, "{state}: count");
+        d.set_budget(0);
+        d.prune();
+        d.set_budget(1 << 30);
+        let c = d.clear();
+        assert_eq!(c.complete(), used, "{state}: clear {c:?}");
+        if state != "away" {
+            assert_eq!(thumb_in(&dir, key(9)).is_file(), !used, "{state}: its thumbnail is as it was");
+        }
+        match state {
+            "ours" | "away" => assert_eq!((d.refused(), d.take_refusal()), (None, None), "{state}"),
+            _ => {
+                assert!(d.refused().is_some(), "{state}");
+                assert!(d.take_refusal().is_some(), "{state}: told");
+                assert_eq!(d.take_refusal(), None, "{state}: told once");
+            }
+        }
+        let _ = std::fs::remove_dir_all(root.join("drive-before"));
     }
-    assert_eq!(asked.load(Ordering::SeqCst), 1, "asked once for one appearance");
-    assert_eq!(d.take_refusal().as_deref(), Some("it is in a library"));
-    assert_eq!(d.take_refusal(), None, "told once");
-    assert!(d.refused().is_some());
-    // what is there is neither read, pruned nor cleared
-    let theirs = DiskCache::chosen(&dir, 1 << 30);
-    assert!(theirs.put(key(9), &gradient(8, 8, 9)));
-    assert!(d.get(key(9)).is_none() && d.dims(key(9)).is_none(), "read from a refused folder");
-    d.set_budget(0);
-    d.prune();
-    let c = d.clear();
-    assert!(!c.complete() && c.removed == 0 && c.stopped.as_deref().is_some_and(|s| s.contains("library")), "{c:?}");
-    assert!(thumb_in(&dir, key(9)).is_file(), "its files are as they were");
-    d.set_budget(1 << 30);
-    // away, then back as a folder the rule allows: used again
-    std::fs::rename(root.join("drive"), root.join("drive-before")).unwrap();
-    assert!(!d.put(key(4), &gradient(8, 8, 4)));
-    refuse.store(false, Ordering::SeqCst);
-    std::fs::create_dir_all(&dir).unwrap();
-    assert!(d.put(key(5), &gradient(8, 8, 5)), "back as a folder of its own, it is used");
-    assert!(d.get(key(5)).is_some() && d.refused().is_none());
-    assert_eq!(asked.load(Ordering::SeqCst), 2);
-    // its path leads to another folder, with no look while it was away: asked again
-    refuse.store(true, Ordering::SeqCst);
-    std::fs::rename(root.join("drive"), root.join("drive-second")).unwrap();
-    std::fs::create_dir_all(&dir).unwrap();
-    assert!(!d.put(key(6), &gradient(8, 8, 6)), "written into another folder at its path");
-    assert_eq!(asked.load(Ordering::SeqCst), 3);
-    assert!(d.take_refusal().is_some());
+    // a folder that is proven ours again is used again
+    make("no word");
+    let d = DiskCache::chosen(&dir, 1 << 30, WORD);
+    assert!(!d.put(key(2), &gradient(8, 8, 2)));
+    disk::mark(&dir, WORD).unwrap();
+    assert!(d.put(key(2), &gradient(8, 8, 2)) && d.get(key(2)).is_some() && d.refused().is_none());
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// The rule asked about a chosen folder that has just appeared, held (a sleeping share): what the
-/// window reads of the cache answers at once, another write neither asks again nor writes into the
-/// folder before the rule has answered, and the refusal is told once it has.
+/// Reads of a chosen folder are shut until a look has proven it ours, and shut again by a look that
+/// finds it away: a folder that then appears (with another cache's thumbnail and a file the cache
+/// can't decode) is not read, and nothing in it is removed or touched, before a look asks (issue
+/// #903). A look (any write's) opens the reads of a folder of ours.
+#[test]
+fn reads_stay_shut_until_a_look_proves_the_folder_ours() {
+    let root = temp_dir("owner-shut");
+    let dir = root.join("thumbs");
+    let (theirs, bad) = (hash_bytes(b"theirs"), hash_bytes(b"bad"));
+    let d = ours(&dir, 1 << 30);
+    assert_eq!(d.look(), disk::Look::Away);
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(DiskCache::new(&dir, 1 << 30).put(theirs, &gradient(8, 8, 9)));
+    std::fs::write(thumb_in(&dir, theirs).with_file_name(format!("{bad}.lcthumb")), b"junk").unwrap();
+    let bad_file = thumb_in(&dir, theirs).with_file_name(format!("{bad}.lcthumb"));
+    assert!(d.get(theirs).is_none() && d.dims(theirs).is_none(), "read before it was asked about");
+    assert!(d.get(bad).is_none());
+    assert!(bad_file.is_file(), "removed in a folder not asked about");
+    // proven ours: a fresh cache's reads are shut too, until its first look
+    disk::mark(&dir, WORD).unwrap();
+    let fresh = DiskCache::chosen(&dir, 1 << 30, WORD);
+    assert!(fresh.get(theirs).is_none(), "read before any look");
+    assert!(fresh.put(hash_bytes(b"mine"), &gradient(8, 8, 1)));
+    assert!(fresh.get(theirs).is_some(), "a write's look opened the reads");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The owner file is written only by a claim (the person chose the folder) and only where there is
+/// none: a claimed folder with no owner file is marked, and declared a cache when it was made for
+/// it; one marked as another library's is never marked over, and stays unused.
+#[test]
+fn only_a_claim_marks_a_folder_and_never_over_another_mark() {
+    let root = temp_dir("owner-claim");
+    let (plain, made, other) = (root.join("plain"), root.join("made"), root.join("other"));
+    for d in [&plain, &made, &other] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    disk::mark(&other, "fedcba9876543210fedcba9876543210").unwrap();
+    let k = hash_bytes(b"claimed");
+    // not claimed: no mark is written, nothing is
+    let d = DiskCache::chosen(&plain, 1 << 30, WORD);
+    assert!(!d.put(k, &gradient(8, 8, 1)));
+    assert!(!plain.join(disk::OWNER).exists() && std::fs::read_dir(&plain).unwrap().count() == 0);
+    d.claim(false);
+    assert!(d.put(k, &gradient(8, 8, 1)));
+    assert_eq!(disk::owner_word(&plain).unwrap().as_deref(), Some(WORD));
+    assert!(!plain.join(disk::TAG).exists(), "a folder that was there is not declared a cache");
+    let d = DiskCache::chosen(&made, 1 << 30, WORD);
+    d.claim(true);
+    assert_eq!(d.look(), disk::Look::Usable);
+    assert!(made.join(disk::TAG).is_file(), "a folder made for the cache is declared one");
+    let d = DiskCache::chosen(&other, 1 << 30, WORD);
+    d.claim(true);
+    assert!(!d.put(k, &gradient(8, 8, 1)));
+    assert_eq!(disk::owner_word(&other).unwrap().as_deref(), Some("fedcba9876543210fedcba9876543210"), "marked over");
+    assert!(!other.join(disk::TAG).exists());
+    assert!(matches!(disk::is_ours(&other, WORD), disk::Look::Refused(why) if why.contains("another")));
+    assert!(matches!(disk::is_ours(std::path::Path::new("relative/thumbs"), WORD), disk::Look::Refused(_)));
+    assert!(matches!(disk::is_ours(&other, ""), disk::Look::Refused(_)), "no word proves nothing");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A look held on a sleeping share holds up nobody but its caller: what the window reads of the
+/// cache (the refusal, the size known) answers at once, and another write does its own look.
 #[test]
 fn a_look_held_on_a_share_holds_nobody_else() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
     let root = temp_dir("look-held");
     let dir = root.join("thumbs");
     std::fs::create_dir_all(&dir).unwrap();
-    // (another library's thumbnail, there before)
-    assert!(DiskCache::chosen(&dir, 1 << 30).put(hash_bytes(b"theirs"), &gradient(8, 8, 9)));
-    let d = Arc::new(DiskCache::chosen(&dir, 1 << 30));
-    let (asked, open) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+    let d = Arc::new(ours(&dir, 1 << 30));
+    let (first, open) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
     let (entered, inside) = std::sync::mpsc::channel();
     let entered = std::sync::Mutex::new(entered);
-    let (a, gate, until) = (asked.clone(), open.clone(), Instant::now() + Duration::from_secs(30));
-    d.set_admit(Arc::new(move |_| {
-        a.fetch_add(1, Ordering::SeqCst);
-        let _ = entered.lock().unwrap().send(());
-        while !gate.load(Ordering::SeqCst) && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(2));
+    let (f, gate, until) = (first.clone(), open.clone(), Instant::now() + Duration::from_secs(30));
+    d.set_hold(Arc::new(move |at| {
+        if at == "look" && f.swap(false, Ordering::SeqCst) {
+            let _ = entered.lock().unwrap().send(());
+            while !gate.load(Ordering::SeqCst) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(2));
+            }
         }
-        Some("it is in a library".to_string())
     }));
     let writer = {
         let d = d.clone();
@@ -1889,65 +1992,10 @@ fn a_look_held_on_a_share_holds_nobody_else() {
     assert_eq!(d.take_refusal(), None);
     assert_eq!(d.refused(), None);
     assert_eq!(d.known_size(), None);
-    assert!(!d.put(hash_bytes(b"second"), &gradient(8, 8, 2)), "written before the rule answered");
-    assert_eq!(d.look(), disk::Look::Checking);
-    assert!(d.get(hash_bytes(b"theirs")).is_none() && d.dims(hash_bytes(b"theirs")).is_none(), "read before the rule answered");
+    assert!(d.put(hash_bytes(b"second"), &gradient(8, 8, 2)), "another write does its own look");
     assert!(t0.elapsed() < Duration::from_secs(5), "waited on the held look: {:?}", t0.elapsed());
-    assert_eq!(asked.load(Ordering::SeqCst), 1, "asked again while it was asked");
     open.store(true, Ordering::SeqCst);
-    assert!(!writer.join().unwrap(), "written into a refused folder");
-    assert_eq!(d.take_refusal().as_deref(), Some("it is in a library"));
-    assert!(d.refused().is_some());
-    assert_eq!(disk::stats(&dir, disk::Place::Chosen).0, 1, "nothing was written there");
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-/// A chosen folder that goes, and another that comes at its path, while the rule is asked about the
-/// first: the answer for the first is dropped (not used for the second, not told), and the next
-/// look asks about the one there now.
-#[test]
-fn an_answer_for_a_folder_that_changed_while_it_was_asked_is_dropped() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
-    let root = temp_dir("look-changed");
-    let dir = root.join("drive").join("thumbs");
-    std::fs::create_dir_all(&dir).unwrap();
-    let d = Arc::new(DiskCache::chosen(&dir, 1 << 30));
-    let (asked, open) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
-    let (entered, inside) = std::sync::mpsc::channel();
-    let entered = std::sync::Mutex::new(entered);
-    let (a, gate, until) = (asked.clone(), open.clone(), Instant::now() + Duration::from_secs(30));
-    // the first folder is allowed; the second too, once let go; any other is refused
-    d.set_admit(Arc::new(move |_| match a.fetch_add(1, Ordering::SeqCst) {
-        0 => None,
-        1 => {
-            let _ = entered.lock().unwrap().send(());
-            while !gate.load(Ordering::SeqCst) && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            None
-        }
-        _ => Some("it is in a library".to_string()),
-    }));
-    // (written and counted: later writes do not list the folder)
-    assert!(d.put(hash_bytes(b"first"), &gradient(8, 8, 1)));
-    let swap = |to: &str| {
-        std::fs::rename(root.join("drive"), root.join(to)).unwrap();
-        std::fs::create_dir_all(&dir).unwrap();
-    };
-    swap("drive-first");
-    let writer = {
-        let d = d.clone();
-        std::thread::spawn(move || d.put(hash_bytes(b"second"), &gradient(8, 8, 2)))
-    };
-    inside.recv_timeout(Duration::from_secs(20)).unwrap();
-    swap("drive-second");
-    open.store(true, Ordering::SeqCst);
-    assert!(!writer.join().unwrap(), "written with the answer given for the folder before");
-    assert!(!d.put(hash_bytes(b"third"), &gradient(8, 8, 3)), "the folder now there was not asked about");
-    assert_eq!(asked.load(Ordering::SeqCst), 3);
-    assert_eq!(d.take_refusal().as_deref(), Some("it is in a library"));
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "something was made in the folder now there");
+    assert!(writer.join().unwrap());
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -1956,7 +2004,7 @@ fn a_clear_that_could_not_list_or_remove_everything_says_so() {
     let root = temp_dir("clear-partial");
     let dir = root.join("chosen");
     std::fs::create_dir_all(&dir).unwrap();
-    let d = DiskCache::chosen(&dir, 1 << 20);
+    let d = ours(&dir, 1 << 20);
     let (ka, kb) = two_shards();
     let put = || assert!(d.put(ka, &gradient(8, 8, 1)) && d.put(kb, &gradient(8, 8, 2)));
     let unlistable = |p: Option<std::path::PathBuf>| super::disk::UNLISTABLE.with(|u| *u.borrow_mut() = p.into_iter().collect());
@@ -1992,7 +2040,7 @@ fn a_clear_that_could_not_list_or_remove_everything_says_so() {
     std::fs::remove_dir_all(thumb_in(&dir, ka)).unwrap();
     let c = d.clear();
     assert!(c.complete(), "{c:?}");
-    assert_eq!((d.known_size(), DiskCache::chosen(&dir, 1 << 20).size()), (Some(0), 0));
+    assert_eq!((d.known_size(), ours(&dir, 1 << 20).size()), (Some(0), 0));
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -2003,7 +2051,7 @@ fn a_chosen_folder_gone_while_it_is_cleared_is_not_cleared() {
     let root = temp_dir("clear-gone");
     let (dir, aside) = (root.join("chosen"), root.join("aside"));
     std::fs::create_dir_all(&dir).unwrap();
-    let d = DiskCache::chosen(&dir, 1 << 20);
+    let d = ours(&dir, 1 << 20);
     let (ka, kb) = two_shards();
     assert!(d.put(ka, &gradient(8, 8, 1)) && d.put(kb, &gradient(8, 8, 2)));
     let (from, to) = (dir.clone(), aside.clone());
@@ -2032,9 +2080,8 @@ fn a_temp_file_left_in_a_shard_of_unknown_identity_is_a_failure() {
     std::fs::write(&tmp, b"partial").unwrap();
     let unknown = shard.clone();
     super::disk::FOLDER_ID.with(|f| {
-        *f.borrow_mut() = Some(Box::new(
-            move |p: &std::path::Path| if p == unknown { None } else { Some(Some(super::disk::FolderId::Path(p.to_path_buf(), None))) },
-        ))
+        *f.borrow_mut() =
+            Some(Box::new(move |p: &std::path::Path| if p == unknown { None } else { Some(Some(super::disk::FolderId::Path(p.to_path_buf()))) }))
     });
     let seen = std::sync::Mutex::new(Vec::new());
     let progress = |done: usize, total: usize| seen.lock().unwrap().push((done, total));
