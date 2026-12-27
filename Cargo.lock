@@ -6084,6 +6084,7 @@ name = "lightcraft-fetch"
 version = "0.24.0"
 dependencies = [
  "craft-http-url",
+ "lightcraft-testkit",
  "log",
  "p256 0.13.2",
  "rand_core 0.6.4",
