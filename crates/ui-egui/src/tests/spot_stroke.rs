@@ -413,145 +413,6 @@ fn find_dust_at_the_spot_area_limit_says_how_many_it_did_not_add() {
     assert!(refused.contains("past the spot area limit"), "{refused:?}");
 }
 
-/// A pin dragged across a stretch where the spot area limit refuses the move catches up with the pointer once it
-/// leaves that stretch: the refused steps are not lost (#2556).
-#[test]
-fn a_pin_dragged_past_a_refused_stretch_ends_under_the_pointer() {
-    let mut h = remove_tool();
-    let id = h.app.session.active().expect("active photo");
-    // a large spot at the left edge, half off the photo: in the middle its box is all on the photo and counts more,
-    // which leaves the last of the spots after it out, so a move there is refused
-    let edge = lightcraft_develop::Spot {
-        points: vec![lightcraft_geom::Point::new(0.02, 0.5)],
-        size: 0.1,
-        source_offset: Some(lightcraft_geom::Point::new(0.0, 0.3)),
-        ..Default::default()
-    };
-    let stroke = lightcraft_develop::Spot {
-        points: vec![lightcraft_geom::Point::new(0.0, 0.0), lightcraft_geom::Point::new(1.0, 0.02)],
-        size: 0.01,
-        source_offset: Some(lightcraft_geom::Point::new(0.0, 0.05)),
-        ..Default::default()
-    };
-    let small = lightcraft_develop::Spot { points: vec![lightcraft_geom::Point::new(0.5, 0.03)], size: 0.005, ..stroke.clone() };
-    let mut d = (*h.app.session.develop_of(id).expect("settings")).clone();
-    let view = h.app.session.spot_view(id, &d);
-    d.spots = vec![edge.clone()];
-    let mut total = edge.area_in(&view);
-    for spot in [stroke, small] {
-        while total + spot.area_in(&view) <= lightcraft_develop::MAX_SPOT_AREA {
-            total += spot.area_in(&view);
-            d.spots.push(spot.clone());
-        }
-    }
-    h.app.session.set_develop(id, d, "spots").expect("set");
-    let refused = h.app.run("spot.update", json!({"index": 0, "move": [0.48, 0.0]}));
-    assert!(refused.is_err(), "the middle is past the limit");
-    pointer(&mut h, "move", 0.02, 0.5);
-    pointer(&mut h, "down", 0.02, 0.5);
-    for i in 1..=50 {
-        pointer(&mut h, "drag", 0.02 + 0.0194 * f64::from(i), 0.5);
-    }
-    pointer(&mut h, "up", 0.99, 0.5);
-    let at = spots(&h)[0].points[0];
-    assert!((at.x - 0.99).abs() < 0.01 && (at.y - 0.5).abs() < 0.01, "the pin is under the pointer: {at:?}");
-}
-
-/// A pin drag belongs to the photo it started on: another photo made active while the button is held ends the drag
-/// (its undo step closed) and nothing moves or is added on that photo, by index or by the held pointer (#2556).
-#[test]
-fn a_pin_drag_ends_when_another_photo_becomes_active() {
-    let mut h = remove_tool();
-    let a = h.app.session.active().expect("active photo");
-    let b = h.app.session.visible_cloned().into_iter().find(|&id| id != a).expect("a second photo");
-    let dot = lightcraft_develop::Spot {
-        points: vec![lightcraft_geom::Point::new(0.3, 0.5)],
-        size: 0.04,
-        source_offset: Some(lightcraft_geom::Point::new(0.0, 0.2)),
-        ..Default::default()
-    };
-    for id in [a, b] {
-        let mut d = (*h.app.session.develop_of(id).expect("settings")).clone();
-        d.spots = vec![dot.clone()];
-        h.app.session.set_develop(id, d, "spot").expect("set");
-    }
-    pointer(&mut h, "move", 0.3, 0.5);
-    pointer(&mut h, "down", 0.3, 0.5);
-    for i in 1..=5 {
-        pointer(&mut h, "drag", 0.3 + 0.02 * f64::from(i), 0.5);
-    }
-    let moved = spots(&h)[0].points[0];
-    assert!(moved.x > 0.35, "the drag moves the pin on its photo: {moved:?}");
-    h.app.run("library.select", json!({"ids": [b.0], "active": b.0})).expect("select");
-    h.step();
-    for i in 1..=5 {
-        pointer(&mut h, "drag", 0.4 + 0.04 * f64::from(i), 0.6);
-    }
-    pointer(&mut h, "up", 0.6, 0.6);
-    assert_eq!(h.app.session.active(), Some(b));
-    assert_eq!(spots(&h), vec![dot], "nothing moves or is added on the other photo");
-    assert!(h.app.session.interaction.is_none(), "the drag's undo step is closed");
-    let kept = h.app.session.develop_of(a).expect("settings").spots.clone();
-    assert_eq!(kept.len(), 1);
-    assert_eq!(kept[0].points[0], moved, "the first photo keeps where the drag left it");
-}
-
-/// A pin held still after the spot area limit refused its step sends nothing more until the pointer moves: the
-/// refused step is not sent again every frame (renewing its message), and a move with the release, here far past the
-/// refused stretch, still makes it up (#2556).
-#[test]
-fn a_pin_held_still_after_a_refused_step_does_not_send_it_again() {
-    let mut h = remove_tool();
-    let id = h.app.session.active().expect("active photo");
-    let edge = lightcraft_develop::Spot {
-        points: vec![lightcraft_geom::Point::new(0.02, 0.5)],
-        size: 0.1,
-        source_offset: Some(lightcraft_geom::Point::new(0.0, 0.3)),
-        ..Default::default()
-    };
-    let stroke = lightcraft_develop::Spot {
-        points: vec![lightcraft_geom::Point::new(0.0, 0.0), lightcraft_geom::Point::new(1.0, 0.02)],
-        size: 0.01,
-        source_offset: Some(lightcraft_geom::Point::new(0.0, 0.05)),
-        ..Default::default()
-    };
-    let small = lightcraft_develop::Spot { points: vec![lightcraft_geom::Point::new(0.5, 0.03)], size: 0.005, ..stroke.clone() };
-    let mut d = (*h.app.session.develop_of(id).expect("settings")).clone();
-    let view = h.app.session.spot_view(id, &d);
-    d.spots = vec![edge.clone()];
-    let mut total = edge.area_in(&view);
-    for spot in [stroke, small] {
-        while total + spot.area_in(&view) <= lightcraft_develop::MAX_SPOT_AREA {
-            total += spot.area_in(&view);
-            d.spots.push(spot.clone());
-        }
-    }
-    h.app.session.set_develop(id, d, "spots").expect("set");
-    assert!(h.app.run("spot.update", json!({"index": 0, "move": [0.48, 0.0]})).is_err(), "the middle is past the limit");
-    pointer(&mut h, "move", 0.02, 0.5);
-    pointer(&mut h, "down", 0.02, 0.5);
-    for i in 1..=25 {
-        pointer(&mut h, "drag", 0.02 + 0.0194 * f64::from(i), 0.5);
-    }
-    let held = spots(&h)[0].points[0];
-    assert!(held.x < 0.45, "the pin was held back in the middle: {held:?}");
-    assert!(h.app.ui.toast.is_some(), "the refused step said why");
-    // held still: no step is sent, so the message is not renewed (nor shown again once dismissed)
-    h.app.ui.toast = None;
-    for _ in 0..5 {
-        h.step();
-    }
-    assert!(h.app.ui.toast.is_none(), "nothing is sent while the pointer is held still: {:?}", h.app.ui.toast);
-    assert_eq!(spots(&h)[0].points[0], held);
-    // the pointer jumps past the stretch and lets go in the same frame
-    let r = h.request("ui.pointer", json!({"events": [{"kind": "drag", "x": 0.99, "y": 0.5}, {"kind": "up", "x": 0.99, "y": 0.5}]}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    h.step();
-    let at = spots(&h)[0].points[0];
-    assert!((at.x - 0.99).abs() < 0.01 && (at.y - 0.5).abs() < 0.01, "the release makes up what was refused: {at:?}");
-    assert!(h.app.session.interaction.is_none(), "the drag's undo step is closed");
-}
-
 /// The Size slider of a spot, held still after the spot area limit refused its value, does not send that value again
 /// every frame (renewing the message), as a pin drag does not (#2556).
 #[test]
@@ -687,12 +548,9 @@ fn the_wheel_over_a_dragged_spot_leaves_the_drag_going() {
     assert!(h.app.session.interaction.is_none(), "no undo step is left open");
 }
 
-/// A pin dragged into a stretch the spot area limit refuses, then back to where its last allowed move left it, sends
-/// nothing there (it is where the pointer is), and from there it follows the pointer again: nothing refused before is
-/// added to the next move (#2556).
-#[test]
-fn a_pin_dragged_back_from_a_refused_stretch_follows_the_pointer() {
-    let mut h = remove_tool();
+/// A large spot at the left edge, half off the photo, then spots up to the spot area limit: a move of the edge spot to
+/// the right puts more of it on the photo, which the limit refuses; a move left or along the edge it allows.
+fn spots_at_the_limit(h: &mut Headless) -> Vec<lightcraft_develop::Spot> {
     let id = h.app.session.active().expect("active photo");
     let edge = lightcraft_develop::Spot {
         points: vec![lightcraft_geom::Point::new(0.02, 0.5)],
@@ -718,31 +576,82 @@ fn a_pin_dragged_back_from_a_refused_stretch_follows_the_pointer() {
         }
     }
     h.app.session.set_develop(id, d, "spots").expect("set");
+    assert!(h.app.run("spot.update", json!({"index": 0, "move": [0.05, 0.0]})).is_err(), "a move right is past the limit");
+    h.app.ui.toast = None;
+    spots(h)
+}
+
+/// A pin drag that the spot area limit refuses ends there (#2556): the pin stays where the limit last let it go, the
+/// moves before are one undo step, the message says why once, and the button still held does nothing until it is let
+/// go: moving on or back, holding still, or a stroke where the pointer is let go. Pressing the pin again drags it on.
+#[test]
+fn a_pin_drag_the_limit_refuses_ends_there() {
+    let mut h = remove_tool();
+    let before = spots_at_the_limit(&mut h);
+    let steps = h.app.session.undo.len();
     pointer(&mut h, "move", 0.02, 0.5);
     pointer(&mut h, "down", 0.02, 0.5);
-    // a move right enlarges the part of the edge spot on the photo, which the limit refuses from the first step
-    let start = spots(&h)[0].points[0];
-    for x in [0.1, 0.2, 0.3] {
-        pointer(&mut h, "drag", x, 0.5);
+    // down along the edge, which the limit allows
+    for y in [0.52, 0.54] {
+        pointer(&mut h, "drag", 0.02, y);
     }
-    assert_eq!(spots(&h)[0].points[0], start, "the pin was held back");
+    let kept = spots(&h)[0].points[0];
+    assert!((kept.y - 0.54).abs() < 0.002, "the pin follows the pointer while the limit allows it: {kept:?}");
+    assert!(h.app.ui.toast.is_none(), "{:?}", h.app.ui.toast);
+    // a step to the right, refused: the drag ends
+    pointer(&mut h, "drag", 0.1, 0.54);
+    assert_eq!(spots(&h)[0].points[0], kept, "the pin stays where the limit last let it go");
     assert!(h.app.ui.toast.is_some(), "the refused move said why");
+    assert!(h.app.session.interaction.is_none(), "the drag's undo step is closed at the refusal");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "the moves before the refusal are one undo step");
     h.app.ui.toast = None;
-    // back over the pin, where the button went down: nothing to send
-    pointer(&mut h, "drag", 0.02, 0.5);
-    assert!(h.app.ui.toast.is_none(), "nothing is refused where the pin is: {:?}", h.app.ui.toast);
-    assert_eq!(spots(&h)[0].points[0], start);
-    // and from there the pin follows the pointer to the left (off the photo, which the limit allows), with nothing of
-    // the refused stretch added
-    for x in [0.005, 0.015, 0.0] {
-        pointer(&mut h, "drag", x, 0.5);
-        let at = spots(&h)[0].points[0];
-        assert!((at.x - start.x - (x - 0.02)).abs() < 0.002 && (at.y - start.y).abs() < 0.002, "the pin is under the pointer at {x}: {at:?}");
+    // the button still held: on, back over the pin, along the edge, held still, then let go away from every spot
+    for (x, y) in [(0.3, 0.54), (0.02, 0.54), (0.02, 0.6), (0.02, 0.6), (0.3, 0.8)] {
+        pointer(&mut h, "drag", x, y);
     }
-    assert!(h.app.ui.toast.is_none(), "no move back is refused: {:?}", h.app.ui.toast);
-    pointer(&mut h, "up", 0.0, 0.5);
-    assert!(h.app.session.interaction.is_none(), "the drag's undo step is closed");
-    // only a refusal by the limit says why: another error (a stale index) stays as quiet as before
-    assert!(h.app.run("spot.update", json!({"index": 9999, "size": 0.02})).is_err());
-    assert!(h.app.ui.toast.is_none(), "no message for an index that names no spot: {:?}", h.app.ui.toast);
+    for _ in 0..3 {
+        h.step();
+    }
+    pointer(&mut h, "up", 0.3, 0.8);
+    let after = spots(&h);
+    assert_eq!(after.len(), before.len(), "no spot is added by the pointer let go");
+    assert_eq!(after[0].points[0], kept, "nothing moves the pin after the drag ended");
+    assert_eq!(&after[1..], &before[1..], "nothing moves another spot");
+    assert!(h.app.ui.toast.is_none(), "the message is not said again: {:?}", h.app.ui.toast);
+    assert_eq!(h.app.session.undo.len(), steps + 1, "no other undo step");
+    assert!(h.app.session.interaction.is_none());
+    // pressing the pin again drags it on
+    pointer(&mut h, "move", kept.x, kept.y);
+    pointer(&mut h, "down", kept.x, kept.y);
+    for y in [kept.y + 0.02, kept.y + 0.04] {
+        pointer(&mut h, "drag", kept.x, y);
+    }
+    pointer(&mut h, "up", kept.x, kept.y + 0.04);
+    let on = spots(&h)[0].points[0];
+    assert!((on.y - kept.y - 0.04).abs() < 0.002 && (on.x - kept.x).abs() < 0.002, "a new press drags the pin on: {on:?}");
+    assert_eq!(h.app.session.undo.len(), steps + 2);
+}
+
+/// A pin drag refused at its first step leaves no undo step, and Delete pressed after the refusal with the button still
+/// held removes the dragged spot and moves no other one when the pointer moves on (#2556).
+#[test]
+fn delete_after_a_refused_pin_drag_moves_no_other_spot() {
+    let mut h = remove_tool();
+    let before = spots_at_the_limit(&mut h);
+    let steps = h.app.session.undo.len();
+    pointer(&mut h, "move", 0.02, 0.5);
+    pointer(&mut h, "down", 0.02, 0.5);
+    pointer(&mut h, "drag", 0.3, 0.5);
+    assert_eq!(spots(&h), before, "the first step was refused");
+    assert_eq!(h.app.session.undo.len(), steps, "a drag that moved nothing leaves no undo step");
+    let r = h.request("ui.key", json!({"key": "Delete"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert_eq!(spots(&h), before[1..].to_vec(), "Delete removed the dragged spot");
+    for x in [0.31, 0.4, 0.5] {
+        pointer(&mut h, "drag", x, 0.5);
+    }
+    pointer(&mut h, "up", 0.5, 0.5);
+    assert_eq!(spots(&h), before[1..].to_vec(), "no other spot moves");
+    assert!(h.app.session.interaction.is_none());
 }

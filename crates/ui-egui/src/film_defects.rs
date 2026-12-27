@@ -167,8 +167,9 @@ struct Read {
     /// Where the file is, its size and its content hash: Reload from Disk updates the last two when the file was replaced.
     file: (lightcraft_catalog::Source, u64, Option<String>),
     /// The lens profile the catalog holds, which places the spots: choosing another one, or a new lens database, changes it
-    /// and not the settings. (The file's own correction is not in it: it changes only with the file, and the catalog can
-    /// note it at any time.)
+    /// and not the settings. (The file's own correction is in it only when the photo has spots: noted in the catalog, it
+    /// can change which of them render and so which findings they cover; it changes nothing else the search read.) The
+    /// renders' key for it ([`lightcraft_engine::media::render_lens_key`]).
     lens: u64,
     /// The imported camera profile the scan is decoded with.
     camera_profile: Option<String>,
@@ -178,7 +179,7 @@ struct Read {
 fn read_from(app: &LightcraftApp, plan: &engine::Plan) -> Option<Read> {
     app.session.catalog.photo(plan.id).map(|p| Read {
         file: (p.source.clone(), p.file_size, p.content_hash.clone()),
-        lens: lightcraft_engine::media::lens_key(p),
+        lens: lightcraft_engine::media::render_lens_key(p, &plan.settings),
         camera_profile: app.session.media.camera_profile_of(p).map(|(tag, _)| tag),
         deleted: p.deleted,
     })
@@ -458,7 +459,8 @@ mod tests {
 
     /// Everything the search read of the photo besides its settings is checked before the spots are added. The lens profile
     /// places them: another one chosen while corrections are on refuses the result. The file's own correction, which the
-    /// catalog can note at any time, does not.
+    /// catalog can note at any time, does not, unless the photo has spots: their area, which decides which of them render
+    /// and so which findings were taken as covered, is measured with it (#2556).
     #[test]
     fn a_result_for_another_lens_or_a_deleted_photo_is_refused() {
         use lightcraft_catalog::Op;
@@ -467,24 +469,31 @@ mod tests {
             let warp = lightcraft_develop::EmbeddedWarp { center: lightcraft_geom::Point::new(center, center), ..Default::default() };
             Some(Box::new(EmbeddedLens { source, warp: Some(warp), ..Default::default() }))
         };
-        let refused = |before: Option<Box<EmbeddedLens>>, change: &dyn Fn(lightcraft_catalog::PhotoId) -> Op| {
-            let mut app = app();
-            let id = app.session.active().unwrap();
-            let mut d = (*app.session.develop_of(id).unwrap()).clone();
-            d.optics.lens_profile = true;
-            app.session.set_develop(id, d, "Lens corrections").unwrap();
-            app.session.catalog.apply(Op::SetEmbeddedLens { id, lens: before }).unwrap();
-            let plan = engine::plan(&mut app.session, &json!({}), ID).unwrap();
-            let read = read_from(&app, &plan);
-            app.session.catalog.apply(change(id)).unwrap();
-            let r = apply(&mut app, &plan, &read, detected(2, 0));
-            assert_eq!(app.session.develop_of(id).unwrap().spots.is_empty(), r.is_err());
-            r.is_err()
-        };
+        let spot = lightcraft_develop::Spot { points: vec![lightcraft_geom::Point::new(0.9, 0.9)], size: 0.01, ..Default::default() };
+        let refused_with =
+            |spots: Vec<lightcraft_develop::Spot>, before: Option<Box<EmbeddedLens>>, change: &dyn Fn(lightcraft_catalog::PhotoId) -> Op| {
+                let mut app = app();
+                let id = app.session.active().unwrap();
+                let mut d = (*app.session.develop_of(id).unwrap()).clone();
+                d.optics.lens_profile = true;
+                d.spots = spots.clone();
+                app.session.set_develop(id, d, "Lens corrections").unwrap();
+                app.session.catalog.apply(Op::SetEmbeddedLens { id, lens: before }).unwrap();
+                let plan = engine::plan(&mut app.session, &json!({}), ID).unwrap();
+                let read = read_from(&app, &plan);
+                app.session.catalog.apply(change(id)).unwrap();
+                let r = apply(&mut app, &plan, &read, detected(2, 0));
+                assert_eq!(app.session.develop_of(id).unwrap().spots == spots, r.is_err());
+                r.is_err()
+            };
+        let refused = |before, change: &dyn Fn(lightcraft_catalog::PhotoId) -> Op| refused_with(Vec::new(), before, change);
         let chosen = |v: f64| lens(LensSource::Chosen, v);
         assert!(refused(chosen(0.01), &|id| Op::SetEmbeddedLens { id, lens: chosen(0.05) }), "another profile chosen");
         assert!(refused(None, &|id| Op::SetEmbeddedLens { id, lens: lens(LensSource::Database, 0.05) }), "the database's profile looked up");
         assert!(!refused(None, &|id| Op::SetEmbeddedLens { id, lens: lens(LensSource::File, 0.05) }), "the file's own correction noted");
+        let noted = |id| Op::SetEmbeddedLens { id, lens: lens(LensSource::File, 0.05) };
+        assert!(refused_with(vec![spot.clone()], None, &noted), "the file's own correction noted on a photo with spots");
+        assert!(!refused_with(vec![spot], None, &|id| Op::SetDeleted { id, deleted: false, deleted_at: None }), "a photo with spots, unchanged");
         assert!(refused(None, &|id| Op::SetDeleted { id, deleted: true, deleted_at: None }), "deleted");
     }
 

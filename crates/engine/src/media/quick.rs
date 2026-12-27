@@ -245,7 +245,7 @@ pub fn lens_key(p: &Photo) -> u64 {
 /// limit is measured on ([`spot_basis`]), which decide which spots render. Reading the file's own lens data into the
 /// catalog leaves the content key as it was but can leave out other spots, so those renders and thumbnails are made
 /// afresh. Without spots it is [`lens_key`]: those photos keep their keys and cached files.
-pub(crate) fn render_lens_key(p: &Photo, settings: &super::DevelopSettings) -> u64 {
+pub fn render_lens_key(p: &Photo, settings: &super::DevelopSettings) -> u64 {
     let lens = lens_key(p);
     if settings.spots.is_empty() {
         return lens;

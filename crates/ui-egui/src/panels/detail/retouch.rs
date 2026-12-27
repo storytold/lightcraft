@@ -59,7 +59,7 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
     let painting = mode == ToolOverlay::Auto && matches!(app.gesture, Some(Gesture::Spot { .. }));
     // while a spot's target or source is dragged, its target's outline is hidden, so the edge being matched shows
     let moving = match app.gesture {
-        Some(Gesture::SpotMove { photo: Some(_), spot, .. }) => Some(spot),
+        Some(Gesture::SpotMove { spot, ended: false, .. }) => Some(spot),
         _ => None,
     };
     let p = ui.painter_at(app.canvas_rect.unwrap_or(map.rect));
@@ -127,17 +127,35 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
     }
     let press = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
     if resp.drag_started()
-        && let Some(from) = press
-        && let Some((spot, source, ..)) = hit(from)
+        && let Some((spot, source, ..)) = press.and_then(hit)
     {
         if Some(spot) != active {
             let _ = app.run("spot.select", json!({"index": spot}));
         }
         let _ = app.run("develop.beginInteraction", json!({"label": "Edit Spot"}));
-        let photo = app.session.active();
-        app.gesture = Some(Gesture::SpotMove { photo, spot, source, from: map.norm(from), at: [0.0, 0.0], tried: [0.0, 0.0] });
+        app.gesture = Some(Gesture::SpotMove { spot, source, ended: false });
     }
-    if spot_move(app, ui, resp, map) {
+    if let Some(Gesture::SpotMove { spot, source, ended }) = app.gesture.clone() {
+        if !ended
+            && resp.dragged()
+            && let Some(q) = resp.interact_pointer_pos()
+        {
+            let (n, n0) = (map.norm(q), map.norm(q - resp.drag_delta()));
+            let dn = [n.x - n0.x, n.y - n0.y];
+            // a move the spot area limit refuses ends the drag: the pin stays where the limit last let it go, the
+            // drag's undo step keeps the moves made before, and the message says why once. The button still held
+            // does nothing until it is let go; pressing the pin again goes on from there.
+            if dn != [0.0, 0.0]
+                && let Err(e) = app.run_typed("spot.update", json!({"index": spot, if source { "moveSource" } else { "move" }: dn}))
+                && e.kind == lightcraft_engine::ErrorKind::SpotLimit
+            {
+                app.gesture = Some(Gesture::SpotMove { spot, source, ended: true });
+                let _ = app.run("develop.endInteraction", json!({}));
+            }
+        }
+        if resp.drag_stopped() && !matches!(app.gesture.take(), Some(Gesture::SpotMove { ended: true, .. })) {
+            let _ = app.run("develop.endInteraction", json!({}));
+        }
         return;
     }
     if resp.clicked()
@@ -177,53 +195,6 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
             json!({"mode": mode, "points": pts, "size": app.ui.remove_size, "feather": app.ui.remove_feather, "opacity": app.ui.remove_opacity}),
         );
     }
-}
-
-/// A pin drag of the Remove tool (`Gesture::SpotMove`) this frame: whether one is going on (the pointer is then the
-/// drag's).
-fn spot_move(app: &mut LightcraftApp, ui: &egui::Ui, resp: &egui::Response, map: &CanvasMap) -> bool {
-    let Some(Gesture::SpotMove { photo, spot, source, from, at, tried }) = &app.gesture else {
-        return false;
-    };
-    let (photo, spot, source, from, at, tried) = (*photo, *spot, *source, *from, *at, *tried);
-    // the drag belongs to the photo it started on: another one made active mid-drag (the arrow keys, the filmstrip)
-    // ends it, and nothing is moved there
-    if photo.is_some() && photo != app.session.active() {
-        if let Some(Gesture::SpotMove { photo, .. }) = &mut app.gesture {
-            *photo = None;
-        }
-        app.end_drag();
-    } else if photo.is_some()
-        && (resp.dragged() || resp.drag_stopped())
-        && let Some(q) = resp.interact_pointer_pos().or(ui.input(|i| i.pointer.latest_pos()))
-    {
-        // where the pointer is from where it was pressed, so the spot keeps to it: the move is what is left from
-        // where the spot is now. A move the spot area limit refuses leaves the spot where it was; the next one,
-        // from the same place, makes it up. Nothing is sent while the pointer stays where the spot is, or where
-        // a refused move was tried (held still, the same move would be refused, and its message renewed, again).
-        let n = map.norm(q);
-        let off = [n.x - from.x, n.y - from.y];
-        let dn = [off[0] - at[0], off[1] - at[1]];
-        if off != at && off != tried {
-            let spot_now = |app: &LightcraftApp| photo.and_then(|id| app.session.develop_of(id)).and_then(|d| d.spots.get(spot).cloned());
-            let before = spot_now(app);
-            let moved = app.run("spot.update", json!({"index": spot, if source { "moveSource" } else { "move" }: dn})).is_ok();
-            // (a move kept in memory whose write to the library failed moved the spot too)
-            let moved = moved || spot_now(app) != before;
-            if let Some(Gesture::SpotMove { at, tried, .. }) = &mut app.gesture {
-                *tried = off;
-                if moved {
-                    *at = off;
-                }
-            }
-        }
-    }
-    if resp.drag_stopped() {
-        app.gesture = None;
-        // (none open when the drag was ended mid-way, so this adds nothing then)
-        app.end_drag();
-    }
-    true
 }
 
 /// Whether the discs of radius `r` at `pts` can show in `clip`.
