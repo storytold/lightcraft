@@ -75,9 +75,9 @@ pub(crate) struct Attempts {
     /// Running jobs nobody waits for any more (their result is thrown away when it arrives):
     /// request id → estimated memory, held until the worker is done.
     let_go: Vec<(u64, u64)>,
-    /// The photos whose unfinished entries were dropped or let go since the planner last looked
-    /// (Detail left): its plan is the same, and it asks again for those photos alone.
-    dropped: Vec<PhotoId>,
+    /// The work whose unfinished entries were dropped or let go since the planner last looked
+    /// (Detail left): its plan is the same, and it asks again for that work alone.
+    dropped: Vec<(Work, PhotoId)>,
 }
 
 impl Attempts {
@@ -256,15 +256,15 @@ impl Attempts {
         !self.let_go.is_empty() || self.list.iter().any(|a| a.ours() && in_flight(a.slot))
     }
 
-    /// `photo`'s unfinished work was dropped or let go: see `dropped`.
-    pub(crate) fn note_dropped(&mut self, photo: PhotoId) {
-        if !self.dropped.contains(&photo) {
-            self.dropped.push(photo);
+    /// `photo`'s unfinished `work` was dropped or let go: see `dropped`.
+    pub(crate) fn note_dropped(&mut self, work: Work, photo: PhotoId) {
+        if !self.dropped.contains(&(work, photo)) {
+            self.dropped.push((work, photo));
         }
     }
 
-    /// The photos noted by [`Self::note_dropped`] since the last call.
-    pub(crate) fn take_dropped(&mut self) -> Vec<PhotoId> {
+    /// The work noted by [`Self::note_dropped`] since the last call.
+    pub(crate) fn take_dropped(&mut self) -> Vec<(Work, PhotoId)> {
         std::mem::take(&mut self.dropped)
     }
 

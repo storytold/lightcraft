@@ -4020,6 +4020,18 @@ fn the_look_ahead_asks_again_only_for_what_did_not_finish_or_changed() {
     assert_eq!(photos(&new), [1, 7].into(), "{step:?}");
     leave_and_return(&mut app, 2);
     assert_eq!(ahead_asked(&app), step, "left while those were queued: the return asks for exactly them again");
+    // photo 3's thumbnail ends (unreadable) while other work is still queued: a return asks for that
+    // work, not for photo 3's camera preview again
+    let three = |app: &crate::LightcraftApp| ahead_asked(app).contains(&("thumbnail", 3));
+    let first = |s: &Slot, p: u32| Some(if matches!(s, Slot::Thumb(PhotoId(3)) | Slot::ThumbQuick(PhotoId(3))) { u32::MAX } else { p });
+    let _ = app.renderer.pool.reprioritize(first);
+    while three(&app) && app.renderer.pool.run_inline(1) > 0 {
+        app.renderer.poll(&ctx, &mut app.session);
+    }
+    let rest = ahead_asked(&app);
+    assert!(!rest.is_empty() && !three(&app), "{rest:?}");
+    leave_and_return(&mut app, 2);
+    assert_eq!(ahead_asked(&app), rest, "the return asks for what was still queued, and not for photo 3's camera preview");
     run_all(&mut app, &ctx);
     for round in 0..2 {
         leave_and_return(&mut app, 2);

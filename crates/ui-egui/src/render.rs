@@ -1431,7 +1431,7 @@ impl Renderer {
                 // (let go on an earlier frame, still running: nothing changed)
                 continue;
             }
-            self.ahead.note_dropped(photo);
+            self.ahead.note_dropped(work, photo);
         }
     }
 
@@ -1799,10 +1799,12 @@ impl Renderer {
         self.ahead.orphaned()
     }
 
-    /// The photos whose look-ahead work was dropped or let go since the last call (Detail was left,
-    /// see [`Self::drop_ahead_work`]): the plan stands, and those photos are asked for again.
-    pub(crate) fn take_ahead_dropped(&mut self) -> Vec<PhotoId> {
-        self.ahead.take_dropped()
+    /// Whether look-ahead work was dropped or let go since the last call (Detail was left, see
+    /// [`Self::drop_ahead_work`]), and the photos whose thumbnails were: the plan stands, and that
+    /// work is asked for again (a stand-in's or decode's by its entry, see [`Self::submit_ahead`]).
+    pub(crate) fn take_ahead_dropped(&mut self) -> Option<Vec<PhotoId>> {
+        let dropped = self.ahead.take_dropped();
+        (!dropped.is_empty()).then(|| dropped.into_iter().filter(|&(w, _)| w == ahead::Work::Thumbnail).map(|(_, p)| p).collect())
     }
 
     /// Test seam: the look-ahead's stand-in slots that hold an attempt (made, on its way or failed) and its key.

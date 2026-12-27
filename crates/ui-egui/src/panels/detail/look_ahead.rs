@@ -182,10 +182,10 @@ pub(crate) fn update(app: &mut LightcraftApp, id: PhotoId, edge: usize, crop: bo
     }
     // (a view that held a neighbour's thumbnail request no longer does: the plan stands, the request is made now)
     let released = app.look_ahead.held_back.iter().any(|&nid| !app.renderer.thumbnail_held_by_view(nid));
-    // (the photos whose unfinished work was dropped since, when Detail was left: asked for again)
+    // (unfinished work dropped since, when Detail was left: asked for again; the photos whose thumbnails were)
     let dropped = app.renderer.take_ahead_dropped();
     // what the look-ahead's jobs hold changes when one is done: that frees room for new work
-    if !changed && !released && dropped.is_empty() && app.look_ahead.room == room && app.look_ahead.held == app.renderer.ahead_held() {
+    if !changed && !released && dropped.is_none() && app.look_ahead.room == room && app.look_ahead.held == app.renderer.ahead_held() {
         return;
     }
     // Settle the obsolete work of all three queues first: queued jobs are dropped, and running ones
@@ -234,12 +234,13 @@ pub(crate) fn update(app: &mut LightcraftApp, id: PhotoId, edge: usize, crop: bo
         return;
     }
     // (the renderer's record says what was asked for: only what has no entry is asked for now)
-    if changed || !dropped.is_empty() || plan.quick != app.look_ahead.plan.quick {
+    if changed || dropped.is_some() || plan.quick != app.look_ahead.plan.quick {
         app.renderer.submit_ahead(jobs, AHEAD_PRIORITY);
     }
     // (a finished thumbnail leaves no entry: with the plan unchanged, only the photos whose work was dropped)
     let all =
         changed || released || plan.thumbnails != app.look_ahead.plan.thumbnails || plan.thumbnail_fallback != app.look_ahead.plan.thumbnail_fallback;
+    let dropped = dropped.unwrap_or_default();
     if all || !dropped.is_empty() {
         if all {
             app.look_ahead.held_back.clear();
