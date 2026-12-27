@@ -1586,6 +1586,7 @@ fn a_mask_drag_ends_when_its_row_stops_being_drawn() {
             let other = h.app.session.active_mask.unwrap();
             exec(&mut h, "mask.add", json!({"kind": "luminanceRange", "lo": 0.2, "hi": 0.8}));
             assert!(h.settle(SETTLE), "{case}");
+            let undo = h.app.session.undo.len();
             let rect = h.app.widgets.iter().find(|(id, _)| id == row).unwrap_or_else(|| panic!("{case}: no row")).1;
             let at = |x: f32| egui::pos2(egui::lerp(rect.x_range(), x), rect.center().y);
             let button = egui::PointerButton::Primary;
@@ -1598,6 +1599,7 @@ fn a_mask_drag_ends_when_its_row_stops_being_drawn() {
             }
             h.step();
             assert!(h.app.session.interaction.is_some() && h.app.ui.dragging_interaction.is_some(), "{case}: a held drag stays");
+            let dragged = develop(&h);
             match hide {
                 "panel" => exec(&mut h, "panel.edit", json!({})),
                 _ => exec(&mut h, "mask.select", json!({"id": other})),
@@ -1606,8 +1608,43 @@ fn a_mask_drag_ends_when_its_row_stops_being_drawn() {
             h.step();
             assert!(h.app.session.interaction.is_none(), "{case}: the drag's interaction is ended");
             assert!(h.app.ui.dragging_interaction.is_none() && h.app.ui.dragging_control.is_none(), "{case}: and no marker stays");
+            assert_eq!(develop(&h).masks, dragged.masks, "{case}: what was dragged stays");
+            assert_eq!(h.app.session.undo.len(), undo + 1, "{case}: as one undo step");
         }
     }
+}
+
+/// Another client replaces a held mask slider's interaction and the panel is left before the slider is drawn again:
+/// the client's edit stays open and uncommitted (#7091).
+#[test]
+fn leaving_the_panel_does_not_end_the_interaction_another_client_began() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "luminanceRange", "lo": 0.2, "hi": 0.8}));
+    assert!(h.settle(SETTLE));
+    let rect = h.app.widgets.iter().find(|(id, _)| id == "slider:smoothness").expect("the slider").1;
+    let at = |x: f32| egui::pos2(egui::lerp(rect.x_range(), x), rect.center().y);
+    let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.events.extend([egui::Event::PointerMoved(at(0.3)), press(at(0.3), true)]);
+    h.step();
+    for x in [0.4, 0.5] {
+        h.events.push(egui::Event::PointerMoved(at(x)));
+        h.step();
+    }
+    assert!(h.app.ui.dragging_interaction.is_some(), "the slider is held");
+    // (no frame in between: the slider has not seen that its interaction was replaced)
+    h.app.run("develop.beginInteraction", json!({"label": "Client edit"})).unwrap();
+    h.app.run("develop.set", json!({"control": "light.contrast", "value": 25.0})).unwrap();
+    let (client, undo) = (h.app.session.interaction_serial(), h.app.session.undo.len());
+    h.app.run("panel.edit", json!({})).unwrap();
+    h.step();
+    h.events.push(press(at(0.5), false));
+    h.step();
+    h.step();
+    assert!(client.is_some());
+    assert_eq!(h.app.session.interaction_serial(), client, "the client's interaction stays open");
+    assert_eq!(h.app.session.undo.len(), undo, "and nothing was committed");
+    assert_eq!(develop(&h).light.contrast, 25.0);
+    assert!(h.app.ui.dragging_control.is_none() && h.app.ui.dragging_interaction.is_none(), "the slider lets go");
 }
 
 #[test]

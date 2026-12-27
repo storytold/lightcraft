@@ -441,6 +441,17 @@ impl LightcraftApp {
         let _ = self.try_end_drag();
     }
 
+    /// [`LightcraftApp::end_drag`] for a panel or tool being left: a slider drag ends only the interaction it began.
+    /// One that another client began meanwhile stays open; the slider just lets go (#7091).
+    pub(crate) fn end_left_drag(&mut self) {
+        // (a gesture on the photo keeps no such record: it is ended as before)
+        let replaced = self.ui.dragging_interaction.clone().filter(|drag| self.gesture.is_none() && !drag.owner.is_live(&self.session));
+        match replaced {
+            Some(drag) => panels::edit::cancel_captured_slider(self, &drag),
+            None => self.end_drag(),
+        }
+    }
+
     /// A command that ends a drag must report a failed write to its caller.
     pub(crate) fn try_end_drag(&mut self) -> Result<(), String> {
         // (with none open the command would do nothing but add an entry to the command journal)
