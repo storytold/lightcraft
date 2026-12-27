@@ -65,6 +65,8 @@ mod grid_return;
 mod guided_guides;
 mod histogram_drag;
 mod histogram_menu;
+#[cfg(not(target_arch = "wasm32"))]
+mod immich;
 mod import_not_measured;
 mod import_recipe;
 mod import_review_frame;
@@ -92,6 +94,7 @@ mod lightroom_destination;
 mod lights_out;
 mod loading_cell;
 mod looping_albums;
+mod loupe_background;
 mod map_esri;
 mod map_filmstrip;
 mod map_filter;

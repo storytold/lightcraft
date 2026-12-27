@@ -70,7 +70,9 @@
 //! filters before v21, film fields (film notes, film rules and film search tokens) before v25,
 //! DNG origins before v27, Fujifilm recipes before v28, JPEG-only filters before v29, enabled
 //! infrared settings before v30, sensor promotion history before v31, country codes before v32, mask effects (Grain,
-//! section eyes, Point Color) before v33 and inverted selections inside masks before v36.)
+//! section eyes, Point Color) before v33 and inverted selections inside masks before v37. A deletion's date (v36) does
+//! not wait: an older build replays the deletion and drops only the date, and a tag it refused would lock it out of
+//! the log after one deletion.)
 //!
 //! Every format, what it adds and which build wrote it first is one row of [`FORMATS`]: the
 //! newest row that is in this build ([`Format::here`]) is [`VERSION`], what this build writes.
@@ -239,8 +241,9 @@ pub const FORMATS: &[Format] = &[
     ),
     format(34, "a library states what its missing develop settings read as (#800)", FIELDS, "`catalog.snap` `defaults`"),
     format(35, "Lens Blur bokeh shapes", FIELDS, "`LensBlur.bokeh` (develop settings, left out while Circle)"),
+    format(36, "when a photo moved to Recently Deleted (#2690)", FIELDS, "`Photo.deleted_at`, `Op::SetDeleted.deleted_at`"),
     format(
-        36,
+        37,
         "Invert between a mask's components, and erases whose coverage adds up (#2677)",
         FIELDS,
         "`Mask.inverted_prefixes`, `BrushStroke.accumulate`, `BrushStroke.joins_previous` (develop settings); `MaskComponent.from_stroke` came with it but needs no snapshot: it only says where later strokes go, and a reader that drops it renders the same selection",
@@ -299,7 +302,12 @@ const BOKEH_FORMAT_VERSION: u32 = 35;
 /// The format that preserves where Invert sits between a mask's components and the erases whose coverage adds up
 /// ([`settings_have_mask_boundaries`]): an older reader drops them and renders another selection. The brushes strokes
 /// started (`MaskComponent.from_stroke`) came with it but don't wait for it.
-const MASK_BOUNDARY_FORMAT_VERSION: u32 = 36;
+const MASK_BOUNDARY_FORMAT_VERSION: u32 = 37;
+/// The format that keeps when a photo moved to Recently Deleted (`Photo.deleted_at`). Nothing waits for it: an older
+/// build replays a deletion and drops only the date, and a tag it refused would lock it out of the log after one
+/// deletion.
+#[cfg(test)]
+pub(crate) const DELETION_DATE_FORMAT_VERSION: u32 = 36;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -1627,7 +1635,7 @@ impl Journal {
     /// filters on missing metadata before v21, film notes and film rules before v25, DNG origins before v27,
     /// Fujifilm recipes before v28, enabled infrared settings before v30, sensor promotion history before v31,
     /// country codes before v32, mask effects (Grain, section eyes, Point Color) before v33, and inverted selections
-    /// inside masks before v36. Check each change against its own minimum version. In this build's format, this always returns false. Other format changes can
+    /// inside masks before v37. Check each change against its own minimum version. In this build's format, this always returns false. Other format changes can
     /// still be written when an upgrade is deferred.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
         let Some(behind) = self.behind else { return false };

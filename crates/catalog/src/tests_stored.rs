@@ -208,7 +208,7 @@ fn kelvin_ops() -> Vec<Op> {
     ]
 }
 
-/// What a fixture of format 36 on holds besides: a mask with an Invert between its components
+/// What a fixture of format 37 on holds besides: a mask with an Invert between its components
 /// (`Mask.inverted_prefixes`) and a brush a stroke started (`MaskComponent.from_stroke`) holding
 /// an erase stored as paint whose coverage adds up (`BrushStroke.accumulate`), the second piece
 /// of a tapered line (`BrushStroke.joins_previous`).
@@ -255,7 +255,8 @@ fn mask_boundary_ops() -> Vec<Op> {
 }
 
 /// The changes a fixture's log holds: [`later_ops`], from format 7 on [`kelvin_ops`], from format 8 on a move of the
-/// History cursor, from format 9 on a preview-only recheck and from format 36 on [`mask_boundary_ops`].
+/// History cursor, from format 9 on a preview-only recheck, from format 36 on a dated deletion and from format 37 on
+/// [`mask_boundary_ops`].
 fn fixture_ops(version: u32) -> Vec<Op> {
     let mut ops = later_ops();
     if version >= 7 {
@@ -275,7 +276,10 @@ fn fixture_ops(version: u32) -> Vec<Op> {
             preview_checked: "0.2.0".into(),
         });
     }
-    if version >= 36 {
+    if version >= crate::journal::DELETION_DATE_FORMAT_VERSION {
+        ops.push(Op::SetDeleted { id: PhotoId(8), deleted: true, deleted_at: Some("2026-10-11T10:00:00".into()) });
+    }
+    if version >= 37 {
         ops.extend(mask_boundary_ops());
     }
     ops

@@ -1012,6 +1012,7 @@ fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
         8 => Some((include_str!("fixtures/v8-catalog.snap.json"), include_str!("fixtures/v8-catalog.log.jsonl"))),
         9 => Some((include_str!("fixtures/v9-catalog.snap.json"), include_str!("fixtures/v9-catalog.log.jsonl"))),
         36 => Some((include_str!("fixtures/v36-catalog.snap.json"), include_str!("fixtures/v36-catalog.log.jsonl"))),
+        37 => Some((include_str!("fixtures/v37-catalog.snap.json"), include_str!("fixtures/v37-catalog.log.jsonl"))),
         _ => None,
     }
 }
@@ -1232,7 +1233,7 @@ fn older_catalogs_already_carrying_mask_effects_require_an_upgrade() {
     }
 }
 
-/// A develop edit for each field format 36 needs a snapshot for: an Invert between components, an erase whose
+/// A develop edit for each field format 37 needs a snapshot for: an Invert between components, an erase whose
 /// coverage adds up and a piece of a ⇧-click line of erase strokes.
 fn mask_boundary_settings() -> [Arc<DevelopSettings>; 3] {
     use lightcraft_develop::{BrushStroke, MaskComponent, MaskOp, MaskShape};
@@ -1251,7 +1252,7 @@ fn mask_boundary_settings() -> [Arc<DevelopSettings>; 3] {
     ]
 }
 
-/// Format 36 also added `MaskComponent.from_stroke`, which needs no snapshot: it changes nothing that renders; nor
+/// Format 37 also added `MaskComponent.from_stroke`, which needs no snapshot: it changes nothing that renders; nor
 /// does a piece of a ⇧-click line of paint (`BrushStroke.joins_previous`), whose pieces combine by `max` either way.
 fn stroke_brush_settings() -> Arc<DevelopSettings> {
     use lightcraft_develop::{BrushStroke, MaskComponent, MaskOp, MaskShape};
@@ -1266,11 +1267,11 @@ fn stroke_brush_settings() -> Arc<DevelopSettings> {
     Arc::new(DevelopSettings { masks: vec![Mask { components: vec![sky, brush], ..Mask::default() }], ..DevelopSettings::default() })
 }
 
-/// Review of #5582: a reader from before format 36 would drop where Invert sits between a mask's components and
+/// Review of #5582: a reader from before format 37 would drop where Invert sits between a mask's components and
 /// render another selection, so such an edit waits for the upgrade and is never appended to the older log.
 #[test]
 fn mask_boundaries_wait_for_a_durable_upgrade() {
-    for version in [34, 35] {
+    for version in [34, 35, 36] {
         mask_boundaries_wait_for_a_durable_upgrade_from(version);
     }
 }
@@ -1369,14 +1370,14 @@ fn mask_boundaries_survive_reopen_after_the_upgrade() {
     assert_eq!(reopened.photo(id).unwrap().develop.masks, settings.masks, "every boundary, stroke brush and adding erase is kept");
 }
 
-/// Settings with a Lens Blur bokeh shape (format 35) and an Invert between a mask's components (format 36).
+/// Settings with a Lens Blur bokeh shape (format 35) and an Invert between a mask's components (format 37).
 fn bokeh_and_mask_boundary_settings() -> Arc<DevelopSettings> {
     let mut settings = (*mask_boundary_settings()[0]).clone();
     settings.lens_blur.bokeh = lightcraft_develop::Bokeh::Ring;
     Arc::new(settings)
 }
-
-/// A library in main's format 35 (bokeh shapes, logged under their own tag before it) and this build's 36 (mask
+/// A library in main's format 35 (bokeh shapes, logged under their own tag before it) or 36 (deletion dates) and this build's 37 (mask
+/// A library in main's format 35 (bokeh shapes, logged under their own tag before it) main's 36 (deletion dates) and this build's 37 (mask
 /// boundaries, which wait for the snapshot): while the upgrade can't be written, a bokeh shape alone is still saved
 /// as format 35 says, but an edit with both waits; a library that already holds both must upgrade to open, and keeps
 /// both after it.
@@ -1389,7 +1390,7 @@ fn bokeh_shapes_and_mask_boundaries_each_keep_their_format_rule() {
     let mut bokeh_only = DevelopSettings::default();
     bokeh_only.lens_blur.bokeh = Bokeh::Ring;
     let set = |settings| Op::SetDevelop { id, settings, label: "Edit".into(), edited: None };
-    for version in [34, 35] {
+    for version in [34, 35, 36] {
         let files = MemStore::new();
         files.set(SNAPSHOT, snap_at(version, &base, ""));
         files.set(LOG, log.clone().into_bytes());
@@ -1410,7 +1411,7 @@ fn bokeh_shapes_and_mask_boundaries_each_keep_their_format_rule() {
     let op = Op::Batch { ops: vec![set(both.clone())] };
     let mut edited = base.clone();
     edited.apply(op.clone()).unwrap();
-    for version in [34, 35] {
+    for version in [34, 35, 36] {
         for (snapshot, log) in
             [(snap_at(version, &base, ""), format!("{}\n", encode_record(3, &op)).into_bytes()), (snap_at(version, &edited, ""), vec![])]
         {
@@ -2662,4 +2663,39 @@ fn film_search_tokens_wait_for_the_format_22_snapshot() {
             assert_eq!(journal.append(&[op]).is_ok(), accepted, "{search:?}");
         }
     }
+}
+
+/// Issue #2690: a library from before deletion dates opens with its Recently Deleted as it was, with no
+/// date made up for it, and keeps the dates of what is deleted from then on, in the log and the snapshot.
+#[test]
+fn a_library_from_before_deletion_dates_opens_undated_and_keeps_new_dates() {
+    let (mut base, _, _) = legacy_parts();
+    let ids: Vec<PhotoId> = base.photos().map(|p| p.id).collect();
+    base.apply(Op::SetDeleted { id: ids[0], deleted: true, deleted_at: None }).unwrap();
+    assert!(!base.to_snapshot().contains("deleted_at"), "what an older build wrote has no such field");
+    let m = MemStore::new();
+    m.set(SNAPSHOT, snap_at(34, &base, ""));
+    m.set(LOG, format!("{}\n", encode_record(3, &Op::SetDeleted { id: ids[1], deleted: true, deleted_at: None })).into_bytes());
+
+    let (mut j, mut c, r) = Journal::open(Box::new(m.clone())).unwrap();
+    assert_eq!(r.upgraded_from, Some(34));
+    assert!(ids.iter().all(|id| c.photo(*id).is_some_and(|p| p.deleted && p.deleted_at.is_none())));
+
+    let restore = Op::SetDeleted { id: ids[1], deleted: false, deleted_at: None };
+    c.apply(restore.clone()).unwrap();
+    let delete = c.delete_op(ids[1], "2026-03-01T10:00:00");
+    c.apply(delete.clone()).unwrap();
+    j.append(&[restore, delete]).unwrap();
+    drop(j);
+    let dates = |c: &Catalog| ids.iter().map(|id| c.photo(*id).unwrap().deleted_at.clone()).collect::<Vec<_>>();
+    let written = vec![None, Some("2026-03-01T10:00:00".to_string())];
+    let (mut j, c, r) = Journal::open(Box::new(m.clone())).unwrap();
+    assert_eq!((r.replayed, dates(&c)), (2, written.clone()), "from the log");
+    j.snapshot(&c).unwrap();
+    drop(j);
+    // the stored name, so that renaming the field can't silently drop the dates of saved libraries
+    let stored = String::from_utf8(m.get(SNAPSHOT).unwrap()).unwrap();
+    assert!(stored.contains(r#""deleted_at":"2026-03-01T10:00:00""#), "{stored}");
+    let (_, c, r) = Journal::open(Box::new(m)).unwrap();
+    assert_eq!((r.replayed, dates(&c)), (0, written), "from the snapshot");
 }

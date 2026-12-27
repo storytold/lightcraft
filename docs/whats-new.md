@@ -2,11 +2,52 @@
 
 ## Unreleased
 
+### Lightroom Upright comes across
+- Photos edited in Lightroom with Upright Auto, Full, Level or Vertical now keep the correction Lightroom saved
+  with the edit instead of being analysed again (issue #205), so they open framed as they are in Lightroom. Upright
+  Auto matches Lightroom's exports to under a pixel; Full, Level and Vertical use the same saved correction but
+  haven't been compared with exports yet. Not covered yet: Transform sliders or a straightened crop on top of
+  Upright, and Lightroom's lens profile corrections (details in docs/xmp-interop.md, *Saved Upright geometry*).
+  This works for XMP sidecars and DNG files with the edit inside, on import, with Photo ▸ Read Metadata from File
+  and with Synchronize Folder. Lightroom Classic catalogs still have it worked out again for now, and the import
+  says so.
+- Rotate Left and Rotate Right turn an Upright correction with the photo. It used to stay as it was, so the photo
+  came out skewed after a turn. Settings JSON that changes the rotation (Apply Settings JSON, MCP `set_develop`, the
+  CLI) turns it the same way, also when the settings are sent back whole, again after each change or with their
+  numbers rounded.
+- An Upright correction stays with its photo: it is the analysis of that one image. Paste, Sync and Auto Sync give a
+  virtual copy the correction turned its way. Other photos get the rest of the Geometry settings (the Upright mode,
+  the Transform sliders, guides) and keep their own correction, or work out their own when the mode changes; Lightroom
+  community experts report that Lightroom's Sync with only Upright Mode checked works out each photo too. Presets keep
+  the mode, never a correction. LightCraft used to copy its own correction to other photos as it was, which applied
+  one scene's correction to another.
+- A crop read from an XMP sidecar now lands where Lightroom put it on photos shown on their side (portrait raws),
+  and straightened crops keep Lightroom's frame. A portrait crop used to cut the wrong side of the photo.
+  Synchronize Folder reads sidecars the same way, and its report lists what a sidecar couldn't carry over.
+- Lightroom's Upright values 2, 3 and 4 now read as Full, Level and Vertical. They used to come in as Level,
+  Vertical and Full.
+- Guided Upright doesn't come across yet (Lightroom's guides aren't read), and the import report says so. The
+  report no longer lists Lightroom's Upright analysis fields as adjustments that weren't imported.
+
 ### The import review keeps up with big scans
 - The import review no longer copies its whole list of files on every frame, and its counts and file type buttons
   no longer build a piece of text per file when the file's type is already in upper case (a lower-case extension,
   as on a file that could not be read, still builds one). On a test list of 20,000 files a frame took about a
   third of the time it did before (#5354); other lists will differ.
+
+### Recently Deleted remembers when each photo was deleted
+- LightCraft now keeps the date and time a photo moved to Recently Deleted, and Recently Deleted lists the latest
+  first. Hover a thumbnail there or open the Info panel to read it; screen readers hear it with the file name.
+- Sort by Date Deleted is in the Sort menus there (`library.sort` key `deleteDate`). The sort key and direction you
+  choose in Recently Deleted are kept apart from your library's; the date grouping is one choice for both.
+- Photos deleted before this version have no date, and none is made up for them: they say so and count as the
+  oldest, so they come last when the newest is first. Restoring a photo clears its date; deleting it again gives it a
+  new one, and Undo keeps the old. A duplicate made of a photo there is dated when it is made.
+- This changes the library's format (36). Older versions of LightCraft can't open an upgraded library. The desktop
+  app keeps the files from before beside the library, as for any upgrade; the browser version keeps no such copy
+  (#2690).
+- In the browser version, the dates LightCraft records (when a photo was imported, edited or deleted) are now your
+  computer's local time. Before, every one of them was the same fixed date; dates already recorded stay as they are.
 
 ### Point Color has a field you can drag
 - Under the sample swatches, a small field now sets a Point Color sample's Hue and Saturation together: drag right
@@ -20,6 +61,8 @@
 - Tab to a wheel in Color Grading, then Left/Right turn its hue by a degree and Up/Down change its saturation by one.
   Hold Shift for steps of five. Undo takes back the change. In 3-Way the wheel shows its hue and saturation while it has
   the keyboard focus, and screen readers hear them (issue #6525).
+- Shortcuts that hold Cmd/Ctrl with an arrow, such as Cmd/Ctrl+Up and Cmd/Ctrl+Down for the flag, work while a wheel has
+  the keyboard focus (issue #7094).
 
 ### Find Film Defects
 - On a converted film negative, the Remove panel's **Find Film Defects** looks for dust, hairs and scratches on the
@@ -88,6 +131,14 @@
   has none of its own in Lightroom. Such a copy showed up under keywords it never had, in filters, smart albums and
   exported metadata. Copies already in the library are unchanged: remove the keywords there if a copy has them.
 - If the catalog's keywords or captions could not be read at all, a new copy still takes them from its original.
+
+### Vibrance on raw photos acts much as in Lightroom (process 41)
+- To the right, Vibrance on a raw photo now lifts muted colours clearly more and holds back on skin tones. To the left, it
+  takes more colour out of coloured areas and darkens them (#521). It was compared with Lightroom on photos with a camera
+  profile that has no tone curve of its own, such as Adobe Standard; other raws use the same rule.
+- Black & white photos, Apple ProRAW, JPEGs and other finished images, and photos with a measured camera look keep the
+  Vibrance they had. This is rendering process 41: photos you already edited keep their look until you choose Photo ▸
+  Update to Current Process. See [Vibrance on a raw](vibrance-stage.md).
 
 ### Local Moiré and Noise keep the colour of dark areas (process 37)
 - In a mask, Moiré and positive Noise smooth colour without tinting noisy shadows: very dark, noisy areas used to
@@ -232,6 +283,30 @@
 - **Older versions cannot open a library upgraded to format 35**, so they cannot drop a saved shape by saving the
   library again. On desktop, LightCraft backs up the old catalog files in the library folder before upgrading.
   See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
+
+### Left and Right on a button in the Edit panel no longer change the photo
+- After Tab had gone from a slider to a button in the Edit panel, such as 3-Way in Color Grading, Left and Right still
+  went to the next photo, as they do on a slider. Now only a focused slider passes them on, also when Tab and Right
+  arrive together: a Right that follows the Tab is judged by the control the Tab moved to (issue #7023).
+
+### Cancelling HDR for Each Bracket Set always stops it
+- When you cancelled **HDR for Each Bracket Set** at the moment one of its merges finished, the next set was merged
+  anyway. The merge that finished is still added, and nothing is merged after it.
+
+### Changing only the letter case of a file name in a folder that can't be listed (Windows)
+- In a folder whose files you may change but not list, renaming `img.jpg` to `IMG.jpg` gave `IMG-1.jpg`. It gives
+  `IMG.jpg` now, unless the file has more than one name on disk (hard links) or its drive gives no full 128-bit file
+  id: then LightCraft can't tell and still numbers the name (issue #6854).
+
+### Build Previews goes on after a camera profile is saved
+- A camera profile saved while previews were being built, for example by a calibration running at the same time, made
+  every raw photo still to come fail, each after it had been read and rendered in full. These photos are now set
+  aside unread and built with the new profile right after (issue #6983).
+
+### Cancelling a quit keeps the photos that wait to be imported
+- With tasks running and changes that can't be saved, LightCraft asks twice before it quits. **Quit Anyway** at the first
+  question and **Cancel** at the second dropped the photos that still waited to be imported, for example ones opened from
+  Finder, without a word. They are imported now (issue #6948).
 
 ## 0.24.0 (2026-12-24)
 
