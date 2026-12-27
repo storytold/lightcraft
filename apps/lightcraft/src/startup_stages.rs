@@ -239,7 +239,6 @@ pub struct Journal {
     /// `state.finished`, readable without its lock: the window asks every frame.
     done: AtomicBool,
     clock: Clock,
-    version: String,
 }
 
 struct State {
@@ -277,7 +276,6 @@ impl Journal {
             wake: Condvar::new(),
             done: AtomicBool::new(false),
             clock,
-            version: version.to_owned(),
         }
     }
 
