@@ -232,12 +232,17 @@ fn opening_refresh_leaves_an_online_only_original_for_an_explicit_build() {
         calls.fetch_add(1, Ordering::Relaxed);
         loader(path, edge, options)
     }));
-    crate::cmd::previews::refresh_stale_smart_previews(&mut x.s).unwrap().join().unwrap();
+    let original = x.file.clone();
+    let opens = crate::read_file::count_opens(&original, || {
+        crate::cmd::previews::refresh_stale_smart_previews(&mut x.s).unwrap().join().unwrap();
+    });
     assert_eq!(reads.load(Ordering::Relaxed), 0);
+    assert_eq!(opens, 0, "even hashing the original can download it");
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     assert!(x.status());
 
-    assert_eq!(x.build()["refreshed"], 1);
+    let opens = crate::read_file::count_opens(&original, || assert_eq!(x.build()["refreshed"], 1));
+    assert!(opens > 0);
     assert_eq!(reads.load(Ordering::Relaxed), 1);
     assert!(!crate::smart::is_stale(&path));
 }
