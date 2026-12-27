@@ -11,6 +11,11 @@ pub(super) fn copy_photo(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &sup
     if !opts.format.is_rendered() {
         return;
     }
+    // `app.copyPhoto` copies the photo as it is shown; this button stands beside the dialog's question, so it follows it
+    let active: Vec<_> = app.session.active().into_iter().collect();
+    if let Err(e) = check_preview_only(&app.session.catalog, &active, opts) {
+        return app.toast_error(ctx, e);
+    }
     // The clipboard never receives file metadata, destinations or naming preferences.
     let pixels = ExportOptions { metadata: MetadataPolicy::None, ..opts.clone() };
     let mut params = export_dialog_params(&pixels, *full_size, resize, 0);
@@ -276,6 +281,37 @@ pub(super) fn preview_only_photos(
         let ids = photos.map_or_else(|| s.selected(), <[lightcraft_catalog::PhotoId]>::to_vec);
         lightcraft_engine::export::PreviewOnlyPhotos::among(&s.catalog, &ids)
     })
+}
+
+/// Whether the open dialog's permission to export [`preview_only_photos`] (`opts.allow_preview_only`) is on and holds:
+/// not when it was given for other photos (the selection or the library changed under the dialog), nor when the export
+/// doesn't render.
+pub(crate) fn preview_only_allowed(
+    app: &mut LightcraftApp,
+    opts: &lightcraft_engine::export::ExportOptions,
+    photos: Option<&[lightcraft_catalog::PhotoId]>,
+) -> bool {
+    let found = preview_only_photos(app, photos);
+    let (library, asked) = &app.caches.export_preview_only_asked;
+    let same_photos = *library == app.session.library_generation() && *asked == found.ids;
+    same_photos && opts.allow_preview_only && opts.format.is_rendered()
+}
+
+/// [`preview_only_photos`] for the dialog to show, with a permission that doesn't hold ([`preview_only_allowed`]) taken
+/// back: from here on it is asked for these photos.
+fn settle_preview_only(
+    app: &mut LightcraftApp,
+    opts: &mut lightcraft_engine::export::ExportOptions,
+    photos: Option<&[lightcraft_catalog::PhotoId]>,
+) -> std::sync::Arc<lightcraft_engine::export::PreviewOnlyPhotos> {
+    opts.allow_preview_only = preview_only_allowed(app, opts, photos);
+    let found = preview_only_photos(app, photos);
+    let library = app.session.library_generation();
+    let (asked_library, asked) = &app.caches.export_preview_only_asked;
+    if *asked_library != library || *asked != found.ids {
+        app.caches.export_preview_only_asked = (library, found.ids.clone());
+    }
+    found
 }
 
 /// The photos of `found`, as many as a message has room for: "A.NEF, B.NEF and 3 more".

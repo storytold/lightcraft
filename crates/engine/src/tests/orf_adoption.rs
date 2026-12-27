@@ -109,9 +109,9 @@ fn a_damaged_orf_sensor_still_imports_and_renders_its_embedded_preview() {
     assert!(photo.preview_only.is_some() && !photo.develops_raw());
     let source = s.media.source_ref(&photo, SourceLevel::Thumb).load_source().unwrap();
     assert!(!source.info.unwrap().raw, "camera JPEG pixels retain rendered-image semantics");
-    let rendered =
-        export_photo(&mut s, id, &ExportOptions { format: ExportFormat::Png, resize: Some(Resize::long_edge(320)), ..Default::default() }, 1)
-            .unwrap();
+    let options = ExportOptions { format: ExportFormat::Png, resize: Some(Resize::long_edge(320)), ..Default::default() };
+    assert!(export_photo(&mut s, id, &options, 1).is_err(), "an export from the preview needs permission");
+    let rendered = export_photo(&mut s, id, &ExportOptions { allow_preview_only: true, ..options }, 1).unwrap();
     assert_eq!(rendered.width.max(rendered.height), 320);
     assert!(lightcraft_codecs::decode(&rendered.bytes, Default::default()).is_ok());
 }

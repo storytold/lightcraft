@@ -12,7 +12,7 @@ use lightcraft_catalog::PhotoId;
 use lightcraft_engine::export::{ExportOptions, Resize};
 use serde_json::json;
 
-use super::{ALLOW_PREVIEW_ONLY_LABEL, preview_only_names, preview_only_photos};
+use super::{ALLOW_PREVIEW_ONLY_LABEL, preview_only_names, settle_preview_only};
 use super::{LIMIT_KB, QUALITY, START_NUMBER, WM_IMAGE_WIDTH, WM_INSET_X, WM_INSET_Y, WM_OPACITY, WM_POSITIONS, WM_SIZE};
 use super::{LightcraftApp, Tokens, export_dialog_params, export_size, preset_lzw_note, size_limit_tight, tiff_lzw_note, watermark_preview};
 use crate::dialogs::frame::trailing_button_row;
@@ -214,11 +214,10 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
 
 /// Export dialog: which photos would be exported from the camera's embedded JPEG because their raw data can't be
 /// decoded, and the choice to do so, off each time the dialog opens. Nothing for an export that doesn't render or has
-/// no such photo; a choice made for other photos doesn't outlive the row.
+/// no such photo; a choice made for other photos doesn't hold ([`settle_preview_only`]).
 fn export_preview_only_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions, held: Option<&[PhotoId]>) {
-    let found = preview_only_photos(app, held);
-    if found.count == 0 || !opts.format.is_rendered() {
-        opts.allow_preview_only = false;
+    let found = settle_preview_only(app, opts, held);
+    if found.ids.is_empty() || !opts.format.is_rendered() {
         return;
     }
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
@@ -1205,19 +1204,20 @@ mod sdk_export_tests {
         h.settle(T);
         let shown = |h: &Headless, id: &str| h.app.widgets.iter().any(|(key, _)| key == id);
         assert!(!shown(&h, "check:exportAllowPreviewOnly"), "nothing to ask about photos that are developed from their own data");
-        h.app
-            .session
-            .catalog
-            .apply(lightcraft_catalog::Op::SetContent {
-                id: p.id,
+        let preview_only = |h: &mut Headless, id: lightcraft_catalog::PhotoId| {
+            let p = h.app.session.catalog.photo(id).unwrap().clone();
+            let op = lightcraft_catalog::Op::SetContent {
+                id,
                 width: p.width,
                 height: p.height,
                 file_size: p.file_size,
                 content_hash: p.content_hash.clone(),
                 preview_only: Some("Nikon High Efficiency NEF".into()),
                 preview_checked: lightcraft_catalog::APP_VERSION.into(),
-            })
-            .unwrap();
+            };
+            h.app.session.catalog.apply(op).unwrap();
+        };
+        preview_only(&mut h, ids[1]);
         h.settle(T);
         assert!(shown(&h, "notice:previewOnly:export") && !opts(&h).allow_preview_only);
 
@@ -1226,6 +1226,15 @@ mod sdk_export_tests {
         assert!(h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains(&p.file_name)), "{:?}", h.app.ui.toast);
         assert!(h.app.export.is_none() && writes.lock().unwrap().is_empty() && h.app.session.last_export.is_none());
 
+        let refused = h.request("ui.dialog.confirm", json!({}), T);
+        assert!(!refused["error"].is_null() && h.app.ui.dialog.is_some(), "over the control channel too: {refused}");
+
+        click(&mut h, "check:exportAllowPreviewOnly");
+        assert!(opts(&h).allow_preview_only);
+        // the permission is for this photo: with another one beside it the question is asked again
+        preview_only(&mut h, ids[0]);
+        h.settle(T);
+        assert!(!opts(&h).allow_preview_only);
         click(&mut h, "check:exportAllowPreviewOnly");
         click(&mut h, "button:dialogOk");
         assert!(h.app.ui.dialog.is_none());

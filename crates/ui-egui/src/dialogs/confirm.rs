@@ -352,6 +352,8 @@ fn confirm_here(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Val
         Dialog::CopySettings { groups } => app.run("develop.copy", json!({"groups": groups})),
         Dialog::PasteSettings { groups } => app.run("develop.paste", json!({"groups": groups})),
         Dialog::Export { opts, full_size, resize, limit_kb, dir, photos, .. } => {
+            // (the selection may have changed since the dialog was drawn)
+            let allow_preview_only = super::preview_only_allowed(app, opts, photos.as_ref().map(|(_, ids)| ids.as_slice()));
             let mut p = export_dialog_params(opts, *full_size, resize, *limit_kb);
             if let Some((library, photos)) = photos {
                 if *library != app.session.library_generation() {
@@ -361,7 +363,7 @@ fn confirm_here(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Val
             }
             p["dir"] = json!(dir);
             p["background"] = json!(true);
-            if opts.allow_preview_only {
+            if allow_preview_only {
                 p[lightcraft_engine::export::ALLOW_PREVIEW_ONLY] = json!(true);
             }
             app.run("app.export", p)

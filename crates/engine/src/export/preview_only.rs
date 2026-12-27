@@ -8,7 +8,7 @@ use super::ExportOptions;
 /// The photos of an export that have only the camera's embedded JPEG to render from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PreviewOnlyPhotos {
-    pub count: usize,
+    pub ids: Vec<PhotoId>,
     /// The file names of the first [`PreviewOnlyPhotos::NAMED`] of them.
     pub names: Vec<String>,
 }
@@ -17,11 +17,12 @@ impl PreviewOnlyPhotos {
     /// The most photos a message names; the rest are counted.
     pub const NAMED: usize = 5;
 
-    /// Those among `ids`.
+    /// Those among `ids`, each once.
     pub fn among(cat: &Catalog, ids: &[PhotoId]) -> Self {
         let mut found = Self::default();
-        for p in ids.iter().filter_map(|id| cat.photo(*id)).filter(|p| p.preview_only.is_some()) {
-            found.count += 1;
+        let mut seen = std::collections::HashSet::new();
+        for p in ids.iter().filter(|id| seen.insert(**id)).filter_map(|id| cat.photo(*id)).filter(|p| p.preview_only.is_some()) {
+            found.ids.push(p.id);
             if found.names.len() < Self::NAMED {
                 found.names.push(p.file_name.clone());
             }
@@ -35,12 +36,12 @@ impl PreviewOnlyPhotos {
         if o.allow_preview_only || !o.format.is_rendered() {
             return None;
         }
-        Some(Self::among(cat, ids)).filter(|found| found.count > 0)
+        Some(Self::among(cat, ids)).filter(|found| !found.ids.is_empty())
     }
 
     /// How many of them [`PreviewOnlyPhotos::names`] leaves out.
     pub fn unnamed(&self) -> usize {
-        self.count - self.names.len()
+        self.ids.len() - self.names.len()
     }
 }
 

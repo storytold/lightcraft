@@ -2219,6 +2219,8 @@ fn an_export_from_an_embedded_preview_needs_permission() {
         result.unwrap();
         assert_eq!(written.len(), ids.len());
     }
+    let twice = export(&[preview, preview], &refused).0.unwrap_err();
+    assert_eq!(twice.matches("preview.cr3").count(), 1, "named once: {twice}");
     assert_eq!(export(&[sensor], &refused).1.len(), 1);
     assert_eq!(export(&[preview], &ExportOptions { format: ExportFormat::Original, ..refused.clone() }).0, Ok(()));
     // (a DNG holds the sensor data, never the preview)
