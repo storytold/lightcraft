@@ -220,6 +220,8 @@ pub struct LightcraftApp {
     smart_rules_refocus: dialogs::rules_editor::rules_reorder::Refocus,
     /// Quit Anyway was chosen: the window may close with unsaved changes.
     pub quit_confirmed: bool,
+    /// Imports the quit under way gave up, for a Cancel later in it.
+    pub(crate) quit_given_up: panels::notices::GivenUp,
     /// This quit sequence already had its running-tasks warning accepted: an unsaved-data retry
     /// must not ask about the same tasks again.
     pub quit_tasks_confirmed: bool,
