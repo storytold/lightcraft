@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,9 @@ fn read_input(input: impl BufRead, tx: Sender<Input>) {
         let _ = tx.send(Input::Line(Err(std::io::Error::other("MCP input thread panicked"))));
     }
 }
+
+/// How often an idle server looks whether a task that others wait for has ended.
+const PUMP_EVERY: Duration = Duration::from_millis(200);
 
 // Both normal service and a failed startup own process stdin until exit.
 static STARTED: AtomicBool = AtomicBool::new(false);
@@ -197,7 +200,7 @@ impl Server {
                             if wire.failed.load(Ordering::Acquire) {
                                 return Ok(());
                             }
-                            lock(&wire.inbox).recv().map_err(|_| std::io::Error::other("MCP input disconnected without EOF"))?
+                            self.next_input(&wire)?
                         }
                     };
                     let line = match line {
@@ -222,6 +225,20 @@ impl Server {
             let written = writer.join().map_err(|_| std::io::Error::other("MCP output thread panicked")).and_then(|r| r);
             written.and(served)
         })
+    }
+
+    /// Wait for the next input. Meanwhile, tasks that wait for a running one start once it ends.
+    fn next_input(&mut self, wire: &Wire) -> std::io::Result<Input> {
+        let disconnected = || std::io::Error::other("MCP input disconnected without EOF");
+        while self.backend.pump() {
+            let next = lock(&wire.inbox).recv_timeout(PUMP_EVERY);
+            match next {
+                Ok(input) => return Ok(input),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(disconnected()),
+            }
+        }
+        lock(&wire.inbox).recv().map_err(|_| disconnected())
     }
 
     /// Called at photo boundaries, including completion. EOF finishes the pending export;
@@ -303,6 +320,8 @@ impl Server {
     }
 }
 
+#[cfg(test)]
+mod idle_tests;
 #[cfg(test)]
 mod shutdown_tests;
 
