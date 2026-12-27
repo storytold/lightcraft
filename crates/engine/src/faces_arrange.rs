@@ -4,7 +4,7 @@
 //! Every unnamed face is compared with every named person, and the look-alike order is a pass over pairs of faces, so
 //! the session never waits for them unless a command asks it to. [`arrange`] takes what the last run worked out and
 //! compares only what changed since: a naming changes one person's faces, so the unnamed faces are compared with that
-//! person again and with nobody else.
+//! person again and with nobody else. The look-alike order is worked out again only when the faces in it change.
 //!
 //! A name is suggested from the best and the second-best person alone ([`matching::suggest`]). So for each face the
 //! few best people are kept with their scores, and a bound that everybody else stays under ([`Entry`]): what is kept
@@ -158,10 +158,14 @@ pub(crate) struct Order {
     entries: Vec<Entry>,
     /// How many of `faces` have a suggestion.
     suggested: usize,
+    /// The faces put in look-alike order, as they came. In that order they follow the suggested ones in `faces`.
+    near: Vec<Embedding>,
     /// The named faces of each person the entries were worked out with.
     people: HashMap<String, Vec<Embedding>>,
     /// How many times an unnamed face was compared with a person for this.
     compared: usize,
+    /// How many faces were put in look-alike order for this (none when the last run's order was taken over).
+    chained: usize,
 }
 
 impl Order {
@@ -206,22 +210,18 @@ pub(crate) fn arrange(input: &Input, last: &Order) -> Order {
     let certainty = |i: &usize| scored.get(*i).and_then(|s| s.suggestion.as_ref()).map(|s| s.1);
     let mut first: Vec<usize> = (0..input.faces.len()).filter(|i| certainty(i).is_some()).collect();
     first.sort_by(|a, b| certainty(b).unwrap_or(f32::MIN).total_cmp(&certainty(a).unwrap_or(f32::MIN)));
-    // then the others, look-alikes together: as the last run had them when they are the same faces
+    // then the others, look-alikes together: as the last run had them when the ones to put in that order came the same
+    // (whatever comes after those does not matter to it)
     let rest: Vec<Embedding> = input.faces.iter().zip(&scored).filter(|(_, s)| s.suggestion.is_none()).map(|(e, _)| e.clone()).collect();
-    let before = last.faces.get(last.suggested..).unwrap_or_default();
-    let same = rest.len() == before.len() && rest.iter().all(|e| last.place(e).is_some_and(|place| place >= last.suggested));
-    let rest = if same {
-        before.to_vec()
-    } else {
-        let (near, far) = rest.split_at(rest.len().min(MAX_ARRANGED));
-        let mut chained = nearest_chain(near);
-        chained.extend_from_slice(far);
-        chained
-    };
+    let (near, far) = rest.split_at(rest.len().min(MAX_ARRANGED));
+    let before = last.faces.iter().skip(last.suggested).take(last.near.len());
+    let (mut rest, chained): (Vec<Embedding>, usize) =
+        if same_faces(near, &last.near) { (before.cloned().collect(), 0) } else { (nearest_chain(near), near.len()) };
+    rest.extend_from_slice(far);
     let at: HashMap<usize, usize> = input.faces.iter().enumerate().map(|(i, e)| (address(e), i)).collect();
     let suggested = first.len();
     let listed: Vec<usize> = first.into_iter().chain(rest.iter().filter_map(|e| at.get(&address(e)).copied())).collect();
-    let mut order = Order { suggested, compared, ..Order::default() };
+    let mut order = Order { suggested, near: near.to_vec(), compared, chained, ..Order::default() };
     for (place, (face, scored)) in listed.iter().filter_map(|i| input.faces.get(*i).zip(scored.get(*i))).enumerate() {
         order.places.insert(address(face), place);
         order.faces.push(face.clone());
@@ -311,7 +311,12 @@ impl Jobs {
             let _held = hold.lock();
             let started = std::time::Instant::now();
             let order = arrange(&input, &last);
-            log::debug!("{} unnamed faces put in order in {:?}, {} compared with a person", order.faces.len(), started.elapsed(), order.compared);
+            let (faces, took) = (order.faces.len(), started.elapsed());
+            log::debug!(
+                "{faces} unnamed faces put in order in {took:?}, {} compared with a person, {} put by likeness",
+                order.compared,
+                order.chained
+            );
             let _ = tx.send(order);
         };
         #[cfg(test)]
@@ -401,6 +406,24 @@ mod tests {
         let listed = [&near_ann, &near_bob, &far_ann, &one, &other, &apart].map(|e| order.place(e));
         assert_eq!(listed, [Some(0), Some(1), Some(2), Some(3), Some(4), Some(5)]);
         assert_eq!(order.suggestions.iter().flatten().count(), 3);
+    }
+
+    #[test]
+    fn a_face_past_the_ones_put_by_likeness_does_not_have_them_put_in_order_again() {
+        let unnamed: Vec<Embedding> = (0..=MAX_ARRANGED).map(mixed).collect();
+        let all: Vec<&Embedding> = unnamed.iter().collect();
+        let first = arrange(&input(Vec::new(), &all[..MAX_ARRANGED]), &Order::default());
+        assert_eq!(first.chained, MAX_ARRANGED);
+        let one_more = after(&first, &input(Vec::new(), &all));
+        assert_eq!(one_more.chained, 0);
+        assert_eq!(one_more.place(&unnamed[MAX_ARRANGED]), Some(MAX_ARRANGED), "it is listed after them");
+    }
+
+    #[test]
+    fn the_same_faces_in_another_order_are_put_as_a_first_run_puts_them() {
+        let (one, apart, other) = (face(5, 0.0), face(7, 0.0), face(5, 0.03));
+        let first = after(&Order::default(), &input(Vec::new(), &[&one, &apart, &other]));
+        after(&first, &input(Vec::new(), &[&apart, &other, &one]));
     }
 
     #[test]

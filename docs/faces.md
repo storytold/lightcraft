@@ -318,7 +318,7 @@ order stays on screen, without the faces just named, until the new one comes in;
 says "Putting the faces in order…" until the first one is ready. A run compares only what changed since the last one:
 after a naming, the unnamed faces are compared with that person again and with nobody else. For each face the run keeps
 its four best people and a bound that everybody else is under, so what it keeps grows with the number of faces, not with
-faces times people; a face is compared with everybody again only when fewer than two of those are left above the bound. While the scan runs, the list
+faces times people; a face is compared with everybody again only when fewer than two of those are left above the bound. The look-alike order is worked out again only when one of the (up to 1,500) faces in it changes, not when a face past them is found. While the scan runs, the list
 takes in what the scan found at most every ten seconds, and at once when the scan is done.
 
 Right-click a person's card, or use **Rename Person…** on their page, to rename every face of that person in the library
