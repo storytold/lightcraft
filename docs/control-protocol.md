@@ -237,10 +237,17 @@ values greater than 0 and at most 1600; pan is the normalized image centre, with
 Pinching keeps the image point under the pointer steady and zooms between Fit and 1600%; two-finger
 scrolling pans in both axes and respects the operating system's scrolling direction and momentum.
 With a tool active in Detail, hold Space over the photo to drag the view or scroll vertically
-to zoom at the pointer. A mostly horizontal trackpad swipe pans. A new wheel notch after
-release goes straight to the brush. The hand keeps labelled momentum. For point input
-without gesture labels, moves up to 150 ms apart are treated as one swipe. Unlabelled
-line or page events cannot be distinguished from fresh wheel notches.
+to zoom at the pointer. A mostly horizontal trackpad swipe pans. After release, the hand
+keeps labelled momentum. A reported wheel notch or new gesture goes straight to the tool.
+
+Some backends report only unlabelled moves. To avoid resizing the brush or a Remove spot
+during a glide, the hand keeps successive moves up to 150 ms apart in the same unit
+(points, lines or pages). A reversal, a change of unit or a longer pause starts fresh input.
+An isolated vertical one-line step followed by another one-line step after a separate,
+wheel-free release frame counts as two wheel clicks. Without device or phase information
+identical events are ambiguous. A quick same-direction input can continue a glide, and an
+isolated pair of one-line moves can look like clicks.
+
 These gestures work in Detail (including editing tools and full-screen preview), Compare and Reference
 views, and only apply over their image areas. Panning stops at the image edges.
 

@@ -1,4 +1,4 @@
-use super::geometry::CanvasMap;
+use super::geometry::{CanvasMap, Contact, WheelMode, hand_contact};
 use super::retouch::{SPOT_BODIES, SpotBodies, brush_circles, feather_band, grab_radius, spot_band, spot_under};
 use super::{LightcraftApp, Pos2, Rect, RightPanel, Tokens, json, vec2};
 use crate::state::ViewMode;
@@ -59,16 +59,25 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
         return;
     }
     let mut change = (0.0, 0.0);
-    let mut space_held = ctx.input(|i| i.key_down(egui::Key::Space));
+    let (mut space_held, now) = ctx.input(|i| (i.key_down(egui::Key::Space), raw.time.unwrap_or(i.time + f64::from(raw.predicted_dt))));
+    let mut contact = hand_contact(ctx);
+    let line = ctx.options(|o| o.input_options.line_scroll_speed).max(1.0);
     raw.events.retain(|e| {
         if let egui::Event::Key { key: egui::Key::Space, pressed, .. } = e {
             space_held = *pressed;
         }
+        let continuing = Contact::advance(&mut contact, e, now);
         if !space_held
-            && matches!(e, egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page, .. })
+            && !continuing
+            && matches!(
+                e,
+                egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page, .. }
+                    | egui::Event::MouseWheel { source: egui::MouseWheelSource::Unknown, .. }
+            )
             && crate::space_hand::fresh_scroll(e)
-            && let Some((size, feather)) = brush_delta(e, 1.0)
+            && let Some((size, feather)) = brush_delta(e, line)
         {
+            contact = None;
             change.0 += size;
             change.1 += feather;
             return false;
@@ -108,7 +117,7 @@ pub(crate) fn prepare_brush_wheel(app: &LightcraftApp, ctx: &egui::Context, raw:
 /// of the selected spot, whose settings the brush otherwise follows.
 /// As in Lightroom, a smooth-scrolling mouse and a two-finger trackpad swipe do the same (a line's
 /// worth of points a notch) instead of zooming or panning; pinch and ⌘-wheel still zoom.
-pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, right: RightPanel, from_tool: bool) {
+pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, right: RightPanel, mode: Option<WheelMode>) {
     let id = brush_wheel_id();
     let now = ui.input(|i| i.time);
     // the spot under the pointer now (last frame's outlines, this frame's pointer: it may have moved with the wheel)
@@ -127,6 +136,7 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
         })
         .map(|(index, ..)| index);
     let released = ui.data_mut(|d| d.remove_temp::<(f32, f32)>(released_notches())).filter(|_| crate::panels::wheel_hovered(ui.ctx(), resp));
+    let from_tool = matches!(mode, Some(WheelMode::Brush(_)));
     let direct = from_tool && app.space_hand.is_none();
     let in_use = (released.is_some() || direct) && brush_in_use(app, right);
     // one wheel gesture on a spot is one undo step: it ends after a pause, off that spot, or when the tool goes
@@ -149,12 +159,10 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
     let ours = |e: &egui::Event| brush_delta(e, line);
     // If a different shortcut took Space, the brush owns the unsplit input too.
     let split = released.unwrap_or_default();
-    let (size, feather) = if direct {
-        ui.input(|i| {
-            // A previous gesture's momentum may precede the new brush swipe in the same frame.
-            let start = i.events.iter().position(crate::space_hand::fresh_scroll).unwrap_or(0);
-            i.events[start..].iter().filter_map(ours).fold(split, |a, b| (a.0 + b.0, a.1 + b.1))
-        })
+    let (size, feather) = if let Some(WheelMode::Brush(start)) = mode
+        && direct
+    {
+        ui.input(|i| i.events[start..].iter().filter_map(ours).fold(split, |a, b| (a.0 + b.0, a.1 + b.1)))
     } else {
         split
     };

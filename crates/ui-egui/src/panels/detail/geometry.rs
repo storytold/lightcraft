@@ -199,9 +199,12 @@ fn wheel_notches(events: &[egui::Event]) -> f32 {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WheelMode {
     Outside,
-    Brush,
+    /// Index of the first brush event, after any hand glide in this pass.
+    Brush(usize),
     Pan,
-    WheelZoom { hand: bool },
+    WheelZoom {
+        hand: bool,
+    },
     HandPan,
     HandZoom,
 }
@@ -210,7 +213,7 @@ pub(crate) enum WheelMode {
 struct Scroll {
     target: egui::Id,
     mode: WheelMode,
-    contact: Option<(egui::MouseWheelSource, f64)>,
+    contact: Option<Contact>,
 }
 
 fn scroll_id() -> egui::Id {
@@ -221,37 +224,72 @@ pub(crate) fn forget_scroll(ctx: &egui::Context) {
     ctx.data_mut(|d| d.remove::<Scroll>(scroll_id()));
 }
 
-// A tap dismisses the glide, but its remaining point moves must still stay out of the brush.
+// A tap dismisses the glide, but its remaining moves must still stay out of the brush.
 pub(crate) fn dismiss_scroll(ctx: &egui::Context) {
     ctx.data_mut(|d| {
         if let Some(mut scroll) = d.get_temp::<Scroll>(scroll_id()) {
-            if !matches!(scroll.mode, WheelMode::HandZoom | WheelMode::HandPan | WheelMode::Outside) {
-                scroll.contact = None;
-            }
             scroll.mode = WheelMode::Outside;
             d.insert_temp(scroll_id(), scroll);
         }
     });
 }
 
-fn continuing_hand(old: Option<Scroll>, events: &[egui::Event], now: f64) -> bool {
-    use egui::{Event::MouseWheel, MouseWheelSource, MouseWheelUnit, TouchPhase};
-    let Some(Scroll { mode: WheelMode::HandPan | WheelMode::HandZoom | WheelMode::Outside, contact: Some((source, time)), .. }) = old else {
-        return false;
-    };
-    (source == MouseWheelSource::Trackpad || now - time <= 0.150)
-        && events
-            .iter()
-            // End, Cancel and momentum following the last Move end contact
-            // without changing who owned that movement.
-            .rev()
-            .skip_while(|e| !crate::space_hand::fresh_scroll(e))
-            .filter(|e| matches!(e, MouseWheel { .. }))
-            .all(|e| matches!(e, MouseWheel { unit: MouseWheelUnit::Point, phase: TouchPhase::Move, source: current, .. } if *current == source))
+/// Last movement owned by the hand. Windows and the browser can send only
+/// Unknown/Move, including for inertia in lines or pages.
+#[derive(Clone, Copy)]
+pub(super) struct Contact {
+    source: egui::MouseWheelSource,
+    unit: egui::MouseWheelUnit,
+    delta: egui::Vec2,
+    time: f64,
+    single_line: bool,
+}
+
+pub(super) fn hand_contact(ctx: &egui::Context) -> Option<Contact> {
+    ctx.data(|d| d.get_temp::<Scroll>(scroll_id())).filter(|s| s.target == egui::Id::unique("loupe")).and_then(|s| s.contact)
+}
+
+impl Contact {
+    // Update in event order, even when release, inertia and a fresh notch share a frame.
+    pub(super) fn advance(last: &mut Option<Self>, event: &egui::Event, now: f64) -> bool {
+        use egui::{MouseWheelSource as Source, MouseWheelUnit as Unit, TouchPhase};
+        // An identical step in the release batch is ambiguous. Only consider
+        // a separate one-line notch after a quiet release.
+        if crate::space_hand::space_up(event)
+            && let Some(prev) = last
+        {
+            prev.single_line = false;
+        }
+        let egui::Event::MouseWheel { unit, source, phase, delta, .. } = *event else { return false };
+        let old = last.take();
+        if phase != TouchPhase::Move || !matches!(source, Source::Unknown | Source::Trackpad) {
+            return false;
+        }
+        let line = source == Source::Unknown && unit == Unit::Line && delta.x == 0.0 && delta.y.abs() == 1.0;
+        let same = old.is_some_and(|prev| {
+            source == prev.source && unit == prev.unit && (source == Source::Trackpad || (now - prev.time <= 0.150 && delta.dot(prev.delta) >= 0.0))
+        });
+        // Do not mistake a run of whole-line inertia for isolated wheel clicks.
+        let notch = line && old.is_some_and(|prev| prev.single_line && now > prev.time);
+        *last = Some(Self { source, unit, delta, time: now, single_line: line && !same });
+        same && !notch
+    }
+}
+
+// Return the first input after the old glide, plus contact at the end of the frame.
+// A trailing End/Cancel clears contact without giving the last Move to the brush.
+fn hand_motion(mut contact: Option<Contact>, events: &[egui::Event], now: f64) -> (Option<usize>, Option<Contact>) {
+    let mut first = None;
+    for (index, event) in events.iter().enumerate() {
+        if !Contact::advance(&mut contact, event, now) && crate::space_hand::fresh_scroll(event) {
+            first.get_or_insert(index);
+        }
+    }
+    (first, contact)
 }
 
 pub(crate) fn hand_navigation(ctx: &egui::Context, before_release: bool) -> bool {
-    let old = ctx.data(|d| d.get_temp::<Scroll>(scroll_id())).filter(|s| s.target == egui::Id::unique("loupe"));
+    let contact = hand_contact(ctx);
     ctx.input(|i| {
         let events = if before_release {
             let Some(up) = i.events.iter().position(crate::space_hand::space_up) else { return false };
@@ -259,7 +297,7 @@ pub(crate) fn hand_navigation(ctx: &egui::Context, before_release: bool) -> bool
         } else {
             &i.events[..]
         };
-        let continuing = continuing_hand(old, events, i.time);
+        let continuing = hand_motion(contact, events, i.time).0.is_none();
         events.iter().any(|e| match e {
             egui::Event::MouseWheel { delta, .. } => {
                 !continuing && crate::space_hand::fresh_scroll(e) && delta.is_finite() && *delta != egui::Vec2::ZERO
@@ -274,7 +312,7 @@ pub(crate) fn hand_navigation(ctx: &egui::Context, before_release: bool) -> bool
 /// and split panes share one photo. Each Compare or Reference tile is its own target.
 pub(crate) fn wheel_mode(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Response, brush: bool) -> Option<WheelMode> {
     use WheelMode::*;
-    use egui::{Event::MouseWheel, MouseWheelSource as Source, MouseWheelUnit as Unit, TouchPhase};
+    use egui::{Event::MouseWheel, MouseWheelUnit as Unit, TouchPhase};
     let target = if app.ui.view == crate::state::ViewMode::Detail { egui::Id::unique("loupe") } else { resp.id };
     let old = ui.data(|d| d.get_temp::<Scroll>(scroll_id())).filter(|s| s.target == target);
     if !crate::panels::wheel_hovered(ui.ctx(), resp) {
@@ -284,15 +322,12 @@ pub(crate) fn wheel_mode(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Respon
         return None;
     }
     let previous = old.map_or(Outside, |s| s.mode);
+    let prior = old.and_then(|s| s.contact);
     let options = ui.ctx().options(|o| o.input_options);
     let next = ui.input(|i| {
-        let last = i.raw.events.iter().rev().find(|e| matches!(e, MouseWheel { .. }))?;
-        let contact = match last {
-            MouseWheel { unit: Unit::Point, phase: TouchPhase::Move, source: source @ (Source::Trackpad | Source::Unknown), .. } => {
-                Some((*source, i.time))
-            }
-            _ => None,
-        };
+        i.raw.events.iter().find(|e| matches!(e, MouseWheel { .. }))?;
+        let (first, contact) = hand_motion(prior, &i.raw.events, i.time);
+        let Some(first) = first else { return Some(Scroll { target, mode: previous, contact }) };
         // A single frame can end one swipe and start the next. Only the
         // new gesture's first movement may choose its axis.
         let start = i
@@ -300,20 +335,16 @@ pub(crate) fn wheel_mode(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Respon
             .events
             .iter()
             .rposition(|e| matches!(e, MouseWheel { phase: TouchPhase::Start, .. }) && crate::space_hand::fresh_scroll(e))
-            .unwrap_or(0);
-        let mut fresh = i.raw.events[start..].iter().filter(|e| crate::space_hand::fresh_scroll(e)).peekable();
-        if fresh.peek().is_none() {
-            return Some(Scroll { target, mode: previous, contact: None });
-        }
-        // Keep a trackpad gesture until finger lift. Browsers send point moves
-        // without phases, so use egui's 150 ms scroll timeout for those only.
-        // Never delay a line/page notch after Space-up.
-        let continuing = continuing_hand(old, &i.raw.events, i.time);
+            .unwrap_or(first);
+        let mut fresh = i.raw.events[start..].iter().filter(|e| crate::space_hand::fresh_scroll(e));
         let hand = app.space_hand.is_some();
-        let mode = if continuing {
-            previous
-        } else if brush && !hand {
-            if fresh.clone().any(|e| super::brush::brush_delta(e, 1.0).is_some()) { Brush } else { Pan }
+        let mode = if brush && !hand {
+            if fresh.clone().any(|e| super::brush::brush_delta(e, 1.0).is_some()) {
+                // Shortcuts can consume events before the brush sees them.
+                Brush(hand_motion(prior, &i.events, i.time).0.unwrap_or(i.events.len()))
+            } else {
+                Pan
+            }
         } else if fresh.clone().all(|e| matches!(e, MouseWheel { unit: Unit::Line | Unit::Page, .. })) {
             // A tilt or two cancelling notches can arrive during an ordinary
             // wheel zoom. Its smoothed vertical remainder still belongs to it.
@@ -338,10 +369,11 @@ pub(crate) fn wheel_mode(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Respon
         } else {
             Pan
         };
-        Some(Scroll { target, mode, contact })
+        Some(Scroll { target, mode, contact: if hand { contact } else { None } })
     });
     if let Some(next) = next {
-        ui.data_mut(|d| d.insert_temp(scroll_id(), next));
+        let stored = if matches!(next.mode, Brush(_)) { Scroll { mode: Brush(0), ..next } } else { next };
+        ui.data_mut(|d| d.insert_temp(scroll_id(), stored));
         Some(next.mode)
     } else {
         Some(previous)
@@ -376,7 +408,7 @@ pub(crate) fn navigate_gesture(
                 factor *= (speed * scroll.y).exp();
                 delta = egui::Vec2::ZERO;
             }
-            WheelMode::Outside | WheelMode::Brush => delta = egui::Vec2::ZERO,
+            WheelMode::Outside | WheelMode::Brush(_) => delta = egui::Vec2::ZERO,
         }
     }
     if !factor.is_finite() || factor <= 0.0 || !delta.is_finite() || (factor == 1.0 && delta == egui::Vec2::ZERO) {

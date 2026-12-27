@@ -964,3 +964,113 @@ fn unlabelled_hand_glide_does_not_spend_a_new_tap_or_resize_after_it() {
     h.step();
     assert!(h.app.ui.remove_size > size);
 }
+
+fn unknown_move(unit: egui::MouseWheelUnit, dy: f32) -> egui::Event {
+    modified_scroll(unit, 0.0, dy, egui::Modifiers::NONE)
+}
+
+#[test]
+fn unlabelled_line_and_page_glides_do_not_edit_the_brush_or_the_selected_spot() {
+    use egui::MouseWheelUnit::{Line, Page};
+    for unit in [Line, Page] {
+        for spot in [false, true] {
+            let mut h = over_brush();
+            if spot {
+                h.app.ui.tool_overlay = crate::state::ToolOverlay::Always;
+                h.app.run("spot.add", json!({"mode": "heal", "points": [[0.5, 0.5]], "size": 0.04, "source": [0.0, 0.2]})).unwrap();
+                h.step();
+                assert_eq!(h.app.session.active_spot, Some(0));
+            }
+            let (size, settings, undo) = (h.app.ui.remove_size, develop(&h), h.app.session.undo.len());
+            space(&mut h, "down");
+            h.events.push(unknown_move(unit, 3.0));
+            h.step();
+            assert!(matches!(h.app.ui.zoom, Zoom::Percent(z) if z > 200.0));
+            h.events.push(space_key(false));
+            for dy in [2.0, 1.0, 1.0, 0.5, 0.25, 0.125] {
+                h.events.push(unknown_move(unit, dy));
+                h.step();
+                assert_eq!(h.app.ui.remove_size, size, "{unit:?} tail resized brush");
+                assert!(h.app.session.interaction.is_none(), "{unit:?} tail started an edit");
+                assert_eq!(h.app.session.active_spot, spot.then_some(0));
+            }
+            // Let egui finish smoothing so the spot overlay is drawn again.
+            for _ in 0..32 {
+                h.step();
+            }
+            assert_eq!(develop(&h), settings);
+            assert_eq!(h.app.session.undo.len(), undo);
+            if spot {
+                let pin = h.app.widgets.iter().find(|(id, _)| id == "spotPin:0").unwrap().1;
+                assert!(pin.contains(h.app.canvas_rect.unwrap().center()), "{unit:?} {pin:?} {:?}", h.app.canvas_rect);
+            }
+            h.events.push(unknown_move(unit, 1.0));
+            h.step();
+            if spot {
+                assert!(develop(&h).spots[0].size > settings.spots[0].size, "{unit:?} fresh notch missed the spot");
+            } else {
+                assert!(h.app.ui.remove_size > size);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_fresh_unlabelled_reversal_reaches_the_brush_during_the_glide() {
+    use egui::MouseWheelUnit::{Line, Page, Point};
+    for unit in [Point, Line, Page] {
+        let mut h = over_brush();
+        let size = h.app.ui.remove_size;
+        h.events.extend([space_key(true), unknown_move(unit, 4.0)]);
+        h.step();
+        h.events.push(space_key(false));
+        h.step();
+        h.events.extend([unknown_move(unit, 2.0), unknown_move(unit, -1.0)]);
+        h.step();
+        assert!(h.app.ui.remove_size < size, "{unit:?} did not isolate the new direction");
+    }
+}
+
+#[test]
+fn unlabelled_release_frame_keeps_inertia_but_returns_a_physical_notch_immediately() {
+    use egui::{
+        MouseWheelSource::Wheel,
+        MouseWheelUnit::{Line, Page},
+        TouchPhase::Move,
+    };
+    for unit in [Line, Page] {
+        let mut h = over_brush();
+        let size = h.app.ui.remove_size;
+        space(&mut h, "down");
+        h.events.extend([unknown_move(unit, 2.0), space_key(false), unknown_move(unit, 0.5)]);
+        h.step();
+        assert_eq!(h.app.ui.remove_size, size);
+        h.events.push(scroll(1.0, Move, Wheel));
+        h.step();
+        assert!((h.app.ui.remove_size - size * 1.1).abs() < f32::EPSILON);
+    }
+}
+
+#[test]
+fn a_run_of_whole_lines_still_belongs_to_the_hand_on_release() {
+    use egui::MouseWheelUnit::Line;
+    for release_with_move in [true, false] {
+        let mut h = over_brush();
+        let size = h.app.ui.remove_size;
+        h.events.extend([space_key(true), unknown_move(Line, 1.0)]);
+        h.step();
+        if !release_with_move {
+            h.events.push(unknown_move(Line, 1.0));
+            h.step();
+        }
+        h.events.push(space_key(false));
+        if !release_with_move {
+            h.step();
+        }
+        for _ in 0..3 {
+            h.events.push(unknown_move(Line, 1.0));
+            h.step();
+            assert_eq!(h.app.ui.remove_size, size);
+        }
+    }
+}
