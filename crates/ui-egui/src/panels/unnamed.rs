@@ -121,16 +121,19 @@ fn targets(selected: &std::collections::HashSet<(u64, usize)>, list: &Unnamed, f
     if selected.contains(&face) { list.faces.iter().map(|f| (f.photo, f.index)).filter(|k| selected.contains(k)).collect() } else { vec![face] }
 }
 
-/// Name `targets` as one undo step: all `name` when given, else each the name suggested for it (a face without one is left
-/// alone). A naming that fails says why.
-fn name_targets(app: &mut LightcraftApp, ctx: &egui::Context, list: &Unnamed, targets: &[(u64, usize)], name: Option<&str>) {
-    let faces: Vec<Value> = targets
+/// The name each of `targets` gets when the box on `face`, showing `shown`, is confirmed as it opened: `face` the name
+/// shown, though recognition may suggest another one by now; every other face the name suggested for it.
+fn confirmed(list: &Unnamed, targets: &[(u64, usize)], face: (u64, usize), shown: &str) -> Vec<((u64, usize), String)> {
+    let suggested = |k: (u64, usize)| list.faces.iter().find(|f| (f.photo, f.index) == k).and_then(|f| f.suggestion.clone());
+    targets.iter().filter_map(|k| Some((*k, if *k == face { shown.to_string() } else { suggested(*k)? }))).collect()
+}
+
+/// Give each face its name, as one undo step (a face with an empty name is left alone). A naming that fails says why.
+fn name_each(app: &mut LightcraftApp, ctx: &egui::Context, names: &[((u64, usize), String)]) {
+    let faces: Vec<Value> = names
         .iter()
-        .filter_map(|k| {
-            let own = || list.faces.iter().find(|f| (f.photo, f.index) == *k).and_then(|f| f.suggestion.clone());
-            let name = name.map(str::to_string).or_else(own).filter(|n| !n.trim().is_empty())?;
-            Some(json!({"photo": k.0, "index": k.1, "name": name}))
-        })
+        .filter(|(_, name)| !name.trim().is_empty())
+        .map(|((photo, index), name)| json!({"photo": photo, "index": index, "name": name}))
         .collect();
     if !faces.is_empty()
         && let Err(error) = app.run("faces.nameFaces", json!({"faces": faces}))
@@ -161,6 +164,7 @@ fn name_box(app: &mut LightcraftApp, ctx: &egui::Context, list: &Unnamed, at: us
     let outcome = crate::name_box::show(ctx, pos, &mut edit.input, &spec);
     let touched = edit.input.touched();
     let targets = targets(&app.ui.unnamed_selected, list, key);
+    let all = |name: &str| -> Vec<_> { targets.iter().map(|k| (*k, name.to_string())).collect() };
     match outcome {
         Outcome::Open => None,
         Outcome::Cancel | Outcome::Untouched => {
@@ -172,16 +176,17 @@ fn name_box(app: &mut LightcraftApp, ctx: &egui::Context, list: &Unnamed, at: us
             super::faces::take_step(app, ctx, setup);
             None
         }
-        // Enter on the text as it opened: each face gets the name suggested for it
+        // Enter on the text as it opened: this face gets the name shown, the others the name suggested for them
         Outcome::Save(name) => {
             app.ui.name_edit = None;
-            name_targets(app, ctx, list, &targets, touched.then_some(name.as_str()));
+            let names = if touched { all(&name) } else { confirmed(list, &targets, key, &name) };
+            name_each(app, ctx, &names);
             None
         }
         Outcome::Move { step, save } => {
             app.ui.name_edit = None;
             if let Some(name) = save.as_deref() {
-                name_targets(app, ctx, list, &targets, Some(name));
+                name_each(app, ctx, &all(name));
             }
             let skip: &[(u64, usize)] = if save.is_some() { &targets } else { &[] };
             let next = list.faces.get(neighbour(list, at, step, skip)?)?;

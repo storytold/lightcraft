@@ -328,8 +328,9 @@ tick next to a suggested name accepts it for that face in one click.
 
 To name a group: click faces to select them (Shift-click selects a range, **Select all** takes every one listed). Then
 either type a name in the bar that appears (people already named complete as you type) and press Enter, or open the name
-box on one of the selected tiles: a name typed there names all of them, and Enter on the text as it opened gives each
-selected face the name suggested for it and leaves the ones without a suggestion alone. Either way it is one undo step.
+box on one of the selected tiles: a name typed there names all of them, and Enter on the text as it opened gives that
+face the name shown and each other selected face the name suggested for it, leaving the ones without a suggestion alone.
+Either way it is one undo step.
 The name box on a face that is not selected names that face alone. Selecting names nothing.
 
 Right-click a person's card, or use **Rename Person…** on their page, to rename every face of that person in the library
