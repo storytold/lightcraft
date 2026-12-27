@@ -1,7 +1,10 @@
 //! Actual installed Masking panel; demo records only, no render/logic loop or OS services.
 //! Native Settings scope is private: this suite does not manufacture it or claim native-parent coverage.
 use super::LightcraftApp;
-use crate::{Services, headless::HeadlessView};
+use crate::{
+    Services,
+    headless::{HeadlessView, typed_decimal},
+};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect};
 use lightcraft_catalog::PhotoId;
 use lightcraft_pipeline::MaskView;
@@ -380,7 +383,10 @@ fn overlay_parent_exact_opacity_entry_and_escape_preserve_existing_value_path() 
     f.replace_text("63%");
     f.key(Key::Enter);
     assert_eq!(f.app.ui.mask_overlay_opacity, 63.0, "typed percent remains in the existing 0..100 units");
-    f.replace_text("63.4");
+    f.replace_text("20");
+    f.key(Key::Enter);
+    assert_eq!(f.app.ui.mask_overlay_opacity, 20.0);
+    f.replace_text(&typed_decimal("63.4"));
     f.key(Key::Enter);
     assert_eq!(f.app.ui.mask_overlay_opacity, 63.0, "the existing whole-percent step is retained");
     f.unchanged_except_prefs(&domain, &neighbors);
