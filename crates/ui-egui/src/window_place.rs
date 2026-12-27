@@ -318,9 +318,10 @@ impl WindowWatch {
     }
 }
 
-/// How long after the window first shows it is maximized (Windows): a frame or two, so that it is on
-/// its screen and the system maximizes it to that screen's work area.
-const MAXIMIZE_AFTER_SECONDS: f64 = 0.1;
+/// How long after the window is first seen it is maximized (Windows) or a first window fitted: a frame or two, so that
+/// it is on its screen and shown. eframe shows the window only after its first pass, so the size that pass sees is the
+/// one it was built at, not what the system made of it (a window kept within the work area, a tile).
+const PLACE_AFTER_SECONDS: f64 = 0.1;
 /// How long after asking the window is checked: the system animates a maximize.
 const MAXIMIZE_CHECK_SECONDS: f64 = 0.6;
 /// A maximized window this much of its screen across, and down, fills it (the taskbar, and the
@@ -401,8 +402,9 @@ impl StartPlace {
     /// The size the window was remembered at and built with (`size`, system points; `None` when nothing was
     /// remembered and it was built at [`DEFAULT_SIZE`]). A remembered size larger than its screen is fitted to it,
     /// even when eframe clamped the window to the whole screen before it was first seen. On a first launch each side
-    /// is the default or the room the screen leaves ([`FIRST_WINDOW_KEPT`]), whichever is smaller: 1366 × 768 opens
-    /// 1350 × 688, 2048 × 1000 opens 1600 × 920, 1920 × 1080 keeps 1600 × 1000.
+    /// is the smallest of the default, the room the screen leaves ([`FIRST_WINDOW_KEPT`]) and the size the system gave
+    /// the window once shown, so a first window is only ever made smaller: 1366 × 768 opens 1350 × 688, 2048 × 1000
+    /// opens 1600 × 920, 1920 × 1080 keeps 1600 × 1000.
     pub fn remembered(mut self, size: Option<[f32; 2]>) -> StartPlace {
         self.first_launch = size.is_none();
         self.remembered = size.filter(|s| s.iter().all(|v| v.is_finite()));
@@ -430,6 +432,10 @@ impl StartPlace {
         let (Some(size), Some(screen)) = (seen.size, seen.screen) else { return Vec::new() };
         let shown = *self.shown.get_or_insert(now);
         if !self.maximize {
+            // (a first window is fitted by its size, which is the system's only once it has shown the window)
+            if self.first_launch && now - shown < PLACE_AFTER_SECONDS {
+                return Vec::new();
+            }
             self.done = true;
             if seen.zoomed {
                 return Vec::new();
@@ -439,12 +445,14 @@ impl StartPlace {
             let min = native_min(zoom);
             let fit = if self.first_launch {
                 // built at the default size: each side is the default or the room the screen leaves beside the
-                // window's frame and the desktop's bars, whichever is smaller; never below the minimum, never larger
-                // than the screen
-                let side = |i: usize| DEFAULT_SIZE[i].min(screen[i] - FIRST_WINDOW_KEPT[i]).max(min[i]).min(screen[i]);
+                // window's frame and the desktop's bars, whichever is smaller, never below the minimum nor larger than
+                // the screen; then never larger than the system made it. The room is an estimate, the size the system
+                // gave the window a measurement (a work area that leaves less, a tile): a first window only shrinks,
+                // and a side the system made smaller than the minimum stays so.
+                let side = |i: usize| DEFAULT_SIZE[i].min(screen[i] - FIRST_WINDOW_KEPT[i]).max(min[i]).min(screen[i]).min(size[i]);
                 let fit = [side(0), side(1)];
                 if same(fit, size) {
-                    return min_within(fit, zoom);
+                    return Vec::new();
                 }
                 fit
             } else {
@@ -464,7 +472,7 @@ impl StartPlace {
         }
         let fills = size[0] >= screen[0] * MAXIMIZED_ACROSS && size[1] >= screen[1] * MAXIMIZED_DOWN;
         match self.asked {
-            None if now - shown >= MAXIMIZE_AFTER_SECONDS => {
+            None if now - shown >= PLACE_AFTER_SECONDS => {
                 self.asked = Some(now);
                 // a screen smaller than the window's minimum lowers it first, or the maximized window would stay wider
                 let mut told = min_within(screen, interface_zoom(zoom));
