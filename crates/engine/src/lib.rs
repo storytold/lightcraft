@@ -24,6 +24,7 @@ pub mod apple_photos;
 pub mod availability;
 pub mod camera_detail;
 pub mod camera_import;
+pub mod camera_looks;
 pub(crate) mod camera_preview;
 pub mod camera_profiles;
 pub mod cloud_files;
@@ -308,6 +309,28 @@ impl CheckedDngRedo {
 
     pub fn finish(self, session: &mut Session) -> Result<Value> {
         session.execute_fn("edit.redo", |s| Ok(serde_json::json!({"redone": self.apply(s, &rename::RealFs)?})))
+    }
+}
+
+/// What an Auto Import appends to the label of each undo step it commits (and strips when it folds them into one), so its
+/// own steps can be told from those of other callers in between. Invisible; nothing that reports a label shows it
+/// ([`undo_label_text`]).
+const AUTO_IMPORT_UNDO_TAG: &str = "\u{200b}lightcraft-auto-import:";
+
+/// The tag that marks the undo steps of the Auto Import `group`.
+pub fn auto_import_undo_tag(group: u64) -> String {
+    format!("{AUTO_IMPORT_UNDO_TAG}{group}\u{200b}")
+}
+
+/// The label without Auto Import's in-progress tag: what the Edit menu, the state and the results of an undo or redo show.
+pub fn undo_label_text(label: &str) -> &str {
+    label.find(AUTO_IMPORT_UNDO_TAG).map_or(label, |at| &label[..at])
+}
+
+/// Remove Auto Import's tag from `label`, in place.
+pub fn strip_auto_import_undo_tag(label: &mut String) {
+    if let Some(at) = label.find(AUTO_IMPORT_UNDO_TAG) {
+        label.truncate(at);
     }
 }
 
@@ -943,6 +966,9 @@ pub struct Session {
     pub before: HashMap<PhotoId, Arc<DevelopSettings>>,
     /// File probes from the last import review (`library.importPreview`), reused by the import.
     pub import_probes: std::collections::HashMap<String, media::ProbeInfo>,
+    /// Paths prepared imports have readied but not committed yet. Cleanup of an abandoned
+    /// background import consults this so it cannot unlink a file another import is about to use.
+    pub(crate) import_claims: import::claims::ImportClaims,
     /// Serialize duplicate claims with ownership changes. Workers resolve any new paths off the UI thread.
     cleanup_identity: Arc<std::sync::Mutex<()>>,
     cleanup_changes: Vec<std::sync::mpsc::Sender<(PhotoId, Option<String>)>>,
@@ -962,6 +988,19 @@ pub struct Session {
     pub slideshow_export: Option<std::sync::Arc<slideshow_export::ExportRun>>,
     /// The last (or running) Build Previews.
     pub preview_build: Option<std::sync::Arc<cmd::previews::PreviewBuild>>,
+    /// Configured Immich servers (persisted per user in the config folder, never in the library).
+    pub immich_servers: Vec<cmd::immich::ImmichServer>,
+    /// Where the Immich settings file lives; `None` = the default in the per-user config folder.
+    /// Tests point it at a scratch path so they never touch the real one.
+    pub immich_store: Option<std::path::PathBuf>,
+    /// A background `immich.import` run (the dialog's path): the engine's worker downloads, this
+    /// session commits. Poll with [`Session::poll_immich_import`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub immich_import: Option<cmd::immich::ImmichImportJob>,
+    /// Commit workers of abandoned Immich imports. The session drains them on its own thread,
+    /// where cleanup can check the live catalog before removing a prepared copy.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) retired_immich: Vec<cmd::immich::RetiredImmich>,
     #[cfg(not(target_arch = "wasm32"))]
     smart_whites: cmd::previews::SmartWhites,
     /// Preparing photos in the background: settings (app-wide and this library's) and the build
@@ -1167,6 +1206,7 @@ impl Session {
             recent_keywords: Vec::new(),
             before: Default::default(),
             import_probes: Default::default(),
+            import_claims: Default::default(),
             cleanup_identity: Arc::default(),
             cleanup_changes: Vec::new(),
             folder_changes: None,
@@ -1174,6 +1214,12 @@ impl Session {
             detector_region_edits: Default::default(),
             activity: Default::default(),
             preview_build: None,
+            immich_servers: Vec::new(),
+            immich_store: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            immich_import: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            retired_immich: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             smart_whites: Default::default(),
             prep: Default::default(),
@@ -2212,7 +2258,7 @@ impl Session {
                 return Err(err);
             }
         };
-        let (trash, note) = self.trash_step(e.trash.as_ref(), false, &e.label);
+        let (trash, note) = self.trash_step(e.trash.as_ref(), false, undo_label_text(&e.label));
         let album_selection = self.follow_album_change(album_order, e.album_selection);
         let sort = self.put_back_sort(e.sort);
         self.show_undone(&e.op);
@@ -2234,7 +2280,7 @@ impl Session {
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
         });
-        Ok(noted(e.label, note))
+        Ok(noted(undo_label_text(&e.label).to_string(), note))
     }
 
     /// The step that takes back what an undo or redo step (`e`) left in the catalog when it failed part-way
@@ -2351,7 +2397,7 @@ impl Session {
                 return Err(err);
             }
         };
-        let (trash, note) = self.trash_step(e.trash.as_ref(), true, &e.label);
+        let (trash, note) = self.trash_step(e.trash.as_ref(), true, undo_label_text(&e.label));
         let album_selection = self.follow_album_change(album_order, e.album_selection);
         let sort = self.put_back_sort(e.sort);
         // (a drag still open takes the redone edit as its start, as a committed one: its end must not put the
@@ -2376,7 +2422,7 @@ impl Session {
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
         });
-        Ok(noted(e.label, note))
+        Ok(noted(undo_label_text(&e.label).to_string(), note))
     }
 
     /// Puts back the sort an undo or redo step `swap` carries, if the session is still in the one the step left
@@ -2613,7 +2659,7 @@ impl Session {
         let now = (self.clock)();
         // Auto Sync carries the edit as asked; each photo then fits its own crop (review of #1990)
         let requested = settings;
-        let settings = Arc::new(self.fit_constrained_crop(id, requested.clone()));
+        let settings = self.fit_constrained_crop(id, requested.clone());
         let crop_edited = self.develop_of(id).is_some_and(|d| d.crop.geometry != requested.crop.geometry);
         if self.interaction.as_ref().is_some_and(|i| i.photo == id) {
             // a preview shows the Auto white balance of the positive it draws (about 2 ms on a thumbnail, so on every step);
@@ -2629,7 +2675,12 @@ impl Session {
                 i.auto_unresolved = requested.wb.mode == lightcraft_develop::WbMode::Auto && !numbers;
                 i.auto_failed_at = None;
             }
-            let mut shown = (*settings).clone();
+            let mut shown = settings;
+            if let Some(photo) = self.catalog.photo(id)
+                && presets::fit_profile(&self.lut_profiles, photo.as_ref(), &photo.develop.profile, &mut shown)
+            {
+                self.note_kept_own_profile(id);
+            }
             // a photo that could not be read is read again only once the failure is old enough, not on every step: until
             // then a step that brings no white balance keeps the shown one
             let failed_at = self.interaction.as_ref().and_then(|i| i.auto_failed_at);
@@ -2682,7 +2733,7 @@ impl Session {
         let own_auto = self.own_auto_wb(id, &requested, label);
         // settings that bring their own white balance are whole ones (a version restore, Copy Before to After)
         let supplied = if auto_wb == AutoWb::Keep { Supplied::ALL } else { Supplied::default() };
-        let mut ops = vec![self.develop_op_supplied(id, (*settings).clone(), label, supplied).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?];
+        let mut ops = vec![self.develop_op_supplied(id, settings, label, supplied).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?];
         ops.extend(self.auto_sync_ops(id, &requested, label, &own_auto, supplied));
         let op = if ops.len() == 1 { ops.remove(0) } else { Op::Batch { ops } };
         match auto_wb {
@@ -2831,6 +2882,9 @@ impl Session {
         // Lens Blur is compared as stored, defaults left out, as on main: to_json_for_merge states them for copying only (issue #5190)
         old_json["lens_blur"] = serde_json::json!(old.lens_blur);
         new_json["lens_blur"] = serde_json::json!(new.lens_blur);
+        // except a Circle bokeh, which stored JSON leaves out: going back to it is a change Auto Sync carries
+        old_json["lens_blur"]["bokeh"] = serde_json::json!(old.lens_blur.bokeh);
+        new_json["lens_blur"]["bokeh"] = serde_json::json!(new.lens_blur.bokeh);
         let mut delta = json_delta(&old_json, &new_json)?;
         if let Some(o) = delta.as_object_mut() {
             // A selection can mix converted and ordinary cameras, even of the same model.
@@ -3011,7 +3065,7 @@ impl Session {
     fn develop_op_with(&self, id: PhotoId, settings: DevelopSettings, label: &str, carried: Option<bool>, supplied: Supplied) -> Option<Op> {
         let photo = self.catalog.photo(id)?;
         let mut settings = settings;
-        let fit_kept = presets::fit_profile(&self.lut_profiles, presets::photo_camera(&photo.meta), &photo.develop.profile, &mut settings);
+        let fit_kept = presets::fit_profile(&self.lut_profiles, photo.as_ref(), &photo.develop.profile, &mut settings);
         if fit_kept {
             self.note_kept_own_profile(id);
         }
