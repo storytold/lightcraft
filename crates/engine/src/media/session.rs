@@ -1021,6 +1021,36 @@ impl crate::Session {
         (read.0.is_finite() && read.1.is_finite() && p.as_shot_wb != Some(read)).then_some(read)
     }
 
+    /// Read the headers of `ids` again where the catalog's as-shot white balance can't be right: an earlier build
+    /// stored about 1691 K / −190 for some raws (issue #6754), and an edit of one white balance number made before
+    /// the photo is decoded would start from it. Such a value lies outside the sliders' range, so no other photo's
+    /// file is read. Each photo is read once. One that can't be read now (offline, or online-only: reading it would
+    /// download it) keeps its value. Bookkeeping, not an undo step.
+    pub(crate) fn recheck_as_shot_wb(&mut self, ids: &[PhotoId]) {
+        let Some(probe) = self.media.file_probe.clone() else { return };
+        let fits = |control: &str, v: f64| lightcraft_develop::controls::find(control).is_none_or(|c| (c.min..=c.max).contains(&v));
+        for &id in ids {
+            let Some(p) = self.catalog.photo(id) else { continue };
+            let impossible = p.as_shot_wb.is_some_and(|(temp, tint)| !fits("wb.temp", temp) || !fits("wb.tint", tint));
+            let Source::File { path } = &p.source else { continue };
+            if !impossible || !p.develops_raw() || p.relative_wb() || self.media.as_shot_rechecked.contains(&id) {
+                continue;
+            }
+            if self.media.availability.is_offline(path) || (self.media.online_only)(std::path::Path::new(path)) {
+                continue;
+            }
+            let Ok(info) = probe(path) else { continue };
+            self.media.as_shot_rechecked.insert(id);
+            // (only the value: a file now read on another scale is for Reload from Disk)
+            let Some(op @ Op::SetAsShotWb { wb: Some(_), .. }) = crate::cmd::convert::reload_wb_op(p, &info, &p.meta.camera, true) else {
+                continue;
+            };
+            if let Err(e) = self.apply_system(op) {
+                log::warn!("photo {}: as-shot white balance not recorded: {e}", id.0);
+            }
+        }
+    }
+
     /// Synchronous render (CLI, MCP, tests).
     pub fn render_now(&mut self, id: PhotoId, max_w: usize, max_h: usize) -> Result<Rendered, String> {
         lightcraft_pipeline::check_output_size(max_w, max_h)?;

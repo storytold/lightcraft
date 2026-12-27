@@ -79,6 +79,8 @@ pub struct MediaCache {
     /// Frames that failed automatic film measurement on a read that may not be cached (a batch, a
     /// paste), with the fingerprint of the scan read. Dropped when a preview of other pixels arrives.
     unmeasurable_scans: HashMap<PhotoId, (NegativeFrame, Hash128)>,
+    /// Photos whose header was read again for their as-shot white balance ([`crate::Session::recheck_as_shot_wb`]).
+    pub(crate) as_shot_rechecked: HashSet<PhotoId>,
     /// Full-resolution sources (about 275 MiB at 24 MP).
     full: Vec<cache::FullSource>,
     /// The one source the White Balance Selector reads that the preview slot does not have: one it loaded that the slot

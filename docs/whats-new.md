@@ -233,6 +233,12 @@
   library again. On desktop, LightCraft backs up the old catalog files in the library folder before upgrading.
   See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
 
+### White balance edits no longer start from a wrong As Shot value stored by an earlier version
+- Some raws, such as downsized Sony A7 IV files, were added with an impossible As Shot white balance (about 1691 K,
+  tint −190). When an agent or a preset set only Temp or only Tint before the photo was opened, the other number came
+  from it, and the photo got a strong colour cast. LightCraft now reads the file's white balance again first
+  (issue #6754).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory

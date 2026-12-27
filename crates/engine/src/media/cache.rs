@@ -69,6 +69,7 @@ impl Default for MediaCache {
             thumbs: Lru::new(THUMB_SOURCE_BYTES.min(budget)),
             previews: Vec::new(),
             unmeasurable_scans: HashMap::new(),
+            as_shot_rechecked: Default::default(),
             full: Vec::new(),
             wb_held: None,
             profiles_key: None,
@@ -172,6 +173,7 @@ impl MediaCache {
         self.thumbs = Lru::new(THUMB_SOURCE_BYTES.min(self.budget));
         self.previews.clear();
         self.unmeasurable_scans.clear();
+        self.as_shot_rechecked.clear();
         self.full.clear();
         self.full_demand.clear();
         self.next_full_demand.clear();
@@ -515,6 +517,7 @@ impl MediaCache {
 
     /// Forget a photo's decoded sources (e.g. after its file changed).
     pub fn forget(&mut self, id: PhotoId) {
+        self.as_shot_rechecked.remove(&id);
         self.thumbs.remove(&id);
         self.previews.retain(|e| e.0 != id);
         self.unmeasurable_scans.remove(&id);

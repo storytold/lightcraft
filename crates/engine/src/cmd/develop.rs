@@ -346,6 +346,13 @@ pub(crate) fn preset_keeps_wb_numbers(preset: &Value, before: &DevelopSettings, 
         && super::converts_alike(before, next)
 }
 
+/// [`Session::recheck_as_shot_wb`] before a white balance edit of the active photo `id`: for it and, with Auto Sync
+/// on, for the other selected photos the edit goes to.
+fn recheck_as_shot(s: &mut Session, id: PhotoId) {
+    let ids = if s.auto_sync { s.selection.ids.iter().copied().chain([id]).collect() } else { vec![id] };
+    s.recheck_as_shot_wb(&ids);
+}
+
 /// Whether `partial`'s white balance names one of the two numbers, and not both or neither: the partials
 /// [`prepare_photo_for_wb_partial`] prepares the photo for.
 pub(crate) fn wb_partial_names_one_field(partial: &Value) -> bool {
@@ -608,7 +615,11 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                     refit_crop_angle(angle, before, d, dims);
                 };
+                let one_wb_number = vals.iter().any(|(k, _)| k == "wb.temp" || k == "wb.tint");
                 if let Some(ids) = super::photo_ids(p, "develop.set")? {
+                    if one_wb_number {
+                        s.recheck_as_shot_wb(&ids);
+                    }
                     let ops = ids
                         .iter()
                         .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
@@ -623,6 +634,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     return ok();
                 }
                 let id = active(s, "develop.set")?;
+                if one_wb_number {
+                    recheck_as_shot(s, id);
+                }
                 let info = s.source_info(id);
                 let dims = crop_dims(s, id);
                 let names_wb = vals.iter().any(|(k, _)| k.starts_with("wb."));
@@ -637,6 +651,9 @@ pub fn specs() -> Vec<CommandSpec> {
             let spec = controls::find(&c).ok_or_else(|| bad("develop.adjust", "unknown control"))?;
             let delta = f64_req(p, "delta", "develop.adjust")?;
             let id = active(s, "develop.adjust")?;
+            if c == "wb.temp" || c == "wb.tint" {
+                recheck_as_shot(s, id);
+            }
             let (info, dims) = (s.source_info(id), crop_dims(s, id));
             edit_naming_wb(s, "develop.adjust", spec.label, c.starts_with("wb."), |d| {
                 let before = d.crop.geometry;
@@ -667,6 +684,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 && let Some(why) = s.profile_misfit(pid, id)
             {
                 return Err(bad("develop.merge", why));
+            }
+            if wb_partial_names_one_field(&partial) {
+                recheck_as_shot(s, id);
             }
             let info = s.source_info(id);
             let before = s.develop_of(id).unwrap_or_default();
@@ -1065,6 +1085,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let mode: WbMode =
                     serde_json::from_value(p.get("mode").cloned().unwrap_or(json!("custom"))).map_err(|e| bad("develop.wb", e.to_string()))?;
                 let id = active(s, "develop.wb")?;
+                recheck_as_shot(s, id);
                 // (the pixels first: reading the photo again can change its facts)
                 let src = match mode {
                     WbMode::Auto => Some(s.source_now(id, SourceLevel::Thumb).map_err(|e| bad("develop.wb", e))?),
@@ -1868,8 +1889,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 let spec = controls::find(&ctl).ok_or_else(|| bad(c, format!("unknown control `{ctl}`")))?;
                 let delta = f64_req(p, "delta", c)?;
                 let label = format!("Quick Develop: {}", spec.label);
-                let ops: Vec<Op> = s
-                    .targets(p)?
+                let ids = s.targets(p)?;
+                if ctl == "wb.temp" || ctl == "wb.tint" {
+                    s.recheck_as_shot_wb(&ids);
+                }
+                let ops: Vec<Op> = ids
                     .into_iter()
                     .filter_map(|id| s.develop_of(id).map(|d| (id, d)))
                     .filter_map(|(id, d)| {
@@ -1963,6 +1987,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 let amount = f64_or(p, "amount", 100.0).clamp(0.0, 200.0) / 100.0;
                 // `id` names the preset here: the photos are `ids`, else the selection
                 let ids = s.targets(&json!({"ids": p.get("ids")}))?;
+                if wb_partial_names_one_field(&preset.settings) {
+                    s.recheck_as_shot_wb(&ids);
+                }
                 let (mut ops, mut kept_noop) = (Vec::new(), false);
                 let (mut kept, mut masks_skipped) = (0usize, 0usize);
                 // a preset that names white balance numbers and no mode, applied to a photo on Auto: the numbers are set (Auto
