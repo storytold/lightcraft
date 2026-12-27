@@ -1574,6 +1574,42 @@ fn g_toggles_grids_and_shift_g_starts_guided_upright() {
     h.settle(SETTLE);
 }
 
+/// A mask drag whose row goes away mid-drag (the panel closed, another mask picked) never sees its release: it is
+/// ended then, so no drag marker or interaction stays behind (#7091).
+#[test]
+fn a_mask_drag_ends_when_its_row_stops_being_drawn() {
+    for row in ["lumRange:0", "slider:smoothness", "slider:maskLocal:amount"] {
+        for hide in ["panel", "mask"] {
+            let case = format!("{row} {hide}");
+            let mut h = detail("panel.masking");
+            exec(&mut h, "mask.add", json!({"kind": "luminanceRange", "lo": 0.2, "hi": 0.8}));
+            let other = h.app.session.active_mask.unwrap();
+            exec(&mut h, "mask.add", json!({"kind": "luminanceRange", "lo": 0.2, "hi": 0.8}));
+            assert!(h.settle(SETTLE), "{case}");
+            let rect = h.app.widgets.iter().find(|(id, _)| id == row).unwrap_or_else(|| panic!("{case}: no row")).1;
+            let at = |x: f32| egui::pos2(egui::lerp(rect.x_range(), x), rect.center().y);
+            let button = egui::PointerButton::Primary;
+            h.events.push(egui::Event::PointerMoved(at(0.3)));
+            h.events.push(egui::Event::PointerButton { pos: at(0.3), button, pressed: true, modifiers: egui::Modifiers::NONE });
+            h.step();
+            for x in [0.4, 0.5, 0.6] {
+                h.events.push(egui::Event::PointerMoved(at(x)));
+                h.step();
+            }
+            h.step();
+            assert!(h.app.session.interaction.is_some() && h.app.ui.dragging_interaction.is_some(), "{case}: a held drag stays");
+            match hide {
+                "panel" => exec(&mut h, "panel.edit", json!({})),
+                _ => exec(&mut h, "mask.select", json!({"id": other})),
+            };
+            h.step();
+            h.step();
+            assert!(h.app.session.interaction.is_none(), "{case}: the drag's interaction is ended");
+            assert!(h.app.ui.dragging_interaction.is_none() && h.app.ui.dragging_control.is_none(), "{case}: and no marker stays");
+        }
+    }
+}
+
 #[test]
 fn luminance_range_drag_keeps_the_grabbed_handle() {
     let mut h = detail("panel.masking");

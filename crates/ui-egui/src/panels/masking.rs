@@ -6,7 +6,7 @@ use lightcraft_catalog::PhotoId;
 use lightcraft_develop::{ControlSpec, LocalAdjustments, MaskShape, Section, Track};
 use serde_json::json;
 
-use super::edit::{apply_slider_out, cancel_captured_slider, captured_slider_is_live};
+use super::edit::{apply_slider_out, cancel_captured_slider, captured_slider_is_live, end_hidden_drag};
 use super::right::header;
 use crate::LightcraftApp;
 use crate::icons::{Icon, paint};
@@ -781,6 +781,34 @@ fn release_mask_drag(
     }
 }
 
+/// The mask drag whose row was drawn last, and the pass it was drawn in.
+fn shown_drag_key() -> egui::Id {
+    egui::Id::unique("mask-drag-shown")
+}
+
+/// A row that holds `drag` was drawn this pass (see [`end_hidden_mask_drag`]).
+fn mask_drag_shown(app: &LightcraftApp, ctx: &egui::Context, drag: &SliderInteraction) {
+    if app.ui.dragging_interaction.as_ref().is_some_and(|active| active.same_drag(drag)) {
+        let shown = (drag.clone(), ctx.cumulative_pass_nr());
+        ctx.data_mut(|data| data.insert_temp(shown_drag_key(), shown));
+    }
+}
+
+/// A mask row that is no longer drawn (the panel closed, its group folded, another mask picked) never sees its
+/// release: end the drag it began, as a release would. Runs once the window is drawn.
+pub(crate) fn end_hidden_mask_drag(app: &mut LightcraftApp, ctx: &egui::Context) {
+    let Some((drag, pass)) = ctx.data(|data| data.get_temp::<(SliderInteraction, u64)>(shown_drag_key())) else { return };
+    if pass == ctx.cumulative_pass_nr() {
+        return;
+    }
+    ctx.data_mut(|data| data.remove::<(SliderInteraction, u64)>(shown_drag_key()));
+    if captured_slider_is_live(app, &drag) {
+        end_hidden_drag(app, drag.control);
+    } else {
+        cancel_captured_slider(app, &drag);
+    }
+}
+
 /// Only the selected mask's eighteen local adjustments, Amount and Refine use this binding.
 /// Scalar keys belong to the SDK's real composite row; no app key handler or hover proxy routes them.
 fn mask_local_scalar(app: &mut LightcraftApp, ui: &mut egui::Ui, target: (PhotoId, u32), spec: &ControlSpec, current: f64) {
@@ -934,6 +962,9 @@ fn mask_local_scalar(app: &mut LightcraftApp, ui: &mut egui::Ui, target: (PhotoI
                 let _ = set(app, spec, after);
             }
         }
+    }
+    if let Some(drag) = &visit.drag {
+        mask_drag_shown(app, ui.ctx(), drag);
     }
     visit.revision = app.session.catalog.revision;
     visit.pass = pass;
@@ -1506,6 +1537,9 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
         } else if let Some(drag) = visit.drag.take() {
             cancel_captured_slider(app, &drag);
         }
+        if let Some(drag) = &visit.drag {
+            mask_drag_shown(app, ui.ctx(), drag);
+        }
         visit.revision = app.session.catalog.revision;
         ui.data_mut(|d| d.insert_temp(key, visit));
     }
@@ -1519,7 +1553,12 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
             let (lo, hi) = (*lo, *hi);
             let w = ui.available_width().min(240.0);
             let (_, rect) = ui.allocate_space(vec2(w, 18.0));
-            let resp = Hit::new(&format!("lumRange:{comp}"), crate::i18n::tr("Select Luminance Range")).drag(true).show_at(ui, rect);
+            // another photo's or mask's handles are another widget: a held drag does not carry over to them
+            let owner = (app.session.library_generation(), app.session.active(), app.session.active_mask);
+            let resp = Hit::new(&format!("lumRange:{comp}"), crate::i18n::tr("Select Luminance Range"))
+                .id(ui.scope_id().with(("lumRange", owner, comp)))
+                .drag(true)
+                .show_at(ui, rect);
             let p = ui.painter();
             // dark → light ramp, the selected span outlined
             let n = 24;
@@ -1593,6 +1632,9 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
                     d.remove::<SliderInteraction>(drag_key);
                 });
                 release_mask_drag(app, &range, &drag, None, |_, _| Ok(serde_json::Value::Null));
+            }
+            if let Some(drag) = ui.data(|d| d.get_temp::<SliderInteraction>(drag_key)) {
+                mask_drag_shown(app, ui.ctx(), &drag);
             }
             // Smoothness: both falloffs at once
             let smooth = ControlSpec {
