@@ -892,21 +892,35 @@ fn probe_legacy_dng(path: &str, input: &str, hash: &str) -> Option<ProbeInfo> {
 /// gets an estimated white balance; older copies were written without one, so such a CRW is also
 /// compared with a reference built from its samples without the estimate. The ERF and MEF estimate
 /// has changed, so older copies of those hold another one: their reference is rebuilt with the copy's
-/// own white balance. Samples and every other tag must still match exactly either way.
-fn legacy_dng_matches(source: lightcraft_raw::RawImage, bytes: Vec<u8>, dng_bytes: &[u8]) -> bool {
+/// own white balance ([`older_estimate_matches`]). Samples and every other tag must still match exactly.
+/// The second reference is built only when the first doesn't match.
+fn legacy_dng_matches(mut source: lightcraft_raw::RawImage, bytes: Vec<u8>, dng_bytes: &[u8]) -> bool {
     let Some(dng) = lightcraft_raw::decode(dng_bytes).ok().filter(|dng| dng.format == lightcraft_raw::RawFormat::Dng) else {
         return false;
     };
-    let older_gains = if written_without_estimate(&source) { Some(None) } else { older_estimate(&source, &dng).map(Some) };
-    let older = older_gains.map(|gains| {
-        let mut older = source.clone();
-        older.wb_multipliers = gains;
-        older.color.wb_estimated = gains.is_some();
-        (older, bytes.clone())
-    });
-    let matches =
-        |reference: Option<lightcraft_raw::RawImage>| reference.is_some_and(|reference| crate::cmd::convert::same_dng_image(&reference, &dng));
-    matches(restore_reference(source, bytes, dng_bytes)) || older.is_some_and(|(older, bytes)| matches(restore_reference(older, bytes, dng_bytes)))
+    let same = |reference: Option<Vec<u8>>| {
+        reference
+            .and_then(|reference| lightcraft_raw::decode(&reference).ok())
+            .is_some_and(|reference| crate::cmd::convert::same_dng_image(&reference, &dng))
+    };
+    let without_estimate = written_without_estimate(&source);
+    let older = older_estimate(&source, &dng);
+    let current = restore_reference(&mut source, &bytes, dng_bytes);
+    if !without_estimate && older.is_none() {
+        // no second reference: the source and its file aren't needed while the reference is decoded
+        drop(source);
+        drop(bytes);
+        return same(current);
+    }
+    if same(current) {
+        return true;
+    }
+    if without_estimate {
+        source.wb_multipliers = None;
+        source.color.wb_estimated = false;
+        return same(restore_reference(&mut source, &bytes, dng_bytes));
+    }
+    older.is_some_and(|(gains, neutral)| older_estimate_matches(source, &bytes, dng_bytes, &dng, gains, neutral))
 }
 
 /// Before CRWs without recorded gains got an estimate, Copy as DNG wrote them with none. Even unit
@@ -916,9 +930,9 @@ fn written_without_estimate(source: &lightcraft_raw::RawImage) -> bool {
 }
 
 /// The gains an older copy of an ERF or MEF was written with, read back from its `AsShotNeutral`
-/// (green = 1). Their estimate from the preview has changed, so the stored copy may hold an older one.
-/// `None` for recorded gains, other formats and a neutral that isn't finite and positive.
-fn older_estimate(source: &lightcraft_raw::RawImage, dng: &lightcraft_raw::RawImage) -> Option<[f32; 3]> {
+/// (green = 1), and that neutral. Their estimate from the preview has changed, so the stored copy may hold
+/// an older one. `None` for recorded gains, other formats and a neutral that isn't finite and positive.
+fn older_estimate(source: &lightcraft_raw::RawImage, dng: &lightcraft_raw::RawImage) -> Option<([f32; 3], [f64; 3])> {
     if !(matches!(source.format, lightcraft_raw::RawFormat::Erf | lightcraft_raw::RawFormat::Mef)
         && source.color.wb_estimated
         && source.wb_multipliers.is_some())
@@ -926,11 +940,132 @@ fn older_estimate(source: &lightcraft_raw::RawImage, dng: &lightcraft_raw::RawIm
         return None;
     }
     let neutral = dng.color.as_shot_neutral?;
+    gains_of(neutral).map(|gains| (gains, neutral))
+}
+
+/// Green-normalised gains whose white is `neutral`; `None` unless both are finite and positive.
+fn gains_of(neutral: [f64; 3]) -> Option<[f32; 3]> {
     let gains = neutral.map(|n| (neutral[1] / n) as f32);
     (neutral.iter().all(|n| n.is_finite() && *n > 0.0) && gains.iter().all(|g| g.is_finite() && *g > 0.0)).then_some(gains)
 }
 
-fn restore_reference(mut source: lightcraft_raw::RawImage, bytes: Vec<u8>, dng: &[u8]) -> Option<lightcraft_raw::RawImage> {
+/// Copy as DNG writes `AsShotNeutral` rounded to this step (`craft_tiff::writer::rational`).
+const NEUTRAL_STEP: f64 = 1e-6;
+
+/// Is the stored DNG what Copy as DNG made of `source` with the white balance the copy holds? The gains read
+/// back from the stored, rounded `AsShotNeutral` aren't quite the ones the copy was written with. With the
+/// file's colour matrices nothing else depends on them, and the copy must match exactly. Without them the
+/// colour tags are fitted to the gains, so a value of those tags may differ from the reference by what the
+/// rounding can cause, derived for this photo: the true neutral lies within half a step of the stored one, and
+/// the gains read back from it carry an f32 rounding far below another half step, so each tag value moves at
+/// most by the sum over the rounded channels of what moving that channel by one whole step does to it
+/// (linear at this scale; the whole step leaves margin), plus the rounding of both written values. Values the
+/// fit doesn't move, every other tag, the levels and the samples must still match exactly.
+fn older_estimate_matches(
+    mut source: lightcraft_raw::RawImage,
+    bytes: &[u8],
+    dng_bytes: &[u8],
+    dng: &lightcraft_raw::RawImage,
+    gains: [f32; 3],
+    neutral: [f64; 3],
+) -> bool {
+    source.wb_multipliers = Some(gains);
+    if lightcraft_raw::color::has_matrix(&source.color) {
+        return restore_reference(&mut source, bytes, dng_bytes)
+            .and_then(|reference| lightcraft_raw::decode(&reference).ok())
+            .is_some_and(|reference| crate::cmd::convert::same_dng_image(&reference, dng));
+    }
+    let fitted_at = |source: &mut lightcraft_raw::RawImage, gains: [f32; 3]| {
+        // the fit may fill measured matrices into the colour it starts from
+        let color = source.color.clone();
+        source.wb_multipliers = Some(gains);
+        let tags = crate::camera_preview::starting_colour_tags(source, bytes);
+        source.color = color;
+        tags.and_then(|tags| serde_json::to_value(tags).ok())
+    };
+    let Some(fitted) = fitted_at(&mut source, gains) else {
+        return false;
+    };
+    // the channels rounded when the copy was written: all but the one at exactly 1
+    let mut moves = Vec::new();
+    for c in 0..3 {
+        if neutral[c] == 1.0 {
+            continue;
+        }
+        let mut moved = neutral;
+        moved[c] += NEUTRAL_STEP;
+        let Some(tags) = gains_of(moved).and_then(|gains| fitted_at(&mut source, gains)) else {
+            return false;
+        };
+        moves.push(tags);
+    }
+    source.wb_multipliers = Some(gains);
+    let Some(mut reference) = restore_reference(&mut source, bytes, dng_bytes).and_then(|reference| lightcraft_raw::decode(&reference).ok()) else {
+        return false;
+    };
+    drop(source);
+    let (Ok(written), Ok(stored)) = (serde_json::to_value(&reference.color), serde_json::to_value(&dng.color)) else {
+        return false;
+    };
+    if !within_rounding(&written, &stored, Some(&fitted), &moves.iter().map(Some).collect::<Vec<_>>()) {
+        return false;
+    }
+    reference.color = dng.color.clone();
+    crate::cmd::convert::same_dng_image(&reference, dng)
+}
+
+/// Do the written colour tags `a` and `b` match: the same shape, and numbers equal or, where the fit moves them
+/// (`fitted` vs each of `moves` at the same place), apart by no more than the sum of those moves plus one
+/// rounding of each written value: half a step of 1e-6 for a rational (coarser steps only above 2147, where an
+/// f32's bound covers them), half an f32 step for a float.
+fn within_rounding<'a>(
+    a: &serde_json::Value,
+    b: &serde_json::Value,
+    fitted: Option<&'a serde_json::Value>,
+    moves: &[Option<&'a serde_json::Value>],
+) -> bool {
+    use serde_json::Value;
+    match (a, b) {
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len()
+                && a.iter().zip(b).enumerate().all(|(i, (a, b))| {
+                    let at = |v: Option<&'a Value>| v.and_then(|v| v.get(i));
+                    within_rounding(a, b, at(fitted), &moves.iter().map(|m| at(*m)).collect::<Vec<_>>())
+                })
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter().all(|(k, a)| {
+                    let at = |v: Option<&'a Value>| v.and_then(|v| v.get(k));
+                    b.get(k).is_some_and(|b| within_rounding(a, b, at(fitted), &moves.iter().map(|m| at(*m)).collect::<Vec<_>>()))
+                })
+        }
+        (Value::Number(x), Value::Number(y)) => {
+            let (Some(x), Some(y)) = (x.as_f64(), y.as_f64()) else {
+                return a == b;
+            };
+            let at = fitted.and_then(Value::as_f64);
+            let moved: f64 = moves
+                .iter()
+                .map(|m| match (at, m.and_then(Value::as_f64)) {
+                    (Some(at), Some(m)) => (m - at).abs(),
+                    _ => 0.0,
+                })
+                .sum();
+            if !(moved.is_finite() && moved > 0.0) {
+                return x == y;
+            }
+            let size = x.abs().max(y.abs()).max(1.0);
+            // plus what reading both back as f64 may add
+            (x - y).abs() <= moved + (1e-6f64).max(size * f64::from(f32::EPSILON)) + 4.0 * size * f64::EPSILON
+        }
+        _ => a == b,
+    }
+}
+
+/// The DNG Copy as DNG writes of `source`; `source` is left as it was.
+fn restore_reference(source: &mut lightcraft_raw::RawImage, bytes: &[u8], dng: &[u8]) -> Option<Vec<u8>> {
+    let color = source.color.clone();
     // Older Copy as DNG fitted these already balanced samples without AnalogBalance.
     // The saved header only selects the converter. All tags and samples must still match its output.
     if lightcraft_raw::is_supported_downsized_sony_arw(source.format, source.cpp, source.metadata.model.as_deref(), source.wb_multipliers)
@@ -939,11 +1074,10 @@ fn restore_reference(mut source: lightcraft_raw::RawImage, bytes: Vec<u8>, dng: 
     {
         source.color.analog_balance = None;
     }
-    crate::camera_preview::with_starting_colour(&mut source, &bytes);
-    drop(bytes);
-    let reference = lightcraft_raw::write_dng(&source, &Default::default()).ok()?;
-    drop(source);
-    lightcraft_raw::decode(&reference).ok()
+    crate::camera_preview::with_starting_colour(source, bytes);
+    let reference = lightcraft_raw::write_dng(source, &Default::default()).ok();
+    source.color = color;
+    reference
 }
 
 fn import_sidecar(

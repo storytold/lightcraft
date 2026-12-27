@@ -192,7 +192,7 @@ fn restore_verifies_both_sony_dng_generations_and_rejects_changed_colour() {
         let current = write_dng(&current, &Default::default()).unwrap();
         assert_eq!(decode(&current).unwrap().color.analog_balance, Some(analog_balance));
         let matches = |bytes: &[u8]| {
-            let reference = super::restore_reference(raw.clone(), Vec::new(), bytes).unwrap();
+            let reference = decode(&super::restore_reference(&mut raw.clone(), &[], bytes).unwrap()).unwrap();
             same_dng_image(&reference, &decode(bytes).unwrap())
         };
         assert!(matches(&old), "{model}: legacy DNG");
@@ -317,5 +317,76 @@ fn restore_verifies_an_erf_or_mef_copied_as_dng_with_an_older_estimate() {
                 assert!(!matches(&source, &copy_of(&older)), "{what}: {format:?} with another white balance");
             }
         }
+    }
+}
+
+/// Real ERFs and MEFs carry no colour matrices, so their copies hold colour tags fitted to the gains, and the
+/// gains read back from the rounded `AsShotNeutral` aren't quite the ones the copy was written with.
+#[test]
+fn restore_verifies_older_matrixless_erf_and_mef_copies_over_a_grid_of_estimates() {
+    use crate::camera_preview::with_starting_colour;
+    use lightcraft_raw::{RawFormat, decode, write_dng};
+
+    let copy_of = |source: &lightcraft_raw::RawImage| {
+        let mut source = source.clone();
+        with_starting_colour(&mut source, &[]);
+        write_dng(&source, &Default::default()).unwrap()
+    };
+    let matches = |source: &lightcraft_raw::RawImage, dng: &[u8]| super::legacy_dng_matches(source.clone(), Vec::new(), dng);
+    let base = decode(&crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    for format in [RawFormat::Erf, RawFormat::Mef] {
+        let mut source = base.clone();
+        source.format = format;
+        source.color =
+            lightcraft_raw::ColorData { baseline_exposure: source.color.baseline_exposure, baseline_sharpness: Some(1.25), ..Default::default() };
+        source.wb_multipliers = Some([2.0, 1.0, 1.5]);
+        source.color.wb_estimated = true;
+        let (mut not_round_tripped, mut colour_differs) = (0, 0);
+        // a grid of estimates, and estimates whose neutral lies almost half a written step off in both channels,
+        // the most the rounding can do
+        let grid = (0..8).flat_map(|r| (0..5).map(move |b| [1.1 + 0.19 * r as f32, 1.0, 0.9 + 0.29 * b as f32]));
+        let half_step_off = (0..4).flat_map(|r| {
+            (0..3).flat_map(move |b| {
+                [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)].map(|(sr, sb)| {
+                    let (nr, nb) = (0.4 + 0.13 * f64::from(r) + sr * 0.49e-6, 0.45 + 0.17 * f64::from(b) + sb * 0.49e-6);
+                    [(1.0 / nr) as f32, 1.0, (1.0 / nb) as f32]
+                })
+            })
+        });
+        for gains in grid.chain(half_step_off) {
+            let what = format!("{format:?} {gains:?}");
+            let mut older = source.clone();
+            older.wb_multipliers = Some(gains);
+            let old = copy_of(&older);
+            let stored = decode(&old).unwrap();
+            let read_back = super::gains_of(stored.color.as_shot_neutral.unwrap()).unwrap();
+            if read_back != gains {
+                not_round_tripped += 1;
+                let mut exact = older.clone();
+                exact.wb_multipliers = Some(read_back);
+                if decode(&copy_of(&exact)).unwrap().color != stored.color {
+                    colour_differs += 1;
+                }
+            }
+            assert!(matches(&source, &old), "{what}: copy written with an older estimate");
+
+            // colour off by more than the rounding can cause is refused, and a tag the fit doesn't move off by one written
+            // step
+            let mut off = stored.clone();
+            let m = off.color.color_matrix[0].as_mut().unwrap();
+            m.0[0][0] += 1e-5;
+            assert!(!matches(&source, &write_dng(&off, &Default::default()).unwrap()), "{what}: colour matrix off");
+            let mut off = stored.clone();
+            off.color.illuminant[0] = 17;
+            assert!(!matches(&source, &write_dng(&off, &Default::default()).unwrap()), "{what}: illuminant changed");
+            let mut off = stored.clone();
+            off.color.baseline_sharpness = Some(1.250001);
+            assert!(!matches(&source, &write_dng(&off, &Default::default()).unwrap()), "{what}: baseline sharpness off");
+        }
+        // the grid holds the case this is about: gains the stored neutral doesn't give back, with other colour tags
+        assert!(
+            not_round_tripped > 10 && colour_differs > 0,
+            "{format:?}: {not_round_tripped} not round-tripped, {colour_differs} with other colour"
+        );
     }
 }
