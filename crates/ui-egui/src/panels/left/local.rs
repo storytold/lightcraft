@@ -1195,16 +1195,14 @@ fn listing_generation(ctx: &egui::Context) -> Arc<AtomicU64> {
 /// The answer held for `path`, without starting a read.
 fn fs_cache_peek<T: Clone + Send + 'static>(ctx: &egui::Context, kind: &'static str, path: &str) -> Option<T> {
     let cell = ctx.data(|d| d.get_temp::<FsCell<T>>(fs_cell_id(kind, path)))?;
-    let value = cell.lock().unwrap_or_else(PoisonError::into_inner).value.clone();
-    value
+    cell.lock().unwrap_or_else(PoisonError::into_inner).value.clone()
 }
 
 /// When the answer held for `path` was last asked for (`ui.input` time), for tests of what is read again.
 #[cfg(test)]
 fn fs_cache_at<T: Clone + Send + 'static>(ctx: &egui::Context, kind: &'static str, path: &str) -> Option<f64> {
     let cell = ctx.data(|d| d.get_temp::<FsCell<T>>(fs_cell_id(kind, path)))?;
-    let at = cell.lock().unwrap_or_else(PoisonError::into_inner).at;
-    at
+    cell.lock().unwrap_or_else(PoisonError::into_inner).at
 }
 
 /// Keep an answer read elsewhere (an expansion's walk) as if this cache had read it now. A read of the cache's own
