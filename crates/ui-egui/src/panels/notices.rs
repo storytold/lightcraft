@@ -204,6 +204,8 @@ pub(crate) struct GivenUp {
     waiting: Vec<String>,
     /// Files that waited for a library to open.
     pending: Vec<String>,
+    /// Imports handed their files before starting (`!listed()`), kept so Cancel restores them with their options.
+    unlisted: Vec<crate::import::ImportTask>,
     /// The host put opens of its own aside.
     host: bool,
 }
@@ -216,6 +218,11 @@ impl GivenUp {
         if let Some(problem) = &mut app.library_problem {
             app.quit_given_up.pending.append(&mut problem.pending_import);
         }
+        if app.import.as_ref().is_some_and(|t| !t.listed())
+            && let Some(task) = app.import.take()
+        {
+            app.quit_given_up.unlisted.push(task);
+        }
         Self::take_from_host(app);
     }
 
@@ -226,11 +233,18 @@ impl GivenUp {
 
     /// The quit was cancelled: give everything back.
     pub(crate) fn restore(app: &mut LightcraftApp) {
-        let GivenUp { waiting, pending, host } = std::mem::take(&mut app.quit_given_up);
+        let GivenUp { waiting, pending, unlisted, host } = std::mem::take(&mut app.quit_given_up);
         app.waiting_import.files.extend(waiting);
         match &mut app.library_problem {
             Some(problem) => problem.pending_import.extend(pending),
             None => app.waiting_import.files.extend(pending),
+        }
+        for task in unlisted {
+            if app.import.is_none() {
+                app.import = Some(task);
+            } else if !task.is_browse() {
+                app.waiting_import.files.extend(task.into_queue());
+            }
         }
         if host {
             app.host_import = HostImport::Restore;
@@ -242,6 +256,7 @@ impl GivenUp {
         let given = &app.quit_given_up;
         let host = given.host || app.host_import == HostImport::Restore;
         !given.waiting.is_empty()
+            || !given.unlisted.is_empty()
             || (!given.pending.is_empty() && app.library_problem.is_none())
             || (host && !crate::panels::library_problem::holds_drops(app))
     }
@@ -863,9 +878,6 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             // files waiting for an import, and one handed its files but not started, are given up
             // too, or `may_close` would ask about them again
             GivenUp::take(app);
-            if app.import.as_ref().is_some_and(|t| !t.listed()) {
-                app.import = None;
-            }
             // unsaved changes still get their own question; the task warning was just accepted
             if may_close_after_tasks(app) {
                 app.ui.quit = true;
@@ -1184,5 +1196,32 @@ mod tests {
         super::prepare_ui_pass(&mut app, &ctx);
         super::apply_completion(&mut app, old);
         assert!(!app.notice_input.laid_out, "new notice must retain its shield");
+    }
+
+    #[test]
+    fn given_up_restores_an_unlisted_import_with_its_options() {
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        let params = serde_json::json!({"mode": "copy", "dest": "/photos/dest"});
+        app.import = Some(crate::import::ImportTask::new(vec!["a.jpg".into()], params, 0, false));
+        GivenUp::take(&mut app);
+        assert!(app.import.is_none(), "unlisted import is taken out so quit does not ask again");
+        assert!(GivenUp::needs_library(&app), "library stays pinned while quit holds the import");
+        GivenUp::restore(&mut app);
+        assert!(!GivenUp::needs_library(&app));
+        let restored = app.import.take().expect("unlisted import is restored");
+        assert!(!restored.listed());
+        assert!(!restored.is_browse());
+        assert_eq!(restored.into_queue(), vec!["a.jpg".to_string()]);
+    }
+
+    #[test]
+    fn given_up_queues_non_browse_unlisted_import_if_another_import_started() {
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        app.import = Some(crate::import::ImportTask::new(vec!["first.jpg".into()], serde_json::json!({"mode": "add"}), 0, false));
+        GivenUp::take(&mut app);
+        app.import = Some(crate::import::ImportTask::new(vec!["other.jpg".into()], serde_json::json!({"mode": "add"}), 0, false));
+        GivenUp::restore(&mut app);
+        assert_eq!(app.waiting_import.files, vec!["first.jpg".to_string()]);
+        assert_eq!(app.import.take().unwrap().into_queue(), vec!["other.jpg".to_string()]);
     }
 }

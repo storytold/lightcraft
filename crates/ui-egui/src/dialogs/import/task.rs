@@ -216,6 +216,16 @@ impl ImportTask {
         self.guard.is_some()
     }
 
+    /// Whether this import only browses a folder into Local rather than adding photos to the library.
+    pub(crate) fn is_browse(&self) -> bool {
+        self.browse
+    }
+
+    /// The paths handed to an import that has not started yet.
+    pub(crate) fn into_queue(self) -> Vec<String> {
+        self.queue
+    }
+
     /// An import of `paths` (files or folders) with `library.import` params (without `paths`).
     pub fn new(paths: Vec<String>, params: Value, undo0: usize, browse: bool) -> Self {
         ImportTask { total: paths.len(), queue: paths, params, undo0, browse, ..Default::default() }
