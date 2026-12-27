@@ -585,8 +585,7 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
         let verified = confirmed.is_some();
         let mut hit = confirmed;
         // 3. same name and size only (no hash, or the file was edited in place): one candidate
-        //    is taken, several are ambiguous and skipped rather than guessed, and so is one when
-        //    another may be in a part of the folder that couldn't be searched
+        //    is taken, several are ambiguous and skipped rather than guessed
         if hit.is_none() {
             let size = c.size;
             let named: Vec<&String> = by_name
@@ -594,6 +593,7 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
                 .map(|v| v.iter().filter(|f| !used.contains(*f) && (size == 0 || size_of(f) == Some(size))).collect())
                 .unwrap_or_default();
             match named.as_slice() {
+                // (when part of the folder couldn't be searched, another may be there: ambiguous too)
                 [one] if !plan.incomplete => hit = Some(((*one).clone(), MatchBy::Name)),
                 [] => {}
                 _ => {
