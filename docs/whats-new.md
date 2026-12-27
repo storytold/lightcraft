@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Crop to Frame finds the frame on more camera scans
+- Crop to Frame in the Convert Negative panel now reads the holder and the bare film around the picture before it looks
+  at the film's size. That helps most with 120 film in a holder that covers the film's edges, 35 mm film that fills the
+  scan, and slides. Check the crop: some scans still get a wrong one or none (#6104).
+
 ### The import review keeps up with big scans
 - The import review no longer copies its whole list of files on every frame, and its counts and file type buttons
   no longer build a piece of text per file when the file's type is already in upper case (a lower-case extension,

@@ -705,21 +705,29 @@ fn by_picture(pixels: &[[f32; 3]], w: usize, h: usize, base: Option<[f32; 3]>, m
 fn by_holder(pixels: &[[f32; 3]], w: usize, h: usize, base: Option<[f32; 3]>, margin: f32, format: Option<Format>) -> Result<FilmFrame, NoFrame> {
     let given = base.filter(|b| b.iter().all(|v| v.is_finite() && *v > 0.0));
     let cells = reduce(pixels, w, h, strip::GRID);
-    if let Some(f) = border::locate(pixels, w, h, given, format) {
+    let border = border::locate(pixels, w, h, given, format);
+    let by_border = |f: border::Found| {
         let rect = inset(f.angle, f.rect, margin, (cells.w, cells.h), 0.04)?;
-        return Ok(FilmFrame { angle: f.angle, rect, method: Method::Holder, format: f.format, confidence: Some(f.confidence) });
+        Ok(FilmFrame { angle: f.angle, rect, method: Method::Holder, format: f.format, confidence: Some(f.confidence) })
+    };
+    if let Some(f) = border.filter(|f| f.holes) {
+        return by_border(f);
     }
     let base = given.unwrap_or_else(|| estimate_base(&cells, &texture(&cells)));
-    if !(base.iter().sum::<f32>() > 0.0 && base.iter().all(|v| v.is_finite())) {
-        return Err(NoFrame::NoImage);
-    }
-    match strip::locate(&cells, base, format) {
-        strip::Outcome::Found(f) => {
+    let strip = if base.iter().sum::<f32>() > 0.0 && base.iter().all(|v| v.is_finite()) {
+        strip::locate(&cells, base, format)
+    } else {
+        strip::Outcome::Declined(NoFrame::NoImage)
+    };
+    match (strip, border) {
+        // the border was read without seeing holes: a strip read as 35 mm film has them, and they place its frame
+        (strip::Outcome::Found(f), b) if b.is_none() || !f.format.is_120() => {
             let rect = inset(f.angle, f.rect, margin, (cells.w, cells.h), 0.04)?;
             Ok(FilmFrame { angle: f.angle, rect, method: Method::Holder, format: Some(f.format), confidence: Some(f.confidence) })
         }
-        strip::Outcome::NotFilm => Err(NoFrame::NoStructure),
-        strip::Outcome::Declined(e) => Err(e),
+        (_, Some(f)) => by_border(f),
+        (strip::Outcome::Declined(e), None) => Err(e),
+        (_, None) => Err(NoFrame::NoStructure),
     }
 }
 

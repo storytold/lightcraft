@@ -41,6 +41,8 @@ pub(crate) struct Found {
     pub rect: [f32; 4],
     pub format: Option<Format>,
     pub confidence: f32,
+    /// A row of sprocket holes was seen.
+    pub holes: bool,
 }
 
 const LEFT: usize = 0;
@@ -749,7 +751,7 @@ fn finish(angle: f32, reading: Reading, (w, h): (usize, usize), hint: Option<For
     let (wf, hf) = (w as f32, h as f32);
     let rect = [x0 as f32 / wf, y0 as f32 / hf, x1 as f32 / wf, y1 as f32 / hf];
     let confidence = MIN_CONFIDENCE + (confidence - ACCEPT).max(0.0) / (1.0 - ACCEPT) * (1.0 - MIN_CONFIDENCE);
-    Some(Found { angle, rect, format: hint.or(format), confidence })
+    Some(Found { angle, rect, format: hint.or(format), confidence, holes: rows.iter().any(Option::is_some) })
 }
 
 /// The 35 mm format a frame beside rows of holes has. Without holes the shape alone does not tell
