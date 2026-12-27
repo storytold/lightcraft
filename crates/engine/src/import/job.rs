@@ -1048,99 +1048,57 @@ fn probe_legacy_dng(path: &str, input: &str, hash: &str) -> Option<ProbeInfo> {
     crate::files::probe_bytes(path, &dng_bytes).ok()
 }
 
-/// Does the stored DNG hold what Copy as DNG makes of `source`? A CRW that records no gains now gets an estimated
-/// white balance; older copies were written without one, so such a CRW is also compared, exactly, with a reference
-/// built from its samples without the estimate. The ERF and MEF estimate has changed, so older copies of those hold
-/// another one: their reference is built with the copy's white balance ([`older_estimate_matches`]). The second
-/// reference is built only when the first doesn't match, and the raw and its file's bytes are dropped before the first
-/// is written when no second reference needs them.
+/// Does the stored DNG hold what Copy as DNG makes of `source`? What identifies a copy is the original's samples and
+/// what the original records. The colour Copy as DNG derives itself changes between versions, so an older copy holds
+/// another: the white balance when the raw records none (this app's estimate, or none where an older version made
+/// none or today's estimator declines), and without colour matrices (its own or measured for its model) the colour
+/// fitted to that white and the camera JPEG. That colour is taken from the copy itself when well formed ([`crate::camera_preview::with_derived_colour_of`]);
+/// everything else is compared exactly: the samples, geometry, levels, CFA, linearisation, the recorded white and
+/// matrices, and every tag the raw passes through. The stored file's header is read first, and the raw and its file's
+/// bytes are dropped before the reference is decoded.
 fn legacy_dng_matches(mut source: lightcraft_raw::RawImage, bytes: Vec<u8>, dng_bytes: &[u8]) -> bool {
-    let without_estimate = written_without_estimate(&source);
-    let older = older_estimate(&source);
-    // a second reference of a raw without colour matrices fits its colour again, from the file's camera JPEG
-    let keep_bytes = without_estimate || (older && !lightcraft_raw::color::has_matrix(&source.color));
-    let color = source.color.clone();
+    let Some(copy) = lightcraft_raw::probe_info(dng_bytes).ok().filter(|copy| copy.format == lightcraft_raw::RawFormat::Dng) else {
+        return false;
+    };
+    let recorded_white = !source.color.wb_estimated
+        && (source.wb_multipliers.is_some() || source.color.as_shot_neutral.is_some() || source.color.as_shot_white_xy.is_some());
+    if !recorded_white {
+        // the reference is built at the copy's white (a copy without one: none)
+        source.wb_multipliers = match copy.color.as_shot_neutral {
+            Some(neutral) => match gains_of(neutral) {
+                Some(gains) => Some(gains),
+                None => return false,
+            },
+            None => None,
+        };
+        source.color.wb_estimated = false;
+    }
+    // a model with measured matrices takes its colour from them, which this app keeps, so it is compared exactly
+    let measured =
+        source.metadata.model.as_deref().is_some_and(|model| lightcraft_raw::spectral::find(source.metadata.make.as_deref(), model).is_some());
+    let fitted = !lightcraft_raw::color::has_matrix(&source.color) && !measured;
+    drop(copy);
     reference_colour(&mut source, &bytes, dng_bytes);
-    let bytes = keep_bytes.then_some(bytes);
+    drop(bytes);
     let written = lightcraft_raw::write_dng(&source, &Default::default()).ok();
-    source.color = color;
-    let source = (without_estimate || older).then_some(source);
-    let decoded = |reference: Option<Vec<u8>>| reference.and_then(|reference| lightcraft_raw::decode(&reference).ok());
-    // the stored copy is decoded after the first reference, so the written reference's bytes are gone by then
-    let first = decoded(written);
+    drop(source);
+    let Some(mut reference) = written.and_then(|written| lightcraft_raw::decode(&written).ok()) else {
+        return false;
+    };
     let Some(dng) = lightcraft_raw::decode(dng_bytes).ok().filter(|dng| dng.format == lightcraft_raw::RawFormat::Dng) else {
         return false;
     };
-    let same = |reference: Option<lightcraft_raw::RawImage>| reference.is_some_and(|reference| crate::cmd::convert::same_dng_image(&reference, &dng));
-    if same(first) {
-        return true;
-    }
-    let Some(mut source) = source else {
+    let Some(color) = crate::camera_preview::with_derived_colour_of(&reference.color, &dng.color, !recorded_white, fitted) else {
         return false;
     };
-    let bytes = bytes.unwrap_or_default();
-    if without_estimate {
-        source.wb_multipliers = None;
-        source.color.wb_estimated = false;
-        return same(decoded(restore_reference(&mut source, &bytes, dng_bytes)));
-    }
-    older_estimate_matches(source, &bytes, dng_bytes, &dng)
-}
-
-/// Before CRWs without recorded gains got an estimate, Copy as DNG wrote them with none. Even unit
-/// gains differ from none: they are written as an `AsShotNeutral` tag, none writes no tag.
-fn written_without_estimate(source: &lightcraft_raw::RawImage) -> bool {
-    source.format == lightcraft_raw::RawFormat::Crw && source.color.wb_estimated && source.wb_multipliers.is_some()
-}
-
-/// Was the white balance of this ERF or MEF estimated from its preview? That estimate has changed, so a stored copy
-/// may hold an older one. Not for recorded gains or other formats.
-fn older_estimate(source: &lightcraft_raw::RawImage) -> bool {
-    matches!(source.format, lightcraft_raw::RawFormat::Erf | lightcraft_raw::RawFormat::Mef)
-        && source.color.wb_estimated
-        && source.wb_multipliers.is_some()
+    reference.color = color;
+    crate::cmd::convert::same_dng_image(&reference, &dng)
 }
 
 /// Green-normalised gains whose white is `neutral`; `None` unless both are finite and positive.
 fn gains_of(neutral: [f64; 3]) -> Option<[f32; 3]> {
     let gains = neutral.map(|n| (neutral[1] / n) as f32);
     (neutral.iter().all(|n| n.is_finite() && *n > 0.0) && gains.iter().all(|g| g.is_finite() && *g > 0.0)).then_some(gains)
-}
-
-/// Is the stored DNG a copy of this ERF or MEF written with an older estimate of its white balance? The reference is
-/// built with the gains read back from the copy's `AsShotNeutral`. With the file's colour matrices nothing else depends
-/// on them, and the copy must match exactly. Without them (as real ERFs and MEFs decode) the colour tags are fitted to
-/// the estimate, which the raw doesn't record, and the neutral is written rounded, so they can't be rebuilt to the last
-/// digit: the copy's are taken as they are when well formed and present where the reference has them
-/// ([`crate::camera_preview::with_white_balance_colour_of`], which also names them). The copy's colour isn't compared.
-/// Everything else must match the reference exactly: the samples, geometry, levels, CFA, linearisation and every tag
-/// that doesn't come from the white balance.
-fn older_estimate_matches(mut source: lightcraft_raw::RawImage, bytes: &[u8], dng_bytes: &[u8], dng: &lightcraft_raw::RawImage) -> bool {
-    let Some(gains) = dng.color.as_shot_neutral.and_then(gains_of) else {
-        return false;
-    };
-    source.wb_multipliers = Some(gains);
-    let fitted = !lightcraft_raw::color::has_matrix(&source.color);
-    let Some(mut reference) = restore_reference(&mut source, bytes, dng_bytes).and_then(|reference| lightcraft_raw::decode(&reference).ok()) else {
-        return false;
-    };
-    drop(source);
-    if fitted {
-        let Some(color) = crate::camera_preview::with_white_balance_colour_of(&reference.color, &dng.color) else {
-            return false;
-        };
-        reference.color = color;
-    }
-    crate::cmd::convert::same_dng_image(&reference, dng)
-}
-
-/// The DNG Copy as DNG writes of `source`; `source` is left as it was.
-fn restore_reference(source: &mut lightcraft_raw::RawImage, bytes: &[u8], dng: &[u8]) -> Option<Vec<u8>> {
-    let color = source.color.clone();
-    reference_colour(source, bytes, dng);
-    let reference = lightcraft_raw::write_dng(source, &Default::default()).ok();
-    source.color = color;
-    reference
 }
 
 /// Give `source` the colour Copy as DNG writes it with.

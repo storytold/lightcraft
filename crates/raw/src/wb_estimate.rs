@@ -79,11 +79,9 @@ fn preview(bytes: &[u8]) -> Option<craft_image_codecs::Image> {
 /// Grey world is exact when the scene's colours balance out and off when one hue dominates; no gains
 /// are off by the sensor's green sensitivity on every scene (review of #5558).
 pub(crate) fn as_shot_rgb(px: &[u8], pw: usize, ph: usize, f: &Frame) -> Option<[f32; 3]> {
-    let pixels = pw.checked_mul(ph)?;
-    if pixels == 0 || pixels > MAX_PREVIEW_PIXELS {
-        return None;
-    }
-    let px = px.get(..pixels.checked_mul(3)?)?;
+    // a preview of no usable size shows nothing, as none does
+    let usable = pw.checked_mul(ph).filter(|&n| n > 0 && n <= MAX_PREVIEW_PIXELS).and_then(|n| px.get(..n.checked_mul(3)?));
+    let Some(px) = usable else { return grey_world(f) };
     // (as a preview stored as grey: [`as_shot`])
     if monochrome(px) {
         return grey_world(f);
@@ -336,6 +334,24 @@ mod tests {
         let rgb = [190, 65, 60].repeat(w * h);
         assert!(grey_world(&f).is_some());
         assert_eq!(as_shot_rgb(&rgb, w, h, &f), grey_world(&f));
+    }
+
+    /// Review of #5558: a preview of no usable size (empty, larger than the limit, or shorter than its size says) gives
+    /// grey world, as no preview does, never no gains.
+    #[test]
+    fn a_preview_of_no_usable_size_falls_back_to_grey_world() {
+        let (w, h) = (48, 32);
+        let data: Vec<_> = (0..w * h).map(|i| [1600, 800, 800, 200][2 * (i / w % 2) + i % 2]).collect();
+        let cfa = crate::bayer("RGGB");
+        let black = BlackLevel::uniform(0.);
+        let f = Frame { active_origin: (0, 0), data: &data, width: w, crop: Rect::new(0, 0, w, h), cfa: &cfa, black: &black, white: 4095. };
+        let grey = grey_world(&f);
+        assert!(grey.is_some());
+        let rgb = [110u8; 3].repeat(w * h);
+        assert_eq!(as_shot_rgb(&rgb, 0, h, &f), grey, "empty");
+        assert_eq!(as_shot_rgb(&rgb, MAX_PREVIEW_PIXELS + 1, 1, &f), grey, "over the limit");
+        assert_eq!(as_shot_rgb(&rgb, usize::MAX, 2, &f), grey, "a size that overflows");
+        assert_eq!(as_shot_rgb(&rgb, w, h + 1, &f), grey, "shorter than its size");
     }
 
     /// Review of #5558: a grey preview stored as RGB gives what one stored as grey does ([`as_shot`]: grey world).

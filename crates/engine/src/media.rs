@@ -118,9 +118,6 @@ pub struct MediaCache {
     /// Changes when the Smart Previews folder or current library changes, so a worker that
     /// captured the folder can tell, under the write lock, that its write would land in a retired one.
     pub smart_folder_epoch: Arc<std::sync::atomic::AtomicU64>,
-    /// Smart previews folders whose opening scan in this run could not read an original it needed to (offline,
-    /// unreadable): left without the checked marker for a later run, but not scanned again in this one.
-    pub smart_unread_scans: Arc<std::sync::Mutex<Vec<std::path::PathBuf>>>,
     /// Whether originals (and smart previews) are on disk: cached and checked off the UI thread
     /// in the app (see [`crate::availability`]).
     pub availability: crate::availability::Availability,

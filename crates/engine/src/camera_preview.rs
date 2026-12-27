@@ -30,8 +30,8 @@ pub(crate) use colour::{PROFILE_PROXY, dng_colour, dng_tone_eligible, starting_c
 #[cfg(test)]
 use colour::{PROXY, starting_colour_at, starting_colour_with};
 pub(crate) use colour::{
-    correspondence_correction, file_local_look, starting_colour_at_file_gain, starting_colour_for_photo, starting_colour_tags, with_starting_colour,
-    with_white_balance_colour_of,
+    correspondence_correction, file_local_look, starting_colour_at_file_gain, starting_colour_for_photo, starting_colour_tags,
+    with_derived_colour_of, with_starting_colour,
 };
 #[cfg(test)]
 use hue_sat::{fit_hue_sat, hue_saturation};

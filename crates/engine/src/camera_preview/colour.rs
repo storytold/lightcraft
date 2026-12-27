@@ -457,22 +457,25 @@ pub(crate) fn dng_colour(tags: &ColorData, declared: &crate::files::DngWhite, t:
     })
 }
 
-/// `ours`, colour tags [`dng_colour`] wrote, with the fields it computes from the white balance it is given taken from
-/// `theirs`, tags it wrote for the same raw at another white balance; `None` unless those fields of `theirs` are well
-/// formed as [`dng_colour`] writes them: present where they are in `ours` (tables of the same size), finite, and a
-/// neutral in 0..=1 with one channel at 1. The fields are named here by where they come from, and every field is named,
-/// so a field added to [`ColorData`] has to be placed on one side. Restore takes the colour of an older copy whose white
-/// balance was this app's own estimate this way: the estimate has changed since, and isn't recorded in the raw.
-pub(crate) fn with_white_balance_colour_of(ours: &ColorData, theirs: &ColorData) -> Option<ColorData> {
+/// `ours`, the colour tags Copy as DNG writes for a raw, with the fields it derives itself rather than reads from the raw
+/// taken from `theirs`, tags an older copy holds for the same raw: with `white` (the raw records no white balance) the
+/// as-shot neutral; with `fitted` (the raw has no colour matrices, [`dng_colour`] fits them) the matrices, the
+/// baseline exposure and the look's table and curve, fitted to that white and the camera JPEG by whatever version
+/// wrote the copy. `None` unless what is taken is well formed: matrices where `ours` has them, finite; a neutral where
+/// `ours` has one, in 0..=1 with one channel at 1; a table or curve, present or not, of a consistent size and finite.
+/// Every field is named here, so a field added to [`ColorData`] has to be placed on one side; the other side is
+/// `ours`, which Restore compares exactly.
+pub(crate) fn with_derived_colour_of(ours: &ColorData, theirs: &ColorData, white: bool, fitted: bool) -> Option<ColorData> {
     let ColorData {
-        // From the white balance: the colour matrix declares it, the as-shot neutral is it, and the transform, the look
-        // (its matrix in the forward matrix and the baseline exposure, its tables) are fitted at it.
+        // derived from the white balance when the raw records none
+        as_shot_neutral,
+        // fitted when the raw has no colour matrices: the colour matrix declares the white, the transform and the look
+        // (its matrix in the forward matrix and the baseline exposure, its tables) are fitted at it
         color_matrix,
         forward_matrix,
-        as_shot_neutral,
         baseline_exposure,
         profile: ProfileLook { hue_sat_map, tone_curve, look_table: _, gain_table_map: _ },
-        // Fixed by dng_colour, or passed through from the raw's own colour: they stay ours.
+        // fixed by dng_colour, or passed through from the raw's own colour: they stay ours
         illuminant: _,
         camera_calibration: _,
         analog_balance: _,
@@ -482,40 +485,38 @@ pub(crate) fn with_white_balance_colour_of(ours: &ColorData, theirs: &ColorData)
         wb_estimated: _,
         balanced_with: _,
     } = theirs;
-    let matrices = |a: &[Option<Mat3>; 2], b: &[Option<Mat3>; 2]| {
-        a.iter().zip(b).all(|(a, b)| a.is_some() == b.is_some() && b.iter().all(|m| m.0.iter().flatten().all(|v| v.is_finite())))
-    };
-    let neutral = |a: &Option<[f64; 3]>, b: &Option<[f64; 3]>| {
-        a.is_some() == b.is_some() && b.iter().all(|n| n.iter().all(|v| *v > 0.0 && *v <= 1.0) && n.contains(&1.0))
-    };
-    let table = |a: &Option<lightcraft_raw::profile::HsvTable>, b: &Option<lightcraft_raw::profile::HsvTable>| match (a, b) {
-        (None, None) => true,
-        (Some(a), Some(b)) => {
-            (a.hue_divisions, a.sat_divisions, a.val_divisions, a.srgb_value, a.data.len())
-                == (b.hue_divisions, b.sat_divisions, b.val_divisions, b.srgb_value, b.data.len())
-                && b.data.iter().flatten().all(|v| v.is_finite())
+    let mut out = ours.clone();
+    if white {
+        let neutral = |n: &[f64; 3]| n.iter().all(|v| *v > 0.0 && *v <= 1.0) && n.contains(&1.0);
+        if ours.as_shot_neutral.is_some() != as_shot_neutral.is_some() || !as_shot_neutral.iter().all(neutral) {
+            return None;
         }
-        _ => false,
-    };
-    let curve = |a: &Option<ToneCurve>, b: &Option<ToneCurve>| match (a, b) {
-        (None, None) => true,
-        (Some(a), Some(b)) => a.points.len() == b.points.len() && b.points.iter().flatten().all(|v| v.is_finite()),
-        _ => false,
-    };
-    let well_formed = matrices(&ours.color_matrix, color_matrix)
-        && matrices(&ours.forward_matrix, forward_matrix)
-        && neutral(&ours.as_shot_neutral, as_shot_neutral)
-        && baseline_exposure.is_finite()
-        && ours.profile.hue_sat_map.iter().zip(hue_sat_map).all(|(a, b)| table(a, b))
-        && curve(&ours.profile.tone_curve, tone_curve);
-    well_formed.then(|| ColorData {
-        color_matrix: *color_matrix,
-        forward_matrix: *forward_matrix,
-        as_shot_neutral: *as_shot_neutral,
-        baseline_exposure: *baseline_exposure,
-        profile: ProfileLook { hue_sat_map: hue_sat_map.clone(), tone_curve: tone_curve.clone(), ..ours.profile.clone() },
-        ..ours.clone()
-    })
+        out.as_shot_neutral = *as_shot_neutral;
+    }
+    if fitted {
+        let matrices = |a: &[Option<Mat3>; 2], b: &[Option<Mat3>; 2]| {
+            a.iter().zip(b).all(|(a, b)| a.is_some() == b.is_some() && b.iter().all(|m| m.0.iter().flatten().all(|v| v.is_finite())))
+        };
+        let table = |t: &lightcraft_raw::profile::HsvTable| {
+            t.hue_divisions.checked_mul(t.sat_divisions).and_then(|n| n.checked_mul(t.val_divisions)).is_some_and(|n| n > 0 && n == t.data.len())
+                && t.data.iter().flatten().all(|v| v.is_finite())
+        };
+        let curve = |c: &ToneCurve| c.points.len() >= 2 && c.points.iter().flatten().all(|v| v.is_finite());
+        let well_formed = matrices(&ours.color_matrix, color_matrix)
+            && matrices(&ours.forward_matrix, forward_matrix)
+            && baseline_exposure.is_finite()
+            && hue_sat_map.iter().flatten().all(table)
+            && tone_curve.iter().all(curve);
+        if !well_formed {
+            return None;
+        }
+        out.color_matrix = *color_matrix;
+        out.forward_matrix = *forward_matrix;
+        out.baseline_exposure = *baseline_exposure;
+        out.profile.hue_sat_map = hue_sat_map.clone();
+        out.profile.tone_curve = tone_curve.clone();
+    }
+    Some(out)
 }
 
 /// An XYZ → camera colour matrix under which camera `neutral` is white `xy`: the generic camera model, scaled per

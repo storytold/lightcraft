@@ -10,11 +10,16 @@ and CIFF lacks the 0x10a9 ColorBalance record used by the D60, 10D and
 WhiteSample (0x1030) contains a sample patch or filler. Treating a
 preset or patch as the applied gains would be speculative.
 
-When a CRW supplies no gains, LightCraft uses the same neutral-preview
-estimator as ERF and MEF, with grey world for too few usable neutrals.
-The probe and full decode mark successful estimates with
-`ColorData::wb_estimated`. Files with recorded gains keep the fast
-header path. For large previews the estimator bins both images on a
+A raw that records no as-shot white (no gains, neutral or white point)
+and has no colour matrix gets its white balance estimated from its
+preview, whatever its container: ERF and MEF always, a CRW of these
+bodies, and any other raw that lacks both (a CR2 without usable
+ColorData, a Kodak DCS without its vendor directory). Without it such a
+raw develops at unit gains, which render grey as green. The raw crate
+decides this once, from the decoded header (`needs_estimate`), with
+grey world for too few usable neutrals. The probe and full decode mark
+successful estimates with `ColorData::wb_estimated`. Files with recorded
+gains keep the fast header path. For large previews the estimator bins both images on a
 common grid so each bin spans at least a Bayer cell. A full-size G6
 JPEG pixel alone would correspond to a single colour. Every preview
 pixel in a candidate bin must be neutral and unclipped, since averaging
@@ -35,9 +40,19 @@ preview counts as unusable also when it is stored as RGB, toned, or has
 a small accent in colour: nearly all its pixels (99 %) share one
 chroma, so its grey cells say nothing of what was neutral.
 
-A smart preview of a CRW, ERF or MEF from before this estimate is
-rebuilt (`smart::source_version_for`); other raws' smart previews are
-not, since their decode did not change.
+Which raws record no white takes their original to tell, so every raw's
+smart preview from before this estimate is rebuilt once, at the opening
+scan or by Build Smart Previews (`smart::SOURCE_VERSION` 4); one whose
+original is offline is kept as it is and does not hold the scan back.
+
+Restore of an older Copy as DNG record checks that the DNG holds the
+original's samples and everything the original records, exactly. The
+colour Copy as DNG derives itself changes between versions, so it is
+taken from the copy: the as-shot neutral of a raw that records no white
+(an older estimate, none, or one today's estimator declines), and for a
+raw without colour matrices (its own or measured for its model) the
+matrices, baseline exposure and look fitted at that white
+(`camera_preview::with_derived_colour_of`).
 
 **Infrared conversions (issue #5533).** For a photo taken with a converted camera, turn on **Infrared camera look** under **Profile**. LightCraft tries the photo’s own embedded JPEG before a shared camera profile. It allows a channel to depend mostly on a different sensor channel and lets neutral colours carry a tint. The numeric and image-quality checks still apply, so the fit can still fail and use the usual fallback. The setting starts off and stays with the photo. Auto Sync leaves it alone. Undo or Reset restores the previous or import look. Rebuild the Smart Preview while the original is online to use the new look offline.
 

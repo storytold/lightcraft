@@ -192,10 +192,7 @@ fn restore_verifies_both_sony_dng_generations_and_rejects_changed_colour() {
         let old = write_dng(&legacy, &Default::default()).unwrap();
         let current = write_dng(&current, &Default::default()).unwrap();
         assert_eq!(decode(&current).unwrap().color.analog_balance, Some(analog_balance));
-        let matches = |bytes: &[u8]| {
-            let reference = decode(&super::restore_reference(&mut raw.clone(), &[], bytes).unwrap()).unwrap();
-            same_dng_image(&reference, &decode(bytes).unwrap())
-        };
+        let matches = |bytes: &[u8]| super::legacy_dng_matches(raw.clone(), Vec::new(), bytes);
         assert!(matches(&old), "{model}: legacy DNG");
         assert!(matches(&current), "{model}: current DNG");
 
@@ -214,56 +211,11 @@ fn restore_verifies_both_sony_dng_generations_and_rejects_changed_colour() {
     }
 }
 
+/// Restore takes a raw's white balance from the copy when the raw records none, whatever its container: the copy was
+/// written with an estimate or without one, by this version or an older one. With the raw's colour matrices nothing else
+/// depends on it, and everything else must match exactly. A white the raw records must match exactly too.
 #[test]
-fn restore_verifies_a_crw_copied_as_dng_before_its_gains_were_estimated() {
-    use crate::camera_preview::with_starting_colour;
-    use lightcraft_raw::{RawFormat, decode, write_dng};
-
-    let mut crw = decode(&crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
-    crw.format = RawFormat::Crw;
-    crw.color.as_shot_neutral = None;
-    crw.color.as_shot_white_xy = None;
-    crw.wb_multipliers = Some([2.0, 1.0, 1.5]);
-    crw.color.wb_estimated = true;
-    let copy_of = |source: &lightcraft_raw::RawImage| {
-        let mut source = source.clone();
-        with_starting_colour(&mut source, &[]);
-        write_dng(&source, &Default::default()).unwrap()
-    };
-    let mut older = crw.clone();
-    older.wb_multipliers = None;
-    older.color.wb_estimated = false;
-    let (old, current) = (copy_of(&older), copy_of(&crw));
-    assert_ne!(decode(&old).unwrap().info(), decode(&current).unwrap().info(), "the estimate changes the written colour tags");
-    let matches = |source: &lightcraft_raw::RawImage, dng: &[u8]| super::legacy_dng_matches(source.clone(), Vec::new(), dng);
-    assert!(matches(&crw, &current), "current copy");
-    assert!(matches(&crw, &old), "copy written before the estimate");
-    // Unit gains are written as a tag, so they too differ from the older copy's none.
-    let mut unit = crw.clone();
-    unit.wb_multipliers = Some([1.0; 3]);
-    assert_ne!(decode(&copy_of(&unit)).unwrap().info(), decode(&old).unwrap().info());
-    assert!(matches(&unit, &old), "a unit estimate and a copy written before it");
-
-    // Only an estimate the older copy could not have had is set aside: recorded gains, and other formats
-    // whose gains were estimated before, still need the copy written with them.
-    let mut recorded = crw.clone();
-    recorded.color.wb_estimated = false;
-    assert!(!matches(&recorded, &old), "recorded gains");
-    let mut erf = crw.clone();
-    erf.format = RawFormat::Erf;
-    assert!(!matches(&erf, &old), "an earlier estimate");
-    // Samples and tags still have to match the older reference exactly.
-    let mut changed = decode(&old).unwrap();
-    changed.color.baseline_exposure += 1.0;
-    assert!(!matches(&crw, &write_dng(&changed, &Default::default()).unwrap()), "changed colour");
-    let mut other = older.clone();
-    let lightcraft_raw::RawData::U16(samples) = &mut other.data else { panic!("integer fixture") };
-    samples[0] ^= 1;
-    assert!(!matches(&crw, &copy_of(&other)), "changed samples");
-}
-
-#[test]
-fn restore_verifies_an_erf_or_mef_copied_as_dng_with_an_older_estimate() {
+fn restore_takes_the_white_of_a_copy_of_a_raw_that_records_none() {
     use crate::camera_preview::with_starting_colour;
     use lightcraft_raw::{RawFormat, decode, write_dng};
 
@@ -274,56 +226,56 @@ fn restore_verifies_an_erf_or_mef_copied_as_dng_with_an_older_estimate() {
     };
     let matches = |source: &lightcraft_raw::RawImage, dng: &[u8]| super::legacy_dng_matches(source.clone(), Vec::new(), dng);
     let base = decode(&crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
-    // with the file's colour matrices, and without them: then the colour tags are fitted to the gains
-    for fitted in [false, true] {
-        for format in [RawFormat::Erf, RawFormat::Mef] {
-            let what = format!("{format:?}, fitted colour {fitted}");
-            let mut source = base.clone();
-            source.format = format;
-            source.color.as_shot_neutral = None;
-            source.color.as_shot_white_xy = None;
-            if fitted {
-                source.color.color_matrix = [None, None];
-                source.color.forward_matrix = [None, None];
-                source.color.camera_calibration = [None, None];
-            }
-            source.wb_multipliers = Some([2.0, 1.0, 1.5]);
-            source.color.wb_estimated = true;
-            let mut older = source.clone();
-            older.wb_multipliers = Some([1.7, 1.0, 1.9]);
-            let (old, current) = (copy_of(&older), copy_of(&source));
-            assert_ne!(decode(&old).unwrap().info(), decode(&current).unwrap().info(), "{what}: the estimates differ");
-            assert!(lightcraft_raw::color::has_matrix(&decode(&old).unwrap().color), "{what}: colour tags written");
-            assert!(matches(&source, &current), "{what}: current copy");
-            assert!(matches(&source, &old), "{what}: copy written with an older estimate");
-
-            // Only an estimate is replaced by the copy's: recorded gains need the copy written with them.
-            let mut recorded = source.clone();
-            recorded.color.wb_estimated = false;
-            assert!(!matches(&recorded, &old), "{what}: recorded gains");
-            // Every other tag and every sample still has to match exactly.
-            let mut changed = decode(&old).unwrap();
-            changed.color.illuminant[0] = 10;
-            assert!(!matches(&source, &write_dng(&changed, &Default::default()).unwrap()), "{what}: changed tag");
-            // the file's own colour matrices don't come from the estimate: they must match too
-            if !fitted {
-                let mut changed = decode(&old).unwrap();
-                changed.color.color_matrix[0].as_mut().unwrap().0[0][0] += 1e-3;
-                assert!(!matches(&source, &write_dng(&changed, &Default::default()).unwrap()), "{what}: changed colour matrix");
-            }
-            let mut other = older.clone();
-            let lightcraft_raw::RawData::U16(samples) = &mut other.data else { panic!("integer fixture") };
-            samples[0] ^= 1;
-            assert!(!matches(&source, &copy_of(&other)), "{what}: changed samples");
-            // No other format takes the copy's white balance, an estimated CRW included.
-            for format in [RawFormat::Crw, RawFormat::Nef] {
-                let mut source = source.clone();
-                source.format = format;
-                let mut older = older.clone();
-                older.format = format;
-                assert!(!matches(&source, &copy_of(&older)), "{what}: {format:?} with another white balance");
-            }
+    assert!(lightcraft_raw::color::has_matrix(&base.color));
+    for format in [RawFormat::Crw, RawFormat::Erf, RawFormat::Mef, RawFormat::Nef, RawFormat::Cr2] {
+        let mut source = base.clone();
+        source.format = format;
+        source.color.as_shot_neutral = None;
+        source.color.as_shot_white_xy = None;
+        source.wb_multipliers = Some([2.0, 1.0, 1.5]);
+        source.color.wb_estimated = true;
+        // today's estimator declines: no gains at all
+        let mut declined = source.clone();
+        declined.wb_multipliers = None;
+        declined.color.wb_estimated = false;
+        let mut older = source.clone();
+        older.wb_multipliers = Some([1.7, 1.0, 1.9]);
+        let (current, old, none) = (copy_of(&source), copy_of(&older), copy_of(&declined));
+        assert_ne!(decode(&old).unwrap().info(), decode(&current).unwrap().info(), "{format:?}: the estimates differ");
+        for (what, dng) in [("current copy", &current), ("an older estimate", &old), ("written without one", &none)] {
+            assert!(matches(&source, dng), "{format:?}: {what}");
+            assert!(matches(&declined, dng), "{format:?}: {what}, today's estimator declines");
         }
+        // Unit gains are written as a tag, so they too differ from a copy's none.
+        let mut unit = source.clone();
+        unit.wb_multipliers = Some([1.0; 3]);
+        assert_ne!(decode(&copy_of(&unit)).unwrap().info(), decode(&none).unwrap().info());
+        assert!(matches(&unit, &none), "{format:?}: a unit estimate and a copy written without one");
+
+        // A recorded white is the raw's own: only the copy made with it.
+        let mut recorded = source.clone();
+        recorded.color.wb_estimated = false;
+        assert!(matches(&recorded, &current), "{format:?}: recorded gains, current copy");
+        assert!(!matches(&recorded, &old) && !matches(&recorded, &none), "{format:?}: recorded gains, another white");
+        // Every other tag and every sample still has to match exactly, the file's own colour matrices included.
+        let changed = |change: &dyn Fn(&mut lightcraft_raw::RawImage)| {
+            let mut dng = decode(&old).unwrap();
+            change(&mut dng);
+            write_dng(&dng, &Default::default()).unwrap()
+        };
+        for (what, dng) in [
+            ("an illuminant", changed(&|dng| dng.color.illuminant[0] = 10)),
+            ("a colour matrix", changed(&|dng| dng.color.color_matrix[0].as_mut().unwrap().0[0][0] += 1e-3)),
+            ("the baseline exposure", changed(&|dng| dng.color.baseline_exposure += 1.0)),
+            ("a neutral with no channel at 1", changed(&|dng| dng.color.as_shot_neutral = dng.color.as_shot_neutral.map(|n| n.map(|v| v * 0.9)))),
+            ("a neutral above 1", changed(&|dng| dng.color.as_shot_neutral = Some([0.6, 1.0, 1.25]))),
+        ] {
+            assert!(!matches(&source, &dng), "{format:?}: another {what}");
+        }
+        let mut other = older.clone();
+        let lightcraft_raw::RawData::U16(samples) = &mut other.data else { panic!("integer fixture") };
+        samples[0] ^= 1;
+        assert!(!matches(&source, &copy_of(&other)), "{format:?}: changed samples");
     }
 }
 
@@ -379,140 +331,94 @@ fn copy_as_dng(source: &lightcraft_raw::RawImage, bytes: &[u8]) -> Vec<u8> {
     lightcraft_raw::write_dng(&source, &Default::default()).unwrap()
 }
 
-/// Real ERFs and MEFs carry no colour matrices and a camera JPEG, so a copy holds colour tags (matrices, baseline
-/// exposure, a hue/saturation table and a tone curve) fitted at the estimate it was written with, which the raw
-/// doesn't record. Such a copy restores when everything else is exactly this raw's, whatever its older estimate was.
+/// Without colour matrices (as nearly every vendor raw decodes) a copy's colour tags (matrices, baseline exposure, a
+/// hue/saturation table and a tone curve) are fitted at its white and to the camera JPEG by the version that wrote it.
+/// Such a copy restores when everything else is exactly this raw's: one written at an older estimate or with none,
+/// one whose estimate today's estimator declines (review of #5558), and one whose look an older fit gave or didn't.
 #[test]
-fn restore_takes_the_colour_of_older_matrixless_erf_and_mef_copies_with_a_camera_jpeg() {
+fn restore_takes_the_fitted_colour_of_a_copy_of_a_raw_without_matrices() {
     use lightcraft_raw::{RawFormat, decode, write_dng};
     let matches = |source: &lightcraft_raw::RawImage, bytes: &[u8], dng: &[u8]| super::legacy_dng_matches(source.clone(), bytes.to_vec(), dng);
-    for format in [RawFormat::Erf, RawFormat::Mef] {
+    for format in [RawFormat::Erf, RawFormat::Mef, RawFormat::Crw] {
         let (source, bytes) = raw_with_camera_jpeg(format, [2.0, 1.0, 1.5], 0);
         let current = copy_as_dng(&source, &bytes);
         let written = decode(&current).unwrap();
-        // an ERF's colour is fitted to its camera JPEG, with a table and a tone curve; an MEF gets no look from it
+        // a format with a file-local look gets a table and a tone curve from the camera JPEG
         let look = crate::camera_preview::file_local_look(format);
         let tables = |c: &lightcraft_raw::ColorData| (c.profile.hue_sat_map[0].is_some(), c.profile.tone_curve.is_some());
         assert_eq!(tables(&written.color), (look, look), "{format:?}: the fixture's camera JPEG gives a look");
         assert!(matches(&source, &bytes, &current), "{format:?}: current copy");
-        let mut older_copies = Vec::new();
+        let mut declined = source.clone();
+        declined.wb_multipliers = None;
+        declined.color.wb_estimated = false;
+        let mut older_copies = vec![(format!("{format:?} written without an estimate"), decode(&copy_as_dng(&declined, &bytes)).unwrap())];
         for r in 0..4 {
             for b in 0..3 {
                 let gains = [1.45 + 0.37 * r as f32, 1.0, 0.95 + 0.41 * b as f32];
-                let what = format!("{format:?} {gains:?}");
                 let mut older = source.clone();
                 older.wb_multipliers = Some(gains);
-                let old = copy_as_dng(&older, &bytes);
-                let stored = decode(&old).unwrap();
-                assert!(stored.color != written.color, "{what}: other colour");
-                assert!(look || tables(&stored.color) == (false, false), "{what}: no look");
-                assert!(matches(&source, &bytes, &old), "{what}: copy written with an older estimate");
-                older_copies.push((what, stored));
+                older_copies.push((format!("{format:?} {gains:?}"), decode(&copy_as_dng(&older, &bytes)).unwrap()));
             }
         }
-        // the older estimates gave tables, and at the farthest the fit kept none: the copy restores either way
+        for (what, stored) in &older_copies {
+            let old = write_dng(stored, &Default::default()).unwrap();
+            assert!(stored.color != written.color, "{what}: other colour");
+            assert!(matches(&source, &bytes, &old), "{what}: copy written with another estimate");
+            assert!(matches(&declined, &bytes, &old), "{what}: today's estimator declines");
+        }
         if look {
-            assert!(older_copies.iter().any(|(_, c)| tables(&c.color) == (true, true)), "{format:?}: older copies with tables");
             assert!(older_copies.iter().any(|(_, c)| tables(&c.color) == (false, true)), "{format:?}: an older copy without its table");
         }
-        // Everything that doesn't come from the white balance must still be this raw's; a few older copies changed.
-        for (what, stored) in older_copies.iter().filter(|(_, c)| tables(&c.color) == (look, look)).step_by(4) {
-            let refused = |change: &str, dng: Vec<u8>| assert!(!matches(&source, &bytes, &dng), "{what}: {change}");
-            let changed = |change: &dyn Fn(&mut lightcraft_raw::RawImage)| {
-                let mut dng = stored.clone();
-                change(&mut dng);
-                write_dng(&dng, &Default::default()).unwrap()
-            };
-            refused(
-                "one changed sample",
-                changed(&|dng| {
-                    let lightcraft_raw::RawData::U16(samples) = &mut dng.data else { panic!("integer fixture") };
-                    samples[1000] ^= 1;
-                }),
-            );
-            let (picture, picture_bytes) = raw_with_camera_jpeg(format, [2.0, 1.0, 1.5], 1);
-            let mut picture_older = picture.clone();
-            picture_older.wb_multipliers = stored.color.as_shot_neutral.and_then(super::gains_of);
-            refused("another picture of the same camera", copy_as_dng(&picture_older, &picture_bytes));
-            refused("another crop", changed(&|dng| dng.crop = lightcraft_raw::Rect::new(2, 2, dng.width - 4, dng.height - 4)));
-            refused("another black level", changed(&|dng| dng.black = lightcraft_raw::BlackLevel::uniform(257.0)));
-            refused("another orientation", changed(&|dng| dng.orientation = lightcraft_geom::Orientation::Rotate90));
-            refused("another baseline sharpness", changed(&|dng| dng.color.baseline_sharpness = Some(1.5)));
-            refused("another illuminant", changed(&|dng| dng.color.illuminant[0] = 17));
-            // tags this app never writes for such a raw stay ours, though they are colour tags
-            refused("an added AnalogBalance", changed(&|dng| dng.color.analog_balance = Some([0.9, 1.0, 1.1])));
-            refused(
-                "an added CameraCalibration",
-                changed(&|dng| dng.color.camera_calibration[0] = Some(lightcraft_raw::Mat3([[1.05, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.95]]))),
-            );
-            refused(
-                "a neutral with no channel at 1",
-                changed(&|dng| dng.color.as_shot_neutral = dng.color.as_shot_neutral.map(|n| n.map(|v| v * 0.9))),
-            );
-            refused("a neutral above 1", changed(&|dng| dng.color.as_shot_neutral = Some([0.6, 1.0, 1.25])));
-            if look {
-                refused("a missing hue/saturation table", changed(&|dng| dng.color.profile.hue_sat_map[0] = None));
-                refused("a missing tone curve", changed(&|dng| dng.color.profile.tone_curve = None));
-            } else {
-                let curve = lightcraft_raw::profile::ToneCurve::from_tag(&[0.0, 0.0, 0.5, 0.6, 1.0, 1.0]);
-                refused("a tone curve the app doesn't write", changed(&|dng| dng.color.profile.tone_curve = curve.clone()));
-            }
-        }
-
-        // Recorded gains are this raw's own: the copy must be exactly the one made with them.
-        let mut recorded = source.clone();
-        recorded.color.wb_estimated = false;
-        assert!(matches(&recorded, &bytes, &copy_as_dng(&recorded, &bytes)), "{format:?}: recorded gains, current copy");
-        for (what, stored) in &older_copies {
-            assert!(!matches(&recorded, &bytes, &write_dng(stored, &Default::default()).unwrap()), "{what}: recorded gains");
-        }
-        let mut off = decode(&copy_as_dng(&recorded, &bytes)).unwrap();
-        off.color.baseline_exposure += 1e-4;
-        assert!(!matches(&recorded, &bytes, &write_dng(&off, &Default::default()).unwrap()), "{format:?}: recorded gains, colour off");
-    }
-}
-
-/// A CRW with a camera JPEG and no colour matrices, whose copy was written before its gains were estimated, restores
-/// whatever the estimate is now: its reference is fitted again without gains, so nothing is read back from the copy,
-/// and the copy's colour must match exactly.
-#[test]
-fn restore_verifies_older_matrixless_crw_copies_with_a_camera_jpeg_exactly() {
-    use lightcraft_raw::{RawFormat, decode, write_dng};
-    let matches = |source: &lightcraft_raw::RawImage, bytes: &[u8], dng: &[u8]| super::legacy_dng_matches(source.clone(), bytes.to_vec(), dng);
-    let (crw, bytes) = raw_with_camera_jpeg(RawFormat::Crw, [2.0, 1.0, 1.5], 0);
-    let mut before = crw.clone();
-    before.wb_multipliers = None;
-    before.color.wb_estimated = false;
-    let old = copy_as_dng(&before, &bytes);
-    let stored = decode(&old).unwrap();
-    assert!(stored.color.profile.hue_sat_map[0].is_some() && stored.color.profile.tone_curve.is_some(), "the camera JPEG gives a look");
-    for r in 0..4 {
-        for b in 0..3 {
-            let mut source = crw.clone();
-            source.wb_multipliers = Some([1.45 + 0.37 * r as f32, 1.0, 0.95 + 0.41 * b as f32]);
-            let what = format!("{:?}", source.wb_multipliers);
-            assert!(matches(&source, &bytes, &copy_as_dng(&source, &bytes)), "{what}: current copy");
-            assert!(matches(&source, &bytes, &old), "{what}: copy written before the estimate");
-        }
-    }
-    let changed = |change: &dyn Fn(&mut lightcraft_raw::RawImage)| {
-        let mut dng = stored.clone();
-        change(&mut dng);
-        write_dng(&dng, &Default::default()).unwrap()
-    };
-    for (what, dng) in [
-        ("colour off", changed(&|dng| dng.color.baseline_exposure += 1e-4)),
-        ("a missing table", changed(&|dng| dng.color.profile.hue_sat_map[0] = None)),
-        ("another black level", changed(&|dng| dng.black = lightcraft_raw::BlackLevel::uniform(257.0))),
-        (
+        // Everything that isn't derived must still be this raw's.
+        let (what, stored) = &older_copies[5];
+        let refused = |change: &str, dng: Vec<u8>| assert!(!matches(&source, &bytes, &dng), "{what}: {change}");
+        let taken = |change: &str, dng: Vec<u8>| assert!(matches(&source, &bytes, &dng), "{what}: {change}");
+        let changed = |change: &dyn Fn(&mut lightcraft_raw::RawImage)| {
+            let mut dng = stored.clone();
+            change(&mut dng);
+            write_dng(&dng, &Default::default()).unwrap()
+        };
+        refused(
             "one changed sample",
             changed(&|dng| {
                 let lightcraft_raw::RawData::U16(samples) = &mut dng.data else { panic!("integer fixture") };
                 samples[1000] ^= 1;
             }),
-        ),
-    ] {
-        assert!(!matches(&crw, &bytes, &dng), "{what}");
+        );
+        let (picture, picture_bytes) = raw_with_camera_jpeg(format, [2.0, 1.0, 1.5], 1);
+        refused("another picture of the same camera", copy_as_dng(&picture, &picture_bytes));
+        refused("another crop", changed(&|dng| dng.crop = lightcraft_raw::Rect::new(2, 2, dng.width - 4, dng.height - 4)));
+        refused("another black level", changed(&|dng| dng.black = lightcraft_raw::BlackLevel::uniform(257.0)));
+        refused("another orientation", changed(&|dng| dng.orientation = lightcraft_geom::Orientation::Rotate90));
+        refused("another baseline sharpness", changed(&|dng| dng.color.baseline_sharpness = Some(1.5)));
+        refused("another illuminant", changed(&|dng| dng.color.illuminant[0] = 17));
+        // tags this app never derives for such a raw stay ours, though they are colour tags
+        refused("an added AnalogBalance", changed(&|dng| dng.color.analog_balance = Some([0.9, 1.0, 1.1])));
+        refused(
+            "an added CameraCalibration",
+            changed(&|dng| dng.color.camera_calibration[0] = Some(lightcraft_raw::Mat3([[1.05, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.95]]))),
+        );
+        refused("a neutral with no channel at 1", changed(&|dng| dng.color.as_shot_neutral = dng.color.as_shot_neutral.map(|n| n.map(|v| v * 0.9))));
+        refused("a neutral above 1", changed(&|dng| dng.color.as_shot_neutral = Some([0.6, 1.0, 1.25])));
+        // a fit of another version: another exposure, a look or none
+        taken("another baseline exposure", changed(&|dng| dng.color.baseline_exposure += 0.25));
+        taken("no hue/saturation table", changed(&|dng| dng.color.profile.hue_sat_map[0] = None));
+        taken("no tone curve", changed(&|dng| dng.color.profile.tone_curve = None));
+
+        // Recorded gains are this raw's own: only a copy made with them, though its fitted colour may be another's.
+        let mut recorded = source.clone();
+        recorded.color.wb_estimated = false;
+        let own = copy_as_dng(&recorded, &bytes);
+        assert!(matches(&recorded, &bytes, &own), "{format:?}: recorded gains, current copy");
+        for (what, stored) in &older_copies {
+            assert!(!matches(&recorded, &bytes, &write_dng(stored, &Default::default()).unwrap()), "{what}: recorded gains");
+        }
+        let mut refit = decode(&own).unwrap();
+        refit.color.baseline_exposure += 0.25;
+        refit.color.profile.hue_sat_map[0] = None;
+        assert!(matches(&recorded, &bytes, &write_dng(&refit, &Default::default()).unwrap()), "{format:?}: recorded gains, an older fit");
+        refit.color.as_shot_neutral = refit.color.as_shot_neutral.map(|[r, g, b]| [r * 0.99, g, b]);
+        assert!(!matches(&recorded, &bytes, &write_dng(&refit, &Default::default()).unwrap()), "{format:?}: recorded gains, another white");
     }
 }
 

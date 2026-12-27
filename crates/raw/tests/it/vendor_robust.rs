@@ -364,3 +364,32 @@ fn a_crw_without_gains_and_a_damaged_sensor_stream_still_probes() {
     assert!(!info.color.wb_estimated);
     assert_eq!((info.width, info.height), (W as usize, H as usize));
 }
+
+/// Review of #5558: whether a raw's white balance is estimated is decided from what it records, not from its container.
+/// Each synthetic vendor raw that records no as-shot white (no gains, neutral or white point) and has no colour matrix
+/// gets an estimate marked as one (unless its samples give none), from its header probe as from its full decode; every
+/// other keeps exactly what the file records. The samples hold such raws of several containers besides the CRW.
+#[test]
+fn every_container_without_a_recorded_white_or_a_matrix_gets_an_estimate() {
+    let mut estimated = Vec::new();
+    for bytes in samples() {
+        let (Ok(recorded), Ok(img)) = (craft_raw::decode(&bytes), lightcraft_raw::decode(&bytes)) else { continue };
+        let c = &img.color;
+        let no_white = recorded.wb_multipliers.is_none() && c.as_shot_neutral.is_none() && c.as_shot_white_xy.is_none();
+        let needs = no_white && !lightcraft_raw::color::has_matrix(c) && recorded.cpp == 1 && recorded.cfa.is_some();
+        let format = img.format;
+        if needs {
+            // (an estimate can fail, on a frame without usable samples: then nothing is marked)
+            assert_eq!(c.wb_estimated, img.wb_multipliers.is_some(), "{format:?}");
+            if let Some(wb) = img.wb_multipliers {
+                assert!(wb.iter().all(|g| g.is_finite() && *g > 0.0), "{format:?}: {wb:?}");
+                estimated.push(format);
+            }
+        } else {
+            assert_eq!(img.wb_multipliers, recorded.wb_multipliers, "{format:?}: recorded gains changed");
+            assert!(!c.wb_estimated, "{format:?}");
+        }
+        assert_eq!(lightcraft_raw::probe_info(&bytes).unwrap(), img.info(), "{format:?}: the header probe agrees");
+    }
+    assert!(estimated.iter().any(|f| *f != lightcraft_raw::RawFormat::Crw), "only CRWs were estimated: {estimated:?}");
+}

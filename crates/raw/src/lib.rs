@@ -129,7 +129,8 @@ pub fn decode_reduced(bytes: &[u8], min_long: usize) -> Result<Option<RawImage>>
 ///
 /// A few formats derive part of this from the samples themselves (Nikon NEF: optically masked trailing columns;
 /// Olympus ORF: the bit depth of 16-bit files, and the CFA phase of files without an Exif `CFAPattern`; Pentax PEF
-/// without crop tags: dark borders; ERF, MEF and CRW without gains: white balance estimated from samples).
+/// without crop tags: dark borders; a raw with no as-shot white and no colour matrix: the white balance, estimated from
+/// the samples).
 /// Those read the samples they need and drop them; a compressed NEF reads only the rows its masked columns are
 /// judged from (issue #708).
 pub fn probe_info(bytes: &[u8]) -> Result<RawInfo> {
@@ -147,8 +148,10 @@ pub(crate) enum Mode {
 }
 
 fn decode_with(bytes: &[u8], mode: Mode) -> Result<RawImage> {
-    let format = probe(bytes).ok_or(RawError::NotRaw)?;
-    convert::decode(bytes, mode, format)
+    if probe(bytes).is_none() {
+        return Err(RawError::NotRaw);
+    }
+    convert::decode(bytes, mode)
 }
 
 /// A raw file's description without its samples (see [`probe_info`]).

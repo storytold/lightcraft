@@ -427,16 +427,9 @@ const fn required_encode_version(measured: bool) -> u64 {
 /// the clip mask (#1328).
 /// 2: downsized lossless Sony ILCE-7M4, ILCE-7RM5 and ILCE-7CM2 ARWs carry their baked-in white balance in the colour model (#4078).
 /// 3: RX1RM3 raw sources carry the baseline exposure and separate baked-in and remaining YCbCr white-balance gains.
-/// 4: revised white balance for raws missing as-shot gains (#1273); only CRW, ERF and MEF decode differently
-/// ([`source_version_for`]).
+/// 4: a raw that records no as-shot white and has no colour matrix gets an estimated white balance, in any container
+/// (#1273). Which raws those are takes their original to tell, so every raw's proxy is rebuilt once.
 pub const SOURCE_VERSION: u32 = 4;
-
-/// The oldest [`SOURCE_VERSION`] whose decode of a raw of `format` (a file extension, any case) still matches this
-/// build's: a proxy stamped below it is out of date. A bump that changes only some formats raises theirs alone, so a
-/// library of other raws is not rebuilt for it; every raw still needs version 3 (RX1RM3).
-pub fn source_version_for(format: &str) -> u32 {
-    if ["CRW", "ERF", "MEF"].iter().any(|f| format.eq_ignore_ascii_case(f)) { 4 } else { 3 }
-}
 
 /// The header field that records [`SOURCE_VERSION`].
 const SOURCE_FIELD: &str = "source_version";
@@ -1001,12 +994,7 @@ pub fn from_newer_build(path: &Path) -> bool {
 /// ([`SOURCE_VERSION`]); only a raw's proxy is out of date for it, which the caller knows. As [`is_stale`]: a proxy
 /// from a newer build, or one that is incomplete, is not.
 pub fn source_stale(path: &Path) -> bool {
-    source_stale_below(path, SOURCE_VERSION)
-}
-
-/// [`source_stale`] for a raw whose decode last changed at `needed` ([`source_version_for`]); 0 never is.
-pub fn source_stale_below(path: &Path, needed: u32) -> bool {
-    complete_header(path).is_some_and(|h| header_version(&h, SOURCE_FIELD) < u64::from(needed))
+    complete_header(path).is_some_and(|h| header_version(&h, SOURCE_FIELD) < u64::from(SOURCE_VERSION))
 }
 
 /// The marker file in a smart previews folder: the camera-look fit version and encode version its

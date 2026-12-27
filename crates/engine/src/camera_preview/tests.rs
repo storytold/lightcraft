@@ -5707,12 +5707,12 @@ fn unprofiled_partial_look_checks_the_subject_colour_after_fitting_chroma() {
     }
 }
 
-/// [`with_white_balance_colour_of`] names every field [`dng_colour`] computes from the white balance: the tags written
-/// for one raw at two white balances (another transform, look and declared white) differ only in those fields, so
-/// taking them from the second gives the second exactly. A field dng_colour came to compute from the white balance
-/// without being on the list would make the two differ after the swap.
+/// [`with_derived_colour_of`] names every field [`dng_colour`] derives from the white balance and the fit: the tags
+/// written for one raw at two white balances (another transform, look and declared white) differ only in those fields,
+/// so taking them from the second gives the second exactly. A field dng_colour came to derive without being on the list
+/// would make the two differ after the swap. Without `white` the neutral stays ours, without `fitted` the rest does.
 #[test]
-fn the_white_balance_colour_list_holds_every_field_dng_colour_derives_from_it() {
+fn the_derived_colour_list_holds_every_field_dng_colour_derives() {
     let tags = ColorData { baseline_sharpness: Some(1.5), wb_estimated: true, ..Default::default() };
     let raw = raw_of(RawFormat::Erf, "SEIKO EPSON CORP.", "R-D1", tags.clone());
     let at = |gains: [f32; 3], xy: Xy, look: &CameraLook| {
@@ -5734,8 +5734,13 @@ fn the_white_balance_colour_list_holds_every_field_dng_colour_derives_from_it() 
     assert_ne!(a.baseline_exposure, b.baseline_exposure);
     assert_ne!(a.profile.hue_sat_map, b.profile.hue_sat_map);
     assert_ne!(a.profile.tone_curve, b.profile.tone_curve);
-    assert_eq!(with_white_balance_colour_of(&a, &b), Some(b.clone()));
-    assert_eq!(with_white_balance_colour_of(&b, &a), Some(a.clone()));
+    assert_eq!(with_derived_colour_of(&a, &b, true, true), Some(b.clone()));
+    assert_eq!(with_derived_colour_of(&b, &a, true, true), Some(a.clone()));
+    assert_eq!(with_derived_colour_of(&a, &b, false, false), Some(a.clone()), "nothing derived: all ours");
+    let neutral_only = ColorData { as_shot_neutral: b.as_shot_neutral, ..a.clone() };
+    assert_eq!(with_derived_colour_of(&a, &b, true, false), Some(neutral_only), "a raw with matrices: only its white");
+    let fit_only = ColorData { as_shot_neutral: a.as_shot_neutral, ..b.clone() };
+    assert_eq!(with_derived_colour_of(&a, &b, false, true), Some(fit_only), "a recorded white stays ours");
 
     // every field not on the list stays ours: `c` with each of them given a value of its own for `k` (dng_colour fixes
     // or passes them through, so `a` and `b` agree on them). The destructuring makes a new field fail to compile here
@@ -5809,14 +5814,20 @@ fn the_white_balance_colour_list_holds_every_field_dng_colour_derives_from_it() 
     assert_ne!(kept.balanced_with, other.balanced_with);
     assert_ne!(kept.profile.look_table, other.profile.look_table);
     assert_ne!(kept.profile.gain_table_map, other.profile.gain_table_map);
-    assert_eq!(with_white_balance_colour_of(&ours, &theirs), Some(kept));
-    assert_eq!(with_white_balance_colour_of(&rest(&b, 2.0), &rest(&a, 1.0)), Some(rest(&a, 2.0)));
+    assert_eq!(with_derived_colour_of(&ours, &theirs, true, true), Some(kept));
+    assert_eq!(with_derived_colour_of(&rest(&b, 2.0), &rest(&a, 1.0), true, true), Some(rest(&a, 2.0)));
 
-    // the taken fields must be well formed as dng_colour writes them
+    // the taken fields must be well formed as dng_colour writes them; a look's table and curve may be there or not, as
+    // the fit of the version that wrote the copy found
     let refused = |what: &str, change: &dyn Fn(&mut ColorData)| {
         let mut theirs = b.clone();
         change(&mut theirs);
-        assert_eq!(with_white_balance_colour_of(&a, &theirs), None, "{what}");
+        assert_eq!(with_derived_colour_of(&a, &theirs, true, true), None, "{what}");
+    };
+    let taken = |what: &str, change: &dyn Fn(&mut ColorData)| {
+        let mut theirs = b.clone();
+        change(&mut theirs);
+        assert_eq!(with_derived_colour_of(&a, &theirs, true, true), Some(theirs), "{what}");
     };
     refused("no channel at 1", &|c| c.as_shot_neutral = Some([0.5, 0.999, 0.7]));
     refused("a channel above 1", &|c| c.as_shot_neutral = Some([0.5, 1.0, 1.2]));
@@ -5827,12 +5838,19 @@ fn the_white_balance_colour_list_holds_every_field_dng_colour_derives_from_it() 
     refused("a second colour matrix", &|c| c.color_matrix[1] = c.color_matrix[0]);
     refused("a non-finite forward matrix", &|c| c.forward_matrix[0].as_mut().unwrap().0[1][1] = f64::INFINITY);
     refused("a non-finite baseline exposure", &|c| c.baseline_exposure = f64::NAN);
-    refused("no hue/saturation table", &|c| c.profile.hue_sat_map[0] = None);
-    refused("a second hue/saturation table", &|c| c.profile.hue_sat_map[1] = c.profile.hue_sat_map[0].clone());
-    refused("a table of another size", &|c| c.profile.hue_sat_map[0].as_mut().unwrap().hue_divisions = 8);
+    refused("a table whose size disagrees with its data", &|c| c.profile.hue_sat_map[0].as_mut().unwrap().hue_divisions = 8);
     refused("a non-finite table value", &|c| c.profile.hue_sat_map[0].as_mut().unwrap().data[0][1] = f32::NAN);
-    refused("no tone curve", &|c| c.profile.tone_curve = None);
-    refused("a tone curve of another length", &|c| {
+    refused("a one-point tone curve", &|c| c.profile.tone_curve.as_mut().unwrap().points.truncate(1));
+    refused("a non-finite tone curve", &|c| c.profile.tone_curve.as_mut().unwrap().points[0][1] = f32::NAN);
+    taken("no hue/saturation table", &|c| c.profile.hue_sat_map[0] = None);
+    taken("no tone curve", &|c| c.profile.tone_curve = None);
+    taken("a tone curve of another length", &|c| {
         c.profile.tone_curve.as_mut().unwrap().points.pop();
     });
+    // without `white` the neutral is not taken, so it isn't checked either; without `fitted` neither are the rest
+    let mut theirs = b.clone();
+    theirs.as_shot_neutral = None;
+    assert!(with_derived_colour_of(&a, &theirs, false, true).is_some());
+    theirs.color_matrix = [None, None];
+    assert_eq!(with_derived_colour_of(&a, &theirs, false, false), Some(a.clone()));
 }
