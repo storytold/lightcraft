@@ -620,8 +620,8 @@ pub struct Profile {
     /// settings without it keep their JSON (and hash).
     pub camera_local_tone: bool,
     /// The imported profile `id` stands for when this library doesn't have it (an XMP sidecar's `crs:Look` that found
-    /// no profile here): its name, group, UUID and every other member the file gave it, kept with the settings so every
-    /// packet written from them names it again as it came. Private, and read only through [`Profile::unresolved`], the one place that holds the rule: it
+    /// no profile here): its name, group and UUID, kept with the settings so every packet written from them names it
+    /// again as it came. Private, and read only through [`Profile::unresolved`], the one place that holds the rule: it
     /// counts only beside the id it gives ([`ProfileReference::id`]). Another profile chosen since (any write to `id`)
     /// leaves it standing for nothing: it is then not compared, not serialized (so not hashed, saved, carried or
     /// written to a file) and not read.
@@ -675,9 +675,9 @@ impl Serialize for Profile {
     }
 }
 
-/// An imported profile named by name, group and UUID ([`Profile::unresolved`]), as a sidecar's `crs:Look` names it,
-/// with the other members of that `crs:Look`. Read from JSON (develop settings, `develop.merge`, presets), each control
-/// character in the name, group and UUID is a space and an empty group or UUID is none ([`ProfileReference::plain`]).
+/// An imported profile named by name, group and UUID ([`Profile::unresolved`]), as a sidecar's `crs:Look` names it.
+/// Read from JSON (develop settings, `develop.merge`, presets), each control character in it is a space and an empty
+/// group or UUID is none ([`ProfileReference::plain`]).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(from = "ProfileReferenceJson")]
 pub struct ProfileReference {
@@ -686,11 +686,6 @@ pub struct ProfileReference {
     pub group: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uuid: Option<String>,
-    /// Every other member of the `crs:Look` the reference was read from (the profile's parameters, its copyright, what
-    /// it supports), each one XML element as the engine writes it back (issue #5771): the engine reads them and is the
-    /// one to check them when it writes them. The profile's, never the photo's.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub members: Vec<String>,
 }
 
 /// [`ProfileReference`] as JSON states it, before [`ProfileReference::plain`].
@@ -700,13 +695,12 @@ struct ProfileReferenceJson {
     name: String,
     group: Option<String>,
     uuid: Option<String>,
-    members: Vec<String>,
 }
 
 impl From<ProfileReferenceJson> for ProfileReference {
     fn from(r: ProfileReferenceJson) -> Self {
         let plain = |s: Option<String>| s.map(|s| ProfileReference::plain(&s)).filter(|s| !s.is_empty());
-        ProfileReference { name: ProfileReference::plain(&r.name), group: plain(r.group), uuid: plain(r.uuid), members: r.members }
+        ProfileReference { name: ProfileReference::plain(&r.name), group: plain(r.group), uuid: plain(r.uuid) }
     }
 }
 

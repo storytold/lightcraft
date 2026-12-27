@@ -1235,12 +1235,7 @@ fn older_catalogs_already_carrying_mask_effects_require_an_upgrade() {
 /// Develop settings naming an imported profile this library doesn't have by its reference (format 36, #5771).
 fn profile_reference_settings() -> Arc<DevelopSettings> {
     let mut s = DevelopSettings::default();
-    s.profile.set_unresolved(lightcraft_develop::ProfileReference {
-        name: "Their Profile".into(),
-        group: None,
-        uuid: Some("feed".into()),
-        members: Vec::new(),
-    });
+    s.profile.set_unresolved(lightcraft_develop::ProfileReference { name: "Their Profile".into(), group: None, uuid: Some("feed".into()) });
     Arc::new(s)
 }
 
