@@ -2067,3 +2067,181 @@ fn a_refused_copy_batch_leaves_no_copies_behind() {
     assert_eq!((len(&r, "imported"), len(&r, "restored")), (1, 1), "{r}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// A Trash that is a folder, or with `erase` a disk without one whose files are erased (as approved), that races a
+/// Move's worker for `a.png`: right before it takes that file it starts the worker (`moves`) and lets the file go only
+/// once the worker has compared the original and either waits for it (a change under way reserved its name) or is
+/// right before its unlink, which it reaches again only after the file went. Other files go at once.
+struct RacingBin {
+    dir: PathBuf,
+    erase: bool,
+    moves: std::sync::Mutex<Option<crate::import::MoveFiles>>,
+    worker: std::sync::Mutex<Option<std::thread::JoinHandle<crate::import::MovesDone>>>,
+    /// Where the worker was when the file went.
+    seen: std::sync::Mutex<Option<crate::import::MoveStage>>,
+    /// The files offered to it.
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl RacingBin {
+    fn new(base: &Path, erase: bool, moves: Option<crate::import::MoveFiles>) -> std::sync::Arc<Self> {
+        std::fs::create_dir_all(base.join("bin")).unwrap();
+        std::sync::Arc::new(RacingBin {
+            dir: base.join("bin"),
+            erase,
+            moves: std::sync::Mutex::new(moves),
+            worker: std::sync::Mutex::new(None),
+            seen: std::sync::Mutex::new(None),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    /// Start the worker if `path` is `a.png` and wait until it is there; dropping the answer lets it go on.
+    fn race(&self, path: &Path) -> Option<std::sync::mpsc::Sender<()>> {
+        if path.file_name().is_none_or(|n| n != "a.png") {
+            return None;
+        }
+        let mut moves = self.moves.lock().unwrap().take()?;
+        let (arrived, at) = std::sync::mpsc::channel();
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(Some((arrived, gate)));
+        moves.hook(move |stage, p| {
+            if p.file_name().is_some_and(|n| n == "a.png")
+                && let Some((arrived, gate)) = held.lock().unwrap().take()
+            {
+                let _ = arrived.send(stage);
+                let _ = gate.recv_timeout(std::time::Duration::from_secs(60));
+            }
+        });
+        *self.worker.lock().unwrap() = Some(std::thread::spawn(move || moves.run(&|| false)));
+        let stage = at.recv_timeout(std::time::Duration::from_secs(60)).expect("the worker compared a.png");
+        *self.seen.lock().unwrap() = Some(stage);
+        Some(go)
+    }
+
+    fn worker(&self) -> (usize, Vec<String>) {
+        let worker = self.worker.lock().unwrap().take().expect("the worker was started");
+        outcome(worker.join().unwrap())
+    }
+}
+
+impl crate::trash::Bin for RacingBin {
+    fn trash(&self, path: &Path) -> Result<Option<PathBuf>, crate::trash::BinError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.erase {
+            return Err(crate::trash::BinError::NoTrash);
+        }
+        let _go = self.race(path);
+        let to = self.dir.join(path.file_name().unwrap());
+        std::fs::rename(path, &to).map_err(|e| crate::trash::BinError::Failed(e.to_string()))?;
+        Ok(Some(to))
+    }
+
+    fn erase(&self, path: &Path) -> std::io::Result<()> {
+        let _go = self.race(path);
+        std::fs::remove_file(path)
+    }
+
+    fn trash_here(&self, _folder: &Path) -> crate::trash::TrashHere {
+        if self.erase { crate::trash::TrashHere::No } else { crate::trash::TrashHere::Unknown }
+    }
+}
+
+/// Move Files to Trash of `ids` as the command does, erasing files on a disk without a Trash.
+fn trash_photos(s: &mut Session, ids: &[u64]) -> crate::Result<Value> {
+    s.selection.ids = ids.iter().map(|i| lightcraft_catalog::PhotoId(*i)).collect();
+    s.selection.active = s.selection.ids.first().copied();
+    s.execute("photo.trashFiles", &json!({"ids": ids, "noTrash": "delete"}))
+}
+
+/// While the worker removes the original `card/a.png` (held right before its unlink), Move Files to Trash of its
+/// photo, whose file is that original's copy, is refused ("try again") with no file offered to the Trash or erased and
+/// nothing catalogued; an unrelated photo goes to the Trash at once. Once the original is removed, the photo's copy
+/// can go. Issue #5353 (review: the Trash worker took its file before the catalog heard of it).
+#[test]
+fn trash_of_a_photo_whose_original_is_being_removed_is_refused_and_another_goes() {
+    for erase in [false, true] {
+        let (base, mut s, mut cleanup) = committed_move(if erase { "erase-at-unlink" } else { "trash-at-unlink" }, false);
+        let a = photo_id(&s, "a.png");
+        let other = another_photo(&mut s, &base);
+        let bin = RacingBin::new(&base, erase, None);
+        s.trash = bin.clone();
+        let (go, worker) = worker_at_unlink(&mut cleanup, "a.png");
+        let commits = s.commits();
+        let e = trash_photos(&mut s, &[a]).expect_err("its original is being removed").to_string();
+        assert!(e.contains("Try again"), "{e}");
+        assert_eq!(bin.calls.load(std::sync::atomic::Ordering::SeqCst), 0, "no file was offered to the Trash");
+        assert_eq!(files_under(&base.join("out")), ["a.png", "b.png"], "erase {erase}");
+        assert_eq!(s.commits(), commits, "nothing was catalogued");
+        let r = trash_photos(&mut s, &[other]).expect("an unrelated photo goes at once");
+        assert_eq!(r["removed"], 1, "{r}");
+        assert!(files_under(&base.join("lib")).is_empty(), "its file went: erase {erase}");
+        drop(go);
+        let (moved, kept) = outcome(worker.join().unwrap());
+        assert_eq!((moved, kept.len()), (2, 0), "{kept:?}");
+        let r = trash_photos(&mut s, &[a]).expect("once the original is removed");
+        assert_eq!(r["removed"], 1, "{r}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+/// The reverse: Move Files to Trash of a just moved photo is under way (it reserved the names before touching a file)
+/// when the worker compares that photo's original. The worker passes over it, removes the other original, and comes
+/// back only once the Trash is committed, then sees the photo left and keeps its original: never are both the copy
+/// (in the Trash, or erased) and the original gone. Issue #5353.
+#[test]
+fn a_trash_under_way_when_the_worker_reaches_its_original_is_waited_for() {
+    for erase in [false, true] {
+        let (base, mut s, mut cleanup) = committed_move(if erase { "erase-under-way" } else { "trash-under-way" }, false);
+        let a = photo_id(&s, "a.png");
+        let bin = RacingBin::new(&base, erase, cleanup.take_moves());
+        s.trash = bin.clone();
+        let r = trash_photos(&mut s, &[a]).expect("the Trash goes through");
+        assert_eq!(r["removed"], 1, "{r}");
+        let (moved, kept) = bin.worker();
+        assert_eq!(files_under(&base.join("card")), ["a.png"], "the original stays: erase {erase}, {kept:?}");
+        assert_eq!(*bin.seen.lock().unwrap(), Some(crate::import::MoveStage::Waiting), "the worker waited for the Trash");
+        assert_eq!((moved, kept.len()), (1, 1), "erase {erase}: {kept:?}");
+        assert!(kept[0].contains("removed"), "{kept:?}");
+        assert_eq!(files_under(&base.join("out")), ["b.png"]);
+        assert_eq!(files_under(&base.join("bin")), if erase { vec![] } else { vec!["a.png".to_string()] });
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+/// [`files_that_change_after_the_comparison_keep_the_original`] for copies placed as hard links (the same file under
+/// two names): a copy removed while the worker waits takes one of the two names, and the original, compared with it,
+/// stays. Issue #5353 (review: cover both link and copy).
+#[cfg(unix)]
+#[test]
+fn a_linked_copy_removed_after_the_comparison_keeps_the_original() {
+    use crate::import::{ImportJob, ImportMode, ImportOptions, Organize};
+    use std::os::unix::fs::MetadataExt;
+    let base = temp_dir("recheck-link");
+    let card = base.join("card");
+    write_png(&card.join("a.png"), 21);
+    write_png(&card.join("b.png"), 22);
+    let mut s = session();
+    let opts = ImportOptions {
+        mode: ImportMode::Move,
+        destination: Some(base.join("out").to_string_lossy().to_string()),
+        organize: Organize::Flat,
+        ..Default::default()
+    };
+    let mut job = ImportJob::new(&mut s, opts).unwrap();
+    let prepared = job.prepare(&[card.to_string_lossy().to_string()], &std::sync::atomic::AtomicBool::new(false));
+    let mut cleanup = crate::import::ImportCleanup::default();
+    let r = crate::import::commit_batch(&mut s, &job.opts, job.now(), prepared, &mut cleanup).unwrap();
+    assert_eq!(r.imported.len(), 2);
+    let out = base.join("out");
+    let ino = |p: PathBuf| std::fs::metadata(p).unwrap().ino();
+    assert_eq!(ino(out.join("a.png")), ino(card.join("a.png")), "placed as a link");
+    let (moved, kept) = run_moves_with_claim_held(&s, &mut cleanup, || {
+        std::fs::remove_file(out.join("a.png")).unwrap();
+        std::fs::remove_file(out.join("b.png")).unwrap();
+    });
+    assert_eq!((moved, kept.len()), (0, 2), "{kept:?}");
+    assert!(kept.iter().any(|k| k.contains("after it was compared")), "{kept:?}");
+    assert_eq!(files_under(&card), ["a.png", "b.png"]);
+    let _ = std::fs::remove_dir_all(&base);
+}

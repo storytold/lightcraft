@@ -1596,8 +1596,8 @@ impl Session {
     }
 
     /// [`Session::reserve_move_names`] for a change to the files of `ids` not built yet (Convert to DNG writes the new
-    /// files first): the names of their files now and of their waiting originals. The files the change then writes are
-    /// new, no one's original ([`import::MoveWaiting::placing`]).
+    /// files first; Move Files to Trash moves or erases them first): the names of their files now and of their waiting
+    /// originals. The files the change then writes are new, no one's original ([`import::MoveWaiting::placing`]).
     pub(crate) fn reserve_move_photos(&self, ids: &[PhotoId]) -> Result<Option<MoveReservation>> {
         let ops = ids.iter().map(|&id| Op::SetLocal { id, local: false }).collect();
         self.reserve_move_names(&Op::Batch { ops })
