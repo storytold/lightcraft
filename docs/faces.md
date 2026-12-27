@@ -328,7 +328,7 @@ by its own box.
 ### A person's page
 
 In **People**, a click on a person opens their page: **only cropped faces**, never whole photos. First the faces named
-with their name (a double click opens that photo, among their photos), then **More**: the unnamed faces that look like
+with their name (a double click, Space or Return opens that photo, among their photos), then **More**: the unnamed faces that look like
 them, most alike first. These work as the photo grids and the unnamed faces do: a click selects a suggestion and
 Shift-click a range, and a double click opens its photo in the loupe, among the photos of its own folder (Escape comes
 back here), and leaves the selection as it was. A suggestion under the pointer shows its two controls, styled alike: a

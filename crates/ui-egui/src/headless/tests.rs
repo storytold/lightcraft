@@ -1230,6 +1230,99 @@ fn select_all_above_works_on_a_page_opened_in_other_capitals() {
     assert_eq!([name(1), name(2), name(3)], [Some("Jane Doe".into()), Some("Jane Doe".into()), None]);
 }
 
+/// A photo opened from a page that was opened in other capitals than the catalog's comes back to that page, with what was
+/// selected on it.
+#[test]
+fn escape_keeps_the_selection_of_a_page_opened_in_other_capitals() {
+    let (mut h, ids, _) = suggestions_page(&[0.9, 0.8, 0.7]);
+    let t = Duration::from_secs(10);
+    let page = h.app.caches.person_page.as_ref().expect("the page is shown").4.clone();
+    h.request("engine.execute", json!({"command": "view.person", "params": {"name": "jane doe"}}), t);
+    let show = |h: &mut Headless| {
+        for _ in 0..3 {
+            let name = h.app.ui.person_page.clone().expect("a person's page");
+            h.app.caches.person_page = Some((name, h.app.session.catalog.revision, h.app.caches.faces_indexed, 0.0, page.clone()));
+            h.step();
+        }
+    };
+    show(&mut h);
+    let tile = |i: usize| format!("more-face:{}:0", ids[i].0);
+    h.request("ui.clickWidget", json!({"id": tile(1)}), t);
+    show(&mut h);
+    // a pause, so the next click is not the second of a double click
+    for _ in 0..30 {
+        h.step();
+    }
+    show(&mut h);
+    h.request("ui.clickWidget", json!({"id": tile(2), "count": 2}), t);
+    h.step();
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::Detail, "the double click opened the photo");
+    h.request("ui.key", json!({"key": "escape"}), t);
+    show(&mut h);
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::People);
+    assert_eq!(h.app.ui.more_selected.1, [(ids[1].0, 0)].into(), "the face selected before is still selected");
+}
+
+/// A click selects nothing on a face that has a name already, so a screen reader's click opens its photo.
+#[test]
+fn a_screen_readers_click_opens_a_confirmed_face() {
+    let (mut h, ids, _) = suggestions_page(&[0.9]);
+    h.view.ctx.enable_accesskit();
+    h.step();
+    h.step();
+    h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Click,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: egui::Id::unique(("person-face", ids[0].0, 0_usize)).accesskit_id(),
+        data: None,
+    }));
+    h.step();
+    h.step();
+    assert_eq!((h.app.ui.view, h.app.session.active()), (crate::state::ViewMode::Detail, Some(ids[0])));
+}
+
+/// A double click on the only selected face, while names that match the one typed are offered above the faces: its first
+/// click ends that row, and the face must still be there for the second.
+#[test]
+fn offered_names_going_away_do_not_move_a_face_under_a_double_click() {
+    use lightcraft_catalog::Op;
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let ids: Vec<_> = h.app.session.catalog.photos().map(|p| p.id).take(2).collect();
+    for (id, name) in ids.iter().zip([None, Some("Jane Roe")]) {
+        let mut meta = h.app.session.catalog.photo(*id).unwrap().meta.clone();
+        meta.regions = vec![lightcraft_meta::Region {
+            rect: lightcraft_geom::Rect { x0: 0.3, y0: 0.2, x1: 0.5, y1: 0.55 },
+            kind: lightcraft_meta::RegionKind::Face,
+            name: name.map(str::to_string),
+            description: None,
+        }];
+        h.app.session.commit("setup", Op::SetMeta { id: *id, meta: Box::new(meta) }).unwrap();
+    }
+    h.request("engine.execute", json!({"command": "view.people"}), t);
+    h.settle(SETTLE);
+    let tile = format!("unnamed-face:{}:0", ids[0].0);
+    let top = |h: &Headless| h.app.widgets.iter().rev().find(|(w, _)| *w == tile).map(|(_, r)| r.top()).expect("the face is shown");
+    let without = top(&h);
+    h.request("ui.clickWidget", json!({"id": tile}), t);
+    for _ in 0..90 {
+        h.step();
+    }
+    h.app.ui.unnamed_name = "jane".into();
+    h.step();
+    h.step();
+    let with = top(&h);
+    assert!(with > without, "the names take a row of their own");
+    h.request("ui.clickWidget", json!({"id": tile}), t);
+    h.step();
+    assert!(h.app.ui.unnamed_selected.is_empty(), "the first click unselects it");
+    assert_eq!(top(&h), with, "and it stays under the pointer");
+    for _ in 0..90 {
+        h.step();
+    }
+    assert_eq!(top(&h), without, "the row's space goes once no second click can come");
+}
+
 /// On a person page a click selects a suggestion and Shift-click a range, without naming anyone or opening a photo; the
 /// bar's Confirm names the selected faces (only them) in one undo step and Hide hides them; a double click opens the photo.
 #[test]

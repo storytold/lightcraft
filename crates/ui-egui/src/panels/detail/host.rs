@@ -133,7 +133,7 @@ impl HostOutput {
         self.clicked() && self.clicks >= 2
     }
 
-    /// Activated this pass from the keyboard.
+    /// Activated this pass from the keyboard, or by a screen reader's click.
     pub fn by_key(&self) -> bool {
         self.by_key
     }

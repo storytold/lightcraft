@@ -525,7 +525,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
                     let _ = app.run("view.detail", json!({}));
                 }
                 // Escape comes back to this page; the People button to everyone, with this person next to its title
-                app.ui.person_from = Some((Some(shown_name.clone()), f.photo));
+                // (under the name it was opened with, which the selection is kept under too)
+                app.ui.person_from = Some((Some(name.to_string()), f.photo));
                 app.ui.last_person = Some(shown_name.clone());
                 app.ui.person_page = None;
             }
@@ -583,7 +584,11 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
     // selection's check, as on the unnamed faces
     let above_rect = Rect::from_min_size(pos2(r.right() - 24.0, r.top() + 4.0), vec2(20.0, 20.0));
     let above_resp = more.then(|| {
-        let (label, tip) = if all_selected {
+        let (label, tip) = if above_count == 1 {
+            // the first one: ✓✓ covers that face only
+            let label = crate::i18n::tr(if all_selected { "Unselect this face" } else { "Select this face" });
+            (label.to_string(), format!("{label}. {}", crate::i18n::tr("Press A.")))
+        } else if all_selected {
             (
                 crate::i18n::tr_format!("Unselect this and all before it ({count} faces)", count = above_count),
                 crate::i18n::tr_format!("Unselect this and all before it: {count} faces. Press A.", count = above_count),
@@ -656,8 +661,9 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
         } else {
             Hit::Nothing
         }
-    } else if resp.double_clicked() || returned {
-        Hit::Open { double: !returned }
+    } else if resp.double_clicked() || returned || (resp.clicked() && resp.by_key()) {
+        // there is nothing to select here, so Space and a screen reader's click open it too
+        Hit::Open { double: false }
     } else {
         Hit::Nothing
     }

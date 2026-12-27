@@ -129,6 +129,17 @@ pub fn naming_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, any: bool) {
         app.ui.unnamed_name.clear();
         if any {
             ui.horizontal(|ui| ui.set_height(super::person::bar_height(ui)));
+            // a click that unselects the last face ends the row of names too: its space stays while that click may be
+            // the first of a double click
+            if let Some((height, shown)) = app.ui.unnamed_names_row {
+                let left = shown + craft::behavior::press::MULTI_CLICK_TIME - ui.input(|i| i.time);
+                if left > 0.0 {
+                    ui.horizontal(|ui| ui.set_height(height));
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left));
+                } else {
+                    app.ui.unnamed_names_row = None;
+                }
+            }
         }
         return;
     }
@@ -183,11 +194,12 @@ pub fn naming_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, any: bool) {
     });
     // the people already named, matching what is typed (a click names the faces)
     let typed = app.ui.unnamed_name.trim().to_lowercase();
+    app.ui.unnamed_names_row = None;
     if !typed.is_empty() {
         let people = app.caches.person_names(&app.session.catalog);
         let matching: Vec<&String> = people.iter().filter(|p| p.to_lowercase().starts_with(&typed) && p.to_lowercase() != typed).take(6).collect();
         if !matching.is_empty() {
-            ui.horizontal(|ui| {
+            let row = ui.horizontal(|ui| {
                 ui.add_space(super::people::PAD - 4.0);
                 for p in matching {
                     let b = Button::new(p.clone()).id_salt(("unnamed-pick", p)).variant(craft::theme::Variant::GHOST).show(ui);
@@ -199,6 +211,7 @@ pub fn naming_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, any: bool) {
                     }
                 }
             });
+            app.ui.unnamed_names_row = Some((row.response.rect.height(), ui.input(|i| i.time)));
         }
     }
     if let Some(who) = submit {
@@ -319,8 +332,7 @@ pub fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed, i: usize
         name(app, &[key], who);
         return;
     }
-    // a double click (or Return) opens the photo, among the photos of its own folder, as in the grid; its second click
-    // must not undo the first one's selection
+    // a double click (or Return) opens the photo, among the photos of its own folder, as in the grid
     let returned = host.returned();
     if host.double_clicked() || returned {
         // looking at a face doesn't change what is selected: undo what the double click's first click did

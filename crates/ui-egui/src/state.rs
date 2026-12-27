@@ -211,6 +211,9 @@ pub struct UiState {
     /// The unnamed face last clicked and what that click changed, as `more_before_click`.
     #[serde(skip)]
     pub unnamed_before_click: Option<UnnamedBeforeClick>,
+    /// The row of names offered above the unnamed faces: its height and when it was last shown (egui's time).
+    #[serde(skip)]
+    pub unnamed_names_row: Option<(f32, f64)>,
     /// The suggested ("More") faces selected on a person's page, to Confirm or Hide together: whose page, which faces
     /// (photo, region) and the one last clicked, for Shift-click ranges.
     #[serde(skip)]
@@ -649,6 +652,7 @@ impl Default for UiState {
             unnamed_anchor: None,
             unnamed_focus: false,
             unnamed_before_click: None,
+            unnamed_names_row: None,
             more_selected: Default::default(),
             more_anchor: None,
             more_before_click: None,
