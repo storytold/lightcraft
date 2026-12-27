@@ -695,15 +695,17 @@ fn first_window(screen: [f32; 2], zoom: f32) -> [f32; 2] {
 }
 
 /// The window a first launch ends with on `screen` at interface `zoom` when the system shows it at `given` (system
-/// points), and the minimum it is left with (system points, `None` when not changed). Its first pass, before eframe
-/// shows the window, sees it at the clamped default; the passes after see what the system gave it.
+/// points), and the minimum it is left with (system points, `None` when not changed). eframe's first pass, before the
+/// first paint and the show, sees it at the clamped default; the pass after the show (a slow first paint: 0.3 s later)
+/// already sees what the system gave it, and decides nothing; the first pass a settle time after that decides.
 fn first_window_given(screen: [f32; 2], given: [f32; 2], zoom: f32) -> ([f32; 2], Option<[f32; 2]>) {
     let built = [DEFAULT_SIZE[0].min(screen[0]), DEFAULT_SIZE[1].min(screen[1])];
     let mut s = StartPlace::new(false).remembered(None);
     let first = Seen { size: Some(built), screen: Some(screen), ..Default::default() };
     assert!(s.step(&first, 0.0, zoom).is_empty() && !s.done(), "decided before it showed: {screen:?} at {zoom}");
     let seen = Seen { size: Some(given), screen: Some(screen), ..Default::default() };
-    let told = s.step(&seen, PLACE_AFTER_SECONDS, zoom);
+    assert!(s.step(&seen, 0.3, zoom).is_empty() && !s.done(), "decided as it showed: {screen:?} at {zoom}");
+    let told = s.step(&seen, 0.3 + PLACE_AFTER_SECONDS, zoom);
     assert!(s.done(), "{screen:?} at {zoom}");
     // (asked in the interface's points, `zoom` times smaller than the system's)
     let min = told.iter().find_map(|c| if let egui::ViewportCommand::MinInnerSize(v) = c { Some([v.x * zoom, v.y * zoom]) } else { None });
@@ -716,51 +718,63 @@ fn first_window_given(screen: [f32; 2], given: [f32; 2], zoom: f32) -> ([f32; 2]
     }
 }
 
-/// A first window the system already made smaller than the room the app works out (a work area above a dock, a
-/// window manager's tile) is never grown on either side, also where the system made a side smaller than the app's
-/// minimum, and a command is sent only when a side shrinks (review of #6963). The room is an estimate; the size the
-/// system gave is a measurement.
+/// A first window the system showed at a size other than the one it was built at (a work area above a dock or below
+/// panels, a window manager's tile, a size the person dragged) is the system's answer: nothing is sent, whether that
+/// size is smaller or larger than the room the app works out, and whatever side the minimum is on. The room is an
+/// estimate, used only where the system has said nothing (review of #6963).
 #[test]
-fn a_first_window_the_system_made_smaller_is_never_grown() {
+fn a_first_window_the_system_sized_is_left_as_it_is() {
     // (screen, the size the system shows it at), system points
     let cases = [
         ([1440.0_f32, 900.0_f32], [1440.0_f32, 777.0_f32]),
+        ([1440.0, 900.0], [1400.0, 780.0]),
         ([1470.0, 956.0], [1470.0, 819.0]),
         ([1680.0, 1050.0], [1600.0, 913.0]),
-        ([1680.0, 1050.0], [1680.0, 913.0]),
+        ([1680.0, 1050.0], [1680.0, 1010.0]),
         ([1920.0, 1080.0], [960.0, 1040.0]),
         ([1920.0, 1080.0], [960.0, 1000.0]),
         ([1920.0, 1080.0], [700.0, 1040.0]),
         ([1920.0, 1080.0], [700.0, 500.0]),
+        ([1366.0, 768.0], [1366.0, 712.0]),
         ([1366.0, 768.0], [800.0, 728.0]),
         ([1920.0, 1080.0], [1600.0, 400.0]),
+        // (wider than built, by the system or a drag, at the built height)
+        ([2048.0, 1000.0], [1700.0, 1000.0]),
     ];
     for zoom in [1.0_f32, 1.5] {
-        let min = [MIN_SIZE[0] * zoom, MIN_SIZE[1] * zoom];
         for (screen, given) in cases {
             let (fit, lowered) = first_window_given(screen, given, zoom);
-            let at = format!("{given:?} on {screen:?} at {zoom} -> {fit:?}, minimum {lowered:?}");
-            for i in 0..2 {
-                assert!(fit[i] <= given[i] + 0.01, "grown: {at}");
-                // still within the room the app works out where it can be
-                assert!(fit[i] <= (screen[i] - FIRST_WINDOW_KEPT[i]).max(min[i]).min(screen[i]) + 0.01, "{at}");
-                // the minimum is lowered only on a side it exceeds, and only to the size the window is asked to be
-                if let Some(lowered) = lowered {
-                    assert!((lowered[i] - min[i].min(fit[i])).abs() < 0.01, "{at}");
-                }
-            }
-            // a command only when a side shrinks
-            let shrinks = (0..2).any(|i| fit[i] < given[i] - SAME_WITHIN);
-            assert!(shrinks || (fit == given && lowered.is_none()), "{at}");
+            assert!(fit == given && lowered.is_none(), "{given:?} on {screen:?} at {zoom} -> {fit:?}, minimum {lowered:?}");
         }
     }
-    // the given size is what counts, not what the first pass saw before the window showed: shown within the room, it
-    // is left alone, though the default clamped to this screen would not fit
-    let (fit, lowered) = first_window_given([1440.0, 900.0], [1400.0, 780.0], 1.0);
-    assert!(fit == [1400.0, 780.0] && lowered.is_none(), "{fit:?}");
-    // and shown at the clamped default it is fitted, as in the table of screens
-    let (fit, _) = first_window_given([1440.0, 900.0], [1440.0, 900.0], 1.0);
-    assert!(fit[0] < 1440.0 && fit[1] < 900.0 - 32.0, "{fit:?}");
+    // a size the system gave before eframe's first pass (a compositor's first configure: a tile) is never grown to the
+    // room, though the window keeps it from the first pass on
+    let tile = Seen { size: Some([960.0, 1040.0]), screen: Some([1920.0, 1080.0]), ..Default::default() };
+    let mut s = StartPlace::new(false).remembered(None);
+    for now in [0.0, 0.3, 0.3 + PLACE_AFTER_SECONDS] {
+        assert!(s.step(&tile, now, 1.0).is_empty(), "at {now}");
+    }
+    assert!(s.done());
+}
+
+/// The wait for the system's answer runs from the show, not from eframe's first pass: a first paint of 0.3 s, then a
+/// pass that still sees the built size decides nothing, and the next pass decides by the size it sees then, the
+/// system's (here 1366 × 712 below the panels of a 1366 × 768 screen) or, still the built size, the fit (review of
+/// #6963).
+#[test]
+fn a_first_window_is_decided_a_while_after_it_shows() {
+    use egui::ViewportCommand as C;
+    let screen = [1366.0, 768.0];
+    let built = Seen { size: Some(screen), screen: Some(screen), ..Default::default() };
+    for (then, told) in [([1366.0, 712.0], vec![]), (screen, vec![C::InnerSize(egui::vec2(1350.0, 688.0))])] {
+        let mut s = StartPlace::new(false).remembered(None);
+        assert!(s.step(&built, 0.0, 1.0).is_empty() && !s.done());
+        assert!(s.step(&built, 0.3, 1.0).is_empty() && !s.done(), "decided at the show");
+        assert!(s.step(&built, 0.38, 1.0).is_empty() && !s.done(), "decided before the wait");
+        let seen = Seen { size: Some(then), ..built };
+        assert_eq!(s.step(&seen, 0.4, 1.0), told, "{then:?}");
+        assert!(s.done());
+    }
 }
 
 /// A first launch opens a window whose frame, with the desktop's bars, fits its screen, on every common screen and
@@ -831,7 +845,8 @@ fn a_first_window_and_its_frame_fit_beside_the_desktop_bars() {
             let seen = Seen { size: Some(DEFAULT_SIZE), screen: Some(screen), ..Default::default() };
             let mut s = StartPlace::new(false).remembered(None);
             assert!(s.step(&seen, 0.0, zoom).is_empty() && !s.done(), "{screen:?} at {zoom}");
-            assert!(s.step(&seen, PLACE_AFTER_SECONDS, zoom).is_empty() && s.done(), "{screen:?} at {zoom}");
+            assert!(s.step(&seen, 0.1, zoom).is_empty() && !s.done(), "{screen:?} at {zoom}");
+            assert!(s.step(&seen, 0.1 + PLACE_AFTER_SECONDS, zoom).is_empty() && s.done(), "{screen:?} at {zoom}");
         }
     }
     // a screen just taller than the default (1280 × 1024, 1680 × 1050) still leaves room for the bars down
@@ -843,7 +858,13 @@ fn a_first_window_and_its_frame_fit_beside_the_desktop_bars() {
     let maximized = Seen { zoomed: true, size: Some([1366.0, 728.0]), screen: Some([1366.0, 768.0]), ..Default::default() };
     let mut s = StartPlace::new(false).remembered(None);
     assert!(s.step(&maximized, 0.0, 1.0).is_empty());
-    assert!(s.step(&maximized, PLACE_AFTER_SECONDS, 1.0).is_empty() && s.done());
+    assert!(s.step(&maximized, 0.1, 1.0).is_empty());
+    assert!(s.step(&maximized, 0.1 + PLACE_AFTER_SECONDS, 1.0).is_empty() && s.done());
+    // and one the desktop maximizes as it shows it, after a first pass at the built size
+    let mut s = StartPlace::new(false).remembered(None);
+    assert!(s.step(&Seen { zoomed: false, size: Some([1366.0, 768.0]), ..maximized }, 0.0, 1.0).is_empty());
+    assert!(s.step(&maximized, 0.1, 1.0).is_empty());
+    assert!(s.step(&maximized, 0.1 + PLACE_AFTER_SECONDS, 1.0).is_empty() && s.done());
 }
 
 /// A size the person chose keeps its own rule on the same screens: it is fitted only when larger than the screen,

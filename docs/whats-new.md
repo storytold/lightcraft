@@ -7,12 +7,13 @@
   and its frame: down, the window leaves 80 points for its title bar and the taskbar, top bar or menu bar; across,
   16 points for its frame. So a 1920 × 1080 screen keeps 1600 × 1000, while a 1366 × 768 laptop opens at
   1350 × 688, a 1280 × 1024 monitor at 1264 × 944 and a 2048 × 1000 display at 1600 × 920. The window goes below
-  its smallest size (900 × 560 points at the interface's normal size) only on a screen smaller than that, and it
-  is only ever made smaller: a window the system has already kept clear of a dock or fitted into a tile stays as
-  the system made it, or smaller. It reopens at the size it opened at next time, unless the screen is smaller than
-  the smallest size of a zoomed interface: then later launches fit it again (#2472). Bars and frames are not measured: a taller taskbar
-  the system doesn't keep the window clear of can still cover the bottom of the window, and on a very small screen
-  or at a large display scale the smallest size can be taller than the room left.
+  its smallest size (900 × 560 points at the interface's normal size) only on a screen smaller than that. This
+  estimate is used only where the system has said nothing: a moment after the window shows, a window the system
+  has already sized (kept clear of a dock or panels, put in a tile, maximized) is left as the system made it. It
+  reopens at the size it opened at next time, unless the screen is smaller than the smallest size of a zoomed
+  interface: then later launches fit it again (#2472). Bars and frames are not measured: a taller taskbar the
+  system doesn't keep the window clear of can still cover the bottom of the window, and on a very small screen or
+  at a large display scale the smallest size can be taller than the room left.
 
 ### Preview Color Grading Blending at full saturation
 - Hold Alt (Option on macOS) while dragging **Blending** to see how the tonal ranges mix. The preview shows wheels

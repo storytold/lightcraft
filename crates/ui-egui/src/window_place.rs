@@ -318,9 +318,8 @@ impl WindowWatch {
     }
 }
 
-/// How long after the window is first seen it is maximized (Windows) or a first window fitted: a frame or two, so that
-/// it is on its screen and shown. eframe shows the window only after its first pass, so the size that pass sees is the
-/// one it was built at, not what the system made of it (a window kept within the work area, a tile).
+/// How long after the window is first seen it is maximized (Windows), and how long a first window waits after it is
+/// shown before it is fitted: a frame or two, so that it is on its screen and the system has had its say.
 const PLACE_AFTER_SECONDS: f64 = 0.1;
 /// How long after asking the window is checked: the system animates a maximize.
 const MAXIMIZE_CHECK_SECONDS: f64 = 0.6;
@@ -350,6 +349,14 @@ fn min_within(room: [f32; 2], zoom: f32) -> Vec<egui::ViewportCommand> {
     Vec::new()
 }
 
+/// The commands that resize the window to `fit` (system points) at interface `zoom`: a minimum larger than it (a small
+/// screen, a zoomed interface) is lowered to it first.
+fn fitted(fit: [f32; 2], zoom: f32) -> Vec<egui::ViewportCommand> {
+    let mut told = min_within(fit, zoom);
+    told.push(egui::ViewportCommand::InnerSize(egui::vec2(fit[0] / zoom, fit[1] / zoom)));
+    told
+}
+
 /// What a first window leaves of its screen on each side, in system points, beyond its inner size: across, the
 /// window's frame; down, its title bar and the desktop's bars (a taskbar of 40 to 48 points on Windows, a top bar and
 /// panel on Linux desktops, the menu bar on macOS) — about what a 1920 × 1080 screen leaves around the 1000-point
@@ -376,6 +383,8 @@ pub struct StartPlace {
     retried: bool,
     /// When the window first showed, and when it was first looked at.
     shown: Option<f64>,
+    /// A first launch: the size eframe's first pass saw, the one the window was built at (system points).
+    built: Option<[f32; 2]>,
     first_step: Option<f64>,
     done: bool,
     /// The size it was remembered at (system points), before the system or eframe fitted it to its screen.
@@ -392,6 +401,7 @@ impl StartPlace {
             asked: None,
             retried: false,
             shown: None,
+            built: None,
             first_step: None,
             done: false,
             remembered: None,
@@ -401,10 +411,8 @@ impl StartPlace {
 
     /// The size the window was remembered at and built with (`size`, system points; `None` when nothing was
     /// remembered and it was built at [`DEFAULT_SIZE`]). A remembered size larger than its screen is fitted to it,
-    /// even when eframe clamped the window to the whole screen before it was first seen. On a first launch each side
-    /// is the smallest of the default, the room the screen leaves ([`FIRST_WINDOW_KEPT`]) and the size the system gave
-    /// the window once shown, so a first window is only ever made smaller: 1366 × 768 opens 1350 × 688, 2048 × 1000
-    /// opens 1600 × 920, 1920 × 1080 keeps 1600 × 1000.
+    /// even when eframe clamped the window to the whole screen before it was first seen. A first launch is fitted only
+    /// where the system has said nothing (`first_window`).
     pub fn remembered(mut self, size: Option<[f32; 2]>) -> StartPlace {
         self.first_launch = size.is_none();
         self.remembered = size.filter(|s| s.iter().all(|v| v.is_finite()));
@@ -430,45 +438,26 @@ impl StartPlace {
             return Vec::new();
         }
         let (Some(size), Some(screen)) = (seen.size, seen.screen) else { return Vec::new() };
+        if self.first_launch && !self.maximize {
+            return self.first_window(seen.zoomed, size, screen, now, zoom);
+        }
         let shown = *self.shown.get_or_insert(now);
         if !self.maximize {
-            // (a first window is fitted by its size, which is the system's only once it has shown the window)
-            if self.first_launch && now - shown < PLACE_AFTER_SECONDS {
-                return Vec::new();
-            }
             self.done = true;
             if seen.zoomed {
                 return Vec::new();
             }
-            // (`seen` is in the system's points, the commands in the interface's)
+            // a size the person chose: fitted to nine tenths of this screen only when it is larger than the screen (a
+            // display unplugged, a smaller one, another scale); `seen` is in the system's points, the commands in the
+            // interface's
+            let larger = |s: [f32; 2]| s[0] > screen[0] + SAME_WITHIN || s[1] > screen[1] + SAME_WITHIN;
+            if !larger(size) && !self.remembered.is_some_and(larger) {
+                return Vec::new();
+            }
             let zoom = interface_zoom(zoom);
             let min = native_min(zoom);
-            let fit = if self.first_launch {
-                // built at the default size: each side is the default or the room the screen leaves beside the
-                // window's frame and the desktop's bars, whichever is smaller, never below the minimum nor larger than
-                // the screen; then never larger than the system made it. The room is an estimate, the size the system
-                // gave the window a measurement (a work area that leaves less, a tile): a first window only shrinks,
-                // and a side the system made smaller than the minimum stays so.
-                let side = |i: usize| DEFAULT_SIZE[i].min(screen[i] - FIRST_WINDOW_KEPT[i]).max(min[i]).min(screen[i]).min(size[i]);
-                let fit = [side(0), side(1)];
-                if same(fit, size) {
-                    return Vec::new();
-                }
-                fit
-            } else {
-                // a size the person chose: fitted to nine tenths of this screen only when it is larger than the screen
-                // (a display unplugged, a smaller one, another scale)
-                let larger = |s: [f32; 2]| s[0] > screen[0] + SAME_WITHIN || s[1] > screen[1] + SAME_WITHIN;
-                if !larger(size) && !self.remembered.is_some_and(larger) {
-                    return Vec::new();
-                }
-                let side = |i: usize| (screen[i] * FIT_TO_SCREEN).max(min[i]).min(screen[i]);
-                [side(0), side(1)]
-            };
-            // a minimum larger than the fitted size (a small screen, a zoomed interface) is lowered to it first
-            let mut told = min_within(fit, zoom);
-            told.push(egui::ViewportCommand::InnerSize(egui::vec2(fit[0] / zoom, fit[1] / zoom)));
-            return told;
+            let side = |i: usize| (screen[i] * FIT_TO_SCREEN).max(min[i]).min(screen[i]);
+            return fitted([side(0), side(1)], zoom);
         }
         let fills = size[0] >= screen[0] * MAXIMIZED_ACROSS && size[1] >= screen[1] * MAXIMIZED_DOWN;
         match self.asked {
@@ -496,6 +485,39 @@ impl StartPlace {
                 Vec::new()
             }
         }
+    }
+
+    /// A first launch (built at [`DEFAULT_SIZE`], which eframe clamps to the largest screen), seen at `size` on `screen`
+    /// at time `now`. The room the screen leaves ([`FIRST_WINDOW_KEPT`]) is an estimate, used only where the system has
+    /// said nothing. eframe's first pass runs before the first paint and before it shows the window, so that pass only
+    /// records the size the window was built at; the wait starts at the next pass, which comes after the show. At the
+    /// first pass [`PLACE_AFTER_SECONDS`] after that, a size other than the built one is the system's or the person's
+    /// (a work area, a tile, a drag): nothing is sent. A window still at the built size has each side fitted to the
+    /// default or the room, whichever is smaller, kept above the minimum and within the screen: 1366 × 768 opens
+    /// 1350 × 688, 2048 × 1000 opens 1600 × 920, 1920 × 1080 keeps 1600 × 1000.
+    fn first_window(&mut self, zoomed: bool, size: [f32; 2], screen: [f32; 2], now: f64, zoom: f32) -> Vec<egui::ViewportCommand> {
+        let Some(built) = self.built else {
+            self.built = Some(size);
+            return Vec::new();
+        };
+        let shown = *self.shown.get_or_insert(now);
+        if now - shown < PLACE_AFTER_SECONDS {
+            return Vec::new();
+        }
+        self.done = true;
+        if zoomed || !same(size, built) {
+            return Vec::new();
+        }
+        let zoom = interface_zoom(zoom);
+        let min = native_min(zoom);
+        let side = |i: usize| DEFAULT_SIZE[i].min(screen[i] - FIRST_WINDOW_KEPT[i]).max(min[i]).min(screen[i]);
+        let fit = [side(0), side(1)];
+        // (a fit larger than the built size on a side means the first pass did not see eframe's clamped default: the
+        // system gave its size before that pass, or holds the window to a zoomed minimum; that size stands)
+        if same(fit, size) || (0..2).any(|i| fit[i] > size[i] + SAME_WITHIN) {
+            return Vec::new();
+        }
+        fitted(fit, zoom)
     }
 
     /// A pass with nothing to place by (the window is hidden: its size is stale) at time `now`: the time limit
