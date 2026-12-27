@@ -427,6 +427,8 @@ fn a_pin_drag_let_go_of_in_the_full_screen_preview_is_over() {
     pointer(&mut h, "move", 0.4, 0.5);
     turn(&mut h);
     assert!(spots(&h)[0].size > before[0].size, "{before:?}");
+    // (the full-screen preview puts the brush away)
+    h.app.ui.tool = "remove".into();
     pointer(&mut h, "down", 0.7, 0.3);
     pointer(&mut h, "drag", 0.72, 0.3);
     pointer(&mut h, "drag", 0.75, 0.3);
