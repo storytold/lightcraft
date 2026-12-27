@@ -5,7 +5,6 @@
 //! The mixer and Point Color (the photo's and a mask's) sample working-space pixels at their own stage.
 //! Tone curve probes use the encoding of the selected process.
 
-use lightcraft_color::spline::MonotoneCurve;
 use lightcraft_develop::{DevelopSettings, MAX_POINT_COLORS, MIXER_BANDS, PointColor, ToneCurve, Treatment, controls};
 use lightcraft_geom::Point;
 use lightcraft_pipeline::colorops::ColorInput;
@@ -175,7 +174,9 @@ fn targeted(s: &mut Session, p: &Value) -> Result<Value> {
                 };
                 nudge(&mut changed, &mut d, region, delta);
             } else {
-                // point curve: move the point at the sampled input up/down (or add one there)
+                // point curve: move the point at the sampled input up/down (or add one there, on the curve as the
+                // photo's process draws it)
+                let process = d.process.process();
                 let (pts, v) = match channel {
                     "red" => (&mut d.curve.red, e[0]),
                     "green" => (&mut d.curve.green, e[1]),
@@ -183,7 +184,7 @@ fn targeted(s: &mut Session, p: &Value) -> Result<Value> {
                     _ => (&mut d.curve.master, y_of(e)),
                 };
                 let v = v as f64;
-                // The points as the curve draws them (`MonotoneCurve::new`): in order, one at each x, and the identity
+                // The points as the curve draws them (`Process::point_curve`): in order, one at each x, and the identity
                 // when fewer than two are left. Stored ones may be in any order and may repeat.
                 pts.retain(|q| q.x.is_finite() && q.y.is_finite());
                 pts.sort_by(|a, b| a.x.total_cmp(&b.x));
@@ -191,7 +192,7 @@ fn targeted(s: &mut Session, p: &Value) -> Result<Value> {
                 if pts.len() < 2 {
                     *pts = vec![Point::new(0.0, 0.0), Point::new(1.0, 1.0)];
                 }
-                let curve = MonotoneCurve::new(&pts.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>());
+                let curve = process.point_curve(&pts.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>());
                 let dy = delta / 255.0;
                 // the closest point within reach of the sample
                 let near = (0..pts.len()).min_by(|&a, &b| (pts[a].x - v).abs().total_cmp(&(pts[b].x - v).abs()));

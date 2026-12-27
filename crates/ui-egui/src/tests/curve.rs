@@ -298,7 +298,7 @@ fn clicking_to_add_a_point_puts_it_on_the_curve() {
     // on a bent curve the new point takes the curve's value at the clicked x
     exec(&mut h, "develop.curve", json!({"channel": "master", "points": S_CURVE}));
     h.step();
-    let before = lightcraft_color::spline::MonotoneCurve::new(&S_CURVE.map(|[x, y]| (x, y)));
+    let before = develop(&h).process.process().point_curve(&S_CURVE.map(|[x, y]| (x, y)));
     let r = h.request("ui.clickWidget", json!({"id": "curve", "fx": 0.5, "fy": 0.4}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();

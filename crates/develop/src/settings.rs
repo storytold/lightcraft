@@ -3,6 +3,7 @@
 //! exception is `process`: missing (or unreadable), it is V1, the rendering those older files were
 //! made with.
 
+use lightcraft_color::spline::{Lut1, MonotoneCurve, PointCurve};
 use lightcraft_geom::{CropGeometry, Homography, Orientation, Point};
 use serde::{Deserialize, Serialize};
 
@@ -168,13 +169,19 @@ pub enum Process {
     /// tint the shadows of a mask; V1 to V31 average every pixel's chromaticity alike.
     /// Processes 32 to 36 are taken by open work and render as V31 in this build.
     V37,
+    /// V37, with the point curves as natural cubic splines, as Lightroom Classic draws them
+    /// ([`Process::point_curve`]); V1 to V37 keep the monotone spline.
+    /// `ProcessVersion(38)`, `ProcessVersion(39)` and `ProcessVersion(40)` name no process here (claimed by open work):
+    /// a saved 38, 39 or 40 renders as V37.
+    V41,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10; 20 and 21 name none and render as V19; 25 names none and renders as V24; 27 names none and
-    /// renders as V26; 29 names none and renders as V28; 32 to 36 name none and render as V31).
-    pub const ALL: [Process; 24] = [
+    /// renders as V26; 29 names none and renders as V28; 32 to 36 name none and render as V31; 38 to 40 name none
+    /// and render as V37).
+    pub const ALL: [Process; 25] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -199,8 +206,9 @@ impl Process {
         Process::V30,
         Process::V31,
         Process::V37,
+        Process::V41,
     ];
-    pub const LATEST: Process = Process::V37;
+    pub const LATEST: Process = Process::V41;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -228,6 +236,47 @@ impl Process {
             Process::V30 => ProcessVersion(30),
             Process::V31 => ProcessVersion(31),
             Process::V37 => ProcessVersion(37),
+            Process::V41 => ProcessVersion(41),
+        }
+    }
+
+    /// The point curve through `points` as this process interpolates it. The renderer, the curve editor, the
+    /// targeted adjustment and preset amounts all take it from here, so they agree on every photo.
+    pub fn point_curve(self, points: &[(f64, f64)]) -> PointSpline {
+        if self >= Process::V41 { PointSpline::Natural(PointCurve::new(points)) } else { PointSpline::Monotone(MonotoneCurve::new(points)) }
+    }
+}
+
+/// A point curve as a process interpolates it ([`Process::point_curve`]).
+#[derive(Clone, Debug)]
+pub enum PointSpline {
+    /// V1 to V37: stays between neighbouring points.
+    Monotone(MonotoneCurve),
+    /// From V41: swings past the points where they ask for it, cut off at 0 and 1.
+    Natural(PointCurve),
+}
+
+impl PointSpline {
+    pub fn eval(&self, x: f64) -> f64 {
+        match self {
+            PointSpline::Monotone(c) => c.eval(x),
+            PointSpline::Natural(c) => c.eval(x),
+        }
+    }
+
+    /// Sample into a LUT of `n` entries over `0..1`.
+    pub fn to_lut(&self, n: usize) -> Lut1 {
+        match self {
+            PointSpline::Monotone(c) => c.to_lut(n),
+            PointSpline::Natural(c) => c.to_lut(n),
+        }
+    }
+
+    /// The control points the curve is built on.
+    pub fn points(&self) -> Vec<(f64, f64)> {
+        match self {
+            PointSpline::Monotone(c) => c.points(),
+            PointSpline::Natural(c) => c.points(),
         }
     }
 }

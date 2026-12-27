@@ -18,6 +18,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use lightcraft_develop::Process;
+
 use crate::crs::Props;
 use crate::preset_import::{Imported, MAX_ZIP_ENTRY, MAX_ZIP_TOTAL, build, group_from_dir, read_zip_spending};
 
@@ -201,10 +203,10 @@ const NARROW_TOLERANCE: f64 = 0.004;
 /// `POINT_GAP` to another point is left out, so the points can still be dragged. Where the stored curve still strays
 /// from the faded one by more than `FADE_TOLERANCE` (a steep segment next to a moved-in end), points are added there;
 /// in a segment under twice `POINT_GAP` wide that only happens past `NARROW_TOLERANCE`, and the new points may then sit
-/// closer than `POINT_GAP`: the fade is kept over the editor's spacing.
+/// closer than `POINT_GAP`: the fade is kept over the editor's spacing. The points are fitted to the curve new photos draw
+/// ([`Process::LATEST`]: an imported preset has no photo); on a photo of an older process the fade can stray slightly more.
 fn faded(pts: &[(f64, f64)], opacity: f64) -> Vec<(f64, f64)> {
-    use lightcraft_color::spline::MonotoneCurve;
-    let curve = MonotoneCurve::new(pts);
+    let curve = Process::LATEST.point_curve(pts);
     let target = |x: f64| x + (curve.eval(x) - x) * opacity;
     let mut xs: Vec<f64> = pts.iter().map(|p| p.0).collect();
     if let (true, [first, second, ..], [.., before, last]) = (opacity < 1.0, pts, pts) {
@@ -226,8 +228,8 @@ fn faded(pts: &[(f64, f64)], opacity: f64) -> Vec<(f64, f64)> {
         }
         xs.sort_by(f64::total_cmp);
         // bisect the segments where the stored curve strays from the faded one
-        for _ in 0..8 {
-            let stored = MonotoneCurve::new(&xs.iter().map(|&x| (x, target(x))).collect::<Vec<_>>());
+        for _ in 0..10 {
+            let stored = Process::LATEST.point_curve(&xs.iter().map(|&x| (x, target(x))).collect::<Vec<_>>());
             let strays = |w: &[f64]| {
                 // a segment too narrow to split and keep `POINT_GAP` is split only for a visible error
                 let tolerance = if w[1] - w[0] < 2.0 * POINT_GAP { NARROW_TOLERANCE } else { FADE_TOLERANCE };
@@ -571,7 +573,7 @@ mod tests {
             let i = read_presets("Curve.lmp", lmp.as_bytes(), None).unwrap().remove(0);
             let held = i.preset.settings["curve"]["master"].as_array().unwrap().clone();
             let held: Vec<_> = held.iter().map(|p| (p["x"].as_f64().unwrap(), p["y"].as_f64().unwrap())).collect();
-            (held.clone(), lightcraft_color::spline::MonotoneCurve::new(&held))
+            (held.clone(), Process::LATEST.point_curve(&held))
         };
         // the editor keeps points at least 0.01 apart: the stored points must leave room to edit
         let roomy = |pts: &[(f64, f64)], amount: f64| {
