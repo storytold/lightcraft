@@ -1,4 +1,5 @@
 use super::{LibraryProblem, LightcraftApp, UiState};
+use lightcraft_engine::catalog::safe_file::write_atomic;
 use lightcraft_ui_egui::panels::library_problem::{Launch, remember_default_library};
 
 /// Where the system keeps monitor profiles, for the Choose Profile dialog to start in: the user's
@@ -104,29 +105,6 @@ pub(crate) fn load_prefs_at(path: &std::path::Path, set_aside_damaged: bool) -> 
             (None, Some(msg), kept.is_err(), false)
         }
     }
-}
-
-/// Write `bytes` to `path` atomically: a temp file, fsynced, renamed over it (a crash or a full
-/// disk leaves the old file or the new one, never a truncated one).
-pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let tmp = path.with_extension("json.tmp");
-    let written = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()
-    })();
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    std::fs::rename(&tmp, path)?;
-    if let Some(dir) = path.parent()
-        && let Ok(d) = std::fs::File::open(dir)
-    {
-        let _ = d.sync_all();
-    }
-    Ok(())
 }
 
 /// Saves `ui.json` (app settings, incl. the library to open at launch): as soon as the library

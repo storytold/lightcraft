@@ -91,10 +91,12 @@ use launch::{
     stopped_while_running,
 };
 #[cfg(test)]
-use platform::{explorer_select_arg, explorer_select_command, file_uri, windows_open_url_command};
-use prefs::{MAXIMIZE_LATER, PrefsWriter, as_remembered, load_prefs, prefs_path};
+use lightcraft_engine::catalog::safe_file::write_atomic;
 #[cfg(test)]
-use prefs::{load_prefs_at, write_atomic};
+use platform::{explorer_select_arg, explorer_select_command, file_uri, windows_open_url_command};
+#[cfg(test)]
+use prefs::load_prefs_at;
+use prefs::{MAXIMIZE_LATER, PrefsWriter, as_remembered, load_prefs, prefs_path};
 use session::{open_session, services};
 
 /// Reverse-DNS app id of the selected channel: Wayland app id, `.desktop` file and icon name

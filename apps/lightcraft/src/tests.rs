@@ -621,14 +621,41 @@ fn click_zoom_migration_reports_one_failure_and_retries_before_rollback() {
     assert!(writer.migration);
     app.notices.clear();
     writer.path = Some(path.clone());
-    let blocked = path.with_extension("json.tmp");
-    std::fs::create_dir(&blocked).unwrap();
+    // The settings stay readable with their legacy content, so only the write fails: Windows holds the file open
+    // without delete sharing; Unix makes the folder read-only, so the temp file can't be created in it.
+    #[cfg(windows)]
+    let blocker = {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // (shared for reading and writing, not for deleting)
+        std::fs::OpenOptions::new().read(true).share_mode(3).open(&path).unwrap()
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let root = std::fs::write(d.join("probe"), "x").is_ok();
+        let _ = std::fs::remove_file(d.join("probe"));
+        if root {
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::remove_dir_all(d).unwrap();
+            lightcraft_testkit::skip!(System, "running as root: a read-only folder can still be written");
+            return;
+        }
+    }
     writer.finish_migration(&mut app, false);
     assert!(writer.failing);
     writer.finish_migration(&mut app, false);
     assert_eq!(app.notices.len(), 1);
+    assert!(app.notices[0].text.contains("saving the app settings failed"), "{}", app.notices[0].text);
     assert!(writer.migration);
-    std::fs::remove_dir(&blocked).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), br#"{"clickZoom":"lastUsed","settings":{"libraryPath":"my-library"}}"#);
+    #[cfg(windows)]
+    drop(blocker);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     // A second instance saved a different library while our startup write was blocked.
     std::fs::write(&path, br#"{"clickZoom":"lastUsed","settings":{"libraryPath":"new-library"},"extra":42}"#).unwrap();
     app.notices.clear();
@@ -1465,7 +1492,7 @@ fn ui_json_is_written_atomically() {
     std::fs::write(&path, b"old").unwrap();
     write_atomic(&path, b"{\"new\": true}").unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), b"{\"new\": true}");
-    assert!(!d.join("ui.json.tmp").exists());
+    assert!(std::fs::read_dir(&d).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
     // a failed write leaves the old file
     let missing = d.join("gone").join("ui.json");
     assert!(write_atomic(&missing, b"x").is_err());
@@ -1475,6 +1502,32 @@ fn ui_json_is_written_atomically() {
     let (loaded, warning, ..) = load_prefs_at(&path, true);
     assert!(loaded.is_some() && warning.is_none());
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Another program (a virus scanner, the search indexer) has `ui.json` open for a moment, without
+/// allowing it to be deleted or renamed: the save waits for it and goes through, rather than
+/// failing with "Access is denied" at once.
+#[cfg(windows)]
+#[test]
+fn ui_json_save_waits_for_a_file_another_program_has_open_for_a_moment() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let d = dir("held");
+    let path = d.join("ui.json");
+    std::fs::write(&path, b"{}").unwrap();
+    // (shared for reading and writing, not for deleting)
+    let held = std::fs::OpenOptions::new().read(true).share_mode(3).open(&path).unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(held);
+    });
+    let mut ui = UiState::default();
+    ui.settings.library_path = "held-library".into();
+    let mut writer = PrefsWriter { path: Some(path.clone()), ..Default::default() };
+    writer.save_ui(&ui, false).unwrap();
+    release.join().unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["settings"]["libraryPath"], "held-library");
+    std::fs::remove_dir_all(d).unwrap();
 }
 
 /// Given what the settings remember of the window, when the app's window is built, then it
