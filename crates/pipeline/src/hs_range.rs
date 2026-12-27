@@ -221,12 +221,13 @@ fn mean_light(sorted: &[Sample], bright: &[(Sample, f64)]) -> f64 {
 
 impl FrameLight {
     /// The light of a frame by a small whole render of it, before Exposure's gain: `photo` holds its tones before Dehaze and
-    /// Exposure's compression, `tones` those Shadows reads after them; `mean` as in [`Self::mean`]. `None` without a finite
-    /// value.
-    pub fn of(photo: &[f32], tones: &[f32], mean: Plane) -> Option<FrameLight> {
+    /// Exposure's compression, `tones` those Shadows reads after them, `cover` how much of each pixel a transparent photo covers
+    /// (all of it without); `mean` as in [`Self::mean`]. `None` without a finite value on a covered pixel.
+    pub fn of(photo: &[f32], tones: &[f32], cover: Option<&[f32]>, mean: Plane) -> Option<FrameLight> {
         // What counts is settled in `photo`: both stages push tones together, apart or into black, and a sky that started or
         // stopped to count in the middle of a drag would make the dark parts jump.
-        let finite = photo.iter().zip(tones).filter(|(p, t)| p.is_finite() && t.is_finite()).map(|(&photo, &tone)| Sample { photo, tone, area: 1.0 });
+        let sample = |(i, (&photo, &tone))| Sample { photo, tone, area: cover.map_or(1.0, |c| c.get(i).map_or(0.0, |&a| f64::from(a))) };
+        let finite = photo.iter().zip(tones).enumerate().map(sample).filter(|s| s.photo.is_finite() && s.tone.is_finite() && s.area > 0.0);
         let above_black = |s: Sample| Sample { area: s.area * f64::from(smooth(BLACK - L_BLACK_SOFT, BLACK + L_BLACK_SOFT, s.photo)), ..s };
         let mut seen: Vec<Sample> = finite.clone().map(above_black).filter(|s| s.area > 0.0).collect();
         if seen.is_empty() {
@@ -342,7 +343,7 @@ mod tests {
 
     /// The light of a grey frame with these tones.
     fn light_of(tones: &[f32]) -> FrameLight {
-        FrameLight::of(tones, tones, Plane::new(1, 1)).unwrap()
+        FrameLight::of(tones, tones, None, Plane::new(1, 1)).unwrap()
     }
 
     /// Where Shadows acts in a grey frame with these tones.
@@ -497,7 +498,7 @@ mod tests {
     fn an_even_frame_and_a_black_one_stay_as_they_are() {
         assert!(shadows_in(&[-2.0; 100]).shadows(1.0, -2.0).abs() < 0.05);
         assert!(shadows_in(&[-20.8; 100]).shadows(1.0, -20.8).abs() < 0.05);
-        assert!(FrameLight::of(&[f32::NAN], &[f32::NAN], Plane::new(1, 1)).is_none());
+        assert!(FrameLight::of(&[f32::NAN], &[f32::NAN], None, Plane::new(1, 1)).is_none());
     }
 
     #[test]
@@ -505,7 +506,7 @@ mod tests {
         let photo = [vec![-13.9; 300], ramp(-8.0, -1.0, 700)].concat();
         let dark_end = |by: f32| {
             let tones: Vec<f32> = photo.iter().map(|&t| if t < -10.0 { t - by } else { t }).collect();
-            FrameLight::of(&photo, &tones, Plane::new(1, 1)).unwrap().dark
+            FrameLight::of(&photo, &tones, None, Plane::new(1, 1)).unwrap().dark
         };
         assert!((dark_end(0.2) - dark_end(0.0)).abs() < 1.0, "{} {}", dark_end(0.2), dark_end(0.0));
     }

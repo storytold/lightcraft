@@ -882,7 +882,10 @@ mod tests {
         let light = |dehaze: f64| {
             let s = edit("lc.color", 100.0, dehaze, 100.0);
             let frame = crate::frame_for(&decoded, &info, &s, true);
-            crate::local::frame_range((&decoded).into(), &info, &s, &frame, (96, 64), true, None).unwrap().light.unwrap().light
+            {
+                let whole = crate::local::Measured { frame: &frame, size: (96, 64), whole: true, straight: false, haze: None };
+                crate::local::frame_range((&decoded).into(), &info, &s, whole).unwrap().light.unwrap().light
+            }
         };
         assert!((light(100.0) - light(0.0)).abs() < 1.0, "the light: {} and {} stops", light(100.0), light(0.0));
         unregister("look:test/blue");

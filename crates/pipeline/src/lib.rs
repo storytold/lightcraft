@@ -183,6 +183,14 @@ pub struct SourceInfo {
     pub profiles: imported::ImportedProfiles,
 }
 
+impl SourceInfo {
+    /// The transparency of the source `src`, where it has one of its size.
+    pub(crate) fn alpha_of(&self, src: &Rgb32f) -> Option<&Arc<Plane>> {
+        let fits = |a: &&Arc<Plane>| (a.width, a.height) == (src.width, src.height) && a.width.checked_mul(a.height) == Some(a.data.len());
+        self.alpha.as_ref().filter(fits)
+    }
+}
+
 impl Default for SourceInfo {
     fn default() -> Self {
         Self {
@@ -717,7 +725,7 @@ fn plan_with<'a>(source: Src<'_>, info: &SourceInfo, s: &'a DevelopSettings, req
     // a proxy of one fixed size whatever the output's, so a thumbnail, a preview, a window and an export share the range
     let range_of = |frame: &geometry::Frame, whole, haze| {
         let (pw, ph) = RenderRequest::fit(hs_range::PROXY_EDGE, hs_range::PROXY_EDGE).size(frame);
-        local::frame_range(source, info, s, frame, (pw.max(1), ph.max(1)), whole, haze)
+        local::frame_range(source, info, s, local::Measured { frame, size: (pw.max(1), ph.max(1)), whole, straight: req.alpha, haze })
     };
     // (a crop keeps the light of its photo, which is measured on a frame of its own)
     let photo = (measure && hs_range::shadows_relative(s, lr_tone))
@@ -1114,10 +1122,7 @@ fn prepare_cpu(
 
     // an output that keeps transparency: the flattened pixels and their alpha are resampled
     // together and unflattened after (`Frame::sample_with_alpha`, issue #2976)
-    let alpha_src = info
-        .alpha
-        .as_deref()
-        .filter(|a| req.alpha && (a.width, a.height) == (src_img.width, src_img.height) && a.width.checked_mul(a.height) == Some(a.data.len()));
+    let alpha_src = info.alpha_of(src_img).filter(|_| req.alpha);
     let shared = match (src, cache) {
         // (the straight colour is this render's own: no stage of an earlier render applies to it)
         (Src::Shared(a), Some(c)) if alpha_src.is_none() => Some((*a, c)),
