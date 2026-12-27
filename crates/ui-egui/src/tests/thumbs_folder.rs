@@ -190,3 +190,34 @@ fn a_waited_thumbnail_move_runs_off_the_window() {
     assert!(reply["result"]["stopped"].is_null(), "{reply}");
     assert_eq!(reply["result"]["job"]["running"], false, "{reply}");
 }
+
+/// With the chosen thumbnail folder's drive unplugged, Settings ▸ Performance says on its "In use"
+/// row that the folder is not available, whether its size was known or not (it is never counted
+/// while away: "Counting…" stayed for as long as the drive was away), and Clear Cache says that the
+/// folder's thumbnails were not deleted instead of reporting success (issue #903).
+#[test]
+fn settings_says_when_the_chosen_thumbnail_folder_is_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let (lib, chosen, aside) = (dir.path().join("lib"), dir.path().join("thumbs"), dir.path().join("aside"));
+    std::fs::create_dir_all(&chosen).unwrap();
+    let mut s = lightcraft_engine::Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute(C, &json!({"path": chosen.to_string_lossy(), "existing": "leave"})).unwrap();
+    let img = lightcraft_raster::Rgba8 { width: 4, height: 4, data: vec![[1, 2, 3, 255]; 16] };
+    assert!(s.media.rendered.disk().unwrap().put(lightcraft_preview::hash_bytes(b"kept"), &img));
+    std::fs::rename(&chosen, &aside).unwrap();
+    let mut h = Headless::new(LightcraftApp::new(s, Services { png: None, ..Default::default() }), [1000.0, 900.0], 1.0);
+    h.app.ui.dialog = Some(crate::state::Dialog::Settings { tab: "performance".into() });
+    let says_away = |h: &Headless| h.painted_text().iter().any(|t| t.contains("folder not available"));
+    for known in [true, false] {
+        assert_eq!(h.app.session.media.rendered.disk().unwrap().known_size().is_some(), known);
+        assert!(h.step_until(T, says_away), "In use (size known: {known}): {:?}", h.painted_text());
+        h.app.session.media.rendered.disk().unwrap().forget_size();
+        h.step();
+    }
+    assert!(!h.painted_text().iter().any(|t| t.contains("Counting")), "{:?}", h.painted_text());
+    let r = h.app.run("library.clearPreviews", json!({}));
+    assert!(r.as_ref().is_err_and(|e| e.contains("not available")), "{r:?}");
+    let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("not available") && !toast.starts_with('✓'), "{toast}");
+}

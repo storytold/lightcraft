@@ -1387,7 +1387,13 @@ fn a_gate_that_closes_during_a_prune_or_a_clear_stops_it() {
         let (looks, reopened) = (AtomicUsize::new(0), Arc::new(AtomicBool::new(false)));
         let again = reopened.clone();
         d.set_gate(Arc::new(move || looks.fetch_add(1, Ordering::SeqCst) < 1 || again.load(Ordering::SeqCst)));
-        let pass = |d: &DiskCache| if what == "prune" { d.prune() } else { d.clear() };
+        let pass = |d: &DiskCache| {
+            if what == "prune" {
+                d.prune()
+            } else {
+                let _ = d.clear();
+            }
+        };
 
         pass(&d);
         let left = files.iter().filter(|p| p.exists()).count();
@@ -1442,6 +1448,74 @@ fn a_missing_chosen_folder_is_counted_once_it_is_back() {
     std::fs::create_dir_all(&dir).unwrap();
     assert!(DiskCache::chosen(&dir, 1 << 20).put(hash_bytes(b"back"), &gradient(8, 8, 3)));
     assert!(away.size() > 0, "the thumbnail in the folder that came back is counted");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Clearing or pruning a chosen cache whose folder is not there (its drive unplugged) removes
+/// nothing, says so, and keeps the bytes as they were known: once the folder is back its thumbnails
+/// are still there and counted, so its size limit applies to them (issue #903: Clear Cache reported
+/// success and kept 0 bytes for good).
+#[test]
+fn clearing_a_missing_chosen_folder_is_said_and_forgets_nothing() {
+    let root = temp_dir("clear-away");
+    let (dir, aside) = (root.join("chosen"), root.join("aside"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = DiskCache::chosen(&dir, 1 << 20);
+    assert!(d.put(hash_bytes(b"kept"), &gradient(8, 8, 1)));
+    let held = d.size();
+    assert!(held > 0);
+    std::fs::rename(&dir, &aside).unwrap();
+    assert!(!d.clear(), "a folder that is not there is not cleared");
+    d.prune();
+    assert_eq!(d.known_size(), Some(held), "neither the clear nor the prune took the missing folder for an empty one");
+    std::fs::rename(&aside, &dir).unwrap();
+    let on_disk = DiskCache::chosen(&dir, 1 << 20).size();
+    assert!(on_disk > 0, "the thumbnail is still there");
+    assert_eq!(d.size(), on_disk);
+    // a count while it is missing is not kept either: the folder is counted as it is once back
+    d.forget_size();
+    std::fs::rename(&dir, &aside).unwrap();
+    assert_eq!(d.size(), 0);
+    std::fs::rename(&aside, &dir).unwrap();
+    assert_eq!(d.size(), on_disk);
+    // and with the folder there, a clear is one
+    assert!(d.clear());
+    assert_eq!((d.size(), DiskCache::chosen(&dir, 1 << 20).size()), (0, 0));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A chosen folder that goes away while it is listed (a drive unplugged midway) is taken for
+/// neither an empty folder nor a cleared one: a clear says so, and a count made then is not kept,
+/// so the folder is counted as it is once back (issue #903).
+#[test]
+fn a_chosen_folder_gone_while_it_is_listed_is_not_counted() {
+    let root = temp_dir("listed-away");
+    let (dir, aside) = (root.join("chosen"), root.join("aside"));
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(DiskCache::chosen(&dir, 1 << 20).put(hash_bytes(b"one"), &gradient(8, 8, 1)));
+    // a cache's first listing takes the folder away once it has been made (where an unplugged drive would)
+    let pull = |d: &DiskCache| {
+        let (dir, aside) = (dir.clone(), aside.clone());
+        let first = std::sync::atomic::AtomicBool::new(true);
+        d.set_hold(Arc::new(move |at| {
+            if at == "scan" && first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                std::fs::rename(&dir, &aside).unwrap();
+            }
+        }));
+    };
+    let d = DiskCache::chosen(&dir, 1 << 20);
+    pull(&d);
+    assert!(!d.clear(), "a folder gone while it was listed is not cleared");
+    std::fs::rename(&aside, &dir).unwrap();
+    let on_disk = DiskCache::chosen(&dir, 1 << 20).size();
+    assert!(on_disk > 0, "the thumbnail is still there");
+    let c = DiskCache::chosen(&dir, 1 << 20);
+    pull(&c);
+    assert_eq!(c.size(), 0);
+    std::fs::rename(&aside, &dir).unwrap();
+    assert!(DiskCache::chosen(&dir, 1 << 20).put(hash_bytes(b"two"), &gradient(8, 8, 2)));
+    let on_disk = DiskCache::chosen(&dir, 1 << 20).size();
+    assert!(c.size() == on_disk && d.size() == on_disk, "the folder is counted as it is now");
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -1585,10 +1659,12 @@ fn a_shard_shared_with_the_folder_in_use_is_never_emptied() {
 }
 
 /// The same with the folders' identities given (where no link or mount is made): a shard whose
-/// identity is that of the shard of that name in the folder in use, or can't be read, is kept by
-/// a delete and by a move; shards of other identities are handled.
+/// identity is that of the shard of that name in the folder in use is kept by a delete and by a
+/// move. One whose identity (or that of its namesake in the folder in use) can't be read is left
+/// too, but as a failure that says why: it is not known to be in the cache in use. Shards of other
+/// identities are handled.
 #[test]
-fn a_shard_of_the_same_or_an_unknown_identity_is_kept() {
+fn a_shard_of_the_same_identity_is_kept_and_an_unknown_one_fails() {
     use super::disk::FolderId;
     let root = temp_dir("shard-identity");
     let (old, in_use) = (root.join("old"), root.join("in-use"));
@@ -1600,24 +1676,28 @@ fn a_shard_of_the_same_or_an_unknown_identity_is_kept() {
         std::fs::create_dir_all(in_use.join(&k.to_string()[..2])).unwrap();
     }
     let (a, b) = (ka.to_string()[..2].to_string(), kb.to_string()[..2].to_string());
-    let identify = |same: Option<String>, unknown: Option<String>| -> Box<dyn Fn(&std::path::Path) -> Option<Option<FolderId>>> {
-        Box::new(move |p: &std::path::Path| {
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
-            if Some(&name) == unknown.as_ref() {
-                return None;
-            }
-            Some(Some(if Some(&name) == same.as_ref() { FolderId::Path(name.into()) } else { FolderId::Path(p.to_path_buf()) }))
-        })
-    };
+    // (`unknown`: the shard of that name in that folder can't be identified)
+    let identify =
+        |same: Option<String>, unknown: Option<(String, std::path::PathBuf)>| -> Box<dyn Fn(&std::path::Path) -> Option<Option<FolderId>>> {
+            Box::new(move |p: &std::path::Path| {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+                if unknown.as_ref().is_some_and(|(n, under)| *n == name && p.parent() == Some(under.as_path())) {
+                    return None;
+                }
+                Some(Some(if Some(&name) == same.as_ref() { FolderId::Path(name.into()) } else { FolderId::Path(p.to_path_buf()) }))
+            })
+        };
     let none = super::disk::Control::none();
-    for (is, run) in [("remove", 0), ("move", 1)] {
-        super::disk::FOLDER_ID.with(|f| *f.borrow_mut() = Some(identify(Some(a.clone()), Some(b.clone()))));
+    for (is, run, unknown_in) in [("remove", 0, &old), ("move", 1, &old), ("remove", 0, &in_use), ("move", 1, &in_use)] {
+        super::disk::FOLDER_ID.with(|f| *f.borrow_mut() = Some(identify(Some(a.clone()), Some((b.clone(), unknown_in.clone())))));
         let h = if run == 0 {
             super::disk::remove_all(&old, super::disk::Place::Library, &in_use, &none)
         } else {
             super::disk::move_all(&old, super::disk::Place::Library, &in_use, &none)
         };
-        assert_eq!((h.done, h.kept, h.failed_count), (0, 2, 0), "{is}: {h:?}");
+        assert_eq!((h.done, h.kept, h.failed_count), (0, 1, 1), "{is}, {}: {h:?}", unknown_in.display());
+        let why = h.failed.first().map(String::as_str).unwrap_or_default();
+        assert!(why.contains(&kb.to_string()) && why.contains("can't be read"), "{is}: the failure names the thumbnail and why: {why}");
         assert!(thumb_in(&old, ka).is_file() && thumb_in(&old, kb).is_file(), "{is}");
         // other identities: handled
         super::disk::FOLDER_ID.with(|f| *f.borrow_mut() = Some(identify(None, None)));

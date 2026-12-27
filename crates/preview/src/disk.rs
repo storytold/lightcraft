@@ -112,10 +112,12 @@ pub struct DiskCache {
     /// Asked before anything in the folder is written, renamed or removed (issue #3240).
     gate: OnceLock<WriteGate>,
     /// Tests: called where a slow share holds the cache ([`DiskCache::set_hold`]).
+    #[cfg(any(test, feature = "test-support"))]
     hold: OnceLock<Hold>,
 }
 
 /// What [`DiskCache::set_hold`] calls.
+#[cfg(any(test, feature = "test-support"))]
 pub type Hold = Arc<dyn Fn(&'static str) + Send + Sync>;
 
 /// Most bytes of one cache entry read into memory (a thumbnail is a few hundred KB; a 1:1 preview of a 512 MP panorama is
@@ -171,6 +173,7 @@ impl DiskCache {
             pruned: AtomicBool::new(false),
             read: Mutex::new(Default::default()),
             gate: OnceLock::new(),
+            #[cfg(any(test, feature = "test-support"))]
             hold: OnceLock::new(),
         }
     }
@@ -213,17 +216,21 @@ impl DiskCache {
     /// Tests: `hold` is called where a slow share would hold the cache, to hold it there: with
     /// `"scan"` when the folder was listed (inside a write when it counts the folder first, with
     /// the lock a write takes held), and with `"write"` inside a write, before its file is made.
-    /// Set once; never used by the app.
-    #[doc(hidden)]
+    /// Set once. Only in tests and with the `test-support` feature (a shipped build has no hook).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_hold(&self, hold: Hold) {
         let _ = self.hold.set(hold);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn held(&self, at: &'static str) {
         if let Some(hold) = self.hold.get() {
             hold(at);
         }
     }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    fn held(&self, _: &'static str) {}
 
     /// Ask `gate` before this cache writes, renames or removes anything in its folder: a `false`
     /// leaves the folder as it is (a write is not made and reports `false`, a tidy does nothing).
@@ -380,7 +387,9 @@ impl DiskCache {
         let used = match *total {
             Some(used) => used,
             None => {
-                let used = self.scan().iter().map(|f| f.1).sum();
+                // (a chosen folder gone since its shard was made: the write is skipped)
+                let Some(files) = self.listed() else { return false };
+                let used = files.iter().map(|f| f.1).sum();
                 self.store(&mut total, Some(used));
                 used
             }
@@ -431,6 +440,27 @@ impl DiskCache {
             let _ = std::fs::write(self.dir.join(TAG), TAG_TEXT);
         }
         true
+    }
+
+    /// Whether this is a [`Self::chosen`] folder that is not there now (on an unplugged drive, or
+    /// a share that is not mounted). Its listing says nothing of what it holds.
+    fn away(&self) -> bool {
+        !self.make_dir && !self.dir.is_dir()
+    }
+
+    /// The listing every count, prune and clear goes by: [`Self::scan`], or `None` when the cache
+    /// is [`Self::chosen`] and its folder is not there before or after it is listed (a drive
+    /// unplugged meanwhile). A missing chosen folder is never taken for an empty one, so its
+    /// bytes are never remembered as 0 and nothing is said to be cleared there.
+    fn listed(&self) -> Option<Vec<(PathBuf, u64, std::time::SystemTime)>> {
+        if self.away() {
+            return None;
+        }
+        let files = self.scan();
+        if self.away() {
+            return None;
+        }
+        Some(files)
     }
 
     /// All cache files (only names of the cache's own shape, see [`is_cache_file`]):
@@ -632,12 +662,13 @@ impl DiskCache {
     }
 
     /// Remove least recently used files until the cache is at most 80 % of its budget: by the
-    /// date of each file, the ones read in this session last.
+    /// date of each file, the ones read in this session last. A [`Self::chosen`] folder that is not
+    /// there is left as it is, its bytes as known.
     pub fn prune(&self) {
         if !self.writable() {
             return;
         }
-        let mut files = self.scan();
+        let Some(mut files) = self.listed() else { return };
         let mut total: u64 = files.iter().map(|f| f.1).sum();
         let target = self.budget() / 5 * 4;
         let read = self.read.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -677,11 +708,9 @@ impl DiskCache {
         if let Some(known) = self.known_size() {
             return known;
         }
-        if !self.make_dir && !self.dir.is_dir() {
-            return 0;
-        }
         let before = self.changes.load(Ordering::Acquire);
-        let counted: u64 = self.scan().iter().map(|f| f.1).sum();
+        let Some(files) = self.listed() else { return 0 };
+        let counted: u64 = files.iter().map(|f| f.1).sum();
         let mut t = self.total.lock().unwrap_or_else(|e| e.into_inner());
         match *t {
             Some(known) => known,
@@ -700,21 +729,28 @@ impl DiskCache {
         Some(self.shown.load(Ordering::Acquire)).filter(|&b| b != UNKNOWN)
     }
 
-    pub fn clear(&self) {
+    /// Remove every cache file. `false` when the cache is [`Self::chosen`] and its folder is not
+    /// there: nothing was removed, and the bytes stay as known, so the
+    /// folder is counted as it is once it is back.
+    pub fn clear(&self) -> bool {
         if !self.writable() {
-            return;
+            return true;
         }
-        for (done, (p, _, _)) in self.scan().into_iter().enumerate() {
+        let Some(files) = self.listed() else { return false };
+        for (done, (p, _, _)) in files.into_iter().enumerate() {
             if !self.may_go_on(done) {
                 // (the files left are counted again by the next look)
                 let mut t = self.total.lock().unwrap_or_else(|e| e.into_inner());
                 self.store(&mut t, None);
-                return;
+                return true;
             }
             let _ = std::fs::remove_file(p);
         }
         let mut t = self.total.lock().unwrap_or_else(|e| e.into_inner());
-        self.store(&mut t, Some(0));
+        // (a drive unplugged while its files were removed: what is left on it is counted when it is back)
+        let away = self.away();
+        self.store(&mut t, if away { None } else { Some(0) });
+        !away
     }
 }
 
@@ -806,6 +842,16 @@ impl Handled {
             self.failed.push(what);
         }
     }
+
+    /// Thumbnail `file` left as it is for what its shard is ([`ShardCheck::check`]): kept when its
+    /// shard is shared with the folder in use, a failure with the reason when that is not known.
+    fn leave(&mut self, file: &Path, shard: Shard) {
+        match shard {
+            Shard::Apart => {}
+            Shard::Shared => self.kept = self.kept.saturating_add(1),
+            Shard::Unknown(why) => self.fail(format!("{}: {why}", file.display())),
+        }
+    }
 }
 
 /// How a long [`move_all`] or [`remove_all`] is stopped and followed: `stop` is asked before each
@@ -869,11 +915,23 @@ fn folder_id(p: &Path) -> Option<Option<FolderId>> {
 /// Tells, for each file of a [`move_all`] or [`remove_all`], whether its shard folder is the very
 /// folder of that name in the folder in use (a bind mount of the old shard there, or a link from
 /// one to the other): its files are the cache in use's and are never moved or deleted. Looked at
-/// right before a shard's first file is worked on; one whose identity can't be read counts as
-/// shared.
+/// right before a shard's first file is worked on. One whose identity can't be read is not known
+/// to be apart from the folder in use: its files are left as they are too, but as failures (they
+/// may well not be in the cache in use).
 struct ShardCheck<'a> {
     in_use: &'a Path,
-    last: Option<(PathBuf, bool)>,
+    last: Option<(PathBuf, Shard)>,
+}
+
+/// What [`ShardCheck::check`] found of a file's shard folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Shard {
+    /// Apart from the folder in use: its files are moved or deleted.
+    Apart,
+    /// The very folder of that name in the folder in use: its files are kept.
+    Shared,
+    /// Not known: an identity could not be read (why). Its files are left as they are, as failures.
+    Unknown(String),
 }
 
 impl<'a> ShardCheck<'a> {
@@ -881,23 +939,32 @@ impl<'a> ShardCheck<'a> {
         ShardCheck { in_use, last: None }
     }
 
-    /// Whether `file`'s shard is shared with the folder in use.
-    fn shared(&mut self, file: &Path) -> bool {
-        let Some(shard) = file.parent() else { return true };
-        if let Some((last, shared)) = &self.last
+    /// What `file`'s shard is to the folder in use.
+    fn check(&mut self, file: &Path) -> Shard {
+        let unknown = |p: &Path| {
+            Shard::Unknown(format!(
+                "the identity of {} can't be read, so it is not known to be apart from the folder in use: left as it is",
+                p.display()
+            ))
+        };
+        let Some(shard) = file.parent() else { return unknown(file) };
+        if let Some((last, found)) = &self.last
             && last == shard
         {
-            return *shared;
+            return found.clone();
         }
-        let Some(name) = shard.file_name() else { return true };
-        let shared = match (folder_id(shard), folder_id(&self.in_use.join(name))) {
+        let Some(name) = shard.file_name() else { return unknown(shard) };
+        let mirror = self.in_use.join(name);
+        let found = match (folder_id(shard), folder_id(&mirror)) {
             // (a shard gone, or none of that name in the folder in use: nothing shared)
-            (Some(None), _) | (_, Some(None)) => false,
-            (Some(Some(a)), Some(Some(b))) => a == b,
-            _ => true,
+            (Some(None), _) | (_, Some(None)) => Shard::Apart,
+            (Some(Some(a)), Some(Some(b))) if a == b => Shard::Shared,
+            (Some(Some(_)), Some(Some(_))) => Shard::Apart,
+            (None, _) => unknown(shard),
+            (_, None) => unknown(&mirror),
         };
-        self.last = Some((shard.to_path_buf(), shared));
-        shared
+        self.last = Some((shard.to_path_buf(), found.clone()));
+        found
     }
 }
 
@@ -958,10 +1025,13 @@ pub fn move_all(from: &Path, place: Place, to: &Path, ctl: &Control) -> Handled 
             h.stopped = Some(GATE_CLOSED.into());
             break;
         }
-        if shards.shared(&src) {
-            h.kept = h.kept.saturating_add(1);
-            (ctl.progress)(h.done.saturating_add(h.kept).saturating_add(h.failed_count.saturating_sub(unlisted)), h.total);
-            continue;
+        match shards.check(&src) {
+            Shard::Apart => {}
+            found => {
+                h.leave(&src, found);
+                (ctl.progress)(h.done.saturating_add(h.kept).saturating_add(h.failed_count.saturating_sub(unlisted)), h.total);
+                continue;
+            }
         }
         let (Some(shard), Some(stem)) = (src.parent().and_then(Path::file_name), src.file_stem()) else { continue };
         let dir = to.join(shard);
@@ -1075,12 +1145,15 @@ pub fn remove_all(from: &Path, place: Place, in_use: &Path, ctl: &Control) -> Ha
             break;
         }
         let thumbnail = is_thumbnail(&path);
-        if shards.shared(&path) {
-            if thumbnail {
-                h.kept = h.kept.saturating_add(1);
-                (ctl.progress)(h.done.saturating_add(h.kept).saturating_add(h.failed_count.saturating_sub(unlisted)), h.total);
+        match shards.check(&path) {
+            Shard::Apart => {}
+            found => {
+                if thumbnail {
+                    h.leave(&path, found);
+                    (ctl.progress)(h.done.saturating_add(h.kept).saturating_add(h.failed_count.saturating_sub(unlisted)), h.total);
+                }
+                continue;
             }
-            continue;
         }
         match std::fs::remove_file(&path) {
             Ok(()) if thumbnail => h.done = h.done.saturating_add(1),

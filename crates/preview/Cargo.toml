@@ -8,6 +8,11 @@ description = "LightCraft preview cache: content hashing, memory LRU, disk thumb
 [lints]
 workspace = true
 
+[features]
+# `DiskCache::set_hold`: a test-only hook that holds the cache where a slow share would, turned on
+# by the `[dev-dependencies]` of the crates whose tests use it, so a shipped binary has no such hook.
+test-support = []
+
 [dependencies]
 lightcraft-raster = { workspace = true }
 siphasher = { workspace = true }

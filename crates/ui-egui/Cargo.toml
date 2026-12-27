@@ -48,6 +48,8 @@ lightcraft-faces = { workspace = true }
 lightcraft-merge = { workspace = true }
 # a device for the GPU-resident view test (`render.rs`): the render device (`shared_device`)
 lightcraft-gpu = { workspace = true, features = ["test-support"] }
+# `DiskCache::set_hold`, to hold a thumbnail cache where a slow share would (`tests/thumbs_folder.rs`)
+lightcraft-preview = { workspace = true, features = ["test-support"] }
 pollster = { workspace = true }
 
 [build-dependencies]

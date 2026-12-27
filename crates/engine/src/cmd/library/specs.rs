@@ -2070,9 +2070,17 @@ pub fn specs() -> Vec<CommandSpec> {
             ok()
         }),
         cmd!("library.clearPreviews", "Discard Preview Cache", ["File"], None, "{}", always, |s, _| {
-            s.media.rendered.clear();
+            let cleared = s.media.rendered.clear();
             s.media.clear_sources();
             s.forget_preview_sizes();
+            // (what could be cleared is: a chosen thumbnail folder on a drive that is away is not
+            // said to be cleared, issue #903)
+            if !cleared {
+                let dir = s.media.rendered.disk().map(|d| d.dir().display().to_string()).unwrap_or_default();
+                return Err(crate::EngineError::Other(format!(
+                    "The previews in memory were discarded, but the thumbnail cache folder {dir} is not available (drive disconnected?): its thumbnails were not deleted."
+                )));
+            }
             ok()
         }),
     ]

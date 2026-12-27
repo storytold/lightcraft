@@ -509,11 +509,19 @@ fn preview_cache_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
     // (natively the folder is counted on the worker of the thumbnail folder's probe, never by the
     // frame: it may be on a sleeping share, and after a move it is counted again)
     #[cfg(not(target_arch = "wasm32"))]
+    let location = thumbs_location(app, ui);
+    #[cfg(not(target_arch = "wasm32"))]
     let used = app.session.media.rendered.disk().map(lightcraft_preview::DiskCache::known_size);
     #[cfg(target_arch = "wasm32")]
     let used = app.session.media.rendered.disk().map(|d| Some(d.size()));
+    // a folder that is not there is never counted: said, rather than "Counting…" until it is back
+    #[cfg(not(target_arch = "wasm32"))]
+    let away = location.as_ref().is_some_and(|(loc, _)| loc["available"].as_bool() == Some(false));
+    #[cfg(target_arch = "wasm32")]
+    let away = false;
     let used = match used {
         None => crate::i18n::tr("memory only").to_string(),
+        Some(_) if away => crate::i18n::tr("folder not available").to_string(),
         Some(None) => crate::i18n::tr("Counting…").to_string(),
         Some(Some(b)) => format!("{:.1} MB", b as f64 / 1048576.0),
     };
@@ -522,19 +530,18 @@ fn preview_cache_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
         clear_preview_cache_button(app, ui);
     });
     #[cfg(not(target_arch = "wasm32"))]
-    thumb_cache_folder(app, ui, t);
+    if let Some((loc, probed)) = location {
+        thumb_cache_folder(app, ui, t, loc, probed);
+    }
 }
 
-/// Where this library keeps its thumbnail cache (issue #903): the folder in use, and choosing
-/// another one, as for smart previews.
+/// The status of this library's thumbnail cache folder, with the last answer of the probe that
+/// looks at it on a worker (started here, at most every 2 s), and the probe's state; `None` when
+/// the library keeps no thumbnail cache on disk.
 #[cfg(not(target_arch = "wasm32"))]
-fn thumb_cache_folder(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
-    // (both remembered per library: another library's folder state, or its Move/Leave/Delete
-    // choice, never applies to this one)
+fn thumbs_location(app: &mut LightcraftApp, ui: &mut egui::Ui) -> Option<(Value, ThumbsProbe)> {
     let library = app.session.library_generation();
-    if app.session.thumb_cache_dir().is_none() {
-        return;
-    }
+    app.session.thumb_cache_dir()?;
     // the status without file system work; whether the folder is there and holds thumbnails is
     // looked at on a worker (a sleeping network share must not hold the frame), at most every 2 s
     let (mut loc, probe) = lightcraft_engine::cmd::previews::thumbs_status_job(&app.session);
@@ -557,6 +564,16 @@ fn thumb_cache_folder(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     if let Some(found) = refresh_thumbs_probe(&probed, &key, now, ui.ctx(), probe) {
         lightcraft_engine::cmd::previews::with_thumbs_probe(&mut loc, &found);
     }
+    Some((loc, probed))
+}
+
+/// Where this library keeps its thumbnail cache (issue #903): the folder in use, and choosing
+/// another one, as for smart previews.
+#[cfg(not(target_arch = "wasm32"))]
+fn thumb_cache_folder(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, loc: Value, probed: ThumbsProbe) {
+    // (both remembered per library: another library's folder state, or its Move/Leave/Delete
+    // choice, never applies to this one)
+    let library = app.session.library_generation();
     let path = loc["path"].as_str().unwrap_or_default().to_string();
     let available = loc["available"].as_bool().unwrap_or(true);
     let custom = loc["custom"].as_bool().unwrap_or(false);

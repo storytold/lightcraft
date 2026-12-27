@@ -4096,6 +4096,38 @@ fn a_missing_chosen_thumbnail_folder_is_not_measured_nor_made_again() {
     let _ = std::fs::remove_dir_all(&away);
 }
 
+/// Discard Preview Cache while the chosen thumbnail folder is not there (its drive unplugged)
+/// discards what it can (the previews in memory) and says that the folder was not available,
+/// instead of success; nothing on that drive is taken for deleted, so once it is back its
+/// thumbnails are still counted against the size limit (issue #903).
+#[test]
+fn discarding_previews_with_the_chosen_thumbnail_folder_away_says_so() {
+    let lib = temp_dir("thumbclear-lib");
+    let away = temp_dir("thumbclear-away");
+    let (chosen, aside) = (away.join("cache"), away.join("aside"));
+    std::fs::create_dir_all(&chosen).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.thumbnailCacheLocation", &json!({"path": chosen.to_string_lossy()})).unwrap();
+    let img = lightcraft_raster::Rgba8 { width: 4, height: 4, data: vec![[90, 120, 200, 255]; 16] };
+    assert!(s.media.rendered.disk().unwrap().put(lightcraft_preview::hash_bytes(b"kept"), &img));
+    let generation = s.media.rendered.generation();
+    std::fs::rename(&chosen, &aside).unwrap();
+    let err = s.execute("library.clearPreviews", &json!({})).unwrap_err().to_string();
+    assert!(err.contains("not available") && err.contains(&chosen.display().to_string()), "{err}");
+    assert_ne!(s.media.rendered.generation(), generation, "what is in memory was discarded");
+    std::fs::rename(&aside, &chosen).unwrap();
+    let on_disk = lightcraft_preview::DiskCache::chosen(&chosen, 1 << 30).size();
+    assert!(on_disk > 0, "the thumbnails on the drive are still there");
+    assert_eq!(s.media.rendered.disk().unwrap().size(), on_disk, "and counted");
+    // with the folder back, it is cleared
+    s.execute("library.clearPreviews", &json!({})).unwrap();
+    assert_eq!(lightcraft_preview::DiskCache::chosen(&chosen, 1 << 30).size(), 0);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&lib);
+    let _ = std::fs::remove_dir_all(&away);
+}
+
 /// A thumbnail cache folder change whose prefs.json write fails changes nothing: the folder in use
 /// stays, with its thumbnails, and the same change works once the write does (issue #903).
 #[test]
