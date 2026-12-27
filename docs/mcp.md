@@ -279,6 +279,17 @@ per-request `_meta` receive `resultType: complete` and list/read cache hints; re
 
 ### Helpers
 
+Start `lightcraft-cli mcp` with **`--allow-trash-files`** only for clients you trust to move originals
+and their sidecars to the system Trash. The grant covers `photo.trashFiles`, `dialog.trashFiles`,
+`library.emptyRecentlyDeleted` with `files: "trash"`, and `edit.redo` when the next history entry is
+a Trash operation. It also permits permanent erasure on disks without a Trash when the command
+explicitly requests `noTrash: "delete"`. Ordinary redo and Empty Recently Deleted without file
+removal remain available by default. In 0.24.0, `photo.trashFiles` and
+`library.emptyRecentlyDeleted` with `files: "trash"` ran over MCP without this option; clients that use
+them must now add it. The option covers direct command calls, including batches and
+generated tools. For connected sessions, update the desktop app too so its engine checks the redo
+entry. A client with desktop input access can still operate the UI.
+
 | Tool | Does |
 |---|---|
 | `command_list {filter?, enabled_only?}` | Every command: id, label, menu, shortcut, parameter doc, enabled now |
@@ -348,7 +359,7 @@ entry of the command registry (engine commands, plus the app's UI commands such 
 connected): the id with `.` replaced by `_` and a `cmd_` prefix — `photo.rate` → `cmd_photo_rate`,
 `develop.set` → `cmd_develop_set`, `edit.undo` → `cmd_edit_undo`. Arguments are the command's
 JSON params (documented in each tool's description and by `command_list`). Per-command tools are
-not advertised by default, but `command_run` still reaches every command. When both flags are
+not advertised by default, but `command_run` still reaches every permitted command. When both flags are
 passed, the last one wins; `--compact` turns per-command advertising off again.
 
 Slideshow slides, for example: `cmd_slideshow_layout` reads or changes the slide layout (margins,
@@ -392,6 +403,17 @@ from its raw data without a manual Reload. Headless sessions don't do this on th
 `command_run` with `id: "library.recheckPreviewOnly"` (`params: {all: true}` ignores the version stamps, e.g. to test a decoder
 build) → `{checked, updated, cleared}`. Like the app's recheck, it isn't an undo step and keeps
 develop settings and history.
+
+When a sample file could help a later version decode such a raw (a variant the decoder doesn't
+handle yet; never a file with `previewOnlyDamaged`, nor any other decoder failure that most likely means damage or
+a size limit, nor a codec refused for licensing), `catalog.query` also gives
+`previewOnlySample: {url, guidance, originalFound}`: where to submit one and what to know first (the site
+publishes every file, with its metadata, under CC0). It is `null` otherwise. `originalFound` says whether the
+original file is known to be there: `true`, `false` (offline or missing), or `null` when that isn't known. A query
+never waits on a file system to find out: with `--connect` it answers from the app's background file checks
+(`null` until the first check of the original has finished), and a headless session, which checks no original
+during a query, always gives `null` for a file-backed raw. Check that the file exists before submitting it. The
+app's notice shows its link only once the original has been found.
 
 ## Resources
 

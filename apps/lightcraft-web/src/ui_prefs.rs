@@ -1,7 +1,7 @@
 //! Recovery and autosave of the browser's per-library UI preferences.
 
 use lightcraft_ui_egui::UiState;
-use lightcraft_ui_egui::docking::{decode_prefs, encode_prefs};
+use lightcraft_ui_egui::docking::{decode_prefs, decode_prefs_migrating, encode_prefs};
 use lightcraft_ui_egui::i18n::Locale;
 use lightcraft_ui_egui::panels::notices::{Notice, SETTINGS_FILE_PROBLEM};
 use std::cell::Cell;
@@ -165,15 +165,24 @@ pub(crate) fn load(files: &Files, opened: bool, recovery_allowed: bool, time: u6
     LoadedPrefs { ui, writer, warning }
 }
 
+/// The stored settings as a library backup holds them: a library that failed to open is never rewritten, so its
+/// file may still have the early Last Used value older builds can't read. Only a fully readable copy is converted.
+pub(crate) fn for_backup(bytes: Vec<u8>) -> Vec<u8> {
+    match decode_prefs_migrating(&bytes) {
+        Ok((_, _, Some(updated))) => updated,
+        _ => bytes,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{FILE, LoadedPrefs, UiState, Warning, load, newest_backup_time};
+    use super::{FILE, LoadedPrefs, UiState, Warning, for_backup, load, newest_backup_time};
     use crate::files::{Files, FlushOp};
     use lightcraft_engine::catalog::journal::{LOG, SNAPSHOT, VERSION};
     use lightcraft_engine::catalog::{Catalog, CatalogError, Journal, Op};
     use lightcraft_engine::library::LibraryStores;
     use lightcraft_engine::{EngineError, Session};
-    use lightcraft_ui_egui::docking::{DOCKING_VERSION, encode_prefs};
+    use lightcraft_ui_egui::docking::{DOCKING_VERSION, decode_prefs, encode_prefs};
     use lightcraft_ui_egui::startup::LEGACY_SEEN_VERSION;
     use serde_json::json;
     use std::collections::BTreeMap;
@@ -222,7 +231,7 @@ mod tests {
     #[test]
     fn corrupt_settings_are_backed_up_before_autosave_can_replace_them() {
         // Files with invalid non-docking settings need a copy.
-        for saved in [br#"{"thumbSize":false}"#.as_slice(), b"not json"] {
+        for saved in [br#"{"thumbSize":false}"#.as_slice(), b"not json", b"[]"] {
             let files = Files::default();
             files.preload(FILE, saved.to_vec());
             let mut copy = None;
@@ -475,6 +484,43 @@ mod tests {
             writer.save(&files, &ui);
             assert_eq!(files.get(FILE).as_deref(), Some(saved));
             assert!(!files.is_dirty());
+        }
+    }
+
+    #[test]
+    fn click_zoom_backup_keeps_nonlegacy_and_unreadable_bytes_verbatim() {
+        for bytes in [br#"{ "clickZoom": 200 }"#.as_slice(), br#"{"clickZoom":"lastUsed","filmstrip":"bad"}"#, b"{"] {
+            assert_eq!(for_backup(bytes.to_vec()), bytes);
+        }
+    }
+
+    #[test]
+    fn click_zoom_rollback_keeps_other_preferences() {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct OlderPrefs {
+            click_zoom: u32,
+            filmstrip: bool,
+        }
+
+        let files = Files::default();
+        files.preload(FILE, br#"{"clickZoom":"lastUsed","filmstrip":false}"#.to_vec());
+        let LoadedPrefs { ui, mut writer, .. } = load(&files, false, true, 1, None);
+        writer.save(&files, &ui.unwrap());
+        assert!(!files.is_dirty(), "a library that failed to open is left alone");
+
+        // The first autosave rewrites the legacy value even if the user changes nothing.
+        let LoadedPrefs { ui, mut writer, warning } = load(&files, true, true, 1, None);
+        assert!(warning.is_none());
+        let mut ui = ui.unwrap();
+        for click_zoom in [ui.click_zoom, 300] {
+            ui.click_zoom = click_zoom;
+            writer.save(&files, &ui);
+            let saved = files.get(FILE).unwrap();
+            let old: OlderPrefs = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(old.click_zoom, click_zoom);
+            assert!(!old.filmstrip);
+            assert!(decode_prefs(&saved).unwrap().0.click_zoom_last_used);
         }
     }
 

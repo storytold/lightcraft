@@ -212,7 +212,7 @@ and copyright that a text watermark shows; other rights fields are rejected.
 The image must fit within 8 megapixels and 8192 pixels per side. The reply contains
 `status: "pending"`, `id`, `width` and `height`. Read `ui.inspect` → `clipboardPhoto` for
 `sent` (handed to the desktop host), `cancelled` or `failed` with `error`. The headless
-host uses its own in-memory clipboard. Browser builds refuse this command.
+host uses its own in-memory clipboard. Browser builds and native Wayland sessions refuse this command.
 
 With a photo open in Detail and the Masking panel visible, `view.maskEffects` toggles
 its mask adjustments for preview.
@@ -238,6 +238,15 @@ Pinching keeps the image point under the pointer steady and zooms between Fit an
 scrolling pans in both axes and respects the operating system's scrolling direction and momentum.
 These gestures work in Detail (including editing tools and full-screen preview), Compare and Reference
 views, and only apply over their image areas. Panning stops at the image edges.
+
+In Detail, `view.clickZoom {"ratio":"lastUsed"}` makes a photo click, Z or Space toggle
+between Fit and the most recent manual percentage, including pinch and wheel zoom.
+If a gesture reaches Fit, Last Used keeps the percentage remembered before the gesture. With a
+wheel, or a trackpad pinch that reports no touches, there are two exceptions: zooming back in
+partway sets a new level, and a pause of 0.75 s or more starts a new gesture.
+Z goes to that percentage in Compare and Reference too, but zooming there doesn't change it.
+The mode is saved. The percentage is shared across photos for the session and defaults to 100%.
+Numeric ratios (1, 2, 3, 4 and 8) select a fixed target. An empty request reads the selection.
 
 `view.compositionGrid` toggles the rule-of-thirds guides in single-photo Detail and Survey.
 Pass `{"on": true}` or `{"on": false}` to set the switch explicitly. The result reports `on`.
@@ -715,8 +724,9 @@ If the chosen album is deleted while the review is open, the destination returns
 confirmation instead of submitting the deleted ID.
 
 `importAlbum:none` clears the destination and any pending new album name. `importAlbum:new` keeps
-or initializes that name, edited through `field:importAlbumName`. Choosing an existing album clears
-the pending name. `ui.dialog.confirm` starts the same import into the selected album ID; engine
+or initializes that name, edited through `field:importAlbumName`. An emptied name keeps the choice,
+and `ui.dialog.confirm` fails until a name is given. Choosing an existing album clears the pending
+name. `ui.dialog.confirm` starts the same import into the selected album ID; engine
 `library.import` parameters `album` and `albumName` are unchanged.
 
 ## Add to Album menus

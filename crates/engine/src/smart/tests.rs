@@ -515,29 +515,47 @@ fn proraw_tone_travels_with_the_proxy() {
     assert_eq!(back.camera_tone, Some(camera_tone));
 }
 
+/// Version 5 only adds the colour facts of a camera with measured looks, so a version 4 proxy of any other photo is
+/// still current, and an older one is stale for every photo.
+#[test]
+fn the_latest_encode_bump_only_stales_photos_of_cameras_with_measured_looks() {
+    let fit = u64::from(crate::camera_preview::LOOK_VERSION);
+    let head = |enc: u64| serde_json::json!({LOOK_FIELD: fit, ENC_FIELD: enc, LENS_FIELD: 123});
+    for look in [true, false] {
+        assert!(!header_is_stale(&head(ENCODE_VERSION_MEASURED), look, true, 123), "a current proxy");
+        assert!(!header_is_stale(&head(ENCODE_VERSION_MEASURED), look, false, 123), "a current proxy");
+        assert!(header_is_stale(&head(ENCODE_VERSION_MEASURED - 1), look, true, 123), "a camera with measured looks needs version 5");
+        assert!(!header_is_stale(&head(ENCODE_VERSION_PLAIN), look, false, 123), "another camera keeps its version 4 proxy");
+        assert!(header_is_stale(&head(ENCODE_VERSION_PLAIN - 1), look, false, 123), "an older encoding is stale for every photo");
+    }
+    // a kept version 4 proxy of a fitted photo is still checked against the lens database
+    assert!(header_is_stale(&head(ENCODE_VERSION_PLAIN), true, false, 456));
+    assert!(!header_is_stale(&head(ENCODE_VERSION_PLAIN), false, false, 456));
+}
+
 /// A lens database changes the geometry used to align the fitted camera look, although the fit
 /// algorithm version stays the same. Keep these checks independent of process-global environment.
 #[test]
 fn lens_database_changes_rebuild_fitted_smart_previews_and_scan_markers() {
     let fit = u64::from(crate::camera_preview::LOOK_VERSION);
     let mut head = serde_json::json!({LOOK_FIELD: fit, ENC_FIELD: ENCODE_VERSION, LENS_FIELD: 123});
-    assert!(!header_is_stale(&head, true, 123));
+    assert!(!header_is_stale(&head, true, true, 123));
     for next_db in [0, 456] {
-        assert!(header_is_stale(&head, true, next_db), "removing or replacing the database rebuilds fitted pixels");
-        assert!(!header_is_stale(&head, false, next_db), "non-fitted photos do not depend on lens alignment");
+        assert!(header_is_stale(&head, true, true, next_db), "removing or replacing the database rebuilds fitted pixels");
+        assert!(!header_is_stale(&head, false, true, next_db), "non-fitted photos do not depend on lens alignment");
         assert!(!marker_is_current(&[fit, ENCODE_VERSION, 123], next_db), "the folder must be scanned again");
     }
     assert!(marker_is_current(&[fit, ENCODE_VERSION, 123], 123));
     head.as_object_mut().unwrap().remove(LENS_FIELD);
-    assert!(header_is_stale(&head, true, 123), "adding a database rebuilds legacy fits");
-    assert!(header_is_stale(&head, true, 0), "a legacy fit may have used a database that is no longer installed");
+    assert!(header_is_stale(&head, true, true, 123), "adding a database rebuilds legacy fits");
+    assert!(header_is_stale(&head, true, true, 0), "a legacy fit may have used a database that is no longer installed");
     head[LENS_FIELD] = serde_json::json!(0);
-    assert!(!header_is_stale(&head, true, 0), "an explicit no-database identity remains valid");
+    assert!(!header_is_stale(&head, true, true, 0), "an explicit no-database identity remains valid");
     assert!(!marker_is_current(&[fit, ENCODE_VERSION], 123), "old markers require a new scan");
     for field in [LOOK_FIELD, ENC_FIELD] {
         let mut newer = head.clone();
         newer[field] = serde_json::json!(newer[field].as_u64().unwrap() + 1);
-        assert!(!header_is_stale(&newer, true, 123), "a different database does not downgrade newer proxies");
+        assert!(!header_is_stale(&newer, true, true, 123), "a different database does not downgrade newer proxies");
     }
     assert!(!marker_is_current(&[fit + 1, ENCODE_VERSION, 456], 123));
     assert!(marker_is_current(&[fit + 1, ENCODE_VERSION, 456], 456));
@@ -557,8 +575,8 @@ fn smart_preview_from_another_database_stays_decodable_offline() {
     let dir = temp("lens-database-offline");
     let path = dir.join("old.lcsp");
     std::fs::write(&path, &changed).unwrap();
-    assert!(is_stale_for(&path, true), "the public disk check compares the current lens identity");
-    assert!(!is_stale_for(&path, false), "non-fitted photos do not depend on the lens database");
+    assert!(is_stale_for(&path, true, true), "the public disk check compares the current lens identity");
+    assert!(!is_stale_for(&path, false, true), "non-fitted photos do not depend on the lens database");
     assert!(is_valid(&path), "staleness does not invalidate the offline copy");
     let decoded = load(&path).unwrap();
     assert!(decoded.from_proxy);

@@ -1081,13 +1081,18 @@ fn only_an_import_that_makes_a_record_of_a_content_duplicate_reads_its_sidecar()
 #[test]
 fn a_catalog_photo_matching_a_trashed_record_stays_there_and_is_counted() {
     let mut s = crate::Session::new();
-    let trashed = library_photo(&mut s, "/missing/test.ARW", |p| p.deleted = true);
+    let trashed = library_photo(&mut s, "/missing/test.ARW", |p| {
+        p.deleted = true;
+        p.deleted_at = Some("2026-03-01T10:00:00".into());
+    });
     let r = apply(&mut s, sample(), false).unwrap();
     assert_eq!(r["mapping"]["1"], trashed.0, "{r}");
+    assert_eq!(s.catalog.photo(trashed).unwrap().deleted_at.as_deref(), Some("2026-03-01T10:00:00"), "not deleted again");
     assert!(s.catalog.photo(trashed).unwrap().deleted, "the photo stays in Recently Deleted");
     assert_eq!(r["inRecentlyDeleted"], 1, "{r}");
     let copy = s.catalog.photos().find(|p| p.copy_of == Some(trashed)).unwrap();
     assert!(!copy.deleted, "the new virtual copy is imported, not trashed");
+    assert_eq!(copy.deleted_at, None, "nor dated as trashed");
     assert_eq!(r["imported"], 1, "only the copy was added: {r}");
 }
 /// Importing the catalog again after its master and virtual copy were both moved to Recently
@@ -1117,7 +1122,7 @@ fn a_reimport_counts_each_trashed_match_once() {
     let first = import(&mut s);
     let ids: Vec<PhotoId> = ["1", "2"].iter().map(|k| PhotoId(first["mapping"][k].as_u64().unwrap())).collect();
     for id in &ids {
-        s.commit("Delete", Op::SetDeleted { id: *id, deleted: true }).unwrap();
+        s.commit("Delete", Op::SetDeleted { id: *id, deleted: true, deleted_at: None }).unwrap();
     }
     let r = import(&mut s);
     assert_eq!(r["mapping"], first["mapping"], "{r}");
@@ -3879,6 +3884,55 @@ fn side_table_rows_without_a_photo_id_go_to_no_photo() {
     check("imported photo 0 keywords", *keywords == ["Own"], format!("{keywords:?}"));
     std::fs::remove_dir_all(dir).unwrap();
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Issue #6850: caption rows in `AgLibraryIPTC` whose `image` is missing, NULL, text or fractional name no photo.
+/// They used to read as photo 0 (or 2.5 as photo 2), overwriting another photo's caption; `image_of` rejects them
+/// and reports them like the other side tables.
+#[test]
+fn caption_rows_without_a_photo_id_go_to_no_photo() {
+    use SqlValue::{Integer as I, Null as N, Real as R, Text as T};
+    let with_iptc = |columns: &'static str, rows: Vec<Vec<SqlValue>>| {
+        let mut tables = one_row(photo_tables(("/catalog/", "")));
+        tables[2].2.push(vec![I(2), I(1), T("two.ARW".into())]);
+        tables[3].2 = vec![
+            vec![I(0), T("zero".into()), I(1), T("ARW".into()), I(20), I(10), I(1), I(0)],
+            vec![I(2), T("two".into()), I(2), T("ARW".into()), I(20), I(10), I(2), I(0)],
+        ];
+        tables.push(("AgLibraryIPTC", columns, rows));
+        read_tables(&tables, "lrcat-caption-image")
+    };
+    let caption = |catalog: &CatalogImport, id: i64| catalog.photos.iter().find(|p| p.source_id == id).unwrap().caption.clone();
+
+    // valid rows first so stray rows placed after them would overwrite them if `number` were still used
+    let catalog = with_iptc(
+        "id_local INTEGER PRIMARY KEY, caption, copyright, image",
+        vec![
+            vec![N, T("Own zero".into()), N, I(0)],
+            vec![N, T("Own two".into()), N, I(2)],
+            vec![N, T("Stray real".into()), N, R(2.5)],
+            vec![N, T("Stray null".into()), N, N],
+            vec![N, T("Stray text".into()), N, T("2".into())],
+        ],
+    );
+    assert!(catalog.captions_read);
+    assert_eq!(caption(&catalog, 0), "Own zero");
+    assert_eq!(caption(&catalog, 2), "Own two");
+    assert_eq!(catalog.warnings, ["AgLibraryIPTC: 3 records skipped; their image is not a photo id"]);
+
+    // a single invalid image cell in a complete schema reports the singular warning
+    let single = with_iptc("id_local INTEGER PRIMARY KEY, caption, image", vec![vec![N, T("Stray null".into()), N]]);
+    assert!(single.captions_read);
+    assert_eq!(caption(&single, 0), "");
+    assert_eq!(caption(&single, 2), "");
+    assert_eq!(single.warnings, ["AgLibraryIPTC: 1 record skipped; its image is not a photo id"]);
+
+    // missing `image` column leaves the table unreadable so inherited captions survive
+    let missing = with_iptc("id_local INTEGER PRIMARY KEY, caption", vec![vec![N, T("Stray missing".into())]]);
+    assert!(!missing.captions_read);
+    assert_eq!(caption(&missing, 0), "");
+    assert_eq!(caption(&missing, 2), "");
+    assert_eq!(missing.warnings, ["skipping optional Lightroom table AgLibraryIPTC: it has no image column"]);
 }
 
 /// A photo's `id_local` is read through f64 ([`number`]), so past 2^53 it is rounded. Its side-table rows are rounded
