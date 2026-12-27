@@ -3748,6 +3748,53 @@ fn delete_permanently_shows_the_key_only_when_it_would_do_that() {
     assert_eq!(hint(&h), None, "Masking takes the key");
 }
 
+/// #2690: Recently Deleted says when each photo was moved there, on its thumbnail and in the Info panel, and says
+/// so where that was before the date was kept.
+#[test]
+fn recently_deleted_says_when_each_photo_was_moved_there() {
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid", "right": "info"}));
+    h.view.ctx.enable_accesskit();
+    let all = h.app.session.visible_cloned();
+    let (dated, undated) = (all[0], all[1]);
+    h.app.session.clock = Box::new(|| "2026-03-01T10:00:00".to_string());
+    exec(&mut h, "photo.delete", json!({"ids": [dated.0]}));
+    let as_before = lightcraft_catalog::Op::SetDeleted { id: undated, deleted: true, deleted_at: None };
+    h.app.session.catalog.apply(as_before).unwrap();
+    exec(&mut h, "library.source", json!({"kind": "recentlyDeleted"}));
+    let when = crate::i18n::display_time("2026-03-01T10:00:00");
+    for (id, on_thumbnail, in_panel) in
+        [(dated, format!("Deleted {when}"), when.clone()), (undated, "Deletion date not recorded".into(), "Not recorded".into())]
+    {
+        exec(&mut h, "library.select", json!({"ids": [id.0]}));
+        h.settle(SETTLE);
+        let name = h.app.session.catalog.photo(id).unwrap().file_name.clone();
+        let tree = h.view.accesskit.as_ref().expect("accessibility tree");
+        let nodes = || tree.nodes.iter().map(|(_, n)| n);
+        assert!(nodes().any(|n| n.label().is_some_and(|l| l.starts_with(&name) && l.contains(&on_thumbnail))), "thumbnail: {on_thumbnail}");
+        assert!(nodes().any(|n| n.value() == Some("Date Deleted")), "the Info panel's line");
+        assert!(nodes().any(|n| n.value() == Some(in_panel.as_str())), "Info panel: {in_panel}");
+    }
+    // and its hover, once the pointer has rested there
+    let note = format!("Deleted {when}");
+    let shown = |h: &Headless| {
+        let tree = h.view.accesskit.as_ref().expect("accessibility tree");
+        tree.nodes.iter().any(|(_, n)| n.value() == Some(note.as_str()) || n.label() == Some(note.as_str()))
+    };
+    assert!(!shown(&h), "not before the hover");
+    let r = h.request("ui.hoverWidget", json!({"id": format!("thumb:{}", dated.0)}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..180 {
+        h.step();
+    }
+    assert!(shown(&h), "the hover says {note}");
+    // a screen reader hears it once: in the thumbnail's name, not again as its description
+    let name = h.app.session.catalog.photo(dated).unwrap().file_name.clone();
+    let tree = h.view.accesskit.as_ref().expect("accessibility tree");
+    let thumbnail = tree.nodes.iter().map(|(_, n)| n).find(|n| n.label().is_some_and(|l| l.starts_with(&name) && l.contains(&note)));
+    let thumbnail = thumbnail.expect("the thumbnail's node");
+    assert!(!thumbnail.description().is_some_and(|d| d.contains(&note)), "read twice: {:?}", thumbnail.description());
+}
+
 /// Photo ▸ Empty Recently Deleted asks first (#4894): the photos leave the library and their files stay
 /// on disk. Cancel leaves them in Recently Deleted; confirming removes them.
 #[test]
