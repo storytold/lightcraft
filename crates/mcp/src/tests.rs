@@ -378,6 +378,20 @@ fn export_tool_forwards_every_argument_it_lists() {
     assert!(dropped.is_empty(), "listed by the export tool but not passed on: {dropped:?}");
 }
 
+/// The export names the photo it was asked for by itself: a selection changed meanwhile doesn't turn it (and what the
+/// user allowed for that photo) into one of another photo. A list given beside `id` stays the list.
+#[test]
+fn an_export_of_one_photo_names_it() {
+    for (args, ids) in [(json!({"id": 7}), json!([7])), (json!({"id": 7, "ids": [8, 9]}), json!([8, 9])), (json!({}), Value::Null)] {
+        let mut b = Recorder(vec![]);
+        let mut call = json!({"path": "/x.jpg", "allowPreviewOnly": true});
+        call.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());
+        assert!(!call_tool(&mut b, "export", &call).is_error);
+        let sent = b.0.iter().find(|(_, p)| p["command"] == "app.export").map(|(_, p)| &p["params"]).expect("app.export ran");
+        assert_eq!(sent["ids"], ids, "{call}");
+    }
+}
+
 /// Issue #236: `app.export {addToPhotos, photosAlbum}` through the headless backend (the MCP
 /// `export` tool, `lightcraft-cli run`): the files written go to Photos and the result says how
 /// it went; where Photos isn't (not macOS), it is refused before anything is written. A fake
