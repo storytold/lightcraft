@@ -12,13 +12,17 @@ const WORKER: &str = "worker.js";
 const INDEX: &str = "index.html";
 const ASSETS: [&str; 4] = [WASM, GLUE, WORKER, CHINESE_FONT_FILE];
 
+fn identity(name: &str) -> &str {
+    name.strip_suffix(".gz").or_else(|| name.strip_suffix(".br")).unwrap_or(name)
+}
+
 // package.sh includes the entire site. Retire only our own outputs, including pre-hash
 // bundles and the precompressed variants of a previous release when switching to --dev.
 fn generated(name: &str) -> bool {
     if name == CHINESE_FONT_LICENSE_FILE {
         return true;
     }
-    let name = name.strip_suffix(".gz").or_else(|| name.strip_suffix(".br")).unwrap_or(name);
+    let name = identity(name);
     if name == INDEX || ASSETS.contains(&name) {
         return true;
     }
@@ -50,9 +54,7 @@ pub(super) fn rebuild<T>(out: &Path, build: impl FnOnce(&Path) -> Result<T, Stri
     let stage = out.with_file_name(format!(".web-site-{}-{nonce}", std::process::id()));
     fs::create_dir(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
     let result = build(&stage).and_then(|value| {
-        super::validate_font_output(out)?;
-        super::validate_font_output(&stage)?;
-        publish(&stage, out).map_err(|e| format!("publish {}: {e}", out.display()))?;
+        publish(&stage, out, |src, dst| fs::rename(src, dst)).map_err(|e| format!("publish {}: {e}", out.display()))?;
         Ok(value)
     });
     // Only this invocation's private sibling, never the site or its parent.
@@ -62,13 +64,38 @@ pub(super) fn rebuild<T>(out: &Path, build: impl FnOnce(&Path) -> Result<T, Stri
     Ok(value)
 }
 
-fn publish(stage: &Path, out: &Path) -> std::io::Result<()> {
+// Keep a stable lock file outside the zip and the server. Removing it could let another
+// publisher lock a new file while a waiter already has the previous one open.
+fn publication_file(out: &Path) -> std::io::Result<fs::File> {
+    let path = out.with_added_extension("lock");
+    match fs::File::create_new(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if !fs::symlink_metadata(&path)?.is_file() {
+                return Err(std::io::Error::other(format!("{}: expected a plain lock file", path.display())));
+            }
+            fs::File::open(path)
+        }
+        result => result,
+    }
+}
+
+fn dependencies_first(files: &mut [String]) {
+    files.sort_by_key(|name| identity(name) == INDEX);
+}
+
+fn publish(stage: &Path, out: &Path, mut install: impl FnMut(&Path, &Path) -> std::io::Result<()>) -> std::io::Result<()> {
+    super::validate_font_output(stage).map_err(std::io::Error::other)?;
     let mut files = outputs(stage)?;
     if !files.iter().any(|name| name == INDEX) {
         return Err(std::io::Error::other("missing staged index.html"));
     }
+    // Generation is independent. Serialize the live inventory through the last retirement:
+    // a concurrent build can reuse a file that this one would otherwise delete.
+    let lock = publication_file(out)?;
+    lock.lock()?;
+    super::validate_font_output(out).map_err(std::io::Error::other)?;
     fs::create_dir_all(out)?;
-    let previous = outputs(out)?;
+    let mut previous = outputs(out)?;
     // The manifest owns fonts/ui, but not its siblings. Move the old tree out as a unit
     // so a font-free build cannot ship stale faces or write through previous links.
     let ui = out.join("fonts/ui");
@@ -80,11 +107,13 @@ fn publish(stage: &Path, out: &Path) -> std::io::Result<()> {
         fs::rename(stage.join("fonts/ui"), ui)?;
     }
     // Put the page in place after its dependencies. Never open an old destination for writing.
-    files.sort_by_key(|name| name == INDEX);
+    dependencies_first(&mut files);
     for name in &files {
-        fs::rename(stage.join(name), out.join(name))?;
+        install(&stage.join(name), &out.join(name))?;
     }
-    for name in previous {
+    // When switching to --dev, retire the old compressed pages before their assets.
+    dependencies_first(&mut previous);
+    for name in previous.into_iter().rev() {
         if !files.contains(&name) {
             fs::remove_file(out.join(name))?;
         }
@@ -177,9 +206,56 @@ mod tests {
     }
 
     #[test]
+    fn compressed_pages_also_follow_every_asset() {
+        let mut files = ["index.html.br", "worker.js", INDEX, "index.html.gz", "worker.js.br", WASM, "worker.js.gz"].map(str::to_owned);
+        dependencies_first(&mut files);
+        for page in [INDEX, "index.html.br", "index.html.gz"] {
+            let position = files.iter().position(|name| name == page).unwrap();
+            for dependency in [WORKER, "worker.js.br", "worker.js.gz", WASM] {
+                assert!(files.iter().position(|name| name == dependency).unwrap() < position, "{dependency} before {page}");
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_builds_publish_one_generation_at_a_time() {
+        let base = std::env::temp_dir().join(format!("lightcraft-web-overlap-{}", std::process::id()));
+        fs::create_dir(&base).unwrap();
+        let out = base.join("site");
+        let first = base.join("first");
+        fs::create_dir(&first).unwrap();
+        fs::write(first.join(WORKER), b"first").unwrap();
+        let old = fingerprint(&first, WORKER).unwrap();
+        fs::write(first.join(INDEX), &old).unwrap();
+        let stage = rebuild(&out, |second| {
+            fs::write(second.join(WORKER), b"second").unwrap();
+            let new = fingerprint(second, WORKER)?;
+            fs::write(second.join(INDEX), &new).unwrap();
+            // Both builds are ready. Probe contention from a separate handle during real
+            // publication rather than guessing when two threads will reach the same rename.
+            publish(&first, &out, |src, dst| {
+                let waiter = publication_file(&out)?;
+                assert!(matches!(waiter.try_lock(), Err(fs::TryLockError::WouldBlock)));
+                fs::rename(src, dst)
+            })
+            .unwrap();
+            assert_eq!(fs::read(out.join(&old)).unwrap(), b"first");
+            assert!(second.join(&new).is_file());
+            Ok(second.to_owned())
+        })
+        .unwrap();
+        assert!(!stage.exists());
+        let worker = fs::read_to_string(out.join(INDEX)).unwrap();
+        assert_eq!(fs::read(out.join(worker)).unwrap(), b"second");
+        assert!(!out.join(old).exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn failed_link_keeps_the_previous_page_assets_and_fonts() {
-        let out = std::env::temp_dir().join(format!("lightcraft-web-rebuild-{}", std::process::id()));
-        fs::create_dir(&out).unwrap();
+        let base = std::env::temp_dir().join(format!("lightcraft-web-rebuild-{}", std::process::id()));
+        fs::create_dir(&base).unwrap();
+        let out = base.join("site");
         fs::create_dir_all(out.join("fonts/ui")).unwrap();
         let old = [INDEX, "index.html.br", WORKER, "fonts/ui/face.ttf", "fonts/custom.txt"];
         for file in old {
@@ -197,12 +273,14 @@ mod tests {
         stage(&out, b"next", true, false);
         assert!(!out.join("fonts/ui").exists());
         assert_eq!(fs::read(out.join("fonts/custom.txt")).unwrap(), b"previous");
-        fs::remove_dir_all(out).unwrap();
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
     fn release_links_follow_the_final_bytes_across_rebuilds() {
-        let out = std::env::temp_dir().join(format!("lightcraft-web-hashes-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("lightcraft-web-hashes-{}", std::process::id()));
+        fs::create_dir(&base).unwrap();
+        let out = base.join("site");
         fs::create_dir(&out).unwrap();
         fs::write(out.join("asset-worker.local.js"), b"keep").unwrap();
         fs::write(out.join("worker.js.br"), b"old").unwrap();
@@ -237,6 +315,6 @@ mod tests {
             assert!(!out.join(format!("{name}.gz")).exists() && !out.join(format!("{name}.br")).exists());
         }
         assert_eq!(fs::read(out.join("asset-worker.local.js")).unwrap(), b"keep");
-        fs::remove_dir_all(out).unwrap();
+        fs::remove_dir_all(base).unwrap();
     }
 }
