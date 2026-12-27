@@ -4550,10 +4550,16 @@ fn external_edit_again_beside_only_a_trashed_virtual_copy_adds_the_render_every_
 
 /// Review of #5593: only records in the original's folder hold a name. A gone copy in another folder under the same name
 /// is no reason to number the render, and is left as it was; a gone copy beside the original whose name differs only in
-/// letter case holds the name (a disk may fold it to the same file), so the render is numbered.
+/// letter case holds the name (a disk may fold it to the same file), so the render is numbered. So does a gone photo that
+/// was only browsed in Local: import would match it by its path.
 #[test]
 fn external_edit_holds_the_names_of_records_in_the_originals_folder_only() {
-    for (case, folder, name, numbered) in [("elsewhere", "other", "beach-Edit.tif", false), ("case", "", "BEACH-edit.TIF", true)] {
+    let cases = [
+        ("elsewhere", "other", "beach-Edit.tif", false, false),
+        ("case", "", "BEACH-edit.TIF", false, true),
+        ("browsed", "", "beach-Edit.tif", true, true),
+    ];
+    for (case, folder, name, local, numbered) in cases {
         let root = temp_dir(&format!("extedit-held-{case}"));
         std::fs::create_dir_all(root.join("other")).unwrap();
         let src = root.join("beach.png");
@@ -4564,7 +4570,8 @@ fn external_edit_holds_the_names_of_records_in_the_originals_folder_only() {
         // a photo whose file was removed outside the app
         let gone = root.join(folder).join(name).to_string_lossy().to_string();
         let other = PhotoId(s.catalog.photos().map(|p| p.id.0).max().unwrap() + 1);
-        let photo = lightcraft_catalog::Photo::new(other, lightcraft_catalog::Source::File { path: gone }, name, "TIFF", 8, 8, "");
+        let mut photo = lightcraft_catalog::Photo::new(other, lightcraft_catalog::Source::File { path: gone }, name, "TIFF", 8, 8, "");
+        photo.local = local;
         s.commit("Add", lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
         let record = serde_json::to_value(&**s.catalog.photo(other).unwrap()).unwrap();
         let r = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap_or_else(|e| panic!("{case}: {e}"));

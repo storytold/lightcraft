@@ -703,7 +703,8 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
 /// or one of the numbered names export gives it on a clash (letter case aside, as a disk may fold it), in `dir` itself
 /// on disk. The name is tested first, on the string alone; only a record that passes it and spells its folder other
 /// than `dir` asks `same_dir` (once a spelling), so a library of photos with other names costs no file system call.
-/// Each with the photo whose file it is ([`file_owner`]), if any; one entry a path.
+/// Each with the photo whose file it is ([`file_owner`]), if any; one entry a path. A photo only browsed in Local
+/// holds its name too, as import would match it by its path, but it is never the copy to open.
 fn edit_copy_records(
     s: &Session,
     export_name: &str,
@@ -713,7 +714,7 @@ fn edit_copy_records(
     let name = fold_name(export_name);
     let mut folders: HashMap<String, bool> = HashMap::new();
     let mut records: Vec<(String, Option<lightcraft_catalog::PhotoId>)> = Vec::new();
-    for p in s.catalog.photos().filter(|p| !p.local) {
+    for p in s.catalog.photos() {
         let Source::File { path } = &p.source else { continue };
         let file = Path::new(path);
         if !file.file_name().is_some_and(|n| crate::export::matches_export_name(&name, &fold_name(&n.to_string_lossy()))) {
@@ -726,7 +727,7 @@ fn edit_copy_records(
         if !here || records.iter().any(|(f, _)| f == path) {
             continue;
         }
-        records.push((path.clone(), file_owner(s, p).map(|o| o.id)));
+        records.push((path.clone(), file_owner(s, p).filter(|o| !o.local).map(|o| o.id)));
     }
     records
 }
