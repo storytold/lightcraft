@@ -23,11 +23,16 @@
   so check the spots with Visualize Spots. See `docs/film-defects.md`.
 
 ### Tab to the photos and move between them with the arrows
-- The grid's photos are one Tab stop: Tab enters them on the active photo and the next Tab leaves them. There, and
-  on the photo in Detail, the arrows, Home, End, Page Up and Page Down move between photos as they do when nothing
-  has the keyboard focus, and the rating, flag and label keys act on the photo with the focus. In the grid the focus
-  moves with the active photo, so a screen reader reads the photo you moved to; in Detail the new photo is announced.
-  Before, these keys did nothing there (#5713).
+- The grid's photos are one Tab stop: Tab enters them on the active photo and the next Tab leaves them. On a focused
+  grid photo the arrows, Home and End move between photos and Page Up and Page Down scroll the grid, as they do when
+  nothing has the keyboard focus; on the focused photo in Detail the arrows move between photos. The rating, flag and
+  label keys act on the photo with the focus. In the grid the focus moves with the active photo, so a screen reader
+  reads the photo you moved to; in Detail the new photo is announced. Before, these keys did nothing there (#5713).
+- When the active photo is not shown in the grid (a filter hides it, or it is inside a collapsed stack), Tab enters
+  on the first photo shown and makes it the active photo, selected alone, so the keys act on the photo you hear.
+- When the focused grid photo has been scrolled out of view (Page Down, the mouse wheel), Enter, Space, Shift+F10,
+  the Menu key or a screen reader's request for its menu first brings it back into view and does nothing else; the
+  next press acts on it: Enter and Space select it, as a click does, and the menu keys open its menu.
 - The photo in Detail shows a focus ring when Tab or Shift+Tab brings the keyboard focus to it (not after a click or
   when its menu closes).
 - Shift+Tab from a focused photo moves the focus back to the control before it. With nothing focused (after a click on

@@ -544,3 +544,136 @@ fn the_stop_far_out_of_view_keeps_its_place_in_the_list_and_asks_for_no_thumbnai
         assert_eq!(focused_name(&h), thumb(stop), "({case})");
     }
 }
+
+/// The grid's view and the cell of `id` as the last pass laid them out (the stop's cell is listed out of view too).
+fn cell_and_view(h: &Headless, id: lightcraft_catalog::PhotoId) -> (egui::Rect, egui::Rect) {
+    let view = h.app.widgets.iter().find(|(w, _)| w == "grid:scroll").map(|(_, r)| *r).expect("the grid");
+    let cell = h.app.widgets.iter().find(|(w, _)| Some(w.clone()) == thumb(id)).map(|(_, r)| *r).expect("the photo's cell is built");
+    (cell, view)
+}
+
+fn selected(h: &Headless) -> Vec<lightcraft_catalog::PhotoId> {
+    h.app.session.selection.ids.clone()
+}
+
+/// A press of `key` (with Shift or not) by itself, then the frames until the grid is still again.
+fn press(h: &mut Headless, key: egui::Key, shift: bool) {
+    let modifiers = if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+    h.events.extend([true, false].map(|pressed| egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers }));
+    h.settle(SETTLE);
+}
+
+/// The keys that act on the focused photo itself: Enter and Space activate it (select it alone, as a click does),
+/// Shift+F10 and the Menu key open its menu.
+const PHOTO_ACTS: [(egui::Key, bool, bool); 4] =
+    [(egui::Key::Enter, false, false), (egui::Key::Space, false, false), (egui::Key::F10, true, true), (egui::Key::Menu, false, true)];
+
+/// The largest thumbnails, the first three photos selected with the first active, the focus brought to it by Tab.
+fn three_selected_and_focused() -> (Headless, Vec<lightcraft_catalog::PhotoId>) {
+    let mut h = demo("view.photoGrid");
+    h.app.ui.thumb_size = crate::state::THUMB_SIZE_MAX;
+    h.settle(SETTLE);
+    let order = visible(&mut h);
+    activate(&mut h, 0);
+    assert!(h.app.run("library.select", json!({"ids": [order[0].0, order[1].0, order[2].0], "active": order[0].0})).is_ok());
+    h.settle(SETTLE);
+    assert!(tab_until(&mut h, false, on_a_thumbnail), "Tab never reached a photo of the grid");
+    assert_eq!(focused_name(&h), thumb(order[0]), "Tab enters on the active photo");
+    assert_eq!(selected(&h).len(), 3, "Tab keeps the selection");
+    (h, order)
+}
+
+/// Page Down until the focused photo's cell is wholly out of the grid's view.
+fn page_away(h: &mut Headless, id: lightcraft_catalog::PhotoId) {
+    let away = (0..MAX_PRESSES).any(|_| {
+        press(h, egui::Key::PageDown, false);
+        let (cell, view) = cell_and_view(h, id);
+        !cell.intersects(view)
+    });
+    assert!(away, "Page Down scrolled the focused photo out of view");
+    assert_eq!(focused_name(h), thumb(id), "the focus stays on the photo");
+}
+
+/// Enter, Space, Shift+F10 or the Menu key on the focused grid photo that the page keys scrolled wholly out of view
+/// only brings the photo back into view: the selection of three photos stays, no menu opens and the photo keeps the
+/// focus. The next press acts on the photo, now in view: Enter and Space select it alone, the menu keys open its menu.
+#[test]
+fn a_key_for_the_focused_photo_out_of_view_brings_it_into_view_and_the_next_one_acts() {
+    for (key, shift, menu) in PHOTO_ACTS {
+        let (mut h, order) = three_selected_and_focused();
+        page_away(&mut h, order[0]);
+        press(&mut h, key, shift);
+        let (cell, view) = cell_and_view(&h, order[0]);
+        assert!(cell.intersects(view), "{key:?}: the photo is brought into view");
+        assert_eq!(selected(&h).len(), 3, "{key:?}: the press out of view keeps the selection");
+        assert!(!menu_open(&h), "{key:?}: the press out of view opens no menu");
+        assert_eq!(focused_name(&h), thumb(order[0]), "{key:?}: the photo keeps the focus");
+        press(&mut h, key, shift);
+        if menu {
+            assert!(menu_open(&h), "{key:?}: the next press opens the photo's menu");
+            assert_eq!(selected(&h).len(), 3, "{key:?}: the menu acts on the selection");
+        } else {
+            assert_eq!(selected(&h), vec![order[0]], "{key:?}: the next press activates the photo: it is selected alone");
+            assert!(!menu_open(&h));
+        }
+    }
+}
+
+/// In view, or partly in view, the same keys act at once and the grid does not move.
+#[test]
+fn a_key_for_the_focused_photo_in_view_or_partly_in_view_acts_at_once() {
+    for partly in [false, true] {
+        for (key, shift, menu) in PHOTO_ACTS {
+            let (mut h, order) = three_selected_and_focused();
+            if partly {
+                // scroll the view down by a little more than half the photo's row, so its top half is cut off
+                let (cell, view) = cell_and_view(&h, order[0]);
+                let at = view.center();
+                assert_eq!(h.request("ui.move", json!({"x": at.x, "y": at.y}), T)["ok"], true);
+                let dy = cell.center().y - view.top() + 1.0;
+                let r = h.request("ui.scroll", json!({"dx": 0.0, "dy": -dy, "source": "trackpad"}), T);
+                assert_eq!(r["ok"], true, "{r}");
+                h.settle(SETTLE);
+                let (cell, view) = cell_and_view(&h, order[0]);
+                assert!(cell.intersects(view) && !view.contains_rect(cell), "the photo is partly in view: {cell:?} in {view:?}");
+            }
+            let before = cell_and_view(&h, order[0]).0;
+            press(&mut h, key, shift);
+            assert_eq!(cell_and_view(&h, order[0]).0, before, "{key:?} (partly: {partly}): the grid does not move");
+            if menu {
+                assert!(menu_open(&h), "{key:?} (partly: {partly}): the menu opens at once");
+            } else {
+                assert_eq!(selected(&h), vec![order[0]], "{key:?} (partly: {partly}): the photo is activated at once");
+            }
+        }
+    }
+}
+
+/// A screen reader's Click on the focused photo out of view names that photo, so it acts at once: it selects the
+/// photo alone. Its Show Menu brings the photo into view, as the menu keys do, and the next one opens the menu.
+#[test]
+fn a_screen_readers_click_on_the_focused_photo_out_of_view_acts_and_its_show_menu_brings_it_into_view() {
+    let ask = |h: &mut Headless, action, id| {
+        let node = cell_node(h, id).expect("the stop is built");
+        h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: node,
+            data: None,
+        }));
+        h.settle(SETTLE);
+    };
+    let (mut h, order) = three_selected_and_focused();
+    page_away(&mut h, order[0]);
+    ask(&mut h, egui::accesskit::Action::Click, order[0]);
+    assert_eq!(selected(&h), vec![order[0]], "a screen reader's click selects the photo alone");
+    let (mut h, order) = three_selected_and_focused();
+    page_away(&mut h, order[0]);
+    ask(&mut h, egui::accesskit::Action::ShowContextMenu, order[0]);
+    let (cell, view) = cell_and_view(&h, order[0]);
+    assert!(cell.intersects(view), "Show Menu brings the photo into view");
+    assert!(!menu_open(&h));
+    assert_eq!(selected(&h).len(), 3, "and keeps the selection");
+    ask(&mut h, egui::accesskit::Action::ShowContextMenu, order[0]);
+    assert!(menu_open(&h), "the next Show Menu opens the photo's menu");
+}

@@ -1148,7 +1148,10 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     let target = host::Target::new(spoken).drag().selected(selected).list_item();
     // the grid's one Tab stop is the active photo's cell (see `show_inner`); the others take the pointer only
     let target = if stop { target } else { target.pointer_only() };
-    let resp = host::live(ui).then(|| host::target(ui, ("cell", id.0), r, target));
+    let key = ("cell", id.0);
+    // (before the target reads its keys)
+    let brought = stop && host::live(ui) && press_brings_into_view(ui.ctx(), egui::Id::unique(key), r, ui.clip_rect());
+    let resp = host::live(ui).then(|| host::target(ui, key, r, target));
     if let Some(resp) = &resp {
         crate::widgets::register_response(format!("thumb:{}", id.0), r, resp);
         super::second::thumbnail(app, id, resp);
@@ -1158,8 +1161,9 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
         // (the shortcuts have usually done this already, before the photo keys of the pass: `sync_photo_focus`)
         // (only on the stop: a photo key of the pass may have made another photo active and the stop since)
         let by_key = stop && enter_by_key(app, ui.ctx(), resp.id, id);
-        if by_key && !ui.clip_rect().contains_rect(r) {
-            // Tab came to a photo scrolled out of view: bring it into view, as an arrow move does
+        if brought || (by_key && !ui.clip_rect().contains_rect(r)) {
+            // Tab came to a photo scrolled out of view, or a key for the focused photo out of view was pressed: bring
+            // it into view, as an arrow move does
             ui.scroll_to_rect(r, None);
         }
         follow_focus(ui.ctx(), resp, id, app.session.active());
@@ -1235,6 +1239,33 @@ fn grid_stop_key() -> egui::Id {
 
 fn detail_stop_key() -> egui::Id {
     egui::Id::unique("lc-detail-tab-stop")
+}
+
+/// Takes this pass's requests that act on the focused photo itself when the grid's stop `widget` has the keyboard
+/// focus and its cell `r` is wholly out of the grid's view `clip`, as the page keys or the wheel leave it: Enter and
+/// Space (they activate it), Shift+F10 and the Menu key, and a screen reader's Show Menu (they open its menu). Such a
+/// request only brings the photo back into view, and the next one acts on a photo the person can see; a menu could not
+/// open anyway, as one whose opener is out of view closes. Partly in view, they act as usual. A screen reader's Click
+/// names the photo and selects it at once, so a pass with one takes no activation. Runs before the stop's target reads
+/// its keys; returns whether it took a request, so the caller scrolls to the photo.
+fn press_brings_into_view(ctx: &egui::Context, widget: egui::Id, r: Rect, clip: Rect) -> bool {
+    use craft::ui::runtime::keys::{Intent, intents_of, pass_events, settle};
+    if r.intersects(clip) || ctx.memory(|m| m.focused()) != Some(widget) {
+        return false;
+    }
+    let presses: HashSet<usize> = pass_events(ctx).into_iter().filter(|(_, e)| matches!(e, egui::Event::Key { .. })).map(|(at, _)| at).collect();
+    let mut intents = intents_of(ctx, Some(widget), false);
+    let mut look = intents.clone();
+    let by_keys =
+        std::iter::from_fn(|| look.take_where_placed(|intent| *intent == Intent::Activate)).all(|(_, at)| at.is_some_and(|at| presses.contains(&at)));
+    let mut took = false;
+    while intents.take_where(|intent| *intent == Intent::ContextMenu || (by_keys && *intent == Intent::Activate)).is_some() {
+        took = true;
+    }
+    if took {
+        settle(ctx, Some(widget), &intents);
+    }
+    took
 }
 
 /// Registers the Detail view's photo, `widget` showing `photo`, as a photo surface's Tab stop, so the focus Tab brings

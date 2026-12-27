@@ -3205,13 +3205,13 @@ impl Renderer {
         self.evict_thumbs_within(keep, self.thumb_budget());
     }
 
-    /// Note that something shows `id`'s thumbnail (every caller of `grid::request_thumb`).
     /// Whether a view asked for `id`'s thumbnail in this frame or the last.
     #[cfg(test)]
     pub(crate) fn thumb_was_asked(&self, id: PhotoId) -> bool {
         self.thumbs_asked.contains(&id) || self.thumbs_asked_last.contains(&id)
     }
 
+    /// Note that something shows `id`'s thumbnail (every caller of `grid::request_thumb`).
     pub fn thumb_asked(&mut self, id: PhotoId) {
         self.thumbs_asked.insert(id);
         // (a view's ask takes the request over: it is no longer the look-ahead's to keep or cancel. What the
