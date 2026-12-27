@@ -31,12 +31,29 @@ pub fn photo_summary(p: &Photo) -> Value {
         "keywords": p.meta.keywords,
         "camera": p.meta.camera,
         "deleted": p.deleted,
+        // when it moved to Recently Deleted; null when it is not there, or the date was not kept yet
+        "deletedAt": p.deleted_at,
         "copyOf": p.copy_of.map(|c| c.0),
         "copyName": p.copy_name,
         // an undecodable raw variant, shown and edited from its embedded JPEG: why
         "previewOnly": p.preview_only,
         "previewOnlyDamaged": p.preview_only.as_deref().is_some_and(crate::files::preview_only_damaged),
     })
+}
+
+/// [`photo_summary`] for `catalog.query`, with where to submit a sample of a preview-only raw when one could
+/// help (`previewOnlySample`: `{url, guidance, originalFound}`, else null; [`crate::files::raw_sample_wanted`]).
+/// `originalFound` says whether the original is known to be there ([`crate::files::raw_sample_original_found`]):
+/// `null` when nobody knows yet, since no query waits on a file system. Ineligible rows are never asked about.
+fn query_summary(s: &Session, p: &Photo) -> Value {
+    let mut v = photo_summary(p);
+    v["previewOnlySample"] = if p.preview_only.as_deref().is_some_and(crate::files::raw_sample_wanted) {
+        let found = crate::files::raw_sample_original_found(&p.source, &s.media.availability);
+        json!({"url": crate::files::RAW_SAMPLE_URL, "guidance": crate::files::RAW_SAMPLE_GUIDANCE, "originalFound": found})
+    } else {
+        Value::Null
+    };
+    v
 }
 
 fn fuji_recipe_value(recipe: Option<&lightcraft_meta::FujiRecipe>) -> Value {
@@ -351,13 +368,14 @@ pub fn gpu_status(wait: bool) -> Value {
     })
 }
 
+/// The query commands.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(read "catalog.query", "Query Photos", [], None, "{filter?: Filter, sort?: Sort, offset?, limit?} — omit filter to list the current view; omit sort to use the current library.sort", always, |s, p| {
             let mut tests_missing = false;
             let ids = if p.get("filter").is_some() || p.get("sort").is_some() {
                 let f = p.get("filter").map(|f| super::filters::command_filter("catalog.query", f, None)).transpose()?.unwrap_or_default();
-                let so = p.get("sort").map(|f| serde_json::from_value(f.clone())).transpose().map_err(|e| bad("catalog.query", e.to_string()))?.unwrap_or(s.sort);
+                let so = p.get("sort").map(|f| serde_json::from_value(f.clone())).transpose().map_err(|e| bad("catalog.query", e.to_string()))?.unwrap_or_else(|| s.chosen_sort());
                 tests_missing = lightcraft_catalog::Filter::tests_missing_metadata(&f);
                 if tests_missing && let Some(rules) = &f.rule_set && let Some(problem) = rules.check(&s.catalog).first() {
                     return Err(bad("catalog.query", problem.to_string()));
@@ -368,7 +386,7 @@ pub fn specs() -> Vec<CommandSpec> {
             };
             let off = pagination_usize(p.get("offset").and_then(Value::as_u64).unwrap_or(0));
             let lim = pagination_usize(p.get("limit").and_then(Value::as_u64).unwrap_or(200));
-            let items: Vec<Value> = ids.iter().skip(off).take(lim).filter_map(|id| s.catalog.photo(*id)).map(|p| photo_summary(p)).collect();
+            let items: Vec<Value> = ids.iter().skip(off).take(lim).filter_map(|id| s.catalog.photo(*id)).map(|p| query_summary(s, p)).collect();
             let mut page = json!({"total": ids.len(), "photos": items});
             // Confirm this predicate on the page itself. A client can reconnect to
             // a window that ignores the filter between two successive calls.
@@ -401,13 +419,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 "libraryFolder": s.library_folder.as_ref().filter(|_| s.source == LibrarySource::LibraryFolder),
                 "sourceLabel": label,
                 "filter": s.filter,
-                "sort": s.sort,
+                "sort": s.chosen_sort(),
                 "selection": s.selection,
                 "visibleCount": n,
                 "activeMask": s.active_mask,
                 "activeSpot": s.active_spot,
-                "undo": s.undo.last().map(|u| u.label.clone()),
-                "redo": s.redo.last().map(|u| u.label.clone()),
+                "undo": s.undo.last().map(|u| crate::undo_label_text(&u.label).to_string()),
+                "redo": s.redo.last().map(|u| crate::undo_label_text(&u.label).to_string()),
                 "clipboard": s.clipboard.is_some(),
             }))
         }),
@@ -495,7 +513,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let counts = lightcraft_catalog::tally::AlbumTally::of(&s.catalog);
             Ok(Value::Array(all.iter().filter(|a| a.parent.is_none()).map(|a| album_json(a, &all, counts.counts(), &s.catalog, 0)).collect()))
         }),
-        cmd!(read "photo.inspect", "Inspect Photo", [], None, "{id?} → the photo, its albums, history and stack; `appliedMasks`: the ids of the masks whose adjustments its renders apply (also one whose selection is not made yet), and `maxMasks`: the most there can be at its size (null while its size is unknown, and then `appliedMasks` lists every visible mask with components and says nothing about the limit); a visible mask with components that is not in `appliedMasks` is past that and its adjustments are left out, though Lens Blur can still use it as its `focus_mask` (an export enlarged past the photo's own size can apply fewer, and the preview of a built-in demo photo, drawn afresh at its size, can apply a mask that is not in `appliedMasks`); `develop.profile.missing: true` as in develop.get", always, |s, p| {
+        cmd!(read "photo.inspect", "Inspect Photo", [], None, "{id?} → the photo, its albums, history and stack; `deleted_at`: when a photo in Recently Deleted was moved there (absent for one moved there before the date was kept); `appliedMasks`: the ids of the masks whose adjustments its renders apply (also one whose selection is not made yet), and `maxMasks`: the most there can be at its size (null while its size is unknown, and then `appliedMasks` lists every visible mask with components and says nothing about the limit); a visible mask with components that is not in `appliedMasks` is past that and its adjustments are left out, though Lens Blur can still use it as its `focus_mask` (an export enlarged past the photo's own size can apply fewer, and the preview of a built-in demo photo, drawn afresh at its size, can apply a mask that is not in `appliedMasks`); `develop.profile.missing: true` as in develop.get", always, |s, p| {
             let id = photo_arg(s, p, "photo.inspect")?;
             let ph = s.catalog.photo(id).ok_or_else(|| bad("photo.inspect", "no such photo"))?;
             let mut v = serde_json::to_value(ph.as_ref()).unwrap_or_default();
@@ -552,9 +570,12 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(read "presets.list", "List Presets", [], None, "{}", always, |s, _| {
             Ok(Value::Array(s.presets.iter().map(|p| json!({"id": p.id, "name": p.name, "group": p.group, "favorite": p.favorite, "builtin": p.builtin})).collect()))
         }),
-        cmd!(read "profiles.list", "List Profiles", [], None, "{} — every profile (built-in, then imported LUTs and XMP profiles marked `imported`; colorTable: supported | notSupported | missing | unreadable for an XMP profile with a colour table, tableError, curveAssumed, cameraModel, and all of it in words as note) with its group and favourite flag", always, |s, _| {
+        cmd!(read "profiles.list", "List Profiles", [], None, "{} — every profile (built-in, then measured camera looks with their camera model, then imported LUTs and XMP profiles marked `imported`; colorTable: supported | notSupported | missing | unreadable for an XMP profile with a colour table, tableError, curveAssumed, cameraModel, and all of it in words as note) with its group and favourite flag", always, |s, _| {
             let favorite = |id: &str| s.profile_favorites.iter().any(|f| f == id);
             let builtin = crate::presets::PROFILES.iter().map(|p| json!({"id": p.id, "name": p.name, "group": p.group, "favorite": favorite(p.id)}));
+            let looks = crate::camera_looks::all().iter().map(|l| {
+                json!({"id": l.id, "name": l.name, "group": l.group, "favorite": favorite(&l.id), "camera": l.model, "description": l.description})
+            });
             // imported LUT profiles too (#618), marked as in `profiles.menu`
             // (a profile read from XMP with a colour table says whether it is used: `colorTable`)
             let imported = s.lut_profiles.iter().map(|p| {
@@ -562,9 +583,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 p.report_fields_in(&mut v, &s.media.imported_profiles);
                 v
             });
-            Ok(Value::Array(builtin.chain(imported).collect()))
+            Ok(Value::Array(builtin.chain(looks).chain(imported).collect()))
         }),
-        cmd!(read "profiles.menu", "Profile Menu", [], None, "{} — favourites, recent (newest first) and groups", always, |s, _| Ok(s.profile_menu())),
+        cmd!(read "profiles.menu", "Profile Menu", [], None, "{} — favourites, recent (newest first) and groups; notice explains when the active photo needs its offline original to render its measured look", always, |s, _| Ok(s.profile_menu())),
         cmd!(read "history.list", "List History", [], None, "{id?} — returns {history: labels oldest first, cursor: index of the step the settings are at (later steps can be returned to), versions}", has_active, |s, p| {
             let id = photo_arg(s, p, "history.list")?;
             let ph = s.catalog.photo(id).ok_or_else(|| bad("history.list", "no such photo"))?;
@@ -574,9 +595,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 "versions": ph.versions.iter().map(|v| json!({"name": v.name, "created": v.created})).collect::<Vec<_>>(),
             }))
         }),
-        cmd!(query "app.gpu", "GPU Rendering", [], None, "{enabled?: bool, wait?: bool} — allow/forbid GPU rendering (CPU fallback; LIGHTCRAFT_GPU=0 forbids it for the process); returns {enabled, available, adapter, reason (why the GPU is off), lastFallback (latest render redone on the CPU, and why)}. wait: false never waits for a device still being created (available, adapter and reason are then null and the device is created in the background; with GPU rendering off they say so at once). Otherwise it starts the device when none exists yet and waits for it (up to 15 s; a device not there by then is answered like wait: false)", always, |_, p| {
+        cmd!(query "app.gpu", "GPU Rendering", [], None, "{enabled?: bool, wait?: bool} — allow/forbid GPU rendering (CPU fallback; LIGHTCRAFT_GPU=0 forbids it for the process); returns {enabled, available, adapter, reason (why the GPU is off), lastFallback (latest render redone on the CPU, and why)}. wait: false never waits for a device still being created (available, adapter and reason are then null and the device is created in the background; with GPU rendering off they say so at once). Otherwise it starts the device when none exists yet and waits for it (up to 15 s; a device not there by then is answered like wait: false)", always, |s, p| {
             if let Some(on) = p.get("enabled").and_then(Value::as_bool) {
-                lightcraft_gpu::set_enabled(on);
+                super::face_detect::set_gpu_rendering(s, on);
             }
             Ok(gpu_status(p.get("wait").and_then(Value::as_bool) != Some(false)))
         }),

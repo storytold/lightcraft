@@ -882,7 +882,7 @@ pub struct SyncCommit {
 /// A piece of work done, for [`SyncCommit::apply`].
 pub enum SyncStep {
     /// A batch of new files, readied for the catalog.
-    Import(crate::import::Prepared),
+    Import(Box<crate::import::Prepared>),
     /// Moved photos whose file is still at its new place.
     Relink(Vec<FolderMoved>),
     /// Missing photos whose file is still gone.
@@ -972,7 +972,7 @@ impl SyncWork {
                     step(chunk.len());
                 }
                 // (the files are added in place: a batch nobody takes leaves nothing behind on disk)
-                if !send(SyncStep::Import(prepared)) {
+                if !send(SyncStep::Import(Box::new(prepared))) {
                     return;
                 }
             }
@@ -1078,7 +1078,7 @@ impl SyncCommit {
     fn apply_step(&mut self, s: &mut Session, step: SyncStep) {
         let report = &mut self.report;
         match step {
-            SyncStep::Import(prepared) => match crate::import::commit_prepared(s, &self.opts, &self.now, prepared) {
+            SyncStep::Import(prepared) => match crate::import::commit_prepared(s, &self.opts, &self.now, *prepared) {
                 Ok(r) => {
                     report.imported += r.imported.len();
                     report.failed.extend(r.failed);
@@ -1102,7 +1102,8 @@ impl SyncCommit {
             SyncStep::Remove(gone) => {
                 let ids: Vec<PhotoId> =
                     gone.iter().filter(|m| still_of(s, PhotoId(m.id), &m.path, &mut report.failed)).map(|m| PhotoId(m.id)).collect();
-                let mut ops: Vec<Op> = ids.iter().map(|id| Op::SetDeleted { id: *id, deleted: true }).collect();
+                let now = (s.clock)();
+                let mut ops: Vec<Op> = ids.iter().map(|id| s.catalog.delete_op(*id, &now)).collect();
                 let n = ops.len();
                 if n > 0 {
                     // Like `photo.delete`, take them out of their stacks.

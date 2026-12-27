@@ -1,6 +1,6 @@
 //! Library view state: what the grid shows and what is selected.
 
-use lightcraft_catalog::{AlbumId, Catalog, Filter, PhotoId, SortKey};
+use lightcraft_catalog::{AlbumId, Catalog, Filter, PhotoId, Sort, SortKey};
 use serde::{Deserialize, Serialize};
 
 /// The "My Photos" source in the left panel.
@@ -30,6 +30,11 @@ pub enum LibrarySource {
 pub struct Browse {
     pub path: String,
     pub subfolders: bool,
+}
+
+/// The order Recently Deleted starts in: the latest deletion first.
+pub fn recently_deleted_sort() -> Sort {
+    Sort { key: SortKey::DeleteDate, ascending: false, ..Sort::default() }
 }
 
 /// How far back Recently Added reaches from the latest import.

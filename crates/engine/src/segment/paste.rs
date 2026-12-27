@@ -157,9 +157,6 @@ struct Target {
     before: Arc<DevelopSettings>,
     content: String,
     settings: DevelopSettings,
-    /// The model input's key and settings ([`Session::segment_key_for`]), built at this target's
-    /// first selection. Selections change only masks, which the model input leaves out.
-    model: Option<(u64, DevelopSettings)>,
 }
 
 #[cfg(feature = "sam")]
@@ -291,7 +288,7 @@ impl Pending {
                 let drawn = settings.clone();
                 s.attach_masks(id, &drawn, &mut settings);
             }
-            targets.push(Target { id, before: photo.develop.clone(), content: crate::media::content_key(photo), settings, model: None });
+            targets.push(Target { id, before: photo.develop.clone(), content: crate::media::content_key(photo), settings });
         }
         let task = s.activity.start("segment", "Recomputing AI masks", Cancel::Yes);
         if let Some(photo) = targets.first().and_then(|t| s.catalog.photo(t.id)) {
@@ -352,22 +349,19 @@ impl Pending {
             };
             let id = target.id;
             let target = self.targets.get_mut(selection.target).ok_or("no such paste target")?;
-            if target.model.is_none() {
-                // Leave the masks out while building it: cloning every component per selection
-                // would make a paste with many components quadratic.
-                let masks = std::mem::take(&mut target.settings.masks);
-                let model = s.segment_key_for(id, &target.settings);
-                target.settings.masks = masks;
-                target.model = Some(model.ok_or("no such photo")?);
-            }
-            let key = target.model.as_ref().map(|(key, _)| *key).ok_or("no such photo")?;
+            // Built again for each selection: importing a new version of the photo's profile while the paste runs
+            // changes the pixels below, so an earlier key would name another picture. The masks stay out meanwhile:
+            // cloning every component per selection would make a paste with many components quadratic.
+            let masks = std::mem::take(&mut target.settings.masks);
+            let model = s.segment_key_for(id, &target.settings);
+            target.settings.masks = masks;
+            let (key, settings) = model.ok_or("no such photo")?;
             let memo = (key, request);
             if let Some(seg) = s.segmenter.memo.get(&memo) {
                 self.store(selection, seg)?;
                 continue;
             }
-            let settings = self.targets.get(selection.target).and_then(|t| t.model.as_ref()).map(|(_, d)| d).ok_or("no such photo")?;
-            let render = s.preview_job(id, super::INPUT_EDGE, super::INPUT_EDGE, false, settings).ok_or("no such photo")?;
+            let render = s.preview_job(id, super::INPUT_EDGE, super::INPUT_EDGE, false, &settings).ok_or("no such photo")?;
             let photo = s.catalog.photo(id).ok_or("no such photo")?;
             self.task.detail(&photo.file_name);
             let missing = match &photo.source {
