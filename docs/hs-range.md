@@ -206,7 +206,8 @@ lightness RMS (OkLab × 100), lower is better.
 
 On the grey charts, the tones V30 renders black are left out of its numbers. V31 and V37, which came between the two, only
 change Blacks and a mask's Moiré and Noise, so V30's numbers hold for them too. All ILCE-7CR photos here and below were
-rendered with that camera's offset of +0.35 stops. What Shadows adds in stops does not depend on it.
+rendered with that camera's offset of +0.35 stops. It only shifts the base curve, which comes after Shadows, so what
+Shadows adds in stops does not depend on it, on V30 either.
 
 After the last change to the rule it was measured, once, on 22 raws that took no part in the fit: 12 from the ILCE-7CR
 and 10 from the Panasonic DMC-G70. (Later corrections do not change those renders.) Eight of the 12 had never been
