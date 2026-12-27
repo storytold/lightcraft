@@ -12,6 +12,8 @@
 //! AV1 video, in the background ([`crate::slideshow_export`]); `slideshow.exportStatus` reads how
 //! it is going.
 
+use std::sync::atomic::Ordering;
+
 use lightcraft_catalog::PhotoId;
 use serde_json::{Value, json};
 
@@ -296,6 +298,9 @@ fn tpl_export(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"id": t.id, "name": t.name, "path": path}))
 }
 
+const MAX_RECENT_EXPORTS: usize = 7;
+const MAX_PENDING_EXPORT_NOTICES: usize = 8;
+
 /// `slideshow.export`: prepare on this thread, run on a worker (or here with `wait`).
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "slideshow.export";
@@ -304,6 +309,15 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if s.slideshow_export.as_ref().is_some_and(|r| r.running()) {
         return Err(bad(C, "a slideshow export is already running (activity.cancel stops it)"));
+    }
+    // Both synchronous and background exports can displace an unread desktop result.
+    // Preserve its recovery paths by waiting for space instead of discarding the notice.
+    if s.slideshow_export.is_some()
+        && s.recent_slideshow_exports.len() >= MAX_RECENT_EXPORTS
+        && s.pending_slideshow_notices.as_ref().is_some_and(|q| q.len() >= MAX_PENDING_EXPORT_NOTICES)
+        && s.recent_slideshow_exports.back().is_some_and(|r| !r.reported.load(Ordering::Relaxed))
+    {
+        return Err(bad(C, "wait for pending slideshow export notifications to clear before starting another export"));
     }
     let prepared = crate::slideshow_export::prepare(s, p).map_err(|e| bad(C, e))?;
     let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false);
@@ -325,7 +339,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(previous) = s.slideshow_export.replace(run.clone()) {
         // Bound memory even when a result lists thousands of JPEG paths.
         s.recent_slideshow_exports.push_front(previous);
-        if s.recent_slideshow_exports.len() > 7
+        if s.recent_slideshow_exports.len() > MAX_RECENT_EXPORTS
             && let Some(expired) = s.recent_slideshow_exports.pop_back()
             && let Some(notices) = &mut s.pending_slideshow_notices
             && let Some(notice) = expired.take_notice()

@@ -236,22 +236,37 @@ impl OriginalGuard {
 
     /// Once a new slide fills a missing original's path, rollback would have
     /// to reject its own JPEG as a library original. Reserve that name up front.
-    pub(crate) fn check_jpeg_target(&self, target: &Path) -> Result<(), String> {
+    pub(crate) fn check_jpeg_target(&mut self, target: &Path, staging: &Path) -> Result<(), String> {
         if std::fs::symlink_metadata(target).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-            return self.check_new(target, true);
+            // The whole preflight shares one listing. Resolve the saved links
+            // again for each target, even when only an intermediate link changed.
+            if self.slideshow.is_none() {
+                self.refresh_slideshow_links();
+            }
+            return self.check_new(target, Some(staging));
         }
+        self.check(target)
+    }
+
+    pub(crate) fn recheck_new_jpeg(&mut self, target: &Path, staging: &Path) -> Result<(), String> {
+        self.refresh_slideshow_links();
+        self.check_new(target, Some(staging))
+    }
+
+    pub(crate) fn check_slideshow_commit(&mut self, target: &Path) -> Result<(), String> {
+        if let Err(e) = std::fs::symlink_metadata(target) {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                return self.check_new(target, None);
+            }
+            return Err(format!("{}: {e}", target.display()));
+        }
+        self.refresh_slideshow_links();
         self.check(target)
     }
 
     /// A plain original can become a link between slides. Re-list changed folders
     /// and follow all known links again, including previously dangling ones.
-    pub(crate) fn check_slideshow_commit(&mut self, target: &Path) -> Result<(), String> {
-        if let Err(e) = std::fs::symlink_metadata(target) {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                return self.check_new(target, false);
-            }
-            return Err(format!("{}: {e}", target.display()));
-        }
+    fn refresh_slideshow_links(&mut self) {
         let folders = self.slideshow.get_or_insert_with(|| {
             let mut folders = HashMap::new();
             for (p, _) in self.by_name.values().flatten() {
@@ -268,12 +283,11 @@ impl OriginalGuard {
                     *links = FolderLinks::default();
                     continue;
                 }
-                // The ordinary scan also handles folders we can enter but can't list.
-                self.begin_slideshow_commit();
-                return self.check(target);
+                // A folder may be searchable even when we cannot list it.
+                links.stamp = folder_stamp(folder);
+                links.entries = self.by_name.values().flatten().filter(|(p, _)| folder_of(p) == folder && p.is_symlink()).cloned().collect();
             }
         }
-        self.check(target)
     }
 
     /// `Err` (a message for the user) when writing `target` would replace a protected file, or
@@ -291,7 +305,7 @@ impl OriginalGuard {
 
     fn check_target(&self, target: &Path, hard_links: bool) -> Result<(), String> {
         if std::fs::symlink_metadata(target).is_err() {
-            return self.check_new(target, false); // nothing there to replace
+            return self.check_new(target, None); // nothing there to replace
         }
         let mut names: Vec<String> = target.file_name().map(|n| n.to_string_lossy().to_lowercase()).into_iter().collect();
         if let Some(n) = std::fs::canonicalize(target).ok().and_then(|c| c.file_name().map(|n| n.to_string_lossy().to_lowercase())) {
@@ -399,19 +413,57 @@ impl OriginalGuard {
     }
 
     /// A new file with a sidecar's name in that sidecar's folder would be read back as the
-    /// photo's edits. The folders are compared by identity, so `sub/../` or a link counts.
-    fn check_new(&self, target: &Path, reserve_original: bool) -> Result<(), String> {
-        if !reserve_original && !is_xmp(target) {
+    /// photo's edits. A staged JPEG must also avoid missing originals, including dangling links.
+    /// The folders are compared by identity, so `sub/../` or a link counts.
+    fn check_new(&self, target: &Path, staging: Option<&Path>) -> Result<(), String> {
+        if staging.is_none() && !is_xmp(target) {
             return Ok(());
         }
         let Some(name) = target.file_name().map(|n| n.to_string_lossy().to_lowercase()) else { return Ok(()) };
-        for (p, what) in self.by_name.get(&name).into_iter().flatten() {
-            if same_file(folder_of(p), folder_of(target)) {
+        let check = |p: &Path, what: &str| {
+            if same_file(folder_of(p), folder_of(target)) && (p.file_name() == target.file_name() || !staging.is_some_and(distinguishes_case)) {
                 return Err(format!("{} would become {what} in the library (choose another folder or file name)", target.display()));
+            }
+            Ok(())
+        };
+        for (p, what) in self.by_name.get(&name).into_iter().flatten() {
+            check(p, what)?;
+        }
+        if staging.is_some()
+            && let Some(folders) = &self.slideshow
+        {
+            for (p, what) in folders.values().flat_map(|links| &links.entries) {
+                if let Some(dest) = missing_link_target(p)
+                    && dest.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase() == name)
+                {
+                    check(&dest, what)?;
+                }
             }
         }
         Ok(())
     }
+}
+
+/// The private .lc-slides-* directory already exists in the output folder.
+/// Only allow a case-only difference when the filesystem distinguishes the two spellings.
+fn distinguishes_case(staging: &Path) -> bool {
+    let Some(name) = staging.file_name() else { return false };
+    let upper = staging.with_file_name(name.to_ascii_uppercase());
+    matches!(same_file_strict(staging, &upper), Ok(false)) && staging.is_dir()
+}
+
+/// Canonicalizing a dangling link loses its destination. Follow the leaf one hop at a time,
+/// relative to each link's own folder. Bound the walk in case of a cycle.
+fn missing_link_target(path: &Path) -> Option<PathBuf> {
+    let mut path = path.to_owned();
+    for _ in 0..64 {
+        match std::fs::read_link(&path) {
+            Ok(next) => path = folder_of(&path).join(next),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(path),
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 fn is_xmp(path: &Path) -> bool {
@@ -683,6 +735,57 @@ mod tests {
         std::fs::write(&target, b"photo").unwrap();
         assert!(g.check_slideshow_commit(&target).unwrap_err().contains("original of IMG_1.jpg"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn jpeg_missing_original_uses_the_output_folders_case_rules() {
+        let root = crate::trash::Scratch::claim("slide-case");
+        let staging = root.0.join(".lc-slides-case");
+        std::fs::create_dir(&staging).unwrap();
+        let original = root.0.join("Trip-001.JPG");
+        let target = root.0.join("trip-001.jpg");
+        let mut guard = OriginalGuard::default();
+        guard.add(&original, "Trip-001.JPG");
+        assert!(guard.check_jpeg_target(&original, &staging).is_err());
+        let result = guard.check_jpeg_target(&target, &staging);
+        std::fs::write(&target, b"slide").unwrap();
+        assert_eq!(result.is_err(), original.exists(), "{result:?}");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn jpeg_reserves_a_dangling_originals_destination_even_after_a_link_changes() {
+        use std::fs;
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file as symlink;
+
+        let root = crate::trash::Scratch::claim("slide-dangling");
+        let staging = root.0.join(".lc-slides-test");
+        let lib = root.0.join("lib");
+        fs::create_dir(&staging).unwrap();
+        fs::create_dir(&lib).unwrap();
+        let original = lib.join("photo.jpg");
+        let alias = root.0.join("alias");
+        let first = root.0.join("first.jpg");
+        let last = root.0.join("last.jpg");
+        if let Err(e) = symlink("../alias", &original) {
+            lightcraft_testkit::skip!(System, "can't create a symlink here ({e}); Windows needs Developer Mode or an admin shell");
+            return;
+        }
+        symlink(&first, &alias).unwrap();
+        let mut guard = OriginalGuard::default();
+        guard.add(&original, "photo.jpg");
+        guard.check(&first).unwrap();
+        assert!(guard.check_jpeg_target(&first, &staging).unwrap_err().contains("original of photo.jpg"));
+        guard.check_jpeg_target(&last, &staging).unwrap();
+
+        fs::remove_file(&alias).unwrap();
+        symlink("last.jpg", &alias).unwrap();
+        guard.check_jpeg_target(&first, &staging).unwrap();
+        assert!(guard.check_jpeg_target(&last, &staging).unwrap_err().contains("original of photo.jpg"));
+        assert!(!first.exists() && !last.exists() && original.is_symlink());
     }
 
     #[cfg(unix)]

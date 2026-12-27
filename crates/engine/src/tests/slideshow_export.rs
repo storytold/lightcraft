@@ -419,6 +419,50 @@ fn the_previous_exports_recovery_paths_remain_available_by_task_id() {
 }
 
 #[test]
+fn desktop_export_waits_for_notice_space_before_evicting_unread_recovery_paths() {
+    use std::sync::{Arc, Mutex};
+
+    use crate::slideshow_export::{ExportNotice, ExportRun};
+
+    let dir = Scratch::new("notice-space");
+    let (mut s, ids) = session(1);
+    let recovery = |task_id| format!("Could not undo slide.jpg, previous file: .lc-slides-{task_id}-0/001.prev");
+    let unread = |task_id| {
+        Arc::new(ExportRun {
+            task_id,
+            format: "jpeg".into(),
+            finished: true.into(),
+            result: Mutex::new(Some(Err(recovery(task_id)))),
+            ..Default::default()
+        })
+    };
+    // Simulate a desktop session one eviction away from filling its notice queue.
+    s.pending_slideshow_notices = Some((100..107).map(|id| ExportNotice::Failed(recovery(id))).collect());
+    s.recent_slideshow_exports = (107..114).rev().map(unread).collect();
+    s.slideshow_export = Some(unread(114));
+
+    export(&mut s, json!({"format": "pdf", "path": dir.path("first.pdf"), "size": 64, "ids": ids}));
+    let path = dir.path("next.pdf");
+    for wait in [true, false] {
+        let err = s.execute("slideshow.export", &json!({"format": "pdf", "path": path, "size": 64, "ids": ids, "wait": wait})).unwrap_err();
+        assert!(err.to_string().contains("pending slideshow export notifications"), "{err}");
+    }
+    assert!(!Path::new(&path).exists());
+    assert!(s.activity.list().is_empty());
+    assert_eq!(s.execute("slideshow.exportStatus", &json!({"taskId": 108})).unwrap()["error"], recovery(108));
+
+    let first = s.pending_slideshow_notices.as_mut().unwrap().pop_front();
+    assert!(matches!(first, Some(ExportNotice::Failed(error)) if error == recovery(100)));
+    export(&mut s, json!({"format": "pdf", "path": path, "size": 64, "ids": ids}));
+    assert!(Path::new(&path).is_file());
+    let remaining = s.pending_slideshow_notices.take().unwrap();
+    assert_eq!(remaining.len(), 8);
+    for (id, notice) in (101..=108).zip(remaining) {
+        assert!(matches!(notice, ExportNotice::Failed(error) if error == recovery(id)));
+    }
+}
+
+#[test]
 fn cancel_leaves_no_file_behind() {
     let dir = Scratch::new("cancel");
     for (format, name, extra) in [("pdf", "c.pdf", json!({})), ("jpeg", "seq", json!({})), ("video", "c.mp4", json!({"size": 64}))] {
