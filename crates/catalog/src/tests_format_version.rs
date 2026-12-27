@@ -2492,6 +2492,9 @@ fn a_library_from_before_deletion_dates_opens_undated_and_keeps_new_dates() {
     assert_eq!((r.replayed, dates(&c)), (2, written.clone()), "from the log");
     j.snapshot(&c).unwrap();
     drop(j);
+    // the stored name, so that renaming the field can't silently drop the dates of saved libraries
+    let stored = String::from_utf8(m.get(SNAPSHOT).unwrap()).unwrap();
+    assert!(stored.contains(r#""deleted_at":"2026-03-01T10:00:00""#), "{stored}");
     let (_, c, r) = Journal::open(Box::new(m)).unwrap();
     assert_eq!((r.replayed, dates(&c)), (0, written), "from the snapshot");
 }

@@ -42,7 +42,7 @@ fn recently_deleted_lists_the_latest_deletion_first_and_leaves_the_library_order
     let (mut s, now, [a, b, c]) = three();
     run(&mut s, "library.sort", json!({"key": "fileName", "ascending": true}));
     let library = shown(&mut s);
-    // deleted in the order the library lists them last to first, so neither sort gives the answer
+    // the library lists c, b, a and they are deleted a, c, b, so neither order nor its reverse passes
     for (id, at) in [(a, "2026-03-01T10:00:00"), (c, "2026-03-02T10:00:00"), (b, "2026-03-03T10:00:00")] {
         *now.lock().unwrap() = at.to_string();
         run(&mut s, "photo.delete", json!({"ids": [id.0]}));
