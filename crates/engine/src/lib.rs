@@ -2386,9 +2386,14 @@ impl Session {
         // A drag ends here, as it does with Undo: its edit is a step of its own, with its original Auto Sync
         // selection, and what is redone may show another photo. A new edit clears redo, so hold this entry out of the
         // stack until it commits.
+        let log_start = self.pending_log.len();
         if let Err(err) = self.end_interaction() {
             self.redo.push(e);
             return Err(err);
+        }
+        // (the drag's sidecar is written here: the command writes none when the step fails, or is one that leaves them)
+        if self.xmp.auto_write {
+            self.auto_write_sidecars_since(log_start);
         }
         let undo = match self.apply_with_files(&mut e, fs) {
             Ok(r) => r,
