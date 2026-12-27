@@ -1307,7 +1307,8 @@ mod sdk_export_tests {
         let dir = std::env::temp_dir().to_string_lossy().into_owned();
         let export = |h: &mut Headless, selected: usize, photos: Value| {
             ask(h, "engine.execute", json!({"command": "library.select", "params": {"ids": [ids[selected].0]}}));
-            let mut params = json!({"dir": dir, "longEdge": 16});
+            // (the fixture only has the writer of background exports)
+            let mut params = json!({"dir": dir, "longEdge": 16, "background": true});
             params.as_object_mut().unwrap().extend(photos.as_object().unwrap().clone());
             h.request("engine.execute", json!({"command": "app.export", "params": params}), T)
         };
@@ -1319,6 +1320,7 @@ mod sdk_export_tests {
         assert!(writes.lock().unwrap().is_empty());
         let exported = export(&mut h, 1, json!({"id": plain}));
         assert_eq!(exported["ok"], true, "{exported}");
+        assert!(h.settle(T), "the export ends");
         assert_eq!(writes.lock().unwrap().len(), 1);
         let previous = h.request("engine.execute", json!({"command": "app.exportPrevious", "params": {}}), T);
         assert!(previous["error"].to_string().contains(&p.file_name), "{previous}");
