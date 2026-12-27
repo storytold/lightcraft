@@ -322,7 +322,14 @@ fn row(p: &LutProfile, existing: bool, updated: bool, unmapped: &[String]) -> Va
 /// A changed copy goes to a new file and `old` is left as it is: the saved prefs still name `old` with the profile's
 /// old settings, and until a save names the new file the two must stay together. `old` goes once the prefs are saved
 /// ([`Session::remove_copies_after_prefs_save`]).
-fn write_copy(dir: &Path, id: &str, old: &str, text: &str, dir_error: Option<&str>) -> Result<(String, Option<PathBuf>), String> {
+fn write_copy(
+    dir: &Path,
+    id: &str,
+    old: &str,
+    text: &str,
+    dir_error: Option<&str>,
+    held: &crate::cmd::lut_profiles::HeldNames,
+) -> Result<(String, Option<PathBuf>), String> {
     // (the saved path comes from the library's prefs: only a file directly in `dir` is the library's copy, never a
     // path that merely starts with it, `Profiles/../elsewhere`, issue #2565)
     let own = Path::new(old).file_name().map(|n| dir.join(n)).filter(|here| !old.is_empty() && here.as_path() == Path::new(old));
@@ -336,9 +343,10 @@ fn write_copy(dir: &Path, id: &str, old: &str, text: &str, dir_error: Option<&st
     // (the id names the copy only when it is one file name, whatever the prefs it came from say)
     let stem = crate::cmd::lut_profiles::copy_stem(id, crate::cmd::lut_profiles::LUT_PREFIX)
         .ok_or_else(|| format!("profile id `{}` can't name a file", id.escape_debug()))?;
-    // a name nothing in the folder has, never the old copy's, nor one the saved prefs may name when the session has no
-    // copy of the profile's (prefs that couldn't be read when the library opened)
-    let f = crate::cmd::lut_profiles::write_profile_copy(dir, &stem, "xmp", text.as_bytes(), dir_error)?;
+    // a name nothing in the folder has and no prefs hold: never the old copy's, also when its file is missing (the saved
+    // prefs still name it, with the old settings), nor a file's the saved prefs may name when the session has no copy
+    // of the profile's (prefs that couldn't be read when the library opened)
+    let f = crate::cmd::lut_profiles::write_profile_copy(dir, &stem, "xmp", text.as_bytes(), dir_error, held)?;
     Ok((f.to_string_lossy().to_string(), own.filter(|o| *o != f)))
 }
 
@@ -636,6 +644,7 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> Added {
     let dir = crate::cmd::lut_profiles::profiles_dir(s);
     // (a folder that can't be made fails each file's copy, reported with them)
     let dir_error = if dry { None } else { crate::cmd::lut_profiles::ready_profiles_dir(dir.as_deref()) };
+    let held = s.held_copy_names();
     let mut taken: std::collections::HashSet<String> = s.lut_profiles.iter().map(|x| x.id.clone()).collect();
     let mut next = std::collections::HashMap::new();
     let (looks_with_target, left_out) = with_targets(looks, &s.lut_profiles);
@@ -687,7 +696,7 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> Added {
             }
         };
         if let Some(d) = dir.as_ref().filter(|_| !dry) {
-            let written = write_copy(d, &p.id, &p.file, &l.text, dir_error.as_deref());
+            let written = write_copy(d, &p.id, &p.file, &l.text, dir_error.as_deref(), &held);
             match written {
                 Ok((f, old)) => {
                     if f != p.file {
@@ -803,15 +812,18 @@ mod tests {
         let dir = root.join("Profiles");
         std::fs::create_dir_all(&dir).unwrap();
         let outside = dir.join("..").join("escaped.xmp");
-        let f = super::write_copy(&dir, "lut:x", &outside.to_string_lossy(), "text", None).unwrap();
+        let f = super::write_copy(&dir, "lut:x", &outside.to_string_lossy(), "text", None, &Default::default()).unwrap();
         assert!(!root.join("escaped.xmp").exists(), "written outside the Profiles folder");
         assert_eq!(f, (dir.join("x.xmp").to_string_lossy().to_string(), None), "and the file outside isn't replaced");
         // the library's own copy (directly in the folder) is kept as it is: the same text is the copy already, other
         // text goes to a new file in the folder, and the old one is what the caller removes once the prefs are saved
         let own = dir.join("kept-name.xmp");
         std::fs::write(&own, "text").unwrap();
-        assert_eq!(super::write_copy(&dir, "lut:x", &own.to_string_lossy(), "text", None).unwrap(), (own.to_string_lossy().to_string(), None));
-        let (new, replaced) = super::write_copy(&dir, "lut:x", &own.to_string_lossy(), "other", None).unwrap();
+        assert_eq!(
+            super::write_copy(&dir, "lut:x", &own.to_string_lossy(), "text", None, &Default::default()).unwrap(),
+            (own.to_string_lossy().to_string(), None)
+        );
+        let (new, replaced) = super::write_copy(&dir, "lut:x", &own.to_string_lossy(), "other", None, &Default::default()).unwrap();
         assert_eq!(std::path::Path::new(&new).parent(), Some(dir.as_path()));
         assert_eq!((std::fs::read_to_string(&new).unwrap(), std::fs::read_to_string(&own).unwrap()), ("other".into(), "text".into()));
         assert_eq!(replaced.as_deref(), Some(own.as_path()));
@@ -827,12 +839,15 @@ mod tests {
         let dir = root.join("Profiles");
         std::fs::create_dir_all(&dir).unwrap();
         for id in ["lut:../escaped", "lut:", "lut:..", "lut:a/b", "lut:a\\b", "../escaped"] {
-            assert!(super::write_copy(&dir, id, "", "text", None).is_err(), "{id}");
+            assert!(super::write_copy(&dir, id, "", "text", None, &Default::default()).is_err(), "{id}");
         }
         assert!(!root.join("escaped.xmp").exists(), "written outside the Profiles folder");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         // ordinary slug ids name it as before
-        assert_eq!(std::path::Path::new(&super::write_copy(&dir, "lut:pack-name-2", "", "text", None).unwrap().0), dir.join("pack-name-2.xmp"));
+        assert_eq!(
+            std::path::Path::new(&super::write_copy(&dir, "lut:pack-name-2", "", "text", None, &Default::default()).unwrap().0),
+            dir.join("pack-name-2.xmp")
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

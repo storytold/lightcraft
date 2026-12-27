@@ -406,7 +406,9 @@ pub(crate) fn ready_profiles_dir(dir: Option<&Path>) -> Option<String> {
 
 /// Write `bytes` as a new copy of the profile whose copy stem ([`copy_stem`]) is `stem` in the Profiles folder `dir`,
 /// under `<stem>.<ext>`, else `<stem>_2.<ext>`, … (no slug holds a `_`, so each is still this id's alone): the first
-/// name nothing in the folder has. A file already there is never replaced: the prefs on disk may name it, also prefs
+/// name nothing in the folder has and no prefs hold (`held`, [`Session::held_copy_names`]): a name the saved prefs
+/// give a copy that is missing now is still theirs, as the reopened library would read the new copy with the old
+/// entry's settings. A file already there is never replaced: the prefs on disk may name it, also prefs
 /// the library couldn't read when it opened (the session then knows none of their profiles, and mints an id one of
 /// them had). Nor is one that appears under the free name before the copy is published (another session of a library
 /// opened without its lock, which picked the same name): the copy is published without replacing anything
@@ -414,11 +416,18 @@ pub(crate) fn ready_profiles_dir(dir: Option<&Path>) -> Option<String> {
 /// create, also where files have no ids), and takes the next name. Nothing half-written is left, and a link planted
 /// under the name is never written through. `dir_error`: the folder couldn't be made ([`ready_profiles_dir`]). The
 /// error is the file's `failed` row; the batch goes on. The one writer of `.cube`, XMP and `.dcp` copies.
-pub(crate) fn write_profile_copy(dir: &Path, stem: &str, ext: &str, bytes: &[u8], dir_error: Option<&str>) -> std::result::Result<PathBuf, String> {
+pub(crate) fn write_profile_copy(
+    dir: &Path,
+    stem: &str,
+    ext: &str,
+    bytes: &[u8],
+    dir_error: Option<&str>,
+    held: &HeldNames,
+) -> std::result::Result<PathBuf, String> {
     if let Some(e) = dir_error {
         return Err(e.to_string());
     }
-    for f in copy_names(dir, stem, ext) {
+    for f in copy_names(dir, stem, ext).filter(|f| !held.holds(f)) {
         match std::fs::symlink_metadata(&f) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 #[cfg(test)]
@@ -437,6 +446,28 @@ pub(crate) fn write_profile_copy(dir: &Path, stem: &str, ext: &str, bytes: &[u8]
         }
     }
     Err(format!("no free file name is left for a copy named {stem}.{ext} in {}", dir.display()))
+}
+
+/// The file names of profile copies some prefs of the library name ([`Session::held_copy_names`]), whether the files
+/// are there or not: [`write_profile_copy`] never gives a new copy one of them. Only the name counts, in any case (a
+/// copy may be named in another spelling, or under a Windows path, whose `\` isn't a separator on macOS or Linux).
+#[derive(Debug, Default)]
+pub(crate) struct HeldNames(std::collections::HashSet<String>);
+
+impl HeldNames {
+    /// The names of the copies `files` (saved paths, as prefs hold them).
+    pub(crate) fn of<'a>(files: impl IntoIterator<Item = &'a str>) -> Self {
+        HeldNames(files.into_iter().filter_map(Self::key).collect())
+    }
+
+    fn key(file: &str) -> Option<String> {
+        file.rsplit(['/', '\\']).next().filter(|n| !n.is_empty()).map(str::to_lowercase)
+    }
+
+    /// Whether some prefs name a copy called as `f` is.
+    pub(crate) fn holds(&self, f: &Path) -> bool {
+        Self::key(&f.to_string_lossy()).is_some_and(|k| self.0.contains(&k))
+    }
 }
 
 #[cfg(test)]
@@ -661,6 +692,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let dir = profiles_dir(s);
     // (a folder that can't be made fails each file's copy, reported with them)
     let dir_error = ready_profiles_dir(dir.as_deref());
+    let held = s.held_copy_names();
     let (files, mut failed, failed_zips) = cube_files(&paths);
     let mut imported: Vec<Value> = Vec::new();
     // the ids taken and the next suffix per slug: a bundle of same-titled LUTs doesn't probe the
@@ -699,7 +731,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
                     continue;
                 };
                 // a copy that can't be written (disk full, no access, no folder) fails this file only
-                match write_profile_copy(d, &stem, "cube", text.as_bytes(), dir_error.as_deref()) {
+                match write_profile_copy(d, &stem, "cube", text.as_bytes(), dir_error.as_deref(), &held) {
                     Ok(f) => f.to_string_lossy().to_string(),
                     Err(e) => {
                         taken.remove(&id);
@@ -1272,6 +1304,27 @@ mod tests {
 
     /// A file another writer puts under the name a copy found free, before the copy is published there (two sessions
     /// of a library opened without its lock picked the same name), keeps its bytes: the copy takes the next free name.
+    /// A name some prefs hold is never a new copy's, whether its file is there or not, for every kind of copy; the
+    /// name counts in any case and under a Windows path, and nothing else is held.
+    #[test]
+    fn a_copy_never_takes_a_name_prefs_hold() {
+        let root = std::env::temp_dir().join(format!("lc-lutprofiles-held-{}", std::process::id()));
+        for ext in ["xmp", "cube", "dcp"] {
+            let dir = root.join(ext);
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let first = dir.join(format!("pack.{ext}")).to_string_lossy().to_string();
+            let windows = format!("C:\\Lib\\Profiles\\PACK_2.{}", ext.to_uppercase());
+            let held = super::HeldNames::of([first.as_str(), windows.as_str()]);
+            let f = super::write_profile_copy(&dir, "pack", ext, b"new", None, &held).unwrap();
+            assert_eq!(f, dir.join(format!("pack_3.{ext}")), ".{ext}: the first name no prefs hold");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, ".{ext}: no other file written");
+            let free = super::write_profile_copy(&dir, "other", ext, b"new", None, &held).unwrap();
+            assert_eq!(free, dir.join(format!("other.{ext}")), ".{ext}: other names stay free");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// For every kind of copy, on a volume with hard links, one without them, and one without file ids.
     #[test]
     fn a_copy_never_replaces_a_file_that_took_its_name_meanwhile() {
@@ -1287,7 +1340,7 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&dir);
                 std::fs::create_dir_all(&dir).unwrap();
                 super::before_publish(theirs);
-                let ours = super::write_profile_copy(&dir, "pack", ext, b"ours", None).unwrap();
+                let ours = super::write_profile_copy(&dir, "pack", ext, b"ours", None, &super::HeldNames::default()).unwrap();
                 let taken = dir.join(format!("pack.{ext}"));
                 assert_eq!(std::fs::read_to_string(&taken).unwrap(), "theirs", "{volume}, .{ext}: the other writer's file stays");
                 assert_ne!(ours, taken, "{volume}, .{ext}");

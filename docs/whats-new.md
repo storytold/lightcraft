@@ -14,7 +14,9 @@
 - An import never writes over a file already in the library's Profiles folder: when the preferences couldn't be read
   as the library opened, a changed profile, LUT or camera profile imported then gets a copy of its own, and the copy
   the saved preferences name keeps its contents for when they can be read again. Nor is a copy another session of
-  the same library writes at the same moment replaced: each takes a name of its own.
+  the same library writes at the same moment replaced: each takes a name of its own. Nor does a new copy take the
+  name the saved preferences give a copy that is missing (deleted, or removed by hand), so a library opened again
+  never reads one version's colour table with another version's settings.
 - A preset imported beside a profile whose save failed no longer applies a profile the library doesn't have after it
   is opened again: the preset waits for the profile to be imported.
 

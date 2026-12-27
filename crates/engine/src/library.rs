@@ -320,6 +320,10 @@ pub struct Library {
     /// file on disk, or the copy kept of it, may name any copy in the Profiles folder, so none counts as unsaved
     /// ([`Self::unsaved_copies`]) until a save of this session's prefs lands.
     prefs_unread: bool,
+    /// The paths of the profile copies the prefs on disk name, as read when the library opened (none when they couldn't
+    /// be read) and as the last save that landed wrote them: a name stays theirs while its file is missing
+    /// ([`Session::held_copy_names`]).
+    saved_copies: Vec<String>,
     /// A `locations.json` write that failed: retried like `prefs_error`, reported by
     /// [`Session::unsaved`], and closing the library refuses while it stands.
     locations_error: Option<String>,
@@ -751,6 +755,11 @@ fn kept_note(kept: &[String], damaged: Option<&String>) -> Option<String> {
         "Earlier versions of LightCraft cannot open this upgraded library. The previous catalog is kept as {}. You can delete these copies when you no longer need the older version. Before going back, set aside prefs.json with the newer catalog to protect saved filters. See docs/catalog-persistence.md, \"Going back to an older version\".",
         kept.join(" and ")
     ))
+}
+
+/// The files the imported-profile lists of some prefs name.
+fn copy_files(luts: &[crate::cmd::lut_profiles::LutProfile], dcps: &[crate::cmd::dcp_profiles::DcpEntry]) -> Vec<String> {
+    luts.iter().map(|p| p.file.clone()).chain(dcps.iter().map(|p| p.file.clone())).filter(|f| !f.is_empty()).collect()
 }
 
 impl SettingsLoad {
@@ -1289,6 +1298,8 @@ impl Session {
         self.mask_tool_effects = prefs.mask_tool_effects;
         self.label_sets = prefs.label_sets;
         let profiles = on_disk.then(|| dir.join("Profiles"));
+        // (every copy the file names, refused ones too: until a save lands they are the prefs on disk)
+        let saved_copies = copy_files(&prefs.lut_profiles, &prefs.dcp_profiles);
         // (an id is trusted from here on: one that can't name its copy in Profiles/ is refused, not kept to be written through)
         let (luts, refused) = crate::cmd::lut_profiles::trusted(prefs.lut_profiles);
         self.lut_profiles = luts;
@@ -1438,6 +1449,7 @@ impl Session {
             carried_prep_stop_warning,
             blocked: settings.blocked,
             prefs_unread,
+            saved_copies,
             folder,
             lock: lock.take(),
         });
@@ -2034,6 +2046,7 @@ impl Session {
             },
         })
         .unwrap_or_default();
+        let copies = copy_files(&self.lut_profiles, &self.dcp_profiles);
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         if lib.blocked.contains(&"prefs.json") {
             // never overwritten, but recorded: what was changed is reported as unsaved rather than lost
@@ -2051,6 +2064,7 @@ impl Session {
             let replaced = std::mem::take(&mut lib.replaced_copies);
             lib.unsaved_copies.clear();
             lib.prefs_unread = false;
+            lib.saved_copies = copies;
             // the saved prefs name the new copies now: the ones they replaced can go, unless a profile still names one.
             // Only while this library holds its lock: one opened unlocked (a file system that can't lock) may be open
             // in another process too, whose next save of its prefs names the old copies again. Those are kept, as a
@@ -2064,6 +2078,19 @@ impl Session {
             }
         }
         written.map_err(EngineError::Other)
+    }
+
+    /// The names of the profile copies some prefs of the open library name: the prefs on disk
+    /// (`saved_copies`) and this session's, saved or not. A new copy never takes one of them
+    /// ([`crate::cmd::lut_profiles::write_profile_copy`]), also when its file is missing: a reopened library would read
+    /// the new copy with the settings its saved entry has (issue #5769). Prefs that couldn't be read when the library
+    /// opened name no copy here: damaged ones were set aside, and a save that lands replaces them, so they are never
+    /// read as the library's prefs again; while unreadable ones stay in place no save lands, and a copy written then is
+    /// never named, but an existing file is all that keeps a name of theirs from being taken.
+    pub(crate) fn held_copy_names(&self) -> crate::cmd::lut_profiles::HeldNames {
+        let saved = self.library.iter().flat_map(|l| l.saved_copies.iter().map(String::as_str));
+        let own = self.lut_profiles.iter().map(|p| p.file.as_str()).chain(self.dcp_profiles.iter().map(|p| p.file.as_str()));
+        crate::cmd::lut_profiles::HeldNames::of(saved.chain(own))
     }
 
     /// Note the library copies of imported profiles an import `written` and the ones they `replaced` (issue #5769).

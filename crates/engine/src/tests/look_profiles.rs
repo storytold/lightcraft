@@ -430,6 +430,56 @@ fn a_preset_saved_without_its_profile_applies_no_profile_the_library_lacks() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// Issue #5769: a saved profile whose copy is missing still holds its copy's name. Imported again with another colour
+/// table while the preferences can't be written, the new copy takes a name of its own, so the library opened again
+/// never reads the new table with the old version's settings (before, the free name was the missing copy's, and it
+/// did). Across a reopen too: the names come from the preferences as read. Once a save lands the old name is free.
+#[test]
+fn a_missing_copys_name_stays_the_saved_preferences() {
+    let src = temp_dir("missingcopy");
+    let lib = temp_dir("missingcopylib");
+    let group = "Missing Copy Batch";
+    let v1 = look_xmp("mc1 profile", Some(group), UUID, SETTINGS, Some(&bw_table()));
+    let v2 = look_xmp("mc1 profile", Some(group), UUID, r#"crs:Contrast2012="+70""#, Some(&swap_table()));
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, true).unwrap();
+    s.execute("profile.import", &json!({"paths": [write(&src, "v1.xmp", &v1)]})).unwrap();
+    let saved = the_profile(&s);
+    s.close_library().unwrap();
+    drop(s);
+    std::fs::remove_file(&saved.file).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let prefs = lib.join("prefs.json");
+    std::fs::rename(&prefs, lib.join("prefs.bak")).unwrap();
+    std::fs::create_dir_all(prefs.join("in-the-way")).unwrap();
+    let r = s.execute("profile.import", &json!({"paths": [write(&src, "v2.xmp", &v2)]})).unwrap();
+    assert!(r["notSaved"].is_string(), "{r}");
+    let now = the_profile(&s);
+    assert_ne!(now.file, saved.file, "the new copy doesn't take the name the saved preferences give the old one");
+    assert!(!Path::new(&saved.file).exists());
+    drop(s);
+    std::fs::remove_dir_all(&prefs).unwrap();
+    std::fs::rename(lib.join("prefs.bak"), &prefs).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let reopened = the_profile(&s);
+    assert_eq!(reopened.file, saved.file, "the saved preferences still name the old copy");
+    let (was, is) = (saved.look.unwrap(), reopened.look.unwrap());
+    assert_eq!(is.settings, was.settings, "with the old settings");
+    assert_eq!(std::fs::read_to_string(&saved.file).ok(), None, "and no other version's table is read under its name");
+    assert!(!is.table_error.is_empty(), "its table is reported missing: {is:?}");
+    // a save that lands names the new copy: the old name is free again for the next one
+    let r = s.execute("profile.import", &json!({"paths": [write(&src, "v2.xmp", &v2)]})).unwrap();
+    assert!(r["notSaved"].is_null(), "{r}");
+    assert_ne!(the_profile(&s).file, saved.file, "the session's own entry still named it");
+    let r = s.execute("profile.import", &json!({"paths": [write(&src, "v1.xmp", &v1)]})).unwrap();
+    assert!(r["notSaved"].is_null(), "{r}");
+    assert_eq!(the_profile(&s).file, saved.file, "a name no preferences hold is taken again");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// Issue #5769: the copy a reimport replaced while the preferences couldn't be written goes with the next save that
 /// lands, whichever command makes it; until then it stays, as the saved preferences name it. Before, the failed
 /// import forgot it, and it stayed in the library's Profiles folder for good.
