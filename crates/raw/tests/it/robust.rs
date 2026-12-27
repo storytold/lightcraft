@@ -109,9 +109,9 @@ fn hostile_dimensions_are_rejected_quickly() {
     ifd.set(t::COMPRESSION, Value::Short(vec![7]));
     ifd.set_image(ImageData::Tiles { tile_width: 60000, tile_height: 60000, tiles: vec![vec![0xff, 0xd8, 0xff, 0xd9]] });
     let bytes = TiffWriter::default().write(&[ifd]).unwrap();
-    let t0 = std::time::Instant::now();
-    assert!(lightcraft_raw::decode(&bytes).is_err());
-    assert!(t0.elapsed().as_secs_f64() < 2.0);
+    // refused by the size limit up front, not after trying to decode (or allocate) 3.6 G samples
+    let r = lightcraft_raw::decode(&bytes);
+    assert!(matches!(r, Err(lightcraft_raw::RawError::Limit(_))), "{:?}", r.err());
 }
 
 /// A Bayer DNG whose `BlackLevel` is a FLOAT holding NaN (or infinity), and a float CFA DNG with
