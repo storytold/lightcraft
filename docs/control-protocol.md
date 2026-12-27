@@ -327,9 +327,13 @@ made by you, takes only strokes that mean what it was started for, and only whil
 later paint strokes go into an Add one and later erase strokes into a Subtract one (stored there as paint marked
 `accumulate`, whose coverage adds up, so separate soft erases over one spot keep taking from it, as erase strokes in
 a brush do). The pieces a tapered ⇧-click line is cut into are marked `joins_previous` after the first, in any brush,
-and the line takes or adds once where they overlap, as one stroke does. A stroke sent again with `continue` takes its
-last version back whole and goes where it now belongs, so an erase that began as paint (⌥ pressed mid-stroke) ends
-in the brush an erase goes into. Any other stroke starts another brush, so painting after an erase never takes from the visible selection, and erasing
+and the line takes or adds once where they overlap, as one stroke does. Every `mask.brushStroke` answers with a
+`stroke` number. The stroke sent again as it grows, with `continue` set to that number, takes its own last version
+back (only from the one mask it went into, and only while that mask is as it left it; a mask it made is removed
+again) and goes where it now belongs, so an erase that began as paint (⌥ pressed mid-stroke) ends in the brush an
+erase goes into. Strokes other senders place meanwhile stay; when one went into the same mask, the earlier version
+stays too and the stroke is placed as new. `continue: true` (no number) takes back the last stroke sent to the mask
+this one goes to. Any other stroke starts another brush, so painting after an erase never takes from the visible selection, and erasing
 after painting never adds to it: painting over an erased spot selects it again. The same holds for every brush a
 stroke starts on a mask that already has components, inverted or not: on a radial, an erase starts a Subtract
 brush, a paint stroke after it an Add brush, and an erase after that another Subtract brush, so each stroke takes

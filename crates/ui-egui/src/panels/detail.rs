@@ -88,8 +88,10 @@ pub enum Gesture {
         /// brush's Pen Pressure switch is off.
         pressure: Vec<f32>,
         /// A stroke whose effect shows while painting: when (app time) it last went to the photo and
-        /// how many points it had then; `None` until it first does (its undo step is open meanwhile).
-        live: Option<(f64, usize)>,
+        /// how many points it had then, and the number the photo gave the stroke (`mask.brushStroke`'s `stroke`, which
+        /// each later send names so it takes back only this stroke's preview); `None` until it first does (its undo
+        /// step is open meanwhile).
+        live: Option<(f64, usize, u64)>,
     },
     Spot {
         points: Vec<Point>,

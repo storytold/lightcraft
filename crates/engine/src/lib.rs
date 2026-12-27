@@ -850,8 +850,10 @@ pub struct Session {
     starting_waiting: bool,
     /// Selected mask (Masking panel), by mask id.
     pub active_mask: Option<u32>,
-    /// The last `mask.brushStroke`, which a `continue` replaces (`cmd::masks::LiveStroke`).
-    pub(crate) live_stroke: Option<cmd::masks::LiveStroke>,
+    /// The last `mask.brushStroke`s, whose preview a `continue` takes back (`cmd::masks::LiveStroke`), oldest first.
+    pub(crate) live_strokes: Vec<cmd::masks::LiveStroke>,
+    /// The number the last new `mask.brushStroke` was given (`LiveStroke::id`).
+    pub(crate) live_stroke_serial: u64,
     /// AI masks (SAM 3): the model and the last photo prepared for it.
     pub segmenter: segment::Segmenter,
     /// Selected spot (Remove panel), by index into the active photo's spots.
@@ -1130,7 +1132,8 @@ impl Session {
             depth: 0,
             starting_waiting: false,
             active_mask: None,
-            live_stroke: None,
+            live_strokes: Vec::new(),
+            live_stroke_serial: 0,
             segmenter: segment::Segmenter::default(),
             active_spot: None,
             library: None,

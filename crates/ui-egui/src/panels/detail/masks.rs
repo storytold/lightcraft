@@ -1587,7 +1587,7 @@ fn brush_tool(
             "mask.brushStroke",
             json!({"points": pts, "size": app.ui.brush_size, "feather": app.ui.brush_feather, "flow": app.ui.brush_flow, "density": density,
                    "erase": erase, "autoMask": app.ui.brush_auto_mask, "pressure": pressure, "connect": connect && live.is_none(),
-                   "continue": live.is_some()}),
+                   "continue": live.map(|l| l.2)}),
         );
         if live.is_some() {
             let _ = app.run("develop.endInteraction", json!({}));
@@ -1600,10 +1600,10 @@ fn brush_tool(
 fn live_stroke(app: &mut LightcraftApp, ui: &egui::Ui) {
     let now = ui.input(|i| i.time);
     let Some(Gesture::Brush { points, pressure, live }) = &app.gesture else { return };
-    if !live_due(*live, points.len(), now) {
+    if !live_due(live.map(|l| (l.0, l.1)), points.len(), now) {
         return;
     }
-    let (pts, pressure, first) = (points.iter().map(|q| [q.x, q.y]).collect::<Vec<_>>(), pressure.clone(), live.is_none());
+    let (pts, pressure, first, stroke) = (points.iter().map(|q| [q.x, q.y]).collect::<Vec<_>>(), pressure.clone(), live.is_none(), live.map(|l| l.2));
     if first {
         let _ = app.run("develop.beginInteraction", json!({"label": "Brush"}));
     }
@@ -1612,13 +1612,13 @@ fn live_stroke(app: &mut LightcraftApp, ui: &egui::Ui) {
     let sent = app.run(
         "mask.brushStroke",
         json!({"points": pts, "size": app.ui.brush_size, "feather": app.ui.brush_feather, "flow": app.ui.brush_flow, "density": density,
-               "erase": erase, "autoMask": app.ui.brush_auto_mask, "pressure": pressure, "continue": !first}),
+               "erase": erase, "autoMask": app.ui.brush_auto_mask, "pressure": pressure, "continue": stroke}),
     );
-    // only a stroke that reached the photo is live: else the release would replace the mask's
-    // previous stroke instead of adding this one
-    if sent.is_ok() {
+    // only a stroke that reached the photo is live, under the number the photo gave it (`mask.brushStroke`'s
+    // `stroke`), which every later send names so that it takes back this stroke's preview and nothing else
+    if let Some(n) = sent.as_ref().ok().and_then(|r| r.get("stroke")).and_then(serde_json::Value::as_u64) {
         if let Some(Gesture::Brush { live, .. }) = &mut app.gesture {
-            *live = Some((now, pts.len()));
+            *live = Some((now, pts.len(), n));
         }
     } else if first {
         let _ = app.run("develop.endInteraction", json!({}));

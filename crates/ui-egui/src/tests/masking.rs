@@ -4670,6 +4670,43 @@ fn alt_changed_during_a_live_stroke_decides_the_whole_stroke() {
     h.settle(SETTLE);
 }
 
+/// An agent's stroke on another mask while a live Brush stroke is being painted is its own: the live stroke's later
+/// previews and its release take back only the live stroke's own preview (review of #5582 d6).
+#[test]
+fn an_agents_stroke_during_a_live_stroke_stays() {
+    let mut h = detail("panel.masking");
+    h.settle(SETTLE);
+    exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.7, 0.7], "rx": 0.1, "ry": 0.1}));
+    let other = h.app.session.active_mask.expect("the other mask");
+    exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5], "rx": 0.2, "ry": 0.2}));
+    exec(&mut h, "mask.adjust", json!({"values": {"exposure": 1.0}}));
+    exec(&mut h, "tool.brush", json!({}));
+    h.app.ui.brush_auto_mask = false;
+    h.app.ui.brush_erase = false;
+    h.app.ui.mask_hover = None;
+    h.app.ui.mask_hover_prev = None;
+    let mid = h.app.session.active_mask.expect("the radial");
+    let strokes = |h: &Headless, id: u32| -> usize {
+        develop(h)
+            .masks
+            .iter()
+            .find(|m| m.id == id)
+            .map_or(0, |m| m.components.iter().map(|c| if let MaskShape::Brush { strokes } = &c.shape { strokes.len() } else { 0 }).sum())
+    };
+    pointer(&mut h, json!([{"kind": "down", "x": 0.45, "y": 0.5}, {"kind": "drag", "x": 0.47, "y": 0.5}, {"kind": "drag", "x": 0.49, "y": 0.5}]));
+    assert!(matches!(h.app.gesture, Some(crate::panels::detail::Gesture::Brush { live: Some(_), .. })), "a live stroke");
+    exec(&mut h, "mask.brushStroke", json!({"id": other, "points": [[0.7, 0.7], [0.75, 0.7]], "size": 0.05}));
+    let theirs = develop(&h).masks.into_iter().find(|m| m.id == other);
+    pointer(&mut h, json!([{"kind": "drag", "x": 0.55, "y": 0.5}]));
+    for _ in 0..12 {
+        h.step();
+    }
+    pointer(&mut h, json!([{"kind": "up", "x": 0.6, "y": 0.5}]));
+    h.settle(SETTLE);
+    assert_eq!(develop(&h).masks.into_iter().find(|m| m.id == other), theirs, "the agent's stroke stays");
+    assert_eq!(strokes(&h, mid), 1, "the live stroke is one stroke");
+}
+
 /// A live stroke the photo refused (here: more pressure values than points) is not live: the release
 /// adds it as a new stroke instead of replacing the mask's previous one (CodeRabbit on #2920).
 #[test]
