@@ -108,20 +108,31 @@ Tones are in stops from middle grey before the base curve, as Shadows finds them
    layer at full size.
 2. **The photo's light and its ends** (`FrameLight::of`), measured on a render of the same size of the whole photo,
    without its crop, orientation and perspective: a crop keeps the Shadows curve of its photo, as in Lightroom, and what
-   it removes still counts, such as the dark rim of a film scan. `dark` and `top` are its 2nd and 99.5th percentile.
-   `light` is the mean of the linear light of all tones more than 0.25 stops below the 99.5th percentile, or `top` in a
-   photo so even that there are none. So a blown sky or a white backdrop does not count, however large it is, as long as
-   less than 0.5 % of the photo is brighter still. Nothing in this measure is about Shadows, so another slider can
-   follow the same light.
+   it removes still counts, such as the dark rim of a film scan. `dark` and `top` lie around its 2nd and 99.5th
+   percentile. `light` is the mean of the linear light of all tones more than about 0.25 stops below the bright end. So a
+   blown sky or a white backdrop does not count, however large it is, as long as less than about 0.5 % of the photo is
+   brighter still. Nothing in this measure is about Shadows, so another slider can follow the same light.
+
+   None of these limits is a line that a patch steps over. Each is averaged from half to one and a half times its value
+   (`L_SOFT`): `dark` is the mean tone between the 1st and the 3rd percentile, `top` the one between the 99.25th and the
+   99.75th, and `light` is averaged, in stops, over all cuts from 0.125 to 0.375 stops below each of the tones that make
+   up the bright end. Where a cut leaves less than 2 % of the photo below it, its mean goes over into that of the whole
+   photo, which is also the light of a photo too even for any cut. So a patch of sun that gets a little brighter or
+   larger moves the light a little and never switches it.
 
    Exposure moves all tones of a raw alike, and the light with them. On a rendered photo (JPEG, PNG, TIFF) it compresses
    the bright ones towards white, and Dehaze moves each tone by an amount of its own. So the small render gets both
    before its light and its ends are measured (`finish::uneven_shift`). Which tones count is settled before both, by the
    99.5th percentile there. Otherwise a sky could start or stop counting during a drag, and the dark parts would jump.
-   (As in V18, black 14 stops or more below middle grey does not count, unless all of the photo is black.) The range V18
+   (As in V18, black about 14 stops below middle grey does not count, unless all of the photo is black. Here it starts to
+   count over two stops instead of at one level.) The range V18
    takes for Highlights is measured before both too. Both stages move a tone by what they do to its luminance. In a raw
    decoded for a [measured camera look](camera-preview-colour.md#measured-camera-looks-fujifilm-x-t4-film-simulations)
    it is what they do to its mean, because a saturated blue may have no luminance there.
+
+   A transparent photo reaches the pipeline flattened onto white. Its light and its ends are measured on its own colours,
+   each by its alpha, so neither that white nor how transparent a part is changes Shadows in the rest. Every output does
+   so, whether it keeps the transparency or not. Highlights takes its range from the flattened pixels, as in V18.
 
    From V42 on every output shrinks the photo to this size, for Highlights too, through one filter
    (`hs_range::proxy_filter`), the Lanczos-3 of the exports the rule was measured on, whichever sliders are moved. Up to
@@ -171,8 +182,9 @@ colours, rendered later, confirm it.
 `S_KNEE`, `S_SLOPE`, `S_PEAK`, `S_ROUND` and `S_TAIL` were fitted to 35 of the charts and to 5 photos (Sony ILCE-7CR,
 raw) together, at Shadows ±50 and ±100. A staircase and the edges, checkerboards, dots and stripes were left out of the
 fit. None of the five numbers is sharp: other values nearby change the error on the photos by less than 0.05. The two
-percentiles and the 0.25 stops are round numbers, picked among a few that did as well within 0.1. `S_FOLLOW` comes from
-two charts at Highlights −100 with Shadows +100; on the 5 photos anything from 0 to 0.5 does as well.
+percentiles and the 0.25 stops are round numbers, picked among a few that did as well within 0.1. That each is averaged
+over a range (`L_SOFT`) came later, in review, without a new fit. `S_FOLLOW` comes from two charts at Highlights −100 with
+Shadows +100; on the 5 photos anything from 0 to 0.5 does as well.
 
 Lightroom Classic 16.1 (process version 15.4, SDR) rendered the contributor's own raws, and charts that a script of ours
 draws as linear DNGs, with one slider value or one pair of them per 16-bit export. LightCraft exported the same files at
@@ -240,10 +252,10 @@ rule of this kind.
 - Fitted on one camera's photos and on grey charts. On the second camera's photos it gains less, most of all at +100.
 - A very bright photo with a few dark parts: Lightroom lifts those further, by up to 8 (OkLab × 100) on the chart of this
   kind.
-- Whether an even bright area counts as light is a yes or no. An even sky does not count until 0.5 % of the photo, such as
-  the sun or a cloud, is more than 0.25 stops brighter, and then it does. On either side of that step two almost equal
-  photos, or one photo at two white balances, can get lifts 3 stops apart or more. The more tones the sky has, the
-  smaller the step.
+- Whether an even bright area counts as light hangs on a small part of the photo. An even sky does not count until about
+  0.5 % of the photo, such as the sun or a cloud, is about 0.25 stops brighter, and then it does. The lift goes over from
+  one to the other bit by bit, while that part gets from 0.125 to 0.375 stops brighter than the sky or grows from 0.25 to
+  0.75 % of the photo. But it can change by 3 stops or more on the way. The more tones the sky has, the less it changes.
 - Small dark things in front of a large bright area, such as rocks on the horizon, are lifted up to 0.6 stops too far.
 - The darkest 1 to 3 % of a photo are lifted 0.5 to 1.3 stops too little: Lightroom's lift falls again at the dark end of
   the charts, as the rule's does, but levels off in photos. These tones stay nearly black in both.

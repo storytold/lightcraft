@@ -10,8 +10,8 @@
 use std::sync::Arc;
 
 use lightcraft_develop::Process;
-use lightcraft_raster::Plane;
 use lightcraft_raster::resample::Filter;
+use lightcraft_raster::{Plane, par_join};
 
 /// The base layer's tonal range in log₂ luminance (exposure included): its 2nd and 99th percentile.
 #[derive(Clone, Debug, PartialEq)]
@@ -183,9 +183,9 @@ fn band(sorted: &[Sample], (from, to): (f64, f64)) -> Vec<(Sample, f64)> {
     sorted.iter().map(share).filter(|(_, share)| *share > 0.0).collect()
 }
 
-/// The mean light of the tones of `sorted` (by [`Sample::photo`]) that lie below a cut, averaged over all cuts from half to one
-/// and a half times [`L_APART`] below each of the tones around the bright end `bright`. Where less than [`P_LO`] of the photo lies
-/// below a cut, its mean goes over into that of the whole photo, which is that of an even one.
+/// The light of a photo, `sorted` by [`Sample::photo`]: the mean of what lies below a cut, averaged in stops over all the cuts
+/// from half to one and a half times [`L_APART`] below each of the tones `bright` around its bright end. Where a cut leaves less
+/// than [`P_LO`] of the photo below it, its mean goes over into that of the whole photo, the light of an even one.
 fn mean_light(sorted: &[Sample], bright: &[(Sample, f64)]) -> f64 {
     // the bright tones above a level, by how far they are above it: from the sums over each one and those after it
     let mut sums = vec![(0.0, 0.0)];
@@ -237,10 +237,14 @@ impl FrameLight {
             return None;
         }
         let ends = [(L_SOFT.0 * f64::from(P_LO), L_SOFT.1 * f64::from(P_LO)), (1.0 - L_SOFT.1 * L_HI, 1.0 - L_SOFT.0 * L_HI)];
-        seen.sort_unstable_by(|a, b| a.tone.total_cmp(&b.tone));
-        let [dark, top] = ends.map(|end| band(&seen, end).iter().map(|(s, share)| share * f64::from(s.tone)).sum::<f64>() as f32);
-        seen.sort_unstable_by(|a, b| a.photo.total_cmp(&b.photo));
-        let light = mean_light(&seen, &band(&seen, ends[1])) as f32;
+        let sorted = |level: fn(&Sample) -> f32| {
+            let mut seen = seen.clone();
+            seen.sort_unstable_by(|a, b| level(a).total_cmp(&level(b)));
+            seen
+        };
+        let (by_tone, by_photo) = par_join(|| sorted(|s| s.tone), || sorted(|s| s.photo));
+        let [dark, top] = ends.map(|end| band(&by_tone, end).iter().map(|(s, share)| share * f64::from(s.tone)).sum::<f64>() as f32);
+        let light = mean_light(&by_photo, &band(&by_photo, ends[1])) as f32;
         Some(FrameLight { dark, light, top, mean: Arc::new(mean) })
     }
 

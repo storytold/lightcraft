@@ -731,7 +731,7 @@ fn frame_range_uncached(
         img
     };
     let mut img = prepared(Rgb32f::clone(&frame_proxy(src, frame, w, h)));
-    let mut base = layer(&img.map(log_lum));
+    let base = layer(&img.map(log_lum));
     let range = crate::hs_range::FrameRange::of(&base.data, 0.0)?;
     if !reads_light(info, s) {
         return Some(range);
@@ -747,8 +747,7 @@ fn frame_range_uncached(
         img = prepared(own.0.clone());
         mean = layer(&img.map(log_mean));
         if of.straight {
-            base = layer(&img.map(log_lum));
-            to_mean = mean.zip_map(&base, |m, l| m - l);
+            to_mean = mean.zip_map(&layer(&img.map(log_lum)), |m, l| m - l);
         }
         cover = Some(own.1.map(|a| if crate::geometry::visible(a) { a } else { 0.0 }));
     }
