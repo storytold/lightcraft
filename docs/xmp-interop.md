@@ -618,7 +618,7 @@ appears in any file. A reference removed with its id kept (`develop.merge` with 
 settings as they were before references were kept: a save over the sidecar keeps the file's reference, and reading
 it back gives it again beside the same id. A reference read from JSON (`develop.merge`, a preset) has each control
 character as a space, so a file written with it reads back the same. Libraries that keep such a reference are in
-catalog format 34.
+catalog format 36.
 `preset.import` lists these profiles under
 `lookProfiles`, and imports them before resolving the pack's presets. A library on disk keeps a copy of each file in
 `Profiles/`, and the list (with the settings) in its preferences.
