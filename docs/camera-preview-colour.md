@@ -443,7 +443,9 @@ A raw starts from the first of these that is available (`camera_preview::startin
 in its pixels (`monochrome` above, whatever the reason: a monochrome picture style, or a colour picture style of a
 scene grey within 0.002 in all but one pixel in a thousand), of a model with neither a camera profile nor spectral
 matrices, whose file names its as-shot white (white-balance multipliers, `AsShotNeutral` or `AsShotWhiteXY`;
-`spectral::names_as_shot_white`) and that is not marked as an infrared photo. A JPEG with too few lit pixels to tell
+`spectral::names_as_shot_white`) and that is not marked as an infrared photo. The white must be one the file records:
+Epson ERFs and Mamiya MEFs record none, and the white balance the decoder estimates for them from the preview or grey
+world (`ColorData::wb_estimated`) is their As Shot but does not count, so they keep the neutral fallback. A JPEG with too few lit pixels to tell
 (fewer than 256, or fewer than one in 500, at a luminance of 0.015 or more; `mono::too_dark_to_tell`) does not count:
 its pixels are too dark to show whether it was shot in colour. A low-key black-and-white frame whose lit areas are
 grey does count, however much of it is black. Nor does a raw whose samples already carry the camera's white balance,

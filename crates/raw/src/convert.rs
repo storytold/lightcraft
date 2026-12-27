@@ -32,7 +32,7 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
         (header_image(info, metadata), balanced_with)
     };
     if estimate_wb && img.wb_multipliers.is_none() {
-        img.wb_multipliers = estimated_wb(bytes, &img);
+        fill_estimated_wb(bytes, &mut img);
     }
     if mode == Mode::Header {
         img.data = craft_raw::RawData::U16(Vec::new());
@@ -189,6 +189,8 @@ pub(crate) fn color(c: craft_raw::ColorData) -> ColorData {
         profile: c.profile,
         kelvin_presets: c.kelvin_presets.and_then(|k| kelvin_presets(&k)),
         balanced_with: None,
+        // a decoder states only what the file records
+        wb_estimated: false,
     }
 }
 
@@ -288,6 +290,13 @@ fn header_image(i: craft_raw::RawInfo, metadata: Metadata) -> RawImage {
     }
 }
 
+/// Give `img`, an ERF or MEF that records no white balance, the one [`estimated_wb`] finds, marked as estimated
+/// ([`ColorData::wb_estimated`]): the only place a decode fills in a white of its own.
+fn fill_estimated_wb(bytes: &[u8], img: &mut RawImage) {
+    img.wb_multipliers = estimated_wb(bytes, img);
+    img.color.wb_estimated = img.wb_multipliers.is_some();
+}
+
 /// The as-shot white balance of an ERF or MEF, from its preview's neutral pixels (an MEF's uncompressed RGB
 /// preview, an ERF's JPEG), else grey world.
 fn estimated_wb(bytes: &[u8], img: &RawImage) -> Option<[f32; 3]> {
@@ -325,6 +334,63 @@ fn rgb_preview(bytes: &[u8]) -> Option<(&[u8], usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A synthetic Epson ERF of `w` x `h` RGGB samples `px` (12 bits in Epson's 16-byte blocks), without a preview.
+    fn erf(w: u32, h: u32, px: &[u16]) -> Vec<u8> {
+        use craft_tiff::{IfdBuilder, ImageData, TiffWriter, Value};
+        let mut strip = Vec::new();
+        for group in px.chunks(10) {
+            for p in group.chunks(2) {
+                let (a, b) = (p[0], p.get(1).copied().unwrap_or(0));
+                strip.extend_from_slice(&[(a >> 4) as u8, ((a & 15) << 4) as u8 | (b >> 8) as u8, b as u8]);
+            }
+            strip.push(0);
+        }
+        let mut raw = IfdBuilder::new();
+        raw.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![0]));
+        raw.set(t::IMAGE_WIDTH, Value::Long(vec![w]));
+        raw.set(t::IMAGE_LENGTH, Value::Long(vec![h]));
+        raw.set(t::BITS_PER_SAMPLE, Value::Short(vec![12]));
+        raw.set(t::COMPRESSION, Value::Short(vec![32769]));
+        raw.set(t::PHOTOMETRIC, Value::Short(vec![t::photometric::CFA]));
+        raw.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![2, 2]));
+        raw.set(t::CFA_PATTERN_EP, Value::Byte(vec![0, 1, 1, 2]));
+        raw.set_image(ImageData::Strips { rows_per_strip: h, strips: vec![strip] });
+        let mut ifd0 = IfdBuilder::new();
+        ifd0.set(t::MAKE, Value::Ascii("SEIKO EPSON CORP.".into()));
+        ifd0.set(t::MODEL, Value::Ascii("R-D1".into()));
+        ifd0.add_sub_ifd(raw);
+        TiffWriter::new(craft_tiff::ByteOrder::Big, false).write(&[ifd0]).unwrap()
+    }
+
+    /// An ERF records no white balance: the decode estimates one (here grey world, without a preview) and says so, so
+    /// the gains serve as its As Shot but name no white of the file's own; the header probe says the same.
+    #[test]
+    fn an_estimated_white_is_marked_as_estimated() {
+        let (w, h) = (40u32, 20u32);
+        // a warm flat frame: red above green above blue
+        let px: Vec<u16> = (0..w * h).map(|i| [1600, 1000, 1000, 500][((i / w % 2) * 2 + i % w % 2) as usize]).collect();
+        let bytes = erf(w, h, &px);
+        assert_eq!(crate::probe(&bytes), Some(RawFormat::Erf));
+        let full = crate::decode(&bytes).unwrap();
+        let gains = full.wb_multipliers.expect("an estimated white");
+        assert!(gains[0] < 1.0 && gains[2] > 1.0, "grey world balances the warm frame: {gains:?}");
+        assert!(full.color.wb_estimated, "the gains were estimated");
+        assert!(!crate::spectral::names_as_shot_white(&full.color, full.wb_multipliers));
+        let header = crate::probe_info(&bytes).unwrap();
+        assert_eq!((header.wb_multipliers, header.color.wb_estimated), (full.wb_multipliers, true), "the header probe too");
+        // the same gains recorded by a file name its white
+        let recorded = ColorData { wb_estimated: false, ..full.color.clone() };
+        assert!(crate::spectral::names_as_shot_white(&recorded, full.wb_multipliers));
+        // an MEF's estimate (from its RGB preview, else grey world) is marked the same way
+        let mut mef = RawImage { format: RawFormat::Mef, wb_multipliers: None, color: ColorData::default(), ..full };
+        fill_estimated_wb(&bytes, &mut mef);
+        assert!(mef.wb_multipliers.is_some() && mef.color.wb_estimated, "{:?}", mef.wb_multipliers);
+        // no estimate, nothing marked
+        let mut flat = RawImage { data: craft_raw::RawData::U16(vec![4095; px.len()]), ..mef };
+        fill_estimated_wb(&bytes, &mut flat);
+        assert_eq!((flat.wb_multipliers, flat.color.wb_estimated), (None, false), "a clipped frame gives no estimate");
+    }
 
     // Illuminant A and D65 neutral multipliers of a Fujifilm GFX 100 RAF (its 0xf00c record), green = 1.
     const A: [f32; 3] = [1.1125828, 1.0, 2.7880795];

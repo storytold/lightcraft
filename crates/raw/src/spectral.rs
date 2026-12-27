@@ -126,11 +126,15 @@ pub fn as_shot_white_through(camera: &Camera, color: &ColorData, wb_multipliers:
     Some(crate::color::as_shot_white_of(&c, wb_multipliers))
 }
 
-/// Whether a file names its as-shot white: usable white-balance multipliers, an `AsShotNeutral` or an `AsShotWhiteXY`.
+/// Whether a file names its as-shot white: usable white-balance multipliers, an `AsShotNeutral` or an `AsShotWhiteXY`,
+/// recorded by the file: a white the decode estimated from the picture ([`ColorData::wb_estimated`]) is not the file's.
 /// Without one, matrices that are not the file's own cannot tell what its white is: they would balance it to their own
 /// D65 neutral, a cast on a sensor that is not theirs.
 pub fn names_as_shot_white(color: &ColorData, wb_multipliers: Option<[f32; 3]>) -> bool {
-    color.as_shot_white_xy.is_some() || color.as_shot_neutral.is_some() || wb_multipliers.is_some_and(|m| m.iter().all(|v| *v > 0.0 && v.is_finite()))
+    !color.wb_estimated
+        && (color.as_shot_white_xy.is_some()
+            || color.as_shot_neutral.is_some()
+            || wb_multipliers.is_some_and(|m| m.iter().all(|v| *v > 0.0 && v.is_finite())))
 }
 
 /// Every camera in the tables: the spectral one, then the chart-measured one.

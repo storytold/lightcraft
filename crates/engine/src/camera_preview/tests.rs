@@ -1237,6 +1237,40 @@ fn a_low_key_black_and_white_jpeg_with_lit_grey_takes_the_typical_camera() {
     assert!(!t.matrix_is_fallback, "a typical camera's colour");
 }
 
+/// Issue #2307: Epson ERFs (and Mamiya MEFs) record no white balance; the decode estimates one from the preview or grey
+/// world (`ColorData::wb_estimated`). Those gains serve as the photo's As Shot but are no white the file names, so a
+/// matrixless ERF with a lit grey camera JPEG keeps the neutral fallback, its As Shot and its grey JPEG's tone, and
+/// so does its DNG; the same file with recorded gains takes the typical camera.
+#[test]
+fn an_estimated_white_keeps_the_fallback_and_a_recorded_one_takes_the_typical_camera() {
+    let srgb = |v: f32| if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+    let grey = |level: f32| [(srgb(1.0 - (-3.0 * level).exp()) * 255.0).round() as u8; 3];
+    let format = RawFormat::Erf;
+    let (recorded, bytes) = jpeg_raw(format, Some([2.0, 1.0, 1.5]), grey);
+    let estimated = RawImage { color: lightcraft_raw::ColorData { wb_estimated: true, ..recorded.color.clone() }, ..recorded.clone() };
+
+    let before = as_shot_white_xy(&estimated);
+    let mut opened = estimated.clone();
+    let (xy, t, look, _) = starting_colour_for_photo(&mut opened, &bytes, None, None, false);
+    assert!(t.matrix_is_fallback, "{format:?}: an estimated white keeps the neutral fallback");
+    assert_eq!(opened.color, estimated.color, "{format:?}: no typical camera's matrices");
+    assert_eq!(xy, before, "{format:?}: As Shot as before");
+    assert!(look.is_some(), "{format:?}: the grey JPEG still gives its tone");
+
+    let (_, t, _, _) = starting_colour_for_photo(&mut recorded.clone(), &bytes, None, None, false);
+    assert!(!t.matrix_is_fallback, "{format:?}: a recorded white takes a typical camera's colour");
+
+    // its DNG: the neutral fallback's colour tags, which still say that their white was estimated
+    let [dng, neutral] = [false, true].map(|neutral| {
+        let mut raw = estimated.clone();
+        with_starting_colour_for(&mut raw, &bytes, neutral);
+        raw.color
+    });
+    assert!(lightcraft_raw::color::has_matrix(&dng), "{format:?}: the DNG gets colour tags");
+    assert_eq!(dng, neutral, "{format:?}: the DNG of an estimated white has the neutral fallback's colour");
+    assert!(dng.wb_estimated && !lightcraft_raw::spectral::names_as_shot_white(&dng, estimated.wb_multipliers), "{format:?}");
+}
+
 /// An infrared photo's DNG (import Copy as DNG) keeps the neutral fallback's colour tags; another photo's DNG takes a
 /// typical camera's.
 #[test]

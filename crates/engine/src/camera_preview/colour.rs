@@ -224,7 +224,7 @@ pub(super) fn starting_colour_at<G: Into<Grey>>(
         let look = CameraLook { matrix: Mat3::IDENTITY, ..look };
         return (xy, t, Some(smoothed_look(look)));
     }
-    let measured = raw.metadata.model.as_deref().and_then(|model| lightcraft_raw::spectral::find(raw.metadata.make.as_deref(), model));
+    let measured = measured_camera(raw);
     // A black-and-white JPEG teaches no colour (issue #2307): a model without measured matrices takes a typical
     // camera's, about as saturated as its photos shot in colour, where the neutral fallback showed about half the chroma.
     // Only when the file names its white: otherwise the typical camera's own D65 neutral would balance it, a cast on
@@ -234,11 +234,7 @@ pub(super) fn starting_colour_at<G: Into<Grey>>(
     // does not. Samples that already carry the camera's white balance (three channels with unit multipliers: Sony's M
     // and S size ARWs, Canon's sRAW and mRAW, Nikon's small NEFs) have no white of their own to read through the typical
     // camera's matrices: they keep the fallback, and their As Shot with it.
-    let typical = black_and_white
-        && !nearly_black
-        && !infrared
-        && !lightcraft_raw::samples_carry_white_balance(raw)
-        && lightcraft_raw::spectral::names_as_shot_white(&raw.color, raw.wb_multipliers);
+    let typical = black_and_white && !nearly_black && !infrared && typical_camera_reads_white(raw);
     let camera = measured.or_else(|| if typical { lightcraft_raw::spectral::typical() } else { None });
     let (xy, t) = match camera {
         Some(camera) => {
@@ -395,6 +391,24 @@ fn smoothed_look(mut look: CameraLook) -> CameraLook {
     look
 }
 
+/// The spectral table's matrices for `raw`'s model, when it has some: they come before any other colour.
+fn measured_camera(raw: &RawImage) -> Option<&'static lightcraft_raw::spectral::Camera> {
+    raw.metadata.model.as_deref().and_then(|model| lightcraft_raw::spectral::find(raw.metadata.make.as_deref(), model))
+}
+
+/// The file's part of the rule for a typical camera ([`starting_colour_at`]): the file names its white and its samples
+/// don't carry it already. The camera JPEG decides the rest.
+fn typical_camera_reads_white(raw: &RawImage) -> bool {
+    !lightcraft_raw::samples_carry_white_balance(raw) && lightcraft_raw::spectral::names_as_shot_white(&raw.color, raw.wb_multipliers)
+}
+
+/// Whether [`starting_colour_tags_for`] of `raw` may differ with `neutral`: everything the file decides lets a typical
+/// camera stand in (no colour matrices, none measured for the model, a white of its own). Only its camera JPEG can
+/// then still rule one out; for any other file both give the same tags.
+pub(crate) fn neutral_may_change_dng_colour(raw: &RawImage) -> bool {
+    !lightcraft_raw::color::has_matrix(&raw.color) && measured_camera(raw).is_none() && typical_camera_reads_white(raw)
+}
+
 /// The colour a raw starts from ([`starting_colour`]) as DNG colour tags, for a DNG of the raw's camera RGB (Photo
 /// Merge, issue #965): without them a merge of CR2s, whose colour comes from a look fitted to their JPEG, rendered
 /// green and dark. `None` when the file has colour matrices of its own (a DNG keeps them).
@@ -518,6 +532,8 @@ pub(crate) fn dng_colour(tags: &ColorData, declared: &crate::files::DngWhite, t:
         baseline_sharpness: tags.baseline_sharpness,
         kelvin_presets: None,
         balanced_with: None,
+        // the as-shot neutral above is the source's white: estimated if the source's was
+        wb_estimated: tags.wb_estimated,
         profile: ProfileLook {
             hue_sat_map: [look.and_then(|l| l.hue_sat.clone()), None],
             tone_curve: look.and_then(|l| dng_tone_curve(&l.tone)),

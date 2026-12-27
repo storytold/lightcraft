@@ -192,7 +192,8 @@ fn restore_verifies_both_sony_dng_generations_and_rejects_changed_colour() {
         let old = write_dng(&legacy, &Default::default()).unwrap();
         let current = write_dng(&current, &Default::default()).unwrap();
         assert_eq!(decode(&current).unwrap().color.analog_balance, Some(analog_balance));
-        let matches = |bytes: &[u8]| super::restores_dng(&raw, &[], bytes, &decode(bytes).unwrap());
+        // a file the typical camera never stands in for: one reference, never a second read
+        let matches = |bytes: &[u8]| super::restores_dng(raw.clone(), Vec::new(), bytes, || panic!("{model}: a second reference"));
         assert!(matches(&old), "{model}: legacy DNG");
         assert!(matches(&current), "{model}: current DNG");
 
@@ -212,25 +213,50 @@ fn restore_verifies_both_sony_dng_generations_and_rejects_changed_colour() {
 }
 
 /// A Copy as DNG from before typical camera colour (issue #2307) holds the neutral fallback's tags: its record is
-/// still repaired, a new conversion too, and a changed DNG still is not.
+/// still repaired, a new conversion too, and a changed DNG still is not. The reference is made from the source the
+/// check was given, and a second, neutral one (a second read of the input) only after a mismatch and only for a source
+/// whose colour can differ: never for a match, nor for a file the typical camera never stands in for.
 #[test]
 fn restore_verifies_a_dng_converted_before_typical_camera_colour() {
-    use crate::camera_preview::{with_starting_colour, with_starting_colour_for};
-    use lightcraft_raw::{decode, write_dng};
+    use crate::camera_preview::{neutral_may_change_dng_colour, with_starting_colour, with_starting_colour_for};
+    use lightcraft_raw::{RawImage, decode, write_dng};
+    use std::cell::Cell;
+
+    let conversions = |raw: &RawImage, bytes: &[u8]| {
+        let mut legacy = raw.clone();
+        with_starting_colour_for(&mut legacy, bytes, true);
+        let mut current = raw.clone();
+        with_starting_colour(&mut current, bytes);
+        let mut changed = decode(&write_dng(&legacy, &Default::default()).unwrap()).unwrap();
+        changed.color.baseline_exposure += 1.0;
+        [&legacy, &current, &changed].map(|r| write_dng(r, &Default::default()).unwrap())
+    };
+    // (whether it restores, how many times the input was read again)
+    let check = |raw: &RawImage, bytes: &[u8], dng: &[u8]| {
+        let reads = Cell::new(0);
+        let restores = super::restores_dng(raw.clone(), bytes.to_vec(), dng, || {
+            reads.set(reads.get() + 1);
+            Some((raw.clone(), bytes.to_vec()))
+        });
+        (restores, reads.get())
+    };
 
     let (raw, bytes) = crate::camera_preview::tests::grey_jpeg_raw();
-    let mut legacy = raw.clone();
-    with_starting_colour_for(&mut legacy, &bytes, true);
-    let mut current = raw.clone();
-    with_starting_colour(&mut current, &bytes);
-    assert_ne!(legacy.color, current.color, "the conversions differ in colour");
-    let [old, new] = [&legacy, &current].map(|r| write_dng(r, &Default::default()).unwrap());
-    let restores = |dng: &[u8]| super::restores_dng(&raw, &bytes, dng, &decode(dng).unwrap());
-    assert!(restores(&old), "legacy DNG");
-    assert!(restores(&new), "current DNG");
-    let mut changed = decode(&old).unwrap();
-    changed.color.baseline_exposure += 1.0;
-    assert!(!restores(&write_dng(&changed, &Default::default()).unwrap()), "changed colour");
+    assert!(neutral_may_change_dng_colour(&raw));
+    let [old, new, changed] = conversions(&raw, &bytes);
+    assert_ne!(decode(&old).unwrap().color, decode(&new).unwrap().color, "the conversions differ in colour");
+    assert_eq!(check(&raw, &bytes, &new), (true, 0), "current DNG: one reference");
+    assert_eq!(check(&raw, &bytes, &old), (true, 1), "legacy DNG: a second, neutral reference");
+    assert_eq!(check(&raw, &bytes, &changed), (false, 1), "changed colour");
+    assert_eq!(check(&raw, &bytes, &[]), (false, 0), "no DNG: nothing to compare a second reference with");
+
+    // a file whose colour this change can't affect (it names no white of its own): one reference, also on a mismatch
+    let unaffected = RawImage { wb_multipliers: None, ..raw.clone() };
+    assert!(!neutral_may_change_dng_colour(&unaffected));
+    let [old, new, changed] = conversions(&unaffected, &bytes);
+    assert_eq!(old, new, "one colour for both conversions");
+    assert_eq!(check(&unaffected, &bytes, &new), (true, 0));
+    assert_eq!(check(&unaffected, &bytes, &changed), (false, 0), "changed colour, without a second reference");
 }
 
 #[test]
