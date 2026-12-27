@@ -99,7 +99,7 @@ predicted from the grey-step curves under the hue-preserving rule in step 3. The
 ## Limits
 
 - The regions are fitted with Lightroom's default splits. Moved splits use the earlier analytic model.
-- The point curves' shape between the points is LightCraft's monotone spline from V18 to V31. From V35 it is a natural
+- The point curves' shape between the points is LightCraft's monotone spline from V18 to V37. From V41 it is a natural
   cubic spline, chosen by comparing candidates with two screenshots of Lightroom Classic's curve graph
   (`crates/color/src/spline.rs`), not from these renders. What is measured here for them is how
   they apply: hue preserving, then the red, green and blue curves per channel.

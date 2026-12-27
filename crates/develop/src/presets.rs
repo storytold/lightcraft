@@ -829,7 +829,7 @@ mod tests {
         current.process = Process::V31.version();
         let old = p.apply_on(&current, &original, 0.4);
         let at = |process: Process| eval_under(process, &original.curve.master, 0.25) * 0.6 + eval_under(process, &pts(&curve), 0.25) * 0.4;
-        assert!((at(Process::V31) - at(Process::V35)).abs() > 1e-3, "the two processes must differ here");
+        assert!((at(Process::V31) - at(Process::V41)).abs() > 1e-3, "the two processes must differ here");
         assert!((eval_under(Process::V31, &old.curve.master, 0.25) - at(Process::V31)).abs() < 1e-9);
     }
 

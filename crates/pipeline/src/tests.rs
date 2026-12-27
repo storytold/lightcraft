@@ -749,10 +749,10 @@ fn level_ramp(s: &DevelopSettings) -> Vec<u8> {
     render(&src, &SourceInfo::default(), s, &RenderRequest::fit(256, 1)).image.data.iter().map(|p| p[1]).collect()
 }
 
-/// V35 draws the point curve as a natural cubic spline; the processes before it, which released photos are on, keep
+/// V41 draws the point curve as a natural cubic spline; the processes before it, which released photos are on, keep
 /// the monotone one. Both where the curves run on the output (up to V17) and in the curve stage (from V18).
 #[test]
-fn the_point_curve_is_a_natural_cubic_spline_from_v35_and_monotone_before() {
+fn the_point_curve_is_a_natural_cubic_spline_from_v41_and_monotone_before() {
     use lightcraft_color::spline::{MonotoneCurve, PointCurve};
     use lightcraft_develop::ProcessVersion;
     use lightcraft_geom::Point;
@@ -764,16 +764,16 @@ fn the_point_curve_is_a_natural_cubic_spline_from_v35_and_monotone_before() {
     let mut s = DevelopSettings::default();
     s.curve.master = pts.iter().map(|&(x, y)| Point::new(x, y)).collect();
     let (monotone, natural) = (MonotoneCurve::new(&pts), PointCurve::new(&pts));
-    for process in [Process::V1, Process::V17, Process::V18, Process::V24, Process::V28, Process::V31, Process::V35] {
+    for process in [Process::V1, Process::V17, Process::V18, Process::V24, Process::V28, Process::V31, Process::V37, Process::V41] {
         s.process = process.version();
         let out = level_ramp(&s);
         for (k, &v) in out.iter().enumerate() {
             let x = k as f64 / 255.0;
-            let y = if process >= Process::V35 { natural.eval(x) } else { monotone.eval(x) };
+            let y = if process >= Process::V41 { natural.eval(x) } else { monotone.eval(x) };
             let want = (y * 255.0).round() as i32;
             assert!((v as i32 - want).abs() <= 1, "{process:?}, level {k}: {v} instead of {want}");
         }
-        if process == Process::V35 {
+        if process == Process::V41 {
             assert!(out[100..=122].iter().all(|&v| v == 255), "cut off at white: {:?}", &out[95..130]);
             assert!(out[168..=205].iter().all(|&v| v == 0), "cut off at black: {:?}", &out[160..215]);
         }

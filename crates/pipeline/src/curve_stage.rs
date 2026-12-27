@@ -351,11 +351,11 @@ mod tests {
     #[test]
     fn a_channel_curve_moves_its_prophoto_channel_only() {
         let pts = [(0.0, 0.0), (64.0, 128.0), (128.0, 240.0), (160.0, 32.0), (255.0, 255.0)].map(|(x, y)| (x / 255.0, y / 255.0));
-        let spline = Process::V35.point_curve(&pts);
+        let spline = Process::V41.point_curve(&pts);
         let (to, from) = matrices();
         for channel in 0..3 {
             let curve: Vec<Point> = pts.iter().map(|&(x, y)| Point::new(x, y)).collect();
-            let mut s = DevelopSettings { process: Process::V35.version(), ..Default::default() };
+            let mut s = DevelopSettings { process: Process::V41.version(), ..Default::default() };
             match channel {
                 0 => s.curve.red = curve,
                 1 => s.curve.green = curve,

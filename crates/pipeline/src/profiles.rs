@@ -169,6 +169,11 @@ impl Look {
         h.finish()
     }
 
+    /// The unclamped offset this look adds to control `id` at strength `k`.
+    fn delta(&self, id: &str, k: f64) -> f64 {
+        self.deltas.iter().find(|(cid, _)| *cid == id).map_or(0.0, |(_, d)| d * k)
+    }
+
     /// `s` with this look applied at `k` (the Amount as a fraction, 0–2). Returns whether it put anything in them: a
     /// slider, black and white, a vignette style, or a point curve where the photo had none of its own.
     fn apply(&self, s: &mut DevelopSettings, k: f64) -> bool {
@@ -278,6 +283,23 @@ pub fn resolve<'a>(s: &'a DevelopSettings, info: &crate::SourceInfo) -> (Cow<'a,
     // (what the look put in, recorded where it is applied: see `Look::applied_to`)
     let applied = look.apply(&mut out, k);
     (Cow::Owned(out), applied)
+}
+
+/// The unclamped offsets that `s`'s imported profile from `info` adds to zero-default controls
+/// `ids` at `s.profile.amount`, in the same order. Built-in creative looks are intentionally left
+/// intact so Auto Tone and Auto B&W do not cancel a chosen creative look (e.g. Red Filter).
+pub(crate) fn slider_deltas<const N: usize>(s: &DevelopSettings, info: &crate::SourceInfo, ids: [&str; N]) -> [f64; N] {
+    let Some(p) = info.profiles.get(s.profile.id.as_str()) else {
+        return [0.0; N];
+    };
+    let k = p.look_strength(s.profile.amount);
+    let Some(look) = p.look.as_ref().filter(|_| k > 0.0) else {
+        return [0.0; N];
+    };
+    ids.map(|cid| {
+        let d = look.delta(cid, k);
+        if d.is_finite() { d } else { 0.0 }
+    })
 }
 
 #[cfg(test)]
@@ -401,7 +423,7 @@ mod tests {
     fn a_looks_curve_with_moved_ends_follows_the_processs_spline() {
         let c = [Point::new(0.2, 0.1), Point::new(0.3, 0.8), Point::new(0.8, 0.9)];
         let own: Vec<(f64, f64)> = c.iter().map(|p| (p.x, p.y)).collect();
-        for process in [Process::V31, Process::V35] {
+        for process in [Process::V31, Process::V37, Process::V41] {
             let full = process.point_curve(&own);
             for k in [0.5, 0.999] {
                 let pts: Vec<(f64, f64)> = scaled(&c, k, process).iter().map(|p| (p.x, p.y)).collect();

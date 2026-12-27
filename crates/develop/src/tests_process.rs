@@ -116,10 +116,15 @@ fn unknown_process_numbers_load_and_render_with_the_newest_known() {
         let v = DevelopSettings::from_json(&json!({"process": claimed})).unwrap().process;
         assert_eq!((v.process(), v.is_known(), v.is_outdated()), (Process::V19, false, true), "{claimed}");
     }
-    // 32, 33 and 34 name no process (claimed by open pull requests): they render as V31
-    for claimed in [32, 33, 34] {
+    // 32 to 36 name no process: they render as V31, and Update applies
+    for claimed in [32, 33, 34, 35, 36] {
         let v = DevelopSettings::from_json(&json!({"process": claimed})).unwrap().process;
         assert_eq!((v.process(), v.is_known(), v.is_outdated()), (Process::V31, false, true), "{claimed}");
+    }
+    // 38, 39 and 40 name no process (claimed by open work): they render as V37, and Update applies
+    for claimed in [38, 39, 40] {
+        let v = DevelopSettings::from_json(&json!({"process": claimed})).unwrap().process;
+        assert_eq!((v.process(), v.is_known(), v.is_outdated()), (Process::V37, false, true), "{claimed}");
     }
 }
 
