@@ -40,6 +40,24 @@ struct Write {
     key: Hash128,
     img: Arc<Rgba8>,
     cost: usize,
+    /// Its place among the deferred writes ([`PreviewCache::removed`]).
+    seq: u64,
+}
+
+/// The keys [`PreviewCache::remove_at`] dropped while writes were waiting, each with the place of the next write at
+/// that moment: an earlier write of the key must not bring the image back.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct Removed {
+    next: u64,
+    keys: std::collections::HashMap<Hash128, u64>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Removed {
+    fn covers(&self, job: &Write) -> bool {
+        self.keys.get(&job.key).is_some_and(|&before| job.seq < before)
+    }
 }
 
 /// Rendered-thumbnail cache: memory LRU over an optional disk cache.
@@ -52,6 +70,8 @@ pub struct PreviewCache {
     #[cfg(not(target_arch = "wasm32"))]
     writer: Mutex<Option<std::sync::mpsc::Sender<Write>>>,
     queued: Arc<AtomicUsize>,
+    #[cfg(not(target_arch = "wasm32"))]
+    removed: Mutex<Removed>,
 }
 
 impl PreviewCache {
@@ -68,6 +88,8 @@ impl PreviewCache {
             #[cfg(not(target_arch = "wasm32"))]
             writer: Mutex::new(None),
             queued: Arc::new(AtomicUsize::new(0)),
+            #[cfg(not(target_arch = "wasm32"))]
+            removed: Mutex::default(),
         }
     }
 
@@ -184,7 +206,8 @@ impl PreviewCache {
         written
     }
 
-    /// Drop the image kept under `key`, in memory and on disk: a job of `generation` found that it is another file's.
+    /// Drop the image kept under `key`, in memory and on disk, and any write of it still waiting: a job of `generation`
+    /// found that it is another file's.
     pub fn remove_at(&self, generation: u64, key: Hash128) {
         let current = self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if *current != Some(generation) {
@@ -192,6 +215,17 @@ impl PreviewCache {
         }
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         if let Some(d) = &self.disk {
+            // (before the file goes: a write in progress looks here again once it is done)
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let mut removed = self.removed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if self.queued_bytes() == 0 {
+                    removed.keys.clear();
+                } else {
+                    let next = removed.next;
+                    removed.keys.insert(key, next);
+                }
+            }
             d.remove(key);
         }
     }
@@ -227,8 +261,14 @@ impl PreviewCache {
                 *writer = self.start_writer();
             }
             let Some(tx) = writer.as_ref() else { return };
-            self.queued.fetch_add(c, Ordering::Relaxed);
-            if tx.send(Write { generation, key, img, cost: c }).is_err() {
+            let seq = {
+                // (counted as waiting while the lock is held, so a removal sees either both or neither)
+                let mut removed = self.removed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.queued.fetch_add(c, Ordering::Relaxed);
+                removed.next += 1;
+                removed.next - 1
+            };
+            if tx.send(Write { generation, key, img, cost: c, seq }).is_err() {
                 self.queued.fetch_sub(c, Ordering::Relaxed);
                 *writer = None;
             }
@@ -249,7 +289,14 @@ impl PreviewCache {
                     if *current == Some(job.generation)
                         && let Some(d) = &me.disk
                     {
-                        d.put(job.key, &job.img);
+                        let gone = || me.removed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).covers(&job);
+                        if !gone() {
+                            d.put(job.key, &job.img);
+                            // (removed while it was written)
+                            if gone() {
+                                d.remove(job.key);
+                            }
+                        }
                     }
                 }
                 queued.fetch_sub(job.cost, Ordering::Relaxed);

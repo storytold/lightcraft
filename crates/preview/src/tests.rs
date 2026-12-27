@@ -43,6 +43,43 @@ fn a_removed_image_is_gone_from_memory_and_disk() {
     cache.clear();
 }
 
+/// A write still waiting for the disk, or in progress, doesn't bring a removed image back.
+#[test]
+fn a_waiting_write_does_not_bring_a_removed_image_back() {
+    for behind_another in [true, false] {
+        let dir = std::env::temp_dir().join(format!("lc-thumbnail-removed-write-{}-{}", std::process::id(), next_tick()));
+        let cache = Arc::new(PreviewCache::with_disk(1 << 20, &dir, 1 << 20));
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        // the writer thread stops at its first write until `hold` is dropped
+        cache.disk().unwrap().set_gate(Arc::new(move || {
+            if std::thread::current().name() == Some("lc-preview-write") {
+                let _ = held.lock().unwrap().recv();
+            }
+            true
+        }));
+        let (removed, other) = (hash_bytes(b"removed"), hash_bytes(b"other"));
+        if behind_another {
+            cache.put_deferred(other, Arc::new(gradient(8, 8, 0)));
+        }
+        cache.put_deferred(removed, Arc::new(gradient(8, 8, 0)));
+        cache.remove_at(cache.generation(), removed);
+        cache.put_deferred(other, Arc::new(gradient(8, 8, 0)));
+        drop(hold);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while cache.queued_bytes() > 0 && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let disk = cache.disk().unwrap();
+        assert!(disk.get(removed).is_none() && disk.get(other).is_some(), "behind another: {behind_another}");
+        assert!(cache.get(removed).is_none());
+        // a view rendered after that is kept
+        cache.put(removed, Arc::new(gradient(8, 8, 0)));
+        assert!(disk.get(removed).is_some());
+        cache.clear();
+    }
+}
+
 #[test]
 fn retired_cache_keeps_its_files_but_refuses_every_read_and_write() {
     let dir = temp_dir("retire");
