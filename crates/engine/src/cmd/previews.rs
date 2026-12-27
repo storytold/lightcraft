@@ -2236,8 +2236,10 @@ fn smart_location(s: &mut Session, p: &Value) -> Result<Value> {
     let gate = whites.try_publication()?;
     // The folder in use by another name that the system recognises (a link, letter case, `..`):
     // nothing to move, only the name is saved. Other names (a share under another host name) go
-    // through migrate, which never removes a preview that is its own destination (issue #6896).
-    if lightcraft_catalog::safe_file::same_file(&new_dir, &current) {
+    // through migrate, which never removes a preview that is its own destination (issue #6896). Only
+    // an identity that is known to be the same counts: a folder whose identity can't be read, or
+    // that only a lower-case path comparison would equate, goes through migrate too.
+    if lightcraft_catalog::safe_file::same_file_identity(&new_dir, &current) == Some(true) {
         crate::smart::check_writable(&new_dir).map_err(|e| bad(C, e))?;
         retire_smart_folder(s, &gate);
         s.smart_previews_dir = custom;

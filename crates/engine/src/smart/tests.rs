@@ -17,6 +17,21 @@ fn temp(tag: &str) -> PathBuf {
     d
 }
 
+/// A Unix socket at `at`. It is bound in a short folder and renamed into place (a rename keeps it a
+/// socket), as a bound path is limited to about 100 bytes (104 on macOS), which the test folders under
+/// a per-user temp folder exceed.
+#[cfg(unix)]
+fn bind_socket(at: &Path) -> std::os::unix::net::UnixListener {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let short = Path::new("/tmp").join(format!("lc-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    std::fs::create_dir_all(&short).unwrap();
+    let bound = short.join("s");
+    let listener = std::os::unix::net::UnixListener::bind(&bound).unwrap();
+    std::fs::rename(&bound, at).unwrap();
+    let _ = std::fs::remove_dir(&short);
+    listener
+}
+
 #[test]
 fn writable_check_does_not_create_missing_parents() {
     let base = temp("writable");
@@ -187,7 +202,7 @@ fn an_unreadable_destination_is_reported_not_taken_for_the_same_file() {
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
     // a socket can't be opened even by a privileged user, who reads the locked file anyway
     let socket = b.join(flat('2'));
-    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let _listener = bind_socket(&socket);
     // a link that loops can't even be checked: no proof that nothing is there
     std::os::unix::fs::symlink(flat('3'), b.join(flat('3'))).unwrap();
     let mut names = vec![flat('2'), flat('3')];
@@ -1178,7 +1193,7 @@ fn a_failed_put_back_is_reported_with_the_earlier_error() {
     std::fs::create_dir_all(b.join("a1")).unwrap();
     let src = a.join("a1").join(name);
     std::fs::write(&src, ours(b"preview")).unwrap();
-    let _listener = std::os::unix::net::UnixListener::bind(b.join("a1").join(name)).unwrap();
+    let _listener = bind_socket(&b.join("a1").join(name));
     let open_err = crate::read_file::open_regular(b.join("a1").join(name)).unwrap_err().to_string();
     BEFORE_RESTORE.with(|hook| hook.set(Some(|name: &Path| std::fs::write(name, b"newer").unwrap())));
     let (done, failed) = migrate(&a, &b, Existing::Discard);
@@ -1238,7 +1253,7 @@ fn move_never_replaces_a_destination_it_cannot_open() {
     }
     let at = |name: &str| b.join(&name[..2]).join(name);
     let mut names = vec![flat('2')];
-    let _listener = std::os::unix::net::UnixListener::bind(at(&flat('2'))).unwrap();
+    let _listener = bind_socket(&at(&flat('2')));
     if std::process::Command::new("mkfifo").arg(at(&flat('4'))).status().is_ok_and(|s| s.success()) {
         names.push(flat('4'));
     }
