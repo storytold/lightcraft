@@ -497,7 +497,14 @@ fn right_in_the_same_batch_as_tab_goes_by_the_focus_it_was_pressed_on() {
     };
     // Tab goes from the last slider of the Color section to the Color Mixer's button
     let last_slider = "slider:color.saturation";
-    for (keys, passes) in [([egui::Key::Tab, egui::Key::ArrowRight], false), ([egui::Key::ArrowRight, egui::Key::Tab], true)] {
+    // A key press before the Tab (F20, which nothing uses) makes the framework hold the Tab for the next pass, which
+    // then moves the focus
+    for (keys, passes) in [
+        (vec![egui::Key::Tab, egui::Key::ArrowRight], false),
+        (vec![egui::Key::ArrowRight, egui::Key::Tab], true),
+        (vec![egui::Key::F20, egui::Key::Tab, egui::Key::ArrowRight], false),
+        (vec![egui::Key::F20, egui::Key::ArrowRight, egui::Key::Tab], true),
+    ] {
         let r = h.request("ui.clickWidget", json!({"id": "slider:light.exposure"}), T);
         assert_eq!(r["ok"], true, "{r}");
         for _ in 0..300 {
@@ -512,12 +519,10 @@ fn right_in_the_same_batch_as_tab_goes_by_the_focus_it_was_pressed_on() {
         assert_eq!(r["ok"], true, "{r}");
         h.settle(SETTLE);
         let photo = h.app.session.active();
-        for key in keys {
+        for &key in &keys {
             h.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
         }
-        h.step();
-        h.step();
-        h.step();
+        h.settle(SETTLE);
         assert!(!on(&h, last_slider), "{keys:?}: Tab moved the focus on");
         assert_eq!(h.app.session.active() != photo, passes, "{keys:?}: the photo changes only if Right was pressed on the slider");
     }

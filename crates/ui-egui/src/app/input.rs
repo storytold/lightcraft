@@ -140,7 +140,7 @@ impl LightcraftApp {
         if raw.viewports.get(&raw.viewport_id).and_then(egui::ViewportInfo::visible) != Some(false)
             && let Some(end) = [
                 crate::shortcuts::folder_branch_batch_end(self, ctx, raw.events.iter()),
-                // a Left/Right press after a Tab press waits for the focus the Tab moves to (#7023)
+                // a Left/Right press and a Tab press are not in one pass: the Tab moves the focus the press goes by (#7023)
                 crate::shortcuts::tab_batch_end(raw.events.iter()),
             ]
             .into_iter()
