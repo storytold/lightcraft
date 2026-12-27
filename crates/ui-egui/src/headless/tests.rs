@@ -1144,11 +1144,26 @@ fn person_more_confirms_all_above_with_one_undo_step() {
     let page = crate::panels::person::PersonPage {
         name: "Jane Doe".into(),
         total: 1,
-        confirmed: vec![crate::panels::person::Face { photo: ids[0].0, index: 0, rect: region(None).rect, score: 0.0, like_rejected: false }].into(),
+        confirmed: vec![crate::panels::person::Face {
+            photo: ids[0].0,
+            index: 0,
+            region: region(None).rect,
+            rect: region(None).rect,
+            score: 0.0,
+            like_rejected: false,
+        }]
+        .into(),
         more: ids[1..6]
             .iter()
             .zip([0.95, 0.80, 0.80, 0.80, 0.60])
-            .map(|(id, score)| crate::panels::person::Face { photo: id.0, index: 0, rect: region(None).rect, score, like_rejected: false })
+            .map(|(id, score)| crate::panels::person::Face {
+                photo: id.0,
+                index: 0,
+                region: region(None).rect,
+                rect: region(None).rect,
+                score,
+                like_rejected: false,
+            })
             // a face said not to be her is never in More (the engine leaves it out)
             .filter(|f| f.photo != ids[4].0)
             .collect(),
@@ -6848,6 +6863,64 @@ fn desktop_host_asks_the_os_fallback_for_bengali() {
     assert!(asked.asked("Beng"), "desktop host asked the OS fallback for a Bengali face");
 }
 
+/// The × is pressed on one face, and before the button is let go an earlier box of the photo is removed, so another face has
+/// its index and its place: that face is not rejected.
+#[test]
+fn person_more_cross_pressed_on_one_face_does_not_reject_the_face_that_takes_its_index() {
+    use lightcraft_catalog::Op;
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let ids: Vec<_> = h.app.session.catalog.photos().map(|p| p.id).take(2).collect();
+    let region = |x: f64, name: Option<&str>| lightcraft_meta::Region {
+        rect: lightcraft_geom::Rect { x0: x, y0: 0.2, x1: x + 0.2, y1: 0.6 },
+        kind: lightcraft_meta::RegionKind::Face,
+        name: name.map(str::to_string),
+        description: None,
+        rejected: Vec::new(),
+    };
+    for (id, regions) in [(ids[0], vec![region(0.1, Some("Jane Doe"))]), (ids[1], vec![region(0.1, None), region(0.4, None)])] {
+        let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+        meta.regions = regions;
+        h.app.session.commit("setup", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    }
+    h.request("engine.execute", json!({"command": "view.person", "params": {"name": "Jane Doe"}}), t);
+    h.settle(SETTLE);
+    // the page offers the face at index 0 of the second photo, whichever that is
+    let set_page = |h: &mut Headless| {
+        let r = h.app.session.catalog.photo(ids[1]).unwrap().meta.regions[0].rect;
+        let rect = json!({"x0": r.x0, "y0": r.y0, "x1": r.x1, "y1": r.y1});
+        let page = crate::panels::person::parse(&json!({
+            "name": "Jane Doe", "total": 1, "ready": true, "complete": true,
+            "more": [{"photo": ids[1].0, "index": 0, "rect": rect, "score": 0.9}],
+        }));
+        h.app.caches.person_page =
+            Some(("Jane Doe".into(), h.app.session.catalog.revision, h.app.session.face_index_generation(), 0.0, Arc::new(page)));
+    };
+    set_page(&mut h);
+    h.step();
+    let id = format!("more-face-x:{}:0", ids[1].0);
+    let pos = h.app.widgets.iter().find(|(w, _)| w == &id).unwrap().1.center();
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    let rejected = |h: &Headless| h.app.session.catalog.photo(ids[1]).unwrap().meta.regions[0].rejected.clone();
+    h.events.push(egui::Event::PointerMoved(pos));
+    h.step();
+    h.events.push(button(true));
+    h.step();
+    h.app.run("photo.removeRegion", json!({"id": ids[1].0, "index": 0})).unwrap();
+    set_page(&mut h);
+    h.events.push(button(false));
+    h.step();
+    assert!(rejected(&h).is_empty(), "the other face was not pressed");
+    // pressed and let go on the same face, it is rejected
+    set_page(&mut h);
+    h.step();
+    for pressed in [true, false] {
+        h.events.push(button(pressed));
+        h.step();
+    }
+    assert_eq!(rejected(&h), ["Jane Doe"]);
+}
+
 /// A face like a rejected one is shown after a face with a lower score. ↑ and A stop at the tile they are used on in that
 /// order, and its tooltip counts the same faces: from the lower-scoring tile the one after it is left alone, and from the
 /// last tile both are named.
@@ -6940,8 +7013,23 @@ fn person_more_cross_rejects_the_face_and_bring_back_offers_it_again() {
     let page = crate::panels::person::PersonPage {
         name: "Jane Doe".into(),
         total: 1,
-        confirmed: vec![crate::panels::person::Face { photo: ids[0].0, index: 0, rect: region(None).rect, score: 0.0, like_rejected: false }].into(),
-        more: vec![crate::panels::person::Face { photo: ids[1].0, index: 0, rect: region(None).rect, score: 0.9, like_rejected: false }],
+        confirmed: vec![crate::panels::person::Face {
+            photo: ids[0].0,
+            index: 0,
+            region: region(None).rect,
+            rect: region(None).rect,
+            score: 0.0,
+            like_rejected: false,
+        }]
+        .into(),
+        more: vec![crate::panels::person::Face {
+            photo: ids[1].0,
+            index: 0,
+            region: region(None).rect,
+            rect: region(None).rect,
+            score: 0.9,
+            like_rejected: false,
+        }],
         ready: true,
         ..Default::default()
     };

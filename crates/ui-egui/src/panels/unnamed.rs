@@ -22,6 +22,8 @@ use crate::theme::Tokens;
 pub struct UnnamedFace {
     pub photo: u64,
     pub index: usize,
+    /// The face's box in the catalog, which tells it from another face that takes its index.
+    pub rect: lightcraft_geom::Rect,
     pub view: lightcraft_geom::Rect,
     pub suggestion: Option<String>,
 }
@@ -43,10 +45,12 @@ fn rect_of(v: &Value) -> Option<lightcraft_geom::Rect> {
 }
 
 fn face_of(v: &Value) -> Option<UnnamedFace> {
+    let rect = rect_of(&v["rect"])?;
     Some(UnnamedFace {
         photo: v["photo"].as_u64()?,
         index: usize::try_from(v["index"].as_u64()?).ok()?,
-        view: rect_of(&v["view"]).or_else(|| rect_of(&v["rect"]))?,
+        rect,
+        view: rect_of(&v["view"]).unwrap_or(rect),
         suggestion: v["suggestion"]["name"].as_str().map(str::to_string),
     })
 }
@@ -75,9 +79,12 @@ pub fn faces(app: &mut LightcraftApp, now: f64) -> Arc<Unnamed> {
     }
     let v = app.session.execute("faces.unnamed", &json!({"scope": "view"})).unwrap_or(Value::Null);
     let list = Arc::new(parse(&v));
-    // what was selected and has since been named (or removed) is no longer selected
-    let present: std::collections::HashSet<(u64, usize)> = list.faces.iter().map(|f| (f.photo, f.index)).collect();
-    app.ui.unnamed_selected.retain(|k| present.contains(k));
+    // what was selected and has since been named (or removed) is no longer selected, also when another face of the photo
+    // now has its index
+    let boxes = |l: &Unnamed| -> std::collections::HashMap<_, _> { l.faces.iter().map(|f| ((f.photo, f.index), f.rect)).collect() };
+    let was = app.caches.unnamed.as_ref().map(|c| boxes(&c.4)).unwrap_or_default();
+    let present = boxes(&list);
+    app.ui.unnamed_selected.retain(|k| present.get(k).is_some_and(|rect| was.get(k) == Some(rect)));
     app.caches.unnamed = Some((rev, scope, indexed, now, list.clone()));
     list
 }
@@ -131,7 +138,7 @@ pub fn naming_bar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         })
     };
     // the selected faces that carry a suggestion, each with its own (what **Not …** rejects)
-    let suggestions: Vec<(u64, usize, String)> = app
+    let suggestions: Vec<Value> = app
         .caches
         .unnamed
         .as_ref()
@@ -139,7 +146,7 @@ pub fn naming_bar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             c.4.faces
                 .iter()
                 .filter(|f| app.ui.unnamed_selected.contains(&(f.photo, f.index)))
-                .filter_map(|f| Some((f.photo, f.index, f.suggestion.clone()?)))
+                .filter_map(|f| Some(json!({"photo": f.photo, "index": f.index, "name": f.suggestion.as_ref()?, "rect": f.rect})))
                 .collect()
         })
         .unwrap_or_default();
@@ -210,8 +217,7 @@ pub fn naming_bar(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
     }
     if reject {
-        let faces: Vec<Value> = suggestions.iter().map(|(photo, index, who)| json!({"photo": photo, "index": index, "name": who})).collect();
-        if let Err(error) = app.run("faces.reject", json!({"faces": faces})) {
+        if let Err(error) = app.run("faces.reject", json!({"faces": suggestions})) {
             app.toast(ui.ctx(), error);
         }
         app.ui.unnamed_selected.clear();

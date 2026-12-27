@@ -34,7 +34,7 @@ impl Panel {
                 rejected: Vec::new(),
             })
             .collect();
-        app.session.commit("unnamed port fixture", lightcraft_catalog::Op::SetMeta { id: photo, meta: Box::new(meta) }).unwrap();
+        app.session.commit("unnamed port fixture", lightcraft_catalog::Op::SetMeta { id: photo, meta: Box::new(meta.clone()) }).unwrap();
         let list = Unnamed {
             total: 3,
             ready: true,
@@ -43,6 +43,7 @@ impl Panel {
                 .map(|index| UnnamedFace {
                     photo: photo.0,
                     index,
+                    rect: meta.regions[index].rect,
                     view: lightcraft_geom::Rect { x0: 0.1, y0: 0.2, x1: 0.25, y1: 0.5 },
                     suggestion: None,
                 })
@@ -174,7 +175,8 @@ fn unnamed_port_open_settings_only_when_detection_is_off_and_list_is_empty() {
     p.click("unnamed:openSettings");
     assert_eq!(p.app.ui.dialog, Some(crate::state::Dialog::Settings { tab: "faces".into() }));
     p.app.ui.dialog = None;
-    let face = UnnamedFace { photo: 17, index: 3, view: lightcraft_geom::Rect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.4 }, suggestion: None };
+    let rect = lightcraft_geom::Rect { x0: 0.1, y0: 0.2, x1: 0.3, y1: 0.4 };
+    let face = UnnamedFace { photo: 17, index: 3, rect, view: rect, suggestion: None };
     p.list.faces.push(face);
     p.list.ordered = false;
     p.frame(vec![], Pass::Real);

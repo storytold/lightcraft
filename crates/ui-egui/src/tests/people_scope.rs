@@ -183,6 +183,24 @@ fn a_selection_out_of_the_new_scope_is_not_named() {
     assert!(h.app.ui.unnamed_selected.is_empty(), "and it is no longer selected");
 }
 
+/// A selected face is remembered by its photo and index. When an earlier box of the photo is removed, the next face takes
+/// that index: it was not selected, so it can be neither named nor rejected with the rest, which stay selected.
+#[test]
+fn a_selection_does_not_pass_to_the_face_that_takes_its_index() {
+    let mut h = demo();
+    let ids: Vec<PhotoId> = h.app.session.catalog.photos().map(|p| p.id).take(2).collect();
+    let (changed, other) = (ids[0], ids[1]);
+    set_faces(&mut h, changed, vec![face(0.05, None), face(0.35, None), face(0.65, None)]);
+    set_faces(&mut h, other, vec![face(0.3, None)]);
+    exec(&mut h, "view.people", json!({}));
+    click(&mut h, &format!("unnamed-face:{}:1", changed.0));
+    click(&mut h, &format!("unnamed-face:{}:0", other.0));
+    assert_eq!(h.app.ui.unnamed_selected.len(), 2);
+    exec(&mut h, "photo.removeRegion", json!({"id": changed.0, "index": 0}));
+    assert!(shows(&mut h, &format!("unnamed-face:{}:1", changed.0)), "another face is at the index");
+    assert_eq!(h.app.ui.unnamed_selected.iter().copied().collect::<Vec<_>>(), [(other.0, 0)]);
+}
+
 /// Review of #2640: with an "in the last N days" filter the People view moves on with the clock as the grid does. A
 /// photo that falls out of the span takes its person's card and its unnamed face with it, with no edit to the library
 /// (the cards and the unnamed list were kept by the scope alone, which said nothing of the minute).

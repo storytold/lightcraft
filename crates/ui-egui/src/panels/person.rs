@@ -25,6 +25,8 @@ const SECTION_H: f32 = 56.0;
 pub struct Face {
     pub photo: u64,
     pub index: usize,
+    /// The face's box in the catalog, which tells it from another face that takes its index.
+    pub region: lightcraft_geom::Rect,
     pub rect: lightcraft_geom::Rect,
     pub score: f32,
     /// More like a face said not to be the person than like the person: shown after the others, whatever its score.
@@ -49,11 +51,13 @@ pub struct PersonPage {
 
 fn face_of(v: &Value) -> Option<Face> {
     let rect = |r: &Value| Some(lightcraft_geom::Rect { x0: r["x0"].as_f64()?, y0: r["y0"].as_f64()?, x1: r["x1"].as_f64()?, y1: r["y1"].as_f64()? });
+    let region = rect(&v["rect"])?;
     Some(Face {
         photo: v["photo"].as_u64()?,
         index: usize::try_from(v["index"].as_u64()?).ok()?,
+        region,
         // shown by the detector's box when the scan has one: every face equally close
-        rect: rect(&v["view"]).or_else(|| rect(&v["rect"]))?,
+        rect: rect(&v["view"]).unwrap_or(region),
         score: v["score"].as_f64().unwrap_or(0.0) as f32,
         like_rejected: v["likeRejected"] == true,
     })
@@ -359,7 +363,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
             }
             Hit::ConfirmAbove => confirm_above(app, ui.ctx(), &shown_name, &more, &f),
             Hit::Reject => {
-                if let Err(error) = app.run("faces.reject", json!({"faces": [{"photo": f.photo, "index": f.index}], "name": shown_name})) {
+                let face = json!({"photo": f.photo, "index": f.index, "rect": f.region});
+                if let Err(error) = app.run("faces.reject", json!({"faces": [face], "name": shown_name})) {
                     app.toast(ui.ctx(), error);
                 }
             }
@@ -403,9 +408,11 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
     // the × is added after the tile, so it wins where they overlap
     let x_rect = Rect::from_min_size(pos2(r.right() - 24.0, r.top() + 4.0), vec2(20.0, 20.0));
     let x_resp = more.then(|| {
+        // (the box is part of its id: a press on one face and a release on another that took its index is no click)
+        let region = [f.region.x0, f.region.y0, f.region.x1, f.region.y1].map(f64::to_bits);
         super::detail::host::target(
             ui,
-            ("more-face-x", f.photo, f.index),
+            ("more-face-x", f.photo, f.index, region),
             x_rect,
             host(crate::i18n::tr("Not this person").to_string())
                 .tooltip(crate::i18n::tr_format!("Not {name}: never suggest this face for them again", name = name)),
@@ -484,10 +491,11 @@ mod named_person_actions_tests;
 mod tests {
     use super::*;
 
+    const WHOLE: lightcraft_geom::Rect = lightcraft_geom::Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 };
+
     #[test]
     fn all_above_uses_score_including_later_ties_and_only_visible_faces() {
-        let face =
-            |photo, score| Face { photo, index: 0, rect: lightcraft_geom::Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }, score, like_rejected: false };
+        let face = |photo, score| Face { photo, index: 0, region: WHOLE, rect: WHOLE, score, like_rejected: false };
         // The tie is deliberately after a lower-score tile: an index slice would miss it.
         let candidates = [face(1, 0.95), face(2, 0.80), face(3, 0.70), face(4, 0.80), face(5, 0.60)];
         let rejected = (2_u64, 0_usize);

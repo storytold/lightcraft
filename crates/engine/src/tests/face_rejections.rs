@@ -197,6 +197,31 @@ fn rejecting_the_current_name_can_clear_it_in_the_same_step() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A face is meant by its place in the photo's list, which another face takes when an earlier box is removed. With the
+/// box it is known by, the rejection does not go to that other face.
+#[test]
+fn a_rejection_with_the_faces_box_is_refused_once_another_face_is_at_its_index() {
+    let (mut s, d, a, b) = library("rej-stale");
+    let listed = s.execute("faces.unnamed", &json!({})).unwrap();
+    let rect =
+        |id: PhotoId, i: u64| listed["faces"].as_array().unwrap().iter().find(|f| f["photo"] == id.0 && f["index"] == i).unwrap()["rect"].clone();
+    let other = json!({"photo": b.0, "index": 0, "rect": rect(b, 0)});
+    // Ann's box is meant; once it is removed, Bob's is at its index
+    let meant = json!({"photo": a.0, "index": 0, "rect": {"x0": region(0.1, None).rect.x0, "y0": region(0.1, None).rect.y0, "x1": region(0.1, None).rect.x1, "y1": region(0.1, None).rect.y1}});
+    s.execute("photo.removeRegion", &json!({"id": a.0, "index": 0})).unwrap();
+    let undo = s.undo.len();
+    let call = json!({"faces": [other, meant], "name": "Bob", "clearName": true});
+    assert!(s.execute("faces.reject", &call).is_err());
+    assert_eq!((name_of(&s, a, 0).as_deref(), rejected(&s, a, 0)), (Some("Bob"), Vec::new()), "Bob's face is left alone");
+    assert!(rejected(&s, b, 0).is_empty(), "nothing of the call is done");
+    assert_eq!(s.undo.len(), undo);
+    // the box that is there is accepted, and so is an entry without one
+    s.execute("faces.reject", &json!({"faces": [other], "name": "Bob"})).unwrap();
+    s.execute("faces.reject", &json!({"faces": [{"photo": a.0, "index": 1}], "name": "Bob"})).unwrap();
+    assert_eq!((rejected(&s, b, 0), rejected(&s, a, 1)), (vec!["Bob".to_string()], vec!["Bob".to_string()]));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn rename_and_merge_carry_rejections_to_the_new_name_in_the_same_undo_step() {
     let (mut s, d, a, b) = library("rej-rename");
@@ -263,6 +288,8 @@ fn rejecting_refuses_hostile_arguments_and_changes_nothing() {
         json!({"faces": [{"photo": a.0, "index": 0}], "name": "x".repeat(201)}),
         json!({"faces": [{"photo": a.0, "index": 0, "name": ["x"]}], "name": "Ann"}),
         json!({"faces": [{"photo": a.0}], "name": "Ann"}),
+        json!({"faces": [{"photo": a.0, "index": 0, "rect": "x"}], "name": "Zed"}),
+        json!({"faces": [{"photo": a.0, "index": 0, "rect": {"x0": 0.1, "y0": 0.1, "x1": 0.3}}], "name": "Zed"}),
         json!({"faces": [{"index": 0}], "name": "Ann"}),
         json!({"faces": [{"photo": a.0, "index": -1}], "name": "Ann"}),
         json!({"faces": [{"photo": a.0, "index": u64::MAX}], "name": "Ann"}),

@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 
 use lightcraft_catalog::{Op, PhotoId};
+use lightcraft_geom::Rect;
 use lightcraft_meta::{Region, RegionKind};
 use serde_json::{Value, json};
 
@@ -67,6 +68,23 @@ struct Target {
     photo: u64,
     index: usize,
     name: String,
+    /// The box the caller knows the face by.
+    rect: Option<Rect>,
+}
+
+/// An entry's optional `rect`, as the commands that list faces give it.
+fn target_rect(f: &Value) -> Result<Option<Rect>> {
+    let Some(r) = f.get("rect").filter(|r| !r.is_null()) else { return Ok(None) };
+    let num = |k: &str| {
+        let v = r.get(k).and_then(Value::as_f64).filter(|v| v.is_finite());
+        v.ok_or_else(|| bad("faces.reject", format!("`rect.{k}` must be a finite number")))
+    };
+    Ok(Some(Rect { x0: num("x0")?, y0: num("y0")?, x1: num("x1")?, y1: num("y1")? }))
+}
+
+/// Whether two boxes are the same one, allowing for a caller that rounded it.
+fn same_box(a: &Rect, b: &Rect) -> bool {
+    [(a.x0, b.x0), (a.y0, b.y0), (a.x1, b.x1), (a.y1, b.y1)].iter().all(|(a, b)| (a - b).abs() < 1e-4)
 }
 
 /// The faces and names of a call, all checked before anything changes.
@@ -92,15 +110,17 @@ fn targets(p: &Value) -> Result<Vec<Target>> {
             None => default.clone(),
         };
         let Some(name) = name else { return Err(bad(C, "each face needs a name to reject (its own `name`, or `name` for all)")) };
-        out.push(Target { photo, index, name });
+        out.push(Target { photo, index, name, rect: target_rect(f)? });
     }
     Ok(out)
 }
 
-/// `faces.reject {faces: [{photo, index, name?}], name?, clearName?}`: record that the name is wrong for each face,
+/// `faces.reject {faces: [{photo, index, name?, rect?}], name?, clearName?}`: record that the name is wrong for each face,
 /// as one undo step. An entry's own `name` wins over the shared one (rejecting a selection rejects each face's own
 /// suggestion). With `clearName`, a face whose name is the rejected one loses it. Faces that do not exist or are not
-/// faces are skipped, and the call is refused when none exist; a name a face already rejected changes nothing.
+/// faces are skipped, and the call is refused when none exist; a name a face already rejected changes nothing. An index
+/// can pass to another face when a photo's boxes change: an entry with a `rect` is for the face with that box, and when
+/// another one is at its index, the whole call is refused.
 fn reject_faces(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "faces.reject";
     let clear = clear_flag(p)?;
@@ -118,6 +138,9 @@ fn reject_faces(s: &mut Session, p: &Value) -> Result<Value> {
         let mut changed = false;
         for t in faces {
             let Some(region) = meta.regions.get_mut(t.index).filter(|r| r.kind == RegionKind::Face) else { continue };
+            if t.rect.is_some_and(|r| !same_box(&r, &region.rect)) {
+                return Err(bad(C, format!("the faces of photo {photo} have changed: another one is at index {} now", t.index)));
+            }
             found += 1;
             let e = reject(region, &t.name, clear)?;
             if e.listed {
@@ -180,7 +203,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reject Name for Faces",
             [],
             None,
-            "{faces: [{photo, index, name?}], name?, clearName?: false} → {rejected, cleared, skipped, photos} — say the name is not these faces' (up to 5000, across photos), as one undoable step: it is kept on each face in the catalog only (never in a sidecar or a file), suggestions skip it, the person's More leaves the face out and moves the faces more like it than like them down, and naming the face that name later drops it. An entry's own `name` wins over the shared one; `clearName` also clears the name of a face that is called the rejected name; without it such a face is left alone (a face would carry a name it rejects), counted in `skipped`. `rejected` counts faces whose list grew (a name already rejected, in any capitalization, changes nothing), `cleared` faces that lost their name; missing or non-face entries are skipped and the call is refused when none exists",
+            "{faces: [{photo, index, name?, rect?: {x0, y0, x1, y1}}], name?, clearName?: false} → {rejected, cleared, skipped, photos} — say the name is not these faces' (up to 5000, across photos), as one undoable step: it is kept on each face in the catalog only (never in a sidecar or a file), suggestions skip it, the person's More leaves the face out and moves the faces more like it than like them down, and naming the face that name later drops it. An entry's own `name` wins over the shared one; its `rect`, as faces.unnamed and faces.person list it, makes sure of the face: when another box is at that index by now, the call is refused and nothing changes; `clearName` also clears the name of a face that is called the rejected name; without it such a face is left alone (a face would carry a name it rejects), counted in `skipped`. `rejected` counts faces whose list grew (a name already rejected, in any capitalization, changes nothing), `cleared` faces that lost their name; missing or non-face entries are skipped and the call is refused when none exists",
             super::always,
             reject_faces
         ),
