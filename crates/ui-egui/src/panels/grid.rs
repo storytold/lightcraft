@@ -488,17 +488,18 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let follow = follow_active(ui.ctx(), egui::Id::unique("grid-follow-active"), drawn);
     let active_cell = match follow {
         Follow::Stay => None,
-        Follow::Active | Follow::NewOrder | Follow::Rearranged => {
+        Follow::Active | Follow::NewOrder | Follow::Rearranged | Follow::Replaced => {
             active.and_then(|id| app.session.visible_position(generation, &ids, id)).and_then(|i| lay.cells.get(i).copied())
         }
     };
     let scroll_to: Option<Rect> = match follow {
         Follow::Active => active_cell,
         Follow::NewOrder if was_in_view => active_cell,
-        Follow::NewOrder | Follow::Rearranged | Follow::Stay => None,
+        Follow::NewOrder | Follow::Rearranged | Follow::Replaced | Follow::Stay => None,
     };
-    // cells rearranged around an on-screen photo: the grid jumps to it (below), rather than glide past other photos
-    let keep = active_cell.filter(|_| follow == Follow::Rearranged && was_in_view);
+    // cells rearranged around an on-screen photo, or another photo active with another view: the grid jumps to it
+    // (below), rather than glide past other photos
+    let keep = active_cell.filter(|_| follow.jumps(was_in_view));
     let to_top = follow == Follow::NewOrder && scroll_to.is_none();
     let mut active_seen = false;
     let mut prefetched_ids = HashSet::new();
@@ -594,6 +595,9 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         (true, now + SCROLL_SETTLE)
     } else if to_top {
         (false, 0.0)
+    } else if now < settle_until && active.is_none_or(|id| app.session.visible_position(generation, &ids, id).is_none()) {
+        // hidden from the grid while the scroll to it was under way
+        (false, 0.0)
     } else {
         (active_seen || now < settle_until, settle_until)
     };
@@ -628,6 +632,11 @@ pub(crate) fn note_in_view(ctx: &egui::Context, key: egui::Id, scrolls: bool, ke
         (on_screen || now < settle_until, settle_until)
     };
     ctx.data_mut(|d| d.insert_temp(key, state));
+}
+
+/// [`note_in_view`] for a strip that has no cell for the active photo: it is not on screen, nor on its way there.
+pub(crate) fn note_hidden(ctx: &egui::Context, key: egui::Id) {
+    ctx.data_mut(|d| d.insert_temp(key, (false, 0.0)));
 }
 
 /// What a scrolling photo strip (the grid, the filmstrip) showed last pass, to tell what changed.
@@ -703,6 +712,9 @@ pub(crate) enum Follow {
     /// The filter or the stacks changed and the active photo is the same one: the cells moved around it. A strip
     /// that had it on screen keeps it there (#4837); one the user had scrolled elsewhere stays.
     Rearranged,
+    /// The filter or the source changed and the active photo with it (or the source it is shown in): the strip goes
+    /// to it at once, since a glide still under way was aimed at the cells of the view before.
+    Replaced,
 }
 
 impl Follow {
@@ -711,9 +723,14 @@ impl Follow {
     pub(crate) fn scrolls(self, was_in_view: bool) -> bool {
         match self {
             Follow::Stay => false,
-            Follow::Active | Follow::NewOrder => true,
+            Follow::Active | Follow::NewOrder | Follow::Replaced => true,
             Follow::Rearranged => was_in_view,
         }
+    }
+
+    /// Whether the strip's offset is set outright, which ends a glide still under way, rather than scrolled.
+    pub(crate) fn jumps(self, was_in_view: bool) -> bool {
+        self == Follow::Replaced || (self == Follow::Rearranged && was_in_view)
     }
 }
 
@@ -743,7 +760,10 @@ pub(crate) fn follow_changed(was: Seen, drawn: u64, now: Seen, pass: u64) -> Fol
     // (`Month` picked while `Auto` already comes to months lays out nothing again; `Day` is not `Auto`
     // at day size, which folds sparse neighbouring days into one header)
     let regrouped = was.group != now.group && was.shown != now.shown;
-    if was.active != now.active || was.source != now.source || drawn + 1 < pass {
+    let elsewhere = was.active != now.active || was.source != now.source;
+    if elsewhere && was.view.0 != now.view.0 && drawn + 1 >= pass {
+        Follow::Replaced
+    } else if elsewhere || drawn + 1 < pass {
         Follow::Active
     } else if was.order != now.order || regrouped {
         Follow::NewOrder

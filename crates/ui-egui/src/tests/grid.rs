@@ -666,3 +666,21 @@ fn a_strip_scrolled_away_from_a_hidden_active_photo_stays_there_when_it_returns(
         assert!(!shown(&h), "{tile} scrolled back to the photo");
     }
 }
+
+/// #4837: a filter that hides the photo the grid is still gliding to leaves the grid on the one that stands in.
+#[test]
+fn a_filter_that_replaces_the_active_photo_during_a_glide_ends_on_its_stand_in() {
+    let mut h = grid(ViewMode::PhotoGrid);
+    let target = PhotoId(2050);
+    run(&mut h, "photo.reject", json!({"ids": [target.0]}));
+    select(&mut h, PhotoId(1));
+    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [target.0]}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    run(&mut h, "library.filter", json!({"flags": ["pick", "none"]}));
+    let active = h.app.session.selection.active.expect("a stand-in");
+    assert_ne!(active, target);
+    let viewport = widget(&h, "grid:scroll").expect("grid drawn");
+    let cell = widget(&h, &format!("thumb:{}", active.0));
+    assert!(cell.is_some_and(|r| viewport.contains_rect(r)), "the stand-in is off screen: {cell:?}");
+}

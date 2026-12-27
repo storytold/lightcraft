@@ -693,6 +693,9 @@ pub struct Session {
     /// What a change of source or filter moved the selection off, while its choice still stands
     /// ([`Session::keep_active_in_view`]).
     displaced: Option<cmd::library::Displaced>,
+    /// The active photo, once an edit took it out of the view, and the list that showed it last
+    /// ([`Session::note_place`]).
+    shown_in: Option<(PhotoId, Arc<[PhotoId]>)>,
     /// [`Session::view_changes`].
     view_changes: u64,
     /// The grid order for the current source/filter/sort (cached by catalog revision, and kept through an edit
@@ -1065,6 +1068,7 @@ impl Session {
             sort: Sort::default(),
             selection: Selection::default(),
             displaced: None,
+            shown_in: None,
             view_changes: 0,
             visible: Vec::new().into(),
             visible_key: None,
@@ -3492,7 +3496,9 @@ impl Session {
             if self.source != LibrarySource::RecentlyDeleted {
                 visible = self.catalog.arrange_stacks(&visible);
             }
-            self.visible = visible.into();
+            let resorted = self.visible_key.as_ref().and_then(|k| k.view.as_ref()).is_some_and(|(_, sort)| *sort != self.sort);
+            let before = std::mem::replace(&mut self.visible, visible.into());
+            self.note_place(before, resorted);
             self.visible_gen = VISIBLE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.visible_key = Some(key);
             self.visible_clock_minute = clocked.then(|| clock_minute(&now).to_owned());

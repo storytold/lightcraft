@@ -138,7 +138,7 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
     let seen_key = egui::Id::unique("film-active-seen");
     let was_in_view = crate::panels::grid::was_in_view(child.ctx(), seen_key);
     // cells rearranged around an on-screen photo: the offset is set below rather than scrolled to
-    let keep = follow == crate::panels::grid::Follow::Rearranged && was_in_view;
+    let keep = follow.jumps(was_in_view);
     let follow = follow.scrolls(was_in_view);
     // a wheel notch scrolls a third of its width; see `grid::wheel_step`
     register(ui, "filmstrip", child.max_rect());
@@ -206,7 +206,7 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
             crate::panels::grid::note_in_view(ui.ctx(), seen_key, scrolls, keep, on_screen);
         } else {
             // hidden from the strip, so no longer on screen: its return doesn't scroll back to it
-            crate::panels::grid::note_in_view(ui.ctx(), seen_key, false, false, false);
+            crate::panels::grid::note_hidden(ui.ctx(), seen_key);
         }
         let padded = vp.expand2(vec2(cell_w * 4.0, 0.0));
         let start = ((padded.left() / cell_w).ceil() as usize).saturating_sub(1).min(ids.len());

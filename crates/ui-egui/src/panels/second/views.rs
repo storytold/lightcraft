@@ -26,7 +26,7 @@ pub(super) fn grid(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let position = active.and_then(|id| app.session.visible_position(generation, &ids, id));
     let seen_key = egui::Id::unique("second-grid-active-seen");
     let was_in_view = thumbnails::was_in_view(ui.ctx(), seen_key);
-    let keep = follow == thumbnails::Follow::Rearranged && was_in_view;
+    let keep = follow.jumps(was_in_view);
     let follow = follow.scrolls(was_in_view);
     let offset_key = egui::Id::unique("second-grid-offset");
     if keep && let Some(index) = position {
@@ -54,7 +54,7 @@ pub(super) fn grid(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             thumbnails::note_in_view(ui.ctx(), seen_key, scrolls, keep, ui.clip_rect().intersects(at));
         } else {
             // as in the filmstrip: a photo hidden from the grid is no longer on screen
-            thumbnails::note_in_view(ui.ctx(), seen_key, false, false, false);
+            thumbnails::note_hidden(ui.ctx(), seen_key);
         }
         let (first, end) = crate::widgets::visible_rows(area.top(), pitch, rows, ui.clip_rect().expand2(vec2(0.0, pitch)));
         for row in first..end {

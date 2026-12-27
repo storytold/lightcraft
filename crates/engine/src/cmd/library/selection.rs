@@ -147,7 +147,10 @@ impl Session {
         {
             // given back by the change that lists it again; after that, only the rest of its selection follows
             if self.selection.active == Some(original) || !before.contains(&original) {
-                let held: HashSet<_> = self.selection.ids.iter().copied().collect();
+                // (what is selected beside the photo stays while it is still the active one; coming back to it from
+                // another photo selects only what this view lists: a command must not act on a photo it hides)
+                let held: HashSet<_> =
+                    if self.selection.active == Some(original) { self.selection.ids.iter().copied().collect() } else { HashSet::new() };
                 let mut selection = d.original.clone();
                 selection.ids.retain(|id| listed.contains(id) || held.contains(id));
                 let whole = selection.ids.len() == d.original.ids.len();
@@ -221,8 +224,24 @@ impl Session {
             self.end_open_edit();
             self.active_mask = None;
             self.active_spot = None;
+            self.shown_in = None;
         }
         self.selection = selection;
+    }
+
+    /// The view's list was worked out again, `before` being the one until then: an active photo that only `before` has
+    /// keeps its place in it ([`Session::beside_hidden`]).
+    pub(crate) fn note_place(&mut self, before: Arc<[PhotoId]>, resorted: bool) {
+        let Some(active) = self.selection.active.filter(|a| !self.visible.contains(a)) else {
+            self.shown_in = None;
+            return;
+        };
+        if resorted || self.shown_in.as_ref().is_some_and(|(id, _)| *id != active) {
+            self.shown_in = None;
+        }
+        if !resorted && before.contains(&active) {
+            self.shown_in = Some((active, before));
+        }
     }
 
     fn end_open_edit(&mut self) {
@@ -244,16 +263,27 @@ impl Session {
         near.or_else(|| visible.first().copied())
     }
 
-    /// The shown photos that come just before and just after where the view would list `hidden`.
+    /// The shown photos that come just before and just after the place `hidden` had when the view last showed it
+    /// (stacks can put it elsewhere than the sort does), or, for a photo it didn't show, the one it would have.
     fn beside_hidden(&self, hidden: PhotoId, visible: &[PhotoId]) -> (Option<PhotoId>, Option<PhotoId>) {
-        if self.catalog.photo(hidden).is_none() {
-            return (None, None);
-        }
         // a collapsed stack with a photo shown is where its other photos are
         if let Some(stack) = self.catalog.stack_of(hidden).filter(|st| st.collapsed)
             && let Some(cover) = visible.iter().copied().find(|id| stack.photos.contains(id))
         {
             return (Some(cover), Some(cover));
+        }
+        if let Some((_, list)) = self.shown_in.as_ref().filter(|(id, _)| *id == hidden)
+            && let Some(at) = list.iter().position(|id| *id == hidden)
+        {
+            let shown: HashSet<_> = visible.iter().copied().collect();
+            let previous = list.iter().take(at).rev().find(|id| shown.contains(id)).copied();
+            let next = list.iter().skip(at.saturating_add(1)).find(|id| shown.contains(id)).copied();
+            if previous.is_some() || next.is_some() {
+                return (previous, next);
+            }
+        }
+        if self.catalog.photo(hidden).is_none() {
+            return (None, None);
         }
         let sort = self.view_sort();
         let custom = self.custom_order_album().filter(|_| sort.key == SortKey::Custom);

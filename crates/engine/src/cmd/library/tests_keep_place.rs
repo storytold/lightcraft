@@ -329,6 +329,11 @@ fn a_photo_list_growing_during_a_drag_ends_it_only_to_give_something_back() {
     run(&mut s, "develop.set", json!({"control": "light.exposure", "value": 1.5}));
     // an import batch arrives while photo 4 still waits to come back: nothing to give back yet
     let before = s.view_listing();
+    let path = "/lightcraft-keep-place/7.jpg".to_string();
+    let mut photo = Photo::new(PhotoId(7), Source::File { path }, "7.jpg", "JPEG", 40, 30, "2026-10-19");
+    photo.rating = 5;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    assert_eq!(s.view_listing().len(), before.len() + 1);
     s.keep_active_in_view(&before);
     assert!(s.interaction.is_some(), "the drag goes on");
     // photo 4 comes back into the selection: the drag ends first, so it doesn't take the edit
@@ -350,4 +355,56 @@ fn passing_through_a_view_that_showed_nothing_keeps_to_the_selected_photos() {
     run(&mut s, "library.filter", json!({"text": "", "rating": 4}));
     // as going there directly: the selected photo still shown, not the neighbour
     assert_eq!(s.selection, Selection::single(PhotoId(1)));
+}
+
+/// Delete takes the selection: a photo that waited to come back with the active one, in a view that hides it, is not in it.
+#[test]
+fn delete_spares_a_photo_the_view_hides_when_the_active_one_comes_back() {
+    let mut s = six();
+    let (first, second) = (album(&mut s, &[1]), album(&mut s, &[2]));
+    run(&mut s, "library.select", json!({"ids": [1, 2], "active": 1}));
+    run(&mut s, "library.source", json!({"kind": "album", "id": second}));
+    assert_eq!(s.selection, Selection::single(PhotoId(2)));
+    run(&mut s, "library.source", json!({"kind": "album", "id": first}));
+    assert_eq!(s.selection, Selection::single(PhotoId(1)));
+    // both come back where both are shown
+    run(&mut s, "library.source", json!({"kind": "all"}));
+    assert_eq!(s.selection.ids.len(), 2);
+    run(&mut s, "library.source", json!({"kind": "album", "id": second}));
+    run(&mut s, "library.source", json!({"kind": "album", "id": first}));
+    run(&mut s, "photo.delete", json!({}));
+    let deleted: Vec<u64> = s.catalog.photos().filter(|p| p.deleted).map(|p| p.id.0).collect();
+    assert_eq!(deleted, [1]);
+}
+
+/// Photos 5 and 1 in a collapsed stack with 5 on top, shown where 1 is listed: the view lists 5 2 3 4 6.
+#[test]
+fn arrows_from_a_hidden_photo_go_to_the_ones_shown_beside_it() {
+    for (command, expected) in [("library.next", 6), ("library.previous", 3)] {
+        let mut s = six();
+        run(&mut s, "photo.unflag", json!({"ids": [3]}));
+        run(&mut s, "library.select", json!({"ids": [5, 1]}));
+        run(&mut s, "stack.group", json!({"ids": [5, 1], "top": 5, "collapsed": true}));
+        hide_rejects(&mut s);
+        select(&mut s, 4);
+        assert_eq!(s.visible(), [5, 2, 3, 4, 6].map(PhotoId));
+        run(&mut s, "photo.reject", json!({"ids": [4]}));
+        run(&mut s, command, json!({}));
+        assert_eq!(active(&s), Some(expected), "{command}");
+    }
+}
+
+/// However the hidden photo of an expanded stack goes, or the view changes after, its neighbour there is next.
+#[test]
+fn a_hidden_photo_of_an_expanded_stack_leaves_its_place_to_its_neighbour() {
+    for (command, params) in
+        [("photo.delete", json!({})), ("photo.deletePermanently", json!({})), ("library.filter", json!({"flags": ["pick", "none"], "text": "jpg"}))]
+    {
+        let mut s = expanded_stack();
+        hide_rejects(&mut s);
+        select(&mut s, 4);
+        run(&mut s, "photo.reject", json!({"ids": [4]}));
+        run(&mut s, command, params);
+        assert_eq!(active(&s), Some(5), "{command}");
+    }
 }
