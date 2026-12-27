@@ -717,14 +717,14 @@ fn keyboard_owned(app: &LightcraftApp, ctx: &egui::Context) -> bool {
         });
     }
     // A framework stop keeps the keys it uses (the runtime takes them); only one that types owns the rest.
-    if craft::ui::runtime::focus::focused_rec(ctx).is_some() {
+    if let Some(focused) = craft::ui::runtime::focus::focused_rec(ctx) {
         // A focused control that doesn't type still owns activation and navigation (Enter, Space, Tab and the
         // arrows: a host target reads them from egui's input too); its letters and Escape stay the app's.
+        let platform = craft::keymap::Platform::of_egui(ctx.os());
         return crate::text_field::typing(ctx)
             || ctx.input(|input| {
-                [Key::Enter, Key::Space, Key::Tab, Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown]
-                    .iter()
-                    .any(|key| input.key_pressed(*key))
+                [Key::Enter, Key::Space, Key::Tab].iter().any(|key| input.key_pressed(*key))
+                    || owns_pressed_arrow(input, platform, &focused.stop.keys)
             });
     }
     if !ctx.egui_wants_keyboard_input() {
@@ -744,6 +744,18 @@ fn keyboard_owned(app: &LightcraftApp, ctx: &egui::Context) -> bool {
     }
     // (dock tabs and dividers are framework stops now, handled above)
     true
+}
+
+/// Whether an arrow pressed in `input` belongs to the focused control with `keys`. One that names the modifiers it uses
+/// with the arrows (a colour wheel: none, or Shift) leaves an arrow with any other to the shortcuts (Cmd+Up flags).
+fn owns_pressed_arrow(input: &egui::InputState, platform: craft::keymap::Platform, keys: &craft::ui::runtime::focus::KeyUse) -> bool {
+    input.events.iter().any(|event| {
+        matches!(
+            event,
+            egui::Event::Key { key: Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown, pressed: true, modifiers, .. }
+                if keys.keeps_arrow_mods(craft::keymap::Mods::from_egui(modifiers, platform))
+        )
+    })
 }
 
 /// The digits an Alt chord of the app's can use (the keyword set keys ⌥0–⌥9, and what the keymap binds there).

@@ -461,12 +461,14 @@ fn sort_choice(ui: &mut egui::Ui, id: &str, label: &str, checked: bool, enabled:
 fn sort_rows(app: &LightcraftApp, ui: &mut egui::Ui, enabled: bool, pick: &mut Option<(&'static str, serde_json::Value)>) {
     use lightcraft_catalog::GroupBy;
     use lightcraft_catalog::SortKey::*;
-    let cur = app.session.sort;
+    let cur = app.session.view_sort();
     MenuItem::heading(crate::i18n::tr("Sort by")).show(ui);
     // Custom Order outside a regular album sorts by capture date (`SortKey::Custom`): that row shows as on
     let in_album = crate::panels::grid::custom_order_album(app).is_some();
-    let shown_key = app.session.view_sort().key;
-    for (label, key, k) in [
+    let shown_key = cur.key;
+    // only Recently Deleted has deletion dates to sort by
+    let by_deletion = (app.session.source == lightcraft_engine::LibrarySource::RecentlyDeleted).then_some(("Date Deleted", DeleteDate, "deleteDate"));
+    for (label, key, k) in by_deletion.into_iter().chain([
         ("Capture Date", CaptureDate, "captureDate"),
         ("Import Date", ImportDate, "importDate"),
         ("Modified Date", EditDate, "editDate"),
@@ -475,7 +477,7 @@ fn sort_rows(app: &LightcraftApp, ui: &mut egui::Ui, enabled: bool, pick: &mut O
         ("Flag", Flag, "flag"),
         ("File Size", FileSize, "fileSize"),
         ("Random", Random, "random"),
-    ] {
+    ]) {
         if sort_choice(ui, &format!("sort:key:{k}"), label, shown_key == key, enabled) {
             *pick = Some(("library.sort", json!({"key": k})));
         }
