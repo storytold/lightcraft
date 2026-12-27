@@ -245,11 +245,12 @@ pub(crate) enum TestStep {
 }
 
 #[cfg(test)]
+pub(crate) type StepHook = Box<dyn FnMut(TestStep) -> io::Result<()>>;
+
+#[cfg(test)]
 thread_local! {
     /// Tests only: called at each [`TestStep`] of this thread's locks; an error fails that step.
-    #[allow(clippy::type_complexity)]
-    pub(crate) static STEP_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(TestStep) -> io::Result<()>>>> =
-        const { std::cell::RefCell::new(None) };
+    pub(crate) static STEP_HOOK: std::cell::RefCell<Option<StepHook>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Tests only: how many of this process's listed locks have the identity of the lock file at `path`
