@@ -101,6 +101,9 @@ fn create_check_file(dir: &Path) -> io::Result<(PathBuf, std::fs::File)> {
     Err(taken.unwrap_or_else(|| io::ErrorKind::AlreadyExists.into()))
 }
 
+/// Waits for a requested catalog log flush. It can be moved to a worker.
+pub type FlushLog = Box<dyn FnOnce() -> io::Result<()> + Send>;
+
 /// A flat namespace of named files with the few operations the journal needs.
 pub trait Store: Send {
     /// The whole file, or `None` if it doesn't exist.
@@ -184,6 +187,11 @@ pub trait Store: Send {
     /// are still held and retried, never dropped.
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+    /// Request a flush and return its completion. Stores without a log worker flush immediately.
+    fn flush_later(&mut self) -> io::Result<FlushLog> {
+        self.flush()?;
+        Ok(Box::new(|| Ok(())))
     }
     /// Records handed over by [`Store::append`] that can't be written yet (a write or sync on the
     /// store's own thread failed: they are held and retried), and why. `None`: nothing held back.
@@ -753,6 +761,14 @@ impl Store for FsStore {
 
     fn flush(&mut self) -> io::Result<()> {
         self.flush_log()
+    }
+
+    fn flush_later(&mut self) -> io::Result<FlushLog> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(writer) = &self.log {
+            return writer.flush_later();
+        }
+        Ok(Box::new(|| Ok(())))
     }
 
     #[cfg(not(target_arch = "wasm32"))]

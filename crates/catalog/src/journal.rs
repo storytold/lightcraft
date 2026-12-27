@@ -242,6 +242,7 @@ pub const FORMATS: &[Format] = &[
     format(34, "a library states what its missing develop settings read as (#800)", FIELDS, "`catalog.snap` `defaults`"),
     format(35, "Lens Blur bokeh shapes", FIELDS, "`LensBlur.bokeh` (develop settings, left out while Circle)"),
     format(36, "when a photo moved to Recently Deleted (#2690)", FIELDS, "`Photo.deleted_at`, `Op::SetDeleted.deleted_at`"),
+    format(37, "Reload recognizes the unchanged file described by a header import", FIELDS, "`Photo.header_probe_source`"),
 ];
 
 /// The catalog format this build writes (and the newest it reads): the newest of [`FORMATS`]
@@ -298,6 +299,9 @@ const BOKEH_FORMAT_VERSION: u32 = 35;
 /// deletion.
 #[cfg(test)]
 pub(crate) const DELETION_DATE_FORMAT_VERSION: u32 = 36;
+/// The format that keeps the original file's identity from a native header import.
+#[cfg(test)]
+pub(crate) const HEADER_PROBE_FORMAT_VERSION: u32 = 37;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -1892,6 +1896,11 @@ impl Journal {
     /// Ask whether the library's folder takes writes now ([`Store::check_writes`]). The log gets no record of it.
     pub fn check_writes(&mut self) -> crate::WriteCheck {
         self.store.check_writes()
+    }
+
+    /// Request durability for appends already handed to the store and return their completion.
+    pub fn flush_later(&mut self) -> Result<crate::store::FlushLog> {
+        self.store.flush_later().map_err(io)
     }
 
     /// Appended records the store holds because writing them failed (retried), and why; `None`
