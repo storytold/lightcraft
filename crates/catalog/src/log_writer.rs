@@ -292,7 +292,7 @@ impl Writer {
             self.hook(crate::fault::Step::Sync)?;
             file.sync_all()?;
             crate::store::check_staging(&self.folder, &self.tmp, &file)?;
-            std::fs::rename(&self.tmp, &self.path)
+            crate::safe_file::rename_over(&self.tmp, &self.path, Some(&file))
         })();
         match written {
             Ok(()) => {
@@ -306,9 +306,7 @@ impl Writer {
                 Ok(())
             }
             Err(e) => {
-                if crate::store::check_staging(&self.folder, &self.tmp, &file).is_ok() {
-                    let _ = std::fs::remove_file(&self.tmp);
-                }
+                crate::store::discard_staging(&self.folder, &self.tmp, &file);
                 Err(e)
             }
         }

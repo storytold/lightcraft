@@ -608,9 +608,11 @@ fn default_lightroom_profiles_are_not_reported() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
-/// Foreign profile names and saved Upright matrices stay visible without pretending their
-/// proprietary colour or coordinate data was imported. Diagnostics are per-photo report data;
-/// importing a file without XMP remains quiet, and the source packet is never rewritten.
+/// Foreign profile names and saved Upright matrices that can't be applied stay visible without
+/// pretending their proprietary colour or coordinate data was imported (this packet's Upright
+/// version is not the measured one: `tests_upright` covers the matrices that are imported).
+/// Diagnostics are per-photo report data; importing a file without XMP remains quiet, and the
+/// source packet is never rewritten.
 #[test]
 fn foreign_profile_and_upright_import_diagnostics_are_actionable() {
     let src = temp_dir("xmp-diagnostics");
@@ -619,7 +621,7 @@ fn foreign_profile_and_upright_import_diagnostics_are_actionable() {
     let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
       <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
         crs:CameraProfile="Camera Faithful" crs:Exposure2012="1.68" crs:PerspectiveUpright="1"
-        crs:UprightVersion="151388160" crs:UprightTransformCount="6"
+        crs:UprightVersion="151388161" crs:UprightTransformCount="6"
         crs:UprightCenterNormX="0.554156" crs:UprightCenterNormY="0.529745"
         crs:UprightTransform_1="0.897233402,-0.013204641,-0.030578613,-0.096087436,0.953621255,0.003270197,-0.157075841,-0.043520282,1.000000000"/>
     </rdf:RDF></x:xmpmeta>"#;
@@ -671,12 +673,18 @@ fn foreign_profile_and_upright_import_diagnostics_are_actionable() {
         "{reread}"
     );
     assert!(reread["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "uprightGeometry" && w["mode"] == "auto"), "{reread}");
-    for (source, mode) in [("0", "off"), ("2", "level"), ("3", "vertical"), ("4", "full"), ("5", "guided"), ("9", "unknown")] {
+    // Lightroom's values: 2 Full, 3 Level, 4 Vertical (issue #205)
+    for (source, mode) in [("2", "full"), ("3", "level"), ("4", "vertical"), ("5", "guided"), ("9", "unknown")] {
         let mode_xmp = xmp.replace("crs:PerspectiveUpright=\"1\"", &format!("crs:PerspectiveUpright=\"{source}\""));
         std::fs::write(&sidecar, mode_xmp).unwrap();
         let reread = s.execute("photo.readMetadataFromFile", &json!({"ids": [p.id.0]})).unwrap();
         assert!(reread["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "uprightGeometry" && w["mode"] == mode), "{source}: {reread}");
     }
+    // with Upright Off Lightroom applies none of its saved matrices: nothing to warn about
+    std::fs::write(&sidecar, xmp.replace("crs:PerspectiveUpright=\"1\"", "crs:PerspectiveUpright=\"0\"")).unwrap();
+    let reread = s.execute("photo.readMetadataFromFile", &json!({"ids": [p.id.0]})).unwrap();
+    assert!(reread["warnings"].as_array().into_iter().flatten().all(|w| w["code"] != "uprightGeometry"), "{reread}");
+    std::fs::write(&sidecar, xmp).unwrap();
 
     // A foreign name colliding with a built-in profile label remains warning metadata only.
     let collision = src.join("collision.png");
@@ -916,6 +924,37 @@ fn regions_drawn_on_the_photo_as_stored_land_on_the_upright_photo() {
         assert_eq!(read["read"].as_array().map(Vec::len), Some(1), "{what}: {read}");
         assert_on_the_upright_face(&s, id, &format!("{what}, read again"));
     }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Review of #1386: the import gives every sidecar the photo's stored frame, so an empty `.xmp` beside a turned
+/// photo looked like one that said something. It isn't counted, and the photo is upright as it is without one.
+#[test]
+fn an_empty_sidecar_beside_a_turned_photo_says_nothing() {
+    let src = temp_dir("empty-sidecar-turned");
+    let bare = src.join("bare.jpg");
+    write_turned_jpeg(&bare, None);
+    let beside = src.join("beside.jpg");
+    write_turned_jpeg(&beside, None);
+    std::fs::write(
+        src.join("beside.xmp"),
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about=""/></rdf:RDF></x:xmpmeta>"#,
+    )
+    .unwrap();
+    let import = |file: &Path| {
+        let mut s = Session::new().with_fs();
+        let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+        assert_eq!(r["imported"].as_array().map(Vec::len), Some(1), "{r}");
+        let p = s.catalog.photo(only(&s)).unwrap().clone();
+        (r, p)
+    };
+    let (r, p) = import(&beside);
+    assert_eq!(r["sidecars"], 0, "an empty sidecar isn't counted: {r}");
+    assert!(r["warnings"].as_array().is_none_or(Vec::is_empty), "{r}");
+    assert_eq!((p.width, p.height), (24, 32), "the photo is upright");
+    let (_, without) = import(&bare);
+    assert_eq!((p.width, p.height), (without.width, without.height));
+    assert_eq!(p.develop, without.develop, "the same settings as without a sidecar");
     let _ = std::fs::remove_dir_all(&src);
 }
 
@@ -2317,6 +2356,20 @@ fn converting_does_not_reuse_a_dng_with_other_raw_data() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A session that probes and catalogues synthetic raws (stored as DNG) as NEFs, so Convert to DNG and Copy as DNG take them.
+fn nef_session() -> Session {
+    let mut s = Session::new().with_fs();
+    let real = s.media.file_probe.clone().unwrap();
+    s.media.file_probe = Some(std::sync::Arc::new(move |path: &str| {
+        let mut info = real(path)?;
+        if info.kind == lightcraft_catalog::MediaKind::Raw && !path.to_ascii_lowercase().ends_with(".dng") {
+            info.format = "NEF".into();
+        }
+        Ok(info)
+    }));
+    s
+}
+
 /// A session whose one photo is `<dir>/shot.nef` as a NEF, selected (the bytes there are a synthetic DNG).
 fn shot_nef_session(dir: &Path) -> (Session, PhotoId) {
     let raw = dir.join("shot.nef");
@@ -2634,19 +2687,6 @@ fn a_photo_converted_to_dng_is_not_reported_as_changed_on_disk() {
         let r = s.execute("folder.scanChanges", &json!({"path": dir.to_string_lossy()})).unwrap();
         r["changed"].as_array().unwrap().iter().map(|c| c["path"].as_str().unwrap_or_default().to_string()).collect()
     };
-    // synthetic raws (stored as DNG), probed and catalogued as NEFs so Convert to DNG and Copy as DNG take them
-    let nef_session = || {
-        let mut s = Session::new().with_fs();
-        let real = s.media.file_probe.clone().unwrap();
-        s.media.file_probe = Some(std::sync::Arc::new(move |path: &str| {
-            let mut info = real(path)?;
-            if info.kind == lightcraft_catalog::MediaKind::Raw && !path.to_ascii_lowercase().ends_with(".dng") {
-                info.format = "NEF".into();
-            }
-            Ok(info)
-        }));
-        s
-    };
     // Convert to DNG
     let dir = temp_dir("todng-size");
     let raw = dir.join("shot.nef");
@@ -2687,6 +2727,88 @@ fn a_photo_converted_to_dng_is_not_reported_as_changed_on_disk() {
     );
     assert_eq!(changed(&mut s, &dest), Vec::<String>::new(), "after Copy as DNG");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Copy as DNG import of the raw `DSC_1.nef` in `dir`, with `settings` as presets of those ids.
+fn copy_as_dng(dir: &std::path::Path, settings: &[(&str, serde_json::Value)]) -> (Session, crate::import::ImportOptions) {
+    std::fs::write(dir.join("DSC_1.nef"), synthetic_dng_with(None, Default::default())).unwrap();
+    let mut s = nef_session();
+    for (id, settings) in settings {
+        s.presets.push(serde_json::from_value(json!({"id": id, "name": id, "group": "Mine", "settings": settings})).unwrap());
+    }
+    let opts = crate::import::ImportOptions {
+        mode: crate::import::ImportMode::Copy,
+        destination: Some(dir.join("dest").to_string_lossy().into_owned()),
+        convert_dng: true,
+        ..Default::default()
+    };
+    (s, opts)
+}
+
+/// Defaults chosen while a Copy as DNG import runs don't give its photos the infrared look their DNG can't hold.
+#[test]
+fn copy_as_dng_keeps_the_import_look_its_raws_were_converted_for() {
+    use crate::import::{ImportJob, commit_prepared};
+    let dir = super::TestDir::new("copy-dng-infrared-default-changed");
+    let (mut s, opts) = copy_as_dng(&dir, &[("plain", json!({"light": {"exposure": 1.0}})), ("ir", json!({"infrared": true}))]);
+    s.import_defaults.raw_preset = Some("plain".into());
+    let mut job = ImportJob::new(&mut s, opts).unwrap();
+    let prepared = job.prepare(&[dir.join("DSC_1.nef").to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+    s.import_defaults.raw_preset = Some("ir".into());
+    let report = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    let p = s.catalog.photo(PhotoId(report.imported[0])).unwrap();
+    assert!(p.file_name.ends_with(".dng") && report.not_converted.is_empty(), "{report:?}");
+    let look = p.import_defaults();
+    assert!(!look.infrared && !p.develop.infrared && look.light.exposure == 1.0, "the look the import started with");
+}
+
+/// A preset that turns the infrared look off but can't be applied leaves the sidecar's on: the raw is kept.
+#[test]
+fn copy_as_dng_keeps_the_raw_when_the_preset_that_turns_infrared_off_does_not_apply() {
+    let dir = super::TestDir::new("copy-dng-infrared-bad-preset");
+    let (mut s, opts) = copy_as_dng(&dir, &[("bad", json!({"infrared": false, "light": {"exposure": "invalid"}}))]);
+    let demo = Session::with_demo();
+    let mut edited = lightcraft_catalog::Photo::clone(demo.catalog.photos().next().unwrap());
+    std::sync::Arc::make_mut(&mut edited.develop).infrared = true;
+    std::fs::write(dir.join("DSC_1.xmp"), demo.sidecar_packet_of(&edited)).unwrap();
+    let opts = crate::import::ImportOptions { preset: s.presets.iter().find(|p| p.id == "bad").cloned(), ..opts };
+    let paths = [dir.join("DSC_1.nef").to_string_lossy().into_owned()];
+    let report = crate::import::import_with(&mut s, &paths, &opts).unwrap();
+    let p = s.catalog.photo(PhotoId(report.imported[0])).unwrap();
+    assert!(crate::media::uses_infrared(p, &p.develop), "{report:?}");
+    assert!(p.file_name.ends_with(".nef"), "{report:?}");
+    assert!(report.not_converted[0].reason.contains("Infrared"), "{report:?}");
+}
+
+/// Issue #6705: Copy as DNG baked the camera's ordinary colours into a photo whose settings use the infrared look. The
+/// raw is copied as it is instead, and the report says why.
+#[test]
+fn copy_as_dng_keeps_the_raw_of_a_photo_with_the_infrared_look() {
+    let dir = super::TestDir::new("copy-dng-infrared");
+    let card = dir.join("card");
+    std::fs::create_dir_all(&card).unwrap();
+    std::fs::write(card.join("DSC_1.nef"), synthetic_dng_with(None, Default::default())).unwrap();
+    // the look the default preset gives (Before), and the one the import's own preset sets over it
+    for (before, infrared) in [(false, true), (true, false), (false, false)] {
+        let mut s = nef_session();
+        for (id, infrared) in [("default", before), ("ir", infrared)] {
+            let settings = json!({"infrared": infrared});
+            s.presets.push(serde_json::from_value(json!({"id": id, "name": id, "group": "Mine", "settings": settings})).unwrap());
+        }
+        s.import_defaults.raw_preset = Some("default".into());
+        let dest = dir.join(format!("dest-{before}-{infrared}"));
+        let r = s
+            .execute(
+                "library.import",
+                &json!({"paths": [card.to_string_lossy()], "mode": "copy", "destination": dest.to_string_lossy(), "organize": "flat", "dng": true, "preset": "ir"}),
+            )
+            .unwrap();
+        let p = s.catalog.photo(PhotoId(r["imported"][0].as_u64().unwrap())).unwrap();
+        let looks = [&p.import_defaults(), &*p.develop].map(|look| crate::media::uses_infrared(p, look));
+        assert_eq!(looks, [before, infrared], "{r}");
+        assert_eq!(p.file_name, if before || infrared { "DSC_1.nef" } else { "DSC_1.dng" }, "{r}");
+        assert_eq!(r["notConverted"][0]["reason"].as_str().is_some_and(|why| why.contains("Infrared")), before || infrared, "{r}");
+    }
 }
 
 /// Edit in External Editor (engine half): a 16-bit TIFF `-Edit` copy with the edits, next to

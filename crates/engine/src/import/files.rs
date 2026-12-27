@@ -424,7 +424,7 @@ const AT_ONCE: usize = 16;
 /// Run `ask` on each of `items`, several at once (one at a time, a folder of thousands of photos on
 /// a network share waited minutes for its questions alone). The answers come in the order of
 /// `items`; `None` for an item not reached once `cancel` is set (or whose asker died).
-fn at_once<T: Sync, R: Send>(items: &[T], cancel: &std::sync::atomic::AtomicBool, ask: impl Fn(&T) -> R + Sync) -> Vec<Option<R>> {
+pub(super) fn at_once<T: Sync, R: Send>(items: &[T], cancel: &std::sync::atomic::AtomicBool, ask: impl Fn(&T) -> R + Sync) -> Vec<Option<R>> {
     use std::sync::atomic::Ordering::Relaxed;
     let mut answers: Vec<Option<R>> = items.iter().map(|_| None).collect();
     #[cfg(not(target_arch = "wasm32"))]
@@ -700,7 +700,10 @@ mod prepared_tests {
         // (each arriving file owns its stem sidecar: no two share a stem)
         let stems = crate::sidecar::ImportStems::for_import(None, arriving.iter().map(|p| (p.as_str(), lightcraft_catalog::MediaKind::Image)));
         let files: Vec<&str> = arriving.iter().map(String::as_str).collect();
-        let found = job.sidecars(&files, &Default::default(), &stems, &std::sync::atomic::AtomicBool::new(false));
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let folders = job.listed.folders_to_list(&arriving, &cancel);
+        job.listed.list(&folders, &job.folder_done, &cancel);
+        let found = job.sidecars(&files, &Default::default(), &stems, &cancel);
         assert!(found[0].is_some(), "an upper-case extension is found");
         assert_eq!(found[1], None);
         assert!(found[2].is_some(), "the full-name convention is found");
@@ -931,6 +934,7 @@ mod prepared_tests {
             copy: None,
             generated_dng: false,
             raw_left: None,
+            not_converted: None,
             sidecar: None,
             placed: None,
             backup: None,

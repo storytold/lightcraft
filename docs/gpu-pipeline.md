@@ -289,6 +289,10 @@ walks the drive.
   render slot: they render on the CPU side by side, still within the memory gate and the encoders.
 - Visualize HDR (it draws the float render over the 8-bit one) and soft proofs to an output device's
   profile (a printer or paper profile) render on the CPU.
+- Renders whose masks (those the render applies, so not those past the photo's mask limit) carry more than 128 Point
+  Color samples of their own between them run on the CPU (`try_render` finds out from the render's plan, before any device
+  work, and returns `NotTried`; `lightcraft_gpu::draws` answers the same for a photo, so a slider drag drafts at the CPU's
+  smaller size).
 - Anything the GPU path cannot do returns `None` and the CPU renders instead: no adapter (CI
   machines, software-only adapters), `LIGHTCRAFT_GPU=0` or `LIGHTCRAFT_GPU_BACKEND=off` (whole
   process; see [Backends](#backends-environment-variables-and-troubleshooting-issue-136)), the `app.gpu {enabled}`
@@ -476,7 +480,7 @@ machine without a hardware GPU (a VM, a container) every GPU test skips.
 ```sh
 log="$(mktemp -d)/gpu-skips.jsonl"   # a new private directory; an absolute path, as tests run in crates/gpu
 LIGHTCRAFT_GPU_ALLOW_SOFTWARE=1 LIGHTCRAFT_SKIP_LOG="$log" cargo test -p lightcraft-gpu --tests
-grep '"need":"gpu"' "$log" | grep -v -e 'lost on purpose' -e 'memory never ran out'   # no output: only the two below skipped
+grep '"need":"gpu"' "$log" | grep -v -e 'not a Metal device' -e 'memory never ran out'   # no output: only the two below skipped
 ```
 
 - **Linux:** Mesa's lavapipe (Vulkan; `mesa-vulkan-drivers` on Debian and Ubuntu). Its storage
@@ -488,9 +492,8 @@ grep '"need":"gpu"' "$log" | grep -v -e 'lost on purpose' -e 'memory never ran o
 
 A machine with a hardware GPU picks it over the software adapter, variable or not. Each test that
 skips prints `skipped (gpu): …` and appends a line to the `LIGHTCRAFT_SKIP_LOG` file; with a software
-adapter the only ones left should be the device-loss test (`no GPU device, or one that can't be lost on
-purpose here`) and the device-memory test (`no GPU device, or its memory never ran out`: on lavapipe its
-allocations never fail, seen 2026-10-31). Measured 2026-10-11 on lavapipe and WARP, and again 2026-10-30 on lavapipe (Mesa's
+adapter the only ones left should be the device-loss test (`not a Metal device`: the real loss needs Metal) and the device-memory test
+(`its memory never ran out`: on lavapipe its allocations never fail, seen 2026-10-31). Measured 2026-10-11 on lavapipe and WARP, and again 2026-10-30 on lavapipe (Mesa's
 llvmpipe on LLVM 20, 143 compared renders), every compared render stayed within **max 1 LSB, mean ≤
 0.0003 LSB**, as on the M4 Pro. The equivalence binary takes about 20 s on lavapipe and several
 minutes on WARP.

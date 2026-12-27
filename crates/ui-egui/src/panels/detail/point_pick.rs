@@ -1,5 +1,5 @@
 //! The pickers that choose one point on the photo (the White Balance selector, the Channel Mixer's
-//! Neutral pick, Point Color's sampler, Convert Negative's Film Base and Gray Point selectors). A click on the photo and the keyboard cursor
+//! Neutral pick, Point Color's samplers (the photo's and a mask's), Convert Negative's Film Base and Gray Point selectors). A click on the photo and the keyboard cursor
 //! ([`cursor`]) both end in [`pick_at`], so the lens and perspective mapping and each picker's
 //! follow-up are the same for both.
 //!
@@ -25,6 +25,7 @@ const POINT_PICKERS: &[Picker] = &[
     Picker { tool: "wbPicker", button: "wbPicker", cursor: "White Balance selector point" },
     Picker { tool: "mixerPicker", button: "mixerPicker", cursor: "Channel Mixer neutral pick point" },
     Picker { tool: "pointColor", button: "pointColorPicker", cursor: "Point Color sample point" },
+    Picker { tool: "maskPointColor", button: "maskPointColorPicker", cursor: "Point Color sample point" },
     Picker { tool: "negBase", button: "negBase", cursor: "Film Base selector point" },
     Picker { tool: "negGray", button: "negGray", cursor: "Gray Point selector point" },
 ];
@@ -192,6 +193,15 @@ pub(super) fn pick_at(app: &mut LightcraftApp, ui: &egui::Ui, map: &CanvasMap, q
             let n = map.norm(q);
             match app.run("pointColor.pick", json!({"x": n.x, "y": n.y})) {
                 Ok(r) => app.ui.point_color = r["index"].as_u64().unwrap_or(0) as usize,
+                Err(e) => app.toast_error(ui.ctx(), e),
+            }
+            app.ui.tool.clear();
+        }
+        "maskPointColor" => {
+            // into the selected mask's samples; a refusal (8 samples, no mask) is said
+            let n = map.norm(q);
+            match app.run("mask.pointColor.pick", json!({"x": n.x, "y": n.y})) {
+                Ok(r) => app.ui.mask_point_color = r["index"].as_u64().unwrap_or(0) as usize,
                 Err(e) => app.toast_error(ui.ctx(), e),
             }
             app.ui.tool.clear();

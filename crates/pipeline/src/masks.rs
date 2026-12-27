@@ -410,7 +410,7 @@ pub fn alpha_key(m: &Mask, keys: AlphaKeys, ev: f32) -> u64 {
     use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, Hash, Hasher};
     // (a field added to `Mask` or `MaskComponent` fails to compile here until it is decided
     // whether the alpha reads it)
-    let Mask { id: _, name: _, visible: _, invert, components, adjust, refine, on_photo } = m;
+    let Mask { id: _, name: _, visible: _, invert, components, adjust, refine, on_photo, disabled_sections: _, point_colors: _ } = m;
     let (image, exposure) = reads(m);
     let mut h = BuildHasherDefault::<DefaultHasher>::default().build_hasher();
     keys.geo.hash(&mut h);
@@ -887,7 +887,8 @@ fn bilinear(p: &Plane, x: f32, y: f32) -> f32 {
 
 /// A rough display mapping for colour picking (so samples taken on screen match).
 pub(crate) fn tonemap_for_select(c: [f32; 3]) -> [f32; 3] {
-    c.map(|v| v / (1.0 + v))
+    // (a channel can lie far below 0 in a source decoded for a look, which only the CPU renders: no pole at −1)
+    c.map(|v| v / (1.0 + v.max(0.0)))
 }
 
 /// How far apart two selection-space OkLab colours are for a colour range: a, b at full weight, L

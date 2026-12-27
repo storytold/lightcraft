@@ -135,6 +135,8 @@ impl LightroomTask {
             (Phase::Reading, Kind::Inspect, _) => "",
             (Phase::Reading, Kind::Import, LightroomStep::Catalog) => crate::i18n::tr("Reading Lightroom catalog…"),
             (Phase::Reading, Kind::Import, LightroomStep::ReadPhotos) => crate::i18n::tr("Reading photos…"),
+            (Phase::Reading, Kind::Import, LightroomStep::Folders) => crate::i18n::tr("Listing folders…"),
+            (Phase::Reading, Kind::Import, LightroomStep::Sidecars) => crate::i18n::tr("Looking for sidecar files…"),
             (Phase::Reading, Kind::Import, LightroomStep::AddPhotos) => crate::i18n::tr("Adding photos…"),
             (Phase::Committing, ..) => crate::i18n::tr("Adding Lightroom photos…"),
             (Phase::Finalizing, ..) => crate::i18n::tr("Saving Lightroom import index…"),
@@ -162,6 +164,8 @@ impl LightroomTask {
         let step = match step {
             LightroomStep::Catalog => "catalog",
             LightroomStep::ReadPhotos => "readPhotos",
+            LightroomStep::Folders => "folders",
+            LightroomStep::Sidecars => "sidecars",
             LightroomStep::AddPhotos => "addPhotos",
         };
         json!({
@@ -1289,6 +1293,11 @@ mod tests {
         assert_eq!((rows[0].kind, rows[0].label.as_str()), ("lightroom", "Importing Lightroom catalog"));
         assert_eq!((rows[0].done, rows[0].total), (3, 10));
         assert!(rows[0].cancellable, "reading the catalog can stop");
+        h.app.lightroom.as_mut().unwrap().enter(Phase::Committing);
+        let row = h.app.session.activity.list().remove(0);
+        assert!(!row.cancellable, "the final catalog commit runs to the end");
+        assert!(h.app.session.activity.cancel(row.id).is_err());
+        assert!(!cancel.load(Ordering::Relaxed));
         h.app.lightroom.as_mut().unwrap().enter(Phase::Finalizing);
         let row = h.app.session.activity.list().remove(0);
         assert!(!row.cancellable, "index finalization runs to the end");
@@ -1556,6 +1565,8 @@ mod tests {
             collection_content: Vec::new(),
             warnings: vec!["warning".into()],
             skipped: Vec::new(),
+            keywords_read: true,
+            captions_read: true,
         }
         .inspection(false);
         assert_eq!(report["photos"], 0);

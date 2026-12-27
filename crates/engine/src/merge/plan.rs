@@ -10,7 +10,7 @@
 //! frames and canvas). Just before each photo is decoded its header is read
 //! again and the plan checked with it ([`holds`]).
 
-use super::{MergeKind, PANO_BLEND_BYTES, PANO_TILE_BYTES, PREVIEW_EDGE, fit_with_floor, mb, merge_budget, panorama_floor};
+use super::{Memory, MergeKind, PANO_BLEND_BYTES, PANO_TILE_BYTES, PREVIEW_EDGE, fit_with_floor, mb, panorama_floor};
 
 /// Bytes per pixel of a decoded photo held as a frame (32-bit float RGB).
 pub(crate) const FRAME_BYTES: f64 = 12.0;
@@ -26,18 +26,13 @@ const SAMPLE_BYTES: f64 = 8.0;
 /// What making a decoded photo smaller holds per pixel of the full-size photo (the resampler's
 /// intermediate), when it is made smaller.
 const RESAMPLE_BYTES: f64 = 12.0;
-/// An HDR merge holds per pixel of each frame: the frame (12), how near saturation it is (4) and,
-/// aligned, which of its pixels are valid (1); and a frame's size of radiance (12) besides.
-const HDR_FRAME_BYTES: f64 = 17.0;
-/// While an HDR merge measures how near saturation each frame is (every frame at once), each holds
-/// two maps of 4 bytes a pixel beside its frame (`lightcraft_merge::hdr::saturation`).
-const SATURATION_BYTES: f64 = 8.0;
+/// One saturation map per frame is kept through output. Calculating it uses a second map.
+const MAP_BYTES: f64 = 4.0;
 /// Which of an aligned frame's pixels are valid (a `bool` a pixel), kept from its alignment until
 /// its bracket is merged.
 const VALID_BYTES: f64 = 1.0;
-/// Deghosting holds each frame at most this long edge, in RGB with a weight (16 bytes) and a map (4).
+/// The longest edge of deghosting's reduced frames and maps.
 const DEGHOST_EDGE: f64 = 2048.0;
-const DEGHOST_BYTES: f64 = 20.0;
 /// A deghosted merge's overlay, per pixel of its result: a full-size float map
 /// (`lightcraft_merge::HdrResult::ghost`), made while the merge still holds its frames.
 const GHOST_BYTES: f64 = 4.0;
@@ -150,16 +145,39 @@ fn decode_peak(sizes: &[PhotoSize], edge: Option<usize>) -> f64 {
     peak.max(held)
 }
 
-/// What an HDR merge of frames of `px` pixels holds beyond the frames themselves, at the larger of
-/// its two peaks: measuring saturation (every frame at once), and merging (deghosted, its maps
-/// and, at the end, its full-size overlay).
-fn hdr_extra(px: &[f64], deghost: bool) -> f64 {
-    let frames: f64 = px.iter().sum();
-    let largest = px.iter().copied().fold(0.0, f64::max);
-    let ghost =
-        if deghost { px.iter().map(|&p| p.min(DEGHOST_EDGE * DEGHOST_EDGE)).sum::<f64>() * DEGHOST_BYTES + largest * GHOST_BYTES } else { 0.0 };
-    let merging = frames * (HDR_FRAME_BYTES - FRAME_BYTES) + largest * FRAME_BYTES + ghost;
-    merging.max(frames * SATURATION_BYTES)
+/// The largest planned area in a bracket. HDR requires equal decoded dimensions; when the
+/// estimates disagree, bound each frame's merge scratch and output by the largest area.
+fn largest_frame(px: &[f64]) -> f64 {
+    px.iter().copied().fold(0.0, f64::max)
+}
+
+/// Validity masks for aligned non-reference frames, retained through the bracket's merge.
+fn hdr_valid(px: &[f64], align: bool) -> f64 {
+    if align { largest_frame(px) * px.len().saturating_sub(1) as f64 * VALID_BYTES } else { 0.0 }
+}
+
+/// Peak beyond the decoded frames, including the bracket's retained alignment masks.
+fn hdr_extra(px: &[f64], align: bool, deghost: bool) -> f64 {
+    let frame = largest_frame(px);
+    let n = px.len() as f64;
+    let saturation = 2.0 * MAP_BYTES * n * frame;
+    let output = (MAP_BYTES * n + FRAME_BYTES) * frame;
+    let peak = if deghost {
+        let small = frame.min(DEGHOST_EDGE * DEGHOST_EDGE);
+        let maps = MAP_BYTES * n * small;
+        // Reduced RGB, validity weights and completed maps for each frame, the predicted
+        // reference RGB, and up to three extra float maps for each parallel non-reference job.
+        let parallel = px.len().saturating_sub(1) as f64;
+        let generation = (FRAME_BYTES + MAP_BYTES) * n * small + maps + (FRAME_BYTES + 3.0 * MAP_BYTES * parallel) * small;
+        // Keep the previous conservative allowance for reduced RGB, weights and maps alongside
+        // the full-size output and saturation maps.
+        let retained = (FRAME_BYTES + MAP_BYTES) * n * small + maps;
+        let output = output + GHOST_BYTES * frame + retained;
+        generation.max(saturation + maps).max(output)
+    } else {
+        saturation.max(output)
+    };
+    hdr_valid(px, align) + peak
 }
 
 /// The brackets an HDR panorama of `n` photos may be merged in: the one asked for, else (from
@@ -193,7 +211,8 @@ fn need_after(kind: &MergeKind, sizes: &[PhotoSize], edge: Option<usize>, decode
     match kind {
         MergeKind::Hdr { hdr } => {
             let frames: f64 = px.iter().sum::<f64>() * FRAME_BYTES;
-            (decode.max(frames + hdr_extra(&px, hdr.deghost != lightcraft_merge::Deghost::None)), None)
+            let merging = frames + hdr_extra(&px, hdr.align, hdr.deghost != lightcraft_merge::Deghost::None);
+            (decode.max(merging), None)
         }
         MergeKind::Panorama { .. } => (decode, Some(px.iter().sum())),
         MergeKind::HdrPanorama { hdr, bracket, .. } => {
@@ -202,10 +221,7 @@ fn need_after(kind: &MergeKind, sizes: &[PhotoSize], edge: Option<usize>, decode
             let deghost = hdr.deghost != lightcraft_merge::Deghost::None;
             // a merged bracket's radiance and, deghosted, its full-size overlay, per pixel
             let result = FRAME_BYTES + if deghost { GHOST_BYTES } else { 0.0 };
-            let largest = |set: &[f64]| set.iter().copied().fold(0.0, f64::max);
-            // aligned, every frame of a bracket (all of one size) but its reference is warped, and
-            // keeps which of its pixels are valid
-            let valid = |set: &[f64]| if hdr.align { largest(set) * set.len().saturating_sub(1) as f64 * VALID_BYTES } else { 0.0 };
+            let valid = |set: &[f64]| hdr_valid(set, hdr.align);
             let frames = px.iter().sum::<f64>() * FRAME_BYTES;
             let (mut peak, mut stitched) = (decode, 0.0f64);
             for b in brackets(*bracket, px.len()) {
@@ -214,7 +230,7 @@ fn need_after(kind: &MergeKind, sizes: &[PhotoSize], edge: Option<usize>, decode
                 let mut masks = 0.0f64;
                 for set in px.chunks(b) {
                     if valid(set) > 0.0 {
-                        peak = peak.max(frames + masks + valid(set) + largest(set) * FRAME_BYTES);
+                        peak = peak.max(frames + masks + valid(set) + largest_frame(set) * FRAME_BYTES);
                     }
                     masks += valid(set);
                 }
@@ -222,11 +238,11 @@ fn need_after(kind: &MergeKind, sizes: &[PhotoSize], edge: Option<usize>, decode
                 // the brackets merged before it, and its own merge (which counts its valid pixels)
                 let (mut held, mut merged, mut stitch) = (frames, 0.0f64, 0.0f64);
                 for set in px.chunks(b) {
-                    peak = peak.max(held + masks - valid(set) + merged + hdr_extra(set, deghost));
+                    peak = peak.max(held + masks - valid(set) + merged + hdr_extra(set, hdr.align, deghost));
                     held -= set.iter().sum::<f64>() * FRAME_BYTES;
                     masks -= valid(set);
-                    merged += largest(set) * result;
-                    stitch += largest(set);
+                    merged += largest_frame(set) * result;
+                    stitch += largest_frame(set);
                 }
                 stitched = stitched.max(stitch);
             }
@@ -274,9 +290,9 @@ fn floor_of(kind: &MergeKind, photos: Option<f64>) -> Option<f64> {
 }
 
 /// Whether a panorama's merge with its peak at `bytes` and a stitch of `stitch` pixels fits in
-/// `room`, its panorama no smaller than `floor` (the plan's estimate, [`floor_of`]).
-fn fits_in(pano: &lightcraft_merge::PanoOptions, (bytes, stitch): (f64, Option<f64>), floor: f64, room: f64) -> bool {
-    bytes <= room && stitch.is_none_or(|px| fit_with_floor(pano, px, floor, room).is_ok())
+/// `memory`, its panorama no smaller than `floor` (the plan's estimate, [`floor_of`]).
+fn fits_in(pano: &lightcraft_merge::PanoOptions, (bytes, stitch): (f64, Option<f64>), floor: f64, memory: Memory) -> bool {
+    bytes <= memory.bytes && stitch.is_none_or(|px| fit_with_floor(pano, px, floor, memory).is_ok())
 }
 
 fn what(kind: &MergeKind, preview: bool) -> &'static str {
@@ -288,8 +304,8 @@ fn what(kind: &MergeKind, preview: bool) -> &'static str {
     }
 }
 
-/// Plan a full-size merge of photos of `sizes` against `room` bytes (the merge's memory,
-/// [`super::merge_memory`]) before any is decoded. `Ok(None)`: their decode and merges fit at full
+/// Plan a full-size merge of photos of `sizes` against `memory` (the merge's memory,
+/// [`super::merge_room`]) before any is decoded. `Ok(None)`: their decode and merges fit at full
 /// size, and it runs as it always did, whatever its panorama's floor (the stitch checks that, from
 /// its canvas). `Ok(Some(edge))`: they don't, and a panorama's (or HDR panorama's) photos are
 /// decoded at most `edge` px on their long side: as large as fits and still leaves the panorama as
@@ -299,18 +315,17 @@ fn what(kind: &MergeKind, preview: bool) -> &'static str {
 /// merges, naming the memory needed and allowed.
 ///
 /// Photos that decode at full size aren't made smaller for a larger panorama: smaller frames make
-/// a smaller canvas, and the stitch decides as it did before merges were planned. (A panorama of
-/// smaller frames isn't refused after the stitch for the pixels the frames lack: it comes out as
-/// large as they give, whatever the floor.)
-pub(crate) fn plan_memory(kind: &MergeKind, sizes: &[PhotoSize], room: f64) -> Result<Option<usize>, String> {
-    let peak_fits = |edge: Option<usize>| need(kind, sizes, edge).0 <= room;
+/// a smaller canvas. The stitch checks the memory needed for its real floor before projecting.
+/// A stitch of smaller frames can produce only the pixels those frames supply.
+pub(crate) fn plan_memory(kind: &MergeKind, sizes: &[PhotoSize], memory: Memory) -> Result<Option<usize>, String> {
+    let peak_fits = |edge: Option<usize>| need(kind, sizes, edge).0 <= memory.bytes;
     if peak_fits(None) {
         return Ok(None);
     }
     let (Some(pano), Some(floor)) = (pano_of(kind), floor_of(kind, need(kind, sizes, None).1)) else {
         // an HDR is its photos' resolution: not made smaller than them
         let how = format!("with its {} photos at full size,", sizes.len());
-        return Err(not_enough(what(kind, false), &how, need(kind, sizes, None).0, room));
+        return Err(not_enough(what(kind, false), &how, need(kind, sizes, None).0, memory));
     };
     let long = sizes.iter().map(|s| s.long()).max().unwrap_or(0);
     let small = MIN_PLANNED_EDGE.min(long);
@@ -320,7 +335,7 @@ pub(crate) fn plan_memory(kind: &MergeKind, sizes: &[PhotoSize], room: f64) -> R
         } else {
             format!("with its {} photos at full size,", sizes.len())
         };
-        return Err(not_enough(what(kind, false), &how, need(kind, sizes, Some(small)).0, room));
+        return Err(not_enough(what(kind, false), &how, need(kind, sizes, Some(small)).0, memory));
     }
     // the smallest edge whose frames keep enough pixels for a panorama at its floor (memory bounds
     // the frames' size from above, below; this bounds it from below)
@@ -336,15 +351,15 @@ pub(crate) fn plan_memory(kind: &MergeKind, sizes: &[PhotoSize], room: f64) -> R
         }
     }
     let least = small.max(keeps);
-    let fits = |edge: usize| fits_in(pano, need(kind, sizes, Some(edge)), floor, room);
+    let fits = |edge: usize| fits_in(pano, need(kind, sizes, Some(edge)), floor, memory);
     // the largest edge whose frames fit and leave the stitch as large as it can be (what memory
     // allows for the blend, or the frames' own pixels, or what was asked): beyond it the frames
     // leave less room for the projected tiles ([`fit_with_floor`]), and the panorama comes out
     // smaller than with smaller frames
     let full = |edge: usize| {
         let px = need(kind, sizes, Some(edge)).1.unwrap_or(0.0);
-        let largest = (room / PANO_BLEND_BYTES).min(px).min(pano.max_megapixels * 1e6);
-        (room - px * FRAME_BYTES) / PANO_TILE_BYTES >= largest
+        let largest = (memory.bytes / PANO_BLEND_BYTES).min(px).min(pano.max_megapixels * 1e6);
+        (memory.bytes - px * FRAME_BYTES) / PANO_TILE_BYTES >= largest
     };
     // when the estimated floor fits at no edge, the panorama can be made only when overlap makes
     // its canvas, and its floor, smaller, and a canvas the smaller frames make is accepted as it
@@ -366,23 +381,23 @@ pub(crate) fn plan_memory(kind: &MergeKind, sizes: &[PhotoSize], room: f64) -> R
 /// Plan a preview (its frames are [`PREVIEW_EDGE`] px, but each photo is decoded at full size
 /// first, then merged or stitched): `Ok(true)` decodes `threads` photos at once, `Ok(false)` one at
 /// a time; refused when not even that, or the merge after it, fits.
-pub(crate) fn plan_preview(kind: &MergeKind, sizes: &[PhotoSize], room: f64, threads: usize) -> Result<bool, String> {
-    holds(kind, sizes, room, Some(PREVIEW_EDGE), Some(threads))
+pub(crate) fn plan_preview(kind: &MergeKind, sizes: &[PhotoSize], memory: Memory, threads: usize) -> Result<bool, String> {
+    holds(kind, sizes, memory, Some(PREVIEW_EDGE), Some(threads))
         .map(|()| true)
-        .or_else(|_| holds(kind, sizes, room, Some(PREVIEW_EDGE), Some(1)).map(|()| false))
+        .or_else(|_| holds(kind, sizes, memory, Some(PREVIEW_EDGE), Some(1)).map(|()| false))
 }
 
-/// Whether a merge of photos of `sizes` fits in `room` decoded at most `edge` px long, `threads`
+/// Whether a merge of photos of `sizes` fits in `memory` decoded at most `edge` px long, `threads`
 /// at once for a preview (`None`: a full-size merge, one at a time): the plan, checked again just
 /// before each photo is decoded with its header's size: the decode and merges, a panorama's floor
 /// left to the stitch, which knows its canvas ([`super::check_floor`]). Refused with the memory
 /// needed and allowed.
-pub(crate) fn holds(kind: &MergeKind, sizes: &[PhotoSize], room: f64, edge: Option<usize>, threads: Option<usize>) -> Result<(), String> {
+pub(crate) fn holds(kind: &MergeKind, sizes: &[PhotoSize], memory: Memory, edge: Option<usize>, threads: Option<usize>) -> Result<(), String> {
     let n = match threads {
         Some(t) => need_after(kind, sizes, edge, preview_decode(sizes, t)),
         None => need(kind, sizes, edge),
     };
-    if n.0 <= room {
+    if n.0 <= memory.bytes {
         return Ok(());
     }
     let how = match (threads, edge) {
@@ -391,16 +406,14 @@ pub(crate) fn holds(kind: &MergeKind, sizes: &[PhotoSize], room: f64, edge: Opti
         (None, Some(e)) if sizes.iter().any(|s| s.reduced(Some(e))) => format!("with its photos made {e} px on the long side,"),
         (None, _) => format!("with its {} photos at full size,", sizes.len()),
     };
-    Err(not_enough(what(kind, threads.is_some()), &how, n.0, room))
+    Err(not_enough(what(kind, threads.is_some()), &how, n.0, memory))
 }
 
-/// "not enough memory for this `what`: `how` it needs about N MB, but the merge's budget is M MB
-/// (…); merge fewer or smaller photos" ([`merge_budget`]).
-pub(crate) fn not_enough(what: &str, how: &str, need: f64, room: f64) -> String {
+pub(crate) fn not_enough(what: &str, how: &str, need: f64, memory: Memory) -> String {
     format!(
-        "not enough memory for this {what}: {how} it needs about {:.0} MB, {}; merge fewer or smaller photos",
+        "not enough memory for this {what}: {how} it needs about {:.0} MB, but {}",
         mb(need).ceil(),
-        merge_budget(mb(room.max(0.0)).floor())
+        memory.refusal(need, "merge fewer or smaller photos")
     )
 }
 

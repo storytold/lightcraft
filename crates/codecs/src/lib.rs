@@ -133,7 +133,13 @@ impl Decoded {
 
     /// Convert owned pixels to the working space in their existing allocation.
     pub fn into_working(self) -> Rgb32f {
-        working_pixels(self.image, &self.space, self.alpha.as_ref())
+        self.into_working_with_alpha().0
+    }
+
+    /// Convert owned pixels in place, flattening onto white and returning the straight alpha separately.
+    pub fn into_working_with_alpha(self) -> (Rgb32f, Option<Plane>) {
+        let image = working_pixels(self.image, &self.space, self.alpha.as_ref());
+        (image, self.alpha)
     }
 
     /// Display-encoded 8-bit sRGB (gamut clipped), with alpha.
@@ -221,11 +227,9 @@ pub fn read_header(bytes: &[u8]) -> Result<Header> {
 }
 
 /// A file's width and height as cheaply as its format allows, for planning memory before a
-/// decode: [`read_header`]'s stored size (orientation not applied), except for JPEG XL, whose
-/// `read_header` is a small decode (an import validates the file with it), and whose size comes
-/// from its headers alone here, with its orientation applied (width and height swapped for
-/// orientations 5–8, unlike [`read_header`] and [`decode`]). Rely only on the pixel count and the
-/// long side. Formats without a header reader decode, as in [`read_header`].
+/// decode. GIF, BMP and JPEG XL skip the small validation decode that [`read_header`] can run
+/// at import. The size is stored (orientation not applied), except for JPEG XL, whose width and
+/// height are swapped for orientations 5–8. Rely only on the pixel count and the long side.
 pub fn read_size(bytes: &[u8]) -> Result<(u32, u32)> {
     let format = sniff(bytes).ok_or(Error::UnknownFormat)?;
     std::panic::catch_unwind(|| read_size_unguarded(bytes, format)).unwrap_or_else(|_| Err(Error::Malformed(format, "header reader panicked".into())))
@@ -237,6 +241,7 @@ pub fn read_size_unguarded(bytes: &[u8], format: Format) -> Result<(u32, u32)> {
     match format {
         #[cfg(feature = "jxl")]
         Format::Jxl => jxl::size(bytes),
+        Format::Gif | Format::Bmp => other::size(bytes, format),
         _ => read_header_unguarded(bytes, format).map(|h| (h.width, h.height)),
     }
 }

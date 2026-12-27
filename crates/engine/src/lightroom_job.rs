@@ -250,6 +250,10 @@ pub enum LightroomStep {
     Catalog,
     /// Reading the photos the catalog names (headers, content hash): nearly all of the time.
     ReadPhotos,
+    /// Listing the folders of those photos, to know which sidecars are there.
+    Folders,
+    /// Looking for the XMP sidecars of the photos that were read.
+    Sidecars,
     /// Adding the photos read (batch by batch, as they arrive) and then the collections.
     AddPhotos,
 }
@@ -262,7 +266,17 @@ pub struct LightroomProgress {
     pub catalog_total: Arc<AtomicUsize>,
     pub catalog_done: Arc<AtomicUsize>,
     read_total: Arc<AtomicUsize>,
+    /// Probes counted by the file import, plus completed rows that needed no probe.
     read_done: Arc<AtomicUsize>,
+    read_skipped: Arc<AtomicUsize>,
+    prepared_masters: Arc<AtomicUsize>,
+    probe_total: Arc<AtomicUsize>,
+    /// The whole catalog's master and photo counts are known.
+    counted: Arc<AtomicBool>,
+    folder_total: Arc<AtomicUsize>,
+    folder_done: Arc<AtomicUsize>,
+    sidecar_total: Arc<AtomicUsize>,
+    sidecar_done: Arc<AtomicUsize>,
     add_total: Arc<AtomicUsize>,
     add_done: Arc<AtomicUsize>,
     /// The catalog is read: the photos are next.
@@ -270,10 +284,9 @@ pub struct LightroomProgress {
 }
 
 impl LightroomProgress {
-    /// Reading the photos is nearly all of an import's time; the catalog and readying the photos
-    /// take the rest of [`LightroomProgress::fraction`].
     const CATALOG_SHARE: f32 = 0.05;
     const READ_SHARE: f32 = 0.85;
+    const PREPARE_SHARE: f32 = 0.06;
 
     /// The step under way, with how much of it is done and its total (0 while not yet known).
     pub fn step(&self) -> (LightroomStep, usize, usize) {
@@ -281,25 +294,50 @@ impl LightroomProgress {
         if !self.photos.load(Ordering::Relaxed) {
             return (LightroomStep::Catalog, load(&self.catalog_done), load(&self.catalog_total));
         }
-        let (read_done, read_total) = (load(&self.read_done), load(&self.read_total));
-        let (add_done, add_total) = (load(&self.add_done), load(&self.add_total));
-        // nothing to read (every photo is already in the library) goes straight to adding
-        if read_done < read_total || (read_total == 0 && add_done == 0) {
+        if !self.counted.load(Ordering::Acquire) {
+            return (LightroomStep::ReadPhotos, 0, 0);
+        }
+        let (folder_done, folder_total) = (load(&self.folder_done), load(&self.folder_total));
+        let (sidecar_done, sidecar_total) = (load(&self.sidecar_done), load(&self.sidecar_total));
+        let probes = load(&self.read_done);
+        let (read_done, read_total) = (probes + load(&self.read_skipped), load(&self.read_total));
+        // The probe count sees the active batch, while the photos count spans the whole catalog.
+        if probes >= load(&self.probe_total) {
+            if folder_done < folder_total {
+                return (LightroomStep::Folders, folder_done, folder_total);
+            }
+            if sidecar_done < sidecar_total {
+                return (LightroomStep::Sidecars, sidecar_done, sidecar_total);
+            }
+        }
+        if read_done < read_total || load(&self.prepared_masters) < read_total {
             (LightroomStep::ReadPhotos, read_done, read_total)
         } else {
-            (LightroomStep::AddPhotos, add_done, add_total)
+            (LightroomStep::AddPhotos, load(&self.add_done), load(&self.add_total))
         }
     }
 
     /// The whole preparation, 0..=1.
     pub fn fraction(&self) -> f32 {
-        let (step, done, total) = self.step();
-        let part = if total == 0 { 0.0 } else { (done as f32 / total as f32).clamp(0.0, 1.0) };
-        match step {
-            LightroomStep::Catalog => Self::CATALOG_SHARE * part,
-            LightroomStep::ReadPhotos => Self::CATALOG_SHARE + Self::READ_SHARE * part,
-            LightroomStep::AddPhotos => Self::CATALOG_SHARE + Self::READ_SHARE + (1.0 - Self::CATALOG_SHARE - Self::READ_SHARE) * part,
+        let load = |n: &AtomicUsize| n.load(Ordering::Relaxed);
+        let portion = |done: usize, total: usize| (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+        if !self.photos.load(Ordering::Relaxed) {
+            return Self::CATALOG_SHARE * portion(load(&self.catalog_done), load(&self.catalog_total));
         }
+        if !self.counted.load(Ordering::Acquire) {
+            return Self::CATALOG_SHARE;
+        }
+        // Folder and sidecar totals grow with each batch. Use the fixed catalog totals for the
+        // overall fraction and count every batch's preparation when its masters are ready.
+        let read_total = load(&self.read_total);
+        let read_done = load(&self.read_done) + load(&self.read_skipped);
+        let prepared = load(&self.prepared_masters);
+        let add_total = load(&self.add_total);
+        let add = portion(load(&self.add_done), add_total);
+        let read = if read_total == 0 { 1.0 } else { portion(read_done, read_total) };
+        let prepare = if read_total == 0 { 1.0 } else { portion(prepared, read_total) };
+        let add_share = 1.0 - Self::CATALOG_SHARE - Self::READ_SHARE - Self::PREPARE_SHARE;
+        (Self::CATALOG_SHARE + Self::READ_SHARE * read + Self::PREPARE_SHARE * prepare + add_share * add).min(1.0)
     }
 }
 
@@ -327,11 +365,17 @@ pub struct LightroomJob {
 impl LightroomJob {
     /// Snapshot session state only.  This constructor performs no filesystem work.
     pub fn new(s: &mut crate::Session, path: PathBuf, update_existing: bool) -> crate::Result<Self> {
-        let opts = options();
-        let import = ImportJob::new(s, opts)?;
-        // an original counts as soon as it is read (the slow part, file by file); the whole
-        // import's photos are counted from the start, not batch by batch
-        let progress = LightroomProgress { read_done: Arc::clone(&import.read_done), ..LightroomProgress::default() };
+        let mut import = ImportJob::new(s, options())?;
+        import.list_folders = true;
+        let progress = LightroomProgress {
+            read_done: Arc::clone(&import.read_done),
+            probe_total: Arc::clone(&import.read_total),
+            folder_total: Arc::clone(&import.folder_total),
+            folder_done: Arc::clone(&import.folder_done),
+            sidecar_total: Arc::clone(&import.sidecar_total),
+            sidecar_done: Arc::clone(&import.sidecar_done),
+            ..LightroomProgress::default()
+        };
         let archive_dir = s.library.as_ref().filter(|library| library.on_disk).map(|library| library.dir.join("Interop"));
         let existing = s
             .catalog
@@ -439,6 +483,7 @@ impl LightroomJob {
         // the catalog step's last unit (validation, archive, index), then the photos
         self.progress.read_total.store(masters, Ordering::Relaxed);
         self.progress.add_total.store(n, Ordering::Relaxed);
+        self.progress.counted.store(true, Ordering::Release);
         self.progress.catalog_done.fetch_add(1, Ordering::Relaxed);
         self.progress.photos.store(true, Ordering::Relaxed);
         self.shapes = photos
@@ -509,7 +554,7 @@ impl LightroomJob {
         let before = self.progress.read_done.load(Ordering::Relaxed);
         // Each original is looked for once. A missing one is not read: its catalog record is
         // enough for a placeholder, and probing it would only add failed I/O and errors.
-        let (mut paths, mut missing_sources, mut cloud_only, mut masters) = (Vec::new(), HashSet::new(), 0, 0);
+        let (mut paths, mut missing_sources, mut cloud_only, mut masters) = (Vec::new(), HashSet::new(), 0, 0usize);
         for p in photos.iter().filter(|p| is_master(p)) {
             if cancel.load(Ordering::Relaxed) {
                 return Some(Err(cancelled()));
@@ -563,7 +608,9 @@ impl LightroomJob {
             mapped.push(MappedPhoto::new(src, shape, self.region_frame));
         }
         // (an original already in the library is not read, but is done with)
-        self.progress.read_done.store(before + masters, Ordering::Relaxed);
+        let probed = self.progress.read_done.load(Ordering::Relaxed) - before;
+        self.progress.read_skipped.fetch_add(masters.saturating_sub(probed), Ordering::Relaxed);
+        self.progress.prepared_masters.fetch_add(masters, Ordering::Relaxed);
         Some(Ok(LightroomBatch { photos: mapped, normal, missing_sources, cloud_only, token: self.token.clone() }))
     }
 }
@@ -869,6 +916,8 @@ mod tests {
             collection_content: Vec::new(),
             warnings: Vec::new(),
             skipped: Vec::new(),
+            keywords_read: true,
+            captions_read: true,
         }
     }
 
@@ -933,16 +982,32 @@ mod tests {
         p.photos.store(true, Ordering::Relaxed);
         assert_eq!(p.step(), (LightroomStep::ReadPhotos, 0, 0), "the photos are not counted yet");
         forward(&p);
-        set(&p.add_total, 100);
+        set(&p.add_total, 101);
+        set(&p.add_done, 1);
+        assert_eq!(p.step(), (LightroomStep::ReadPhotos, 0, 0), "a photo the library has, while the others are not counted yet");
+        forward(&p);
         set(&p.read_total, 100);
+        set(&p.probe_total, 100);
+        set(&p.folder_total, 10);
+        set(&p.sidecar_total, 100);
+        p.counted.store(true, Ordering::Relaxed);
         set(&p.read_done, 40);
         assert_eq!(p.step(), (LightroomStep::ReadPhotos, 40, 100));
         forward(&p);
         set(&p.read_done, 100);
-        set(&p.add_done, 25);
-        assert_eq!(p.step(), (LightroomStep::AddPhotos, 25, 100));
+        set(&p.folder_done, 4);
+        assert_eq!(p.step(), (LightroomStep::Folders, 4, 10));
         forward(&p);
-        set(&p.add_done, 100);
+        set(&p.folder_done, 10);
+        set(&p.sidecar_done, 60);
+        assert_eq!(p.step(), (LightroomStep::Sidecars, 60, 100), "not \"0 of 100\" added while the sidecars are looked for");
+        forward(&p);
+        set(&p.sidecar_done, 100);
+        set(&p.prepared_masters, 100);
+        set(&p.add_done, 25);
+        assert_eq!(p.step(), (LightroomStep::AddPhotos, 25, 101));
+        forward(&p);
+        set(&p.add_done, 101);
         forward(&p);
         assert!(p.fraction() > 0.999);
         // every photo already in the library: nothing to read
@@ -950,6 +1015,7 @@ mod tests {
         known.photos.store(true, Ordering::Relaxed);
         set(&known.add_total, 5);
         set(&known.add_done, 5);
+        known.counted.store(true, Ordering::Relaxed);
         assert_eq!(known.step(), (LightroomStep::AddPhotos, 5, 5));
     }
 
@@ -1282,17 +1348,7 @@ mod tests {
     #[test]
     fn oversized_history_archive_keeps_the_import_successful_with_warning() {
         let archive_dir = std::env::temp_dir().join(format!("lightcraft-lr-prepared-scale-{}", std::process::id()));
-        let mut data = CatalogImport {
-            source: "fixture.lrcat".into(),
-            catalog_id: None,
-            catalog_path: None,
-            photos: Vec::new(),
-            collections: Vec::new(),
-            members: Vec::new(),
-            collection_content: Vec::new(),
-            warnings: Vec::new(),
-            skipped: Vec::new(),
-        };
+        let mut data = empty_data();
         data.photos = (0..5_000)
             .map(|source_id| {
                 let mut p = photo(source_id, &format!("/missing/scale-{source_id}.jpg"), &[]);
@@ -1377,6 +1433,7 @@ mod tests {
         job.queue = photos.into();
         job.progress.read_total.store(n, Ordering::Relaxed);
         job.progress.add_total.store(n, Ordering::Relaxed);
+        job.progress.counted.store(true, Ordering::Release);
         job.progress.photos.store(true, Ordering::Relaxed);
         let cancel = AtomicBool::new(false);
         let first = job.next_batch(&cancel).unwrap().unwrap();
@@ -1419,6 +1476,7 @@ mod tests {
         let token = LightroomLibraryToken::capture(&session);
         assert!(token.matches(&session));
         session.library_identity = Arc::new(());
+        session.sync_frames = Default::default();
         assert!(!token.matches(&session));
     }
 
@@ -1893,6 +1951,21 @@ mod tests {
         assert_eq!(report["keptOwnProfile"], 1, "{report}");
     }
 
+    /// A catalog names its originals one by one: looking for their sidecars asked the disk about a dozen names for each,
+    /// uncounted, and an import of 31,000 photos stood at "0 of 31503" (#6971). Their folders are listed instead.
+    #[test]
+    fn the_disk_is_not_asked_about_a_sidecar_the_originals_folder_does_not_have() {
+        let (dir, source) = catalog_with_original("listed-folder");
+        crate::import::tests_listed_folders::settle(&dir.0);
+        let mut s = crate::Session::new();
+        s.media.file_probe = Some(Arc::new(|_| Ok(crate::media::ProbeInfo { format: "ARW".into(), width: 20, height: 10, ..Default::default() })));
+        let mut job = LightroomJob::new(&mut s, source, false).unwrap().with_placeholder_check(|_| false);
+        let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
+        assert_eq!(job.import.listed.asked.load(Ordering::Relaxed), 0);
+        commit_prepared(&mut s, prepared).unwrap();
+        assert_eq!(job.progress().step(), (LightroomStep::AddPhotos, 1, 1), "the original was read, looked up and added");
+    }
+
     /// An online-only original (a Dropbox placeholder) is not read, so not downloaded (#4549): the photo comes from
     /// the catalog's record and is not reported missing, and the report counts it. A file that is here is read.
     #[test]
@@ -1916,6 +1989,112 @@ mod tests {
             assert_eq!(report["missing"].as_array().map(Vec::len), Some(0), "not missing: {report}");
             let id = lightcraft_catalog::PhotoId(report["mapping"]["1"].as_u64().unwrap());
             assert_eq!(s.catalog.photo(id).unwrap().rating, 5, "the catalog's record: {report}");
+        }
+    }
+
+    /// Two catalogue rows for one online original the import adds (#6300): the file step commits the original before
+    /// the catalogue rows run, so the second row finds it in the library. Whether the second row is untouched or has
+    /// other edits, and whether `updateExisting` is on or off, the photo ends with the second row's develop state
+    /// (settings, edit mark and sidecar-read profile) as that row alone leaves it, not the first row's; the second
+    /// row's metadata still applies on top.
+    #[test]
+    fn two_rows_for_one_new_online_original_end_as_the_last_row() {
+        use crate::lightroom_catalog::tests::native_catalog_rows;
+        use crate::lightroom_sqlite::Value::{Integer as I, Null as N, Text as T};
+
+        let packet = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="-0.75"/>
+</rdf:RDF></x:xmpmeta>"#;
+
+        let import = |name: &str, include_first: bool, include_second: bool, second_untouched: bool, update_existing: bool, split: bool| {
+            let dir = std::env::temp_dir().join(format!("lightcraft-lr-job-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("Photos")).unwrap();
+            let _guard = Fixture(dir.clone());
+            std::fs::write(dir.join("Photos/test.ARW"), b"raw bytes the import must not read").unwrap();
+
+            let mut images = Vec::new();
+            let mut develops = Vec::new();
+            let mut metadata = Vec::new();
+            if include_first {
+                images.push(vec![I(1), T("row-one".into()), I(1), T("ARW".into()), I(20), I(10), I(5), I(1)]);
+                develops.push(vec![N, I(1), T("s = { Exposure2012 = -0.75 }".into()), I(1)]);
+                metadata.push(vec![N, I(1), T(packet.into())]);
+            }
+            if include_second {
+                images.push(vec![I(2), T("row-two".into()), I(1), T("ARW".into()), I(20), I(10), I(3), I(0)]);
+                let (settings, flag) = if second_untouched { ("", -1) } else { ("s = { Contrast2012 = 20 }", 1) };
+                develops.push(vec![N, I(2), T(settings.into()), I(flag)]);
+            }
+            let tables = vec![
+                (
+                    "AgLibraryRootFolder",
+                    "id_local INTEGER PRIMARY KEY, absolutePath, name, relativePathFromCatalog",
+                    vec![vec![N, T(dir.to_str().unwrap().into()), T("Photos".into()), T("".into())]],
+                ),
+                ("AgLibraryFolder", "id_local INTEGER PRIMARY KEY, rootFolder, pathFromRoot", vec![vec![N, I(1), T("Photos/".into())]]),
+                ("AgLibraryFile", "id_local INTEGER PRIMARY KEY, folder, idx_filename", vec![vec![N, I(1), T("test.ARW".into())]]),
+                ("Adobe_images", "id_local INTEGER PRIMARY KEY, id_global, rootFile, fileFormat, fileWidth, fileHeight, rating, pick", images),
+                ("Adobe_imageDevelopSettings", "id_local INTEGER PRIMARY KEY, image, text, hasDevelopAdjustmentsEx", develops),
+                ("Adobe_AdditionalMetadata", "id_local INTEGER PRIMARY KEY, image, xmp", metadata),
+            ];
+            let source = dir.join("source.lrcat");
+            std::fs::write(&source, native_catalog_rows(&tables, None)).unwrap();
+
+            let mut s = crate::Session::new();
+            s.media.file_probe = Some(Arc::new(|_| {
+                Ok(crate::media::ProbeInfo {
+                    format: "ARW".into(),
+                    width: 20,
+                    height: 10,
+                    kind: lightcraft_catalog::MediaKind::Raw,
+                    ..Default::default()
+                })
+            }));
+            let mut job = LightroomJob::new(&mut s, source, update_existing).unwrap().with_placeholder_check(|_| false);
+            let cancel = AtomicBool::new(false);
+            let start = job.start(&cancel).unwrap();
+            let mut import = LightroomImport::begin(&s, start).unwrap();
+            if split {
+                let mut tail = job.queue.split_off(1);
+                import.commit(&mut s, job.next_batch(&cancel).unwrap().unwrap()).unwrap();
+                job.queue.append(&mut tail);
+            }
+            while let Some(batch) = job.next_batch(&cancel) {
+                import.commit(&mut s, batch.unwrap()).unwrap();
+            }
+            let report = import.finish(&mut s, true).unwrap().report;
+            let key = if include_second { "2" } else { "1" };
+            let id = lightcraft_catalog::PhotoId(report["mapping"][key].as_u64().unwrap());
+            if include_first && include_second {
+                assert_eq!(report["mapping"]["1"].as_u64(), Some(id.0), "both rows share one record: {report}");
+                assert_eq!(report["imported"], 1, "{report}");
+            }
+            let photo = s.catalog.photo(id).unwrap();
+            ((*photo.develop).clone(), photo.edited.is_some(), photo.sidecar_read_profile.clone(), photo.rating)
+        };
+
+        for (second_untouched, update_existing) in [(true, false), (true, true), (false, false), (false, true)] {
+            let label = format!("{}-{}", if second_untouched { "untouched" } else { "edited" }, if update_existing { "update" } else { "keep" });
+            let first = import(&format!("first-{label}"), true, false, second_untouched, update_existing, false);
+            let alone = import(&format!("alone-{label}"), false, true, second_untouched, update_existing, false);
+            let both = import(&format!("both-{label}"), true, true, second_untouched, update_existing, false);
+            let split = import(&format!("split-{label}"), true, true, second_untouched, update_existing, true);
+
+            assert_eq!(first.0.light.exposure, -0.75, "{label}: first row sets exposure");
+            assert!(first.1, "{label}: first row marks the photo edited");
+            assert!(first.2.is_some(), "{label}: first row records the sidecar-read profile");
+            assert_eq!(both, alone, "{label}: photo ends as the second row alone");
+            assert_eq!(split, alone, "{label}: the same result across a batch boundary");
+            assert_eq!(both.3, 3, "{label}: second row's rating applies");
+            if second_untouched {
+                assert_eq!(both.0.light.exposure, 0.0, "{label}: untouched second row clears exposure");
+                assert!(!both.1, "{label}: untouched second row is unedited");
+                assert_eq!(both.2, None, "{label}: untouched second row clears the sidecar-read profile");
+            } else {
+                assert_eq!(both.0.light.exposure, 0.0, "{label}: edited second row replaces exposure");
+                assert_ne!(both.0.light.contrast, lightcraft_develop::DevelopSettings::default().light.contrast, "{label}: second row sets contrast");
+            }
         }
     }
 }

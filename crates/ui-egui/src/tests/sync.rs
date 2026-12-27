@@ -5,8 +5,9 @@
 //! * Right-click a folder in the sidebar's Folders section ▸ Synchronize Folder…: a dialog opens
 //!   at once and scans the folder without holding up the app, then says how many photos are new,
 //!   missing, or have metadata updates.
-//! * Right-click a folder in the sidebar's Local section: Synchronize Folder… is there when the
-//!   folder holds library photos (or has a folder with some inside), and not when it holds none.
+//! * Right-click a folder in the sidebar's Local section: Synchronize Folder… works when the
+//!   folder holds library photos (or has a folder with some inside), and is grayed out when it
+//!   holds none.
 //! * Synchronize with the defaults imports the new photos and leaves missing ones alone.
 //! * Ticking "Remove missing photos" also moves those to Recently Deleted.
 //! * Cancel leaves the library as it was.
@@ -505,13 +506,14 @@ fn the_dialog_shows_no_scan_of_a_library_that_was_closed() {
     assert!(h.app.ui.dialog.is_none(), "{:?}", h.app.ui.dialog);
 }
 
-/// Ask the changed folder's app for `command`, with every read of a photo held: the answer to come, and the gate that
-/// lets the reads go on. A read on this thread, which draws the window, fails at once.
+/// Ask the changed folder's app for `command`, with every read of a photo held, and wait for the first of them: the
+/// answer to come, and the gate that lets the reads go on. A read on this thread, which draws the window, fails at once.
 fn ask_with_reads_held(h: &mut Headless, command: &str, params: serde_json::Value) -> (Receiver<serde_json::Value>, Arc<AtomicBool>) {
-    let gate = Arc::new(AtomicBool::new(false));
-    let (held, window) = (gate.clone(), std::thread::current().id());
+    let (gate, reading) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (held, reads, window) = (gate.clone(), reading.clone(), std::thread::current().id());
     h.app.session.media.file_probe = Some(Arc::new(move |_: &str| {
         assert_ne!(std::thread::current().id(), window, "a file is read on the window's thread");
+        reads.store(true, Ordering::Relaxed);
         // (bounded, so a failing test can't hang)
         let end = std::time::Instant::now() + Duration::from_secs(30);
         while !held.load(Ordering::Relaxed) && std::time::Instant::now() < end {
@@ -520,6 +522,8 @@ fn ask_with_reads_held(h: &mut Headless, command: &str, params: serde_json::Valu
         Ok(lightcraft_engine::media::ProbeInfo { format: "PNG".into(), ..Default::default() })
     }));
     let answer = h.send("engine.execute", json!({"command": command, "params": params})).unwrap();
+    // (work that isn't there yet could end, when it is cancelled, without a trace of it in the window)
+    assert!(h.step_until(T, |_| reading.load(Ordering::Relaxed)), "{command}: no file is read");
     for _ in 0..3 {
         h.step();
     }
@@ -785,7 +789,7 @@ fn an_agents_synchronize_says_how_many_photos_kept_their_own_profile() {
     let mut named = (*photo.develop).clone();
     named.profile.id = r["imported"][0]["id"].as_str().unwrap().to_string();
     let read = SidecarData { rating: Some(3), develop: Some(DevelopPatch::Full(Box::new(named))), ..Default::default() };
-    let step = lightcraft_engine::sync::SyncStep::Sidecars(vec![(photo.id, photo.library_file().unwrap().to_string(), Ok(read))]);
+    let step = lightcraft_engine::sync::SyncStep::Sidecars(vec![(photo.id, photo.library_file().unwrap().to_string(), None, Ok(read))]);
     let r = answer_to_run(&mut h, |_| (), step);
     assert_eq!((&r["result"]["read"], &r["result"]["keptOwnProfile"]), (&json!(1), &json!(1)), "{r}");
 }
@@ -823,7 +827,7 @@ fn an_agents_synchronize_that_takes_a_mask_away_forgets_its_hidden_overlay() {
     let with = h.app.session.catalog.photo(photo).unwrap().clone();
     h.app.ui.mask_overlay_hidden.push((photo, with.develop.masks[0].id));
     let read = SidecarData { develop: Some(DevelopPatch::Full(Default::default())), ..Default::default() };
-    let step = lightcraft_engine::sync::SyncStep::Sidecars(vec![(photo, with.library_file().unwrap().to_string(), Ok(read))]);
+    let step = lightcraft_engine::sync::SyncStep::Sidecars(vec![(photo, with.library_file().unwrap().to_string(), None, Ok(read))]);
     let r = answer_to_run(&mut h, |_| (), step);
     assert_eq!(r["result"]["read"], 1, "{r}");
     assert!(h.app.ui.mask_overlay_hidden.is_empty(), "the next new mask takes the id: it must not start hidden");
@@ -911,8 +915,8 @@ fn a_folder_browsed_while_it_is_synchronized_joins_the_view_afterwards() {
     assert_eq!(h.app.session.undo.len(), undo + 2, "what was done meanwhile is not merged into the browse's step");
 }
 
-/// Right-click the Local row of `folder`; whether Synchronize Folder… is in its menu.
-fn local_menu_offers_synchronize(h: &mut Headless, folder: &str) -> bool {
+/// Right-click the Local row of `folder`, opening its menu.
+fn open_local_menu(h: &mut Headless, folder: &str) {
     let row = format!("source:local:{folder}");
     assert!(h.step_until(T, |h| h.app.widgets.iter().any(|(w, _)| *w == row)), "no row {row}");
     let rect = h.app.widgets.iter().find(|(w, _)| *w == row).map(|(_, r)| *r).unwrap();
@@ -921,7 +925,16 @@ fn local_menu_offers_synchronize(h: &mut Headless, folder: &str) -> bool {
     assert_eq!(r["ok"], true, "{r}");
     h.step();
     h.step();
-    h.app.widgets.iter().any(|(w, _)| *w == "folderSynchronize")
+}
+
+/// Right-click the Local row of `folder` and click its Synchronize Folder… row (it is always
+/// listed); whether its dialog opened.
+fn local_menu_synchronizes(h: &mut Headless, folder: &str) -> bool {
+    open_local_menu(h, folder);
+    let r = h.request("ui.clickWidget", json!({"id": "folderSynchronize"}), T);
+    assert_eq!(r["ok"], true, "the row is listed: {r}");
+    h.step();
+    matches!(h.app.ui.dialog, Some(Dialog::SynchronizeFolder { .. }))
 }
 
 #[test]
@@ -936,17 +949,13 @@ fn a_local_folder_with_library_photos_offers_synchronize() {
         assert_eq!(r["ok"], true, "{r}");
     }
     h.step();
-    assert!(!local_menu_offers_synchronize(&mut h, &native("empty")), "no library photos in it: nothing to synchronize");
+    assert!(!local_menu_synchronizes(&mut h, &native("empty")), "no library photos in it: grayed out, nothing to synchronize");
     // close that menu, then open the other folder's
     let r = h.request("ui.key", json!({"key": "Escape"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
     h.step();
-    assert!(local_menu_offers_synchronize(&mut h, &native("trip")), "the folder holds library photos");
-    let r = h.request("ui.clickWidget", json!({"id": "folderSynchronize"}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    h.step();
-    assert!(matches!(h.app.ui.dialog, Some(Dialog::SynchronizeFolder { .. })), "the dialog opens at once");
+    assert!(local_menu_synchronizes(&mut h, &native("trip")), "the folder holds library photos: the dialog opens at once");
     assert!(h.step_until(T, |h| matches!(&h.app.ui.dialog, Some(Dialog::SynchronizeFolder { counts: Some(_), .. }))));
 }
 
@@ -965,7 +974,7 @@ fn a_local_folders_menu_finds_the_missing_photos_moved_into_it() {
     let r = h.request("engine.execute", json!({"command": "local.addRoot", "params": {"path": moved}}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
-    local_menu_offers_synchronize(&mut h, &moved);
+    open_local_menu(&mut h, &moved);
     let r = h.request("ui.clickWidget", json!({"id": "folderFindMissingHere"}), T);
     assert_eq!(r["ok"], true, "the folder's menu offers it: {r}");
     assert!(h.step_until(T, |h| h.app.ui.last_find_missing.is_some()), "the search finished");

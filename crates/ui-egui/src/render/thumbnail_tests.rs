@@ -1509,6 +1509,104 @@ fn a_drag_gets_its_live_hdr_histogram_beside_the_drafts() {
 }
 
 #[test]
+fn a_draft_asked_with_the_other_blending_preview_answer_is_not_kept() {
+    let (mut app, work, ctx) = fixture();
+    let mut jobs = Vec::new();
+    for exposure in [1.0, 2.0, 3.0] {
+        let mut edit = lightcraft_develop::DevelopSettings::default();
+        edit.hdr.enabled = true;
+        edit.light.exposure = exposure;
+        app.session.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(edit), label: "drag".into(), edited: None }).unwrap();
+        let job = app.session.render_job(PhotoId(1), 32, 32, false, true).unwrap();
+        // the first two are asked with Alt held, the last after it was released
+        app.renderer.want_preview_state(Slot::HdrHistogram, Some(job.key), exposure < 3.0);
+        app.renderer.request(Slot::HdrHistogram, job, 95);
+        jobs.push(take_job(&work).1);
+    }
+    let mut jobs = jobs.into_iter();
+    let (first, _second, last) = (jobs.next().unwrap(), jobs.next().unwrap(), jobs.next().unwrap());
+    // more keys asked for later, short of the limit: the ones still running keep their answer
+    for key in 0..100u64 {
+        app.renderer.want_preview_state(Slot::HdrHistogram, Some(key), false);
+    }
+    app.renderer.want_preview_state(Slot::HdrHistogram, Some(last.key), false);
+    // a saturated draft that finishes after Alt was released is dropped (the same photo, the same drag)
+    finish(&mut app, &work, &ctx, Slot::HdrHistogram, first.run());
+    assert!(app.renderer.live_hdr_histogram.is_none(), "a saturated draft is not shown after Alt was released");
+    let last_key = last.key;
+    finish(&mut app, &work, &ctx, Slot::HdrHistogram, last.run());
+    assert_eq!(app.renderer.live_hdr_histogram.as_ref().map(|l| l.1), Some(last_key));
+    assert!(!app.renderer.live_hdr_histogram_saturated());
+    // a stored histogram of the other answer is dropped when the wanted one changes
+    app.renderer.want_preview_state(Slot::HdrHistogram, Some(1_000), true);
+    assert!(app.renderer.live_hdr_histogram.is_none());
+}
+
+#[test]
+fn a_job_still_running_keeps_its_blending_preview_answer_however_many_keys_follow() {
+    let (mut app, _work, _ctx) = fixture();
+    app.renderer.want_preview_state(Slot::Main, Some(1), true);
+    app.renderer.want_preview_state(Slot::Main, Some(2), true);
+    app.renderer.preview_ask_done(Slot::Main, 2);
+    for key in 10..10 + 400u64 {
+        app.renderer.want_preview_state(Slot::Main, Some(key), false);
+        // (every later job but the first has come back)
+        app.renderer.preview_ask_done(Slot::Main, key);
+    }
+    assert!(app.renderer.preview_superseded(Slot::Main, 1), "its job has not come back: the answer is kept");
+    assert!(!app.renderer.preview_superseded(Slot::Main, 2), "a job that came back is forgotten when room is needed");
+    let kept = app.renderer.preview_asks[&Slot::Main].keys.len();
+    assert!(kept <= PREVIEW_ASKS_KEPT, "{kept} answers kept");
+}
+
+#[test]
+fn jobs_replaced_while_they_wait_do_not_crowd_out_the_answers_that_matter() {
+    let (mut app, _work, _ctx) = fixture();
+    // a job that runs for the whole drag, asked with Alt held
+    app.renderer.want_preview_state(Slot::Region, Some(1), true);
+    // then far more asks than the limit, each replaced by the next before it ran
+    for key in 10..10 + 3 * PREVIEW_ASKS_LIMIT as u64 {
+        app.renderer.want_preview_state(Slot::Region, Some(key), false);
+        app.renderer.preview_ask_never_runs(Slot::Region, Some(key));
+    }
+    assert!(app.renderer.preview_superseded(Slot::Region, 1), "the running job keeps its answer");
+    let kept = app.renderer.preview_asks[&Slot::Region].keys.len();
+    assert!(kept <= PREVIEW_ASKS_KEPT, "{kept} answers kept");
+    // the newest ask is remembered, not thrown out by the next one
+    let newest = 9 + 3 * PREVIEW_ASKS_LIMIT as u64;
+    app.renderer.want_preview_state(Slot::Region, Some(newest + 1), false);
+    assert!(app.renderer.preview_asks[&Slot::Region].keys.iter().any(|ask| ask.key == newest));
+}
+
+#[test]
+fn the_newest_request_asked_with_the_other_blending_preview_answer_is_not_shown_and_is_asked_again() {
+    let (mut app, work, ctx) = fixture();
+    let job = app.session.render_job(PhotoId(1), 32, 32, false, true).unwrap();
+    app.renderer.want_preview_state(Slot::Main, Some(job.key), true);
+    app.renderer.request(Slot::Main, job.clone(), 100);
+    let (slot, queued) = take_job(&work);
+    // Alt was released before the frame that collects the result
+    app.renderer.want_preview_states(false);
+    finish(&mut app, &work, &ctx, slot, queued.run());
+    assert!(!app.renderer.textures.contains_key(&Slot::Main), "the saturated render is not shown");
+    assert!(!app.renderer.is_pending(Slot::Main), "its request is over");
+    app.renderer.want_preview_state(Slot::Main, Some(job.key), false);
+    app.renderer.request(Slot::Main, job, 100);
+    assert!(app.renderer.is_pending(Slot::Main), "the view can ask again");
+}
+
+#[test]
+fn a_zoomed_tile_asked_with_the_other_blending_preview_answer_is_superseded() {
+    let (mut app, _work, _ctx) = fixture();
+    app.renderer.want_preview_state(Slot::Region, Some(7), true);
+    assert!(!app.renderer.preview_superseded(Slot::Region, 7), "asked with what is wanted");
+    app.renderer.want_preview_state(Slot::Region, Some(8), false);
+    assert!(app.renderer.preview_superseded(Slot::Region, 7), "Alt released: the saturated tile is out of date");
+    assert!(!app.renderer.preview_superseded(Slot::Region, 8));
+    assert!(!app.renderer.preview_superseded(Slot::Region, 9), "a key never asked for is not judged");
+}
+
+#[test]
 fn library_reset_rejects_old_job_even_when_photo_id_and_key_are_reused() {
     let (mut app, work, ctx) = fixture();
     request(&mut app);
@@ -3607,7 +3705,7 @@ fn a_profile_reimported_with_other_content_refreshes_its_photos_thumbnails() {
 fn a_camera_profile_loaded_since_refreshes_its_photos_thumbnails() {
     use lightcraft_engine::media::{DcpProfile, LoadedCameraProfile};
     let loaded = |fingerprint: u64| LoadedCameraProfile {
-        profile: Arc::new(DcpProfile { name: String::new(), camera_model: String::new(), color: Default::default() }),
+        profile: Arc::new(DcpProfile { name: String::new(), camera_model: String::new(), color: Default::default(), default_black_render: 0 }),
         fingerprint,
     };
     let mut catalog = Catalog::default();

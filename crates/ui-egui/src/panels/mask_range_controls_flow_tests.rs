@@ -169,7 +169,8 @@ impl Fixture {
     fn tab(&mut self, key: &str) {
         let id = self.hits.get(key).unwrap().id;
         self.frame(vec![Event::PointerGone]);
-        for _ in 0..96 {
+        // (a full round of the panel is about a hundred stops)
+        for _ in 0..128 {
             if craft::ui::runtime::focus::focused_rec(&self.ctx).is_some_and(|r| r.stop.id == id) {
                 return;
             }

@@ -53,7 +53,9 @@ impl CurveInput {
         if s.process.process() >= lightcraft_develop::Process::V18 {
             // sampled right after the curve stage: the colour tools and the vignette come later (review on #4076);
             // the mixer stays, it runs before the curve stage
-            s.color = Default::default();
+            // (from V41 a raw's Vibrance runs before the tone map, so the sample depends on it)
+            let vibrance = if s.process.process() >= Process::V41 { s.color.vibrance } else { 0.0 };
+            s.color = lightcraft_develop::ColorAdj { vibrance, ..Default::default() };
             s.grading = Default::default();
             s.vignette = Default::default();
         }
@@ -134,7 +136,7 @@ pub(crate) fn finish(p: &crate::Prepared, plan: &crate::Plan<'_>, info: &SourceI
     let weights = if fp.sample_at_curve_stage { crate::light_v3::PRO_Y } else { fp.out_luma };
     let histogram = of_encoded(&samples, weights);
     let image = Rgba8 { width: w, height: h, data };
-    Rendered { image, histogram, deep: None }
+    Rendered { image, histogram, deep: None, alpha: None }
 }
 
 fn of_encoded(samples: &[[f32; 3]], weights: [f32; 3]) -> Histogram {
