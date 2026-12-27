@@ -51,6 +51,8 @@ pub struct Layout {
     more_top: f32,
     /// How far the page was scrolled.
     top: f32,
+    /// The height of all there is to scroll through.
+    height: f32,
 }
 
 /// Where the "More" section starts, below `confirmed` faces, `cols` a row.
@@ -289,10 +291,15 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
     // a row of confirmed faces that came or went above More moves the view by its height while faces of More are in view, so
     // that they stay where they are on the screen, under the pointer that confirms them
     let more_in_view = app.caches.more_seen.shown.is_some_and(|shown| shown.on_screen > 0);
+    // how far down the page may reach past its last face to let the view stay where it is
+    let mut room = 0.0;
     if let Some(was) = app.caches.person_layout.filter(|was| more_in_view && was.row_h == row_h) {
         let moved = more_top(page.confirmed.len(), was.cols, row_h) - was.more_top;
+        // (no further than it did, unless the view is moved: scrolling past the end must not make the page longer)
+        room = was.height;
         if moved != 0.0 {
             scroll = scroll.vertical_scroll_offset((was.top + moved).max(0.0));
+            room = f32::INFINITY;
         }
     }
     scroll.show_viewport(ui, |ui, viewport| {
@@ -301,12 +308,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
         let confirmed_rows = page.confirmed.len().div_ceil(cols);
         let more_rows = more.len().div_ceil(cols);
         let more_top = more_top(page.confirmed.len(), cols, row_h);
-        if super::detail::host::live(ui) {
-            app.caches.person_layout = Some(Layout { cols, row_h, more_top, top: viewport.top() });
-        }
         let total_h = more_top + SECTION_H + more_rows as f32 * row_h + PAD;
         // (at the end of the page a row of More that emptied leaves its room, or the view could not stay where it is)
-        let total_h = if more_in_view { total_h.max(viewport.bottom()) } else { total_h };
+        let total_h = total_h.max(viewport.bottom().min(room));
+        if super::detail::host::live(ui) {
+            app.caches.person_layout = Some(Layout { cols, row_h, more_top, top: viewport.top(), height: total_h });
+        }
         let (area, _) = ui.allocate_exact_size(vec2(width, total_h), Sense::hover());
         let visible = |top: f32, rows: usize| {
             let first = ((viewport.top() - top) / row_h).floor().max(0.0) as usize;

@@ -145,46 +145,66 @@ fn tops(h: &mut Headless, prefix: &str) -> Vec<(String, i64)> {
     out
 }
 
-#[test]
-fn a_new_row_of_confirmed_faces_does_not_move_more_on_the_screen() {
-    use crate::panels::person::{Face, PersonPage};
+/// The app on the page of Ann Lee.
+fn on_her_page() -> Headless {
     let services = Services { png: None, write_shared: Some(Arc::new(|_: &str, _: &[u8]| Ok(()))), ..Default::default() };
     let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo(), services), [1000.0, 700.0], 1.0);
     h.settle(T);
-    let ids: Vec<PhotoId> = h.app.session.catalog.photos().map(|p| p.id).take(2).collect();
     run(&mut h, "view.person", json!({"name": "Ann Lee"}));
-    // the page as the engine gives it with recognition on: `confirmed` faces of hers, and sixty that look like her
-    let show = |h: &mut Headless, confirmed: usize| {
-        let face = |photo: PhotoId, index: usize| Face {
-            photo: photo.0,
-            index,
-            rect: lightcraft_geom::Rect { x0: 0.2, y0: 0.2, x1: 0.5, y1: 0.6 },
-            score: 0.9,
-        };
-        let page = PersonPage {
-            name: "Ann Lee".into(),
-            total: confirmed,
-            confirmed: (0..confirmed).map(|i| face(ids[0], i)).collect(),
-            more: (0..60).map(|i| face(ids[1], i)).collect(),
-            ready: true,
-            ..Default::default()
-        };
-        let (revision, indexed) = (h.app.session.catalog.revision, h.app.session.face_index_generation());
-        h.app.caches.person_page = Some(("Ann Lee".into(), revision, indexed, 0.0, Arc::new(page)));
-        h.step();
-        h.step();
+    h
+}
+
+/// Her page as the engine gives it with recognition on: `confirmed` faces of hers, and `more` that look like her.
+fn show_page(h: &mut Headless, confirmed: usize, more: usize) {
+    use crate::panels::person::{Face, PersonPage};
+    let ids: Vec<PhotoId> = h.app.session.catalog.photos().map(|p| p.id).take(2).collect();
+    let face =
+        |photo: PhotoId, index: usize| Face { photo: photo.0, index, rect: lightcraft_geom::Rect { x0: 0.2, y0: 0.2, x1: 0.5, y1: 0.6 }, score: 0.9 };
+    let page = PersonPage {
+        name: "Ann Lee".into(),
+        total: confirmed,
+        confirmed: (0..confirmed).map(|i| face(ids[0], i)).collect(),
+        more: (0..more).map(|i| face(ids[1], i)).collect(),
+        ready: true,
+        ..Default::default()
     };
-    show(&mut h, 60);
+    let (revision, indexed) = (h.app.session.catalog.revision, h.app.session.face_index_generation());
+    h.app.caches.person_page = Some(("Ann Lee".into(), revision, indexed, 0.0, Arc::new(page)));
+    h.step();
+    h.step();
+}
+
+#[test]
+fn a_new_row_of_confirmed_faces_does_not_move_more_on_the_screen() {
+    let mut h = on_her_page();
+    show_page(&mut h, 60, 60);
     let tiles = tops(&mut h, "person-face:");
     let per_row = tiles.iter().take_while(|t| t.1 == tiles[0].1).count();
     // one full row, and More below it
-    show(&mut h, per_row);
+    show_page(&mut h, per_row, 60);
     let before = tops(&mut h, "more-face:");
     let (first, top) = before.first().cloned().expect("More is in view");
-    show(&mut h, per_row + 1);
+    show_page(&mut h, per_row + 1, 60);
     let after = tops(&mut h, "more-face:");
     let top_after = after.iter().find(|t| t.0 == first).expect("still in view").1;
     assert!((top_after - top).abs() <= 1, "at the same height on the screen: {top}, then {top_after}");
+}
+
+#[test]
+fn a_row_of_more_that_emptied_at_the_end_of_the_page_does_not_move_the_others() {
+    let mut h = on_her_page();
+    show_page(&mut h, 1, 60);
+    to_the_end(&mut h, "more-face:");
+    let before = tops(&mut h, "more-face:");
+    let (first, last) = (before.first().cloned().unwrap(), before.last().cloned().unwrap());
+    let in_last_row = before.iter().filter(|t| t.1 == last.1).count();
+    show_page(&mut h, 1, 60 - in_last_row);
+    for _ in 0..6 {
+        let after = tops(&mut h, "more-face:");
+        assert_eq!(after.len(), before.len() - in_last_row, "the last row is gone");
+        assert!((after[0].1 - first.1).abs() <= 1 && after[0].0 == first.0, "{first:?}, then {:?}", after[0]);
+        h.step();
+    }
 }
 
 #[test]
@@ -286,28 +306,47 @@ fn the_naming_bar_does_not_move_faces_that_all_fit_in_the_view() {
     name_two_faces_through_the_bar([1000.0, 1300.0], 0.0);
 }
 
-#[test]
-fn scrolling_past_the_last_face_does_not_make_the_page_longer() {
-    let mut h = reversed_in([1000.0, 700.0]);
-    let over = places(&mut h)[0].1;
-    let settle = |h: &mut Headless| {
-        for _ in 0..60 {
-            h.step();
-        }
-        h.settle(T);
-    };
-    gesture(&mut h, "ui.move", json!({"x": over[0] + 5, "y": over[1] + 5}));
-    gesture(&mut h, "ui.scroll", json!({"dy": -5000.0}));
-    settle(&mut h);
-    let at_the_end = places(&mut h);
-    // fingers on a trackpad pull the page past its end, and let it go
-    gesture(&mut h, "ui.scroll", json!({"dy": 0.0, "source": "trackpad", "phase": "start"}));
-    for _ in 0..5 {
-        gesture(&mut h, "ui.scroll", json!({"dy": -80.0, "source": "trackpad"}));
+/// Scroll to the end of the page with the wheel, over a tile whose id starts with `prefix`.
+fn to_the_end(h: &mut Headless, prefix: &str) {
+    let r = h.request("ui.widgets", json!({"filter": prefix}), T);
+    let over = &r["result"][0]["rect"];
+    gesture(h, "ui.move", json!({"x": over[0].as_f64().unwrap() + 5.0, "y": over[1].as_f64().unwrap() + 5.0}));
+    gesture(h, "ui.scroll", json!({"dy": -9000.0}));
+    come_to_rest(h);
+}
+
+fn come_to_rest(h: &mut Headless) {
+    for _ in 0..60 {
         h.step();
     }
-    assert_ne!(places(&mut h), at_the_end, "past the end");
-    gesture(&mut h, "ui.scroll", json!({"dy": 0.0, "source": "trackpad", "phase": "end"}));
-    settle(&mut h);
-    assert_eq!(places(&mut h), at_the_end);
+    h.settle(T);
+}
+
+/// Fingers on a trackpad pull the page past its end and let it go: it comes back to where it ended.
+#[track_caller]
+fn a_pull_past_the_end_comes_back(h: &mut Headless, prefix: &str) {
+    to_the_end(h, prefix);
+    let at_the_end = tops(h, prefix);
+    assert!(!at_the_end.is_empty());
+    gesture(h, "ui.scroll", json!({"dy": 0.0, "source": "trackpad", "phase": "start"}));
+    for _ in 0..5 {
+        gesture(h, "ui.scroll", json!({"dy": -80.0, "source": "trackpad"}));
+        h.step();
+    }
+    assert_ne!(tops(h, prefix), at_the_end, "past the end");
+    gesture(h, "ui.scroll", json!({"dy": 0.0, "source": "trackpad", "phase": "end"}));
+    come_to_rest(h);
+    assert_eq!(tops(h, prefix), at_the_end);
+}
+
+#[test]
+fn scrolling_past_the_last_face_does_not_make_the_page_longer() {
+    a_pull_past_the_end_comes_back(&mut reversed_in([1000.0, 700.0]), "unnamed-face:");
+}
+
+#[test]
+fn scrolling_past_the_last_face_of_more_does_not_make_a_persons_page_longer() {
+    let mut h = on_her_page();
+    show_page(&mut h, 1, 60);
+    a_pull_past_the_end_comes_back(&mut h, "more-face:");
 }
