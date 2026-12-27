@@ -590,7 +590,7 @@ struct CacheEntry {
     lin: Option<(u64, Arc<Rgb32f>)>,
     /// The joint colour NR's noise model of the whole frame ([`colour_noise`]), keyed by [`Plan::noise_key`].
     colour_noise: Option<(u64, nrc_joint::JointNoise)>,
-    /// The noise at black the signed spot heal works in ([`black_noise`]), keyed by [`Plan::black_key`].
+    /// The noise at black the signed spot heal and red eye work in ([`black_noise`]), keyed by [`Plan::black_key`].
     black_noise: Option<(u64, Option<f32>)>,
     planes: local::Planes,
     /// Alphas of the last render's masks (kept across changes to the image: those of masks that
@@ -636,8 +636,10 @@ pub struct Plan<'a> {
     /// Key of the whole frame's noise model for the joint colour NR ([`colour_noise`]): what it is
     /// measured after (everything before the colour NR), not the colour NR's own settings.
     pub noise_key: u64,
-    /// Key of the whole frame's noise at black ([`black_noise`]): what it is measured after, everything before
-    /// noise reduction. Unlike [`Self::noise_key`] it leaves out the luminance NR settings, which it doesn't read.
+    /// Key of the whole frame's noise at black ([`black_noise`]): what it is measured after (the whole frame's
+    /// geometry, white balance, local tone mapping and Convert Negative) and whether it is taken. Unlike
+    /// [`Self::noise_key`] it leaves out the noise reduction settings and the window, which it doesn't read, and
+    /// the eyes' and spots' own parameters, since it is measured before the retouching.
     pub black_key: u64,
     /// Red eye / pet eye corrections with their detected pupils, in output pixels.
     pub eyes: Vec<redeye::EyeK>,
@@ -789,7 +791,21 @@ fn plan_with<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &
         local::joint_colour_nr(s),
     ));
     let noise_key = hash_of((pre_nr_key, [d.nr_luminance, d.nr_detail, d.nr_contrast].map(f64::to_bits), detail_scale.to_bits()));
-    let black_key = hash_of((pre_nr_key, detail_scale.to_bits()));
+    // The noise at black is measured on the whole frame before the retouching and noise reduction
+    // ([`black_noise`]): the eyes' and spots' own parameters are left out, so dragging Darken, Pupil
+    // Size or a spot reuses it; only whether it is taken at all counts, so a `None` cached without
+    // a red eye or spot isn't reused once one is added.
+    let black_key = hash_of((
+        hash_of((format!("{:?}", full.0), full.1, full.2)),
+        [wb_t, wb_tint, info.as_shot_temp, info.as_shot_tint].map(f64::to_bits),
+        (local::checked_wb(s), local::smooth_wb_tint(s)),
+        local_tone::enabled(info, s),
+        negative::enabled(s).then(|| format!("{:?}", s.negative)),
+        src_long,
+        signed_nr,
+        detail_scale.to_bits(),
+        !s.spots.is_empty() || eyes.iter().any(|e| !e.pet),
+    ));
     Plan {
         settings,
         profile_look_applied,
@@ -880,11 +896,12 @@ pub fn colour_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc
 /// R−Y and B−Y) at the level where the signal equals its own noise, `c² = V(c)`. The intercept at
 /// black alone is often zero (shot noise dominates, the fit is a line through the origin), which
 /// would collapse the scale to the log floor while the shadows are really noisy; with a positive
-/// intercept and no slope this is that intercept's deviation. `None` unless the plan keeps signed
-/// samples and has spots, and when no tile gave samples to measure.
+/// intercept and no slope this is that intercept's deviation. Red eye reads it too: a red below it
+/// is noise ([`redeye::apply`]). `None` unless the plan keeps signed samples and has spots or a red
+/// (not pet) eye, and when no tile gave samples to measure.
 pub fn black_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<f32> {
     let s = &*p.settings;
-    if !p.signed_nr || s.spots.is_empty() {
+    if !p.signed_nr || (s.spots.is_empty() && p.eyes.iter().all(|e| e.pet)) {
         return None;
     }
     let (full, fw, fh) = &p.full;
@@ -955,13 +972,13 @@ fn lin_cpu_with_alpha(img: &mut Rgb32f, alpha: Option<&mut Plane>, info: &Source
     local::white_balance_for_nr(img, info, s, p.signed_nr);
     let measured = looks::keeps_negatives(info);
     optics::defringe_for_source(img, s, p.px_per_long / optics::DEFRINGE_REF_LONG, measured);
-    // (a plan that keeps signed samples heals them signed at its measured noise at black; without a
-    // measurement, as before V19)
+    // (a plan that keeps signed samples heals them signed at its measured noise at black, and red eye
+    // leaves a red below it alone; without a measurement, as before V19)
     // A measured look needs signed healing even without colour NR. With no noise
     // estimate, LogSpace::signed uses its minimum scale.
     let black = black.filter(|_| p.signed_nr).or(measured.then_some(0.0));
     spots::apply_with_alpha(img, alpha, &s.spots, &p.frame, p.px_per_long, spots::HealMethod::of(s), black);
-    redeye::apply(img, &p.eyes);
+    redeye::apply(img, &p.eyes, black);
 }
 
 /// The picture the AI Defringe model reads ([`lightcraft_denoise::defringe`], docs/ai-defringe.md): `s` rendered for

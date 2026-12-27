@@ -165,9 +165,21 @@ pub fn resolve(src: &Rgb32f, s: &DevelopSettings, frame: &Frame, w: usize, h: us
         .collect()
 }
 
-/// One pixel (pixel centre `(x, y)` in output pixels) through every eye.
+/// How much a pixel's red counts toward red eye: none at or below a quarter of `floor`, fully from
+/// half of it up. `floor` is the frame's noise at black ([`crate::black_noise`]) on the signed samples process
+/// V19 keeps through RAW joint colour noise reduction, else 0 (every pixel's red counts, as always).
+/// A red at the noise level is noise, whatever green and blue are: on signed samples a near-black
+/// pixel such as `[0.001, -0.004, -0.003]` scores four times redder than a pure red, and replaced by
+/// its own grey it turned black (#5638). Green and blue are not judged by their sign: a negative one
+/// can also be a real colour outside the working gamut. The GPU's `redeye_k` (map.wgsl) counts the same.
 #[inline]
-pub fn eye_pixel(c: [f32; 3], x: f32, y: f32, eyes: &[EyeK]) -> [f32; 3] {
+fn above_noise(r: f32, floor: f32) -> f32 {
+    if floor > 0.0 { smooth(0.25 * floor, 0.5 * floor, r) } else { 1.0 }
+}
+
+/// One pixel (pixel centre `(x, y)` in output pixels) through every eye; `floor`: see [`above_noise`].
+#[inline]
+pub fn eye_pixel(c: [f32; 3], x: f32, y: f32, eyes: &[EyeK], floor: f32) -> [f32; 3] {
     let mut c = c;
     for e in eyes {
         let d = ((x - e.cx) * (x - e.cx) + (y - e.cy) * (y - e.cy)).sqrt() / e.r;
@@ -179,7 +191,7 @@ pub fn eye_pixel(c: [f32; 3], x: f32, y: f32, eyes: &[EyeK]) -> [f32; 3] {
                 c = c.map(|v| v + (k - v) * m);
             } else {
                 let red = (c[0] - c[1].max(c[2])) / c[0].max(1e-6);
-                let a = m * smooth(0.25, 0.5, red);
+                let a = m * smooth(0.25, 0.5, red) * above_noise(c[0], floor);
                 let n = 0.5 * (c[1] + c[2]) * (1.0 - 0.9 * e.darken);
                 c = c.map(|v| v + (n - v) * a);
             }
@@ -195,15 +207,17 @@ pub fn eye_pixel(c: [f32; 3], x: f32, y: f32, eyes: &[EyeK]) -> [f32; 3] {
     c
 }
 
-/// Apply the eyes to `img` (output resolution), in place.
-pub fn apply(img: &mut Rgb32f, eyes: &[EyeK]) {
+/// Apply the eyes to `img` (output resolution), in place. `black`: the frame's noise at black on
+/// signed samples ([`crate::black_noise`]), below which a red doesn't count ([`above_noise`]).
+pub fn apply(img: &mut Rgb32f, eyes: &[EyeK], black: Option<f32>) {
     if eyes.is_empty() {
         return;
     }
     let w = img.width;
+    let floor = black.filter(|b| b.is_finite()).unwrap_or(0.0);
     for_rows(&mut img.data, w, |y, row| {
         for (x, px) in row.iter_mut().enumerate() {
-            *px = eye_pixel(*px, x as f32 + 0.5, y as f32 + 0.5, eyes);
+            *px = eye_pixel(*px, x as f32 + 0.5, y as f32 + 0.5, eyes, floor);
         }
     });
 }
@@ -342,16 +356,16 @@ mod tests {
     #[test]
     fn red_pupil_is_neutralized_and_darkened_iris_kept() {
         let eyes = [EyeK { cx: 50.0, cy: 50.0, r: 10.0, darken: 0.5, pet: false, catchlight: None }];
-        let red = eye_pixel([0.5, 0.04, 0.05], 50.0, 50.0, &eyes);
+        let red = eye_pixel([0.5, 0.04, 0.05], 50.0, 50.0, &eyes, 0.0);
         assert!((red[0] - red[1]).abs() < 0.01 && red[0] < 0.05, "{red:?}");
         let iris = [0.12, 0.1, 0.08];
-        let o = eye_pixel(iris, 52.0, 50.0, &eyes);
+        let o = eye_pixel(iris, 52.0, 50.0, &eyes, 0.0);
         assert!(o.iter().zip(&iris).all(|(a, b)| (a - b).abs() < 0.02), "not red: barely touched {o:?}");
-        let far = eye_pixel([0.5, 0.04, 0.05], 80.0, 50.0, &eyes);
+        let far = eye_pixel([0.5, 0.04, 0.05], 80.0, 50.0, &eyes, 0.0);
         assert_eq!(far, [0.5, 0.04, 0.05]);
         // darker with more Darken
-        let dark = eye_pixel([0.5, 0.2, 0.2], 50.0, 50.0, &[EyeK { darken: 1.0, ..eyes[0] }]);
-        let light = eye_pixel([0.5, 0.2, 0.2], 50.0, 50.0, &[EyeK { darken: 0.0, ..eyes[0] }]);
+        let dark = eye_pixel([0.5, 0.2, 0.2], 50.0, 50.0, &[EyeK { darken: 1.0, ..eyes[0] }], 0.0);
+        let light = eye_pixel([0.5, 0.2, 0.2], 50.0, 50.0, &[EyeK { darken: 0.0, ..eyes[0] }], 0.0);
         assert!(dark[1] < light[1]);
     }
 }
