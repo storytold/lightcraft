@@ -44,6 +44,8 @@ struct HostTarget {
     drag: bool,
     /// Announced as a selectable list item (a photo's thumbnail), not a button.
     list_item: bool,
+    /// The tooltip repeats part of the name, so it is not the description too ([`Target::tooltip_in_name`]).
+    tooltip_in_name: bool,
     /// Keeps the four arrows while focused and reports them ([`Target::arrows`]).
     arrows: bool,
     /// The arrows taken this pass.
@@ -77,6 +79,9 @@ impl Component for HostTarget {
     }
 
     fn access(&self, access: &mut Access, _: &Cx<'_, Self>) {
+        if self.tooltip_in_name {
+            access.untipped();
+        }
         match self.mode {
             // a list item carries AccessKit's selected state, which macOS reads as "selected"; a button's selected
             // state is published as toggled, which macOS reads as a check box
@@ -185,6 +190,8 @@ pub(crate) struct Target<'a> {
     pub label: String,
     /// A hover tooltip; empty for none.
     pub tooltip: String,
+    /// Whether the name already says what the tooltip does ([`Target::tooltip_in_name`]).
+    pub tooltip_in_name: bool,
     /// Whether a press may become a drag (the host reads `drag_started` from the response).
     pub drag: bool,
     /// Whether the target reads as the selected one.
@@ -203,6 +210,7 @@ impl<'a> Target<'a> {
         Target {
             label: label.into(),
             tooltip: String::new(),
+            tooltip_in_name: false,
             drag: false,
             selected: false,
             list_item: false,
@@ -215,6 +223,12 @@ impl<'a> Target<'a> {
     pub fn tooltip(mut self, tooltip: impl Into<String>) -> Self {
         self.tooltip = tooltip.into();
         self
+    }
+
+    /// A tooltip that shows what the name already says: it is not read a second time as the description.
+    pub fn tooltip_in_name(mut self, tooltip: impl Into<String>) -> Self {
+        self.tooltip_in_name = true;
+        self.tooltip(tooltip)
     }
 
     pub fn drag(mut self) -> Self {
@@ -255,12 +269,19 @@ impl<'a> Target<'a> {
 /// Show a host-painted target over `rect`, named `key` for egui. The caller registers its automation name with
 /// `register_response` when the pass is a live one.
 pub(crate) fn target(ui: &mut Ui, key: impl Hash + std::fmt::Debug, rect: Rect, spec: Target<'_>) -> HostOutput {
-    let mut control =
-        HostTarget { common: Common::new(), drag: spec.drag, list_item: spec.list_item, arrows: spec.arrows, taken: Vec::new(), mode: spec.mode }
-            .id(egui::Id::unique(key))
-            .label(spec.label)
-            .selected(spec.selected)
-            .enabled(ui.is_enabled());
+    let mut control = HostTarget {
+        common: Common::new(),
+        drag: spec.drag,
+        list_item: spec.list_item,
+        tooltip_in_name: spec.tooltip_in_name,
+        arrows: spec.arrows,
+        taken: Vec::new(),
+        mode: spec.mode,
+    }
+    .id(egui::Id::unique(key))
+    .label(spec.label)
+    .selected(spec.selected)
+    .enabled(ui.is_enabled());
     if !spec.tooltip.is_empty() {
         control = control.tooltip(spec.tooltip);
     }

@@ -345,6 +345,19 @@ fn pump_until_done(f: &mut Fixture, max: usize) -> Value {
     panic!("the job did not end in {max} pumps");
 }
 
+/// Pump with no budget until `n` photos of a background read are done; returns the pump's reply. A read's files are
+/// read by a worker, so a pump that has no time to wait for it only starts it (and a pump does at most one photo).
+fn pump_photos(f: &mut Fixture, n: u64) -> Value {
+    for _ in 0..100_000 {
+        let r = f.s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap();
+        if r["running"] != true || r["done"].as_u64() >= Some(n) {
+            return r;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    panic!("{n} photos were not done");
+}
+
 #[test]
 fn a_background_save_is_done_by_the_pump_and_shows_its_row() {
     let mut f = Fixture::new("bg-save");
@@ -372,8 +385,8 @@ fn stopping_a_background_read_between_pumps_commits_what_was_read_once() {
     saved_at_three(&mut f);
     let before = f.s.commits();
     f.s.execute("folder.readMetadata", &json!({"path": f.folder("a"), "background": true})).unwrap();
-    // a pump with a zero budget still does one photo
-    let r = f.s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap();
+    // a pump with a zero budget does no more than one photo
+    let r = pump_photos(&mut f, 1);
     assert_eq!((r["running"].as_bool(), r["done"].as_u64(), r["total"].as_u64()), (Some(true), Some(1), Some(3)), "{r}");
     let row = f.s.activity.list();
     assert_eq!((row[0].kind, row[0].done), ("readMetadata", 1));
@@ -393,13 +406,12 @@ fn a_photo_edited_while_a_background_read_waits_keeps_its_edit() {
     let mut f = Fixture::new("bg-read-edit");
     saved_at_three(&mut f);
     f.s.execute("folder.readMetadata", &json!({"path": f.folder("a"), "background": true})).unwrap();
-    f.s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap();
-    let r = f.s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap();
+    let r = pump_photos(&mut f, 2);
     assert_eq!((r["running"].as_bool(), r["done"].as_u64()), (Some(true), Some(2)), "two photos are read, nothing is committed yet: {r}");
     // every photo is edited before the job ends: the two already read must keep the edit
     let ids: Vec<u64> = ["one.png", "two.png", "three.png"].iter().map(|n| f.id(n).0).collect();
     f.s.execute("photo.rate", &json!({"ids": ids, "rating": 5})).unwrap();
-    let r = pump_until_done(&mut f, 10);
+    let r = pump_until_done(&mut f, 1000);
     let done = &r["result"];
     assert_eq!((done["total"].as_u64(), count(done, "read"), count(done, "failed")), (Some(3), 1, 2), "{r}");
     assert!(done["failed"][0]["error"].as_str().unwrap().contains("changed"), "{r}");
@@ -464,7 +476,7 @@ fn a_stopped_background_job_nobody_pumps_does_not_block_the_next_one() {
     let mut f = Fixture::new("bg-stopped");
     saved_at_three(&mut f);
     f.s.execute("folder.readMetadata", &json!({"path": f.folder("a"), "background": true})).unwrap();
-    f.s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap();
+    pump_photos(&mut f, 1);
     let before = f.s.commits();
     f.s.execute("activity.cancel", &json!({"all": true})).unwrap();
     // no pump follows: the next folder job ends the stopped one, which commits the one photo it read
@@ -531,8 +543,7 @@ fn a_photo_the_engine_touched_while_a_background_read_waits_is_still_read() {
     let mut f = Fixture::new("bg-read-bookkeeping");
     saved_at_three(&mut f);
     f.s.execute("folder.readMetadata", &json!({"path": f.folder("a"), "background": true})).unwrap();
-    f.s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap();
-    f.s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap();
+    pump_photos(&mut f, 2);
     // an op on a field the sidecar doesn't set, as the engine's own bookkeeping makes
     let (one, two) = (f.id("one.png"), f.id("two.png"));
     f.s.execute_fn("test.bookkeeping", |s| {
@@ -542,7 +553,7 @@ fn a_photo_the_engine_touched_while_a_background_read_waits_is_still_read() {
         Ok(Value::Null)
     })
     .unwrap();
-    let r = pump_until_done(&mut f, 10);
+    let r = pump_until_done(&mut f, 1000);
     assert_eq!((count(&r["result"], "read"), count(&r["result"], "failed")), (3, 0), "{r}");
 }
 
@@ -570,7 +581,7 @@ fn a_paced_read_follows_a_change_of_the_sidecar_naming() {
     f.s.execute("library.xmpPreferences", &json!({"naming": "stem"})).unwrap();
     f.s.execute("folder.readMetadata", &json!({"path": f.folder("a"), "background": true})).unwrap();
     f.s.execute("library.xmpPreferences", &json!({"naming": "full"})).unwrap();
-    let r = pump_until_done(&mut f, 10);
+    let r = pump_until_done(&mut f, 1000);
     assert_eq!((count(&r["result"], "read"), count(&r["result"], "failed")), (3, 0), "{r}");
     assert_eq!(f.rating("one.png"), 4, "read by the naming in force when it ran: {r}");
 }

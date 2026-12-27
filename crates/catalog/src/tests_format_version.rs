@@ -1011,6 +1011,7 @@ fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
         7 => Some((include_str!("fixtures/v7-catalog.snap.json"), include_str!("fixtures/v7-catalog.log.jsonl"))),
         8 => Some((include_str!("fixtures/v8-catalog.snap.json"), include_str!("fixtures/v8-catalog.log.jsonl"))),
         9 => Some((include_str!("fixtures/v9-catalog.snap.json"), include_str!("fixtures/v9-catalog.log.jsonl"))),
+        36 => Some((include_str!("fixtures/v36-catalog.snap.json"), include_str!("fixtures/v36-catalog.log.jsonl"))),
         _ => None,
     }
 }
@@ -2461,4 +2462,39 @@ fn film_search_tokens_wait_for_the_format_22_snapshot() {
             assert_eq!(journal.append(&[op]).is_ok(), accepted, "{search:?}");
         }
     }
+}
+
+/// Issue #2690: a library from before deletion dates opens with its Recently Deleted as it was, with no
+/// date made up for it, and keeps the dates of what is deleted from then on, in the log and the snapshot.
+#[test]
+fn a_library_from_before_deletion_dates_opens_undated_and_keeps_new_dates() {
+    let (mut base, _, _) = legacy_parts();
+    let ids: Vec<PhotoId> = base.photos().map(|p| p.id).collect();
+    base.apply(Op::SetDeleted { id: ids[0], deleted: true, deleted_at: None }).unwrap();
+    assert!(!base.to_snapshot().contains("deleted_at"), "what an older build wrote has no such field");
+    let m = MemStore::new();
+    m.set(SNAPSHOT, snap_at(34, &base, ""));
+    m.set(LOG, format!("{}\n", encode_record(3, &Op::SetDeleted { id: ids[1], deleted: true, deleted_at: None })).into_bytes());
+
+    let (mut j, mut c, r) = Journal::open(Box::new(m.clone())).unwrap();
+    assert_eq!(r.upgraded_from, Some(34));
+    assert!(ids.iter().all(|id| c.photo(*id).is_some_and(|p| p.deleted && p.deleted_at.is_none())));
+
+    let restore = Op::SetDeleted { id: ids[1], deleted: false, deleted_at: None };
+    c.apply(restore.clone()).unwrap();
+    let delete = c.delete_op(ids[1], "2026-03-01T10:00:00");
+    c.apply(delete.clone()).unwrap();
+    j.append(&[restore, delete]).unwrap();
+    drop(j);
+    let dates = |c: &Catalog| ids.iter().map(|id| c.photo(*id).unwrap().deleted_at.clone()).collect::<Vec<_>>();
+    let written = vec![None, Some("2026-03-01T10:00:00".to_string())];
+    let (mut j, c, r) = Journal::open(Box::new(m.clone())).unwrap();
+    assert_eq!((r.replayed, dates(&c)), (2, written.clone()), "from the log");
+    j.snapshot(&c).unwrap();
+    drop(j);
+    // the stored name, so that renaming the field can't silently drop the dates of saved libraries
+    let stored = String::from_utf8(m.get(SNAPSHOT).unwrap()).unwrap();
+    assert!(stored.contains(r#""deleted_at":"2026-03-01T10:00:00""#), "{stored}");
+    let (_, c, r) = Journal::open(Box::new(m)).unwrap();
+    assert_eq!((r.replayed, dates(&c)), (0, written), "from the snapshot");
 }

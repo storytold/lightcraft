@@ -1600,6 +1600,47 @@ fn default_tone_matches() {
     check("V18 default curve, HDR", &src, &plain, &h, &req);
 }
 
+/// Process V41's Vibrance on a raw (`vibrance_stage`): the GPU applies it to the scene's light before the tone map as the
+/// CPU does, on every raw tone curve and with a camera's exposure offset, both signs, with other sliders and in HDR, and
+/// keeps the earlier Vibrance for black & white and for a JPEG.
+#[test]
+fn vibrance_stage_matches() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(0, 480, 320);
+    let req = RenderRequest::fit(360, 360);
+    let curve = lightcraft_pipeline::tone::CameraTone::new(std::array::from_fn(|i| {
+        let x = 0.004 * 1.18f32.powi(i as i32);
+        [x, 1.0 - (-2.0 * x).exp()]
+    }))
+    .unwrap();
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let sources = [
+        ("default curve", SourceInfo { default_tone: Some(0.0), ..raw.clone() }),
+        ("default curve, offset", SourceInfo { default_tone: Some(0.4), ..raw.clone() }),
+        ("profile curve", SourceInfo { camera_tone: Some(curve), camera_tone_rgb: true, ..raw.clone() }),
+        ("camera curve", SourceInfo { camera_tone: Some(curve), ..raw.clone() }),
+        ("generic curve", raw.clone()),
+        ("JPEG", SourceInfo::default()),
+    ];
+    for vibrance in [-100.0, -35.0, 40.0, 100.0] {
+        let mut s = DevelopSettings { process: Process::V41.version(), ..Default::default() };
+        s.color.vibrance = vibrance;
+        for (name, info) in &sources {
+            check(&format!("V41 Vibrance {vibrance}, {name}"), &src, info, &s, &req);
+        }
+        let mut hdr = s.clone();
+        (hdr.hdr.enabled, hdr.light.exposure) = (true, 1.5);
+        check_hdr(&format!("V41 Vibrance {vibrance}, HDR"), &src, &sources[0].1, &hdr, &req, true);
+        (s.light.exposure, s.light.contrast, s.light.shadows, s.color.saturation) = (0.6, 25.0, 40.0, 20.0);
+        s.mixer.orange.sat = 30.0;
+        check(&format!("V41 Vibrance {vibrance} with other sliders"), &src, &sources[1].1, &s, &req);
+        s.treatment = lightcraft_develop::Treatment::Bw;
+        check(&format!("V41 Vibrance {vibrance}, B&W"), &src, &sources[0].1, &s, &req);
+    }
+}
+
 /// Process V18's Highlights relative to the frame's tonal range (`hs_range`): the GPU uses the plan's range as the CPU
 /// does, darkening and brightening, with Shadows, with Exposure, and in a window of a larger frame.
 #[test]
