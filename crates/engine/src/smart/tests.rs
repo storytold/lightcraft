@@ -19,17 +19,19 @@ fn temp(tag: &str) -> PathBuf {
 
 /// A Unix socket at `at`. It is bound in a short folder and renamed into place (a rename keeps it a
 /// socket), as a bound path is limited to about 100 bytes (104 on macOS), which the test folders under
-/// a per-user temp folder exceed.
+/// a per-user temp folder exceed. A rename can't leave its file system: when `at` is on another one
+/// than `/tmp` (or `/tmp` can't be used), the socket is bound at `at` itself, as it was before.
 #[cfg(unix)]
 fn bind_socket(at: &Path) -> std::os::unix::net::UnixListener {
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let short = Path::new("/tmp").join(format!("lc-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    std::fs::create_dir_all(&short).unwrap();
     let bound = short.join("s");
-    let listener = std::os::unix::net::UnixListener::bind(&bound).unwrap();
-    std::fs::rename(&bound, at).unwrap();
+    let placed = std::fs::create_dir_all(&short)
+        .and_then(|()| std::os::unix::net::UnixListener::bind(&bound))
+        .and_then(|listener| std::fs::rename(&bound, at).map(|()| listener));
+    let _ = std::fs::remove_file(&bound);
     let _ = std::fs::remove_dir(&short);
-    listener
+    placed.unwrap_or_else(|_| std::os::unix::net::UnixListener::bind(at).unwrap())
 }
 
 #[test]
