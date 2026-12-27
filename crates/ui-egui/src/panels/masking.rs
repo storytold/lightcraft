@@ -2424,7 +2424,8 @@ fn edits_masks_in_place(app: &LightcraftApp, id: &str) -> bool {
     let step = match id {
         "edit.undo" => app.session.redo.last(),
         "edit.redo" => app.session.undo.last(),
-        _ => return id.starts_with("mask.") || id == "develop.cancelInteraction",
+        "develop.cancelInteraction" => return app.session.last_cancel_masks_in_place,
+        _ => return id.starts_with("mask."),
     };
     // (the labels of the edits of a mask's components)
     const IN_PLACE: [&str; 9] = [
@@ -2538,6 +2539,35 @@ mod tests {
         assert_eq!(n, 2);
         assert!(w >= 24.0);
         assert_eq!(tile_layout(f32::NAN, long).0, 2);
+    }
+
+    #[test]
+    fn cancelling_interaction_releases_pick_when_mask_was_replaced() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        app.run("mask.add", json!({"kind": "colorRange", "samples": [[0.2, 0.2, 0.2]]})).unwrap();
+        let original_mask = app.session.active_mask.unwrap();
+
+        // An in-place edit cancelled inside an interaction keeps Pick armed.
+        app.run("develop.beginInteraction", json!({"label": "Color Range"})).unwrap();
+        app.run("mask.update", json!({"shape": {"kind": "colorRange", "samples": [[0.2, 0.2, 0.2]], "refine": 70.0}})).unwrap();
+        app.ui.tool = "colorRange".into();
+        aim_color_range(&mut app, 0);
+        app.run("develop.cancelInteraction", json!({})).unwrap();
+        assert!(app.session.last_cancel_masks_in_place);
+        assert_eq!(app.ui.tool, "colorRange");
+        assert!(app.ui.color_range_target.is_some());
+
+        // Deleting and re-adding a mask under the same id releases Pick on cancel (#7165).
+        app.run("develop.beginInteraction", json!({"label": "Edit Mask"})).unwrap();
+        app.run("mask.delete", json!({})).unwrap();
+        app.run("mask.add", json!({"kind": "colorRange", "samples": [[0.8, 0.8, 0.8]]})).unwrap();
+        assert_eq!(app.session.active_mask, Some(original_mask));
+        app.ui.tool = "colorRange".into();
+        aim_color_range(&mut app, 0);
+        app.run("develop.cancelInteraction", json!({})).unwrap();
+        assert!(!app.session.last_cancel_masks_in_place);
+        assert!(app.ui.tool.is_empty(), "Pick must be released when cancel restores a different range");
+        assert!(app.ui.color_range_target.is_none());
     }
 }
 

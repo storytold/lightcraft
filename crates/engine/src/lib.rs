@@ -589,6 +589,13 @@ pub struct Interaction {
     /// When a preview last failed to read the photo for `requested_wb`: the pending Auto is tried again only after
     /// [`presets::AUTO_WB_RETRY`], not on every step.
     pub auto_failed_at: Option<web_time::Instant>,
+    /// Whether a mask or component slot was added, deleted, duplicated, or reordered during this interaction
+    /// (so cancelling it may restore a different range under the same ID or index; see #7165).
+    pub masks_replaced: bool,
+}
+
+fn same_mask_slots(before: &[lightcraft_develop::Mask], after: &[lightcraft_develop::Mask]) -> bool {
+    before.len() == after.len() && before.iter().zip(after).all(|(a, b)| a.id == b.id && a.components.len() == b.components.len())
 }
 
 /// Whether `op` sets photo `id`'s develop settings, itself or inside a batch.
@@ -791,6 +798,8 @@ pub struct Session {
     pub interaction: Option<Interaction>,
     /// The number the last begun interaction was given ([`Interaction::serial`]).
     interaction_serial: u64,
+    /// Whether the last cancelled interaction kept every mask and component slot in place (#7165).
+    pub last_cancel_masks_in_place: bool,
     /// Set by a command whose change must not rewrite the photo's XMP sidecar even with auto-write on
     /// (a catalog-only edit of data the sidecar writer does not emit); consumed when the command ends.
     pub(crate) skip_auto_write: bool,
@@ -1157,6 +1166,7 @@ impl Session {
             trash_retry_survey: None,
             interaction: None,
             interaction_serial: 0,
+            last_cancel_masks_in_place: true,
             skip_auto_write: false,
             not_saved_in_result: false,
             folder_metadata: None,
@@ -2755,6 +2765,11 @@ impl Session {
             // a preview shows the Auto white balance of the positive it draws (about 2 ms on a thumbnail, so on every step);
             // it is compared with the preview shown now, whose stored white balance is the one `settings` carries
             let shown_now = self.develop_of(id).unwrap_or_default();
+            if !same_mask_slots(&shown_now.masks, &requested.masks)
+                && let Some(i) = &mut self.interaction
+            {
+                i.masks_replaced = true;
+            }
             // an edit that leaves the white balance shown as it is doesn't ask for another one, unless it names it
             if let Some(i) = &mut self.interaction
                 && (names_wb || requested.wb != shown_now.wb)
@@ -3342,6 +3357,7 @@ impl Session {
             deferred_sidecar: false,
             crop_edited: false,
             superseded: None,
+            masks_replaced: false,
         });
         Ok(())
     }
@@ -3426,12 +3442,15 @@ impl Session {
         // A snapshot an edit was committed over is not the photo's: the previews drawn after that
         // edit are given up and the photo comes back to what it left (CodeRabbit #4750).
         if let Some(i) = self.interaction.take() {
+            self.last_cancel_masks_in_place = !i.masks_replaced;
             let (settings, edited) = match i.superseded {
                 Some((settings, edited)) => (settings, edited),
                 None => (i.original, i.original_edited),
             };
             self.apply_silent(Op::SetDevelop { id: i.photo, settings, label: i.label, edited })?;
             self.write_deferred_sidecar(i.photo, i.deferred_sidecar);
+        } else {
+            self.last_cancel_masks_in_place = true;
         }
         Ok(())
     }
