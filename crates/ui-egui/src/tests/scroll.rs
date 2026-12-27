@@ -140,8 +140,10 @@ fn long_view(library: &crate::tests_fixtures::SyntheticLibrary, view: crate::sta
     (h, ids)
 }
 
-/// Tab and Shift+Tab go to the stops built in the last pass: from the last photo in view, the next
-/// photo's cell has to be built although it is out of view, and the one before the first.
+/// The focus crosses the edge of the view to a photo out of view: in the filmstrip Tab and Shift+Tab go to the stops
+/// built in the last pass, from the last photo in view to the next photo, whose cell has to be built although it is
+/// out of view, and from the first to the one before. The grid's photos are one Tab stop, the active photo (#5713):
+/// there Right and Left move the active photo, and the focus with it, across the edge.
 #[test]
 fn tab_crosses_the_edge_of_the_grids_and_the_filmstrip() {
     use crate::state::ViewMode;
@@ -152,16 +154,29 @@ fn tab_crosses_the_edge_of_the_grids_and_the_filmstrip() {
         let (area, prefix, key) = if film { ("filmstrip", "film", "film") } else { ("grid:scroll", "thumb", "cell") };
         let cell = |h: &Headless, i: usize| widget_opt(h, &format!("{prefix}:{}", ids[i].0));
         let focus = |i: usize| egui::Id::unique((key, ids[i].0));
+        // the photo at `i` takes the focus (in the grid, as the active photo: its one Tab stop)
+        let focus_on = |h: &mut Headless, i: usize| {
+            if !film {
+                assert!(h.app.run("library.select", json!({"ids": [ids[i].0], "active": ids[i].0})).is_ok());
+                assert!(h.settle(SETTLE));
+            }
+            h.view.ctx.memory_mut(|m| m.request_focus(focus(i)));
+            h.step();
+        };
+        let (next, back) = if film {
+            (json!({"key": "Tab"}), json!({"key": "Tab", "shift": true}))
+        } else {
+            (json!({"key": "ArrowRight"}), json!({"key": "ArrowLeft"}))
+        };
         let viewport = widget(&h, area);
         let last = (0..ids.len()).rev().find(|&i| cell(&h, i).is_some_and(|r| r.intersects(viewport))).expect("visible cells");
-        h.view.ctx.memory_mut(|m| m.request_focus(focus(last)));
-        h.step();
+        focus_on(&mut h, last);
         assert!(h.view.ctx.memory(|m| m.has_focus(focus(last))), "{view:?}: the last visible photo has the focus");
-        assert_eq!(h.request("ui.key", json!({"key": "Tab"}), T)["ok"], true);
+        assert_eq!(h.request("ui.key", next, T)["ok"], true);
         assert!(h.settle(SETTLE));
-        assert!(h.view.ctx.memory(|m| m.has_focus(focus(last + 1))), "{view:?}: Tab goes on to the next photo, out of view");
+        assert!(h.view.ctx.memory(|m| m.has_focus(focus(last + 1))), "{view:?}: the focus goes on to the next photo, out of view");
 
-        // scrolled away from the start, Shift+Tab from the first visible photo goes back to the one before
+        // scrolled away from the start, the focus goes back from the first visible photo to the one before
         let at = viewport.center();
         assert_eq!(h.request("ui.move", json!({"x": at.x, "y": at.y}), T)["ok"], true);
         let far = if film { json!({"dx": -2.5 * cell(&h, 0).unwrap().width()}) } else { json!({"dy": -1.5 * cell(&h, 0).unwrap().height()}) };
@@ -169,11 +184,10 @@ fn tab_crosses_the_edge_of_the_grids_and_the_filmstrip() {
         assert!(h.settle(SETTLE));
         let first = (0..ids.len()).find(|&i| cell(&h, i).is_some_and(|r| r.intersects(viewport))).expect("visible cells");
         assert!(first > 1, "{view:?}: scrolled away from the start");
-        h.view.ctx.memory_mut(|m| m.request_focus(focus(first)));
-        h.step();
-        assert_eq!(h.request("ui.key", json!({"key": "Tab", "shift": true}), T)["ok"], true);
+        focus_on(&mut h, first);
+        assert_eq!(h.request("ui.key", back, T)["ok"], true);
         assert!(h.settle(SETTLE));
-        assert!(h.view.ctx.memory(|m| m.has_focus(focus(first - 1))), "{view:?}: Shift+Tab goes back to the previous photo, out of view");
+        assert!(h.view.ctx.memory(|m| m.has_focus(focus(first - 1))), "{view:?}: the focus goes back to the previous photo, out of view");
     }
 }
 

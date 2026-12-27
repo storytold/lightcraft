@@ -1152,3 +1152,22 @@ fn keyword_set_key_names_the_key_the_platform_uses() {
     assert!(mac.contains('⌥') && !mac.contains("Alt"), "{mac}");
     assert_ne!(super::keyword_set_key(1, false), super::keyword_set_key(9, false));
 }
+
+/// The moves a focused photo hands back go back at their places among the pass's events, and the events still in the
+/// input keep their order around them (#5713).
+#[test]
+fn returned_photo_moves_go_back_at_their_places() {
+    use egui::{Key, Modifiers};
+    let key = |key| egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    let original: Vec<(usize, egui::Event)> =
+        [key(Key::Num1), key(Key::ArrowRight), key(Key::Num2), key(Key::End), key(Key::Num3)].into_iter().enumerate().collect();
+    // the runtime took the arrow and End (routed to the focused cell); a later step added an event of its own
+    let left = vec![key(Key::Num1), key(Key::Num2), key(Key::Num3), key(Key::F5)];
+    let back = super::with_returned(left, &original, &[1, 3]);
+    assert_eq!(back, vec![key(Key::Num1), key(Key::ArrowRight), key(Key::Num2), key(Key::End), key(Key::Num3), key(Key::F5)]);
+    // only the presses at the places given come back: an arrow still in the input is not doubled
+    let left = vec![key(Key::Num1), key(Key::ArrowRight), key(Key::Num2), key(Key::Num3)];
+    let back = super::with_returned(left, &original, &[3]);
+    assert_eq!(back.iter().filter(|e| **e == key(Key::ArrowRight)).count(), 1);
+    assert_eq!(back, vec![key(Key::Num1), key(Key::ArrowRight), key(Key::Num2), key(Key::End), key(Key::Num3)]);
+}
