@@ -996,3 +996,74 @@ fn identical_selections_on_the_same_look_ask_the_model_once() {
     let (relit, _) = run(&mut s, &d);
     assert!(relit > 0, "a different look reused selections computed for another model input");
 }
+
+/// What a paste measured on its scans, and the Auto it worked out there, hold only with the camera profiles the scans
+/// were read with. A change of the profiles while the AI masks are computed (the key the paste recorded no longer
+/// the current one) makes the paste write nothing and say why, keeping the redo history: the active paste when it
+/// commits, and a queued one when it starts. With the key it recorded, the same paste is written.
+#[cfg(feature = "sam")]
+#[test]
+fn a_change_of_the_camera_profiles_while_the_ai_masks_are_computed_writes_nothing() {
+    let model = DamagedModel::new();
+    let now = crate::camera_profiles::profiles_key();
+    for (queued, recorded) in [(false, !now), (true, !now), (false, now)] {
+        let (mut s, source, target) = copied();
+        s.segmenter.dir = Some(model.0.clone());
+        // (a redo history to keep)
+        let unrelated = s.catalog.photos().find(|p| p.id != source && p.id != target).unwrap().id;
+        let mut edited = (*s.develop_of(unrelated).unwrap()).clone();
+        edited.light.exposure = 0.7;
+        s.set_develop(unrelated, edited, "Unrelated edit").unwrap();
+        s.undo_step().unwrap();
+        let (before, redo, commits) = (s.develop_of(target).unwrap(), s.redo.len(), s.commits());
+        let mut pending = Pending::new(&s, vec![(target, settings())], "Paste Settings").unwrap();
+        pending.profiles = Some(recorded);
+        if queued {
+            // (its masks not computed yet: it starts on this poll)
+            s.segmenter.paste_queue.push_back(pending);
+        } else {
+            complete(&mut pending);
+            s.segmenter.paste = Some(pending);
+        }
+        let polled = s.segment_poll();
+        let case = format!("queued {queued}, key moved {}", recorded != now);
+        if recorded == now {
+            assert!(polled.changed, "{case}: {:?}", polled.messages);
+            assert_ne!(s.develop_of(target).unwrap(), before, "{case}");
+            continue;
+        }
+        assert!(!polled.changed, "{case}");
+        assert!(polled.messages.iter().any(|m| m.contains("camera profiles changed")), "{case}: {:?}", polled.messages);
+        assert!(s.segmenter.paste.is_none() && s.segmenter.paste_queue.is_empty(), "{case}: nothing left to write");
+        assert_eq!(s.develop_of(target).unwrap(), before, "{case}: nothing is pasted");
+        assert_eq!((s.redo.len(), s.commits()), (redo, commits), "{case}: the redo history stays");
+    }
+}
+
+/// A paste of a conversion with AI masks that read scans to measure it hands the camera profiles of its plan to the
+/// AI-mask paste it leaves pending, so the commit can check them; one that read no scan hands none (its Auto is read
+/// at commit, with the profiles there are then).
+#[cfg(feature = "sam")]
+#[test]
+fn a_measuring_paste_with_ai_masks_records_the_camera_profiles_of_its_plan() {
+    let model = DamagedModel::new();
+    for measures in [true, false] {
+        let mut s = Session::with_demo();
+        let source = s.active().unwrap();
+        let target = s.catalog.photos().find(|p| p.id != source).unwrap().id;
+        s.set_develop(source, settings(), "Source").unwrap();
+        s.execute("develop.negative", &json!({"preset": "Gold 200"})).unwrap();
+        let groups = if measures { json!(["light", "masks", "convertNegative"]) } else { json!(["light", "masks"]) };
+        s.execute("develop.copy", &json!({ "groups": groups })).unwrap();
+        s.segmenter.dir = Some(model.0.clone());
+        s.segmenter.background = true;
+        let plan = crate::cmd::paste::PastePlan::new(&mut s, "develop.paste", &json!({"ids": [target.0]})).unwrap();
+        assert_eq!(plan.frames(), usize::from(measures));
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let out = plan.run(&never, &|_, _| {}).unwrap().apply(&mut s).unwrap();
+        assert_eq!(out["pending"], true, "{out}");
+        let pending = s.segmenter.paste.as_ref().unwrap();
+        let expected = measures.then(crate::camera_profiles::profiles_key);
+        assert_eq!(pending.profiles, expected, "measures {measures}");
+    }
+}

@@ -528,6 +528,11 @@ impl MeasurePlan {
 }
 
 impl Measured {
+    /// Whether any scan was read: what was measured holds only with the camera profiles of the plan.
+    pub(crate) fn read_any(&self) -> bool {
+        !self.asked.is_empty()
+    }
+
     /// Puts each measurement on its photo in `items.settings` (the items the plan was made from). The Auto white balance
     /// worked out on the same scan goes to `items.auto_wb`, for the commit to use where the photo needs its own Auto
     /// ([`Session::commit_with_worked_out_wb`]). The photos that could not be
@@ -683,7 +688,7 @@ fn refuse_during_drag(s: &Session, ids: &[crate::PhotoId], c: &str) -> Result<()
 /// What a batch conversion, a roll or a paste checks before it writes, as it was when the command was planned: the
 /// library, the undos and redos made ([`Session::rewinds`]: writing after an undo would drop the redo history the user
 /// just made), the camera profiles, each target's settings (an edit, committed or live, changes them), and whether it is in Recently Deleted and
-/// which file it is (a relinked photo's measurement would be the old file's). Edits, ratings and imports of other photos
+/// which file it is (a relinked photo's measurement would be the old file's, and so would one of a file whose content changed). Edits, ratings and imports of other photos
 /// meanwhile leave the result as valid as it was, so they let it through.
 pub(crate) struct Unchanged {
     library: u64,
@@ -692,8 +697,9 @@ pub(crate) struct Unchanged {
     /// colours the photo has only while they stay.
     profiles: u64,
     settings: Vec<(crate::PhotoId, std::sync::Arc<DevelopSettings>)>,
-    /// Each target's deleted flag and source, in the order of `settings` (`None`: not in the catalog).
-    files: Vec<Option<(bool, lightcraft_catalog::Source)>>,
+    /// Each target's deleted flag, source and content ([`crate::media::content_key`]), in the order of `settings`
+    /// (`None`: not in the catalog).
+    files: Vec<Option<(bool, lightcraft_catalog::Source, String)>>,
 }
 
 impl Unchanged {
@@ -702,8 +708,8 @@ impl Unchanged {
         Unchanged { library: s.library_generation(), rewinds: s.rewinds(), profiles: crate::camera_profiles::profiles_key(), settings, files }
     }
 
-    fn file_of(s: &Session, id: crate::PhotoId) -> Option<(bool, lightcraft_catalog::Source)> {
-        s.catalog.photo(id).map(|p| (p.deleted, p.source.clone()))
+    fn file_of(s: &Session, id: crate::PhotoId) -> Option<(bool, lightcraft_catalog::Source, String)> {
+        s.catalog.photo(id).map(|p| (p.deleted, p.source.clone(), crate::media::content_key(p)))
     }
 
     /// An error that says what moved and that nothing was changed, when the library, the history or a target's
@@ -713,16 +719,27 @@ impl Unchanged {
             "another library was opened"
         } else if s.rewinds() != self.rewinds {
             "an undo or a redo happened"
-        } else if crate::camera_profiles::profiles_key() != self.profiles {
+        } else if Self::profiles_moved(self.profiles) {
             "the camera profiles changed"
         } else if self.settings.iter().zip(&self.files).any(|((id, _), before)| Self::file_of(s, *id) != *before) {
-            "one of its photos was removed, moved or relinked"
+            "one of its photos was removed, moved or relinked, or its file changed"
         } else if self.settings.iter().any(|(id, before)| s.develop_of(*id).is_none_or(|now| now != *before)) {
             "one of its photos was edited"
         } else {
             return Ok(());
         };
         Err(crate::EngineError::Other(format!("{}: {what} while the frames were read, so nothing was changed; try again", label_of(c))))
+    }
+
+    /// The camera profiles there were when the plan was made.
+    pub(crate) fn profiles(&self) -> u64 {
+        self.profiles
+    }
+
+    /// Whether the camera profiles changed since they were `recorded` ([`crate::camera_profiles::profiles_key`]): a
+    /// measurement or an Auto made with them no longer holds. Every write of what a read made asks this.
+    pub(crate) fn profiles_moved(recorded: u64) -> bool {
+        crate::camera_profiles::profiles_key() != recorded
     }
 }
 

@@ -124,6 +124,10 @@ pub(crate) struct PasteItems {
     /// commit takes those numbers where it needs a photo's own Auto ([`Session::commit_with_worked_out_wb`]) instead
     /// of reading the file again.
     pub(crate) auto_wb: Vec<(PhotoId, DevelopSettings)>,
+    /// The camera profiles the paste's scans were read with ([`crate::camera_profiles::profiles_key`]), when it read
+    /// any: a write after they changed would store a measurement and an Auto made in other colours
+    /// ([`super::negative::Unchanged::profiles_moved`]).
+    pub(crate) profiles: Option<u64>,
 }
 
 /// Prepare the settings `partial` gives each of `ids` for a paste or sync. A conversion that comes without its
@@ -143,7 +147,7 @@ pub(crate) fn paste_items(s: &mut Session, ids: &[PhotoId], source: Option<&str>
             Some((*id, d))
         })
         .collect();
-    PasteItems { settings, kept_profiles, failed: Default::default(), auto_wb: Vec::new() }
+    PasteItems { settings, kept_profiles, failed: Default::default(), auto_wb: Vec::new(), profiles: None }
 }
 
 /// For a Convert Negative group the preset holds (`conversion`: the film, tone and sliders, `measurement`: the

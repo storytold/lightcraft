@@ -103,6 +103,7 @@ impl Session {
             pending.kept_profiles = paste.kept_profiles;
             pending.failed = paste.failed;
             pending.auto_wb = paste.auto_wb;
+            pending.profiles = paste.profiles;
             let targets = pending.targets.len();
             if self.segmenter.background {
                 let task = pending.task.id();
@@ -271,6 +272,9 @@ pub(super) struct Pending {
     /// The undos and redos made when the paste was asked for ([`Session::rewinds`]): one made since would have its redo
     /// history dropped by the paste's commit.
     rewinds: u64,
+    /// The camera profiles the paste's scans were read with, when it read any ([`crate::cmd::PasteItems::profiles`]):
+    /// the measurement and the Auto it worked out are not written after they changed.
+    profiles: Option<u64>,
     #[cfg(test)]
     targets_checked: std::cell::Cell<usize>,
 }
@@ -342,6 +346,7 @@ impl Pending {
             failed: Default::default(),
             auto_wb: Vec::new(),
             rewinds: s.rewinds(),
+            profiles: None,
             #[cfg(test)]
             targets_checked: std::cell::Cell::new(0),
         })
@@ -478,6 +483,12 @@ impl Pending {
         if s.rewinds() != self.rewinds {
             return Err(crate::EngineError::Other(
                 "An undo or a redo happened while the AI masks were computed. No settings were pasted; try again.".into(),
+            ));
+        }
+        // What the paste measured and worked out on its scans holds only with the camera profiles they were read with.
+        if self.profiles.is_some_and(crate::cmd::negative::Unchanged::profiles_moved) {
+            return Err(crate::EngineError::Other(
+                "The camera profiles changed while the AI masks were computed. No settings were pasted; try again.".into(),
             ));
         }
         if !Arc::ptr_eq(&self.library, &s.library_identity)
