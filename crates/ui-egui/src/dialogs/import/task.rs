@@ -586,9 +586,9 @@ impl ImportTask {
         if self.auto {
             return (s.commits(), 0);
         }
-        // A sort switch can sit between batches: merge_undo keeps it apart and
-        // checks conflicts. Close an interrupted run before its counts change.
-        let gap = match self.undo_tail.as_deref().and_then(|tag| s.import_undo_gap(tag)) {
+        // The engine checks which edits can move past this run. Close an
+        // interrupted run before its counts change.
+        let gap = match self.undo_tail.as_deref().and_then(|tag| s.import_undo_gap(tag, self.undo_counts.len().saturating_sub(1))) {
             Some((newer, true)) => {
                 // Keep the suffix that still ends at the marked step. The sort gap
                 // counts towards capacity but has no photos of its own.
@@ -640,10 +640,12 @@ impl ImportTask {
         if let Some(last) = s.undo.last_mut() {
             last.label.push_str(tag);
         }
-        // The photo commit comes first. The optional album commits change
-        // membership, not the counts. The review can also create an album on its own.
+        // Keep the user's ratings outside the import range, even when a
+        // later capacity fold replaces all the earlier photo steps.
+        let gap = s.place_import_edits(self.undo_counts.len().saturating_sub(1), before.1, added);
+        // The photo commit comes first. Optional album commits change membership, not the counts.
         let prior = self.undo_counts.back().copied().unwrap_or_default();
-        self.undo_counts.resize(self.undo_counts.len().max(1) + before.1, prior);
+        self.undo_counts.resize(self.undo_counts.len().max(1) + gap, prior);
         // NotSaved leaves the photos and their history intact, but returns no
         // counts. Keep that uncertainty only while the photo step survives.
         let total = (self.imported, self.restored, prior.2 + usize::from(!reported));
@@ -658,7 +660,7 @@ impl ImportTask {
 
     fn close_undo(&self, s: &mut lightcraft_engine::Session) {
         let Some(tag) = self.undo_tail.as_deref() else { return };
-        if let Some((newer, _)) = s.import_undo_gap(tag) {
+        if let Some((newer, _)) = s.import_undo_gap(tag, self.undo_counts.len().saturating_sub(1)) {
             let end = s.undo.len() - newer;
             let steps = self.undo_counts.len().saturating_sub(1).min(end);
             let start = self.undo_counts.len().saturating_sub(steps + 1);
@@ -1466,25 +1468,29 @@ mod undo_tests {
                 s.execute("photo.rate", &json!({"ids": [id.0], "rating": rating})).unwrap();
             }
             assert_eq!(s.undo.len(), 1000);
-            let expected = undo_label(&ImportTask { imported: 1000 - edits, ..Default::default() });
             if another_batch {
                 batch(&mut s, &mut task);
             }
             task.close_undo(&mut s);
             let end = s.catalog.to_snapshot();
+            let expected = undo_label(&ImportTask { imported: 1000 - edits + usize::from(another_batch), ..Default::default() });
+            // The rated photo's original step has already left history. If a batch
+            // followed, its independent ratings are below the combined import.
             if another_batch {
-                s.undo_step().unwrap();
+                assert_eq!(s.undo_step().unwrap(), expected);
             }
             for &rating in ratings.iter().rev() {
                 assert_eq!(s.catalog.photo(id).unwrap().rating, rating);
                 s.undo_step().unwrap();
-                assert_eq!(s.catalog.len(), 997, "the rating has its own step");
+                assert_eq!(s.catalog.len(), if another_batch { edits - 3 } else { 997 }, "the rating has its own step");
             }
             assert_eq!(s.catalog.photo(id).unwrap().rating, 0);
-            assert_eq!(s.undo_step().unwrap(), expected);
+            if !another_batch {
+                assert_eq!(s.undo_step().unwrap(), expected);
+            }
             assert_eq!(s.catalog.len(), edits - 3, "only the evicted photos remain");
             assert!(s.catalog.photo(id).is_some());
-            for _ in 0..=(edits + usize::from(another_batch)) {
+            for _ in 0..=edits {
                 s.redo_step().unwrap();
             }
             assert_eq!(s.catalog.to_snapshot(), end);
@@ -1531,27 +1537,63 @@ mod undo_tests {
     }
 
     #[test]
-    fn a_rating_between_runs_keeps_both_counts_and_their_order() {
+    fn a_rating_of_an_existing_photo_stays_separate_below_one_import() {
         let mut s = Session::with_demo();
         let id = s.catalog.photos().find(|p| p.rating != 3).unwrap().id;
         let count = s.catalog.len();
+        let history = s.undo.len();
+        let initial = s.catalog.photo(id).unwrap().rating;
         let mut task = ImportTask::default();
         for _ in 0..2 {
             batch(&mut s, &mut task);
         }
-        let first = undo_label(&task);
         s.execute("photo.rate", &json!({"ids": [id.0], "rating": 3})).unwrap();
+        let rating = s.undo.last().unwrap().label.clone();
+        let duplicate = task.begin_batch(&mut s);
+        task.record_batch(&mut s, duplicate, true);
+        assert_eq!(s.undo.last().unwrap().label, rating, "no new photos, no history change");
         for _ in 0..3 {
             batch(&mut s, &mut task);
         }
         task.close_undo(&mut s);
-        assert_eq!(s.undo_step().unwrap(), undo_label(&ImportTask { imported: 3, ..Default::default() }));
-        assert_eq!(s.catalog.len(), count + 2);
+        let end = s.catalog.to_snapshot();
+        assert_eq!(s.undo.len(), history + 2);
+        assert_eq!(s.undo_step().unwrap(), undo_label(&ImportTask { imported: 5, ..Default::default() }));
+        assert_eq!(s.catalog.len(), count);
+        assert_eq!(s.catalog.photo(id).unwrap().rating, 3);
+        assert_eq!(s.undo_step().unwrap(), rating);
+        assert_eq!(s.catalog.photo(id).unwrap().rating, initial);
+        s.redo_step().unwrap();
+        assert_eq!(s.catalog.len(), count);
+        assert_eq!(s.catalog.photo(id).unwrap().rating, 3);
+        s.redo_step().unwrap();
+        assert_eq!(s.catalog.to_snapshot(), end);
+    }
+
+    #[test]
+    fn a_rating_of_an_imported_photo_cannot_move_below_the_step_that_added_it() {
+        let mut s = Session::new();
+        let mut task = ImportTask::default();
+        batch(&mut s, &mut task);
+        batch(&mut s, &mut task);
+        let id = s.catalog.photos().next().unwrap().id;
+        let first = undo_label(&task);
+        s.selection = lightcraft_engine::Selection::single(id);
+        s.execute("photo.rate", &json!({"ids": [id.0], "rating": 3})).unwrap();
+        batch(&mut s, &mut task);
+        task.close_undo(&mut s);
+        let end = s.catalog.to_snapshot();
+        assert_eq!(s.undo_step().unwrap(), "Batch");
+        assert_eq!(s.catalog.len(), 2);
         assert_eq!(s.catalog.photo(id).unwrap().rating, 3);
         s.undo_step().unwrap();
-        assert_eq!(s.catalog.len(), count + 2);
+        assert_eq!(s.catalog.photo(id).unwrap().rating, 0);
         assert_eq!(s.undo_step().unwrap(), first);
-        assert_eq!(s.catalog.len(), count);
+        assert!(s.catalog.is_empty());
+        for _ in 0..3 {
+            s.redo_step().unwrap();
+        }
+        assert_eq!(s.catalog.to_snapshot(), end);
     }
 
     #[test]

@@ -366,6 +366,21 @@ pub struct UndoEntry {
     pub(crate) leave_sidecars: bool,
 }
 
+impl UndoEntry {
+    fn merge_barrier(&self) -> bool {
+        self.folder.is_some()
+            || !self.retry_inverse.is_empty()
+            || !self.retry_sidecars.is_empty()
+            || self.trash.is_some()
+            || self.preserve_faces.is_some()
+    }
+
+    fn clear_of<'a>(&self, mut others: impl Iterator<Item = &'a UndoEntry>) -> bool {
+        let (photos, albums) = (changed_photos(&self.op), changed_albums(&self.op));
+        others.all(|other| changed_photos(&other.op).is_disjoint(&photos) && changed_albums(&other.op).is_disjoint(&albums))
+    }
+}
+
 /// An undo or redo step's label, with what could not be done about its files.
 fn noted(label: String, note: Option<String>) -> String {
     match note {
@@ -1927,13 +1942,49 @@ impl Session {
         self.commits
     }
 
-    /// How far a marked import step is below the top, and whether only sort switches
-    /// cover it. Those steps can be passed to [`Session::merge_undo`], which keeps them
-    /// separate and checks album and photo conflicts before moving them.
-    pub fn import_undo_gap(&self, tag: &str) -> Option<(usize, bool)> {
+    /// How far a marked import step is below the top and whether the next batch
+    /// can continue it. Custom-order switches stay for [`Session::merge_undo`] to
+    /// check. Only an independent rating may move below the earlier batches.
+    pub fn import_undo_gap(&self, tag: &str, steps: usize) -> Option<(usize, bool)> {
         let end = self.undo.iter().rposition(|entry| entry.label.ends_with(tag))? + 1;
         let newer = self.undo.get(end..)?;
-        Some((newer.len(), newer.iter().all(|entry| entry.sort.is_some())))
+        let earlier = self.undo.get(end.saturating_sub(steps)..end)?;
+        let bridge = newer.iter().all(|entry| entry.sort.is_some()) || Self::independent_ratings(earlier, newer);
+        Some((newer.len(), bridge))
+    }
+
+    fn independent_ratings(earlier: &[UndoEntry], newer: &[UndoEntry]) -> bool {
+        let rating = |op: &Op| matches!(op, Op::SetRating { .. });
+        newer.iter().all(|edit| {
+            let only_ratings = match &edit.op {
+                Op::Batch { ops } => !ops.is_empty() && ops.iter().all(rating),
+                op => rating(op),
+            };
+            only_ratings
+                && edit.sort.is_none()
+                && edit.album_selection.is_none()
+                && edit.stem_shares.is_empty()
+                && !edit.merge_barrier()
+                && earlier.iter().all(|step| !step.merge_barrier() && step.stem_shares.is_empty() && step.leave_sidecars == edit.leave_sidecars)
+                && edit.clear_of(earlier.iter())
+        })
+    }
+
+    /// A successful delivery now sits above the gap checked by [`Session::import_undo_gap`].
+    /// Keep ratings in order below the run, outside the import's undo range. A
+    /// duplicate or a rejected batch must never change the user's undo order.
+    pub fn place_import_edits(&mut self, steps: usize, gap: usize, added: usize) -> usize {
+        if gap != 0
+            && let Some(end) = self.undo.len().checked_sub(added)
+            && let Some(start) = end.checked_sub(gap)
+            && let Some(run) = self.undo.get_mut(start.saturating_sub(steps)..end)
+            && let Some((earlier, newer)) = run.split_at_checked(run.len().saturating_sub(gap))
+            && Self::independent_ratings(earlier, newer)
+        {
+            run.rotate_right(gap);
+            return 0;
+        }
+        gap
     }
 
     /// Merge a run below `newer` independent edits, either to finish it or to reserve
@@ -1973,9 +2024,7 @@ impl Session {
         }
         let Some(entries) = self.undo.get(self.undo.len() - n..) else { return };
         // Trash steps, folder moves, partially applied file steps and lossless conversions stay on their own.
-        if entries.iter().any(|e| {
-            e.folder.is_some() || !e.retry_inverse.is_empty() || !e.retry_sidecars.is_empty() || e.trash.is_some() || e.preserve_faces.is_some()
-        }) {
+        if entries.iter().any(UndoEntry::merge_barrier) {
             return;
         }
         // Steps that leave the sidecars alone are not folded with steps that don't: undoing the folded step would
@@ -1985,11 +2034,7 @@ impl Session {
         // whether each step kept apart can move past the folded ones on that side of it
         let (mut below, mut above) = (true, true);
         for (i, e) in entries.iter().enumerate().filter(|(_, e)| apart(e)) {
-            let (photos, albums) = (changed_photos(&e.op), changed_albums(&e.op));
-            let clear = |others: &[UndoEntry]| {
-                let mut folded = others.iter().filter(|o| !apart(o));
-                folded.all(|o| changed_photos(&o.op).is_disjoint(&photos) && changed_albums(&o.op).is_disjoint(&albums))
-            };
+            let clear = |others: &[UndoEntry]| e.clear_of(others.iter().filter(|o| !apart(o)));
             below &= entries.get(..i).is_some_and(clear);
             above &= entries.get(i + 1..).is_some_and(clear);
         }
