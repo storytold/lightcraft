@@ -153,6 +153,36 @@ fn between_two_side_panels_the_way_back_still_ends_before_the_sort_menu() {
     }
 }
 
+/// A long translated title (Polish) is cut short before the menu in the smallest window; assistive technology still gets
+/// all of it.
+#[test]
+fn a_long_translated_title_ends_before_the_sort_menu() {
+    struct RestoreLanguage(crate::i18n::Locale);
+    impl Drop for RestoreLanguage {
+        fn drop(&mut self) {
+            crate::i18n::set_language(self.0);
+        }
+    }
+    let _restore = RestoreLanguage(crate::i18n::language());
+    let mut h = demo([crate::window_place::MIN_SIZE[0], 700.0]);
+    h.app.ui.language = crate::i18n::Locale::Pl;
+    h.app.ui.left_panel = true;
+    h.app.ui.right = crate::state::RightPanel::Edit;
+    three_people(&mut h);
+    exec(&mut h, "view.people", json!({}));
+    let one = |h: &mut Headless, id: &str| widgets(h, id).first().map(|(_, r)| *r);
+    let title = one(&mut h, "people:title").expect("the title is shown");
+    let menu = one(&mut h, "people:sort").expect("the Sort menu is shown");
+    assert!(title[0] + title[2] <= menu[0], "the title {title:?} ends before the menu {menu:?}");
+    h.view.ctx.enable_accesskit();
+    h.step();
+    h.step();
+    let tree = h.view.accesskit.take().expect("an accessibility tree");
+    let full = crate::i18n::Locale::Pl.tr("Named People");
+    let label = |n: &egui::accesskit::Node| n.label().or_else(|| n.value()).is_some_and(|l| l == full);
+    assert!(tree.nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Label && label(n)), "the whole title is named");
+}
+
 /// In a narrow window the source's name and the way back to a person give way to the menu, never run under it.
 #[test]
 fn the_source_and_the_way_back_end_before_the_sort_menu() {

@@ -111,10 +111,21 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let thumb = app.ui.thumb_size;
     let people = app.caches.people(&app.session, app.ui.people_sort);
     let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H), Sense::hover());
-    let title =
-        ui.painter().text(pos2(head.left() + PAD, head.center().y), Align2::LEFT_CENTER, crate::i18n::tr("Named People"), t.semibold(15.0), t.text);
     let width_of = |ui: &egui::Ui, text: &str| ui.painter().layout_no_wrap(text.to_string(), t.font(13.0), Color32::WHITE).size().x;
     let count = people.len().to_string();
+    let sort_right = head.right() - PAD - width_of(ui, &count) - 12.0;
+    // a long translated title is cut short before the menu at its narrowest; assistive technology gets all of it
+    let name = crate::i18n::tr("Named People");
+    let title_left = head.left() + PAD;
+    let painted = fit(ui.painter(), name, t.semibold(15.0), sort_right - SORT_MIN_W - SORT_GAP - title_left);
+    let cut = painted != name;
+    let title = ui.painter().text(pos2(title_left, head.center().y), Align2::LEFT_CENTER, painted, t.semibold(15.0), t.text);
+    let says = ui.interact(title, egui::Id::unique("people-title"), Sense::hover());
+    says.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, name));
+    crate::widgets::register_response("people:title", title, &says);
+    if cut {
+        says.on_hover_text(name);
+    }
     let last = app.ui.last_person.clone().filter(|n| people.iter().any(|p| &p.name == n));
     let narrowed = app.session.people_follow_source();
     // the least room the source and the way back need (a little of the source's name, the chip's arrow)
@@ -123,7 +134,6 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let source_room = if narrowed { 8.0 + dot_w + NAME_MIN_W + 8.0 } else { 0.0 };
     // the Sort menu, left of the count (`people.sort`), makes that room in a narrow window: it goes without its label,
     // then narrows
-    let sort_right = head.right() - PAD - width_of(ui, &count) - 12.0;
     let sort_room = sort_right - SORT_GAP - title.right() - source_room - chip_room;
     let labelled = sort_room >= SORT_W + SORT_LABEL_GAP + width_of(ui, crate::i18n::tr("Sort"));
     let sort_w = sort_room.clamp(SORT_MIN_W, SORT_W);
