@@ -334,8 +334,12 @@ fn scroll(dy: f32, phase: egui::TouchPhase, source: egui::MouseWheelSource) -> e
     egui::Event::MouseWheel { unit, delta: egui::vec2(0.0, dy), phase, source, modifiers: egui::Modifiers::NONE }
 }
 
+fn key_event(key: egui::Key, pressed: bool) -> egui::Event {
+    egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: egui::Modifiers::NONE }
+}
+
 fn space_key(pressed: bool) -> egui::Event {
-    egui::Event::Key { key: egui::Key::Space, physical_key: Some(egui::Key::Space), pressed, repeat: false, modifiers: egui::Modifiers::NONE }
+    key_event(egui::Key::Space, pressed)
 }
 
 #[test]
@@ -1286,6 +1290,91 @@ fn a_release_notch_after_hand_zoom_hits_the_spot_now_under_the_pointer() {
     assert_eq!(h.app.session.undo.len(), undo + 1);
     h.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(develop(&h).spots, before.spots);
+}
+
+#[test]
+fn a_release_notch_cannot_resize_the_spot_that_replaces_a_deleted_one() {
+    use egui::{Event::PointerMoved, Key::Delete, MouseWheelSource::Wheel, TouchPhase::Move};
+    let mut h = detail(Some("panel.remove"));
+    h.app.ui.tool_overlay = crate::state::ToolOverlay::Always;
+    for x in [0.33, 0.57] {
+        h.app.run("spot.add", json!({"mode":"heal", "points":[[x,0.5]], "size":0.02, "source":[0.0,0.2]})).unwrap();
+    }
+    h.app.run("spot.select", json!({"index":0})).unwrap();
+    h.step();
+    let a = h.app.widgets.iter().find(|(id, _)| id == "spotPin:0").unwrap().1.center();
+    h.events.push(PointerMoved(a));
+    h.step();
+    let before = develop(&h);
+    let undo = h.app.session.undo.len();
+    let sidebar = h.app.canvas_rect.unwrap().right_center() + egui::vec2(40.0, 0.0);
+    space(&mut h, "down");
+    h.time += 0.5;
+    h.events.extend([space_key(false), scroll(1.0, Move, Wheel), PointerMoved(sidebar), key_event(Delete, true), key_event(Delete, false)]);
+    h.step();
+    h.time += 0.7;
+    h.step();
+    assert_eq!(develop(&h).spots, before.spots[1..]);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(develop(&h).spots, before.spots);
+}
+
+#[test]
+fn consecutive_hand_zooms_keep_each_released_notch_on_the_spot() {
+    use egui::{MouseWheelSource::Wheel, TouchPhase::Move};
+    let mut h = over_brush();
+    h.app.ui.tool_overlay = crate::state::ToolOverlay::Always;
+    h.app.run("spot.add", json!({"mode":"heal", "points":[[0.5,0.5]], "size":0.02, "source":[0.0,0.2]})).unwrap();
+    h.step();
+    let before = develop(&h);
+    for _ in 0..2 {
+        let size = develop(&h).spots[0].size;
+        h.events.extend([space_key(true), scroll(1.0, Move, Wheel), space_key(false), scroll(1.0, Move, Wheel)]);
+        h.step();
+        assert!(develop(&h).spots[0].size > size);
+    }
+    h.time += 0.7;
+    h.step();
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(develop(&h).spots, before.spots);
+}
+
+#[test]
+fn a_release_notch_cannot_use_an_outline_from_before_a_crop_change() {
+    use egui::{Event::PointerMoved, Key, MouseWheelSource::Wheel, TouchPhase::Move};
+    let mut h = detail(Some("panel.remove"));
+    h.app.ui.tool_overlay = crate::state::ToolOverlay::Always;
+    h.app.run("crop.set", json!({"rect":[0.15,0.2,0.75,0.8]})).unwrap();
+    h.app.run("spot.add", json!({"mode":"heal", "points":[[0.33,0.5]], "size":0.02, "source":[0.0,0.2]})).unwrap();
+    h.step();
+    let pin = |h: &Headless| h.app.widgets.iter().find(|(id, _)| id == "spotPin:0").unwrap().1.center();
+    let old = h.app.image_rect.unwrap();
+    let a = pin(&h);
+    h.events.push(PointerMoved(a));
+    h.step();
+    let original = develop(&h);
+    for key in [Key::C, Key::X] {
+        h.events.extend([key_event(key, true), key_event(key, false)]);
+        h.step();
+    }
+    let cropped = develop(&h);
+    assert_ne!(cropped.crop, original.crop);
+    let size = h.app.ui.remove_size;
+    space(&mut h, "down");
+    // Zoom on the first frame back in Remove skips drawing the new outlines.
+    h.events.extend([key_event(Key::H, true), key_event(Key::H, false), scroll(1.0, Move, Wheel)]);
+    h.step();
+    assert_eq!(h.app.ui.right, RightPanel::Remove);
+    let stale = egui::emath::RectTransform::from_to(old, h.app.image_rect.unwrap()) * a;
+    let sidebar = h.app.canvas_rect.unwrap().right_center() + egui::vec2(40.0, 0.0);
+    h.events.extend([PointerMoved(stale), space_key(false), scroll(1.0, Move, Wheel), PointerMoved(sidebar)]);
+    h.step();
+    assert!(pin(&h).distance(stale) > 24.0);
+    assert_eq!(develop(&h).spots, cropped.spots);
+    assert_eq!(h.app.ui.remove_size, size);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(develop(&h).crop, original.crop);
 }
 
 #[test]

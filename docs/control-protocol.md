@@ -243,7 +243,11 @@ mouse wheel in points) or new gesture goes straight to the tool.
 The tool combines wheel adjustments captured on release in one frame at the last
 captured notch's position. Moving the pointer afterwards cannot redirect them.
 The Navigator is excluded. If the active photo changes before the tool can apply
-the adjustment, the adjustment is discarded.
+the adjustment, the adjustment is discarded. Remove also discards a captured
+adjustment if another edit has changed the photo's develop settings since the
+spot outlines were drawn. This can cost a wheel notch, but prevents editing the
+wrong spot after a deletion or crop change. Resizing or feathering a spot with
+a captured notch keeps its outline valid for the next notch.
 A glide that crosses a side panel and returns to the photo cannot edit the tool
 while it is still recognized as the same gesture.
 

@@ -138,23 +138,33 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
     let id = brush_wheel_id();
     let now = ui.input(|i| i.time);
     // A later pointer move must not redirect or discard an already captured notch.
-    // A shortcut can select another photo between the raw hook and this pass.
-    let released = ui.data_mut(|d| d.remove_temp::<ReleasedNotches>(released_notches())).filter(|r| r.photo == app.session.active());
+    let photo = app.session.active();
+    let bodies_id = egui::Id::unique(SPOT_BODIES);
+    let mut bodies = if right == RightPanel::Remove { ui.data(|d| d.get_temp::<SpotBodies>(bodies_id)) } else { None };
+    let settings = bodies.as_ref().and(photo).and_then(|id| app.session.catalog.photo(id)).map(|p| &p.develop);
+    // Shortcuts can change the photo, crop or spot indices before this pass.
+    // Discard the whole Remove notch if the last outlines describe another edit.
+    let released = ui.data_mut(|d| d.remove_temp::<ReleasedNotches>(released_notches())).filter(|r| r.photo == photo).filter(|_| {
+        if right != RightPanel::Remove {
+            return true;
+        }
+        let (Some(b), Some(d), Some(image)) = (&bodies, settings, app.image_rect) else { return false };
+        b.photo == photo
+            && b.revision.ptr_eq(&std::sync::Arc::downgrade(d))
+            && [b.image, image].iter().all(|rect| rect.is_positive() && rect.is_finite())
+    });
     let at = released.map(|r| r.at).or_else(|| crate::panels::wheel_hover_pos(ui.ctx(), resp));
     // with each spot's radius as it is now: the wheel may have just resized it
-    let hovered = ui
-        .data(|d| d.get_temp::<SpotBodies>(egui::Id::unique(SPOT_BODIES)))
-        .filter(|_| right == RightPanel::Remove)
-        .and_then(|mut b| {
+    let hovered = bodies
+        .as_mut()
+        .and_then(|b| {
             // Navigation skips the overlay. Match a released notch against the
             // image shown at capture, before this pass applies any further zoom.
-            if let Some(notch) = released {
+            if released.is_some() {
                 let image = app.image_rect?;
-                if b.photo != notch.photo || ![b.image, image].iter().all(|rect| rect.is_positive() && rect.is_finite()) {
-                    return None;
-                }
                 if image != b.image {
                     let transform = egui::emath::RectTransform::from_to(b.image, image);
+                    b.image = image;
                     b.long *= f64::from(transform.scale().x);
                     for (_, _, points, _) in &mut b.bodies {
                         for p in points {
@@ -163,7 +173,7 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
                     }
                 }
             }
-            let spots = app.session.active().and_then(|p| app.session.develop_of(p)).map(|d| d.spots.clone()).unwrap_or_default();
+            let spots = &settings?.spots;
             for (spot, _, _, r) in &mut b.bodies {
                 if let Some(s) = spots.get(*spot) {
                     *r = grab_radius(s, b.long);
@@ -229,7 +239,16 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
                 if df != 0.0 {
                     p["feather"] = json!((feather + df as f64).clamp(0.0, 100.0));
                 }
-                let _ = app.run("spot.update", p);
+                // This edit only changes size and feather. Keep the outlines valid
+                // for another notch even if zoom skips drawing them again.
+                if app.run("spot.update", p).is_ok()
+                    && released.is_some()
+                    && let Some(mut b) = bodies
+                    && let Some(current) = photo.and_then(|id| app.session.catalog.photo(id))
+                {
+                    b.revision = std::sync::Arc::downgrade(&current.develop);
+                    ui.data_mut(|d| d.insert_temp(bodies_id, b));
+                }
             }
             None => {
                 deselect_spot(app, right);
