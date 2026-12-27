@@ -31,8 +31,10 @@ use crate::Session;
 
 /// Long edge of the image the model sees.
 pub const INPUT_EDGE: usize = 1008;
-/// Download size of the model (`model.safetensors`; the tokenizer files add ~2 MB).
+/// Download size of the whole model (`model.safetensors`; the tokenizer files add ~2 MB).
 pub const MODEL_BYTES: u64 = 3_439_938_512;
+/// Download size of the text detector alone, the public download (`lightcraft_segment::fetch::DETECTOR_FILES`).
+pub const DETECTOR_BYTES: u64 = 1_680_935_372;
 /// The model's licence (not LightCraft's): shown before downloading.
 pub const LICENSE_NAME: &str = "SAM License (Meta)";
 pub const LICENSE_URL: &str = "https://github.com/facebookresearch/sam3/blob/main/LICENSE";
@@ -41,6 +43,8 @@ pub const LICENSE_URL: &str = "https://github.com/facebookresearch/sam3/blob/mai
 pub const MODEL_FILES: [&str; 3] = ["model.safetensors", "vocab.json", "merges.txt"];
 /// How errors about a missing model start (frontends decide on [`crate::ErrorKind::ModelMissing`], not on this text).
 pub const NOT_INSTALLED: &str = "The SAM 3 model is not installed";
+/// Why the text detector alone can't make an Object selection, and what to do.
+pub const NEEDS_WHOLE_MODEL: &str = "The installed SAM 3 model selects from descriptions only. Object masks need the whole model: model.safetensors from facebook/sam3 (docs/ai-masks.md)";
 /// The text of a Describe selection Find Subject (and the Subject / Background masks) made: the
 /// concepts it looks for (`lightcraft_segment::SUBJECT_CONCEPTS`), so a frontend can name it.
 pub const SUBJECT_PROMPT: &str = "person, animal";
@@ -127,6 +131,9 @@ pub struct Polled {
     pub changed: bool,
     /// Errors and notices from background work, for the user.
     pub messages: Vec<String>,
+    /// A Subject selection fell back to the estimate: nobody in the photo, and the installed model only selects from
+    /// descriptions ([`Segmenter::only_descriptions`]).
+    pub estimated_subject: bool,
     /// A mask that got a new selection (worth a detail pass).
     pub refine: Option<u32>,
     /// A Describe selection that was found put one more mask past the photo's limit ([`Session::masks_past_limit`]).
@@ -152,7 +159,7 @@ pub struct DownloadStatus {
     pub finished: bool,
 }
 
-/// Where SAM 3 runs (Settings ▸ Performance ▸ AI masks; `segment.settings {runOn}`, kept in
+/// Where SAM 3 runs (Settings ▸ AI Masks; `segment.settings {runOn}`, kept in
 /// [`Segmenter::settings_file`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RunOn {
@@ -199,6 +206,9 @@ pub struct Segmenter {
     pub dir: Option<PathBuf>,
     /// The user's list of download mirrors (one base URL per line), if any.
     pub mirrors_file: Option<PathBuf>,
+    /// Without a mirror of the user's, the text detector may be downloaded from its public repository. Off until a host
+    /// turns it on ([`Session::with_default_sam3_model`]), so tests never reach the network.
+    pub public_download: bool,
     /// Where [`Segmenter::run_on`] is kept (`<config>/models/sam3-settings.json` in the app; `None`:
     /// only for this session).
     pub settings_file: Option<PathBuf>,
@@ -238,6 +248,7 @@ impl Default for Segmenter {
         Segmenter {
             dir: None,
             mirrors_file: None,
+            public_download: false,
             settings_file: None,
             run_on: RunOn::Auto,
             background: false,
@@ -308,6 +319,20 @@ impl Segmenter {
             return lightcraft_segment::is_model_dir(dir);
         }
         false
+    }
+
+    /// The installed model is the text detector alone: Describe, Sky and Subject (people and animals) work, selecting
+    /// the object at a point does not. Told by the size of the weights, which the download pins; other weights
+    /// without the click decoder are refused by the model itself.
+    pub fn only_descriptions(&self) -> bool {
+        self.remote_endpoint().is_none()
+            && self.installed()
+            && self.dir.as_ref().and_then(|d| std::fs::metadata(d.join(MODEL_FILES[0])).ok()).is_some_and(|m| m.len() == DETECTOR_BYTES)
+    }
+
+    /// The model can do what is asked: it is there, and selects at a point when `objects` is wanted.
+    pub fn ready(&self, objects: bool) -> bool {
+        self.installed() && !(objects && self.only_descriptions())
     }
 
     /// Bytes the model's files and partial downloads take in the model folder (0 when there is no folder or nothing in it).
@@ -447,8 +472,33 @@ impl Segmenter {
         DownloadStatus::default()
     }
 
-    /// Where the model is downloaded from, in order (the user's mirrors first).
+    /// Where the model is downloaded from, in order: the user's mirrors, which hold the whole model, or without any the
+    /// text detector's public repository (when [`Segmenter::public_download`] is on).
     pub fn mirrors(&self) -> Vec<String> {
+        #[cfg(feature = "sam")]
+        {
+            let whole = self.whole_mirrors();
+            if whole.is_empty() && self.public_download {
+                return lightcraft_segment::fetch::DETECTOR_MIRRORS.iter().map(|m| (*m).to_string()).collect();
+            }
+            whole
+        }
+        #[cfg(not(feature = "sam"))]
+        Vec::new()
+    }
+
+    /// Whether a download can bring what is asked: anything at all, or the whole model when `objects` is wanted.
+    pub fn downloadable(&self, objects: bool) -> bool {
+        if objects { !self.whole_mirrors().is_empty() } else { !self.mirrors().is_empty() }
+    }
+
+    /// Size of what [`Segmenter::start_download`] fetches (the weights).
+    pub fn download_bytes(&self) -> u64 {
+        if self.public_download && self.whole_mirrors().is_empty() { DETECTOR_BYTES } else { MODEL_BYTES }
+    }
+
+    /// The locations of the whole model: the user's.
+    fn whole_mirrors(&self) -> Vec<String> {
         #[cfg(feature = "sam")]
         {
             let env = std::env::var(lightcraft_segment::fetch::MIRRORS_ENV).ok();
@@ -485,21 +535,31 @@ impl Segmenter {
         } else {
             format!(
                 "{NOT_INSTALLED}. Download it (about {:.1} GB, {LICENSE_NAME}) when LightCraft offers it, with `segment.model.download {{\"acknowledged\": true}}`, or put model.safetensors, vocab.json and merges.txt in {}.",
-                MODEL_BYTES as f64 / 1e9,
+                self.download_bytes() as f64 / 1e9,
                 dir.display()
             )
         };
         Err(crate::EngineError::ModelMissing { model: crate::AiModel::Sam3, msg })
     }
 
+    /// [`Segmenter::require_model`] for selecting the object at a point: the text detector alone is not enough.
+    pub fn require_objects(&self) -> crate::Result<()> {
+        self.require_model()?;
+        if self.only_descriptions() {
+            return Err(crate::EngineError::ModelMissing { model: crate::AiModel::Sam3, msg: NEEDS_WHOLE_MODEL.into() });
+        }
+        Ok(())
+    }
+
     /// Start downloading the model (on a background thread; see `segment.model.download`).
-    /// `Ok(false)` when it is installed or downloading already.
+    /// `Ok(false)` when it is installed or downloading already. The text detector alone is replaced by the whole model
+    /// when the user has a mirror for it.
     pub fn start_download(&self, activity: &crate::activity::Activity) -> Result<bool, String> {
         if !Self::AVAILABLE {
             return Err("AI masks are not available in this build".into());
         }
         let dir = self.dir.clone().ok_or("no folder is set for the SAM 3 model")?;
-        if self.installed() {
+        if self.ready(self.downloadable(true)) {
             return Ok(false);
         }
         #[cfg(feature = "sam")]
@@ -508,7 +568,13 @@ impl Segmenter {
             if mirrors.is_empty() {
                 return Err(lightcraft_segment::fetch::no_mirrors_message());
             }
-            self.download.start(lightcraft_segment::fetch::SAM3_FILES, mirrors, dir, lightcraft_segment::fetch::options(), activity, "SAM 3")
+            // (the user's token is for their own mirror, never for the public repository)
+            let (files, options) = if self.downloadable(true) {
+                (lightcraft_segment::fetch::SAM3_FILES, lightcraft_segment::fetch::options())
+            } else {
+                (lightcraft_segment::fetch::DETECTOR_FILES, lightcraft_segment::fetch::Options::default())
+            };
+            self.download.start(files, mirrors, dir, options, activity, "SAM 3")
         }
         #[cfg(not(feature = "sam"))]
         {
@@ -721,7 +787,7 @@ impl Session {
 
     /// Segment the object `clicks` pick on photo `id`, waiting for the model.
     pub fn segment_clicks(&mut self, id: PhotoId, clicks: &[Click]) -> Result<SegMask, String> {
-        self.segmenter.model_dir()?;
+        self.segmenter.require_objects().map_err(|e| e.to_string())?;
         if !clicks.iter().any(|c| c.include) {
             return Err("click the object to include it first".into());
         }
@@ -761,7 +827,7 @@ impl Session {
     /// Background mode: queue Object clicks for component `comp` of mask `mask`; the result
     /// (clicks and segmentation, one undo step) is applied by [`Session::segment_poll`].
     pub(crate) fn segment_clicks_later(&mut self, id: PhotoId, mask: u32, comp: usize, hint: Vec<Point>, exclude: Vec<Point>) -> Result<(), String> {
-        self.segmenter.model_dir()?;
+        self.segmenter.require_objects().map_err(|e| e.to_string())?;
         if hint.is_empty() {
             return Err("click the object to include it first".into());
         }
@@ -1138,6 +1204,18 @@ impl Session {
                 let edge = *edge;
                 let seg = match found {
                     Some(seg) => seg,
+                    // neither a person nor an animal, and the installed model can't select at a point: the estimate
+                    // Subject makes without a model
+                    None if self.segmenter.only_descriptions() => {
+                        self.segmenter.subjects.remove(&slot);
+                        c.shape = MaskShape::Subject;
+                        c.invert = fill.invert.unwrap_or(c.invert);
+                        match self.set_develop(photo, d, "Find Subject") {
+                            Ok(()) => (polled.changed, polled.estimated_subject) = (true, true),
+                            Err(e) => polled.messages.push(e.to_string()),
+                        }
+                        return;
+                    }
                     // neither a person nor an animal: the object at the point (the fill stays
                     // for the clicks' result, which inverts Background)
                     None if self.segmenter.background => {
@@ -1584,6 +1662,32 @@ mod tests {
         assert_eq!(shape(&s), before);
         // an error reaches the user
         assert_eq!(send(&mut s, Err("boom".into())).messages, vec!["boom".to_string()]);
+    }
+
+    /// Nobody in the photo and no click decoder: Subject becomes the estimate made without a model, Background its
+    /// inverse, and the poll says so.
+    #[cfg(feature = "sam")]
+    #[test]
+    fn a_subject_that_is_nobody_falls_back_to_the_estimate_without_the_click_decoder() {
+        let dir = looks_installed("estimate");
+        std::fs::File::create(dir.join("model.safetensors")).unwrap().set_len(DETECTOR_BYTES).unwrap();
+        for (kind, invert) in [("subject", false), ("background", true)] {
+            let mut s = Session::with_demo();
+            s.segmenter.background = true;
+            s.segmenter.dir = Some(dir.clone());
+            let id = s.active().unwrap();
+            s.execute("mask.add", &serde_json::json!({"kind": kind})).unwrap();
+            let mask = s.develop_of(id).unwrap().masks[0].id;
+            // (a newer request: the worker's own, failing on this stand-in, is stale)
+            s.segmenter.subjects.insert((id, mask, 0), SubjectFill { request: 999, invert: Some(invert), at: None });
+            let tag = Tag::Subject { photo: id, mask, comp: 0, point: Point::new(0.5, 0.5), request: 999 };
+            let mut polled = Polled::default();
+            s.apply_outcome(worker::Outcome { tag, result: Ok(None), superseded: false, notice: None }, &mut polled);
+            let c = s.develop_of(id).unwrap().masks[0].components[0].clone();
+            assert_eq!((c.shape, c.invert), (MaskShape::Subject, invert), "{kind}");
+            assert!(polled.estimated_subject && polled.messages.is_empty(), "{kind}: {:?}", polled.messages);
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A zoomed-in detail pass reads the model's files like any other request: removing them while one is queued or

@@ -13,7 +13,7 @@
 //! `lightcraft-gpu`'s wgpu kernels, unless the GPU is switched off (`LIGHTCRAFT_GPU=0`,
 //! `LIGHTCRAFT_GPU_BACKEND=off`, or Settings ▸ Performance ▸ Use the GPU for rendering, as for AI
 //! Denoise and faces); a GPU that can't be used or fails on a photo leaves the backbone to the CPU.
-//! Settings ▸ Performance ▸ AI masks ▸ CPU ([`Job::cpu`]) puts all of it on the CPU, on every
+//! Settings ▸ AI Masks ▸ CPU ([`Job::cpu`]) puts all of it on the CPU, on every
 //! platform, and so do `LIGHTCRAFT_GPU=0` and `LIGHTCRAFT_GPU_BACKEND=off` (macOS included, as
 //! for AI Denoise and the face models).
 //!
@@ -83,7 +83,7 @@ pub enum Kind {
 pub struct Job {
     /// The model folder.
     pub dir: PathBuf,
-    /// The user chose the CPU for SAM 3 (Settings ▸ Performance ▸ AI masks).
+    /// The user chose the CPU for SAM 3 (Settings ▸ AI Masks).
     pub cpu: bool,
     /// Which photo and look the request is about (the encode cache's key).
     pub key: u64,
@@ -161,7 +161,7 @@ pub struct Shared {
 }
 
 /// Where the model runs, and how long the last photo took (`segment.model.status` → `backend`,
-/// Settings ▸ Performance ▸ AI masks).
+/// Settings ▸ AI Masks).
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Backend {
@@ -424,12 +424,19 @@ impl Worker {
 #[derive(Default)]
 struct State {
     model: Option<(PathBuf, Sam3)>,
+    /// The weights file's size and time when the model was loaded: another one put in its place is loaded instead.
+    stamp: Option<(u64, std::time::SystemTime)>,
     /// Where the model was loaded to run, and whether candle's best device was the CPU then.
     placement: Option<(Placement, bool)>,
     cache: Option<(u64, Encoded)>,
     remote: Option<remote::Client>,
     #[cfg(test)]
     held: Option<Arc<()>>,
+}
+
+fn stamp(dir: &Path) -> Option<(u64, std::time::SystemTime)> {
+    let m = std::fs::metadata(dir.join(lightcraft_segment::WEIGHTS_FILE)).ok()?;
+    Some((m.len(), m.modified().ok()?))
 }
 
 /// Whether `later` makes `job` pointless (it asks for the same selection again).
@@ -547,7 +554,8 @@ fn model<'a>(state: &'a mut State, shared: &Shared, dir: &Path, cpu: bool, faile
             *p = now;
         }
     }
-    if stale || state.model.as_ref().is_none_or(|(d, _)| d != dir) {
+    let on_disk = stamp(dir);
+    if stale || state.model.as_ref().is_none_or(|(d, _)| d != dir) || on_disk != state.stamp {
         state.model = None;
         state.placement = None;
         state.cache = None;
@@ -563,6 +571,7 @@ fn model<'a>(state: &'a mut State, shared: &Shared, dir: &Path, cpu: bool, faile
         log::info!("SAM 3 loaded in {:?}: the backbone on the {}, the rest on the {}", t.elapsed(), m.backbone_device(), m.heads_device());
         note_loaded(shared, &m, &placement);
         state.model = Some((dir.to_path_buf(), m));
+        state.stamp = on_disk;
         state.placement = Some((placement, best_is_cpu));
         shared.loaded.store(true, Ordering::SeqCst);
     }

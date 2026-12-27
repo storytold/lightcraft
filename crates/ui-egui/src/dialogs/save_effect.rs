@@ -54,7 +54,7 @@ pub(super) fn show_root(app: &mut LightcraftApp, root: &mut egui::Ui, blocked: b
             overlay
         })
         .footer(|ui, _| {
-            let sam = super::SamState::of(app);
+            let sam = super::SamState::of(app, &footer_dialog);
             let can_confirm = super::can_confirm(app, &footer_dialog, false);
             let primary = can_confirm && super::confirm_style(&footer_dialog) == super::ConfirmStyle::Primary;
             // Display and actual SDK Tab registration stay Cancel then Create; the framework's footer lays them out

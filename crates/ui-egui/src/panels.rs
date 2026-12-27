@@ -42,7 +42,7 @@ pub mod trash_files;
 pub mod unnamed;
 
 use craft::theme::TypeRole;
-use craft::ui::buttons::IconButton;
+use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{Props as _, Show as _};
 use craft::ui::primitives::IconSpec;
 use egui::{Rect, pos2, vec2};
@@ -119,6 +119,8 @@ const TOAST_REPAINT_MS: u64 = 30;
 /// The toast's ✕: its side, and the gap between it and the text.
 const TOAST_CLOSE: f32 = 20.0;
 const TOAST_CLOSE_GAP: f32 = 8.0;
+/// The room under the text of a toast with a button.
+const TOAST_ACTION_HEIGHT: f32 = 34.0;
 
 /// The layer id of the HUD toast: the foreground painter layer, or the same id as a middle-order area while
 /// something is open (see [`toast`]).
@@ -169,7 +171,9 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
     // a slideshow's playback controls sit at the bottom: the toast goes to the top there, clear of them
     let y = if app.ui.slideshow.is_some() { canvas.top() + TOAST_EDGE_OFFSET } else { canvas.bottom() - TOAST_EDGE_OFFSET };
     let fade = ((until - now) / TOAST_FADE_SECONDS).clamp(0.0, 1.0) as f32;
-    let (galley, rect, background, foreground) = toast_layout(ctx, text.clone(), label, fade, canvas, y);
+    let install = app.ui.toast.as_ref().is_some_and(|(t, _, _)| app.ui.sam_notice.as_ref().is_some_and(|n| t.contains(n.as_str())));
+    let below = if install { TOAST_ACTION_HEIGHT } else { 0.0 };
+    let (galley, rect, background, foreground) = toast_layout(ctx, text.clone(), label, fade, canvas, y, below);
     use craft::ui::runtime::overlay::{OpenFilter, any_open};
     let under = any_open(ctx, OpenFilter::Any) || egui::Popup::is_any_open(ctx);
     if under {
@@ -178,13 +182,17 @@ pub fn toast(app: &mut LightcraftApp, ctx: &egui::Context) {
             .fixed_pos(rect.min)
             .interactable(false)
             .fade_in(false)
-            .show(ctx, |ui| toast_paint(ui.painter(), &galley, rect, background, foreground));
+            .show(ctx, |ui| toast_paint(ui.painter(), &galley, rect, below, background, foreground));
         ctx.move_to_top(area.response.layer_id);
     } else {
-        toast_paint(&ctx.layer_painter(toast_layer()), &galley, rect, background, foreground);
+        toast_paint(&ctx.layer_painter(toast_layer()), &galley, rect, below, background, foreground);
     }
     toast_live_region(ctx, ends, text, rect);
-    if !under && toast_dismissed(ctx, rect) {
+    let pressed = if under { ToastPress::None } else { toast_pressed(ctx, rect, install) };
+    if pressed == ToastPress::Install {
+        app.open_sam_setup();
+    }
+    if pressed != ToastPress::None {
         app.ui.toast = None;
         app.ui.kept_wb_toast = None;
         app.ui.metadata_failed_toast = None;
@@ -239,16 +247,43 @@ fn toast_live_region(ctx: &egui::Context, ends: [u64; 3], text: String, rect: Re
     });
 }
 
-/// The toast's input, on its own layer: whether this pass dismissed it. The surface senses clicks but
+/// The Install button of a toast that offers the SAM 3 model: its focus stop.
+pub(crate) fn toast_install_id() -> egui::Id {
+    egui::Id::unique("toast-install")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToastPress {
+    None,
+    Dismiss,
+    Install,
+}
+
+/// The Install button under the text of the toast at `rect`: whether it was pressed. It has an area of its own above the
+/// toast, whose bare painter layer the framework (and the control channel) don't take a click on.
+fn toast_install(ctx: &egui::Context, rect: Rect) -> bool {
+    let at = pos2(rect.left() + TOAST_PAD_X / 2.0, rect.bottom() - TOAST_ACTION_HEIGHT);
+    let area = egui::Area::new(egui::Id::unique("toast-action")).order(egui::Order::Tooltip).fixed_pos(at).fade_in(false).constrain(false);
+    area.show(ctx, |ui| {
+        let shown = Button::new(crate::i18n::tr("Install…").to_owned()).id(toast_install_id()).show(ui);
+        crate::widgets::register_response("toast:install", shown.response.rect, &shown.response);
+        shown.clicked()
+    })
+    .inner
+}
+
+/// The toast's input, on its own layer: whether this pass dismissed it, or pressed its Install button (`install`: it has
+/// one, a named focus stop before the ✕). The surface senses clicks but
 /// is not focusable (`Sense::CLICK`), so it adds no Tab stop and no unnamed accessibility node, yet
 /// takes the press from everything on lower layers. The ✕ is a named focus stop.
-fn toast_dismissed(ctx: &egui::Context, rect: Rect) -> bool {
+fn toast_pressed(ctx: &egui::Context, rect: Rect, install: bool) -> ToastPress {
     if craft::ui::runtime::measure::active(ctx) {
-        return false;
+        return ToastPress::None;
     }
     let mut ui = egui::Ui::new(ctx.clone(), egui::Id::unique("toast-ui"), egui::UiBuilder::new().layer_id(toast_layer()).max_rect(rect));
     let surface = ui.interact(rect, toast_surface_id(), egui::Sense::CLICK);
     crate::widgets::register_response("toast", rect, &surface);
+    let installing = install && toast_install(ctx, rect);
     let close = Rect::from_center_size(
         pos2(rect.right() - TOAST_PAD_X / 2.0 - TOAST_CLOSE / 2.0, rect.top() + TOAST_MIN_HEIGHT / 2.0),
         vec2(TOAST_CLOSE, TOAST_CLOSE),
@@ -263,13 +298,22 @@ fn toast_dismissed(ctx: &egui::Context, rect: Rect) -> bool {
     crate::widgets::register_response("toast:close", close, &shown.response);
     // egui also moves focus with the arrows: a canvas handle's must not land on a toast that just appeared
     if crate::canvas_keys::has_focus(ctx) {
-        ctx.memory_mut(|m| m.ignore_focus(toast_close_id()));
+        ctx.memory_mut(|m| {
+            m.ignore_focus(toast_close_id());
+            m.ignore_focus(toast_install_id());
+        });
     }
-    surface.is_pointer_button_down_on() || shown.clicked()
+    if installing {
+        ToastPress::Install
+    } else if surface.is_pointer_button_down_on() || shown.clicked() {
+        ToastPress::Dismiss
+    } else {
+        ToastPress::None
+    }
 }
 
 /// The toast's text wrapped and faded for this frame, and the rectangle it fills on `canvas`,
-/// centred at `y` when it fits: the galley to paint, the rectangle, and the colours behind and in it.
+/// centred at `y` when it fits, with `below` left free under the text for a button: the galley to paint, the rectangle, and the colours behind and in it.
 fn toast_layout(
     ctx: &egui::Context,
     text: String,
@@ -277,6 +321,7 @@ fn toast_layout(
     fade: f32,
     canvas: Rect,
     y: f32,
+    below: f32,
 ) -> (std::sync::Arc<egui::epaint::Galley>, Rect, egui::Color32, egui::Color32) {
     let t = Tokens::get(ctx);
     // long messages (a save warning, the web build's notices) wrap within the canvas
@@ -305,7 +350,7 @@ fn toast_layout(
         }
         f.layout(lines.join("\n"), font, foreground, f32::INFINITY)
     });
-    let size = vec2(galley.size().x + TOAST_PAD_X + TOAST_CLOSE + TOAST_CLOSE_GAP, (galley.size().y + TOAST_PAD_Y).max(TOAST_MIN_HEIGHT));
+    let size = vec2(galley.size().x + TOAST_PAD_X + TOAST_CLOSE + TOAST_CLOSE_GAP, (galley.size().y + TOAST_PAD_Y).max(TOAST_MIN_HEIGHT) + below);
     // Measure before moving either a bottom toast or a slideshow's top toast.
     let y = y.min(canvas.bottom() - size.y / 2.0).max(canvas.top() + size.y / 2.0);
     (galley, Rect::from_center_size(pos2(canvas.center().x, y), size), background, foreground)
@@ -316,11 +361,12 @@ fn toast_paint(
     painter: &egui::Painter,
     galley: &std::sync::Arc<egui::epaint::Galley>,
     rect: Rect,
+    below: f32,
     background: egui::Color32,
     foreground: egui::Color32,
 ) {
     painter.rect_filled(rect, TOAST_CORNER, background);
-    painter.galley(pos2(rect.left() + TOAST_PAD_X / 2.0, rect.center().y - galley.size().y / 2.0), galley.clone(), foreground);
+    painter.galley(pos2(rect.left() + TOAST_PAD_X / 2.0, rect.center().y - below / 2.0 - galley.size().y / 2.0), galley.clone(), foreground);
 }
 
 /// Paint a centred, dimmed message (empty states). Each line wraps to the area, so a long one (a

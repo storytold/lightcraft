@@ -607,3 +607,64 @@ fn the_choice_of_where_ai_masks_run_is_kept() {
     assert_eq!(memory.execute("segment.settings", &json!({"runOn": "cpu"})).unwrap()["runOn"], "cpu");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A model folder that looks like the public download (the text detector alone): told by the size of the weights, which
+/// take no room on disk (a sparse file).
+fn detector_only(name: &str) -> std::path::PathBuf {
+    let d = damaged_model(name);
+    std::fs::File::create(d.join("model.safetensors")).unwrap().set_len(crate::segment::DETECTOR_BYTES).unwrap();
+    d
+}
+
+/// With the text detector alone, what needs a click says the whole model is missing (so the app can offer it) and leaves
+/// no empty mask, while descriptions are taken.
+#[cfg(feature = "sam")]
+#[test]
+fn a_model_without_the_click_decoder_refuses_object_masks_and_takes_descriptions() {
+    let dir = detector_only("detector-object");
+    let mut s = Session::with_demo();
+    s.segmenter.background = true;
+    s.segmenter.dir = Some(dir.clone());
+    if s.segmenter.remote_endpoint().is_some() {
+        lightcraft_testkit::skip!(Model, "LIGHTCRAFT_SAM3_REMOTE is set: a remote worker makes the masks");
+        return;
+    }
+    let st = s.execute("segment.model.status", &json!({})).unwrap();
+    assert_eq!((&st["installed"], &st["objects"]), (&json!(true), &json!(false)));
+    for p in [json!({"kind": "object"}), json!({"kind": "object", "points": [[0.5, 0.5]]})] {
+        let e = s.execute("mask.add", &p).unwrap_err();
+        assert!(matches!(e, crate::EngineError::ModelMissing { model: crate::AiModel::Sam3, .. }), "{p}: {e}");
+    }
+    let id = s.active().unwrap();
+    assert!(s.develop_of(id).unwrap().masks.is_empty(), "no empty mask is left");
+    assert_eq!(s.execute("mask.add", &json!({"kind": "prompt", "text": "sky"})).unwrap()["pending"], true);
+    assert_eq!(s.execute("lensBlur.findSubject", &json!({})).unwrap()["pending"], true);
+    // the whole model can still be fetched over it, from a mirror of the user's
+    assert_eq!(s.execute("segment.model.download", &json!({"acknowledged": true})).unwrap()["started"], false);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What a download brings: the user's mirrors hold the whole model; without any, the public repository has the text
+/// detector, and only in a session whose host turned it on.
+#[cfg(feature = "sam")]
+#[test]
+fn the_public_download_is_used_only_without_a_mirror_and_when_turned_on() {
+    use crate::segment::{DETECTOR_BYTES, MODEL_BYTES};
+    if std::env::var_os(lightcraft_segment::fetch::MIRRORS_ENV).is_some() {
+        lightcraft_testkit::skip!(System, "LIGHTCRAFT_SAM3_MIRRORS is set");
+        return;
+    }
+    let dir = tmp("public-download");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = Session::with_demo();
+    let g = &mut s.segmenter;
+    assert!(!g.downloadable(false), "a plain session never reaches the network");
+    g.public_download = true;
+    assert_eq!((g.downloadable(false), g.downloadable(true), g.download_bytes()), (true, false, DETECTOR_BYTES));
+    let list = dir.join("mirrors.txt");
+    std::fs::write(&list, "https://mirror.example/sam3\n").unwrap();
+    g.mirrors_file = Some(list);
+    assert_eq!((g.downloadable(true), g.download_bytes()), (true, MODEL_BYTES));
+    assert_eq!(g.mirrors(), ["https://mirror.example/sam3"], "the public files are not the mirror's: never mixed");
+    let _ = std::fs::remove_dir_all(dir);
+}

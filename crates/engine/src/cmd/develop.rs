@@ -867,7 +867,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 // an Object waiting for the subject (the photo is analyzed meanwhile); the
                 // segmenter fills it with the people / animals the focus falls on, or the object
                 // at the point
-                let mut out = s.execute("mask.add", &json!({"kind": "object", "name": "Lens Blur Subject"}))?;
+                // (a model that only selects from descriptions still finds people and animals, though it makes no
+                // Object mask of the user's)
+                let mut out = if s.segmenter.only_descriptions() {
+                    super::masks::add_waiting(s, id, Some("Lens Blur Subject"), "object", C)?.1
+                } else {
+                    s.execute("mask.add", &json!({"kind": "object", "name": "Lens Blur Subject"}))?
+                };
                 let mask = out
                     .get("activeMask")
                     .and_then(Value::as_u64)

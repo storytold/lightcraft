@@ -222,6 +222,7 @@ fn scenes() -> Vec<(&'static str, Scene)> {
         ("interface", "settings-interface-appearance"),
         ("slideshow", "settings-slideshow"),
         ("faces", "settings-faces"),
+        ("masks", "settings-ai-masks"),
         ("denoise", "settings-ai-denoise"),
     ] {
         all.push((name, Box::new(move |h| exec(h, "app.settings", json!({"tab": tab})))));

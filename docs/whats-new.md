@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### AI masks: a download that needs no account
+- **Settings ▸ AI Masks** is a new tab with the SAM 3 model behind Subject, Sky, Describe and Object masks: download it,
+  see what it can do, remove it with its size on the button, and choose where it runs (moved from Performance).
+- The download needs no Hugging Face account now (1.7 GB). It makes Describe, Sky and Subject masks. Object masks, and
+  Subject on photos without people or animals, still need the whole model from Meta: the app shows the steps to get it
+  (#7202).
+- The notice that Subject or Sky used basic detection has an **Install…** button.
+
 ### Lens database profiles fill the frame
 - A lens database profile whose distortion correction stretches the frame past its edges (for example a zoom at its
   long end) now zooms the corrected photo in to fill the frame, as the cameras' own corrections do. It used to leave

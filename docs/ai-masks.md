@@ -186,7 +186,7 @@ the work ends with its error, and nothing starts on the CPU). Neither is an erro
 (`SAM 3 backbone accelerator unavailable (…)`, `SAM 3 backbone failed on … (…)`), and so do
 Settings and `segment.model.status`.
 
-**Forcing the CPU.** Choose **Settings ▸ Performance ▸ AI masks ▸ Run on: CPU**
+**Forcing the CPU.** Choose **Settings ▸ AI Masks ▸ Run on: CPU**
 (`segment.settings {"runOn": "cpu"}`; back with `"auto"`, the default). It puts all of SAM 3 on the
 CPU on every platform, macOS included (candle's CPU device instead of Metal), for a GPU that can't
 run the model, and leaves GPU rendering alone. The choice is kept in
@@ -198,7 +198,7 @@ GPU for rendering** off (`app.gpu {"enabled": false}`) does so outside macOS, wh
 wgpu kernels, while on macOS candle keeps Metal. When a switch changes where it runs, a model
 already loaded moves at its next request (it loads again).
 
-**Seeing where it runs.** Settings ▸ Performance ▸ AI masks shows what the image encoder runs on
+**Seeing where it runs.** Settings ▸ AI Masks shows what the image encoder runs on
 (the GPU's name, "Metal GPU" or "CPU", with the reason when it is not on the GPU) and how long the
 last photo took. `segment.model.status` → `backend` says the same for agents and scripts:
 
@@ -241,7 +241,7 @@ LIGHTCRAFT_SAM3_REMOTE=127.0.0.1:8793 lightcraft
 Object clicks, Describe prompts, detail refinement and Lens Blur's Find Subject (people and animals,
 from the camera's focus point when the file records it) use the remote worker; a worker older than the
 app rejects a request it doesn't know with an error, so update both together. **Run on** (Settings
-▸ Performance ▸ AI masks, `segment.settings`) only places local inference: the remote worker
+▸ AI Masks, `segment.settings`) only places local inference: the remote worker
 always runs on the Mac's Metal device, whatever is chosen here. Only the
 rendered model input (long edge at most 1008 pixels) and prompts cross the tunnel. The
 worker caches the current photo; detail crops do not replace that cache. Returned masks
@@ -266,20 +266,31 @@ not RAW development, denoising, or upscaling. The model licence below still appl
 
 ### In the app (recommended)
 
-The first time you pick Object, Describe or Lens Blur's Find Subject without the model, LightCraft asks:
+Open **Settings ▸ AI Masks** and choose **Download…**, or press **Install…** in the notice that a Subject,
+Background or Sky mask used basic detection. Describe and Lens Blur's Find Subject offer the same download when they
+need it. The dialog names the size, the folder and the licence (the SAM License: Meta's terms, not LightCraft's;
+downloading the model means accepting them), and nothing is downloaded until you choose **Download**.
 
-> **Download the SAM 3 model?** Object, Describe and Lens Blur's Find Subject use SAM 3, Meta's segmentation model.
-> It isn't part of LightCraft, and everything else works without it. Download it once (about
-> 3.4 GB) · *folder*. Licence: SAM License (Meta) — Meta's terms, not LightCraft's. Downloading
-> it means accepting them. [Read the SAM License] — **Not Now** / **Download**
+There are two models:
 
-Nothing is downloaded until you choose **Download**. The download runs in the background (close
-the dialog and keep working; the Masking panel shows its progress), can be cancelled, resumes
-where it stopped if interrupted (also after quitting), and tries the next download location when
-one fails or stalls. Each file is written as `<name>.part` and moved into the model folder only
-when complete and verified — `model.safetensors` must have the exact size and SHA-256 of Meta's
-official checkpoint; a file that doesn't match is deleted, never used. If no location works, the
-dialog says why and LightCraft carries on without the model.
+| | Text detector (the in-app download) | Whole model |
+|---|---|---|
+| From | [`unsloth/sam3.1`](https://huggingface.co/unsloth/sam3.1), a public conversion of Meta's SAM 3.1 | [`facebook/sam3`](https://huggingface.co/facebook/sam3) |
+| Account | none | Hugging Face, with Meta's approval |
+| Size | 1.7 GB | 3.4 GB |
+| Describe, Sky | yes | yes |
+| Subject, Background, Find Subject | people and animals; otherwise basic detection | yes |
+| Object | no | yes |
+
+Object without the whole model shows how to get it, step by step ([By hand](#by-hand)). It replaces the text detector
+in the model folder, and LightCraft loads it at the next mask.
+
+The download runs in the background (close the dialog and keep working; the Masking panel shows its progress), can be
+cancelled, and resumes where it stopped if interrupted (also after quitting). Each file is written as `<name>.part` and
+moved into the model folder only when complete and verified against its pinned size and SHA-256; a file that doesn't
+match is deleted, never used. If the download fails, the dialog says why and LightCraft carries on without the model.
+
+**Remove** in Settings ▸ AI Masks deletes the model and names the room it gives back. Masks already made stay.
 
 Agents and scripts use the same commands (control channel, `lightcraft-cli mcp --connect`):
 `segment.model.status`, `segment.model.download {"acknowledged": true}` (refused without the
@@ -287,26 +298,23 @@ explicit `acknowledged`: pass it only after the user agreed to the download and 
 `segment.model.cancel`, `segment.model.remove {"id": "sam3"}` (deletes the model's files and partial downloads
 from the model folder, nothing else (a link is removed, not what it points to); a model that is loaded but idle is
 unloaded first, so LightCraft's worker no longer holds its files open, and if it does not unload within a few seconds
-nothing is deleted. Another program that has a file open can still keep its space; Settings ▸ Performance ▸ AI masks has it as a button that
+nothing is deleted. Another program that has a file open can still keep its space; Settings ▸ AI Masks has it as a button that
 names the size).
 
 ### Download locations
 
-The model is fetched from an ordered list of mirrors: base URLs where `<base>/model.safetensors`,
-`<base>/vocab.json` and `<base>/merges.txt` live. The list is, in order:
+The whole model can be downloaded in the app from mirrors of your own: base URLs where `<base>/model.safetensors`,
+`<base>/vocab.json` and `<base>/merges.txt` live. They are tried in order:
 
 1. `LIGHTCRAFT_SAM3_MIRRORS` (environment variable; URLs separated by commas or spaces);
 2. the file `models/sam3-mirrors.txt` in LightCraft's settings folder (one URL per line, `#`
    comments) — `~/Library/Application Support/LightCraft/` (macOS), `%APPDATA%\LightCraft\`
    (Windows), `~/.config/lightcraft/` (Linux);
-3. the built-in list, `DEFAULT_MIRRORS` in `crates/segment/src/fetch.rs`.
+3. the built-in list, `DEFAULT_MIRRORS` in `crates/segment/src/fetch.rs`, which is empty.
 
-> **Maintainers:** the built-in list is **empty** until LightCraft's own CDN locations exist
-> (see the `TODO(maintainer)` there): add them in order of preference, host the three files
-> unchanged, and pin `vocab.json` / `merges.txt` (size + SHA-256) in `SAM3_FILES` at the same
-> time. Until then the in-app download needs a user-configured mirror, and the dialog says so:
-> it names the three files to put in the model folder by hand, with a button that shows that folder
-> (created if needed) and a link to this guide.
+With a mirror set, the app downloads the whole model from it instead of the text detector. Without one, it downloads
+the text detector from `DETECTOR_MIRRORS`, pinned to one revision of the public repository. `LIGHTCRAFT_SAM3_TOKEN`
+is never sent there.
 
 Hugging Face's `facebook/sam3` can't be a default: it is **gated** (each person must accept the
 licence there, wait for approval and download with their own token). Someone with access can
@@ -328,7 +336,8 @@ the Mozilla root certificates; no OpenSSL, `ring` or `aws-lc`, nothing compiled 
 
 Put `model.safetensors`, `vocab.json` and `merges.txt` from `facebook/sam3` in the model folder:
 `models/sam3/` in the settings folder above, or the folder `LIGHTCRAFT_SAM3_DIR` names. It must be
-the Hugging Face format (3,439,938,512 bytes): `sam3.safetensors` from community mirrors, renamed, is
+the Hugging Face format (3,439,938,512 bytes for the whole model; the text detector alone, as in
+`unsloth/sam3.1`, is read too): `sam3.safetensors` from community mirrors, renamed, is
 Meta's original checkpoint, and LightCraft says so instead of loading it. Developers
 can use the installer scripts, which download from Hugging Face with your token and verify the
 weights:
@@ -377,7 +386,7 @@ Therefore:
 | `mask.objectPoint` | `{x, y, exclude?: bool, id?}` | one click on the selected mask's Object selection (≤ 64 clicks) |
 | `mask.refineDetail` | `{id?, component?}` | the zoomed-in detail pass → `{started}` |
 | `segment.prepare` | `{}` | load the model and analyze the active photo → `{busy}` |
-| `segment.model.status` | `{}` | `{available, installed, remote, dir, loaded, busy, detailBusy, analyzing, runOn, backend, sizeBytes, diskBytes, license, licenseUrl, mirrors, download}` |
+| `segment.model.status` | `{}` | `{available, installed, remote, dir, loaded, busy, detailBusy, analyzing, objects, runOn, backend, sizeBytes, diskBytes, license, licenseUrl, mirrors, download}` |
 | `segment.settings` | `{runOn?: "auto" \| "cpu"}` | where SAM 3 runs ([Where it runs](#where-it-runs)) → `{runOn}` |
 | `segment.model.download` | `{acknowledged: true}` | start the download in the background → `{started}` |
 | `segment.model.cancel` | `{}` | stop it (it resumes next time) → `{cancelled}` |

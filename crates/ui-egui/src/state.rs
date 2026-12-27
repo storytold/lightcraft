@@ -894,6 +894,9 @@ pub struct UiState {
     /// Transient toast text, expiry (seconds of app time), and optional colour-label styling.
     #[serde(skip)]
     pub toast: Option<(String, f64, Option<lightcraft_catalog::ColorLabel>)>,
+    /// The notice in the toast that offers the SAM 3 model: the toast has an Install button while it shows it.
+    #[serde(skip)]
+    pub sam_notice: Option<String>,
     /// This session already said that Sky ran without SAM 3.
     #[serde(skip)]
     pub legacy_sky_noticed: bool,
@@ -1311,6 +1314,7 @@ impl Default for UiState {
             toast: None,
             legacy_sky_noticed: false,
             legacy_subject_noticed: false,
+            sam_notice: None,
             kept_wb_toast: None,
             metadata_failed_toast: None,
             last_find_missing: None,

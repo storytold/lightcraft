@@ -110,6 +110,27 @@ fn sam_available(s: &Session) -> bool {
     s.segmenter.installed() || s.segmenter.remote_endpoint().is_some()
 }
 
+/// An Object that waits for the photo's subject. Not inverted while it waits: an inverted empty component would select
+/// the whole photo; the result sets it.
+fn waiting_component(op: MaskOp) -> MaskComponent {
+    let shape = MaskShape::Object { hint: vec![], exclude: vec![], seg: None, detail: vec![], edge: 0.0 };
+    MaskComponent { name: None, op, invert: false, shape }
+}
+
+/// A new mask on photo `id` holding a [`waiting_component`], with the effect last applied to a mask of `kind`: its id
+/// and the command's reply.
+pub(super) fn add_waiting(s: &mut Session, id: lightcraft_catalog::PhotoId, name: Option<&str>, kind: &str, c: &str) -> Result<(u32, Value)> {
+    let next = s.develop_of(id).map(|d| d.next_mask_id()).unwrap_or(1);
+    let name = name.map_or_else(|| format!("Mask {next}"), str::to_string);
+    let adjust = super::mask_effects::new_mask_adjust(s, kind);
+    let out = masks_edit(s, c, "Add Mask", |masks, active| {
+        masks.push(Mask { id: next, name, components: vec![waiting_component(MaskOp::Add)], adjust, ..Default::default() });
+        *active = Some(next);
+        Ok(())
+    })?;
+    Ok((next, out))
+}
+
 /// Subject / Background with SAM 3: a new mask (or, with `into`, a component of mask `into.0`
 /// combined by `into.1`) holding an Object that waits for the photo's subject, found as Lens
 /// Blur's Find Subject finds it (`develop::subject_point`, `Session::segment_subject_later`: the
@@ -121,27 +142,13 @@ fn add_sam_subject(s: &mut Session, kind: &str, p: &Value, into: Option<(u32, Ma
     let (point, from) = super::develop::subject_point(s, id, c)?;
     // (`invert` is a component's: mask.add ignores it for every kind, as it does without SAM 3)
     let invert = (kind == "background") != (into.is_some() && bool_or(p, "invert", false));
-    // (not inverted while it waits: an inverted empty component would select the whole photo;
-    // the result sets it)
-    let waiting = MaskComponent {
-        name: None,
-        op: into.map_or(MaskOp::Add, |(_, op)| op),
-        invert: false,
-        shape: MaskShape::Object { hint: vec![], exclude: vec![], seg: None, detail: vec![], edge: 0.0 },
-    };
     let (mask, comp, mut out) = match into {
         None => {
-            let next = s.develop_of(id).map(|d| d.next_mask_id()).unwrap_or(1);
-            let name = str_param(p, "name").map_or_else(|| format!("Mask {next}"), str::to_string);
-            let adjust = super::mask_effects::new_mask_adjust(s, kind);
-            let out = masks_edit(s, c, "Add Mask", |masks, active| {
-                masks.push(Mask { id: next, name, components: vec![waiting], adjust, ..Default::default() });
-                *active = Some(next);
-                Ok(())
-            })?;
+            let (next, out) = add_waiting(s, id, str_param(p, "name"), kind, c)?;
             (next, 0, out)
         }
-        Some((mid, _)) => {
+        Some((mid, op)) => {
+            let waiting = waiting_component(op);
             let mut comp = 0;
             let out = masks_edit(s, c, "Edit Mask", |masks, _| {
                 let i = find(masks, mid, c)?;
@@ -199,16 +206,17 @@ fn resolve_ai(s: &mut Session, shape: &mut MaskShape, c: &str) -> Result<Later> 
             if hint.len() + exclude.len() > crate::segment::MAX_CLICKS {
                 return Err(ai_err(format!("an Object selection takes at most {} clicks", crate::segment::MAX_CLICKS)));
             }
-            s.segmenter.require_model()?;
+            s.segmenter.require_objects()?;
             return Ok(Later::Clicks(std::mem::take(hint), std::mem::take(exclude)));
         }
         MaskShape::Object { hint, exclude, seg, .. } if !hint.is_empty() => {
+            s.segmenter.require_objects()?;
             *seg = Some(segment(s, |s| s.segment_clicks(id, &clicks_of(hint, exclude)))?);
         }
         MaskShape::Object { .. } => {
             // the clicks come later: refuse an Object mask that could never be computed (no
             // model) rather than leave an empty one; in the app, analyze the photo meanwhile
-            s.segmenter.require_model()?;
+            s.segmenter.require_objects()?;
             if background {
                 segment(s, |s| s.segment_prepare(id))?;
             }
@@ -758,7 +766,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "AI Mask Model Status",
             [],
             None,
-            "{} — whether this build has AI masks, whether the SAM 3 model is installed (and where), loaded, busy, where it runs and how long the last photo took, and the download's progress → {available, installed, dir, loaded, busy, detailBusy (a zoomed-in detail pass is queued or running), analyzing, runOn (auto | cpu: segment.settings), backend: {device (what runs the backbone: a GPU's name, Metal GPU or CPU; null until loaded), runtime (wgpu|candle), heads (CPU|Metal GPU, and which of the parts after the backbone the GPU accelerator runs, e.g. `CPU; the necks on the GPU`), fallback (why the backbone is not on the GPU), encodeMs (last backbone run), analyzeMs (last photo's analysis before the first click)}, sizeBytes, diskBytes (what the model's files and partial downloads take now), license, licenseUrl, mirrors, download: {running, done, total, file, error, finished}}",
+            "{} — whether this build has AI masks, whether the SAM 3 model is installed (and where), loaded, busy, where it runs and how long the last photo took, and the download's progress → {available, installed, dir, loaded, busy, detailBusy (a zoomed-in detail pass is queued or running), analyzing, objects (the installed model also selects the object at a point; the public download selects from descriptions only), runOn (auto | cpu: segment.settings), backend: {device (what runs the backbone: a GPU's name, Metal GPU or CPU; null until loaded), runtime (wgpu|candle), heads (CPU|Metal GPU, and which of the parts after the backbone the GPU accelerator runs, e.g. `CPU; the necks on the GPU`), fallback (why the backbone is not on the GPU), encodeMs (last backbone run), analyzeMs (last photo's analysis before the first click)}, sizeBytes (of the download), diskBytes (what the model's files and partial downloads take now), license, licenseUrl, mirrors, download: {running, done, total, file, error, finished}}",
             super::always,
             |s, _| {
                 let g = &s.segmenter;
@@ -773,7 +781,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "analyzing": g.analyzing(),
                     "runOn": g.run_on().name(),
                     "backend": g.backend(),
-                    "sizeBytes": crate::segment::MODEL_BYTES,
+                    "objects": g.installed() && !g.only_descriptions(),
+                    "sizeBytes": g.download_bytes(),
                     "diskBytes": g.disk_bytes(),
                     "license": crate::segment::LICENSE_NAME,
                     "licenseUrl": crate::segment::LICENSE_URL,
@@ -787,7 +796,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "AI Mask Settings",
             [],
             None,
-            "{runOn?: auto | cpu} → {runOn} — where SAM 3 runs (Settings → Performance → AI masks): `auto` (the default) the GPU when there is one (Metal on macOS; elsewhere the parts LightCraft's wgpu kernels run, while GPU rendering is allowed, and the rest on the CPU: `segment.model.status` → `backend` says which), `cpu` all of it on the CPU on every platform (for a GPU that can't run it). Local inference only: a remote worker (`LIGHTCRAFT_SAM3_REMOTE`) runs on its Mac's Metal device either way. Kept with the app's settings; a loaded model moves at its next request",
+            "{runOn?: auto | cpu} → {runOn} — where SAM 3 runs (Settings → AI Masks): `auto` (the default) the GPU when there is one (Metal on macOS; elsewhere the parts LightCraft's wgpu kernels run, while GPU rendering is allowed, and the rest on the CPU: `segment.model.status` → `backend` says which), `cpu` all of it on the CPU on every platform (for a GPU that can't run it). Local inference only: a remote worker (`LIGHTCRAFT_SAM3_REMOTE`) runs on its Mac's Metal device either way. Kept with the app's settings; a loaded model moves at its next request",
             super::always,
             |s, p| {
                 let c = "segment.settings";
@@ -803,7 +812,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Download AI Mask Model",
             [],
             None,
-            "{acknowledged: true} — download the SAM 3 model (about 3.4 GB, Meta's SAM License, not LightCraft's) in the background, from the configured mirrors; only after the user agreed to it. Watch segment.model.status; segment.model.cancel stops it (it resumes later) → {started, installed, downloading}",
+            "{acknowledged: true} — download the SAM 3 model (Meta's SAM License, not LightCraft's) in the background: the whole model (about 3.4 GB) from the user's mirrors, or without any the text detector alone (about 1.7 GB) from its public repository, which selects from descriptions but not the object at a point; only after the user agreed to it. Watch segment.model.status; segment.model.cancel stops it (it resumes later) → {started, installed, downloading}",
             super::always,
             |s, p| {
                 let c = "segment.model.download";
@@ -812,7 +821,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         c,
                         format!(
                             "the SAM 3 model is a {:.1} GB download under Meta's {} ({}): pass `acknowledged: true` once the user has agreed to download it",
-                            crate::segment::MODEL_BYTES as f64 / 1e9,
+                            s.segmenter.download_bytes() as f64 / 1e9,
                             crate::segment::LICENSE_NAME,
                             crate::segment::LICENSE_URL
                         ),

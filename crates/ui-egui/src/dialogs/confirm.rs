@@ -142,12 +142,18 @@ fn confirm_here(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Val
             Ok(serde_json::Value::Null)
         }
         Dialog::SamModel { then, .. } => {
-            if app.session.segmenter.installed() {
+            let objects = super::wants_objects(then);
+            let sam = &app.session.segmenter;
+            if sam.ready(objects) {
                 // installed: start what the user was doing
                 if let Some((kind, op)) = then {
                     crate::panels::masking::begin_ai(app, kind, op)?;
                 }
                 return Ok(serde_json::Value::Null);
+            }
+            // (the public download has no click decoder: fetching it would not bring the Object mask asked for)
+            if objects && sam.downloadable(false) && !sam.downloadable(true) {
+                return Err(lightcraft_engine::segment::NEEDS_WHOLE_MODEL.into());
             }
             let r = app.run("segment.model.download", json!({"acknowledged": true}));
             if r.is_ok() {
