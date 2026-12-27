@@ -70,6 +70,7 @@ impl Default for MediaCache {
             previews: Vec::new(),
             unmeasurable_scans: HashMap::new(),
             shapes: HashMap::new(),
+            built_shapes: Default::default(),
             full: Vec::new(),
             wb_held: None,
             profiles_key: None,
@@ -175,6 +176,8 @@ impl MediaCache {
         self.previews.clear();
         self.unmeasurable_scans.clear();
         self.shapes.clear();
+        // (a build still running keeps the old one: its photo ids may be another library's)
+        self.built_shapes = Default::default();
         self.full.clear();
         self.full_demand.clear();
         self.next_full_demand.clear();

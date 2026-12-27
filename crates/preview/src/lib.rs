@@ -240,11 +240,9 @@ impl PreviewCache {
             return false;
         }
         let place = self.begin();
-        let written = self.disk.as_ref().is_none_or(|d| d.put(key, &img));
+        // (dropped after its file is in place, the file goes with it)
+        let written = self.disk.as_ref().is_none_or(|d| d.put_unless(key, &img, || self.removed_since(place, key)));
         let kept = self.keep_since(place, key, img);
-        if !kept && let Some(d) = &self.disk {
-            d.remove(key);
-        }
         self.end();
         written && kept
     }
@@ -256,18 +254,21 @@ impl PreviewCache {
         if *current != Some(generation) {
             return;
         }
-        {
-            // (before the image goes: a read or write under way looks here once it is done)
+        let note = || {
             let mut u = self.under_way.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if u.running > 0 {
                 let next = u.next;
                 u.removed.insert(key, next);
             }
+        };
+        // Noted once the file is gone, so that whatever starts later can't have read it, but before another write can
+        // put one in its place, and before memory is cleared: a read or write under way looks at the note, with memory
+        // locked, before it keeps its image there.
+        match &self.disk {
+            Some(d) => d.remove_and(key, note),
+            None => note(),
         }
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
-        if let Some(d) = &self.disk {
-            d.remove(key);
-        }
     }
 
     /// Like [`Self::put`], but the disk write (a JPEG encode) happens on a background thread, so
@@ -292,8 +293,7 @@ impl PreviewCache {
         };
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = place;
-            d.put(key, &img);
+            d.put_unless(key, &img, || self.removed_since(place, key));
             self.end();
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -337,11 +337,7 @@ impl PreviewCache {
                     {
                         let gone = || me.removed_since(job.place, job.key);
                         if !gone() {
-                            d.put(job.key, &job.img);
-                            // (removed while it was written)
-                            if gone() {
-                                d.remove(job.key);
-                            }
+                            d.put_unless(job.key, &job.img, gone);
                         }
                     }
                     me.end();

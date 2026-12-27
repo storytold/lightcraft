@@ -217,6 +217,10 @@ impl DecodedShape {
     }
 }
 
+/// The shapes that preview builds decoded on their threads, each with its job's source key, for the session to learn
+/// ([`crate::Session::learn_built_shapes`]).
+pub(crate) type BuiltShapes = Arc<std::sync::Mutex<Vec<(super::PhotoId, Option<super::Hash128>, DecodedShape)>>>;
+
 /// Pixels and the source interpretation learned while decoding; they must be cached together.
 #[derive(Clone)]
 pub struct DecodedSource {

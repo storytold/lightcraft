@@ -107,6 +107,8 @@ pub struct PreviewBuild {
     /// Photos (ids) whose view was rendered but not kept, because their stored size doesn't match their file
     /// ([`Session::stored_shape_is_wrong`]); their grid thumbnail is built. Reload from Disk corrects the size.
     pub wrong_size: Mutex<Vec<u64>>,
+    /// Where the build leaves the shapes it decoded, for its session ([`Session::learn_built_shapes`]).
+    pub(crate) shapes: crate::media::BuiltShapes,
     /// Photos left alone because another job was building them at that moment.
     pub shared: AtomicUsize,
     /// The photos of the build that are developed with a camera profile.
@@ -615,6 +617,9 @@ pub(crate) fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&Preview
             _ => true,
         };
         let r = j.run_for_preview_build();
+        if let (Some(build), Some(shape)) = (build, r.loaded.as_ref().and_then(|l| l.shape())) {
+            build.shapes.lock().unwrap_or_else(PoisonError::into_inner).push((r.photo, r.source_key, shape));
+        }
         // a Smart Preview standing in for an original that failed to read is not the original's preview; the
         // photo's other jobs would read the same unreadable file, so they are left
         if reads_file && r.loaded.as_ref().is_some_and(|l| l.from_proxy) {
@@ -1253,8 +1258,17 @@ fn launch_build(
     let sizes = BuildSizes { minimum: launch.minimum, step: edge, planned, views, ..Default::default() };
     let (adopted_task, cancel) = adopted.map_or_else(|| (None, Arc::default()), |(task, cancel)| (Some(task), cancel));
     #[cfg_attr(not(test), allow(unused_mut))]
-    let mut build_state =
-        PreviewBuild { total: jobs.len(), automatic: adopted_task.is_some(), background, order, raws, cancel, sizes, ..Default::default() };
+    let mut build_state = PreviewBuild {
+        total: jobs.len(),
+        automatic: adopted_task.is_some(),
+        background,
+        order,
+        raws,
+        cancel,
+        sizes,
+        shapes: s.media.built_shapes.clone(),
+        ..Default::default()
+    };
     #[cfg(test)]
     {
         build_state.gate = launch.gate;

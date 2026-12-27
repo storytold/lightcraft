@@ -848,18 +848,32 @@ impl crate::Session {
     /// Accept a finished job's loaded source into the cache. What the decode learnt about the file that the catalog
     /// has wrong is corrected too ([`Self::learn_as_shot_wb`]).
     pub fn accept(&mut self, r: &RenderResult) {
-        // (a worker's decode of the file as it was before a reload says nothing about the photo now)
-        if let Some(shape) = r.decoded
-            && let Some(p) = self.catalog.photo(r.photo)
-            && r.source_key == Some(super::quick::source_identity(p, &p.develop))
-        {
-            self.media.shapes.insert(r.photo, shape);
+        if let Some(shape) = r.decoded {
+            self.learn_shape(r.photo, r.source_key, shape);
         }
         if let Some(info) = self.cache_source(r) {
             self.learn_as_shot_wb(r.photo, info);
         }
         if r.loaded.is_some() || r.decoded.is_some() {
             self.drop_outdated_views(r.photo);
+        }
+    }
+
+    /// Photo `id`'s original decoded to `shape`, on a worker whose job had `source_key`. (A decode of the file as it was
+    /// before a reload says nothing about the photo now.)
+    fn learn_shape(&mut self, id: PhotoId, source_key: Option<Hash128>, shape: super::DecodedShape) {
+        if self.catalog.photo(id).is_some_and(|p| source_key == Some(super::quick::source_identity(p, &p.develop))) {
+            self.media.shapes.insert(id, shape);
+        }
+    }
+
+    /// Learn the shapes that preview builds decoded since the last call, as [`Self::accept`] does a render's: a photo that
+    /// a build lists as `wrongSize` then says so everywhere, and none of its older views is shown.
+    pub(crate) fn learn_built_shapes(&mut self) {
+        let found = std::mem::take(&mut *self.media.built_shapes.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        for (id, source_key, shape) in found {
+            self.learn_shape(id, source_key, shape);
+            self.drop_outdated_views(id);
         }
     }
 

@@ -1294,6 +1294,8 @@ impl Session {
 
     /// Run a command by id. THE entry point for every frontend.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
+        // (what a build found since the last command)
+        self.learn_built_shapes();
         let r = self.dispatch(id, params, true);
         // a task this command freed the lane of starts now, not at the next frame
         self.start_waiting();
@@ -1383,6 +1385,7 @@ impl Session {
     /// command; the app also calls it every frame, and the MCP server while [`Session::has_waiting`], for a lane that
     /// frees while nothing is asked.
     pub fn start_waiting(&mut self) {
+        self.learn_built_shapes();
         if self.depth > 0 || self.starting_waiting {
             return;
         }

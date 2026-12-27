@@ -123,6 +123,44 @@ fn the_view_of_the_earlier_file_is_dropped() {
     }
 }
 
+/// What only a build found, on its own threads or while it is waited for, the session knows as well: a crop warns, and
+/// no view kept of the earlier file is shown for settings an undo brings back. Nothing of it holds after a reload.
+#[test]
+fn what_a_build_finds_counts_for_crops_and_undo() {
+    let dir = TestDir::new("crop-build-found");
+    for wait in [true, false] {
+        let file = dir.join(format!("{wait}.png"));
+        std::fs::write(&file, png(1200, 1800)).unwrap();
+        let mut s = Session::new().with_fs();
+        let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+        let id = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+        s.selection = crate::Selection { ids: vec![id], active: Some(id) };
+        let earlier = s.loupe_job(id, 400, 400, true).unwrap();
+        let (cache, key) = earlier.view_cache.clone().unwrap();
+        assert!(earlier.run().rendered.is_ok() && cache.get(key).is_some());
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
+
+        std::fs::write(&file, png(1800, 1200)).unwrap();
+        s.media.forget(id);
+        s.execute("library.buildPreviews", &json!({"size": "standard", "edge": 1200, "ids": [id.0], "wait": wait, "force": true})).unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while s.preview_build.as_ref().is_some_and(|b| b.running()) && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let crop = |s: &mut Session| s.execute("crop.aspect", &json!({"aspect": [3, 2]})).unwrap()["warning"].is_string();
+        assert!(crop(&mut s), "waited for: {wait}");
+        for _ in 0..2 {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        let before = s.loupe_job(id, 400, 400, true).unwrap();
+        assert_eq!(before.view_cache.as_ref().unwrap().1, key, "the settings of the earlier view");
+        assert!(cache.get(key).is_some() && before.cached_view().is_none(), "waited for: {wait}");
+
+        s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
+        assert!(!crop(&mut s), "reloaded, waited for: {wait}");
+    }
+}
+
 /// A build that renders the thumbnail first and is cancelled before the view still lists the photo, and drops the view.
 #[test]
 fn a_build_cancelled_after_the_thumbnail_still_lists_the_photo() {

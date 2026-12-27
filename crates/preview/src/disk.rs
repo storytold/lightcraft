@@ -293,6 +293,12 @@ impl DiskCache {
     /// Write `img` under `key`. Returns whether the file was written (a full or unwritable cache folder,
     /// or one the gate keeps closed, gives `false`; the cache is unchanged then).
     pub fn put(&self, key: Hash128, img: &Rgba8) -> bool {
+        self.put_unless(key, img, || false)
+    }
+
+    /// [`Self::put`], unless `gone` says that the image was dropped meanwhile: it is asked as one step with putting the
+    /// file in place, which [`Self::remove_and`] keeps apart from a removal, so no reader ever finds a dropped image.
+    pub(crate) fn put_unless(&self, key: Hash128, img: &Rgba8, gone: impl Fn() -> bool) -> bool {
         if !self.writable() {
             return false;
         }
@@ -314,6 +320,9 @@ impl DiskCache {
         // Serialize the file replacement and its size accounting. A repeated render of
         // the same key replaces its JPEG; it must not count as another cache entry.
         let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
+        if gone() {
+            return false;
+        }
         let used = total.get_or_insert_with(|| self.scan().iter().map(|f| f.1).sum());
         let old_len = std::fs::metadata(&p).map_or(0, |m| m.len());
         let tmp = p.with_extension(format!("tmp{:?}", std::thread::current().id()).replace(['(', ')'], ""));
@@ -340,20 +349,32 @@ impl DiskCache {
 
     /// Delete what is kept under `key` (nothing while the gate keeps the folder closed).
     pub fn remove(&self, key: Hash128) {
+        self.remove_and(key, || ());
+    }
+
+    /// [`Self::remove`], with `removed` called before another file can be put in place.
+    pub(crate) fn remove_and(&self, key: Hash128, removed: impl FnOnce()) {
         let p = self.path(key);
         // (a shard that is a symlink or junction leads outside the cache)
-        if !self.writable() || !p.parent().is_some_and(is_real_dir) {
-            return;
+        let ours = self.writable() && p.parent().is_some_and(is_real_dir);
+        let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
+        if ours {
+            for entry in [p, self.named(key, OLD_EXT)] {
+                self.remove_from(&mut total, &entry);
+            }
         }
-        for entry in [p, self.named(key, OLD_EXT)] {
-            self.remove_counted(&entry);
-        }
+        removed();
     }
 
     /// Remove the cache's file at `path` and take its bytes off the total, as one step. Returns them, `None` when it
     /// could not be removed (another thread did, say).
     fn remove_counted(&self, path: &Path) -> Option<u64> {
         let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
+        self.remove_from(&mut total, path)
+    }
+
+    /// [`Self::remove_counted`] with the total held.
+    fn remove_from(&self, total: &mut Option<u64>, path: &Path) -> Option<u64> {
         let len = std::fs::symlink_metadata(path).ok()?.len();
         std::fs::remove_file(path).ok()?;
         self.changes.fetch_add(1, Ordering::Relaxed);

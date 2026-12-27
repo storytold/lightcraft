@@ -111,6 +111,49 @@ fn a_read_or_write_under_way_does_not_bring_a_removed_image_back() {
     }
 }
 
+/// An image removed while its file is being written never gets there, so no read that starts after the removal finds it.
+#[test]
+fn a_write_overtaken_by_a_removal_is_never_there_to_read() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    for (deferred, remove) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dir = std::env::temp_dir().join(format!("lc-thumbnail-overtaken-{}-{}", std::process::id(), next_tick()));
+        let key = hash_bytes(b"removed");
+        // (over its budget with one file, so that a prune follows each write that is made)
+        let cache = Arc::new(PreviewCache::with_disk(1 << 20, &dir, 1));
+        let (removing, removed) = (Arc::downgrade(&cache), AtomicBool::new(!remove));
+        cache.disk().unwrap().set_gate(Arc::new(move || {
+            // the write has begun: its image is dropped
+            if !removed.swap(true, SeqCst) {
+                let cache = removing.upgrade().unwrap();
+                std::thread::spawn(move || cache.remove_at(0, key)).join().unwrap();
+            }
+            true
+        }));
+        let (reading, found) = (Arc::downgrade(&cache), Arc::new(AtomicBool::new(false)));
+        let seen = found.clone();
+        let _ = cache.disk().unwrap().scanned.set(Box::new(move || {
+            // the file is in place
+            let cache = reading.upgrade().unwrap();
+            cache.mem.lock().unwrap().remove(&key);
+            if std::thread::spawn(move || cache.get_at(0, key).is_some()).join().unwrap() {
+                seen.store(true, SeqCst);
+            }
+        }));
+        if deferred {
+            cache.put_deferred_at(0, key, Arc::new(gradient(8, 8, 0)));
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while cache.queued_bytes() > 0 && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        } else {
+            cache.put_at(0, key, Arc::new(gradient(8, 8, 0)));
+        }
+        assert_eq!(found.load(SeqCst), !remove, "deferred: {deferred}");
+        assert_eq!(cache.get_memory(key).is_none(), remove, "deferred: {deferred}");
+        cache.clear();
+    }
+}
+
 /// The bytes counted stay those on disk when a file is removed or written while a prune looks through the folder.
 #[test]
 fn a_change_during_a_prune_is_counted_once() {
