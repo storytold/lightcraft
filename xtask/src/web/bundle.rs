@@ -96,12 +96,8 @@ fn publish(stage: &Path, out: &Path, mut install: impl FnMut(&Path, &Path) -> st
     super::validate_font_output(out).map_err(std::io::Error::other)?;
     fs::create_dir_all(out)?;
     let previous = outputs(out)?;
-    // Install the dependencies before disturbing any previous UI fonts or page.
     dependencies_first(&mut files);
-    for name in files.iter().take_while(|name| identity(name) != INDEX) {
-        install(&stage.join(name), &out.join(name))?;
-    }
-    install_page(stage, out, &mut install)?;
+    install_bundle(stage, out, &files, &mut install)?;
     for name in previous {
         if identity(&name) != INDEX && !files.contains(&name) {
             fs::remove_file(out.join(name))?;
@@ -110,34 +106,84 @@ fn publish(stage: &Path, out: &Path, mut install: impl FnMut(&Path, &Path) -> st
     Ok(())
 }
 
-// Keep mutable fonts and compressed pages recoverable until the final index rename. A failed
+// Only walk bindgen's private staged tree. Check the matching live components one at a time,
+// so a previous link or junction cannot redirect a write, even at an intermediate directory.
+fn module_entry(path: &Path) -> std::io::Result<Option<fs::Metadata>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(std::io::Error::other(format!("{}: redirected module path", path.display())));
+        }
+    }
+    if !metadata.is_dir() && !metadata.is_file() {
+        return Err(std::io::Error::other(format!("{}: expected a plain module path", path.display())));
+    }
+    Ok(Some(metadata))
+}
+
+// Bindgen imports ./snippets/<crate>-<id>/... from the glue. Preserve that relative tree,
+// replacing only the leaves emitted this time, never an entire existing snippets directory.
+fn install_modules(stage: &Path, out: &Path, backup: &Path, move_path: &mut impl FnMut(&Path, &Path) -> std::io::Result<()>) -> std::io::Result<()> {
+    let Some(source) = module_entry(stage)? else { return Ok(()) };
+    let live = module_entry(out)?;
+    if live.as_ref().is_some_and(|entry| entry.is_dir() != source.is_dir()) {
+        return Err(std::io::Error::other(format!("{}: module file/directory conflict", out.display())));
+    }
+    if source.is_dir() {
+        fs::create_dir(if live.is_some() { backup } else { out })?;
+        for item in fs::read_dir(stage)? {
+            let name = item?.file_name();
+            install_modules(&stage.join(&name), &out.join(&name), &backup.join(&name), move_path)?;
+        }
+    } else {
+        if live.is_some() {
+            move_path(out, backup)?;
+        }
+        move_path(stage, out)?;
+    }
+    Ok(())
+}
+
+// Keep mutable modules, fonts and compressed pages recoverable until the final index rename. A failed
 // restore must survive rebuild's unconditional stage cleanup, so use a private sibling.
-fn install_page(stage: &Path, out: &Path, install: &mut impl FnMut(&Path, &Path) -> std::io::Result<()>) -> std::io::Result<()> {
+fn install_bundle<F>(stage: &Path, out: &Path, files: &[String], install: &mut F) -> std::io::Result<()>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
     let backup = stage.with_added_extension("previous");
     fs::create_dir(&backup)?;
     let mut moves = Vec::new();
-    let mut move_path = |from: &Path, to: &Path| -> std::io::Result<()> {
+    let mut move_path = |from: &Path, to: &Path, install: &mut F| -> std::io::Result<()> {
         install(from, to)?;
         moves.push((from.to_owned(), to.to_owned()));
         Ok(())
     };
     let result = (|| {
+        install_modules(&stage.join("snippets"), &out.join("snippets"), &backup.join("snippets"), &mut |from, to| move_path(from, to, install))?;
+        for name in files.iter().take_while(|name| identity(name) != INDEX) {
+            install(&stage.join(name), &out.join(name))?;
+        }
         // Retire obsolete compressed pages here too, before any of their dependencies.
         for name in ["fonts/ui", "index.html.gz", "index.html.br"] {
             let live = out.join(name);
             let new = stage.join(name);
             if live.try_exists()? {
                 let saved = backup.join(if name == "fonts/ui" { "ui" } else { name });
-                move_path(&live, &saved)?;
+                move_path(&live, &saved, install)?;
             }
             if new.try_exists()? {
                 if name == "fonts/ui" {
                     fs::create_dir_all(out.join("fonts"))?;
                 }
-                move_path(&new, &live)?;
+                move_path(&new, &live, install)?;
             }
         }
-        move_path(&stage.join(INDEX), &out.join(INDEX))
+        install(&stage.join(INDEX), &out.join(INDEX))
     })();
     if let Err(error) = result {
         let mut failure = None;
@@ -149,7 +195,7 @@ fn install_page(stage: &Path, out: &Path, install: &mut impl FnMut(&Path, &Path)
         if let Some(e) = failure {
             return Err(std::io::Error::other(format!("{error}; restore failed: {e}; recover previous outputs from {}", backup.display())));
         }
-        fs::remove_dir(&backup)?;
+        fs::remove_dir_all(&backup)?;
         return Err(error);
     }
     // The new page is live. A leftover backup must not prevent retirement of obsolete assets.
@@ -241,6 +287,92 @@ mod tests {
         }
         assert!(!out.join(source).exists());
         name.clone()
+    }
+
+    #[test]
+    fn bindgen_imports_resolve_on_clean_publish_and_rebuild() {
+        let base = std::env::temp_dir().join(format!("lightcraft-web-snippets-{}", std::process::id()));
+        fs::create_dir(&base).unwrap();
+        let out = base.join("site");
+        // Original fixture modelling bindgen's crate-specific inline module and a nested local import.
+        let inline = "snippets/eframe-1234567890abcdef/inline0.js";
+        let nested = "snippets/eframe-1234567890abcdef/src/helper.js";
+        for (dev, bytes) in [(false, "release"), (true, "dev")] {
+            rebuild(&out, |dir| {
+                fs::create_dir_all(dir.join("snippets/eframe-1234567890abcdef/src")).unwrap();
+                fs::write(dir.join(inline), "import './src/helper.js';").unwrap();
+                fs::write(dir.join(nested), bytes).unwrap();
+                fs::write(dir.join(WASM), b"module").unwrap();
+                fs::write(dir.join(GLUE), format!("import './{inline}'; new URL('{WASM}', import.meta.url)")).unwrap();
+                super::super::finish_bundle(dir, dev, false)
+            })
+            .unwrap();
+            let glue = if dev { GLUE.to_owned() } else { asset(&out, GLUE) };
+            assert!(fs::read_to_string(out.join(glue)).unwrap().contains(&format!("./{inline}")));
+            assert_eq!(fs::read_to_string(out.join(inline)).unwrap(), "import './src/helper.js';");
+            assert_eq!(fs::read_to_string(out.join(nested)).unwrap(), bytes);
+            if !dev {
+                fs::write(out.join("snippets/local.js"), b"keep").unwrap();
+            }
+        }
+        assert_eq!(fs::read(out.join("snippets/local.js")).unwrap(), b"keep");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn snippet_publication_rejects_redirected_directories_and_leaves() {
+        let base = std::env::temp_dir().join(format!("lightcraft-web-module-links-{}", std::process::id()));
+        fs::create_dir(&base).unwrap();
+        let out = base.join("site");
+        let stage = base.join("next");
+        let outside = base.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("inline0.js"), "keep").unwrap();
+        fs::create_dir_all(stage.join("snippets/demo")).unwrap();
+        fs::write(stage.join("snippets/demo/inline0.js"), "new").unwrap();
+        fs::write(stage.join(INDEX), "new page").unwrap();
+        let dir = out.join("snippets/demo");
+        for (link, target) in [(dir.clone(), outside.clone()), (dir.join("inline0.js"), outside.join("inline0.js"))] {
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            assert!(publish(&stage, &out, |src, dst| fs::rename(src, dst)).is_err());
+            assert_eq!(fs::read(outside.join("inline0.js")).unwrap(), b"keep");
+            assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+            fs::remove_file(link).unwrap();
+        }
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn failed_page_install_restores_replaced_modules_and_withdraws_new_ones() {
+        let base = std::env::temp_dir().join(format!("lightcraft-web-modules-{}", std::process::id()));
+        fs::create_dir(&base).unwrap();
+        let out = base.join("site");
+        let stage = base.join("next");
+        for (dir, bytes) in [(&out, "old"), (&stage, "new")] {
+            fs::create_dir_all(dir.join("snippets/demo")).unwrap();
+            fs::write(dir.join("snippets/demo/inline0.js"), bytes).unwrap();
+            fs::write(dir.join(INDEX), bytes).unwrap();
+        }
+        fs::write(stage.join("snippets/demo/inline1.js"), "new").unwrap();
+        fs::write(stage.join(GLUE), "glue").unwrap();
+        let error = publish(&stage, &out, |src, dst| {
+            if src == stage.join(GLUE) {
+                assert_eq!(fs::read(out.join("snippets/demo/inline0.js")).unwrap(), b"new");
+                assert!(out.join("snippets/demo/inline1.js").is_file());
+            }
+            if src == stage.join(INDEX) {
+                return Err(std::io::Error::other("page fault"));
+            }
+            fs::rename(src, dst)
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "page fault");
+        assert_eq!(fs::read(out.join(INDEX)).unwrap(), b"old");
+        assert_eq!(fs::read(out.join("snippets/demo/inline0.js")).unwrap(), b"old");
+        assert!(!out.join("snippets/demo/inline1.js").exists());
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
