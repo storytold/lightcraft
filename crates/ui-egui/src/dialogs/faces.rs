@@ -643,51 +643,62 @@ pub struct Hint {
     pub candidates: Vec<(String, f32)>,
 }
 
-/// What recognition says about the faces of one photo, by region index: a suggestion for an unnamed one, and for every
-/// face the named people ranked by likeness (`faces.rank`).
+/// What recognition says about the faces of one photo, by region index: a suggestion and the closest few people for an
+/// unnamed one, and for a face whose name box was opened every named person ranked by likeness (`faces.rank`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Hints {
     pub by_index: std::collections::HashMap<usize, Hint>,
+    /// The faces whose ranking was asked for.
+    ranked: std::collections::HashSet<usize>,
 }
 
 /// Suggestions for `photo`'s unnamed faces from what is already indexed (nothing is embedded for this: the background
-/// indexer does that). `None` while recognition is off. Asked again only when the catalog or the index changed.
+/// indexer does that), with the whole ranking for the face whose name box is open. `None` while recognition is off.
+/// Asked again only when the catalog or the index changed.
 pub fn hints_for(app: &mut LightcraftApp, photo: u64) -> Option<std::sync::Arc<Hints>> {
     if !app.caches.faces_active {
         return None;
     }
     let (rev, indexed) = (app.session.catalog.revision, app.caches.faces_indexed);
-    if let Some((p, r, i, h)) = &app.caches.face_hints
-        && (*p, *r, *i) == (photo, rev, indexed)
-    {
-        return Some(h.clone());
+    let cached = app.caches.face_hints.as_ref().filter(|(p, r, i, _)| (*p, *r, *i) == (photo, rev, indexed)).map(|(.., h)| h.clone());
+    let mut hints = match cached {
+        Some(h) => h,
+        None => std::sync::Arc::new(suggestions_for(app, photo)?),
+    };
+    // Ranking a face goes through every named face of the library, so only the open name box asks for it, once.
+    let open = app.ui.name_edit.as_ref().filter(|e| e.photo == photo).map(|e| e.index);
+    if let Some(index) = open.filter(|i| !hints.ranked.contains(i)) {
+        let ranked = app.session.execute("faces.rank", &json!({"id": photo, "index": index})).unwrap_or(Value::Null);
+        let candidates: Vec<(String, f32)> = ranked["ranking"].as_array().into_iter().flatten().filter_map(name_and_score).collect();
+        let hints = std::sync::Arc::make_mut(&mut hints);
+        hints.ranked.insert(index);
+        if !candidates.is_empty() {
+            hints.by_index.entry(index).or_default().candidates = candidates;
+        }
     }
+    app.caches.face_hints = Some((photo, rev, indexed, hints.clone()));
+    Some(hints)
+}
+
+/// A person in an answer of the engine: the name, and how much the face looks like them.
+fn name_and_score(v: &Value) -> Option<(String, f32)> {
+    Some((v["name"].as_str()?.to_string(), v["score"].as_f64()? as f32))
+}
+
+/// The engine's suggestions for `photo`'s unnamed faces, in one look at the library (`faces.suggest`).
+fn suggestions_for(app: &mut LightcraftApp, photo: u64) -> Option<Hints> {
     let answer = app.session.execute("faces.suggest", &json!({"ids": [photo], "budgetMs": 0})).ok()?;
-    let pair = |v: &Value| Some((v["name"].as_str()?.to_string(), v["score"].as_f64()? as f32));
     let mut hints = Hints::default();
     for f in answer["photos"][0]["faces"].as_array().into_iter().flatten() {
         let Some(index) = f["index"].as_u64().and_then(|i| usize::try_from(i).ok()) else { continue };
         hints.by_index.insert(
             index,
-            Hint { suggestion: pair(&f["suggestion"]), candidates: f["candidates"].as_array().into_iter().flatten().filter_map(pair).collect() },
+            Hint {
+                suggestion: name_and_score(&f["suggestion"]),
+                candidates: f["candidates"].as_array().into_iter().flatten().filter_map(name_and_score).collect(),
+            },
         );
     }
-    // who each face (named or not) looks like, every named person ranked: the name box lists and completes by it
-    let faces: Vec<usize> = app
-        .session
-        .catalog
-        .photo(lightcraft_catalog::PhotoId(photo))
-        .map(|p| p.meta.regions.iter().enumerate().filter(|(_, r)| r.kind == lightcraft_meta::RegionKind::Face).map(|(i, _)| i).collect())
-        .unwrap_or_default();
-    for index in faces {
-        let Ok(ranked) = app.session.execute("faces.rank", &json!({"id": photo, "index": index})) else { continue };
-        let candidates: Vec<(String, f32)> = ranked["ranking"].as_array().into_iter().flatten().filter_map(pair).collect();
-        if !candidates.is_empty() {
-            hints.by_index.entry(index).or_default().candidates = candidates;
-        }
-    }
-    let hints = std::sync::Arc::new(hints);
-    app.caches.face_hints = Some((photo, rev, indexed, hints.clone()));
     Some(hints)
 }
 
