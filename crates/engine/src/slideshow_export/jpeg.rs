@@ -17,8 +17,7 @@ thread_local! {
     static DENY_LINK: std::cell::RefCell<Option<FileMark>> = const { std::cell::RefCell::new(None) };
 }
 
-// A private name is always relative to the directory we opened. Its old
-// pathname can refer to an unrelated folder by the time the syscall runs.
+// Either pathname can refer to an unrelated folder by the time the syscall runs.
 #[cfg(unix)]
 fn leaf(path: &Path) -> &Path {
     Path::new(path.file_name().unwrap_or_default())
@@ -28,7 +27,8 @@ impl Staging {
     #[cfg(unix)]
     fn endpoint<'a>(&'a self, path: &'a Path, slot: &Path) -> (std::os::fd::BorrowedFd<'a>, &'a Path) {
         use std::os::fd::AsFd;
-        if path.parent() == slot.parent() { (self.0.as_fd(), leaf(path)) } else { (rustix::fs::CWD, path) }
+        let dir = if path.parent() == slot.parent() { &self.private } else { &self.output };
+        (dir.as_fd(), leaf(path))
     }
 
     fn create(&self, slot: &Path) -> io::Result<fs::File> {
@@ -36,7 +36,7 @@ impl Staging {
         {
             use rustix::fs::{Mode, OFlags, openat};
             let flags = OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC;
-            Ok(openat(&self.0, leaf(slot), flags, Mode::from_raw_mode(0o666))?.into())
+            Ok(openat(&self.private, leaf(slot), flags, Mode::from_raw_mode(0o666))?.into())
         }
         #[cfg(not(unix))]
         fs::File::create_new(slot)
@@ -46,7 +46,7 @@ impl Staging {
         #[cfg(unix)]
         {
             use rustix::fs::{AtFlags, unlinkat};
-            Ok(unlinkat(&self.0, leaf(slot), AtFlags::empty())?)
+            Ok(unlinkat(&self.private, leaf(slot), AtFlags::empty())?)
         }
         #[cfg(not(unix))]
         fs::remove_file(slot)
@@ -65,7 +65,7 @@ fn native_move(staging: &Staging, a: &Path, b: &Path) -> io::Result<bool> {
         use rustix::fs::{RenameFlags, renameat_with};
         use rustix::io::Errno;
         let (dir, name) = staging.endpoint(b, a);
-        match renameat_with(&staging.0, leaf(a), dir, name, RenameFlags::NOREPLACE) {
+        match renameat_with(&staging.private, leaf(a), dir, name, RenameFlags::NOREPLACE) {
             Ok(()) => Ok(true),
             Err(e) if [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP].contains(&e) => Ok(false),
             Err(e) => Err(e.into()),
@@ -140,7 +140,7 @@ fn into_staging(staging: &Staging, path: &Path, slot: &Path, expected: &FileMark
     #[cfg(unix)]
     let result = {
         let (src, name) = staging.endpoint(path, slot);
-        rustix::fs::renameat(src, name, &staging.0, leaf(slot)).map_err(io::Error::from)
+        rustix::fs::renameat(src, name, &staging.private, leaf(slot)).map_err(io::Error::from)
     };
     #[cfg(not(unix))]
     let result = fs::rename(path, slot);
@@ -248,7 +248,7 @@ impl Slide {
         match fs::symlink_metadata(target) {
             Ok(m) if m.is_file() || m.is_symlink() => {
                 let old = identify(target)?;
-                guard.recheck_jpeg_target(target, folder)?;
+                guard.recheck_slideshow_target(target, folder)?;
                 let backup = self.backup();
                 #[cfg(unix)]
                 {
@@ -268,7 +268,7 @@ impl Slide {
                 self.previous = Some(take(staging, target, &backup, &old).map_err(|e| format!("{}: {e}", target.display()))?);
             }
             Ok(_) => return Err(format!("{} is not a file", target.display())),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => guard.recheck_jpeg_target(target, folder)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => guard.recheck_slideshow_target(target, folder)?,
             Err(e) => return Err(format!("{}: {e}", target.display())),
         }
         if cancelled() {
@@ -320,7 +320,7 @@ impl Slide {
         }
         let mut cleanup = Ok(());
         if self.part.done || self.linked {
-            guard.check_slideshow_commit(target)?;
+            guard.check_slideshow_removal(target)?;
             let slot = self.backup().with_extension("part");
             match take(staging, target, &slot, &self.output) {
                 Ok(moved) => cleanup = Self::discard(staging, &slot, &moved),
@@ -364,8 +364,12 @@ impl Slide {
     }
 }
 
-// Keep the directory open so its identity cannot be recycled during the export.
-struct Staging(fs::File);
+// Keep the directories open so their identities cannot be recycled during the export.
+struct Staging {
+    private: fs::File,
+    #[cfg(unix)]
+    output: fs::File,
+}
 
 impl Staging {
     fn open(path: &Path) -> io::Result<Self> {
@@ -384,7 +388,23 @@ impl Staging {
             // Deny rename until we can delete the empty directory by this handle.
             options.access_mode(0x0001_0080).custom_flags(0x0220_0000).share_mode(3);
         }
-        let folder = Self(options.open(path)?);
+        let private = options.open(path)?;
+        #[cfg(unix)]
+        let output = {
+            use rustix::fs::{Mode, OFlags, openat};
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let access = OFlags::PATH;
+            #[cfg(target_os = "macos")]
+            let access = OFlags::from_bits_retain(libc::O_SEARCH as _);
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+            let access = OFlags::RDONLY;
+            openat(&private, "..", access | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?.into()
+        };
+        let folder = Self {
+            private,
+            #[cfg(unix)]
+            output,
+        };
         if !folder.matches(path) {
             return Err(io::Error::other("cannot identify the slideshow folder"));
         }
@@ -395,13 +415,26 @@ impl Staging {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
+            let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            let Ok(parent) = fs::metadata(parent) else { return false };
+            if parent.ino() == 0 || !self.output.metadata().is_ok_and(|f| (f.dev(), f.ino()) == (parent.dev(), parent.ino())) {
+                return false;
+            }
+        }
+        self.matches_private(path)
+    }
+
+    fn matches_private(&self, path: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
             let Ok(m) = fs::symlink_metadata(path) else { return false };
-            m.is_dir() && m.ino() != 0 && self.0.metadata().is_ok_and(|f| (f.dev(), f.ino()) == (m.dev(), m.ino()))
+            m.is_dir() && m.ino() != 0 && self.private.metadata().is_ok_and(|f| (f.dev(), f.ino()) == (m.dev(), m.ino()))
         }
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
-            let Some(id) = safe_file::open_file_id(&self.0) else { return false };
+            let Some(id) = safe_file::open_file_id(&self.private) else { return false };
             fs::File::options()
                 .access_mode(0x80)
                 .custom_flags(0x0220_0000)
@@ -410,7 +443,7 @@ impl Staging {
         }
         #[cfg(not(any(unix, windows)))]
         {
-            let _ = (path, &self.0);
+            let _ = (path, &self.private);
             false
         }
     }
@@ -420,13 +453,13 @@ impl Staging {
         #[cfg(target_vendor = "apple")]
         {
             use std::os::unix::ffi::OsStrExt;
-            let path = rustix::fs::getpath(&self.0).ok()?;
+            let path = rustix::fs::getpath(&self.private).ok()?;
             Some(PathBuf::from(std::ffi::OsStr::from_bytes(path.as_bytes())))
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             use std::os::fd::AsRawFd;
-            fs::read_link(format!("/proc/self/fd/{}", self.0.as_raw_fd())).ok()
+            fs::read_link(format!("/proc/self/fd/{}", self.private.as_raw_fd())).ok()
         }
         #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
         None
@@ -475,7 +508,7 @@ impl Sequence {
         let sibling =
             self.dir.parent().and_then(|parent| fs::read_dir(parent).ok()?.flatten().map(|e| e.path()).find(|path| self.staging.matches(path)));
         let Some(dir) = sibling else {
-            let hint = self.staging.location().filter(|p| self.staging.matches(p));
+            let hint = self.staging.location().filter(|p| self.staging.matches_private(p));
             let location = hint.map_or_else(|| "location unknown".to_string(), |p| p.display().to_string());
             let mut error = format!("Slideshow folder moved or replaced ({location}). Look for slides.json and the saved slides.");
             for slide in self.slides.iter().filter(|s| s.previous.is_some()) {
@@ -559,7 +592,7 @@ impl Sequence {
             if cancelled() {
                 return Err(CANCELLED.into());
             }
-            guard.check_jpeg_target(&slide.part.target, &self.dir)?;
+            guard.check_slideshow_target(&slide.part.target, &self.dir)?;
         }
         self.save_names()?;
         let moved = std::cell::Cell::new(false);
@@ -630,7 +663,7 @@ impl Drop for Sequence {
         }
         // Keep any recovery files, including entries put here by another writer.
         #[cfg(windows)]
-        let _ = safe_file::discard_delete_handle(&self.staging.0);
+        let _ = safe_file::discard_delete_handle(&self.staging.private);
         #[cfg(not(windows))]
         if self.staging.matches(&self.dir) {
             let _ = fs::remove_dir(&self.dir);
@@ -1352,7 +1385,7 @@ mod tests {
         let result = seq.publish(&mut guard, || false, &mut vec![]);
         let existing = root.0.join("existing.jpg");
         fs::write(&existing, b"before").unwrap();
-        let overwrite = guard.check_slideshow_commit(&existing);
+        let overwrite = guard.check_slideshow_removal(&existing);
         fs::set_permissions(&lib, fs::Permissions::from_mode(0o755)).unwrap();
         if !denied || !listed {
             lightcraft_testkit::skip!(System, "this filesystem cannot list a folder while denying access to the link");
@@ -1368,11 +1401,11 @@ mod tests {
         let other = root.0.join("elsewhere.jpg");
         fs::remove_file(&catalogued).unwrap();
         symlink(&other, &catalogued).unwrap();
-        guard.check_jpeg_target(&target, staging).unwrap();
+        guard.check_slideshow_target(&target, staging).unwrap();
         fs::write(&other, b"photo").unwrap();
-        guard.check_jpeg_target(&target, staging).unwrap();
+        guard.check_slideshow_target(&target, staging).unwrap();
         fs::remove_file(&catalogued).unwrap();
-        guard.check_jpeg_target(&target, staging).unwrap();
+        guard.check_slideshow_target(&target, staging).unwrap();
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1476,6 +1509,16 @@ mod tests {
     #[cfg(unix)]
     pub(super) fn replace_at_move(from: &Path) {
         REPLACE_AT_MOVE.with_borrow_mut(|slot| {
+            if let Some(folder) = slot.as_deref()
+                && from.extension().is_some_and(|ext| ext == "prev")
+                && from.parent().and_then(Path::parent) == Some(folder)
+            {
+                fs::rename(folder, folder.with_file_name("original")).unwrap();
+                fs::create_dir(folder).unwrap();
+                fs::write(folder.join("keep"), b"theirs").unwrap();
+                *slot = None;
+                return;
+            }
             if slot.as_deref() == Some(from) {
                 let dir = from.parent().unwrap();
                 fs::rename(dir, dir.with_file_name("relocated")).unwrap();
@@ -1484,6 +1527,27 @@ mod tests {
                 *slot = None;
             }
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_never_gives_a_previous_slide_to_a_replacement_output_folder() {
+        for links in [false, true] {
+            let root = Scratch::claim("jpeg-parent");
+            let folder = root.0.join("output");
+            let target = folder.join("slide.jpg");
+            let mut seq = Sequence::new(&folder).unwrap();
+            fs::write(&target, b"before").unwrap();
+            seq.stage(target.clone(), b"output").unwrap();
+            let saved = seq.slides[0].backup();
+            LINKS_ONLY.set(links);
+            REPLACE_AT_MOVE.set(Some(folder.clone()));
+            let error = seq.publish(&mut OriginalGuard::default(), || saved.exists(), &mut vec![]).unwrap_err();
+            LINKS_ONLY.set(false);
+            assert_eq!(fs::read(folder.join("keep")).unwrap(), b"theirs");
+            assert!(!target.exists(), "{error}: {:?}", fs::read_to_string(&target));
+            assert_eq!(fs::read(root.0.join("original/slide.jpg")).unwrap(), b"before");
+        }
     }
 
     #[cfg(unix)]

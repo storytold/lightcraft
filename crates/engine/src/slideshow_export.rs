@@ -405,7 +405,7 @@ impl PartFile {
     }
 
     fn commit(mut self, guard: &mut OriginalGuard) -> Result<(), String> {
-        guard.check_slideshow_commit(&self.target)?;
+        guard.recheck_slideshow_target(&self.target, &self.part)?;
         std::fs::rename(&self.part, &self.target).map_err(|e| format!("{}: {e}", self.target.display()))?;
         self.done = true;
         Ok(())
@@ -802,4 +802,50 @@ pub fn run_to_end(prepared: Prepared, run: &ExportRun, task: &crate::activity::T
         .map(|o| o.json);
     *run.result.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(r);
     run.finished.store(true, Ordering::Relaxed);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn part_commit_rechecks_links_after_rendering_and_keeps_unrelated_outputs_writable() {
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    for (name, existing, mode, linked) in [
+        ("show.pdf", true, 0o000, true),
+        ("show.mp4", true, 0o200, true),
+        ("show.webm", false, 0o000, true),
+        ("show.pdf", false, 0o755, true),
+        ("show.mp4", true, 0o111, false),
+        ("show.pdf", false, 0o755, false),
+    ] {
+        let root = crate::trash::Scratch::claim("part-commit");
+        let lib = root.0.join("lib");
+        fs::create_dir(&lib).unwrap();
+        let photo = lib.join("photo.jpg");
+        fs::write(&photo, b"photo").unwrap();
+        let target = root.0.join(name);
+        if existing {
+            fs::write(&target, b"before").unwrap();
+        }
+        let mut guard = OriginalGuard::default();
+        guard.add(&photo, "photo.jpg");
+        guard.add(&root.0.join("offline").join(name), name);
+        guard.check(&target).unwrap();
+        let (part, mut file) = PartFile::new(&target).unwrap();
+        let staged = part.part.clone();
+        file.write_all(b"rendered").unwrap();
+        drop(file);
+        if linked {
+            fs::remove_file(&photo).unwrap();
+            symlink(&target, &photo).unwrap();
+        }
+        fs::set_permissions(&lib, fs::Permissions::from_mode(mode)).unwrap();
+        let result = part.commit(&mut guard);
+        fs::set_permissions(&lib, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!staged.exists());
+        assert_eq!(result.is_err(), linked, "{name}: {result:?}");
+        let expected = if linked { existing.then_some("before") } else { Some("rendered") };
+        assert_eq!(fs::read_to_string(&target).ok().as_deref(), expected, "{name}");
+        assert_eq!(fs::read_to_string(&photo).ok().as_deref(), if linked { expected } else { Some("photo") });
+    }
 }

@@ -253,9 +253,9 @@ impl OriginalGuard {
         self.slideshow = None;
     }
 
-    /// Once a new slide fills a missing original's path, rollback would have
-    /// to reject its own JPEG as a library original. Reserve that name up front.
-    pub(crate) fn check_jpeg_target(&mut self, target: &Path, staging: &Path) -> Result<(), String> {
+    /// Reserve missing originals as well as existing ones. Otherwise the library
+    /// could adopt the new output, and JPEG rollback would have to leave it there.
+    pub(crate) fn check_slideshow_target(&mut self, target: &Path, staging: &Path) -> Result<(), String> {
         // Share the listing across preflight, but follow links again for each target.
         if self.slideshow.is_none() {
             self.refresh_slideshow_links();
@@ -279,12 +279,13 @@ impl OriginalGuard {
         self.check(target)
     }
 
-    pub(crate) fn recheck_jpeg_target(&mut self, target: &Path, staging: &Path) -> Result<(), String> {
+    pub(crate) fn recheck_slideshow_target(&mut self, target: &Path, staging: &Path) -> Result<(), String> {
         self.refresh_slideshow_links();
-        self.check_jpeg_target(target, staging)
+        self.check_slideshow_target(target, staging)
     }
 
-    pub(crate) fn check_slideshow_commit(&mut self, target: &Path) -> Result<(), String> {
+    /// Undo removes only a verified output. It does not publish to a free name.
+    pub(crate) fn check_slideshow_removal(&mut self, target: &Path) -> Result<(), String> {
         if let Err(e) = std::fs::symlink_metadata(target) {
             if e.kind() == std::io::ErrorKind::NotFound {
                 return self.check_new(target, None);
@@ -443,7 +444,7 @@ impl OriginalGuard {
     }
 
     /// A new file with a sidecar's name in that sidecar's folder would be read back as the
-    /// photo's edits. A staged JPEG must also avoid missing originals, including dangling links.
+    /// photo's edits. A staged slideshow must also avoid missing originals, including dangling links.
     /// The folders are compared by identity, so `sub/../` or a link counts.
     fn check_new(&self, target: &Path, staging: Option<&Path>) -> Result<(), String> {
         if staging.is_none() && !is_xmp(target) {
@@ -475,12 +476,12 @@ impl OriginalGuard {
     }
 }
 
-/// The private .lc-slides-* directory already exists in the output folder.
+/// The private .lc-slides-* folder or .part file already exists beside the target.
 /// Only allow a case-only difference when the filesystem distinguishes the two spellings.
 fn distinguishes_case(staging: &Path) -> bool {
     let Some(name) = staging.file_name() else { return false };
     let upper = staging.with_file_name(name.to_ascii_uppercase());
-    matches!(same_file_strict(staging, &upper), Ok(false)) && staging.is_dir()
+    matches!(same_file_strict(staging, &upper), Ok(false)) && std::fs::symlink_metadata(staging).is_ok_and(|m| m.is_dir() || m.is_file())
 }
 
 /// A slide could replace an intermediate link as well as fill a missing endpoint.
@@ -769,10 +770,10 @@ mod tests {
         assert!(g.check(&d.join("out/missing.jpg")).is_ok(), "the link's missing file is a free name");
         let symlinks = g.symlinks.get().expect("built by the first existing target");
         assert!(symlinks.is_empty(), "a dangling link resolves to no file: {symlinks:?}");
-        g.check_slideshow_commit(&other).unwrap();
+        g.check_slideshow_removal(&other).unwrap();
         let target = d.join("out/missing.jpg");
         std::fs::write(&target, b"photo").unwrap();
-        assert!(g.check_slideshow_commit(&target).unwrap_err().contains("original of IMG_1.jpg"));
+        assert!(g.check_slideshow_removal(&target).unwrap_err().contains("original of IMG_1.jpg"));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -785,10 +786,14 @@ mod tests {
         let target = root.0.join("trip-001.jpg");
         let mut guard = OriginalGuard::default();
         guard.add(&original, "Trip-001.JPG");
-        assert!(guard.check_jpeg_target(&original, &staging).is_err());
-        let result = guard.check_jpeg_target(&target, &staging);
+        assert!(guard.check_slideshow_target(&original, &staging).is_err());
+        let result = guard.check_slideshow_target(&target, &staging);
+        let part = root.0.join("show.pdf.part");
+        std::fs::write(&part, b"staged").unwrap();
+        let single = guard.check_slideshow_target(&target, &part);
         std::fs::write(&target, b"slide").unwrap();
         assert_eq!(result.is_err(), original.exists(), "{result:?}");
+        assert_eq!(single.is_err(), original.exists(), "{single:?}");
     }
 
     #[cfg(any(unix, windows))]
@@ -817,13 +822,13 @@ mod tests {
         let mut guard = OriginalGuard::default();
         guard.add(&original, "photo.jpg");
         guard.check(&first).unwrap();
-        assert!(guard.check_jpeg_target(&first, &staging).unwrap_err().contains("original of photo.jpg"));
-        guard.check_jpeg_target(&last, &staging).unwrap();
+        assert!(guard.check_slideshow_target(&first, &staging).unwrap_err().contains("original of photo.jpg"));
+        guard.check_slideshow_target(&last, &staging).unwrap();
 
         fs::remove_file(&alias).unwrap();
         symlink("last.jpg", &alias).unwrap();
-        guard.check_jpeg_target(&first, &staging).unwrap();
-        assert!(guard.check_jpeg_target(&last, &staging).unwrap_err().contains("original of photo.jpg"));
+        guard.check_slideshow_target(&first, &staging).unwrap();
+        assert!(guard.check_slideshow_target(&last, &staging).unwrap_err().contains("original of photo.jpg"));
         assert!(!first.exists() && !last.exists() && original.is_symlink());
     }
 
@@ -853,13 +858,13 @@ mod tests {
         symlink(&alias, &original).unwrap();
         guard.begin_slideshow_commit();
         assert!(guard.check(&first).unwrap_err().contains("original of photo.jpg"));
-        guard.check_slideshow_commit(&last).unwrap();
+        guard.check_slideshow_removal(&last).unwrap();
 
         // Only the intermediate link changes. The library folder is untouched.
         fs::remove_file(&alias).unwrap();
         symlink(&last, &alias).unwrap();
-        assert!(guard.check_slideshow_commit(&last).unwrap_err().contains("original of photo.jpg"));
-        guard.check_slideshow_commit(&first).unwrap();
+        assert!(guard.check_slideshow_removal(&last).unwrap_err().contains("original of photo.jpg"));
+        guard.check_slideshow_removal(&first).unwrap();
     }
 
     /// The export check and the identity check split in #3533: a hard link with another name shares

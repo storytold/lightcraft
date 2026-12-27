@@ -51,14 +51,15 @@ The export runs on a worker thread with a row in the activity stack ("Exporting 
 video, and the slide being rendered; ✕ or `activity.cancel {id: taskId}` stops it). PDF and video exports use a
 `<file>.part` file until the export is complete.
 
-For JPEGs, LightCraft prepares the sequence in a new hidden `.lc-slides-…` folder inside the destination.
-It checks all names before publishing the first slide, including the names of missing originals in the
-destination folder, catalogued symbolic links, intermediate links and their missing targets. Names that
-differ only by case are distinct if the destination treats them that way. Missing library folders
+Before publishing each file, LightCraft checks the output name against library originals, including
+missing originals, catalogued symbolic links, intermediate links and their missing targets. Names
+that differ only by case are distinct if the destination treats them that way. Missing library folders
 elsewhere do not block export. If LightCraft cannot read a catalogued link or determine whether a
-library entry is a link, it stops because the link could point to a slide. This can happen even for
-an ordinary photo in an inaccessible folder. Restore access to the file or folder and retry.
-LightCraft checks again before publishing each file. If you cancel or the export fails, LightCraft
+library entry is a link, it stops because that link could point to the output. This can happen even
+for an ordinary photo in an inaccessible folder. Restore access to the file or folder and retry.
+
+For JPEGs, LightCraft prepares the sequence in a new hidden `.lc-slides-…` folder inside the destination.
+It also checks all names before publishing the first slide. If you cancel or the export fails, LightCraft
 tries to remove new slides and restore the previous files. If another program has changed a file, check the paths in the error message or `slideshow.exportStatus` before restoring anything
 by hand. Pass the original `taskId` to `slideshow.exportStatus` after starting another export. You can look up
 the last eight exports in this session. A successful export warns if a backup could not be removed.
@@ -75,6 +76,11 @@ leaves its file in place and reports where to find the backup. On Unix, another 
 through an open file after it moves. On cancellation or a later failure, LightCraft restores the edited
 file when it still holds a handle to it. When file handles are scarce, it can only restore backups with
 unchanged file information. A substituted or unidentifiable backup is left for manual recovery.
+
+On Unix, restoration uses the original output folder even if another folder takes its name during
+the move. If the final path check fails, check the original folder under its new name.
+On Windows, if the drive cannot identify a JPEG immediately after publishing it, the export fails
+and leaves that JPEG in place. Check it before restoring any previous version from the hidden folder.
 
 After an interruption, keep both versions until you have checked them. If rendering stopped early, the
 hidden folder may contain staged JPEGs before LightCraft has written `slides.json`. If you are unsure
