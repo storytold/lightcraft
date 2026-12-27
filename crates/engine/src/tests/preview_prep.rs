@@ -510,7 +510,7 @@ fn an_all_hit_build_recovers_the_allowance_for_previews_without_a_saved_hint() {
     let small = s.cache_bytes();
     // Populate the old cache without a build or a prepared-view marker.
     let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(4096));
-    assert!(crate::cmd::previews::run_photo(jobs));
+    assert!(crate::cmd::previews::run_photo(jobs, false));
     drop(s);
     let mut s = reopen(&root);
     assert_eq!(s.cache_bytes(), small);
@@ -531,7 +531,7 @@ fn disjoint_cache_hits_add_space_only_for_new_photos_even_across_restarts() {
     let c = import_wide(&mut s, &root, 122);
     for id in [a, b, c] {
         let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(4096));
-        assert!(crate::cmd::previews::run_photo(jobs));
+        assert!(crate::cmd::previews::run_photo(jobs, false));
     }
     drop(s);
     let hit = |s: &mut Session, ids: &[PhotoId]| {
@@ -1516,9 +1516,9 @@ fn a_preview_rendered_for_a_discarded_cache_fails_the_photo() {
     let (mut s, root, ids) = library("discarded", 1);
     let jobs = crate::cmd::previews::jobs_for(&mut s, ids[0], Some(300));
     s.execute("library.clearPreviews", &json!({})).unwrap();
-    assert!(!crate::cmd::previews::run_photo(jobs), "nothing was kept: the photo is not built");
+    assert!(!crate::cmd::previews::run_photo(jobs, false), "nothing was kept: the photo is not built");
     let jobs = crate::cmd::previews::jobs_for(&mut s, ids[0], Some(300));
-    assert!(crate::cmd::previews::run_photo(jobs), "built for the cache as it is now");
+    assert!(crate::cmd::previews::run_photo(jobs, false), "built for the cache as it is now");
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -2890,6 +2890,75 @@ fn a_resize_during_planning_keeps_jobs_that_still_fit() {
     b.cancel.store(true, Ordering::Relaxed);
     assert!(wait_finished(&b));
     assert_eq!(s.prep.planned, ids.len(), "no slice planned twice");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_finished_automatic_build_covers_growth_only_when_the_cached_views_fit() {
+    // (2975 is within the tolerance of the 3000 request, but not of 3025)
+    for (cached_edge, growth) in [(None, 3060), (Some(3008), 3060), (Some(3048), 3100), (Some(2975), 3025)] {
+        let cached = cached_edge.is_some();
+        // Every source must be wider than the step: a source-size cap also limits the marker.
+        let root = temp_dir(&format!("prep-coverage-{growth}-{cached}"));
+        std::fs::create_dir_all(root.join("shoot")).unwrap();
+        let mut s = Session::new().with_fs();
+        s.open_library(root.join("lib"), false).unwrap();
+        let ids = [120, 121, 122].map(|seed| import_wide(&mut s, &root, seed));
+        s.denoise_pump(crate::denoise::Pace::Pause);
+        if let Some(edge) = cached_edge {
+            let result = s.execute("library.buildPreviews", &json!({"edge": edge, "ids": [ids[0].0], "wait": true})).unwrap();
+            assert_eq!(result["failed"], 0);
+        }
+        s.note_loupe_edge(3000);
+        s.prep.edge = s.loupe_edge;
+        s.prep.round_up = true;
+        let build = prepare_view(&mut s, &ids);
+        assert_eq!(build.failed.load(Ordering::Relaxed), 0);
+        let covered = s.prep.prepared[0].edge;
+        let markers = s.prep.markers;
+        s.note_loupe_edge(growth);
+        s.prep.edge = s.loupe_edge;
+        assert_eq!(covered >= s.loupe_edge, !cached, "the smallest reused view limits coverage");
+        step_through(&mut s, &ids, crate::prep::Mode::Library);
+        if cached {
+            let larger = prepare_view(&mut s, &ids);
+            assert!(!same_build(&s, &build) && larger.skipped.load(Ordering::Relaxed) < larger.total, "replace the undersized hit");
+        } else {
+            assert!(same_build(&s, &build) && !s.prep_planning(), "the entire view is ready");
+            assert_eq!(s.prep.markers, markers, "no new scan of the finished view");
+        }
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn a_resize_within_one_automatic_step_keeps_the_running_build() {
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+
+    let (mut s, root, ids) = library("prep-running-resize", 6);
+    let mode = crate::prep::Mode::Library;
+    s.note_loupe_edge(3750);
+    s.prep.edge = s.loupe_edge;
+    s.prep.round_up = true;
+    let gate = ReleaseOnDrop(PreviewGate::new());
+    test_gate::install(gate.0.clone());
+    step_through(&mut s, &ids, mode);
+    let build = s.preview_build.clone().expect("preparation started");
+    assert!(gate.0.wait_entered(1), "an admitted photo keeps the build running");
+
+    s.note_loupe_edge(3840);
+    s.prep.edge = s.loupe_edge;
+    s.prep_tick(mode, Some(ids[2]), false);
+    assert!(same_build(&s, &build) && !build.cancel.load(Ordering::Relaxed), "both loupe sizes use the same render step");
+
+    s.note_loupe_edge(crate::cmd::previews::preview_step(s.loupe_edge) + 100);
+    s.prep.edge = s.loupe_edge;
+    s.prep_tick(mode, Some(ids[2]), false);
+    assert!(build.cancel.load(Ordering::Relaxed), "the larger render step needs a new build");
+    drop(gate);
+    assert!(wait_finished(&build));
     drop(s);
     std::fs::remove_dir_all(root).unwrap();
 }

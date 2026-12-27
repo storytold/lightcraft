@@ -354,7 +354,7 @@ impl WorkerCore {
                         let outliers = job.settings.removes_hot_pixels();
                         let infrared = job.infrared;
                         let lens = job.chosen_lens();
-                        let with = lightcraft_engine::media::RawDecode { dcp: None, outliers, infrared, infrared_photo: false, lens: lens.as_ref() };
+                        let with = lightcraft_engine::media::RawDecode { dcp: None, outliers, infrared, lens: lens.as_ref(), ..Default::default() };
                         let (image, info) = lightcraft_engine::files::load_bytes_decoded(bytes, job.max_edge, with)?;
                         if infrared && !info.raw {
                             return Err("infrared requires the original RAW sensor data".into());
@@ -681,7 +681,8 @@ mod tests {
         let mut s = Session::with_demo();
         let id = s.visible_cloned()[0];
         let mut job = s.thumb_job(id, 128).unwrap();
-        let profile = lightcraft_raw::dcp::DcpProfile { name: "Test".into(), camera_model: "Test".into(), color: Default::default() };
+        let profile =
+            lightcraft_raw::dcp::DcpProfile { name: "Test".into(), camera_model: "Test".into(), color: Default::default(), default_black_render: 0 };
         for (look, camera_profile) in [(true, None), (false, Some(("dcp:test".to_string(), Arc::new(profile))))] {
             let decoded = DecodedSource {
                 infrared: look,
