@@ -941,23 +941,16 @@ pub struct Session {
     /// File probes from the last import review (`library.importPreview`), reused by the import.
     pub import_probes: std::collections::HashMap<String, media::ProbeInfo>,
     /// Serialize duplicate claims with ownership changes. Workers resolve any new paths off the UI thread.
-    /// Retired once the library is closed or another one opened ([`Session::open_library`],
-    /// [`Session::close_library`]).
-    cleanup_identity: Arc<CleanupClaim>,
-    /// Set while this thread holds `cleanup_identity` itself (an import batch's commit, [`import::try_commit_batch`]):
-    /// the catalog changes made then take no claim of their own.
-    cleanup_claim_held: bool,
-    /// Set by the app: commands run on the thread that draws the window, which never waits for the claim a worker
-    /// removing files holds. There an import ([`import::commit_prepared`]: browsing a folder, the control channel's
-    /// import) takes the claim once, without waiting, for its commit and its own removals, and answers "try again"
-    /// at once while a worker holds it; headless callers wait a moment ([`import::commit_batch`]).
-    pub never_wait_for_claim: bool,
+    cleanup_identity: Arc<std::sync::Mutex<()>>,
     cleanup_changes: Vec<std::sync::mpsc::Sender<(PhotoId, Option<String>)>>,
-    /// A Move's originals waiting for removal ([`import::MoveFiles`]): the photos that left the
-    /// library or their file (undo, removal, relink), with the file each now has, sent under the
-    /// `cleanup_identity` claim.
+    /// What the workers removing a Move's originals ([`import::MoveFiles`]) and the library's changes tell each other:
+    /// the original being removed at this moment and the file names a change under way has reserved. Retired once the
+    /// library is closed or another one opened ([`Session::open_library`], [`Session::close_library`]).
+    move_claim: Arc<MoveClaim>,
+    /// A Move's originals waiting for removal: the photos that left the library or their file (undo, removal, relink,
+    /// rename) and the files photos were given, with the file each now has, sent before the change's reservation ends.
     move_changes: Vec<std::sync::mpsc::Sender<(PhotoId, Option<String>)>>,
-    /// The photos and originals those removals wait on: only a change to them waits for the claim.
+    /// The photos whose originals wait, and the files that are no one's original (their copies, a batch's new files).
     move_waiting: import::MoveWaiting,
     /// The last Synchronize Folder scan, which `folder.synchronize` acts on while it is current
     /// (see [`Session::take_folder_changes`]).
@@ -1179,9 +1172,8 @@ impl Session {
             before: Default::default(),
             import_probes: Default::default(),
             cleanup_identity: Arc::default(),
-            cleanup_claim_held: false,
-            never_wait_for_claim: false,
             cleanup_changes: Vec::new(),
+            move_claim: Arc::default(),
             move_changes: Vec::new(),
             move_waiting: Default::default(),
             folder_changes: None,
@@ -1578,61 +1570,99 @@ impl Session {
         self.apply_through(op, Catalog::apply, true, None)
     }
 
-    /// Forget the change feeds of cleanup workers (duplicate copies, a Move's originals) and the photos and names a Move
-    /// waits on: their library was closed or replaced, or every worker is gone.
-    fn forget_cleanup_feeds(&mut self) {
-        self.cleanup_changes.clear();
+    /// Forget the change feeds of a Move's workers and the photos they wait on: their library was closed or replaced, or
+    /// every worker is gone.
+    fn forget_move_feeds(&mut self) {
         self.move_changes.clear();
         self.move_waiting.clear();
     }
 
-    /// The library's cleanup claim, to hold as a worker removing files does (tests of the app).
+    /// The claim the workers removing a Move's originals and this library's changes share (tests of the app hold an
+    /// original in it as a worker does while it removes one).
     #[doc(hidden)]
-    pub fn cleanup_claim(&self) -> Arc<CleanupClaim> {
-        Arc::clone(&self.cleanup_identity)
+    pub fn move_claim(&self) -> Arc<MoveClaim> {
+        Arc::clone(&self.move_claim)
+    }
+
+    /// Reserve, for a change about to be made (`op`, built against the catalog as it is now), the file names of the
+    /// waiting originals it might lead to ([`Session::move_names`]), so that none of them is removed until the
+    /// reservation is dropped, after the change is committed or taken back and reported to the workers. `Err` ("try
+    /// again", before anything was done) while a worker is removing an original of one of those names at this very
+    /// moment. `None`: no Move's original waits, or the change names none.
+    pub(crate) fn reserve_move_names(&self, op: &Op) -> Result<Option<MoveReservation>> {
+        let mut keys = Vec::new();
+        self.move_names(op, &mut keys);
+        self.reserve_move_keys(keys)
+    }
+
+    /// [`Session::reserve_move_names`] for a change to the files of `ids` not built yet (Convert to DNG writes the new
+    /// files first): the names of their files now and of their waiting originals. The files the change then writes are
+    /// new, no one's original ([`import::MoveWaiting::placing`]).
+    pub(crate) fn reserve_move_photos(&self, ids: &[PhotoId]) -> Result<Option<MoveReservation>> {
+        let ops = ids.iter().map(|&id| Op::SetLocal { id, local: false }).collect();
+        self.reserve_move_names(&Op::Batch { ops })
+    }
+
+    /// [`Session::reserve_move_names`] for names already worked out ([`import::move_key`]).
+    fn reserve_move_keys(&self, keys: Vec<String>) -> Result<Option<MoveReservation>> {
+        if keys.is_empty() {
+            return Ok(None);
+        }
+        self.move_claim.reserve(keys).map(Some).ok_or_else(import::claim_busy)
+    }
+
+    /// The names ([`import::move_key`]) under which `op` might touch a Move's original still waiting for removal: the
+    /// original of a waiting photo it takes away, relinks, renames or brings back; the file a photo has now and the one it
+    /// is given (a link of that name can be the original); the file an added photo has. A copy the import wrote is no
+    /// one's original ([`import::MoveWaiting::placed`]). Nothing while no Move's original waits.
+    pub(crate) fn move_names(&self, op: &Op, keys: &mut Vec<String>) {
+        if self.move_changes.is_empty() {
+            return;
+        }
+        let mut pending = vec![op];
+        while let Some(op) = pending.pop() {
+            let file = |source: &lightcraft_catalog::Source| match source {
+                lightcraft_catalog::Source::File { path } if !self.move_waiting.placed(path) => Some(import::move_key(path)),
+                _ => None,
+            };
+            let current = |id: &PhotoId| self.catalog.photo(*id).and_then(|p| file(&p.source));
+            let original = |id: &PhotoId| self.move_waiting.photos.get(id).cloned();
+            match op {
+                Op::Batch { ops } => pending.extend(ops.iter()),
+                Op::RemovePhoto { id } | Op::SetDeleted { id, deleted: true } | Op::SetLocal { id, local: true } => keys.extend(original(id)),
+                Op::Relink { id, source, .. } | Op::SetFile { id, source, .. } => {
+                    keys.extend(original(id));
+                    keys.extend(current(id));
+                    keys.extend(file(source));
+                }
+                Op::SetDeleted { id, deleted: false } | Op::SetLocal { id, local: false } => {
+                    keys.extend(original(id));
+                    keys.extend(current(id));
+                }
+                Op::AddPhoto { photo } => keys.extend(file(&photo.source)),
+                _ => {}
+            }
+        }
     }
 
     /// Track paths that can gain or lose an owner during duplicate cleanup, and the changes a Move's waiting
     /// originals must know (`true` beside the id: tell the Move workers, which compare the photo's file with each
-    /// original by identity). `move_claim` is set when the change takes a waiting photo away, adds or brings back a photo
-    /// with a file named like a waiting original (any folder, any case: only the worker can tell an alias), or relinks
-    /// or renames a photo while any original waits (to any file but a copy the committing batch wrote): that one waits
-    /// for the claim. Any other, like the copies the import's own later batches add, takes no claim for the Move and is not
-    /// reported to it (a new file is no one's original).
-    fn track_cleanup_ownership(&self, op: &Op, ownership: &mut Vec<(PhotoId, bool)>, move_claim: &mut bool) {
-        let names = |source: &lightcraft_catalog::Source| match source {
-            lightcraft_catalog::Source::File { path } => self.move_waiting.names(path),
-            _ => false,
-        };
-        let waiting = |id: &PhotoId| self.move_waiting.photos.contains(id);
+    /// original by identity): a waiting photo that leaves, any photo whose file changes or that comes back, and any
+    /// added photo but one on a copy the import wrote (a new file is no one's original).
+    fn track_cleanup_ownership(&self, op: &Op, ownership: &mut Vec<(PhotoId, bool)>) {
+        let waiting = |id: &PhotoId| self.move_waiting.photos.contains_key(id);
         let (id, moves) = match op {
             Op::SetContent { id, .. } => (*id, false),
             // it leaves the library (or becomes browsed only)
-            Op::RemovePhoto { id } | Op::SetDeleted { id, deleted: true } | Op::SetLocal { id, local: true } => {
-                *move_claim |= waiting(id);
-                (*id, waiting(id))
-            }
-            // it changes its file
-            // (by any name: a link of any name can lead to a waiting original)
-            Op::Relink { id, source, .. } | Op::SetFile { id, source, .. } => {
-                *move_claim |= waiting(id)
-                    || match source {
-                        lightcraft_catalog::Source::File { path } => self.move_waiting.may_lead_to(path),
-                        _ => false,
-                    };
-                (*id, true)
-            }
-            // it comes back with its file, or arrives with one
-            Op::SetDeleted { id, deleted: false } | Op::SetLocal { id, local: false } => {
-                *move_claim |= self.catalog.photo(*id).is_some_and(|p| names(&p.source));
-                (*id, true)
-            }
+            Op::RemovePhoto { id } | Op::SetDeleted { id, deleted: true } | Op::SetLocal { id, local: true } => (*id, waiting(id)),
+            // it changes its file, comes back with its file
+            Op::Relink { id, .. } | Op::SetFile { id, .. } | Op::SetDeleted { id, deleted: false } | Op::SetLocal { id, local: false } => (*id, true),
+            // or arrives with one
             Op::AddPhoto { photo } => {
                 let fresh = match &photo.source {
                     lightcraft_catalog::Source::File { path } => self.move_waiting.placed(path),
                     _ => false,
                 };
-                *move_claim |= names(&photo.source);
                 (photo.id, !fresh)
             }
             _ => return,
@@ -1680,10 +1710,16 @@ impl Session {
         // import batch here would clone every photo, although commit already keeps the journal copy.
         let mut invalidated = Vec::new();
         let mut ownership = Vec::new();
-        let mut move_claim = false;
-        if (!self.cleanup_changes.is_empty() || !self.move_changes.is_empty()) && Arc::weak_count(&self.cleanup_identity) == 0 {
-            self.forget_cleanup_feeds();
+        if !self.cleanup_changes.is_empty() && Arc::weak_count(&self.cleanup_identity) == 0 {
+            self.cleanup_changes.clear();
         }
+        // (every Move's worker is gone: no original waits)
+        if !self.move_changes.is_empty() && Arc::weak_count(&self.move_claim) == 0 {
+            self.forget_move_feeds();
+        }
+        // the names of the Move's originals this change might lead to: none is removed until it was reported, and it is
+        // refused, before anything is done, while one of them is being removed
+        let reserved = self.reserve_move_names(&op)?;
         let mut denoise_changed = Vec::new();
         // photos whose Convert Negative goes on or off (the eye, Undo, a paste)
         let mut forget_measurements = Vec::new();
@@ -1700,7 +1736,7 @@ impl Session {
         let mut detector_regions_changed = Vec::new();
         let mut pending = vec![&op];
         while let Some(op) = pending.pop() {
-            self.track_cleanup_ownership(op, &mut ownership, &mut move_claim);
+            self.track_cleanup_ownership(op, &mut ownership);
             // A rename keeps the content hash but invalidates a queued decoder's path.
             #[cfg(not(target_arch = "wasm32"))]
             if let Op::SetFile { id, .. } | Op::Relink { id, .. } | Op::SetDeleted { id, .. } | Op::SetLocal { id, .. } | Op::RemovePhoto { id } = op
@@ -1772,17 +1808,14 @@ impl Session {
         }
         // Never block the command thread on a worker doing file I/O. Only publish
         // new references after the operation has actually changed the catalog.
-        let claim = if self.cleanup_claim_held || (!move_claim && (self.cleanup_changes.is_empty() || ownership.is_empty())) {
+        let claim = if self.cleanup_changes.is_empty() || ownership.is_empty() {
             None
         } else {
-            // (the claim guards no data: one a worker's caught panic poisoned still serializes)
-            Some(match self.cleanup_identity.try_lock() {
-                Ok(claim) => claim,
-                Err(std::sync::TryLockError::Poisoned(claim)) => claim.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    return Err(EngineError::Other("An import is removing files it no longer needs. Try again in a moment.".into()));
-                }
-            })
+            Some(
+                self.cleanup_identity
+                    .try_lock()
+                    .map_err(|_| EngineError::Other("Duplicate cleanup is in progress. Try again when it finishes.".into()))?,
+            )
         };
         let applied = {
             // Hold the discard lock through the catalog change and its retention updates.
@@ -1803,6 +1836,7 @@ impl Session {
         };
         publish_cleanup_ownership(&self.catalog, &mut self.cleanup_changes, &mut self.move_changes, ownership);
         drop(claim);
+        drop(reserved);
 
         #[cfg(not(target_arch = "wasm32"))]
         if requeue_faces {
@@ -2493,6 +2527,10 @@ impl Session {
     /// library follows them (a logged change outside the undo history), so none goes missing; the
     /// folder is only moved back when no file was left behind at its new path.
     fn apply_with_files(&mut self, entry: &mut UndoEntry, fs: &dyn rename::MoveFs) -> Result<Op> {
+        // the names of the Move originals the step might lead to, until it is applied or taken back: refused here,
+        // before any file is moved, while one of them is being removed (the correction after a failed move back names
+        // only files the step names)
+        let _reserved = self.reserve_move_names(&entry.op)?;
         let verified = self.conversion_history(entry)?;
         // The entry is detached from self.undo/self.redo: include it before any global
         // repair can retire, then retry revalidates it before moving its own packets.
@@ -3896,19 +3934,35 @@ pub(crate) fn orientation_change(from: lightcraft_geom::Orientation, to: lightcr
     })
 }
 
-/// The claim that serializes the library's changes with the workers removing files for its photos (a Move's
-/// originals, an import's duplicate copies): a worker holds it from its last look at the library's changes through the
-/// removal. It guards no data (one a caught panic poisoned still serializes); `retired` is set, without waiting for it,
-/// once the library is closed or another one opened, and a worker that then takes it removes nothing more. A worker
-/// that already holds it then and has made its checks still removes that one file (closing does not wait for it).
+/// What the workers removing a Move's originals ([`import::MoveFiles`]) and the library's changes tell each other, held
+/// only for a few lookups in memory, never while a file is read or removed, so taking it never waits on a drive. A
+/// worker enters the original it is about to remove ([`MoveClaim::removing`]) unless a change under way has reserved
+/// its name; a change reserves the names it might lead to ([`Session::reserve_move_names`]) unless an original of one
+/// of them is being removed at this moment, and is then refused. Names are file names in lower case
+/// ([`import::move_key`]): the window can't look at the drive, the worker compares the files themselves. `retired` is
+/// set once the library is closed or another one opened: a worker that enters an original after that keeps it.
 #[derive(Debug, Default)]
 #[doc(hidden)]
-pub struct CleanupClaim {
-    lock: std::sync::Mutex<()>,
+pub struct MoveClaim {
+    state: std::sync::Mutex<MoveClaimState>,
     retired: std::sync::atomic::AtomicBool,
 }
 
-impl CleanupClaim {
+#[derive(Debug, Default)]
+struct MoveClaimState {
+    /// The names of the originals being removed at this moment (from the last look at the library's changes through
+    /// the unlink), with how many.
+    removing: HashMap<String, usize>,
+    /// The names the changes under way reserved, with how many hold each.
+    reserved: HashMap<String, usize>,
+}
+
+impl MoveClaim {
+    fn state(&self) -> std::sync::MutexGuard<'_, MoveClaimState> {
+        // (it guards a few counts updated in one step: one a panic elsewhere poisoned is still whole)
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(crate) fn retire(&self) {
         self.retired.store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -3916,18 +3970,76 @@ impl CleanupClaim {
     pub(crate) fn retired(&self) -> bool {
         self.retired.load(std::sync::atomic::Ordering::SeqCst)
     }
+
+    /// Reserve `keys` for a change under way, until the reservation is dropped. `None`: an original of one of those
+    /// names is being removed at this moment.
+    fn reserve(self: &Arc<Self>, keys: Vec<String>) -> Option<MoveReservation> {
+        let mut state = self.state();
+        if keys.iter().any(|k| state.removing.contains_key(k)) {
+            return None;
+        }
+        for k in &keys {
+            *state.reserved.entry(k.clone()).or_default() += 1;
+        }
+        Some(MoveReservation { claim: Arc::clone(self), keys })
+    }
+
+    /// Enter the original at `path` as being removed, until the returned guard is dropped (after the unlink). `None`:
+    /// a change under way reserved its name; come back to it later.
+    #[doc(hidden)]
+    pub fn removing(self: &Arc<Self>, path: &str) -> Option<MoveRemoval> {
+        let key = import::move_key(path);
+        let mut state = self.state();
+        if state.reserved.contains_key(&key) {
+            return None;
+        }
+        *state.removing.entry(key.clone()).or_default() += 1;
+        Some(MoveRemoval { claim: Arc::clone(self), key })
+    }
 }
 
-impl std::ops::Deref for CleanupClaim {
-    type Target = std::sync::Mutex<()>;
+/// Take one count of each of `keys` away from `counts`.
+fn release_counts(counts: &mut HashMap<String, usize>, keys: &[String]) {
+    for k in keys {
+        if let Some(n) = counts.get_mut(k) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                counts.remove(k);
+            }
+        }
+    }
+}
 
-    fn deref(&self) -> &Self::Target {
-        &self.lock
+/// The names a change under way reserved ([`Session::reserve_move_names`]): no worker starts removing an original of
+/// one of them until it is dropped.
+#[derive(Debug)]
+pub(crate) struct MoveReservation {
+    claim: Arc<MoveClaim>,
+    keys: Vec<String>,
+}
+
+impl Drop for MoveReservation {
+    fn drop(&mut self) {
+        release_counts(&mut self.claim.state().reserved, &self.keys);
+    }
+}
+
+/// An original a worker is removing ([`MoveClaim::removing`]): a change that names it is refused until this is dropped.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct MoveRemoval {
+    claim: Arc<MoveClaim>,
+    key: String,
+}
+
+impl Drop for MoveRemoval {
+    fn drop(&mut self) {
+        release_counts(&mut self.claim.state().removing, std::slice::from_ref(&self.key));
     }
 }
 
 /// Tell the cleanup workers which photos an applied change touched, with the file each has now (`true`: the Move
-/// workers too); called under their claim when the change needed it.
+/// workers too); called under the duplicate claim when the change needed it, and before its Move reservation ends.
 fn publish_cleanup_ownership(
     catalog: &Catalog,
     cleanup: &mut Vec<std::sync::mpsc::Sender<(PhotoId, Option<String>)>>,

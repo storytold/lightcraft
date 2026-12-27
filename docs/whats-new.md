@@ -14,10 +14,12 @@
   removal is already under way at that moment still goes). The original, its copy and its backup are looked at
   again right before the original goes: if any of them was replaced, changed or removed since it was compared, the
   original stays.
-- While an original is being removed, a change that might need it (opening another library, relinking or renaming
-  any photo, restoring a photo whose file has the same name, browsing a folder that adds photos) asks you to try
-  again in a moment; the window never waits for it. Imports and Synchronize Folder never fail for it: their photos
-  wait their turn and go in a moment later.
+- Nothing waits for that work. Only a change that names the original being removed at that very moment (a file
+  name in any folder, in any case: renaming, moving, relinking, restoring or converting a photo with that name,
+  adding a file of that name, undoing the import) asks you to try again in a moment, before any file is moved or
+  anything is added; everything else, other imports and Synchronize Folder included, goes ahead at once, and so does
+  opening another library. A change under way when the worker reaches an original of a name it uses is waited for,
+  and the original is looked at again afterwards.
 
 ### The filmstrip keeps the active photo in view when it gets narrower
 - When a side panel opened or the window shrank, the active photo near the right end of the filmstrip could be

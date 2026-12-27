@@ -1168,19 +1168,6 @@ impl Session {
             Some(retention) => Some(crate::cmd::previews::DiscardRetention::for_edit(retention)?),
             None => None,
         };
-        // Likewise a worker removing files for the old library's photos (a Move's originals, an import's duplicate
-        // copies): while one holds the claim the library stays open, without waiting for its drive; once this holds
-        // it, the claim is marked retired, so a worker waiting for it keeps the files it still holds.
-        let retiring = Arc::clone(&self.cleanup_identity);
-        let retired = match retiring.try_lock() {
-            Ok(claim) => claim,
-            Err(std::sync::TryLockError::Poisoned(claim)) => claim.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                return Err(EngineError::Other(
-                    "An import is removing files it no longer needs, so the library stays open. Try again in a moment.".into(),
-                ));
-            }
-        };
         let sidecar_notice = self.finish_sidecar_retries()?;
         // Only now is the switch certain. Stop old view writes before saving
         // the size hint, while it still belongs to the old library.
@@ -1217,12 +1204,11 @@ impl Session {
         static LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         catalog.revision = LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1) << 32;
         self.catalog = catalog;
-        // nor do the claims of workers removing files for the old library's photos (a Move's originals, an import's
-        // duplicate copies): they keep the files they still hold
-        retiring.retire();
-        drop(retired);
-        self.cleanup_identity = std::sync::Arc::default();
-        self.forget_cleanup_feeds();
+        // nor do the workers removing a Move's originals for the old library's photos: they keep the originals not
+        // yet removed (one whose removal is under way at this moment still goes; this does not wait for its drive)
+        self.move_claim.retire();
+        self.move_claim = std::sync::Arc::default();
+        self.forget_move_feeds();
         // nor does a folder's metadata job (dropped here, after the steps that can fail: a library that stays open keeps its job)
         self.folder_metadata = None;
         // nor do tasks waiting in line carry over: they name the old library's photos and folders
@@ -1738,12 +1724,11 @@ impl Session {
             self.library_identity = std::sync::Arc::new(());
             self.trash_retry_survey = None;
             self.last_failed_trash_commit.clear();
-            // a worker removing files for the closed library's photos keeps the ones it still holds: the claim is marked
-            // retired without waiting for it (a worker holding it now finishes only the file it already checked) and
-            // let go
-            self.cleanup_identity.retire();
-            self.cleanup_identity = std::sync::Arc::default();
-            self.forget_cleanup_feeds();
+            // a worker removing a Move's originals for the closed library's photos keeps the ones not yet removed (one
+            // whose removal is under way at this moment still goes: closing does not wait for its drive)
+            self.move_claim.retire();
+            self.move_claim = std::sync::Arc::default();
+            self.forget_move_feeds();
         }
         Ok(())
     }
