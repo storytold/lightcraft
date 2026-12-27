@@ -500,7 +500,7 @@ impl FinishParams {
             && frame.ow.max(frame.oh) > 0.0
             && out_to_norm.0.iter().all(|v| v.is_finite());
         // Local grain is not gated by the Effects eye (it belongs to the mask); size, roughness and seed are global.
-        let grain_local = finite_frame && s.masks.iter().any(|m| m.visible && !m.components.is_empty() && m.adjust.grain > 0.0);
+        let grain_local = finite_frame && s.masks.iter().any(|m| m.visible && m.selects() && m.adjust.grain > 0.0);
         let grain_base = if effects { (s.grain.amount / 100.0).clamp(0.0, 1.0) as f32 } else { 0.0 };
         let grain = if grain_local {
             GrainModel::with_amount(s, 100.0, px_per_long, draft)
@@ -559,7 +559,7 @@ impl FinishParams {
             } else {
                 s.masks
                     .iter()
-                    .filter(|m| m.visible && !m.components.is_empty())
+                    .filter(|m| m.visible && m.selects())
                     .map(|m| (m.id, crate::colorops::mask_point_ks(&m.point_colors)))
                     .filter(|(_, k)| !k.is_empty())
                     .collect()
@@ -1956,9 +1956,10 @@ mod tests {
         let plain = crate::render(&src, &SourceInfo::default(), &settings, &req);
         use lightcraft_develop::{Mask, MaskComponent, MaskShape};
         let shape = MaskShape::Linear { start: lightcraft_geom::Point::new(0.1, 0.5), end: lightcraft_geom::Point::new(0.9, 0.5) };
-        settings
-            .masks
-            .push(Mask { components: vec![MaskComponent { name: None, op: Default::default(), invert: false, shape }], ..Default::default() });
+        settings.masks.push(Mask {
+            components: vec![MaskComponent { from_stroke: false, name: None, op: Default::default(), invert: false, shape }],
+            ..Default::default()
+        });
         let masked = crate::render(&src, &SourceInfo::default(), &settings, &req);
         assert_eq!(plain.image, masked.image);
         let bits = |deep: Option<crate::DeepImage>| match deep.map(|image| image.samples) {
@@ -2009,9 +2010,10 @@ mod tests {
         settings.detail.sharpen_amount = 65.0;
         let mut masked = settings.clone();
         let shape = MaskShape::Linear { start: Point::new(0.1, 0.5), end: Point::new(0.9, 0.5) };
-        masked
-            .masks
-            .push(Mask { components: vec![MaskComponent { name: None, op: Default::default(), invert: false, shape }], ..Default::default() });
+        masked.masks.push(Mask {
+            components: vec![MaskComponent { from_stroke: false, name: None, op: Default::default(), invert: false, shape }],
+            ..Default::default()
+        });
         // a camera curve with a chroma correction, which takes V28's bound in the tone stage
         let knots = std::array::from_fn(|i| [(i + 1) as f32 / 33.0; 2]);
         let curve = crate::tone::CameraTone::new(knots).unwrap().with_chroma([1.3, 1.2, 1.1, 1.0, 0.9, 0.7, 0.5, 0.4]);
@@ -2146,6 +2148,7 @@ mod tests {
         let plain = crate::render(&src, &SourceInfo::default(), &s, &req).image;
         s.masks.push(Mask {
             components: vec![MaskComponent {
+                from_stroke: false,
                 name: None,
                 op: MaskOp::Add,
                 invert: false,
@@ -2169,6 +2172,7 @@ mod tests {
         (s.wb.mode, s.wb.temp) = (WbMode::Custom, 12000.0);
         s.masks.push(Mask {
             components: vec![MaskComponent {
+                from_stroke: false,
                 name: None,
                 op: MaskOp::Add,
                 invert: false,
@@ -2232,6 +2236,7 @@ mod tests {
             let mut s = DevelopSettings { process: p.version(), ..Default::default() };
             s.masks.push(Mask {
                 components: vec![MaskComponent {
+                    from_stroke: false,
                     name: None,
                     op: MaskOp::Add,
                     invert: false,

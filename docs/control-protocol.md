@@ -310,6 +310,41 @@ selecting another mask puts it down). A `draw` that is not `true` or `false`, an
 are refused. Esc puts the picked gradient down. `mask.add` and `mask.addComponent` with a `kind` of `linear` or
 `radial` place one without a drag.
 
+After `mask.invert` or `mask.duplicate` with `{"invert": true}`, Add, Subtract and Intersect operate on the
+visible selection. The inversion stays with the components that existed at the time. For example, an Add brush
+on an inverted gradient selects the painted area together with the inverted gradient. Inverting again
+complements that combined selection. `mask.brushStroke` paints into the last brush after the latest such
+inversion, or adds a new brush past it when there is none. While a whole-mask inversion is pending (right after
+`mask.invert` turns the Invert toggle on, or `mask.duplicate` with `{"invert": true}` of a mask that was not inverted,
+before any stroke) every existing brush is under the inversion, so the next stroke starts a new brush past it. When
+the toggle is off again (a second `mask.invert`, or `mask.duplicate` with `{"invert": true}` of a mask already
+inverted) nothing is pending: the stroke goes into the last brush after the latest boundary as before, so a Subtract
+brush you made there takes the stroke and it subtracts. A painting stroke starts an Add brush, which grows the visible selection. An
+erase stroke takes from the visible selection: it starts a Subtract brush painted with the stroke, so the erased
+area becomes unselected and nothing else changes. Either way the Invert toggle shows off once that stroke is
+painted: the inversion has become a boundary between the components. Such a brush, started by a stroke rather than
+made by you, takes only strokes that mean what it was started for, and only while it is the mask's last component:
+later paint strokes go into an Add one and later erase strokes into a Subtract one (stored there as paint marked
+`accumulate`, whose coverage adds up, so separate soft erases over one spot keep taking from it, as erase strokes in
+a brush do; the pieces a tapered ⇧-click line of such strokes is cut into are marked `joins_previous` and take once
+where they overlap). Any other stroke starts another brush, so painting after an erase never takes from the visible selection, and erasing
+after painting never adds to it: painting over an erased spot selects it again. The same holds for every brush a
+stroke starts on a mask that already has components, inverted or not: on a radial, an erase starts a Subtract
+brush, a paint stroke after it an Add brush, and an erase after that another Subtract brush, so each stroke takes
+effect where it lands. `mask.invert` on a mask with no components makes it select the whole frame, and it renders
+that way: its adjustment applies to the whole photo. It is saved as an inversion boundary before the first
+component (`inverted_prefixes: [0]`), and a stroke or shape added to it combines with the whole frame: an erase
+unselects its spot, and a paint stroke leaves the whole photo selected. A mask with no components and only
+`invert: true` (as earlier versions saved one) selects nothing, as it always rendered, and so does an uninverted
+mask with no components. Picking
+such a brush's operation (even the one it has) or inverting it (`mask.component`) makes it yours. A brush you made (a brush mask, or Add, Subtract or Intersect →
+Brush with `mask.addComponent`) is painted as it always was: a stroke takes that brush's operation and inversion. A
+painting stroke into an uninverted Add brush grows the visible selection, and into an uninverted Subtract brush
+that is not the mask's first component takes from it (the first component's coverage is used as is, whatever its
+operation, so a stroke there grows the selection); an erase stroke, or a brush that is itself inverted, reverses
+that effect. The Masking panel's
+component list shows "Inverted above" where an inversion sits between components.
+
 ### Retrying a Trash request
 
 Both commands immediately move eligible files. If the result lists IDs in `noTrash`, keep the

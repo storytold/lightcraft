@@ -322,7 +322,7 @@ pub(crate) fn wanted(s: &DevelopSettings) -> bool {
     let nonzero = |v: f64| v.is_finite() && v != 0.0;
     active(s)
         && ((s.section_enabled("effects") && nonzero(s.effects.dehaze))
-            || s.masks.iter().any(|m| m.visible && !m.components.is_empty() && nonzero(m.adjust.dehaze)))
+            || s.masks.iter().any(|m| m.visible && m.selects() && nonzero(m.adjust.dehaze)))
 }
 
 /// Proxy size for a full output frame at its native resolution.

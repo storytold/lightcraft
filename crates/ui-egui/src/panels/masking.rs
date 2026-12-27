@@ -548,6 +548,14 @@ fn nested_parts(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &lightcraft_devel
 fn component_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &lightcraft_develop::Mask) {
     let t = Tokens::get(ui.ctx());
     for (i, c) in m.components.iter().enumerate() {
+        // where Invert turned the selection built so far into its complement before this shape was combined
+        if m.inverted_prefixes.contains(&i) {
+            // a label like the panel's other notes, so a screen reader reads it with the rows (cut short with …
+            // when the panel is narrow)
+            let text = egui::RichText::new(crate::i18n::tr("Inverted above")).small().color(t.text_label);
+            let marker = ui.add(egui::Label::new(text).selectable(false).truncate());
+            register(ui, format!("componentInversion:{i}"), marker.rect);
+        }
         let icon = component_icon(c);
         let label = component_label(c);
         let row = ui.horizontal(|ui| {
@@ -628,7 +636,7 @@ fn shape_tools(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, m: &ligh
             opener_menu(ui, &sub, "maskSubComp", "Subtract", |ui| component_menu(app, ui, "subtract", "maskSubComp"));
             let int = mask_action(ui, "maskIntComp", Icon::MaskIntersect, size, false, "Intersect", true);
             opener_menu(ui, &int, "maskIntComp", "Intersect", |ui| component_menu(app, ui, "intersect", "maskIntComp"));
-            if craft::ui::contract::clicked(&mask_action(ui, "maskInvert", Icon::Invert, size, m.invert, "Invert", false)) {
+            if craft::ui::contract::clicked(&mask_action(ui, "maskInvert", Icon::Invert, size, m.shows_inverted(), "Invert", false)) {
                 let _ = app.run("mask.invert", json!({}));
             }
         });

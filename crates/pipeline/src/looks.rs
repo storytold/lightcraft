@@ -776,7 +776,11 @@ mod tests {
     fn masked(adjust: lightcraft_develop::LocalAdjustments) -> lightcraft_develop::Mask {
         use lightcraft_develop::{Mask, MaskComponent, MaskOp, MaskShape};
         let shape = MaskShape::LuminanceRange { lo: 0.0, hi: 1.0, lo_feather: 0.1, hi_feather: 0.1 };
-        Mask { components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }], adjust, ..Default::default() }
+        Mask {
+            components: vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape }],
+            adjust,
+            ..Default::default()
+        }
     }
 
     fn worst(a: &[u8], b: &[u8]) -> u8 {

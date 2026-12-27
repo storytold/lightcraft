@@ -31,6 +31,7 @@ impl Fixture {
             name: "Cached source sky".into(),
             on_photo: true,
             components: vec![MaskComponent {
+                from_stroke: false,
                 name: None,
                 op: MaskOp::Add,
                 invert: false,

@@ -595,6 +595,16 @@ impl Preset {
     }
 }
 
+/// The same components, leaving out [`MaskComponent::from_stroke`](crate::MaskComponent::from_stroke).
+fn same_shapes(a: &[crate::MaskComponent], b: &[crate::MaskComponent]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            // every field named, so one added later is a compile error here until it is compared or left out
+            let crate::MaskComponent { from_stroke: _, name, op, invert, shape } = x;
+            *name == y.name && *op == y.op && *invert == y.invert && *shape == y.shape
+        })
+}
+
 /// The preset's masks, added to the photo's own (ones it already has are skipped), their effect
 /// scaled by the amount. Returns how many of the preset's masks did not parse and were skipped.
 fn add_masks(out: &mut DevelopSettings, masks: &[Value], amount: f64) -> usize {
@@ -612,7 +622,14 @@ fn add_masks(out: &mut DevelopSettings, masks: &[Value], amount: f64) -> usize {
             skipped += 1;
             continue;
         };
-        if by_name.get(&m.name).is_some_and(|ix| ix.iter().any(|&i| out.masks.get(i).is_some_and(|q| q.components == m.components))) {
+        m.retain_interior_inversions();
+        // a mask the photo already has (same name and shapes) is skipped, whatever its whole-mask Invert, as
+        // before inversions between shapes; where those sit is part of the selection and must match too. Whether a
+        // stroke started a brush (`from_stroke`) changes nothing that renders, and an older build drops it.
+        if by_name.get(&m.name).is_some_and(|ix| {
+            ix.iter()
+                .any(|&i| out.masks.get(i).is_some_and(|q| q.inverted_prefixes == m.inverted_prefixes && same_shapes(&q.components, &m.components)))
+        }) {
             continue;
         }
         // ids run on from the first free one, past any a mask already has (a scan for the
@@ -633,6 +650,85 @@ fn add_masks(out: &mut DevelopSettings, masks: &[Value], amount: f64) -> usize {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn stale_preset_boundaries_never_invert_future_additions() {
+        let component = json!({"shape":{"kind":"linear","start":{"x":0.0,"y":0.0},"end":{"x":1.0,"y":0.0}}});
+        let p = preset(json!({"masks":[{"components":[component], "inverted_prefixes":[1,2]}]}));
+        let imported = DevelopSettings::from_untrusted_json(&p.settings).unwrap();
+        assert!(imported.masks[0].inverted_prefixes.is_empty());
+        let mut settings = p.apply(&DevelopSettings::default(), 1.0);
+        let mask = &mut settings.masks[0];
+        mask.append_component(mask.components[0].clone());
+        assert!(!mask.inverted_prefixes.contains(&1), "adding a shape unexpectedly inverted the original");
+        mask.append_component(mask.components[0].clone());
+        assert!(mask.inverted_prefixes.is_empty());
+    }
+
+    #[test]
+    fn preset_keeps_nested_inversions_and_legacy_masks_omit_the_new_field() {
+        let shape = json!({"kind":"linear","start":{"x":0.0,"y":0.0},"end":{"x":1.0,"y":0.0}});
+        let old = json!({"masks":[{"id":1,"invert":true,"components":[{"shape":shape},{"shape":shape,"op":"subtract"}]}]});
+        let mut s = DevelopSettings::from_untrusted_json(&old).unwrap();
+        assert!(s.to_json()["masks"][0].get("inverted_prefixes").is_none());
+        let m = &mut s.masks[0];
+        for _ in 0..2 {
+            m.append_component(m.components[0].clone());
+            m.invert = true;
+        }
+        let bytes = serde_json::to_vec(&preset(extract_groups(&s, &[SettingsGroup::Masks]))).unwrap();
+        let restored: Preset = serde_json::from_slice(&bytes).unwrap();
+        let applied = restored.apply(&DevelopSettings::default(), 1.0);
+        assert_eq!(applied.masks, s.masks);
+        assert_eq!(restored.apply(&applied, 1.0).masks, s.masks);
+    }
+
+    #[test]
+    fn preset_masks_with_different_inversion_order_are_distinct() {
+        let gradient = json!({"shape":{"kind":"linear","start":{"x":0.0,"y":0.0},"end":{"x":1.0,"y":0.0}}});
+        let mut mask = crate::Mask::default();
+        let component: crate::MaskComponent = serde_json::from_value(gradient).unwrap();
+        mask.components.push(component.clone());
+        mask.invert = true;
+        mask.append_component(component);
+        let inverted = json!(mask);
+        mask.inverted_prefixes.clear();
+        let mut settings = DevelopSettings::default();
+        add_masks(&mut settings, &[json!(mask), inverted.clone(), inverted], 1.0);
+        assert_eq!(settings.masks.len(), 2);
+    }
+
+    /// Review of #5582: a preset mask the photo already has is skipped as it always was, the whole-mask Invert left
+    /// out of the comparison; only where Invert sits between its shapes is compared on top.
+    #[test]
+    fn a_preset_mask_differing_only_in_its_whole_mask_invert_is_skipped() {
+        let gradient = json!({"shape":{"kind":"linear","start":{"x":0.0,"y":0.0},"end":{"x":1.0,"y":0.0}}});
+        let component: crate::MaskComponent = serde_json::from_value(gradient).unwrap();
+        let plain = crate::Mask { components: vec![component.clone()], ..crate::Mask::default() };
+        let inverted = crate::Mask { invert: true, ..plain.clone() };
+        let mut settings = DevelopSettings { masks: vec![plain.clone()], ..DevelopSettings::default() };
+        add_masks(&mut settings, &[json!(inverted)], 1.0);
+        assert_eq!(settings.masks, std::slice::from_ref(&plain), "skipped, as before");
+        // nor does it matter whether a stroke started a brush: a build that drops the flag has the same mask
+        let brush: crate::MaskComponent =
+            serde_json::from_value(json!({"op":"subtract","shape":{"kind":"brush","strokes":[{"points":[{"x":0.5,"y":0.5}]}]}})).unwrap();
+        let dropped = crate::Mask { components: vec![plain.components[0].clone(), brush.clone()], ..crate::Mask::default() };
+        let started =
+            crate::Mask { components: vec![plain.components[0].clone(), crate::MaskComponent { from_stroke: true, ..brush }], ..dropped.clone() };
+        for (have, preset) in [(&dropped, &started), (&started, &dropped)] {
+            let mut settings = DevelopSettings { masks: vec![have.clone()], ..DevelopSettings::default() };
+            add_masks(&mut settings, &[json!(preset)], 1.0);
+            assert_eq!(settings.masks, std::slice::from_ref(have), "skipped");
+        }
+
+        // the same name and shapes with an Invert between them is another selection: it is added
+        let mut boundary = crate::Mask { components: vec![component.clone(), component], ..crate::Mask::default() };
+        let mut settings = DevelopSettings { masks: vec![boundary.clone()], ..DevelopSettings::default() };
+        boundary.inverted_prefixes = [1].into();
+        add_masks(&mut settings, &[json!(boundary)], 1.0);
+        assert_eq!(settings.masks.len(), 2, "{:?}", settings.masks);
+        assert_eq!(settings.masks[1].inverted_prefixes, boundary.inverted_prefixes);
+    }
 
     /// Copying the Channel Mixer group carries the channel mixer, and pasting an untouched one resets a mixed photo,
     /// though the identity isn't otherwise written (issue #2158).

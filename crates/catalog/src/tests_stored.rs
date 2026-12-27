@@ -45,7 +45,7 @@ fn rich() -> DevelopSettings {
     use lightcraft_geom::{Homography, Point};
     let at = |x: f64, y: f64| Point { x, y };
     let seg = |side: u32| SegMask { side, data: "eJxjYAAAAAEAAQ==".into(), rect: Some([0.1, 0.2, 0.6, 0.7]), grid: None };
-    let component = |shape: MaskShape| MaskComponent { name: None, op: MaskOp::default(), invert: false, shape };
+    let component = |shape: MaskShape| MaskComponent { from_stroke: false, name: None, op: MaskOp::default(), invert: false, shape };
     let mut s = DevelopSettings { treatment: lightcraft_develop::Treatment::Bw, ..base() };
     s.profile.id = "lc.mono".into();
     s.profile.amount = 150.0;
@@ -208,8 +208,54 @@ fn kelvin_ops() -> Vec<Op> {
     ]
 }
 
+/// What a fixture of format 36 on holds besides: a mask with an Invert between its components
+/// (`Mask.inverted_prefixes`) and a brush a stroke started (`MaskComponent.from_stroke`) holding
+/// an erase stored as paint whose coverage adds up (`BrushStroke.accumulate`), the second piece
+/// of a tapered line (`BrushStroke.joins_previous`).
+fn mask_boundary_ops() -> Vec<Op> {
+    use lightcraft_develop::{BrushStroke, Mask, MaskComponent, MaskOp, MaskShape};
+    use lightcraft_geom::Point;
+    let at = |x: f64, y: f64| Point { x, y };
+    let piece = |points: Vec<Point>, joins_previous: bool| BrushStroke {
+        points,
+        size: 0.04,
+        feather: 30.0,
+        flow: 60.0,
+        accumulate: true,
+        joins_previous,
+        ..Default::default()
+    };
+    let masked = edited(|s| {
+        s.masks = vec![Mask {
+            id: 3,
+            name: "Foreground".into(),
+            inverted_prefixes: [1].into(),
+            components: vec![
+                MaskComponent {
+                    from_stroke: false,
+                    name: None,
+                    op: MaskOp::Add,
+                    invert: false,
+                    shape: MaskShape::Linear { start: at(0.5, 1.0), end: at(0.5, 0.6) },
+                },
+                MaskComponent {
+                    from_stroke: true,
+                    name: None,
+                    op: MaskOp::Subtract,
+                    invert: false,
+                    shape: MaskShape::Brush {
+                        strokes: vec![piece(vec![at(0.2, 0.8), at(0.3, 0.75)], false), piece(vec![at(0.3, 0.75), at(0.4, 0.7)], true)],
+                    },
+                },
+            ],
+            ..Default::default()
+        }];
+    });
+    vec![Op::SetDevelop { id: PhotoId(8), settings: masked, label: "Brush".into(), edited: Some("2026-12-27T03:00:00".into()) }]
+}
+
 /// The changes a fixture's log holds: [`later_ops`], from format 7 on [`kelvin_ops`], from format 8 on a move of the
-/// History cursor and from format 9 on a preview-only recheck.
+/// History cursor, from format 9 on a preview-only recheck and from format 36 on [`mask_boundary_ops`].
 fn fixture_ops(version: u32) -> Vec<Op> {
     let mut ops = later_ops();
     if version >= 7 {
@@ -228,6 +274,9 @@ fn fixture_ops(version: u32) -> Vec<Op> {
             preview_only: Some("unsupported raw variant".into()),
             preview_checked: "0.2.0".into(),
         });
+    }
+    if version >= 36 {
+        ops.extend(mask_boundary_ops());
     }
     ops
 }

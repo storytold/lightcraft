@@ -87,15 +87,24 @@ fn shape_impl(g: vec3<u32>, varying_pressure: bool) {
         }
         v = 1.0 - sstep(tol * 0.5, tol, best);
     } else if (kind == 4u) {
-        // stroke record: dab offset, dab count, r, hard, density, erase, bbox x0 y0 x1 y1, auto,
+        // stroke record: dab offset, dab count, r, hard, density, erase (1; 2: paint that adds its
+        // coverage, masks::BrushDabs::accumulate; 3: such paint that is a piece of the same ⇧-click line as
+        // the stroke before it, masks::BrushDabs::joins), bbox x0 y0 x1 y1, auto,
         // the edge feathered by stroke (process V16: build-up times the highest dab falloff)
         let px = f32(g.x) + 0.5;
         let py = f32(g.y) + 0.5;
         let lp = log_l[i];
         let chp = chroma_at(i);
         let stride = select(3u, 5u, varying_pressure);
+        // the open ⇧-click line of accumulating pieces: their coverage by max, added to v once when the line ends
+        var line = 0.0;
         for (var k = 0u; k < pu(10u); k++) {
             let o = 12u * k;
+            if (aux[o + 5u] < 2.5) {
+                // a stroke that is no further piece of the open line ends it
+                v = v + line - v * line;
+                line = 0.0;
+            }
             let auto_mask = aux[o + 10u] != 0.0;
             let by_stroke = aux[o + 11u] != 0.0;
             if (px < aux[o + 6u] || py < aux[o + 7u] || px > aux[o + 8u] || py > aux[o + 9u]) {
@@ -152,12 +161,15 @@ fn shape_impl(g: vec3<u32>, varying_pressure: bool) {
                 // masks::stroke_coverage
                 sa = min((1.0 - keep) * edge, aux[o + 4u]);
             }
-            if (aux[o + 5u] != 0.0) {
+            if (aux[o + 5u] > 1.5) {
+                line = max(line, sa);
+            } else if (aux[o + 5u] != 0.0) {
                 v = v * (1.0 - sa);
             } else {
                 v = max(v, sa);
             }
         }
+        v = v + line - v * line;
     }
     if (pu(3u) != 0u) {
         v = 1.0 - v;
@@ -165,7 +177,8 @@ fn shape_impl(g: vec3<u32>, varying_pressure: bool) {
     c[i] = v;
 }
 
-// Combine `c` into mask plane P[2]: P[3] = 0 copy, 1 add (max), 2 subtract, 3 intersect.
+// Combine `c` into mask plane P[2]: P[3] = 0 copy, 1 add (max), 2 subtract, 3 intersect, 4 add
+// coverage (a + v - a·v, masks::BrushDabs::accumulate).
 @compute @workgroup_size(256)
 fn combine(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
     let i = lin_index(g, nw);
@@ -183,6 +196,8 @@ fn combine(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups)
         alpha[j] = max(a, v);
     } else if (op == 2u) {
         alpha[j] = a * (1.0 - v);
+    } else if (op == 4u) {
+        alpha[j] = a + v - a * v;
     } else {
         alpha[j] = a * v;
     }

@@ -312,7 +312,7 @@ mod tests {
         };
         let shown = |d: &DevelopSettings| lightcraft_pipeline::render(&src, &info, d, &lightcraft_pipeline::RenderRequest::fit(48, 48)).image;
         let shape = MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.4, ry: 0.4, angle: 0.0, feather: 10.0, invert: false };
-        let components = vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }];
+        let components = vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape }];
         let mut d = DevelopSettings { masks: vec![Mask { components, ..Default::default() }], ..Default::default() };
         let (read_before, shown_before) = (read(&d), shown(&d));
         let [_, [lum, chroma, hue]] = read_before;

@@ -233,6 +233,7 @@ fn local_sharpness_uses_the_sharpen_band() {
     let mut s = DevelopSettings {
         masks: vec![Mask {
             components: vec![MaskComponent {
+                from_stroke: false,
                 name: None,
                 op: MaskOp::Add,
                 invert: false,

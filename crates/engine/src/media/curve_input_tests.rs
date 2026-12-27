@@ -42,7 +42,8 @@ fn an_over_budget_brush_mask_fails_the_curve_input_job() {
     let id = s.active().unwrap();
     // ten far-flung strokes, 640,000 dabs each at 256 px: past the mask's budget of two million
     let far = BrushStroke { points: vec![Point::new(-4000.0, 0.5), Point::new(4000.0, 0.5)], size: 0.05, ..Default::default() };
-    let component = MaskComponent { name: None, op: Default::default(), invert: false, shape: MaskShape::Brush { strokes: vec![far; 10] } };
+    let component =
+        MaskComponent { from_stroke: false, name: None, op: Default::default(), invert: false, shape: MaskShape::Brush { strokes: vec![far; 10] } };
     let mut edit = (*s.develop_of(id).unwrap()).clone();
     edit.masks.push(Mask { visible: true, components: vec![component], ..Default::default() });
     s.set_develop(id, edit, "brush").unwrap();

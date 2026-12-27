@@ -26,6 +26,7 @@ fn settings_with_seg(seg: SegMask, exposure: f64) -> DevelopSettings {
     s.masks.push(Mask {
         id: 1,
         components: vec![MaskComponent {
+            from_stroke: false,
             name: None,
             op: MaskOp::Add,
             invert: false,
@@ -47,6 +48,7 @@ fn object_mask(id: u32, seg: SegMask) -> Mask {
     Mask {
         id,
         components: vec![MaskComponent {
+            from_stroke: false,
             name: None,
             op: MaskOp::Add,
             invert: false,

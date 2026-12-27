@@ -11,12 +11,14 @@ fn settings() -> DevelopSettings {
         name: "People".into(),
         components: vec![
             MaskComponent {
+                from_stroke: false,
                 name: Some("Description".into()),
                 op: MaskOp::Add,
                 invert: false,
                 shape: MaskShape::Prompt { text: "person".into(), seg: Some(source.clone()), detail: vec![source.clone()], edge: 24.0 },
             },
             MaskComponent {
+                from_stroke: false,
                 name: Some("Object".into()),
                 op: MaskOp::Subtract,
                 invert: true,
@@ -29,6 +31,7 @@ fn settings() -> DevelopSettings {
                 },
             },
             MaskComponent {
+                from_stroke: false,
                 name: Some("Manual".into()),
                 op: MaskOp::Intersect,
                 invert: false,

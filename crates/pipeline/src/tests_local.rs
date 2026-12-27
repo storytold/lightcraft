@@ -23,7 +23,12 @@ fn noise(x: usize, y: usize, k: u32) -> f32 {
 fn left_mask(adjust: LocalAdjustments) -> DevelopSettings {
     let shape = MaskShape::Linear { start: Point::new(0.45, 0.5), end: Point::new(0.46, 0.5) };
     let mut s = DevelopSettings::default();
-    s.masks.push(Mask { id: 1, components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }], adjust, ..Default::default() });
+    s.masks.push(Mask {
+        id: 1,
+        components: vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape }],
+        adjust,
+        ..Default::default()
+    });
     s
 }
 
@@ -451,4 +456,91 @@ fn local_moire_renders_as_v31_where_its_luminance_blur_blurs_nothing() {
     };
     assert!(render_at(Process::V31, edge) == render_at(Process::V37, edge), "{edge} px: V37 differs from V31");
     assert!(render_at(Process::V31, edge + 1) != render_at(Process::V37, edge + 1), "{} px: V37 renders as V31", edge + 1);
+}
+
+/// Review of #5582 (round 9): an inverted mask with no components selects everything, so the render applies its
+/// adjustment to every pixel (as a brush stroke on it assumes); an uninverted one selects nothing. Before, the render
+/// skipped both.
+#[test]
+fn an_inverted_mask_with_no_components_applies_everywhere() {
+    let src = Rgb32f::from_fn(W, H, |x, y| [0.05 + 0.3 * (x + y) as f32 / (W + H) as f32; 3]);
+    let plain = shot(&src, &DevelopSettings::default());
+    for invert in [false, true] {
+        let mut s = DevelopSettings::default();
+        let mut m = Mask { id: 1, adjust: LocalAdjustments { exposure: 1.0, ..Default::default() }, ..Default::default() };
+        if invert {
+            m.toggle_invert();
+        }
+        s.masks.push(m);
+        let img = shot(&src, &s);
+        let brighter = img.data.iter().zip(&plain.data).filter(|(a, b)| a[1] > b[1] + 10).count();
+        let want = if invert { img.data.len() } else { 0 };
+        assert_eq!(brighter, want, "invert {invert}: {brighter} of {} pixels brighter", img.data.len());
+    }
+}
+
+/// Review of #5582 (round 10): an inverted mask with no components selects everything, so every slider on it renders
+/// as on a mask covering the whole photo, including those that read a spatial plane (Clarity, Texture, Dehaze,
+/// Shadows). Before, the render evaluated the mask but the planes those sliders read were sized without it: they
+/// changed nothing until a paint stroke made the mask count, then applied everywhere at once.
+#[test]
+fn an_inverted_mask_with_no_components_renders_every_slider_as_a_full_cover() {
+    let src = Rgb32f::from_fn(W, H, |x, y| {
+        let edge = if x % 40 < 20 { 0.08 } else { 0.30 };
+        [edge + 0.04 * noise(x, y, 1), edge + 0.04 * noise(x, y, 2), edge + 0.04 * noise(x, y, 3)]
+    });
+    let plain = shot(&src, &DevelopSettings::default());
+    let everywhere = MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 10.0, ry: 10.0, angle: 0.0, feather: 0.0, invert: false };
+    let sliders: [(&str, fn(&mut LocalAdjustments)); 4] = [
+        ("clarity", |a| a.clarity = 100.0),
+        ("texture", |a| a.texture = 100.0),
+        ("dehaze", |a| a.dehaze = 100.0),
+        ("shadows", |a| a.shadows = 100.0),
+    ];
+    for (name, set) in sliders {
+        let mut adjust = LocalAdjustments::default();
+        set(&mut adjust);
+        let with = |m: Mask| shot(&src, &DevelopSettings { masks: vec![Mask { id: 1, adjust, ..m }], ..Default::default() });
+        let inverted = with(Mask { inverted_prefixes: [0].into(), ..Default::default() });
+        let full = with(Mask {
+            components: vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape: everywhere.clone() }],
+            ..Default::default()
+        });
+        let mean =
+            |a: &Rgba8, b: &Rgba8| a.data.iter().zip(&b.data).map(|(p, q)| (p[1] as f32 - q[1] as f32).abs()).sum::<f32>() / a.data.len() as f32;
+        assert!(mean(&full, &plain) > 0.5, "{name}: the full cover changes the photo ({:.2})", mean(&full, &plain));
+        assert_eq!(
+            inverted.data,
+            full.data,
+            "{name}: inverted empty vs full cover differ by {:.2} (full vs none {:.2})",
+            mean(&inverted, &full),
+            mean(&full, &plain)
+        );
+    }
+}
+
+/// Review of #5582: an inverted mask with no components as earlier versions saved it (`invert` alone) was skipped by
+/// the render, and opening such a file must not change the photo: its adjustment applies nowhere. A selection of the
+/// whole frame with no shapes, as Invert Mask now makes it, is saved as a boundary at 0 and reads back as one: it
+/// applies everywhere after a save and reload.
+#[test]
+fn a_saved_inverted_mask_with_no_components_renders_as_before() {
+    let src = Rgb32f::from_fn(W, H, |x, y| [0.05 + 0.3 * (x + y) as f32 / (W + H) as f32; 3]);
+    let plain = shot(&src, &DevelopSettings::default());
+    let brighter = |s: &DevelopSettings| {
+        let img = shot(&src, s);
+        img.data.iter().zip(&plain.data).filter(|(a, b)| a[1] > b[1] + 10).count()
+    };
+    let saved =
+        serde_json::json!({"masks": [{"id": 1, "name": "Mask 1", "visible": true, "invert": true, "components": [], "adjust": {"exposure": 1.0}}]});
+    let legacy = DevelopSettings::from_untrusted_json(&saved).unwrap();
+    assert!(legacy.masks[0].invert && legacy.masks[0].components.is_empty(), "{:?}", legacy.masks[0]);
+    assert_eq!(brighter(&legacy), 0, "an old inverted mask with no components still changes nothing");
+    let mut whole = DevelopSettings::default();
+    let mut m = Mask { id: 1, adjust: LocalAdjustments { exposure: 1.0, ..Default::default() }, ..Default::default() };
+    m.toggle_invert();
+    whole.masks.push(m);
+    let reloaded = DevelopSettings::from_untrusted_json(&whole.to_json()).unwrap();
+    assert_eq!(reloaded.masks, whole.masks, "the whole-frame selection reads back as saved");
+    assert_eq!(brighter(&reloaded), plain.data.len(), "and applies everywhere");
 }

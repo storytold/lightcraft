@@ -23,6 +23,7 @@ fn shot(src: &Rgb32f, amount: f64, req: &RenderRequest) -> Rgba8 {
 fn gradient(start: f64, end: f64, amount: f64) -> Mask {
     Mask {
         components: vec![MaskComponent {
+            from_stroke: false,
             name: None,
             op: MaskOp::Add,
             invert: false,

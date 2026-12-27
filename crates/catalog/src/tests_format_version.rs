@@ -1011,6 +1011,7 @@ fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
         7 => Some((include_str!("fixtures/v7-catalog.snap.json"), include_str!("fixtures/v7-catalog.log.jsonl"))),
         8 => Some((include_str!("fixtures/v8-catalog.snap.json"), include_str!("fixtures/v8-catalog.log.jsonl"))),
         9 => Some((include_str!("fixtures/v9-catalog.snap.json"), include_str!("fixtures/v9-catalog.log.jsonl"))),
+        36 => Some((include_str!("fixtures/v36-catalog.snap.json"), include_str!("fixtures/v36-catalog.log.jsonl"))),
         _ => None,
     }
 }
@@ -1227,6 +1228,205 @@ fn older_catalogs_already_carrying_mask_effects_require_an_upgrade() {
                 assert_eq!(report.upgraded_from, Some(version));
                 assert!(!catalog.photo(id).unwrap().history.last().unwrap().settings.masks.is_empty());
             }
+        }
+    }
+}
+
+/// A develop edit for each field format 36 needs a snapshot for: an Invert between components, an erase whose
+/// coverage adds up and a piece of a ⇧-click line of it.
+fn mask_boundary_settings() -> [Arc<DevelopSettings>; 3] {
+    use lightcraft_develop::{BrushStroke, MaskComponent, MaskOp, MaskShape};
+    let brush = |stroke| MaskComponent {
+        from_stroke: true,
+        name: None,
+        op: MaskOp::Subtract,
+        invert: false,
+        shape: MaskShape::Brush { strokes: vec![stroke] },
+    };
+    let with = |mask: Mask| Arc::new(DevelopSettings { masks: vec![mask], ..DevelopSettings::default() });
+    [
+        with(Mask { inverted_prefixes: [0].into(), ..Mask::default() }),
+        with(Mask { components: vec![brush(BrushStroke { accumulate: true, ..BrushStroke::default() })], ..Mask::default() }),
+        with(Mask { components: vec![brush(BrushStroke { joins_previous: true, ..BrushStroke::default() })], ..Mask::default() }),
+    ]
+}
+
+/// Format 36 also added `MaskComponent.from_stroke`, which needs no snapshot: it changes nothing that renders.
+fn stroke_brush_settings() -> Arc<DevelopSettings> {
+    use lightcraft_develop::{BrushStroke, MaskComponent, MaskOp, MaskShape};
+    let sky = MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Sky };
+    let brush = MaskComponent {
+        from_stroke: true,
+        name: None,
+        op: MaskOp::Add,
+        invert: false,
+        shape: MaskShape::Brush { strokes: vec![BrushStroke::default()] },
+    };
+    Arc::new(DevelopSettings { masks: vec![Mask { components: vec![sky, brush], ..Mask::default() }], ..DevelopSettings::default() })
+}
+
+/// Review of #5582: a reader from before format 36 would drop where Invert sits between a mask's components and
+/// render another selection, so such an edit waits for the upgrade and is never appended to the older log.
+#[test]
+fn mask_boundaries_wait_for_a_durable_upgrade() {
+    for version in [34, 35] {
+        mask_boundaries_wait_for_a_durable_upgrade_from(version);
+    }
+}
+
+fn mask_boundaries_wait_for_a_durable_upgrade_from(version: u32) {
+    let (base, log, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(version, &base, ""));
+    files.set(LOG, log.into_bytes());
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, _, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    let id = base.photos().next().unwrap().id;
+    let before = files.get(LOG);
+    for settings in mask_boundary_settings() {
+        let step = HistoryStep { label: "Mask".into(), settings: settings.clone(), start: false };
+        for op in [
+            Op::SetDevelop { id, settings: settings.clone(), label: "Mask".into(), edited: None },
+            Op::PushHistory { id, step: step.clone() },
+            Op::Batch { ops: vec![Op::PushHistory { id, step }] },
+        ] {
+            assert!(journal.needs_snapshot_for(std::slice::from_ref(&op)), "{op:?}");
+            assert!(journal.append(std::slice::from_ref(&op)).is_err());
+        }
+    }
+    assert_eq!(files.get(LOG), before);
+    // a mask without any of them is nothing new, nor is a brush a stroke started: both are appended
+    let plain = Arc::new(DevelopSettings { masks: vec![Mask { invert: true, ..Mask::default() }], ..DevelopSettings::default() });
+    for settings in [plain, stroke_brush_settings()] {
+        let op = Op::SetDevelop { id, settings, label: "Mask".into(), edited: None };
+        assert!(!journal.needs_snapshot_for(std::slice::from_ref(&op)), "{op:?}");
+        journal.append(&[op]).unwrap();
+    }
+    assert_ne!(files.get(LOG), before);
+}
+
+#[test]
+fn older_catalogs_already_carrying_mask_boundaries_require_an_upgrade() {
+    let (base, _, _) = legacy_parts();
+    let id = base.photos().next().unwrap().id;
+    for settings in mask_boundary_settings() {
+        let op = Op::Batch { ops: vec![Op::PushHistory { id, step: HistoryStep { label: "Mask".into(), settings, start: false } }] };
+        let mut edited = base.clone();
+        edited.apply(op.clone()).unwrap();
+        for version in [33, 34, 35] {
+            for (snapshot, log) in
+                [(snap_at(version, &base, ""), format!("{}\n", encode_record(3, &op)).into_bytes()), (snap_at(version, &edited, ""), vec![])]
+            {
+                let files = MemStore::new();
+                files.set(SNAPSHOT, snapshot.clone());
+                files.set(LOG, log.clone());
+                let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+                let error = Journal::open(Box::new(blocked)).err().expect("inverted mask selections require the upgrade");
+                assert!(matches!(error, CatalogError::Io(message) if message.contains("can't be upgraded")));
+                assert_eq!((files.get(SNAPSHOT), files.get(LOG)), (Some(snapshot), Some(log)));
+
+                let (_, catalog, report) = Journal::open(Box::new(files.clone())).unwrap();
+                assert_eq!(report.upgraded_from, Some(version));
+                assert!(!catalog.photo(id).unwrap().history.last().unwrap().settings.masks.is_empty());
+            }
+        }
+    }
+    // a brush a stroke started is not one of them: the library opens as it is, where no upgrade can be written
+    let op =
+        Op::Batch { ops: vec![Op::PushHistory { id, step: HistoryStep { label: "Mask".into(), settings: stroke_brush_settings(), start: false } }] };
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(34, &base, ""));
+    files.set(LOG, format!("{}\n", encode_record(3, &op)).into_bytes());
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (_, catalog, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    assert_eq!(catalog.photo(id).unwrap().history.last().unwrap().settings, stroke_brush_settings());
+}
+
+/// Once the upgrade is written, the edit is appended and reads back whole after reopening.
+#[test]
+fn mask_boundaries_survive_reopen_after_the_upgrade() {
+    let (base, log, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(34, &base, ""));
+    files.set(LOG, log.into_bytes());
+    let (mut journal, mut catalog, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(report.upgraded_from, Some(34));
+    assert_eq!(snapshot_version(&files), u64::from(VERSION));
+    let id = base.photos().next().unwrap().id;
+    let all = mask_boundary_settings();
+    let masks: Vec<Mask> = all.iter().flat_map(|s| s.masks.clone()).collect();
+    let settings = Arc::new(DevelopSettings { masks, ..DevelopSettings::default() });
+    let op = Op::SetDevelop { id, settings: settings.clone(), label: "Mask".into(), edited: None };
+    assert!(!journal.needs_snapshot_for(std::slice::from_ref(&op)));
+    catalog.apply(op.clone()).unwrap();
+    journal.append(&[op]).unwrap();
+    drop(journal);
+    let (_, reopened, report) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    assert_eq!(reopened.photo(id).unwrap().develop.masks, settings.masks, "every boundary, stroke brush and adding erase is kept");
+}
+
+/// Settings with a Lens Blur bokeh shape (format 35) and an Invert between a mask's components (format 36).
+fn bokeh_and_mask_boundary_settings() -> Arc<DevelopSettings> {
+    let mut settings = (*mask_boundary_settings()[0]).clone();
+    settings.lens_blur.bokeh = lightcraft_develop::Bokeh::Ring;
+    Arc::new(settings)
+}
+
+/// A library in main's format 35 (bokeh shapes, logged under their own tag before it) and this build's 36 (mask
+/// boundaries, which wait for the snapshot): while the upgrade can't be written, a bokeh shape alone is still saved
+/// as format 35 says, but an edit with both waits; a library that already holds both must upgrade to open, and keeps
+/// both after it.
+#[test]
+fn bokeh_shapes_and_mask_boundaries_each_keep_their_format_rule() {
+    use lightcraft_develop::Bokeh;
+    let (base, log, _) = legacy_parts();
+    let id = base.photos().next().unwrap().id;
+    let both = bokeh_and_mask_boundary_settings();
+    let mut bokeh_only = DevelopSettings::default();
+    bokeh_only.lens_blur.bokeh = Bokeh::Ring;
+    let set = |settings| Op::SetDevelop { id, settings, label: "Edit".into(), edited: None };
+    for version in [34, 35] {
+        let files = MemStore::new();
+        files.set(SNAPSHOT, snap_at(version, &base, ""));
+        files.set(LOG, log.clone().into_bytes());
+        let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+        let (mut journal, _, report) = Journal::open(Box::new(blocked)).unwrap();
+        assert_eq!(report.upgraded_from, None);
+        let before = files.get(LOG);
+        let op = set(both.clone());
+        assert!(journal.needs_snapshot_for(std::slice::from_ref(&op)), "v{version}");
+        assert!(journal.append(&[op]).is_err(), "v{version}");
+        assert_eq!(files.get(LOG), before, "v{version}");
+        let op = set(Arc::new(bokeh_only.clone()));
+        assert!(!journal.needs_snapshot_for(std::slice::from_ref(&op)), "v{version}");
+        journal.append(&[op]).unwrap();
+        assert_ne!(files.get(LOG), before, "v{version}");
+    }
+    // a library that already holds both, in its snapshot or its log, must upgrade to open
+    let op = Op::Batch { ops: vec![set(both.clone())] };
+    let mut edited = base.clone();
+    edited.apply(op.clone()).unwrap();
+    for version in [34, 35] {
+        for (snapshot, log) in
+            [(snap_at(version, &base, ""), format!("{}\n", encode_record(3, &op)).into_bytes()), (snap_at(version, &edited, ""), vec![])]
+        {
+            let files = MemStore::new();
+            files.set(SNAPSHOT, snapshot.clone());
+            files.set(LOG, log.clone());
+            let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+            let error = Journal::open(Box::new(blocked)).err().expect("mask boundaries require the upgrade");
+            assert!(matches!(error, CatalogError::Io(message) if message.contains("can't be upgraded")), "v{version}");
+            assert_eq!((files.get(SNAPSHOT), files.get(LOG)), (Some(snapshot), Some(log)), "v{version}");
+
+            let (_, catalog, report) = Journal::open(Box::new(files.clone())).unwrap();
+            assert_eq!(report.upgraded_from, Some(version));
+            assert_eq!(catalog.photo(id).unwrap().develop, both, "v{version}: the bokeh shape and the boundary are kept");
+            let (_, reopened, report) = Journal::open(Box::new(files)).unwrap();
+            assert_eq!(report.upgraded_from, None);
+            assert_eq!(reopened.photo(id).unwrap().develop, both, "v{version} reopened");
         }
     }
 }

@@ -334,7 +334,7 @@ mod tests {
     use lightcraft_develop::{BrushStroke, DevelopSettings, MaskComponent, MaskOp};
 
     fn comp(shape: MaskShape) -> MaskComponent {
-        MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }
+        MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape }
     }
 
     fn mask(shape: MaskShape) -> Mask {

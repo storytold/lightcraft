@@ -825,6 +825,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     density: num("amount", d.density, 1.0, 100.0),
                     erase: bool_or(p, "erase", false),
                     auto_mask: bool_or(p, "autoMask", false),
+                    accumulate: false,
+                    joins_previous: false,
                 };
                 edit(s, C, if focus { "Lens Blur Focus Brush" } else { "Lens Blur Blur Brush" }, |d| {
                     let strokes = if focus { &mut d.lens_blur.focus_strokes } else { &mut d.lens_blur.blur_strokes };
@@ -857,7 +859,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     .and_then(|v| u32::try_from(v).ok())
                     .ok_or_else(|| bad(C, "the subject mask was not created"))?;
                 let focus = (from == "camera").then_some(point);
-                if let Err(e) = s.segment_subject_later(id, mask, 0, point, focus, None) {
+                if let Err(e) = s.segment_subject_later(id, mask, 0, point, focus, None, true) {
                     // nothing half-made: the empty mask goes again
                     let _ = s.execute("edit.undo", &json!({}));
                     return Err(crate::EngineError::Other(e));

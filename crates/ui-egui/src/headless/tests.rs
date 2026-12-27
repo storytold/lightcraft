@@ -4928,6 +4928,41 @@ fn grain_size_is_enabled_by_local_grain() {
     assert_ne!(size(&h), before, "on with a mask's grain");
 }
 
+/// A mask with no shapes that selects the whole frame (inverted, as a failed Subject leaves it) adds its grain
+/// to the render, so Grain Size and Roughness work for it; an empty mask that selects nothing leaves them off.
+#[test]
+fn grain_size_is_enabled_by_an_inverted_mask_without_shapes() {
+    let mut h = demo([1300.0, 2600.0]);
+    let t = Duration::from_secs(10);
+    h.app.ui.open_sections = vec!["effects".to_string()];
+    h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
+    h.request("engine.execute", json!({"command": "mask.add", "params": {"kind": "radial"}}), t);
+    h.request("engine.execute", json!({"command": "mask.adjust", "params": {"values": {"grain": 50}}}), t);
+    let id = h.app.session.active().unwrap();
+    let size = |h: &Headless| h.app.session.develop_of(id).unwrap().grain.size;
+    let nudge = |h: &mut Headless, whole_frame: bool| {
+        let mut d = (*h.app.session.develop_of(id).unwrap()).clone();
+        d.grain.amount = 0.0;
+        d.masks[0].components.clear();
+        d.masks[0].invert = false;
+        d.masks[0].inverted_prefixes.clear();
+        if whole_frame {
+            d.masks[0].inverted_prefixes.insert(0);
+        }
+        assert_eq!(d.masks[0].selects(), whole_frame);
+        h.app.session.set_develop(id, d, "Empty mask").unwrap();
+        h.request("ui.set", json!({"right": "edit"}), t);
+        h.settle(SETTLE);
+        let before = size(h);
+        assert_eq!(h.request("ui.hoverWidget", json!({"id": "sliderValue:grain.size"}), t)["ok"], true);
+        h.request("ui.key", json!({"key": "Up"}), t);
+        h.settle(SETTLE);
+        size(h) != before
+    };
+    assert!(!nudge(&mut h, false), "off while the empty mask selects nothing");
+    assert!(nudge(&mut h, true), "on while the empty mask selects the whole frame and adds grain");
+}
+
 /// Return commits a tool panel back to Edit; elsewhere it does nothing.
 #[test]
 fn return_commits_the_crop_tool() {

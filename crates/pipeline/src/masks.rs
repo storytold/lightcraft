@@ -172,13 +172,14 @@ pub fn max_masks(frame: &Frame, w: usize, h: usize) -> usize {
     full.min(cap_for(w, h))
 }
 
-/// The visible masks with components that fit within [`max_masks`] for a `w` × `h` render of `frame`, in order.
+/// The visible masks that select something ([`Mask::selects`]) that fit within [`max_masks`] for a `w` × `h` render of `frame`, in order.
 pub fn evaluated<'a>(masks: &'a [Mask], frame: &Frame, w: usize, h: usize) -> impl Iterator<Item = &'a Mask> + use<'a> {
     evaluated_up_to(masks, max_masks(frame, w, h))
 }
 
 /// Select the same prefix without a frame: during window planning, before the window's frame exists, and to report
-/// which masks a photo's renders apply (`limit`: [`cap_for`] its size).
+/// which masks a photo's renders apply (`limit`: [`cap_for`] its size). An inverted mask with no components counts
+/// ([`Mask::selects`]): it selects everything, as a stroke on it assumes (#5582).
 pub fn evaluated_up_to(masks: &[Mask], limit: usize) -> impl Iterator<Item = &Mask> {
     renderable(masks).take(limit)
 }
@@ -189,10 +190,10 @@ pub fn past_limit(masks: &[Mask], limit: usize) -> impl Iterator<Item = &Mask> {
 }
 
 fn renderable(masks: &[Mask]) -> impl Iterator<Item = &Mask> {
-    masks.iter().filter(|m| m.visible && !m.components.is_empty())
+    masks.iter().filter(|m| m.visible && m.selects())
 }
 
-/// The visible masks with components, evaluated in order (`mattes`: the source's, see [`Mattes`]).
+/// The visible masks that select something, evaluated in order (`mattes`: the source's, see [`Mattes`]).
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate(masks: &[Mask], frame: &Frame, w: usize, h: usize, img: &Rgb32f, log_l: &Plane, ev: f32, mattes: Option<&Mattes>) -> Vec<Evaluated> {
     evaluated(masks, frame, w, h)
@@ -342,12 +343,12 @@ fn hash_shape(shape: &MaskShape, h: &mut impl std::hash::Hasher) {
         MaskShape::Brush { strokes } => {
             strokes.len().hash(h);
             for s in strokes {
-                let BrushStroke { points, size, feather, flow, density, erase, auto_mask, pressure } = s;
+                let BrushStroke { points, size, feather, flow, density, erase, auto_mask, pressure, accumulate, joins_previous } = s;
                 hash_points(points, h);
                 for v in [size, feather, flow, density] {
                     hash_f64(*v, h);
                 }
-                (erase, auto_mask).hash(h);
+                (erase, auto_mask, accumulate, joins_previous).hash(h);
                 pressure.len().hash(h);
                 for p in pressure {
                     p.to_bits().hash(h);
@@ -410,17 +411,20 @@ pub fn alpha_key(m: &Mask, keys: AlphaKeys, ev: f32) -> u64 {
     use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, Hash, Hasher};
     // (a field added to `Mask` or `MaskComponent` fails to compile here until it is decided
     // whether the alpha reads it)
-    let Mask { id: _, name: _, visible: _, invert, components, adjust, refine, on_photo, disabled_sections: _, point_colors: _ } = m;
+    let Mask { id: _, name: _, visible: _, invert, inverted_prefixes, components, adjust, refine, on_photo, disabled_sections: _, point_colors: _ } =
+        m;
     let (image, exposure) = reads(m);
     let mut h = BuildHasherDefault::<DefaultHasher>::default().build_hasher();
     keys.geo.hash(&mut h);
     image.then_some(keys.image).hash(&mut h);
     exposure.then_some(ev.to_bits()).hash(&mut h);
     (refine.to_bits(), invert, adjust.amount.to_bits(), on_photo).hash(&mut h);
+    // where Invert complemented the selection built so far, as `evaluate_one` reads it
+    inverted_prefixes.hash(&mut h);
     // each component's op, invert and shape, as `evaluate_one` reads them (not its name)
     components.len().hash(&mut h);
     for c in components {
-        let MaskComponent { name: _, op, invert, shape } = c;
+        let MaskComponent { from_stroke: _, name: _, op, invert, shape } = c;
         (std::mem::discriminant(op), invert).hash(&mut h);
         hash_shape(shape, &mut h);
     }
@@ -503,7 +507,13 @@ pub(crate) fn evaluate_one_with(
     let frame = &*frame.for_mask(m.on_photo);
     let mut alpha = Plane::new(w, h);
     let mut first = true;
-    for comp in &m.components {
+    for (index, comp) in m.components.iter().enumerate() {
+        if m.inverted_prefixes.contains(&index) {
+            // complement the selection built so far; at 0 that is the empty one, so the mask
+            // starts from the whole frame and its first shape combines with it by its operation
+            alpha.data.iter_mut().for_each(|v| *v = 1.0 - *v);
+            first = false;
+        }
         let mut c = shape_alpha_with(&comp.shape, frame, w, h, guide, ev, mattes)?;
         if comp.invert {
             map_rows(&mut c, |v| *v = 1.0 - *v);
@@ -519,6 +529,10 @@ pub(crate) fn evaluate_one_with(
             MaskOp::Intersect => zip_rows(&mut alpha, &c, |a, c| *a *= c),
         }
         first = false;
+    }
+    if m.components.is_empty() && m.inverted_prefixes.contains(&0) {
+        // no shapes after a boundary at 0: the whole frame (`Mask::selects`)
+        alpha.data.iter_mut().for_each(|v| *v = 1.0 - *v);
     }
     if m.refine > 0.0 {
         let (_, log_l) = guide?;
@@ -921,6 +935,12 @@ pub struct BrushDabs {
     pub flow: f32,
     pub density: f32,
     pub erase: bool,
+    /// Paint that adds its coverage to what is there (`o + a - o·a`) instead of combining by `max`
+    /// ([`BrushStroke::accumulate`]).
+    pub accumulate: bool,
+    /// Accumulating paint that is a piece of the same ⇧-click line as the stroke before it
+    /// ([`BrushStroke::joins_previous`]): the line's pieces combine by `max`, and the line adds its coverage once.
+    pub joins: bool,
     /// Auto Mask: paint only pixels like the one under each dab, then snap to edges.
     pub auto: bool,
     /// Pen pressure (0..1) of each dab, parallel to `dabs`; empty when the stroke has no pressure data (full pressure).
@@ -1108,6 +1128,8 @@ pub fn brush_dabs_within(s: &BrushStroke, frame: &Frame, w: usize, h: usize, max
         flow: (s.flow / 100.0).clamp(0.0, 1.0) as f32,
         density: (s.density / 100.0).clamp(0.0, 1.0) as f32,
         erase: s.erase,
+        accumulate: s.accumulate && !s.erase,
+        joins: s.accumulate && !s.erase && s.joins_previous,
         auto: s.auto_mask,
         pressure,
         flows: Vec::new(),
@@ -1444,7 +1466,8 @@ fn stamp_stroke(bd: &BrushDabs, bounds: (usize, usize, usize, usize), origin: (u
     }
 }
 
-/// Stamp brush strokes into `out` (max-combine; erase strokes subtract). Auto Mask strokes weight
+/// Stamp brush strokes into `out` (max-combine; erase strokes subtract; accumulating paint adds
+/// its coverage, [`BrushDabs::accumulate`], once for the pieces of one ⇧-click line, [`BrushDabs::joins`]). Auto Mask strokes weight
 /// each dab by [`auto_similarity`] to the pixel under its centre and are refined with
 /// [`guided_cross`] on log luminance.
 pub(crate) fn rasterize_brush(strokes: &[BrushStroke], frame: &Frame, guide: Option<(&Rgb32f, &Plane)>, out: &mut Plane) -> Option<()> {
@@ -1455,12 +1478,17 @@ pub(crate) fn rasterize_brush(strokes: &[BrushStroke], frame: &Frame, guide: Opt
     // one dab budget for the whole mask, as the GPU path keeps: a stroke's own cap alone let a
     // thousand far-flung two-point strokes build and stamp a billion dabs
     let mut room = MAX_STROKE_DABS;
+    let mut line = LineCoverage::default();
     for s in strokes {
         if room == 0 {
             break;
         }
         let bd = brush_dabs_within(s, frame, w, h, room);
         room = room.saturating_sub(bd.dabs.len());
+        if !bd.joins {
+            // a stroke that is no further piece of the open ⇧-click line ends it
+            line.add_to(out);
+        }
         let bounds @ (x0, y0, x1, y1) = stroke_bounds(&bd, w, h);
         if x0 == x1 || y0 == y1 {
             continue;
@@ -1481,13 +1509,93 @@ pub(crate) fn rasterize_brush(strokes: &[BrushStroke], frame: &Frame, guide: Opt
                 *v = v.max(refined);
             }
         }
+        if bd.accumulate {
+            line.take_max(alpha, (left, top), (w, h));
+            continue;
+        }
         for (y, row) in alpha.data.chunks_exact(alpha.width).enumerate() {
             for (o, &a) in out.row_mut(top + y)[left..right].iter_mut().zip(row) {
                 *o = if bd.erase { *o * (1.0 - a) } else { o.max(a) };
             }
         }
     }
+    line.add_to(out);
     Some(())
+}
+
+/// The coverage of the accumulating strokes of one ⇧-click line not yet added to the brush ([`BrushDabs::joins`]).
+/// The line's first piece is kept as it is, so a line of one piece (any single accumulating stroke) needs no
+/// plane of its own; from its second piece on, its pieces combine by `max` in a plane the size of the brush's,
+/// allocated then and reused by later lines.
+#[derive(Default)]
+struct LineCoverage {
+    /// The open line's only piece so far, and where it sits on the brush.
+    first: Option<(Plane, (usize, usize))>,
+    plane: Option<Plane>,
+    /// `(x0, y0, x1, y1)` of what `plane` holds, end exclusive; empty while it holds nothing.
+    bounds: (usize, usize, usize, usize),
+}
+
+impl LineCoverage {
+    /// Take a piece's coverage `alpha`, placed at `origin`, by `max` (a `w` × `h` brush).
+    fn take_max(&mut self, alpha: Plane, origin: (usize, usize), wh: (usize, usize)) {
+        let (x0, y0, x1, y1) = self.bounds;
+        if x0 >= x1 || y0 >= y1 {
+            let Some((first, at)) = self.first.take() else {
+                self.first = Some((alpha, origin));
+                return;
+            };
+            self.merge(&first, at, wh);
+        }
+        self.merge(&alpha, origin, wh);
+    }
+
+    fn merge(&mut self, alpha: &Plane, origin: (usize, usize), (w, h): (usize, usize)) {
+        let plane = self.plane.get_or_insert_with(|| Plane::new(w, h));
+        let (left, top) = origin;
+        let right = (left + alpha.width).min(plane.width);
+        for (y, row) in alpha.data.chunks_exact(alpha.width.max(1)).enumerate() {
+            if top + y >= plane.height {
+                break;
+            }
+            for (o, &a) in plane.row_mut(top + y)[left.min(right)..right].iter_mut().zip(row) {
+                *o = o.max(a);
+            }
+        }
+        let (x0, y0, x1, y1) = self.bounds;
+        let bottom = (top + alpha.height).min(plane.height);
+        self.bounds = if x0 >= x1 || y0 >= y1 { (left, top, right, bottom) } else { (x0.min(left), y0.min(top), x1.max(right), y1.max(bottom)) };
+    }
+
+    /// Add the open line's coverage to `out` once (`o + a - o·a`), and start over with nothing open.
+    fn add_to(&mut self, out: &mut Plane) {
+        if let Some((alpha, (left, top))) = self.first.take() {
+            // a line of one piece: its coverage as the plane would hold it (`max` with 0)
+            let right = (left + alpha.width).min(out.width);
+            for (y, row) in alpha.data.chunks_exact(alpha.width.max(1)).enumerate() {
+                if top + y >= out.height {
+                    break;
+                }
+                for (o, &a) in out.row_mut(top + y)[left.min(right)..right].iter_mut().zip(row) {
+                    let a = 0f32.max(a);
+                    *o = *o + a - *o * a;
+                }
+            }
+            return;
+        }
+        let (x0, y0, x1, y1) = std::mem::take(&mut self.bounds);
+        let Some(plane) = self.plane.as_mut() else { return };
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        for y in y0..y1.min(out.height) {
+            let line = &mut plane.row_mut(y)[x0..x1];
+            for (o, a) in out.row_mut(y)[x0..x1].iter_mut().zip(line.iter_mut()) {
+                *o = *o + *a - *o * *a;
+                *a = 0.0;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

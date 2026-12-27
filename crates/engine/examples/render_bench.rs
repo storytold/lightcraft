@@ -89,7 +89,7 @@ fn with_masks(refine: bool) -> DevelopSettings {
     let mut s = typical();
     let mask = |id: u32, shape: MaskShape, exposure: f64, refine: f64| Mask {
         id,
-        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }],
+        components: vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape }],
         adjust: LocalAdjustments { exposure, clarity: 10.0, ..Default::default() },
         refine,
         ..Default::default()

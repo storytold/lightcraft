@@ -159,6 +159,7 @@ fn mask_brightens_only_inside() {
     let mut s = DevelopSettings::default();
     s.masks.push(Mask {
         components: vec![MaskComponent {
+            from_stroke: false,
             name: None,
             op: MaskOp::Add,
             invert: false,
@@ -358,7 +359,7 @@ fn stage_cache_does_not_keep_the_mattes_alive() {
     let mut s = typical_edits();
     s.masks.push(Mask {
         id: 1,
-        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Sky }],
+        components: vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Sky }],
         ..Default::default()
     });
     let cache = StageCache::default();
@@ -428,7 +429,7 @@ fn drafts_keep_wide_planes_across_a_noise_reduction_change_and_full_renders_do_n
 fn masked_edits() -> DevelopSettings {
     use lightcraft_develop::{BrushStroke, LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape};
     use lightcraft_geom::Point;
-    let comp = |op: MaskOp, shape: MaskShape| MaskComponent { name: None, op, invert: false, shape };
+    let comp = |op: MaskOp, shape: MaskShape| MaskComponent { from_stroke: false, name: None, op, invert: false, shape };
     let mask = |id: u32, components: Vec<MaskComponent>, refine: f64| Mask {
         id,
         components,
@@ -601,7 +602,7 @@ fn stage_cache_bytes_count_mask_alphas_and_the_chroma_plane() {
     let shape = MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.3, ry: 0.3, angle: 0.0, feather: 50.0, invert: false };
     s.masks.push(Mask {
         id: 1,
-        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }],
+        components: vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape }],
         adjust: LocalAdjustments { noise: 40.0, ..Default::default() },
         ..Default::default()
     });
@@ -653,6 +654,7 @@ fn color_range_sampling_respects_disabled_sections() {
         s.masks.push(lightcraft_develop::Mask {
             id: 1,
             components: vec![lightcraft_develop::MaskComponent {
+                from_stroke: false,
                 name: None,
                 op: lightcraft_develop::MaskOp::Add,
                 invert: false,
@@ -1595,7 +1597,7 @@ fn overlay_alphas_all_caps_masks_and_reuses_or_evaluates_planes() {
     s.masks.push(Mask {
         id: 100,
         visible: false,
-        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
+        components: vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
         ..Default::default()
     });
     s.masks.push(Mask { id: 101, visible: true, components: Vec::new(), ..Default::default() });
@@ -1603,7 +1605,7 @@ fn overlay_alphas_all_caps_masks_and_reuses_or_evaluates_planes() {
         s.masks.push(Mask {
             id,
             visible: true,
-            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
+            components: vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
             ..Default::default()
         });
     }

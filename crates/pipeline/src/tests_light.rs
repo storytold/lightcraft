@@ -476,6 +476,7 @@ fn section_bypass_and_local_adjustments_keep_v2_behavior() {
     s.disabled_sections.clear();
     s.masks = vec![lightcraft_develop::Mask {
         components: vec![lightcraft_develop::MaskComponent {
+            from_stroke: false,
             name: None,
             op: lightcraft_develop::MaskOp::Add,
             invert: false,

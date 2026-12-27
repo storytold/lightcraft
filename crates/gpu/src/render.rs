@@ -2213,6 +2213,10 @@ const MAX_DABS: usize = 4096;
 
 /// The brush kernel and its data: 12-word stroke headers followed by dab records. Each dab
 /// stores x, y and flow, followed by radius and hard core if any stroke has varying pressure.
+/// The header's sixth word says how an erase pass combines the stroke: 1 erases, 2 is paint that
+/// adds its coverage ([`lightcraft_pipeline::masks::BrushDabs::accumulate`]), 3 such paint that is a
+/// piece of the same ⇧-click line as the stroke before it (the line's pieces by maximum, added once:
+/// [`lightcraft_pipeline::masks::BrushDabs::joins`]), 0 takes the maximum.
 fn brush_aux(dabs: &[BrushDabs], erase: bool) -> (&'static str, Vec<f32>) {
     const STROKE_WORDS: usize = 12;
     let varying = dabs.iter().any(|d| d.pressure.windows(2).any(|p| p[0] != p[1]));
@@ -2232,6 +2236,13 @@ fn brush_aux(dabs: &[BrushDabs], erase: bool) -> (&'static str, Vec<f32>) {
                 aux.extend([r as f32, hard as f32]);
             }
         }
+        let combine = match (erase, d.erase, d.accumulate) {
+            (false, ..) => 0.0,
+            (true, true, _) => 1.0,
+            (true, false, true) if d.joins => 3.0,
+            (true, false, true) => 2.0,
+            (true, false, false) => 0.0,
+        };
         let header = &mut aux[STROKE_WORDS * k..STROKE_WORDS * (k + 1)];
         header.copy_from_slice(&[
             off as f32,
@@ -2239,7 +2250,7 @@ fn brush_aux(dabs: &[BrushDabs], erase: bool) -> (&'static str, Vec<f32>) {
             radius as f32,
             core as f32,
             d.density,
-            (erase && d.erase) as u8 as f32,
+            combine,
             x0 as f32,
             y0 as f32,
             x1 as f32,
@@ -2329,7 +2340,16 @@ fn masks(
         let frame = &*mframe;
         let warped = frame.mask_warp().is_some();
         let mut first = true;
-        for comp in &m.components {
+        for (index, comp) in m.components.iter().enumerate() {
+            if m.inverted_prefixes.contains(&index) {
+                // Complement the accumulated coverage only. Refine and amount
+                // still apply once, after every component has been combined.
+                // At 0 the plane is still zero: the mask starts from the whole
+                // frame and the first shape combines with it by its operation
+                // (`masks::evaluate_one`).
+                cx.run("finalize", &[n as u32, 0, mi as u32, 1, 1f32.to_bits()], &[None, None, None, Some(&comp_plane), Some(&alpha)], groups1(n));
+                first = false;
+            }
             let op = match comp.op {
                 _ if first => 0u32,
                 MaskOp::Add => 1,
@@ -2391,7 +2411,19 @@ fn masks(
                         // Auto Mask: stroke by stroke (each one refined before it's combined)
                         let brush = cx.zeroed(n);
                         let stroke = cx.gpu.buffer(n);
-                        for d in &dabs {
+                        // the open ⇧-click line of accumulating pieces: their coverage by max, added to the brush once
+                        // when the line ends (`BrushDabs::joins`, as `rasterize_brush` does). A piece no other joins
+                        // is added at once; a longer line gathers in one buffer, reused by every line (its first
+                        // piece overwrites it, `combine` op 0).
+                        let mut line: Option<Buf> = None;
+                        let mut open = false;
+                        for (k, d) in dabs.iter().enumerate() {
+                            if open && !d.joins {
+                                if let Some(buf) = &line {
+                                    cx.run("combine", &[n as u32, 0, 0, 4], &[None, None, None, Some(buf), Some(&brush)], groups1(n));
+                                }
+                                open = false;
+                            }
                             let mut q = p.clone();
                             q[2] = 4;
                             q[3] = 0;
@@ -2403,13 +2435,23 @@ fn masks(
                                 let (sigma, eps) = lightcraft_pipeline::masks::auto_refine(d.r);
                                 guided_cross(cx, &prep.log_l, &stroke, w, h, sigma, eps, Combine::Max)
                             });
+                            let coverage = refined.as_ref().unwrap_or(&stroke);
+                            if d.accumulate {
+                                if !open && !dabs.get(k + 1).is_some_and(|next| next.joins) {
+                                    cx.run("combine", &[n as u32, 0, 0, 4], &[None, None, None, Some(coverage), Some(&brush)], groups1(n));
+                                    continue;
+                                }
+                                let buf = line.get_or_insert_with(|| cx.gpu.buffer(n));
+                                let op = if open { 1 } else { 0 };
+                                cx.run("combine", &[n as u32, 0, 0, op], &[None, None, None, Some(coverage), Some(buf)], groups1(n));
+                                open = true;
+                                continue;
+                            }
                             let op = if d.erase { 2 } else { 1 };
-                            cx.run(
-                                "combine",
-                                &[n as u32, 0, 0, op],
-                                &[None, None, None, Some(refined.as_ref().unwrap_or(&stroke)), Some(&brush)],
-                                groups1(n),
-                            );
+                            cx.run("combine", &[n as u32, 0, 0, op], &[None, None, None, Some(coverage), Some(&brush)], groups1(n));
+                        }
+                        if let Some(buf) = line.as_ref().filter(|_| open) {
+                            cx.run("combine", &[n as u32, 0, 0, 4], &[None, None, None, Some(buf), Some(&brush)], groups1(n));
                         }
                         if comp.invert {
                             cx.run("finalize", &[n as u32, 0, 0, 1, 1f32.to_bits()], &[None, None, None, Some(&stroke), Some(&brush)], groups1(n));
@@ -2448,6 +2490,10 @@ fn masks(
             let cbuf = plane.as_ref().unwrap_or(&comp_plane);
             let k = [n as u32, 0, mi as u32, op];
             cx.run("combine", &k, &[None, None, None, Some(cbuf), Some(&alpha)], groups1(n));
+        }
+        if m.components.is_empty() && m.inverted_prefixes.contains(&0) {
+            // no shapes after a boundary at 0: the whole frame (`masks::evaluate_one`)
+            cx.run("finalize", &[n as u32, 0, mi as u32, 1, 1f32.to_bits()], &[None, None, None, Some(&comp_plane), Some(&alpha)], groups1(n));
         }
         if m.refine > 0.0 {
             // Refine Edges (`masks::evaluate_one`): the combined alpha follows the photo's edges,
@@ -2541,7 +2587,13 @@ mod tests {
                 .enumerate()
                 .map(|(id, strokes)| Mask {
                     id: id as u32,
-                    components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes } }],
+                    components: vec![MaskComponent {
+                        from_stroke: false,
+                        name: None,
+                        op: MaskOp::Add,
+                        invert: false,
+                        shape: MaskShape::Brush { strokes },
+                    }],
                     ..Default::default()
                 })
                 .collect(),
@@ -2600,7 +2652,7 @@ mod tests {
             let visible = Mask {
                 id: 1,
                 invert: invert_mask,
-                components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: invert_component, shape }],
+                components: vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: invert_component, shape }],
                 ..Default::default()
             };
             let hidden = Mask { id: 2, visible: false, refine, ..visible.clone() };
@@ -2779,7 +2831,8 @@ mod tests {
         }
 
         let shape = MaskShape::LuminanceRange { lo: 0.2, hi: 0.8, lo_feather: 0.1, hi_feather: 0.1 };
-        let mut mask = Mask { components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }], ..Mask::default() };
+        let mut mask =
+            Mask { components: vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape }], ..Mask::default() };
         mask.adjust.lens_blur = 50.0;
         let plan = lightcraft_pipeline::plan(&src, &SourceInfo::default(), &s, &RenderRequest::fit(w, h));
         assert!(!lightcraft_pipeline::lens_blur::needs_image(&plan, None), "a fixed focus needs no image");

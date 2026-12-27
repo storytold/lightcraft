@@ -1600,6 +1600,19 @@ pub struct BrushStroke {
     /// end of a shorter list takes the last value.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pressure: Vec<f32>,
+    /// A paint stroke whose coverage adds to what the brush has (`o + a - o·a`) instead of
+    /// combining by `max`: an erase stored as paint in a brush a stroke started
+    /// ([`Mask::brush_for_stroke_mut`]; the Subtract one, or the Add one under a whole-mask Invert),
+    /// so separate soft erases over one spot keep taking from it, as erase strokes in a brush do.
+    /// Off (absent) everywhere else, so saved edits render as before. Ignored on an erase stroke.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub accumulate: bool,
+    /// An [`accumulate`](Self::accumulate) stroke that is a piece of the same tapered ⇧-click line as the stroke
+    /// before it: the line's pieces overlap, so their coverage is taken by `max` and only that adds to what the
+    /// brush had before the line, which counts once however many pieces cross a pixel. Off (absent) on the first
+    /// piece and everywhere else; ignored on a stroke that does not accumulate.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub joins_previous: bool,
 }
 
 impl BrushStroke {
@@ -1612,7 +1625,18 @@ impl BrushStroke {
 
 impl Default for BrushStroke {
     fn default() -> Self {
-        Self { points: Vec::new(), size: 0.03, feather: 50.0, flow: 100.0, density: 100.0, erase: false, auto_mask: false, pressure: Vec::new() }
+        Self {
+            points: Vec::new(),
+            size: 0.03,
+            feather: 50.0,
+            flow: 100.0,
+            density: 100.0,
+            erase: false,
+            auto_mask: false,
+            pressure: Vec::new(),
+            accumulate: false,
+            joins_previous: false,
+        }
     }
 }
 
@@ -1734,6 +1758,13 @@ pub struct MaskComponent {
     #[serde(default)]
     pub invert: bool,
     pub shape: MaskShape,
+    /// A brush `mask.brushStroke` added on the user's behalf (every brush it starts on a mask that
+    /// has shapes or is inverted; [`Mask::new_stroke_brush`]), its operation following what the
+    /// stroke meant to do to the visible selection (Add to paint, Subtract to erase) rather than a
+    /// choice the user made. Strokes go into it only while they mean the same, see
+    /// [`Mask::brush_for_stroke_mut`]. Choosing its operation (even the one it has) or inversion makes it the user's.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub from_stroke: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1743,6 +1774,15 @@ pub struct Mask {
     pub name: String,
     pub visible: bool,
     pub invert: bool,
+    /// Component counts at which to complement the accumulated selection before
+    /// combining the next shape. Absent on older masks, whose inversion stays last.
+    /// A boundary at 0 complements the empty selection: the mask starts from the whole
+    /// frame and its first shape combines with that by its operation (Add keeps the
+    /// whole frame, Intersect gives the shape, Subtract its complement). On a mask with no
+    /// components a boundary at 0 is how a selection of the whole frame is saved
+    /// ([`Mask::toggle_invert`]); `invert` alone there selects nothing, as such masks always rendered.
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub inverted_prefixes: std::collections::BTreeSet<usize>,
     pub components: Vec<MaskComponent>,
     pub adjust: LocalAdjustments,
     /// Refine Edges 0..100: the mask's edges snap to the photo's (guided filter).
@@ -1840,12 +1880,226 @@ impl Default for Mask {
             name: "Mask 1".into(),
             visible: true,
             invert: false,
+            inverted_prefixes: Default::default(),
             components: Vec::new(),
             adjust: LocalAdjustments::default(),
             refine: 0.0,
             on_photo: true,
             disabled_sections: Vec::new(),
             point_colors: Vec::new(),
+        }
+    }
+}
+
+impl Mask {
+    /// Only boundaries before an existing component have meaning, and one at 0: the whole frame
+    /// the first shape combines with, or, with no components, the whole frame selected
+    /// ([`Mask::selects`]). A stale entry at the end of an imported mask must not spring into
+    /// effect on a later Add.
+    pub(crate) fn retain_interior_inversions(&mut self) {
+        let len = self.components.len();
+        self.inverted_prefixes.retain(|&n| n == 0 || n < len);
+    }
+
+    /// Invert what the mask selects (Invert Mask). A mask with shapes complements its whole
+    /// expression ([`Mask::invert`]). One with none goes between selecting nothing and selecting
+    /// the whole frame, which it stores as a boundary at 0, never as `invert`: an inverted mask with
+    /// no components was saved by earlier versions, which skipped it, and it must still render
+    /// nothing when such a file is opened (#5582).
+    pub fn toggle_invert(&mut self) {
+        if self.components.is_empty() {
+            let all = self.selects();
+            self.invert = false;
+            self.inverted_prefixes.clear();
+            if !all {
+                self.inverted_prefixes.insert(0);
+            }
+        } else {
+            self.invert = !self.invert;
+        }
+    }
+
+    /// Whether the mask is shown inverted (the Invert Mask button's state): its whole-mask
+    /// inversion, or, with no components, whether it selects the whole frame.
+    pub fn shows_inverted(&self) -> bool {
+        if self.components.is_empty() { self.selects() } else { self.invert }
+    }
+
+    /// Add a shape to the visible selection. Inversion belongs to the expression
+    /// built so far: max(1-a, c) differs from both 1-max(a,c) and 1-a*(1-c).
+    /// On an inverted mask with no shapes that selection is the whole frame (the
+    /// complement of nothing), so the boundary goes at 0 and the shape combines with
+    /// it by its operation: Add keeps the whole frame, Intersect gives the shape and
+    /// Subtract its complement. The selection of the whole frame on a mask with no shapes is that
+    /// boundary at 0 already ([`Mask::toggle_invert`]); `invert` alone there selects nothing
+    /// ([`Mask::selects`]) and is dropped, so the shape is used as is.
+    pub fn append_component(&mut self, component: MaskComponent) {
+        if self.invert && self.components.is_empty() && !self.inverted_prefixes.contains(&0) {
+            self.invert = false;
+        }
+        if self.invert {
+            self.inverted_prefixes.insert(self.components.len());
+            self.invert = false;
+        }
+        self.components.push(component);
+    }
+
+    /// The first component a change to the visible selection may extend: the ones before the last
+    /// inversion sit under it, so growing one of them shrinks what is shown selected. A pending
+    /// whole-mask [`Mask::invert`] over existing components is such an inversion too, after them all:
+    /// none can be extended, and [`Mask::append_component`] turns it into a boundary between
+    /// components when the next shape is added.
+    pub fn visible_group_start(&self) -> usize {
+        if self.invert && !self.components.is_empty() {
+            return self.components.len();
+        }
+        self.inverted_prefixes.range(..=self.components.len()).next_back().copied().unwrap_or(0)
+    }
+
+    /// Whether the mask selects anything the renderer must evaluate: it has components, or it has
+    /// none and a boundary at 0 (not undone by `invert`), which selects everything (the complement of
+    /// nothing; [`Mask::toggle_invert`]). Any other mask with no components selects nothing and is
+    /// skipped: one with `invert` alone is how earlier versions saved a mask they skipped, and it
+    /// renders as it did (#5582). Rendering, the overlays and stroke routing
+    /// ([`Mask::new_stroke_brush`]) all read an empty mask this way.
+    pub fn selects(&self) -> bool {
+        !self.components.is_empty() || (self.inverted_prefixes.contains(&0) && !self.invert)
+    }
+
+    /// The index of the last Brush component at or after [`Mask::visible_group_start`]: the brush a
+    /// change to the visible selection may extend. `None` right after a whole-mask invert, whose
+    /// brushes are all under it.
+    fn visible_brush(&self) -> Option<usize> {
+        let start = self.visible_group_start();
+        (start..self.components.len()).rev().find(|&k| matches!(self.components.get(k).map(|c| &c.shape), Some(MaskShape::Brush { .. })))
+    }
+
+    /// Whether the first component is used as is, whatever its operation: it is unless a boundary
+    /// at 0 starts the mask from the whole frame, which it then combines with.
+    fn first_as_is(&self) -> bool {
+        !self.inverted_prefixes.contains(&0)
+    }
+
+    /// Whether painting into component `k` grows what the mask selects (as the renderer combines
+    /// it: the first component is used as is, whatever its operation, see [`Mask::first_as_is`]; a
+    /// later one is added, intersected or subtracted; the component's own inversion reverses that).
+    fn grows_selection(&self, k: usize) -> bool {
+        self.components.get(k).is_some_and(|c| ((k == 0 && self.first_as_is()) || c.op != MaskOp::Subtract) != c.invert)
+    }
+
+    /// Whether painting into component `k` grows the visible selection: [`Mask::grows_selection`],
+    /// reversed by each inversion over it (a boundary after it, and the whole-mask [`Mask::invert`]).
+    fn grows_visible(&self, k: usize) -> bool {
+        let boundaries = self.inverted_prefixes.range(k.saturating_add(1)..=self.components.len()).count();
+        let reversed = (boundaries % 2 == 1) != self.invert;
+        self.grows_selection(k) != reversed
+    }
+
+    /// The brush a stroke goes into, and the `erase` flag to store the stroke with there; `None`
+    /// when the stroke must start a new brush ([`Mask::new_stroke_brush`]). `erase` is what the
+    /// stroke means: paint grows the visible selection, erase takes from it.
+    ///
+    /// A brush the user made (a brush mask's first brush, Add/Subtract/Intersect → Brush) is painted
+    /// as it always was: the stroke goes into the last brush at or after
+    /// [`Mask::visible_group_start`] as sent, and follows that brush's operation (painting into a
+    /// Subtract brush subtracts). A brush this method's caller added for a stroke
+    /// ([`MaskComponent::from_stroke`]) only takes strokes that mean what it was made for: it must
+    /// be the mask's last component (a later shape would hide or override the stroke) and painting
+    /// into it must move the visible selection the stroke's way. Such strokes are stored as paint
+    /// (an Add brush collects paint, a Subtract brush collects erases); an erase stored as paint
+    /// there is an [`BrushStroke::accumulate`] stroke, so separate soft erases over one spot keep
+    /// taking from it, as erase strokes in a brush do. Any other stroke gets a new brush, so
+    /// painting after an erase never shrinks the selection and erasing after painting never grows
+    /// it.
+    ///
+    /// `again`: the stroke being painted, sent again as it grows ("continue"): it goes back into the
+    /// brush it went into, stored the same way: the last brush at or after the visible group's start,
+    /// or else the last brush a stroke started.
+    pub fn brush_for_stroke_mut(&mut self, erase: bool, again: bool) -> Option<(&mut Vec<BrushStroke>, bool)> {
+        let k = if again {
+            self.visible_brush().or_else(|| self.components.iter().rposition(|c| c.from_stroke && matches!(c.shape, MaskShape::Brush { .. })))
+        } else {
+            self.visible_brush().filter(|&k| {
+                let Some(c) = self.components.get(k) else { return false };
+                !c.from_stroke || (k + 1 == self.components.len() && self.grows_visible(k) != erase)
+            })
+        }?;
+        // a stroke's own brush stores it as what it does there: paint when painting into the brush moves
+        // the visible selection the stroke's way (always, for a brush that took it as a new stroke), else an
+        // erase (a paint stroke on an inverted, empty mask, whose brush stays under that inversion)
+        let stored = if self.components.get(k)?.from_stroke { self.grows_visible(k) == erase } else { erase };
+        match &mut self.components.get_mut(k)?.shape {
+            MaskShape::Brush { strokes } => Some((strokes, stored)),
+            _ => None,
+        }
+    }
+
+    /// The brush a stroke starts when [`Mask::brush_for_stroke_mut`] has none for it: `(op, erase,
+    /// from_stroke)`, its operation, the `erase` flag to store the stroke with, and whether it is
+    /// [`MaskComponent::from_stroke`]. Paint starts an Add brush. An erase takes from the visible
+    /// selection: it starts a Subtract brush painted with the stroke (an erase stroke in a new,
+    /// empty brush would take nothing).
+    ///
+    /// On an empty mask the brush is the first component. Uninverted, nothing is selected: the brush
+    /// is the user's (a brush mask, as before) and an erase stays an erase stroke in it, taking
+    /// nothing. Inverted, everything is selected: the inversion becomes a boundary at 0
+    /// ([`Mask::append_component`]) and the brush combines with the whole frame like any later
+    /// one, so an erase paints a Subtract brush (the spot is unselected) and paint goes into an Add
+    /// brush (everything stays selected).
+    ///
+    /// On a mask with shapes (or inverted), the user never picked a brush to paint into: the brush is
+    /// the stroke's, so a later stroke of the other intent starts a brush of its own.
+    pub fn new_stroke_brush(&self, erase: bool) -> (MaskOp, bool, bool) {
+        let empty = self.components.is_empty();
+        // with no shapes, inverted means selecting the whole frame ([`Mask::selects`])
+        let inverted = if empty { self.selects() } else { self.invert };
+        let takes = erase && (inverted || !empty);
+        let op = if takes { MaskOp::Subtract } else { MaskOp::Add };
+        // used as is only as the first shape of an uninverted mask: a pending whole-mask inversion
+        // becomes a boundary before the new brush ([`Mask::append_component`]), never over it
+        let grows_visible = (empty && !inverted) || op != MaskOp::Subtract;
+        (op, grows_visible == erase, inverted || !empty)
+    }
+
+    /// The last stroke of the mask's last Brush component, before an inversion or not (where a
+    /// ⇧-click line starts).
+    pub fn last_brush_stroke(&self) -> Option<&BrushStroke> {
+        let strokes = self.components.iter().rev().find_map(|c| match &c.shape {
+            MaskShape::Brush { strokes } => Some(strokes),
+            _ => None,
+        });
+        strokes?.last()
+    }
+
+    /// A duplicate joins the same group, before any inversion following the original.
+    pub fn duplicate_component(&mut self, index: usize) {
+        let Some(copy) = self.components.get(index).cloned() else { return };
+        self.inverted_prefixes = self.inverted_prefixes.iter().map(|&n| if n > index { n.saturating_add(1) } else { n }).collect();
+        self.components.insert(index + 1, copy);
+    }
+
+    /// Removing the only shape between two inversions cancels them. If an
+    /// inversion now ends the expression, put it back on the whole mask. One
+    /// now before the first shape stays there: the mask starts from the whole
+    /// frame, as appending to an inverted mask with no shapes makes it.
+    pub fn remove_component(&mut self, index: usize) {
+        if index >= self.components.len() {
+            return;
+        }
+        self.components.remove(index);
+        for n in std::mem::take(&mut self.inverted_prefixes) {
+            let count = if n > index { n - 1 } else { n };
+            if count == self.components.len() {
+                self.invert = !self.invert;
+            } else if !self.inverted_prefixes.insert(count) {
+                self.inverted_prefixes.remove(&count);
+            }
+        }
+        // with no shape left, a whole frame the expression selected is stored as a boundary at 0
+        // ([`Mask::toggle_invert`]): `invert` alone would select nothing
+        if self.components.is_empty() && self.invert {
+            self.invert = false;
+            self.inverted_prefixes.insert(0);
         }
     }
 }
