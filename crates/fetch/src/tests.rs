@@ -32,8 +32,8 @@ struct Server {
     hits: Arc<AtomicUsize>,
     /// `/stall` requests the server read (a retried `/good` or a connection that sent nothing is no stall).
     stalls: Arc<AtomicUsize>,
-    /// `/stall` connections the client gave up on while the server still held them open.
-    dropped_stalls: Arc<AtomicUsize>,
+    /// `/stall` connections the server had to end itself, after `STALL_HOLD` without the client letting go.
+    held_stalls: Arc<AtomicUsize>,
     /// `/stall` connections that ended, by either side.
     ended_stalls: Arc<AtomicUsize>,
 }
@@ -44,19 +44,19 @@ fn server() -> Server {
     let base = format!("http://{}", l.local_addr().unwrap());
     let hits = Arc::new(AtomicUsize::new(0));
     let stalls = Arc::new(AtomicUsize::new(0));
-    let dropped_stalls = Arc::new(AtomicUsize::new(0));
+    let held_stalls = Arc::new(AtomicUsize::new(0));
     let ended_stalls = Arc::new(AtomicUsize::new(0));
-    let (h, st, d, e) = (hits.clone(), stalls.clone(), dropped_stalls.clone(), ended_stalls.clone());
+    let (h, st, d, e) = (hits.clone(), stalls.clone(), held_stalls.clone(), ended_stalls.clone());
     std::thread::spawn(move || {
         for s in l.incoming().flatten() {
             let (h, st, d, e) = (h.clone(), st.clone(), d.clone(), e.clone());
             std::thread::spawn(move || handle(s, &h, &st, &d, &e));
         }
     });
-    Server { base, hits, stalls, dropped_stalls, ended_stalls }
+    Server { base, hits, stalls, held_stalls, ended_stalls }
 }
 
-fn handle(mut s: TcpStream, hits: &AtomicUsize, stalls: &AtomicUsize, dropped_stalls: &AtomicUsize, ended_stalls: &AtomicUsize) {
+fn handle(mut s: TcpStream, hits: &AtomicUsize, stalls: &AtomicUsize, held_stalls: &AtomicUsize, ended_stalls: &AtomicUsize) {
     let n = hits.fetch_add(1, Ordering::SeqCst);
     let mut r = BufReader::new(s.try_clone().unwrap());
     let mut first = String::new();
@@ -115,10 +115,10 @@ fn handle(mut s: TcpStream, hits: &AtomicUsize, stalls: &AtomicUsize, dropped_st
             let _ = s.write_all(&body[..body.len() / 2]);
             let _ = s.set_read_timeout(Some(STALL_HOLD));
             match std::io::Read::read(&mut s, &mut [0u8; 1]) {
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
-                _ => {
-                    dropped_stalls.fetch_add(1, Ordering::SeqCst);
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                    held_stalls.fetch_add(1, Ordering::SeqCst);
                 }
+                _ => {}
             }
             drop(s);
             ended_stalls.fetch_add(1, Ordering::SeqCst);
@@ -405,13 +405,14 @@ fn a_stalled_server_times_out_and_the_next_mirror_finishes() {
     let (r, _) = run(&[pinned()], &[format!("{}/stall", srv.base), format!("{}/good", srv.base)], &dir, &AtomicBool::new(false));
     r.unwrap();
     assert_eq!(std::fs::read(dir.join("model.bin")).unwrap(), payload());
-    // the client let go of every stalled connection itself: the server never ended one
-    let stalled = srv.stalls.load(Ordering::SeqCst);
+    // the client let go of every stalled connection itself: the server never had to end one. `stalls` is
+    // read afresh on every pass, since a late handler may count its request after the download returned.
     let t = Instant::now();
-    while srv.ended_stalls.load(Ordering::SeqCst) < stalled && t.elapsed() < STALL_HOLD * 2 {
+    while srv.ended_stalls.load(Ordering::SeqCst) < srv.stalls.load(Ordering::SeqCst) && t.elapsed() < STALL_HOLD * 2 {
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(stalled > 0 && srv.dropped_stalls.load(Ordering::SeqCst) == stalled, "{stalled} stalled");
+    let (stalled, held) = (srv.stalls.load(Ordering::SeqCst), srv.held_stalls.load(Ordering::SeqCst));
+    assert!(stalled > 0 && held == 0, "{stalled} stalled, {held} ended by the server");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

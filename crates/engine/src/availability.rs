@@ -566,7 +566,8 @@ mod tests {
             if std::thread::current().id() == caller {
                 c.fetch_add(1, Ordering::SeqCst);
             }
-            let _ = released.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            // ends when the test drops `release` (also while a failed assertion unwinds)
+            let _ = released.lock().unwrap().recv();
             done.fetch_add(1, Ordering::SeqCst);
             p == "here"
         }));
@@ -575,7 +576,7 @@ mod tests {
         a.run_in_background(Arc::new(move || {
             w.fetch_add(1, Ordering::SeqCst);
         }));
-        // (a caller that waited would wait for the probe's 5 s and see it answered)
+        // (a caller that waited for the probe would never return: the probe answers only once released)
         assert_eq!(a.exists("here"), None, "unknown at first");
         assert_eq!(answered.load(Ordering::SeqCst), 0, "the caller never waits for the probe");
         assert_eq!(a.exists("gone"), None);
