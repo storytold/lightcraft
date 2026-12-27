@@ -1101,7 +1101,8 @@ impl SyncCommit {
             SyncStep::Remove(gone) => {
                 let ids: Vec<PhotoId> =
                     gone.iter().filter(|m| still_of(s, PhotoId(m.id), &m.path, &mut report.failed)).map(|m| PhotoId(m.id)).collect();
-                let mut ops: Vec<Op> = ids.iter().map(|id| Op::SetDeleted { id: *id, deleted: true }).collect();
+                let now = (s.clock)();
+                let mut ops: Vec<Op> = ids.iter().map(|id| s.catalog.delete_op(*id, &now)).collect();
                 let n = ops.len();
                 if n > 0 {
                     // Like `photo.delete`, take them out of their stacks.

@@ -1081,13 +1081,18 @@ fn only_an_import_that_makes_a_record_of_a_content_duplicate_reads_its_sidecar()
 #[test]
 fn a_catalog_photo_matching_a_trashed_record_stays_there_and_is_counted() {
     let mut s = crate::Session::new();
-    let trashed = library_photo(&mut s, "/missing/test.ARW", |p| p.deleted = true);
+    let trashed = library_photo(&mut s, "/missing/test.ARW", |p| {
+        p.deleted = true;
+        p.deleted_at = Some("2026-03-01T10:00:00".into());
+    });
     let r = apply(&mut s, sample(), false).unwrap();
     assert_eq!(r["mapping"]["1"], trashed.0, "{r}");
+    assert_eq!(s.catalog.photo(trashed).unwrap().deleted_at.as_deref(), Some("2026-03-01T10:00:00"), "not deleted again");
     assert!(s.catalog.photo(trashed).unwrap().deleted, "the photo stays in Recently Deleted");
     assert_eq!(r["inRecentlyDeleted"], 1, "{r}");
     let copy = s.catalog.photos().find(|p| p.copy_of == Some(trashed)).unwrap();
     assert!(!copy.deleted, "the new virtual copy is imported, not trashed");
+    assert_eq!(copy.deleted_at, None, "nor dated as trashed");
     assert_eq!(r["imported"], 1, "only the copy was added: {r}");
 }
 /// Importing the catalog again after its master and virtual copy were both moved to Recently
@@ -1117,7 +1122,7 @@ fn a_reimport_counts_each_trashed_match_once() {
     let first = import(&mut s);
     let ids: Vec<PhotoId> = ["1", "2"].iter().map(|k| PhotoId(first["mapping"][k].as_u64().unwrap())).collect();
     for id in &ids {
-        s.commit("Delete", Op::SetDeleted { id: *id, deleted: true }).unwrap();
+        s.commit("Delete", Op::SetDeleted { id: *id, deleted: true, deleted_at: None }).unwrap();
     }
     let r = import(&mut s);
     assert_eq!(r["mapping"], first["mapping"], "{r}");

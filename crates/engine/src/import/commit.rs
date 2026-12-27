@@ -797,7 +797,7 @@ fn restore_duplicate(
             }
         }
     }
-    ops.push(Op::SetDeleted { id: photo.id, deleted: false });
+    ops.push(Op::SetDeleted { id: photo.id, deleted: false, deleted_at: None });
     Ok(())
 }
 
@@ -901,7 +901,7 @@ fn restore_regenerated(
         ops.extend(crate::sidecar::sidecar_unread_at(sibling, &ready.stored, &mut folders));
         repair_dng_facts(sibling, &ready.info, input, ops);
     }
-    ops.push(Op::SetDeleted { id, deleted: false });
+    ops.push(Op::SetDeleted { id, deleted: false, deleted_at: None });
     Some(id)
 }
 
@@ -1712,7 +1712,7 @@ mod tests {
         let opts = ImportOptions::default();
         let report = crate::import::import_with(&mut s, std::slice::from_ref(&original), &opts).unwrap();
         let id = PhotoId(report.imported[0]);
-        s.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
+        s.catalog.apply(Op::SetDeleted { id, deleted: true, deleted_at: None }).unwrap();
         let hash = s.catalog.photo(id).unwrap().content_hash.clone().unwrap();
         std::fs::write(&original, b"a different file now occupies this path").unwrap();
 
@@ -1769,7 +1769,7 @@ mod tests {
         photo.deleted = true;
         s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
         let cleanup = RedundantCopy { path: copy.clone(), output: Some(output), hash: Some(hash.clone()), owner: id, owner_hash: Some(hash) };
-        s.commit("Restore", Op::SetDeleted { id, deleted: false }).unwrap();
+        s.commit("Restore", Op::SetDeleted { id, deleted: false, deleted_at: None }).unwrap();
         let job = ImportCleanup { copies: vec![cleanup], ..Default::default() }.job(&mut s).unwrap();
         std::fs::write(path, b"replaced since restore").unwrap();
         let failures = std::thread::spawn(job).join().unwrap();

@@ -234,7 +234,7 @@ fn filter_search_sort() {
     assert_eq!(c.query(&Filter { text: "iso:>800".into(), ..Default::default() }, &Sort::default()), vec![a]);
     assert_eq!(c.query(&Filter { text: "date:2025".into(), ..Default::default() }, &Sort::default()), vec![d]);
     assert_eq!(c.query(&Filter { date: Some("2026-04".into()), ..Default::default() }, &Sort::default()), vec![b]);
-    c.apply(Op::SetDeleted { id: d, deleted: true }).unwrap();
+    c.apply(Op::SetDeleted { id: d, deleted: true, deleted_at: None }).unwrap();
     assert_eq!(c.query(&Filter::default(), &Sort::default()).len(), 2);
     assert_eq!(c.query(&Filter { deleted: true, ..Default::default() }, &Sort::default()), vec![d]);
     let g = c.date_groups();
@@ -518,9 +518,9 @@ fn smart_albums_update_live() {
     // via the album filter (what the grid uses)
     assert_eq!(c.query(&Filter { album: Some(id), ..Default::default() }, &Sort::default()), vec![a]);
     // deleted photos drop out
-    c.apply(Op::SetDeleted { id: a, deleted: true }).unwrap();
+    c.apply(Op::SetDeleted { id: a, deleted: true, deleted_at: None }).unwrap();
     assert!(c.album_photos(id).is_empty());
-    c.apply(Op::SetDeleted { id: a, deleted: false }).unwrap();
+    c.apply(Op::SetDeleted { id: a, deleted: false, deleted_at: None }).unwrap();
     // change the rules; inverse restores
     let inv = c.apply(Op::SetAlbumRules { id, rules: Box::new(Filter { rating: 4, rating_op: RatingOp::Exactly, ..Default::default() }) }).unwrap();
     assert_eq!(c.album_photos(id), vec![a, b, z]);
@@ -735,7 +735,7 @@ fn people_from_named_face_regions() {
     file("/shoot/g.jpg", "Ann");
     let browsed = file("/shoot/h.jpg", "Bea");
     c.apply(Op::SetLocal { id: browsed, local: true }).unwrap();
-    c.apply(Op::SetDeleted { id: e, deleted: true }).unwrap();
+    c.apply(Op::SetDeleted { id: e, deleted: true, deleted_at: None }).unwrap();
     let names = |f: Filter| c.people_in(&f).into_iter().map(|p| p.name).collect::<Vec<_>>();
     assert_eq!(names(Filter { folder: Some("/shoot".into()), ..Default::default() }), vec!["Ann".to_string()], "a browsed file");
     assert!(names(Filter { deleted: true, ..Default::default() }).is_empty(), "a deleted photo");
@@ -2007,4 +2007,95 @@ fn photos_after_walks_the_library_in_id_order_from_where_it_stopped() {
     assert_eq!(of(Some(ids[1])), ids[2..].to_vec(), "after the photo, not from it");
     assert_eq!(of(Some(ids[4])), vec![]);
     assert_eq!(of(Some(PhotoId(99))), vec![]);
+}
+
+/// Each deletion keeps its own date: undo and redo bring back the one that was there, and only a new deletion
+/// after a restore gets a new one.
+#[test]
+fn a_deletion_date_follows_its_deletion_through_undo_redo_and_restore() {
+    let mut c = Catalog::new();
+    let id = photo(&mut c, "a.jpg", "2026-01-01T00:00:00");
+    let date = |c: &Catalog| c.photo(id).unwrap().deleted_at.clone();
+    let delete = c.delete_op(id, "2026-03-01T10:00:00");
+    let undelete = c.apply(delete).unwrap();
+    let first = date(&c);
+    assert!(first.is_some());
+    // deleting what is already there is no new deletion
+    let again = c.delete_op(id, "2026-03-02T10:00:00");
+    c.apply(again).unwrap();
+    assert_eq!(date(&c), first);
+
+    let redo = c.apply(undelete).unwrap();
+    assert_eq!(date(&c), None, "undone: not in Recently Deleted, so no date");
+    c.apply(redo).unwrap();
+    assert_eq!(date(&c), first, "redone: the same deletion");
+
+    let restored = c.apply(Op::SetDeleted { id, deleted: false, deleted_at: None }).unwrap();
+    assert_eq!(date(&c), None);
+    c.apply(restored).unwrap();
+    assert_eq!(date(&c), first, "undoing a restore brings its date back");
+
+    c.apply(Op::SetDeleted { id, deleted: false, deleted_at: None }).unwrap();
+    let later = c.delete_op(id, "2026-03-03T10:00:00");
+    c.apply(later).unwrap();
+    assert!(date(&c) > first);
+}
+
+/// An older build deletes a photo again with no date; replaying that leaves the date already recorded.
+#[test]
+fn an_undated_deletion_of_a_deleted_photo_keeps_its_date() {
+    let mut c = Catalog::new();
+    let id = photo(&mut c, "a.jpg", "2026-01-01T00:00:00");
+    let delete = c.delete_op(id, "2026-03-01T10:00:00");
+    c.apply(delete).unwrap();
+    let first = c.photo(id).unwrap().deleted_at.clone();
+    assert!(first.is_some());
+    let undo = c.apply(Op::SetDeleted { id, deleted: true, deleted_at: None }).unwrap();
+    assert_eq!(c.photo(id).unwrap().deleted_at, first);
+    // its inverse puts the same date back
+    c.apply(undo).unwrap();
+    assert!(c.photo(id).unwrap().deleted);
+    assert_eq!(c.photo(id).unwrap().deleted_at, first);
+    // a photo that was not deleted still takes the op's date, or none
+    c.apply(Op::SetDeleted { id, deleted: false, deleted_at: None }).unwrap();
+    c.apply(Op::SetDeleted { id, deleted: true, deleted_at: None }).unwrap();
+    assert_eq!(c.photo(id).unwrap().deleted_at, None);
+}
+
+/// A dated deletion of a photo that is deleted with no date is undone to that state, and redone to the date.
+#[test]
+fn dating_an_undated_deleted_photo_is_undone_to_no_date() {
+    let mut c = Catalog::new();
+    let id = photo(&mut c, "a.jpg", "2026-01-01T00:00:00");
+    c.apply(Op::SetDeleted { id, deleted: true, deleted_at: None }).unwrap();
+    let state = |c: &Catalog| (c.photo(id).unwrap().deleted, c.photo(id).unwrap().deleted_at.clone());
+    let dated = Some("2026-03-01T10:00:00".to_string());
+    let undo = c.apply(Op::SetDeleted { id, deleted: true, deleted_at: dated.clone() }).unwrap();
+    assert_eq!(state(&c), (true, dated.clone()));
+    let redo = c.apply(undo).unwrap();
+    assert_eq!(state(&c), (true, None));
+    let undo = c.apply(redo).unwrap();
+    assert_eq!(state(&c), (true, dated));
+    c.apply(undo).unwrap();
+    assert_eq!(state(&c), (true, None));
+}
+
+#[test]
+fn delete_date_order_puts_the_latest_deletion_first_and_undated_ones_last() {
+    let mut c = Catalog::new();
+    // captured (and named) in the reverse of the order they are deleted in
+    let undated = photo(&mut c, "a.jpg", "2026-01-04T00:00:00");
+    let older = photo(&mut c, "b.jpg", "2026-01-03T00:00:00");
+    let newer = photo(&mut c, "c.jpg", "2026-01-02T00:00:00");
+    let undated_too = photo(&mut c, "d.jpg", "2026-01-01T00:00:00");
+    for id in [undated, undated_too] {
+        c.apply(Op::SetDeleted { id, deleted: true, deleted_at: None }).unwrap();
+    }
+    for (id, at) in [(older, "2026-03-01T10:00:00"), (newer, "2026-03-02T10:00:00")] {
+        let op = c.delete_op(id, at);
+        c.apply(op).unwrap();
+    }
+    let order = c.query(&Filter { deleted: true, ..Default::default() }, &Sort { key: SortKey::DeleteDate, ascending: false, ..Default::default() });
+    // the undated ones among themselves go by capture date
+    assert_eq!(order, vec![newer, older, undated, undated_too]);
 }

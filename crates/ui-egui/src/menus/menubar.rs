@@ -929,23 +929,27 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
             .collect(),
         "Sort" => {
             use lightcraft_catalog::SortKey::*;
-            let cur = app.session.sort;
+            let cur = app.session.view_sort();
             // Custom Order outside a regular album sorts by capture date (`SortKey::Custom`): that row shows as on
             let in_album = crate::panels::grid::custom_order_album(app).is_some();
-            let shown_key = app.session.view_sort().key;
-            let mut v: Vec<MenuNode> = [
-                ("Capture Date", CaptureDate, "captureDate"),
-                ("Import Date", ImportDate, "importDate"),
-                ("Modified Date", EditDate, "editDate"),
-                ("File Name", FileName, "fileName"),
-                ("Rating", Rating, "rating"),
-                ("Flag", Flag, "flag"),
-                ("File Size", FileSize, "fileSize"),
-                ("Random", Random, "random"),
-            ]
-            .into_iter()
-            .map(|(label, key, k)| item("library.sort", json!({"key": k}), label, None, true, Some(shown_key == key)))
-            .collect();
+            let shown_key = cur.key;
+            // only Recently Deleted has deletion dates to sort by
+            let by_deletion =
+                (app.session.source == lightcraft_engine::LibrarySource::RecentlyDeleted).then_some(("Date Deleted", DeleteDate, "deleteDate"));
+            let mut v: Vec<MenuNode> = by_deletion
+                .into_iter()
+                .chain([
+                    ("Capture Date", CaptureDate, "captureDate"),
+                    ("Import Date", ImportDate, "importDate"),
+                    ("Modified Date", EditDate, "editDate"),
+                    ("File Name", FileName, "fileName"),
+                    ("Rating", Rating, "rating"),
+                    ("Flag", Flag, "flag"),
+                    ("File Size", FileSize, "fileSize"),
+                    ("Random", Random, "random"),
+                ])
+                .map(|(label, key, k)| item("library.sort", json!({"key": k}), label, None, true, Some(shown_key == key)))
+                .collect();
             v.push(item("library.sort", json!({"key": "custom"}), "Custom Order", None, in_album, Some(shown_key == Custom)));
             // the drag's keyboard alternative: the selection one place earlier or later in the album's order
             // as the commands' own check (`in_custom_album`): an album shown and photos selected

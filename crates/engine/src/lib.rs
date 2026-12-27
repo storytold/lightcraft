@@ -711,6 +711,9 @@ pub struct Session {
     /// The filter `library.toggleFilters` put aside (Library > Enable Filters off); not persisted.
     pub(crate) shelved_filter: Option<Filter>,
     pub sort: Sort,
+    /// Recently Deleted's own sort, so that looking there leaves the library's order as it was (its
+    /// date grouping is not used). See [`Session::chosen_sort`].
+    pub deleted_sort: Sort,
     pub selection: Selection,
     /// The grid order for the current source/filter/sort (cached by catalog revision, and kept through an edit
     /// that changed nothing the view reads: see [`Session::visible`]).
@@ -1096,6 +1099,7 @@ impl Session {
             filter: Filter::default(),
             shelved_filter: None,
             sort: Sort::default(),
+            deleted_sort: view::recently_deleted_sort(),
             selection: Selection::default(),
             visible: Vec::new().into(),
             visible_key: None,
@@ -3333,14 +3337,35 @@ impl Session {
         }
     }
 
-    /// The sort the library is shown in: [`Session::sort`], except that a Custom Order left over from an
+    /// The sort chosen for the source shown, which `library.sort` changes: [`Session::deleted_sort`]
+    /// in Recently Deleted, else [`Session::sort`].
+    pub fn chosen_sort(&self) -> lightcraft_catalog::Sort {
+        match self.source {
+            LibrarySource::RecentlyDeleted => lightcraft_catalog::Sort { group: self.sort.group, ..self.deleted_sort },
+            _ => self.sort,
+        }
+    }
+
+    /// Change [`Session::chosen_sort`]. The date grouping is one choice for every source.
+    pub(crate) fn choose_sort(&mut self, sort: lightcraft_catalog::Sort) {
+        match self.source {
+            LibrarySource::RecentlyDeleted => {
+                self.deleted_sort = sort;
+                self.sort.group = sort.group;
+            }
+            _ => self.sort = sort,
+        }
+    }
+
+    /// The sort the library is shown in: [`Session::chosen_sort`], except that a Custom Order left over from an
     /// album is capture date in a view it doesn't sort (the grid, its date headers and the Sort menus all
     /// go by this, so they agree).
     pub fn view_sort(&self) -> lightcraft_catalog::Sort {
-        if self.sort.key == lightcraft_catalog::SortKey::Custom && self.custom_order_album().is_none() {
-            lightcraft_catalog::Sort { key: lightcraft_catalog::SortKey::CaptureDate, ..self.sort }
+        let sort = self.chosen_sort();
+        if sort.key == lightcraft_catalog::SortKey::Custom && self.custom_order_album().is_none() {
+            lightcraft_catalog::Sort { key: lightcraft_catalog::SortKey::CaptureDate, ..sort }
         } else {
-            self.sort
+            sort
         }
     }
 
@@ -3424,7 +3449,7 @@ impl Session {
         let clock_changed = self.visible_clock_minute.as_deref().is_some_and(|cached| current_minute != Some(cached));
         if clock_changed || !self.keep_visible(availability) {
             let key = ViewKey::of(self, true, availability);
-            let shown = format!("{:?}|{:?}|{:?}|{:?}|{:?}", self.source, self.filter, self.sort, self.browse, self.library_folder);
+            let shown = format!("{:?}|{:?}|{:?}|{:?}|{:?}", self.source, self.filter, self.chosen_sort(), self.browse, self.library_folder);
             // What a held view is told apart by: what is shown and how, and for a smart album its rules (rules that were
             // changed ask something else). Not the checks of Missing Photos below: they fill the view in, they are
             // no other view.
@@ -3842,7 +3867,7 @@ impl ViewKey {
         ViewKey {
             revision: s.catalog.revision,
             source: s.source,
-            view: filtered.then(|| (s.filter.clone(), s.sort)),
+            view: filtered.then(|| (s.filter.clone(), s.chosen_sort())),
             browse: s.browse.clone(),
             library_folder: s.library_folder.clone(),
             availability,
@@ -3852,7 +3877,7 @@ impl ViewKey {
     /// Whether this is the key of the view `s` shows now, at whatever revision.
     fn is(&self, s: &Session, filtered: bool, availability: Option<u64>) -> bool {
         let view = match &self.view {
-            Some((f, sort)) => filtered && *f == s.filter && *sort == s.sort,
+            Some((f, sort)) => filtered && *f == s.filter && *sort == s.chosen_sort(),
             None => !filtered,
         };
         self.source == s.source && view && self.browse == s.browse && self.library_folder == s.library_folder && self.availability == availability
