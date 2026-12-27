@@ -390,6 +390,58 @@ fn range_parent_numeric_scrub_live_escape_and_release_preserve_gesture_history()
     assert_eq!(f.app.session.undo.len(), undo + 1);
     f.undo(&before, &other, undo);
 }
+/// A client's `develop.beginInteraction` in the middle of a mask range drag (a slider, or a luminance range
+/// handle) replaces the drag's interaction: however the drag ends, the client's edit stays as it is and open
+/// (#7091). A drag that had already moved is retired by the revision the replacement committed; one that had
+/// not still hears its own slider's events.
+#[test]
+fn range_parent_drag_leaves_the_interaction_another_client_began() {
+    let cases = [
+        (color(), control("slider", 0, "refine"), ["release", "escape", "disable"].as_slice()),
+        (lum(), "lumRange:0".to_string(), ["release"].as_slice()),
+    ];
+    for (shape, key, endings) in cases {
+        for moved in [false, true] {
+            for ending in endings {
+                let case = format!("{key} moved={moved} {ending}");
+                let mut f = Fixture::new(std::slice::from_ref(&shape));
+                let rect = f.rect(&key);
+                let at = |x: f32| egui::pos2(egui::lerp(rect.x_range(), x), rect.center().y);
+                f.frame(vec![Event::PointerMoved(at(0.37))]);
+                f.pointer(at(0.37), true);
+                // a drag begins with the first movement; straight down leaves a slider's value alone
+                f.frame(vec![Event::PointerMoved(at(0.37) + egui::vec2(0.0, 20.0))]);
+                if moved {
+                    f.frame(vec![Event::PointerMoved(at(0.5))]);
+                }
+                assert!(f.app.session.interaction.is_some(), "{case}: the drag owns an interaction");
+                f.app.run("develop.beginInteraction", json!({"label":"Client edit"})).unwrap();
+                f.app.run("develop.set", json!({"control":"light.contrast","value":25.0})).unwrap();
+                let client = f.app.session.interaction_serial();
+                let settings = f.settings();
+                let undo = f.app.session.undo.len();
+                f.frame(vec![Event::PointerMoved(at(0.7))]);
+                f.frame(vec![Event::PointerMoved(at(0.8))]);
+                assert_eq!(f.settings(), settings, "{case}: a later update cannot edit the client's interaction");
+                match *ending {
+                    "escape" => f.key(Key::Escape),
+                    "disable" => {
+                        f.probe = Probe::Disabled;
+                        f.frame(vec![]);
+                        f.probe = Probe::Real;
+                    }
+                    _ => {}
+                }
+                f.release(at(0.8));
+                assert_eq!(f.settings(), settings, "{case}: the client's settings stand");
+                assert_eq!(f.app.session.interaction_serial(), client, "{case}: the client's interaction stays open");
+                assert_eq!(f.app.session.undo.len(), undo, "{case}: and nothing was committed");
+                assert!(f.app.ui.dragging_control.is_none() && f.app.ui.dragging_interaction.is_none(), "{case}: the slider lets go");
+            }
+        }
+    }
+}
+
 #[test]
 fn range_parent_stale_drafts_cannot_retarget_mask_photo_or_shifted_component() {
     let mut f = Fixture::new(&[color(), color()]);

@@ -633,6 +633,53 @@ fn local_parent_held_escape_restores_complete_photos_and_release_cannot_replay()
     assert_eq!(f.domain(), cancelled, "physical release after Cancel is not a new edit");
 }
 
+/// A client's `develop.beginInteraction` in the middle of a mask slider drag replaces the drag's interaction:
+/// however the drag ends, the client's edit stays as it is and open (#7091). A drag that had already moved is
+/// retired by the revision the replacement committed; one that had not still hears its own slider's events.
+#[test]
+fn local_parent_drag_leaves_the_interaction_another_client_began() {
+    for moved in [false, true] {
+        for ending in ["release", "escape", "disable"] {
+            let case = format!("moved={moved} {ending}");
+            let mut f = Fixture::new();
+            let rect = f.rect("slider", "exposure");
+            let start = egui::pos2(egui::lerp(rect.x_range(), 0.50125), rect.center().y);
+            f.frame(vec![Event::PointerMoved(start)]);
+            f.pointer(start, true);
+            // a drag begins with the first movement; straight down leaves the value alone
+            f.frame(vec![Event::PointerMoved(start + egui::vec2(0.0, 20.0))]);
+            if moved {
+                f.frame(vec![Event::PointerMoved(start + egui::vec2(rect.width() * 0.05, 0.0))]);
+            }
+            assert!(f.app.session.interaction.is_some(), "{case}: the drag owns an interaction");
+            f.app.run("develop.beginInteraction", json!({"label":"Client edit"})).unwrap();
+            f.app.run("develop.set", json!({"control":"light.contrast","value":25.0})).unwrap();
+            let client = f.app.session.interaction_serial();
+            let settings = f.settings();
+            let undo = f.undo();
+            let end = start + egui::vec2(rect.width() * 0.1, 0.0);
+            f.frame(vec![Event::PointerMoved(end)]);
+            f.frame(vec![Event::PointerMoved(end + egui::vec2(rect.width() * 0.05, 0.0))]);
+            assert_eq!(f.settings(), settings, "{case}: a later update cannot edit the client's interaction");
+            match ending {
+                "escape" => f.key(Key::Escape, Modifiers::NONE),
+                "disable" => {
+                    f.probe = Probe::Disabled;
+                    f.frame(vec![]);
+                    f.probe = Probe::Real;
+                }
+                _ => {}
+            }
+            f.pointer(end, false);
+            f.frame(vec![]);
+            assert_eq!(f.settings(), settings, "{case}: the client's settings stand");
+            assert_eq!(f.app.session.interaction_serial(), client, "{case}: the client's interaction stays open");
+            assert_eq!(f.undo(), undo, "{case}: and nothing was committed");
+            assert!(f.app.ui.dragging_control.is_none() && f.app.ui.dragging_interaction.is_none(), "{case}: the slider lets go");
+        }
+    }
+}
+
 #[test]
 fn local_parent_pointer_modifier_parity_matches_native_held_landed_and_exact_undo_redo() {
     for (name, mods) in [("plain", Modifiers::NONE), ("shift", Modifiers::SHIFT), ("alt", Modifiers::ALT)] {
