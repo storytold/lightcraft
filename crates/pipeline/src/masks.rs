@@ -1010,10 +1010,12 @@ pub fn soft_dab_rim(s: &lightcraft_develop::DevelopSettings) -> bool {
 #[inline]
 pub fn rim_reach(dd: f64, r: f64, hard: f64) -> f32 {
     let half = (r - hard).max(0.0) / 2.0;
-    if half <= 0.0 {
+    // a feather too small for f32 to tell its edges apart is a hard brush, not a 0/0 step
+    let (e0, e1) = ((r - half) as f32, (r + half) as f32);
+    if half <= 0.0 || e1 <= e0 {
         return if dd <= r { 1.0 } else { 0.0 };
     }
-    1.0 - smooth((r - half) as f32, (r + half) as f32, dd as f32)
+    1.0 - smooth(e0, e1, dd as f32)
 }
 
 /// How far from its centre a dab adds to the build-up under [`soft_dab_rim`] ([`rim_reach`]): past its rim by half

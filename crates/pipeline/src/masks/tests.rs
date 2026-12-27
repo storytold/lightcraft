@@ -1156,3 +1156,13 @@ fn the_soft_dab_rim_leaves_full_flow_and_hard_brushes_alone() {
         assert_eq!(new.data, old.data, "Flow {flow}, Feather {feather}");
     }
 }
+
+/// A feather too small for f32 to tell the fade's two edges apart (a pressed Feather 0 dab whose core comes out a
+/// hair under its radius) adds its whole flow up to the rim, as a hard brush does, not 0/0 at the rim.
+#[test]
+fn a_feather_below_f32_resolution_reaches_the_rim_like_a_hard_brush() {
+    let (r, hard) = (100.0, 100.0 - 1e-9);
+    for dd in [0.0, 99.0, r] {
+        assert_eq!(rim_reach(dd, r, hard), rim_reach(dd, r, r), "{dd} px from the centre");
+    }
+}

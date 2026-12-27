@@ -151,7 +151,8 @@ fn shape_impl(g: vec3<u32>, varying_pressure: bool) {
                     // the edge keeps the highest falloff; a dab with no Flow changes neither
                     // (under V39, masks::feather_dab_reaching: the dab adds rim_reach of its flow)
                     var reach = 1.0;
-                    if (soft_rim && half > 0.0) {
+                    // (a feather too small for f32 to tell r - half from r + half is a hard brush)
+                    if (soft_rim && r + half > r - half) {
                         reach = 1.0 - sstep(r - half, r + half, dd);
                     }
                     if (flow > 0.0 && reach > 0.0) {
