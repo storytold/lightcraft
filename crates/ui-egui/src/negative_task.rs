@@ -58,9 +58,7 @@ fn start(app: &mut LightcraftApp, id: &'static str, p: &Value, roll: bool) -> Op
         let frames = plan.frames();
         let work = move |task: lightcraft_engine::activity::TaskHandle| plan.run(&flag, &|done, total| task.progress(done, total));
         let done = move |app: &mut LightcraftApp, ctx: &egui::Context, run: Option<lightcraft_engine::cmd::negative::RollRun>| match run {
-            Some(run) if !is_set(&stopped) => {
-                finish(app, ctx, id, &params, |s| run.apply(s));
-            }
+            Some(run) if !is_set(&stopped) => finish(app, ctx, id, &params, None, |s| run.apply(s)),
             _ => app.toast(ctx, crate::i18n::tr("Measuring the roll stopped, nothing was changed")),
         };
         return Some(
@@ -78,9 +76,7 @@ fn start(app: &mut LightcraftApp, id: &'static str, p: &Value, roll: bool) -> Op
     let (photos, frames) = (plan.photos(), plan.reads());
     let work = move |task: lightcraft_engine::activity::TaskHandle| plan.run(&flag, &|done, total| task.progress(done, total));
     let done = move |app: &mut LightcraftApp, ctx: &egui::Context, run: Option<lightcraft_engine::cmd::negative::ConvertRun>| match run {
-        Some(run) if !is_set(&stopped) => {
-            finish(app, ctx, id, &params, |s| run.apply(s));
-        }
+        Some(run) if !is_set(&stopped) => finish(app, ctx, id, &params, None, |s| run.apply(s)),
         _ => app.toast(ctx, crate::i18n::tr("Converting negatives stopped, nothing was changed")),
     };
     Some(
@@ -92,8 +88,9 @@ fn start(app: &mut LightcraftApp, id: &'static str, p: &Value, roll: bool) -> Op
 /// A paste or sync from the app that measures scans: they are read in the background → `{pending: true, frames}`.
 /// `None` hands the command to the engine, which answers it in place: with `wait: true`, when it measures nothing, or
 /// when it is refused (the engine says why, with the kind of error). A second paste or sync while one measures is
-/// refused: it would change what the first one is about to write. The call is journaled when it starts, in its place
-/// among the calls around it (they may change the selection it pastes onto), and taken out again when it writes nothing.
+/// refused: it would change what the first one is about to write. The paste is journaled when it is written, where its
+/// undo step is, as a call that names its photos and its source ([`lightcraft_engine::cmd::paste::PasteRun::call`]):
+/// a paste that writes nothing is not journaled.
 fn paste(app: &mut LightcraftApp, id: &'static str, p: &Value) -> Option<Result<Value, String>> {
     if app.tasks.is_running(PASTE_LABEL) {
         let why = crate::i18n::tr("A paste is still measuring its frames: wait for it, or stop it in the activity list").to_string();
@@ -123,8 +120,9 @@ fn paste(app: &mut LightcraftApp, id: &'static str, p: &Value) -> Option<Result<
     Some(measure_paste(app, id, p, cancel, work).map(|()| json!({"pending": true, "frames": frames})))
 }
 
-/// Start the worker of a paste that measures (`work`, which stops at `cancel`) and journal the call `id` with `p`. The
-/// entry is taken out again when the paste writes nothing: it was stopped, refused, or its worker died.
+/// Start the worker of a paste that measures (`work`, which stops at `cancel`), asked as the call `id` with `p`. It is
+/// journaled when it is written, as [`lightcraft_engine::cmd::paste::PasteRun::call`]; one that was stopped, refused or
+/// whose worker died is not.
 pub(crate) fn measure_paste(
     app: &mut LightcraftApp,
     id: &'static str,
@@ -137,24 +135,13 @@ pub(crate) fn measure_paste(
     let work = move |task| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(task))).ok();
     let done = move |app: &mut LightcraftApp, ctx: &egui::Context, run: Option<Option<lightcraft_engine::cmd::paste::PasteRun>>| match run {
         Some(Some(run)) if !is_set(&stopped) => {
-            // (a paste written but not saved yet stays applied, and the next save retries it: it keeps its entry)
-            if !finish(app, ctx, id, &params, |s| run.apply(s)) {
-                app.session.forget_call(id, &params);
-            }
+            let call = run.call();
+            finish(app, ctx, id, &params, Some(&call), |s| run.apply(s));
         }
-        None => {
-            app.session.forget_call(id, &params);
-            app.toast_error(ctx, crate::i18n::tr("Measuring the pasted negatives failed, nothing was changed").to_string());
-        }
-        Some(_) => {
-            app.session.forget_call(id, &params);
-            app.toast(ctx, crate::i18n::tr("Measuring the pasted negatives stopped, nothing was changed"));
-        }
+        None => app.toast_error(ctx, crate::i18n::tr("Measuring the pasted negatives failed, nothing was changed").to_string()),
+        Some(_) => app.toast(ctx, crate::i18n::tr("Measuring the pasted negatives stopped, nothing was changed")),
     };
-    crate::tasks::spawn_tracked(app, PASTE_LABEL, PASTE_KIND, cancel, work, done)?;
-    // (the call the engine would have recorded, had it run in place)
-    app.session.record_call(id, p.clone());
-    Ok(())
+    crate::tasks::spawn_tracked(app, PASTE_LABEL, PASTE_KIND, cancel, work, done)
 }
 
 /// `p` without the `interaction` serial it names, as [`lightcraft_engine::Session::execute`] runs and journals a call.
@@ -171,25 +158,23 @@ fn is_set(flag: &AtomicBool) -> bool {
     flag.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Writes a finished job through the session's command wrapper (one undo step, saved, sidecars written) and tells the
-/// user what came of it, as the command does when it runs in place. Whether the change was applied: it was too when
-/// only saving it failed.
+/// Writes a finished job through the session's command wrapper (one undo step, saved, sidecars written), journaled as
+/// `journal` when it writes, and tells the user what came of it, as the command does when it runs in place.
 fn finish(
     app: &mut LightcraftApp,
     ctx: &egui::Context,
     id: &str,
     params: &Value,
+    journal: Option<&Value>,
     apply: impl FnOnce(&mut lightcraft_engine::Session) -> lightcraft_engine::Result<Value>,
-) -> bool {
-    let r = app.session.execute_fn(id, apply).map_err(CommandError::from);
+) {
+    let r = match journal {
+        Some(call) => app.session.execute_call(id, call, apply),
+        None => app.session.execute_fn(id, apply),
+    };
+    let r = r.map_err(CommandError::from);
     app.after_command(id, params, &r);
-    match r {
-        Ok(_) => true,
-        Err(e) => {
-            // (a change that could not be saved yet stays applied in memory, and the next save retries it)
-            let applied = e.kind == crate::ErrorKind::NotSaved;
-            app.toast_error(ctx, e.message);
-            applied
-        }
+    if let Err(e) = r {
+        app.toast_error(ctx, e.message);
     }
 }

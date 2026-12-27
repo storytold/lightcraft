@@ -1467,21 +1467,20 @@ impl Session {
         self.run_command(id, None, f)
     }
 
+    /// [`Self::execute_fn`] for a command a frontend carried out in steps and writes now: journaled as the call `id` with
+    /// `params` when it writes (also when only saving it failed), so the journal lists it where its undo step is, as
+    /// [`Session::execute`] lists a command run in place. `params` must make the same change when replayed at that
+    /// place ([`crate::cmd::paste::PasteRun::call`]).
+    pub fn execute_call(&mut self, id: &str, params: &Value, f: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
+        self.run_command(id, Some(params), f)
+    }
+
     /// Put a call into the command journal (`journal.list`). [`Session::execute`] does; a frontend that carried a
     /// command out itself, in steps, does it when the command is done.
     pub fn record_call(&mut self, id: &str, params: Value) {
         self.journal.push((id.to_string(), params));
         if self.journal.len() > 10_000 {
             self.journal.drain(..1000);
-        }
-    }
-
-    /// Take back the last call [`Session::record_call`] put into the journal as `id` with `params`, for a frontend that
-    /// recorded a command when it started it (so that it keeps its place among the calls around it) and then wrote
-    /// nothing: it was stopped or refused. A call that is not there any more is left alone.
-    pub fn forget_call(&mut self, id: &str, params: &Value) {
-        if let Some(at) = self.journal.iter().rposition(|(c, p)| c == id && p == params) {
-            self.journal.remove(at);
         }
     }
 

@@ -1799,15 +1799,19 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"groups": s.copy_groups}))
             }
         ),
-        cmd!(
-            "develop.pastePrevious",
-            "Paste Settings from Previous",
-            ["Edit"],
-            Some("Cmd+Alt+V"),
-            "{ids?, groups?: [settingsGroup] (default: the copy groups)} → {changed, from, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (as develop.paste) — from the photo that was active before this one; copied AI masks are recomputed on each destination (SAM 3 required)",
-            has_active,
-            |s, p| super::paste::PastePlan::new(s, "develop.pastePrevious", p)?.run_here(s)
-        ),
+        // (with `ids` it needs no active photo: a journaled background paste names its photos and its source)
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "develop.pastePrevious",
+                "Paste Settings from Previous",
+                ["Edit"],
+                Some("Cmd+Alt+V"),
+                "{ids?, from?: photo id (default: the photo that was active before this one), groups?: [settingsGroup] (default: the copy groups)} → {changed, from, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (as develop.paste) — from the photo that was active before this one; copied AI masks are recomputed on each destination (SAM 3 required)",
+                has_active,
+                |s, p| super::paste::PastePlan::new(s, "develop.pastePrevious", p)?.run_here(s)
+            )
+        },
         cmd!(
             "develop.paste",
             "Paste Edit Settings",
@@ -1817,15 +1821,18 @@ pub fn specs() -> Vec<CommandSpec> {
             has_clipboard,
             |s, p| super::paste::PastePlan::new(s, "develop.paste", p)?.run_here(s)
         ),
-        cmd!(
-            "develop.sync",
-            "Sync Settings",
-            [],
-            None,
-            "{groups?} — copy the active photo's settings to all selected photos → {changed, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (as develop.paste)",
-            has_selection,
-            |s, p| super::paste::PastePlan::new(s, "develop.sync", p)?.run_here(s)
-        ),
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "develop.sync",
+                "Sync Settings",
+                [],
+                None,
+                "{groups?, ids?: the photos to copy to (default: the selected ones), from?: photo id (default: the active one)} — copy the active photo's settings to all selected photos → {changed, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (as develop.paste)",
+                has_selection,
+                |s, p| super::paste::PastePlan::new(s, "develop.sync", p)?.run_here(s)
+            )
+        },
         cmd!(
             "develop.quickAdjust",
             "Quick Develop",

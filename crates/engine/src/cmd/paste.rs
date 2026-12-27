@@ -5,6 +5,12 @@
 //! with progress) and [`PasteRun::apply`] (the session: refuses when the targets, the library or the history moved
 //! meanwhile, else writes one undo step). The commands do the three at once. No photo is ever written converted without
 //! the measurement it was waiting for: a paste that stops or is refused writes nothing.
+//!
+//! A paste written later than it was asked for is journaled when it is written, in the order of the undo steps, as the
+//! call [`PasteRun::call`]: the asked call with its photos (`ids`) and the photo its settings come from (`from`) named,
+//! so that a replay pastes onto the same photos from the same one. The write is refused unless that call, planned
+//! against the session at the write, plans the same paste ([`What`]): a replay of the journal then writes what the
+//! paste wrote.
 
 use lightcraft_catalog::PhotoId;
 use lightcraft_develop::{DevelopSettings, SettingsGroup};
@@ -26,6 +32,9 @@ pub struct PastePlan {
     items: PasteItems,
     measure: MeasurePlan,
     unchanged: Unchanged,
+    /// What the plan was made from, and the call that makes it again ([`PasteRun::call`]); `None` for a plan made
+    /// without a call.
+    call: Option<(What, Value)>,
 }
 
 /// What [`PastePlan::run`] found.
@@ -35,6 +44,7 @@ pub struct PasteRun {
 }
 
 /// What a paste or sync puts on which photos, read from the session and the call: cheap, nothing is built yet.
+#[derive(Clone)]
 struct What {
     command: &'static str,
     ids: Vec<PhotoId>,
@@ -44,7 +54,7 @@ struct What {
     label: &'static str,
     /// Copied AI selections are recomputed on each photo (a paste; a sync copies them as they are).
     ai: bool,
-    /// The photo Paste from Previous takes the settings from.
+    /// The photo the settings come from: Paste from Previous's previous photo, Sync's active one.
     from: Option<PhotoId>,
     /// The photo the settings come from, for its Upright correction ([`crate::upright_transfer::settle`]).
     upright: Option<crate::upright_transfer::UprightSource>,
@@ -72,10 +82,13 @@ impl What {
                 Ok(what(s.targets(p)?, None, clip, "Paste Settings", true, None, upright))
             }
             "develop.pastePrevious" => {
-                let prev = s
-                    .previous_active
-                    .filter(|id| s.catalog.photo(*id).is_some_and(|ph| !ph.deleted))
-                    .ok_or_else(|| bad(command, "no previous photo"))?;
+                let prev = match from_param(s, p, command)? {
+                    Some(id) => id,
+                    None => s
+                        .previous_active
+                        .filter(|id| s.catalog.photo(*id).is_some_and(|ph| !ph.deleted))
+                        .ok_or_else(|| bad(command, "no previous photo"))?,
+                };
                 let groups = groups_param(p, command)?.unwrap_or_else(|| s.copy_groups.clone());
                 let prev_settings = s.develop_of(prev).unwrap_or_default();
                 let partial = lightcraft_develop::extract_groups(&prev_settings, &groups);
@@ -84,15 +97,64 @@ impl What {
                 Ok(what(ids, Some(prev_settings.profile.id.clone()), partial, "Paste from Previous", true, Some(prev), upright))
             }
             "develop.sync" => {
-                let id = active(s, command)?;
+                let id = match from_param(s, p, command)? {
+                    Some(id) => id,
+                    None => active(s, command)?,
+                };
                 let groups = groups_param(p, command)?.unwrap_or_else(SettingsGroup::default_copy);
                 let d = s.develop_of(id).unwrap_or_default();
                 let partial = lightcraft_develop::extract_groups(&d, &groups);
-                let ids: Vec<PhotoId> = s.selection.ids.iter().copied().filter(|x| *x != id).collect();
+                let ids = if super::names_photo_ids(p) { s.targets(p)? } else { s.selection.ids.clone() };
+                let ids: Vec<PhotoId> = ids.into_iter().filter(|x| *x != id).collect();
                 let upright = s.catalog.photo(id).map(|ph| crate::upright_transfer::source_of(ph, &d, &s.library_identity));
-                Ok(what(ids, Some(d.profile.id.clone()), partial, "Sync Settings", false, None, upright))
+                Ok(what(ids, Some(d.profile.id.clone()), partial, "Sync Settings", false, Some(id), upright))
             }
             _ => Err(bad(command, "not a paste")),
+        }
+    }
+
+    /// Whether `other` pastes the same settings from the same source onto the same photos.
+    fn same(&self, other: &What) -> bool {
+        let upright = match (&self.upright, &other.upright) {
+            (Some(a), Some(b)) => a.same(b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        self.command == other.command
+            && self.ids == other.ids
+            && self.source == other.source
+            && self.partial == other.partial
+            && self.from == other.from
+            && upright
+    }
+
+    /// The call `p` with its photos and the photo its settings come from named, run in place (`wait`): planned at any
+    /// later moment, it pastes onto the same photos from the same one, whatever the selection then.
+    fn call(&self, p: &Value) -> Value {
+        let mut call = match p {
+            Value::Object(o) => o.clone(),
+            _ => Default::default(),
+        };
+        call.remove("interaction");
+        call.remove("id");
+        call.insert("ids".into(), json!(self.ids.iter().map(|id| id.0).collect::<Vec<_>>()));
+        if let Some(from) = self.from {
+            call.insert("from".into(), json!(from.0));
+        }
+        call.insert("wait".into(), json!(true));
+        Value::Object(call)
+    }
+}
+
+/// The photo a call names in `from` to take the settings from, when it names one.
+fn from_param(s: &Session, p: &Value, command: &str) -> Result<Option<PhotoId>> {
+    match p.get("from") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let id = v.as_u64().map(PhotoId).ok_or_else(|| bad(command, "`from` must be a photo id"))?;
+            if !s.catalog.photo(id).is_some_and(|ph| !ph.deleted) {
+                return Err(bad(command, format!("no photo {}", id.0)));
+            }
+            Ok(Some(id))
         }
     }
 }
@@ -100,9 +162,13 @@ impl What {
 impl PastePlan {
     /// The plan of `develop.paste`, `develop.pastePrevious` or `develop.sync` (`command`) called with `p`.
     pub fn new(s: &mut Session, command: &str, p: &Value) -> Result<PastePlan> {
-        let What { command, ids, source, partial, label, ai, from, upright } = What::of(s, command, p)?;
+        let what = What::of(s, command, p)?;
+        let call = what.call(p);
+        let What { command, ids, source, partial, label, ai, from, upright } = what.clone();
         let mut plan = Self::of(s, command, ids, source.as_deref(), partial, label, ai, upright.as_ref())?;
-        plan.from = from;
+        // (the answer names the photo Paste from Previous took the settings from)
+        plan.from = from.filter(|_| command == "develop.pastePrevious");
+        plan.call = Some((what, call));
         Ok(plan)
     }
 
@@ -134,7 +200,7 @@ impl PastePlan {
         let measure = MeasurePlan::new(s, &items.settings, &partial);
         let targets = items.settings.iter().filter_map(|(id, _)| Some((*id, s.develop_of(*id)?))).collect();
         let unchanged = Unchanged::of(s, targets);
-        Ok(PastePlan { command, label: label.to_string(), partial, copied_ai, from: None, items, measure, unchanged })
+        Ok(PastePlan { command, label: label.to_string(), partial, copied_ai, from: None, items, measure, unchanged, call: None })
     }
 
     /// How many scans the paste reads to measure a conversion it brings: none for most pastes.
@@ -178,12 +244,26 @@ impl PasteRun {
 }
 
 impl PasteRun {
+    /// The call to journal when the paste is written ([`Session::execute_call`]): the asked one with its photos and
+    /// the photo its settings come from named, run in place. `Null` for a plan made without a call.
+    pub fn call(&self) -> Value {
+        self.plan.call.as_ref().map_or(Value::Null, |(_, call)| call.clone())
+    }
+
     /// Writes the paste, or changes nothing and says so when the library, the history or a target's settings moved
-    /// since the plan.
+    /// since the plan, or when [`Self::call`] would now plan another paste (the selection does not count: the call
+    /// names the photos).
     pub fn apply(self, s: &mut Session) -> Result<Value> {
         let PasteRun { plan, measured } = self;
-        let PastePlan { command, label, partial, copied_ai, from, mut items, unchanged, .. } = plan;
+        let PastePlan { command, label, partial, copied_ai, from, mut items, unchanged, call, .. } = plan;
         unchanged.check(s, command, measured.profiled())?;
+        if let Some((what, call)) = &call
+            && !What::of(s, command, call).is_ok_and(|now| now.same(what))
+        {
+            return Err(EngineError::Other(format!(
+                "{label}: the settings it pastes changed while the frames were read, so nothing was changed; try again"
+            )));
+        }
         // (noted when the plan was made, which in the app is outside the command that writes the paste: a note made
         // there is dropped by the next command. The session keeps them in a set, so the in-place command counts each once)
         items.kept_profiles.iter().for_each(|id| s.note_kept_own_profile(*id));

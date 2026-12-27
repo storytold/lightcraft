@@ -941,15 +941,16 @@ fn a_paste_lands_after_changes_to_other_photos() {
     }
 }
 
-/// The journal lists the paste where it was asked for, before what came while it read (a replay then pastes onto the
-/// same photos); a paste that wrote nothing is not listed.
+/// The journal lists the paste where it was written, after what came while it read, as a call that names its photos
+/// (a replay then pastes onto the same photos, whatever the selection); a paste that wrote nothing is not listed.
 #[test]
-fn a_background_paste_keeps_its_place_in_the_journal() {
+fn a_background_paste_is_journaled_where_it_is_written() {
     use crate::negative_task::PASTE_LABEL;
     for command in PASTES {
         for stop in [false, true] {
             let (mut app, ids, params) = paste_ready(command);
             app.run(command, params).unwrap();
+            assert!(app.session.journal.iter().all(|(c, _)| c != command), "{command}: not journaled while it reads");
             app.run("library.select", json!({"ids": [ids[0]], "active": ids[0]})).unwrap();
             if stop {
                 let row = app.session.activity.list().into_iter().find(|t| t.label == PASTE_LABEL).expect("its row");
@@ -960,14 +961,133 @@ fn a_background_paste_keeps_its_place_in_the_journal() {
             if stop {
                 assert!(app.session.journal.iter().all(|(c, _)| c != command), "{command}: {tail:?}");
             } else {
-                assert_eq!(tail, [command, "library.select"], "{command}");
+                assert_eq!(tail, ["library.select", command], "{command}");
+                let (_, call) = app.session.journal.last().unwrap();
+                assert_eq!(call["ids"], json!(ids[1..]), "{command}: {call}");
+                assert_eq!(call["wait"], json!(true), "{command}: a replay writes it in its place: {call}");
             }
         }
     }
 }
 
-/// A paste whose measuring worker dies (a scan that panics the decoder) wrote nothing: it leaves the journal as a stopped
-/// one does, and the window says it failed.
+/// Runs `journal` on a fresh demo session whose photos `ids` have the scans [`small_scans`] gives, as a replay does.
+fn replay(journal: &[(String, serde_json::Value)], ids: &[u64]) -> LightcraftApp {
+    let mut app = bare();
+    small_scans(&mut app, ids);
+    for (command, params) in journal {
+        let r = app.run(command, params.clone()).unwrap_or_else(|e| panic!("{command} {params}: {e}"));
+        assert!(r.get("pending").is_none(), "{command} {params}: a replayed call writes in its place: {r}");
+    }
+    assert!(app.tasks.is_empty());
+    app
+}
+
+/// The settings of `ids` in `app`.
+fn settings_of(app: &LightcraftApp, ids: &[u64]) -> Vec<std::sync::Arc<lightcraft_develop::DevelopSettings>> {
+    ids.iter().map(|id| app.session.develop_of(lightcraft_catalog::PhotoId(*id)).unwrap()).collect()
+}
+
+/// A paste that measures, an edit of another photo while it reads, then Undo: live, Undo takes back what was written
+/// last, the paste; a replay of the journal followed by Undo ends in the same state.
+#[test]
+fn a_replay_of_a_background_paste_and_an_edit_while_it_reads_undoes_what_was_undone_live() {
+    use crate::negative_task::PASTE_LABEL;
+    for command in PASTES {
+        let (mut app, mut ids, params) = paste_ready(command);
+        let other = app.session.visible_cloned()[3].0;
+        ids.push(other);
+        let commits = app.session.commits();
+        app.run(command, params).unwrap();
+        app.run("library.select", json!({"ids": [other], "active": other})).unwrap();
+        app.run("develop.set", json!({"control": "light.exposure", "value": 1.0})).unwrap();
+        finish_job(&mut app, PASTE_LABEL);
+        assert_eq!(app.session.commits(), commits + 2, "{command}: the edit and the paste are written: {}", app_toast(&app));
+        let journal = app.session.journal.clone();
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(ids[1..3].iter().all(|id| !app_negative_of(&app, *id).enabled), "{command}: Undo takes back the paste");
+        let exposure = |app: &LightcraftApp| app.session.develop_of(lightcraft_catalog::PhotoId(other)).unwrap().light.exposure;
+        assert_eq!(exposure(&app), 1.0, "{command}: and keeps the edit");
+        let mut replayed = replay(&journal, &ids[..3]);
+        replayed.run("edit.undo", json!({})).unwrap();
+        assert_eq!(exposure(&replayed), 1.0, "{command}: the replay keeps the edit");
+        assert_eq!(settings_of(&replayed, &ids), settings_of(&app, &ids), "{command}: the replay ends where the app did");
+        // (and before the Undo too: the replay wrote what the paste wrote)
+        app.run("edit.redo", json!({})).unwrap();
+        replayed.run("edit.redo", json!({})).unwrap();
+        assert!(ids[1..3].iter().all(|id| app_negative_of(&replayed, *id).measured.is_some()), "{command}");
+        assert_eq!(settings_of(&replayed, &ids), settings_of(&app, &ids), "{command}: the paste replayed");
+    }
+}
+
+/// Two pastes that finish in the other order than they started are journaled in the order they were written, which is
+/// the order of the undo steps: a replay followed by Undo takes back the same one as Undo did live.
+#[test]
+fn two_background_pastes_that_finish_in_the_other_order_replay_in_that_order() {
+    use crate::negative_task::PASTE_LABEL;
+    use lightcraft_engine::cmd::paste::PastePlan;
+    let (mut app, ids, only) = paste_ready("develop.paste");
+    let call = |id: u64| json!({"ids": [id], "groups": only["groups"]});
+    let (first, second) = (call(ids[1]), call(ids[2]));
+    let plan_first = PastePlan::new(&mut app.session, "develop.paste", &first).unwrap();
+    let plan_second = PastePlan::new(&mut app.session, "develop.paste", &second).unwrap();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let never = || std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // (the first one waits until the second one is written)
+    crate::negative_task::measure_paste(&mut app, "develop.paste", &first, never(), move |_| {
+        wait.recv().ok()?;
+        plan_first.run(&std::sync::atomic::AtomicBool::new(false), &|_, _| {})
+    })
+    .unwrap();
+    crate::negative_task::measure_paste(&mut app, "develop.paste", &second, never(), move |_| {
+        plan_second.run(&std::sync::atomic::AtomicBool::new(false), &|_, _| {})
+    })
+    .unwrap();
+    let t0 = std::time::Instant::now();
+    while app_negative_of(&app, ids[2]).measured.is_none() {
+        assert!(t0.elapsed() < crate::headless::test_wait(Duration::from_secs(60)), "the second paste is not written");
+        crate::tasks::poll(&mut app, &egui::Context::default());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!app_negative_of(&app, ids[1]).enabled, "the first one still reads");
+    go.send(()).unwrap();
+    finish_job(&mut app, PASTE_LABEL);
+    let pasted: Vec<serde_json::Value> = app.session.journal.iter().filter(|(c, _)| c == "develop.paste").map(|(_, p)| p["ids"].clone()).collect();
+    assert_eq!(pasted, [json!([ids[2]]), json!([ids[1]])], "in the order they were written");
+    let journal = app.session.journal.clone();
+    app.run("edit.undo", json!({})).unwrap();
+    assert!(!app_negative_of(&app, ids[1]).enabled && app_negative_of(&app, ids[2]).enabled, "Undo takes back the last written");
+    let mut replayed = replay(&journal, &ids);
+    replayed.run("edit.undo", json!({})).unwrap();
+    assert_eq!(settings_of(&replayed, &ids), settings_of(&app, &ids), "the replay ends where the app did");
+}
+
+/// A paste whose own settings change while it reads (Copy again, or the source of Paste from Previous edited in a copied
+/// group) writes nothing and is not journaled: its journaled call would paste other settings.
+#[test]
+fn a_background_paste_whose_source_changes_while_it_reads_writes_nothing() {
+    use crate::negative_task::PASTE_LABEL;
+    for command in ["develop.paste", "develop.pastePrevious"] {
+        let (mut app, ids, params) = paste_ready(command);
+        let other = app.session.visible_cloned()[3].0;
+        app.run(command, params.clone()).unwrap();
+        let commits = app.session.commits();
+        if command == "develop.paste" {
+            app.run("library.select", json!({"ids": [other], "active": other})).unwrap();
+            app.run("develop.copy", json!({})).unwrap();
+        } else {
+            app.run("develop.set", json!({"control": "negative.contrast", "value": 20.0, "ids": [ids[0]]})).unwrap();
+        }
+        let commits = app.session.commits().max(commits);
+        finish_job(&mut app, PASTE_LABEL);
+        assert_eq!(app.session.commits(), commits, "{command}: nothing is written");
+        assert!(ids[1..].iter().all(|id| !app_negative_of(&app, *id).enabled), "{command}");
+        assert!(app_toast(&app).contains("settings it pastes changed"), "{command}: {}", app_toast(&app));
+        assert!(app.session.journal.iter().all(|(c, _)| c != command), "{command}: {:?}", app.session.journal);
+    }
+}
+
+/// A paste whose measuring worker dies (a scan that panics the decoder) wrote nothing: it is not journaled, as a stopped
+/// one is not, and the window says it failed.
 #[test]
 fn a_background_paste_whose_worker_dies_leaves_the_journal() {
     use crate::negative_task::PASTE_LABEL;
@@ -975,7 +1095,6 @@ fn a_background_paste_whose_worker_dies_leaves_the_journal() {
     let before: Vec<_> = ids.iter().map(|id| app_negative_of(&app, *id)).collect();
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     crate::negative_task::measure_paste(&mut app, "develop.paste", &params, cancel, |_| panic!("a scan the decoder chokes on")).unwrap();
-    assert!(app.session.journal.iter().any(|(c, _)| c == "develop.paste"), "journaled while it measures");
     finish_job(&mut app, PASTE_LABEL);
     assert!(app.session.journal.iter().all(|(c, _)| c != "develop.paste"), "{:?}", app.session.journal);
     assert!(app_toast(&app).contains("failed"), "{}", app_toast(&app));
@@ -1032,12 +1151,10 @@ fn a_background_paste_checks_the_interaction_serial_and_journals_without_it() {
             named["interaction"] = live;
             let r = app.run(command, named).unwrap();
             assert_eq!(r["pending"], json!(true), "{r}");
-            let (_, journaled) = app.session.journal.iter().rev().find(|(c, _)| c == command).expect("journaled").clone();
-            assert!(journaled.get("interaction").is_none(), "{journaled}");
             finish_job(&mut app, crate::negative_task::PASTE_LABEL);
             app.run("develop.endInteraction", json!({})).unwrap();
-            let (_, kept) = app.session.journal.iter().rev().find(|(c, _)| c == command).expect("still journaled").clone();
-            assert_eq!(kept, journaled, "the entry is the one the paste made");
+            let (_, journaled) = app.session.journal.iter().rev().find(|(c, _)| c == command).expect("journaled").clone();
+            assert!(journaled.get("interaction").is_none(), "{journaled}");
             assert!(ids[1..].iter().all(|id| app_negative_of(&app, *id).measured.is_some()), "{command}");
         }
     }

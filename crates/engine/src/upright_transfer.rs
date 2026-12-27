@@ -44,6 +44,14 @@ impl UprightSource {
     pub fn taken_in(&self, identity: &std::sync::Arc<()>) -> bool {
         std::sync::Weak::ptr_eq(&self.library, &std::sync::Arc::downgrade(identity))
     }
+
+    /// Whether `other` is the same source: the same file and photo, turned the same way, in the same library.
+    pub(crate) fn same(&self, other: &UprightSource) -> bool {
+        self.source == other.source
+            && self.master == other.master
+            && self.user == other.user
+            && std::sync::Weak::ptr_eq(&self.library, &other.library)
+    }
 }
 
 /// Photo `p` with settings `s`, in the library whose identity is `library`, as the source of a
