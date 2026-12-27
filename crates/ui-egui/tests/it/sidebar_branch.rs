@@ -749,7 +749,12 @@ fn folder_branch_automation_refuses_what_it_cannot_do() {
     frames(&mut h);
     click(&mut h, &format!("source:local:{keep_s}"), false);
     press_key(&mut h, "Down", &[]);
-    frames(&mut h);
+    // `run` below doesn't try again while `a-keep` is still being listed on its worker, as `execute` does. `a-keep` is
+    // closed, so `settle` doesn't wait for its listing (only the focus prefetch reads it): collapsing it, which needs
+    // the listing, is tried again until that listing has landed and is kept for the `run` below.
+    assert!(h.settle(T), "Local listings settle before a-keep is listed");
+    let r = execute(&mut h, "folder.collapseAll", json!({"path": keep_s}));
+    assert_eq!(r["ok"], true, "a-keep is listed: {r}");
     h.app.run("local.hide", json!({"path": stale_s})).unwrap();
     let ok = h.app.run("folder.expandAll", json!({})).expect("stale focus clears and falls back to selected root");
     assert_eq!(ok["path"], keep_s, "{ok}");
