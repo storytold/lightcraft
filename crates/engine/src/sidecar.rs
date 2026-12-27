@@ -210,8 +210,8 @@ pub struct SidecarData {
     /// Actionable diagnostics for foreign develop settings that were not fully carried over.
     /// These are surfaced in the photo import report and never persisted in the catalog.
     pub warnings: Vec<crate::import::ImportWarning>,
-    /// The profile the packet names (`crs:Look`, as [`crate::profile_refs::look_ref`] reads it), which [`merge_into`]
-    /// resolves in the library ([`resolved_develop`]).
+    /// The profile the packet names (`crs:Look`, as [`crate::profile_refs::look_ref`] reads it, with its other
+    /// `members` when they can be read whole), which [`merge_into`] resolves in the library ([`resolved_develop`]).
     pub look: Option<Value>,
 }
 
@@ -275,7 +275,15 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
         // (only what the regions need: a packet that says nothing else still says nothing)
         orientation: m.orientation.filter(|_| stored_regions || hint.flatten().is_some()),
         captured: m.capture_time.map(|d| d.to_iso()),
-        look: crate::profile_refs::look_ref(&d.properties),
+        look: crate::profile_refs::look_ref(&d.properties).map(|mut look| {
+            // the reference whole: every member a reader without the profile needs (issue #5771)
+            if let Some(look_members::Members::Read(members)) = look_members::read(xmp)
+                && !members.is_empty()
+            {
+                look["members"] = serde_json::json!(members);
+            }
+            look
+        }),
         ..Default::default()
     };
     if let Some(r) = m.rating {
@@ -1083,7 +1091,8 @@ pub fn sidecar_packet_with(
 
 /// `packet` (a fresh sidecar packet from [`sidecar_packet_with`]) with `look` (a
 /// [`crate::profile_refs::sidecar_look`] value) as its `crs:Look`: the profile's name, group, UUID
-/// and amount, in the photo's description, where the other app and [`crate::profile_refs::look_ref`]
+/// and amount, and its other `members` (each read again first, [`look_members::canonical_member`]: one element, or
+/// none), in the photo's description, where the other app and [`crate::profile_refs::look_ref`]
 /// read them. `None` leaves the packet as it is.
 pub fn with_look(packet: String, look: Option<&Value>) -> String {
     let Some(look) = look else { return packet };
@@ -1099,7 +1108,19 @@ pub fn with_look(packet: String, look: Option<&Value>) -> String {
     let group = text("group")
         .map(|g| format!(r#"<crs:Group><rdf:Alt><rdf:li xml:lang="x-default">{}</rdf:li></rdf:Alt></crs:Group>"#, esc(g)))
         .unwrap_or_default();
-    let element = format!("\n   <crs:Look><rdf:Description {attrs}>{group}</rdf:Description></crs:Look>");
+    let mut members = String::new();
+    let mut names = Vec::new();
+    for m in look.get("members").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).filter_map(look_members::canonical_member)
+    {
+        // (a member once: a reference from JSON may name one twice)
+        let name = look_members::member_name(&m);
+        if members.len().saturating_add(m.len()) > look_members::MAX_MEMBERS_BYTES || names.contains(&name) {
+            continue;
+        }
+        names.push(name);
+        members.push_str(&m);
+    }
+    let element = format!("\n   <crs:Look><rdf:Description {attrs}>{group}{members}</rdf:Description></crs:Look>");
     // into the first description (the one a merge takes the photo's properties from), declaring the namespace
     let Some(start) = packet.find("<rdf:Description") else { return packet };
     let Some(close) = packet.get(start..).and_then(|t| t.find('>')).map(|i| start + i) else { return packet };
@@ -1234,30 +1255,37 @@ fn look_reference_replaced(old: &str, fresh: &str, profile: &ProfileAtSave) -> b
     }
 }
 
-/// `old` (an existing sidecar's text) to merge `fresh` into when both name the same profile (`crs:Look`,
-/// [`crate::profile_refs::same_profile`]): `old` itself, with its reference's amount set to the one `fresh` names when
-/// they differ ([`look_amount::with_look_amount`]). Kept so, the file's reference keeps every member a reader without
-/// the profile needs (the other app's `crs:Parameters`, `crs:Copyright`…), which LightCraft's own reference doesn't
-/// have (issue #5771). `None` when they name different profiles, when either names none, or when the amount can't be
-/// set safely: the fresh reference then replaces the file's as [`look_reference_replaced`] decides.
-fn look_kept(old: &str, fresh: &str) -> Option<String> {
-    let parse = |t: &str| lightcraft_meta::parse_xmp(t.strip_prefix('\u{feff}').unwrap_or(t)).ok();
-    let fresh_props = parse(fresh)?.properties;
-    let now = crate::profile_refs::look_ref(&fresh_props)?;
-    let was = crate::profile_refs::look_ref(&parse(old)?.properties)?;
-    if !crate::profile_refs::same_profile(&was, &now) {
-        return None;
-    }
-    let amount = |l: &Value| l.get("amount").and_then(Value::as_f64);
-    if amount(&was).zip(amount(&now)).is_some_and(|(a, b)| (a - b).abs() < 1e-6) {
-        return Some(old.to_string());
-    }
-    let raw = fresh_props.get("crs:Look/crs:Amount").and_then(|v| v.first())?;
-    look_amount::with_look_amount(old, raw.trim())
+#[path = "sidecar/look_members.rs"]
+mod look_members;
+
+/// [`look_members::joined`], for [`crate::profile_refs::joined`].
+pub(crate) fn joined_members(kept: &[String], fresh: &[String]) -> Option<Vec<String>> {
+    look_members::joined(kept, fresh)
 }
 
-#[path = "sidecar/look_amount.rs"]
-mod look_amount;
+/// What a save of the profile reference `fresh` over the sidecar `old` writes as the reference
+/// ([`sidecar_contents`]): `None` to keep the file's reference as it is, else the reference to write. When both name
+/// the same profile ([`crate::profile_refs::same_profile`]), the file's reference is joined into the fresh one
+/// ([`crate::profile_refs::joined`]), so the file keeps every member it had of the profile (the other app's
+/// parameters, copyright…) and gains what the settings name of it (a UUID, an amount); when the file's members can't
+/// be read whole ([`look_members::Members::Unreadable`]), or the two are past the members' bound, the file's
+/// reference stays as it is. A save never leaves the file with fewer members of a profile than it had (issue #5771).
+fn look_written(old: &str, fresh: Option<Value>) -> Option<Option<Value>> {
+    let Some(fresh) = fresh else { return Some(None) };
+    let old = old.strip_prefix('\u{feff}').unwrap_or(old);
+    let Some(mut was) = lightcraft_meta::parse_xmp(old).ok().and_then(|d| crate::profile_refs::look_ref(&d.properties)) else {
+        return Some(Some(fresh));
+    };
+    if !crate::profile_refs::same_profile(&was, &fresh) {
+        return Some(Some(fresh));
+    }
+    match look_members::read(old) {
+        Some(look_members::Members::Read(members)) => was["members"] = serde_json::json!(members),
+        // (the file's reference can't be read whole: never written over with fewer members)
+        _ => return None,
+    }
+    crate::profile_refs::joined(&was, &fresh).map(Some)
+}
 
 /// Write `data` to `path` atomically: a temp file next to it, synced, then renamed over it.
 fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -1300,14 +1328,15 @@ pub struct SidecarSaved {
     pub backup: Option<PathBuf>,
 }
 
-/// The new contents for the sidecar at `path`: `fresh` merged into the existing file, if any.
-/// Returns (contents, merged, backup).
+/// The new contents for the sidecar at `path`: `packet` with the profile reference `look` ([`with_look`]) merged into
+/// the existing file, if any. Returns (contents, merged, backup).
 ///
 /// `profile`: what the save knows of the photo's profile, which decides whether the existing profile reference is
-/// replaced ([`ProfileAtSave`]).
+/// replaced ([`ProfileAtSave`]); a reference to the same profile as the file's is joined with it ([`look_written`]).
 fn sidecar_contents(
     path: &Path,
-    fresh: String,
+    packet: String,
+    look: Option<Value>,
     stamp: &str,
     gps_owned: bool,
     captured_owned: bool,
@@ -1315,24 +1344,25 @@ fn sidecar_contents(
 ) -> std::io::Result<(String, bool, Option<PathBuf>)> {
     let bytes = match crate::read_file::read_regular(path, SIDECAR_READ_MAX) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((fresh, false, None)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((with_look(packet, look.as_ref()), false, None)),
         // can't see what is there: never overwrite it blindly
         Err(e) => return Err(e),
     };
     if bytes.iter().all(u8::is_ascii_whitespace) {
-        return Ok((fresh, false, None));
+        return Ok((with_look(packet, look.as_ref()), false, None));
     }
-    let mut owned = owned_properties(&fresh, gps_owned, captured_owned);
     let text = std::str::from_utf8(&bytes);
-    // the file's reference to the profile the save names stays whole, its amount following the settings
-    let kept = text.ok().and_then(|old| look_kept(old, &fresh));
-    if kept.is_some() || !profile.known || text.is_ok_and(|old| !look_reference_replaced(old, &fresh, profile)) {
+    // the file's reference to the profile the save names is joined into the fresh one, or (unreadable whole) kept
+    let (look, keep_file_look) = match text.ok().map(|old| look_written(old, look.clone())) {
+        Some(Some(written)) => (written, false),
+        Some(None) => (look, true),
+        None => (look, false),
+    };
+    let fresh = with_look(packet, look.as_ref());
+    let mut owned = owned_properties(&fresh, gps_owned, captured_owned);
+    if keep_file_look || !profile.known || text.is_ok_and(|old| !look_reference_replaced(old, &fresh, profile)) {
         owned.retain(|p| !DEVELOP_OWNED.contains(p));
     }
-    let text = match &kept {
-        Some(kept) => Ok(kept.as_str()),
-        None => text,
-    };
     let rules = lightcraft_meta::MergeRules { owned: &owned, owned_if_present: OWNED_IF_STATED };
     let why = match text {
         Ok(old) => match lightcraft_meta::merge_xmp(old, &fresh, rules) {
@@ -1916,8 +1946,9 @@ impl Session {
         let read = p.sidecar_read_profile.is_some();
         let profile =
             ProfileAtSave { known: self.profile_reference_known(&p.develop), at_read: p.sidecar_read_profile.as_deref(), luts: &self.lut_profiles };
+        let look = crate::profile_refs::sidecar_look(&p.develop, &self.lut_profiles);
         let (data, merged, backup) =
-            sidecar_contents(&path, self.sidecar_packet_of(p), &(self.clock)(), gps_owned, captured_owned, &profile).map_err(err)?;
+            sidecar_contents(&path, sidecar_packet(p, &self.catalog), look, &(self.clock)(), gps_owned, captured_owned, &profile).map_err(err)?;
         write_atomic(&path, data.as_bytes()).map_err(err)?;
         self.note_sidecar_write(&path, data.as_bytes());
         // our develop settings now stand beside the reference: from here on they say which profile it stood beside
@@ -2539,8 +2570,16 @@ mod tests {
         std::fs::write(&path, &old).unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
         assert!(
-            super::sidecar_contents(&path, fresh, "t", false, false, &super::ProfileAtSave { known: true, at_read: Some("lc.color"), luts: &[] })
-                .is_err()
+            super::sidecar_contents(
+                &path,
+                fresh,
+                None,
+                "t",
+                false,
+                false,
+                &super::ProfileAtSave { known: true, at_read: Some("lc.color"), luts: &[] }
+            )
+            .is_err()
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no backup was made");
@@ -2559,6 +2598,7 @@ mod tests {
         let (data, merged, backup) = super::sidecar_contents(
             &path,
             fresh.clone(),
+            None,
             "t",
             false,
             false,
@@ -2585,8 +2625,16 @@ mod tests {
         std::fs::write(&path, &old).unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
         assert!(
-            super::sidecar_contents(&path, fresh, "t", false, false, &super::ProfileAtSave { known: true, at_read: Some("lc.color"), luts: &[] })
-                .is_err()
+            super::sidecar_contents(
+                &path,
+                fresh,
+                None,
+                "t",
+                false,
+                false,
+                &super::ProfileAtSave { known: true, at_read: Some("lc.color"), luts: &[] }
+            )
+            .is_err()
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no backup was made");

@@ -6053,6 +6053,7 @@ dependencies = [
  "miniz_oxide 0.9.1",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
+ "quick-xml 0.41.0",
  "rayon",
  "rustix 1.1.7",
  "serde",

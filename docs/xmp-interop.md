@@ -598,16 +598,20 @@ LightCraft's develop settings leaves another app's `crs:Look` as it is, and so d
 an imported one this library doesn't have and whose settings keep no reference to it (settings from before references
 were kept: the existing reference is then all that names it, and it stays until the profile is imported or the photo
 is given another profile). Settings that keep the reference write it, replacing a file's reference to another
-profile. A file's reference to the profile the photo has (by UUID, else by name and group) stays as it is, with every
-member another app wrote beside the name (the profile's parameters, its copyright), and only its amount follows the
-photo's (one without an amount is given one, in the prefix the file writes it with); one whose amount can't be found
-for certain is replaced. Read back (import, Read Metadata from File,
+profile. A save over a file whose reference names the profile the photo has (by UUID, else by name and group) joins
+the two: the file keeps every member it had of the profile (the parameters and copyright another app wrote beside
+the name, its UUID), and takes the photo's amount and what the photo's reference adds (a UUID, a member). A file
+whose reference can't be read whole (an entity a document type declares, a second reference, members over 16 KB)
+keeps its reference as it is, at its old amount: a save never leaves a file with fewer members of the profile than
+it had. Read back (import, Read Metadata from File,
 Synchronize Folder), the reference is resolved against this library's imported profiles by UUID first, then name and
 group, like a preset's (a reference naming a UUID never binds by name to a profile with another UUID), and wins over
 the imported-profile id in `lc:settings`, which is only unique within the library that wrote it. A reference that finds
 no profile here gives the photo an id no import can give (the settings' id may be another profile's here, or be given
-to one imported later), and its settings keep the reference (name, group, UUID) beside that id. Every packet written
-from them names the profile again as it came, at the photo's amount: a save over the sidecar, a fresh sidecar, an
+to one imported later), and its settings keep the reference beside that id: its name, group and UUID, and every other
+member of the file's `crs:Look` (up to 16 KB of them; a reference with more keeps its name, group and UUID only). These
+are the profile's, never the photo's own metadata. Every packet written from them names the profile again as it came,
+every member included, at the photo's amount: a save over the sidecar, a fresh sidecar, an
 exported original or DNG, a converted copy, and the virtual copies, synced and pasted photos and presets the settings
 were carried to (issue #5771). The reference goes whole with the profile: a photo synced, pasted or given a preset
 that names a profile takes that profile's reference, or none, never a mix with its own; under Auto Sync, when the

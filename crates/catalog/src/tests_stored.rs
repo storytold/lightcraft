@@ -236,13 +236,14 @@ fn fixture_ops(version: u32) -> Vec<Op> {
 }
 
 /// What a fixture of format 36 on holds besides: a photo naming an imported profile this library doesn't have by its
-/// reference (`Profile.reference`, #5771).
+/// reference, with a member of the file's `crs:Look` beside its name (`Profile.reference`, #5771).
 fn profile_reference_ops() -> Vec<Op> {
     let theirs = edited(|s| {
         s.profile.set_unresolved(lightcraft_develop::ProfileReference {
             name: "Their Profile".into(),
             group: Some("Their Pack".into()),
             uuid: Some("0123456789ABCDEF0123456789ABCDEF".into()),
+            members: vec!["<crs:Copyright>Their Pack authors</crs:Copyright>".into()],
         });
         s.profile.amount = 60.0;
     });

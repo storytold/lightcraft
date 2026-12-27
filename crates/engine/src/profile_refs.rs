@@ -42,9 +42,10 @@ pub fn look_ref(props: &Props) -> Option<Value> {
 /// profile: ours, and `.cube` profiles, which the other app can't use.
 ///
 /// Settings that name a profile this library doesn't have by the reference a sidecar gave it
-/// ([`lightcraft_develop::Profile::unresolved`]) write that reference back as it came, at the settings' amount: a
-/// fresh sidecar, an exported original or DNG, a converted copy and every photo the settings were carried to name the
-/// profile as the photo's first sidecar did (issue #5771).
+/// ([`lightcraft_develop::Profile::unresolved`]) write that reference back as it came, every member of it (`members`:
+/// the other app's parameters, copyright…), at the settings' amount: a fresh sidecar, an exported original or DNG, a
+/// converted copy and every photo the settings were carried to name the profile as the photo's first sidecar did
+/// (issue #5771).
 pub fn sidecar_look(d: &lightcraft_develop::DevelopSettings, luts: &[LutProfile]) -> Option<Value> {
     let Some(p) = luts.iter().find(|p| p.id == d.profile.id) else {
         let r = d.profile.unresolved()?;
@@ -55,6 +56,9 @@ pub fn sidecar_look(d: &lightcraft_develop::DevelopSettings, luts: &[LutProfile]
         }
         if let Some(u) = &r.uuid {
             v["uuid"] = json!(u);
+        }
+        if !r.members.is_empty() {
+            v["members"] = json!(r.members);
         }
         return Some(v);
     };
@@ -67,11 +71,37 @@ pub fn sidecar_look(d: &lightcraft_develop::DevelopSettings, luts: &[LutProfile]
     Some(v)
 }
 
-/// The reference a profile reference ([`look_ref`]'s `{name, group?, uuid?}`) is kept as in settings that find no
-/// profile for it ([`lightcraft_develop::Profile::set_unresolved`]).
+/// The reference a profile reference ([`look_ref`]'s `{name, group?, uuid?}`, with the `members` a sidecar's reference
+/// has beside them, [`crate::sidecar::parse_sidecar`]) is kept as in settings that find no profile for it
+/// ([`lightcraft_develop::Profile::set_unresolved`]).
 pub fn reference_of(look: &Value) -> lightcraft_develop::ProfileReference {
     let text = |k: &str| look.get(k).and_then(Value::as_str).map(lightcraft_develop::ProfileReference::plain).filter(|s| !s.is_empty());
-    lightcraft_develop::ProfileReference { name: text("name").unwrap_or_default(), group: text("group"), uuid: text("uuid") }
+    let members =
+        look.get("members").and_then(Value::as_array).map(|m| m.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+    lightcraft_develop::ProfileReference { name: text("name").unwrap_or_default(), group: text("group"), uuid: text("uuid"), members }
+}
+
+/// `fresh` (the reference a save writes) joined with `kept` (the file's reference to the same profile,
+/// [`same_profile`], its `members` read whole): `fresh` with every member of `kept` it doesn't have, and the group and
+/// UUID of `kept` where `fresh` names none, so the file loses nothing it had of the profile (issue #5771). `None` when
+/// the two together are past the members' bound: the file's reference then stays as it is.
+pub(crate) fn joined(kept: &Value, fresh: &Value) -> Option<Value> {
+    let members = |l: &Value| -> Vec<String> {
+        l.get("members").and_then(Value::as_array).map(|m| m.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
+    };
+    let mut out = fresh.clone();
+    for k in ["group", "uuid"] {
+        if out.get(k).is_none_or(Value::is_null)
+            && let Some(v) = kept.get(k)
+        {
+            out[k] = v.clone();
+        }
+    }
+    let all = crate::sidecar::joined_members(&members(kept), &members(fresh))?;
+    if !all.is_empty() {
+        out["members"] = json!(all);
+    }
+    Some(out)
 }
 
 /// What a preset's profile reference resolved to.

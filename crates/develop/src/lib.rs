@@ -824,7 +824,8 @@ mod tests {
     /// when nothing else is, and their JSON doesn't name it.
     #[test]
     fn a_profile_reference_never_outlives_its_id() {
-        let reference = ProfileReference { name: "Their Profile".into(), group: Some("Their Pack".into()), uuid: Some("FEED".into()) };
+        let reference =
+            ProfileReference { name: "Their Profile".into(), group: Some("Their Pack".into()), uuid: Some("FEED".into()), members: Vec::new() };
         let mut s = DevelopSettings::default();
         s.profile.set_unresolved(reference.clone());
         assert_eq!(s.profile.unresolved(), Some(&reference));
@@ -851,13 +852,18 @@ mod tests {
     /// naming neither profile (and with a UUID, standing for nothing, so the photo named no profile at all).
     #[test]
     fn a_profile_reference_is_carried_whole() {
-        let soft = ProfileReference { name: "Soft".into(), group: None, uuid: None };
+        let soft = ProfileReference { name: "Soft".into(), group: None, uuid: None, members: vec!["<crs:Copyright>S</crs:Copyright>".into()] };
         let mut source = DevelopSettings::default();
         source.profile.set_unresolved(soft.clone());
         let partial = serde_json::json!({"profile": source.to_json()["profile"]});
         let theirs = [
-            ProfileReference { name: "Warm".into(), group: Some("Pack T".into()), uuid: Some("aa11".into()) },
-            ProfileReference { name: "Warm".into(), group: Some("Pack T".into()), uuid: None },
+            ProfileReference {
+                name: "Warm".into(),
+                group: Some("Pack T".into()),
+                uuid: Some("aa11".into()),
+                members: vec!["<crs:Parameters/>".into(), "<crs:Copyright>T</crs:Copyright>".into()],
+            },
+            ProfileReference { name: "Warm".into(), group: Some("Pack T".into()), uuid: None, members: Vec::new() },
         ];
         for own in theirs {
             let mut target = DevelopSettings::default();
@@ -884,7 +890,7 @@ mod tests {
     /// were kept) leaves the photo's reference; one that names another id without a reference drops it.
     #[test]
     fn an_id_only_partial_for_the_same_profile_keeps_its_reference() {
-        let own = ProfileReference { name: "Warm".into(), group: Some("Pack T".into()), uuid: Some("aa11".into()) };
+        let own = ProfileReference { name: "Warm".into(), group: Some("Pack T".into()), uuid: Some("aa11".into()), members: Vec::new() };
         let mut target = DevelopSettings::default();
         target.profile.set_unresolved(own.clone());
         let same = serde_json::json!({"profile": {"id": own.id(), "amount": 50.0}});

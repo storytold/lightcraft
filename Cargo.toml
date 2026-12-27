@@ -99,6 +99,7 @@ thiserror = "2"
 sha2 = "0.11"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+quick-xml = "0.41"
 log = "0.4"
 # the operating system's preferred languages, for the desktop "Auto" language
 sys-locale = "0.3"
