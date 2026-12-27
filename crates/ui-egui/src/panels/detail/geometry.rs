@@ -317,8 +317,17 @@ pub(crate) fn wheel_mode(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Respon
     let old = ui.data(|d| d.get_temp::<Scroll>(scroll_id())).filter(|s| s.target == target);
     // The hand response can still be hovered when the pointer has left the canvas.
     if !crate::panels::wheel_hover_pos(ui.ctx(), resp).is_some_and(|p| resp.rect.contains(p)) {
-        if old.is_some() && ui.input(|i| i.raw.events.iter().any(crate::space_hand::fresh_scroll)) {
-            forget_scroll(ui.ctx());
+        if let Some(scroll) = old
+            && ui.input(|i| i.raw.events.iter().any(|e| matches!(e, MouseWheel { .. })))
+        {
+            // A glide can cross a panel and return. Keep its clock running without
+            // carrying panel movement back into the photo or the brush.
+            let (fresh, contact) = ui.input(|i| hand_motion(scroll.contact, &i.raw.events, i.time));
+            if fresh.is_some() {
+                forget_scroll(ui.ctx());
+            } else if scroll.contact.is_some() {
+                ui.data_mut(|d| d.insert_temp(scroll_id(), Scroll { target, mode: Outside, contact }));
+            }
         }
         return None;
     }

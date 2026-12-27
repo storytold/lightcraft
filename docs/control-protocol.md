@@ -240,6 +240,10 @@ With a tool active in Detail, hold Space over the photo to drag the view or scro
 to zoom at the pointer. A mostly horizontal trackpad swipe pans. After release, the hand
 keeps labelled momentum. Over the photo, a reported wheel input (including a smooth
 mouse wheel in points) or new gesture goes straight to the tool.
+The tool combines wheel adjustments captured on release in one frame at the last
+captured notch's position. Moving the pointer afterwards cannot redirect them.
+A glide that crosses a side panel and returns to the photo cannot edit the tool
+while it is still recognized as the same gesture.
 
 Some backends report only unlabelled moves. To avoid resizing the brush or a Remove spot
 during a glide, the hand keeps successive moves up to 150 ms apart in the same unit

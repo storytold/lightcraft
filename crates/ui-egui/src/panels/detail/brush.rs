@@ -38,10 +38,17 @@ fn released_notches() -> egui::Id {
     egui::Id::unique("released-brush-notches")
 }
 
+#[derive(Clone, Copy, Default)]
+struct ReleasedNotches {
+    at: Pos2,
+    size: f32,
+    feather: f32,
+}
+
 // egui smooths all notches together before drawing the photo. Keep brush notches
 // after Space-up out of the hand's delta, even when they would cancel it exactly.
 fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
-    ctx.data_mut(|d| d.remove::<(f32, f32)>(released_notches()));
+    ctx.data_mut(|d| d.remove::<ReleasedNotches>(released_notches()));
     if !brush_in_use(app, app.ui.right) || app.ui.fullscreen || app.mask_effects_hidden() || !crate::space_hand::tool_owns_pointer(app) {
         return;
     }
@@ -58,21 +65,21 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
     else {
         return;
     };
-    let mut over_canvas = true;
-    let mut change = (0.0, 0.0);
+    let mut pointer = crate::panels::wheel_hover_pos(ctx, &target);
+    let mut change = ReleasedNotches::default();
     let (mut space_held, now) = ctx.input(|i| (i.key_down(egui::Key::Space), raw.time.unwrap_or(i.time + f64::from(raw.predicted_dt))));
     let mut contact = hand_contact(ctx);
     let line = ctx.options(|o| o.input_options.line_scroll_speed).max(1.0);
     raw.events.retain(|e| {
         // The previous response predates pointer movement in this batch.
         match e {
-            egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } => over_canvas = target.rect.contains(*pos),
-            egui::Event::PointerGone => over_canvas = false,
+            egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } => pointer = Some(*pos),
+            egui::Event::PointerGone => pointer = None,
             egui::Event::Key { key: egui::Key::Space, pressed, .. } => space_held = *pressed,
             _ => {}
         }
         let continuing = Contact::advance(&mut contact, e, now);
-        if over_canvas
+        if let Some(at) = pointer.filter(|p| target.rect.contains(*p))
             && !space_held
             && !continuing
             && matches!(
@@ -84,13 +91,14 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
             && let Some((size, feather)) = brush_delta(e, line)
         {
             contact = None;
-            change.0 += size;
-            change.1 += feather;
+            change.at = at;
+            change.size += size;
+            change.feather += feather;
             return false;
         }
         true
     });
-    if change != (0.0, 0.0) {
+    if change.size != 0.0 || change.feather != 0.0 {
         ctx.data_mut(|d| d.insert_temp(released_notches(), change));
     }
 }
@@ -126,7 +134,9 @@ pub(crate) fn prepare_brush_wheel(app: &LightcraftApp, ctx: &egui::Context, raw:
 pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, right: RightPanel, mode: Option<WheelMode>) {
     let id = brush_wheel_id();
     let now = ui.input(|i| i.time);
-    // the spot under the pointer now (last frame's outlines, this frame's pointer: it may have moved with the wheel)
+    // A later pointer move must not redirect or discard an already captured notch.
+    let released = ui.data_mut(|d| d.remove_temp::<ReleasedNotches>(released_notches()));
+    let at = released.map(|r| r.at).or_else(|| crate::panels::wheel_hover_pos(ui.ctx(), resp));
     // with each spot's radius as it is now: the wheel may have just resized it
     let hovered = ui
         .data(|d| d.get_temp::<SpotBodies>(egui::Id::unique(SPOT_BODIES)))
@@ -138,10 +148,9 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
                     *r = grab_radius(s, b.long);
                 }
             }
-            spot_under(&b.bodies, b.active, crate::panels::wheel_hover_pos(ui.ctx(), resp)?)
+            spot_under(&b.bodies, b.active, at?)
         })
         .map(|(index, ..)| index);
-    let released = ui.data_mut(|d| d.remove_temp::<(f32, f32)>(released_notches())).filter(|_| mode.is_some());
     let from_tool = matches!(mode, Some(WheelMode::Brush(_)));
     let direct = from_tool && app.space_hand.is_none();
     let in_use = (released.is_some() || direct) && brush_in_use(app, right);
@@ -164,7 +173,7 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
     let line = ui.ctx().options(|o| o.input_options.line_scroll_speed).max(1.0);
     let ours = |e: &egui::Event| brush_delta(e, line);
     // If a different shortcut took Space, the brush owns the unsplit input too.
-    let split = released.unwrap_or_default();
+    let split = released.map(|r| (r.size, r.feather)).unwrap_or_default();
     let (size, feather) = if let Some(WheelMode::Brush(start)) = mode
         && direct
     {

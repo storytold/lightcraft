@@ -1175,3 +1175,106 @@ fn a_change_of_unit_returns_same_direction_unknown_input_to_the_brush_immediatel
         assert!((h.app.ui.remove_size - size * 1.1).abs() < f32::EPSILON);
     }
 }
+
+#[test]
+fn a_hand_glide_crossing_the_sidebar_cannot_edit_the_brush_or_spot_on_return() {
+    use egui::{
+        Event::PointerMoved,
+        MouseWheelUnit::{Line, Page, Point},
+    };
+    for unit in [Line, Page, Point] {
+        for spot in [true, false] {
+            let mut h = over_brush();
+            if spot {
+                h.app.ui.tool_overlay = crate::state::ToolOverlay::Always;
+                h.app.run("spot.add", json!({"mode": "heal", "points": [[0.5, 0.5]], "size": 0.04, "source": [0.0, 0.2]})).unwrap();
+                h.step();
+            }
+            let canvas = h.app.canvas_rect.unwrap().center();
+            let sidebar = h.app.widgets.iter().find(|(id, _)| id == "panel:right_panel").unwrap().1.center();
+            let (size, settings, undo) = (h.app.ui.remove_size, develop(&h), h.app.session.undo.len());
+            space(&mut h, "down");
+            let start = h.time;
+            h.events.push(unknown_move(unit, 3.0));
+            h.step();
+            h.events.push(space_key(false));
+            h.step();
+            let view = (h.app.ui.zoom, h.app.ui.pan);
+            h.time = start + 0.1;
+            h.events.extend([PointerMoved(sidebar), unknown_move(unit, 2.0)]);
+            h.step();
+            assert_eq!((h.app.ui.zoom, h.app.ui.pan), view);
+            // Within 150 ms of the panel move but not of the last move over the photo.
+            h.time = start + 0.2;
+            h.events.extend([PointerMoved(canvas), unknown_move(unit, 0.5)]);
+            h.step();
+            assert_eq!(develop(&h), settings);
+            assert_eq!(h.app.ui.remove_size, size, "{unit:?} spot={spot}");
+            assert!(h.app.session.interaction.is_none());
+            assert_eq!(h.app.session.active_spot, spot.then_some(0));
+            for _ in 0..32 {
+                h.step();
+            }
+            assert_eq!(develop(&h), settings);
+            assert_eq!(h.app.session.undo.len(), undo);
+            h.events.push(unknown_move(unit, 1.0));
+            h.step();
+            if spot {
+                assert!(develop(&h).spots[0].size > settings.spots[0].size);
+            } else {
+                assert!(h.app.ui.remove_size > size);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_release_notch_stays_on_the_spot_before_the_pointer_moves() {
+    let mut h = over_brush();
+    h.app.ui.tool_overlay = crate::state::ToolOverlay::Always;
+    for x in [0.45, 0.55] {
+        h.app.run("spot.add", json!({"mode":"heal", "points":[[x,0.5]], "size":0.02, "source":[0.0,0.2]})).unwrap();
+    }
+    h.step();
+    let [a, b] = ["spotPin:0", "spotPin:1"].map(|pin| h.app.widgets.iter().find(|(id, _)| id == pin).unwrap().1.center());
+    h.events.push(egui::Event::PointerMoved(a));
+    h.step();
+    let before = develop(&h);
+    space(&mut h, "down");
+    h.time += 0.5;
+    h.events.extend([space_key(false), scroll(1.0, egui::TouchPhase::Move, egui::MouseWheelSource::Wheel), egui::Event::PointerMoved(b)]);
+    h.step();
+    let after = develop(&h);
+    assert_eq!(after.spots[1], before.spots[1], "the later pointer position stole the notch");
+    assert!(after.spots[0].size > before.spots[0].size);
+    assert_eq!(h.app.session.active_spot, Some(0));
+}
+
+#[test]
+fn leaving_after_a_release_notch_keeps_the_brush_adjustment() {
+    let mut h = over_brush();
+    let sidebar = h.app.canvas_rect.unwrap().right_center() + egui::vec2(40.0, 0.0);
+    let size = h.app.ui.remove_size;
+    space(&mut h, "down");
+    h.time += 0.5;
+    h.events.extend([space_key(false), scroll(1.0, egui::TouchPhase::Move, egui::MouseWheelSource::Wheel), egui::Event::PointerMoved(sidebar)]);
+    h.step();
+    assert!((h.app.ui.remove_size - size * 1.1).abs() < f32::EPSILON);
+}
+
+#[test]
+fn fresh_panel_input_ends_the_old_hand_contact() {
+    use egui::{Event::PointerMoved, MouseWheelUnit::Line};
+    let mut h = over_brush();
+    let canvas = h.app.canvas_rect.unwrap().center();
+    let sidebar = h.app.widgets.iter().find(|(id, _)| id == "panel:right_panel").unwrap().1.center();
+    let size = h.app.ui.remove_size;
+    space(&mut h, "down");
+    h.events.push(unknown_move(Line, 3.0));
+    h.step();
+    h.events.extend([space_key(false), PointerMoved(sidebar), unknown_move(Line, -2.0)]);
+    h.step();
+    h.events.extend([PointerMoved(canvas), unknown_move(Line, 1.0)]);
+    h.step();
+    assert!((h.app.ui.remove_size - size * 1.1).abs() < f32::EPSILON);
+}
