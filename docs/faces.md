@@ -320,10 +320,11 @@ takes in what the scan found at most every ten seconds, and at once when the sca
 click is aimed at a place on the screen, so when a new order comes in, the faces at least partly in view stay where they
 are, and everything out of sight is in the new order. When a face leaves the list (named, or its box removed), the face
 after it moves into its place, from below the window too, so you can keep clicking in one spot. Undo puts the face back
-where it was. When naming adds or removes a row of person cards above, the view scrolls by that row so the faces stay at
-the same height. Opening People again shows the list in the engine's order. **More** on a person's page works the same
-way while faces are confirmed. A face is followed by its photo and its own box, not its number among the photo's boxes,
-which changes when a box is removed (`crates/ui-egui/src/panels/keep_places.rs`).
+where it was, also when every face had left. When naming adds or removes a row of person cards above, the view scrolls by
+that row so the faces stay at the same height. Opening People again shows the list in the engine's order. **More** on a
+person's page works the same way while faces are confirmed, also when they start a new row above it. A face is followed
+by its photo and its own box, not its number among the photo's boxes, which changes when a box is removed
+(`crates/ui-egui/src/panels/keep_places.rs`).
 
 Right-click a person's card, or use **Rename Person…** on their page, to rename every face of that person in the library
 at once (`faces.renamePerson`). The name is matched the way the cards are grouped (trimmed, ignoring capitalization) and
@@ -396,7 +397,7 @@ reuses the pictures of its step instead of rendering every face again.
 
 All of this is reachable from the control channel, the CLI and MCP: `faces.models.list`, `faces.models.inspect {path}`,
 `faces.models.install {path, acknowledged: true, activate?}`, `faces.models.download {id, acknowledged: true}` (then `faces.models.downloads`, which also installs what has arrived, and `faces.models.downloadCancel {id}`), `faces.models.remove {id}`, `faces.models.select {id}`,
-`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.person {name, more?, budgetMs?, moreOnly?}` (a person's faces and the unnamed faces that look like them. Pass a matching budget of 1–20 ms to receive suggestions as candidates finish. Poll until `complete` is true. The `matching` counts show progress through the current set of candidates. Set `moreOnly` when the caller already holds the confirmed list), `faces.unnamed {limit?, wait?}` (`wait: false` answers at once with the last finished order and says in `ordering` whether a newer one is on its way; every unnamed face, look-alikes together, with suggested names), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step) and `faces.evaluate`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
+`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.person {name, more?, budgetMs?, moreOnly?}` (a person's faces and the unnamed faces that look like them. Pass a matching budget of 1–20 ms to receive suggestions as candidates finish. Poll until `complete` is true. The `matching` counts show progress through the current set of candidates. Set `moreOnly` when the caller already holds the confirmed list), `faces.unnamed {limit?, wait?}` (`wait: false` answers at once with the last finished order and says in `ordering` whether a newer one is on its way, and in `outdated` whether working one out failed; every unnamed face, look-alikes together, with suggested names), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step) and `faces.evaluate`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
 
 ## Find Blemishes
 

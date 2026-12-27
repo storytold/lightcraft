@@ -511,7 +511,7 @@ pub struct UiState {
     #[serde(skip)]
     pub unnamed_name: String,
     #[serde(skip)]
-    pub unnamed_anchor: Option<usize>,
+    pub unnamed_anchor: Option<(u64, usize)>,
     #[serde(skip)]
     pub unnamed_focus: bool,
     /// Local sidebar locations hidden with “Remove from Local” (folders on disk are untouched).

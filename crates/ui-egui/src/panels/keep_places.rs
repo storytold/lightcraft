@@ -39,15 +39,22 @@ pub struct Seen {
     pass: u64,
     pub shown: Option<Shown>,
     pub left: Vec<Left>,
+    /// The list was put on the screen by [`keep_places`] during this visit, so it need not be in the engine's order.
+    pub kept: bool,
 }
 
 impl Seen {
-    /// The list `of` is drawn in egui pass `pass`.
-    pub fn visit(&mut self, of: &str, pass: u64) {
+    /// The list `of` is drawn in egui pass `pass`. Whether the caller must drop the list it still has: this is a new
+    /// visit, and during the last one faces kept their places in that list.
+    #[must_use]
+    pub fn visit(&mut self, of: &str, pass: u64) -> bool {
+        let mut stale = false;
         if pass > self.pass.saturating_add(1) || self.of != of {
+            stale = self.kept;
             *self = Seen { of: of.to_string(), ..Seen::default() };
         }
         self.pass = pass;
+        stale
     }
 
     /// The tiles `first..end` of `count` are at least partly in the window.
@@ -57,8 +64,9 @@ impl Seen {
     }
 }
 
-/// How many faces that left are remembered for an undo.
-const LEFT_KEPT: usize = 200;
+/// How many faces that left are remembered for an undo: as many as `faces.unnamed` lists, since they can all be named at
+/// once.
+const LEFT_KEPT: usize = 600;
 
 fn spots<T>(faces: &[T], at: &impl Fn(&T) -> (u64, Rect)) -> Vec<Spot> {
     let mut seen: HashMap<(u64, [u64; 4]), usize> = HashMap::new();
@@ -82,11 +90,16 @@ fn spots<T>(faces: &[T], at: &impl Fn(&T) -> (u64, Rect)) -> Vec<Spot> {
 /// - The same number of faces as before stays above them.
 /// - Every other place, above and below, is filled from the new order.
 /// - A face that comes back (an undo) goes back before the face that came after it when it left, when that one is kept
-///   in view. `left` remembers the faces that left.
+///   in view. `left` remembers the faces that left; when none are left in the list, also those above the window, so that
+///   an undo brings the whole list back as it was.
 pub fn keep_places<T: Clone>(old: &[T], new: Vec<T>, at: impl Fn(&T) -> (u64, Rect), shown: Shown, left: &mut Vec<Left>) -> Vec<T> {
     let (old_spots, new_spots) = (spots(old, &at), spots(&new, &at));
-    let start = shown.above.min(old.len());
-    let end = start.saturating_add(shown.on_screen).min(old.len());
+    let (start, end) = if new.is_empty() {
+        (0, old.len())
+    } else {
+        let start = shown.above.min(old.len());
+        (start, start.saturating_add(shown.on_screen).min(old.len()))
+    };
     let holder: HashMap<Spot, usize> = new_spots.iter().enumerate().map(|(i, spot)| (*spot, i)).collect();
     let mut taken: HashSet<usize> = HashSet::new();
     let mut kept: Vec<(Spot, T)> = Vec::new();
@@ -189,6 +202,16 @@ mod tests {
         // a face that is new to the list, and left nothing, takes its place in the new order
         let found = keep_places(&old, faces(&[9, 1, 2, 3, 4, 5, 6, 7, 8]), at, shown, &mut left);
         assert_eq!(photos(&found), [9, 1, 3, 4, 5, 2, 6, 7, 8]);
+    }
+
+    #[test]
+    fn an_undo_after_every_face_left_brings_the_list_back_as_it_was() {
+        let old = faces(&[5, 2, 8, 1, 7, 3]);
+        let mut left = Vec::new();
+        let none = keep_places(&old, Vec::new(), at, Shown { above: 2, on_screen: 2 }, &mut left);
+        assert!(none.is_empty());
+        let back = keep_places(&none, faces(&[1, 2, 3, 5, 7, 8]), at, Shown::default(), &mut left);
+        assert_eq!(photos(&back), photos(&old), "the faces that were above and below the window too");
     }
 
     #[test]

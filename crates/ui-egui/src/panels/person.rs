@@ -42,6 +42,22 @@ pub struct PersonPage {
     pub matching: (usize, usize),
 }
 
+/// How a person's page lay in the window when it was last drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Layout {
+    cols: usize,
+    row_h: f32,
+    /// Where the "More" section started.
+    more_top: f32,
+    /// How far the page was scrolled.
+    top: f32,
+}
+
+/// Where the "More" section starts, below `confirmed` faces, `cols` a row.
+fn more_top(confirmed: usize, cols: usize, row_h: f32) -> f32 {
+    PAD + confirmed.div_ceil(cols.max(1)) as f32 * row_h + 12.0
+}
+
 fn face_of(v: &Value) -> Option<Face> {
     let rect = |r: &Value| Some(lightcraft_geom::Rect { x0: r["x0"].as_f64()?, y0: r["y0"].as_f64()?, x1: r["x1"].as_f64()?, y1: r["y1"].as_f64()? });
     Some(Face {
@@ -91,7 +107,6 @@ fn page_for(app: &mut LightcraftApp, name: &str, now: f64) -> Arc<PersonPage> {
     // engine's order with it (the faces hidden with × are no tiles)
     if let Some((n, _, _, _, old)) = &app.caches.person_page
         && n == name
-        && !old.more.is_empty()
         && let Some(shown) = app.caches.more_seen.shown
     {
         let hidden = &app.ui.dismissed_faces;
@@ -100,6 +115,7 @@ fn page_for(app: &mut LightcraftApp, name: &str, now: f64) -> Arc<PersonPage> {
         let (tiles, rest): (Vec<Face>, Vec<Face>) = std::mem::take(&mut page.more).into_iter().partition(is_tile);
         page.more = super::keep_places::keep_places(&on_screen, tiles, |f| (f.photo, f.rect), shown, &mut app.caches.more_seen.left);
         page.more.extend(rest);
+        app.caches.more_seen.kept = true;
     }
     let confirmed_indexed = if let Some((i, previous)) = retained {
         page.name = previous.name.clone();
@@ -180,7 +196,10 @@ pub(crate) fn handle_bulk_key(app: &mut LightcraftApp, ctx: &egui::Context) -> b
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
     let t = Tokens::get(ui.ctx());
     let now = ui.input(|i| i.time);
-    app.caches.more_seen.visit(&name.trim().to_lowercase(), ui.ctx().cumulative_pass_nr());
+    if app.caches.more_seen.visit(&name.trim().to_lowercase(), ui.ctx().cumulative_pass_nr()) {
+        // opened again: More is in the engine's order, not where its faces were kept last time
+        app.caches.person_page = None;
+    }
     let page = page_for(app, name, now);
     if page.updating {
         ui.ctx().request_repaint();
@@ -244,9 +263,6 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
     }
     let dismissed = &app.ui.dismissed_faces;
     let more: Vec<&Face> = page.more.iter().filter(|f| !dismissed.contains(&(f.photo, f.index))).collect();
-    if more.is_empty() {
-        app.caches.more_seen.shown = None;
-    }
     // what the "More" section says when it has no faces to show
     let recognising = app.caches.faces_active || page.ready;
     // with a model installed the button switches recognition on; without one it opens Settings ▸ Faces
@@ -267,14 +283,29 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
     let ppp = ui.ctx().pixels_per_point();
     let edge = super::people::tile_edge(app.ui.thumb_size);
     let mut hit: Option<(Hit, Face)> = None;
-    egui::ScrollArea::vertical().auto_shrink(false).show_viewport(ui, |ui, viewport| {
+    let row_h = edge + super::people::TILE_GAP;
+    let mut scroll = egui::ScrollArea::vertical().auto_shrink(false);
+    // a row of confirmed faces that came or went above More moves the view by its height while faces of More are in view, so
+    // that they stay where they are on the screen, under the pointer that confirms them
+    let more_in_view = app.caches.more_seen.shown.is_some_and(|shown| shown.on_screen > 0);
+    if let Some(was) = app.caches.person_layout.filter(|was| more_in_view && was.row_h == row_h) {
+        let moved = more_top(page.confirmed.len(), was.cols, row_h) - was.more_top;
+        if moved != 0.0 {
+            scroll = scroll.vertical_scroll_offset((was.top + moved).max(0.0));
+        }
+    }
+    scroll.show_viewport(ui, |ui, viewport| {
         let width = ui.available_width();
         let cols = super::people::columns(width, edge);
-        let row_h = edge + super::people::TILE_GAP;
         let confirmed_rows = page.confirmed.len().div_ceil(cols);
         let more_rows = more.len().div_ceil(cols);
-        let more_top = PAD + confirmed_rows as f32 * row_h + 12.0;
+        let more_top = more_top(page.confirmed.len(), cols, row_h);
+        if super::detail::host::live(ui) {
+            app.caches.person_layout = Some(Layout { cols, row_h, more_top, top: viewport.top() });
+        }
         let total_h = more_top + SECTION_H + more_rows as f32 * row_h + PAD;
+        // (at the end of the page a row of More that emptied leaves its room, or the view could not stay where it is)
+        let total_h = if more_in_view { total_h.max(viewport.bottom()) } else { total_h };
         let (area, _) = ui.allocate_exact_size(vec2(width, total_h), Sense::hover());
         let visible = |top: f32, rows: usize| {
             let first = ((viewport.top() - top) / row_h).floor().max(0.0) as usize;

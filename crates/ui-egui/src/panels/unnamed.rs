@@ -132,11 +132,12 @@ pub fn faces(app: &mut LightcraftApp, now: f64) -> Arc<Unnamed> {
     }
     let v = app.session.execute("faces.unnamed", &json!({"wait": false})).unwrap_or(Value::Null);
     let mut list = parse(&v);
-    let on_screen = app.caches.unnamed.as_ref().map(|(_, old)| old).filter(|old| !old.is_waiting() && !old.faces.is_empty());
+    let on_screen = app.caches.unnamed.as_ref().map(|(_, old)| old).filter(|old| !old.is_waiting());
     match on_screen.zip(app.caches.unnamed_seen.shown) {
         Some((old, shown)) => {
             let at = |f: &UnnamedFace| (f.photo, f.rect);
             list.faces = super::keep_places::keep_places(&old.faces, std::mem::take(&mut list.faces), at, shown, &mut app.caches.unnamed_seen.left);
+            app.caches.unnamed_seen.kept = true;
         }
         None => app.caches.unnamed_seen.left.clear(),
     }
@@ -156,7 +157,9 @@ pub fn faces(app: &mut LightcraftApp, now: f64) -> Arc<Unnamed> {
 /// A click on face number `i` of `list`: select it (or deselect it), or with Shift every face from the last one clicked.
 fn click(app: &mut LightcraftApp, list: &Unnamed, i: usize, shift: bool) {
     let Some(f) = list.faces.get(i) else { return };
-    match app.ui.unnamed_anchor.filter(|_| shift) {
+    // (looked up now: the list may have been sorted again since that click, and the face may have left it)
+    let anchor = app.ui.unnamed_anchor.filter(|_| shift).and_then(|key| list.faces.iter().position(|f| (f.photo, f.index) == key));
+    match anchor {
         Some(a) => {
             for f in list.faces.get(a.min(i)..=a.max(i)).unwrap_or_default() {
                 app.ui.unnamed_selected.insert((f.photo, f.index));
@@ -167,7 +170,7 @@ fn click(app: &mut LightcraftApp, list: &Unnamed, i: usize, shift: bool) {
             if !app.ui.unnamed_selected.remove(&key) {
                 app.ui.unnamed_selected.insert(key);
             }
-            app.ui.unnamed_anchor = Some(i);
+            app.ui.unnamed_anchor = Some(key);
         }
     }
     // typing goes to the name box at once

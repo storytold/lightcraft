@@ -87,6 +87,89 @@ fn a_named_face_leaves_and_the_others_stay_where_they_are_and_undo_puts_it_back(
 }
 
 #[test]
+fn an_undo_after_every_face_was_named_brings_the_list_back_in_the_order_it_had() {
+    let mut h = reversed();
+    let listed = |h: &Headless| -> Vec<(u64, usize)> { h.app.caches.unnamed.as_ref().unwrap().1.faces.iter().map(|f| (f.photo, f.index)).collect() };
+    let before = listed(&h);
+    let faces: Vec<Value> = before.iter().map(|(photo, index)| json!({"photo": photo, "index": index})).collect();
+    run(&mut h, "faces.nameFaces", json!({"faces": faces, "name": "Ann Lee"}));
+    assert!(listed(&h).is_empty() && tiles(&mut h).0.is_empty(), "every face has a name");
+    run(&mut h, "edit.undo", json!({}));
+    assert_eq!(listed(&h), before, "not in the engine's order");
+}
+
+#[test]
+fn opening_people_again_shows_the_faces_in_the_engines_order() {
+    let mut h = reversed();
+    let named = tiles(&mut h).0[0];
+    run(&mut h, "faces.nameFaces", json!({"faces": [{"photo": named.0, "index": named.1}], "name": "Ann Lee"}));
+    let (kept, _) = tiles(&mut h);
+    assert!(kept[0] > kept[1], "the faces kept their places: {kept:?}");
+    run(&mut h, "view.photoGrid", json!({}));
+    for _ in 0..3 {
+        h.step();
+    }
+    run(&mut h, "view.people", json!({}));
+    let (again, _) = tiles(&mut h);
+    assert!(again.len() > 1 && again.is_sorted(), "in the engine's order: {again:?}");
+}
+
+/// The tiles whose id starts with `prefix`: the id and the top, top to bottom.
+fn tops(h: &mut Headless, prefix: &str) -> Vec<(String, i64)> {
+    let r = h.request("ui.widgets", json!({"filter": prefix}), T);
+    let mut out: Vec<(String, i64)> = r["result"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|w| Some((w["id"].as_str().filter(|id| id.starts_with(prefix))?.to_string(), w["rect"][1].as_f64()? as i64)))
+        .collect();
+    out.sort_by_key(|t| t.1);
+    out
+}
+
+#[test]
+fn a_new_row_of_confirmed_faces_does_not_move_more_on_the_screen() {
+    use crate::panels::person::{Face, PersonPage};
+    let services = Services { png: None, write_shared: Some(Arc::new(|_: &str, _: &[u8]| Ok(()))), ..Default::default() };
+    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo(), services), [1000.0, 700.0], 1.0);
+    h.settle(T);
+    let ids: Vec<PhotoId> = h.app.session.catalog.photos().map(|p| p.id).take(2).collect();
+    run(&mut h, "view.person", json!({"name": "Ann Lee"}));
+    // the page as the engine gives it with recognition on: `confirmed` faces of hers, and sixty that look like her
+    let show = |h: &mut Headless, confirmed: usize| {
+        let face = |photo: PhotoId, index: usize| Face {
+            photo: photo.0,
+            index,
+            rect: lightcraft_geom::Rect { x0: 0.2, y0: 0.2, x1: 0.5, y1: 0.6 },
+            score: 0.9,
+        };
+        let page = PersonPage {
+            name: "Ann Lee".into(),
+            total: confirmed,
+            confirmed: (0..confirmed).map(|i| face(ids[0], i)).collect(),
+            more: (0..60).map(|i| face(ids[1], i)).collect(),
+            ready: true,
+            ..Default::default()
+        };
+        let (revision, indexed) = (h.app.session.catalog.revision, h.app.session.face_index_generation());
+        h.app.caches.person_page = Some(("Ann Lee".into(), revision, indexed, 0.0, Arc::new(page)));
+        h.step();
+        h.step();
+    };
+    show(&mut h, 60);
+    let tiles = tops(&mut h, "person-face:");
+    let per_row = tiles.iter().take_while(|t| t.1 == tiles[0].1).count();
+    // one full row, and More below it
+    show(&mut h, per_row);
+    let before = tops(&mut h, "more-face:");
+    let (first, top) = before.first().cloned().expect("More is in view");
+    show(&mut h, per_row + 1);
+    let after = tops(&mut h, "more-face:");
+    let top_after = after.iter().find(|t| t.0 == first).expect("still in view").1;
+    assert!((top_after - top).abs() <= 1, "at the same height on the screen: {top}, then {top_after}");
+}
+
+#[test]
 fn a_new_row_of_person_cards_does_not_move_the_faces_on_the_screen() {
     let mut h = reversed();
     let (before, top) = tiles(&mut h);

@@ -111,7 +111,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     super::chips::show(app, ui, &chips);
     // what is selected below, and the box to name it with
     super::unnamed::naming_bar(app, ui);
-    app.caches.unnamed_seen.visit("", ui.ctx().cumulative_pass_nr());
+    if app.caches.unnamed_seen.visit("", ui.ctx().cumulative_pass_nr()) {
+        // opened again: the faces are in the engine's order, not where they were kept last time
+        app.caches.unnamed = None;
+    }
     let unnamed = super::unnamed::faces(app, now);
     if app.caches.faces_ordering {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));

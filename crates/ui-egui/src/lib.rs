@@ -750,6 +750,8 @@ pub struct Caches {
     pub more_seen: panels::keep_places::Seen,
     /// How the People view lay in the window when it was last drawn.
     pub people_layout: Option<panels::people::Layout>,
+    /// The same for a person's page.
+    pub person_layout: Option<panels::person::Layout>,
     /// The most photos the face scan has had left at once since it last finished (the progress bar's whole).
     pub faces_peak: u64,
     person_names: Option<(u64, std::sync::Arc<Vec<String>>)>,
