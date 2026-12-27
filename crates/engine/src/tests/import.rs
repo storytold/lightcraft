@@ -10557,36 +10557,41 @@ fn a_file_that_cant_be_told_apart_is_not_imported_anyway_and_a_move_keeps_it() {
     }
 }
 
-/// A later batch of a Move meets the file an earlier batch moved, under another path of its new place (another mount
-/// of the destination), ticked to import anyway: it is that file, not a second photo of it.
+/// A later batch meets the file an earlier batch moved or copied, under another path of its new place (another mount
+/// of the destination), ticked to import anyway: it is that file, not a second photo of it. (A Copy's file is a new
+/// file there: only its new path tells it. A Move on one volume keeps the file's identity; across volumes it is a
+/// new file too.)
 #[test]
 fn a_later_batch_meets_the_new_path_of_a_file_an_earlier_batch_moved() {
     use crate::import::{ImportJob, ImportMode, ImportOptions, Organize, commit_prepared};
-    let (card, dest) = (temp_dir("batches-card"), temp_dir("batches-dest"));
-    let alias = alias_of(&dest);
-    write_png(&card.join("x.png"), 1);
-    let other = alias.join("x.png").to_string_lossy().into_owned();
-    let opts = ImportOptions {
-        mode: ImportMode::Move,
-        destination: Some(dest.to_string_lossy().into()),
-        organize: Organize::Flat,
-        import_anyway: [other.clone()].into(),
-        ..Default::default()
-    };
-    let mut s = Session::new().with_fs();
-    let mut job = ImportJob::new(&mut s, opts.clone()).unwrap();
-    let cancel = std::sync::atomic::AtomicBool::new(false);
-    let batch = job.prepare(&[card.join("x.png").to_string_lossy().into_owned()], &cancel);
-    let r = commit_prepared(&mut s, &opts, job.now(), batch).unwrap();
-    assert_eq!(r.imported.len(), 1, "{r:?}");
-    assert!(!card.join("x.png").exists() && dest.join("x.png").is_file(), "{r:?}");
-    write_png(&alias.join("x.png"), 1);
-    let batch = job.prepare(std::slice::from_ref(&other), &cancel);
-    let r = commit_prepared(&mut s, &opts, job.now(), batch).unwrap();
-    assert!(r.imported.is_empty(), "{r:?}");
-    assert_eq!(s.catalog.len(), 1, "one record of the moved file: {r:?}");
-    for d in [&card, &dest, &alias] {
-        let _ = std::fs::remove_dir_all(d);
+    for mode in [ImportMode::Move, ImportMode::Copy] {
+        let case = format!("{mode:?}").to_lowercase();
+        let (card, dest) = (temp_dir(&format!("batches-card-{case}")), temp_dir(&format!("batches-dest-{case}")));
+        let alias = alias_of(&dest);
+        write_png(&card.join("x.png"), 1);
+        let other = alias.join("x.png").to_string_lossy().into_owned();
+        let opts = ImportOptions {
+            mode,
+            destination: Some(dest.to_string_lossy().into()),
+            organize: Organize::Flat,
+            import_anyway: [other.clone()].into(),
+            ..Default::default()
+        };
+        let mut s = Session::new().with_fs();
+        let mut job = ImportJob::new(&mut s, opts.clone()).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let batch = job.prepare(&[card.join("x.png").to_string_lossy().into_owned()], &cancel);
+        let r = commit_prepared(&mut s, &opts, job.now(), batch).unwrap();
+        assert_eq!(r.imported.len(), 1, "{case}: {r:?}");
+        assert!(card.join("x.png").exists() == (mode == ImportMode::Copy) && dest.join("x.png").is_file(), "{case}: {r:?}");
+        write_png(&alias.join("x.png"), 1);
+        let batch = job.prepare(std::slice::from_ref(&other), &cancel);
+        let r = commit_prepared(&mut s, &opts, job.now(), batch).unwrap();
+        assert!(r.imported.is_empty(), "{case}: {r:?}");
+        assert_eq!(s.catalog.len(), 1, "{case}: one record of the file: {r:?}");
+        for d in [&card, &dest, &alias] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 }
 
