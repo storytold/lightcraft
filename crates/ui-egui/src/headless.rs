@@ -541,6 +541,7 @@ impl Headless {
             || self.app.trash_run.is_some()
             || crate::panels::trash_files::checking(&self.app)
             || self.app.import.is_some()
+            || self.app.lightroom.is_some()
             || self.exporting()
             || self.app.session.denoise_busy()
             // a watermark preview's render, on its own thread: not a render the renderer counts

@@ -71,14 +71,18 @@ impl Item {
         let newer_metadata = |id: &PhotoId| s.reload_tickets.metadata_applied.get(id).is_some_and(|latest| *latest > self.ticket);
         if self.source_is_current(&s.reload_tickets) {
             self.metadata_targets.retain(|id| !newer_metadata(id));
-            let targets = self.source_targets.iter().map(|id| (*id, self.held.contains_key(id)));
+            let targets = self.source_targets.iter().map(|id| crate::cmd::convert::ReloadTarget {
+                id: *id,
+                held: self.held.contains_key(id),
+                keep_unhashed: true,
+            });
             let member = |id| match (self.metadata_targets.contains(&id), self.keep_names) {
                 (true, false) => crate::cmd::convert::Member::Chosen,
                 (true, true) => crate::cmd::convert::Member::Fills,
                 (false, true) => crate::cmd::convert::Member::Keeps,
                 (false, false) => crate::cmd::convert::Member::Follows,
             };
-            let named = crate::cmd::convert::reload_ops_held(&s.catalog, id, info, ops, changed, targets, member);
+            let named = crate::cmd::convert::reload_ops_for_targets(&s.catalog, id, info, ops, changed, targets, member);
             self.keep_names |= !named;
             return true;
         }
