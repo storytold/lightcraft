@@ -1292,8 +1292,8 @@ fn find_missing_undo_restores_a_content_claim_before_a_name_only_relink() {
     assert_eq!(s.execute("library.findMissing", &retry.to_json()).unwrap()["found"], json!([]));
     // A redo that restores membership can revive a content claim too.
     s.execute("edit.undo", &json!({})).unwrap();
-    s.commit("Delete", Op::SetDeleted { id: a, deleted: true }).unwrap();
-    s.commit("Restore", Op::SetDeleted { id: a, deleted: false }).unwrap();
+    s.commit("Delete", Op::SetDeleted { id: a, deleted: true, deleted_at: None }).unwrap();
+    s.commit("Restore", Op::SetDeleted { id: a, deleted: false, deleted_at: None }).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
     let pending = search(&s);
     assert_eq!(pending.found[0].id, b);
@@ -3782,7 +3782,7 @@ fn assisted_culling_stacks_two_bursts_and_leaves_deleted_photos_out() {
     }
     let [soft, sharp, softer, d, e] = files.map(|f| by_name(&s, f.0));
     let ids: Vec<u64> = [soft, sharp, softer, d, e].iter().map(|p| p.0).collect();
-    s.commit("t", lightcraft_catalog::Op::SetDeleted { id: sharp, deleted: true }).unwrap();
+    s.commit("t", lightcraft_catalog::Op::SetDeleted { id: sharp, deleted: true, deleted_at: None }).unwrap();
     let n = s.commits();
     let r = s.execute("photo.analyze", &json!({"ids": ids, "stackGroups": true})).unwrap();
     assert_eq!((r["groups"].clone(), r["stacks"].clone()), (json!(2), json!(2)), "{r}");
@@ -7952,7 +7952,7 @@ fn copy_as_dng_restore_uses_the_verified_output_across_batches() {
         let Source::File { path: old } = session.catalog.photo(id).unwrap().source.clone() else { panic!("file photo") };
         let output = std::fs::read(&old).unwrap();
         assert_ne!(output, raw);
-        session.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
+        session.catalog.apply(Op::SetDeleted { id, deleted: true, deleted_at: None }).unwrap();
 
         if *case != 0 {
             // A new job sees the deleted record and verifies that its old DNG is still intact.
@@ -8057,7 +8057,7 @@ fn legacy_copy_as_dng_restores_only_the_matching_converted_sensor() {
             })
             .unwrap();
         s.catalog.apply(Op::SetDngOrigin { id, origin: None }).unwrap();
-        s.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
+        s.catalog.apply(Op::SetDeleted { id, deleted: true, deleted_at: None }).unwrap();
         let before = s.catalog.photo(id).unwrap().clone();
         if replaced {
             let mut other = lightcraft_raw::decode(&std::fs::read(&original).unwrap()).unwrap();
@@ -8136,7 +8136,7 @@ fn assert_regenerated_dng_copies(s: &mut Session, id: PhotoId, raw_path: String,
     let preset = serde_json::from_value(json!({"id": "ir", "name": "IR", "group": "Mine", "settings": {"infrared": true}})).unwrap();
     let opts = ImportOptions { preset: Some(preset), ..opts };
     std::fs::remove_file(&repaired_path).unwrap();
-    s.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
+    s.catalog.apply(Op::SetDeleted { id, deleted: true, deleted_at: None }).unwrap();
     let recovered = crate::import::import_with(s, &[raw_path], &opts).unwrap();
     assert_eq!(recovered.restored, [id.0], "{recovered:?}");
     let master = s.catalog.photo(id).unwrap();
@@ -8314,7 +8314,7 @@ fn copy_as_dng_preserves_a_replaced_duplicate_output_and_refuses_it_for_restore(
         let id = PhotoId(report.imported[0]);
         let original = file_source_path(session.catalog.photo(id).unwrap());
         if deleted {
-            session.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
+            session.catalog.apply(Op::SetDeleted { id, deleted: true, deleted_at: None }).unwrap();
             std::fs::remove_file(&original).unwrap();
         }
         let mut job = ImportJob::new(&mut session, opts.clone()).unwrap();
@@ -8367,7 +8367,7 @@ fn a_reused_deleted_path_does_not_claim_a_dng_restore() {
     let id = PhotoId(report.imported[0]);
     let old = file_source_path(s.catalog.photo(id).unwrap());
     let wanted = std::fs::read(&old).unwrap();
-    s.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
+    s.catalog.apply(Op::SetDeleted { id, deleted: true, deleted_at: None }).unwrap();
     let other = changed_dng_sample(&wanted);
     std::fs::write(&old, &other).unwrap();
     let report = crate::import::import_with(&mut s, &[old.clone(), input], &opts).unwrap();

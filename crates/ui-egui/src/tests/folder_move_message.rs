@@ -105,7 +105,7 @@ fn a_copy_of_a_deleted_original_is_counted() {
     let mut copy = Photo::new(id, Source::File { path }, "beach.png", "PNG", 8, 8, "2026-01-01T10:00:00");
     copy.copy_of = Some(original);
     h.app.session.catalog.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
-    h.app.session.catalog.apply(Op::SetDeleted { id: original, deleted: true }).unwrap();
+    h.app.session.catalog.apply(Op::SetDeleted { id: original, deleted: true, deleted_at: None }).unwrap();
     let text = move_into(&mut h, &trip, &archive);
     assert_eq!(text, "Moved “trip” into “archive”. Photos: 1. Edit → Undo moves it back.");
     let _ = std::fs::remove_dir_all(&root);

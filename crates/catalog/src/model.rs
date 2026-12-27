@@ -425,6 +425,10 @@ pub struct Photo {
     /// In "Recently Deleted".
     #[serde(default)]
     pub deleted: bool,
+    /// When it was moved there, as [`Photo::imported`] is written. `None` for a photo that is not in
+    /// Recently Deleted, and for one moved there before the date was kept: that date is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<String>,
     /// Seen while browsing a folder on disk (Local), not added to the library: only folder views
     /// show it until it is added.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -624,6 +628,7 @@ impl Photo {
             history: Vec::new(),
             history_cursor: None,
             deleted: false,
+            deleted_at: None,
             local: false,
             duration: None,
             as_shot_wb: None,

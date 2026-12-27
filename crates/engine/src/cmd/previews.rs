@@ -28,7 +28,11 @@ pub const STANDARD_EDGE: usize = 2048;
 pub(crate) struct BuildSizes {
     /// Automatic builds can accept an existing view between the loupe and the next step.
     minimum: Option<usize>,
+    /// The long edge the build renders at; a photo asked for less has a smaller original.
+    step: Option<usize>,
     smaller: AtomicBool,
+    /// The long edge of the smallest reused view that falls short of what was asked of it.
+    smallest_reused: Mutex<Option<usize>>,
     pub(crate) planned: u64,
     views: Option<Arc<std::sync::Mutex<crate::prep::ViewEdges>>>,
     /// Retiring a library waits for a view write or an accepted cache hit and its accounting.
@@ -38,7 +42,9 @@ pub(crate) struct BuildSizes {
 
 impl BuildSizes {
     fn record(&self, photo: lightcraft_catalog::PhotoId, edge: usize, requested: usize) {
-        if self.minimum.is_some() && (edge as f64) < requested as f64 * 0.99 {
+        // A cache hit already used the size tolerance. Only a full view earns the whole step
+        // (a small original's view within the tolerance of its own size is full).
+        if self.minimum.is_some() && self.falls_short(edge, requested) {
             self.smaller.store(true, Ordering::Relaxed);
         }
         if edge > STANDARD_EDGE
@@ -48,8 +54,29 @@ impl BuildSizes {
         }
     }
 
+    /// Whether a view of `edge` is short of `requested`. A small original's view at its own size
+    /// (within the tolerance) covers any larger request, so it is not short.
+    fn falls_short(&self, edge: usize, requested: usize) -> bool {
+        let small_original = self.step.is_some_and(|step| requested < step);
+        edge < requested && (!small_original || (edge as f64) < requested as f64 * 0.99)
+    }
+
+    /// A reused view may be up to the size tolerance short of what was asked. Keep its real size,
+    /// so a later size check doesn't allow that tolerance a second time.
+    fn record_reused(&self, edge: usize, requested: usize) {
+        if self.falls_short(edge, requested) {
+            let mut smallest = self.smallest_reused.lock().unwrap_or_else(PoisonError::into_inner);
+            *smallest = Some(smallest.map_or(edge, |smallest| smallest.min(edge)));
+        }
+    }
+
     pub(crate) fn prepared_edge(&self, step: usize) -> usize {
         if self.smaller.load(Ordering::Relaxed) { self.minimum.unwrap_or(step) } else { step }
+    }
+
+    /// `claimed`, limited to the real size of the smallest reused view that fell short.
+    pub(crate) fn limit_to_reused(&self, claimed: usize) -> usize {
+        self.smallest_reused.lock().unwrap_or_else(PoisonError::into_inner).map_or(claimed, |edge| edge.min(claimed))
     }
 }
 
@@ -333,6 +360,7 @@ fn built_for(jobs: &[RenderJob], sizes: Option<&BuildSizes>) -> bool {
             return false;
         }
         sizes.record(photo, edge, requested);
+        sizes.record_reused(edge, requested);
     }
     !jobs.is_empty()
 }
@@ -1042,7 +1070,7 @@ fn launch_build(
     };
     // Full-size builds don't participate in the standard preview budget.
     let views = edge.map(|_| s.prep.view_edges.clone());
-    let sizes = BuildSizes { minimum: launch.minimum, planned, views, ..Default::default() };
+    let sizes = BuildSizes { minimum: launch.minimum, step: edge, planned, views, ..Default::default() };
     let (adopted_task, cancel) = adopted.map_or_else(|| (None, Arc::default()), |(task, cancel)| (Some(task), cancel));
     #[cfg_attr(not(test), allow(unused_mut))]
     let mut build_state =
@@ -2421,6 +2449,24 @@ mod tests {
         assert!(live.sizes.prepared_edge(640) < 640, "the current build recorded the smaller cached view");
         assert!(!super::built_for(&jobs, Some(&old.sizes)));
         assert_eq!(old.sizes.prepared_edge(640), 640, "the old build's accounting is frozen");
+    }
+
+    // A small original's cached view within the tolerance of its own size is a full view.
+    #[test]
+    fn a_small_original_within_tolerance_keeps_the_prepared_edge() {
+        let sizes = |step| super::BuildSizes { minimum: Some(2048), step, ..Default::default() };
+        let small = sizes(Some(3072));
+        small.record(lightcraft_catalog::PhotoId(1), 2975, 3000);
+        small.record_reused(2975, 3000);
+        assert_eq!(small.prepared_edge(3072), 3072);
+        assert_eq!(small.limit_to_reused(3072), 3072);
+        small.record(lightcraft_catalog::PhotoId(1), 2900, 3000);
+        small.record_reused(2900, 3000);
+        assert_eq!(small.prepared_edge(3072), 2048);
+        assert_eq!(small.limit_to_reused(3072), 2900);
+        let full = sizes(Some(3000));
+        full.record(lightcraft_catalog::PhotoId(1), 2975, 3000);
+        assert_eq!(full.prepared_edge(3000), 2048, "a view short of a full-sized request is short");
     }
 
     #[test]
