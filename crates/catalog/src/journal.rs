@@ -1288,12 +1288,13 @@ impl Journal {
         } else if let (Some(from), false) = (older, rewritten) {
             // The library may go on as it is when it can't be upgraded now (the next open tries
             // again), unless it already contains settings or promotion history an older build would drop,
+            // repaired orphaned virtual copies whose promoted owner must be persisted before further edits,
             // or states other defaults than this build's: what is appended would leave out values
             // that mean something else there.
             // New changes that an older reader cannot replay wait for an upgrade (see `needs_snapshot_for`).
             // What is appended is this build's ops; the files kept when a later snapshot upgrades it are
             // the library as it is here (`behind_at`), which an older build reads.
-            let how = if requires_upgrade || report.other_defaults { Upgrade::Required } else { Upgrade::May };
+            let how = if requires_upgrade || report.other_defaults || repaired_copies { Upgrade::Required } else { Upgrade::May };
             if let Some(kept) = j.upgrade(&catalog, from, snap.as_deref(), &log, how)? {
                 rewritten = true;
                 report.upgraded_from = Some(from);
