@@ -60,7 +60,7 @@ pub(super) fn keyword_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[
     // the chosen keyword's row, however its path is cased
     let selected = rows.iter_mut().find_map(|row| {
         let (path, chosen) = paths.get(&row.key).zip(chosen.as_deref())?;
-        if !chosen.eq_ignore_ascii_case(path) {
+        if !lightcraft_catalog::keywords::same(chosen, path) {
             return None;
         }
         row.tip = Some(keyword_tip(path, row.group, true));
