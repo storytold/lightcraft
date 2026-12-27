@@ -30,13 +30,18 @@
 //!   counts time the process was running, so a computer that slept or a debugger that paused the
 //!   process does not count as a slow start.
 //! - **Best effort:** no settings folder (`--memory`, `LIGHTCRAFT_NO_PREFS`) or one that can't be
-//!   written: the stages still go to the log, without a marker. The marker holds the version,
-//!   process id, stage and the time since launch it was last written (on entering the stage, then
-//!   at each of the watchdog's marks, so a start that hung shows roughly how long); never a path
-//!   or a library name.
+//!   written: the stages still go to the log, without a marker. The marker holds the version and
+//!   process id, then one line per record: a stage and the time since launch it was written (on
+//!   entering the stage, then at each of the watchdog's marks, so a start that hung shows roughly
+//!   how long); never a path or a library name.
+//! - **Only ever added to:** a record is appended after the ones before it, never written over
+//!   them, so whenever the process is killed (or the disk fills) the last complete record is in
+//!   the file. The next launch reads the last line that ends; a torn last line is ignored. The
+//!   header is written before the marker gets its name, so a `.marker` always has it. Stages only
+//!   move forward and the watchdog has three marks, so a marker holds at most ten records.
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{Read, Seek, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -92,10 +97,13 @@ impl Stage {
     }
 }
 
-const MAGIC: &str = "lightcraft-startup 1";
+/// The marker's first line. Version 2 appends one `stage <key> <ms>` line per record; version 1
+/// (never released) rewrote `stage <key>` and `after_ms <ms>` in place, and still reads.
+const MAGIC: &str = "lightcraft-startup 2";
 /// The start of [`MAGIC`] every version of the marker keeps.
 const MAGIC_WORD: &str = "lightcraft-startup ";
-/// A marker is a few short lines; anything longer is not one of ours.
+/// A marker is a few short lines; anything longer is not one of ours. The writer stops adding
+/// records before this (it never has more than ten, each under 40 bytes).
 const MAX_MARKER_BYTES: u64 = 1024;
 /// Leftover markers looked at per launch (each is one process that died while starting).
 const MAX_LEFTOVERS: usize = 16;
@@ -103,9 +111,53 @@ const MAX_LEFTOVERS: usize = 16;
 /// within moments of creating it).
 const STALE_NEW: Duration = Duration::from_secs(60);
 
-/// The marker's text for `stage`, reached `after` the launch.
-fn marker_text(version: &str, pid: u32, stage: Stage, after: Duration) -> String {
-    format!("{MAGIC}\nversion {version}\npid {pid}\nstage {}\nafter_ms {}\n", stage.key(), after.as_millis())
+/// The marker's header, written once, before its first record.
+fn marker_header(version: &str, pid: u32) -> String {
+    format!("{MAGIC}\nversion {}\npid {pid}\n", clean(version))
+}
+
+/// One record: `stage` reached (or still current) `after` the launch. One line, so a record is
+/// complete exactly when its line ends.
+fn marker_record(stage: Stage, after: Duration) -> String {
+    format!("stage {} {}\n", stage.key(), after.as_millis())
+}
+
+/// A whole marker as it reads after `records`, for tests.
+#[cfg(test)]
+fn marker_text(version: &str, pid: u32, records: &[(Stage, Duration)]) -> String {
+    let mut text = marker_header(version, pid);
+    for (stage, after) in records {
+        text.push_str(&marker_record(*stage, *after));
+    }
+    text
+}
+
+/// Where records are appended; a `File` in the app, a fault-injecting buffer in tests.
+trait RecordFile: Write + Seek {
+    fn truncate_to(&mut self, len: u64) -> std::io::Result<()>;
+}
+
+impl RecordFile for File {
+    fn truncate_to(&mut self, len: u64) -> std::io::Result<()> {
+        self.set_len(len)
+    }
+}
+
+/// Append `record` at `end` (the length of the complete records before it) and return the new
+/// end. The records before `end` are never written over. On a failure (a full disk) the part
+/// written is cut off again, best effort; one left behind is a line that never ends, which the
+/// reader ignores and the next record writes over.
+fn append_record(file: &mut impl RecordFile, end: u64, record: &str) -> std::io::Result<u64> {
+    let new_end = end.saturating_add(record.len() as u64);
+    if new_end > MAX_MARKER_BYTES {
+        return Err(std::io::Error::other("the stage marker is full"));
+    }
+    let written = file.seek(SeekFrom::Start(end)).and_then(|_| file.write_all(record.as_bytes()));
+    if let Err(e) = written {
+        let _ = file.truncate_to(end);
+        return Err(e);
+    }
+    Ok(new_end)
 }
 
 /// A start that did not finish, as its marker tells it.
@@ -118,10 +170,14 @@ pub struct Leftover {
 }
 
 impl Leftover {
-    /// Read a marker. `None`: empty (a start that finished, or one being cleared) or not ours.
-    fn parse(text: &str) -> Option<Self> {
+    /// Read a marker's bytes. Only lines that end count: a last line cut short by a kill or a
+    /// full disk is ignored, so the record before it is the one read. `None`: no record (empty, a
+    /// start that finished or had reached no stage, or one being cleared) or not ours.
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let complete = bytes.get(..bytes.iter().rposition(|&b| b == b'\n')?.saturating_add(1))?;
+        let text = std::str::from_utf8(complete).ok()?;
         let mut lines = text.lines();
-        if lines.next()? != MAGIC {
+        if !lines.next()?.starts_with(MAGIC_WORD) {
             return None;
         }
         let (mut version, mut stage, mut after) = (None, None, None);
@@ -129,8 +185,18 @@ impl Leftover {
             let Some((key, value)) = line.split_once(' ') else { continue };
             match key {
                 "version" => version = Some(clean(value)),
-                "stage" => stage = Some(Stage::parse(value).ok_or_else(|| clean(value))),
-                "after_ms" => after = value.trim().parse::<u64>().ok().map(Duration::from_millis),
+                "stage" => {
+                    let mut parts = value.split(' ');
+                    let name = parts.next().unwrap_or_default();
+                    // (a record with no stage in it is no record)
+                    if name.is_empty() {
+                        continue;
+                    }
+                    stage = Some(Stage::parse(name).ok_or_else(|| clean(name)));
+                    after = parts.next().and_then(parse_ms);
+                }
+                // version 1: the time of the stage line before it
+                "after_ms" => after = parse_ms(value),
                 _ => {}
             }
         }
@@ -149,6 +215,10 @@ impl Leftover {
         let after = self.after.map(|a| format!(", last recorded {:.1} s after it was launched", a.as_secs_f64())).unwrap_or_default();
         format!("startup: an earlier start of LightCraft{version} did not finish: it stopped while {stage}{after}")
     }
+}
+
+fn parse_ms(value: &str) -> Option<Duration> {
+    value.trim().parse::<u64>().ok().map(Duration::from_millis)
 }
 
 /// Text from a marker, for the log: short, printable, one line.
@@ -180,6 +250,8 @@ struct State {
 struct Marker {
     file: File,
     path: PathBuf,
+    /// The length of the header and the complete records: the next record goes here.
+    end: u64,
     /// The stage last written and its time: a stage or a time written late by another thread
     /// never rewinds it.
     written: Option<(Stage, Duration)>,
@@ -194,8 +266,8 @@ impl Journal {
             for leftover in take_leftovers(&dir) {
                 log::warn!("{}", leftover.message());
             }
-            marker = create_marker(&dir)
-                .map(|(file, path)| Marker { file, path, written: None })
+            marker = create_marker(&dir, &marker_header(version, std::process::id()))
+                .map(|(file, path, end)| Marker { file, path, end, written: None })
                 .map_err(|e| log::warn!("startup: no stage marker in the settings folder ({e}); stages go to the log only"))
                 .ok();
         }
@@ -254,10 +326,11 @@ impl Journal {
         // (gone: startup finished meanwhile; written further: a later stage or time got here first)
         let Some(m) = marker.as_mut().filter(|m| m.written.is_none_or(|w| w < (stage, after))) else { return };
         m.written = Some((stage, after));
-        let text = marker_text(&self.version, std::process::id(), stage, after);
-        // no sync: the page cache outlives a process that dies; only the OS going down loses it
-        if let Err(e) = m.file.set_len(0).and_then(|()| m.file.rewind()).and_then(|()| m.file.write_all(text.as_bytes())) {
-            log::warn!("startup: could not write the stage marker: {e}");
+        // appended, never over the records before it: whenever this stops, the last complete
+        // record is in the file. No sync: the page cache outlives a process that dies
+        match append_record(&mut m.file, m.end, &marker_record(stage, after)) {
+            Ok(end) => m.end = end,
+            Err(e) => log::warn!("startup: could not write the stage marker: {e}"),
         }
     }
 
@@ -488,9 +561,12 @@ fn take_leftovers(dir: &Path) -> Vec<Leftover> {
         if !empty && (bytes.len() as u64 > MAX_MARKER_BYTES || !bytes.starts_with(MAGIC_WORD.as_bytes())) {
             continue;
         }
-        // (a marker is plain text)
-        let Ok(text) = std::str::from_utf8(&bytes) else { continue };
-        if let Some(leftover) = Leftover::parse(text) {
+        // (a marker is plain text, a torn last line too: a prefix of an ASCII record, or the zeros
+        // a file system may leave after a crash)
+        if std::str::from_utf8(&bytes).is_err() {
+            continue;
+        }
+        if let Some(leftover) = Leftover::parse(&bytes) {
             found.push(leftover);
         }
         // emptied first: another copy that opened it meanwhile then reads nothing to report
@@ -525,13 +601,14 @@ fn remove_stale_new(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
-/// This copy's marker, locked while it runs. Created empty: a stage fills it.
+/// This copy's marker, locked while it runs, holding `header` (returned: its length); each stage
+/// adds a record.
 ///
 /// Made as `<name>.new`, which the scan of a copy launching at the same moment skips, locked, and
 /// only then renamed to `<name>.marker`: a scan sees it locked or not at all. The name is new
 /// (process id plus a random part, created only if it doesn't exist), so making it never opens
 /// or empties another copy's marker, even one from another computer sharing the folder.
-fn create_marker(dir: &Path) -> std::io::Result<(File, PathBuf)> {
+fn create_marker(dir: &Path, header: &str) -> std::io::Result<(File, PathBuf, u64)> {
     use std::hash::{BuildHasher, Hasher};
     std::fs::create_dir_all(dir)?;
     // a random key per call (std seeds it from the OS), plus the time for platforms that don't
@@ -540,13 +617,16 @@ fn create_marker(dir: &Path) -> std::io::Result<(File, PathBuf)> {
     let name = format!("{}-{:016x}", std::process::id(), hasher.finish());
     let staging = dir.join(format!("{name}.new"));
     let path = dir.join(format!("{name}.marker"));
-    let file = OpenOptions::new().read(true).write(true).create_new(true).open(&staging)?;
+    let mut file = OpenOptions::new().read(true).write(true).create_new(true).open(&staging)?;
     let made = (|| {
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => return Err(std::io::Error::other("the new stage marker is locked by another process")),
             Err(TryLockError::Error(e)) => log::info!("startup: can't lock the stage marker ({e})"),
         }
+        // the header before the name: a `.marker` always starts as one does (a full disk here
+        // means no marker, not a torn one)
+        file.write_all(header.as_bytes())?;
         if path.try_exists()? {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a stage marker of that name exists"));
         }
@@ -557,7 +637,7 @@ fn create_marker(dir: &Path) -> std::io::Result<(File, PathBuf)> {
         let _ = std::fs::remove_file(&staging);
         return Err(e);
     }
-    Ok((file, path))
+    Ok((file, path, header.len() as u64))
 }
 
 #[cfg(test)]
@@ -734,7 +814,7 @@ mod tests {
         let not_a_marker = folder.join("3-00000000000000c3.marker");
         old(&not_a_marker, "someone else's notes");
         let died = folder.join("4-00000000000000d4.marker");
-        old(&died, &marker_text("1", 4, Stage::OpeningLibrary, Duration::from_secs(1)));
+        old(&died, &marker_text("1", 4, &[(Stage::OpeningLibrary, Duration::from_secs(1))]));
         let stale = folder.join("5-00000000000000e5.new");
         old(&stale, "");
         let left = take_leftovers(&folder);
@@ -765,7 +845,7 @@ mod tests {
         let mixed_bytes = [MAGIC.as_bytes(), b"\n\xff\xfe"].concat();
         std::fs::write(&mixed, &mixed_bytes).unwrap();
         let died = folder.join("7-00000000000000a7.marker");
-        std::fs::write(&died, marker_text("1", 7, Stage::OpeningLibrary, Duration::from_secs(1))).unwrap();
+        std::fs::write(&died, marker_text("1", 7, &[(Stage::OpeningLibrary, Duration::from_secs(1))])).unwrap();
         let left = take_leftovers(&folder);
         assert_eq!(left.len(), 1, "the start that died is found past the other files: {left:?}");
         assert!(!died.exists());
@@ -867,16 +947,149 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A kill can stop a record at any byte: the next launch then reads the record before it,
+    /// with its time, never a stage or a time cut short. Also the forms a crash leaves on disk: a
+    /// line of zeros, an empty line, a record with no stage. The very first record torn leaves
+    /// no stage to report, and the marker is still cleared.
+    #[test]
+    fn a_torn_last_record_reads_as_the_one_before() {
+        let before = [(Stage::Settings, Duration::from_millis(40)), (Stage::OpeningLibrary, Duration::from_millis(2500))];
+        let complete = marker_text("1.0", 9, &before);
+        let next = marker_record(Stage::SettingUpWindow, Duration::from_millis(123_456));
+        for cut in 0..next.len() {
+            let mut bytes = complete.clone().into_bytes();
+            bytes.extend_from_slice(next.as_bytes().get(..cut).unwrap());
+            let left = Leftover::parse(&bytes).unwrap();
+            assert_eq!((left.stage, left.after), (Ok(Stage::OpeningLibrary), Some(Duration::from_millis(2500))), "cut after {cut} bytes");
+        }
+        let mut whole = complete.clone();
+        whole.push_str(&next);
+        assert_eq!(Leftover::parse(whole.as_bytes()).unwrap().stage, Ok(Stage::SettingUpWindow), "a whole record counts");
+        for tail in [&b"\0\0\0\0\0\0"[..], b"\n", b"stage \n", b"stage\n", b"\0\0\0\n"] {
+            let mut bytes = complete.clone().into_bytes();
+            bytes.extend_from_slice(tail);
+            let left = Leftover::parse(&bytes).unwrap();
+            assert_eq!((left.stage, left.after), (Ok(Stage::OpeningLibrary), Some(Duration::from_millis(2500))), "tail {tail:?}");
+        }
+
+        // through the scan, as the next launch reads it
+        let d = dir("torn");
+        let folder = d.join("startup");
+        std::fs::create_dir_all(&folder).unwrap();
+        let torn = folder.join("9-00000000000000c9.marker");
+        std::fs::write(&torn, [complete.as_bytes(), &next.as_bytes()[..9]].concat()).unwrap();
+        let first_torn = folder.join("10-00000000000000ca.marker");
+        std::fs::write(&first_torn, format!("{}stage libr", marker_header("1.0", 10))).unwrap();
+        let left = take_leftovers(&folder);
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(left[0].stage, Ok(Stage::OpeningLibrary));
+        assert!(markers(&d).is_empty(), "both are the journal's and are cleared");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A live journal only ever adds to its marker: the header is there before the first stage,
+    /// and each record leaves every byte before it as it was.
+    #[test]
+    fn records_are_added_never_written_over() {
+        let d = dir("append");
+        let (ms, c) = clock();
+        let journal = Journal::begin(Some(d.clone()), "1.0", c);
+        let mut seen = read_marker(&journal);
+        assert!(seen.starts_with(MAGIC), "the header is written before the marker has its name: {seen:?}");
+        for (stage, t) in [(Stage::Settings, 5), (Stage::WindowRenderer, 300), (Stage::OpeningLibrary, 900)] {
+            ms.store(t, Ordering::Relaxed);
+            journal.reach(stage);
+            let now = read_marker(&journal);
+            assert!(now.starts_with(&seen) && now.len() > seen.len(), "{seen:?} then {now:?}");
+            seen = now;
+        }
+        ms.store(30_000, Ordering::Relaxed);
+        assert!(journal.report(&SlowStart { running: Duration::from_secs(30), paused: Duration::ZERO }));
+        let now = read_marker(&journal);
+        assert!(now.starts_with(&seen), "the watchdog's record is added too");
+        let left = Leftover::parse(now.as_bytes()).unwrap();
+        assert_eq!((left.stage, left.after), (Ok(Stage::OpeningLibrary), Some(Duration::from_secs(30))));
+        journal.finish("finished");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A file that takes only so many more bytes, then fails, as a full disk does.
+    struct FullDisk {
+        bytes: std::io::Cursor<Vec<u8>>,
+        room: usize,
+    }
+
+    impl Write for FullDisk {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.room == 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::StorageFull, "no space left"));
+            }
+            let n = buf.len().min(self.room);
+            self.room -= n;
+            self.bytes.write(buf.get(..n).unwrap())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for FullDisk {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            self.bytes.seek(to)
+        }
+    }
+
+    impl RecordFile for FullDisk {
+        fn truncate_to(&mut self, len: u64) -> std::io::Result<()> {
+            self.bytes.get_mut().truncate(usize::try_from(len).unwrap());
+            Ok(())
+        }
+    }
+
+    /// A full disk part way through a record: the records before it stay whole and are what the
+    /// next launch reads; the part written is cut off, and once there is room the next record
+    /// is added after the last whole one.
+    #[test]
+    fn a_full_disk_keeps_the_last_whole_record() {
+        let header = marker_header("1.0", 3);
+        let mut disk = FullDisk { bytes: std::io::Cursor::new(header.clone().into_bytes()), room: 0 };
+        let mut end = header.len() as u64;
+        disk.room = 30;
+        end = append_record(&mut disk, end, &marker_record(Stage::OpeningLibrary, Duration::from_millis(700))).unwrap();
+        let kept = disk.bytes.get_ref().clone();
+        assert!(append_record(&mut disk, end, &marker_record(Stage::SettingUpWindow, Duration::from_millis(9000))).is_err());
+        assert_eq!(disk.bytes.get_ref(), &kept, "the part written is cut off again");
+        assert_eq!(Leftover::parse(disk.bytes.get_ref()).unwrap().stage, Ok(Stage::OpeningLibrary));
+        disk.room = 100;
+        end = append_record(&mut disk, end, &marker_record(Stage::SettingUpWindow, Duration::from_millis(9500))).unwrap();
+        assert_eq!(end, disk.bytes.get_ref().len() as u64);
+        let left = Leftover::parse(disk.bytes.get_ref()).unwrap();
+        assert_eq!((left.stage, left.after), (Ok(Stage::SettingUpWindow), Some(Duration::from_millis(9500))));
+    }
+
+    /// Every record a start can write fits: seven stages, then the watchdog's three marks, at
+    /// the longest times, with a long version text.
+    #[test]
+    fn a_marker_stays_small() {
+        let mut records: Vec<(Stage, Duration)> = Stage::ALL.iter().map(|s| (*s, Duration::from_secs(u64::from(u32::MAX)))).collect();
+        records.extend([(Stage::RestoringView, Duration::from_secs(u64::from(u32::MAX))); 3]);
+        let text = marker_text(&"9".repeat(200), u32::MAX, &records);
+        assert!((text.len() as u64) < MAX_MARKER_BYTES, "{} bytes", text.len());
+    }
+
     /// Markers from another version still read: an unknown stage is named, not dropped; text
     /// that isn't a marker, or an emptied one, is no report.
     #[test]
     fn markers_read_leniently() {
-        let newer = Leftover::parse("lightcraft-startup 1\nversion 9.9\nstage warp-drive\nextra x\n").unwrap();
+        let newer = Leftover::parse(b"lightcraft-startup 3\nversion 9.9\nstage warp-drive 5 x\nextra x\n").unwrap();
         assert_eq!(newer.stage, Err("warp-drive".into()));
         assert!(newer.message().contains("warp-drive"));
-        assert!(Leftover::parse("").is_none());
-        assert!(Leftover::parse("something else\nstage library\n").is_none());
-        let hostile = Leftover::parse(&format!("lightcraft-startup 1\nstage {}\u{7}\nafter_ms -5\n", "x".repeat(5000))).unwrap();
+        assert!(Leftover::parse(b"").is_none());
+        assert!(Leftover::parse(b"something else\nstage library 5\n").is_none());
+        // the first format, which rewrote one record in place
+        let first = Leftover::parse(b"lightcraft-startup 1\nversion 1.0\npid 4\nstage library\nafter_ms 2500\n").unwrap();
+        assert_eq!((first.stage, first.after), (Ok(Stage::OpeningLibrary), Some(Duration::from_millis(2500))));
+        let hostile = Leftover::parse(format!("lightcraft-startup 1\nstage {}\u{7}\nafter_ms -5\n", "x".repeat(5000)).as_bytes()).unwrap();
         assert!(hostile.message().len() < 300 && hostile.after.is_none());
     }
 
