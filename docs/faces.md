@@ -321,6 +321,8 @@ the grid does.
 The cards come with the most photos first. The **Sort** menu in the header, left of the count, shows them **By name**
 instead: A to Z, ignoring capitals. The choice is saved with the window's settings; `people.sort {by?: "photos" | "name"}`,
 without `by`, switches between the two. `faces.people {sort?: "photos" | "name"}` lists the cards as data, in either order.
+In a narrow window the menu loses its label and narrows, and the source's name and the way back to a person shorten, so
+nothing in the header overlaps.
 
 Right-click a person's card, or use **Rename Person…** on their page, to rename every face of that person in the library
 at once (`faces.renamePerson`). The name is matched the way the cards are grouped (trimmed, ignoring capitalization) and

@@ -115,17 +115,49 @@ fn a_saved_order_this_build_does_not_know_costs_no_other_setting() {
     assert_eq!((read.people_sort, read.thumb_size), (PeopleSort::Photos, 210.0));
 }
 
+/// The People view of an album with a long name, with the way back to zoe's page next to the title.
+fn an_album_and_the_way_back(h: &mut Headless) {
+    let ids = three_people(h);
+    let album = exec(h, "album.create", json!({"name": "A summer by the sea with everyone who came along"}))["id"].as_u64().unwrap();
+    exec(h, "album.addPhotos", json!({"id": album, "ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()}));
+    exec(h, "library.source", json!({"kind": "album", "id": album}));
+    exec(h, "view.person", json!({"name": "zoe"}));
+    // (leaving the page keeps it one click away, next to the title)
+    exec(h, "view.people", json!({}));
+}
+
+/// The smallest window with both side panels open leaves the header its least room: the menu, the source's name and the
+/// way back all shrink, and none runs into another.
+#[test]
+fn between_two_side_panels_the_way_back_still_ends_before_the_sort_menu() {
+    for width in [crate::window_place::MIN_SIZE[0], 960.0, 1040.0, 1120.0] {
+        let mut h = demo([width, 700.0]);
+        h.app.ui.left_panel = true;
+        h.app.ui.right = crate::state::RightPanel::Edit;
+        an_album_and_the_way_back(&mut h);
+        assert!(h.app.ui.left_panel && h.app.ui.right != crate::state::RightPanel::None, "both panels are open");
+        let one = |h: &mut Headless, id: &str| widgets(h, id).first().map(|(_, r)| *r);
+        let menu = one(&mut h, "people:sort").expect("the Sort menu is shown");
+        let chip = one(&mut h, "people:last").expect("the way back is shown");
+        assert!(chip[0] + chip[2] <= menu[0], "{width}: the way back {chip:?} ends before the menu {menu:?}");
+        if let Some(source) = one(&mut h, "people:source") {
+            assert!(source[0] + source[2] <= chip[0], "{width}: the source {source:?} ends before the way back {chip:?}");
+        }
+        // the arrow alone still says whose page it leads to
+        h.view.ctx.enable_accesskit();
+        h.step();
+        h.step();
+        let tree = h.view.accesskit.take().expect("an accessibility tree");
+        let named = tree.nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label().is_some_and(|l| l == "zoe"));
+        assert!(named, "{width}: the way back is named by the person");
+    }
+}
+
 /// In a narrow window the source's name and the way back to a person give way to the menu, never run under it.
 #[test]
 fn the_source_and_the_way_back_end_before_the_sort_menu() {
     let mut h = demo([760.0, 700.0]);
-    let ids = three_people(&mut h);
-    let album = exec(&mut h, "album.create", json!({"name": "A summer by the sea with everyone who came along"}))["id"].as_u64().unwrap();
-    exec(&mut h, "album.addPhotos", json!({"id": album, "ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()}));
-    exec(&mut h, "library.source", json!({"kind": "album", "id": album}));
-    exec(&mut h, "view.person", json!({"name": "zoe"}));
-    // (leaving the page keeps it one click away, next to the title)
-    exec(&mut h, "view.people", json!({}));
+    an_album_and_the_way_back(&mut h);
     let sort = widgets(&mut h, "people:sort");
     let [(_, menu)] = sort.as_slice() else { panic!("one Sort menu: {sort:?}") };
     for id in ["people:source", "people:last"] {
