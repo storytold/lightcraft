@@ -312,10 +312,15 @@ pub fn is_background() -> bool {
 /// Run `f`, whose probe of a file someone waits for (an edit): it is counted at the [`work_gate`] without waiting
 /// there, as interactive decodes are. Other probes wait, whichever thread runs them.
 pub fn urgently<R>(f: impl FnOnce() -> R) -> R {
-    let was = URGENT.with(|u| u.replace(true));
-    let r = f();
-    URGENT.with(|u| u.set(was));
-    r
+    // (put back also when `f` panics: a thread that catches that goes on)
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            URGENT.with(|u| u.set(self.0));
+        }
+    }
+    let _restore = Restore(URGENT.with(|u| u.replace(true)));
+    f()
 }
 
 /// Is this thread running work someone waits for ([`urgently`])?

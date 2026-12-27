@@ -1031,6 +1031,9 @@ impl crate::Session {
         let Some(probe) = self.media.file_probe.clone() else { return };
         let fits = |control: &str, v: f64| lightcraft_develop::controls::find(control).is_none_or(|c| (c.min..=c.max).contains(&v));
         let drag = self.interaction_serial();
+        if self.media.as_shot_unread.0 != drag {
+            self.media.as_shot_unread = (drag, Default::default());
+        }
         for &id in ids {
             let Some(p) = self.catalog.photo(id) else { continue };
             let impossible = p.as_shot_wb.is_some_and(|(temp, tint)| !fits("wb.temp", temp) || !fits("wb.tint", tint));
@@ -1038,7 +1041,7 @@ impl crate::Session {
             if !impossible || !p.develops_raw() || p.relative_wb() || self.media.as_shot_rechecked.contains(&id) {
                 continue;
             }
-            if drag.is_some_and(|drag| self.media.as_shot_unread == Some((drag, id))) {
+            if self.media.as_shot_unread.1.contains(&id) {
                 continue;
             }
             if self.media.availability.is_offline(path) || (self.media.online_only)(std::path::Path::new(path)) {
@@ -1046,7 +1049,9 @@ impl crate::Session {
             }
             // (someone waits for the edit: the read doesn't queue behind background decodes)
             let Ok(info) = crate::memory::urgently(|| probe(path)) else {
-                self.media.as_shot_unread = drag.map(|drag| (drag, id));
+                if drag.is_some() {
+                    self.media.as_shot_unread.1.insert(id);
+                }
                 continue;
             };
             self.media.as_shot_rechecked.insert(id);

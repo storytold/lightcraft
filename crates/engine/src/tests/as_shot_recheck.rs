@@ -151,10 +151,10 @@ fn auto_sync_starts_each_photo_from_its_own_white() {
     }
 }
 
-/// A file that can't be read is tried once in a drag, not at every step, and again by the next edit.
+/// A file that can't be read is tried once in a drag, not at every step, and again by the next edit. So is each of two.
 #[test]
 fn a_drag_tries_an_unreadable_file_once() {
-    let (mut s, _, reads) = imported("drag", WRONG);
+    let (mut s, ids, reads) = imported("drag", WRONG);
     let count = reads.clone();
     s.media.file_probe = Some(Arc::new(move |_| {
         count.fetch_add(1, Ordering::Relaxed);
@@ -164,10 +164,14 @@ fn a_drag_tries_an_unreadable_file_once() {
     for temp in [5000, 5200, 5500] {
         s.execute("develop.set", &json!({"control": "wb.temp", "value": temp})).unwrap();
     }
-    s.end_interaction().unwrap();
     assert_eq!(reads.load(Ordering::Relaxed), 1);
-    s.execute("develop.set", &json!({"control": "wb.temp", "value": 5600})).unwrap();
-    assert_eq!(reads.load(Ordering::Relaxed), 2);
+    for temp in [5600, 5700] {
+        s.execute("develop.set", &json!({"ids": [ids[0].0, ids[1].0], "control": "wb.temp", "value": temp})).unwrap();
+    }
+    s.end_interaction().unwrap();
+    assert_eq!(reads.load(Ordering::Relaxed), 2, "the other photo once too");
+    s.execute("develop.set", &json!({"control": "wb.temp", "value": 5800})).unwrap();
+    assert_eq!(reads.load(Ordering::Relaxed), 3);
 }
 
 /// An edit's read doesn't wait for the memory background work holds.
