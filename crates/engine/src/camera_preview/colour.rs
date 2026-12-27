@@ -148,14 +148,17 @@ fn identity_tone_curve(curve: Option<&lightcraft_raw::profile::ToneCurve>) -> bo
     })
 }
 
-/// A DNG with its own colour model whose tone is not (yet) defined by the file: a matrix, no
-/// non-identity `ProfileToneCurve` and no `ProfileGainTableMap`. A `LookTable` does not define the tone: an
-/// Adobe Standard profile carries one without a tone curve and is rendered with Lightroom's default curve on
-/// top (Lightroom Classic's lossy DNGs rendered flat and dull without a fit), and the fit applies the tables
-/// to its proxy, so it fits only the tone around them.
+/// A DNG, or a CFA TIFF in DNG's tags (Hasselblad 3FR and FFF, #1277), with its own colour model whose tone is not
+/// (yet) defined by the file: a matrix, no non-identity `ProfileToneCurve` and no `ProfileGainTableMap`. A `LookTable`
+/// does not define the tone: an Adobe Standard profile carries one without a tone curve and is rendered with
+/// Lightroom's default curve on top (Lightroom Classic's lossy DNGs rendered flat and dull without a fit), and the fit
+/// applies the tables to its proxy, so it fits only the tone around them.
 pub(crate) fn dng_tone_eligible(raw: &RawImage, t: &CameraTransform) -> bool {
     let p = &raw.color.profile;
-    raw.format == RawFormat::Dng && !t.matrix_is_fallback && identity_tone_curve(p.tone_curve.as_ref()) && p.gain_table_map.is_none()
+    matches!(raw.format, RawFormat::Dng | RawFormat::CfaTiff)
+        && !t.matrix_is_fallback
+        && identity_tone_curve(p.tone_curve.as_ref())
+        && p.gain_table_map.is_none()
 }
 
 /// [`starting_colour`] with the JPEG fit (the look, and whether the JPEG is black and white) and the black-and-white
