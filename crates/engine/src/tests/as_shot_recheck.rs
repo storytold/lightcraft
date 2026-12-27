@@ -151,6 +151,44 @@ fn auto_sync_starts_each_photo_from_its_own_white() {
     }
 }
 
+/// An edit that names both numbers changes only the Temp when its tint is the one the photo was shot at, whatever tint
+/// the catalog had for it: the photo Auto Sync carries it to keeps its own.
+#[test]
+fn auto_sync_carries_only_the_number_that_moved() {
+    let (mut s, ids, _) = imported("moved", WRONG);
+    s.execute("library.select", &json!({"ids": [ids[1].0]})).unwrap();
+    s.execute("develop.wb", &json!({"temp": 3000, "tint": 42})).unwrap();
+    s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
+    s.auto_sync = true;
+    s.execute("develop.merge", &json!({"settings": {"wb": {"mode": "custom", "temp": 5500.0, "tint": RIGHT.1, "scale": "kelvin"}}})).unwrap();
+    assert_eq!((wb(&s, ids[0]), wb(&s, ids[1])), ((5500.0, RIGHT.1), (5500.0, 42.0)));
+}
+
+/// Another raw at the photo's path now isn't the photo: its white isn't recorded, nor is it read at every edit.
+#[test]
+fn the_white_of_a_replaced_file_is_not_taken() {
+    for (found, white) in [("photo", RIGHT), ("another", WRONG)] {
+        let (mut s, ids, reads) = imported(found, WRONG);
+        let p = s.catalog.photo(ids[0]).unwrap().clone();
+        let op = lightcraft_catalog::Op::SetContent {
+            id: ids[0],
+            width: p.width,
+            height: p.height,
+            file_size: p.file_size,
+            content_hash: Some("photo:dup2".into()),
+            preview_only: None,
+            preview_checked: p.preview_checked.clone(),
+        };
+        s.catalog.apply(op).unwrap();
+        let probe = s.media.file_probe.clone().unwrap();
+        s.media.file_probe = Some(Arc::new(move |path| probe(path).map(|info| crate::media::ProbeInfo { content_hash: Some(found.into()), ..info })));
+        for temp in [5500, 5600] {
+            s.execute("develop.set", &json!({"control": "wb.temp", "value": temp})).unwrap();
+        }
+        assert_eq!((s.catalog.photo(ids[0]).unwrap().as_shot_wb, reads.load(Ordering::Relaxed)), (Some(white), 1), "{found}");
+    }
+}
+
 /// A file that can't be read is tried once in a drag, not at every step, and again by the next edit. So is each of two.
 #[test]
 fn a_drag_tries_an_unreadable_file_once() {

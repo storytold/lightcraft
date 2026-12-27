@@ -2686,9 +2686,10 @@ impl Session {
             return self.apply_silent(Op::SetDevelop { id, settings, label: label.into(), edited: Some(now) });
         }
         if self.auto_sync_applies(id, label) && self.develop_of(id).is_some_and(|d| d.wb != requested.wb) {
-            // the others keep the number that didn't move: each from its own as-shot white
-            let others: Vec<PhotoId> = self.selection.ids.iter().copied().filter(|x| *x != id).collect();
-            self.recheck_as_shot_wb(&others);
+            // the others keep the number that didn't move: this photo's as-shot white says which one moved, and each
+            // of them starts from its own
+            let ids = self.selection.ids.clone();
+            self.recheck_as_shot_wb(&ids);
         }
         let own_auto = self.own_auto_wb(id, &requested, label);
         // settings that bring their own white balance are whole ones (a version restore, Copy Before to After)

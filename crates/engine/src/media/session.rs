@@ -1024,7 +1024,7 @@ impl crate::Session {
     /// Read the headers of `ids` again where the catalog's as-shot white balance can't be right: an earlier build
     /// stored about 1691 K / −190 for some raws (issue #6754), and an edit of one white balance number made before
     /// the photo is decoded would start from it. Such a value lies outside the sliders' range, so no other photo's
-    /// file is read. Each photo is read once. One that can't be read now (offline, or online-only: reading it would
+    /// file is read. Each photo is read once. Another file that is at its path now says nothing about it. One that can't be read now (offline, or online-only: reading it would
     /// download it) keeps its value; a later edit tries again, but not the next steps of the same drag. Bookkeeping,
     /// not an undo step.
     pub(crate) fn recheck_as_shot_wb(&mut self, ids: &[PhotoId]) {
@@ -1055,6 +1055,11 @@ impl crate::Session {
                 continue;
             };
             self.media.as_shot_rechecked.insert(id);
+            if let (Some(known), Some(read)) = (crate::cmd::missing::stored_hash(p), info.content_hash.as_deref())
+                && known != read
+            {
+                continue;
+            }
             // (only the value: a file now read on another scale, which gives none here, is for Reload from Disk)
             let Some(Op::SetAsShotWb { wb: Some(wb), .. } | Op::SetSourceWb { wb: Some(wb), .. }) =
                 crate::cmd::convert::reload_wb_op(p, &info, &p.meta.camera, true)
