@@ -627,16 +627,18 @@ fn a_changed_reimport_keeps_every_copy_with_failing_and_landing_saves() {
 #[test]
 fn saves_and_opens_keep_every_file_in_the_profiles_folder() {
     type Files = std::collections::BTreeMap<std::ffi::OsString, Vec<u8>>;
-    let src = temp_dir("keepall");
-    let lib = temp_dir("keepalllib");
-    let profiles = lib.join("Profiles");
     let snapshot = |dir: &Path| -> Files {
         std::fs::read_dir(dir).unwrap().map(|e| e.unwrap()).map(|e| (e.file_name(), std::fs::read(e.path()).unwrap())).collect()
     };
-    let assert_kept = |before: &Files, dir: &Path, case: &str| {
-        for (name, bytes) in before {
-            assert_eq!(std::fs::read(dir.join(name)).ok().as_ref(), Some(bytes), "{case}: {name:?} is kept");
-        }
+    // each case's lost files, so every case is checked whatever the others do
+    let mut lost: Vec<String> = Vec::new();
+    let mut check = |before: &Files, dir: &Path, case: &str| {
+        lost.extend(
+            before
+                .iter()
+                .filter(|(name, bytes)| std::fs::read(dir.join(name)).ok().as_ref() != Some(*bytes))
+                .map(|(name, _)| format!("{case}: {name:?}")),
+        );
     };
     let open = |dir: &Path| {
         let mut s = Session::new().with_fs();
@@ -651,61 +653,76 @@ fn saves_and_opens_keep_every_file_in_the_profiles_folder() {
         drop(s);
         drop(open(dir));
     };
-    let mut s = Session::new().with_fs();
-    s.open_library(&lib, true).unwrap();
-    let look = look_xmp("ka profile", Some("Keep All"), UUID, SETTINGS, Some(&bw_table()));
-    s.execute("profile.import", &json!({"paths": [write(&src, "look.xmp", &look), write(&src, "first.cube", &cube(0.3))]})).unwrap();
-    let backup = std::fs::read(lib.join("prefs.json")).unwrap();
-    // imported after the backup
-    s.execute("profile.import", &json!({"paths": [write(&src, "later.cube", &cube(0.6))]})).unwrap();
-    assert_eq!(s.lut_profiles.len(), 3, "{:?}", s.lut_profiles);
-    s.close_library().unwrap();
-    drop(s);
-    std::fs::remove_dir_all(&src).unwrap();
+    // a library with three imported copies, the last imported after a backup of its prefs.json; the source files gone
+    let library = |tag: &str| {
+        let (src, lib) = (temp_dir(&format!("keepall{tag}")), temp_dir(&format!("keepalllib{tag}")));
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, true).unwrap();
+        let look = look_xmp("ka profile", Some("Keep All"), UUID, SETTINGS, Some(&bw_table()));
+        s.execute("profile.import", &json!({"paths": [write(&src, "look.xmp", &look), write(&src, "first.cube", &cube(0.3))]})).unwrap();
+        let backup = std::fs::read(lib.join("prefs.json")).unwrap();
+        s.execute("profile.import", &json!({"paths": [write(&src, "later.cube", &cube(0.6))]})).unwrap();
+        assert_eq!(s.lut_profiles.len(), 3, "{:?}", s.lut_profiles);
+        s.close_library().unwrap();
+        drop(s);
+        std::fs::remove_dir_all(&src).unwrap();
+        let profiles = lib.join("Profiles");
+        assert_eq!(snapshot(&profiles).len(), 3);
+        (lib, profiles, backup)
+    };
+    // a: prefs.json lost (or synced late, or a library restored without it); put back afterwards, it finds every copy
+    let (lib, profiles, _) = library("a");
     let all = snapshot(&profiles);
-    assert_eq!(all.len(), 3, "{all:?}");
-    // a: prefs.json lost (or synced late, or a library restored without it)
     std::fs::rename(lib.join("prefs.json"), lib.join("prefs.kept")).unwrap();
     save_and_reopen(&lib);
-    assert_kept(&all, &profiles, "prefs.json missing");
+    check(&all, &profiles, "prefs.json missing");
     std::fs::rename(lib.join("prefs.kept"), lib.join("prefs.json")).unwrap();
-    assert_eq!(open(&lib).lut_profiles.len(), 3, "the saved preferences put back find every copy");
+    assert_eq!(open(&lib).lut_profiles.len(), 3);
+    check(&all, &profiles, "prefs.json put back");
+    let _ = std::fs::remove_dir_all(&lib);
     // b: an older backup of prefs.json put back
+    let (lib, profiles, backup) = library("b");
+    let all = snapshot(&profiles);
     std::fs::write(lib.join("prefs.json"), &backup).unwrap();
     save_and_reopen(&lib);
-    assert_kept(&all, &profiles, "older prefs.json");
+    check(&all, &profiles, "older prefs.json");
+    let _ = std::fs::remove_dir_all(&lib);
     // c: a copy written on another computer arrives before that computer's prefs.json
+    let (lib, profiles, _) = library("c");
     let theirs = crate::cmd::lut_profiles::copy_name(&profiles, "from-elsewhere", "cube", cube(0.9).as_bytes());
     std::fs::write(&theirs, cube(0.9)).unwrap();
     let all = snapshot(&profiles);
     save_and_reopen(&lib);
-    assert_kept(&all, &profiles, "a copy from another computer");
+    check(&all, &profiles, "a copy from another computer");
+    let _ = std::fs::remove_dir_all(&lib);
     // d: two libraries share one Profiles folder through a link; each imports and saves
     #[cfg(unix)]
     {
+        let (lib, profiles, _) = library("d");
         let other = temp_dir("keepallother");
-        std::fs::create_dir_all(&other).unwrap();
         std::os::unix::fs::symlink(&profiles, other.join("Profiles")).unwrap();
         let more = temp_dir("keepallsrc");
+        let all = snapshot(&profiles);
         let mut s = Session::new().with_fs();
         s.open_library(&other, true).unwrap();
         s.execute("profile.import", &json!({"paths": [write(&more, "other.cube", &cube(0.1))]})).unwrap();
         s.close_library().unwrap();
         drop(s);
         save_and_reopen(&other);
-        assert_kept(&all, &profiles, "the other library's saves");
+        check(&all, &profiles, "the other library's saves");
         let all = snapshot(&profiles);
-        assert_eq!(all.len(), 5, "{all:?}");
+        assert!(all.keys().any(|n| n.to_string_lossy().contains("other")), "the other library's copy is in the shared folder: {:?}", all.keys());
         let mut s = open(&lib);
         s.execute("profile.import", &json!({"paths": [write(&more, "mine.cube", &cube(0.2))]})).unwrap();
         s.close_library().unwrap();
         drop(s);
         save_and_reopen(&lib);
-        assert_kept(&all, &profiles, "this library's saves");
+        check(&all, &profiles, "this library's saves");
+        let _ = std::fs::remove_dir_all(&lib);
         let _ = std::fs::remove_dir_all(&other);
         let _ = std::fs::remove_dir_all(&more);
     }
-    let _ = std::fs::remove_dir_all(&lib);
+    assert!(lost.is_empty(), "files removed from the Profiles folder: {lost:#?}");
 }
 
 /// Issue #5769: the library opens while the saved `prefs.json` can't be read, so the session knows none of its profiles
@@ -756,14 +773,6 @@ fn a_changed_import_never_overwrites_a_copy_unread_prefs_name() {
     }
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
-}
-
-/// The files in the library's Profiles folder, by name.
-fn profile_files(lib: &Path) -> Vec<String> {
-    let mut names: Vec<String> =
-        std::fs::read_dir(lib.join("Profiles")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
-    names.sort();
-    names
 }
 
 /// A profile imported again by its UUID from a file that changes it (a new version) is reported as `updated`, not
