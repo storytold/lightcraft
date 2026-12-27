@@ -275,11 +275,11 @@ fn a_failed_batch_leaves_a_recovery_file_the_next_one_can_use() {
     assert!(pending.exists());
 }
 
-/// Asking whether the catalog can be saved takes in a reading that has just been finished. When the answer is no, the
-/// reading still waits to be saved, and is saved once it can be (review of #6905).
+/// Asking whether the catalog can be saved leaves a reading that has just been finished where it waits, also when the
+/// answer is no: it is saved once it can be (review of #6905).
 #[test]
 fn a_reading_survives_the_question_whether_the_catalog_saves() {
-    use lightcraft_catalog::{Op, PhotoId, fault};
+    use lightcraft_catalog::{PhotoId, fault};
     use std::time::Duration;
 
     let dir = crate::tests::TestDir::new("smart-white-check");
@@ -297,11 +297,11 @@ fn a_reading_survives_the_question_whether_the_catalog_saves() {
     }
     *s.smart_whites.0.updates.lock().unwrap() = readings;
     assert!(s.check_catalog_saves().is_err());
-    assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().as_shot_wb, Some((5100.0, 3.0)));
-    assert!(matches!(s.pending_log.as_slice(), [Op::SetAsShotWb { .. }]), "{:?}", s.pending_log);
     fault::remove(&dir);
     s.flush_log().unwrap();
     assert!(s.check_catalog_saves().unwrap().is_some());
+    s.persist().unwrap();
+    assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().as_shot_wb, Some((5100.0, 3.0)));
     s.flush_log().unwrap();
     // (the log alone says so: the recovery file has nothing left to add)
     let _ = std::fs::remove_file(dir.join(NAME));
