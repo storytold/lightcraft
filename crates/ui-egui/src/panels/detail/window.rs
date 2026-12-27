@@ -111,6 +111,11 @@ pub(super) fn request_window(app: &mut LightcraftApp, c: &WindowCtx, v: &WindowV
     let job = job.with_overlay(overlay).with_proof(if v.before { None } else { proof });
     // keyed as the renderer keys the texture (a display profile changes the key)
     let job = app.renderer.job_for(v.slot, job);
+    // a tile draft still running from before Alt changed is not drawn over the one asked for now (the Before side never
+    // carries the preview)
+    if !v.before {
+        app.renderer.want_preview_state(v.slot, Some(job.key), super::previews_saturated_grading(app, id));
+    }
     // The overlay and the proof are part of the tile's identity too, so changing mask view/colour
     // or the proof never leaves a stale region tile on screen while its replacement renders.
     let proof_key = if v.before { 0 } else { proof.map_or(0, |p| p.key()) };
@@ -132,16 +137,14 @@ pub(super) fn request_window(app: &mut LightcraftApp, c: &WindowCtx, v: &WindowV
 }
 
 /// Draw `v`'s window texture over the whole-frame render, if it is the one asked for (or, in a
-/// drag, an earlier draft of it).
-pub(super) fn draw_window(p: &egui::Painter, app: &LightcraftApp, c: &WindowCtx, v: &WindowView, wanted: &crate::region::RegionView) -> bool {
+/// drag, an earlier draft of it). Returns where it was drawn.
+pub(super) fn draw_window(p: &egui::Painter, app: &LightcraftApp, c: &WindowCtx, v: &WindowView, wanted: &crate::region::RegionView) -> Option<Rect> {
     let id = c.scope.id;
-    let Some(tex) = app.renderer.textures.get(&v.slot).filter(|t| t.photo == id) else { return false };
-    let Some(tile) = app.region_tiles.get(&(v.before, tex.key)).filter(|t| t.is_current(id, wanted.full, wanted.settings, c.interacting)) else {
-        return false;
-    };
+    let tex = app.renderer.textures.get(&v.slot).filter(|t| t.photo == id)?;
+    let tile = app.region_tiles.get(&(v.before, tex.key)).filter(|t| t.is_current(id, wanted.full, wanted.settings, c.interacting))?;
     let (fw, fh) = (tile.full.0 as f32, tile.full.1 as f32);
     let at = v.img.min + vec2(tile.window.x as f32 / fw * v.img.width(), tile.window.y as f32 / fh * v.img.height());
     let dst = Rect::from_min_size(at, vec2(tile.window.w as f32 / fw * v.img.width(), tile.window.h as f32 / fh * v.img.height()));
     p.image(tex.id(), dst, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-    true
+    Some(dst)
 }

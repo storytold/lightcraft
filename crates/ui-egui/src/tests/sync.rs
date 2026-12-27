@@ -506,13 +506,14 @@ fn the_dialog_shows_no_scan_of_a_library_that_was_closed() {
     assert!(h.app.ui.dialog.is_none(), "{:?}", h.app.ui.dialog);
 }
 
-/// Ask the changed folder's app for `command`, with every read of a photo held: the answer to come, and the gate that
-/// lets the reads go on. A read on this thread, which draws the window, fails at once.
+/// Ask the changed folder's app for `command`, with every read of a photo held, and wait for the first of them: the
+/// answer to come, and the gate that lets the reads go on. A read on this thread, which draws the window, fails at once.
 fn ask_with_reads_held(h: &mut Headless, command: &str, params: serde_json::Value) -> (Receiver<serde_json::Value>, Arc<AtomicBool>) {
-    let gate = Arc::new(AtomicBool::new(false));
-    let (held, window) = (gate.clone(), std::thread::current().id());
+    let (gate, reading) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (held, reads, window) = (gate.clone(), reading.clone(), std::thread::current().id());
     h.app.session.media.file_probe = Some(Arc::new(move |_: &str| {
         assert_ne!(std::thread::current().id(), window, "a file is read on the window's thread");
+        reads.store(true, Ordering::Relaxed);
         // (bounded, so a failing test can't hang)
         let end = std::time::Instant::now() + Duration::from_secs(30);
         while !held.load(Ordering::Relaxed) && std::time::Instant::now() < end {
@@ -521,6 +522,8 @@ fn ask_with_reads_held(h: &mut Headless, command: &str, params: serde_json::Valu
         Ok(lightcraft_engine::media::ProbeInfo { format: "PNG".into(), ..Default::default() })
     }));
     let answer = h.send("engine.execute", json!({"command": command, "params": params})).unwrap();
+    // (work that isn't there yet could end, when it is cancelled, without a trace of it in the window)
+    assert!(h.step_until(T, |_| reading.load(Ordering::Relaxed)), "{command}: no file is read");
     for _ in 0..3 {
         h.step();
     }
@@ -786,7 +789,7 @@ fn an_agents_synchronize_says_how_many_photos_kept_their_own_profile() {
     let mut named = (*photo.develop).clone();
     named.profile.id = r["imported"][0]["id"].as_str().unwrap().to_string();
     let read = SidecarData { rating: Some(3), develop: Some(DevelopPatch::Full(Box::new(named))), ..Default::default() };
-    let step = lightcraft_engine::sync::SyncStep::Sidecars(vec![(photo.id, photo.library_file().unwrap().to_string(), Ok(read))]);
+    let step = lightcraft_engine::sync::SyncStep::Sidecars(vec![(photo.id, photo.library_file().unwrap().to_string(), None, Ok(read))]);
     let r = answer_to_run(&mut h, |_| (), step);
     assert_eq!((&r["result"]["read"], &r["result"]["keptOwnProfile"]), (&json!(1), &json!(1)), "{r}");
 }
@@ -824,7 +827,7 @@ fn an_agents_synchronize_that_takes_a_mask_away_forgets_its_hidden_overlay() {
     let with = h.app.session.catalog.photo(photo).unwrap().clone();
     h.app.ui.mask_overlay_hidden.push((photo, with.develop.masks[0].id));
     let read = SidecarData { develop: Some(DevelopPatch::Full(Default::default())), ..Default::default() };
-    let step = lightcraft_engine::sync::SyncStep::Sidecars(vec![(photo, with.library_file().unwrap().to_string(), Ok(read))]);
+    let step = lightcraft_engine::sync::SyncStep::Sidecars(vec![(photo, with.library_file().unwrap().to_string(), None, Ok(read))]);
     let r = answer_to_run(&mut h, |_| (), step);
     assert_eq!(r["result"]["read"], 1, "{r}");
     assert!(h.app.ui.mask_overlay_hidden.is_empty(), "the next new mask takes the id: it must not start hidden");

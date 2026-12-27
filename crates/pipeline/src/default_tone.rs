@@ -86,13 +86,14 @@ pub fn rgb_tone(c: [f32; 3], tone: impl Fn(f32) -> f32) -> [f32; 3] {
 }
 
 /// Linear Rec.2020 to linear ProPhoto and back, built once.
-fn matrices() -> &'static ([[f32; 3]; 3], [[f32; 3]; 3]) {
+pub(crate) fn matrices() -> &'static ([[f32; 3]; 3], [[f32; 3]; 3]) {
     static M: std::sync::OnceLock<([[f32; 3]; 3], [[f32; 3]; 3])> = std::sync::OnceLock::new();
     M.get_or_init(crate::light_v3::prophoto_matrices)
 }
 
 /// Multiplies a colour by a 3 × 3 matrix.
-fn mul3(m: &[[f32; 3]; 3], d: [f32; 3]) -> [f32; 3] {
+#[inline]
+pub(crate) fn mul3(m: &[[f32; 3]; 3], d: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|r| m[r][0] * d[0] + m[r][1] * d[1] + m[r][2] * d[2])
 }
 
