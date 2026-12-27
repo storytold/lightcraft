@@ -2,6 +2,7 @@
 //! Values, preview renders and undo still belong to the existing develop commands. No binding
 //! keeps a second value: each pass reads the current photo's real DevelopSettings.
 
+use super::sliders::apply_sdk_slider_event;
 use craft::behavior::EditEvent;
 use lightcraft_develop::{ControlSpec, DevelopSettings, controls};
 use serde_json::json;
@@ -11,6 +12,7 @@ use crate::LightcraftApp;
 const TONAL: [&str; 6] = ["light.exposure", "light.contrast", "light.highlights", "light.shadows", "light.whites", "light.blacks"];
 const TRACKS: &str = "lc-sdk-light-tracks";
 const NUDGES: &str = "lc-sdk-light-nudges";
+const ACTIVE: &str = "lc-sdk-light-active";
 
 #[derive(Clone)]
 struct Nudges {
@@ -190,44 +192,10 @@ pub(super) fn control(app: &mut LightcraftApp, ui: &mut egui::Ui, settings: &Dev
     }
 }
 
-fn set(app: &mut LightcraftApp, spec: &ControlSpec, value: f64) -> Result<(), String> {
-    app.run("develop.set", json!({"control": spec.id, "value": value})).map(|_| ())
-}
-
-/// SDK events are the same begin → live update → end transaction already used by LightCraft's
-/// sliders. A typed commit or arrow-key Set is one complete transaction; Escape cancels the
-/// engine interaction, restoring its captured settings instead of creating an undo step.
 fn apply(app: &mut LightcraftApp, ctx: &egui::Context, spec: &ControlSpec, event: &EditEvent<f64>) {
-    let result = match event {
-        EditEvent::Begin { .. } => app.run("develop.beginInteraction", json!({"label": spec.label})).map(|_| {
-            app.ui.dragging_control = Some(spec.id.to_owned());
-        }),
-        EditEvent::Update { value, .. } => set(app, spec, *value),
-        EditEvent::Commit { after, .. } => {
-            let result = set(app, spec, *after);
-            let ended = app.run("develop.endInteraction", json!({})).map(|_| ());
-            app.ui.dragging_control = None;
-            result.and(ended)
-        }
-        EditEvent::Cancel { .. } => {
-            app.ui.dragging_control = None;
-            app.run("develop.cancelInteraction", json!({})).map(|_| ())
-        }
-        EditEvent::Set { after, .. } => {
-            let begun = app.run("develop.beginInteraction", json!({"label": spec.label}));
-            match begun {
-                Ok(_) => {
-                    let result = set(app, spec, *after);
-                    let ended = app.run("develop.endInteraction", json!({})).map(|_| ());
-                    app.ui.dragging_control = None;
-                    result.and(ended)
-                }
-                Err(error) => Err(error),
-            }
-        }
-        _ => Ok(()),
-    };
-    if let Err(error) = result {
+    if let Err(error) = apply_sdk_slider_event(app, ctx, egui::Id::unique(ACTIVE), spec, event, |app, value, serial| {
+        app.run("develop.set", json!({"control": spec.id, "value": value, "interaction": serial})).map(|_| ())
+    }) {
         app.toast_error(ctx, error);
     }
 }
@@ -340,5 +308,74 @@ mod tests {
         assert_eq!(contrast(&h), held, "a disabled Light section writes no edit");
         assert!(!waiting(&h), "and the input is dropped, not held for a later pass");
         assert_eq!(h.app.session.undo.len() - undo, 1, "the disabled pass records no undo step");
+    }
+
+    #[test]
+    fn stale_light_events_leave_a_same_control_replacement_open() {
+        use craft::behavior::{CancelReason, GestureId, Mixed};
+
+        for ending in ["update", "release", "cancel", "histogram"] {
+            let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+            let photo = app.session.visible_cloned()[0];
+            app.run("library.select", json!({"ids": [photo.0]})).unwrap();
+            let ctx = egui::Context::default();
+            let spec = controls::find("light.exposure").unwrap();
+            let drag = GestureId::new(1);
+            apply(&mut app, &ctx, spec, &EditEvent::begin(drag, Mixed::Same(0.0), spec.label.into(), None));
+            let original = app.session.interaction.clone().unwrap();
+            app.run("develop.beginInteraction", json!({"label": spec.label})).unwrap();
+            let replacement = app.session.interaction.clone().unwrap();
+            assert_ne!(original.serial, replacement.serial);
+            assert_eq!(original.photo, replacement.photo);
+            assert_eq!(original.label, replacement.label);
+            assert!(std::sync::Arc::ptr_eq(&original.original, &replacement.original));
+            app.run("develop.set", json!({"control": spec.id, "value": 0.5})).unwrap();
+            let before = app.session.develop_of(photo).unwrap();
+            let undo = app.session.undo.len();
+            if ending == "histogram" {
+                app.gesture = Some(crate::panels::detail::Gesture::HistogramDrag {
+                    control: spec.id,
+                    value: 0.5,
+                    owner: (app.session.library_generation(), replacement.serial),
+                });
+            }
+            let event = match ending {
+                "update" => EditEvent::update(drag, 1.0),
+                "cancel" => EditEvent::cancel(drag, CancelReason::Escape, Some(Mixed::Same(0.0))),
+                _ => EditEvent::commit(drag, Mixed::Same(0.0), 1.5),
+            };
+            apply(&mut app, &ctx, spec, &event);
+            assert_eq!(app.session.develop_of(photo).unwrap(), before, "{ending}");
+            assert_eq!(app.session.interaction_serial(), Some(replacement.serial), "{ending}");
+            assert_eq!(app.session.undo.len(), undo, "{ending}");
+            assert!(app.ui.dragging_interaction.is_none(), "{ending}");
+            assert_eq!(app.ui.dragging_control.as_deref(), (ending == "histogram").then_some(spec.id));
+        }
+    }
+
+    #[test]
+    fn light_events_commit_only_the_captured_gesture() {
+        use craft::behavior::{GestureId, Mixed};
+
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+        let photo = app.session.visible_cloned()[0];
+        app.run("library.select", json!({"ids": [photo.0]})).unwrap();
+        let ctx = egui::Context::default();
+        let spec = controls::find("light.exposure").unwrap();
+        let before = app.session.develop_of(photo).unwrap();
+        let undo = app.session.undo.len();
+        let owned = GestureId::new(1);
+        let other = GestureId::new(2);
+        apply(&mut app, &ctx, spec, &EditEvent::begin(owned, Mixed::Same(0.0), spec.label.into(), None));
+        let serial = app.session.interaction_serial();
+        apply(&mut app, &ctx, spec, &EditEvent::commit(other, Mixed::Same(0.0), 1.5));
+        assert_eq!(app.session.interaction_serial(), serial);
+        assert_eq!(app.session.develop_of(photo).unwrap(), before);
+        apply(&mut app, &ctx, spec, &EditEvent::update(owned, 0.5));
+        assert_eq!(app.session.undo.len(), undo);
+        apply(&mut app, &ctx, spec, &EditEvent::commit(owned, Mixed::Same(0.0), 1.0));
+        assert_eq!(controls::get(&app.session.develop_of(photo).unwrap(), spec.id), Some(1.0));
+        assert_eq!(app.session.undo.len(), undo + 1);
+        assert!(app.session.interaction.is_none());
     }
 }

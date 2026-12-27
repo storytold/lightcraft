@@ -1,3 +1,4 @@
+use craft::behavior::NavMove;
 use craft::theme::TypeRole;
 use craft::ui::buttons::IconButton;
 use craft::ui::contract::{Props as _, Show as _};
@@ -23,6 +24,13 @@ const GRADING_TABS: [(&str, &str, Icon); 5] = [
 
 /// The wheels, in the order of `UiState::grading_hidden`.
 const GRADING_WHEELS: [(&str, &str); 4] = [("shadows", "Shadows"), ("midtones", "Midtones"), ("highlights", "Highlights"), ("global", "Global")];
+
+/// Whether a grading wheel has the keyboard focus. The dock is one focus arena, so a wheel shares its egui focus
+/// root with the sliders: [`crate::widgets::slider_has_focus`] asks here to tell them apart.
+pub(crate) fn wheel_focused(ctx: &egui::Context) -> bool {
+    craft::ui::runtime::focus::focused_rec(ctx)
+        .is_some_and(|rec| GRADING_WHEELS.iter().any(|(key, _)| rec.stop.id == egui::Id::unique(("wheel", *key))))
+}
 
 fn eye_measuring(ui: &egui::Ui) -> bool {
     ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())
@@ -324,13 +332,14 @@ fn global_tab_marks(ui: &egui::Ui, tab: &egui::Response, edited: bool, hidden: b
 /// One colour grading wheel (`i` into [`GRADING_WHEELS`]) centred on `c`: drag to pick hue and
 /// saturation, double-click to reset, a handle just outside the rim that is dragged to change the
 /// hue alone, and an eye beyond its bottom-left corner that hides its effect on the photo for
-/// viewing. `readout`: show hue and saturation centred above the wheel while
-/// hovered (3-Way); otherwise the wheel is the large one and gets saturation guide rings.
+/// viewing; a right click or Shift+F10 opens [`wheel_menu`]. Focused, the arrows nudge it
+/// ([`nudge_wheel`]). `readout`: show hue and saturation centred above the wheel while hovered or
+/// focused (3-Way); otherwise the wheel is the large one and gets saturation guide rings.
 #[allow(clippy::too_many_arguments)]
 fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings, photo: PhotoId, i: usize, c: Pos2, rad: f32, readout: bool) {
     let t = Tokens::get(ui.ctx());
     let Some(&(key, label)) = GRADING_WHEELS.get(i) else { return };
-    let wh = match key {
+    let mut wh = match key {
         "shadows" => d.grading.shadows,
         "midtones" => d.grading.midtones,
         "global" => d.grading.global,
@@ -363,7 +372,8 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
                 .tooltip(crate::i18n::tr(
                     "Drag to set hue and saturation. Hold Shift to keep the hue, Cmd/Ctrl to keep the saturation, Alt/Option to fine-adjust. Double-click to reset.",
                 ))
-                .drag(),
+                .drag()
+                .arrows(),
         )
     });
     let resp = target.as_ref().map_or_else(|| ui.response(), |target| target.response.clone());
@@ -372,9 +382,24 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
     let drag_ended = resp.drag_stopped() || target.as_ref().is_some_and(crate::panels::detail::host::HostOutput::drag_ended);
     if let Some(target) = &target {
         crate::widgets::register_response(format!("wheel:{key}"), r, &target.response);
+        // the menu's opener tests only the wheel's square, not which control is on top there
+        let on_control =
+            craft::ui::contract::overlay::Opener::context_release_at(&target.response).is_some_and(|p| hue_hit.contains(p) || eye.contains(p));
+        if ui.is_enabled() && !on_control {
+            let title = crate::i18n::tr_format!("{label} Grading", label = crate::i18n::tr(label));
+            crate::panels::detail::host::context_menu(ui, &target.response, &title, |ui| wheel_menu(app, ui, key));
+        }
     }
     // after the wheel, so it wins the hit test over the wheel's square corners; before the eye
     let (hue_lit, hue_dragged) = hue_handle(app, ui, &HueHandle { key, label, c, hit: hue_hit, hue: wh.hue }, eye_pressed);
+    if let Some(target) = &target {
+        if ui.is_enabled() && !resp.dragged() && !hue_dragged && app.session.interaction.is_none() && !target.arrows().is_empty() {
+            (wh.hue, wh.sat) = nudge_wheel(app, ui.ctx(), key, label, (wh.hue, wh.sat), target.arrows());
+        }
+        // after the keys, so a screen reader hears where they left the wheel
+        let value = crate::i18n::tr_format!("Hue {hue}°, Saturation {sat}", hue = wh.hue.round() as i64, sat = wh.sat.round() as i64);
+        ui.ctx().accesskit_node_builder(resp.id, |node| node.set_value(value));
+    }
     paint_wheel(ui.painter(), c, rad);
     if hidden {
         ui.painter().circle_filled(c, rad, t.shade(150));
@@ -464,7 +489,8 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
         let _ = app.run("develop.set", json!({"values": {format!("grading.{key}.hue"): 0, format!("grading.{key}.sat"): 0}}));
     }
     // hue and saturation readout: centred above the wheel, shown like the eye (no fade)
-    if readout && (hovering || resp.dragged() || hue_dragged) {
+    // (the framework's own focus: egui's sits on the dock's focus root, so `has_focus` is false here)
+    if readout && (hovering || craft::ui::runtime::focus::is_focused(ui.ctx(), resp.id) || resp.dragged() || hue_dragged) {
         let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.inline;
         ui.painter().text(
             pos2(c.x, c.y - rad - HUE_HIT_OUTSET - gap),
@@ -477,6 +503,86 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
     // Always mounted for natural Tab reach; the glyph reveals on hover, hidden
     // preview state, or focus. No native eye click owner remains underneath it.
     wheel_eye(app, ui, photo, i, key, eye, hovering);
+}
+
+/// The arrow keys on the focused wheel `key`: Left/Right turn the hue a degree (wrapping), Up/Down move the
+/// saturation one step (0 to 100), Shift five. One pass's presses add up to one undo step, labelled as a drag's;
+/// only an axis that changed is written. A refused step shows its error as a toast and leaves the wheel as it was; a
+/// failed save shows its toast too, and the step stays.
+/// Returns the hue and saturation the wheel then has.
+fn nudge_wheel(app: &mut LightcraftApp, ctx: &egui::Context, key: &str, label: &str, (hue, sat): (f64, f64), keys: &[(NavMove, bool)]) -> (f64, f64) {
+    let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
+    let (mut new_hue, mut new_sat) = (None, None);
+    for &(mv, shift) in keys {
+        let step = if shift { 5.0 } else { 1.0 };
+        let turn = |by: f64| Some((new_hue.unwrap_or_else(|| finite(hue)) + by).round().rem_euclid(360.0));
+        let fill = |by: f64| Some((new_sat.unwrap_or_else(|| finite(sat)) + by).round().clamp(0.0, 100.0));
+        match mv {
+            NavMove::Forward => new_hue = turn(step),
+            NavMove::Back => new_hue = turn(-step),
+            NavMove::Up => new_sat = fill(step),
+            NavMove::Down => new_sat = fill(-step),
+            _ => {}
+        }
+    }
+    let new_hue = new_hue.filter(|v| *v != hue);
+    let new_sat = new_sat.filter(|v| *v != sat);
+    let mut values = serde_json::Map::new();
+    for (part, value) in [("hue", new_hue), ("sat", new_sat)] {
+        if let Some(value) = value {
+            values.insert(format!("grading.{key}.{part}"), json!(value));
+        }
+    }
+    if values.is_empty() {
+        return (hue, sat);
+    }
+    // `NotSaved` is a failed save of a step that was applied and is queued, so it neither stops nor takes back the
+    // step. Set and end run only after a begin that opened the interaction; a failed commit has put the photo back.
+    let mut failure = None;
+    let mut applied = |result: Result<serde_json::Value, crate::CommandError>| match result {
+        Ok(_) => true,
+        Err(error) => {
+            let kept = error.kind == lightcraft_engine::ErrorKind::NotSaved;
+            // a refusal says more than a failed save, so it replaces one
+            if !kept || failure.is_none() {
+                failure = Some(error.message);
+            }
+            kept
+        }
+    };
+    let took = applied(app.run_typed("develop.beginInteraction", json!({"label": crate::i18n::tr_format!("{label} Grading", label = label)}))) && {
+        let set = applied(app.run_typed("develop.set", json!({"values": values})));
+        let ended = applied(app.run_typed("develop.endInteraction", json!({})));
+        set && ended
+    };
+    if let Some(error) = failure {
+        app.toast_error(ctx, error);
+    }
+    if !took {
+        return (hue, sat);
+    }
+    (new_hue.unwrap_or(hue), new_sat.unwrap_or(sat))
+}
+
+/// Right-click menu of the wheel `key`: copy it, paste onto it, reset it or all four.
+fn wheel_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, key: &str) {
+    use craft::ui::menu::MenuItem;
+
+    let mut item = |id: &str, label: &str, command: &str, wheel: &str| {
+        let enabled = ui.is_enabled() && lightcraft_engine::find_command(command).is_some_and(|spec| (spec.enabled)(&app.session).is_ok());
+        let shown = MenuItem::new(label.to_string()).id_salt(("grading-wheel-menu", key, id)).enabled(enabled).show(ui);
+        if eye_measuring(ui) {
+            return;
+        }
+        crate::widgets::register_response(id, shown.response.rect, &shown.response);
+        if enabled && shown.ran {
+            let _ = app.run(command, json!({"wheel": wheel}));
+        }
+    };
+    item("wheelMenu:copy", crate::i18n::tr("Copy"), "grading.copyWheel", key);
+    item("wheelMenu:paste", crate::i18n::tr("Paste"), "grading.pasteWheel", key);
+    item("wheelMenu:reset", crate::i18n::tr("Reset This Wheel"), "grading.resetWheel", key);
+    item("wheelMenu:resetAll", crate::i18n::tr("Reset All Wheels"), "grading.resetWheel", "all");
 }
 
 /// A wheel's modifier state. Shift keeps the hue, Cmd/Ctrl the saturation (Shift wins when both

@@ -12,8 +12,8 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use lightcraft_faces::matching;
 
-/// Most faces put in order of likeness (the order is a pass over every pair of them).
-pub(crate) const MAX_ARRANGED: usize = 1500;
+/// Most faces put in order of likeness (the order is a pass over every pair of them). Matches `faces.unnamed`'s limit.
+pub(crate) const MAX_ARRANGED: usize = 3000;
 
 pub(crate) type Embedding = Arc<[f32]>;
 
