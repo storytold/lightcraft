@@ -5841,11 +5841,82 @@ fn the_white_balance_colour_list_holds_every_field_dng_colour_derives_from_it() 
     assert_eq!(with_white_balance_colour_of(&a, &b), Some(b.clone()));
     assert_eq!(with_white_balance_colour_of(&b, &a), Some(a.clone()));
 
-    // the rest stays ours, and the taken fields must be well formed as dng_colour writes them
-    let mut other = b.clone();
-    other.baseline_sharpness = Some(2.0);
-    other.illuminant = [17, 0];
-    assert_eq!(with_white_balance_colour_of(&a, &other), Some(b.clone()));
+    // every field not on the list stays ours: `c` with each of them given a value of its own for `k` (dng_colour fixes
+    // or passes them through, so `a` and `b` agree on them). The destructuring makes a new field fail to compile here
+    // until it is given one, and a field moved to the taken side brings `theirs`'s value into the result.
+    let rest = |c: &ColorData, k: f64| {
+        let ColorData {
+            color_matrix,
+            forward_matrix,
+            as_shot_neutral,
+            baseline_exposure,
+            profile: ProfileLook { hue_sat_map, tone_curve, look_table: _, gain_table_map: _ },
+            illuminant: _,
+            camera_calibration: _,
+            analog_balance: _,
+            as_shot_white_xy: _,
+            baseline_sharpness: _,
+            kelvin_presets: _,
+            wb_estimated: _,
+            balanced_with: _,
+        } = c.clone();
+        let mut look_table = hue_sat_map[0].clone().unwrap();
+        look_table.data.fill([k as f32, 1.1, 0.9]);
+        ColorData {
+            color_matrix,
+            forward_matrix,
+            as_shot_neutral,
+            baseline_exposure,
+            profile: ProfileLook {
+                hue_sat_map,
+                tone_curve,
+                look_table: Some(look_table),
+                gain_table_map: Some(lightcraft_raw::gaintable::GainTableMap {
+                    points_v: 1,
+                    points_h: 1,
+                    points_n: 1,
+                    spacing_v: 1.0,
+                    spacing_h: 1.0,
+                    origin_v: 0.0,
+                    origin_h: 0.0,
+                    weights: [0.2; 5],
+                    gamma: 1.0,
+                    gains: vec![k as f32],
+                }),
+            },
+            illuminant: [17 + k as u16, 21],
+            camera_calibration: [Some(Mat3([[k, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])), None],
+            analog_balance: Some([k, 1.0, 0.9]),
+            as_shot_white_xy: Some(Xy { x: 0.3 + k / 100.0, y: 0.33 }),
+            baseline_sharpness: Some(k),
+            kelvin_presets: Some(
+                lightcraft_raw::kelvin_presets::KelvinPresets::new([2800.0, 5000.0, 7500.0].map(|t: f32| {
+                    let red = k as f32 * t / 4000.0;
+                    (t, [red, 1.0, 8000.0 / t])
+                }))
+                .unwrap(),
+            ),
+            wb_estimated: k > 1.5,
+            balanced_with: Some([k as f32, 1.0, 1.2]),
+        }
+    };
+    let (ours, theirs) = (rest(&a, 1.0), rest(&b, 2.0));
+    let (kept, other) = (rest(&b, 1.0), &theirs);
+    // each field off the list differs between ours and theirs, so the test sees each of them kept
+    assert_ne!(kept.illuminant, other.illuminant);
+    assert_ne!(kept.camera_calibration, other.camera_calibration);
+    assert_ne!(kept.analog_balance, other.analog_balance);
+    assert_ne!(kept.as_shot_white_xy, other.as_shot_white_xy);
+    assert_ne!(kept.baseline_sharpness, other.baseline_sharpness);
+    assert_ne!(kept.kelvin_presets, other.kelvin_presets);
+    assert_ne!(kept.wb_estimated, other.wb_estimated);
+    assert_ne!(kept.balanced_with, other.balanced_with);
+    assert_ne!(kept.profile.look_table, other.profile.look_table);
+    assert_ne!(kept.profile.gain_table_map, other.profile.gain_table_map);
+    assert_eq!(with_white_balance_colour_of(&ours, &theirs), Some(kept));
+    assert_eq!(with_white_balance_colour_of(&rest(&b, 2.0), &rest(&a, 1.0)), Some(rest(&a, 2.0)));
+
+    // the taken fields must be well formed as dng_colour writes them
     let refused = |what: &str, change: &dyn Fn(&mut ColorData)| {
         let mut theirs = b.clone();
         change(&mut theirs);

@@ -895,9 +895,6 @@ fn probe_legacy_dng(path: &str, input: &str, hash: &str) -> Option<ProbeInfo> {
 /// reference is built only when the first doesn't match, and the raw and its file's bytes are dropped before the first
 /// is written when no second reference needs them.
 fn legacy_dng_matches(mut source: lightcraft_raw::RawImage, bytes: Vec<u8>, dng_bytes: &[u8]) -> bool {
-    let Some(dng) = lightcraft_raw::decode(dng_bytes).ok().filter(|dng| dng.format == lightcraft_raw::RawFormat::Dng) else {
-        return false;
-    };
     let without_estimate = written_without_estimate(&source);
     let older = older_estimate(&source);
     // a second reference of a raw without colour matrices fits its colour again, from the file's camera JPEG
@@ -908,12 +905,14 @@ fn legacy_dng_matches(mut source: lightcraft_raw::RawImage, bytes: Vec<u8>, dng_
     let written = lightcraft_raw::write_dng(&source, &Default::default()).ok();
     source.color = color;
     let source = (without_estimate || older).then_some(source);
-    let same = |reference: Option<Vec<u8>>| {
-        reference
-            .and_then(|reference| lightcraft_raw::decode(&reference).ok())
-            .is_some_and(|reference| crate::cmd::convert::same_dng_image(&reference, &dng))
+    let decoded = |reference: Option<Vec<u8>>| reference.and_then(|reference| lightcraft_raw::decode(&reference).ok());
+    // the stored copy is decoded after the first reference, so the written reference's bytes are gone by then
+    let first = decoded(written);
+    let Some(dng) = lightcraft_raw::decode(dng_bytes).ok().filter(|dng| dng.format == lightcraft_raw::RawFormat::Dng) else {
+        return false;
     };
-    if same(written) {
+    let same = |reference: Option<lightcraft_raw::RawImage>| reference.is_some_and(|reference| crate::cmd::convert::same_dng_image(&reference, &dng));
+    if same(first) {
         return true;
     }
     let Some(mut source) = source else {
@@ -923,7 +922,7 @@ fn legacy_dng_matches(mut source: lightcraft_raw::RawImage, bytes: Vec<u8>, dng_
     if without_estimate {
         source.wb_multipliers = None;
         source.color.wb_estimated = false;
-        return same(restore_reference(&mut source, &bytes, dng_bytes));
+        return same(decoded(restore_reference(&mut source, &bytes, dng_bytes)));
     }
     older_estimate_matches(source, &bytes, dng_bytes, &dng)
 }

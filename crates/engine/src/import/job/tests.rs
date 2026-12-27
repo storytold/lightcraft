@@ -438,6 +438,12 @@ fn restore_takes_the_colour_of_older_matrixless_erf_and_mef_copies_with_a_camera
             refused("another orientation", changed(&|dng| dng.orientation = lightcraft_geom::Orientation::Rotate90));
             refused("another baseline sharpness", changed(&|dng| dng.color.baseline_sharpness = Some(1.5)));
             refused("another illuminant", changed(&|dng| dng.color.illuminant[0] = 17));
+            // tags this app never writes for such a raw stay ours, though they are colour tags
+            refused("an added AnalogBalance", changed(&|dng| dng.color.analog_balance = Some([0.9, 1.0, 1.1])));
+            refused(
+                "an added CameraCalibration",
+                changed(&|dng| dng.color.camera_calibration[0] = Some(lightcraft_raw::Mat3([[1.05, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.95]]))),
+            );
             refused(
                 "a neutral with no channel at 1",
                 changed(&|dng| dng.color.as_shot_neutral = dng.color.as_shot_neutral.map(|n| n.map(|v| v * 0.9))),
