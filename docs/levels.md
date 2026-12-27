@@ -81,8 +81,8 @@ version. For Blacks they remain an independent test.
 The error of the slider's effect: how far the change from 0 to the slider's value is from Lightroom's change, lightness RMS
 (OkLab × 100), mean over the 26 photos, lower is better. Both
 processes were rendered by LightCraft, with an exposure offset of +0.35 stops for the ILCE-7CR (#6542), which LightCraft does
-not have yet. That offset was found with Adobe's own profile of the camera; with ours it comes out at +0.38. Both rules read
-tones with the offset, so their numbers depend on it a little.
+not have yet. That offset was first found with Adobe's own profile of the camera. Measured again with our own matrix-only
+profile it comes out the same, so none of the numbers, which read tones with the offset, rests on that file.
 
 | | Lightroom's own change | V32 | V33 | Photos that gain |
 |---|---|---|---|---|
