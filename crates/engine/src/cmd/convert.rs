@@ -1383,11 +1383,17 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         q.id = new;
         q.source = Source::File { path: dst.to_string_lossy().to_string() };
         q.file_name = dst.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
-        // the same bytes, but its own photo: no duplicate-content clash, no shared history
+        // the same bytes, but its own photo: no duplicate-content clash, no shared history. Edits made here stay the
+        // person's, so the copy starts its History with a step of its own, as a virtual copy does (#3434)
         q.content_hash = q.content_hash.map(|h| format!("{h}:dup{}", new.0));
         q.copy_of = None;
         q.copy_name = None;
-        q.history.clear();
+        q.history = if ph.edited_here() {
+            vec![lightcraft_catalog::HistoryStep { label: "Duplicate".into(), settings: q.develop.clone(), start: false }]
+        } else {
+            Vec::new()
+        };
+        q.history_cursor = None;
         q.versions.retain(|v| !v.auto);
         let mut ops = vec![Op::AddPhoto { photo: Box::new(q) }];
         for a in s.catalog.albums().filter(|a| !a.is_smart() && !a.folder && a.photos.contains(&id)) {

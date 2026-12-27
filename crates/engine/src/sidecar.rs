@@ -38,7 +38,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use lightcraft_catalog::{ColorLabel, Flag, MediaKind, Op, Photo, PhotoId, Source};
+use lightcraft_catalog::{ColorLabel, Flag, HistoryStep, MediaKind, Op, Photo, PhotoId, Source};
 use lightcraft_develop::DevelopSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -496,6 +496,29 @@ fn merge_develop(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profil
     p.edited = Some(now.to_string());
     Merged { develop: true, kept_own_profile }
 }
+
+/// Lists in photo `p`'s History the settings an import or a browse read (`merged`) from its XMP, when they are our own
+/// (`lc:settings`, `sc`): those exist only because LightCraft saved them from a library photo, so they are a person's
+/// edits, and History lists every one ([`Photo::edited_here`], #3434). The step below holds `before`, where the photo
+/// started. Settings that are the import look are no edit, and a read that changed nothing (the same sidecar again)
+/// adds nothing. Read Metadata from File adds a step of its own for any settings ([`Session::sidecar_op`]); another
+/// app's settings, and the packet a catalogue import reads, add none.
+pub(crate) fn list_own_settings(p: &mut Photo, sc: &SidecarData, merged: Merged, before: Arc<DevelopSettings>) {
+    if !merged.develop || !matches!(sc.develop, Some(DevelopPatch::Full(_))) || !p.is_edited() {
+        return;
+    }
+    // (as any new edit: one made from an earlier step drops the steps after it)
+    if let Some(c) = p.history_cursor.take() {
+        p.history.truncate(c.saturating_add(1));
+    }
+    if p.history.is_empty() {
+        p.history.push(HistoryStep { label: lightcraft_catalog::IMPORT_STEP.into(), settings: before, start: true });
+    }
+    p.history.push(HistoryStep { label: SETTINGS_FROM_XMP.into(), settings: p.develop.clone(), start: false });
+}
+
+/// The History step a read of LightCraft's own settings from a photo's XMP adds ([`list_own_settings`]).
+pub const SETTINGS_FROM_XMP: &str = "Settings from XMP";
 
 /// The develop settings of `sc` as this library reads them: our own settings (`lc:settings`) name a profile by the id
 /// it had in the library that wrote the sidecar, which in this one may be another profile's or no profile's. The

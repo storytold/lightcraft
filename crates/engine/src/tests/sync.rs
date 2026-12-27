@@ -1268,3 +1268,29 @@ fn a_photo_that_joins_the_folder_while_it_is_synchronized_keeps_its_edits() {
     assert_eq!(s.catalog.photo(c).unwrap().rating, 2, "{r:?}");
     assert_eq!((r.read, r.failed.len()), (0, 1), "and the report says so: {r:?}");
 }
+
+/// Review of #6885: a new file Synchronize Folder imports with a sidecar of LightCraft's own settings has them as a
+/// person's edits, listed in History ("Settings from XMP" over the Import step), as a file import lists them; a second
+/// synchronize reads the same sidecar as no news and adds no step.
+#[test]
+fn synchronize_lists_lightcrafts_own_sidecar_settings_of_a_new_file_once() {
+    let dir = Scratch::new("own-settings");
+    let mut s = library(&dir);
+    let mut saved = (**s.catalog.photos().find(|p| p.file_name == "a.png").unwrap()).clone();
+    std::sync::Arc::make_mut(&mut saved.develop).light.exposure = 1.0;
+    write_png(&dir.path("trip/c.png"), 3);
+    let xmp = Path::new(&dir.path("trip/c.png")).with_extension("xmp");
+    std::fs::write(&xmp, crate::sidecar::sidecar_packet(&saved, &s.catalog)).unwrap();
+    let choice = crate::sync::SyncChoice { import_new: true, read_metadata: true, ..Default::default() };
+    let r = sync_in_halves(&mut s, &dir.path("trip"), choice);
+    assert_eq!(r.imported, 1, "{r:?}");
+    let labels = |s: &Session| {
+        let p = s.catalog.photos().find(|p| p.file_name == "c.png").unwrap();
+        (p.develop.light.exposure, p.history.iter().map(|h| h.label.clone()).collect::<Vec<_>>())
+    };
+    let steps = [lightcraft_catalog::IMPORT_STEP.to_string(), crate::sidecar::SETTINGS_FROM_XMP.to_string()];
+    assert_eq!(labels(&s), (1.0, steps.to_vec()));
+    let again = sync_in_halves(&mut s, &dir.path("trip"), choice);
+    assert_eq!((again.imported, again.read), (0, 0), "{again:?}");
+    assert_eq!(labels(&s), (1.0, steps.to_vec()), "the same sidecar again adds no step");
+}

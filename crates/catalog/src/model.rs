@@ -815,12 +815,18 @@ impl Photo {
         self.develop.matches_default_look(defaults)
     }
     /// Whether a person changed the photo's develop settings in LightCraft: every such change (a slider, Reset, a
-    /// preset, Paste, Sync, a snapshot, a lens chosen, the import dialog's preset or adjustments, a command) adds a
-    /// History step, and Clear History keeps one; settings read from the photo's own file (its XMP sidecar or embedded
-    /// XMP, at import or while browsing) or given by another app's catalogue add none. A virtual copy starts with a
-    /// step of its own. What another app's catalogue import keeps as the library's own edits (#3434).
+    /// preset, Paste, Sync, a snapshot, a lens chosen, the import dialog's preset or adjustments, a command, Read
+    /// Metadata from File) adds a History step, and Clear History keeps one. So does reading LightCraft's own saved
+    /// settings back from the photo's XMP (at an import, a browse or Synchronize Folder) when they are more than the
+    /// import look. Another app's settings read from the photo's file by those, or given by another app's catalogue,
+    /// add none. A virtual copy made here starts with a step of its own, one a catalogue import adds with none, and a
+    /// Duplicate of an edited photo with one. What another app's catalogue import keeps as the library's own edits
+    /// (#3434).
+    ///
+    /// A lens profile chosen by hand counts too: libraries written before choosing one added a step have the choice
+    /// without one.
     pub fn edited_here(&self) -> bool {
-        !self.history.is_empty()
+        !self.history.is_empty() || self.embedded_lens.as_ref().is_some_and(|l| l.source == lightcraft_develop::LensSource::Chosen)
     }
     /// Edited by the user: settings differ from what import gave the photo, As Shot's stored numbers aside.
     /// Without an import look, Remove Hot Pixels is set aside too: such a photo doesn't record which default it had.

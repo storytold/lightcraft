@@ -374,7 +374,9 @@ pub(crate) fn start_from_file(
     let orientation = if sc.stored_regions { stated_orientation } else { orientation.or(sc.orientation) };
     let sc = crate::sidecar::SidecarData { orientation, ..sc };
     let before = p.develop.profile.clone();
+    let start = p.develop.clone();
     let merged = auto.stage(s, p, WbNamed::by_sidecar(&sc), |p| crate::sidecar::merge_into(p, &sc, &s.lut_profiles, now));
+    crate::sidecar::list_own_settings(p, &sc, merged, start);
     *kept = crate::presets::still_kept(*kept, &before, &p.develop.profile, merged.kept_own_profile);
     Some(sc)
 }

@@ -104,9 +104,14 @@
 - Importing a catalog now gives each photo the catalog's develop settings, not the older ones saved in the photo's
   own file (a DNG's embedded settings, such as a merged HDR's, or an XMP sidecar). Before, a new library could lose
   every edit made in the catalog since the file was last saved. A photo you edited in LightCraft before the import
-  (one whose History lists a change) still keeps your edits unless you choose to update existing photos; a photo you
-  only imported, browsed, rated or labelled takes the catalog's settings. Choosing a lens profile in the Optics panel
-  now adds a History step, as other edits do (#3434).
+  (one whose History lists a change, or with a lens profile you chose) still keeps your edits unless you choose to
+  update existing photos. A photo you only imported, browsed, rated or labelled takes the catalog's settings, and so
+  does one whose settings came from an earlier import of the same catalog: importing it again now gives it the
+  catalog's newer settings instead of keeping the old ones. Choosing a lens profile in the Optics panel now adds a
+  History step, as other edits do. LightCraft's own settings read back from a photo's XMP sidecar, into a new or
+  rebuilt library, are listed in History as "Settings from XMP", and a Duplicate of an edited photo starts with a
+  "Duplicate" step, so both stay your edits. A virtual copy the catalog import adds no longer lists its master's
+  History (#3434).
 
 ### Lightroom catalog crops follow a photo you turned
 - A Lightroom catalog import now turns an edited photo's crop with the Rotate Left or Rotate Right you gave

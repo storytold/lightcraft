@@ -5833,3 +5833,217 @@ fn the_text_defaults_cover_everything_the_text_writes() {
     assert_ne!(*p.develop, start);
     assert_eq!(at_text_defaults(&p, false).unwrap(), start);
 }
+
+/// A catalog in `dir` naming `Photos/<name>`, edited there to Exposure `exposure`; `copy` adds a virtual copy of it
+/// whose cached packet says `copy` instead.
+fn catalog_naming(dir: &Path, name: &str, exposure: f64, copy: Option<f64>) -> std::path::PathBuf {
+    use SqlValue::{Integer as I, Null as N, Text as T};
+    let mut tables = one_row(photo_tables((dir.to_str().unwrap(), "")));
+    tables[2].2[0][2] = T(name.into());
+    tables.push((
+        "Adobe_imageDevelopSettings",
+        "id_local INTEGER PRIMARY KEY, image, text, hasDevelopAdjustmentsEx",
+        vec![vec![N, I(1), T(format!("s = {{ Exposure2012 = {exposure} }}")), I(1)]],
+    ));
+    if let Some(copy) = copy {
+        tables[3].1 = "id_local INTEGER PRIMARY KEY, id_global, rootFile, fileFormat, fileWidth, fileHeight, rating, pick, masterImage, copyName";
+        let mut master = tables[3].2[0].clone();
+        master.extend([N, N]);
+        let row = vec![N, T("fixture-copy".into()), I(1), T("ARW".into()), I(20), I(10), I(0), I(0), I(1), T("Copy 1".into())];
+        tables[3].2 = vec![master, row];
+        let packet = format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="{copy:+.2}"/>
+</rdf:RDF></x:xmpmeta>"#
+        );
+        tables.push(("Adobe_AdditionalMetadata", "id_local INTEGER PRIMARY KEY, image, xmp", vec![vec![N, I(2), T(packet)]]));
+        // (the catalog's own id: a reimport finds the copy it added by it)
+        tables.push((
+            "Adobe_variablesTable",
+            "id_local INTEGER PRIMARY KEY, id_global, name, type, value",
+            vec![vec![N, T("v1".into()), T("Adobe_storeProviderID".into()), N, T("catalog-6885".into())]],
+        ));
+    }
+    let source = dir.join("source.lrcat");
+    std::fs::write(&source, native_catalog_rows(&tables, None)).unwrap();
+    source
+}
+/// A session whose probe reads every file as a small ARW.
+fn arw_session() -> crate::Session {
+    let mut s = crate::Session::new();
+    s.media.file_probe =
+        Some(Arc::new(|_| Ok(crate::media::ProbeInfo { format: "ARW".into(), width: 20, height: 10, file_size: 8, ..Default::default() })));
+    s
+}
+/// `path` imported into `s` (browsed in Local with `local`), as the import dialog adds it.
+fn import_file(s: &mut crate::Session, path: &str, local: bool) -> PhotoId {
+    let mut job = crate::import::ImportJob::new(s, crate::import::ImportOptions { local, ..Default::default() }).unwrap();
+    let prepared = job.prepare_files(vec![path.to_string()], &AtomicBool::new(false));
+    PhotoId(crate::import::commit_prepared(s, &job.opts, job.now(), prepared).unwrap().imported[0])
+}
+/// Imports the catalog at `source` into `s` without updating existing photos; returns the report.
+fn import_catalog(s: &mut crate::Session, source: &Path) -> Value {
+    let mut job = crate::lightroom_job::LightroomJob::new(s, source.to_path_buf(), false).unwrap();
+    let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
+    let done = crate::lightroom_job::commit_prepared(s, prepared).unwrap();
+    // (the import index, which a reimport finds the records it added by, in a library on disk)
+    done.finalization.finish().unwrap();
+    done.report
+}
+fn labels(p: &Photo) -> Vec<&str> {
+    p.history.iter().map(|h| h.label.as_str()).collect()
+}
+
+/// Review of #6885: settings LightCraft saved in a photo's sidecar (`lc:settings`) are a person's edits. Read back into
+/// a new or rebuilt library, by an import or a browse in Local, they leave a History step ("Settings from XMP", over
+/// the Import step holding the import look), so a later catalog import without "update existing" keeps them and counts
+/// them. A sidecar LightCraft saved for a photo nobody edited (its import look) leaves no step, and the catalog's
+/// settings replace it. Before, the read left no step and the catalog's settings replaced the person's, unreported.
+#[test]
+fn lightcrafts_own_sidecar_settings_read_into_a_new_library_stay_a_persons_edits() {
+    for (case, edit, local) in [("import", true, false), ("browse", true, true), ("import look only", false, false)] {
+        let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-6885-own-{}-{}", case.replace(' ', "-"), std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Photos")).unwrap();
+        std::fs::write(dir.join("Photos/test.ARW"), b"original").unwrap();
+        let source = catalog_naming(&dir, "test.ARW", -0.5, None);
+        let path = read(&source).unwrap().photos[0].path.clone();
+        // the library that saved the sidecar: the photo as an import gave it, edited there or not
+        let mut old = arw_session();
+        let first = import_file(&mut old, &path, false);
+        let mut saved = (**old.catalog.photo(first).unwrap()).clone();
+        let d = Arc::make_mut(&mut saved.develop);
+        if edit {
+            d.light.exposure = 1.0;
+        } else {
+            // (As Shot numbers that differ from this read's, as after a decoder update: still the import look)
+            assert_eq!(d.wb.mode, lightcraft_develop::WbMode::AsShot);
+            d.wb.temp += 200.0;
+        }
+        std::fs::write(dir.join("Photos/test.xmp"), crate::sidecar::sidecar_packet(&saved, &old.catalog)).unwrap();
+        // a new library from the same folder
+        let mut s = arw_session();
+        let id = import_file(&mut s, &path, local);
+        let p = s.catalog.photo(id).unwrap();
+        if edit {
+            assert_eq!(labels(p), [lightcraft_catalog::IMPORT_STEP, crate::sidecar::SETTINGS_FROM_XMP], "{case}");
+            assert!(p.history[0].start, "{case}: the step below holds where the photo started");
+            assert_eq!(p.history[0].settings.light.exposure, p.import_defaults().light.exposure, "{case}: the import look");
+            assert_eq!(*p.history[1].settings, *p.develop, "{case}: the settings read");
+            assert!(p.edited_here(), "{case}");
+        } else {
+            assert!(p.history.is_empty(), "{case}: no step for the import look: {:?}", labels(p));
+        }
+        let r = import_catalog(&mut s, &source);
+        let p = s.catalog.photo(id).unwrap();
+        if edit {
+            assert!(p.develop.light.exposure > 0.0, "{case}: the person's Exposure stays: {r}");
+            assert_eq!(r["preservedExistingEdits"], 1, "{case}: and is reported kept: {r}");
+        } else {
+            assert!(p.develop.light.exposure < 0.0, "{case}: the catalog's Exposure: {r}");
+            assert_eq!(r["preservedExistingEdits"], 0, "{case}: {r}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// Review of #6885: Duplicate makes a photo of its own with the original's settings. An edited original's settings stay
+/// a person's on the copy (a "Duplicate" step, as a virtual copy has one), so a catalog naming the new file doesn't
+/// replace them unannounced; a Duplicate of a photo nobody edited has no step and takes the catalog's.
+#[test]
+fn a_duplicates_edits_stay_a_persons_at_a_catalog_import() {
+    for edit in [true, false] {
+        let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-6885-dup-{edit}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Photos")).unwrap();
+        std::fs::write(dir.join("Photos/test.ARW"), b"original").unwrap();
+        let source = catalog_naming(&dir, "test-copy.ARW", -0.5, None);
+        let mut s = arw_session();
+        let original = import_file(&mut s, dir.join("Photos/test.ARW").to_str().unwrap(), false);
+        if edit {
+            let mut d = (*s.catalog.photo(original).unwrap().develop).clone();
+            d.light.exposure = 1.0;
+            s.set_develop(original, d, "Exposure").unwrap();
+        }
+        s.selection = crate::Selection { ids: vec![original], active: Some(original) };
+        let made = s.execute("photo.duplicate", &serde_json::json!({})).unwrap();
+        let copy = PhotoId(made["ids"][0].as_u64().unwrap());
+        let p = s.catalog.photo(copy).unwrap();
+        assert_eq!(p.file_name, "test-copy.ARW");
+        assert_eq!(p.history_cursor, None, "edit {edit}");
+        if edit {
+            assert_eq!(labels(p), ["Duplicate"]);
+        } else {
+            assert!(p.history.is_empty(), "nothing to keep: {:?}", labels(p));
+        }
+        let r = import_catalog(&mut s, &source);
+        let p = s.catalog.photo(copy).unwrap();
+        assert_eq!(r["mapping"]["1"].as_u64(), Some(copy.0), "edit {edit}: {r}");
+        assert_eq!(p.develop.light.exposure > 0.0, edit, "edit {edit}: {r}");
+        assert_eq!(r["preservedExistingEdits"], u64::from(edit), "edit {edit}: {r}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// Review of #6885: a virtual copy a catalog import adds doesn't take its master's History, which describes the master:
+/// edited in LightCraft or not, the master keeps its edits, and a later import of the catalog without "update existing"
+/// gives the copy the catalog's newer settings and doesn't count it kept. Before, the copy listed the master's steps,
+/// kept its first settings and was reported as a preserved edit.
+#[test]
+fn a_catalog_copy_of_an_edited_master_takes_a_reimport() {
+    let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-6885-copy-history-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Photos")).unwrap();
+    std::fs::write(dir.join("Photos/test.ARW"), b"original").unwrap();
+    let mut s = arw_session();
+    // (a library on disk: a reimport finds the copy it added by the identity kept there)
+    s.open_library(dir.join("library"), false).unwrap();
+    let master = import_file(&mut s, dir.join("Photos/test.ARW").to_str().unwrap(), false);
+    let mut d = (*s.catalog.photo(master).unwrap().develop).clone();
+    d.light.contrast = 40.0;
+    s.set_develop(master, d.clone(), "Contrast").unwrap();
+    d.light.exposure = 0.7;
+    s.set_develop(master, d, "Exposure").unwrap();
+    // back a step: the master's History has a cursor
+    s.selection = crate::Selection { ids: vec![master], active: Some(master) };
+    s.execute("history.previous", &serde_json::json!({})).unwrap();
+    assert!(s.catalog.photo(master).unwrap().history_cursor.is_some());
+    let r = import_catalog(&mut s, &catalog_naming(&dir, "test.ARW", 0.3, Some(-0.5)));
+    let copy = s.catalog.photos().find(|p| p.copy_of == Some(master)).unwrap_or_else(|| panic!("a virtual copy: {r}")).id;
+    let p = s.catalog.photo(copy).unwrap();
+    assert!(p.history.is_empty() && p.history_cursor.is_none(), "not the master's steps: {:?}", labels(p));
+    assert!(p.develop.light.exposure < 0.0, "{r}");
+    assert_eq!(s.catalog.photo(master).unwrap().develop.light.contrast, 40.0, "{r}");
+    // edited again in the other app
+    let r = import_catalog(&mut s, &catalog_naming(&dir, "test.ARW", 0.3, Some(-1.5)));
+    assert!(s.catalog.photo(copy).unwrap().develop.light.exposure < -1.0, "the catalog's newer edit: {r}");
+    assert_eq!(s.catalog.photo(master).unwrap().develop.light.contrast, 40.0, "{r}");
+    assert_eq!(r["preservedExistingEdits"], 1, "the master alone: {r}");
+    assert_eq!(r["imported"], 0, "the same copy: {r}");
+    s.close_library().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Review of #6885: a lens profile chosen by hand with a build from before choosing one added a History step is still a
+/// person's edit: a catalog import without "update existing" keeps the photo's settings and counts them.
+#[test]
+fn a_lens_chosen_before_it_added_a_step_is_kept() {
+    let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-6885-lens-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Photos")).unwrap();
+    std::fs::write(dir.join("Photos/test.ARW"), b"original").unwrap();
+    let source = catalog_naming(&dir, "test.ARW", -0.5, None);
+    let mut s = arw_session();
+    let id = library_photo(&mut s, dir.join("Photos/test.ARW").to_str().unwrap(), |p| {
+        p.content_hash = None;
+        p.embedded_lens = Some(Box::new(lightcraft_develop::EmbeddedLens { source: lightcraft_develop::LensSource::Chosen, ..Default::default() }));
+        Arc::make_mut(&mut p.develop).optics.lens_profile = true;
+        p.edited = Some("before".into());
+    });
+    assert!(s.catalog.photo(id).unwrap().history.is_empty());
+    let r = import_catalog(&mut s, &source);
+    let p = s.catalog.photo(id).unwrap();
+    assert!(p.develop.optics.lens_profile && p.develop.light.exposure == 0.0, "{r}");
+    assert_eq!(r["preservedExistingEdits"], 1, "{r}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
