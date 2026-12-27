@@ -17,8 +17,11 @@
 //!   it never opens, let alone empties, an existing file.
 //! - **File systems without locks** (some network shares): a running copy's marker can't be told
 //!   from a dead one's there, so another copy's launch opens it, reports it as a start that did
-//!   not finish and removes it; that copy then keeps its stages in the log only. Creating markers
-//!   still never touches another copy's.
+//!   not finish, empties it and removes it. The running copy notices before its next record (the
+//!   file is no longer the length it left it at), lets the marker go without writing to it again
+//!   and keeps its stages in the log only. A marker that was emptied but could not be removed
+//!   stays empty, and the next launch's scan removes it unreported. Creating markers still never
+//!   touches another copy's.
 //! - **Finished** once the photo view has been drawn with part of it on screen and its own
 //!   pictures are in (a frame that draws no view, such as the first one, which waits for its
 //!   fonts, has asked for nothing, and that is not needing nothing; a window hidden after that
@@ -103,7 +106,7 @@ const MAGIC: &str = "lightcraft-startup 2";
 /// The start of [`MAGIC`] every version of the marker keeps.
 const MAGIC_WORD: &str = "lightcraft-startup ";
 /// A marker is a few short lines; anything longer is not one of ours. The writer stops adding
-/// records before this (it never has more than ten, each under 40 bytes).
+/// records before this (it never has more than ten, each under 50 bytes).
 const MAX_MARKER_BYTES: u64 = 1024;
 /// Leftover markers looked at per launch (each is one process that died while starting).
 const MAX_LEFTOVERS: usize = 16;
@@ -135,29 +138,48 @@ fn marker_text(version: &str, pid: u32, records: &[(Stage, Duration)]) -> String
 /// Where records are appended; a `File` in the app, a fault-injecting buffer in tests.
 trait RecordFile: Write + Seek {
     fn truncate_to(&mut self, len: u64) -> std::io::Result<()>;
+    /// The file's length now, which another process may have changed.
+    fn len_now(&self) -> std::io::Result<u64>;
 }
 
 impl RecordFile for File {
     fn truncate_to(&mut self, len: u64) -> std::io::Result<()> {
         self.set_len(len)
     }
+    fn len_now(&self) -> std::io::Result<u64> {
+        self.metadata().map(|m| m.len())
+    }
+}
+
+/// The marker is no longer this writer's: its length isn't `end`, where the writer left it. On a
+/// file system without locks another copy's launch read it as a start that did not finish and
+/// emptied it (then removed it). Only the writer adds to a marker, so any other length means it
+/// was taken.
+fn taken(file: &impl RecordFile, end: u64) -> std::io::Result<bool> {
+    Ok(file.len_now()? != end)
 }
 
 /// Append `record` at `end` (the length of the complete records before it) and return the new
-/// end. The records before `end` are never written over. On a failure (a full disk) the part
-/// written is cut off again, best effort; one left behind is a line that never ends, which the
-/// reader ignores and the next record writes over.
-fn append_record(file: &mut impl RecordFile, end: u64, record: &str) -> std::io::Result<u64> {
+/// end; `None`, with nothing written: the marker was [`taken`]. The records before `end` are
+/// never written over. On a failure (a full disk) the part written is cut off again, best effort;
+/// one left behind is a line that never ends, which the reader ignores and the next record
+/// writes over.
+fn append_record(file: &mut impl RecordFile, end: u64, record: &str) -> std::io::Result<Option<u64>> {
     let new_end = end.saturating_add(record.len() as u64);
     if new_end > MAX_MARKER_BYTES {
         return Err(std::io::Error::other("the stage marker is full"));
+    }
+    // (written at `end` into a file another copy emptied, a record would leave zeros before it:
+    // bytes no launch reads as a marker, so the file would stay for good)
+    if taken(file, end)? {
+        return Ok(None);
     }
     let written = file.seek(SeekFrom::Start(end)).and_then(|_| file.write_all(record.as_bytes()));
     if let Err(e) = written {
         let _ = file.truncate_to(end);
         return Err(e);
     }
-    Ok(new_end)
+    Ok(Some(new_end))
 }
 
 /// A start that did not finish, as its marker tells it.
@@ -184,7 +206,7 @@ impl Leftover {
         for line in lines {
             let Some((key, value)) = line.split_once(' ') else { continue };
             match key {
-                "version" => version = Some(clean(value)),
+                "version" => version = Some(clean(value)).filter(|v| !v.is_empty()),
                 "stage" => {
                     let mut parts = value.split(' ');
                     let name = parts.next().unwrap_or_default();
@@ -327,7 +349,14 @@ impl Journal {
         // appended, never over the records before it: whenever this stops, the last complete
         // record is in the file. No sync: the page cache outlives a process that dies
         match append_record(&mut m.file, m.end, &marker_record(stage, after)) {
-            Ok(end) => m.end = end,
+            Ok(Some(end)) => m.end = end,
+            Ok(None) => {
+                // let go, never written to again; finish then has nothing to remove
+                *marker = None;
+                log::warn!(
+                    "startup: another copy of LightCraft took this start's stage marker (a settings folder without file locks); stages go to the log only"
+                );
+            }
             Err(e) => log::warn!("startup: could not write the stage marker: {e}"),
         }
     }
@@ -360,7 +389,12 @@ impl Journal {
         }
         self.wake.notify_all();
         let marker = self.marker().take();
-        if let Some(Marker { file, path, .. }) = marker {
+        if let Some(Marker { file, path, end, .. }) = marker {
+            // taken by another copy since the last record: no longer this start's to empty or
+            // remove (an emptied one that stayed is the next launch's scan's to remove)
+            if taken(&file, end).unwrap_or(false) {
+                return;
+            }
             // emptied through the locked handle first: a copy that looks between the unlock and
             // the removal finds an empty marker, not a start that died
             let _ = file.set_len(0);
@@ -1042,6 +1076,9 @@ mod tests {
             self.bytes.get_mut().truncate(usize::try_from(len).unwrap());
             Ok(())
         }
+        fn len_now(&self) -> std::io::Result<u64> {
+            Ok(self.bytes.get_ref().len() as u64)
+        }
     }
 
     /// A full disk part way through a record: the records before it stay whole and are what the
@@ -1053,16 +1090,139 @@ mod tests {
         let mut disk = FullDisk { bytes: std::io::Cursor::new(header.clone().into_bytes()), room: 0 };
         let mut end = header.len() as u64;
         disk.room = 30;
-        end = append_record(&mut disk, end, &marker_record(Stage::OpeningLibrary, Duration::from_millis(700))).unwrap();
+        end = append_record(&mut disk, end, &marker_record(Stage::OpeningLibrary, Duration::from_millis(700))).unwrap().unwrap();
         let kept = disk.bytes.get_ref().clone();
         assert!(append_record(&mut disk, end, &marker_record(Stage::SettingUpWindow, Duration::from_millis(9000))).is_err());
         assert_eq!(disk.bytes.get_ref(), &kept, "the part written is cut off again");
         assert_eq!(Leftover::parse(disk.bytes.get_ref()).unwrap().stage, Ok(Stage::OpeningLibrary));
         disk.room = 100;
-        end = append_record(&mut disk, end, &marker_record(Stage::SettingUpWindow, Duration::from_millis(9500))).unwrap();
+        end = append_record(&mut disk, end, &marker_record(Stage::SettingUpWindow, Duration::from_millis(9500))).unwrap().unwrap();
         assert_eq!(end, disk.bytes.get_ref().len() as u64);
         let left = Leftover::parse(disk.bytes.get_ref()).unwrap();
         assert_eq!((left.stage, left.after), (Ok(Stage::SettingUpWindow), Some(Duration::from_millis(9500))));
+    }
+
+    /// Change the marker's length as another copy would, through the journal's own handle (a
+    /// second handle can't write past the lock on Windows).
+    fn cut_from_outside(journal: &Journal, len: u64) {
+        journal.marker().as_ref().unwrap().file.set_len(len).unwrap();
+    }
+
+    /// A copy's launch on a file system without locks takes a running copy's marker: it reports
+    /// it, empties it and fails to remove it. The running copy writes nothing more into it (no
+    /// zeros and a stray record that no launch would read or remove), keeps its stages in the
+    /// log, and the emptied file is gone after the next scan.
+    #[test]
+    fn a_marker_emptied_from_outside_gets_no_more_records() {
+        let d = dir("emptied");
+        let (ms, c) = clock();
+        let journal = Journal::begin(Some(d.clone()), "1", c);
+        journal.reach(Stage::Settings);
+        let path = journal.marker().as_ref().unwrap().path.clone();
+        cut_from_outside(&journal, 0);
+        ms.store(500, Ordering::Relaxed);
+        journal.reach(Stage::OpeningLibrary);
+        assert_eq!(std::fs::read(&path).unwrap(), b"", "nothing written into a marker another copy took");
+        assert!(journal.marker().is_none(), "the marker is let go");
+        assert_eq!(journal.current(), Some(Stage::OpeningLibrary), "the stages still go on (to the log)");
+        // the watchdog's record and the end write nothing either
+        ms.store(30_000, Ordering::Relaxed);
+        assert!(journal.report(&SlowStart { running: Duration::from_secs(30), paused: Duration::ZERO }));
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+        // the copy dies here, or finishes: either way the emptied file is the next scan's
+        die(journal);
+        assert!(take_leftovers(&d.join("startup")).is_empty(), "an emptied marker is no report");
+        assert!(markers(&d).is_empty(), "and no leftover stays");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A marker cut short from outside, part way into a record, is not this writer's any more
+    /// either: the next record is not written after the cut, and what is left still reads.
+    #[test]
+    fn a_marker_cut_short_from_outside_gets_no_more_records() {
+        let d = dir("cut");
+        let (ms, c) = clock();
+        let journal = Journal::begin(Some(d.clone()), "1", c);
+        journal.reach(Stage::Settings);
+        ms.store(700, Ordering::Relaxed);
+        journal.reach(Stage::WindowRenderer);
+        let path = journal.marker().as_ref().unwrap().path.clone();
+        let end = journal.marker().as_ref().unwrap().end;
+        cut_from_outside(&journal, end - 3);
+        let before = std::fs::read(&path).unwrap();
+        ms.store(900, Ordering::Relaxed);
+        journal.reach(Stage::OpeningLibrary);
+        assert_eq!(std::fs::read(&path).unwrap(), before, "no record after the cut");
+        // grown from outside is the same: only the writer adds, so any other length is taken
+        let (_, c) = clock();
+        let other = Journal::begin(Some(d.clone()), "1", c);
+        other.reach(Stage::Settings);
+        let other_end = other.marker().as_ref().unwrap().end;
+        cut_from_outside(&other, other_end + 5);
+        other.reach(Stage::WindowRenderer);
+        assert!(other.marker().is_none());
+        other.finish("finished");
+        die(journal);
+        let left = take_leftovers(&d.join("startup"));
+        assert!(left.iter().any(|l| l.stage == Ok(Stage::Settings)), "the last whole record still reads: {left:?}");
+        assert!(markers(&d).is_empty(), "and is removed");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A marker another copy removed (Unix lets an open file go; Windows refuses): the writer's
+    /// records go to the removed file, which nothing can see, the end removes nothing, and no
+    /// marker comes back.
+    #[cfg(unix)]
+    #[test]
+    fn a_marker_removed_from_outside_leaves_nothing() {
+        let d = dir("removed");
+        let (ms, c) = clock();
+        let journal = Journal::begin(Some(d.clone()), "1", c);
+        journal.reach(Stage::Settings);
+        let path = journal.marker().as_ref().unwrap().path.clone();
+        // as another copy's scan does: emptied, then removed
+        cut_from_outside(&journal, 0);
+        std::fs::remove_file(&path).unwrap();
+        ms.store(400, Ordering::Relaxed);
+        journal.reach(Stage::OpeningLibrary);
+        assert!(journal.marker().is_none(), "emptied, then removed: taken");
+        // removed without being emptied
+        let (_, c) = clock();
+        let other = Journal::begin(Some(d.clone()), "1", c);
+        other.reach(Stage::Settings);
+        let other_path = other.marker().as_ref().unwrap().path.clone();
+        std::fs::remove_file(&other_path).unwrap();
+        other.reach(Stage::OpeningLibrary);
+        assert!(markers(&d).is_empty(), "no marker comes back");
+        journal.finish("finished");
+        other.finish("finished");
+        assert!(markers(&d).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// An ordinary start is never mistaken for a taken one: every stage and mark is written, and
+    /// the end removes the marker.
+    #[test]
+    fn an_ordinary_start_keeps_its_marker_to_the_end() {
+        let d = dir("ordinary");
+        let (ms, c) = clock();
+        let journal = Journal::begin(Some(d.clone()), "1", c);
+        let mut records = Vec::new();
+        for (i, stage) in Stage::ALL.into_iter().enumerate() {
+            let t = 100 * (i as u64 + 1);
+            ms.store(t, Ordering::Relaxed);
+            journal.reach(stage);
+            records.push((stage, Duration::from_millis(t)));
+        }
+        for t in [10_000, 30_000, 120_000] {
+            ms.store(t, Ordering::Relaxed);
+            assert!(journal.report(&SlowStart { running: Duration::from_millis(t), paused: Duration::ZERO }));
+            records.push((Stage::RestoringView, Duration::from_millis(t)));
+        }
+        assert_eq!(read_marker(&journal), marker_text("1", std::process::id(), &records));
+        journal.finish("finished");
+        assert!(markers(&d).is_empty(), "the end removes it");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Every record a start can write fits: seven stages, then the watchdog's three marks, at
@@ -1083,6 +1243,9 @@ mod tests {
         assert_eq!(newer.stage, Err("warp-drive".into()));
         assert!(newer.message().contains("warp-drive"));
         assert!(Leftover::parse(b"").is_none());
+        // a version with nothing printable in it is no version
+        let blank = Leftover::parse(b"lightcraft-startup 2\nversion \x07\npid 1\nstage library 5\n").unwrap();
+        assert!(blank.version.is_none() && !blank.message().contains("()"), "{}", blank.message());
         assert!(Leftover::parse(b"something else\nstage library 5\n").is_none());
         // the first format, which rewrote one record in place
         let first = Leftover::parse(b"lightcraft-startup 1\nversion 1.0\npid 4\nstage library\nafter_ms 2500\n").unwrap();

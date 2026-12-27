@@ -546,8 +546,8 @@ drawn, which every start has, is neither logged nor written to the marker unless
 The next launch logs a start that never finished, the stage it stopped at and when that stage was last recorded, and a
 start still going after 10, 30 and 120 s of running time logs its stage and records it again with the time
 (`apps/lightcraft/src/startup_stages.rs`). Lines are only ever added, so a start killed while writing one still has
-the one before it. With `--memory`,
-`LIGHTCRAFT_NO_PREFS` or a settings folder that can't be written there is no marker: the stages go to the log only.
+the one before it. With `--memory`, `LIGHTCRAFT_NO_PREFS` or a settings folder that can't be written there is no
+marker: the stages go to the log only.
 
 The web build needs the `wasm32-unknown-unknown` target and the matching `wasm-bindgen` CLI
 (`cargo xtask web` prints the exact install command); see [docs/web.md](docs/web.md).
