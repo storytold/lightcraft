@@ -842,6 +842,8 @@ pub(crate) fn fixture_library(version: u32) -> Catalog {
             Arc::make_mut(p).local_baseline = Some(5_167_973_575_965_256_545);
         }
     }
+    // Photo 7's fixture carries `copy_of: Some(PhotoId(3))` with no photo 3; opening repairs it (#6868).
+    library.repair_orphaned_copies();
     library
 }
 

@@ -330,7 +330,7 @@ fn journal_open_repairs_orphaned_copies_after_replay() {
         drop(j);
         m.set(LOG, format!("{}\n", encode_record(1, &Op::RemovePhoto { id: orig })).into_bytes());
 
-        let (j, loaded, report) = Journal::open(Box::new(m)).unwrap();
+        let (j, loaded, report) = Journal::open(Box::new(m.clone())).unwrap();
         assert!(loaded.photo(orig).is_none());
         let p1 = loaded.photo(c1).unwrap();
         assert_eq!((p1.copy_of, p1.copy_name.as_deref()), (None, None));
@@ -338,7 +338,12 @@ fn journal_open_repairs_orphaned_copies_after_replay() {
         assert_eq!((p2.copy_of, p2.copy_name.as_deref()), (Some(c1), Some("Copy 2")));
         assert_eq!(report.repaired.len(), 1, "{:?}", report.repaired);
         assert!(report.repaired[0].contains("virtual copies pointed to missing photo"), "{:?}", report.repaired);
-        assert!(j.wants_snapshot());
+        assert!(!j.wants_snapshot());
+        drop(j);
+        let (_, reopened, reopen_report) = Journal::open(Box::new(m)).unwrap();
+        assert!(reopen_report.repaired.is_empty(), "{:?}", reopen_report.repaired);
+        assert_eq!((reopened.photo(c1).unwrap().copy_of, reopened.photo(c1).unwrap().copy_name.as_deref()), (None, None));
+        assert_eq!(reopened.photo(c2).unwrap().copy_of, Some(c1));
     }
 
     // History 2: snapshot has an orphaned copy; replayed AddPhoto restores its original.

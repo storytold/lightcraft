@@ -1293,7 +1293,7 @@ impl Journal {
             // New changes that an older reader cannot replay wait for an upgrade (see `needs_snapshot_for`).
             // What is appended is this build's ops; the files kept when a later snapshot upgrades it are
             // the library as it is here (`behind_at`), which an older build reads.
-            let how = if requires_upgrade || report.other_defaults || repaired_copies { Upgrade::Required } else { Upgrade::May };
+            let how = if requires_upgrade || report.other_defaults { Upgrade::Required } else { Upgrade::May };
             if let Some(kept) = j.upgrade(&catalog, from, snap.as_deref(), &log, how)? {
                 rewritten = true;
                 report.upgraded_from = Some(from);
@@ -1308,7 +1308,7 @@ impl Journal {
             // anything is appended. Nothing is kept for that: any build reads a library over
             // the defaults it states.
             j.snapshot(&catalog).map_err(unwritten)?;
-        } else if repaired_copies && !rewritten {
+        } else if repaired_copies && !rewritten && older.is_none() {
             // Persist the promoted/repointed family before later edits append against the
             // unrepaired snapshot, which could otherwise choose a different copy on reopen.
             j.snapshot(&catalog)?;
