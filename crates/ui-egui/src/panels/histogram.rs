@@ -139,7 +139,11 @@ pub enum PlotClick {
 pub fn plot_click(ctx: &egui::Context, resp: &Response, shown: ClippingWarnings) -> PlotClick {
     type Last = (f64, Pos2, ClippingWarnings);
     let id = egui::Id::unique("histogram-last-plot-click");
-    let last = ctx.data_mut(|d| d.remove_temp::<Last>(id));
+    let last = ctx.data_mut(|d| {
+        let last = d.get_temp::<Last>(id);
+        d.remove::<Last>(id);
+        last
+    });
     // (none for a click from the keyboard)
     let Some(pos) = resp.interact_pointer_pos() else { return PlotClick::First };
     let (now, releases) = ctx.input(|i| {
