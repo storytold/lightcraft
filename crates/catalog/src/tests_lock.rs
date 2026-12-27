@@ -216,25 +216,27 @@ fn a_copied_note_does_not_make_another_library_this_process_s() {
     crate::lock::UNKNOWN_IDENTITY.set(false);
 }
 
-/// Issue #2683: a refusal never sees a lock of this process half taken (locked but not yet listed)
-/// or half released (listed but already unlocked, so free for others): while two threads of this
-/// process take and release the same library over and over, every refusal names this process.
+/// Issue #2683: while two threads of this process take and release the same library over and over,
+/// the OS lock alone decides: never two holders at once, and a refusal never names another program.
+/// It is this process's (the lock is listed), or no one can tell (the attempt raced the other's take
+/// or release, see the module documentation).
 #[test]
-fn a_refusal_while_another_thread_takes_or_releases_the_lock_names_this_process() {
+fn a_refusal_while_another_thread_takes_or_releases_the_lock_names_no_other_program() {
     churn("churn", false);
 }
 
 /// The same where the system can't tell a file's identity, so the owner note's token tells this
-/// process's lock: a refusal never reads the note between the lock being taken and its note being
-/// written, nor between the note being removed and the lock released.
+/// process's lock.
 #[test]
-fn a_refusal_while_another_thread_takes_or_releases_a_lock_of_unknown_identity_names_this_process() {
+fn a_refusal_while_another_thread_takes_or_releases_a_lock_of_unknown_identity_names_no_other_program() {
     churn("churn-unknown", true);
 }
 
 /// Two threads take and release the library in `tag` over and over (as if the system can't tell
-/// files apart: `unknown_identity`); every refusal must name this process.
+/// files apart: `unknown_identity`): one holder at a time, and every refusal names this process or no
+/// one.
 fn churn(tag: &str, unknown_identity: bool) {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     let _serial = serial();
     let dir = temp_dir(tag);
     crate::lock::UNKNOWN_IDENTITY.set(unknown_identity);
@@ -250,19 +252,28 @@ fn churn(tag: &str, unknown_identity: bool) {
     });
     assert!(matches!(refused, Some(LockError::InThisProcess(_))), "{refused:?}");
     drop(held);
-    let wrong = std::sync::atomic::AtomicUsize::new(0);
+    let (wrong, holders, twice, raced) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
     std::thread::scope(|s| {
         for program in ["LightCraft", "lightcraft-cli"] {
-            let (dir, wrong) = (&dir, &wrong);
+            let (dir, wrong, holders, twice, raced) = (&dir, &wrong, &holders, &twice, &raced);
             s.spawn(move || {
                 crate::lock::UNKNOWN_IDENTITY.set(unknown_identity);
                 for _ in 0..1500 {
                     match LibraryLock::acquire(dir, program) {
-                        Ok(lock) => drop(lock),
+                        Ok(lock) => {
+                            if holders.fetch_add(1, SeqCst) > 0 {
+                                twice.fetch_add(1, SeqCst);
+                            }
+                            holders.fetch_sub(1, SeqCst);
+                            drop(lock);
+                        }
                         Err(LockError::InThisProcess(_)) => {}
+                        Err(LockError::InUse(None)) => {
+                            raced.fetch_add(1, SeqCst);
+                        }
                         Err(e) => {
                             eprintln!("{e:?}");
-                            wrong.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            wrong.fetch_add(1, SeqCst);
                         }
                     }
                 }
@@ -270,7 +281,9 @@ fn churn(tag: &str, unknown_identity: bool) {
         }
     });
     crate::lock::UNKNOWN_IDENTITY.set(false);
-    assert_eq!(wrong.into_inner(), 0, "refusals blamed on someone else");
+    eprintln!("{tag}: {} refusals in a race told no one could be identified", raced.into_inner());
+    assert_eq!(twice.into_inner(), 0, "two holders at once");
+    assert_eq!(wrong.into_inner(), 0, "refusals blamed on another program");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -680,7 +693,7 @@ fn a_lock_that_could_not_write_its_note_records_the_note_already_there() {
     let _ = std::fs::remove_dir_all(&moved);
 }
 
-/// How many of this process's locks (held, being taken or released) are on `dir`'s lock file.
+/// How many of this process's listed locks have the identity of `dir`'s lock file.
 fn listed(dir: &std::path::Path) -> usize {
     crate::lock::listed(&dir.join(LOCK))
 }
@@ -701,25 +714,38 @@ fn soon<T>(rx: &std::sync::mpsc::Receiver<T>, what: &str) -> T {
     rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap_or_else(|_| panic!("{what} didn't come: it waits on another step"))
 }
 
-/// A library being locked, its note written, removed or unlocked (on a share that doesn't answer)
-/// holds up no other library's open and close, and a second opener of that same library, through
-/// another path, waits for that step and is then told as after it: refused as this process's once
-/// taken, given the lock once released. Also where the system can't tell a file's identity (Windows
-/// volumes and shares that give no file ID): such libraries don't all wait on one another.
+/// `f` run on a thread of its own with `unknown` identities, its result back once it comes (see
+/// [`soon`]).
+fn on_thread<T: Send + 'static>(unknown: bool, what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        crate::lock::UNKNOWN_IDENTITY.set(unknown);
+        let _ = tx.send(f());
+    });
+    let value = soon(&rx, what);
+    thread.join().unwrap();
+    value
+}
+
+/// A library stopped in each step (its lock call, note write, note removal or unlock: a share that
+/// doesn't answer) holds up nothing else: another library opens and closes, another folder put at its
+/// old path opens, and a second opener of that same library, through another path, is answered at
+/// once from what the OS lock and the list say then. Known and unknown identities alike: nothing waits
+/// for anything (issue #2683, review of the waits keyed by identity or path).
 #[test]
-fn a_slow_step_on_one_library_holds_up_no_other_and_its_own_second_opener_is_told_after_it() {
+fn a_slow_step_on_one_library_holds_up_nothing_and_its_own_second_opener_is_answered_at_once() {
     use crate::lock::TestStep;
     use std::sync::mpsc::channel;
     let _serial = serial();
     let steps = [TestStep::Lock, TestStep::WriteNote, TestStep::RemoveNote, TestStep::Unlock];
     for (unknown, at) in [false, true].into_iter().flat_map(|u| steps.map(|at| (u, at))) {
-        let identity = move || crate::lock::UNKNOWN_IDENTITY.set(unknown);
-        identity();
-        let a = temp_dir(&format!("slow-a-{unknown}-{at:?}"));
-        let b = temp_dir(&format!("slow-b-{unknown}-{at:?}"));
+        let case = format!("{}-{at:?}", if unknown { "unknown" } else { "known" });
+        crate::lock::UNKNOWN_IDENTITY.set(unknown);
+        let a = temp_dir(&format!("slow-a-{case}"));
+        let b = temp_dir(&format!("slow-b-{case}"));
         #[cfg(unix)]
         let a_again = {
-            let link = std::env::temp_dir().join(format!("lc-lock-slow-link-{unknown}-{at:?}-{}", std::process::id()));
+            let link = std::env::temp_dir().join(format!("lc-lock-slow-link-{case}-{}", std::process::id()));
             let _ = std::fs::remove_file(&link);
             std::os::unix::fs::symlink(&a, &link).unwrap();
             link
@@ -727,14 +753,14 @@ fn a_slow_step_on_one_library_holds_up_no_other_and_its_own_second_opener_is_tol
         #[cfg(not(unix))]
         let a_again = a.clone();
         let releasing = matches!(at, TestStep::RemoveNote | TestStep::Unlock);
-        // A, on its own thread, stopped at `at`; a lock it takes comes back here
+        // A, on its own thread, stopped at `at`; what its attempt gave comes back here
         let (reached_tx, reached) = channel();
         let (go, go_rx) = channel();
         let (a_tx, a_done) = channel();
         let worker = {
             let a = a.clone();
             std::thread::spawn(move || {
-                identity();
+                crate::lock::UNKNOWN_IDENTITY.set(unknown);
                 let early = releasing.then(|| LibraryLock::acquire(&a, "LightCraft").unwrap());
                 stop_at(at, reached_tx, go_rx);
                 match early {
@@ -743,54 +769,59 @@ fn a_slow_step_on_one_library_holds_up_no_other_and_its_own_second_opener_is_tol
                         let _ = a_tx.send(None);
                     }
                     None => {
-                        let _ = a_tx.send(Some(LibraryLock::acquire(&a, "LightCraft").unwrap()));
+                        let _ = a_tx.send(Some(LibraryLock::acquire(&a, "LightCraft")));
                     }
                 }
             })
         };
         soon(&reached, "A reaching its step");
-        // B opens and closes meanwhile
-        let (b_tx, b_done) = channel();
-        let b_thread = {
+        // another library opens and closes meanwhile
+        let b_held = {
             let b = b.clone();
-            std::thread::spawn(move || {
-                identity();
-                let held = LibraryLock::acquire(&b, "lightcraft-cli").map(|l| l.held());
-                let _ = b_tx.send(held.is_ok_and(|h| h));
-            })
+            on_thread(unknown, "B's open and close", move || LibraryLock::acquire(&b, "lightcraft-cli").map(|l| l.held()))
         };
-        assert!(soon(&b_done, "B's open and close"), "{unknown} {at:?}: B opened");
-        b_thread.join().unwrap();
-        // A's own second opener waits for A's step
-        let (w_tx, waiting) = channel();
-        let (second_tx, second) = channel();
-        let second_thread = {
-            let a_again = a_again.clone();
-            std::thread::spawn(move || {
-                identity();
-                crate::lock::STEP_HOOK.set(Some(Box::new(move |step| {
-                    if step == TestStep::Wait {
-                        let _ = w_tx.send(());
-                    }
-                    Ok(())
-                })));
-                let _ = second_tx.send(LibraryLock::acquire(&a_again, "lightcraft-cli").map(|l| l.held()));
-            })
-        };
-        soon(&waiting, "the second opener of A waiting for A's step");
+        assert!(b_held.is_ok_and(|h| h), "{case}: B opened");
+        // another folder put at A's path (A's moved away: a renamed folder, a share mounted again) opens
+        #[cfg(unix)]
+        {
+            let moved = a.with_extension("moved");
+            std::fs::rename(&a, &moved).unwrap();
+            std::fs::create_dir(&a).unwrap();
+            let other = a.clone();
+            let got = on_thread(unknown, "the other folder at A's path", move || LibraryLock::acquire(&other, "lightcraft-cli").map(|l| l.held()));
+            assert!(got.is_ok_and(|h| h), "{case}: the other folder at A's path opened");
+            std::fs::remove_dir_all(&a).unwrap();
+            std::fs::rename(&moved, &a).unwrap();
+        }
+        // A's own second opener: answered at once, from where A stands
+        let again = a_again.clone();
+        let second = on_thread(unknown, "the second opener of A", move || LibraryLock::acquire(&again, "lightcraft-cli"));
+        match (&second, at) {
+            // A hasn't locked yet: the second opener gets the lock
+            (Ok(l), TestStep::Lock) => assert!(l.held(), "{case}"),
+            // listed from the lock on, until unlocked: its own, told by identity whether the note is
+            // there or not, by the note's token where identity is unknown (so not before the note is
+            // written or after it is removed: no one can be identified)
+            (Err(LockError::InThisProcess(_)), TestStep::RemoveNote) => {}
+            (Err(LockError::InThisProcess(_)), TestStep::WriteNote | TestStep::Unlock) if !unknown => {}
+            (Err(LockError::InUse(None)), TestStep::WriteNote | TestStep::Unlock) if unknown => {}
+            _ => panic!("{case}: second opener of A told {:?}", second.as_ref().map(LibraryLock::held)),
+        }
         go.send(()).unwrap();
         let a_lock = soon(&a_done, "A's step");
-        assert_eq!(a_lock.as_ref().map(LibraryLock::held), (!releasing).then_some(true), "{unknown} {at:?}: A's step ended");
-        match soon(&second, "the second opener of A") {
-            Ok(held) => assert!(releasing && held, "{unknown} {at:?}: given the lock only once A's is released"),
-            Err(e) => {
-                assert!(!releasing && matches!(e, LockError::InThisProcess(_)), "{unknown} {at:?}: refused as this process's once taken: {e:?}")
-            }
+        match (&a_lock, at) {
+            (None, TestStep::RemoveNote | TestStep::Unlock) => {}
+            // refused: the second opener holds it now
+            (Some(Err(LockError::InThisProcess(_))), TestStep::Lock) => {}
+            (Some(Ok(l)), TestStep::WriteNote) => assert!(l.held(), "{case}"),
+            _ => panic!("{case}: A's step ended with {:?}", a_lock.as_ref().map(|r| r.as_ref().map(LibraryLock::held))),
         }
         drop(a_lock);
-        second_thread.join().unwrap();
+        drop(second);
         worker.join().unwrap();
-        assert_eq!(listed(&a), 0, "{unknown} {at:?}: no entry left for A");
+        crate::lock::UNKNOWN_IDENTITY.set(unknown);
+        assert_eq!(listed(&a), 0, "{case}: no entry left for A");
+        crate::lock::UNKNOWN_IDENTITY.set(false);
         #[cfg(unix)]
         let _ = std::fs::remove_file(&a_again);
         let _ = std::fs::remove_dir_all(&a);
@@ -800,7 +831,7 @@ fn a_slow_step_on_one_library_holds_up_no_other_and_its_own_second_opener_is_tol
 }
 
 /// A step that fails, returns early or panics leaves no entry behind: the library can be opened
-/// again, and its second opener is never kept waiting.
+/// again, and a later refusal isn't taken for this process's.
 #[test]
 fn a_failed_step_leaves_no_entry_behind() {
     use crate::lock::TestStep;
