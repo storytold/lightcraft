@@ -210,7 +210,8 @@ impl RestorePaths {
         if self.paths.contains(path) || self.base.as_ref().is_some_and(|base| base.paths.contains(path)) {
             return true;
         }
-        let Some(id) = FileIdentity::of(path) else { return true };
+        // (the rule of [`super::known::identity`]: a file that can't be told apart is never relinked onto)
+        let Ok(id) = super::known::identity(path, FileIdentity::of) else { return true };
         if self.identities.contains(&id) || self.base.as_ref().is_some_and(|base| base.identities.contains(&id)) {
             return true;
         }
@@ -1389,10 +1390,17 @@ impl ImportJob {
     /// second link of its source until the commit removes the source, and asked after it every source would look like a
     /// hard link of something. (A failed transfer's entry is never asked.) A file of this import that the commit could
     /// point a record at (a Restore's relink) is never another name of a source: it is a path duplicate of the source
-    /// ([`super::known::KnownFiles::same_file`]).
+    /// ([`super::known::KnownFiles::same_file`]). A source that can't be told apart from the library's files
+    /// ([`super::known::CantTell`]) is noted with no record: the commit keeps it.
     fn note_sources_in_use(&mut self, transfers: &[Transfer], out: &mut Prepared) {
         for t in transfers.iter().filter(|t| matches!(t.how, How::Place { .. })) {
-            let ids: Vec<PhotoId> = self.known.find(&t.path, true).into_iter().filter_map(|f| f.record).collect();
+            let ids: Vec<PhotoId> = match self.known.find(&t.path, true) {
+                Ok(found) => found.into_iter().filter_map(|f| f.record).collect(),
+                Err(super::known::CantTell) => {
+                    out.in_use.insert(PathBuf::from(&t.path), Vec::new());
+                    continue;
+                }
+            };
             if !ids.is_empty() {
                 out.in_use.insert(PathBuf::from(&t.path), ids);
             }
@@ -1610,7 +1618,13 @@ impl ImportJob {
                 plan.slots.push(Slot::Item(item));
                 continue;
             }
-            let anyway = !opts.local && self.anyway.contains(&normalize_import_path(&path));
+            let mut anyway = !opts.local && self.anyway.contains(&normalize_import_path(&path));
+            // A file to import anyway is told from the files known by identity (thorough): it is never a content
+            // duplicate, so nothing else stops it. When it can't be told apart ([`super::known::CantTell`]) it is not
+            // imported anyway: a content duplicate as any other, also of a copy still pending below.
+            let fresh = opts.on_deleted == OnDeleted::Fresh;
+            let told = if anyway { self.known.same_file(&path, fresh, true).ok() } else { None };
+            anyway &= told.is_some();
             // a copy of a file whose transfer is still pending: a duplicate only if that one succeeds
             if !opts.local
                 && !anyway
@@ -1634,12 +1648,14 @@ impl ImportJob {
             // path duplicate, never a copy. Asked only of a file whose content is known already (one file has one
             // content) or that is to be imported anyway (a record's content can be stale): other files ask the disk
             // nothing more.
-            if !opts.local
-                && own_deleted.is_none()
-                && (anyway || info.content_hash.as_ref().is_some_and(|h| self.by_hash.contains_key(h)))
-                // (thorough for a file to import anyway: it is never a content duplicate, so nothing else stops it)
-                && let Some(known) = self.known.same_file(&path, opts.on_deleted == OnDeleted::Fresh, anyway)
-            {
+            let same = match told {
+                Some(told) if own_deleted.is_none() => told,
+                _ if !opts.local && own_deleted.is_none() && info.content_hash.as_ref().is_some_and(|h| self.by_hash.contains_key(h)) => {
+                    self.known.same_file(&path, fresh, false).unwrap_or_default()
+                }
+                _ => None,
+            };
+            if let Some(known) = same {
                 self.done.fetch_add(1, Relaxed);
                 plan.slots.push(Slot::Item(PreparedItem::Duplicate {
                     path,
@@ -2028,6 +2044,13 @@ impl ImportJob {
                         out.cut_short = true;
                         continue;
                     };
+                    // (the file's new path is that file too: a later batch may meet another name of it, after the
+                    // commit removed the source)
+                    if let PreparedItem::Ready(r) = &it
+                        && r.stored != r.path
+                    {
+                        self.known.note(&r.stored);
+                    }
                     it
                 }
             };

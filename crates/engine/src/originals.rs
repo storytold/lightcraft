@@ -37,7 +37,8 @@ enum WriteTargetState {
 
 /// Stable identity of a directory entry, from `symlink_metadata` (so replacing a symlink or a
 /// hard link is a different entry). Unix uses device + inode; Windows uses the canonical path,
-/// length and creation time; other platforms use a canonical/len/mtime fallback.
+/// length and creation time; other platforms use a canonical/len/mtime fallback. (It answers "is this entry
+/// unchanged", not "which file is this": that is the import's `FileIdentity`, in `import/known.rs`.)
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileIdentity {
     #[cfg(unix)]

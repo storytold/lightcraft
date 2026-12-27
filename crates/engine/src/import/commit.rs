@@ -1602,10 +1602,14 @@ fn finish_moves(
 /// (`ids`), the one the library has now (after the commit) that still does, a live one named before one in
 /// Recently Deleted. A record this commit purged (a trashed photo the import replaced) is gone and keeps
 /// nothing; one pointed at another file since keeps nothing either. When a record's file can't be looked
-/// at, whether it is the source can't be told, so the source stays. `None`: nothing uses the source.
-/// The file is told as the preparation told it ([`super::known::one_file`]: also a hard link). (This runs on the
+/// at, whether it is the source can't be told, so the source stays; so does a source the preparation could not tell
+/// apart from the library's files (no `ids`). `None`: nothing uses the source. The file is told by the rule the
+/// preparation used ([`super::known::one_file`]: by identity, so also a hard link or another mount). (This runs on the
 /// session's thread: each file is resolved on its own, and no folder is listed.)
 fn source_user(catalog: &lightcraft_catalog::Catalog, src: &Path, ids: &[PhotoId]) -> Option<String> {
+    if ids.is_empty() {
+        return Some("whether a library photo uses it could not be told (its file identity could not be read)".to_owned());
+    }
     let mut found: Option<(u8, String)> = None;
     for id in ids {
         let Some(p) = catalog.photo(*id) else { continue };

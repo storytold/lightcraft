@@ -10477,6 +10477,119 @@ fn a_hard_link_is_the_file_it_links() {
     }
 }
 
+/// `dir`'s second mount, as the stand-in file system of the tests reads it (`import/known/tests.rs`, `stand_in`): a
+/// folder beside it whose files are its files under other paths, each with one link. Made empty.
+fn alias_of(dir: &Path) -> std::path::PathBuf {
+    let alias = dir.with_file_name(format!("alias-of-{}", dir.file_name().unwrap().to_string_lossy()));
+    let _ = std::fs::remove_dir_all(&alias);
+    std::fs::create_dir_all(&alias).unwrap();
+    alias
+}
+
+/// A library photo's file reached through another mount of its folder (a bind mount, a share by name and by address)
+/// has one link and no path in common with the photo's. The review may label it a content duplicate, but a tick on it
+/// is refused by the import as a path duplicate (no second record of the file), and a Move never removes it, also
+/// when the photo's stored content is out of date so that nothing else stops the transfer.
+#[test]
+fn a_file_through_another_mount_is_the_file_it_reaches() {
+    for mode in ["add", "move"] {
+        let (lib, dest) = (temp_dir(&format!("mount-lib-{mode}")), temp_dir(&format!("mount-dest-{mode}")));
+        let alias = alias_of(&lib);
+        write_png(&lib.join("a.png"), 1);
+        let mut s = Session::new().with_fs();
+        let r = s.execute("library.import", &json!({"paths": [lib.join("a.png").to_string_lossy()]})).unwrap();
+        let photo = r["imported"][0].clone();
+        write_png(&alias.join("a.png"), 1);
+        let other = alias.join("a.png").to_string_lossy().into_owned();
+        let scan = s.execute("library.importPreview", &json!({"paths": [other]})).unwrap();
+        assert_eq!(scan["candidates"][0]["existing"], photo, "{mode}: {scan}");
+        let args = json!({"paths": [other], "importAnyway": [other], "mode": mode, "destination": dest.to_string_lossy(), "organize": "flat"});
+        let r = s.execute("library.import", &args).unwrap();
+        assert_eq!((ids(&r, "imported"), r.get("importedAnyway")), (0, None), "{mode}: {r}");
+        assert_eq!((&r["duplicates"][0]["reason"], &r["duplicates"][0]["existing"]), (&json!("path"), &photo), "{mode}: {r}");
+        assert_eq!(s.catalog.len(), 1, "{mode}: one record of the file: {r}");
+        assert!(Path::new(&other).is_file() && lib.join("a.png").is_file(), "{mode}: {r}");
+        if mode == "move" {
+            // the photo's file changed since it was read: its content is new, so the file is moved, and the source,
+            // the photo's own file, stays
+            write_png(&lib.join("a.png"), 2);
+            write_png(&alias.join("a.png"), 2);
+            let args = json!({"paths": [other], "mode": "move", "destination": dest.to_string_lossy(), "organize": "flat"});
+            let r = s.execute("library.import", &args).unwrap();
+            let kept = r.get("kept").and_then(Value::as_array).cloned().unwrap_or_default();
+            let lib_a = lib.join("a.png").to_string_lossy().into_owned();
+            assert!(
+                kept.iter().any(|k| k["path"] == other.as_str() && k["reason"].as_str().is_some_and(|w| w.contains(&lib_a))),
+                "the source is kept, naming the photo: {r}"
+            );
+            assert!(Path::new(&other).is_file() && lib.join("a.png").is_file(), "{r}");
+        }
+        for d in [&lib, &alias, &dest] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
+/// A file whose identity can't be read can't be told from the library's files: ticked, it is not imported anyway (a
+/// content duplicate, as without the tick), and a Move keeps it, saying why.
+#[test]
+fn a_file_that_cant_be_told_apart_is_not_imported_anyway_and_a_move_keeps_it() {
+    let (lib, top, dest) = (temp_dir("no-identity-lib"), temp_dir("no-identity-card"), temp_dir("no-identity-dest"));
+    let card = top.join("no-identity");
+    std::fs::create_dir_all(&card).unwrap();
+    write_png(&lib.join("a.png"), 1);
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [lib.join("a.png").to_string_lossy()]})).unwrap();
+    let photo = r["imported"][0].clone();
+    write_png(&card.join("a.png"), 1);
+    write_png(&card.join("b.png"), 3);
+    let [a, b] = [card.join("a.png"), card.join("b.png")].map(|p| p.to_string_lossy().into_owned());
+    let args = json!({"paths": [a, b], "importAnyway": [a], "mode": "move", "destination": dest.to_string_lossy(), "organize": "flat"});
+    let r = s.execute("library.import", &args).unwrap();
+    assert_eq!((ids(&r, "imported"), r.get("importedAnyway")), (1, None), "{r}");
+    let dups: Vec<_> = r["duplicates"].as_array().unwrap().iter().map(|d| (d["path"].clone(), d["reason"].clone(), d["existing"].clone())).collect();
+    assert_eq!(dups, [(json!(a), json!("content"), photo)], "{r}");
+    let kept = r.get("kept").and_then(Value::as_array).cloned().unwrap_or_default();
+    assert!(kept.iter().any(|k| k["path"] == b.as_str() && k["reason"].as_str().is_some_and(|w| w.contains("could not be told"))), "{r}");
+    assert!(Path::new(&a).is_file() && Path::new(&b).is_file(), "{r}");
+    for d in [&lib, &top, &dest] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// A later batch of a Move meets the file an earlier batch moved, under another path of its new place (another mount
+/// of the destination), ticked to import anyway: it is that file, not a second photo of it.
+#[test]
+fn a_later_batch_meets_the_new_path_of_a_file_an_earlier_batch_moved() {
+    use crate::import::{ImportJob, ImportMode, ImportOptions, Organize, commit_prepared};
+    let (card, dest) = (temp_dir("batches-card"), temp_dir("batches-dest"));
+    let alias = alias_of(&dest);
+    write_png(&card.join("x.png"), 1);
+    let other = alias.join("x.png").to_string_lossy().into_owned();
+    let opts = ImportOptions {
+        mode: ImportMode::Move,
+        destination: Some(dest.to_string_lossy().into()),
+        organize: Organize::Flat,
+        import_anyway: [other.clone()].into(),
+        ..Default::default()
+    };
+    let mut s = Session::new().with_fs();
+    let mut job = ImportJob::new(&mut s, opts.clone()).unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let batch = job.prepare(&[card.join("x.png").to_string_lossy().into_owned()], &cancel);
+    let r = commit_prepared(&mut s, &opts, job.now(), batch).unwrap();
+    assert_eq!(r.imported.len(), 1, "{r:?}");
+    assert!(!card.join("x.png").exists() && dest.join("x.png").is_file(), "{r:?}");
+    write_png(&alias.join("x.png"), 1);
+    let batch = job.prepare(std::slice::from_ref(&other), &cancel);
+    let r = commit_prepared(&mut s, &opts, job.now(), batch).unwrap();
+    assert!(r.imported.is_empty(), "{r:?}");
+    assert_eq!(s.catalog.len(), 1, "one record of the moved file: {r:?}");
+    for d in [&card, &dest, &alias] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
 /// A Move set to "Import as new" over a photo in Recently Deleted whose file is the source purges that
 /// record, so nothing uses the source any more and it is removed. When the record stays (the file
 /// changed since, so the import doesn't replace it) the source stays with it.

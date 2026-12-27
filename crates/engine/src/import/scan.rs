@@ -565,11 +565,13 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
                 }
                 // A duplicate by content that the library or an earlier file here has under another spelling of its path
                 // (`a/./b.jpg`, a link) is that file: a path duplicate, which can't be imported anyway. The first
-                // spelling stands for the file. Only a file whose content is known asks, as in the import.
+                // spelling stands for the file. Only a file whose content is known asks, as in the import. (A label: a
+                // single-link file reached through another mount shows "content" here, and if it is ticked the
+                // import's thorough lookup refuses it as a path duplicate.)
                 if c.duplicate.as_deref() == Some("content")
                     && !replaced.contains_key(Path::new(&f))
                     // (Recently Deleted counts: the review applies the choice for it)
-                    && let Some(same) = known.same_file(&f, false, false)
+                    && let Some(same) = known.same_file(&f, false, false).ok().flatten()
                 {
                     c.duplicate = Some("path".into());
                     c.existing = same.record.map(|id| id.0);

@@ -7,7 +7,9 @@
   or an earlier file of the same import, by its file or by its content. A file whose content another photo has can
   be ticked to import it anyway, as a photo of its own (#1401).
 - A file the library already has, or that the import already met, under another path (`./`, a link to it or its
-  folder, a hard link) is the same file: it is never imported twice, and a Move never removes a file a photo uses.
+  folder, a hard link, another mount of its drive or share) is the same file: it is never imported twice, and a Move
+  never removes a file a photo uses. When that can't be told (the drive gives no file identity), a Move keeps the
+  original and a ticked file is not imported anyway.
 
 ### Fujifilm X-T5 film simulation looks
 - Open the profile browser on an X-T5 raw and choose from eleven colour film simulations under **X-T5 looks, fitted**,
