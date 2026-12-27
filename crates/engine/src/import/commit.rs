@@ -1165,7 +1165,12 @@ pub fn commit_batch(
                 // (the photo kept its own profile: a preset's or its sidecar's is made for another camera)
                 let mut kept_own_profile = false;
                 let look = prepared.start.as_deref().map_or_else(|| LookDefaults::of(s), |start| start.look());
-                let mut auto = OwnAuto::new(auto_read.as_ref(), scan.as_ref());
+                let mut auto = OwnAuto {
+                    read: auto_read.as_ref().and_then(|read| read.as_ref().ok()),
+                    skipped: auto_read.is_none(),
+                    scan: scan.as_ref(),
+                    ..OwnAuto::default()
+                };
                 if let Some(sc) = start_from_file(
                     s,
                     look,
@@ -1327,8 +1332,11 @@ impl WbNamed {
 /// each stage such an Auto is worked out on this photo's pixels, with the conversion and the camera profile the stage ends
 /// with. What the next stage leaves out, and what the import look and the History steps record, is then this photo's.
 /// Nothing is decoded here: the import's worker read the pixels ([`super::auto_read`]).
+#[derive(Default)]
 pub(crate) struct OwnAuto<'a> {
     read: Option<&'a super::auto_read::AutoRead>,
+    /// A worker prepared the file without requesting Auto. A failed read already logged its reason.
+    skipped: bool,
     scan: Option<&'a super::negative_read::ScanRead>,
     /// The settings are on an Auto that has to be worked out.
     open: bool,
@@ -1339,14 +1347,10 @@ pub(crate) struct OwnAuto<'a> {
     missed: bool,
 }
 
-impl<'a> OwnAuto<'a> {
-    pub(super) fn new(read: Option<&'a super::auto_read::AutoRead>, scan: Option<&'a super::negative_read::ScanRead>) -> Self {
-        OwnAuto { read, scan, open: false, temp: None, tint: None, missed: false }
-    }
-
+impl OwnAuto<'_> {
     /// For a record whose file no worker read: every Auto keeps its numbers.
     pub(crate) fn unread() -> Self {
-        Self::new(None, None)
+        Self::default()
     }
 
     /// The default preset gave `p` its settings and its import look.
@@ -1357,6 +1361,13 @@ impl<'a> OwnAuto<'a> {
         self.warn_missed(p.id, "import look");
         if self.open && p.import_look.is_some() {
             p.import_look = Some(p.develop.clone());
+            if self.skipped && self.missed {
+                // A later stage may replace the settings' white balance, but Before still shows this look.
+                log::warn!(
+                    "Auto white balance on imported photo {}: no read for the new default, the import look keeps the preset's numbers",
+                    p.id.0
+                );
+            }
         }
     }
 
