@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use lightcraft_catalog::{MemStore, Op};
+use lightcraft_catalog::{Flag, MemStore, Op};
 use lightcraft_develop::Mask;
 use lightcraft_engine::library::LibraryStores;
 use serde_json::json;
@@ -1020,6 +1020,25 @@ fn arrows_adjust_only_the_focused_wheel_and_tab_leaves_it() {
     assert_eq!(others(&h), before);
     press_key(&mut h, "Tab", false);
     assert_ne!(focused_stop(&h), Some(wheel), "Tab leaves the wheel");
+}
+
+/// Issue #7094: the wheel has no use for Cmd/Ctrl or Alt with an arrow, so those stay the app's shortcuts
+/// (but Alt+Up and Alt+Down, which the framework reads as closing and opening a list on every control).
+#[test]
+fn an_arrow_shortcut_works_while_a_wheel_has_the_focus() {
+    let mut h = demo();
+    set_wheel(&mut h, "midtones", 30.0, 50.0);
+    crate::shortcuts::assign(&mut h.app.ui.settings.keymap, "photo.reject", Some("Alt+Right")).unwrap();
+    let wheel = tab_to_wheel(&mut h, "midtones");
+    let photo = h.app.session.active().unwrap();
+    for (key, held, flag) in [("ArrowUp", "cmd", Flag::Pick), ("ArrowRight", "alt", Flag::Reject)] {
+        let r = h.request("ui.key", json!({"key": key, held: true}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        assert_eq!(h.app.session.catalog.photo(photo).unwrap().flag, flag, "{held}+{key}");
+        assert_eq!(wheel_value(&h, "midtones"), (30.0, 50.0), "{held}+{key} leaves the wheel's color");
+        assert_eq!(focused_stop(&h), Some(wheel));
+    }
 }
 
 #[test]
