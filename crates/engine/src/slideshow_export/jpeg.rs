@@ -244,10 +244,11 @@ impl Slide {
             return Err(CANCELLED.into());
         }
         let target = &self.part.target;
+        let folder = self.part.part.parent().ok_or("missing slideshow folder")?;
         match fs::symlink_metadata(target) {
             Ok(m) if m.is_file() || m.is_symlink() => {
                 let old = identify(target)?;
-                guard.check_slideshow_commit(target)?;
+                guard.recheck_jpeg_target(target, folder)?;
                 let backup = self.backup();
                 #[cfg(unix)]
                 {
@@ -267,10 +268,7 @@ impl Slide {
                 self.previous = Some(take(staging, target, &backup, &old).map_err(|e| format!("{}: {e}", target.display()))?);
             }
             Ok(_) => return Err(format!("{} is not a file", target.display())),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let folder = self.part.part.parent().ok_or("missing slideshow folder")?;
-                guard.recheck_new_jpeg(target, folder)?;
-            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => guard.recheck_jpeg_target(target, folder)?,
             Err(e) => return Err(format!("{}: {e}", target.display())),
         }
         if cancelled() {
@@ -1244,6 +1242,94 @@ mod tests {
         assert!(moved.join("slides.json").is_file());
         assert_eq!(fs::read(saved).unwrap(), b"unrelated");
         assert_eq!(fs::read(target).unwrap(), b"theirs");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_catalogued_dangling_link_cannot_be_replaced_by_a_slide() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file as symlink;
+        for indirect in [false, true] {
+            let root = Scratch::claim("jpeg-link-entry");
+            let target = root.0.join("Trip-001.jpg");
+            let photo = root.0.join("photo.jpg");
+            if let Err(e) = symlink("missing.jpg", &target) {
+                lightcraft_testkit::skip!(System, "cannot create a symbolic link here ({e})");
+                return;
+            }
+            symlink("Trip-001.jpg", &photo).unwrap();
+            let mut guard = OriginalGuard::default();
+            guard.add(if indirect { &photo } else { &target }, "original.jpg");
+            let mut seq = Sequence::new(&root.0).unwrap();
+            seq.stage(target.clone(), b"slide").unwrap();
+            if !indirect {
+                let second = root.0.join("Trip-002.jpg");
+                fs::create_dir(&second).unwrap();
+                seq.stage(second, b"blocked").unwrap();
+            }
+            let result = seq.publish(&mut guard, || false, &mut vec![]);
+            assert_eq!(fs::read_link(&target).unwrap(), Path::new("missing.jpg"));
+            assert!(result.unwrap_err().contains("original of original.jpg"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_inaccessible_catalogue_folder_cannot_hide_a_link_to_a_slide() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        for overwrite in [false, true] {
+            let root = Scratch::claim("jpeg-hidden-link");
+            let lib = root.0.join("lib");
+            let photo = lib.join("sub/photo.jpg");
+            fs::create_dir_all(lib.join("sub")).unwrap();
+            let target = root.0.join("Trip-001.jpg");
+            if overwrite {
+                fs::write(&target, b"before").unwrap();
+            }
+            symlink(&target, &photo).unwrap();
+            let mut guard = OriginalGuard::default();
+            guard.add(&photo, "photo.jpg");
+            let mut seq = Sequence::new(&root.0).unwrap();
+            seq.stage(target.clone(), b"slide").unwrap();
+            fs::set_permissions(&lib, fs::Permissions::from_mode(0o000)).unwrap();
+            let denied = fs::symlink_metadata(&photo).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied);
+            let result = seq.publish(&mut guard, || false, &mut vec![]);
+            fs::set_permissions(&lib, fs::Permissions::from_mode(0o755)).unwrap();
+            if !denied {
+                lightcraft_testkit::skip!(System, "this filesystem permits access to files in a mode 000 folder");
+                return;
+            }
+            assert_eq!(fs::read_to_string(&photo).ok(), overwrite.then(|| "before".to_owned()), "{result:?}");
+            let error = result.unwrap_err();
+            assert!(error.contains(&*lib.to_string_lossy()) && error.contains("Trip-001.jpg"), "{error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_searchable_library_with_missing_files_still_allows_unrelated_slides() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = Scratch::claim("jpeg-searchable");
+        let lib = root.0.join("lib");
+        fs::create_dir(&lib).unwrap();
+        let target = root.0.join("Trip-001.jpg");
+        let photo = lib.join("photo.jpg");
+        fs::write(&photo, b"photo").unwrap();
+        symlink(&target, lib.join("uncatalogued.jpg")).unwrap();
+        let mut guard = OriginalGuard::default();
+        guard.add(&photo, "photo.jpg");
+        guard.add(&lib.join("Trip-001.jpg"), "Trip-001.jpg");
+        guard.add(&lib.join("offline/Trip-001.jpg"), "Trip-001.jpg");
+        let mut seq = Sequence::new(&root.0).unwrap();
+        seq.stage(target.clone(), b"slide").unwrap();
+        fs::set_permissions(&lib, fs::Permissions::from_mode(0o111)).unwrap();
+        let result = seq.publish(&mut guard, || false, &mut vec![]);
+        fs::set_permissions(&lib, fs::Permissions::from_mode(0o755)).unwrap();
+        result.unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"slide");
+        assert_eq!(fs::read(&photo).unwrap(), b"photo");
     }
 
     #[cfg(unix)]

@@ -53,9 +53,11 @@ video, and the slide being rendered; ✕ or `activity.cancel {id: taskId}` stops
 
 For JPEGs, LightCraft prepares the sequence in a new hidden `.lc-slides-…` folder inside the destination.
 It checks all names before publishing the first slide, including the names of missing originals in the
-destination folder and the missing targets of catalogued symbolic links. Names that differ only by case
-are distinct if the destination treats them that way. If LightCraft cannot read a catalogued link,
-it stops the export because the link could point to a slide. Restore access to the link and retry.
+destination folder, catalogued symbolic links, intermediate links and their missing targets. Names that
+differ only by case are distinct if the destination treats them that way. Missing library folders
+elsewhere do not block export. If LightCraft cannot read a catalogued link or determine whether a
+library entry is a link, it stops because the link could point to a slide. This can happen even for
+an ordinary photo in an inaccessible folder. Restore access to the file or folder and retry.
 LightCraft checks again before publishing each file. If you cancel or the export fails, LightCraft
 tries to remove new slides and restore the previous files. If another program has changed a file, check the paths in the error message or `slideshow.exportStatus` before restoring anything
 by hand. Pass the original `taskId` to `slideshow.exportStatus` after starting another export. You can look up

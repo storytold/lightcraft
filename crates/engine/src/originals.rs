@@ -116,6 +116,7 @@ type FolderStamp = (u64, u128, i64, i64);
 struct FolderLinks {
     stamp: Option<FolderStamp>,
     entries: Vec<(PathBuf, String)>,
+    unreadable: Option<std::io::Error>,
 }
 
 /// Follow parent links. A directory replacement changes its identity, and changing
@@ -151,6 +152,23 @@ fn folder_stamp(_: &Path) -> Option<FolderStamp> {
 }
 
 impl FolderLinks {
+    /// A folder that cannot be listed may still allow individual lookups.
+    /// Distinguish an absent entry from one whose type we cannot determine.
+    fn probe(&mut self, folder: &Path, index: &HashMap<String, Vec<(PathBuf, String)>>, stamp: Option<FolderStamp>) {
+        use std::io::ErrorKind;
+        *self = Self::default();
+        for entry in index.values().flatten().filter(|(p, _)| folder_of(p) == folder) {
+            match std::fs::symlink_metadata(&entry.0) {
+                Ok(m) if m.is_symlink() => self.entries.push(entry.clone()),
+                Err(e) if !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => self.unreadable = Some(e),
+                _ => {}
+            }
+        }
+        if self.unreadable.is_none() {
+            self.stamp = stamp;
+        }
+    }
+
     /// Retain just the catalogued link paths. Their destinations can change
     /// without any change to the directory that holds the link itself.
     fn refresh(&mut self, folder: &Path, index: &HashMap<String, Vec<(PathBuf, String)>>) -> std::io::Result<()> {
@@ -168,13 +186,14 @@ impl FolderLinks {
             // Ask the filesystem which of this folder's catalogued paths are links.
             #[cfg(target_os = "macos")]
             if !entry.file_name().is_ascii() {
-                entries = index.values().flatten().filter(|(p, _)| folder_of(p) == folder && p.is_symlink()).cloned().collect();
-                break;
+                self.probe(folder, index, stamp);
+                return Ok(());
             }
             let name = entry.file_name().to_string_lossy().to_lowercase();
             entries.extend(index.get(&name).into_iter().flatten().filter(|(p, _)| folder_of(p) == folder).cloned());
         }
         self.entries = entries;
+        self.unreadable = None;
         self.stamp = stamp;
         Ok(())
     }
@@ -237,20 +256,32 @@ impl OriginalGuard {
     /// Once a new slide fills a missing original's path, rollback would have
     /// to reject its own JPEG as a library original. Reserve that name up front.
     pub(crate) fn check_jpeg_target(&mut self, target: &Path, staging: &Path) -> Result<(), String> {
-        if std::fs::symlink_metadata(target).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-            // The whole preflight shares one listing. Resolve the saved links
-            // again for each target, even when only an intermediate link changed.
-            if self.slideshow.is_none() {
-                self.refresh_slideshow_links();
+        // Share the listing across preflight, but follow links again for each target.
+        if self.slideshow.is_none() {
+            self.refresh_slideshow_links();
+        }
+        for (folder, links) in self.slideshow.iter().flatten() {
+            if let Some(e) = &links.unreadable {
+                return Err(format!(
+                    "{}: cannot check library files in {} ({e}). Restore access to this folder and retry.",
+                    target.display(),
+                    folder.display()
+                ));
             }
-            return self.check_new(target, Some(staging));
+        }
+        match std::fs::symlink_metadata(target) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return self.check_new(target, Some(staging)),
+            Err(e) => return Err(format!("{}: {e}", target.display())),
+            // Replacing a link removes the entry itself, even if its referent is missing.
+            Ok(m) if m.is_symlink() => self.check_new(target, Some(staging))?,
+            _ => {}
         }
         self.check(target)
     }
 
-    pub(crate) fn recheck_new_jpeg(&mut self, target: &Path, staging: &Path) -> Result<(), String> {
+    pub(crate) fn recheck_jpeg_target(&mut self, target: &Path, staging: &Path) -> Result<(), String> {
         self.refresh_slideshow_links();
-        self.check_new(target, Some(staging))
+        self.check_jpeg_target(target, staging)
     }
 
     pub(crate) fn check_slideshow_commit(&mut self, target: &Path) -> Result<(), String> {
@@ -279,13 +310,11 @@ impl OriginalGuard {
         });
         for (folder, links) in folders {
             if let Err(e) = links.refresh(folder, &self.by_name) {
-                if e.kind() == std::io::ErrorKind::NotFound {
+                if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) {
                     *links = FolderLinks::default();
                     continue;
                 }
-                // A folder may be searchable even when we cannot list it.
-                links.stamp = folder_stamp(folder);
-                links.entries = self.by_name.values().flatten().filter(|(p, _)| folder_of(p) == folder && p.is_symlink()).cloned().collect();
+                links.probe(folder, &self.by_name, folder_stamp(folder));
             }
         }
     }
@@ -421,25 +450,24 @@ impl OriginalGuard {
             return Ok(());
         }
         let Some(name) = target.file_name().map(|n| n.to_string_lossy().to_lowercase()) else { return Ok(()) };
-        let check = |p: &Path, what: &str| {
-            if same_file(folder_of(p), folder_of(target)) && (p.file_name() == target.file_name() || !staging.is_some_and(distinguishes_case)) {
-                return Err(format!("{} would become {what} in the library (choose another folder or file name)", target.display()));
-            }
-            Ok(())
+        let same_entry = |p: &Path| {
+            same_file(folder_of(p), folder_of(target)) && (p.file_name() == target.file_name() || !staging.is_some_and(distinguishes_case))
         };
+        let conflict = |what: &str| format!("{} would become {what} in the library (choose another folder or file name)", target.display());
         for (p, what) in self.by_name.get(&name).into_iter().flatten() {
-            check(p, what)?;
+            if same_entry(p) {
+                return Err(conflict(what));
+            }
         }
         if staging.is_some()
             && let Some(folders) = &self.slideshow
         {
             for (p, what) in folders.values().flat_map(|links| &links.entries) {
-                let dest = missing_link_target(p)
-                    .map_err(|e| format!("{}: cannot check {what} in the library through {} ({e})", target.display(), p.display()))?;
-                if let Some(dest) = dest
-                    && dest.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase() == name)
-                {
-                    check(&dest, what)?;
+                let uses_target =
+                    link_uses_entry(p, |dest| dest.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase() == name) && same_entry(dest))
+                        .map_err(|e| format!("{}: cannot check {what} in the library through {} ({e})", target.display(), p.display()))?;
+                if uses_target {
+                    return Err(conflict(what));
                 }
             }
         }
@@ -455,17 +483,22 @@ fn distinguishes_case(staging: &Path) -> bool {
     matches!(same_file_strict(staging, &upper), Ok(false)) && staging.is_dir()
 }
 
-/// Canonicalizing a dangling link loses its destination. Follow the leaf one hop at a time,
-/// relative to each link's own folder. Bound the walk in case of a cycle.
-fn missing_link_target(path: &Path) -> std::io::Result<Option<PathBuf>> {
+/// A slide could replace an intermediate link as well as fill a missing endpoint.
+/// Follow each hop relative to its own folder. Bound the walk in case of a cycle.
+fn link_uses_entry(path: &Path, matches: impl Fn(&Path) -> bool) -> std::io::Result<bool> {
     use std::{fs, io};
 
     let mut path = path.to_owned();
     for _ in 0..64 {
         match fs::symlink_metadata(&path) {
-            Ok(m) if m.is_symlink() => path = folder_of(&path).join(fs::read_link(&path)?),
-            Ok(_) => return Ok(None),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(path)),
+            Ok(m) if m.is_symlink() => {
+                if matches(&path) {
+                    return Ok(true);
+                }
+                path = folder_of(&path).join(fs::read_link(&path)?);
+            }
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(matches(&path)),
             Err(e) => return Err(e),
         }
     }
