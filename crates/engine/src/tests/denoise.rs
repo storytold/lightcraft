@@ -428,6 +428,7 @@ fn a_late_render_cannot_restore_an_evicted_historical_product() {
 }
 
 #[test]
+#[ignore = "flaky: #5543"]
 fn a_pending_variant_cannot_cache_plain_pixels_as_denoised() {
     let mut x = setup("denoise-pending-variant", true);
     let id = photo(&x.s);

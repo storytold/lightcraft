@@ -1,9 +1,10 @@
 use super::geometry::CanvasMap;
 use super::masks::{pin, pins_live};
-use super::{DevelopSettings, Gesture, LightcraftApp, Point, Pos2, Rect, Stroke, ToolOverlay, json, register, vec2};
+use super::{DevelopSettings, Gesture, LightcraftApp, Point, Pos2, Rect, RightPanel, Stroke, ToolOverlay, json, register, vec2};
 use crate::panels::spot_outline;
 use crate::theme::Tokens;
-use lightcraft_develop::SpotMode;
+use lightcraft_catalog::PhotoId;
+use lightcraft_develop::{Spot, SpotMode};
 
 // ------------------------------------------------------------------------ remove
 
@@ -45,6 +46,52 @@ pub(crate) fn spot_brush(tool: &str) -> Option<&'static str> {
     }
 }
 
+/// The spot a drag moves: the drag's undo step, the photo, how many spots it has, and the spot as the drag last left it,
+/// but for its size and feather, which the wheel and the keys may change meanwhile. (A spot that took its place in the
+/// list can differ from it in those alone; the list is shorter or longer then.)
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeldSpot {
+    interaction: u64,
+    photo: PhotoId,
+    spots: usize,
+    spot: Spot,
+}
+
+impl HeldSpot {
+    /// Spot `spot` of the active photo as it is now, held by the running interaction.
+    fn of(app: &LightcraftApp, spot: usize) -> Option<Self> {
+        let photo = app.session.active()?;
+        let d = app.session.develop_of(photo)?;
+        let spot = Spot { size: 0.0, feather: 0.0, ..d.spots.get(spot)?.clone() };
+        Some(Self { interaction: app.session.interaction_serial()?, photo, spots: d.spots.len(), spot })
+    }
+
+    /// Whether the drag still has its undo step and its spot, at place `spot` of the active photo.
+    pub(super) fn holds(&self, app: &LightcraftApp, spot: usize) -> bool {
+        Self::of(app, spot).as_ref() == Some(self)
+    }
+}
+
+/// A spot drag let go of where the photo didn't see it, such as in the full-screen preview, is over: kept, it would
+/// take the next click, stroke and wheel turn. One still held when another tool is chosen (`right`) is over too, and
+/// moves nothing if the Remove tool is back before the release.
+pub(super) fn end_unseen_spot_drag(app: &mut LightcraftApp, ui: &egui::Ui, resp: &egui::Response, right: RightPanel) {
+    let in_hand = resp.drag_stopped() || ui.input(|i| i.pointer.any_down());
+    if in_hand && right == RightPanel::Remove {
+        return;
+    }
+    let ended = match &mut app.gesture {
+        Some(Gesture::SpotMove { held, .. }) => held.take(),
+        _ => return,
+    };
+    if !in_hand {
+        app.gesture = None;
+    }
+    if ended.is_some_and(|h| app.session.interaction_serial() == Some(h.interaction)) {
+        let _ = app.run("develop.endInteraction", json!({}));
+    }
+}
+
 /// The Remove tool on the photo: every spot's outline and pin (the selected one with its source),
 /// click a pin to select its spot, drag a target or source to move it, paint elsewhere to add one
 /// (only while a brush is chosen: with Mode ▸ None nothing is painted and no brush circle shows).
@@ -59,7 +106,7 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
     let painting = mode == ToolOverlay::Auto && matches!(app.gesture, Some(Gesture::Spot { .. }));
     // while a spot's target or source is dragged, its target's outline is hidden, so the edge being matched shows
     let moving = match app.gesture {
-        Some(Gesture::SpotMove { spot, .. }) => Some(spot),
+        Some(Gesture::SpotMove { spot, held: Some(_), .. }) => Some(spot),
         _ => None,
     };
     let p = ui.painter_at(app.canvas_rect.unwrap_or(map.rect));
@@ -133,21 +180,33 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
             let _ = app.run("spot.select", json!({"index": spot}));
         }
         let _ = app.run("develop.beginInteraction", json!({"label": "Edit Spot"}));
-        app.gesture = Some(Gesture::SpotMove { spot, source });
+        app.gesture = Some(Gesture::SpotMove { spot, source, held: HeldSpot::of(app, spot) });
     }
-    if let Some(Gesture::SpotMove { spot, source }) = app.gesture.clone() {
-        if resp.dragged()
+    if let Some(Gesture::SpotMove { spot, source, mut held }) = app.gesture.clone() {
+        // The spot is known by its place in the list. An undo, or a script, may have put another one there (issue
+        // #7122), or ended the drag's undo step: then the drag is over, though the button is still down.
+        if let Some(h) = held.take_if(|h| !h.holds(app, spot)) {
+            if app.session.interaction_serial() == Some(h.interaction) {
+                let _ = app.run("develop.endInteraction", json!({}));
+            }
+            app.gesture = Some(Gesture::SpotMove { spot, source, held: None });
+        }
+        if held.is_some()
+            && resp.dragged()
             && let Some(q) = resp.interact_pointer_pos()
         {
             let (n, n0) = (map.norm(q), map.norm(q - resp.drag_delta()));
             let dn = [n.x - n0.x, n.y - n0.y];
             if dn != [0.0, 0.0] {
                 let _ = app.run("spot.update", json!({"index": spot, if source { "moveSource" } else { "move" }: dn}));
+                app.gesture = Some(Gesture::SpotMove { spot, source, held: HeldSpot::of(app, spot) });
             }
         }
         if resp.drag_stopped() {
             app.gesture = None;
-            let _ = app.run("develop.endInteraction", json!({}));
+            if held.is_some() {
+                let _ = app.run("develop.endInteraction", json!({}));
+            }
         }
         return;
     }
