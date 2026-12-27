@@ -173,23 +173,21 @@ fn page_for(app: &mut LightcraftApp, name: &str, now: f64) -> Arc<PersonPage> {
     }
     let previous = app.caches.person_page.as_ref().filter(|(n, r, i, _, page)| n == name && *r == rev && (page.updating || *i == indexed));
     let retained = previous.map(|(_, _, i, _, page)| (*i, page.clone()));
-    let v = app
-        .session
-        .execute(
-            "faces.person",
-            // (every confirmed face: "Show all" reaches them all, and one just confirmed is found wherever its photo is)
-            &json!({"name": name, "budgetMs": 4, "moreOnly": retained.is_some(), "varied": varied_wanted(), "confirmed": usize::MAX}),
-        )
-        .unwrap_or(Value::Null);
-    let mut page = parse(&v);
-    let confirmed_indexed = if let Some((i, previous)) = retained {
-        page.name = previous.name.clone();
-        page.total = previous.total;
-        page.confirmed = previous.confirmed.clone();
-        i
+    let (confirmed_indexed, shown, confirmed): (_, _, Arc<[Face]>) = if let Some((i, previous)) = retained {
+        (i, previous.name.clone(), previous.confirmed.clone())
     } else {
-        indexed
+        // every confirmed face: "Show all" reaches them all, and one just confirmed is found wherever its photo is
+        let person = app.session.person_faces(name, varied_wanted());
+        let faces = person.faces.into_iter();
+        let faces = faces.map(|(photo, index, rect)| Face { photo: photo.0, index, rect: app.session.face_view(photo, rect), score: 0.0 });
+        (indexed, person.name, faces.collect())
     };
+    let v = if confirmed.is_empty() {
+        Value::Null
+    } else {
+        app.session.execute("faces.person", &json!({"name": name, "budgetMs": 4, "moreOnly": true})).unwrap_or(Value::Null)
+    };
+    let page = PersonPage { name: shown, total: confirmed.len(), confirmed, ..parse(&v) };
     let page = Arc::new(page);
     app.caches.person_page = Some((name.to_string(), rev, confirmed_indexed, now, page.clone()));
     page

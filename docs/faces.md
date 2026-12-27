@@ -348,10 +348,12 @@ every face fits in three rows there is no button, and opening the page again sta
 - *Where it is worked out.* In the engine, by `faces.person` with `varied: N` (`crates/engine/src/faces_varied.rs`). The
   page asks for as many as three rows of a 4,096-point window with the smallest tiles hold, so a change of the window's
   width never asks again: a narrower window shows the first of the same picks. It runs when the page asks for the
-  person's confirmed faces, which is when the catalog changes, never per frame. A face whose embedding is missing, has
-  the wrong length or holds a number that is not finite is never picked. The picks are made among
-  the person's first 5,000 faces. `faces.person` lists at most 5,000 confirmed faces unless `confirmed: N` asks for
-  another number; the page asks for all of them, so **Show all** reaches every face.
+  person's confirmed faces, which is when the catalog changes, never per frame, and the last picks are used again while
+  the embeddings they were made from are the same. A face whose embedding is missing, has
+  the wrong length or holds a number that is not finite is never picked. For a person with more than 1,000 embedded
+  faces the picks are made among 1,000 of them, taken from all over the library. `faces.person` lists at most 5,000
+  confirmed faces unless `confirmed: N` asks for another number; the page reads all of them from the engine without
+  JSON (`Session::person_faces`), so **Show all** reaches every face.
 
 How well it works: on 755 named faces of marble busts from one museum folder (each face hidden in turn and matched against
 shots taken more than five seconds apart), SFace named the right person first 95.5% of the time and AuraFace 94.7%; at

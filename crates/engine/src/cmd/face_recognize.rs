@@ -240,9 +240,37 @@ fn rect_json(r: &lightcraft_geom::Rect) -> Value {
     json!({"x0": r.x0, "y0": r.y0, "x1": r.x1, "y1": r.y1})
 }
 
-/// Most confirmed faces `faces.person` lists unless `confirmed` asks for another number, and the most the varied ones are
-/// picked among.
+/// Most confirmed faces `faces.person` lists unless `confirmed` asks for another number.
 const MAX_CONFIRMED: usize = 5000;
+
+/// The confirmed faces of one person, see [`Session::person_faces`].
+pub struct PersonFaces {
+    /// The name as the first of the faces has it, or as it was asked for when there are none.
+    pub name: String,
+    /// Each face's photo, its number among the photo's regions, and its region's box.
+    pub faces: Vec<(lightcraft_catalog::PhotoId, usize, lightcraft_geom::Rect)>,
+}
+
+impl Session {
+    /// Every face named `name` (case-insensitively) in the library, with up to `varied` that look least alike first, as
+    /// `faces.person` lists them. For the person's page, which holds them all: as JSON, thousands of faces take longer
+    /// than a frame.
+    pub fn person_faces(&mut self, name: &str, varied: usize) -> PersonFaces {
+        let name = name.trim();
+        let key = name.to_lowercase();
+        let (mut shown, mut faces) = (None, Vec::new());
+        for ph in self.catalog.photos().filter(|ph| !key.is_empty() && ph.in_library()) {
+            for (index, r) in ph.meta.regions.iter().enumerate() {
+                let Some(n) = r.name.as_deref().filter(|n| r.kind == lightcraft_meta::RegionKind::Face && n.trim().to_lowercase() == key) else {
+                    continue;
+                };
+                shown.get_or_insert_with(|| n.trim().to_string());
+                faces.push((ph.id, index, r.rect));
+            }
+        }
+        PersonFaces { name: shown.unwrap_or_else(|| name.to_string()), faces: imp::varied_first(self, faces, varied) }
+    }
+}
 
 /// `faces.person {name, more?, varied?, confirmed?}`: the faces named `name` (case-insensitively) across the library, and, when
 /// recognition is running, the unnamed faces that look most like them, to be confirmed one by one. With `varied`, that
@@ -264,23 +292,11 @@ fn person(s: &mut Session, p: &Value) -> Result<Value> {
             json!({"more": similar.items, "ready": similar.ready, "pendingPhotos": similar.pending, "complete": similar.complete, "matching": {"done": similar.matching.0, "total": similar.matching.1}}),
         );
     }
-    let (mut shown, mut total, mut confirmed) = (name.to_string(), 0usize, Vec::new());
-    for ph in s.catalog.photos().filter(|ph| ph.in_library()) {
-        for (index, r) in ph.meta.regions.iter().enumerate() {
-            let Some(n) = r.name.as_deref().filter(|n| r.kind == lightcraft_meta::RegionKind::Face && n.trim().to_lowercase() == key) else {
-                continue;
-            };
-            if total == 0 {
-                shown = n.trim().to_string();
-            }
-            total += 1;
-            if confirmed.len() < most {
-                confirmed.push((ph.id, index, r.rect));
-            }
-        }
-    }
-    let confirmed: Vec<Value> = imp::varied_first(s, confirmed, varied)
+    let PersonFaces { name: shown, faces } = s.person_faces(name, varied);
+    let total = faces.len();
+    let confirmed: Vec<Value> = faces
         .into_iter()
+        .take(most)
         .map(|(photo, index, rect)| json!({"photo": photo.0, "index": index, "rect": rect_json(&rect), "view": rect_json(&s.face_view(photo, rect))}))
         .collect();
     let similar = if total > 0 {
@@ -750,17 +766,37 @@ mod imp {
         }))
     }
 
+    /// Most of a person's faces the varied ones are picked among (every pick is compared with each of them).
+    const MAX_PICKED_AMONG: usize = 1000;
+
     /// `faces` (a person's confirmed faces, in the order the catalog lists them) with up to `count` faces that look as different
     /// from each other as possible first (the most typical one first, see [`crate::faces_varied`]), then all the others in the order
-    /// they came. The picks are made among the first [`super::MAX_CONFIRMED`] faces, so that a person with very many costs no more.
-    /// With a `count` of 0, or no embeddings, the faces are as they were.
-    pub fn varied_first(s: &Session, faces: Vec<(PhotoId, usize, Rect)>, count: usize) -> Vec<(PhotoId, usize, Rect)> {
+    /// they came. The picks are made among [`MAX_PICKED_AMONG`] of the embedded faces, and kept until one of those changes: the
+    /// page asks again at every change of the catalog. With a `count` of 0, or no embeddings, the faces are as they were.
+    pub fn varied_first(s: &mut Session, faces: Vec<(PhotoId, usize, Rect)>, count: usize) -> Vec<(PhotoId, usize, Rect)> {
         if count == 0 {
             return faces;
         }
-        let embeddings: Vec<Option<&[f32]>> =
-            faces.iter().take(super::MAX_CONFIRMED).map(|(photo, _, rect)| s.faces.index.get(photo.0, rect).map(|e| &e[..])).collect();
-        let picks = crate::faces_varied::pick(&embeddings, s.faces.index.dim, count);
+        // in a scattered order that depends on each face alone: the ones taken come from all over the library, and stay the
+        // same ones when a face is added
+        let scatter =
+            |i: &usize| faces.get(*i).map(|(photo, index, _)| (photo.0.rotate_left(16) ^ *index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut order: Vec<usize> = (0..faces.len()).collect();
+        if faces.len() > MAX_PICKED_AMONG {
+            order.sort_unstable_by_key(scatter);
+        }
+        let embedding = |i: usize| faces.get(i).and_then(|(photo, _, rect)| s.faces.index.get(photo.0, rect)).map(|e| (i, e.clone()));
+        let mut among: Vec<(usize, Arc<[f32]>)> = order.into_iter().filter_map(embedding).take(MAX_PICKED_AMONG).collect();
+        among.sort_unstable_by_key(|(i, _)| *i);
+        // the same embeddings in the same order give the same picks (the kept ones are held, so an address is never used again)
+        let same = |kept: &[Arc<[f32]>]| kept.len() == among.len() && kept.iter().zip(&among).all(|(a, (_, b))| Arc::ptr_eq(a, b));
+        let kept = s.faces.varied.take().filter(|kept| kept.count == count && same(&kept.among)).unwrap_or_else(|| {
+            let embeddings: Vec<Option<&[f32]>> = among.iter().map(|(_, e)| Some(&e[..])).collect();
+            let picks = crate::faces_varied::pick(&embeddings, s.faces.index.dim, count);
+            crate::faces_varied::Picks { among: among.iter().map(|(_, e)| e.clone()).collect(), count, picks }
+        });
+        let picks: Vec<usize> = kept.picks.iter().filter_map(|k| among.get(*k).map(|(i, _)| *i)).collect();
+        s.faces.varied = Some(kept);
         let mut taken = vec![false; faces.len()];
         for i in &picks {
             if let Some(t) = taken.get_mut(*i) {
@@ -1248,6 +1284,53 @@ mod imp {
             assert_eq!(many.len(), 8);
             let _ = std::fs::remove_dir_all(&d);
         }
+
+        /// The picks are kept between calls: they follow every change to the person's faces, also one that leaves as many
+        /// faces as before.
+        #[test]
+        fn the_varied_picks_follow_a_face_confirmed_removed_renamed_or_embedded_again() {
+            let (mut s, d) = loaded("varied-kept");
+            let (a, _) = two_photos(&s);
+            let x = |i: usize| 0.1 * i as f64;
+            // faces 0, 1 and 3 alike, 2, 4 and 5 each on their own
+            for (i, look) in [0, 0, 1, 0, 2, 3].into_iter().enumerate() {
+                s.faces.index.insert(a.0, &region(x(i), None).rect, unit(&[(look, 1.0), (7, 0.01 * i as f32)]));
+            }
+            // the two picks after the most typical face, when these of the six are Ann's
+            let picks = |s: &mut Session, ann: [bool; 6]| -> Vec<u64> {
+                set_regions(s, a, ann.iter().enumerate().map(|(i, ann)| region(x(i), Some(if *ann { "Ann" } else { "Bob" }))).collect());
+                let mut picks: Vec<u64> = confirmed(s, json!({"name": "Ann", "varied": 3}))[1..3].iter().map(|f| f.1).collect();
+                picks.sort_unstable();
+                picks
+            };
+            assert!(picks(&mut s, [true, true, true, true, false, false]).contains(&2));
+            assert_eq!(picks(&mut s, [true, true, true, true, true, false]), [2, 4], "a face confirmed");
+            assert_eq!(picks(&mut s, [true, true, false, true, true, true]), [4, 5], "one renamed to Bob and one of his to Ann");
+            let without = picks(&mut s, [true, true, false, true, false, true]);
+            assert!(without.contains(&5) && !without.contains(&4), "a face removed: {without:?}");
+            // face 1 is embedded again (its photo was replaced) and looks like nobody else now
+            s.faces.index.insert(a.0, &region(x(1), None).rect, unit(&[(5, 1.0)]));
+            assert_eq!(picks(&mut s, [true, true, false, true, false, true]), [1, 5], "a face embedded again");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        /// Only some of a person's many faces are compared, taken from all over the library, not its first photos.
+        #[test]
+        fn a_look_found_only_among_the_last_of_many_faces_is_picked() {
+            let (mut s, d) = loaded("varied-many");
+            let (a, _) = two_photos(&s);
+            let n = 3 * MAX_PICKED_AMONG;
+            let late = n - n / 5;
+            let x = |i: usize| i as f64 * 0.0002;
+            set_regions(&mut s, a, (0..n).map(|i| region(x(i), Some("Ann"))).collect());
+            for i in 0..n {
+                s.faces.index.insert(a.0, &region(x(i), None).rect, unit(&[(usize::from(i >= late), 1.0)]));
+            }
+            let faces = confirmed(&mut s, json!({"name": "Ann", "varied": 2}));
+            assert_eq!(faces.len(), n, "every face is listed once");
+            assert!((faces[0].1 as usize) < late && faces[1].1 as usize >= late, "one of each look: {:?}", &faces[..2]);
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 }
 
@@ -1275,7 +1358,7 @@ mod imp {
     }
 
     pub fn varied_first(
-        _: &Session,
+        _: &mut Session,
         faces: Vec<(lightcraft_catalog::PhotoId, usize, lightcraft_geom::Rect)>,
         _: usize,
     ) -> Vec<(lightcraft_catalog::PhotoId, usize, lightcraft_geom::Rect)> {

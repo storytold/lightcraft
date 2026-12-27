@@ -7,6 +7,13 @@
 use lightcraft_faces::matching;
 use rayon::prelude::*;
 
+/// The last picks, and what they were made from: `count` picks among the faces with these embeddings.
+pub(crate) struct Picks {
+    pub among: Vec<std::sync::Arc<[f32]>>,
+    pub count: usize,
+    pub picks: Vec<usize>,
+}
+
 /// The indexes of up to `count` of `faces` to show first, in the order to show them. A face counts only with an embedding
 /// of exactly `dim` finite numbers; the others are never picked (the caller lists them after). Ties go to the lower index,
 /// so the same faces always give the same answer.

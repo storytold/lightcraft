@@ -970,6 +970,8 @@ mod tests {
 #[derive(Default)]
 pub(crate) struct FacesState {
     pub suggestions: Option<crate::person_suggestions::Suggestions>,
+    /// The varied faces last picked for a person's page.
+    pub varied: Option<crate::faces_varied::Picks>,
     /// `<model id>@<sha256>` and the loaded model.
     pub embedder: Option<(String, Arc<lightcraft_faces::runtime::Embedder>)>,
     pub index: Index,
@@ -1013,6 +1015,7 @@ impl FacesState {
     /// library). The loaded model stays; the index is reloaded for the new library.
     pub fn library_changed(&mut self) {
         self.suggestions = None;
+        self.varied = None;
         self.index.reset("", 0, None);
         self.scanned.reset(None);
         self.scan_failed.clear();
