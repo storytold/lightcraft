@@ -168,18 +168,23 @@ pub enum Process {
     /// tint the shadows of a mask; V1 to V31 average every pixel's chromaticity alike.
     /// Processes 32 to 36 are taken by open work and render as V31 in this build.
     V37,
-    /// V37, with the Sony ILCE-7CR's exposure offset on the default base curve, for its raws other than DNG
-    /// (`lightcraft_pipeline::default_tone::camera_ev_v44`, issue #523); V18 to V37 render them without one.
-    /// Processes 38 to 43 are taken by open work and render as V37 in this build.
+    /// V37, with Vibrance on a raw acting on the scene's light right before the tone curve, by a rule measured
+    /// against Lightroom (`lightcraft_pipeline::vibrance_stage`, `docs/vibrance-stage.md`, issue #521); V1 to V37
+    /// scale OkLCh chroma after the tone map.
+    /// Processes 38 to 40 are taken by open work and render as V37 in this build.
+    V41,
+    /// V41, with the Sony ILCE-7CR's exposure offset on the default base curve, for its raws other than DNG
+    /// (`lightcraft_pipeline::default_tone::camera_ev_v44`, issue #523); V18 to V41 render them without one.
+    /// Processes 42 and 43 are taken by open work and render as V41 in this build.
     V44,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10; 20 and 21 name none and render as V19; 25 names none and renders as V24; 27 names none and
-    /// renders as V26; 29 names none and renders as V28; 32 to 36 name none and render as V31;
-    /// 38 to 43 name none and render as V37).
-    pub const ALL: [Process; 25] = [
+    /// renders as V26; 29 names none and renders as V28; 32 to 36 name none and render as V31; 38 to 40
+    /// name none and render as V37; 42 and 43 name none and render as V41).
+    pub const ALL: [Process; 26] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -204,6 +209,7 @@ impl Process {
         Process::V30,
         Process::V31,
         Process::V37,
+        Process::V41,
         Process::V44,
     ];
     pub const LATEST: Process = Process::V44;
@@ -234,6 +240,7 @@ impl Process {
             Process::V30 => ProcessVersion(30),
             Process::V31 => ProcessVersion(31),
             Process::V37 => ProcessVersion(37),
+            Process::V41 => ProcessVersion(41),
             Process::V44 => ProcessVersion(44),
         }
     }

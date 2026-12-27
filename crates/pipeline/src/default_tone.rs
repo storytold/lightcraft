@@ -45,9 +45,14 @@ fn offset(table: &[(&str, &str, f32)], make: &str, model: &str) -> f32 {
 
 /// The default curve of `info` under `s`: from process V18, for a raw whose profile has no tone curve.
 pub fn for_source(s: &DevelopSettings, info: &SourceInfo) -> Option<CameraTone> {
+    curve(source_ev(s, info)?)
+}
+
+/// The exposure offset in stops of `info`'s default curve under `s`; `None` where the raw doesn't use that curve.
+pub fn source_ev(s: &DevelopSettings, info: &SourceInfo) -> Option<f32> {
     let process = s.process.process();
     let ev = info.default_tone.filter(|_| process >= Process::V18 && info.raw)?;
-    curve(if process >= Process::V44 { ev + info.default_tone_v44 } else { ev })
+    Some(if process >= Process::V44 { ev + info.default_tone_v44 } else { ev })
 }
 
 /// The fitted curve with the scene shifted by `ev` stops: 32 knots, evenly spaced in stops over the fitted range.
@@ -102,13 +107,14 @@ pub fn rgb_tone(c: [f32; 3], tone: impl Fn(f32) -> f32) -> [f32; 3] {
 }
 
 /// Linear Rec.2020 to linear ProPhoto and back, built once.
-fn matrices() -> &'static ([[f32; 3]; 3], [[f32; 3]; 3]) {
+pub(crate) fn matrices() -> &'static ([[f32; 3]; 3], [[f32; 3]; 3]) {
     static M: std::sync::OnceLock<([[f32; 3]; 3], [[f32; 3]; 3])> = std::sync::OnceLock::new();
     M.get_or_init(crate::light_v3::prophoto_matrices)
 }
 
 /// Multiplies a colour by a 3 × 3 matrix.
-fn mul3(m: &[[f32; 3]; 3], d: [f32; 3]) -> [f32; 3] {
+#[inline]
+pub(crate) fn mul3(m: &[[f32; 3]; 3], d: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|r| m[r][0] * d[0] + m[r][1] * d[1] + m[r][2] * d[2])
 }
 
@@ -166,12 +172,12 @@ mod tests {
     }
 
     /// An offset measured after V18 leaves every earlier process as it was, saved numbers without a process of their
-    /// own (38 to 43) included, and shifts the curve from V44.
+    /// own (42 and 43) included, and shifts the curve from V44.
     #[test]
     fn a_later_offset_applies_from_v44_only() {
         let ev = camera_ev_v44("SONY ", "ilce-7cr");
         assert!(ev > 0.0);
-        assert_eq!(camera_ev("Sony", "ILCE-7CR"), 0.0, "V18 to V37 have none");
+        assert_eq!(camera_ev("Sony", "ILCE-7CR"), 0.0, "V18 to V41 have none");
         assert_eq!(camera_ev_v44("Panasonic", "DC-S9"), 0.0);
         let info = SourceInfo { default_tone_v44: ev, ..raw(Some(0.0)) };
         let mid = |v: u32, info: &SourceInfo| {
@@ -182,7 +188,7 @@ mod tests {
             assert_eq!(mid(v, &info), mid(v, &raw(Some(0.0))), "process {v}");
         }
         assert_eq!(mid(44, &info), curve(ev).map(|c| c.apply(0.1)));
-        assert!(mid(44, &info) > mid(37, &info));
+        assert!(mid(44, &info) > mid(41, &info));
         // it is only a shift of the default curve: a raw on another tone gets nothing from it
         assert!(mid(44, &SourceInfo { default_tone: None, ..info }).is_none());
     }
