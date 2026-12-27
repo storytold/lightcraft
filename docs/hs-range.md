@@ -123,7 +123,7 @@ Tones are in stops from middle grey before the base curve, as Shadows finds them
    Exposure moves all tones of a raw alike, and the light with them. On a rendered photo (JPEG, PNG, TIFF) it compresses
    the bright ones towards white, and Dehaze moves each tone by an amount of its own. So the small render gets both
    before its light and its ends are measured (`finish::uneven_shift`). Which tones count is settled before both, by the
-   99.5th percentile there. Otherwise a sky could start or stop counting during a drag, and the dark parts would jump.
+   bright end there. Otherwise a sky could start or stop counting during a drag, and the dark parts would jump.
    (As in V18, black about 14 stops below middle grey does not count, unless all of the photo is black. Here it starts to
    count over two stops instead of at one level.) The range V18
    takes for Highlights is measured before both too. Both stages move a tone by what they do to its luminance. In a raw
@@ -131,8 +131,9 @@ Tones are in stops from middle grey before the base curve, as Shadows finds them
    it is what they do to its mean, because a saturated blue may have no luminance there.
 
    A transparent photo reaches the pipeline flattened onto white. Its light and its ends are measured on its own colours,
-   each by its alpha, so neither that white nor how transparent a part is changes Shadows in the rest. Every output does
-   so, whether it keeps the transparency or not. Highlights takes its range from the flattened pixels, as in V18.
+   each by its alpha, and not on that white. Every output does so, whether it keeps the transparency or not. Highlights
+   still takes its range, and Dehaze its haze map, from the flattened pixels, as on V37. With one of the two set, how
+   transparent a part is can reach Shadows in the rest through them.
 
    From V42 on every output shrinks the photo to this size, for Highlights too, through one filter
    (`hs_range::proxy_filter`), the Lanczos-3 of the exports the rule was measured on, whichever sliders are moved. Up to

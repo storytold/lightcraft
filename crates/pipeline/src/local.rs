@@ -730,30 +730,28 @@ fn frame_range_uncached(
         white_balance(&mut img, info, s);
         img
     };
-    let mut img = prepared(Rgb32f::clone(&frame_proxy(src, frame, w, h)));
+    let img = prepared(Rgb32f::clone(&frame_proxy(src, frame, w, h)));
     let base = layer(&img.map(log_lum));
     let range = crate::hs_range::FrameRange::of(&base.data, 0.0)?;
     if !reads_light(info, s) {
         return Some(range);
     }
-    let mut mean = layer(&img.map(log_mean));
-    let mut to_mean = mean.zip_map(&base, |m, l| m - l);
-    // A transparent source comes flattened onto white. What Shadows follows is the light of its own colours, as far as they cover
-    // the frame: neither that white nor how transparent a part is may move the rest (review on #6877). All outputs measure it
-    // so, and a preview, which stays flattened, keeps the Shadows of an export with transparency.
-    let mut cover = None;
-    if let Some(alpha) = info.alpha_of(src.image()) {
-        let own = straight_proxy(src, alpha, frame, w, h);
-        img = prepared(own.0.clone());
-        mean = layer(&img.map(log_mean));
-        if of.straight {
-            to_mean = mean.zip_map(&layer(&img.map(log_lum)), |m, l| m - l);
-        }
-        cover = Some(own.1.map(|a| if crate::geometry::visible(a) { a } else { 0.0 }));
-    }
+    // A transparent source comes flattened onto white. The light is that of its own colours, as far as they cover the frame, and
+    // not of that white (review on #6877). All outputs measure it so: a preview stays flattened, but keeps the Shadows of an
+    // export with transparency.
+    let proxy = info.alpha_of(src.image()).map(|alpha| straight_proxy(src, alpha, frame, w, h));
+    let own = proxy.as_ref().map(|p| prepared(p.0.clone()));
+    let cover = proxy.as_ref().map(|p| p.1.map(|a| if crate::geometry::visible(a) { a } else { 0.0 }));
+    let photo = own.as_ref().unwrap_or(&img);
+    let mean = layer(&photo.map(log_mean));
+    let to_mean = match &own {
+        Some(own) if of.straight => mean.zip_map(&layer(&own.map(log_lum)), |m, l| m - l),
+        Some(_) => layer(&img.map(log_mean)).zip_map(&base, |m, l| m - l),
+        None => mean.zip_map(&base, |m, l| m - l),
+    };
     // Shadows reads the tones that Exposure and Dehaze leave, so its light is measured on them.
     let haze = (stages.1 != 0.0).then(|| of.haze.cloned().unwrap_or_else(|| crate::haze::for_frame(src, info, s, frame)));
-    let shift = crate::finish::uneven_shift(&img, stages, haze.as_deref(), crate::looks::keeps_negatives(info));
+    let shift = crate::finish::uneven_shift(photo, stages, haze.as_deref(), crate::looks::keeps_negatives(info));
     let shifted = shift.map(|shift| mean.zip_map(&shift, |t, d| t + d));
     let tones = shifted.as_ref().unwrap_or(&mean);
     let light = crate::hs_range::FrameLight::of(&mean.data, &tones.data, cover.as_ref().map(|c| c.data.as_slice()), to_mean);

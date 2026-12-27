@@ -51,8 +51,10 @@ const L_APART: f64 = 0.25;
 /// None of these limits is a line that a patch steps over: each is averaged from half to one and a half times its value, so what a
 /// small change of the photo does to Shadows stays small (review on #6877).
 const L_SOFT: (f64, f64) = (0.5, 1.5);
-/// Black starts to count, as in [`BLACK`], over so many stops to either side.
+/// Around [`BLACK`] a tone starts to count over so many stops to either side.
 const L_BLACK_SOFT: f32 = 1.0;
+/// What a black pixel counts for: next to nothing, so that it decides only where the photo has hardly anything else.
+const L_BLACK_AREA: f64 = 1e-6;
 /// Shadows sets in `S_KNEE` stops below the light. From there down it grows by `S_SLOPE` stops per stop until `S_PEAK` of
 /// the way to the dark end (which counts as at least `S_DEPTH_MIN` stops below), and then falls as steeply. Each corner is
 /// rounded over about `S_ROUND` stops.
@@ -226,13 +228,12 @@ impl FrameLight {
     pub fn of(photo: &[f32], tones: &[f32], cover: Option<&[f32]>, mean: Plane) -> Option<FrameLight> {
         // What counts is settled in `photo`: both stages push tones together, apart or into black, and a sky that started or
         // stopped to count in the middle of a drag would make the dark parts jump.
-        let sample = |(i, (&photo, &tone))| Sample { photo, tone, area: cover.map_or(1.0, |c| c.get(i).map_or(0.0, |&a| f64::from(a))) };
-        let finite = photo.iter().zip(tones).enumerate().map(sample).filter(|s| s.photo.is_finite() && s.tone.is_finite() && s.area > 0.0);
-        let above_black = |s: Sample| Sample { area: s.area * f64::from(smooth(BLACK - L_BLACK_SOFT, BLACK + L_BLACK_SOFT, s.photo)), ..s };
-        let mut seen: Vec<Sample> = finite.clone().map(above_black).filter(|s| s.area > 0.0).collect();
-        if seen.is_empty() {
-            seen = finite.collect(); // (all of it is black)
-        }
+        let sample = |(i, (&photo, &tone))| {
+            let seen = f64::from(smooth(BLACK - L_BLACK_SOFT, BLACK + L_BLACK_SOFT, photo)).max(L_BLACK_AREA);
+            Sample { photo, tone, area: seen * cover.map_or(1.0, |c| c.get(i).map_or(0.0, |&a| f64::from(a))) }
+        };
+        let counts = |s: &Sample| s.photo.is_finite() && s.tone.is_finite() && s.area > 0.0;
+        let seen: Vec<Sample> = photo.iter().zip(tones).enumerate().map(sample).filter(counts).collect();
         if seen.is_empty() {
             return None;
         }
