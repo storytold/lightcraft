@@ -91,7 +91,7 @@
 //!   every later build must open as it was. Formats 6 and 7 have the files that build wrote; those
 //!   of 8 and 9 are format 7's library under their own number plus a record of what the format
 //!   added (the History cursor; the preview-only recheck stamp) added by hand in that build's
-//!   form; formats 10 to 36 have none.
+//!   form; formats 10 to 35 have none.
 //! - **Opening an older format upgrades it**: right after loading, [`Journal::open`] writes a
 //!   snapshot in this build's format (also for a new library), before anything is appended — so a
 //!   library is never a mix, and older builds refuse it from then on instead of reading part of it.

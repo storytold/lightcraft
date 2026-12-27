@@ -595,13 +595,18 @@ impl Preset {
     }
 }
 
-/// The preset's masks, added to the photo's own (ones it already has are skipped), their effect
-/// scaled by the amount. Returns how many of the preset's masks did not parse and were skipped.
 /// The same components, leaving out [`MaskComponent::from_stroke`](crate::MaskComponent::from_stroke).
 fn same_shapes(a: &[crate::MaskComponent], b: &[crate::MaskComponent]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.name == y.name && x.op == y.op && x.invert == y.invert && x.shape == y.shape)
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            // every field named, so one added later is a compile error here until it is compared or left out
+            let crate::MaskComponent { from_stroke: _, name, op, invert, shape } = x;
+            *name == y.name && *op == y.op && *invert == y.invert && *shape == y.shape
+        })
 }
 
+/// The preset's masks, added to the photo's own (ones it already has are skipped), their effect
+/// scaled by the amount. Returns how many of the preset's masks did not parse and were skipped.
 fn add_masks(out: &mut DevelopSettings, masks: &[Value], amount: f64) -> usize {
     // the masks by name, kept up to date: a preset of many masks compares each with its
     // namesakes only, not with every mask added before it

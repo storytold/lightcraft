@@ -1001,8 +1001,8 @@ fn a_format_number_means_one_format() {
 }
 
 /// The formats this build has that carry no fixture: 10 to 35 came with main, from builds whose libraries are not kept
-/// here (a fixture is what that build wrote, so none is made up), and 36 was written before the fixture rule.
-const WITHOUT_FIXTURE: std::ops::RangeInclusive<u32> = 10..=36;
+/// here (a fixture is what that build wrote, so none is made up).
+const WITHOUT_FIXTURE: std::ops::RangeInclusive<u32> = 10..=35;
 
 /// The library `fixtures/v<N>-catalog.*` holds, in format `N` (see the module docs of `journal` → *Format versions*).
 fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
@@ -1011,6 +1011,7 @@ fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
         7 => Some((include_str!("fixtures/v7-catalog.snap.json"), include_str!("fixtures/v7-catalog.log.jsonl"))),
         8 => Some((include_str!("fixtures/v8-catalog.snap.json"), include_str!("fixtures/v8-catalog.log.jsonl"))),
         9 => Some((include_str!("fixtures/v9-catalog.snap.json"), include_str!("fixtures/v9-catalog.log.jsonl"))),
+        36 => Some((include_str!("fixtures/v36-catalog.snap.json"), include_str!("fixtures/v36-catalog.log.jsonl"))),
         _ => None,
     }
 }
