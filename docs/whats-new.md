@@ -233,6 +233,10 @@
   library again. On desktop, LightCraft backs up the old catalog files in the library folder before upgrading.
   See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
 
+### Cancelling HDR for Each Bracket Set always stops it
+- When you cancelled **HDR for Each Bracket Set** at the moment one of its merges finished, the next set was merged
+  anyway. The merge that finished is still added, and nothing is merged after it.
+
 ### Changing only the letter case of a file name in a folder that can't be listed (Windows)
 - In a folder whose files you may change but not list, renaming `img.jpg` to `IMG.jpg` gave `IMG-1.jpg`. It gives
   `IMG.jpg` now, unless the file has more than one name on disk (hard links) or its drive gives no full 128-bit file
@@ -242,6 +246,11 @@
 - A camera profile saved while previews were being built, for example by a calibration running at the same time, made
   every raw photo still to come fail, each after it had been read and rendered in full. These photos are now set
   aside unread and built with the new profile right after (issue #6983).
+
+### Cancelling a quit keeps the photos that wait to be imported
+- With tasks running and changes that can't be saved, LightCraft asks twice before it quits. **Quit Anyway** at the first
+  question and **Cancel** at the second dropped the photos that still waited to be imported, for example ones opened from
+  Finder, without a word. They are imported now (issue #6948).
 
 ## 0.24.0 (2026-12-24)
 
