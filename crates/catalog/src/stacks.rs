@@ -699,10 +699,10 @@ mod tests {
         assert_eq!(c.one_per_file(&[ids[0], copy, ids[2], ids[1]]), vec![ids[0], ids[2], ids[1]]);
         assert_eq!(c.one_per_file(&[copy, ids[2]]), vec![copy, ids[2]], "a copy alone stands for its file");
         // a photo in Recently Deleted gives way to its copy, which then stands in for it in the bracket
-        c.apply(Op::SetDeleted { id: ids[1], deleted: true }).unwrap();
+        c.apply(Op::SetDeleted { id: ids[1], deleted: true, deleted_at: None }).unwrap();
         assert_eq!(c.one_per_file(&[ids[1], copy]), vec![copy]);
         assert_eq!(c.bracket_sets(&[ids[0], ids[1], copy, ids[2]]), vec![vec![ids[0], copy, ids[2]]]);
-        c.apply(Op::SetDeleted { id: ids[1], deleted: false }).unwrap();
+        c.apply(Op::SetDeleted { id: ids[1], deleted: false, deleted_at: None }).unwrap();
         // so does one whose capture time was changed, taking it out of the bracket its copy is still in
         let undo = c.apply(Op::SetCaptured { id: ids[1], captured: Some("2026-08-01T12:00:00".into()) }).unwrap();
         assert_eq!(c.bracket_sets(&[ids[0], ids[1], copy, ids[2]]), vec![vec![ids[0], copy, ids[2]]]);
