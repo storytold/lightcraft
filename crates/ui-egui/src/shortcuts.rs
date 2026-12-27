@@ -1553,6 +1553,14 @@ fn delete_key(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
         }
         return true;
     }
+    if crate::panels::trash_files::local_delete(app) {
+        if !app.session.selected().is_empty()
+            && let Err(e) = crate::menubar::run_item(app, "photo.delete", json!({}))
+        {
+            app.toast_error(ctx, e);
+        }
+        return true;
+    }
     // photos in Recently Deleted are there already: Delete removes them for good, as the menus'
     // Delete Permanently does in their place, and a toast says how many (issue #4425)
     if let Some(ids) = trashed_selection(app) {
