@@ -90,6 +90,12 @@ pub(crate) fn in_local_folder(app: &LightcraftApp) -> bool {
     app.session.source == LibrarySource::Folder
 }
 
+/// Whether Delete is Local's own, which moves the folder's files to the Trash. Where there is no
+/// Trash to move them to, Delete in Local is the same as in the library: to Recently Deleted.
+pub(crate) fn local_delete(app: &LightcraftApp) -> bool {
+    available() && in_local_folder(app)
+}
+
 fn local_target(app: &LightcraftApp, photo: &Photo) -> bool {
     !photo.deleted
         && matches!(&photo.source, Source::File { path } if app.session.browse.as_ref().is_some_and(|b| in_folder(path, &b.path, b.subfolders)))

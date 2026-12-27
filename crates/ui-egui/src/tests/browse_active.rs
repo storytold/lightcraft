@@ -79,19 +79,24 @@ fn browsing_a_local_folder_makes_its_first_photo_active() {
 #[cfg(windows)]
 #[test]
 fn local_delete_leaves_the_photo_in_place_when_trash_is_unavailable() {
+    // its file, that is: with no Trash to move it to, the photo goes to Recently Deleted
     let mut h = demo();
     let dir = folder("local-trash-unavailable", 1);
     exec(&mut h, "library.browse", json!({"path": dir}));
     let id = active(&h).unwrap();
     let bar = crate::menubar::menu_bar(&h.app);
     let photo = &bar.iter().find(|(title, _)| title == "Photo").unwrap().1;
-    assert!(photo.iter().any(|item| matches!(item, crate::menubar::MenuNode::Item { id, enabled: false, .. } if id == "photo.delete")));
+    assert!(photo.iter().any(|item| matches!(item, crate::menubar::MenuNode::Item { id, enabled: true, .. } if id == "photo.delete")));
     let r = h.request("ui.key", json!({"key": "Delete"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
-    assert!(h.app.ui.dialog.is_none());
-    assert!(h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("Trash is not available")));
-    assert!(h.app.session.catalog.photo(id).is_some_and(|p| !p.deleted) && dir.join("p0.png").exists());
+    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::ConfirmDelete { count: 1 })), "{:?}", h.app.ui.dialog);
+    let r = h.request("ui.clickWidget", json!({"id": "button:dialogOk"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(h.app.session.catalog.photo(id).is_some_and(|p| p.deleted) && dir.join("p0.png").exists());
+    exec(&mut h, "library.browse", json!({"path": dir}));
+    assert!(h.app.session.visible_cloned().is_empty(), "the deleted photo stays out of the folder");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

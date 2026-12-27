@@ -1544,7 +1544,7 @@ fn delete_key(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
         }
         return true;
     }
-    if crate::panels::trash_files::in_local_folder(app) {
+    if crate::panels::trash_files::local_delete(app) {
         if !app.session.selected().is_empty()
             && let Err(e) = crate::menubar::run_item(app, "photo.delete", json!({}))
         {

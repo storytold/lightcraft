@@ -499,7 +499,7 @@ fn host_supports(app: &LightcraftApp, id: &str) -> bool {
         "file.backupLibrary" => app.services.backup_library.is_some(),
         "file.restoreLibrary" => app.services.restore_library.is_some(),
         "photo.restore" | "photo.deletePermanently" => selection_deleted(app),
-        "photo.delete" => trash_files::in_local_folder(app) || !selection_deleted(app),
+        "photo.delete" => trash_files::local_delete(app) || !selection_deleted(app),
         // only in an album that holds its photos (not a smart one)
         "album.removePhotos" => in_normal_album(app) && !selection_deleted(app),
         // only where the trash is on screen
@@ -666,7 +666,7 @@ fn live_label(app: &LightcraftApp, id: &str, label: &str) -> String {
         "edit.redo" => {
             app.session.redo.last().map(|e| crate::i18n::tr_format!("Redo {}", crate::i18n::tr(&e.label))).unwrap_or_else(|| "Redo".into())
         }
-        "photo.delete" if trash_files::in_local_folder(app) => trash_files::MENU_LABEL.into(),
+        "photo.delete" if trash_files::local_delete(app) => trash_files::MENU_LABEL.into(),
         "photo.delete" if n > 1 => crate::i18n::tr_format!("Delete {n} Photos", n = n),
         "photo.virtualCopy" if n > 1 => crate::i18n::tr_format!("Create {n} Virtual Copies", n = n),
         "dialog.rename" if n > 1 => crate::i18n::tr_format!("Rename {n} Photos…", n = n),
@@ -1119,7 +1119,7 @@ fn node(app: &LightcraftApp, e: &MenuEntry) -> MenuNode {
         _ if shortcut.is_some_and(|sc| crate::shortcuts::map_view_takes(app, &e.id, sc)) => None,
         _ => shortcut,
     };
-    let enabled = if e.id == "photo.delete" && trash_files::in_local_folder(app) { trash_files::local_delete_enabled(app) } else { e.enabled };
+    let enabled = if e.id == "photo.delete" && trash_files::local_delete(app) { trash_files::local_delete_enabled(app) } else { e.enabled };
     item(&e.id, Value::Null, live_label(app, &e.id, &e.label), shortcut, enabled, checked(app, &e.id))
 }
 
@@ -1263,7 +1263,7 @@ pub fn run_item(app: &mut LightcraftApp, id: &str, params: Value) -> Result<Valu
         crate::panels::compare::target_active(app, &mut params);
     }
     if id == "photo.delete" {
-        if trash_files::in_local_folder(app) {
+        if trash_files::local_delete(app) {
             return trash_files::open_local(app, &params);
         }
         if crate::menus::confirm_delete(app) {
@@ -1347,7 +1347,7 @@ fn says_why_it_refused(app: &LightcraftApp, id: &str) -> bool {
             | "file.restoreLibrary"
             | "dialog.trashFiles"
             | "photo.restore"
-    ) || id == "photo.delete" && trash_files::in_local_folder(app)
+    ) || id == "photo.delete" && trash_files::local_delete(app)
 }
 
 /// Run one command resolved from a native menu event under [`native_command_policy`].

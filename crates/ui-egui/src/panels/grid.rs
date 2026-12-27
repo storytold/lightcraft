@@ -2145,7 +2145,7 @@ pub(crate) fn preset_export_done(app: &mut LightcraftApp, ctx: &egui::Context, r
 }
 
 fn context_menu_delete(app: &mut LightcraftApp, ui: &mut egui::Ui) {
-    if crate::panels::trash_files::in_local_folder(app) {
+    if crate::panels::trash_files::local_delete(app) {
         if Row::new(crate::i18n::tr(crate::panels::trash_files::MENU_LABEL))
             .enabled(crate::panels::trash_files::local_delete_enabled(app))
             .named("button:contextTrashFiles")
