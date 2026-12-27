@@ -1341,6 +1341,12 @@ fn painting_goes_on_from_the_strokes_already_painted() {
     step("on photo", &s);
     strokes_of(&mut s).swap(1, 2);
     step("reorder", &s);
+    grow(&mut s, 0.6);
+    step("growth before the brush goes", &s);
+    let bytes = lightcraft_gpu::stage_bytes(&cache);
+    s.masks[0].components[0].shape = MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.3, ry: 0.2, angle: 0.0, feather: 50.0, invert: false };
+    step("no longer a brush", &s);
+    assert!(lightcraft_gpu::stage_bytes(&cache) < bytes, "its planes are dropped");
 }
 
 /// A brush of more dabs than one dispatch takes is painted on the device in several, a longer
@@ -1370,10 +1376,11 @@ fn brushes_past_one_dispatch_stay_on_the_gpu() {
         check(name, &src, &info, &s, &req);
         let cache = StageCache::default();
         for k in 0..3 {
+            let before = lightcraft_gpu::strokes_painted(&cache);
             let warm = lightcraft_gpu::render(&src, &info, &s, &req, Some(&cache)).expect("gpu");
             let fresh = lightcraft_gpu::render(&src, &info, &s, &req, None).expect("gpu");
             assert_eq!(warm.image, fresh.image, "{name}, step {k}");
-            assert!(lightcraft_gpu::strokes_painted(&cache) > 0, "{name}: painted on the CPU");
+            assert!(lightcraft_gpu::strokes_painted(&cache) > before, "{name}, step {k}: painted on the CPU");
             if let Some(last) = strokes_of(&mut s).last_mut() {
                 let end = Point::new(0.5, 0.95);
                 last.points.push(end);

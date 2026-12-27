@@ -2256,36 +2256,57 @@ const MAX_BRUSH_DABS: usize = 64 * MAX_DABS;
 const MAX_BRUSH_WORK: f64 = (1u64 << 35) as f64;
 
 /// The pixel tests stroke `d` costs the mask kernel: its dabs × the pixels of the frame inside its
-/// bounding box, and the box test of every pixel.
+/// bounding box, and the box test of every pixel in each dispatch it takes part in (a split stroke
+/// repeats it in every part).
 fn stroke_work(d: &BrushDabs, w: usize, h: usize) -> f64 {
     let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
     for q in &d.dabs {
         (x0, y0, x1, y1) = (x0.min(q.x - d.r), y0.min(q.y - d.r), x1.max(q.x + d.r), y1.max(q.y + d.r));
     }
     let side = |lo: f64, hi: f64, n: usize| (hi.min(n as f64) - lo.max(0.0)).max(0.0);
-    d.dabs.len() as f64 * side(x0, x1, w) * side(y0, y1, h) + (w * h) as f64
+    let parts = d.dabs.len().div_ceil(MAX_DABS).max(1);
+    d.dabs.len() as f64 * side(x0, x1, w) * side(y0, y1, h) + parts as f64 * (w * h) as f64
+}
+
+/// Device bytes of the kept planes: a buffer two of them share counts once, and by its own size
+/// (a pooled buffer may be up to 25 % larger than asked for).
+fn painted_bytes(painted: &[Painted]) -> u64 {
+    let first = |(i, p): &(usize, &Painted)| !painted[..*i].iter().any(|o| Arc::ptr_eq(&o.plane, &p.plane));
+    painted.iter().enumerate().filter(first).map(|(_, p)| p.plane.raw().size()).sum()
+}
+
+/// What the mask kernel paints a brush from, the same for all its strokes.
+struct BrushInputs<'a> {
+    lin: &'a Buf,
+    log_l: &'a Buf,
+    frame: &'a lightcraft_pipeline::geometry::Frame,
+    size: (usize, usize),
+    /// The kernel's words before the stroke count.
+    head: &'a [u32],
+}
+
+/// The brush component being painted.
+struct BrushComponent<'a> {
+    strokes: &'a [lightcraft_develop::BrushStroke],
+    on_photo: bool,
+    /// Its mask id and component index (see [`Painted::by`]).
+    by: (u32, usize),
 }
 
 /// The coverage of a brush without Auto Mask, before its invert. It goes on from the longest start
 /// of its strokes that `kept` holds, in dispatches of at most [`MAX_DABS`] dabs, and (with `keep`)
 /// keeps, in place of what component `by` kept before, all the strokes and all but the last, which
-/// is where painting goes on from. `None`: too
-/// much for the device, so the CPU rasterizes it. Which of the two depends on the strokes and the
-/// size alone, never on what is kept. `head` is the kernel's words before the stroke count.
-#[allow(clippy::too_many_arguments)]
+/// is where painting goes on from. `None`: too much for the device, so the CPU rasterizes it.
+/// Which of the two depends on the strokes and the size alone, never on what is kept.
 fn paint_brush(
     cx: &mut Cx<'_>,
-    lin: &Buf,
-    log_l: &Buf,
-    frame: &lightcraft_pipeline::geometry::Frame,
-    (w, h): (usize, usize),
-    head: &[u32],
-    strokes: &[lightcraft_develop::BrushStroke],
-    on_photo: bool,
-    by: (u32, usize),
+    inputs: BrushInputs<'_>,
+    component: BrushComponent<'_>,
     mut kept: Option<&mut MaskStages>,
     keep: bool,
 ) -> Option<Arc<Buf>> {
+    let BrushInputs { lin, log_l, frame, size: (w, h), head } = inputs;
+    let BrushComponent { strokes, on_photo, by } = component;
     let n = strokes.len();
     let keys = kept.as_ref().map(|_| cpu_masks::brush_keys(strokes, on_photo)).unwrap_or_default();
     let is_start = |p: &Painted| keys.get(p.strokes) == Some(&p.key);
@@ -2380,7 +2401,7 @@ fn paint_brush(
                 _ => snapshot.map(|plane| Painted { key: keys[n - 1], by, strokes: n - 1, dabs, work, plane }),
             };
             c.painted.extend(last_but_one);
-            while c.painted.iter().map(|p| p.plane.len * 4).sum::<usize>() > PAINTED_BYTES {
+            while painted_bytes(&c.painted) > PAINTED_BYTES as u64 {
                 c.painted.remove(0);
             }
         }
@@ -2484,8 +2505,10 @@ fn masks(
     // edited), so browsing photos costs no device memory
     let keep = !old.is_empty();
     if let Some(c) = &mut kept {
-        // (a mask this render doesn't evaluate keeps nothing)
-        c.painted.retain(|p| list.iter().any(|m| m.id == p.by.0));
+        // planes stay only for a component of a mask this render evaluates that is still a brush
+        // with strokes and no Auto Mask
+        let paints = |shape: &MaskShape| matches!(shape, MaskShape::Brush { strokes } if !strokes.is_empty() && !strokes.iter().any(|s| s.auto_mask));
+        c.painted.retain(|p| list.iter().any(|m| m.id == p.by.0 && m.components.get(p.by.1).is_some_and(|comp| paints(&comp.shape))));
     }
     if list.is_empty() {
         return (None, Vec::new());
@@ -2564,7 +2587,9 @@ fn masks(
                 MaskShape::Brush { strokes } if !strokes.iter().any(|s| s.auto_mask) => {
                     p[2] = 4;
                     p[3] = 0;
-                    own = paint_brush(cx, lin, &prep.log_l, frame, (w, h), &p, strokes, m.on_photo, (m.id, ci), kept.as_deref_mut(), keep);
+                    let inputs = BrushInputs { lin, log_l: &prep.log_l, frame, size: (w, h), head: &p };
+                    let component = BrushComponent { strokes, on_photo: m.on_photo, by: (m.id, ci) };
+                    own = paint_brush(cx, inputs, component, kept.as_deref_mut(), keep);
                     if comp.invert {
                         // on a copy: what is kept is not inverted
                         own = own.map(|plane| {
