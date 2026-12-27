@@ -225,6 +225,13 @@ pub fn register(ui: &egui::Ui, id: impl Into<String>, rect: Rect) {
     register_with_tooltip(ui, id, rect, None);
 }
 
+/// Record automation ids at rects with no widget behind them: the rows a long list leaves unbuilt, named where they
+/// would be so that the list can be scrolled to them. A click aimed there finds no widget to own it, as one aimed at a
+/// clipped widget doesn't; there is no hover probe, and one lock for all of them.
+pub(crate) fn register_rects(ctx: &egui::Context, rects: impl IntoIterator<Item = (String, Rect)>) {
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Registry>(egui::Id::unique("lc-registry")).rects.extend(rects));
+}
+
 /// Adds guidance to the existing hover-only automation probe; never creates a second hit owner.
 pub(crate) fn register_with_tooltip(ui: &egui::Ui, id: impl Into<String>, rect: Rect, hint: Option<&str>) {
     let ctx = ui.ctx();

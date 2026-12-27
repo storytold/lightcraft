@@ -633,22 +633,22 @@ impl Pinned {
 struct SideRows {
     rows: Vec<SideRow>,
     index: HashMap<String, usize>,
-    /// The keys of every row the caller passed, when a long list builds only the rows in view.
-    all_keys: Option<std::collections::HashSet<String>>,
+    /// The list's last focused row (its lead) when a long list left it out of the rows built in view.
+    unbuilt_lead: Option<String>,
     stamp: u64,
 }
 
 impl SideRows {
-    fn new(rows: Vec<SideRow>, all_keys: Option<std::collections::HashSet<String>>) -> Self {
+    fn new(rows: Vec<SideRow>, unbuilt_lead: Option<String>) -> Self {
         let index = rows.iter().enumerate().map(|(at, row)| (row.key.clone(), at)).collect();
         let mut hasher = std::hash::DefaultHasher::new();
         rows.hash(&mut hasher);
-        SideRows { rows, index, all_keys, stamp: hasher.finish() }
+        SideRows { rows, index, unbuilt_lead, stamp: hasher.finish() }
     }
 
-    /// Whether the list has a row `key`, built in this frame or left out of the window.
+    /// Whether the list has a row `key`, built in this frame or (the lead) left out of the window.
     fn has_row(&self, key: &str) -> bool {
-        self.all_keys.as_ref().map_or_else(|| self.index.contains_key(key), |all| all.contains(key))
+        self.index.contains_key(key) || self.unbuilt_lead.as_deref() == Some(key)
     }
 }
 
@@ -890,9 +890,11 @@ fn built_rows(ui: &egui::Ui, rows: &[SideRow], salt: &str, want: Option<&String>
     };
     let shown: Vec<SideRow> = rows[built.clone()].to_vec();
     let (left, width) = (ui.cursor().left(), ui.available_width());
-    for (at, row) in rows.iter().enumerate().filter(|(at, row)| !built.contains(at) && row.register) {
-        register(ui, format!("source:{}", row.id), Rect::from_min_size(pos2(left, top + at as f32 * height), vec2(width, height)));
-    }
+    let unbuilt = rows.iter().enumerate().filter(|(at, row)| !built.contains(at) && row.register);
+    crate::widgets::register_rects(
+        ui.ctx(),
+        unbuilt.map(|(at, row)| (format!("source:{}", row.id), Rect::from_min_size(pos2(left, top + at as f32 * height), vec2(width, height)))),
+    );
     (shown, above, below)
 }
 
@@ -953,7 +955,9 @@ fn side_list_rows(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Cow<'_, [SideRow]
     let SideSpec { salt, build_all, tree, .. } = spec;
     let want = scroll_target(ui);
     let windowed = !build_all && rows.len() > WINDOW_FROM;
-    let all_keys = windowed.then(|| rows.iter().map(|row| row.key.clone()).collect());
+    // (the lead is the one row of the list asked about by key: no set of every key is built for a long list)
+    let lead = windowed.then(|| ui.data(|d| d.get_temp::<String>(egui::Id::unique(("left-list-lead", salt))))).flatten();
+    let unbuilt_lead = lead.filter(|lead| rows.iter().any(|row| row.key == *lead));
     let (mut rows, above, below) = if windowed { built_rows(ui, &rows, salt, want.as_ref()) } else { (rows.into_owned(), 0.0, 0.0) };
     // Distinguish the selected source without a new paint or hit owner. Change its text
     // role before constructing SideRows so both the count pin and the real row agree.
@@ -965,7 +969,7 @@ fn side_list_rows(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Cow<'_, [SideRow]
     if tree && let Some(deepest) = rows.iter().map(SideRow::steps).max() {
         note_steps(ui, deepest);
     }
-    let source = SideRows::new(rows, all_keys);
+    let source = SideRows::new(rows, unbuilt_lead);
     // Keep virtual rows outside the framework container. Including their spacers in its
     // measured height can pass the size guard even though the visible rows themselves fit.
     if above > 0.0 {

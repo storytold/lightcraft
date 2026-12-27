@@ -2650,11 +2650,21 @@ mod tests {
             (rss() - rss_before) * 1024.0 / last.max(1) as f64
         );
         for (name, scroll) in [("top", 0.0), ("middle", last as f32 * 14.5)] {
-            let mut spent: Vec<f64> = (0..400).map(|_| frame(scroll, &mut time).0.as_secs_f64() * 1e3).collect();
+            let mut builds = 0;
+            let mut built = None;
+            let mut spent: Vec<f64> = (0..400)
+                .map(|_| {
+                    let spent = frame(scroll, &mut time).0.as_secs_f64() * 1e3;
+                    let now = ctx.data(|d| d.get_temp::<super::LocalTree>(super::local_tree_id())).map(|tree| Arc::as_ptr(&tree.rows));
+                    builds += usize::from(built.is_some() && built != now);
+                    built = now;
+                    spent
+                })
+                .collect();
             spent.sort_by(f64::total_cmp);
             let mean = spent.iter().sum::<f64>() / spent.len() as f64;
             println!(
-                "folders {total}, {name}: 400 frames (6.4 s of refreshes), mean {mean:.2} ms, median {:.2} ms, 99th {:.2} ms, worst {:.2} ms",
+                "folders {total}, {name}: 400 frames (6.4 s of refreshes), rows built again {builds} times, mean {mean:.2} ms, median {:.2} ms, 99th {:.2} ms, worst {:.2} ms",
                 spent[200], spent[396], spent[399]
             );
         }
