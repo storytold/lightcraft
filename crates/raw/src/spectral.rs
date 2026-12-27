@@ -256,7 +256,7 @@ mod tests {
 
     #[test]
     fn every_row_is_a_usable_dng_profile() {
-        assert_eq!(cameras().count(), 53);
+        assert_eq!(cameras().count(), 54);
         for c in cameras() {
             assert_eq!(find(Some(c.make), c.model), Some(c), "{} {}", c.make, c.model);
             for m in c.color_matrix.iter().chain(&c.forward_matrix) {

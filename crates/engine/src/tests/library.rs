@@ -16,6 +16,81 @@ fn open(dir: &std::path::Path, seed: bool) -> Session {
     s
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn completed_smart_preview_readings_survive_close_and_library_replacement_without_a_frame() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    use std::sync::{Arc, Mutex};
+
+    for finish in ["replace", "switch", "close", "headless"] {
+        let root = crate::tests::TestDir::new("smart-white-handoff");
+        let dir = root.join("library");
+        let mut s = open(&dir, false);
+        let id = PhotoId(1);
+        let path = root.join("original.arw").to_string_lossy().into_owned();
+        std::fs::write(&path, b"original").unwrap();
+        let mut photo = Photo::new(id, Source::File { path: path.clone() }, "original.arw", "ARW", 32, 24, "");
+        photo.kind = MediaKind::Raw;
+        photo.content_hash = crate::cmd::missing::file_hash(&path);
+        photo.source_relative_wb = Some(false);
+        photo.as_shot_wb = Some((6500.0, 0.0));
+        s.commit("Add", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        // Release the decoder only after execute has done its final drain.
+        let gate = Arc::new(Mutex::new(()));
+        let worker = gate.clone();
+        s.media.file_loader = Some(Arc::new(move |_, _, _| {
+            let _guard = worker.lock().unwrap();
+            let info = lightcraft_pipeline::SourceInfo { raw: true, as_shot_temp: 5100.0, as_shot_tint: 3.0, ..Default::default() };
+            Ok((lightcraft_raster::Rgb32f::new(32, 24), info))
+        }));
+        let hold = gate.lock().unwrap();
+        s.execute("library.smartPreviews", &json!({"id": id.0, "background": true})).unwrap();
+        drop(hold);
+        let started = std::time::Instant::now();
+        while s.preview_build.as_ref().unwrap().running() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(15));
+            std::thread::yield_now();
+        }
+        assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, Some((6500.0, 0.0)));
+        s.commit("Rate", Op::SetRating { id, rating: 3 }).unwrap();
+        let pending = s.pending_log.len();
+        assert!(pending > 0);
+        let other = root.join("other");
+        let finish_session = |s: &mut Session| match finish {
+            "replace" => s.open_library(&other, false).map(|_| ()),
+            "switch" => s.switch_library(&other).map(|_| ()),
+            "close" => s.close_library(),
+            _ => s.finish_headless_previews(),
+        };
+        let whites = s.smart_whites.clone();
+        let epoch = s.media.smart_folder_epoch.clone();
+        let before = epoch.load(std::sync::atomic::Ordering::SeqCst);
+        let busy = whites.try_publication().unwrap();
+        let error = finish_session(&mut s).unwrap_err().to_string();
+        assert!(error.contains("Try again"), "{error}");
+        assert_eq!(epoch.load(std::sync::atomic::Ordering::SeqCst), before, "a refused finish retires nothing");
+        if matches!(finish, "close" | "headless") {
+            // these save before they wait for the folder: a stalled write costs no save
+            assert!(s.pending_log.is_empty(), "{finish}: saved despite the busy folder");
+            assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, Some((5100.0, 3.0)));
+        } else {
+            assert_eq!(s.pending_log.len(), pending);
+            assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, Some((6500.0, 0.0)));
+        }
+        assert!(!other.exists());
+
+        drop(busy);
+        finish_session(&mut s).unwrap();
+        assert_ne!(epoch.load(std::sync::atomic::Ordering::SeqCst), before, "late writers are refused");
+        drop(s);
+        std::fs::remove_file(path).unwrap();
+        let reopened = open(&dir, false);
+        let photo = reopened.catalog.photo(id).unwrap();
+        assert_eq!(photo.as_shot_wb, Some((5100.0, 3.0)));
+        assert_eq!(photo.rating, 3);
+    }
+}
+
 #[test]
 fn edits_survive_restart_without_close() {
     let dir = temp_dir("crash");
@@ -59,7 +134,8 @@ fn edits_survive_restart_without_close() {
 fn threshold_compaction_runs_in_the_background() {
     let dir = temp_dir("bg-compact");
     let mut s = open(&dir, true);
-    s.library.as_mut().unwrap().journal_mut().policy = lightcraft_catalog::SnapshotPolicy { max_records: 8, max_bytes: u64::MAX };
+    s.library.as_mut().unwrap().journal_mut().policy =
+        lightcraft_catalog::SnapshotPolicy { max_records: 8, max_bytes: u64::MAX, snapshot_share: 0, ..Default::default() };
     let ids: Vec<_> = s.catalog.photos().map(|p| p.id).collect();
     let mut background = 0;
     for k in 0..60usize {
@@ -914,6 +990,26 @@ fn the_hold_of_the_view_is_kept_with_the_library_and_holds_nothing_over_from_ano
     s.execute("library.filter", &json!({"rating": 0, "flag": "none"})).unwrap();
     assert!(!s.visible_cloned().contains(&id));
     s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_selection_restored_from_view_json_names_each_photo_once() {
+    // `view.json` is a plain file a user, a sync tool or another version can leave with a photo listed twice;
+    // the selection never repeats one (a count, a batch or a toast would count it twice)
+    let dir = temp_dir("view-dup-selection");
+    let mut s = open(&dir, true);
+    let ids = s.visible_cloned();
+    s.execute("library.select", &json!({"ids": [ids[1].0, ids[2].0], "active": ids[1].0})).unwrap();
+    s.close_library().unwrap();
+    drop(s);
+    let path = dir.join("view.json");
+    let mut view: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    view["selection"]["ids"] = json!([ids[1].0, ids[1].0, ids[2].0, ids[1].0]);
+    std::fs::write(&path, serde_json::to_vec(&view).unwrap()).unwrap();
+    let s = open(&dir, false);
+    assert_eq!(s.selection.ids, [ids[1], ids[2]], "first mention kept, in order");
+    assert_eq!(s.selection.active, Some(ids[1]));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use super::mask_effect_files as mef;
 use super::{CommandSpec, always, bad, cmd, str_param};
-use crate::preset_import::{group_from_dir, read_presets};
+use crate::preset_import::{group_from_dir, read_presets_and_profiles, read_with_effects};
 use crate::presets::{LCPRESET_EXT, expand_preset_paths, to_lcpreset};
 use crate::{Result, Session};
 
@@ -23,13 +23,17 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     // .lceffect, also inside zips — become mask effects
     let mut effects = Vec::new();
     let mut effect_failed = Vec::new();
-    // every file's presets, added in one go below (adding one at a time indexed the library each time)
-    let mut pending: Vec<(lightcraft_develop::Preset, Value)> = Vec::new();
+    // every file's presets (with the file), resolved and added in one go below (adding one at a
+    // time indexed the library each time)
+    let mut found: Vec<(crate::preset_import::Imported, String)> = Vec::new();
+    // profiles written as XMP among them (issue #1001): they go to the imported profiles
+    let mut profiles = Vec::new();
     for top in &paths {
         let from_dir = std::path::Path::new(top).is_dir();
         for f in expand_preset_paths(std::slice::from_ref(top)) {
             // presets in a folder go to a group named after it (unless the file names its own)
-            // the path from the imported folder (inclusive) to the file's folder
+            // the path from the imported folder (inclusive) to the file's folder (as `preset_import::folder_group`
+            // works it out for `profile.import`, so a profile file without a group lands in the same one either way)
             let base = std::path::Path::new(top).parent().unwrap_or(std::path::Path::new(""));
             let rel = std::path::Path::new(&f).parent().and_then(|d| d.strip_prefix(base).ok()).map(|d| d.to_string_lossy().to_string());
             let rel = rel.filter(|_| from_dir);
@@ -41,45 +45,56 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             };
             let lower = f.to_ascii_lowercase();
-            let maybe_local = [".lrtemplate", ".xmp", ".zip", ".lceffect"].iter().any(|x| lower.ends_with(x));
-            let before = effects.len() + effect_failed.len();
-            let local = maybe_local && mef::found_in(&f, &bytes, rel.as_deref().and_then(mef::group_for_dir), &mut effects, &mut effect_failed);
-            // a zip may hold develop presets as well
-            if local && !lower.ends_with(".zip") {
-                continue;
-            }
-            let dir_group = rel.and_then(|d| group_from_dir(&d));
-            let parsed = read_presets(&f, &bytes, dir_group);
-            if local && parsed.is_err() && effects.len() + effect_failed.len() > before {
-                continue;
-            }
-            match parsed {
-                Ok(list) => {
-                    for mut it in list {
-                        if let Some(g) = &group {
-                            it.preset.group = g.clone();
-                        }
-                        // the profile it names (issue #1001): one the user imported, or ours for a basic one
-                        let mut profile = Value::Null;
-                        if let Some((r, _)) = crate::profile_refs::apply(&mut it.preset.settings, &s.lut_profiles) {
-                            let look = it.preset.settings["profile"]["look"].clone();
-                            it.unmapped.retain(|u| u != "Look");
-                            it.unmapped.extend(crate::profile_refs::report(&look, &r));
-                            profile = json!({"name": look["name"], "id": it.preset.settings["profile"].get("id")});
-                        }
-                        let mut row =
-                            json!({"name": it.preset.name, "group": it.preset.group, "file": f, "unmapped": it.unmapped, "profile": profile});
-                        if dry {
-                            // a dry run keeps nothing: the row is final, the parsed preset is dropped
-                            row["id"] = json!(it.preset.id);
-                            imported.push(row);
-                        } else {
-                            pending.push((it.preset, row));
-                        }
-                    }
+            let effect_group = || rel.as_deref().and_then(mef::group_for_dir);
+            let dir_group = rel.as_deref().and_then(group_from_dir);
+            // (the profiles of a file are kept even when its presets fail: a zip with a profile
+            // and a damaged preset gives the profile and reports the preset)
+            let read = if lower.ends_with(".zip") {
+                // a zip may hold develop presets and profiles as well as mask effects: each entry goes to one reader
+                let take_effect = mef::zip_effects(&f, effect_group(), &mut effects, &mut effect_failed);
+                read_with_effects(&f, &bytes, dir_group, take_effect)
+            } else {
+                if [".lrtemplate", ".xmp", ".lceffect"].iter().any(|x| lower.ends_with(x))
+                    && mef::found_in(&f, &bytes, effect_group(), &mut effects, &mut effect_failed)
+                {
+                    continue;
                 }
+                read_presets_and_profiles(&f, &bytes, dir_group)
+            };
+            profiles.extend(read.profiles);
+            // a zip's entries that couldn't be read, next to those that could
+            failed.extend(read.entry_errors.into_iter().map(|(entry, e)| json!([format!("{f}/{entry}"), e])));
+            let parsed = read.presets;
+            match parsed {
+                Ok(list) => found.extend(list.into_iter().map(|it| (it, f.clone()))),
                 Err(e) => failed.push(json!([f, e])),
             }
+        }
+    }
+    // the profiles first, so the presets of the same pack resolve to them whatever the order
+    let added = crate::look_profiles::add(s, profiles, dry)?;
+    failed.extend(added.failed.iter().cloned());
+    let luts = added.over(&s.lut_profiles);
+    let mut pending: Vec<(lightcraft_develop::Preset, Value)> = Vec::new();
+    for (mut it, f) in found {
+        if let Some(g) = &group {
+            it.preset.group = g.clone();
+        }
+        // the profile it names (issue #1001): one the user imported, or ours for a basic one
+        let mut profile = Value::Null;
+        if let Some((r, _)) = crate::profile_refs::apply(&mut it.preset.settings, &luts) {
+            let look = it.preset.settings["profile"]["look"].clone();
+            it.unmapped.retain(|u| u != "Look");
+            it.unmapped.extend(crate::profile_refs::report(&look, &r, &luts));
+            profile = json!({"name": look["name"], "id": it.preset.settings["profile"].get("id")});
+        }
+        let mut row = json!({"name": it.preset.name, "group": it.preset.group, "file": f, "unmapped": it.unmapped, "profile": profile});
+        if dry {
+            // a dry run keeps nothing: the row is final, the parsed preset is dropped
+            row["id"] = json!(it.preset.id);
+            imported.push(row);
+        } else {
+            pending.push((it.preset, row));
         }
     }
     // split, not cloned: a large import holds one copy of the parsed presets
@@ -96,7 +111,15 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     }
     failed.extend(effect_failed.into_iter().map(|(f, e)| json!([f, e])));
     let (effects, dividers) = mef::add_found(s, effects, group.as_deref(), dry)?;
-    Ok(json!({"imported": imported, "skipped": skipped, "failed": failed, "effects": effects, "effectDividers": dividers}))
+    Ok(json!({
+        "imported": imported,
+        "skipped": skipped,
+        "failed": failed,
+        "effects": effects,
+        "effectDividers": dividers,
+        "lookProfiles": added.rows,
+        "lookProfilesSkipped": added.skipped,
+    }))
 }
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
@@ -133,7 +156,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Presets",
             [],
             None,
-            "{paths: [file or folder], group?, dryRun?} — .lcpreset, XMP presets, .lrtemplate, photos carrying edits (DNG/JPEG/TIFF \"DNG presets\"), Luminar looks (.lmp, .mplumpack collections) and .zip bundles of these; folders give their name as group; crs: fields mapped per docs/xmp-interop.md; local adjustment presets (Lightroom .lrtemplate, Camera Raw local .xmp, .lceffect) become mask effects (`mask.effects`; divider presets become their groups); a profile the preset names applies when it was imported with profile.import (before or after) → {imported: [{id,name,group,file,unmapped,profile: {name, id}|null}], skipped, failed, effects: [{name,group,file,unmapped}], effectDividers: [{name,group,file}]}",
+            "{paths: [file or folder], group?, dryRun?} — .lcpreset, XMP presets, .lrtemplate, photos carrying edits (DNG/JPEG/TIFF \"DNG presets\"), Luminar looks (.lmp, .mplumpack collections) and .zip bundles of these; folders give their name as group; crs: fields mapped per docs/xmp-interop.md; local adjustment presets (Lightroom .lrtemplate, Camera Raw local .xmp, .lceffect) become mask effects (`mask.effects`; divider presets become their groups); profiles written as XMP (crs:PresetType=\"Look\", also inside zips and folders) become imported profiles, never presets (as with profile.import); a profile the preset names applies when it was imported (before or after) → {imported: [{id,name,group,file,unmapped,profile: {name, id}|null}], skipped, failed, effects: [{name,group,file,unmapped}], effectDividers: [{name,group,file}], lookProfiles: [{id,name,group,existing?,colorTable?,note?}], lookProfilesSkipped: [[file, \"replaced by <file>\" | \"not imported: …\" (no UUID, and two profiles with different UUIDs have its name and group; or its profile's versions replace different profiles of the library, none with its UUID)]]}",
             always,
             import
         ),

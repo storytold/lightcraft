@@ -510,6 +510,10 @@ pub fn key(p: &Photo, model: &str) -> u64 {
     // corrects, and its gains are mapped back through that frame; a refreshed profile changes neither the file nor
     // the model (review of #4545)
     h.str(VERSION).str(model).str(&crate::media::content_key(p)).u64(crate::media::lens_key(p));
+    // The model measures gains on the developed pixels, which depend on the camera look.
+    if crate::media::uses_infrared(p, &p.develop) {
+        h.str("infrared");
+    }
     h.finish().0 as u64 | 1
 }
 
@@ -939,18 +943,18 @@ impl Session {
         task.detail(name);
         let (tx, rx) = channel();
         let (d, t, c, key, photo, epoch) = (done.clone(), total.clone(), cancel.clone(), r.key, r.photo, r.publish.at);
-        std::thread::Builder::new()
-            .name("ai-defringe".into())
-            .spawn(move || {
-                let progress = |a: usize, b: usize| {
-                    d.store(a, Ordering::Relaxed);
-                    t.store(b, Ordering::Relaxed);
-                };
-                let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.make(&progress, &c)))
-                    .unwrap_or_else(|_| Err("AI Defringe stopped unexpectedly".into()));
-                let _ = tx.send(made);
-            })
-            .ok();
+        let spawned = std::thread::Builder::new().name("ai-defringe".into()).spawn(move || {
+            let progress = |a: usize, b: usize| {
+                d.store(a, Ordering::Relaxed);
+                t.store(b, Ordering::Relaxed);
+            };
+            let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.make(&progress, &c)))
+                .unwrap_or_else(|_| Err("AI Defringe stopped unexpectedly".into()));
+            let _ = tx.send(made);
+        });
+        if let Err(e) = spawned {
+            log::warn!("could not start the AI Defringe thread: {e}");
+        }
         self.aidefringe.job = Some(Job { photo, key, rx, done, total, cancel, unwanted: AtomicBool::new(false), epoch, _task: task });
     }
 

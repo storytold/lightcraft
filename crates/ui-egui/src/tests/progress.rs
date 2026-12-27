@@ -81,10 +81,10 @@ fn an_unknown_total_is_an_indeterminate_bar_not_an_empty_one() {
 #[test]
 fn a_bar_is_progress_with_a_value_and_reachable_by_its_id() {
     let (nodes, ids, _) = frames(Vec::new(), |ui| {
-        Progress::new(Some(0.42)).label("Making the denoised picture… 42%").widget("denoise:progress").show(ui);
+        Progress::new(Some(0.42)).label("Denoising… 42%").widget("denoise:progress").show(ui);
     });
     let bar = nodes.iter().find(|n| n.role == "ProgressIndicator").unwrap_or_else(|| panic!("no progress node: {nodes:?}"));
-    assert_eq!(bar.label, "Making the denoised picture… 42%");
+    assert_eq!(bar.label, "Denoising… 42%");
     assert_eq!(bar.value, Some(42.0));
     assert!(ids.iter().any(|(id, r)| id == "denoise:progress" && r.width() > 0.0), "{ids:?}");
 }
@@ -195,6 +195,8 @@ fn the_thumbnail_placeholder_stands_apart_in_every_theme() {
         }
         let mark = contrast(t.text, t.skeleton);
         assert!(mark >= 3.0, "{kind:?}: the failure mark on the placeholder is {mark:.2}:1");
+        let dots = contrast(t.icon, t.skeleton);
+        assert!(dots >= 3.0, "{kind:?}: the loading dots on the placeholder are {dots:.2}:1");
     }
 }
 

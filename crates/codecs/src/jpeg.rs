@@ -1,5 +1,5 @@
-//! JPEG: marker parsing (EXIF/XMP/ICC/Adobe/MPF), full decode via `zune-jpeg`, DCT-scaled and
-//! CMYK/YCCK decode via `jpeg-decoder`, embedded-preview thumbnails.
+//! JPEG: marker parsing (EXIF/XMP/ICC/Adobe/MPF), full decode via `craft_image_codecs`,
+//! reduced DCT decode via `craft_jpeg`, embedded-preview thumbnails.
 
 use crate::convert::{Buf, Meta, Model, Raw, check_size, finish};
 use crate::{DecodeOptions, Decoded, Error, Format, Result, Thumbnail, ThumbnailSource, exif};
@@ -91,7 +91,7 @@ pub(crate) fn decode_with_fallback(bytes: &[u8], opts: &DecodeOptions, fallback:
     if non_extended_app1_count(bytes) > MAX_APP1 {
         return Err(Error::Malformed(F, "too many APP1 markers".into()));
     }
-    let raw = decode_via_craft_codecs(bytes, opts)?;
+    let raw = decode_for_fit(bytes, &m, opts)?;
     // A raw container may carry the colour declaration of an otherwise untagged preview.
     // Apply it before linearization/resizing; existing JPEG metadata always wins.
     let hint = fallback
@@ -99,6 +99,55 @@ pub(crate) fn decode_with_fallback(bytes: &[u8], opts: &DecodeOptions, fallback:
         .map(|space| crate::SourceSpace::named(space, crate::SpaceOrigin::Container));
     let meta = Meta { icc: m.icc, icc_invalid: m.icc_invalid, exif: m.exif, xmp: m.xmp, hint, ..Default::default() };
     finish(F, raw, meta, (m.width, m.height), opts)
+}
+
+/// Use the largest DCT reduction that still covers both sides of the
+/// requested box. Divide first so even an unbounded box cannot overflow.
+/// Keep the fast 8-bit decoder. Switching it to the coefficient-buffered
+/// decoder for small previews costs time and memory. The 12-bit path already
+/// buffers those coefficients, so it only has the reduced output to gain.
+fn decode_for_fit(bytes: &[u8], m: &Markers, budget: &DecodeOptions) -> Result<Raw> {
+    let Some((mw, mh)) = budget.max_size else { return decode_via_craft_codecs(bytes, budget) };
+    if mw == 0 || mh == 0 || !matches!(m.sof, 0xC1 | 0xC2) || m.precision != 12 || !matches!(m.components, 1 | 3) {
+        return decode_via_craft_codecs(bytes, budget);
+    }
+    let ratio = (m.width / mw).min(m.height / mh);
+    if ratio < 2 {
+        return decode_via_craft_codecs(bytes, budget);
+    }
+    let shrink = (ratio.ilog2() as u8).min(craft_jpeg::MAX_SHRINK);
+    if m.first_scan_components == 0 || !reaches_eoi(bytes) {
+        return Err(Error::Malformed(F, "truncated: the image data doesn't end with an end-of-image marker".into()));
+    }
+    let mut limits = craft_jpeg::Limits::default();
+    limits.max_pixels = limits.max_pixels.min(budget.max_pixels);
+    limits.max_alloc = limits.max_alloc.min(budget.max_pixels.saturating_mul(8));
+    let decoded = match craft_jpeg::decode_reduced(bytes, &limits, m.adobe_transform, shrink) {
+        Ok(d) => d,
+        Err(craft_jpeg::Error::LimitExceeded(_)) => return Err(Error::TooLarge(0, 0)),
+        Err(craft_jpeg::Error::Unsupported(_)) => return decode_via_craft_codecs(bytes, budget),
+        Err(e) => return Err(Error::Malformed(F, e.to_string())),
+    };
+    if decoded.damaged {
+        return Err(Error::Malformed(F, "damaged JPEG scan".into()));
+    }
+    let scale = 1u32 << shrink;
+    if (decoded.width, decoded.height, decoded.components) != (m.width.div_ceil(scale), m.height.div_ceil(scale), m.components) {
+        return Err(Error::Malformed(F, "inconsistent JPEG frame".into()));
+    }
+    let craft_jpeg::Samples::U16(samples) = decoded.samples else {
+        return Err(Error::Malformed(F, "expected 16-bit samples".into()));
+    };
+    let model = if decoded.components == 1 { Model::Gray } else { Model::Rgb };
+    Ok(Raw {
+        width: decoded.width as usize,
+        height: decoded.height as usize,
+        model,
+        alpha: false,
+        premultiplied: false,
+        buf: Buf::U16(samples),
+        bit_depth: 16,
+    })
 }
 
 fn decode_via_craft_codecs(bytes: &[u8], budget: &DecodeOptions) -> Result<Raw> {
@@ -549,8 +598,8 @@ mod tests {
     }
 }
 
-/// [`crate::decode_jpeg_srgb8_fit`]: a plain 8-bit sRGB JPEG decoded (DCT-scaled when that still
-/// covers the box) and area-averaged in linear light straight into 8-bit sRGB, without the
+/// [`crate::decode_jpeg_srgb8_fit`]: a plain 8-bit sRGB JPEG decoded in full
+/// and area-averaged in linear light straight into 8-bit sRGB, without the
 /// float image the general path builds (for a 45 MP camera preview fitted to 2560 px that float
 /// image and its conversions were half the time). `Ok(None)` for anything else.
 pub(crate) fn srgb8_fit(bytes: &[u8], max_w: u32, max_h: u32) -> Result<Option<(lightcraft_raster::Rgba8, u16)>> {
@@ -685,6 +734,65 @@ mod srgb8_fit_tests {
             .collect();
         let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
         crate::encode_jpeg(&crate::EncodeImage::rgba8(&img), 95, crate::ChromaSubsampling::S420, &crate::EncodeMeta::default()).unwrap()
+    }
+
+    #[test]
+    fn small_rgb_previews_match_the_full_linear_light_resample() {
+        let bytes = jpeg(517, 317, |x, y| [(x * y) as u8, (x ^ y) as u8, (x * 7) as u8]);
+        for hint in [None, Some(crate::NamedSpace::AdobeRgb)] {
+            let full = decode_with_fallback(&bytes, &DecodeOptions::default(), hint).unwrap();
+            for (mw, mh) in [(103, 99), (240, 512), (512, 46), (1, 1)] {
+                let fitted = decode_with_fallback(&bytes, &DecodeOptions::fit(mw, mh), hint).unwrap();
+                let reference =
+                    lightcraft_raster::resample::fit(&full.image, mw as usize, mh as usize, lightcraft_raster::resample::Filter::Lanczos3);
+                assert_eq!(fitted.space.named, full.space.named);
+                assert_eq!((fitted.width, fitted.height), (reference.width as u32, reference.height as u32));
+                assert!(fitted.image.data == reference.data, "different linear pixels at {mw}×{mh}");
+            }
+        }
+    }
+
+    fn jpeg12(w: usize, h: usize) -> Vec<u8> {
+        // Reinterpret our own baseline coefficients around the 12-bit midpoint
+        // in an extended sequential frame.
+        let mut bytes = jpeg(w, h, |x, y| [x as u8, y as u8, 17]);
+        let marker = bytes.windows(2).position(|b| b == [0xff, 0xc0]).unwrap();
+        bytes[marker + 1] = 0xc1;
+        bytes[marker + 4] = 12;
+        bytes
+    }
+
+    #[test]
+    fn small_boxes_reduce_the_decoded_buffer_before_the_final_fit() {
+        let bytes = jpeg12(317, 204);
+        let m = parse_markers(&bytes).unwrap();
+        let decode = |mw, mh| decode_for_fit(&bytes, &m, &DecodeOptions::fit(mw, mh)).unwrap();
+        let full = decode(300, 120);
+        let half = decode(100, 77);
+        let quarter = decode(77, 50);
+        let eighth = decode(24, 16);
+        let pixels = |raw: &Raw| raw.width * raw.height;
+        assert!(pixels(&full) > pixels(&half) && pixels(&half) > pixels(&quarter) && pixels(&quarter) > pixels(&eighth));
+        assert!(quarter.width >= 77 && quarter.height >= 50);
+        // Rounding the reduced frame up before fitting it would lose a row.
+        let original = crate::decode(&bytes, DecodeOptions::default()).unwrap();
+        let reference = lightcraft_raster::resample::fit(&original.image, 77, 50, lightcraft_raster::resample::Filter::Lanczos3);
+        let reduced = crate::decode(&bytes, DecodeOptions::fit(77, 50)).unwrap();
+        assert!(srgb8_fit(&bytes, 77, 50).unwrap().is_none());
+        assert_eq!(reduced.bit_depth, original.bit_depth);
+        assert_eq!((reduced.source_width, reduced.source_height), (original.width, original.height));
+        assert_eq!((reduced.image.width, reduced.image.height), (reference.width, reference.height));
+        let error: f32 = reduced.image.data.iter().zip(&reference.data).flat_map(|(a, b)| (0..3).map(move |c| (a[c] - b[c]).abs())).sum();
+        assert!(error / ((reference.data.len() * 3) as f32) < 0.005);
+    }
+
+    #[test]
+    fn fitting_a_jpeg_keeps_the_source_budget_and_requires_a_complete_scan() {
+        let bytes = jpeg12(96, 64);
+        let opts = DecodeOptions { max_pixels: 96 * 64 - 1, ..DecodeOptions::fit(8, 8) };
+        assert!(matches!(crate::decode(&bytes, opts), Err(Error::TooLarge(_, _))));
+        let short = &bytes[..bytes.len() - 2];
+        assert!(crate::decode(short, DecodeOptions::fit(8, 8)).is_err());
     }
 
     /// The fast path shows what the general decode shows for a plain sRGB JPEG, at the same size.

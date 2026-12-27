@@ -89,6 +89,74 @@ fn lru_evicts_least_recent_by_cost() {
     assert!(l.is_empty());
 }
 
+#[cfg(unix)]
+#[test]
+fn disk_cache_misses_a_fifo_without_a_writer() {
+    check_fifo("fifo", disk::EXT, |cache, key| cache.get(key).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn disk_cache_dims_misses_a_fifo_without_a_writer() {
+    check_fifo("dims-fifo", disk::EXT, |cache, key| cache.dims(key).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn disk_cache_dims_misses_a_legacy_fifo_without_a_writer() {
+    check_fifo("old-fifo", "jpg", |cache, key| cache.dims(key).is_none());
+}
+
+#[cfg(unix)]
+fn check_fifo(tag: &str, ext: &str, misses: fn(&DiskCache, Hash128) -> bool) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = temp_dir(tag);
+    let cache = DiskCache::new(&dir, 40_000);
+    let key = hash_bytes(b"fifo");
+    let hex = key.to_string();
+    let shard = dir.join(&hex[..2]);
+    std::fs::create_dir_all(&shard).unwrap();
+    let fifo = shard.join(format!("{hex}.{ext}"));
+    assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(misses(&cache, key));
+    });
+    let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+    if result.is_err() {
+        // Release a blocked open on regression without waiting for a reader ourselves.
+        let _ = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(result.expect("waited for a FIFO writer"));
+}
+
+#[cfg(unix)]
+#[test]
+fn stale_hit_does_not_touch_a_replacement() {
+    let dir = temp_dir("stale-swap");
+    let cache = DiskCache::new(&dir, 40_000);
+    let key = hash_bytes(b"swap");
+    let hex = key.to_string();
+    let path = dir.join(&hex[..2]).join(format!("{hex}.{}", disk::EXT));
+    assert!(cache.put(key, &gradient(160, 100, 1)));
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 24 * 3600);
+    std::fs::File::open(&path).unwrap().set_modified(old).unwrap();
+    // Swap the name between the stale check and the timestamp update. Reopening it
+    // for writing could touch an unrelated file or wait forever on a FIFO.
+    let replacement = dir.join("other");
+    std::fs::File::create(&replacement).unwrap().set_modified(old).unwrap();
+    let before = modified(&replacement);
+    let target = path.clone();
+    cache.set_gate(Arc::new(move || {
+        std::fs::rename(&replacement, &target).unwrap();
+        true
+    }));
+    assert!(cache.get(key).is_some());
+    assert_eq!(modified(&path), before);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn disk_cache_roundtrip_and_prune() {
     let dir = temp_dir("disk");
@@ -310,6 +378,7 @@ fn pool_drop_waits_for_running_job() {
     assert!(!queued_ran.load(Ordering::SeqCst), "a job that had not started is discarded");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn pool_shutdown_reports_workers_and_drop_does_not_wait_again() {
     let (mut p, release) = pool_with_a_running_job();
@@ -326,11 +395,35 @@ fn pool_shutdown_reports_workers_and_drop_does_not_wait_again() {
     assert!(p.shutdown(std::time::Duration::from_secs(30)));
     assert_eq!(p.live_workers(), 0);
 
+    // a budget spent before the first look (a thread starved that long) still counts the wait, and
+    // leaves the job running: a drop that waited again would count another
     let (mut p, _release) = pool_with_a_running_job();
+    let before = pool_waits();
     assert!(!p.shutdown(std::time::Duration::ZERO));
-    let t0 = std::time::Instant::now();
+    assert!(pool_waits() > before, "shutdown came to wait for the running job");
+    assert_eq!(p.live_workers(), 1, "the job is still running");
+    let before = pool_waits();
     drop(p);
-    assert!(t0.elapsed() < std::time::Duration::from_secs(1), "dropped after a shutdown: no second wait");
+    assert_eq!(pool_waits(), before, "dropped after a shutdown: no second wait");
+
+    // a budget that lasts sleeps until the job ends: the job is released only once that sleep began
+    let (mut p, release) = pool_with_a_running_job();
+    let slept = std::rc::Rc::new(std::cell::Cell::new(false));
+    let s = slept.clone();
+    crate::pool::BEFORE_SLEEP.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            s.set(true);
+            drop(release);
+        }))
+    });
+    assert!(p.shutdown(std::time::Duration::from_secs(60)), "the job ended while shutdown waited");
+    assert!(slept.get(), "shutdown slept waiting for the job");
+}
+
+/// How many times the job pool has waited for a worker to end, on this thread.
+#[cfg(not(target_arch = "wasm32"))]
+fn pool_waits() -> usize {
+    crate::pool::WAITS.with(std::cell::Cell::get)
 }
 
 #[test]
@@ -343,6 +436,7 @@ fn pool_drop_is_bounded_when_a_job_never_ends() {
     assert!(waited >= std::time::Duration::from_secs(1) && waited < std::time::Duration::from_secs(30), "{waited:?}");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn pool_stops_after_a_job_panicked_and_when_dropped_by_its_own_job() {
     // a worker that unwound is not waited for
@@ -367,14 +461,14 @@ fn pool_stops_after_a_job_panicked_and_when_dropped_by_its_own_job() {
                 }
                 std::thread::yield_now();
             };
-            let t0 = std::time::Instant::now();
+            let before = pool_waits();
             drop(own);
-            let _ = dropped.send(t0.elapsed());
+            let _ = dropped.send(pool_waits() - before);
         }),
     );
     *slot.lock().unwrap() = Some(p);
-    let waited = has_dropped.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
-    assert!(waited < std::time::Duration::from_secs(1), "{waited:?}");
+    let waits = has_dropped.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    assert_eq!(waits, 0, "the worker never waited for itself");
 }
 
 #[test]
@@ -727,6 +821,20 @@ fn pool_wait_keeps_the_finished_job_for_try_recv() {
     assert!(p.wait(std::time::Duration::ZERO), "kept until taken");
     assert_eq!(p.try_recv().map(|d| d.result), Some(7));
     assert!(p.try_recv().is_none());
+}
+
+/// A worker calls the wake only once the job's result can be received.
+#[test]
+fn pool_wake_runs_after_the_result_can_be_received() {
+    let mut p: JobPool<u8, u8> = JobPool::new(1);
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let tx = std::sync::Mutex::new(tx);
+    p.set_wake(std::sync::Arc::new(move || {
+        let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(());
+    }));
+    p.submit(1, 0, 1, Box::new(|| 7));
+    assert!(rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok(), "the wake ran");
+    assert_eq!(p.try_recv().map(|d| d.result), Some(7), "the result was already there");
 }
 
 /// Wait up to `secs` for `f` to hold.

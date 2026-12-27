@@ -9,7 +9,11 @@ use std::collections::BTreeMap;
 /// LightCraft's XMP namespace URI (prefix `lc`).
 pub const LC_NS: &str = "http://ns.lightcraft.app/lc/1.0/";
 
-const LC_NAMESPACES: &[XmpNamespace<'static>] = &[XmpNamespace { prefix: "lc", uri: LC_NS }];
+/// Camera Raw's defaults namespace: what a camera writes into its own raws as Camera Raw slider values (Nikon Z
+/// bodies, from their Picture Control and noise reduction). Named so its properties read as `crd:…` whatever prefix
+/// the file binds it to.
+pub const CRD_NS: &str = "http://ns.adobe.com/camera-raw-defaults/1.0/";
+const LC_NAMESPACES: &[XmpNamespace<'static>] = &[XmpNamespace { prefix: "lc", uri: LC_NS }, XmpNamespace { prefix: "crd", uri: CRD_NS }];
 
 /// Result of [`parse_xmp`].
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -73,6 +77,9 @@ pub fn write_xmp(meta: &Metadata, lc_settings: Option<&str>) -> String {
     write_xmp_lc(meta, settings.as_ref().map_or(&[], |a| a.as_slice()))
 }
 
+/// [`write_xmp`] with more `lc:` properties. The film notes of `meta` are written too, unless `lc` names one itself.
 pub fn write_xmp_lc(meta: &Metadata, lc: &[(&str, &str)]) -> String {
-    write_xmp_with(&to_craft(meta), &XmpWrite { toolkit: "LightCraft", namespace: Some(XmpNamespace { prefix: "lc", uri: LC_NS }), properties: lc })
+    let film = meta.film.properties();
+    let all: Vec<(&str, &str)> = lc.iter().copied().chain(film.into_iter().filter(|(name, _)| !lc.iter().any(|(k, _)| k == name))).collect();
+    write_xmp_with(&to_craft(meta), &XmpWrite { toolkit: "LightCraft", namespace: Some(XmpNamespace { prefix: "lc", uri: LC_NS }), properties: &all })
 }
