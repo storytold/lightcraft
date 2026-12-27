@@ -114,14 +114,14 @@ fn cap_from_env() -> Option<usize> {
 /// The most photos the memory can hold in progress at once, a worker at a time: half the budget (the rest is the
 /// window's, the caches', the renders'), or an eighth of the machine's memory where that is more. The budget stops
 /// at 1.5 GiB on every machine, which is four photos; a machine with memory to spare would never use its cores.
-/// A budget the user set (`LIGHTCRAFT_MEMORY_MB`) is the user's word and is not exceeded.
+/// A budget the user set ([`crate::memory::budget_is_explicit`]) is the user's word and is not exceeded.
 fn memory_workers_for(budget: usize, ram: Option<usize>, budget_is_users: bool) -> usize {
     let from_ram = if budget_is_users { 0 } else { ram.unwrap_or(0) / 8 };
     ((budget / 2).max(from_ram) / WORKER_BYTES).max(1)
 }
 
 fn memory_workers() -> usize {
-    memory_workers_for(crate::memory::budget(), crate::memory::machine_ram(), std::env::var_os("LIGHTCRAFT_MEMORY_MB").is_some())
+    memory_workers_for(crate::memory::budget(), crate::memory::machine_ram(), crate::memory::budget_is_explicit())
 }
 
 /// Photos to work on at once at `pace` on this machine: by the processor's threads and the pace, and never more than
@@ -130,9 +130,11 @@ pub(crate) fn target_workers(pace: Pace) -> usize {
     workers_for(cores(), pace, Some(cap_from_env().unwrap_or_else(memory_workers)))
 }
 
-/// Threads the worker pool starts with: enough for the fullest pace (the idle ones cost nothing).
+/// Threads the worker pool starts with: enough for the fullest pace (the idle ones cost nothing). The memory is left
+/// to [`target_workers`]: the budget can change while the pool runs, and a pool started under a small one could not
+/// grow when it is lifted.
 pub(crate) fn max_workers() -> usize {
-    target_workers(Pace::Full)
+    workers_for(cores(), Pace::Full, cap_from_env())
 }
 
 /// Threads for the scan's own parallel work (decoding a picture, developing it) at `pace` on a machine with `cores` threads:
@@ -626,6 +628,25 @@ mod tests {
         assert_eq!(memory_workers_for(0, None, false), 1);
         assert!(target_workers(Pace::Full) >= 1);
         assert_eq!(target_workers(Pace::Pause), 0);
+    }
+
+    #[test]
+    fn a_budget_set_by_command_limits_the_workers_until_it_is_automatic_again() {
+        use crate::memory;
+        let _turn = memory::CHANGING_BUDGET.lock().unwrap_or_else(PoisonError::into_inner);
+        // a machine with memory for many photos, also where the system does not say how much it has
+        memory::set_machine_ram(64 << 30);
+        let mut s = crate::Session::new();
+        s.execute("app.memoryBudget", &serde_json::json!({"mb": 64})).unwrap();
+        let (limited, threads) = (memory_workers(), max_workers());
+        s.execute("app.memoryBudget", &serde_json::json!({"mb": 0})).unwrap();
+        let (automatic, threads_after) = (memory_workers(), max_workers());
+        assert_eq!(limited, 1, "half of 64 MB holds no second photo, however much memory the machine has");
+        // (`LIGHTCRAFT_MEMORY_MB` is a budget the user set as well)
+        if std::env::var_os("LIGHTCRAFT_MEMORY_MB").is_none() {
+            assert!(automatic > limited, "{automatic} workers with the automatic budget");
+        }
+        assert_eq!(threads, threads_after, "a pool started under the small budget has the threads for the automatic one");
     }
 
     /// Questions asked at the same moment are answered in one run, each asker gets its own answer, and a run that

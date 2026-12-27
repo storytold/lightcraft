@@ -295,8 +295,8 @@ Turning recognition on starts a scan of the whole library, once, in the backgrou
   memory budget (a quarter of the RAM, at most 1.5 GiB; a container's or cgroup's memory limit counts as the RAM when
   smaller), or an eighth of the machine's memory where that is more: the budget
   alone is four photos on any machine, however many cores and however much memory it has. A budget you set
-  (`LIGHTCRAFT_MEMORY_MB`) is not exceeded. `LIGHTCRAFT_FACE_THREADS` replaces these limits with a number of your own. As
-  many photos again wait behind the running ones, so a worker that finishes has its next photo at once.
+  (Settings ▸ Performance, `app.memoryBudget` or `LIGHTCRAFT_MEMORY_MB`) is not exceeded. `LIGHTCRAFT_FACE_THREADS`
+  replaces these limits with a number of your own. As many photos again wait behind the running ones, so a worker that finishes has its next photo at once.
 - **Measured** on a 32-thread desktop with 128 GB and an RTX 4090, a library of 170,000 generated pictures (about
   1 megapixel each, one or two faces), every face embedded again, headless: 42 photos a second before these changes
   (4 photos at once, 5 cores busy, at either pace); after them about 100 at normal pace (16 at once) and about 140 at full

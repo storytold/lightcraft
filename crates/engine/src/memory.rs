@@ -6,7 +6,7 @@
 //! report more. A binary built with a heap profiler installs [`set_heap_stats`] (e.g.
 //! `lightcraft-cli` with `--features dhat-heap`) to add live/peak heap bytes.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 use serde::Serialize;
@@ -24,10 +24,12 @@ use serde::Serialize;
 /// a quarter of the machine's RAM ([`total_ram`]: a container's or cgroup's memory limit when
 /// smaller), at most 1.5 GiB (`LIGHTCRAFT_MEMORY_MB` overrides it).
 pub fn default_budget() -> usize {
-    if let Some(mb) = std::env::var("LIGHTCRAFT_MEMORY_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|m| *m >= 64) {
-        return mb << 20;
-    }
-    budget_for(total_ram())
+    env_budget().unwrap_or_else(|| budget_for(total_ram()))
+}
+
+/// The budget `LIGHTCRAFT_MEMORY_MB` asks for (bytes); `None` when it is not set or is no number from 64.
+fn env_budget() -> Option<usize> {
+    std::env::var("LIGHTCRAFT_MEMORY_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|m| *m >= 64).map(|mb| mb << 20)
 }
 
 /// The automatic budget for `total` bytes the process may use: a quarter of it, at most 1.5 GiB
@@ -99,6 +101,14 @@ pub(crate) fn available_ram() -> Option<u64> {
 }
 
 static BUDGET: AtomicUsize = AtomicUsize::new(0);
+/// The budget was set with [`set_budget`], not worked out.
+static BUDGET_SET: AtomicBool = AtomicBool::new(false);
+
+/// Whether the current budget is one the user asked for (`app.memoryBudget`, Settings ▸ Performance or
+/// `LIGHTCRAFT_MEMORY_MB`), not the automatic one: work that may otherwise grow with the machine stays within it.
+pub fn budget_is_explicit() -> bool {
+    BUDGET_SET.load(Ordering::Relaxed) || env_budget().is_some()
+}
 
 /// The current budget (bytes).
 pub fn budget() -> usize {
@@ -116,6 +126,7 @@ pub fn budget() -> usize {
 /// Back to the automatic budget ([`default_budget`], which may be under the 64 MiB an explicit
 /// budget needs: a quarter of a small cgroup limit). Returns it.
 pub fn reset_budget() -> usize {
+    BUDGET_SET.store(false, Ordering::Relaxed);
     BUDGET.store(0, Ordering::Relaxed);
     budget()
 }
@@ -124,6 +135,7 @@ pub fn reset_budget() -> usize {
 /// follow at once; sessions apply their cache share with [`crate::Session::set_memory_budget`].
 pub fn set_budget(bytes: usize) -> usize {
     let b = bytes.max(64 << 20);
+    BUDGET_SET.store(true, Ordering::Relaxed);
     BUDGET.store(b, Ordering::Relaxed);
     apply(b);
     b
@@ -378,6 +390,10 @@ impl crate::Session {
     }
 }
 
+/// Held by every test that changes the process-wide budget, so one can't change it under another's assertion.
+#[cfg(test)]
+pub(crate) static CHANGING_BUDGET: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,6 +434,7 @@ mod tests {
     /// limit below 256 MiB is less than the 64 MB an explicit budget needs (#3072).
     #[test]
     fn mb_0_goes_back_to_the_automatic_budget() {
+        let _turn = CHANGING_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
         let mut s = crate::Session::new();
         let r = s.execute("app.memoryBudget", &serde_json::json!({"mb": 0}));
         assert!(r.is_ok(), "{r:?}");
