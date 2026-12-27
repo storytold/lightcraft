@@ -1619,7 +1619,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Crop Aspect",
             [],
             None,
-            "{aspect: \"original\"|\"free\"|\"current\" (lock the crop's present shape)|\"toggle\" (lock ↔ free)|\"1x1\"|\"4x5\"|\"8.5x11\"|\"5x7\"|\"2x3\"|\"4x3\"|\"16x9\"|\"16x10\"|[w,h], orientation?: \"crop\"|\"given\", interaction?: number} — a named ratio takes the crop's present orientation (landscape, or portrait after X); [w,h] is used as given (taller than wide → portrait); `orientation` overrides either. This and the other commands that change the crop return {warning} when the photo's stored size doesn't match its file, so the crop comes out in the wrong shape (known once the photo was rendered)",
+            "{aspect: \"original\"|\"free\"|\"current\" (lock the crop's present shape)|\"toggle\" (lock ↔ free)|\"1x1\"|\"4x5\"|\"8.5x11\"|\"5x7\"|\"2x3\"|\"4x3\"|\"16x9\"|\"16x10\"|[w,h], orientation?: \"crop\"|\"given\", interaction?: number} — a named ratio takes the crop's present orientation (landscape, or portrait after X); [w,h] is used as given (taller than wide → portrait); `orientation` overrides either. This command, crop.set, crop.drag, crop.box, crop.straighten, crop.autoStraighten and crop.rotateAspect return {warning} when the photo's stored size doesn't match its file, so the crop comes out in the wrong shape (known once the photo was rendered)",
             has_active,
             |s, p| {
                 let id = active(s, "crop.aspect")?;

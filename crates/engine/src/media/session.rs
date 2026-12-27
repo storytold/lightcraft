@@ -1133,7 +1133,7 @@ impl crate::Session {
     /// for a preview-only raw, whose embedded preview may be trimmed.
     pub fn stored_shape_is_wrong(&self, id: PhotoId) -> bool {
         let Some(p) = self.catalog.photo(id).filter(|p| p.preview_only.is_none()) else { return false };
-        self.media.decoded_shape_differs(id, (p.width as usize, p.height as usize))
+        self.media.decoded_shape_differs(p)
     }
 
     /// Prefer decoder facts to header-only metadata for pixel-statistics commands.

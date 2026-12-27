@@ -574,6 +574,7 @@ impl RenderJob {
                     st.keep_source(corrected.clone().filter(|c| !std::sync::Arc::ptr_eq(c, src)));
                 }
                 let src = corrected.as_ref().unwrap_or(src);
+                let right_shape = source.fits_photo(&self.info);
                 let info = source.info_or(std::mem::take(&mut self.info));
                 let missing_look = crate::camera_looks::missing(&self.settings, &info, source.from_proxy);
                 if let Some(why) = missing_look.as_ref().filter(|_| self.needs_look) {
@@ -751,9 +752,6 @@ impl RenderJob {
                 } else {
                     Ok(())
                 };
-                // A view of a photo whose stored size is wrong is not kept: a later session has to decode the file to
-                // see that and say so (`Session::stored_shape_is_wrong`).
-                let right_shape = info.native_size.is_none_or(|stored| source.has_shape_of(stored));
                 if let Some((cache, key)) = &self.view_cache
                     && can_keep
                     && right_shape

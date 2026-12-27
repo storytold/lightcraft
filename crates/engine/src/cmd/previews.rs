@@ -535,6 +535,11 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, for
         // CodeRabbit on #3577)
         let rewrite = if force { j.cache.take().map(|c| (c, j.cache_generation)) } else { None };
         let reads_file = matches!(j.source, crate::media::SourceRef::File { .. });
+        let header = j.info.clone();
+        let held_fits = match &j.source {
+            crate::media::SourceRef::Loaded(from) | crate::media::SourceRef::Fit { from, .. } => from.fits_photo(&header),
+            _ => true,
+        };
         let r = j.run_for_preview_build();
         // a Smart Preview standing in for an original that failed to read is not the original's preview; the
         // photo's other jobs would read the same unreadable file, so they are left
@@ -548,6 +553,8 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, for
             log::warn!("building previews: the grid thumbnail could not be kept");
             ok = false;
         }
+        // (the view of a photo whose stored size is wrong isn't kept, as for the loupe; that is no failure)
+        let keep = keep.filter(|_| held_fits && r.loaded.as_ref().is_none_or(|l| l.fits_photo(&header)));
         if let (Some(((cache, key), generation, photo, requested)), Ok(img)) = (keep, r.rendered.as_ref()) {
             // Hold the read guard across both put_at and record. A switch
             // must see the write in the old library's budget or prevent it.

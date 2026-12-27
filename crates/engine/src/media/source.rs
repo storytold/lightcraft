@@ -192,6 +192,30 @@ impl Twin {
     }
 }
 
+/// The size a photo's original was decoded at, at any level, and whether it was developed from raw data.
+#[derive(Clone, Copy)]
+pub(super) struct DecodedShape {
+    width: usize,
+    height: usize,
+    raw: bool,
+}
+
+impl DecodedShape {
+    /// Whether this can be a picture of `stored` size (the catalog's, upright) made smaller. A decode for a preview or
+    /// thumbnail averages whole blocks of the sensor and rounds, so a few pixels and a few percent don't count. Always
+    /// `true` when the photo develops as a raw (`develops_raw`) and its file was shown from the embedded preview after
+    /// all, which may be trimmed.
+    pub(super) fn fits(self, stored: (usize, usize), develops_raw: bool) -> bool {
+        let (sw, sh, w, h) = (stored.0 as f64, stored.1 as f64, self.width as f64, self.height as f64);
+        if (develops_raw && !self.raw) || sw < 1.0 || sh < 1.0 || w < 1.0 || h < 1.0 {
+            return true;
+        }
+        // the side the stored shape gives the picture beside its long one
+        let (is, expected) = if w >= h { (h, w * sh / sw) } else { (w, h * sw / sh) };
+        (is - expected).abs() <= 2.0 + 0.05 * is.min(expected)
+    }
+}
+
 /// Pixels and the source interpretation learned while decoding; they must be cached together.
 #[derive(Clone)]
 pub struct DecodedSource {
@@ -245,20 +269,18 @@ impl DecodedSource {
         self.info.as_ref().filter(|_| !self.from_proxy)
     }
 
-    /// Whether these pixels can be a picture of `stored` size (the catalog's, upright) made smaller. A decode for a preview
-    /// or thumbnail averages whole blocks of the sensor and rounds, so a few pixels and a few percent don't count.
-    /// Always `true` for what isn't the original's own picture: a smart preview, a reduced copy, a demo scene.
-    pub(crate) fn has_shape_of(&self, stored: (usize, usize)) -> bool {
-        if self.original_info().is_none() || self.reduced {
-            return true;
-        }
-        let (sw, sh, w, h) = (stored.0 as f64, stored.1 as f64, self.image.width as f64, self.image.height as f64);
-        if sw < 1.0 || sh < 1.0 || w < 1.0 || h < 1.0 {
-            return true;
-        }
-        // the side the stored shape gives the picture beside its long one
-        let (is, expected) = if w >= h { (h, w * sh / sw) } else { (w, h * sw / sh) };
-        (is - expected).abs() <= 2.0 + 0.05 * is.min(expected)
+    /// The shape of the original's own picture. `None` for a smart preview, a reduced copy or a demo scene.
+    pub(super) fn shape(&self) -> Option<DecodedShape> {
+        let info = self.original_info().filter(|_| !self.reduced)?;
+        Some(DecodedShape { width: self.image.width, height: self.image.height, raw: info.raw })
+    }
+
+    /// Whether a view rendered from this source may be kept for later sessions: not when the photo's stored size
+    /// (`header`, the catalog's facts) is wrong. A later session has to decode the file to see that and say so
+    /// ([`crate::Session::stored_shape_is_wrong`]). Of a preview-only raw it doesn't say so, because the embedded preview
+    /// may be trimmed; such a view is decoded again each session until a reload.
+    pub(crate) fn fits_photo(&self, header: &SourceInfo) -> bool {
+        header.native_size.is_none_or(|stored| self.shape().is_none_or(|shape| shape.fits(stored, header.raw)))
     }
 
     /// Whether this source can stand for one decoded with the camera profiles `key` stands for: a raw decode must match

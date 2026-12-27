@@ -69,6 +69,7 @@ impl Default for MediaCache {
             thumbs: Lru::new(THUMB_SOURCE_BYTES.min(budget)),
             previews: Vec::new(),
             unmeasurable_scans: HashMap::new(),
+            shapes: HashMap::new(),
             full: Vec::new(),
             wb_held: None,
             profiles_key: None,
@@ -172,6 +173,7 @@ impl MediaCache {
         self.thumbs = Lru::new(THUMB_SOURCE_BYTES.min(self.budget));
         self.previews.clear();
         self.unmeasurable_scans.clear();
+        self.shapes.clear();
         self.full.clear();
         self.full_demand.clear();
         self.next_full_demand.clear();
@@ -406,16 +408,9 @@ impl MediaCache {
         Some((s.info_or(header), s.from_proxy))
     }
 
-    /// Whether a decoded source of photo `id` in memory has another shape than its `stored` size
-    /// ([`DecodedSource::has_shape_of`]).
-    pub(super) fn decoded_shape_differs(&self, id: PhotoId, stored: (usize, usize)) -> bool {
-        self.full
-            .iter()
-            .filter(|e| e.photo == id)
-            .map(|e| &e.source)
-            .chain(self.previews.iter().filter(|e| e.0 == id).map(|e| &e.1))
-            .chain(self.thumbs.peek(&id))
-            .any(|s| !s.has_shape_of(stored))
+    /// Whether photo `p`'s original decoded to another shape than its stored size.
+    pub(super) fn decoded_shape_differs(&self, p: &Photo) -> bool {
+        self.shapes.get(&p.id).is_some_and(|shape| !shape.fits((p.width as usize, p.height as usize), p.develops_raw()))
     }
 
     pub fn insert(&mut self, id: PhotoId, level: SourceLevel, img: Arc<Rgb32f>) {
@@ -483,6 +478,9 @@ impl MediaCache {
         if !img.fits_profiles(profiles) {
             return false;
         }
+        if let Some(shape) = img.shape() {
+            self.shapes.insert(id, shape);
+        }
         let tick = lightcraft_preview::next_tick();
         match level {
             SourceLevel::Thumb => {
@@ -530,6 +528,7 @@ impl MediaCache {
         self.thumbs.remove(&id);
         self.previews.retain(|e| e.0 != id);
         self.unmeasurable_scans.remove(&id);
+        self.shapes.remove(&id);
         self.full.retain(|e| e.photo != id);
         if self.wb_held.as_ref().is_some_and(|h| h.0 == id) {
             self.wb_held = None;

@@ -29,6 +29,16 @@ fn cropping_a_photo_whose_file_has_another_shape_warns_until_it_is_reloaded() {
         assert!(job.run().rendered.is_ok());
         cache.get(key).is_some()
     };
+    // the same after Build Previews
+    let built = |s: &mut Session| {
+        s.media.rendered.clear();
+        let r = s.execute("library.buildPreviews", &json!({"size": "standard", "edge": 800, "ids": [id.0], "wait": true, "force": true})).unwrap();
+        assert_eq!(r["failed"], json!(0), "{r}");
+        // (a build keeps the cropped view)
+        let (cache, key) = s.loupe_job(id, 800, 800, true).unwrap().view_cache.unwrap();
+        cache.get(key).is_some()
+    };
+    assert!(built(&mut s), "as stored");
     for edge in [64, 800] {
         s.render_now(id, edge, edge).unwrap();
         assert_eq!(crop(&mut s), None, "as stored, {edge} px");
@@ -43,16 +53,47 @@ fn cropping_a_photo_whose_file_has_another_shape_warns_until_it_is_reloaded() {
     s.media.forget(id);
     s.media.rendered.clear();
     assert!(!kept(&mut s), "a later session decodes it again");
+    assert!(!built(&mut s), "also after Build Previews");
     s.render_now(id, 800, 800).unwrap();
+    assert!(!built(&mut s), "and from the picture in memory");
     assert!(crop(&mut s).is_some_and(|w| w.contains("photo.reload")), "another picture took its place");
+    let picture = std::sync::Arc::new(lightcraft_raster::Rgb32f::filled(60, 40, [0.2; 3]));
+    for other in 1..9 {
+        s.media.insert(lightcraft_catalog::PhotoId(id.0 + other), crate::media::SourceLevel::Preview, picture.clone());
+    }
+    assert!(crop(&mut s).is_some(), "still, once other photos took its place in memory");
 
     s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
     s.execute("crop.reset", &json!({})).unwrap();
     s.render_now(id, 800, 800).unwrap();
     assert_eq!(crop(&mut s), None, "reloaded");
-    assert!(kept(&mut s));
+    assert!(kept(&mut s) && built(&mut s));
     let shown = s.render_now(id, 300, 300).unwrap().image;
     assert!((shown.width as f64 / shown.height as f64 - 1.5).abs() < 0.03, "{} × {}", shown.width, shown.height);
+}
+
+/// A raw that turns out not to decode is shown from its embedded preview, which may be trimmed: that says nothing about
+/// the stored size. Its raw data in another shape does.
+#[test]
+fn a_raw_shown_from_its_embedded_preview_is_not_taken_for_another_shape() {
+    use std::sync::Arc;
+    let dir = TestDir::new("crop-raw-fallback");
+    for developed in [false, true] {
+        let file = dir.join(if developed { "developed.dng" } else { "fallback.dng" });
+        std::fs::write(&file, [u8::from(developed); 16]).unwrap();
+        let mut s = Session::new().with_fs();
+        let (kind, format) = (lightcraft_catalog::MediaKind::Raw, String::from("DNG"));
+        let probed = crate::media::ProbeInfo { kind, format, width: 600, height: 400, ..Default::default() };
+        s.media.file_probe = Some(Arc::new(move |_| Ok(probed.clone())));
+        s.media.file_loader = Some(Arc::new(move |_, _, _| {
+            let info = lightcraft_pipeline::SourceInfo { raw: developed, ..Default::default() };
+            Ok((lightcraft_raster::Rgb32f::filled(600, 338, [0.2; 3]), info))
+        }));
+        let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+        let id = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+        s.render_now(id, 800, 800).unwrap();
+        assert_eq!(s.stored_shape_is_wrong(id), developed);
+    }
 }
 
 /// A camera that was turned writes its pixels sideways and says so in the Exif orientation: such a photo is as stored,
