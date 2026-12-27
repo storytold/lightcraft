@@ -2050,6 +2050,7 @@ fn a_field_cleared_after_reading_the_sidecar_of_a_never_read_photo_is_cleared_in
         let ids = json!({"ids": [imported.id.0]});
         let file = dir.join("originals/Photos/test.ARW");
         // (the command reads a file that can be read along with its sidecar)
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, "half a copy").unwrap();
         let sidecar = file.with_extension("xmp");
         let theirs = lightcraft_meta::Metadata { title: Some("Teton dawn".into()), caption: Some("First light".into()), ..Default::default() };
