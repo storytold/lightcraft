@@ -29,7 +29,7 @@ Region size barely matters: the response follows the frame's range, not how much
    a clipped backdrop, and would otherwise stretch the range to about 21 stops.
    It comes from a render of the whole output frame at a fixed 384 px on the long edge, whatever the output's size,
    built like the proxy Dehaze uses for its airlight (`local::frame_range`, `Plan::hs_range`). So a zoomed window, a
-   thumbnail, a preview and an export of one photo share it (up to V37 each output still shrinks the photo through a filter
+   thumbnail, a preview and an export of one photo share it (up to V41 each output still shrinks the photo through a filter
    of its own, see [V42](#what-v42-does)). The proxy goes through the same stages as the render
    before its base layer: the camera's local tone map (`ProfileGainTableMap`) when the Profile option turns it on,
    then the white balance.
@@ -91,7 +91,7 @@ of negative Texture changes nothing on these photos and stays.
 
 ## Shadows (process V42)
 
-Up to V37 global Shadows moves the base layer by a fixed weight of its absolute level, up to 1.7 stops. Lightroom's
+Up to V41 global Shadows moves the base layer by a fixed weight of its absolute level, up to 1.7 stops. Lightroom's
 Shadows depends on the photo. The same tone moves further the deeper it lies below the photo's light, until the lift
 stops growing in the photo's darkest part: a cave wall beside a bright sky gets several times the lift it gets in an
 evenly lit photo.
@@ -132,14 +132,14 @@ Tones are in stops from middle grey before the base curve, as Shadows finds them
 
    A transparent photo reaches the pipeline flattened onto white. Its light and its ends are measured on its own colours,
    each by its alpha, and not on that white. Every output does so, whether it keeps the transparency or not. Highlights
-   still takes its range, and Dehaze its haze map, from the flattened pixels, as on V37. With one of the two set, how
+   still takes its range, and Dehaze its haze map, from the flattened pixels, as on V41. With one of the two set, how
    transparent a part is can reach Shadows in the rest through them.
 
    From V42 on every output shrinks the photo to this size, for Highlights too, through one filter
    (`hs_range::proxy_filter`), the Lanczos-3 of the exports the rule was measured on, whichever sliders are moved. Up to
-   V37 each output uses its own, and that of previews is softer. On five raws it puts a preview up to 0.02 stops off its
+   V41 each output uses its own, and that of previews is softer. On five raws it puts a preview up to 0.02 stops off its
    export at Highlights −100, and it would do so by up to 0.05 at Shadows +100; with one filter less than 0.01 is left.
-   Highlights keeps V18's rule: exports render it as on V37, and previews now match them.
+   Highlights keeps V18's rule: exports render it as on V41, and previews now match them.
 3. **The change** (`ShadowRange`). It sets in at `knee = light − 0.3`, grows by 0.68 stops per stop down to
    `peak = knee − 0.75 × max(knee − dark, 0.2)` and falls as steeply below it, at most to 0. Both corners are rounded
    over about 0.45 stops. A faint rest comes on top, `0.0125 × (top − knee) × max(top − max(tone, knee), 0)`: the same
@@ -162,12 +162,12 @@ Positive and negative amounts mirror each other and act linearly.
 |---|---|---|---|
 | Raw on an imported camera profile without a tone curve of its own, such as Adobe Standard | V42's rule | V42's base curve | yes: raws of an ILCE-7CR and a DMC-G70, and charts |
 | DNG on the default base curve because of its embedded edits ([which ones](default-tone.md#what-v18-does)) | V42's rule | V42's base curve | no |
-| Any other raw, for example on the camera look, a measured camera look or an imported profile with a tone curve | V42's rule | as on V37 | no |
-| JPEG, PNG, TIFF, HEIC and other rendered photos | V42's rule | as on V37 | no |
-| Apple ProRAW on its own profile, which renders in V17's tone chain | as on V37 | as on V37 | no |
+| Any other raw, for example on the camera look, a measured camera look or an imported profile with a tone curve | V42's rule | as on V41 | no |
+| JPEG, PNG, TIFF, HEIC and other rendered photos | V42's rule | as on V41 | no |
+| Apple ProRAW on its own profile, which renders in V17's tone chain | as on V41 | as on V41 | no |
 | Apple ProRAW on an imported camera profile, which takes it out of that chain | V42's rule | V42's base curve if the profile has no tone curve | no |
 
-Shadows in a mask is as on V37 on all of them: it keeps the fixed weight of the luminance base layer and adds to what
+Shadows in a mask is as on V41 on all of them: it keeps the fixed weight of the luminance base layer and adds to what
 global Shadows does. HDR output follows the same table, but only SDR was compared with Lightroom. Offline smart previews
 and the web version leave imported profiles out, so there a photo counts as one without.
 
@@ -217,10 +217,10 @@ lightness RMS (OkLab × 100), lower is better.
 | 11 edges, checkerboards, dots and stripes, not in the fit | 1.7 → 1.7 | 3.3 → 1.1 |
 | Ramps in 8 colours, not in the fit | 1.6 → 0.7 | 3.8 → 1.4 |
 
-On the grey charts, the tones V30 renders black are left out of its numbers. V31 and V37, which came between the two, only
-change Blacks and a mask's Moiré and Noise, so V30's numbers hold for them too. All ILCE-7CR photos here and below were
-rendered with that camera's offset of +0.35 stops. It only shifts the base curve, which comes after Shadows, so what
-Shadows adds in stops does not depend on it, on V30 either.
+On the grey charts, the tones V30 renders black are left out of its numbers. V31, V37 and V41, which came between the
+two, only change Blacks, a mask's Moiré and Noise, and Vibrance on a raw, so V30's numbers hold for them too. All ILCE-7CR
+photos here and below were rendered with that camera's offset of +0.35 stops. It only shifts the base curve, which comes
+after Shadows, so what Shadows adds in stops does not depend on it, on V30 either.
 
 After the last fit the rule was measured, once, on 22 raws that took no part in it: 12 from the ILCE-7CR and 10 from the
 Panasonic DMC-G70. Eight of the 12 had never been looked at. The other 14 had served to compare earlier versions of the

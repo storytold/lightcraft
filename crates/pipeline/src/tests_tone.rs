@@ -144,26 +144,27 @@ fn highlights_add_no_halo_at_a_strong_edge() {
     }
 }
 
-/// What V42 changes, a photo saved with V37 keeps: global Shadows, and the darkest tones of a raw on the default base curve
-/// without an edit (review on #6877). The 16-bit samples, from dark to bright, were captured on main at 029c53c9c, before V42.
+/// What V42 changes, a photo saved with V41 keeps: global Shadows, and the darkest tones of a raw on the default base curve
+/// without an edit (review on #6877). The 16-bit samples, from dark to bright, were captured on main at 029c53c9c, before
+/// V42, on V37: without Vibrance V41 renders the same.
 #[test]
-fn a_photo_on_v37_keeps_its_shadows_and_darkest_tones() {
+fn a_photo_on_v41_keeps_its_shadows_and_darkest_tones() {
     use crate::tests_blacks::{deep, default_curve, scene, settings};
     const AT: [(usize, usize); 6] = [(100, 20), (140, 20), (180, 100), (220, 180), (264, 260), (400, 60)];
     let (src, raw, jpeg) = (scene(1.0), default_curve(), SourceInfo::default());
     let mut got: Vec<[u16; 3]> = Vec::new();
     for (info, shadows) in [(&raw, 0.0), (&raw, 60.0), (&raw, -60.0), (&jpeg, 60.0), (&jpeg, -60.0)] {
-        let v = deep(&src, info, &settings(Process::V37, &[("light.shadows", shadows)]));
+        let v = deep(&src, info, &settings(Process::V41, &[("light.shadows", shadows)]));
         got.extend(AT.map(|(x, y)| [0, 1, 2].map(|k| v[(y * 480 + x) * 3 + k])));
     }
-    let worst = got.iter().flatten().zip(V37.iter().flatten()).map(|(a, b)| a.abs_diff(*b)).max();
+    let worst = got.iter().flatten().zip(BEFORE.iter().flatten()).map(|(a, b)| a.abs_diff(*b)).max();
     // exact where they were captured; the maths of another platform may round differently
     let tolerance = if cfg!(all(target_os = "linux", target_arch = "x86_64")) { 0 } else { 16 };
     assert!(worst <= Some(tolerance), "worst difference {worst:?} 16-bit steps\n{got:?}");
 }
 
 #[rustfmt::skip]
-const V37: [[u16; 3]; 30] = [
+const BEFORE: [[u16; 3]; 30] = [
     [0, 0, 0], [112, 112, 112], [3197, 979, 0], [0, 3917, 5296], [9796, 881, 9512], [46791, 46791, 46791],
     [118, 118, 118], [1562, 1562, 1562], [6791, 2998, 440], [0, 8261, 10437], [17066, 1233, 16616], [46792, 46792, 46792],
     [0, 0, 0], [0, 0, 0], [369, 112, 0], [0, 1201, 1799], [4834, 0, 4645], [46791, 46791, 46791],
