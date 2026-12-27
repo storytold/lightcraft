@@ -79,10 +79,11 @@
   reads the photo you moved to; in Detail the new photo is announced. Before, these keys did nothing there (#5713).
 - When the active photo is not shown in the grid (a filter hides it, or it is inside a collapsed stack), Tab enters
   on the first photo shown and makes it the active photo, selected alone, so the keys act on the photo you hear.
-- When the focused grid photo has been scrolled wholly out of view (Page Down, the mouse wheel), it keeps the focus,
-  so Tab and Shift+Tab go on from its place and Tab back to it brings it into view, but the keys do what they do when
-  nothing has the focus: Enter opens the active photo, a rating rates the selection, Shift+F10 and the Menu key open
-  no menu. Partly in view, Enter and Space select it, as a click does, and the menu keys open its menu.
+- The focus on a photo is a place for Tab and for a screen reader; the keys act on the active photo and the
+  selection, which is the photo with the focus, as when nothing has the focus: Enter opens the active photo and Space
+  does what it does in that view, wherever the photo is and whenever you press them. Shift+F10 and the Menu key open
+  the photo's menu; when the photo is scrolled out of view, it comes into view first. When the page keys or the mouse
+  wheel scroll the focused photo out of view, it keeps the focus, so Tab and Shift+Tab go on from its place.
 - The photo in Detail shows a focus ring when Tab or Shift+Tab brings the keyboard focus to it (not after a click or
   when its menu closes).
 - Shift+Tab from a focused photo moves the focus back to the control before it. With nothing focused (after a click on

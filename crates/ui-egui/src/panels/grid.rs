@@ -506,7 +506,22 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let scroll_rect = ui.available_rect_before_wrap();
     crate::widgets::register(ui, "grid:scroll", scroll_rect);
     let wheel = wheel_step(ui, egui::Id::unique("grid-wheel"), scroll_rect, scroll_rect.height(), false);
-    egui::ScrollArea::vertical().id_salt("grid-scroll").auto_shrink([false, false]).scroll_source(WHEEL_OFF).show_viewport(ui, |ui, viewport| {
+    // The menu key (Shift+F10, the Menu key, a screen reader's Show Menu) on the focused photo opens its menu in this
+    // pass: a photo wholly out of view (scrolled away, or not yet in view on the way there) comes wholly into view at
+    // once, not gliding, so the menu hangs from it whatever frame the key comes in. Judged at the offset this pass
+    // draws from, which a scroll of the last pass has already moved, not where the last pass drew the photo
+    let at = egui::scroll_area::State::load(ui.ctx(), ui.make_persistent_id(egui::IdSalt::new("grid-scroll"))).map(|state| state.clamped_offset().y);
+    let menu_at = stop_at
+        .filter(|&i| ids.get(i).is_some_and(|id| menu_asked(ui.ctx(), egui::Id::unique(cell_key(*id)))))
+        .and_then(|i| lay.cells.get(i).copied())
+        .zip(at)
+        .and_then(|(cell, top)| into_view(cell, top, scroll_rect.height(), total_h, ui.spacing().item_spacing.y));
+    let area = egui::ScrollArea::vertical().id_salt("grid-scroll").auto_shrink([false, false]).scroll_source(WHEEL_OFF);
+    let area = match menu_at {
+        Some(top) => area.vertical_scroll_offset(top),
+        None => area,
+    };
+    area.show_viewport(ui, |ui, viewport| {
         let limit = (total_h - viewport.height()).max(0.0);
         let target = pages.iter().fold(viewport.top(), |y, step| (y + step * viewport.height()).clamp(0.0, limit));
         let delta = wheel + vec2(0.0, viewport.top() - target);
@@ -1160,9 +1175,7 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
         crate::widgets::register_response(format!("thumb:{}", id.0), r, resp);
         super::second::thumbnail(app, id, resp);
         if stop {
-            // (in view as the menus count an opener: some area of the cell inside the view, not an edge it only touches)
-            let seen = r.intersect(ui.clip_rect()).is_positive();
-            ui.ctx().data_mut(|d| d.insert_temp(grid_stop_key(), PhotoStop { widget: resp.id, photo: id, seen }));
+            ui.ctx().data_mut(|d| d.insert_temp(grid_stop_key(), PhotoStop { widget: resp.id, photo: id }));
             // (the shortcuts have usually done this already, before the photo keys of the pass: `sync_photo_focus`)
             // (only on the stop: a photo key of the pass may have made another photo active and the stop since)
             enter_by_key(app, ui.ctx(), resp.id, id);
@@ -1206,6 +1219,26 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     }
 }
 
+/// Whether a request for the menu of `widget` (Shift+F10, the Menu key, a screen reader's Show Menu) came this pass.
+fn menu_asked(ctx: &egui::Context, widget: egui::Id) -> bool {
+    use craft::ui::runtime::keys::{Intent, intents_of};
+    intents_of(ctx, Some(widget), false).untaken(&Intent::ContextMenu)
+}
+
+/// The scroll offset that puts `cell` (in the grid's content), wholly out of a view `height` high scrolled to `top`,
+/// wholly in it, moving as little as a scroll to the active photo does (with the same `gap`); `None` when some of it is
+/// in view (a menu hangs from that part, as from a right click). `total` is the content's height.
+fn into_view(cell: Rect, top: f32, height: f32, total: f32, gap: f32) -> Option<f32> {
+    let to = if cell.bottom() <= top {
+        cell.top() - gap
+    } else if cell.top() >= top + height {
+        cell.bottom() + gap - height
+    } else {
+        return None;
+    };
+    Some(to.clamp(0.0, (total - height).max(0.0)))
+}
+
 /// Where the grid's Tab stop is, `active`'s place among the `generation`'s photos (`lookup`), or `None` when it is not
 /// among them (filtered out). A miss is remembered for the generation and the active photo, so a library of n photos
 /// whose active photo the filter hides costs one scan of n ids when that changes, not one on every pass.
@@ -1232,8 +1265,6 @@ fn stop_position(ctx: &egui::Context, generation: u64, active: Option<PhotoId>, 
 struct PhotoStop {
     widget: egui::Id,
     photo: PhotoId,
-    /// Some of it is in its view (the Detail view's photo always is).
-    seen: bool,
 }
 
 fn grid_stop_key() -> egui::Id {
@@ -1247,7 +1278,7 @@ fn detail_stop_key() -> egui::Id {
 /// Registers the Detail view's photo, `widget` showing `photo`, as a photo surface's Tab stop, so the focus Tab brings
 /// to it counts as the photo's from the start of the next pass: see [`sync_photo_focus`].
 pub(crate) fn register_detail_stop(ctx: &egui::Context, widget: egui::Id, photo: PhotoId) {
-    ctx.data_mut(|d| d.insert_temp(detail_stop_key(), PhotoStop { widget, photo, seen: true }));
+    ctx.data_mut(|d| d.insert_temp(detail_stop_key(), PhotoStop { widget, photo }));
 }
 
 /// Whether the grid's stop `widget`, the cell of `photo`, gained the focus this pass from the keyboard (Tab,
@@ -1269,15 +1300,6 @@ fn entered_by_key(ctx: &egui::Context, widget: egui::Id) -> bool {
 /// The key of `photo`'s grid cell, from which its widget's id is made.
 fn cell_key(photo: PhotoId) -> (&'static str, u64) {
     ("cell", photo.0)
-}
-
-/// Whether the keyboard focus is on the grid's Tab stop while its photo is wholly out of the grid's view (as the last
-/// pass drew it), where the page keys or the wheel leave it: one page away or far beyond. The photo then keeps the
-/// focus, so Tab goes on from its place, but owns no key: they do what they do with nothing focused (see
-/// `shortcuts::return_photo_moves`). Partly in view, it owns its keys again.
-pub(crate) fn photo_focus_unseen(ctx: &egui::Context) -> bool {
-    let focused = ctx.memory(|m| m.focused());
-    ctx.data(|d| d.get_temp::<PhotoStop>(grid_stop_key())).is_some_and(|stop| !stop.seen && focused == Some(stop.widget))
 }
 
 /// Makes a photo surface's Tab stop (the grid's, the Detail view's photo) the photo focus as soon as it has the focus,

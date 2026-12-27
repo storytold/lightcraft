@@ -2169,7 +2169,7 @@ fn general_interaction(
         // in the view clicked
         let (keys_map, keys_visible, _) = keys_view;
         point_pick::cursor(app, ui, keys_map, *keys_visible);
-        if resp.clicked()
+        if photo_clicked(resp)
             && let Some(q) = resp.interact_pointer_pos()
         {
             point_pick::pick_at(app, ui, map, q);
@@ -2196,11 +2196,17 @@ pub(crate) fn zoomed(img: Rect, canvas: Rect) -> bool {
     img.width() > canvas.width() + 1.0 || img.height() > canvas.height() + 1.0
 }
 
+/// A click on the photo: the pointer's or a screen reader's. Not Enter or Space, which egui turns into a click of the
+/// focused photo: on a focused photo they are the app's keys, as with nothing focused (#5713).
+fn photo_clicked(resp: &egui::Response) -> bool {
+    resp.clicked_by(egui::PointerButton::Primary) || resp.ctx.input(|i| i.has_accesskit_action_request(resp.id, egui::accesskit::Action::Click))
+}
+
 /// The loupe's own click and drag (also Space's hand over a tool, `space_hand`): a click toggles
 /// Fit ↔ the chosen click-zoom ratio at the clicked point, a drag pans when zoomed.
 pub(crate) fn click_zoom_and_pan(app: &mut LightcraftApp, resp: &egui::Response, img: Rect, canvas: Rect) {
     let zoomed = zoomed(img, canvas);
-    if resp.clicked() || resp.double_clicked() {
+    if photo_clicked(resp) || resp.double_clicked() {
         if (app.ui.zoom == Zoom::Fit || resp.double_clicked() || !zoomed)
             && let Some(q) = resp.interact_pointer_pos()
         {
