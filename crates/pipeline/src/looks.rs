@@ -844,6 +844,50 @@ mod tests {
         unregister("look:test/kept");
     }
 
+    /// Blue light in a photo decoded for a look may have no luminance in Rec.2020, but it has a mean, which Shadows reads:
+    /// Dehaze leaving zero takes nothing of its lift away, and a mask's Exposure moves it as it moves other colours,
+    /// whether a look renders the photo, half of one or none. Nor does a strong Dehaze move the photo's light by what little
+    /// luminance it gives that blue.
+    #[test]
+    fn shadows_reads_blue_light_without_luminance() {
+        register(look_of("look:test/blue", |lab| [(lab[0] / 15.0 + lab[2].abs() / 60.0).clamp(0.0, 1.0); 3]));
+        // a bright sky, dark grey, and blue light of falling brightness, whose luminance crosses 0 from left to right
+        let photo = lightcraft_raster::Rgb32f::from_fn(96, 64, |x, y| match y {
+            0..24 => [0.4; 3],
+            24..44 => [0.002; 3],
+            _ => [0.02, 0.12, 0.60].map(|v| 0.25 * ((44.0 - y as f32) / 2.5).exp2() * (v + 0.06 * x as f32 / 96.0)),
+        });
+        let (decoded, facts) = decoded_for_a_look(&photo, None);
+        let info = raw_info(Some(facts));
+        let edit = |id: &str, amount: f64, dehaze: f64, shadows: f64| {
+            let mut s = bare(id, amount);
+            (s.effects.dehaze, s.light.shadows) = (dehaze, shadows);
+            s
+        };
+        for (id, amount) in [("lc.color", 100.0), ("look:test/blue", 50.0), ("look:test/blue", 100.0)] {
+            let shot = |dehaze: f64, shadows: f64| rgba(&decoded, &info, &edit(id, amount, dehaze, shadows));
+            let lifted = shot(0.0, 100.0);
+            assert!(worst(&lifted, &shot(0.0, 0.0)) > 5, "{id} {amount}: Shadows lifts");
+            for dehaze in [-1.0, 1.0] {
+                let far = worst(&shot(dehaze, 100.0), &lifted);
+                assert!(far <= 2, "{id} {amount}, dehaze {dehaze}: {far} levels apart");
+            }
+            let mut s = edit(id, amount, 0.0, 100.0);
+            s.masks.push(masked(lightcraft_develop::LocalAdjustments { exposure: 2.0, ..Default::default() }));
+            let blue = |img: &[u8], y: usize| img[(y * 96 + 10) * 4 + 2];
+            // (five rows up the photo is two stops brighter)
+            let (got, want) = (blue(&rgba(&decoded, &info, &s), 57), blue(&lifted, 52));
+            assert!(got.abs_diff(want) <= 4, "{id} {amount}, two stops brighter: {got}, not {want}");
+        }
+        let light = |dehaze: f64| {
+            let s = edit("lc.color", 100.0, dehaze, 100.0);
+            let frame = crate::frame_for(&decoded, &info, &s, true);
+            crate::local::frame_range((&decoded).into(), &info, &s, &frame, (96, 64), true, None).unwrap().light.unwrap().light
+        };
+        assert!((light(100.0) - light(0.0)).abs() < 1.0, "the light: {} and {} stops", light(100.0), light(0.0));
+        unregister("look:test/blue");
+    }
+
     /// The starting look of a photo decoded for a look, at amount 0 or with no look, is what the plain decode renders,
     /// under a mask and at another white balance too, and for colours outside Rec.2020.
     #[test]

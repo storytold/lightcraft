@@ -731,13 +731,14 @@ fn frame_range_uncached(
     let to_mean = mean.zip_map(&base, |m, l| m - l);
     // Shadows reads the tones that Exposure and Dehaze leave, so its light is measured on them.
     let haze = (stages.1 != 0.0).then(|| haze.cloned().unwrap_or_else(|| crate::haze::for_frame(src, info, s, frame)));
-    let shifted = crate::finish::uneven_shift(&img, stages, haze.as_deref()).map(|shift| mean.zip_map(&shift, |t, d| t + d));
+    let shift = crate::finish::uneven_shift(&img, stages, haze.as_deref(), crate::looks::keeps_negatives(info));
+    let shifted = shift.map(|shift| mean.zip_map(&shift, |t, d| t + d));
     let tones = shifted.as_ref().unwrap_or(&mean);
     Some(crate::hs_range::FrameRange { light: crate::hs_range::FrameLight::of(&mean.data, &tones.data, to_mean), ..range })
 }
 
 /// log₂ of the mean of a colour's three channels (linear Rec.2020) from middle grey, as [`log_lum`] is of its luminance.
-fn log_mean(c: [f32; 3]) -> f32 {
+pub(crate) fn log_mean(c: [f32; 3]) -> f32 {
     ((c[0] + c[1] + c[2]).max(3e-7) / (3.0 * crate::tone::GREY)).log2()
 }
 

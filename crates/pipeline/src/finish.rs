@@ -9,7 +9,7 @@ use lightcraft_raster::{Plane, Rgb32f, Rgba8};
 
 use crate::colorops::{ColorOps, PointK};
 use crate::geometry::Frame;
-use crate::local::log_lum;
+use crate::local::{log_lum, log_mean};
 use crate::output::{DeepImage, DeepSamples, OutputDepth, OutputSpace, OutputTrc};
 use crate::tone::ToneMap;
 use crate::{Prepared, SourceInfo, for_rows};
@@ -1334,7 +1334,12 @@ fn scene_for_tone(
     // --- local tone in log luminance
     let shift = l1 - l0;
     let base = p.base.data[i] + fp.ev + shift;
-    let delta = local_tone_delta(p, fp, i, &ToneLevels { base, shadows: base + mean, own: l1 }, local, range);
+    let mut shadows = base + mean;
+    if fp.deferred.is_some() && range.shadows.is_some() {
+        // (of a source decoded for a look, a saturated blue may have no luminance in Rec.2020, and `shift` mean nothing)
+        shadows += log_mean(c) - log_mean(raw.map(|v| v * fp.gain)) - shift;
+    }
+    let delta = local_tone_delta(p, fp, i, &ToneLevels { base, shadows, own: l1 }, local, range);
     if delta != 0.0 {
         let g = delta.exp2();
         c = c.map(|v| v * g);
@@ -1572,16 +1577,7 @@ fn adjust_scene_pixel(
         let [vx, vy, vw, vh] = fp.view;
         let (x, y) = (index % p.img.width, index / p.img.width);
         let (nx, ny) = ((vx + x as f32 + 0.5) / vw, (vy + y as f32 + 0.5) / vh);
-        color = if signed && color.iter().any(|&v| v < 0.0) {
-            // (the model floors every channel at black: what a signed pixel has below it stays, scaled as the model
-            // scales its input)
-            let kept = if dehaze < 0.0 { shoulder } else { 1.0 };
-            let below = color.map(|v| v.min(0.0) * kept);
-            let lit = haze.apply(color.map(|v| v.max(0.0)), dehaze, nx, ny, shoulder);
-            std::array::from_fn(|channel| lit[channel] + below[channel])
-        } else {
-            haze.apply(color, dehaze, nx, ny, shoulder)
-        };
+        color = if signed { dehaze_signed(haze, color, dehaze, (nx, ny), shoulder) } else { haze.apply(color, dehaze, nx, ny, shoulder) };
         if dehaze < 0.0 {
             shoulder = 1.0;
         }
@@ -1637,6 +1633,18 @@ fn adjust_scene_pixel(
     (color, log_luminance)
 }
 
+/// Dehaze on a pixel whose channels may lie below 0 ([`crate::looks::keeps_negatives`]): the model floors every channel at
+/// black, so what the pixel has below it stays, scaled as the model scales its input.
+fn dehaze_signed(haze: &crate::haze::Render<'_>, color: [f32; 3], dehaze: f32, (nx, ny): (f32, f32), shoulder: f32) -> [f32; 3] {
+    if !color.iter().any(|&v| v < 0.0) {
+        return haze.apply(color, dehaze, nx, ny, shoulder);
+    }
+    let kept = if dehaze < 0.0 { shoulder } else { 1.0 };
+    let below = color.map(|v| v.min(0.0) * kept);
+    let lit = haze.apply(color.map(|v| v.max(0.0)), dehaze, nx, ny, shoulder);
+    std::array::from_fn(|channel| lit[channel] + below[channel])
+}
+
 /// The global stages of [`adjust_scene_pixel`] that move the tones of a frame unevenly, not all by one gain, before Highlights
 /// and Shadows read them: Exposure's gain where it compresses towards white (1 elsewhere), and Dehaze (−1..1).
 pub(crate) fn uneven_stages(s: &DevelopSettings, info: &SourceInfo) -> (f32, f32) {
@@ -1645,12 +1653,14 @@ pub(crate) fn uneven_stages(s: &DevelopSettings, info: &SourceInfo) -> (f32, f32
 }
 
 /// How many stops [`uneven_stages`] move each pixel of `img`, a white-balanced render of a whole frame; `haze` is the
-/// frame's map where Dehaze is on. `None` where both are off.
-pub(crate) fn uneven_shift(img: &Rgb32f, (gain, dehaze): (f32, f32), haze: Option<&crate::haze::HazeMap>) -> Option<Plane> {
+/// frame's map where Dehaze is on. `None` where both are off. `signed`: a source decoded for a look, read as in
+/// [`scene_for_tone`].
+pub(crate) fn uneven_shift(img: &Rgb32f, (gain, dehaze): (f32, f32), haze: Option<&crate::haze::HazeMap>, signed: bool) -> Option<Plane> {
     let haze = haze.and_then(|map| crate::haze::Render::new(map, gain, EXPOSURE_KNEE));
     if gain == 1.0 && haze.is_none() {
         return None;
     }
+    let level = if signed { log_mean } else { log_lum };
     let (w, h) = (img.width, img.height);
     let mut out = Plane::new(w, h);
     for_rows(&mut out.data, w, |y, row| {
@@ -1658,12 +1668,12 @@ pub(crate) fn uneven_shift(img: &Rgb32f, (gain, dehaze): (f32, f32), haze: Optio
             let plain = img.data[y * w + x].map(|v| v * gain);
             let shoulder = exposure_scale(plain, gain, EXPOSURE_KNEE);
             let color = match &haze {
-                Some(haze) => haze.apply(plain, dehaze, (x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32, shoulder),
+                Some(haze) => dehaze_signed(haze, plain, dehaze, ((x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32), shoulder),
                 None => plain,
             };
             // (a negative Dehaze has compressed it already)
             let color = if haze.is_some() && dehaze < 0.0 { color } else { color.map(|v| v * shoulder) };
-            *o = log_lum(color) - log_lum(plain);
+            *o = level(color) - level(plain);
         }
     });
     Some(out)
