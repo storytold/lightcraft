@@ -1407,6 +1407,29 @@ impl ImportJob {
         }
     }
 
+    /// For a file to import `anyway`: the known file it is under another path (thorough), `Some(None)` for none, or
+    /// `None` when it can't be told apart ([`super::known::CantTell`]) or isn't to be imported anyway.
+    fn tell_anyway(&mut self, path: &str, anyway: bool, fresh: bool) -> Option<Option<super::known::KnownFile>> {
+        if anyway { self.known.same_file(path, fresh, true).ok() } else { None }
+    }
+
+    /// The known file `path` is under another path, when it is asked (`ask`): `told` for a file to import anyway,
+    /// else a label lookup for a file whose content is known.
+    fn known_elsewhere(
+        &mut self,
+        path: &str,
+        told: Option<Option<super::known::KnownFile>>,
+        ask: bool,
+        content_known: bool,
+        fresh: bool,
+    ) -> Option<super::known::KnownFile> {
+        match told {
+            Some(told) if ask => told,
+            _ if ask && content_known => self.known.same_file(path, fresh, false).unwrap_or_default(),
+            _ => None,
+        }
+    }
+
     /// A browsed file this import brings into the library (its size unchanged): a duplicate of a library photo with
     /// the same content, or promoted (and from then on the library's).
     fn promote_browsed(&mut self, f: String, id: PhotoId, hash: Option<String>) -> PreparedItem {
@@ -1623,7 +1646,7 @@ impl ImportJob {
             // duplicate, so nothing else stops it. When it can't be told apart ([`super::known::CantTell`]) it is not
             // imported anyway: a content duplicate as any other, also of a copy still pending below.
             let fresh = opts.on_deleted == OnDeleted::Fresh;
-            let told = if anyway { self.known.same_file(&path, fresh, true).ok() } else { None };
+            let told = self.tell_anyway(&path, anyway, fresh);
             anyway &= told.is_some();
             // a copy of a file whose transfer is still pending: a duplicate only if that one succeeds
             if !opts.local
@@ -1648,14 +1671,8 @@ impl ImportJob {
             // path duplicate, never a copy. Asked only of a file whose content is known already (one file has one
             // content) or that is to be imported anyway (a record's content can be stale): other files ask the disk
             // nothing more.
-            let same = match told {
-                Some(told) if own_deleted.is_none() => told,
-                _ if !opts.local && own_deleted.is_none() && info.content_hash.as_ref().is_some_and(|h| self.by_hash.contains_key(h)) => {
-                    self.known.same_file(&path, fresh, false).unwrap_or_default()
-                }
-                _ => None,
-            };
-            if let Some(known) = same {
+            let content_known = info.content_hash.as_ref().is_some_and(|h| self.by_hash.contains_key(h));
+            if let Some(known) = self.known_elsewhere(&path, told, !opts.local && own_deleted.is_none(), content_known, fresh) {
                 self.done.fetch_add(1, Relaxed);
                 plan.slots.push(Slot::Item(PreparedItem::Duplicate {
                     path,
