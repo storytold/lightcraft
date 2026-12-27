@@ -93,6 +93,15 @@ fn an_edit_of_one_white_balance_number_starts_from_the_white_the_file_has_now() 
     }
 }
 
+/// A scale once recorded for the file, which its camera has by itself now, doesn't stop the value from being read.
+#[test]
+fn a_recorded_scale_that_is_no_longer_needed_keeps_the_new_white() {
+    let (mut s, ids, _) = imported("scale", WRONG);
+    s.catalog.apply(lightcraft_catalog::Op::SetSourceWb { id: ids[0], wb: Some(WRONG), relative: Some(false) }).unwrap();
+    s.execute("develop.set", &json!({"control": "wb.temp", "value": 5500})).unwrap();
+    assert_eq!(wb(&s, ids[0]), (5500.0, RIGHT.1));
+}
+
 #[test]
 fn auto_sync_starts_each_photo_from_its_own_white() {
     let (mut s, ids, _) = imported("sync", WRONG);

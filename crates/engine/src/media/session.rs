@@ -1041,11 +1041,13 @@ impl crate::Session {
             }
             let Ok(info) = probe(path) else { continue };
             self.media.as_shot_rechecked.insert(id);
-            // (only the value: a file now read on another scale is for Reload from Disk)
-            let Some(op @ Op::SetAsShotWb { wb: Some(_), .. }) = crate::cmd::convert::reload_wb_op(p, &info, &p.meta.camera, true) else {
+            // (only the value: a file now read on another scale, which gives none here, is for Reload from Disk)
+            let Some(Op::SetAsShotWb { wb: Some(wb), .. } | Op::SetSourceWb { wb: Some(wb), .. }) =
+                crate::cmd::convert::reload_wb_op(p, &info, &p.meta.camera, true)
+            else {
                 continue;
             };
-            if let Err(e) = self.apply_system(op) {
+            if let Err(e) = self.apply_system(Op::SetAsShotWb { id, wb: Some(wb) }) {
                 log::warn!("photo {}: as-shot white balance not recorded: {e}", id.0);
             }
         }
