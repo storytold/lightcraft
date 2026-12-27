@@ -138,7 +138,14 @@ impl LightcraftApp {
         // A hidden tick must still discard its Back/Forward presses in take_side_buttons.
         // The host replays the other events, so split them when a visible pass can draw.
         if raw.viewports.get(&raw.viewport_id).and_then(egui::ViewportInfo::visible) != Some(false)
-            && let Some(end) = crate::shortcuts::folder_branch_batch_end(self, ctx, raw.events.iter())
+            && let Some(end) = [
+                crate::shortcuts::folder_branch_batch_end(self, ctx, raw.events.iter()),
+                // a Left/Right press after a Tab press waits for the focus the Tab moves to (#7023)
+                crate::shortcuts::tab_batch_end(raw.events.iter()),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
         {
             self.after_folder_shortcut = raw.events.split_off(end);
             ctx.request_repaint();

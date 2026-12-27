@@ -235,7 +235,8 @@
 
 ### Left and Right on a button in the Edit panel no longer change the photo
 - After Tab had gone from a slider to a button in the Edit panel, such as 3-Way in Color Grading, Left and Right still
-  went to the next photo, as they do on a slider. Now only a focused slider passes them on (issue #7023).
+  went to the next photo, as they do on a slider. Now only a focused slider passes them on, also when Tab and Right
+  arrive together: a Right that follows the Tab is judged by the control the Tab moved to (issue #7023).
 
 ### Changing only the letter case of a file name in a folder that can't be listed (Windows)
 - In a folder whose files you may change but not list, renaming `img.jpg` to `IMG.jpg` gave `IMG-1.jpg`. It gives

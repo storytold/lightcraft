@@ -856,6 +856,20 @@ pub(crate) fn folder_branch_batch_end<'a>(app: &LightcraftApp, ctx: &egui::Conte
     None
 }
 
+/// Where to end a batch so that a Left or Right press waits for the pass after a Tab press before it (#7023). Tab moves
+/// the focus when the pass runs, but whether a Left/Right press goes on to the photos depends on what holds the focus
+/// when the key is pressed: a slider passes it on, a button does not. A press that follows the Tab in the same batch
+/// would be judged by the focus from before the Tab. The index is that of the event after the Tab press (and its
+/// releases). Presses before the Tab stay: the focus was still the old one when they were made.
+pub(crate) fn tab_batch_end<'a>(events: impl Iterator<Item = &'a egui::Event>) -> Option<usize> {
+    let events: Vec<_> = events.collect();
+    let is_arrow = |event: &&egui::Event| matches!(event, egui::Event::Key { key: Key::ArrowLeft | Key::ArrowRight, pressed: true, .. });
+    let last_arrow = events.iter().rposition(is_arrow)?;
+    let tab = events[..last_arrow].iter().position(|event| matches!(event, egui::Event::Key { key: Key::Tab, pressed: true, .. }))?;
+    let released = events[tab + 1..].iter().take_while(|event| matches!(event, egui::Event::Key { key: Key::Tab, pressed: false, .. })).count();
+    Some(tab + 1 + released)
+}
+
 /// Holds the active shortcuts for `folder.expandAll` and `folder.collapseAll` so the
 /// framework's sidebar tree does not turn `Ctrl`/`Cmd` + Left/Right into horizontal move intents
 /// before app shortcuts run (#3629). Yields to text fields, dialogs, popups, and plain arrow keys.
