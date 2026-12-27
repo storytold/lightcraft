@@ -542,14 +542,38 @@ fn ignores_case(dir: &Path) -> bool {
     })
 }
 
-/// A moving link and the moving file it names, by a path that would not find it from another folder
-/// (any but a bare file name, which names the file that moves along).
+/// A moving link, and the moving entry it reaches by a path that would not find it from another folder (any but a
+/// bare file name, which names the file that moves along): the file it ends at, or another link on the way there.
 fn stranded_link(plans: &[crate::rename::RenamePlan]) -> Option<(&str, &str)> {
-    let files: Vec<&str> = plans.iter().filter_map(|p| p.from_path.as_deref()).collect();
-    let link = |p: &str| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
-    files.iter().filter(|f| std::fs::read_link(f).is_ok_and(|to| to.components().count() > 1)).find_map(|f| {
-        let named = files.iter().find(|o| !link(o) && lightcraft_catalog::safe_file::same_file(Path::new(f), Path::new(o)))?;
-        Some((*f, *named))
+    use lightcraft_catalog::safe_file::same_file;
+    let mut named: HashMap<String, Vec<&str>> = HashMap::new();
+    for file in plans.iter().filter_map(|p| p.from_path.as_deref()) {
+        named.entry(lower_name(Path::new(file))).or_default().push(file);
+    }
+    // the moving entry at `at`, however its folder, or its letter case where the disk ignores that, is spelled (another
+    // hard link to the same file is not it)
+    let moving = |at: &Path| {
+        named.get(&lower_name(at))?.iter().copied().find(|file| {
+            let file = Path::new(file);
+            at.parent().zip(file.parent()).is_some_and(|(a, b)| same_file(a, b))
+                && (at.file_name() == file.file_name()
+                    || (at.symlink_metadata().is_ok() && !crate::rename::both_listed(&crate::rename::RealFs, file, at)))
+        })
+    };
+    named.values().flatten().copied().find_map(|link| {
+        let mut at = PathBuf::from(link);
+        // (no system follows more links than this)
+        for hop in 0..40 {
+            let to = std::fs::read_link(&at).ok()?;
+            if hop == 0 && to.components().count() == 1 {
+                return None;
+            }
+            at = at.parent()?.join(to);
+            if let Some(file) = moving(&at).filter(|file| *file != link) {
+                return Some((link, file));
+            }
+        }
+        None
     })
 }
 
@@ -711,6 +735,9 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
         let s_ = if clashes.photos == 1 { "" } else { "s" };
         return Err(bad(C, format!("{}: nothing was moved. Rename the photo{s_} first or choose another folder", clashes.reason(folder))));
     }
+    // a sidecar a failed move left elsewhere goes home first: the checks below see it, and trying that move again
+    // finishes it though its photo is there already
+    s.repair_sidecars_with(&crate::rename::RealFs)?;
     let n = plans.len();
     if n == 0 {
         return Ok(json!({"moved": 0, "folder": folder}));
@@ -720,9 +747,7 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let cleared = make_way(s, &plans, dir).map_err(|e| bad(C, e))?;
     let moves: Vec<(String, String)> = plans.iter().filter_map(|p| p.from_path.clone().zip(p.to_path.clone())).collect();
-    // (a sidecar a failed move left elsewhere goes home first, so the check below sees it)
-    s.repair_sidecars_with(&crate::rename::RealFs)?;
-    let (shares, _) = s.stem_shares(&crate::rename::RealFs, &moves);
+    let (shares, _) = s.stem_shares(&crate::rename::RealFs, &moves, &s.removed_files(cleared.iter().map(|(op, _)| op)));
     if let Some((sidecar, taken)) = crate::rename::blocked_sidecar(&crate::rename::RealFs, &moves, &shares) {
         return Err(bad(
             C,

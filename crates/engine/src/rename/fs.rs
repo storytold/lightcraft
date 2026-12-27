@@ -2,13 +2,17 @@ use super::sidecar::PacketVersion;
 use super::{HashMap, HashSet, Path, PathBuf, SidecarNaming};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Every sidecar that may belong to `path` (both naming conventions, `.xmp` and `.XMP`).
-pub(super) fn sidecars(path: &str) -> Vec<(PathBuf, SidecarNaming, bool)> {
+/// Every sidecar that may belong to `path`: both naming conventions, each with the extensions the reader accepts
+/// (`.XMP`, `.xmp`, `.Xmp`). The extension is given where it isn't the plain `.xmp`: such a name can answer for
+/// another spelling on a case-insensitive volume, so it counts only when the folder lists it.
+pub(super) fn sidecars(path: &str) -> Vec<(PathBuf, SidecarNaming, Option<&'static str>)> {
     let mut v = Vec::new();
     for naming in [SidecarNaming::Stem, SidecarNaming::Full] {
         let p = crate::sidecar::sidecar_path(path, naming);
-        v.push((p.with_extension("XMP"), naming, true));
-        v.push((p, naming, false));
+        let mixed = p.with_extension("Xmp");
+        v.push((p.with_extension("XMP"), naming, Some("XMP")));
+        v.push((p, naming, None));
+        v.push((mixed, naming, Some("Xmp")));
     }
     v
 }

@@ -576,6 +576,39 @@ fn hard_links_in_the_destination_do_not_hide_that_case_counts() {
 
 #[cfg(unix)]
 #[test]
+fn a_link_does_not_move_with_a_link_on_its_way() {
+    let dir = Scratch::new("link-chain");
+    std::fs::create_dir_all(dir.0.join("far")).unwrap();
+    png(&dir.path("far/c.png"), 1);
+    std::os::unix::fs::symlink(dir.0.join("far/c.png"), dir.0.join("in/b.png")).unwrap();
+    std::os::unix::fs::symlink(dir.0.join("in/b.png"), dir.0.join("in/a.png")).unwrap();
+    let mut s = Session::new().with_fs();
+    browse(&mut s, &dir.path("in"));
+    let (a, b) = (the(&s, &dir.path("in/a.png")), the(&s, &dir.path("in/b.png")));
+    let e = move_to(&mut s, &[a, b], &dir.path("out")).unwrap_err().to_string();
+    assert!(e.contains("is a link to") && dir.has("in/a.png") && dir.has("in/b.png"), "{e}");
+    // the file the links end at stays, so the one that names it can go alone
+    move_to(&mut s, &[a], &dir.path("out")).unwrap();
+    assert!(dir.has("out/a.png"));
+}
+
+/// A hard link of the file a link names is not the entry it names: that one stays, and the link still finds it.
+#[cfg(unix)]
+#[test]
+fn a_link_moves_with_another_hard_link_of_its_file() {
+    let dir = Scratch::new("link-hard");
+    png(&dir.path("in/t.png"), 1);
+    std::fs::hard_link(dir.0.join("in/t.png"), dir.0.join("in/h.png")).unwrap();
+    std::os::unix::fs::symlink(dir.0.join("in/t.png"), dir.0.join("in/s.png")).unwrap();
+    let mut s = Session::new().with_fs();
+    browse(&mut s, &dir.path("in"));
+    let ids = [the(&s, &dir.path("in/h.png")), the(&s, &dir.path("in/s.png"))];
+    move_to(&mut s, &ids, &dir.path("out")).unwrap();
+    assert!(dir.has("out/s.png") && dir.has("out/h.png") && dir.has("in/t.png"));
+}
+
+#[cfg(unix)]
+#[test]
 fn a_link_does_not_move_with_the_file_it_points_at_by_a_path() {
     for (tag, target, refused) in [("link-absolute", None, true), ("link-beside", Some("a.png"), false)] {
         let dir = Scratch::new(tag);

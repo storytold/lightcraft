@@ -247,7 +247,7 @@ impl Session {
                 _ => None,
             })
             .collect();
-        let (shares, displaces) = self.stem_shares(fs, &moves);
+        let (shares, displaces) = self.stem_shares(fs, &moves, &self.removed_files(first.iter().map(|(op, _)| op)));
         let steps = self.commits();
         if let Err(e) = move_all_guarded(fs, &moves, &shares, &displaces) {
             let stayed = first.iter().filter(|(_, from)| e.stuck.iter().any(|(moved, _)| moved == from));
@@ -431,9 +431,22 @@ impl Session {
         (msg, inverses)
     }
 
+    /// The paths of the photos that `ops` remove from the library.
+    pub(crate) fn removed_files<'a>(&self, ops: impl Iterator<Item = &'a Op>) -> HashSet<String> {
+        ops.filter_map(|op| match op {
+            Op::RemovePhoto { id } => match &self.catalog.photo(*id)?.source {
+                Source::File { path } => Some(path.clone()),
+                Source::Demo { .. } => None,
+            },
+            _ => None,
+        })
+        .collect()
+    }
+
     /// How each file `moves` takes from the library stands to the stem sidecar of its stem
-    /// ([`StemShare`]), worked out while the library still has the files at their old paths.
-    pub(crate) fn stem_shares(&self, fs: &dyn MoveFs, moves: &[(String, String)]) -> (StemShares, HashMap<String, String>) {
+    /// ([`StemShare`]), worked out while the library still has the files at their old paths. A record at a path in
+    /// `gone` is removed with the move ([`Session::removed_files`]): it owns no sidecar, here or where the files go.
+    pub(crate) fn stem_shares(&self, fs: &dyn MoveFs, moves: &[(String, String)], gone: &HashSet<String>) -> (StemShares, HashMap<String, String>) {
         if moves.is_empty() {
             return (StemShares::new(), HashMap::new());
         }
@@ -447,7 +460,7 @@ impl Session {
         // another spelling of a moving file is that file, not one more of its stem
         let spelled: HashMap<String, &str> = from.iter().map(|f| (folded_path(f), *f)).collect();
         let another = |path: &str| spelled.get(&folded_path(path)).is_some_and(|f| one_entry_respelled(fs, Path::new(f), Path::new(path)));
-        let present = |path: &str| from.contains(path) || (fs.exists(Path::new(path)) && !another(path));
+        let present = |path: &str| from.contains(path) || (!gone.contains(path) && fs.exists(Path::new(path)) && !another(path));
         let owners = crate::sidecar::StemOwners::among_present(&self.catalog, &ids, present);
         let mut by_path: HashMap<&str, StemShare> = HashMap::new();
         let mut kinds: HashMap<&str, lightcraft_catalog::MediaKind> = HashMap::new();
@@ -473,8 +486,9 @@ impl Session {
         // the files that move).
         let arriving: Vec<(&str, lightcraft_catalog::MediaKind)> =
             moves.iter().filter_map(|(a, b)| kinds.get(a.as_str()).map(|k| (b.as_str(), *k))).collect();
+        let leaving: HashSet<&str> = from.iter().copied().chain(gone.iter().map(String::as_str)).collect();
         let at_destination = (self.xmp.naming == SidecarNaming::Stem)
-            .then(|| crate::sidecar::ImportStems::for_moves(Some(&self.catalog), arriving.iter().copied(), &from));
+            .then(|| crate::sidecar::ImportStems::for_moves(Some(&self.catalog), arriving.iter().copied(), &leaving));
         let mut shares = StemShares::new();
         for (a, b) in moves {
             let Some(mut share) = by_path.get(a.as_str()).copied() else { continue };
