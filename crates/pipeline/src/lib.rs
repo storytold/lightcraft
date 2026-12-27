@@ -757,12 +757,11 @@ fn plan_with<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &
     let geo = hash_of((format!("{frame:?}"), w, h));
     let (wb_t, wb_tint) = local::effective_wb(info, s);
     let d = &s.detail;
-    let signed_nr = info.raw
-        && s.process.process() >= lightcraft_develop::Process::V19
-        && local::nr_params(s, detail_scale).1.is_some()
-        && local::nrc_params(s, detail_scale).is_some();
-    // (on signed samples the pupil is found as red eye corrects it: a red at the noise level isn't judged)
-    let eyes = redeye::resolve(src, s, &frame, w, h, px_per_long, signed_nr);
+    // (raw decoding keeps negative channels; from V19 the pipeline reads them signed)
+    let signed_source = info.raw && s.process.process() >= lightcraft_develop::Process::V19;
+    let signed_nr = signed_source && local::nr_params(s, detail_scale).1.is_some() && local::nrc_params(s, detail_scale).is_some();
+    // (the detector reads the source itself, signed with or without colour NR)
+    let eyes = redeye::resolve(src, s, &frame, w, h, px_per_long, signed_source);
     let pre_nr_key = hash_of((
         geo,
         [wb_t, wb_tint, info.as_shot_temp, info.as_shot_tint].map(f64::to_bits),

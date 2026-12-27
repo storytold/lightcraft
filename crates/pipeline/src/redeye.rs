@@ -192,9 +192,10 @@ fn source_floor_uncached(src: &Rgb32f, negative: Option<&Pixels>) -> f32 {
 
 /// Resolve the eyes of `s` for a `w × h` render of `frame` (`ppl` = output pixels per long-edge
 /// unit). `src` is the source as it is: a negative is converted here, where it is read. `signed`:
-/// the render keeps signed samples ([`crate::Plan::signed_nr`]), so red eye judges a red against
-/// the noise at black ([`above_noise`]): the pupil is found by the same rule, against the noise of
-/// the source it reads ([`DETECT_NOISE`]).
+/// `src` is a raw read signed (process V19 on; raw decoding keeps negative channels), so a red is
+/// judged against the noise at black ([`above_noise`]) as the correction judges it on signed
+/// samples, here against the noise of the source read ([`DETECT_NOISE`]). The source is signed
+/// with or without colour noise reduction, which only decides whether the correction sees it so.
 pub fn resolve(src: &Rgb32f, s: &DevelopSettings, frame: &Frame, w: usize, h: usize, ppl: f64, signed: bool) -> Vec<EyeK> {
     let eyes = &s.red_eye;
     if eyes.is_empty() {

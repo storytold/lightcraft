@@ -455,21 +455,23 @@ fn eye_in_noise(pupil: Option<((f32, f32), [f32; 3])>, iris: bool, scale: f32, s
     })
 }
 
-/// The pupil red eye finds in `src` (centre and radius, in units of `src`'s width) with the
-/// signed samples of process V19 (`signed`) or with the clamp at white balance (no colour NR),
-/// rendered at `size`.
-fn found(src: &Rgb32f, signed: bool, size: usize) -> ((f32, f32), f32) {
+/// The pupil red eye finds in `src` (centre and radius, in units of `src`'s width) rendered at
+/// `size` with `s` (red eye added), on process V19 or (`!signed`) V18, as before.
+fn found_with(src: &Rgb32f, s: &DevelopSettings, signed: bool, size: usize) -> ((f32, f32), f32) {
     let n = N as f64;
     let eye = RedEye { center: Point::new(176.0 / n, 176.0 / n), rx: 28.0 / n, ry: 28.0 / n, ..Default::default() };
-    let mut s = DevelopSettings { red_eye: vec![eye], ..settings() };
+    let mut s = DevelopSettings { red_eye: vec![eye], ..s.clone() };
     if !signed {
-        s.detail.nr_color = 0.0;
+        s.process = Process::V18.version();
     }
     let info = SourceInfo { raw: true, ..Default::default() };
     let p = plan(src, &info, &s, &RenderRequest::fit(size, size));
-    assert_eq!(p.signed_nr, signed);
     let k = N as f32 / p.w as f32;
     p.eyes.first().map_or(((0.0, 0.0), 0.0), |e| ((e.cx * k, e.cy * k), e.r * k))
+}
+
+fn found(src: &Rgb32f, signed: bool, size: usize) -> ((f32, f32), f32) {
+    found_with(src, &settings(), signed, size)
 }
 
 fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
@@ -503,6 +505,10 @@ fn the_pupil_is_found_above_the_noise() {
         let (with, without) = (found(&src, true, N), found(&src, false, N));
         assert!(dist(with.0, pupil) < 2.0 && (with.1 - 6.0).abs() < 1.5, "{c:?}: {with:?}");
         assert!(dist(without.0, pupil) > 8.0, "{c:?}: the noise pulled the pupil without the floor: {without:?}");
+        // the source is read signed with or without colour noise reduction
+        let plain =
+            found_with(&src, &DevelopSettings { detail: lightcraft_develop::Detail { nr_color: 0.0, ..settings().detail }, ..settings() }, true, N);
+        assert_eq!(plain, with, "{c:?} without colour noise reduction");
         // the source's noise, whatever the render's size
         let small = found(&src, true, N / 4);
         assert!(dist(small.0, with.0) < 0.5, "{c:?}: {small:?} at a quarter size, {with:?}");
