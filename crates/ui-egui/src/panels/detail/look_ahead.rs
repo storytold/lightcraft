@@ -273,7 +273,7 @@ pub(crate) fn update(app: &mut LightcraftApp, id: PhotoId, edge: usize, crop: bo
 /// Detail shows no photo: nothing is planned, and everything the look-ahead holds goes (its
 /// stand-ins, its queued work and its outcomes), whatever the last plan did. Cheap once done (it
 /// runs every frame while there is no photo).
-pub(super) fn clear(app: &mut LightcraftApp) {
+pub(crate) fn clear(app: &mut LightcraftApp) {
     app.look_ahead.made_for = None;
     app.renderer.look_ahead(Vec::new(), AHEAD_PRIORITY);
     app.renderer.retain_ahead_thumbnails(&[]);

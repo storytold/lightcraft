@@ -4089,3 +4089,19 @@ fn a_stand_in_running_when_detail_is_left_keeps_its_memory_counted_until_it_ends
     let again = ahead_asked(&app).contains(&("stand-in", 2)) || app.renderer.textures.keys().any(|s| matches!(s, Slot::QuickAhead(_)));
     assert!(again, "then it is asked for again");
 }
+
+// Given a look-ahead plan that did not settle (its passes queued work, then left no plan behind), when
+// Detail shows no photo, then that work leaves the queue too, whatever the last plan did (review of #7034)
+#[test]
+fn detail_with_no_photo_drops_the_work_of_a_plan_that_did_not_settle() {
+    let (mut app, _ctx) = raw_loupe(9);
+    app.session.sort.key = lightcraft_catalog::SortKey::FileName;
+    app.session.sort.ascending = true;
+    app.ui.view = crate::state::ViewMode::Detail;
+    crate::panels::detail::update_look_ahead(&mut app, PhotoId(2), 64, true, ALL, ROOMY);
+    app.look_ahead.unsettle();
+    assert!(!ahead_asked(&app).is_empty(), "the passes queued work");
+    crate::panels::detail::clear_look_ahead(&mut app);
+    assert_eq!(ahead_asked(&app), Default::default(), "none of it is left");
+    assert_eq!(app.renderer.pool.queued(), 0);
+}

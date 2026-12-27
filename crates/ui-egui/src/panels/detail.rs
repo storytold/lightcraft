@@ -65,7 +65,7 @@ use lens_blur::{lens_blur_brush_overlay, lens_blur_shape_overlay};
 pub use look_ahead::LookAhead;
 pub(crate) use look_ahead::{Prepare, thumbs_around};
 #[cfg(test)]
-pub(crate) use look_ahead::{look_ahead, update as update_look_ahead};
+pub(crate) use look_ahead::{clear as clear_look_ahead, look_ahead, update as update_look_ahead};
 use masks::{RegionContext, RegionEdit, color_range_pick, mask_overlay, region_overlay};
 pub(crate) use retouch::spot_brush;
 use retouch::{eye_overlay, remove_overlay};
