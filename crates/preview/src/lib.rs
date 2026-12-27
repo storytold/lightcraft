@@ -40,24 +40,18 @@ struct Write {
     key: Hash128,
     img: Arc<Rgba8>,
     cost: usize,
-    /// Its place among the deferred writes ([`PreviewCache::removed`]).
-    seq: u64,
+    /// Its place among the reads and writes under way ([`UnderWay`]).
+    place: u64,
 }
 
-/// The keys [`PreviewCache::remove_at`] dropped while writes were waiting, each with the place of the next write at
-/// that moment: an earlier write of the key must not bring the image back.
-#[cfg(not(target_arch = "wasm32"))]
+/// The reads of files and the writes under way (a deferred one from the moment it is asked for), and the keys
+/// [`PreviewCache::remove_at`] dropped meanwhile, each with the place of the next one to start at that moment: what
+/// started before that must not bring the image back.
 #[derive(Default)]
-struct Removed {
+struct UnderWay {
     next: u64,
-    keys: std::collections::HashMap<Hash128, u64>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Removed {
-    fn covers(&self, job: &Write) -> bool {
-        self.keys.get(&job.key).is_some_and(|&before| job.seq < before)
-    }
+    running: usize,
+    removed: std::collections::HashMap<Hash128, u64>,
 }
 
 /// Rendered-thumbnail cache: memory LRU over an optional disk cache.
@@ -70,10 +64,10 @@ pub struct PreviewCache {
     #[cfg(not(target_arch = "wasm32"))]
     writer: Mutex<Option<std::sync::mpsc::Sender<Write>>>,
     queued: Arc<AtomicUsize>,
-    /// How often [`Self::remove_at`] dropped a key.
-    removals: AtomicUsize,
-    #[cfg(not(target_arch = "wasm32"))]
-    removed: Mutex<Removed>,
+    under_way: Mutex<UnderWay>,
+    /// Tests: called between the file's part of a read or write and the memory's.
+    #[cfg(test)]
+    between: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl PreviewCache {
@@ -90,10 +84,48 @@ impl PreviewCache {
             #[cfg(not(target_arch = "wasm32"))]
             writer: Mutex::new(None),
             queued: Arc::new(AtomicUsize::new(0)),
-            removals: AtomicUsize::new(0),
-            #[cfg(not(target_arch = "wasm32"))]
-            removed: Mutex::default(),
+            under_way: Mutex::default(),
+            #[cfg(test)]
+            between: std::sync::OnceLock::new(),
         }
+    }
+
+    /// A read or write starts: its place, for [`Self::removed_since`]. [`Self::end`] once it is over.
+    fn begin(&self) -> u64 {
+        let mut u = self.under_way.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let place = u.next;
+        u.next = place.wrapping_add(1);
+        u.running = u.running.saturating_add(1);
+        place
+    }
+
+    fn end(&self) {
+        let mut u = self.under_way.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        u.running = u.running.saturating_sub(1);
+        if u.running == 0 {
+            u.removed.clear();
+        }
+    }
+
+    /// Whether `key` was dropped after the read or write at `place` started.
+    fn removed_since(&self, place: u64, key: Hash128) -> bool {
+        self.under_way.lock().unwrap_or_else(std::sync::PoisonError::into_inner).removed.get(&key).is_some_and(|&next| place < next)
+    }
+
+    /// Keep `img` in memory, unless `key` was dropped since `place`: then `false`. (A removal notes the key before it
+    /// clears memory, and this looks with memory locked: the image is either not kept or cleared by it.)
+    fn keep_since(&self, place: u64, key: Hash128, img: Arc<Rgba8>) -> bool {
+        #[cfg(test)]
+        if let Some(between) = self.between.get() {
+            between();
+        }
+        let c = cost(&img);
+        let mut mem = self.mem.lock().unwrap_or_else(|e| e.into_inner());
+        let keep = !self.removed_since(place, key);
+        if keep {
+            mem.insert(key, img, c);
+        }
+        keep
     }
 
     /// Bytes of images waiting for a deferred disk write.
@@ -128,14 +160,12 @@ impl PreviewCache {
         if let Some(v) = self.mem.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return Some(v.clone());
         }
-        let removals = self.removals.load(Ordering::SeqCst);
-        let img = Arc::new(self.disk.as_ref()?.get(key)?);
-        let mut mem = self.mem.lock().unwrap_or_else(|e| e.into_inner());
-        // (not when a key was removed while the file was read: it may be this one)
-        if self.removals.load(Ordering::SeqCst) == removals {
-            mem.insert(key, img.clone(), cost(&img));
-        }
-        Some(img)
+        let disk = self.disk.as_ref()?;
+        let place = self.begin();
+        // (dropped while its file was read: a miss)
+        let img = disk.get(key).map(Arc::new).filter(|img| self.keep_since(place, key, img.clone()));
+        self.end();
+        img
     }
 
     /// The size of the image kept under `key` (memory, else disk: read from its file's header), without
@@ -202,40 +232,40 @@ impl PreviewCache {
 
     /// [`Self::put`] for a job of `generation`. Returns whether the image is kept where it lasts: `false` when
     /// the cache was cleared or retired since the job was made (nothing is kept; see [`Self::generation`] to
-    /// tell), or when the disk cache could not write the file (the image is kept in memory all the same).
+    /// tell), when the image was dropped while it was written ([`Self::remove_at`]; nothing is kept either), or when
+    /// the disk cache could not write the file (the image is kept in memory all the same).
     pub fn put_at(&self, generation: u64, key: Hash128, img: Arc<Rgba8>) -> bool {
         let current = self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if *current != Some(generation) {
             return false;
         }
+        let place = self.begin();
         let written = self.disk.as_ref().is_none_or(|d| d.put(key, &img));
-        let c = cost(&img);
-        self.mem.lock().unwrap_or_else(|e| e.into_inner()).insert(key, img, c);
-        written
+        let kept = self.keep_since(place, key, img);
+        if !kept && let Some(d) = &self.disk {
+            d.remove(key);
+        }
+        self.end();
+        written && kept
     }
 
-    /// Drop the image kept under `key`, in memory and on disk, and any write of it still waiting: a job of `generation`
-    /// found that it is another file's.
+    /// Drop the image kept under `key`, in memory and on disk, and what a read or write of it under way would keep: a
+    /// job of `generation` found that it is another file's.
     pub fn remove_at(&self, generation: u64, key: Hash128) {
         let current = self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if *current != Some(generation) {
             return;
         }
-        // (counted before memory is cleared: a read of the file that ends later doesn't put it back)
-        self.removals.fetch_add(1, Ordering::SeqCst);
+        {
+            // (before the image goes: a read or write under way looks here once it is done)
+            let mut u = self.under_way.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if u.running > 0 {
+                let next = u.next;
+                u.removed.insert(key, next);
+            }
+        }
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         if let Some(d) = &self.disk {
-            // (before the file goes: a write in progress looks here again once it is done)
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                let mut removed = self.removed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if self.queued_bytes() == 0 {
-                    removed.keys.clear();
-                } else {
-                    let next = removed.next;
-                    removed.keys.insert(key, next);
-                }
-            }
             d.remove(key);
         }
     }
@@ -252,34 +282,40 @@ impl PreviewCache {
             return;
         }
         let c = cost(&img);
+        // (before memory has the image: a removal that clears it there stops the write too)
+        let place = self.begin();
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).insert(key, img.clone(), c);
         drop(current);
-        let Some(d) = &self.disk else { return };
+        let Some(d) = &self.disk else {
+            self.end();
+            return;
+        };
         #[cfg(target_arch = "wasm32")]
         {
+            let _ = place;
             d.put(key, &img);
+            self.end();
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let _ = d;
             if self.queued.load(Ordering::Relaxed).saturating_add(c) > MAX_QUEUED_BYTES {
                 log::debug!("preview cache: disk writes are behind; this one is skipped (the image stays in memory)");
+                self.end();
                 return;
             }
             let mut writer = self.writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if writer.is_none() {
                 *writer = self.start_writer();
             }
-            let Some(tx) = writer.as_ref() else { return };
-            let seq = {
-                // (counted as waiting while the lock is held, so a removal sees either both or neither)
-                let mut removed = self.removed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                self.queued.fetch_add(c, Ordering::Relaxed);
-                removed.next += 1;
-                removed.next - 1
+            let Some(tx) = writer.as_ref() else {
+                self.end();
+                return;
             };
-            if tx.send(Write { generation, key, img, cost: c, seq }).is_err() {
+            self.queued.fetch_add(c, Ordering::Relaxed);
+            if tx.send(Write { generation, key, img, cost: c, place }).is_err() {
                 self.queued.fetch_sub(c, Ordering::Relaxed);
+                self.end();
                 *writer = None;
             }
         }
@@ -299,7 +335,7 @@ impl PreviewCache {
                     if *current == Some(job.generation)
                         && let Some(d) = &me.disk
                     {
-                        let gone = || me.removed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).covers(&job);
+                        let gone = || me.removed_since(job.place, job.key);
                         if !gone() {
                             d.put(job.key, &job.img);
                             // (removed while it was written)
@@ -308,6 +344,7 @@ impl PreviewCache {
                             }
                         }
                     }
+                    me.end();
                 }
                 queued.fetch_sub(job.cost, Ordering::Relaxed);
             }

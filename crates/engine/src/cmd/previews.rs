@@ -339,6 +339,10 @@ fn built_for(jobs: &[RenderJob], sizes: Option<&BuildSizes>) -> bool {
     let mut view = None;
     for j in jobs {
         if j.view_cache.is_some() {
+            // (what is kept shows the file that was there before: the build looks at the photo again, and says so)
+            if j.original_keys.views_outdated {
+                return false;
+            }
             let requested = j.request.max_w.max(j.request.max_h);
             let need = sizes.and_then(|s| s.minimum).unwrap_or(requested).min(requested);
             let Some(edge) = j
@@ -538,9 +542,12 @@ fn wait_in_line(s: &Session, c: &str, p: &Value, what: &str, busy: bool, request
 /// (the grid thumbnail is made from the view's source instead of decoding the file again).
 /// `None` when `cancel` was asked for before a job started: that photo is not counted as done.
 /// `force`: the grid thumbnail is rendered too, not taken from the cache it is written to.
-fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, force: bool) -> Option<bool> {
+pub(crate) fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, force: bool) -> Option<bool> {
     let mut decoded: Option<crate::media::DecodedSource> = None;
     let mut ok = true;
+    // (of the view's job, which the thumbnail's may come before, and a cancel then leaves out)
+    let views: Vec<_> = jobs.iter().flat_map(|j| j.kept_views().map(|(cache, key)| (cache.clone(), j.cache_generation, key))).collect();
+    let mut outdated = false;
     for mut j in jobs {
         // between a photo's own previews too (a cancelled 1:1 view skips its grid thumbnail)
         if build.is_some_and(|b| b.cancel.load(Ordering::Relaxed)) {
@@ -568,7 +575,6 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, for
         let rewrite = if force { j.cache.take().map(|c| (c, j.cache_generation)) } else { None };
         let reads_file = matches!(j.source, crate::media::SourceRef::File { .. });
         let header = j.info.clone();
-        let original_view = j.original_keys.view;
         let held_fits = match &j.source {
             crate::media::SourceRef::Loaded(from) | crate::media::SourceRef::Fit { from, .. } => from.fits_photo(&header),
             _ => true,
@@ -587,19 +593,20 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, for
             ok = false;
         }
         // (the view of a photo whose stored size is wrong isn't kept, as for the loupe, nor is one from before, which
-        // shows the file that was there then; that is no failure, but the build says so)
+        // shows the file that was there then; that is no failure, but the build says so, whichever job finds it)
         let fits = held_fits && r.loaded.as_ref().is_none_or(|l| l.fits_photo(&header));
-        if let Some(((cache, key), generation, photo, _)) = keep.as_ref().filter(|_| !fits) {
-            log::warn!("building previews: the view of photo {} is not kept: its stored size doesn't match its file (Reload from Disk)", photo.0);
-            original_view.into_iter().chain([*key]).for_each(|key| cache.remove_at(*generation, key));
+        if !fits && !outdated {
+            outdated = true;
+            log::warn!("building previews: no view of photo {} is kept: its stored size doesn't match its file (Reload from Disk)", r.photo.0);
+            views.iter().for_each(|(cache, generation, key)| cache.remove_at(*generation, *key));
             if let Some(build) = build {
                 let mut listed = build.wrong_size.lock().unwrap_or_else(PoisonError::into_inner);
-                if !listed.contains(&photo.0) {
-                    listed.push(photo.0);
+                if !listed.contains(&r.photo.0) {
+                    listed.push(r.photo.0);
                 }
             }
         }
-        let keep = keep.filter(|_| fits);
+        let keep = keep.filter(|_| !outdated);
         if let (Some(((cache, key), generation, photo, requested)), Ok(img)) = (keep, r.rendered.as_ref()) {
             // Hold the read guard across both put_at and record. A switch
             // must see the write in the old library's budget or prevent it.

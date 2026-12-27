@@ -80,6 +80,61 @@ fn a_waiting_write_does_not_bring_a_removed_image_back() {
     }
 }
 
+/// Nor does a read of its file, or a write made at once, that was in progress when it was removed.
+#[test]
+fn a_read_or_write_under_way_does_not_bring_a_removed_image_back() {
+    for writing in [true, false] {
+        let dir = std::env::temp_dir().join(format!("lc-thumbnail-removed-under-way-{}-{}", std::process::id(), next_tick()));
+        let key = hash_bytes(b"removed");
+        assert!(PreviewCache::with_disk(1 << 20, &dir, 1 << 20).put_at(0, key, Arc::new(gradient(8, 8, 0))));
+        let cache = Arc::new(PreviewCache::with_disk(1 << 20, &dir, 1 << 20));
+        let (removing, once) = (Arc::downgrade(&cache), std::sync::Once::new());
+        let _ = cache.between.set(Box::new(move || {
+            once.call_once(|| {
+                let cache = removing.upgrade().unwrap();
+                std::thread::spawn(move || cache.remove_at(0, key)).join().unwrap();
+            });
+        }));
+        let kept = if writing { cache.put_at(0, key, Arc::new(gradient(8, 8, 0))) } else { cache.get_at(0, key).is_some() };
+        assert!(!kept, "writing: {writing}");
+        assert!(cache.get_memory(key).is_none() && cache.stored_dims(key).is_none(), "writing: {writing}");
+        // one that starts after the removal is kept
+        assert!(cache.put_at(0, key, Arc::new(gradient(8, 8, 0))) && cache.get_memory(key).is_some());
+        cache.clear();
+    }
+}
+
+/// The bytes counted stay those on disk when a file is removed or written while a prune looks through the folder.
+#[test]
+fn a_change_during_a_prune_is_counted_once() {
+    for remove in [true, false] {
+        let dir = temp_dir(if remove { "prune-remove" } else { "prune-write" });
+        let cache = Arc::new(DiskCache::new(&dir, 1 << 20));
+        let keys: Vec<Hash128> = (0..12u8).map(|i| hash_bytes(&[i])).collect();
+        for &key in &keys {
+            assert!(cache.put(key, &gradient(64, 48, 3)));
+        }
+        let (changing, changed, key) = (Arc::downgrade(&cache), std::sync::atomic::AtomicBool::new(false), keys[4]);
+        let _ = cache.scanned.set(Box::new(move || {
+            // (the write starts a prune of its own)
+            if changed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            let cache = changing.upgrade().unwrap();
+            if remove {
+                cache.remove(key);
+            } else {
+                cache.put(hash_bytes(b"new"), &gradient(96, 96, 5));
+            }
+        }));
+        cache.set_budget(cache.size() / 2);
+        cache.prune();
+        assert!(cache.size() > 0 && cache.size() <= cache.budget(), "remove: {remove}");
+        assert_eq!(cache.size(), cache_bytes_on_disk(&dir), "remove: {remove}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[test]
 fn retired_cache_keeps_its_files_but_refuses_every_read_and_write() {
     let dir = temp_dir("retire");

@@ -254,7 +254,7 @@ impl crate::Session {
             k.finish()
         };
         let cache = thumb_bucket.map(|b| (self.media.rendered.clone(), Self::with_smart_wb(thumb_key(b), smart_wb)));
-        let original_keys = OriginalKeys { cache: thumb_bucket.filter(|_| smart_wb != 0).map(thumb_key), view: None };
+        let original_keys = OriginalKeys { cache: thumb_bucket.filter(|_| smart_wb != 0).map(thumb_key), ..OriginalKeys::default() };
         // an online-only original is never read for a thumbnail: that would download it, and a grid scrolled through
         // a synced library would download it photo by photo (Build Previews still renders it). Whether it is one is
         // asked where the job runs, whatever source the job holds. What Build Previews kept, the largest size, may
@@ -403,7 +403,7 @@ impl crate::Session {
             if denoise_salt == 0 { ck } else { Hasher128::new().u64(ck.0 as u64).u64((ck.0 >> 64) as u64).str("denoise").u64(denoise_salt).finish() }
         };
         let ck = denoised(Self::with_smart_wb(base, smart_wb));
-        let original_keys = OriginalKeys { cache: (smart_wb != 0).then(|| denoised(base)), view: None };
+        let original_keys = OriginalKeys { cache: (smart_wb != 0).then(|| denoised(base)), ..OriginalKeys::default() };
         Some(RenderJob {
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
@@ -477,7 +477,7 @@ impl crate::Session {
         );
         let smart_wb = self.source_wb_key(&p, Some(&source));
         let ck = Self::with_smart_wb(base, smart_wb);
-        let original_keys = OriginalKeys { cache: (smart_wb != 0).then_some(base), view: None };
+        let original_keys = OriginalKeys { cache: (smart_wb != 0).then_some(base), ..OriginalKeys::default() };
         // (a raw's embedded preview has no correction: a corrected tile is rendered)
         let preview_cut = if ai_defringe.is_some() { None } else { self.face_preview_cut(&p, rect, edge, needed as usize) };
         Some(RenderJob {
@@ -600,8 +600,11 @@ impl crate::Session {
         let p = self.catalog.photo(id)?;
         // The proxy can still be decoded in memory after a build invalidated its availability.
         let (key, original) = self.view_keys_for(p, apply_crop, Some(&job.source));
+        let (other, other_original) = self.view_keys_for(p, !apply_crop, Some(&job.source));
         job.view_cache = Some((self.media.rendered.clone(), key));
         job.original_keys.view = original;
+        job.original_keys.other_view = [Some(other), other_original];
+        job.original_keys.views_outdated = self.media.decoded_shape_differs(p);
         Some(job)
     }
 
@@ -717,7 +720,10 @@ impl crate::Session {
         // (the thumbnail job itself starts with the cached thumbnail, after the sharper embedded preview)
         let profile_salt = self.media.camera_profile_salt(&p, &p.develop.profile.id);
         let (salted, original) = self.view_keys(&p, apply_crop);
-        let cached = original.into_iter().chain([salted]).map(|k| (self.media.rendered.clone(), k)).collect();
+        // (a view of the file that was there before is not the photo)
+        let views = (!self.media.decoded_shape_differs(&p)).then_some((salted, original));
+        let cached =
+            views.into_iter().flat_map(|(salted, original)| original.into_iter().chain([salted])).map(|k| (self.media.rendered.clone(), k)).collect();
         // (the photo too: a virtual copy shares the file and, unedited, the settings)
         let h = Hasher128::new()
             .str(&content_key(&p))
@@ -851,6 +857,19 @@ impl crate::Session {
         }
         if let Some(info) = self.cache_source(r) {
             self.learn_as_shot_wb(r.photo, info);
+        }
+        if r.loaded.is_some() || r.decoded.is_some() {
+            self.drop_outdated_views(r.photo);
+        }
+    }
+
+    /// Drop the views kept of photo `id` as it is edited now when its file turned out to be another than they were made
+    /// from: a thumbnail may be what finds it, and a later session would show them until it decodes the file.
+    fn drop_outdated_views(&self, id: PhotoId) {
+        let Some(p) = self.catalog.photo(id).filter(|p| self.media.decoded_shape_differs(p)) else { return };
+        let cache = &self.media.rendered;
+        for (own, original) in [true, false].map(|apply_crop| self.view_keys(p, apply_crop)) {
+            original.into_iter().chain([own]).for_each(|key| cache.remove_at(cache.generation(), key));
         }
     }
 

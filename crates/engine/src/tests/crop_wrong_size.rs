@@ -74,31 +74,82 @@ fn cropping_a_photo_whose_file_has_another_shape_warns_until_it_is_reloaded() {
     assert!((shown.width as f64 / shown.height as f64 - 1.5).abs() < 0.03, "{} × {}", shown.width, shown.height);
 }
 
-/// Once a render finds another picture in the photo's file, the view kept of the earlier one isn't shown any more. A
+/// Once a render finds another picture in the photo's file, whichever render that is, the loupe no longer shows a view
+/// kept of the earlier one: neither the photo's, for a later session too, nor that of settings an undo brings back. A
 /// build that is given the photo twice lists it once.
 #[test]
 fn the_view_of_the_earlier_file_is_dropped() {
     let dir = TestDir::new("crop-earlier-view");
-    for build in [false, true] {
-        let file = dir.join(if build { "built.png" } else { "loupe.png" });
+    for found_by in ["loupe", "whole view", "thumbnail", "build"] {
+        let file = dir.join(format!("{found_by}.png"));
         std::fs::write(&file, png(1200, 1800)).unwrap();
         let mut s = Session::new().with_fs();
         let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
         let id = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
-        let small = s.loupe_job(id, 400, 400, true).unwrap();
-        let (cache, key) = small.view_cache.clone().unwrap();
-        assert!(small.run().rendered.is_ok() && cache.get(key).is_some(), "build: {build}");
+        s.selection = crate::Selection { ids: vec![id], active: Some(id) };
+        let keep = |s: &mut Session| {
+            let small = s.loupe_job(id, 400, 400, true).unwrap();
+            let (cache, key) = small.view_cache.clone().unwrap();
+            assert!(small.run().rendered.is_ok() && cache.get(key).is_some(), "{found_by}");
+            (cache, key)
+        };
+        keep(&mut s);
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
+        let (cache, key) = keep(&mut s);
 
         std::fs::write(&file, png(1800, 1200)).unwrap();
         s.media.forget(id);
-        if build {
+        if found_by == "build" {
             let params = json!({"size": "standard", "edge": 1200, "ids": [id.0, id.0], "wait": true, "force": true});
             assert_eq!(s.execute("library.buildPreviews", &params).unwrap()["wrongSize"], json!([id.0]));
-        } else {
-            assert!(s.loupe_job(id, 1200, 1200, true).unwrap().run().rendered.is_ok());
+            assert!(cache.get(key).is_none(), "{found_by}");
+            continue;
         }
-        assert!(cache.get(key).is_none(), "build: {build}");
+        let job = match found_by {
+            "loupe" => s.loupe_job(id, 1200, 1200, true),
+            "whole view" => s.loupe_job(id, 1200, 1200, false),
+            _ => s.thumb_job(id, 64),
+        };
+        let r = job.unwrap().run();
+        assert!(r.rendered.is_ok(), "{found_by}");
+        s.accept(&r);
+        assert!(cache.get(key).is_none(), "{found_by}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        let before = s.loupe_job(id, 400, 400, true).unwrap();
+        let (cache, key) = before.view_cache.clone().unwrap();
+        assert!(cache.get(key).is_some() && before.cached_view().is_none(), "{found_by}");
+        let shown = before.run().rendered.unwrap().image;
+        assert!(shown.width > shown.height && cache.get(key).is_none(), "{found_by}");
     }
+}
+
+/// A build that renders the thumbnail first and is cancelled before the view still lists the photo, and drops the view.
+#[test]
+fn a_build_cancelled_after_the_thumbnail_still_lists_the_photo() {
+    use std::sync::Arc;
+    let dir = TestDir::new("crop-cancelled-build");
+    let file = dir.join("DSC_0025.png");
+    std::fs::write(&file, png(400, 600)).unwrap();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+    let view = s.loupe_job(id, 200, 200, true).unwrap();
+    let (cache, key) = view.view_cache.clone().unwrap();
+    assert!(view.run().rendered.is_ok() && cache.get(key).is_some());
+
+    let build = crate::cmd::previews::PreviewBuild::default();
+    let cancel = build.cancel.clone();
+    s.media.file_loader = Some(Arc::new(move |_, _, _| {
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok((lightcraft_raster::Rgb32f::filled(600, 400, [0.2; 3]), Default::default()))
+    }));
+    s.media.reduced_loader = None;
+    s.media.forget(id);
+    let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(200));
+    assert!(jobs.len() == 2 && jobs[0].view_cache.is_none(), "the thumbnail comes first");
+    assert_eq!(crate::cmd::previews::run_photo_cancellable(jobs, Some(&build), true), None);
+    assert_eq!(build.json()["wrongSize"], json!([id.0]));
+    assert!(cache.get(key).is_none());
 }
 
 /// A picture only a little off the stored shape is told by its own size: a thumbnail made after the preview, too small

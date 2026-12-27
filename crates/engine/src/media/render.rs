@@ -75,6 +75,12 @@ pub struct RenderJob {
 pub struct OriginalKeys {
     pub cache: Option<Hash128>,
     pub view: Option<Hash128>,
+    /// Where the photo's view with the crop the other way (cropped or whole) may be kept, never read here: it goes with
+    /// this job's own when the file turns out to be another ([`RenderJob::kept_views`]).
+    pub other_view: [Option<Hash128>; 2],
+    /// The photo's file is known to be another than the kept views show ([`crate::Session::stored_shape_is_wrong`]):
+    /// none of them may answer the job.
+    pub views_outdated: bool,
 }
 
 /// Whether the file at a path is online only ([`crate::cloud_files::path_is_placeholder`]).
@@ -173,6 +179,13 @@ impl RenderJob {
     /// [`Self::cache_reads`] for the view preview.
     pub(crate) fn view_reads(&self) -> impl Iterator<Item = (&Arc<PreviewCache>, Hash128)> + '_ {
         self.view_cache.iter().flat_map(move |(cache, own)| self.original_keys.view.into_iter().chain([*own]).map(move |k| (cache, k)))
+    }
+
+    /// Everywhere a view of the job's photo as it is edited now may be kept: what to drop when its file turns out to be
+    /// another than those views were made from.
+    pub(crate) fn kept_views(&self) -> impl Iterator<Item = (&Arc<PreviewCache>, Hash128)> + '_ {
+        let other = self.view_cache.iter().flat_map(|(cache, _)| self.original_keys.other_view.into_iter().flatten().map(move |k| (cache, k)));
+        self.view_reads().chain(other)
     }
 
     /// Sample the selected curve's input using this job's source. Frontends start with a
@@ -436,6 +449,7 @@ impl RenderJob {
             || self.request.window.is_some()
             || self.settings.hdr.enabled
             || self.slide.is_some()
+            || self.original_keys.views_outdated
         {
             return None;
         }
@@ -765,8 +779,8 @@ impl RenderJob {
                     Ok(())
                 };
                 if !right_shape {
-                    // a view kept before shows the file that was there then
-                    self.view_reads().for_each(|(cache, key)| cache.remove_at(self.cache_generation, key));
+                    // the views kept before show the file that was there then
+                    self.kept_views().for_each(|(cache, key)| cache.remove_at(self.cache_generation, key));
                 } else if let Some((cache, key)) = &self.view_cache
                     && can_keep
                     && self.request.quality == Quality::Full
