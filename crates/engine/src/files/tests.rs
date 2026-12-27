@@ -319,9 +319,9 @@ fn a_fujifilm_x_trans_iii_raf_reads_kelvin_through_its_neutral_pair() {
 }
 
 /// A merged DNG (Photo Merge) of a raw without colour matrices shows the As Shot temperature and tint its source
-/// shows, on every scale: through the measured matrices (ILCE-7M3), through the presets (ILCA-99M2), the relative
-/// scale's 6500 K / 0 (DSC-R1) and a file's own white (an unfitted format). Merges of real ILCE-7M3 brackets
-/// opened at 6113–7307 K / +115 where the ARWs show 3932–5268 K / +7.
+/// shows, on every scale: through the measured matrices (ILCE-7M3 and the RX1RM3 with AnalogBalance), through the
+/// presets (ILCA-99M2), the relative scale's 6500 K / 0 (DSC-R1) and a file's own white (an unfitted format).
+/// Merges of real ILCE-7M3 brackets opened at 6113–7307 K / +115 where the ARWs show 3932–5268 K / +7.
 #[test]
 fn a_merged_dng_shows_the_white_balance_its_source_shows() {
     use lightcraft_raw::{ColorData, RawFormat};
@@ -335,10 +335,22 @@ fn a_merged_dng_shows_the_white_balance_its_source_shows() {
         (8500.0, g(3136.0, 1300.0)),
     ]);
     let with_presets = ColorData { kelvin_presets: presets, ..Default::default() };
+    let rx1rm3 = meta("SONY", "DSC-RX1RM3");
+    let sensor_wb = [2.2929688f32, 1.0, 1.8417969];
+    let remaining_wb = [1.7126185f32, 1.0, 0.4980195];
+    let analog_balance = std::array::from_fn(|i| f64::from(sensor_wb[i]) / f64::from(remaining_wb[i]));
+    let balanced = ColorData { analog_balance: Some(analog_balance), ..Default::default() };
+    let camera = lightcraft_raw::spectral::find(rx1rm3.make.as_deref(), "DSC-RX1RM3").unwrap();
+    let expected = lightcraft_raw::spectral::as_shot_white_through(camera, &ColorData::default(), Some(sensor_wb)).unwrap();
+    let scale = WbScaleOf::new(RawFormat::Arw, &balanced, Some(remaining_wb), &rx1rm3);
+    let actual = scale.scale_white.unwrap();
+    assert!((actual.x - expected.x).abs() < 1e-6 && (actual.y - expected.y).abs() < 1e-6, "{actual:?} vs {expected:?}");
+
     let cases = [
         (RawFormat::Arw, ColorData::default(), [2.5039f32, 1.0, 1.5078], meta("SONY", "ILCE-7M3")),
         // Downsized lossless ARWs already carry the shot balance, so their remaining gains are unit.
         (RawFormat::Arw, ColorData { analog_balance: Some([2.2, 1.0, 1.6]), ..Default::default() }, [1.0; 3], meta("SONY", "ILCE-7M4")),
+        (RawFormat::Arw, balanced, remaining_wb, rx1rm3),
         (RawFormat::Arw, with_presets, g(2500.0, 1668.0), meta("SONY", "ILCA-99M2")),
         (RawFormat::Arw, ColorData::default(), [2.2, 1.0, 1.6], meta("SONY", "DSC-R1")),
         (RawFormat::Rw2, ColorData::default(), [2.0, 1.0, 1.4], meta("Panasonic", "DC-G9")),
@@ -348,6 +360,7 @@ fn a_merged_dng_shows_the_white_balance_its_source_shows() {
         let source = WbScaleOf::new(format, &color, Some(mul), &meta);
         let t = lightcraft_raw::color::camera_transform_of(&color, own);
         let dng = crate::camera_preview::dng_colour(&color, &source.dng_white(&color, own), &t, None).unwrap();
+        assert_eq!(dng.analog_balance, color.analog_balance);
         let merged = WbScaleOf::new(RawFormat::Dng, &dng, None, &meta);
         let shown = source.as_shot(own);
         assert_eq!(merged.as_shot(lightcraft_raw::color::as_shot_white_of(&dng, None)), shown, "{:?}", meta.model);
@@ -1509,7 +1522,7 @@ fn dng_embedded_develop_edits_prevent_preview_fitting() {
     let mut raw = dng_fit_scene();
     raw.metadata.make = Some("Panasonic".into());
     raw.metadata.model = Some("DC-S9".into());
-    let dcp = DcpProfile { name: "Tone test".into(), camera_model: "DC-S9".into(), color: raw.color.clone() };
+    let dcp = DcpProfile { name: "Tone test".into(), camera_model: "DC-S9".into(), color: raw.color.clone(), default_black_render: 0 };
     let jpeg = dng_fit_jpeg(&raw);
     let edited = dng_edit();
     let unedited = dng_with_preview(&raw, &jpeg, None, CONVERTER);
@@ -1625,6 +1638,28 @@ fn camera_look_in_lanes_matches_pixel_by_pixel() {
     let m = colour.matrix.to_f32();
     for (p, got) in img.data.iter().zip(&lanes.data) {
         assert_eq!(got.map(f32::to_bits), colour.pixel(&m, *p).map(f32::to_bits), "{p:?}");
+    }
+}
+
+/// A decode for a measured look keeps the channel a saturated colour has below 0, so the camera colour comes back out of
+/// the pixels. Clipping the channel would give another colour.
+#[test]
+fn a_decode_for_a_look_gives_back_saturated_camera_colours() {
+    let matrix = crate::camera_profiles::get("X-T4").expect("the bundled X-T4 profile").matrix();
+    let wb = [1.9, 1.0, 1.6];
+    let camera =
+        lightcraft_pipeline::looks::CameraRgb { model: "X-T4".into(), matrix: matrix.to_f32(), hue_sat: None, deferred: true, exposure: 1.0 };
+    let inverse = camera.inverse().unwrap();
+    let saturated = [[0.10f32, 0.35, 0.08], [0.50, 0.30, 0.05], [0.02, 0.30, 0.35]];
+    let mut kept = Rgb32f::from_fn(3, 1, |x, _| std::array::from_fn(|k| saturated[x][k] / wb[k]));
+    CameraColourModel { wb, matrix, gain: 1.0, tables: None, hue_sat: None }.apply(&mut kept);
+    let mut clipped = kept.clone();
+    clipped.map_in_place(|rgb| rgb.map(|v| v.max(0.0)));
+    let error = |img: &Rgb32f, x: usize| (0..3).map(|k| (inverse.camera_rgb(img.data[x])[k] - saturated[x][k]).abs()).fold(0.0f32, f32::max);
+    for x in 0..3 {
+        assert!(kept.data[x].iter().any(|v| *v < 0.0), "outside Rec.2020: {:?}", kept.data[x]);
+        assert!(error(&kept, x) < 1e-5, "{:?} comes back {:?}", saturated[x], inverse.camera_rgb(kept.data[x]));
+        assert!(clipped.data[x].iter().all(|v| *v >= 0.0) && error(&clipped, x) > 0.01, "clipped, it doesn't");
     }
 }
 
@@ -2178,6 +2213,10 @@ fn unsupported_raw_imports_as_preview_only_and_survives_reopen() {
     let q = s.execute("catalog.query", &json!({"filter": {}})).unwrap();
     assert_eq!(q["photos"][0]["path"], json!(path));
     assert_eq!(q["photos"][0]["previewOnly"], json!(why), "{q}");
+    // a sample could help; a session that checks files synchronously looks for no original during a query, so
+    // whether this one is there is not known (#650)
+    assert!(q["photos"][0]["previewOnlySample"]["url"].is_string(), "{q}");
+    assert!(q["photos"][0]["previewOnlySample"]["originalFound"].is_null(), "{q}");
     let i = s.execute("photo.inspect", &json!({"id": id.0})).unwrap();
     assert_eq!(i["preview_only"], json!(why), "{i}");
     // a library reopen keeps it
@@ -2374,6 +2413,175 @@ fn decode_failures_of_recognised_raws_may_fall_back_to_the_preview() {
     assert!(!damaged(cr3, RawError::Corrupt("bad".into())));
 }
 
+/// A sample file is asked for only where one helps: the stored reason of an unsupported variant (CR3 too) reads
+/// back as one; that of every other decoder failure (damage, an invalid structure, a size limit, any CR3 failure),
+/// also as earlier versions stored it, or a codec refused for licensing does not.
+#[test]
+fn a_sample_is_asked_for_only_for_an_unsupported_variant() {
+    use super::{PreviewOnlyCause as Cause, preview_only_cause, raw_sample_wanted};
+    use craft_tiff::TiffError;
+    use lightcraft_raw::RawError;
+    let cr3: &[u8] = b"\0\0\0\x18ftypcrx \0\0\0\x01";
+    let stored = |bytes: &[u8], e: RawError| preview_reason(bytes, e).unwrap();
+    for (bytes, why) in [(&b"x"[..], "compression 99"), (cr3, "CR3 without a Bayer raw track")] {
+        let why = stored(bytes, RawError::Unsupported(why.into()));
+        assert_eq!(preview_only_cause(&why), Cause::Variant, "{why}");
+        assert!(raw_sample_wanted(&why), "{why}");
+    }
+    let failures = [
+        RawError::Corrupt("bad strip".into()),
+        RawError::Limit("lossless JPEG frame larger than expected"),
+        RawError::Tiff(TiffError::Truncated(4096)),
+        RawError::Tiff(TiffError::Invalid("IFD loop".into())),
+        RawError::Tiff(TiffError::Limit("too many IFDs")),
+        RawError::Tiff(TiffError::MissingTag(273)),
+        RawError::Tiff(TiffError::NotTiff),
+    ];
+    for (bytes, e) in failures.iter().map(|e| (&b"x"[..], e.clone())).chain(failures.iter().chain([&RawError::NotRaw]).map(|e| (cr3, e.clone()))) {
+        let why = stored(bytes, e.clone());
+        assert_ne!(preview_only_cause(&why), Cause::Variant, "{e:?}: {why}");
+        assert!(!raw_sample_wanted(&why), "{e:?}: {why}");
+    }
+    // whatever says the file is damaged (`previewOnlyDamaged`) reads back as damaged
+    for e in [RawError::Corrupt("bad strip".into()), RawError::Tiff(TiffError::Truncated(4096))] {
+        let why = stored(b"x", e.clone());
+        assert!(preview_only_damaged(&why), "{e:?}");
+        assert_eq!(preview_only_cause(&why), Cause::Damaged, "{e:?}");
+    }
+    // reasons stored by earlier versions that say the same don't start asking either
+    for why in [
+        "data truncated at offset 4096",
+        "resource limit exceeded: too many IFDs",
+        "missing required tag 273",
+        "CR3 data truncated at offset 8",
+        "CR3 not a recognised raw file",
+    ] {
+        assert!(!raw_sample_wanted(why), "{why}");
+    }
+    let licensed = stored(b"x", RawError::Unsupported("Nikon High Efficiency NEF (HE / HE★, no public specification)".into()));
+    assert_eq!(preview_only_cause(&licensed), Cause::Licensed);
+    assert!(!raw_sample_wanted(&licensed));
+}
+
+/// `catalog.query` gives automation the same answer as the notice: where to send a sample of an unsupported
+/// variant, and none for a damaged raw or one over a size limit.
+#[test]
+fn catalog_query_offers_no_sample_link_for_a_damaged_raw() {
+    use serde_json::json;
+    let mut s = crate::Session::with_demo();
+    let id = s.visible_cloned()[0];
+    let mark = |s: &mut crate::Session, why: String| {
+        let p = s.catalog.photo(id).unwrap().clone();
+        s.catalog
+            .apply(lightcraft_catalog::Op::SetContent {
+                id,
+                width: p.width,
+                height: p.height,
+                file_size: p.file_size,
+                content_hash: p.content_hash.clone(),
+                preview_only: Some(why),
+                preview_checked: lightcraft_catalog::APP_VERSION.into(),
+            })
+            .unwrap();
+    };
+    let query = |s: &mut crate::Session| {
+        let q = s.execute("catalog.query", &json!({"filter": {}})).unwrap();
+        q["photos"].as_array().unwrap().iter().find(|p| p["id"] == json!(id.0)).cloned().unwrap()
+    };
+    mark(&mut s, preview_reason(b"x", lightcraft_raw::RawError::Unsupported("compression 99".into())).unwrap());
+    let variant = query(&mut s);
+    assert!(variant["previewOnlySample"]["guidance"].as_str().is_some_and(|g| g.contains("CC0")), "{variant}");
+    assert_eq!(variant["previewOnlySample"]["originalFound"], json!(true), "a demo photo is always there: {variant}");
+    mark(&mut s, preview_reason(b"x", lightcraft_raw::RawError::Corrupt("bad strip".into())).unwrap());
+    let damaged = query(&mut s);
+    assert_eq!(damaged["previewOnlyDamaged"], json!(true), "{damaged}");
+    assert!(damaged["previewOnlySample"].is_null(), "{damaged}");
+    mark(&mut s, preview_reason(b"x", lightcraft_raw::RawError::Limit("lossless JPEG frame larger than expected")).unwrap());
+    let over_limit = query(&mut s);
+    assert!(over_limit["previewOnlySample"].is_null(), "{over_limit}");
+}
+
+/// `catalog.query` offers a sample of an eligible file-backed raw whatever is known of its original, and says
+/// apart whether that original was found (`originalFound`), without any query waiting on the file system: a
+/// first check that hangs doesn't hold the page and answers null, a missing original false, one found again
+/// true; a session that checks synchronously checks nothing during a query (null), and an ineligible row is never
+/// asked about (#650).
+#[test]
+fn catalog_query_says_apart_whether_a_sample_helps_and_the_original_was_found() {
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+    let mut s = crate::Session::with_demo();
+    let ids = s.visible_cloned();
+    let (variant, damaged) = (ids[0], ids[1]);
+    let (here, broken) = ("/volume/DSC_0001.cr3".to_owned(), "/volume/DSC_0002.cr3".to_owned());
+    for (id, path, why) in [
+        (variant, &here, lightcraft_raw::RawError::Unsupported("compression 99".into())),
+        (damaged, &broken, lightcraft_raw::RawError::Corrupt("bad strip".into())),
+    ] {
+        let p = s.catalog.photo(id).unwrap().clone();
+        let source = lightcraft_catalog::Source::File { path: path.clone() };
+        s.catalog.apply(lightcraft_catalog::Op::Relink { id, file_name: "f.cr3".into(), source, format: None, kind: None }).unwrap();
+        let preview_only = Some(preview_reason(b"x", why).unwrap());
+        let (width, height, file_size, content_hash) = (p.width, p.height, p.file_size, p.content_hash.clone());
+        let preview_checked = lightcraft_catalog::APP_VERSION.into();
+        s.catalog.apply(lightcraft_catalog::Op::SetContent { id, width, height, file_size, content_hash, preview_only, preview_checked }).unwrap();
+    }
+    // the probe says whether the original is there, holds its first check while `gate` is set, and records who asked
+    let there = Arc::new(AtomicBool::new(true));
+    let gate: Arc<Mutex<Option<mpsc::Receiver<()>>>> = Arc::default();
+    let asked: Arc<Mutex<Vec<(String, std::thread::ThreadId)>>> = Arc::default();
+    let (t, g, a) = (there.clone(), gate.clone(), asked.clone());
+    s.media.availability.set_probe(Arc::new(move |path: &str| {
+        a.lock().unwrap().push((path.to_owned(), std::thread::current().id()));
+        if let Some(wait) = g.lock().unwrap().take() {
+            let _ = wait.recv_timeout(Duration::from_secs(60));
+        }
+        t.load(Ordering::SeqCst)
+    }));
+    // the eligible row always has its sample, the damaged one never; the answer is whether the original was found
+    let sample = |s: &mut crate::Session| {
+        let q = s.execute("catalog.query", &json!({"filter": {}})).unwrap();
+        let row = |id: lightcraft_catalog::PhotoId| q["photos"].as_array().unwrap().iter().find(|p| p["id"] == json!(id.0)).cloned().unwrap();
+        assert!(row(damaged)["previewOnlySample"].is_null(), "{q}");
+        assert!(row(variant)["previewOnlySample"]["url"].is_string(), "{q}");
+        row(variant)["previewOnlySample"]["originalFound"].as_bool()
+    };
+    let me = std::thread::current().id();
+    // synchronous (CLI, headless MCP): nothing is checked during the query, so nothing is known
+    assert_eq!(sample(&mut s), None, "not checked");
+    assert!(asked.lock().unwrap().is_empty(), "{:?}", asked.lock().unwrap());
+    // background (the app): the first check hangs on a sleeping share; the page comes back at once without a sample
+    s.media.availability.run_in_background(Arc::new(|| {}));
+    let (release, wait) = mpsc::channel();
+    *gate.lock().unwrap() = Some(wait);
+    assert_eq!(sample(&mut s), None, "unknown is not online");
+    let until = |s: &crate::Session, want: Option<bool>| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while s.media.availability.known(&here) != want && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(s.media.availability.known(&here), want);
+    };
+    release.send(()).unwrap();
+    until(&s, Some(true));
+    assert_eq!(sample(&mut s), Some(true), "found there");
+    // the drive is unplugged, then plugged back in
+    there.store(false, Ordering::SeqCst);
+    s.media.availability.invalidate(&here);
+    assert_ne!(sample(&mut s), Some(true), "being checked again");
+    until(&s, Some(false));
+    assert_eq!(sample(&mut s), Some(false), "missing");
+    there.store(true, Ordering::SeqCst);
+    s.media.availability.invalidate(&here);
+    until(&s, Some(true));
+    assert_eq!(sample(&mut s), Some(true), "found back");
+    let asked = asked.lock().unwrap();
+    assert!(asked.iter().all(|(path, _)| *path == here), "only the eligible original is looked for: {asked:?}");
+    assert!(asked.iter().all(|(_, thread)| *thread != me), "never by the query itself: {asked:?}");
+}
+
 #[test]
 fn quick_jobs_show_embedded_previews_then_cached_renders() {
     use crate::media::QuickSource;
@@ -2537,6 +2745,58 @@ fn existing_photo_settings_are_not_rewritten() {
     assert!(!s.catalog.photo(old).unwrap().is_edited(), "still as imported");
     drop(s);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn review_preview_only_probe_keeps_the_rendered_frame_orientation() {
+    let bytes = cr3_with_preview(48, 32);
+    let probe = probe_bytes("preview.cr3", &bytes).unwrap();
+    assert!(probe.preview_only.is_some());
+    let frame = probe.stored_frame().expect("the preview's decoder has a known frame");
+    assert_eq!(frame.orientation, lightcraft_geom::Orientation::Normal);
+    assert_eq!((frame.width, frame.height), (48.0, 32.0));
+}
+
+#[test]
+fn review_rotated_preview_orientation_wins_over_the_raw() {
+    let (w, h) = (48, 32);
+    let exif = lightcraft_codecs::exif::minimal_exif(8);
+    // dark, with a bright marker in the stored top-left: it shows which way the preview was turned
+    let pixels: Vec<u8> = (0..w * h * 3).map(|i| if i / 3 % w < 16 && i / 3 / w < 16 { 230 } else { 20 }).collect();
+    let jpeg = encode_jpeg(
+        &EncodeImage::new(w as u32, h as u32, 3, Samples::U8(&pixels)),
+        90,
+        ChromaSubsampling::S444,
+        &EncodeMeta { exif: Some(&exif), ..Default::default() },
+    )
+    .unwrap();
+    let bx = |kind: &[u8; 4], body: &[u8]| [&((body.len() + 8) as u32).to_be_bytes()[..], kind, body].concat();
+    let mut bytes = cr3_with_preview(w as u32, h as u32);
+    bytes.truncate(24);
+    let canon = [0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48];
+    let raw_exif = lightcraft_codecs::exif::minimal_exif(6);
+    bytes.extend(bx(b"moov", &bx(b"uuid", &[&canon[..], &bx(b"CMT1", &raw_exif)].concat())));
+    let body =
+        [b"\0\0\0\0\0\x01".as_slice(), &(w as u16).to_be_bytes(), &(h as u16).to_be_bytes(), b"\0\x01", &(jpeg.len() as u32).to_be_bytes(), &jpeg]
+            .concat();
+    bytes.extend(bx(b"PRVW", &body));
+    assert_eq!(lightcraft_meta::extract(&bytes).orientation, Some(Orientation::Rotate90));
+    let probe = probe_bytes("rotated.cr3", &bytes).unwrap();
+    assert!(probe.preview_only.is_some());
+    assert_eq!(probe.frame_orientation, Some(Orientation::Rotate270));
+    assert_eq!((probe.width, probe.height), (32, 48));
+    let (image, _) = load_bytes(&bytes, usize::MAX).unwrap();
+    assert_eq!((image.width, image.height), (32, 48));
+    // a quarter turn counterclockwise puts the stored top-left in the bottom-left corner
+    let brightness = |x0: usize, y0: usize| -> f32 {
+        (y0..y0 + 16).flat_map(|y| (x0..x0 + 16).map(move |x| (x, y))).map(|(x, y)| image.data[y * image.width + x].iter().sum::<f32>()).sum()
+    };
+    let marker = brightness(0, 32);
+    for (x, y) in [(0, 0), (16, 0), (16, 32)] {
+        assert!(marker > 3.0 * brightness(x, y), "corner ({x}, {y}): {} against {marker}", brightness(x, y));
+    }
+    let frame = probe.stored_frame().unwrap();
+    assert_eq!((frame.width, frame.height, frame.orientation), (48.0, 32.0, Orientation::Rotate270));
 }
 
 #[test]

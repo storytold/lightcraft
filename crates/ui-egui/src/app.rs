@@ -49,6 +49,7 @@ fn install_runtime_for_host(ctx: &egui::Context, mut shell: ShellInfo, native_me
     });
     // ahead of the runtime's own input hook, which takes the keys it routes out of egui's input
     ctx.add_plugin(crate::panels::scroll_focus::FocusWalkKeys);
+    ctx.add_plugin(crate::widgets::slider_wheel::SliderWheel);
     match craft::ui::install(ctx, spec) {
         Ok(()) | Err(craft::ui::InstallError::AlreadyInstalled) => Ok(()),
         Err(error) => Err(format!("Cannot install the LightCraft UI runtime: {error}")),
@@ -134,12 +135,7 @@ impl LightcraftApp {
     /// Toggle from the logical zoom state, even while the previous transition is animating.
     pub(crate) fn toggle_zoom(&mut self) {
         self.detail_zoom_gesture = None;
-        self.ui.zoom = if self.ui.zoom == Zoom::Fit {
-            let recent = if self.detail_loupe() { self.last_detail_zoom } else { None };
-            Zoom::Percent(self.ui.click_zoom_mode().target(recent))
-        } else {
-            Zoom::Fit
-        };
+        self.ui.zoom = if self.ui.zoom == Zoom::Fit { Zoom::Percent(self.ui.click_zoom_mode().target(self.last_detail_zoom)) } else { Zoom::Fit };
         self.ui.zoom_anim = true;
     }
 
@@ -197,6 +193,8 @@ impl LightcraftApp {
             notice_input: Default::default(),
             smart_rules_refocus: Default::default(),
             quit_confirmed: false,
+            quit_given_up: Default::default(),
+            quit_tasks_confirmed: false,
             quit_waiting_for_trash: None,
             quit_force_trash: false,
             quit_warned_of_opens: false,
@@ -243,6 +241,7 @@ impl LightcraftApp {
             prep_ticks: 0,
             shadow: None,
             drawing_offscreen: false,
+            full_demand_stale: false,
             shot_lacks_pixels: false,
             fullscreen_cursor: Default::default(),
             drop_cancel_requested: false,
@@ -306,11 +305,18 @@ impl LightcraftApp {
             scan: None,
             scans_stopping: Default::default(),
             waiting_import: Default::default(),
+            camera: None,
             host_import: Default::default(),
             review_listed: None,
             sync: None,
             sync_changes: None,
             sync_run: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            immich_thumb_busy: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(not(target_arch = "wasm32"))]
+            immich_task: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            immich_replies: Vec::new(),
             trash_run: None,
             trash_erase_later: Default::default(),
             lightroom: None,
@@ -460,6 +466,8 @@ impl LightcraftApp {
     /// [`LightcraftApp::run`], keeping what kind of error a refusal is: for code that decides on it
     /// (offer a model's download, treat a cancel as one) instead of reading the message.
     pub fn run_typed(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {
+        // it may change what the views show; a hidden window needs a pass to tell
+        self.full_demand_stale = true;
         // a brush stroke being painted belongs to the mask and photo it started on: picking another (also by
         // stepping through the photos with the arrow keys) ends it first, so its next live update or its release
         // can't land on the one picked; so does Undo, which takes the live stroke away (the next update would
@@ -1088,6 +1096,15 @@ impl LightcraftApp {
         if failed > 0 {
             msg.push_str(&crate::i18n::tr_format!(" · {failed} couldn't be rendered", failed = failed));
         }
+        let again = b.again();
+        if again > 0 {
+            let plural = crate::i18n::plural_s(again);
+            msg.push_str(&crate::i18n::tr_format!(
+                " · {again} photo{plural} will follow with the new camera profile",
+                again = again,
+                plural = plural
+            ));
+        }
         Some(msg)
     }
 
@@ -1127,6 +1144,9 @@ impl LightcraftApp {
     /// A host is already exiting and can no longer settle Trash work on later frames.
     pub fn finish_background_file_work_at_exit(&mut self) {
         trash_run::settle_at_exit(self);
+        // a Photo Server import quit in the middle leaves its downloads in the temp folder otherwise
+        #[cfg(not(target_arch = "wasm32"))]
+        self.session.stop_immich_import_at_exit(std::time::Duration::from_secs(2));
     }
 
     pub fn toast(&mut self, ctx: &egui::Context, text: impl Into<String>) {
@@ -1480,6 +1500,15 @@ impl LightcraftApp {
         // (the offscreen frame of a screenshot draws a copy of the window's memory: a wheel
         // drag its pointer still holds is not its to end)
         if !self.drawing_offscreen {
+            if ctx.will_discard() {
+                self.session.media.discard_full_source_frame();
+            } else {
+                let can_zoom =
+                    self.ui.fullscreen || matches!(self.ui.view, state::ViewMode::Detail | state::ViewMode::Compare | state::ViewMode::Reference);
+                self.session.media.finish_full_source_frame(can_zoom);
+                self.full_demand_stale = false;
+            }
+            self.expire_full_sources(ctx);
             panels::edit::wheel_pointer_frame_end(self, ctx);
         }
         panels::right::forget_stale_enter_keywords(self, ctx);

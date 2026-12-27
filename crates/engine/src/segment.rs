@@ -563,6 +563,11 @@ impl Session {
         for b in content.bytes() {
             h = mix(h, u64::from(b));
         }
+        // (the settings name an imported profile only by its id, which a new version of it keeps)
+        let profile = self.media.camera_profile_salt(p, &d.profile.id);
+        if profile != 0 {
+            h = mix(mix(h, profile as u64), (profile >> 64) as u64);
+        }
         Some((h, d))
     }
 

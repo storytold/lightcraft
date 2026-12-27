@@ -600,10 +600,31 @@ fn theme_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     Ok(appearance_json(app))
 }
 
+/// View ▸ Appearance ▸ Loupe Background: `{color?}` sets the colour behind the photo, `{}` reads it; an unknown
+/// colour is refused and changes nothing.
+fn loupe_background_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
+    use crate::state::LoupeBackground;
+    if let Some(color) = p.get("color") {
+        let ids = LoupeBackground::ALL.map(LoupeBackground::id).join("|");
+        let Some(id) = color.as_str() else {
+            return Err(format!("view.loupeBackground: `color` must be a string ({ids})"));
+        };
+        let Some(bg) = LoupeBackground::ALL.into_iter().find(|b| b.id() == id) else {
+            return Err(format!("view.loupeBackground: unknown colour `{id}` ({ids})"));
+        };
+        app.ui.settings.loupe_background = bg;
+    }
+    Ok(json!({"color": app.ui.settings.loupe_background.id()}))
+}
+
 /// Handle UI commands; `None` means "not a UI command — send it to the engine".
 pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if matches!(id, "ui.dock" | "ui.dock.reset") {
         return Some(crate::docking::command(app, id == "ui.dock.reset", p));
+    }
+    // the engine's command blocks while the camera is read: never on the UI thread
+    if id == "library.fetchCamera" {
+        return Some(Err("library.fetchCamera would block the app: use file.addFromDevice {camera}, which reads in the background".into()));
     }
     if matches!(id, "library.inspectLightroom" | "library.importLightroom") {
         // the app's own context: a fresh one's repaints reach no window and its clock starts at zero
@@ -616,6 +637,10 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
     if id == "develop.autoFix" {
         return Some(crate::auto_settings::command(app, p, true));
     }
+    if id == "spot.findFilmDefects" {
+        // the scan is read at its full size and searched in the background
+        return crate::film_defects::command(app, p);
+    }
     if matches!(id, "develop.negative" | "develop.negativeRoll")
         && let Some(r) = crate::negative_task::command(app, id, p)
     {
@@ -625,6 +650,10 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
     if id == "photo.reload" {
         // the files are read in the background (a raw's decode takes a second or more)
         return crate::reload::command(app, p);
+    }
+    if id == "photo.readMetadataFromFile" {
+        // the packets are read and the originals probed in the background (a raw is read whole)
+        return crate::metadata_read::command(app, p);
     }
     if id == "library.findSimilar" {
         // the photos are read in the background (the first search reads the whole library)
@@ -818,6 +847,7 @@ fn ui_commands_1(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         }
         "view.appearance" => appearance_command(app, p),
         "view.theme" => theme_command(app, p),
+        "view.loupeBackground" => loupe_background_command(app, p),
         "library.selectOnlyActive" => {
             let Some(active) = app.session.active() else { return Some(Err("no active photo".into())) };
             app.run("library.select", json!({"ids": [active.0], "active": active.0}))
@@ -2420,6 +2450,11 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
                 None => Ok(Value::Null),
             }
         }
+        // the Immich browser (native only — the client crate does not exist in the web build)
+        #[cfg(not(target_arch = "wasm32"))]
+        "file.importImmich" => crate::immich::open(app, p),
+        #[cfg(target_arch = "wasm32")]
+        "file.importImmich" => Err("Import from Photo Server is not available in the browser build".into()),
         _ => return None,
     };
     Some(r)
@@ -2476,10 +2511,19 @@ fn ui_commands_11(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
         "photo.tagFromTracklog" => photo_tag_from_tracklog_command(app, ctx, id, p),
         "photo.locate" => photo_locate_command(app, p),
         "file.addFromDevice" => {
+            // a camera that doesn't mount as a disk: fetch its new photos, then review them
+            let album = p.get("album").and_then(Value::as_u64);
+            if let Some(camera) = p.get("camera").and_then(Value::as_str) {
+                let name = p.get("name").and_then(Value::as_str).unwrap_or_default();
+                return Some(crate::camera_import::start(app, camera, name, album));
+            }
             // a camera / card: review its DCIM folder, copying into the library by default
             let path = match p.get("path").and_then(Value::as_str) {
                 Some(x) => x.to_string(),
                 None => match lightcraft_engine::devices::devices_now().into_iter().next() {
+                    Some(lightcraft_engine::devices::Device { camera: Some(id), name, .. }) => {
+                        return Some(crate::camera_import::start(app, &id, &name, album));
+                    }
                     Some(d) => d.path,
                     None => return Some(Err("no camera or memory card found".into())),
                 },

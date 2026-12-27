@@ -37,6 +37,11 @@ const FIELDS: &[(&str, usize)] = &[
     ("MGRADE", 1),
     ("MGRADE_OFF", 1),
     ("RGB_TONE", 1),
+    // process V41's Vibrance before the tone map (0 = off)
+    ("VSTAGE", 1),
+    ("VSTAGE_GAIN", 1),
+    ("VSTAGE_FADE", 1),
+    ("VSTAGE_DARKEN", 1),
     ("HS_RANGE", 1),
     ("HS_RANGE_LO", 1),
     ("HS_RANGE_HI", 1),
@@ -491,6 +496,12 @@ pub fn finish_block(
     p.u("MGRADE", mgrade.map_or(0, |g| 1 + g.wheels.len() as u32));
     p.u("MGRADE_OFF", mgrade_off as u32);
     p.b("RGB_TONE", fp.rgb_tone);
+    if let Some(v) = &fp.vibrance {
+        p.f("VSTAGE", v.amount);
+        p.f("VSTAGE_GAIN", v.gain);
+        p.f("VSTAGE_FADE", v.fade);
+        p.f("VSTAGE_DARKEN", v.darken);
+    }
     p.b("HS_RANGE", fp.hs_range.is_some());
     p.f("HS_RANGE_LO", fp.hs_range.map_or(0.0, |r| r.lo));
     p.f("HS_RANGE_HI", fp.hs_range.map_or(0.0, |r| r.hi));

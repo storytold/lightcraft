@@ -927,8 +927,28 @@ impl Session {
     /// (issue #1947): it adds nothing to the merge, and each copy would be decoded and held in memory. So is a photo
     /// named along with its virtual copies, which are the same file ([`lightcraft_catalog::Catalog::one_per_file`]).
     pub fn plan_merge(&self, kind: MergeKind, finish: MergeFinish, ids: &[PhotoId], preview: bool) -> Result<MergeJob> {
+        self.plan_merge_asked(kind, finish, ids, &[], preview)
+    }
+
+    /// [`Session::plan_merge`] of `ids`, with the photos of `asked` checked as well as those of `ids`. A bracket set is
+    /// planned from its frames, one photo per file ([`lightcraft_catalog::Catalog::bracket_sets`]), and `asked` holds the
+    /// photos of those files that were asked for in the frames' place (a virtual copy for its photo): they are no more
+    /// merged, but their settings still count.
+    pub fn plan_merge_asked(&self, kind: MergeKind, finish: MergeFinish, ids: &[PhotoId], asked: &[PhotoId], preview: bool) -> Result<MergeJob> {
         let mut sources = Vec::new();
         let mut sizes = Vec::new();
+        // every photo named is checked, not only the one kept per file: a virtual copy has settings of its own, and the
+        // merged file is made from the same file whichever of the two is kept (as Convert to DNG checks them all)
+        for id in ids.iter().chain(asked) {
+            let p = self.catalog.photo(*id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(*id))?;
+            if crate::media::uses_infrared(p, &p.develop) {
+                let name = p.copy_name.as_deref().unwrap_or(&p.file_name);
+                return Err(EngineError::Other(format!(
+                    "a merged DNG cannot preserve the Infrared camera look on {name} (photo {}): turn off Infrared camera look on the photos before merging",
+                    id.0
+                )));
+            }
+        }
         for id in &self.catalog.one_per_file(ids) {
             let p = self.catalog.photo(*id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(*id))?;
             match &p.source {
@@ -1035,7 +1055,12 @@ impl Session {
 
     /// Plan, run and finish a merge synchronously (CLI, MCP, control channel).
     pub fn merge_now(&mut self, kind: MergeKind, finish: MergeFinish, ids: &[PhotoId]) -> Result<Value> {
-        let job = self.plan_merge(kind, finish, ids, false)?;
+        self.merge_now_asked(kind, finish, ids, &[])
+    }
+
+    /// [`Session::merge_now`] with the photos of `asked` checked too ([`Session::plan_merge_asked`]).
+    pub fn merge_now_asked(&mut self, kind: MergeKind, finish: MergeFinish, ids: &[PhotoId], asked: &[PhotoId]) -> Result<Value> {
+        let job = self.plan_merge_asked(kind, finish, ids, asked, false)?;
         let out = job.run(&|_, _| true).map_err(EngineError::Other)?;
         self.finish_merge(&job, out)
     }
