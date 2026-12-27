@@ -100,8 +100,9 @@ impl PhotoSize {
         let size = PhotoSize::new(u32::try_from(w).ok()?, u32::try_from(h).ok()?, file)?;
         let sensor = (info.width as u64).saturating_mul(info.height as u64).saturating_mul(info.cpp.max(1) as u64);
         let active = (info.active_area.width as u64).saturating_mul(info.active_area.height as u64);
-        // `lightcraft_raw::RawImage::develop` demosaics the whole active area of every raw, then
-        // crops it (no Bayer AHD window of the default crop alone since it moved to craft-develop)
+        // the whole active area: a merge plans with this (a Bayer raw developed whole with AHD demosaics its default
+        // crop alone, beside a float copy of the area, so a plan may count more than that raw holds); the decode's
+        // floor takes that window into account (`crate::memory::admission`)
         Some(PhotoSize { samples: size.samples.max(sensor), active: size.active.max(active), whole: true, ..size })
     }
 

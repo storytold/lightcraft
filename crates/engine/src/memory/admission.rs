@@ -26,9 +26,12 @@
 //! the loader's own code from the header ([`Reads`]): a raw binned, or developed whole (in its
 //! default crop alone where the developer demosaics only that), as [`crate::files::bin_factor`]
 //! chooses, a JPEG decoded reduced or whole and converted fitted or whole as its decoder chooses, a
-//! HEIF on the canvas it is coded at before its crop. A raw's samples are admitted before they are
-//! decoded, and what is developed from them after, from what was decoded, so that a raw that can't
-//! be decoded (damaged, a variant not supported yet) still shows its embedded preview. A smaller
+//! HEIF or an AVIF on the canvas it is coded at before its crop. A raw is decoded once: its samples are
+//! held to the ceiling by its decoder, which counts what its header declares before it unpacks any
+//! ([`Ceiling::raw_samples`]; no header is read before the decode, as a few formats' header reads
+//! unpack the samples themselves), and what is developed from them is admitted after, from what was
+//! decoded, so that a raw that can't be decoded (damaged, a variant not supported yet) still shows
+//! its embedded preview unless its samples alone can't fit. A smaller
 //! copy of the picture kept in the file, which the decoder picks and whose size the header doesn't
 //! tell (a merged DNG's reduced copy, a HEIF's thumbnail), is read only when its decoder finds it
 //! within what the ceiling holds, before reading it, and a raw's copy is then priced as a whole raw
@@ -49,9 +52,10 @@ const NORMALIZED_BYTES: u64 = 4;
 /// Bytes a pixel of a binned raw takes: its float picture and its clip mask.
 const BINNED_BYTES: u64 = PICTURE_BYTES + 1;
 /// Bytes a sample of a smaller copy of a raw kept in the file takes at the least while it is decoded and developed, as a
-/// whole raw's is priced: the sample, and its share of the float pixel developed from it (a pixel has at most 4
-/// samples). A copy past what the ceiling holds at this price can't be held whatever its samples per pixel; one within
-/// it is priced by its own once its header is read ([`admit_raw`]).
+/// whole raw's is priced: the sample, and its share of the float pixel developed from it. The decoder keeps only copies
+/// of a linear (demosaiced) image, with no CFA, so none is binned or demosaiced in a window: each is developed whole, a
+/// pixel of 1 to 4 samples (the decoder refuses more). A copy past what the ceiling holds at this price can't be held
+/// whatever its samples per pixel; one within it is priced by its own once its header is read ([`admit_raw`]).
 const COPY_SAMPLE_BYTES: u64 = SAMPLE_BYTES + PICTURE_BYTES / 4;
 /// Bytes a pixel of an image's embedded thumbnail takes at most while it is decoded: 16-bit RGBA samples, a
 /// float copy of them (an HDR one is made linear), the float picture and its alpha.
@@ -119,6 +123,13 @@ impl Ceiling {
         smaller(self.reachable(), self.address_space).map_or(u64::MAX, |room| room / bytes.max(1))
     }
 
+    /// The most samples a raw's decoder may unpack (`lightcraft_raw::decode_within`): it refuses a raw that declares
+    /// more before unpacking any, as their 16-bit samples alone can't be held ([`samples_refused`]). The decoder's own
+    /// limit is lower unless the ceiling is under about 2 GB.
+    pub(crate) fn raw_samples(self) -> usize {
+        usize::try_from(self.holds(SAMPLE_BYTES)).unwrap_or(usize::MAX)
+    }
+
     /// The most samples a smaller copy of a raw kept in the file may hold to be decoded instead of the
     /// whole raw: its decoder refuses a larger one before reading it (`lightcraft_raw::decode_reduced_within`).
     pub(crate) fn raw_copy_samples(self) -> usize {
@@ -138,7 +149,7 @@ pub enum Reads {
     /// Decoded at full size, then made smaller (PNG, TIFF and the other formats).
     Whole,
     /// Decoded at full size on a canvas of this many bytes at the size it is coded, which the file's own crop and turns
-    /// then make the picture its header tells (a HEIF: [`lightcraft_codecs::decode_canvas_bytes`]), then made smaller.
+    /// then make the picture its header tells (a HEIF, an AVIF: [`lightcraft_codecs::decode_canvas_bytes`]), then made smaller.
     Coded(u64),
     /// A JPEG, holding these buffers ([`lightcraft_codecs::jpeg_decode_buffers`]: a reduced decode, a picture
     /// fitted while it is converted, or the whole frame).
@@ -150,8 +161,6 @@ pub enum Reads {
     /// float copy of its active area it is demosaiced from (the developer's AHD window, at more than 600 px when no
     /// opcode list 3 is left), `None` otherwise.
     Raw { binned: Option<u64>, window: Option<u64>, lists: Option<Normalizes> },
-    /// A raw's samples alone, before what is developed from them is admitted from what was decoded ([`admit_mosaic`]).
-    Mosaic,
 }
 
 /// What a raw with opcode lists 1 or 2 holds beside its mosaic while it is developed
@@ -196,7 +205,6 @@ pub fn decode_floor(size: PhotoSize, reads: Reads) -> u64 {
             };
             mosaic.saturating_add(developing.max(normalizing))
         }
-        Reads::Mosaic => mosaic,
         Reads::Jpeg(b) => b.samples.saturating_add(b.decoding.max(b.picture.saturating_mul(PICTURE_BYTES))),
         Reads::Whole => px.saturating_mul(PICTURE_BYTES),
         Reads::Coded(canvas) => px.saturating_mul(PICTURE_BYTES).max(canvas),
@@ -262,27 +270,11 @@ fn raw_header(info: &lightcraft_raw::RawInfo, file: u64, edge: usize) -> Option<
     Some((PhotoSize::of_raw(info, file)?, Reads::Raw { binned, window, lists }))
 }
 
-/// Whether reading the size of the raw file `bytes` unpacks its samples, as decoding it does (Epson ERF and Mamiya MEF
-/// measure their white level from them). Its samples are not checked before they are decoded ([`admit_mosaic`]), rather
-/// than unpacked twice: the mosaic is no less guarded than it was, as reading its size already held it.
-pub(crate) fn header_unpacks_samples(bytes: &[u8]) -> bool {
-    matches!(lightcraft_raw::probe(bytes), Some(lightcraft_raw::RawFormat::Erf | lightcraft_raw::RawFormat::Mef))
-}
-
-/// [`admit_decode`] for the samples alone of the raw file `bytes` (`lightcraft_raw::probe_mosaic`, its format's header
-/// read), before they are decoded: a raw is decoded first and what is developed from it admitted from what was decoded
-/// ([`admit_raw`]), so that a raw whose samples are damaged or of a variant not supported yet gets the answer it got
-/// before, its embedded preview, where its development would not fit. A header that can't be read admits it, and so
-/// does an ERF or MEF ([`header_unpacks_samples`]).
-pub(crate) fn admit_mosaic(bytes: &[u8], ceiling: Ceiling) -> Result<(), String> {
-    if header_unpacks_samples(bytes) {
-        return Ok(());
-    }
-    let Ok(m) = lightcraft_raw::probe_mosaic(bytes) else { return Ok(()) };
-    let Some(size) = u32::try_from(m.width).ok().zip(u32::try_from(m.height).ok()).and_then(|(w, h)| PhotoSize::new(w, h, bytes.len() as u64)) else {
-        return Ok(());
-    };
-    admit_decode(PhotoSize { samples: m.samples, ..size }, Reads::Mosaic, ceiling)
+/// The error for a raw whose decoder refused it within [`Ceiling::raw_samples`] before unpacking its samples: they alone
+/// need more than `ceiling` lets the process ever have.
+pub(crate) fn samples_refused(ceiling: Ceiling) -> String {
+    let room = smaller(ceiling.reachable(), ceiling.address_space).unwrap_or(u64::MAX);
+    format!("not enough memory to open this raw photo: its samples alone need more than LightCraft can ever get here ({:.1} GB)", room as f64 / 1e9)
 }
 
 /// [`admit_file`] for a raw (or a smaller copy of it kept in the file) already decoded from a file of `file` bytes, from
@@ -595,13 +587,11 @@ mod tests {
         }
     }
 
-    /// A raw whose size is read from what was decoded (Epson ERF and Mamiya MEF, whose header read unpacks the
-    /// samples) is priced as its header read prices it; other raws are admitted from their header, before decoding.
+    /// A raw, admitted from what was decoded, is priced as its header read prices it.
     #[test]
     fn a_decoded_raw_is_priced_as_its_header() {
         let crop = lightcraft_raw::Rect::new(150, 110, 100, 75);
         let bytes = mosaic_dng_cropped(400, 300, lightcraft_raw::Cfa::bayer("RGGB").unwrap(), crop);
-        assert!(!header_unpacks_samples(&bytes), "a DNG's header is read without its samples");
         let info = lightcraft_raw::decode(&bytes).unwrap().info();
         for edge in [50, usize::MAX] {
             let floor = floor_of(&bytes, edge);
@@ -777,5 +767,55 @@ mod tests {
         let load = |ceiling| crate::files::load_vec_reduced_within(cropped.clone(), usize::MAX, ceiling).map(|(img, _, _)| img);
         assert!(load(between).unwrap_err().contains("memory"), "refused before its canvas is decoded");
         assert!(load(Ceiling::default()).is_ok_and(|img| img.width.max(img.height) == 64), "as before");
+    }
+
+    /// An AVIF's boxes alone (no coded picture): one AV1 item stored at `w` × `h`, shown cropped to `clap` if given.
+    fn avif_boxes(w: u32, h: u32, clap: Option<(u32, u32)>) -> Vec<u8> {
+        let bx = |t: &[u8; 4], body: &[u8]| [&(8 + body.len() as u32).to_be_bytes()[..], t, body].concat();
+        let full = |t: &[u8; 4], body: &[u8]| bx(t, &[&[0u8, 0, 0, 0][..], body].concat());
+        let words = |v: &[u32]| v.iter().flat_map(|x| x.to_be_bytes()).collect::<Vec<u8>>();
+        let ftyp = bx(b"ftyp", b"avif\0\0\0\0avifmif1miaf");
+        let infe = bx(b"infe", &[&[2u8, 0, 0, 0, 0, 1, 0, 0][..], b"av01", b"\0"].concat());
+        let mut props = full(b"ispe", &words(&[w, h]));
+        let mut assoc = vec![0x81u8];
+        if let Some((cw, ch)) = clap {
+            props.extend(bx(b"clap", &words(&[cw, 1, ch, 1, 0, 1, 0, 1])));
+            assoc.push(0x82);
+        }
+        let ipma = full(b"ipma", &[&words(&[1])[..], &[0, 1, assoc.len() as u8], &assoc].concat());
+        let meta = full(
+            b"meta",
+            &[
+                full(b"hdlr", &[&[0u8; 4][..], b"pict", &[0; 13]].concat()),
+                full(b"pitm", &[0, 1]),
+                full(b"iinf", &[&[0u8, 1][..], &infe].concat()),
+                bx(b"iprp", &[bx(b"ipco", &props), ipma].concat()),
+            ]
+            .concat(),
+        );
+        [ftyp, meta].concat()
+    }
+
+    /// A cropped AVIF is priced at least at the canvas its decoder fills at its stored size, not only at the smaller
+    /// picture its crop leaves, as a HEIF is: a ceiling that holds the cropped picture but not that canvas refuses it
+    /// before it is decoded.
+    #[test]
+    fn a_cropped_avif_is_priced_at_its_stored_canvas() {
+        if !lightcraft_codecs::Format::Avif.can_decode() {
+            lightcraft_testkit::skip!(Feature, "AVIF decoding is off in this build");
+            return;
+        }
+        let cropped = avif_boxes(2048, 1536, Some((64, 48)));
+        let whole = avif_boxes(64, 48, None);
+        assert_eq!(lightcraft_codecs::read_size(&cropped).ok(), Some((64, 48)), "the fixture shows its crop");
+        let (canvas, picture) = (2048 * 1536 * 3 * 2, 64 * 48 * PICTURE_BYTES);
+        assert!(picture < canvas, "only the cropped picture would fit");
+        assert!(floor_of(&cropped, usize::MAX) >= canvas, "priced at its stored canvas");
+        assert_eq!(floor_of(&whole, usize::MAX), picture, "an uncropped one keeps its picture's price");
+        let between = holding((picture + canvas) / 2);
+        let why = crate::files::load_vec_reduced_within(cropped.clone(), usize::MAX, between).map(|_| ()).unwrap_err();
+        assert!(why.starts_with("not enough memory"), "refused before its decode: {why}");
+        let why = crate::files::load_vec_reduced_within(cropped, usize::MAX, Ceiling::default()).map(|_| ()).unwrap_err();
+        assert!(!why.contains("memory"), "with room it is decoded (and has no picture to decode): {why}");
     }
 }

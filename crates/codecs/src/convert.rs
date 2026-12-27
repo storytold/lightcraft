@@ -118,8 +118,8 @@ pub(crate) fn fit_target(format: Format, raw: (usize, usize), source_dims: (u32,
 }
 
 /// Whether the conversion of a picture `raw_width` px wide to float fits it to `target_width` while it reads it,
-/// without a full-size float picture first: a JPEG without alpha, at most half as wide (of 8-bit samples, and
-/// not converted by a CMS: [`converted_by_cms`]).
+/// without a full-size float picture first: a JPEG without alpha, at most half as wide (of 8-bit samples; one
+/// the CMS converts, [`converted_by_cms`], is converted whole, and fitted only when the CMS can't be built).
 pub(crate) fn fitted_while_converted(format: Format, alpha: bool, target_width: usize, raw_width: usize) -> bool {
     format == Format::Jpeg && !alpha && target_width <= raw_width / 2
 }

@@ -118,11 +118,16 @@ fn load_bytes_now(
         let used_reduced = reduced.is_some();
         let decoded = match reduced {
             Some(r) => Ok(r),
-            // its samples, before they are decoded; what is developed from them is admitted below, from what was
-            // decoded, so a raw that can't be decoded still shows its embedded JPEG
+            // decoded once: its samples are held to what the ceiling holds by the decoder itself, which counts what the
+            // header declares before it unpacks any (no header is read before the decode: a few formats' header reads
+            // unpack the samples themselves); what is developed from them is admitted below, from what was decoded, so
+            // a raw that can't be decoded still shows its embedded JPEG
             None => {
-                admission::admit_mosaic(&bytes, ceiling)?;
-                lightcraft_raw::decode(&bytes)
+                let cap = ceiling.raw_samples();
+                match lightcraft_raw::decode_within(&bytes, cap) {
+                    Err(lightcraft_raw::RawError::Limit(_)) if cap < lightcraft_raw::MAX_SAMPLES => return Err(admission::samples_refused(ceiling)),
+                    decoded => decoded,
+                }
             }
         };
         let mut raw = match decoded.map_err(|e| preview_reason(&bytes, e)) {

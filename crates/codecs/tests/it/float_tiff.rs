@@ -131,3 +131,19 @@ fn float_tiff_nonfinite_cms_samples_match_clipped_samples() {
     assert_eq!(decoded.image, reference.image);
     assert!(decoded.to_working().data.iter().flatten().all(|v| v.is_finite()));
 }
+
+/// Issue #4790: an 8-bit JPEG with an RGB profile the CMS converts whole is converted fitted when the CMS can't be
+/// built for it, so what its decode holds at the least is the fitted picture: a small request is priced at that.
+#[test]
+fn a_cms_profile_jpeg_is_priced_at_its_fitted_picture() {
+    let pixels: Vec<u8> = (0..64u32 * 48).flat_map(|i| [(i % 251) as u8, 128, (i / 64 * 5) as u8]).collect();
+    let mut img = craft_image_codecs::Image::from_u8(64, 48, craft_image_codecs::ChannelLayout::Rgb, pixels).unwrap();
+    img.icc = Some(lut_profile());
+    let opts = craft_image_codecs::EncodeOptions { jpeg_quality: 95, ..Default::default() };
+    let jpeg = craft_image_codecs::encode(&img, craft_image_codecs::Format::Jpeg, &opts).unwrap();
+    assert_eq!(decode(&jpeg, DecodeOptions::default()).unwrap().space.origin, SpaceOrigin::IccCms, "converted by the CMS");
+    let quarter = lightcraft_codecs::jpeg_decode_buffers(&jpeg, DecodeOptions::fit(16, 12)).unwrap();
+    assert!(quarter.picture <= 16 * 12, "the fitted picture: {quarter:?}");
+    let whole = lightcraft_codecs::jpeg_decode_buffers(&jpeg, DecodeOptions::default()).unwrap();
+    assert_eq!(whole.picture, 64 * 48, "decoded whole at full size");
+}

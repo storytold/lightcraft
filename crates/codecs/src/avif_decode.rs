@@ -12,6 +12,98 @@ pub(crate) fn decode(_: &[u8], _: &DecodeOptions) -> Result<Decoded> {
     Err(Error::Unsupported(F, "AVIF decoding is not included in this build"))
 }
 
+#[cfg(not(all(feature = "avif", not(target_arch = "wasm32"))))]
+pub(crate) fn canvas_bytes(_: &[u8]) -> Option<u64> {
+    None
+}
+
+/// Bytes of the 16-bit canvas the decoder fills at the primary image's stored size (its `ispe`), before the
+/// container's `clap` crop and turns make it the picture [`header`] tells: from the container alone. Its three colour
+/// channels; an alpha plane would add a fourth, so this is the least it holds. `None` for a primary image that is not
+/// a single AV1 item with an `ispe` (a grid's canvas comes from its own data, not read here) and when the boxes can't
+/// be read.
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+pub(crate) fn canvas_bytes(bytes: &[u8]) -> Option<u64> {
+    let (w, h) = stored_size(bytes)?;
+    Some(u64::from(w).saturating_mul(u64::from(h)).saturating_mul(3 * 2))
+}
+
+/// The child boxes of `b`: (type, payload); `None` when one's size doesn't fit.
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+fn child_boxes(mut b: &[u8]) -> Option<Vec<([u8; 4], &[u8])>> {
+    let mut out = Vec::new();
+    while b.len() >= 8 {
+        let size32 = u32::from_be_bytes(b.get(..4)?.try_into().ok()?);
+        let kind: [u8; 4] = b.get(4..8)?.try_into().ok()?;
+        let (head, size) = match size32 {
+            0 => (8, b.len() as u64),
+            1 => (16, u64::from_be_bytes(b.get(8..16)?.try_into().ok()?)),
+            s => (8, u64::from(s)),
+        };
+        let size = usize::try_from(size).ok().filter(|&s| s >= head && s <= b.len())?;
+        out.push((kind, b.get(head..size)?));
+        // (as the decoder caps them)
+        if out.len() > 4096 {
+            return None;
+        }
+        b = b.get(size..)?;
+    }
+    Some(out)
+}
+
+/// The stored size (`ispe`) of the primary item of an AVIF when it is an `av01` item, read as the decoder reads it.
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+fn stored_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let be = |b: &[u8], at: usize, n: usize| b.get(at..at.checked_add(n)?).map(|s| s.iter().fold(0u32, |a, &x| (a << 8) | u32::from(x)));
+    let meta = child_boxes(bytes)?.into_iter().find(|(t, _)| t == b"meta")?.1.get(4..)?;
+    let children = child_boxes(meta)?;
+    let full = |kind: &[u8; 4]| children.iter().find(|(t, _)| t == kind).map(|(_, b)| *b);
+    // pitm: version, flags, then the primary item's id (16 bits in version 0)
+    let pitm = full(b"pitm")?;
+    let wide_id = |version: u8| if version == 0 { 2 } else { 4 };
+    let primary = be(pitm, 4, wide_id(*pitm.first()?))?;
+    // iinf: the primary item must be an AV1 image (version 2 or 3 entries: id, protection index, type)
+    let iinf = full(b"iinf")?;
+    let entries = child_boxes(iinf.get(4 + wide_id(*iinf.first()?)..)?)?;
+    let kind = entries.iter().filter(|(t, _)| t == b"infe").find_map(|(_, e)| {
+        let v = *e.first()?;
+        let n = if v == 2 {
+            2
+        } else if v == 3 {
+            4
+        } else {
+            return None;
+        };
+        (be(e, 4, n)? == primary).then(|| e.get(4 + n + 2..4 + n + 6))?
+    })?;
+    if kind != b"av01" {
+        return None;
+    }
+    let iprp = child_boxes(full(b"iprp")?)?;
+    let props = child_boxes(iprp.iter().find(|(t, _)| t == b"ipco")?.1)?;
+    let ipma = iprp.iter().find(|(t, _)| t == b"ipma")?.1;
+    let (version, wide) = (*ipma.first()?, ipma.get(3)? & 1 != 0);
+    let mut at = 8usize;
+    for _ in 0..be(ipma, 4, 4)? {
+        let id = be(ipma, at, wide_id(version))?;
+        at = at.checked_add(wide_id(version))?;
+        let count = usize::from(*ipma.get(at)?);
+        at = at.checked_add(1)?;
+        for _ in 0..count {
+            let index = if wide { be(ipma, at, 2)? & 0x7fff } else { be(ipma, at, 1)? & 0x7f };
+            at = at.checked_add(if wide { 2 } else { 1 })?;
+            let prop = (index as usize).checked_sub(1).and_then(|i| props.get(i));
+            if id == primary
+                && let Some((t, b)) = prop
+                && t == b"ispe"
+            {
+                return Some((be(b, 4, 4)?, be(b, 8, 4)?)).filter(|&(w, h)| w > 0 && h > 0);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
 fn err(e: craft_image_codecs::CodecError) -> Error {
     match e {
@@ -139,6 +231,19 @@ mod tests {
         assert_eq!(crate::decode(&cropped, exact).map(|d| (d.source_width, d.source_height)).unwrap(), (16, 16));
         let below = DecodeOptions { max_pixels: 512 * 512 - 1, ..DecodeOptions::default() };
         assert!(crate::decode(&cropped, below).is_err());
+    }
+
+    /// Issue #4790: the canvas a cropped AVIF's decode fills is its stored picture, not the picture its crop leaves,
+    /// as for a HEIF; an uncropped one's is its own picture.
+    #[test]
+    fn the_decode_canvas_of_a_cropped_avif_is_its_stored_picture() {
+        let pixels = [90u8, 140, 200].repeat(512 * 512);
+        let image = crate::encode::EncodeImage::new(512, 512, 3, crate::encode::Samples::U8(&pixels));
+        let full = crate::encode::encode_avif(&image, 60, 10, &crate::encode::EncodeMeta::default()).unwrap();
+        let cropped = with_clap(&full, 16, 16);
+        assert!(crate::decode_canvas_bytes(&cropped).unwrap() >= 512 * 512 * 3 * 2, "its stored picture's 16-bit samples");
+        assert_eq!(crate::decode_canvas_bytes(&full), crate::decode_canvas_bytes(&cropped), "the crop changes no canvas");
+        assert_eq!(crate::decode_canvas_bytes(&full[..40]), None, "a container that can't be read");
     }
 
     fn be32(b: &[u8], at: usize) -> usize {

@@ -1510,9 +1510,68 @@ fn a_raw_that_cant_be_decoded_keeps_its_preview_where_it_couldnt_be_developed() 
         let (_, info) = super::load::load_vec_within(good.clone(), edge, Default::default()).unwrap();
         assert!(info.raw, "{edge}: with room, the raw itself");
     }
-    // no room even for the samples: refused before they are decoded, whatever they are
+    // no room even for the samples: the raw that decodes is refused by its decoder before they are unpacked; the
+    // unsupported one gets its preview, as on main (its decoder refuses its variant before it counts its samples)
     let none = crate::memory::admission::Ceiling { ram: Some(samples / 2), swap: Some(0), ..Default::default() };
-    assert!(super::load::load_vec_within(unsupported, usize::MAX, none).map(|_| ()).unwrap_err().contains("memory"));
+    assert!(super::load::load_vec_within(good, usize::MAX, none).map(|_| ()).unwrap_err().contains("memory"));
+    let (_, info) = super::load::load_vec_within(unsupported, usize::MAX, none).unwrap();
+    assert!(!info.raw, "its embedded preview");
+}
+
+/// A Pentax PEF, `w` × `h` (at least 256 a side) uncompressed 12-bit samples in 16-bit words (a dark border of 4 px
+/// around a brighter picture), with no maker note: so no crop tags, and its picture is found from its samples.
+fn pef_without_crop_tags(w: u32, h: u32) -> Vec<u8> {
+    use craft_tiff::{IfdBuilder, ImageData, TiffWriter, Value, tags as t};
+    let px = |x: u32, y: u32| if x < 4 || y < 4 || x >= w - 4 || y >= h - 4 { 0u16 } else { 600 + (x * 7 + y * 13) as u16 % 900 };
+    let strip: Vec<u8> = (0..h).flat_map(|y| (0..w).flat_map(move |x| px(x, y).to_be_bytes())).collect();
+    let mut ifd = IfdBuilder::new();
+    ifd.set(t::IMAGE_WIDTH, Value::Long(vec![w]));
+    ifd.set(t::IMAGE_LENGTH, Value::Long(vec![h]));
+    ifd.set(t::BITS_PER_SAMPLE, Value::Short(vec![12]));
+    ifd.set(t::COMPRESSION, Value::Short(vec![1]));
+    ifd.set(t::PHOTOMETRIC, Value::Short(vec![t::photometric::CFA]));
+    ifd.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![2, 2]));
+    ifd.set(t::CFA_PATTERN_EP, Value::Byte(vec![0, 1, 1, 2]));
+    ifd.set(t::MAKE, Value::Ascii("PENTAX Corporation".into()));
+    ifd.set(t::MODEL, Value::Ascii("PENTAX K-1".into()));
+    ifd.set_image(ImageData::Strips { rows_per_strip: h, strips: vec![strip] });
+    TiffWriter::new(craft_tiff::ByteOrder::Big, false).write(&[ifd]).unwrap()
+}
+
+/// Issue #4790: a raw is read once per load, its samples held to the ceiling by its decoder itself: no header read
+/// before the decode, which for a PEF without crop tags (as for an ERF, an MEF, an ORF and a NEF's first rows) would
+/// unpack its samples a second time. Past the ceiling it is refused with a memory error before its samples are held.
+#[test]
+fn a_raw_is_read_once_and_its_samples_held_to_the_ceiling_by_its_decoder() {
+    let (w, h) = (320u32, 288u32);
+    let pef = pef_without_crop_tags(w, h);
+    assert_eq!(lightcraft_raw::probe(&pef), Some(lightcraft_raw::RawFormat::Pef), "the fixture");
+    let info = lightcraft_raw::probe_info(&pef).unwrap();
+    assert!(info.active_area.width < w as usize, "its picture is found from its samples: {:?}", info.active_area);
+    let mut dng_raw = dng_fit_scene();
+    dng_raw.opcodes.list3.clear();
+    let dng = lightcraft_raw::write_dng(&dng_raw, &Default::default()).unwrap();
+    for bytes in [&pef, &dng] {
+        for edge in [96, usize::MAX] {
+            let before = lightcraft_raw::raw_reads_on_this_thread();
+            let (_, source) = super::load::load_vec_within(bytes.clone(), edge, Default::default()).unwrap();
+            assert!(source.raw);
+            assert_eq!(lightcraft_raw::raw_reads_on_this_thread() - before, 1, "{edge}: read once");
+        }
+    }
+    // samples alone past the ceiling (16-bit: 2 B each), refused by the decoder before it holds them: a memory error,
+    // once, never the decode's own error or a preview
+    let samples = u64::from(w) * u64::from(h);
+    let below = crate::memory::admission::Ceiling { ram: Some(samples - 1), swap: Some(0), ..Default::default() };
+    let before = lightcraft_raw::raw_reads_on_this_thread();
+    let why = super::load::load_vec_within(pef.clone(), usize::MAX, below).map(|_| ()).unwrap_err();
+    assert!(why.contains("memory") && why.contains("samples alone"), "{why}");
+    assert_eq!(lightcraft_raw::raw_reads_on_this_thread() - before, 1);
+    // samples within it: decoded, then its development is refused from what was decoded
+    let samples_only = crate::memory::admission::Ceiling { ram: Some(samples), swap: Some(0), ..Default::default() };
+    let why = super::load::load_vec_within(pef, usize::MAX, samples_only).map(|_| ()).unwrap_err();
+    assert!(why.contains("memory") && why.contains(&format!("{} × {}", info.developed_size().0, info.developed_size().1)), "{why}");
+    assert!(!why.contains("samples alone"), "{why}");
 }
 
 /// A camera JPEG made from the corrected scene teaches one tone to the DNG's existing fit.

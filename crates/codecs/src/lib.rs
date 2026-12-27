@@ -266,8 +266,9 @@ pub struct DecodeBuffers {
 }
 
 /// [`DecodeBuffers`] of a JPEG decoded within `opts`, as [`decode`] would choose them: a reduced DCT decode
-/// (12-bit grey or colour), else the whole frame; converted to float fitted (8-bit grey or colour without a
-/// CMS profile, at most half its size), else whole. `None` for any other format or when its markers can't be
+/// (12-bit grey or colour), else the whole frame; converted to float fitted (8-bit grey or colour, at most half
+/// its size: also with a profile the CMS converts whole, as it is converted fitted when the CMS can't be built, so
+/// `picture` is the least either way holds), else whole. `None` for any other format or when its markers can't be
 /// read.
 pub fn jpeg_decode_buffers(bytes: &[u8], opts: DecodeOptions) -> Option<DecodeBuffers> {
     if sniff(bytes) != Some(Format::Jpeg) {
@@ -277,13 +278,15 @@ pub fn jpeg_decode_buffers(bytes: &[u8], opts: DecodeOptions) -> Option<DecodeBu
 }
 
 /// Bytes of the canvas a decode of the whole picture fills at the size it is coded, before the file's own crop and
-/// turns make it the picture [`read_size`] tells (a HEIF's 16-bit samples), told from the container before any pixel
-/// is decoded. `None` for every other format (decoded at the size it tells) and when the container can't be read.
+/// turns make it the picture [`read_size`] tells (a HEIF's or an AVIF's 16-bit samples), told from the container
+/// before any pixel is decoded. `None` for every other format (decoded at the size it tells) and when the container
+/// can't be read.
 pub fn decode_canvas_bytes(bytes: &[u8]) -> Option<u64> {
-    if sniff(bytes) != Some(Format::Heif) {
-        return None;
+    match sniff(bytes) {
+        Some(Format::Heif) => std::panic::catch_unwind(|| heif::canvas_bytes(bytes)).ok().flatten(),
+        Some(Format::Avif) => std::panic::catch_unwind(|| avif_decode::canvas_bytes(bytes)).ok().flatten(),
+        _ => None,
     }
-    std::panic::catch_unwind(|| heif::canvas_bytes(bytes)).ok().flatten()
 }
 
 /// [`read_size`] without the panic guard (for fuzzing our own code paths).

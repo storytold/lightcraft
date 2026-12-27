@@ -29,10 +29,10 @@ pub(crate) fn buffers(bytes: &[u8], opts: &DecodeOptions) -> Option<crate::Decod
     let decoded = u64::from(dw).saturating_mul(u64::from(dh));
     let samples = decoded.saturating_mul(u64::from(m.components)).saturating_mul(depth);
     // converted to float fitted while it is read, or whole and then fitted
-    let gray = m.components == 1;
-    let cms = m.icc.as_deref().and_then(crate::icc::parse).is_some_and(|info| crate::convert::converted_by_cms(&info, gray));
+    // (also with a profile the CMS converts whole: when the CMS can't be built for it, it falls back to the fitted
+    // conversion, so the fitted picture is the least either way holds)
     let fitted = crate::convert::fit_target(F, (dw as usize, dh as usize), (w, h), opts)
-        .filter(|&(tw, _, _)| depth == 1 && m.components != 4 && !cms && crate::convert::fitted_while_converted(F, false, tw, dw as usize));
+        .filter(|&(tw, _, _)| depth == 1 && m.components != 4 && crate::convert::fitted_while_converted(F, false, tw, dw as usize));
     let picture = fitted.map_or(decoded, |(tw, th, _)| (tw as u64).saturating_mul(th as u64));
     let info = craft_image_codecs::jpeg_info(bytes);
     let held = info.map_or(0, |i| i.held_coefficients);

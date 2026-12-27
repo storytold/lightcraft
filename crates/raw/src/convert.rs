@@ -17,12 +17,33 @@ use lightcraft_meta::{DateTime, Metadata};
 use crate::{ColorData, Mat3, Mode, Orientation, RawFormat, RawImage, Rect, Result};
 
 pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
+    decode_in(bytes, mode, &craft_raw::Limits::default())
+}
+
+/// [`decode`] of the samples too, within the decoder's sample cap `max_samples` (`crate::decode_within`).
+pub(crate) fn decode_full_within(bytes: &[u8], max_samples: usize) -> Result<RawImage> {
+    let mut limits = craft_raw::Limits::default();
+    limits.max_samples = limits.max_samples.min(max_samples);
+    decode_in(bytes, Mode::Full, &limits)
+}
+
+thread_local! {
+    /// Reads of a file's raw image (its header, or its samples too) on this thread: [`crate::raw_reads_on_this_thread`].
+    static READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn reads() -> u64 {
+    READS.with(std::cell::Cell::get)
+}
+
+fn decode_in(bytes: &[u8], mode: Mode, limits: &craft_raw::Limits) -> Result<RawImage> {
+    READS.with(|r| r.set(r.get().saturating_add(1)));
     let format = crate::probe(bytes);
     // the white balance of these two is measured from the samples, so the probe decodes them too (not the
     // geometry probe, which needs no white balance)
     let estimate_wb = mode != Mode::Geometry && matches!(format, Some(RawFormat::Erf | RawFormat::Mef));
     let mut img = if mode == Mode::Full || estimate_wb {
-        let raw = craft_raw::decode(bytes)?;
+        let raw = craft_raw::decode_with(bytes, limits)?;
         let metadata = metadata(bytes, raw.format, &raw.camera, raw.info().developed_size());
         image(raw, metadata)
     } else {
@@ -299,19 +320,15 @@ mod tests {
         assert_eq!((geometry.active_area, geometry.cfa, geometry.cpp), (full.active_area, full.cfa, full.cpp));
     }
 
-    /// Issue #4790: the mosaic probe gives the samples the decode holds and the size it develops to, from the header.
+    /// Issue #4790: a decode within a sample cap refuses a file that declares more samples, before it unpacks them,
+    /// with the decoder's limit error, and decodes one within it as an unlimited decode does.
     #[test]
-    fn the_mosaic_probe_counts_the_decoded_samples() {
+    fn a_decode_within_a_sample_cap_refuses_a_larger_file() {
         let f = mef(64, 48);
-        let decoded = crate::decode(&f).unwrap();
-        let m = crate::probe_mosaic(&f).unwrap();
-        let held = match &decoded.data {
-            crate::RawData::U16(d) => d.len(),
-            crate::RawData::F32(d) => d.len(),
-        };
-        assert_eq!(m.samples, held as u64);
-        assert_eq!((m.width, m.height), decoded.info().developed_size());
-        assert!(matches!(crate::probe_mosaic(b"not a raw"), Err(crate::RawError::NotRaw)));
+        assert!(matches!(crate::decode_within(&f, 64 * 48 - 1), Err(crate::RawError::Limit(_))));
+        let within = crate::decode_within(&f, 64 * 48).unwrap();
+        assert_eq!(within.data, crate::decode(&f).unwrap().data);
+        assert!(matches!(crate::decode_within(b"not a raw", usize::MAX), Err(crate::RawError::NotRaw)));
     }
 
     // Illuminant A and D65 neutral multipliers of a Fujifilm GFX 100 RAF (its 0xf00c record), green = 1.
