@@ -1,6 +1,6 @@
 use super::geometry::CanvasMap;
 use super::masks::{pin, pins_live};
-use super::{DevelopSettings, Gesture, LightcraftApp, Point, Pos2, Rect, Stroke, ToolOverlay, json, register, vec2};
+use super::{DevelopSettings, Gesture, LightcraftApp, PhotoId, Point, Pos2, Rect, Stroke, ToolOverlay, json, register, vec2};
 use crate::panels::spot_outline;
 use crate::theme::Tokens;
 use lightcraft_develop::SpotMode;
@@ -11,8 +11,10 @@ use lightcraft_develop::SpotMode;
 /// its stroke, radius)`, the selected spot and the screen points per unit of the uncropped photo's
 /// long edge ([`CanvasMap::per_long`], for [`grab_radius`]).
 /// `brush_wheel` finds the spot under the pointer in it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(super) struct SpotBodies {
+    pub(super) photo: Option<PhotoId>,
+    pub(super) image: Rect,
     pub(super) bodies: Vec<(usize, bool, Vec<Pos2>, f32)>,
     pub(super) active: Option<usize>,
     pub(super) long: f64,
@@ -115,7 +117,8 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
     let hit = |q: Pos2| spot_under(&bodies, active, q);
     let hover = resp.hover_pos().and_then(hit);
     // the mouse wheel resizes the spot under the pointer instead of the brush (`brush_wheel`, next frame)
-    ui.data_mut(|m| m.insert_temp(egui::Id::unique(SPOT_BODIES), SpotBodies { bodies: bodies.clone(), active, long }));
+    let cached = SpotBodies { photo: app.session.active(), image: map.rect, bodies: bodies.clone(), active, long };
+    ui.data_mut(|m| m.insert_temp(egui::Id::unique(SPOT_BODIES), cached));
     let brush = spot_brush(&app.ui.tool);
     if let Some(h) = resp.hover_pos() {
         if hover.is_some() {

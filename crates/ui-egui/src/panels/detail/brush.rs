@@ -146,6 +146,23 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
         .data(|d| d.get_temp::<SpotBodies>(egui::Id::unique(SPOT_BODIES)))
         .filter(|_| right == RightPanel::Remove)
         .and_then(|mut b| {
+            // Navigation skips the overlay. Match a released notch against the
+            // image shown at capture, before this pass applies any further zoom.
+            if let Some(notch) = released {
+                let image = app.image_rect?;
+                if b.photo != notch.photo || ![b.image, image].iter().all(|rect| rect.is_positive() && rect.is_finite()) {
+                    return None;
+                }
+                if image != b.image {
+                    let transform = egui::emath::RectTransform::from_to(b.image, image);
+                    b.long *= f64::from(transform.scale().x);
+                    for (_, _, points, _) in &mut b.bodies {
+                        for p in points {
+                            *p = transform * *p;
+                        }
+                    }
+                }
+            }
             let spots = app.session.active().and_then(|p| app.session.develop_of(p)).map(|d| d.spots.clone()).unwrap_or_default();
             for (spot, _, _, r) in &mut b.bodies {
                 if let Some(s) = spots.get(*spot) {

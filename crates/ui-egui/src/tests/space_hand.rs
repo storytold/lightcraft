@@ -1251,6 +1251,44 @@ fn a_release_notch_stays_on_the_spot_before_the_pointer_moves() {
 }
 
 #[test]
+fn a_release_notch_after_hand_zoom_hits_the_spot_now_under_the_pointer() {
+    use egui::{Event::PointerMoved, MouseWheelSource::Wheel, TouchPhase::Move};
+    let mut h = detail(Some("panel.remove"));
+    h.app.ui.tool_overlay = crate::state::ToolOverlay::Always;
+    h.app.run("view.navigate", json!({"zoom": {"percent": 50.0}, "pan": [0.5, 0.5]})).unwrap();
+    h.step();
+    // Zooming about a point to the left brings A to B's former position.
+    for dx in [120.0, 169.0] {
+        let (x, y) = at(&h, dx, 0.0);
+        h.app.run("spot.add", json!({"mode": "heal", "points": [[x, y]], "size": 0.002, "source": [0.0, 0.12]})).unwrap();
+    }
+    let canvas = h.app.canvas_rect.unwrap();
+    h.events.push(PointerMoved(canvas.center() - egui::vec2(240.0, 0.0)));
+    h.step();
+    let pins = |h: &Headless| ["spotPin:0", "spotPin:1"].map(|pin| h.app.widgets.iter().find(|(id, _)| id == pin).unwrap().1.center());
+    let [a, b] = pins(&h);
+    assert!(a.distance(b) > 40.0);
+    let before = develop(&h);
+    let undo = h.app.session.undo.len();
+    space(&mut h, "down");
+    h.events.push(scroll(2.0, Move, Wheel));
+    h.step();
+    let sidebar = canvas.right_center() + egui::vec2(40.0, 0.0);
+    h.events.extend([PointerMoved(b), space_key(false), scroll(1.0, Move, Wheel), PointerMoved(sidebar)]);
+    h.step();
+    let [new_a, new_b] = pins(&h);
+    assert!(new_a.distance(b) < 2.0 && new_b.distance(b) > 40.0);
+    let after = develop(&h);
+    assert_eq!(after.spots[1], before.spots[1], "the pre-zoom outline stole the notch");
+    assert!(after.spots[0].size > before.spots[0].size);
+    h.time += 0.7;
+    h.step();
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(develop(&h).spots, before.spots);
+}
+
+#[test]
 fn leaving_after_a_release_notch_keeps_the_brush_adjustment() {
     let mut h = over_brush();
     let sidebar = h.app.canvas_rect.unwrap().right_center() + egui::vec2(40.0, 0.0);
