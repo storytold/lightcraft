@@ -9973,6 +9973,141 @@ fn a_bare_auto_sidecar_is_read_on_the_profile_of_a_preset_without_white_balance(
     }
 }
 
+/// A file named twice in one import (`dir/./a.png`, a link to it) is one file: the later spelling is a path duplicate
+/// of the earlier one, in the review and in the import, also when it is ticked to import anyway; an Add makes one
+/// record of it, and a Copy or Move one photo, in every mode.
+#[test]
+fn a_later_spelling_of_a_file_of_this_import_is_a_path_duplicate_of_it() {
+    let mut spellings = vec!["dot"];
+    if cfg!(unix) {
+        spellings.push("link");
+    }
+    for mode in ["add", "copy", "move"] {
+        for spelling in &spellings {
+            let case = format!("{mode}-{spelling}");
+            let src = temp_dir(&format!("twice-{case}"));
+            let dest = temp_dir(&format!("twice-dest-{case}"));
+            let links = temp_dir(&format!("twice-links-{case}"));
+            write_png(&src.join("a.png"), 1);
+            let first = src.join("a.png").to_string_lossy().into_owned();
+            let alias = if *spelling == "dot" {
+                format!("{}/./a.png", src.to_string_lossy())
+            } else {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(src.join("a.png"), links.join("fav.png")).unwrap();
+                links.join("fav.png").to_string_lossy().into_owned()
+            };
+            let mut s = Session::new().with_fs();
+            // the review: the later spelling is the earlier file again, so it can't be ticked
+            let scan = s.execute("library.importPreview", &json!({"paths": [first, alias]})).unwrap();
+            let later = &scan["candidates"][1];
+            assert_eq!((&later["duplicate"], &later["earlier"]), (&json!("path"), &json!(first)), "{case}: {scan}");
+            let args =
+                json!({"paths": [first, alias], "importAnyway": [alias], "mode": mode, "destination": dest.to_string_lossy(), "organize": "flat"});
+            let r = s.execute("library.import", &args).unwrap();
+            assert_eq!(ids(&r, "imported"), 1, "{case}: {r}");
+            assert_eq!(r.get("importedAnyway"), None, "{case}: {r}");
+            assert_eq!((&r["duplicates"][0]["path"], &r["duplicates"][0]["reason"]), (&json!(alias), &json!("path")), "{case}: {r}");
+            assert_eq!(r["duplicates"][0]["existing"], r["imported"][0], "{case}: names the photo made of the earlier spelling: {r}");
+            assert_eq!(s.catalog.len(), 1, "{case}: one record");
+            // (whatever the mode did with the file, the record's file is there)
+            let p = s.catalog.photos().next().unwrap();
+            assert!(matches!(&p.source, lightcraft_catalog::Source::File { path } if Path::new(path).is_file()), "{case}: {r}");
+            for d in [&src, &dest, &links] {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+    }
+}
+
+/// The first spelling of a file stands for it whatever becomes of it: when it is skipped as a copy of a library photo,
+/// a later spelling ticked to import anyway is still that file, never a copy of the photo made beside it.
+#[test]
+fn a_later_spelling_of_a_skipped_file_is_not_imported_anyway() {
+    let lib = temp_dir("twice-skipped-lib");
+    let src = temp_dir("twice-skipped");
+    write_png(&lib.join("b.png"), 4);
+    std::fs::copy(lib.join("b.png"), src.join("a.png")).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [lib.join("b.png").to_string_lossy()]})).unwrap();
+    let first = src.join("a.png").to_string_lossy().into_owned();
+    let alias = format!("{}/./a.png", src.to_string_lossy());
+    let scan = s.execute("library.importPreview", &json!({"paths": [first, alias]})).unwrap();
+    assert_eq!(scan["candidates"][0]["duplicate"], "content", "{scan}");
+    assert_eq!((&scan["candidates"][1]["duplicate"], &scan["candidates"][1]["earlier"]), (&json!("path"), &json!(first)), "{scan}");
+    let r = s.execute("library.import", &json!({"paths": [first, alias], "importAnyway": [alias]})).unwrap();
+    assert_eq!((ids(&r, "imported"), r.get("importedAnyway")), (0, None), "{r}");
+    assert_eq!(s.catalog.len(), 1);
+    let _ = std::fs::remove_dir_all(&lib);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A photo in Recently Deleted whose file is gone is brought back by Restore onto a file with its content. When that
+/// file is also a Move's source under another spelling, in either order, the import never leaves the photo on a file
+/// it removes: the later spelling is a path duplicate of the earlier one, so one of them is the photo's or the move's.
+#[test]
+fn a_restore_never_takes_another_spelling_of_a_source_the_move_removes() {
+    for (n, order) in ["source-first", "relink-first"].into_iter().enumerate() {
+        let lib = temp_dir(&format!("relink-source-lib-{order}"));
+        let src = temp_dir(&format!("relink-source-{order}"));
+        let dest = temp_dir(&format!("relink-source-dest-{order}"));
+        write_png(&lib.join("r.png"), 30 + n as u8);
+        let mut s = Session::new().with_fs();
+        let r = s.execute("library.import", &json!({"paths": [lib.join("r.png").to_string_lossy()]})).unwrap();
+        let trashed = PhotoId(r["imported"][0].as_u64().unwrap());
+        s.commit("Delete", lightcraft_catalog::Op::SetDeleted { id: trashed, deleted: true }).unwrap();
+        // its file moves away outside the app, and its bytes come back on a card
+        std::fs::rename(lib.join("r.png"), src.join("s.png")).unwrap();
+        let source = src.join("s.png").to_string_lossy().into_owned();
+        let alias = format!("{}/./s.png", src.to_string_lossy());
+        let paths = if order == "source-first" { [&source, &alias] } else { [&alias, &source] };
+        let args = json!({"paths": paths, "importAnyway": [source], "mode": "move", "destination": dest.to_string_lossy(), "organize": "flat"});
+        let r = s.execute("library.import", &args).unwrap();
+        assert_eq!(r["duplicates"][0]["path"], json!(paths[1]), "{order}: the later spelling is the earlier file: {r}");
+        assert_eq!(r["duplicates"][0]["reason"], "path", "{order}: {r}");
+        for p in s.catalog.photos().filter(|p| !p.deleted) {
+            let lightcraft_catalog::Source::File { path } = &p.source else { continue };
+            assert!(Path::new(path).is_file(), "{order}: photo {} has its file {path}: {r}", p.id.0);
+        }
+        for d in [&lib, &src, &dest] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
+/// An import asks the disk nothing more of a file that is new to the library; for a folder of files the library has
+/// under another spelling it looks at each folder once, not once per file.
+#[test]
+fn telling_files_apart_looks_at_folders_not_files() {
+    use crate::import::{ImportJob, ImportMode, ImportOptions};
+    let lib = temp_dir("known-cost-lib");
+    let card = temp_dir("known-cost-card");
+    let names: Vec<String> = (0..12u8).map(|i| format!("f{i}.png")).collect();
+    for (i, name) in names.iter().enumerate() {
+        write_png(&lib.join(name), 100 + i as u8);
+        write_png(&card.join(name), 150 + i as u8);
+    }
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [lib.to_string_lossy()]})).unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    for mode in [ImportMode::Add, ImportMode::Copy] {
+        let destination = Some(card.join("out").to_string_lossy().into_owned());
+        let mut job = ImportJob::new(&mut s, ImportOptions { mode, destination, ..ImportOptions::default() }).unwrap();
+        let out = job.prepare(&names.iter().map(|n| card.join(n).to_string_lossy().into_owned()).collect::<Vec<_>>(), &cancel);
+        assert_eq!(out.len(), names.len(), "{mode:?}");
+        assert_eq!(job.known_folders(), 0, "{mode:?}: new files ask nothing more");
+    }
+    let mut job = ImportJob::new(&mut s, ImportOptions { mode: ImportMode::Add, ..ImportOptions::default() }).unwrap();
+    let again: Vec<String> = names.iter().map(|n| format!("{}/./{n}", lib.to_string_lossy())).collect();
+    let out = job.prepare(&again, &cancel);
+    let folders = job.known_folders();
+    let report = crate::import::commit_prepared(&mut s, &job.opts, job.now(), out).unwrap();
+    assert_eq!(report.duplicates.iter().filter(|d| d.reason == "path").count(), names.len(), "{report:?}");
+    assert!((1..=2).contains(&folders), "one look at the folder as written and as the library has it, not one per file: {folders}");
+    let _ = std::fs::remove_dir_all(&lib);
+    let _ = std::fs::remove_dir_all(&card);
+}
+
 /// A library photo's file named another way (`dir/./a.png`, a link) is never imported anyway: an Add
 /// makes no second record of it, and a Move leaves the photo's file and its sidecar where they are.
 /// Also when the file was replaced with the bytes of another library photo before the library read it

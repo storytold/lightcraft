@@ -54,21 +54,11 @@ pub struct ImportJob {
     /// Files to import although their content is known ([`ImportOptions::import_anyway`]), by
     /// [`normalize_import_path`].
     anyway: std::collections::HashSet<String>,
-    /// With [`ImportJob::anyway`] files: the library's files, to tell a file the library has under
-    /// another spelling of its path (`a/./b.jpg`, a link) from a copy, until
-    /// [`ImportJob::same_file_in_library`] first needs them as `anyway_keys`. All of them, whatever
-    /// content their records name: a record's content can be stale (its file replaced since).
-    anyway_records: Vec<(String, PhotoId)>,
-    /// Those files by [`crate::import_move::compare_key`] (made once, for the first file to import anyway).
-    anyway_keys: Option<HashMap<PathBuf, PhotoId>>,
-    /// A Move's: the library's records (trashed and browsed ones too) with their files, until
-    /// [`ImportJob::note_sources_in_use`] first needs them as `record_keys`.
-    move_records: Vec<(PhotoId, String)>,
-    /// Those records by their file's [`crate::import_move::compare_key`] (made once, for the first batch with a
-    /// source to remove).
-    record_keys: Option<HashMap<PathBuf, Vec<PhotoId>>>,
-    /// The folders those keys and the sources' were worked out from, each looked at once.
-    file_keys: crate::import_move::FileKeys,
+    /// The files known so far by file, whatever spelling of their paths: the library's records (whatever content they
+    /// name: a record's content can be stale) and the files of this import met so far, all batches. A file the library or
+    /// an earlier file has under another spelling is a path duplicate ([`super::known::KnownFiles::same_file`]), and a Move's source a
+    /// record uses stays ([`ImportJob::note_sources_in_use`]).
+    known: super::known::KnownFiles,
     /// The deleted photos a Restore import can bring back, with the path and content each had.
     /// Filled by [`ImportJob::look_up_library`], on the thread that prepares the files.
     restore_sources: HashMap<PhotoId, RestoreSource>,
@@ -785,7 +775,9 @@ impl Prepared {
             if let Source::File { path } = &photo.source {
                 paths.insert(normalize_import_path(path), photo.id);
             }
-            if let Some(hash) = &photo.content_hash {
+            if super::scan::in_library_by_content(photo)
+                && let Some(hash) = &photo.content_hash
+            {
                 ranks.index(&mut hashes, hash, photo.deleted, photo.id);
             }
         }
@@ -1199,11 +1191,7 @@ impl ImportJob {
             local_files: HashMap::new(),
             by_hash: HashMap::new(),
             anyway,
-            anyway_records: Vec::new(),
-            anyway_keys: None,
-            move_records: Vec::new(),
-            record_keys: None,
-            file_keys: crate::import_move::FileKeys::default(),
+            known: super::known::KnownFiles::new(None),
             restore_sources: HashMap::new(),
             restore_index: None,
             probe: s.media.file_probe.clone(),
@@ -1292,11 +1280,9 @@ impl ImportJob {
         let (library, fresh) = self.library.take()?;
         let mut trashed = std::collections::HashSet::new();
         let mut ranks = ContentRanks::default();
-        let moves = self.mode == ImportMode::Move && !self.opts.local;
+        // (the snapshot shares the library's photos: listed only when a lookup needs them)
+        self.known = super::known::KnownFiles::new(Some(library.clone()));
         for p in library.photos() {
-            if moves && let Source::File { path } = &p.source {
-                self.move_records.push((p.id, path.clone()));
-            }
             // a trashed photo is replaced by a fresh import, so it doesn't count as a duplicate
             if p.deleted && fresh {
                 if !self.cache.is_empty()
@@ -1310,8 +1296,6 @@ impl ImportJob {
                 self.by_path.insert(path.clone(), (p.id, p.local, p.content_hash.clone()));
                 if p.local {
                     self.local_files.insert(path.clone(), (p.file_size, p.format.clone()));
-                } else if !self.anyway.is_empty() {
-                    self.anyway_records.push((path.clone(), p.id));
                 }
             }
             // (a copy that was only browsed in Local isn't in the library)
@@ -1392,6 +1376,8 @@ impl ImportJob {
                         todo.push(f);
                     }
                     Some(BrowsedFile::Unchanged) | None => {
+                        // (from here on the library's file: a later spelling of it is a path duplicate)
+                        self.known.note(&f);
                         out.items.push(self.promote_browsed(f, id, hash));
                         self.done.fetch_add(1, Relaxed);
                     }
@@ -1413,11 +1399,17 @@ impl ImportJob {
         (todo, changed)
     }
 
-    /// A Move's sources that a library record has as its file under another spelling of its path, in
-    /// `out.in_use`: worked out here, off the session's thread, with one look at each folder of the
-    /// library ([`crate::import_move::FileKeys`]), by record id: the commit looks each one up in the library
-    /// as it is then (purged, still there, or since pointed at another file). The library can't gain such a
-    /// record between here and the commit: this import's own records are its destinations.
+    /// How many folders this job's lookups of [`ImportJob::known`] looked at so far.
+    #[cfg(test)]
+    pub(crate) fn known_folders(&self) -> usize {
+        self.known.folders()
+    }
+
+    /// A Move's sources that a library record has as its file, as written or under another spelling of its path, in
+    /// `out.in_use`, by record id: the commit looks each one up in the library as it is then (purged, still there, or
+    /// since pointed at another file). Worked out here, off the session's thread, through [`ImportJob::known`]. A file
+    /// of this import that the commit could point a record at (a Restore's relink) is never another spelling of a
+    /// source: that later spelling is a path duplicate of the source ([`super::known::KnownFiles::same_file`]).
     fn note_sources_in_use(&mut self, out: &mut Prepared) {
         let sources: Vec<PathBuf> = out
             .items
@@ -1427,56 +1419,12 @@ impl ImportJob {
                 _ => None,
             })
             .collect();
-        if sources.is_empty() {
-            return;
-        }
-        let keys = &mut self.file_keys;
-        let records = self.record_keys.get_or_insert_with(|| {
-            let mut by_key: HashMap<PathBuf, Vec<PhotoId>> = HashMap::new();
-            for (id, path) in std::mem::take(&mut self.move_records) {
-                if let Some(key) = keys.key(Path::new(&path)) {
-                    by_key.entry(key).or_default().push(id);
-                }
-            }
-            by_key
-        });
         for src in sources {
-            if let Some(ids) = keys.key(&src).and_then(|key| records.get(&key)) {
-                out.in_use.insert(src, ids.clone());
+            let ids: Vec<PhotoId> = self.known.find(&src.to_string_lossy(), true).into_iter().filter_map(|f| f.record).collect();
+            if !ids.is_empty() {
+                out.in_use.insert(src, ids);
             }
         }
-    }
-
-    /// Whether `path` is imported although its content is known
-    /// ([`ImportOptions::import_anyway`]; noted in `anyway`), or `Err` with the library photo whose
-    /// file it is under another spelling of its path: that photo, never a copy of it.
-    fn import_anyway(&mut self, local: bool, path: &str, anyway: &mut std::collections::HashSet<String>) -> Result<bool, PhotoId> {
-        let key = normalize_import_path(path);
-        if local || !self.anyway.contains(&key) {
-            return Ok(false);
-        }
-        if let Some(existing) = self.same_file_in_library(path) {
-            return Err(existing);
-        }
-        anyway.insert(key);
-        Ok(true)
-    }
-
-    /// The library photo whose file `path` is (another spelling of its path: `.` or `..` parts, a
-    /// link), told by the file itself and not by content: the content a record names is what its
-    /// file had when it was last read, and the file may have been replaced since.
-    fn same_file_in_library(&mut self, path: &str) -> Option<PhotoId> {
-        let keys = &mut self.file_keys;
-        let records = self.anyway_keys.get_or_insert_with(|| {
-            let mut by_key = HashMap::new();
-            for (path, id) in std::mem::take(&mut self.anyway_records) {
-                if let Some(key) = keys.key(Path::new(&path)) {
-                    by_key.entry(key).or_insert(id);
-                }
-            }
-            by_key
-        });
-        keys.key(Path::new(path)).and_then(|key| records.get(&key).copied())
     }
 
     /// A browsed file this import brings into the library (its size unchanged): a duplicate of a library photo with
@@ -1690,21 +1638,7 @@ impl ImportJob {
                 plan.slots.push(Slot::Item(item));
                 continue;
             }
-            let anyway = match self.import_anyway(opts.local, &path, &mut out.anyway) {
-                Ok(anyway) => anyway,
-                Err(existing) => {
-                    self.done.fetch_add(1, Relaxed);
-                    plan.slots.push(Slot::Item(PreparedItem::Duplicate {
-                        path,
-                        existing: Some(existing),
-                        reason: "path",
-                        hash: None,
-                        restore: RestoreTarget::Decide { format: None },
-                        file: None,
-                    }));
-                    continue;
-                }
-            };
+            let anyway = !opts.local && self.anyway.contains(&normalize_import_path(&path));
             // a copy of a file whose transfer is still pending: a duplicate only if that one succeeds
             if !opts.local
                 && !anyway
@@ -1724,6 +1658,32 @@ impl ImportJob {
             let own_deleted = self.by_path.get(&path).filter(|_| !opts.local).and_then(|(id, _, _)| {
                 self.restore_sources.get(id).filter(|source| info.content_hash.as_deref() == Some(source.hash.as_str())).map(|_| *id)
             });
+            // A file the library or this import already has under another spelling of its path is that file: a
+            // path duplicate, never a copy. Asked only of a file whose content is known already (one file has one
+            // content) or that is to be imported anyway (a record's content can be stale): other files ask the disk
+            // nothing more.
+            if !opts.local
+                && own_deleted.is_none()
+                && (anyway || info.content_hash.as_ref().is_some_and(|h| self.by_hash.contains_key(h)))
+                // (thorough for a file to import anyway: it is never a content duplicate, so nothing else stops it)
+                && let Some(known) = self.known.same_file(&path, opts.on_deleted == OnDeleted::Fresh, anyway)
+            {
+                self.done.fetch_add(1, Relaxed);
+                plan.slots.push(Slot::Item(PreparedItem::Duplicate {
+                    path,
+                    existing: known.record,
+                    reason: "path",
+                    // (an earlier file of this import: the photo made of it, found by its content at the commit)
+                    hash: info.content_hash,
+                    restore: RestoreTarget::Decide { format: None },
+                    file: None,
+                }));
+                continue;
+            }
+            self.known.note(&path);
+            if anyway {
+                out.anyway.insert(normalize_import_path(&path));
+            }
             let mut duplicate_of = info.content_hash.as_ref().filter(|_| !opts.local).and_then(|h| match own_deleted {
                 Some(id) => Some((h.clone(), Some(id))),
                 // (a file to import anyway is a duplicate only of a photo whose file it is)

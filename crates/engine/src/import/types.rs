@@ -98,7 +98,8 @@ pub struct ImportOptions {
     /// folder (Local) is never touched, as the preset and keywords never are.
     pub recipe: Vec<(String, f64)>,
     /// Files to import although another photo has the same content (the review's hand-ticked
-    /// "Duplicate"s): each becomes a new photo. A file the library has (by any spelling of its path) is never one.
+    /// "Duplicate"s): each becomes a new photo. A file the library has (by any spelling of its path), or one named
+    /// earlier in this import under another spelling, is never one: it is a path duplicate.
     pub import_anyway: std::collections::HashSet<String>,
 }
 
@@ -294,8 +295,9 @@ impl DuplicateCounts {
         let mut n = Self::default();
         for c in candidates {
             match c.duplicate.as_deref() {
-                Some("path") => n.in_library += 1,
+                // (a later spelling of a file earlier in this import is that file again)
                 Some(_) if c.earlier.is_some() => n.repeated += 1,
+                Some("path") => n.in_library += 1,
                 Some(_) => n.copies += 1,
                 None => {}
             }

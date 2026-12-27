@@ -41,6 +41,7 @@ mod commit;
 mod defaults;
 mod files;
 mod job;
+mod known;
 mod naming;
 mod negative_read;
 mod reads;

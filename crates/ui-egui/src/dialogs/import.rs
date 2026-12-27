@@ -880,6 +880,41 @@ mod tests {
         assert!(trashed.contains("/lib/p2.jpg") && trashed.contains("Recently Deleted") && !trashed.contains("in the library"), "{trashed}");
     }
 
+    /// A later spelling of a file earlier in this import (or of a library photo's file) is that file: its tooltip says
+    /// "Same file", names the file, it is counted as repeated in this import (not as in the library) and can't be
+    /// ticked; a duplicate by content of an earlier file says "Same content".
+    #[test]
+    fn a_later_spelling_of_a_file_is_named_the_same_file() {
+        use lightcraft_catalog::{Catalog, Op, Photo, PhotoId, Source};
+        let mut cat = Catalog::default();
+        let p1 = Photo::new(PhotoId(1), Source::File { path: "/lib/p1.jpg".into() }, "p1.jpg", "JPEG", 6, 4, "2026-01-01T00:00:00");
+        cat.apply(Op::AddPhoto { photo: Box::new(p1) }).unwrap();
+        let earlier = |reason: &str| ImportCandidate {
+            path: "/in/./a.jpg".into(),
+            duplicate: Some(reason.into()),
+            earlier: Some("/in/a.jpg".into()),
+            ..Default::default()
+        };
+        let same = body::match_line(&cat, &earlier("path")).unwrap();
+        let content = body::match_line(&cat, &earlier("content")).unwrap();
+        assert!(same.contains("Same file") && same.contains("/in/a.jpg") && same.contains("earlier"), "{same}");
+        assert!(content.contains("Same content") && content.contains("/in/a.jpg") && !content.contains("Same file"), "{content}");
+        let alias = ImportCandidate { path: "/lib/./p1.jpg".into(), duplicate: Some("path".into()), existing: Some(1), ..Default::default() };
+        let line = body::match_line(&cat, &alias).unwrap();
+        assert!(line.contains("Same file") && line.contains("/lib/p1.jpg") && line.contains("in the library"), "{line}");
+        let at_its_path = ImportCandidate { path: "/lib/p1.jpg".into(), ..alias.clone() };
+        assert_eq!(body::match_line(&cat, &at_its_path), None, "a file at its photo's own path needs no line");
+        let counts = lightcraft_engine::import::DuplicateCounts::of([earlier("path"), alias].iter());
+        assert_eq!((counts.repeated, counts.in_library), (1, 1));
+        let mut d = dialog();
+        let again = ImportCandidate { path: d.candidates[3].path.clone(), ..earlier("path") };
+        std::sync::Arc::make_mut(&mut d.candidates)[3] = again;
+        d.set_trashed(vec![false; 6]);
+        d.checked[3] = false;
+        d.click(3, false);
+        assert!(!d.checked[3] && !d.importable(3) && !d.is_import_anyway(3), "the same file again can't be ticked");
+    }
+
     /// A badge too wide to fit beside the checkbox goes under it instead of covering it (issue #1285).
     #[test]
     fn a_badge_never_covers_the_checkbox() {

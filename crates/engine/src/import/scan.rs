@@ -478,6 +478,8 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
     let mut kept = HashMap::new();
     // (a content's browsed first copy: its path, until the first file of its own with that content stands in for it)
     let mut browsed_first: HashMap<String, String> = HashMap::new();
+    // the files known so far by file, as the import tells them ([`super::known::KnownFiles::same_file`])
+    let mut known = super::known::KnownFiles::new(Some((*input.library).clone()));
     for f in files {
         if let Some((id, c, hash)) = by_path.get(Path::new(&f)) {
             let mut c = c.clone();
@@ -526,6 +528,10 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
                     }
                 }
             }
+            // (a browsed file the import promotes is the library's from then on)
+            if c.local {
+                known.note(&f);
+            }
             out.push(c);
             continue;
         }
@@ -555,6 +561,24 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
                             seen_hash.insert(h.clone(), (None, Some(f.clone())));
                         }
                     }
+                }
+                // A duplicate by content that the library or an earlier file here has under another spelling of its path
+                // (`a/./b.jpg`, a link) is that file: a path duplicate, which can't be imported anyway. The first
+                // spelling stands for the file. Only a file whose content is known asks, as in the import.
+                if c.duplicate.as_deref() == Some("content")
+                    && !replaced.contains_key(Path::new(&f))
+                    // (Recently Deleted counts: the review applies the choice for it)
+                    && let Some(same) = known.same_file(&f, false, false)
+                {
+                    c.duplicate = Some("path".into());
+                    c.existing = same.record.map(|id| id.0);
+                    c.earlier = same.record.is_none().then_some(same.path);
+                    // (not a file of its own: the browsed photo's first twin is still to come)
+                    if let (Some(twin), Some(h)) = (c.browsed_twin.take(), &info.content_hash) {
+                        browsed_first.insert(h.clone(), twin);
+                    }
+                } else {
+                    known.note(&f);
                 }
                 if let Some(id) = replaced.get(Path::new(&f)) {
                     // still the browsed record's file, as for one that is as browsed: Copy and Move leave it out, and the

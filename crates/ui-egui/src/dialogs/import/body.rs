@@ -724,11 +724,24 @@ fn recipe_section(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
     });
 }
 
-/// What a duplicate by content matches, for its tooltip: an earlier file of this import, or a photo
-/// of the library, live or in Recently Deleted.
+/// What a duplicate matches, for its tooltip: an earlier file of this import (the same file under another spelling
+/// of its path, or the same content), or a photo of the library, live or in Recently Deleted (the same content, or the
+/// same file under another spelling of its path). Nothing for a file the library has at its own path.
 pub(super) fn match_line(catalog: &lightcraft_catalog::Catalog, c: &super::ImportCandidate) -> Option<String> {
     match (c.duplicate.as_deref(), &c.earlier, c.existing) {
-        (Some("content"), Some(earlier), _) => Some(crate::i18n::tr_format!("Same file as {path} earlier in this import", path = earlier)),
+        (Some("path"), Some(earlier), _) => Some(crate::i18n::tr_format!("Same file as {path} earlier in this import", path = earlier)),
+        (Some("content"), Some(earlier), _) => Some(crate::i18n::tr_format!("Same content as {path} earlier in this import", path = earlier)),
+        // (a file the library has under another spelling of its path)
+        (Some("path"), None, Some(id)) => match catalog.photo(lightcraft_catalog::PhotoId(id)).map(|p| (&p.source, p.deleted)) {
+            Some((lightcraft_catalog::Source::File { path }, _)) if *path == c.path => None,
+            Some((lightcraft_catalog::Source::File { path }, true)) => {
+                Some(crate::i18n::tr_format!("Same file as {path} in Recently Deleted", path = path))
+            }
+            Some((lightcraft_catalog::Source::File { path }, false)) => {
+                Some(crate::i18n::tr_format!("Same file as {path} in the library", path = path))
+            }
+            _ => None,
+        },
         (Some("content"), None, Some(id)) => match catalog.photo(lightcraft_catalog::PhotoId(id)).map(|p| (&p.source, p.deleted)) {
             Some((lightcraft_catalog::Source::File { path }, true)) => {
                 Some(crate::i18n::tr_format!("Same content as {path} in Recently Deleted", path = path))
@@ -790,7 +803,7 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
         (Some(_), _) if d.is_copy_twin(i) => None,
         // (a restore would be refused: the tooltip says why)
         (Some(_), _) if in_trash => Some("In Recently Deleted"),
-        (Some(r), _) if r == "path" => Some("In library"),
+        (Some(r), _) if r == "path" && c.earlier.is_none() => Some("In library"),
         (Some(_), _) => Some("Duplicate"),
         // (its restore would be refused: the tooltip says why)
         (None, None) if refused.is_some() => Some("In Recently Deleted"),

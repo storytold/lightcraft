@@ -216,6 +216,12 @@ pub(crate) fn compare_key(path: &Path) -> PathBuf {
     if cfg!(windows) { PathBuf::from(r.to_string_lossy().to_lowercase()) } else { r }
 }
 
+/// `path`'s [`compare_key`] from two questions to the disk at most (no folder is listed), or `None` when the file
+/// can't be reached (so it is no file at hand).
+pub(crate) fn file_key(path: &Path) -> Option<PathBuf> {
+    fs::canonicalize(path).ok().map(key_form)
+}
+
 /// The [`compare_key`] form of a path the disk gave in full (canonicalized).
 fn key_form(real: PathBuf) -> PathBuf {
     let r = plain_prefix(real);

@@ -1003,6 +1003,8 @@ struct TransferBatch<'a> {
     cleanup: ImportCleanup,
     checks: &'a HashMap<PhotoId, RestoreCheck>,
     regenerate: &'a HashMap<String, PhotoId>,
+    /// The files to import although their content is known ([`Prepared::anyway`]): never folded into another photo.
+    anyway: &'a HashSet<String>,
 }
 
 impl TransferBatch<'_> {
@@ -1039,6 +1041,8 @@ impl TransferBatch<'_> {
                     && (!r.generated_dng || r.info.content_hash.as_ref().and_then(|h| self.owners.get(h)) != Some(id))
                 {
                     restore_by_origin(s, *r, *id, &mut self.cleanup.copies, self.checks.get(id))
+                } else if self.anyway.contains(&normalize_import_path(&r.path)) {
+                    PreparedItem::Ready(r)
                 } else {
                     ready_duplicate(s, opts, &mut self.owners, &self.restored, self.checks, &mut self.cleanup, *r)
                 };
@@ -1137,6 +1141,7 @@ pub fn commit_batch(
         cleanup: ImportCleanup::default(),
         checks: &prepared.restore_checks,
         regenerate: &prepared.regenerate,
+        anyway: &anyway,
     };
     // photos added by this batch, by content (a duplicate of a file earlier in the import names it)
     let mut new_hash: HashMap<String, PhotoId> = HashMap::new();
@@ -1198,6 +1203,9 @@ pub fn commit_batch(
                                 }
                                 Err(reason) => report.failed.push((path, reason.into())),
                             }
+                        } else {
+                            // (another file of this batch brought it back: this one is a duplicate of it, said so)
+                            report.duplicates.push(Duplicate { path, existing: Some(id.0), reason, existing_deleted: false, file });
                         }
                     }
                     _ => {
@@ -1546,14 +1554,13 @@ fn finish_moves(
         }
         return;
     }
-    let mut keys = crate::import_move::FileKeys::default();
     // sidecars go once every photo is finished: a pair sharing one would keep it for each other
     let mut gone = Vec::new();
     for (p, backup) in placed {
         let from = p.src.to_string_lossy().to_string();
         // (another record names the source another way, `a/./b.jpg` or through a link: it is that photo's file;
         // the records were found when the batch was prepared, [`super::job::ImportJob::note_sources_in_use`])
-        if let Some(user) = in_use.get(&p.src).and_then(|ids| source_user(&s.catalog, &mut keys, &p.src, ids)) {
+        if let Some(user) = in_use.get(&p.src).and_then(|ids| source_user(&s.catalog, &p.src, ids)) {
             let reason = format!("{user}: the original stays; the photo uses the copy at {}", p.dst.display());
             report.kept.push(Kept { path: from, reason });
             continue;
@@ -1595,13 +1602,14 @@ fn finish_moves(
 /// Recently Deleted. A record this commit purged (a trashed photo the import replaced) is gone and keeps
 /// nothing; one pointed at another file since keeps nothing either. When a record's file can't be looked
 /// at, whether it is the source can't be told, so the source stays. `None`: nothing uses the source.
-fn source_user(catalog: &lightcraft_catalog::Catalog, keys: &mut crate::import_move::FileKeys, src: &Path, ids: &[PhotoId]) -> Option<String> {
-    let src_key = keys.key(src);
+/// (This runs on the session's thread: each file is resolved on its own, and no folder is listed.)
+fn source_user(catalog: &lightcraft_catalog::Catalog, src: &Path, ids: &[PhotoId]) -> Option<String> {
+    let src_key = crate::import_move::file_key(src);
     let mut found: Option<(u8, String)> = None;
     for id in ids {
         let Some(p) = catalog.photo(*id) else { continue };
         let Source::File { path } = &p.source else { continue };
-        let (rank, why) = match (&src_key, keys.key(Path::new(path))) {
+        let (rank, why) = match (&src_key, crate::import_move::file_key(Path::new(path))) {
             (Some(a), Some(b)) if *a != b => continue,
             (Some(_), Some(_)) if !p.deleted => (0, format!("it is also the file of {path} in the library")),
             (Some(_), Some(_)) => (1, format!("it is also the file of {path}, a photo in Recently Deleted")),
