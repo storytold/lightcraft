@@ -552,7 +552,8 @@ pub struct Interaction {
     /// timestamp: Reset Edits, say), when there was one. It is newer than `original`, which stays
     /// untouched — the interaction is still told apart by it — so ending or cancelling the
     /// interaction comes back to this state, not to the settings from before the drag.
-    pub superseded: Option<(Arc<DevelopSettings>, Option<String>)>,
+    /// Set only by [`Interaction::rebase`], with `masks_replaced`.
+    superseded: Option<(Arc<DevelopSettings>, Option<String>)>,
     /// The white balance the edits of the interaction ask for. The previews show another one when they work an Auto
     /// out on the positive they draw, or keep the last one for a photo that doesn't load: only what is shown changes
     /// then, and the end commits this one against the start.
@@ -568,14 +569,22 @@ pub struct Interaction {
     /// place of one, under the same id or at the same index ([`mask_layout`]).
     pub masks_in_place: bool,
     /// A preview in the interaction took a Color Range away ([`color_range_replaced`]): from then on, masks that look
-    /// like its start's hold another range, so an undo or redo in it does not keep the in-place mark.
-    pub masks_replaced: bool,
+    /// like its start's hold another range, so an undo or redo in it does not keep the in-place mark. Only until an edit
+    /// committed during the interaction moves its base ([`Interaction::rebase`]): the masks shown are then that edit's.
+    masks_replaced: bool,
 }
 
 impl Interaction {
     /// What the interaction's step goes back to: the settings it started from, or the edit committed over it since.
     fn base(&self) -> &Arc<DevelopSettings> {
         self.superseded.as_ref().map_or(&self.original, |(settings, _)| settings)
+    }
+
+    /// An edit committed during the interaction left `settings` (and `edited`): the step goes back to them from now on,
+    /// and no preview has taken a Color Range away from them yet. The one place the base moves.
+    fn rebase(&mut self, settings: Arc<DevelopSettings>, edited: Option<String>) {
+        self.superseded = Some((settings, edited));
+        self.masks_replaced = false;
     }
 }
 
@@ -587,31 +596,19 @@ fn mask_layout(d: &DevelopSettings) -> Vec<(u32, usize)> {
     layout
 }
 
-/// The components of one mask before (`a`) and after (`b`) an edit that the edit left as they were, aligned: the
-/// unchanged ones at both ends are put aside, and what is left of each side is returned. An insertion, deletion or
-/// duplication leaves one side empty there, or the shorter side's kinds in the longer's in the same order.
-fn changed_components<'a, 'b>(
-    a: &'a [lightcraft_develop::MaskComponent],
-    b: &'b [lightcraft_develop::MaskComponent],
-) -> (&'a [lightcraft_develop::MaskComponent], &'b [lightcraft_develop::MaskComponent]) {
-    let head = a.iter().zip(b).take_while(|(x, y)| x == y).count();
-    let (a, b) = (a.get(head..).unwrap_or_default(), b.get(head..).unwrap_or_default());
-    let tail = a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count();
-    (a.get(..a.len().saturating_sub(tail)).unwrap_or_default(), b.get(..b.len().saturating_sub(tail)).unwrap_or_default())
-}
-
 fn is_color_range(c: &lightcraft_develop::MaskComponent) -> bool {
     matches!(c.shape, lightcraft_develop::MaskShape::ColorRange { .. })
 }
 
 /// Whether a component of a mask that `a` and `b` both have is a Color Range in one and another shape in the other.
-/// The components that survive an insertion, deletion or duplication are compared, wherever it moved them
-/// ([`changed_components`]); with as many on both sides, those at the same place. The Color Range eyedropper can't
-/// follow a component across that change: a range made again there is another one, even when it ends up like the first.
+/// The components that survive an insertion, deletion or duplication are compared, wherever it moved them: the shorter
+/// side's kinds must come in the longer's in the same order (with as many on both sides, those at the same place). The
+/// Color Range eyedropper can't follow a component across that change: a range made again there is another one, even
+/// when it ends up like the first.
 fn color_range_kind_changed(a: &DevelopSettings, b: &DevelopSettings) -> bool {
     a.masks.iter().any(|m| {
         b.masks.iter().filter(|n| n.id == m.id).any(|n| {
-            let (x, y) = changed_components(&m.components, &n.components);
+            let (x, y) = (&m.components, &n.components);
             let (short, long) = if x.len() <= y.len() { (x, y) } else { (y, x) };
             // the shorter side's kinds must come in the longer's in order: each one a survivor of its own kind
             let mut rest = long.iter();
@@ -1563,7 +1560,7 @@ impl Session {
                 // this commit resolved the white balance: a Keep one brought its own, a Refresh one worked Auto out
                 i.auto_unresolved = false;
                 i.numbers_wb = false;
-                i.superseded = Some((after, edited));
+                i.rebase(after, edited);
             }
         }
     }
@@ -1635,7 +1632,7 @@ impl Session {
         if let Some(interaction) = self.interaction.as_mut().filter(|i| sets_develop(op, i.photo))
             && let Some(photo) = self.catalog.photo(interaction.photo)
         {
-            interaction.superseded = Some((photo.develop.clone(), photo.edited.clone()));
+            interaction.rebase(photo.develop.clone(), photo.edited.clone());
         }
     }
 

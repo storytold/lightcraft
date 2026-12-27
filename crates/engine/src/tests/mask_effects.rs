@@ -720,3 +720,50 @@ fn a_redo_after_a_range_was_replaced_in_the_drag_loses_the_mark() {
     assert!(!redo_after(&[("mask.update", linear), ("mask.update", Value::Null)]), "turned into another shape and back");
     assert!(!redo_after(&[("mask.component", delete), ("mask.addComponent", add), ("mask.update", Value::Null)]), "deleted and made again");
 }
+
+#[test]
+fn an_edit_committed_in_the_drag_ends_what_a_replaced_range_says() {
+    // three committed sample changes of a range, `undone` of them taken back; a drag turns the range into a Linear and
+    // back to its exact shape, then `between` runs; then `redos` redos follow in the drag. Returns the mark of each
+    // redo, and that of the last redo's step once the drag has ended and an Undo has taken it back.
+    let run = |undone: usize, between: &dyn Fn(&mut Session), redos: usize| {
+        let mut s = Session::with_demo();
+        let a = s.active().unwrap();
+        s.execute("mask.add", &json!({"kind": "linear"})).unwrap();
+        s.execute("mask.addComponent", &json!({"kind": "colorRange", "op": "add"})).unwrap();
+        s.execute("mask.sampleColor", &json!({"component": 1, "x": 0.05, "y": 0.05})).unwrap();
+        s.execute("mask.sampleColor", &json!({"component": 1, "x": 0.5, "y": 0.5, "add": true})).unwrap();
+        s.execute("mask.sampleColor", &json!({"component": 1, "x": 0.9, "y": 0.9, "add": true})).unwrap();
+        for _ in 0..undone {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        let base = s.develop_of(a).unwrap().masks.clone();
+        let linear = json!({"component": 1, "shape": {"kind": "linear", "start": {"x": 0.1, "y": 0.1}, "end": {"x": 0.9, "y": 0.9}}});
+        s.execute("develop.beginInteraction", &json!({"label": "Edit Mask"})).unwrap();
+        s.execute("mask.update", &linear).unwrap();
+        s.execute("mask.update", &json!({"component": 1, "shape": base[0].components[1].shape})).unwrap();
+        assert_eq!(s.develop_of(a).unwrap().masks, base, "the masks look like the drag's start");
+        between(&mut s);
+        let mut marks = Vec::new();
+        for _ in 0..redos {
+            s.execute("edit.redo", &json!({})).unwrap();
+            marks.push(s.undo.last().unwrap().edits_masks_in_place(a));
+        }
+        s.execute("develop.endInteraction", &json!({})).unwrap();
+        assert!(s.undo.last().unwrap().label != "Edit Mask", "the drag left no step of its own");
+        s.execute("edit.undo", &json!({})).unwrap();
+        marks.push(s.redo.last().unwrap().edits_masks_in_place(a));
+        marks
+    };
+    // the first redo puts aside a preview that remade the range; the second redoes over what the first committed
+    assert_eq!(run(2, &|_| {}, 2), [false, true, true], "a second Redo in the drag, and the Undo of it after");
+    // an edit committed without an undo step of its own (the as-shot white of a decode) makes the remade range the base
+    let committed = |s: &mut Session| {
+        let a = s.active().unwrap();
+        let mut d = (*s.develop_of(a).unwrap()).clone();
+        d.light.exposure += 0.5;
+        let edited = s.catalog.photo(a).and_then(|p| p.edited.clone());
+        s.apply_system(lightcraft_catalog::Op::SetDevelop { id: a, settings: std::sync::Arc::new(d), label: "Decode".into(), edited }).unwrap();
+    };
+    assert_eq!(run(1, &committed, 1), [true, true], "a Redo after a committed edit in the drag, and the Undo of it after");
+}
