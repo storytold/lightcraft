@@ -9,7 +9,8 @@
 //! usage: cargo run --release -p lightcraft-engine --example probe_look -- ID LONG_EDGE OUT_DIR RAF…
 //! Writes OUT_DIR/<raf stem>.tif (float32 RGB) and, once that is complete, OUT_DIR/<raf stem>.json: the raw it was made
 //! from and the camera calibration compiled into this build, which `tools/fit_look.py` checks against the look file it
-//! fits. The raws' earlier probes in OUT_DIR are removed before the first export; inputs are only read.
+//! fits. The raws' earlier probes in OUT_DIR are removed before the first export; inputs are only read. A run holds a
+//! lock on OUT_DIR (`.probe_look.lock`) until it ends, and another run into the same folder is refused while it does.
 use lightcraft_engine::Session;
 use lightcraft_engine::catalog::PhotoId;
 use lightcraft_engine::export::{ExportOptions, export_photo};
@@ -45,6 +46,24 @@ fn main() -> Result<(), String> {
     let probe = Look::new(label, forward, white, LIGHTNESS, AB, nodes)?;
     looks::register(probe);
     std::fs::create_dir_all(out).map_err(|e| format!("{out}: {e}"))?;
+    // one run at a time per folder, from the check of the old records to the last write: two overlapping runs would both
+    // pass the check below and could leave one raw's TIFF beside the other's record. The lock is the OS's, so it goes
+    // with the process, however it ends, and needs no cleaning up.
+    let claim_path = std::path::Path::new(out).join(".probe_look.lock");
+    let claim = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&claim_path)
+        .map_err(|e| format!("{}: {e}", claim_path.display()))?;
+    match claim.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err(format!("{out}: another probe_look run is writing into this folder: wait for it, or probe into another folder"));
+        }
+        Err(std::fs::TryLockError::Error(e)) => return Err(format!("{}: {e}", claim_path.display())),
+    }
     let o =
         ExportOptions::from_params(&json!({"format": "tiff", "bitDepth": 32, "colorSpace": "adobeRgb", "longEdge": edge, "tiffCompression": "none"}))
             .map_err(|e| e.to_string())?;
@@ -108,5 +127,6 @@ fn main() -> Result<(), String> {
         std::fs::write(&record, made.to_string()).map_err(|err| format!("{}: {err}", record.display()))?;
         eprintln!("{stem}: {}x{}", e.width, e.height);
     }
+    drop(claim);
     Ok(())
 }
