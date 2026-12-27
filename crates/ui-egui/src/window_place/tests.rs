@@ -687,68 +687,95 @@ fn a_window_clamped_to_its_screen_before_it_shows_is_still_fitted() {
     assert!(s.step(&clamped, 0.0, 1.0).is_empty() && s.done());
 }
 
-/// A first launch (nothing remembered): the window is built at the default size, and eframe clamps it to a smaller
-/// screen, taskbar included. Each side of the default that reaches its screen (within a point and a half) is fitted
-/// within it, so the desktop's bars along that side stay in view; a side the screen has room for stays as it was built
-/// (issue #2472). A screen as large as the default on one side only (2048 × 1000 points) is fitted on that side.
+/// The window a first launch (nothing remembered) ends with on `screen` at interface `zoom`, in system points: eframe
+/// builds it at the default size, clamped to the screen, and the placement may resize it once.
+fn first_window(screen: [f32; 2], zoom: f32) -> [f32; 2] {
+    let clamped = [DEFAULT_SIZE[0].min(screen[0]), DEFAULT_SIZE[1].min(screen[1])];
+    let seen = Seen { size: Some(clamped), screen: Some(screen), ..Default::default() };
+    let mut s = StartPlace::new(false).remembered(None);
+    let told = s.step(&seen, 0.0, zoom);
+    assert!(s.done(), "{screen:?} at {zoom}");
+    match told.iter().rev().find_map(|c| if let egui::ViewportCommand::InnerSize(v) = c { Some(*v) } else { None }) {
+        // (asked in the interface's points, `zoom` times smaller than the system's)
+        Some(asked) => [asked.x * zoom, asked.y * zoom],
+        None => clamped,
+    }
+}
+
+/// A first launch opens a window whose frame, with the desktop's bars, fits its screen, on every common screen and
+/// interface zoom (issue #2472): the title bar and borders around the inner size, and a taskbar or top bar and panel,
+/// are modelled here at the sizes the desktops document, not taken from the code. It is never larger than the default,
+/// a larger screen never gives a smaller window, a 1920 × 1080 screen keeps the default, and the size it gets is
+/// remembered and kept at the next launches.
 #[test]
-fn a_first_launch_leaves_room_on_each_side_the_default_reaches() {
-    use egui::ViewportCommand as C;
-    // screens in pixels, each at the system's scales 1, 1.25 and 2 (its size in system points is the pixels over the
-    // scale), with a few in points that are exactly or about the default on one side or both
-    let pixels = [[1366.0, 768.0], [1600.0, 1000.0], [2048.0, 1000.0], [1600.0, 2560.0], [1920.0, 1080.0]];
+fn a_first_window_and_its_frame_fit_beside_the_desktop_bars() {
+    // screens in system points, and the same pixels at a display scale of 1.25 and 1.5
+    let pixels = [
+        [1024.0_f32, 768.0],
+        [1280.0, 720.0],
+        [1280.0, 1024.0],
+        [1366.0, 768.0],
+        [1440.0, 900.0],
+        [1600.0, 1000.0],
+        [1680.0, 1050.0],
+        [1707.0, 1067.0],
+        [1638.0, 1024.0],
+        [1920.0, 1080.0],
+        [2048.0, 1000.0],
+        [1600.0, 2560.0],
+        [1000.0, 1600.0],
+        [2560.0, 1600.0],
+        [2560.0, 1440.0],
+        [800.0, 500.0],
+    ];
     let mut screens: Vec<[f32; 2]> = Vec::new();
-    for scale in [1.0_f32, 1.25, 2.0] {
+    for scale in [1.0_f32, 1.25, 1.5] {
         screens.extend(pixels.iter().map(|p| [p[0] / scale, p[1] / scale]));
     }
-    screens.extend([
-        [1600.5, 1000.5],
-        [1599.5, 999.5],
-        [1601.0, 2000.0],
-        [3000.0, 1001.0],
-        [1536.0, 1100.0],
-        [2048.0, 864.0],
-        [800.0, 500.0],
-        [2560.0, 1440.0],
-        [DEFAULT_SIZE[0] + 2.0, DEFAULT_SIZE[1] + 2.0],
-    ]);
-    for zoom in [1.0_f32, 1.25, 2.0] {
+    // (frame across, frame down, bars down): a title bar and borders with a 48 or 40 point taskbar, a top bar with a
+    // panel along the bottom, a menu bar with the Dock hidden or at the side
+    let desktops = [(2.0_f32, 32.0_f32, 48.0_f32), (2.0, 31.0, 40.0), (2.0, 37.0, 32.0), (0.0, 30.0, 44.0), (0.0, 28.0, 25.0)];
+    for zoom in [1.0_f32, 1.5] {
         let min = [MIN_SIZE[0] * zoom, MIN_SIZE[1] * zoom];
         for &screen in &screens {
-            let reaches = [0, 1].map(|i| DEFAULT_SIZE[i] >= screen[i] - 1.5);
-            let clamped = [DEFAULT_SIZE[0].min(screen[0]), DEFAULT_SIZE[1].min(screen[1])];
-            let seen = Seen { size: Some(clamped), screen: Some(screen), ..Default::default() };
-            let mut s = StartPlace::new(false).remembered(None);
-            let told = s.step(&seen, 0.0, zoom);
-            assert!(s.done());
-            if !reaches[0] && !reaches[1] {
-                assert!(told.is_empty(), "{told:?} on {screen:?} at {zoom}");
-                continue;
-            }
-            let Some(C::InnerSize(asked)) = told.last() else { panic!("not fitted on {screen:?} at {zoom}: {told:?}") };
-            // (asked in the interface's points, `zoom` times smaller than the system's)
-            let fit = [asked.x * zoom, asked.y * zoom];
+            let fit = first_window(screen, zoom);
+            let at = format!("{fit:?} on {screen:?} at {zoom}");
             for i in 0..2 {
-                let at = format!("{fit:?} on {screen:?} at {zoom}");
-                // within the screen, and never below the minimum unless the screen is smaller than that
-                assert!(fit[i] <= screen[i] + 0.01, "{at}");
+                // never larger than the default (nor the screen), never below the minimum unless the screen is smaller
+                assert!(fit[i] <= DEFAULT_SIZE[i].max(min[i]).min(screen[i]) + 0.01, "{at}");
                 assert!(fit[i] >= min[i].min(screen[i]) - 0.01, "{at}");
-                if reaches[i] {
-                    // a side that reached its screen leaves room along it, unless the minimum fills the screen
-                    if min[i] < screen[i] {
-                        assert!(fit[i] < screen[i] - 1.5, "{at}");
-                    }
-                    // nine tenths of it, or the minimum where that is larger: the taskbar and frame are not measured
-                    assert!(fit[i] <= (screen[i] * 0.9).max(min[i]) + 0.01, "{at}");
-                } else {
-                    // a side the screen has room for stays as the default was built (or the minimum, if larger)
-                    assert!((fit[i] - DEFAULT_SIZE[i].max(min[i]).min(screen[i])).abs() < 0.01, "{at}");
+            }
+            for (across, down, bars) in desktops {
+                // the outer window and the bars fit the screen, unless the minimum is too large for that
+                if min[0] + across <= screen[0] {
+                    assert!(fit[0] + across <= screen[0] + 0.01, "{at} across {across}");
+                }
+                if min[1] + down + bars <= screen[1] {
+                    assert!(fit[1] + down + bars <= screen[1] + 0.01, "{at} with {down} + {bars} down");
+                }
+            }
+            // a larger screen never gives a smaller window
+            for &other in &screens {
+                if other[0] >= screen[0] && other[1] >= screen[1] {
+                    let larger = first_window(other, zoom);
+                    assert!(larger[0] >= fit[0] - 0.01 && larger[1] >= fit[1] - 0.01, "{larger:?} on {other:?} vs {at}");
                 }
             }
             if fit[0] < screen[0] - 2.0 && fit[1] < screen[1] - 2.0 {
                 launches_settle(screen, fit, zoom);
             }
         }
+        // the default fits a 1920 × 1080 screen (and 1638 points across) as it is: nothing is sent
+        for screen in [[1920.0, 1080.0], [2560.0, 1440.0], [1638.0, 1080.0]] {
+            let seen = Seen { size: Some(DEFAULT_SIZE), screen: Some(screen), ..Default::default() };
+            let mut s = StartPlace::new(false).remembered(None);
+            assert!(s.step(&seen, 0.0, zoom).is_empty() && s.done(), "{screen:?} at {zoom}");
+        }
+    }
+    // a screen just taller than the default (1280 × 1024, 1680 × 1050) still leaves room for the bars down
+    for screen in [[1280.0, 1024.0], [1680.0, 1050.0], [2560.0 / 1.5, 1600.0 / 1.5]] {
+        let fit = first_window(screen, 1.0);
+        assert!(fit[1] + 32.0 + 48.0 <= screen[1] + 0.01 && fit[1] < DEFAULT_SIZE[1], "{fit:?} on {screen:?}");
     }
     // opened maximized (the system fits it to the work area): left alone
     let maximized = Seen { zoomed: true, size: Some([1366.0, 728.0]), screen: Some([1366.0, 768.0]), ..Default::default() };

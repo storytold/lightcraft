@@ -3,13 +3,14 @@
 ## Unreleased
 
 ### The first window fits a small screen
-- On a screen no larger than 1600 × 1000 points on one side or both (to within a point and a half), such as a
-  1366 × 768 laptop or a 2048 × 1000 display, the first launch no longer opens a window that reaches the edges of the
-  screen on that side. Each such side opens at nine tenths of the screen, the other side at its default size, never
-  below the window's smallest size (900 × 560 points at the interface's normal size), and the window reopens at that
-  size next time (#2472). The taskbar and the window's title bar are not measured: on a very small screen or at a
-  large display scale (1366 × 768 at 125 %), they can still cover the bottom of the window, which can't be made
-  smaller than that.
+- On a first launch the window opens at its default size of 1600 × 1000 points only where the screen has room for it
+  and its frame: down, the window leaves 80 points for its title bar and the taskbar, top bar or menu bar; across,
+  16 points for its frame. So a 1920 × 1080 screen keeps 1600 × 1000, while a 1366 × 768 laptop opens at
+  1350 × 688, a 1280 × 1024 monitor at 1264 × 944 and a 2048 × 1000 display at 1600 × 920. The window never goes
+  below its smallest size (900 × 560 points at the interface's normal size), and it reopens at the size it opened
+  at next time (#2472). Bars and frames are not measured: a dock along the bottom of the screen, or a taller
+  taskbar, can still cover the bottom of the window, and on a very small screen or at a large display scale the
+  smallest size can be taller than the room left.
 
 ### The import review keeps up with big scans
 - The import review no longer copies its whole list of files on every frame, and its counts and file type buttons

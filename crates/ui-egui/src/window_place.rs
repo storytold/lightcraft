@@ -349,7 +349,12 @@ fn min_within(room: [f32; 2], zoom: f32) -> Vec<egui::ViewportCommand> {
     Vec::new()
 }
 
-/// A window opened larger than its screen is fitted to this much of it.
+/// What a first window leaves of its screen on each side, in system points, beyond its inner size: across, the
+/// window's frame; down, its title bar and the desktop's bars (a taskbar of 40 to 48 points on Windows, a top bar and
+/// panel on Linux desktops, the menu bar on macOS) — about what a 1920 × 1080 screen leaves around the 1000-point
+/// default, which it keeps.
+const FIRST_WINDOW_KEPT: [f32; 2] = [16.0, 80.0];
+/// A window remembered larger than its screen is fitted to this much of it.
 const FIT_TO_SCREEN: f32 = 0.9;
 /// How long after its first frame the window is placed at most: one that stays unseen, full
 /// screen or minimized that long is left as it is.
@@ -394,13 +399,13 @@ impl StartPlace {
     }
 
     /// The size the window was remembered at and built with (`size`, system points; `None` when nothing was
-    /// remembered and it was built at [`DEFAULT_SIZE`]). A remembered size larger than its screen is fitted to it. On a
-    /// first launch each side of the default that reaches its screen is fitted, the other kept, even when eframe
-    /// clamped the window to the whole screen before it was first seen (1600 × 1000 on a 1366 × 768 screen, taskbar
-    /// included; 2048 × 1000 points keeps 1600 across and fits 1000 down).
+    /// remembered and it was built at [`DEFAULT_SIZE`]). A remembered size larger than its screen is fitted to it,
+    /// even when eframe clamped the window to the whole screen before it was first seen. On a first launch each side
+    /// is the default or the room the screen leaves ([`FIRST_WINDOW_KEPT`]), whichever is smaller: 1366 × 768 opens
+    /// 1350 × 688, 2048 × 1000 opens 1600 × 920, 1920 × 1080 keeps 1600 × 1000.
     pub fn remembered(mut self, size: Option<[f32; 2]>) -> StartPlace {
         self.first_launch = size.is_none();
-        self.remembered = Some(size.unwrap_or(DEFAULT_SIZE)).filter(|s| s.iter().all(|v| v.is_finite()));
+        self.remembered = size.filter(|s| s.iter().all(|v| v.is_finite()));
         self
     }
 
@@ -432,28 +437,25 @@ impl StartPlace {
             // (`seen` is in the system's points, the commands in the interface's)
             let zoom = interface_zoom(zoom);
             let min = native_min(zoom);
-            // a side fitted to its screen: nine tenths of it, never below the minimum nor larger than the screen (a
-            // screen smaller than the window's minimum lowers the minimum to the screen)
-            let fitted = |i: usize| (screen[i] * FIT_TO_SCREEN).max(min[i]).min(screen[i]);
             let fit = if self.first_launch {
-                // a first launch, built at the default size: each side that reaches its screen (within a point and a
-                // half) is fitted, so the desktop's bars along it stay in view; a side the screen has room for stays
-                // as it was built (2048 × 1000 opens 1600 × 900)
-                let built = self.remembered.unwrap_or(DEFAULT_SIZE);
-                let reaches = |i: usize| built[i] >= screen[i] - SAME_WITHIN || size[i] > screen[i] + SAME_WITHIN;
-                if !reaches(0) && !reaches(1) {
-                    return Vec::new();
+                // built at the default size: each side is the default or the room the screen leaves beside the
+                // window's frame and the desktop's bars, whichever is smaller; never below the minimum, never larger
+                // than the screen
+                let side = |i: usize| DEFAULT_SIZE[i].min(screen[i] - FIRST_WINDOW_KEPT[i]).max(min[i]).min(screen[i]);
+                let fit = [side(0), side(1)];
+                if same(fit, size) {
+                    return min_within(fit, zoom);
                 }
-                let side = |i: usize| if reaches(i) { fitted(i) } else { built[i].max(min[i]).min(screen[i]) };
-                [side(0), side(1)]
+                fit
             } else {
-                // a size the person chose: fitted only when it is larger than this screen (a display unplugged, a
-                // smaller one, another scale); one as large as the screen is theirs to keep
+                // a size the person chose: fitted to nine tenths of this screen only when it is larger than the screen
+                // (a display unplugged, a smaller one, another scale)
                 let larger = |s: [f32; 2]| s[0] > screen[0] + SAME_WITHIN || s[1] > screen[1] + SAME_WITHIN;
                 if !larger(size) && !self.remembered.is_some_and(larger) {
                     return Vec::new();
                 }
-                [fitted(0), fitted(1)]
+                let side = |i: usize| (screen[i] * FIT_TO_SCREEN).max(min[i]).min(screen[i]);
+                [side(0), side(1)]
             };
             // a minimum larger than the fitted size (a small screen, a zoomed interface) is lowered to it first
             let mut told = min_within(fit, zoom);
