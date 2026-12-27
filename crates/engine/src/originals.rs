@@ -12,6 +12,8 @@ use std::time::SystemTime;
 use lightcraft_catalog::safe_file::{same_file, same_file_strict};
 use lightcraft_catalog::{Catalog, Source};
 
+use crate::sidecar::SidecarNaming;
+
 /// The directory entry a screenshot is about to write, pinned at request admission.
 ///
 /// A later write must not replace a path that was absent when the request was admitted (for
@@ -109,15 +111,23 @@ fn name_key(name: &str) -> String {
 /// The library's originals and their sidecars, looked up by file name.
 #[derive(Debug, Default)]
 pub struct OriginalGuard {
-    /// [`name_key`] → (path on disk, what it is: "the original of IMG_1.CR3", …)
-    by_name: HashMap<String, Vec<(PathBuf, String)>>,
+    /// [`name_key`] → protected originals and sidecars
+    by_name: HashMap<String, Vec<ProtectedPath>>,
     /// Every indexed entry, built on the first identity check: a hard link may name an original
     /// differently from the catalogued path.
-    others: std::sync::OnceLock<Vec<(PathBuf, String)>>,
+    others: std::sync::OnceLock<Vec<ProtectedPath>>,
     /// The indexed entries that are symlinks, by the [`name_key`] of the file they resolve to.
     /// Built once per guard from folder listings (no per-file open), so checking an existing
     /// target is a lookup by its own resolved name, not a `read_link` per original (#3533).
-    symlinks: std::sync::OnceLock<HashMap<String, Vec<(PathBuf, String)>>>,
+    symlinks: std::sync::OnceLock<HashMap<String, Vec<ProtectedPath>>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProtectedPath {
+    path: PathBuf,
+    what: String,
+    /// The sidecar naming convention, when this is a sidecar.
+    naming: Option<SidecarNaming>,
 }
 
 impl OriginalGuard {
@@ -137,15 +147,21 @@ impl OriginalGuard {
         let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else { return };
         self.others = std::sync::OnceLock::new();
         self.symlinks = std::sync::OnceLock::new();
-        let mut put = |file: String, p: PathBuf, what: String| self.by_name.entry(name_key(&file)).or_default().push((p, what));
-        put(name.clone(), path.to_path_buf(), format!("the original of {label}"));
+        let mut put = |file: String, path, what, naming| self.by_name.entry(name_key(&file)).or_default().push(ProtectedPath { path, what, naming });
+        put(name.clone(), path.to_path_buf(), format!("the original of {label}"), None);
         // every sidecar name the reader accepts (`.xmp`, `.XMP`, `.Xmp`, a recased photo extension), not only lowercase ones
         let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        put(format!("{stem}.xmp"), path.with_extension("xmp"), format!("the XMP sidecar of {label}"));
-        put(format!("{name}.xmp"), PathBuf::from(format!("{}.xmp", path.to_string_lossy())), format!("the XMP sidecar of {label}"));
-        for c in crate::sidecar::sidecar_candidates(&path.to_string_lossy(), crate::sidecar::SidecarNaming::Stem) {
+        let stem_sidecar = path.with_extension("xmp");
+        put(format!("{stem}.xmp"), stem_sidecar.clone(), format!("the XMP sidecar of {label}"), Some(SidecarNaming::Stem));
+        put(
+            format!("{name}.xmp"),
+            PathBuf::from(format!("{}.xmp", path.to_string_lossy())),
+            format!("the XMP sidecar of {label}"),
+            Some(SidecarNaming::Full),
+        );
+        for (c, naming) in crate::sidecar::sidecar_candidates_with_naming(&path.to_string_lossy(), SidecarNaming::Stem) {
             if let Some(file) = c.file_name().map(|n| n.to_string_lossy().to_string()) {
-                put(file, c, format!("the XMP sidecar of {label}"));
+                put(file, c, format!("the XMP sidecar of {label}"), Some(naming));
             }
         }
     }
@@ -209,8 +225,8 @@ impl OriginalGuard {
             Ok(())
         };
         for n in &names {
-            for (p, what) in self.by_name.get(n).into_iter().flatten() {
-                refuse_if_same(p, what)?;
+            for entry in self.by_name.get(n).into_iter().flatten() {
+                refuse_if_same(&entry.path, &entry.what)?;
             }
         }
         if hard_links {
@@ -218,8 +234,8 @@ impl OriginalGuard {
             // target with every indexed entry (screenshots only, not every export overwrite). The
             // list is built once per guard, not once per target.
             let others = self.others.get_or_init(|| self.by_name.values().flatten().cloned().collect());
-            for (p, what) in others {
-                refuse_if_same(p, what)?;
+            for entry in others {
+                refuse_if_same(&entry.path, &entry.what)?;
             }
             return Ok(());
         }
@@ -228,8 +244,8 @@ impl OriginalGuard {
         // resolved name, so ordinary exports only look up the target's own names.
         let symlinks = self.symlinks.get_or_init(|| self.resolve_symlinks());
         for n in &names {
-            for (p, what) in symlinks.get(n).into_iter().flatten() {
-                refuse_if_same(p, what)?;
+            for entry in symlinks.get(n).into_iter().flatten() {
+                refuse_if_same(&entry.path, &entry.what)?;
             }
         }
         Ok(())
@@ -239,14 +255,14 @@ impl OriginalGuard {
     /// resolves to. Each folder is listed once; only the entries the listing reports as symlinks
     /// are resolved, so a library of plain files costs one listing per folder. A folder that is
     /// there but can't be listed has each of its entries asked instead.
-    fn resolve_symlinks(&self) -> HashMap<String, Vec<(PathBuf, String)>> {
-        let mut by_folder: HashMap<&Path, Vec<(&str, &PathBuf, &String)>> = HashMap::new();
+    fn resolve_symlinks(&self) -> HashMap<String, Vec<ProtectedPath>> {
+        let mut by_folder: HashMap<&Path, Vec<(&str, &ProtectedPath)>> = HashMap::new();
         for (name, files) in &self.by_name {
-            for (p, what) in files {
-                by_folder.entry(folder_of(p)).or_default().push((name, p, what));
+            for entry in files {
+                by_folder.entry(folder_of(&entry.path)).or_default().push((name, entry));
             }
         }
-        let mut out: HashMap<String, Vec<(PathBuf, String)>> = HashMap::new();
+        let mut out: HashMap<String, Vec<ProtectedPath>> = HashMap::new();
         for (folder, entries) in by_folder {
             let listed = std::fs::read_dir(folder).and_then(|listing| {
                 let mut links = std::collections::HashSet::new();
@@ -265,18 +281,19 @@ impl OriginalGuard {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue, // gone: nothing to replace there
                 Err(_) => None,
             };
-            for (name, p, what) in entries {
+            for (name, entry) in entries {
                 let is_link = match &links {
                     Some(links) => links.contains(name),
-                    None => std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()),
+                    None => std::fs::symlink_metadata(&entry.path).is_ok_and(|m| m.file_type().is_symlink()),
                 };
                 if !is_link {
                     continue;
                 }
-                let Some(resolved) = std::fs::canonicalize(p).ok().and_then(|c| c.file_name().map(|n| name_key(&n.to_string_lossy()))) else {
+                let Some(resolved) = std::fs::canonicalize(&entry.path).ok().and_then(|c| c.file_name().map(|n| name_key(&n.to_string_lossy())))
+                else {
                     continue; // a dangling link: no file for a write to replace through it
                 };
-                out.entry(resolved).or_default().push((p.clone(), what.clone()));
+                out.entry(resolved).or_default().push(entry.clone());
             }
         }
         out
@@ -289,13 +306,13 @@ impl OriginalGuard {
             return Ok(());
         }
         let Some(name) = target.file_name().map(|n| name_key(&n.to_string_lossy())) else { return Ok(()) };
-        for (p, what) in self.by_name.get(&name).into_iter().flatten() {
-            if same_file(folder_of(p), folder_of(target)) {
+        for entry in self.by_name.get(&name).into_iter().flatten() {
+            if same_file(folder_of(&entry.path), folder_of(target)) {
                 #[cfg(target_os = "macos")]
-                if separate_spellings(p, target, |path| std::fs::symlink_metadata(path)) {
+                if entry.naming.is_some_and(|naming| separate_spellings(&entry.path, target, naming, |path| std::fs::symlink_metadata(path))) {
                     continue;
                 }
-                return Err(format!("{} would become {what} in the library (choose another folder or file name)", target.display()));
+                return Err(format!("{} would become {} in the library (choose another folder or file name)", target.display(), entry.what));
             }
         }
         Ok(())
@@ -306,15 +323,15 @@ impl OriginalGuard {
 /// Only relax an NFC-only stem match when a stable sibling entry demonstrates that
 /// distinction in this folder. A stem that also changes case stays reserved.
 #[cfg(target_os = "macos")]
-fn separate_spellings(sidecar: &Path, target: &Path, lookup: impl Fn(&Path) -> std::io::Result<std::fs::Metadata>) -> bool {
+fn separate_spellings(sidecar: &Path, target: &Path, naming: SidecarNaming, lookup: impl Fn(&Path) -> std::io::Result<std::fs::Metadata>) -> bool {
     use unicode_normalization::UnicodeNormalization;
 
     let (Some(a), Some(b)) = (sidecar.file_stem().and_then(|s| s.to_str()), target.file_stem().and_then(|s| s.to_str())) else {
         return false;
     };
-    // For appended sidecars compare the two photo stems with exactly the same extension.
-    let (a, b) = match (a.rsplit_once('.'), b.rsplit_once('.')) {
-        (Some((a, x)), Some((b, y))) if x.eq_ignore_ascii_case(y) => (a, b),
+    // The full form can recase the photo extension. A dot in a stem stays part of that stem.
+    let (a, b) = match (naming, a.rsplit_once('.'), b.rsplit_once('.')) {
+        (SidecarNaming::Full, Some((a, x)), Some((b, y))) if x.eq_ignore_ascii_case(y) => (a, b),
         _ => (a, b),
     };
     if a.to_lowercase() == b.to_lowercase() || !a.nfc().eq(b.nfc()) {
@@ -757,10 +774,12 @@ mod tests {
         };
         let mut g = OriginalGuard::default();
         g.add(&photo, "Café.jpg");
-        for (reserved, requested) in [("Café.xmp", "Cafe\u{301}.xmp"), ("Café.jpg.xmp", "Cafe\u{301}.JPG.XMP")] {
+        for (reserved, requested, naming) in
+            [("Café.xmp", "Cafe\u{301}.xmp", SidecarNaming::Stem), ("Café.jpg.xmp", "Cafe\u{301}.JPG.XMP", SidecarNaming::Full)]
+        {
             let (a, b) = (d.join(reserved), d.join(requested));
-            assert!(separate_spellings(&a, &b, exact));
-            assert!(!separate_spellings(&a, &b, |_| Err(std::io::ErrorKind::PermissionDenied.into())));
+            assert!(separate_spellings(&a, &b, naming, exact));
+            assert!(!separate_spellings(&a, &b, naming, |_| Err(std::io::ErrorKind::PermissionDenied.into())));
             assert_eq!(g.check(&b).is_err(), d.join("Cafe\u{301}.jpg").exists());
             assert!(g.check(&a).is_err());
         }
@@ -775,15 +794,42 @@ mod tests {
             }
             std::fs::symlink_metadata(path)
         };
-        assert!(!separate_spellings(&d.join("Café.xmp"), &d.join("Cafe\u{301}.xmp"), during_replace));
+        assert!(!separate_spellings(&d.join("Café.xmp"), &d.join("Cafe\u{301}.xmp"), SidecarNaming::Stem, during_replace));
         assert_eq!(std::fs::read(&listed).unwrap(), b"other");
-        assert!(!separate_spellings(&d.join("Café.xmp"), &d.join("CAFÉ.xmp"), exact));
-        for (reserved, requested) in [("Café.xmp", "CAFE\u{301}.xmp"), ("Café.jpg.xmp", "CAFE\u{301}.JPG.XMP")] {
+        assert!(!separate_spellings(&d.join("Café.xmp"), &d.join("CAFÉ.xmp"), SidecarNaming::Stem, exact));
+        for (reserved, requested, naming) in
+            [("Café.xmp", "CAFE\u{301}.xmp", SidecarNaming::Stem), ("Café.jpg.xmp", "CAFE\u{301}.JPG.XMP", SidecarNaming::Full)]
+        {
             // Even a byte-sensitive share keeps the reservation when the stem also changes case.
-            assert!(!separate_spellings(&d.join(reserved), &d.join(requested), exact));
+            assert!(!separate_spellings(&d.join(reserved), &d.join(requested), naming, exact));
             assert!(g.check(&d.join(requested)).is_err_and(|e| e.contains("XMP sidecar")), "{requested}");
         }
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dotted_photo_stems_keep_case_protection_on_a_byte_sensitive_share() {
+        let d = crate::tests_xmp::temp_dir("sidecar-dotted-stem");
+        let photo = d.join("Café.foo.jpg");
+        std::fs::write(&photo, b"photo").unwrap();
+        let exact = |path: &Path| {
+            if path == photo { std::fs::symlink_metadata(path) } else { Err(std::io::ErrorKind::NotFound.into()) }
+        };
+        let mut g = OriginalGuard::default();
+        g.add(&photo, "Café.foo.jpg");
+        for (requested, allowed) in
+            [("Cafe\u{301}.FOO.xmp", false), ("Cafe\u{301}.foo.xmp", true), ("Cafe\u{301}.FOO.JPG.XMP", false), ("Cafe\u{301}.foo.JPG.XMP", true)]
+        {
+            let target = d.join(requested);
+            let candidates = &g.by_name[&name_key(requested)];
+            assert_eq!(
+                candidates.iter().all(|entry| entry.naming.is_some_and(|naming| separate_spellings(&entry.path, &target, naming, exact))),
+                allowed,
+                "{requested}"
+            );
+        }
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -801,7 +847,9 @@ mod tests {
         std::os::unix::fs::symlink(&referent, &link).unwrap();
         let other_link = referents.join("other.jpg");
         std::os::unix::fs::symlink(&referent, &other_link).unwrap();
-        for (reserved, requested) in [("Café.xmp", "Cafe\u{301}.xmp"), ("Café.jpg.xmp", "Cafe\u{301}.jpg.xmp")] {
+        for (reserved, requested, naming) in
+            [("Café.xmp", "Cafe\u{301}.xmp", SidecarNaming::Stem), ("Café.jpg.xmp", "Cafe\u{301}.jpg.xmp", SidecarNaming::Full)]
+        {
             let during_lookup = |alternate: &Path| {
                 // Move only an ancestor of the referent, leaving the photo entry and its directory untouched.
                 std::fs::rename(&current, &moved)?;
@@ -811,10 +859,10 @@ mod tests {
                 std::fs::rename(&moved, &current)?;
                 result
             };
-            assert!(!separate_spellings(&d.join(reserved), &d.join(requested), during_lookup), "{requested}");
+            assert!(!separate_spellings(&d.join(reserved), &d.join(requested), naming, during_lookup), "{requested}");
             // Separate symlink entries can share a referent. Simulate a share resolving the
             // alternate spelling to that other entry.
-            assert!(separate_spellings(&d.join(reserved), &d.join(requested), |_| std::fs::symlink_metadata(&other_link)), "{requested}");
+            assert!(separate_spellings(&d.join(reserved), &d.join(requested), naming, |_| std::fs::symlink_metadata(&other_link)), "{requested}");
         }
         let _ = std::fs::remove_dir_all(d);
     }
