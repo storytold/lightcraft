@@ -4,7 +4,8 @@
 //! source image (resolution independent: a fixed grid of samples in normalized coordinates):
 //!
 //! - **red eye:** red-dominant pixels (`(R − max(G, B)) / (R + G + B)`) — flash light reflected by
-//!   the retina;
+//!   the retina; on signed raw samples a red counts only as far as it stands above the noise at
+//!   black (`above_noise`, the same rule the correction follows);
 //! - **pet eye:** the brightest pixels relative to the ellipse (the tapetum's glow, any colour).
 //!
 //! Their weighted centroid and area give the pupil disc, scaled by Pupil Size. Rendering (shared
@@ -80,11 +81,13 @@ fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
 /// Find the pupil inside `eye`'s ellipse on `src` (the EXIF-oriented source; `o` = the user
 /// orientation, `ow × oh` = the oriented image size in any unit).
 pub fn detect(src: &Rgb32f, o: Orientation, ow: f64, oh: f64, eye: &RedEye) -> Pupil {
-    detect_in(src, o, ow, oh, eye, None)
+    detect_in(src, o, ow, oh, eye, None, 0.0)
 }
 
-/// [`detect`], reading each sampled pixel of a negative's scan as the positive it renders as.
-fn detect_in(src: &Rgb32f, o: Orientation, ow: f64, oh: f64, eye: &RedEye, negative: Option<&Pixels>) -> Pupil {
+/// [`detect`], reading each sampled pixel of a negative's scan as the positive it renders as; a red
+/// eye's sample counts only as far as its red stands above `floor` ([`above_noise`]): on signed
+/// samples [`DETECT_NOISE`] times the noise at black of `src` as read ([`source_floor`]), else 0.
+fn detect_in(src: &Rgb32f, o: Orientation, ow: f64, oh: f64, eye: &RedEye, negative: Option<&Pixels>, floor: f32) -> Pupil {
     let long = ow.max(oh);
     let (rx, ry) = (eye.rx.max(1e-4), eye.ry.max(1e-4));
     let fallback = Pupil { center: eye.center, radius: 0.5 * rx.min(ry), found: false };
@@ -125,7 +128,7 @@ fn detect_in(src: &Rgb32f, o: Orientation, ow: f64, oh: f64, eye: &RedEye, negat
             .iter()
             .map(|(_, c)| {
                 let s = (c[0] - c[1].max(c[2])) / (c[0] + c[1] + c[2] + 1e-6);
-                if c[0] > 1e-3 { smooth(0.22, 0.42, s) } else { 0.0 }
+                if c[0] > 1e-3 { smooth(0.22, 0.42, s) * above_noise(c[0], floor) } else { 0.0 }
             })
             .collect()
     };
@@ -142,19 +145,68 @@ fn detect_in(src: &Rgb32f, o: Orientation, ow: f64, oh: f64, eye: &RedEye, negat
     Pupil { center: Point::new(x / total as f64, y / total as f64), radius: (frac * rx * ry).sqrt(), found: true }
 }
 
+/// How many times the noise at black the detector judges a red against ([`above_noise`]): it counts
+/// fully from three times that noise, not at all below one and a half. The detector pools some
+/// 1,250 samples of an ellipse mostly larger than the pupil, so noise judged red at the
+/// correction's level (from half the noise) pulled the pupil's centre towards a dark patch beside
+/// it and widened it (12 px on a 6 px pupil with a near-black patch in the ellipse); the correction
+/// judges one pixel at a time inside the disc the detector placed.
+const DETECT_NOISE: f32 = 6.0;
+
+/// How many source floors [`source_floor`] keeps (a few bytes each).
+const FLOORS_KEPT: usize = 8;
+
+/// The noise at black of `src` as the detector reads it (each pixel as it is, a negative's scan
+/// converted), measured as the render measures its own ([`crate::noise_at_black`]) on the same fixed
+/// tiles of the source; 0 when nothing could be measured. A plan is made for every render, so it is
+/// kept per source and negative conversion, as [`crate::local::frame_range`] keeps its range.
+pub(crate) fn source_floor(src: &Rgb32f, s: &DevelopSettings, negative: Option<&Pixels>) -> f32 {
+    type Key = (u64, Option<String>);
+    static CACHE: std::sync::Mutex<Vec<(Key, f32)>> = std::sync::Mutex::new(Vec::new());
+    let key: Key = (crate::optics::fingerprint(src), negative.map(|_| format!("{:?}", s.negative)));
+    if let Some(e) = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|e| e.0 == key) {
+        return e.1;
+    }
+    let floor = source_floor_uncached(src, negative);
+    let mut c = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    c.push((key, floor));
+    if c.len() > FLOORS_KEPT {
+        c.remove(0);
+    }
+    floor
+}
+
+fn source_floor_uncached(src: &Rgb32f, negative: Option<&Pixels>) -> f32 {
+    let tiles: Vec<Rgb32f> = crate::nrc_joint::tiles(src.width, src.height)
+        .into_iter()
+        .map(|t| {
+            let tile = src.crop(t.x, t.y, t.w, t.h);
+            match negative {
+                Some(p) => tile.map(|c| p.convert(c)),
+                None => tile,
+            }
+        })
+        .collect();
+    crate::noise_at_black(&tiles).unwrap_or(0.0)
+}
+
 /// Resolve the eyes of `s` for a `w × h` render of `frame` (`ppl` = output pixels per long-edge
-/// unit). `src` is the source as it is: a negative is converted here, where it is read.
-pub fn resolve(src: &Rgb32f, s: &DevelopSettings, frame: &Frame, w: usize, h: usize, ppl: f64) -> Vec<EyeK> {
+/// unit). `src` is the source as it is: a negative is converted here, where it is read. `signed`:
+/// the render keeps signed samples ([`crate::Plan::signed_nr`]), so red eye judges a red against
+/// the noise at black ([`above_noise`]): the pupil is found by the same rule, against the noise of
+/// the source it reads ([`DETECT_NOISE`]).
+pub fn resolve(src: &Rgb32f, s: &DevelopSettings, frame: &Frame, w: usize, h: usize, ppl: f64, signed: bool) -> Vec<EyeK> {
     let eyes = &s.red_eye;
     if eyes.is_empty() {
         return Vec::new();
     }
     let negative = Pixels::of(s);
+    let eyes = &eyes[..eyes.len().min(lightcraft_develop::MAX_RED_EYES)];
+    let floor = if signed && eyes.iter().any(|e| !e.pet) { DETECT_NOISE * source_floor(src, s, negative.as_ref()) } else { 0.0 };
     let to_out = frame.norm_to_out(w, h);
     eyes.iter()
-        .take(lightcraft_develop::MAX_RED_EYES)
         .map(|e| {
-            let p = detect_in(src, s.orientation, frame.ow, frame.oh, e, negative.as_ref());
+            let p = detect_in(src, s.orientation, frame.ow, frame.oh, e, negative.as_ref(), floor);
             let r = (p.radius * (0.5 + e.pupil_size.clamp(0.0, 100.0) / 100.0)).min(e.rx.max(e.ry) * 1.1);
             let c = to_out.apply(p.center);
             let r_px = (r * ppl) as f32;
@@ -165,9 +217,12 @@ pub fn resolve(src: &Rgb32f, s: &DevelopSettings, frame: &Frame, w: usize, h: us
         .collect()
 }
 
-/// How much a pixel's red counts toward red eye: none at or below a quarter of `floor`, fully from
-/// half of it up. `floor` is the frame's noise at black ([`crate::black_noise`]) on the signed samples process
-/// V19 keeps through RAW joint colour noise reduction, else 0 (every pixel's red counts, as always).
+/// How much a pixel's red counts toward red eye, in finding the pupil ([`resolve`]) and correcting
+/// it ([`apply`]) alike: none at or below a quarter of `floor`, fully from half of it up. `floor` is
+/// the noise at black of the samples judged, on the signed samples process V19 keeps through RAW
+/// joint colour noise reduction: the frame's ([`crate::black_noise`]) for the correction, the
+/// source's ([`source_floor`]) for the detector, which reads the source's own pixels and pools
+/// them ([`DETECT_NOISE`]). Else 0 (every pixel's red counts, as always).
 /// A red at the noise level is noise, whatever green and blue are: on signed samples a near-black
 /// pixel such as `[0.001, -0.004, -0.003]` scores four times redder than a pure red, and replaced by
 /// its own grey it turned black (#5638). Green and blue are not judged by their sign: a negative one
@@ -291,7 +346,7 @@ mod tests {
         on.red_eye.push(RedEye { center: Point::new(0.47, 0.5), rx: 0.1, ry: 0.08, ..Default::default() });
         let mut off = on.clone();
         off.negative.enabled = false;
-        let run = |img: &Rgb32f, s: &DevelopSettings| resolve(img, s, &Frame::new(200, 100, s, true), 200, 100, 200.0);
+        let run = |img: &Rgb32f, s: &DevelopSettings| resolve(img, s, &Frame::new(200, 100, s, true), 200, 100, 200.0, false);
         let of_positive = run(&positive(&scan, &on), &off);
         assert_ne!(of_positive, run(&scan, &off), "the fixture tells the scan from the positive");
         assert_eq!(run(&scan, &on), of_positive);
@@ -303,7 +358,7 @@ mod tests {
         let src = eye_image(40, 20, 18.0, 10.0, 2.0, [0.5, 0.04, 0.04]);
         let s = lightcraft_develop::DevelopSettings { red_eye: vec![RedEye::default(); 10_000], ..Default::default() };
         let frame = Frame::new(40, 20, &s, true);
-        let eyes = resolve(&src, &s, &frame, 40, 20, 40.0);
+        let eyes = resolve(&src, &s, &frame, 40, 20, 40.0, false);
         assert_eq!(eyes.len(), lightcraft_develop::MAX_RED_EYES);
     }
 

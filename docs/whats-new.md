@@ -6,6 +6,8 @@
 - Red Eye Correction no longer takes the noise in a raw photo's deepest shadows for red. A near-black pixel whose
   green and blue dipped below black counted as fully red and was turned black (#5638). Now a red has to stand above
   the photo's noise to count. A red pupil barely brighter than that noise may keep a trace more red than before.
+- Finding the pupil follows the same rule, so dark noise elsewhere in the eye's outline no longer pulls the
+  correction off the pupil or makes it larger. A pupil barely brighter than the noise may be found a little smaller.
 
 ### The import review keeps up with big scans
 - The import review no longer copies its whole list of files on every frame, and its counts and file type buttons
