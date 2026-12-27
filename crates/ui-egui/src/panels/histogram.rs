@@ -134,16 +134,26 @@ pub enum PlotClick {
     },
 }
 
-/// A plot click's time and place, and the clipping warnings shown before it.
-pub type LastClick = (f64, Pos2, ClippingWarnings);
+/// A plot click's time and place, the histogram it was on (each photo has its own) and the clipping warnings shown
+/// before it.
+type LastClick = (f64, Pos2, egui::Id, ClippingWarnings);
 
 fn last_click_id() -> egui::Id {
     egui::Id::unique("histogram-last-plot-click")
 }
 
-/// The plot's last click, which is no longer remembered then: the next click on the plot is a first one. A click on a
-/// corner button asks for that, as it comes between.
-pub fn take_plot_click(ctx: &egui::Context) -> Option<LastClick> {
+/// Forget the plot's last click: the next one is a first one. For a click on a corner button, or outside the plot, as it
+/// comes between.
+pub fn forget_plot_click(ctx: &egui::Context) {
+    let _ = take_plot_click(ctx);
+}
+
+/// Whether a mouse button went down outside `resp` this frame.
+pub fn pressed_elsewhere(ctx: &egui::Context, resp: &Response) -> bool {
+    ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pos, pressed: true, .. } if !resp.rect.contains(*pos))))
+}
+
+fn take_plot_click(ctx: &egui::Context) -> Option<LastClick> {
     ctx.data_mut(|d| {
         let last = d.get_temp::<LastClick>(last_click_id());
         d.remove::<LastClick>(last_click_id());
@@ -167,9 +177,9 @@ pub fn plot_click(ctx: &egui::Context, resp: &Response, shown: ClippingWarnings)
     }
     let (delay, dist) = ctx.options(|o| (o.input_options.max_double_click_delay, o.input_options.max_click_dist));
     match last {
-        Some((at, from, before)) if now - at < delay && from.distance(pos) < dist => PlotClick::Second { before },
+        Some((at, from, on, before)) if on == resp.id && now - at < delay && from.distance(pos) < dist => PlotClick::Second { before },
         _ => {
-            ctx.data_mut(|d| d.insert_temp::<LastClick>(last_click_id(), (now, pos, shown)));
+            ctx.data_mut(|d| d.insert_temp::<LastClick>(last_click_id(), (now, pos, resp.id, shown)));
             PlotClick::First
         }
     }

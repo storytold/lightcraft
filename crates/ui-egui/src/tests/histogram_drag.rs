@@ -370,6 +370,41 @@ fn a_left_click_after_a_middle_click_brings_back_no_earlier_warnings() {
     assert_eq!(h.app.ui.show_clipping, ClippingWarnings::One(ClippingEnd::Shadows));
 }
 
+/// Two clicks at one place on the plot are a double-click only on the same photo with nothing clicked between them: a
+/// quick look at the next photo resets nothing on it.
+#[test]
+fn a_click_on_each_of_two_photos_is_no_double_click() {
+    let mut h = edit_panel();
+    let ids = h.app.session.visible_cloned();
+    set(&mut h, "light.exposure", 1.0);
+    h.app.session.execute("library.select", &json!({"ids": [ids[1].0]})).unwrap();
+    set(&mut h, "light.exposure", 1.0);
+    h.settle(SETTLE);
+    let pos = rect(&h, "histogram").center();
+    let press = |h: &mut Headless, pos: egui::Pos2| {
+        h.app.synthetic.push(egui::Event::PointerMoved(pos));
+        for pressed in [true, false] {
+            h.app.synthetic.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            h.step();
+        }
+    };
+    // another photo between them, chosen without the pointer
+    press(&mut h, pos);
+    h.app.session.execute("library.select", &json!({"ids": [ids[0].0]})).unwrap();
+    h.step();
+    press(&mut h, pos);
+    assert_eq!(value(&h, "light.exposure"), 1.0);
+    // a click outside the histogram between them, on the same photo
+    after(&mut h, 0.7);
+    press(&mut h, pos);
+    let beside = h.app.image_rect.expect("the photo is shown").left_top() - egui::vec2(3.0, 3.0);
+    press(&mut h, beside);
+    press(&mut h, pos);
+    assert_eq!(value(&h, "light.exposure"), 1.0);
+    press(&mut h, pos);
+    assert_eq!(value(&h, "light.exposure"), 0.0, "and then two on the plot are one");
+}
+
 /// The strip under the plot — the readout and the EXIF line — is not a zone: a drag there leaves
 /// every control alone.
 #[test]

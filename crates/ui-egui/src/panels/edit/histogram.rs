@@ -9,7 +9,7 @@ use super::{
 };
 use craft::theme::TypeRole;
 
-use crate::panels::histogram::{PlotClick, take_plot_click};
+use crate::panels::histogram::{PlotClick, forget_plot_click};
 use crate::state::{ClippingEnd, ClippingWarnings};
 
 // ------------------------------------------------------------------------------ histogram
@@ -159,6 +159,9 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
     // for real takes the pointer: a measuring run draws nothing, and the release it saw must not commit the
     // drag the live pass still holds (`panels::histogram::interact`).
     // a right click opens the scope menu and leaves the clipping warnings alone
+    if live && crate::panels::histogram::pressed_elsewhere(ui.ctx(), &resp) {
+        forget_plot_click(ui.ctx());
+    }
     let clicked = live && resp.clicked() && !resp.secondary_clicked();
     let click = clicked.then(|| crate::panels::histogram::plot_click(ui.ctx(), &resp, app.ui.show_clipping));
     let double = matches!(click, Some(PlotClick::Second { .. }));
@@ -278,7 +281,7 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
     // a corner button switches its own warnings, a click elsewhere on the plot both
     if let Some(which) = end_clicked {
         // (two clicks on the plot with this one between them are no double-click)
-        let _ = take_plot_click(ui.ctx());
+        forget_plot_click(ui.ctx());
         let _ = app.run("view.clipping", json!({"which": which}));
     } else if let Some(click) = click {
         toggle_both(app, click);
