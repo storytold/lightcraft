@@ -966,6 +966,24 @@ fn a_background_paste_keeps_its_place_in_the_journal() {
     }
 }
 
+/// A paste whose measuring worker dies (a scan that panics the decoder) wrote nothing: it leaves the journal as a stopped
+/// one does, and the window says it failed.
+#[test]
+fn a_background_paste_whose_worker_dies_leaves_the_journal() {
+    use crate::negative_task::PASTE_LABEL;
+    let (mut app, ids, params) = paste_ready("develop.paste");
+    let before: Vec<_> = ids.iter().map(|id| app_negative_of(&app, *id)).collect();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    crate::negative_task::measure_paste(&mut app, "develop.paste", &params, cancel, |_| panic!("a scan the decoder chokes on")).unwrap();
+    assert!(app.session.journal.iter().any(|(c, _)| c == "develop.paste"), "journaled while it measures");
+    finish_job(&mut app, PASTE_LABEL);
+    assert!(app.session.journal.iter().all(|(c, _)| c != "develop.paste"), "{:?}", app.session.journal);
+    assert!(app_toast(&app).contains("failed"), "{}", app_toast(&app));
+    let after: Vec<_> = ids.iter().map(|id| app_negative_of(&app, *id)).collect();
+    assert_eq!(after, before, "nothing was pasted");
+    assert!(app.tasks.is_empty());
+}
+
 /// Another paste or sync while one reads is refused; `wait: true` runs the command in place, and so does a paste that
 /// measures nothing.
 #[test]

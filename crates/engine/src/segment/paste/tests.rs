@@ -804,6 +804,55 @@ fn an_undo_while_the_ai_masks_are_computed_writes_nothing() {
     assert_eq!(s.redo.len(), redo, "the redo history stays");
 }
 
+/// A paste with AI masks onto photos on Auto white balance commits the Auto its measuring worker worked out (on the
+/// settings before the masks were computed), unread, for a photo whose settings Auto reads alike; a photo whose worked
+/// numbers were for other pixels (another conversion, camera profile, infrared or hot-pixel setting) is read as before.
+#[cfg(feature = "sam")]
+#[test]
+fn an_ai_mask_paste_commits_the_auto_white_balance_its_worker_worked_out() {
+    let mut s = Session::with_demo();
+    let ids: Vec<PhotoId> = s.catalog.photos().map(|p| p.id).take(5).collect();
+    assert_eq!(ids.len(), 5);
+    let mut on_auto = settings();
+    on_auto.wb.mode = lightcraft_develop::WbMode::Auto;
+    let mut pending = Pending::new(&s, ids.iter().map(|id| (*id, on_auto.clone())).collect(), "Paste Settings").unwrap();
+    // the worker's settings: the targets' before the masks are computed, with numbers no read of the demo gives; the
+    // first as the worker had them, each other one differing in one thing Auto reads
+    let differ: [fn(&mut DevelopSettings); 5] = [
+        |_| {},
+        |w| w.negative.enabled = !w.negative.enabled,
+        |w| w.profile.id = "another profile".into(),
+        |w| w.infrared = !w.infrared,
+        |w| w.detail.nr_outliers = !w.detail.nr_outliers,
+    ];
+    pending.auto_wb = pending
+        .targets
+        .iter()
+        .zip(differ)
+        .map(|(t, differ)| {
+            let mut w = t.settings.clone();
+            (w.wb.temp, w.wb.tint) = (7777.0, 13.0);
+            differ(&mut w);
+            (t.id, w)
+        })
+        .collect();
+    complete(&mut pending);
+    s.segmenter.paste = Some(pending);
+    let polled = s.segment_poll();
+    assert!(polled.changed, "{:?}", polled.messages);
+    let taken = s.develop_of(ids[0]).unwrap();
+    assert!(taken.masks[0].components.iter().all(|c| match &c.shape {
+        MaskShape::Object { seg, .. } | MaskShape::Prompt { seg, .. } => seg.is_some(),
+        _ => true,
+    }));
+    assert_eq!((taken.wb.mode, taken.wb.temp, taken.wb.tint), (lightcraft_develop::WbMode::Auto, 7777.0, 13.0), "the worker's Auto");
+    for (n, id) in ids.iter().enumerate().skip(1) {
+        let read = s.develop_of(*id).unwrap();
+        assert_eq!(read.wb.mode, lightcraft_develop::WbMode::Auto);
+        assert_ne!((read.wb.temp, read.wb.tint), (7777.0, 13.0), "target {n}: numbers worked out for other pixels are not taken");
+    }
+}
+
 #[cfg(feature = "sam")]
 #[test]
 fn background_paste_allows_interactions_on_unrelated_photos() {

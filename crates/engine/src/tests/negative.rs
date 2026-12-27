@@ -2527,6 +2527,30 @@ fn a_measured_paste_works_out_auto_white_balance_on_the_scan_it_read() {
     assert_eq!((pasted.wb.temp, pasted.wb.tint), (own.wb.temp, own.wb.tint), "the photo's own Auto");
 }
 
+/// A change of the camera profiles between the reading of the scans and the write refuses the paste: the scans were
+/// measured in colours the photos have only with the profiles there were. Nothing is written.
+#[test]
+fn a_paste_is_refused_when_the_camera_profiles_change_before_it_is_written() {
+    use crate::cmd::paste::PastePlan;
+    let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.5)]);
+    copy_from(&mut s, ids[0], json!(["convertNegative"]));
+    s.execute("library.select", &json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
+    let before = s.develop_of(crate::PhotoId(ids[1])).unwrap();
+    let plan = PastePlan::new(&mut s, "develop.paste", &json!({})).unwrap();
+    assert_eq!(plan.frames(), 1);
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let run = plan.run(&never, &|_, _| {}).unwrap();
+    let commits = s.commits();
+    let e = s.execute_fn("develop.paste", |s| run.with_other_profiles().apply(s)).unwrap_err();
+    assert!(e.to_string().contains("camera profiles changed"), "{e}");
+    assert_eq!(s.develop_of(crate::PhotoId(ids[1])).unwrap(), before, "nothing is pasted");
+    assert_eq!(s.commits(), commits);
+    // (the same paste with the profiles there were is written)
+    let run = PastePlan::new(&mut s, "develop.paste", &json!({})).unwrap().run(&never, &|_, _| {}).unwrap();
+    s.execute_fn("develop.paste", |s| run.apply(s)).unwrap();
+    assert!(negative_of(&s, ids[1]).measured.is_some());
+}
+
 /// Pasting again the conversion an unmeasured photo on Auto already has (its frame is flat, so it stays unmeasured)
 /// leaves its settings as they are: the paste reads the scan, but the photo needs no new Auto, so its stored Auto stays.
 /// (A carry of a photo's own settings is still recorded as a step, as any paste of unchanged settings is.)

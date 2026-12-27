@@ -148,6 +148,15 @@ impl PastePlan {
     }
 }
 
+#[cfg(test)]
+impl PasteRun {
+    /// This run as if the camera profiles changed after its plan.
+    pub(crate) fn with_other_profiles(mut self) -> PasteRun {
+        self.plan.unchanged = self.plan.unchanged.with_other_profiles();
+        self
+    }
+}
+
 impl PasteRun {
     /// Writes the paste, or changes nothing and says so when the library, the history or a target's settings moved
     /// since the plan.

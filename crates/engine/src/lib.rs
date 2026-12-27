@@ -595,6 +595,14 @@ fn needs_own_auto(before: &DevelopSettings, d: &DevelopSettings) -> bool {
     d.wb.mode == lightcraft_develop::WbMode::Auto && (d.wb != before.wb || d.infrared != before.infrared || !cmd::converts_alike(before, d))
 }
 
+/// Whether Auto white balance worked out for `a` holds for `b` of the same photo: everything Auto reads is the same.
+/// That is the decode (camera profile, infrared, hot-pixel removal) and the negative conversion of the positive it measures
+/// ([`cmd::converts_alike`]). The rest, AI mask results included, it does not read; the white balance it writes is
+/// compared by the caller.
+fn auto_reads_alike(a: &DevelopSettings, b: &DevelopSettings) -> bool {
+    a.profile.id == b.profile.id && a.infrared == b.infrared && a.removes_hot_pixels() == b.removes_hot_pixels() && cmd::converts_alike(a, b)
+}
+
 /// `d` keeps the white balance the photo had before the edit, whatever its mode: what the edit brought for Auto
 /// was not worked out on this photo's pixels.
 fn keep_wb(before: &DevelopSettings, d: &mut DevelopSettings) {
@@ -1488,8 +1496,9 @@ impl Session {
 
     /// [`Session::commit`] with the Auto white balance of some photos worked out already: `worked_out` holds settings
     /// on Auto whose numbers were measured on the photo's thumbnail-level pixels (as [`Session::refresh_auto_wb`] reads
-    /// them). A photo that needs its own Auto takes those numbers, without a read, when its settings in `op` are those
-    /// apart from the white balance; the rule that decides which photos need one is the same as for `commit`.
+    /// them). A photo that needs its own Auto takes those numbers, without a read, when its settings in `op` agree with
+    /// them on everything Auto reads (an AI mask computed since may differ); the rule that decides which photos need one
+    /// is the same as for `commit`.
     pub(crate) fn commit_with_worked_out_wb(&mut self, label: &str, op: Op, worked_out: &[(PhotoId, DevelopSettings)]) -> Result<()> {
         self.commit_op(label, op, true, AutoWb::Refresh, GivenWb { kept: &[], worked_out }, None)
     }
@@ -2750,7 +2759,7 @@ impl Session {
     /// them carry the refreshed settings too. A photo whose pixels don't load keeps its white
     /// balance and is noted in [`Session::auto_wb_kept`]. (The edits that bring their own white
     /// balance don't come here: [`AutoWb::Keep`]; nor do the photos `kept`, whose Auto numbers are stored as they are.)
-    /// A photo that needs its Auto and has it in `worked_out` for the same settings takes it from there, unread
+    /// A photo that needs its Auto and has it in `worked_out` for settings Auto reads alike takes it from there, unread
     /// ([`Session::commit_with_worked_out_wb`]).
     fn refresh_auto_wb_in(&mut self, op: &mut Op, GivenWb { kept, worked_out }: GivenWb) {
         use lightcraft_develop::WbMode;
@@ -2769,19 +2778,15 @@ impl Session {
             }
         });
         let mut changed: HashMap<usize, Arc<DevelopSettings>> = HashMap::new();
+        let worked_out: HashMap<PhotoId, &DevelopSettings> = worked_out.iter().map(|(id, d)| (*id, d)).collect();
         needy.retain(|(at, id, d, _)| {
-            // (numbers worked out for these very settings, on the pixels this would read)
-            let known = worked_out.iter().find(|(w, worked)| {
-                w == id && worked.wb.mode == WbMode::Auto && {
-                    let mut same = worked.clone();
-                    same.wb = d.wb;
-                    same == **d
-                }
-            });
-            let Some((_, worked)) = known else { return true };
+            // (numbers worked out on the pixels this would read: only the white balance is taken, the rest of `d` stays)
+            let Some(worked) = worked_out.get(id).filter(|w| w.wb.mode == WbMode::Auto && auto_reads_alike(w, d)) else { return true };
             self.auto_wb_kept.retain(|kept| kept != id);
-            if worked != &**d {
-                changed.insert(*at, Arc::new(worked.clone()));
+            let mut next = (**d).clone();
+            next.wb = worked.wb;
+            if next != **d {
+                changed.insert(*at, Arc::new(next));
             }
             false
         });

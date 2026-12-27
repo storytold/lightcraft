@@ -98,7 +98,7 @@ is written as one undo step when the last scan is measured. Stopping writes noth
 targets, its removal or relinking, an undo, a redo, another library or a change of the camera profiles meanwhile (a toast
 says which: paste again); rating or editing other photos does not. A target on Auto white balance that needs a new Auto
 has it worked out in the background too, on the scan just measured and fitted to thumbnail size, as Auto is everywhere
-else. Another paste or sync is refused until it is done, and says so.
+else; AI masks pasted with the conversion do not change that. Another paste or sync is refused until it is done, and says so.
 
 With both ticked the targets convert with the source's measurement, as a lab scans a roll. A
 saved selection, preset or command that names the old group, `negative`, means both. A copy states the whole

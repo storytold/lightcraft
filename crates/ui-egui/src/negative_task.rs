@@ -118,26 +118,43 @@ fn paste(app: &mut LightcraftApp, id: &'static str, p: &Value) -> Option<Result<
         return None;
     }
     let cancel = Arc::new(AtomicBool::new(false));
-    let (flag, stopped, params) = (cancel.clone(), cancel.clone(), p.clone());
+    let flag = cancel.clone();
     let work = move |task: lightcraft_engine::activity::TaskHandle| plan.run(&flag, &|done, total| task.progress(done, total));
-    let done = move |app: &mut LightcraftApp, ctx: &egui::Context, run: Option<lightcraft_engine::cmd::paste::PasteRun>| match run {
-        Some(run) if !is_set(&stopped) => {
+    Some(measure_paste(app, id, p, cancel, work).map(|()| json!({"pending": true, "frames": frames})))
+}
+
+/// Start the worker of a paste that measures (`work`, which stops at `cancel`) and journal the call `id` with `p`. The
+/// entry is taken out again when the paste writes nothing: it was stopped, refused, or its worker died.
+pub(crate) fn measure_paste(
+    app: &mut LightcraftApp,
+    id: &'static str,
+    p: &Value,
+    cancel: Arc<AtomicBool>,
+    work: impl FnOnce(lightcraft_engine::activity::TaskHandle) -> Option<lightcraft_engine::cmd::paste::PasteRun> + Send + 'static,
+) -> Result<(), String> {
+    let (stopped, params) = (cancel.clone(), p.clone());
+    // (`None` outside: the worker died, a panic the hook has logged. It wrote nothing, as a stopped one)
+    let work = move |task| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(task))).ok();
+    let done = move |app: &mut LightcraftApp, ctx: &egui::Context, run: Option<Option<lightcraft_engine::cmd::paste::PasteRun>>| match run {
+        Some(Some(run)) if !is_set(&stopped) => {
             // (a paste written but not saved yet stays applied, and the next save retries it: it keeps its entry)
             if !finish(app, ctx, id, &params, |s| run.apply(s)) {
                 app.session.forget_call(id, &params);
             }
         }
-        _ => {
+        None => {
+            app.session.forget_call(id, &params);
+            app.toast_error(ctx, crate::i18n::tr("Measuring the pasted negatives failed, nothing was changed").to_string());
+        }
+        Some(_) => {
             app.session.forget_call(id, &params);
             app.toast(ctx, crate::i18n::tr("Measuring the pasted negatives stopped, nothing was changed"));
         }
     };
-    let started = crate::tasks::spawn_tracked(app, PASTE_LABEL, PASTE_KIND, cancel, work, done);
-    if started.is_ok() {
-        // (the call the engine would have recorded, had it run in place)
-        app.session.record_call(id, p.clone());
-    }
-    Some(started.map(|()| json!({"pending": true, "frames": frames})))
+    crate::tasks::spawn_tracked(app, PASTE_LABEL, PASTE_KIND, cancel, work, done)?;
+    // (the call the engine would have recorded, had it run in place)
+    app.session.record_call(id, p.clone());
+    Ok(())
 }
 
 /// `p` without the `interaction` serial it names, as [`lightcraft_engine::Session::execute`] runs and journals a call.

@@ -726,6 +726,15 @@ impl Unchanged {
     }
 }
 
+#[cfg(test)]
+impl Unchanged {
+    /// As if the camera profiles changed after the plan (they are the process's, which a test must not change).
+    pub(crate) fn with_other_profiles(mut self) -> Unchanged {
+        self.profiles = !self.profiles;
+        self
+    }
+}
+
 /// The menu label of the command `c`, for a message (its id when it has none).
 fn label_of(c: &str) -> &str {
     super::find_command(c).map_or(c, |spec| spec.label)
