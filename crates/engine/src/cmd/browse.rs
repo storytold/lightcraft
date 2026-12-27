@@ -10,10 +10,9 @@
 //! browse also forgets at once the untouched records of the folder's files that are gone from
 //! the disk (deleted or moved by another app), so the folder shows what is on disk.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use lightcraft_catalog::folders::volume_of;
 use lightcraft_catalog::query::in_folder;
 use lightcraft_catalog::{Op, PhotoId, Source};
 use serde_json::{Value, json};
@@ -73,8 +72,8 @@ impl Session {
 /// being edited, those an undo / redo step changes, those with a smart preview and those in `keep`.
 /// Having been looked at keeps nothing: not the selection (a neighbour is selected instead), not
 /// having been the photo before, not the undo step of the browse that added the record (the
-/// record is taken out of it). Files whose disk is away are not taken for gone. Returns how many
-/// went.
+/// record is taken out of it). Nor does being on a disk that is away: Local shows what is there,
+/// and browsing again brings the photos back. Returns how many went.
 fn forget_gone(s: &mut Session, dir: &str, subfolders: bool, files: &[String], keep: &[PhotoId]) -> usize {
     let listed: HashSet<&str> = files.iter().map(String::as_str).collect();
     let mut held = edited(s);
@@ -83,7 +82,6 @@ fn forget_gone(s: &mut Session, dir: &str, subfolders: bool, files: &[String], k
         changed_by(&e.op, &mut held);
     }
     let smart = s.media.smart_dir.clone();
-    let mut away: HashMap<String, bool> = HashMap::new();
     let gone: Vec<PhotoId> = s
         .catalog
         .photos()
@@ -98,7 +96,6 @@ fn forget_gone(s: &mut Session, dir: &str, subfolders: bool, files: &[String], k
             }
             Source::Demo { .. } => false,
         })
-        .filter(|p| !volume_of(p).is_some_and(|disk| *away.entry(disk).or_insert_with_key(|disk| disk_is_away(Path::new(disk)))))
         .map(|p| p.id)
         .collect();
     if gone.is_empty() {
@@ -136,15 +133,6 @@ fn forget_gone(s: &mut Session, dir: &str, subfolders: bool, files: &[String], k
     }
     log::info!("forgot {} untouched Local record(s) of files gone from {dir}", forgotten.len());
     forgotten.len()
-}
-
-/// Whether the disk mounted at `root` isn't there: no such folder, or an empty one (what is left
-/// of a mount point when its disk is unplugged).
-fn disk_is_away(root: &Path) -> bool {
-    match std::fs::read_dir(root) {
-        Ok(mut entries) => entries.next().is_none(),
-        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-    }
 }
 
 /// The photos an undo / redo step does something to besides removing them.

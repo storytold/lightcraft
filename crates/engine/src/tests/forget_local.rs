@@ -401,25 +401,6 @@ fn records_of_gone_files_that_hold_something_stay() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// A disk that isn't there looks like a folder whose files are all gone: its records stay.
-#[test]
-fn records_on_a_disk_that_is_away_stay() {
-    use lightcraft_catalog::{Op, Photo, PhotoId, Source};
-    let disk = format!("/Volumes/lc-not-there-{}", std::process::id());
-    let here = std::env::temp_dir().join("lc-not-there").to_string_lossy().to_string();
-    let mut s = Session::new().with_fs();
-    for (i, dir) in [&disk, &here].iter().enumerate() {
-        let source = Source::File { path: format!("{dir}/x.png") };
-        let mut p = Photo::new(PhotoId(i as u64 + 1), source, "x.png", "PNG", 16, 12, "2026-01-01T00:00:00");
-        p.local = true;
-        p.set_local_baseline();
-        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
-    }
-    assert_eq!(s.forget_gone_from(&here, false, &[], &[]), 1, "a folder on a disk that is there");
-    assert_eq!(s.forget_gone_from(&disk, false, &[], &[]), 0, "a disk that is away");
-    assert!(s.catalog.photo(PhotoId(1)).is_some());
-}
-
 /// Files in a subfolder that can't be read are not taken for gone; once it can be read, those that are gone go.
 #[cfg(unix)]
 #[test]
