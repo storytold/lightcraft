@@ -426,6 +426,17 @@ impl PhotoSampling {
     }
 }
 
+/// How many job keys of a slot [`Renderer::want_preview_state`] remembers.
+const PREVIEW_ASKS_KEPT: usize = 256;
+
+/// What one slot was asked for with the Blending preview: its recent job keys (oldest first) with whether each
+/// carried the saturated grading, and whether the newest ask does.
+#[derive(Default)]
+struct PreviewAsks {
+    keys: std::collections::VecDeque<(u64, bool)>,
+    saturated: bool,
+}
+
 /// Immutable identity captured when a request is submitted, not when its result is collected.
 struct Requested {
     look: Option<(u64, bool)>,
@@ -657,10 +668,10 @@ pub struct Renderer {
     texture_zoom: HashMap<Slot, crate::state::Zoom>,
     /// The last [`Slot::HdrHistogram`] result: (photo, job key, histogram).
     pub live_hdr_histogram: Option<(PhotoId, u64, Histogram)>,
-    /// Whether each recent [`Slot::HdrHistogram`] job key was asked with the Blending preview's saturated grading
-    /// ([`Self::want_hdr_histogram_preview`]), and whether the newest ask has it.
-    hdr_histogram_previews: HashMap<u64, bool>,
-    hdr_histogram_saturated: bool,
+    /// For the slots that show the Blending preview ([`Slot::Main`], [`Slot::Scopes`], [`Slot::HdrHistogram`]):
+    /// whether each recent job key was asked with its saturated grading, and whether the newest ask has it
+    /// ([`Self::want_preview_state`]).
+    preview_asks: HashMap<Slot, PreviewAsks>,
     /// Current curve diagnostic: photo, request key and unquantized input histogram.
     pub curve_histogram: Option<(PhotoId, u64, Histogram)>,
     /// The last [`Slot::Scopes`] result.
@@ -908,8 +919,7 @@ impl Renderer {
             textures: HashMap::new(),
             texture_zoom: HashMap::new(),
             live_hdr_histogram: None,
-            hdr_histogram_previews: HashMap::new(),
-            hdr_histogram_saturated: false,
+            preview_asks: HashMap::new(),
             curve_histogram: None,
             scope_frame: None,
             scope_spaces: Vec::new(),
@@ -2641,18 +2651,36 @@ impl Renderer {
         true
     }
 
-    /// Say whether the [`Slot::HdrHistogram`] job `key`, about to be asked for, carries the Blending preview's
-    /// saturated grading (`saturated`), or `None`: no HDR drag is on. A superseded draft of that slot is still taken
-    /// ([`Self::is_newer_draft`]), except one that was asked with the other answer: pressing or releasing Alt
-    /// must not show the old colours again until the new render arrives.
-    pub fn want_hdr_histogram_preview(&mut self, key: Option<u64>, saturated: bool) {
-        self.hdr_histogram_saturated = saturated;
+    /// Say whether the job `key` of `slot` ([`Slot::Main`], [`Slot::Scopes`] or [`Slot::HdrHistogram`]), about to be
+    /// asked for, carries the Blending preview's saturated grading (`saturated`), or `None`: nothing is asked for
+    /// now. A superseded draft of the slot is still taken ([`Self::is_newer_draft`]), except one that was asked with
+    /// the other answer: pressing or releasing Alt must not show the old colours again until the new render
+    /// arrives. The oldest key is forgotten first, so a job still running keeps its answer; a stored HDR histogram
+    /// of the other answer is dropped.
+    pub fn want_preview_state(&mut self, slot: Slot, key: Option<u64>, saturated: bool) {
+        let asks = self.preview_asks.entry(slot).or_default();
+        asks.saturated = saturated;
         if let Some(key) = key {
-            if self.hdr_histogram_previews.len() >= 256 && !self.hdr_histogram_previews.contains_key(&key) {
-                self.hdr_histogram_previews.clear();
+            asks.keys.retain(|(k, _)| *k != key);
+            if asks.keys.len() >= PREVIEW_ASKS_KEPT {
+                asks.keys.pop_front();
             }
-            self.hdr_histogram_previews.insert(key, saturated);
+            asks.keys.push_back((key, saturated));
         }
+        if slot == Slot::HdrHistogram && self.live_hdr_histogram.as_ref().is_some_and(|l| self.preview_superseded(slot, l.1)) {
+            self.live_hdr_histogram = None;
+        }
+    }
+
+    /// Whether the job `key` of `slot` was asked with the other saturated-grading answer than the one wanted now.
+    fn preview_superseded(&self, slot: Slot, key: u64) -> bool {
+        self.preview_asks.get(&slot).is_some_and(|asks| asks.keys.iter().any(|(k, saturated)| *k == key && *saturated != asks.saturated))
+    }
+
+    /// Whether the stored [`Self::live_hdr_histogram`] was rendered with the saturated grading.
+    pub fn live_hdr_histogram_saturated(&self) -> bool {
+        let Some(live) = &self.live_hdr_histogram else { return false };
+        self.preview_asks.get(&Slot::HdrHistogram).is_some_and(|asks| asks.keys.iter().any(|(k, saturated)| *k == live.1 && *saturated))
     }
 
     /// Keep the result of a histogram-only slot ([`Slot::CurveHistogram`], [`Slot::HdrHistogram`]);
@@ -2663,7 +2691,7 @@ impl Renderer {
             return true;
         }
         // (a draft asked for before Alt was pressed or released: its colours are not the ones now wanted)
-        if self.hdr_histogram_previews.get(&key).is_some_and(|saturated| *saturated != self.hdr_histogram_saturated) {
+        if self.preview_superseded(Slot::HdrHistogram, key) {
             return false;
         }
         // (an HDR histogram slot whose render has no HDR histogram changes nothing)
@@ -2696,10 +2724,12 @@ impl Renderer {
         Slot::Preview
     }
 
-    /// A superseded result an interactive view still takes: a draft newer than what it shows.
+    /// A superseded result an interactive view still takes: a draft newer than what it shows, and not one asked
+    /// for with the other Blending preview answer ([`Self::want_preview_state`]).
     fn is_newer_draft(&self, slot: Slot, r: &RenderResult) -> bool {
         slot.is_view()
             && self.requests.contains_key(&slot)
+            && !self.preview_superseded(slot, r.key)
             && r.request_id >= self.epoch
             && self.shown_ids.get(&slot).is_none_or(|shown| r.request_id > *shown)
             && r.rendered.is_ok()

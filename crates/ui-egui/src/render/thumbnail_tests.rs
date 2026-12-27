@@ -1509,6 +1509,40 @@ fn a_drag_gets_its_live_hdr_histogram_beside_the_drafts() {
 }
 
 #[test]
+fn a_draft_asked_with_the_other_blending_preview_answer_is_not_kept() {
+    let (mut app, work, ctx) = fixture();
+    let mut jobs = Vec::new();
+    for exposure in [1.0, 2.0, 3.0] {
+        let mut edit = lightcraft_develop::DevelopSettings::default();
+        edit.hdr.enabled = true;
+        edit.light.exposure = exposure;
+        app.session.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(edit), label: "drag".into(), edited: None }).unwrap();
+        let job = app.session.render_job(PhotoId(1), 32, 32, false, true).unwrap();
+        // the first two are asked with Alt held, the last after it was released
+        app.renderer.want_preview_state(Slot::HdrHistogram, Some(job.key), exposure < 3.0);
+        app.renderer.request(Slot::HdrHistogram, job, 95);
+        jobs.push(take_job(&work).1);
+    }
+    let mut jobs = jobs.into_iter();
+    let (first, _second, last) = (jobs.next().unwrap(), jobs.next().unwrap(), jobs.next().unwrap());
+    // more keys asked for later, short of the limit: the ones still running keep their answer
+    for key in 0..100u64 {
+        app.renderer.want_preview_state(Slot::HdrHistogram, Some(key), false);
+    }
+    app.renderer.want_preview_state(Slot::HdrHistogram, Some(last.key), false);
+    // a saturated draft that finishes after Alt was released is dropped (the same photo, the same drag)
+    finish(&mut app, &work, &ctx, Slot::HdrHistogram, first.run());
+    assert!(app.renderer.live_hdr_histogram.is_none(), "a saturated draft is not shown after Alt was released");
+    let last_key = last.key;
+    finish(&mut app, &work, &ctx, Slot::HdrHistogram, last.run());
+    assert_eq!(app.renderer.live_hdr_histogram.as_ref().map(|l| l.1), Some(last_key));
+    assert!(!app.renderer.live_hdr_histogram_saturated());
+    // a stored histogram of the other answer is dropped when the wanted one changes
+    app.renderer.want_preview_state(Slot::HdrHistogram, Some(1_000), true);
+    assert!(app.renderer.live_hdr_histogram.is_none());
+}
+
+#[test]
 fn library_reset_rejects_old_job_even_when_photo_id_and_key_are_reused() {
     let (mut app, work, ctx) = fixture();
     request(&mut app);

@@ -1491,6 +1491,10 @@ fn request_main(app: &mut LightcraftApp, ui: &egui::Ui, a: &LoupeAsk, [rw, rh]: 
         let job = loupe_request_job(app, job, interacting, fit_px);
         let job = job.with_overlay(overlay).with_proof(app.ui.soft_proof.then_some(app.ui.proof));
         let job = view_edits(app, job);
+        // a draft still running from before Alt changed is not shown over the render asked for now
+        // (keyed as the renderer keys the texture: a display profile changes the key)
+        let job = app.renderer.job_for(Slot::Main, job);
+        app.renderer.want_preview_state(Slot::Main, Some(job.key), previews_saturated_grading(app, id));
         app.request_view_render(Slot::Main, job, 100);
         // the photo on screen comes first: background preparation waits while it is being made
         // (only then: this runs every loupe frame, and a render already shown asks for nothing)
