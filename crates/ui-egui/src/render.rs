@@ -361,8 +361,8 @@ pub trait RenderOffload {
     fn try_start(&mut self, slot: Slot, job: RenderJob) -> Option<RenderJob>;
     /// Finished jobs since the last call: (slot, result, run time in ms).
     fn finished(&mut self) -> Vec<(Slot, RenderResult, f64)>;
-    /// The views' stage caches are let go of ([`Renderer::leave_detail`], [`Renderer::forget_all`]): an offload that keeps its own per-view
-    /// caches drops them, and a job of those views it was given before this call doesn't fill them again.
+    /// The views' stage caches are let go of (every way one leaves the renderer: [`Renderer::release`],
+    /// [`Renderer::leave_detail`], [`Renderer::forget_all`]): an offload that keeps its own per-view caches drops them, and a job of those views it was given before this call doesn't fill them again.
     fn retire_stages(&mut self, _views: &[Slot]) {}
 }
 
@@ -1309,7 +1309,7 @@ impl Renderer {
     /// Free a view slot's texture and stage cache (the view is no longer shown).
     pub fn release(&mut self, slot: Slot) {
         self.textures.remove(&slot);
-        self.stages.remove(&slot);
+        self.drop_stages(&[slot]);
         // and its GPU-resident texture, which can be window-sized (review of PR #1065)
         self.free_native(slot);
     }
@@ -1329,12 +1329,6 @@ impl Renderer {
     /// its final render waiting): that request is dropped, so the draft is too, and the edit renders on
     /// return. Cheap when there is nothing to let go of (it runs every frame outside Detail).
     pub fn leave_detail(&mut self) {
-        let retired: Vec<Slot> = Self::DETAIL_VIEWS.into_iter().filter(|s| self.stages.remove(s).is_some()).collect();
-        if !retired.is_empty()
-            && let Some(off) = self.offload.as_mut()
-        {
-            off.retire_stages(&retired);
-        }
         for slot in [Slot::Main, Slot::Region, Slot::RegionBefore] {
             // (`pending` also holds a running job: only a queued one is dropped)
             if self.pending.contains_key(&slot) && self.is_queued(slot) {
@@ -1346,6 +1340,29 @@ impl Renderer {
             if self.pending.contains_key(&slot) && self.drop_queued(slot) {
                 self.quick_tried.remove(&slot);
             }
+        }
+        self.drop_stages(&Self::DETAIL_VIEWS);
+    }
+
+    /// Let go of `views`' stage caches: the only way one leaves the map ([`Self::release`],
+    /// [`Self::leave_detail`], [`Self::forget_all`]), so an offload's workers always drop their copies
+    /// too and a job of those views still queued goes with them (it holds the cache here, and a worker
+    /// given it later would build the stages again). A view that held none sends nothing, so a caller
+    /// may run every frame. The trims ([`Self::trim_stages`], the idle trim) only empty a cache the
+    /// view keeps using, so they stay out.
+    fn drop_stages(&mut self, views: &[Slot]) {
+        let gone: Vec<Slot> = views.iter().copied().filter(|s| self.stages.remove(s).is_some()).collect();
+        if gone.is_empty() {
+            return;
+        }
+        for &slot in &gone {
+            // (a running job finishes and then lets go of its cache)
+            if self.pending.contains_key(&slot) && self.is_queued(slot) {
+                self.drop_queued(slot);
+            }
+        }
+        if let Some(off) = self.offload.as_mut() {
+            off.retire_stages(&gone);
         }
     }
 
@@ -2001,12 +2018,8 @@ impl Renderer {
         self.lab_measure_failed = None;
         self.curve_input_request = None;
         // (and an offload's workers drop their copies, which nothing would retire otherwise)
-        let retired: Vec<Slot> = self.stages.drain().map(|(s, _)| s).collect();
-        if !retired.is_empty()
-            && let Some(off) = self.offload.as_mut()
-        {
-            off.retire_stages(&retired);
-        }
+        let held: Vec<Slot> = self.stages.keys().copied().collect();
+        self.drop_stages(&held);
         lightcraft_pipeline::haze::clear_cache();
         self.quick_tried.clear();
         self.failed.clear();

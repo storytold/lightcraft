@@ -755,6 +755,80 @@ mod in_the_loupe {
         assert!(h.app.renderer.stage_cache(Slot::Region).is_none(), "and no window stages came back");
     }
 
+    // Given Before/After side by side at 1:1, when the view is panned while both windows' renders
+    // wait and the grid is shown, then both windows' stage caches go, also in an offload's workers, and
+    // neither queued render runs in the grid (#6792)
+    #[test]
+    fn leaving_detail_retires_both_queued_windows_of_before_after() {
+        let (_fx, mut h, _) = detail();
+        h.app.ui.before_after = crate::state::BeforeAfter::SideBySide;
+        h.request("engine.execute", json!({"command": "view.zoom100"}), T);
+        h.settle(SETTLE);
+        let windows = [Slot::Region, Slot::RegionBefore];
+        assert!(windows.iter().all(|s| tile(&h, *s).is_some()), "both windows are shown");
+        let work = Rc::new(RefCell::new(Windows::default()));
+        h.app.renderer.set_offload(Box::new(WindowsOffload(work.clone())));
+        h.app.ui.pan = (0.25, 0.75);
+        for _ in 0..20 {
+            if windows.iter().all(|s| h.app.renderer.is_pending(*s)) {
+                break;
+            }
+            h.step();
+        }
+        assert!(windows.iter().all(|s| h.app.renderer.is_pending(*s)), "both windows' renders of the panned view wait");
+        let caches = windows.map(|s| h.app.renderer.stage_cache(s).expect("the window's stage cache"));
+        h.request("ui.set", json!({"view": "photoGrid"}), T);
+        h.step();
+        for (slot, cache) in windows.iter().zip(&caches) {
+            assert!(cache.upgrade().is_none(), "nothing holds {slot:?}'s stage cache in the grid");
+            assert!(!h.app.renderer.is_pending(*slot), "{slot:?}'s queued render is retired");
+            assert!(work.borrow().retired.iter().any(|v| v.contains(slot)), "the offload's workers retire {slot:?}'s stages");
+        }
+        work.borrow_mut().open = true;
+        h.settle(SETTLE);
+        assert!(work.borrow().started.is_empty(), "no window render ran in the grid");
+        assert!(windows.iter().all(|s| h.app.renderer.stage_cache(*s).is_none()), "and no window stages came back");
+    }
+
+    // Given Before/After side by side at 1:1 with an edit of the window still queued, when the view
+    // is zoomed back to Fit (still in Detail), then both windows' stages are retired at once, in an
+    // offload's workers too, and the queued window render goes with them; that happens once, not
+    // again on later frames nor when the grid is shown (#6792)
+    #[test]
+    fn zooming_back_to_fit_retires_the_windows_stages_once() {
+        let (_fx, mut h, _) = detail();
+        h.app.ui.before_after = crate::state::BeforeAfter::SideBySide;
+        h.request("engine.execute", json!({"command": "view.zoom100"}), T);
+        h.settle(SETTLE);
+        let windows = [Slot::Region, Slot::RegionBefore];
+        assert!(windows.iter().all(|s| tile(&h, *s).is_some()), "both windows are shown");
+        let work = Rc::new(RefCell::new(Windows::default()));
+        h.app.renderer.set_offload(Box::new(WindowsOffload(work.clone())));
+        h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "light.exposure", "value": 0.5}}), T);
+        h.step();
+        assert!(h.app.renderer.is_pending(Slot::Region), "the edit's window render waits");
+        let cache = h.app.renderer.stage_cache(Slot::Region).expect("the window's stage cache");
+        let times = |work: &Rc<RefCell<Windows>>, slot: Slot| work.borrow().retired.iter().filter(|v| v.contains(&slot)).count();
+        h.request("engine.execute", json!({"command": "view.zoomFit"}), T);
+        h.step();
+        assert_eq!(h.app.region_view, None, "no window at Fit");
+        assert!(cache.upgrade().is_none(), "nothing holds the window's stage cache at Fit, not even the queued edit");
+        assert!(!h.app.renderer.is_pending(Slot::Region), "the queued window edit is retired");
+        for slot in windows {
+            assert_eq!(times(&work, slot), 1, "the offload's workers retire {slot:?}'s stages");
+        }
+        work.borrow_mut().open = true;
+        h.settle(SETTLE);
+        assert!(work.borrow().started.is_empty(), "no window render ran at Fit");
+        h.request("ui.set", json!({"view": "photoGrid"}), T);
+        h.step();
+        h.step();
+        for slot in windows {
+            assert_eq!(times(&work, slot), 1, "{slot:?} is retired once, not every frame");
+            assert!(h.app.renderer.stage_cache(slot).is_none(), "and no {slot:?} stages came back");
+        }
+    }
+
     // Given a photo in Detail with its stages kept in an offload's workers, when the renderer starts
     // over (another library, a display profile change), then the workers are told to drop the views'
     // stages too

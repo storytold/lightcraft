@@ -657,8 +657,11 @@ A view's stages keep an uploaded source only up to 96 MB (a Preview-level source
   and finished look-ahead stand-ins): going back shows them with no new render, and only the first
   edit there rebuilds the stages (issue #6792). The scopes, the histogram and the tone curve's
   histogram keep theirs: their panels show in every view. Starting the renderer over (another
-  library, a display profile change, cleared previews) drops every stage cache, in the workers too. On the GPU a dropped stage cache returns its buffers to the device pool, which
-  shrinks only when idle (not on the web).
+  library, a display profile change, cleared previews) drops every stage cache, in the workers too.
+  Zooming back to Fit lets go of the windows' stage caches and their queued renders the same way.
+  Every one of these goes through one renderer helper, so the workers are always told. On the GPU
+  a dropped stage cache returns its buffers to the device pool, which shrinks only when idle (not
+  on the web).
 - Decodes free the file's bytes and the raw samples as soon as they are consumed and colour /
   crop / orient in place. macOS keeps freed large blocks resident ("reusable") until the system
   is short of memory, so the resident size climbed with every photo decoded; the apps install
