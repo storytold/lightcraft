@@ -320,7 +320,7 @@ impl StoredFrame {
 
     /// The stored image's width / height, when its size is known.
     pub fn aspect(&self) -> Option<f64> {
-        self.sized().then(|| self.width / self.height)
+        self.sized().then_some(self.width / self.height)
     }
 
     /// The stored image of a file shown `shown_w × shown_h` after `orientation`.
