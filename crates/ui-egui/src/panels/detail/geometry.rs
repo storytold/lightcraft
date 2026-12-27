@@ -349,7 +349,11 @@ pub(crate) fn wheel_mode(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Respon
         let mut fresh = i.raw.events[start..].iter().filter(|e| crate::space_hand::fresh_scroll(e));
         let hand = app.space_hand.is_some();
         let mode = if brush && !hand {
-            if fresh.clone().any(|e| super::brush::brush_delta(e, 1.0).is_some()) {
+            // A new swipe takes over once it moves. A zero-delta Start alone
+            // must not hide an earlier brush notch in this frame.
+            let moved = fresh.clone().any(|e| matches!(e, MouseWheel { delta, .. } if *delta != egui::Vec2::ZERO));
+            let from = if moved { start } else { first };
+            if i.raw.events[from..].iter().any(|e| crate::space_hand::fresh_scroll(e) && super::brush::brush_delta(e, 1.0).is_some()) {
                 // Shortcuts can consume events before the brush sees them.
                 Brush(hand_motion(prior, &i.events, i.time).0.unwrap_or(i.events.len()))
             } else {

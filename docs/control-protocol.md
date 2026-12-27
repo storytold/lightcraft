@@ -242,6 +242,8 @@ keeps labelled momentum. Over the photo, a reported wheel input (including a smo
 mouse wheel in points) or new gesture goes straight to the tool.
 The tool combines wheel adjustments captured on release in one frame at the last
 captured notch's position. Moving the pointer afterwards cannot redirect them.
+The Navigator is excluded. If the active photo changes before the tool can apply
+the adjustment, the adjustment is discarded.
 A glide that crosses a side panel and returns to the photo cannot edit the tool
 while it is still recognized as the same gesture.
 

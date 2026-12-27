@@ -1278,3 +1278,110 @@ fn fresh_panel_input_ends_the_old_hand_contact() {
     h.step();
     assert!((h.app.ui.remove_size - size * 1.1).abs() < f32::EPSILON);
 }
+
+#[test]
+fn a_release_notch_cannot_edit_the_next_photo() {
+    use egui::{Event, Key, Modifiers, MouseWheelSource::Wheel, PointerButton, TouchPhase::Move};
+    for filmstrip in [false, true] {
+        let mut h = over_brush();
+        h.app.ui.tool_overlay = crate::state::ToolOverlay::Always;
+        let ids = h.app.session.visible_cloned();
+        let (a, b) = (ids[0], ids[1]);
+        for (id, size) in [(b, 0.03), (a, 0.04)] {
+            h.app.run("library.select", json!({"ids": [id.0]})).unwrap();
+            h.app.run("spot.add", json!({"mode": "heal", "points": [[0.5, 0.5]], "size": size, "source": [0.0, 0.2]})).unwrap();
+            h.step();
+        }
+        zoom_in(&mut h);
+        h.events.push(Event::PointerMoved(h.app.canvas_rect.unwrap().center()));
+        h.step();
+        space(&mut h, "down");
+        h.time += 0.5;
+        let before = [a, b].map(|id| h.app.session.develop_of(id).unwrap());
+        let undo = h.app.session.undo.len();
+        h.events.extend([space_key(false), scroll(1.0, Move, Wheel)]);
+        if filmstrip {
+            let film = format!("film:{}", b.0);
+            let pos = h.app.widgets.iter().find(|(id, _)| id == &film).unwrap().1.center();
+            h.events.push(Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                h.events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            }
+            // The click completes next frame. The notch still belongs to A.
+            h.step();
+            assert_eq!(h.app.session.active(), Some(a));
+            assert!(develop(&h).spots[0].size > before[0].spots[0].size);
+        } else {
+            // The shortcut changes the photo before the brush sees the notch.
+            h.events.push(Event::Key {
+                key: Key::ArrowRight,
+                physical_key: Some(Key::ArrowRight),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        h.step();
+        assert_eq!(h.app.session.active(), Some(b));
+        assert_eq!(develop(&h).spots, before[1].spots);
+        if !filmstrip {
+            assert_eq!(h.app.session.develop_of(a).unwrap().spots, before[0].spots);
+            assert!(h.app.session.interaction.is_none());
+            h.time += 0.6;
+            h.step();
+            assert_eq!(h.app.session.undo.len(), undo);
+        }
+    }
+}
+
+#[test]
+fn a_release_notch_over_the_navigator_is_not_a_brush_edit() {
+    use egui::{Event, MouseWheelSource::Wheel, TouchPhase::Move};
+    for move_first in [true, false] {
+        let mut h = over_brush();
+        h.app.ui.tool_overlay = crate::state::ToolOverlay::Always;
+        h.app.run("spot.add", json!({"mode": "heal", "points": [[0.5, 0.5]], "size": 0.02, "source": [0.0, 0.2]})).unwrap();
+        h.step();
+        let pin = h.app.widgets.iter().find(|(id, _)| id == "spotPin:0").unwrap().1.center();
+        h.events.push(Event::PointerMoved(pin));
+        h.step();
+        space(&mut h, "down");
+        h.time += 0.5;
+        let nav = h.app.widgets.iter().find(|(id, _)| id == "canvas:navigator").unwrap().1;
+        let (size, settings, undo) = (h.app.ui.remove_size, develop(&h), h.app.session.undo.len());
+        let notch = scroll(1.0, Move, Wheel);
+        if move_first {
+            h.events.extend([Event::PointerMoved(nav.center()), space_key(false), notch.clone()]);
+            h.step();
+            assert_eq!(h.app.ui.remove_size, size);
+            assert_eq!(h.app.session.active_spot, Some(0));
+            assert_eq!(develop(&h), settings);
+            assert!(h.app.session.interaction.is_none());
+            assert_eq!(h.app.session.undo.len(), undo);
+            assert!(h.view.ctx.input(|i| i.raw.events.contains(&notch)));
+        } else {
+            // Moving onto the Navigator after a notch over the photo must keep that edit.
+            h.events.extend([space_key(false), notch, Event::PointerMoved(nav.center())]);
+            h.step();
+            assert!(develop(&h).spots[0].size > settings.spots[0].size);
+        }
+    }
+}
+
+#[test]
+fn a_zero_trackpad_start_does_not_swallow_an_ordinary_brush_notch() {
+    use egui::{
+        MouseWheelSource::{Trackpad, Wheel},
+        TouchPhase::{Move, Start},
+    };
+    let mut h = over_brush();
+    let (size, zoom, pan) = (h.app.ui.remove_size, h.app.ui.zoom, h.app.ui.pan);
+    h.events.extend([scroll(1.0, Move, Wheel), scroll(0.0, Start, Trackpad)]);
+    h.step();
+    assert!((h.app.ui.remove_size - size * 1.1).abs() < f32::EPSILON);
+    assert_eq!((h.app.ui.zoom, h.app.ui.pan), (zoom, pan));
+    h.events.push(trackpad_move(24.0, 0.0));
+    h.step();
+    assert_ne!(h.app.ui.pan.0, pan.0);
+    assert!((h.app.ui.remove_size - size * 1.1).abs() < f32::EPSILON);
+}

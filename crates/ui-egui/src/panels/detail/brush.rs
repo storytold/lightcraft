@@ -1,6 +1,6 @@
 use super::geometry::{CanvasMap, Contact, WheelMode, hand_contact};
 use super::retouch::{SPOT_BODIES, SpotBodies, brush_circles, feather_band, grab_radius, spot_band, spot_under};
-use super::{LightcraftApp, Pos2, Rect, RightPanel, Tokens, json, vec2};
+use super::{LightcraftApp, PhotoId, Pos2, Rect, RightPanel, Tokens, json, vec2};
 use crate::state::ViewMode;
 use craft::theme::TypeRole;
 
@@ -40,6 +40,7 @@ fn released_notches() -> egui::Id {
 
 #[derive(Clone, Copy, Default)]
 struct ReleasedNotches {
+    photo: Option<PhotoId>,
     at: Pos2,
     size: f32,
     feather: f32,
@@ -65,8 +66,9 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
     else {
         return;
     };
+    let navigator = ctx.read_response(egui::Id::unique("navigator"));
     let mut pointer = crate::panels::wheel_hover_pos(ctx, &target);
-    let mut change = ReleasedNotches::default();
+    let mut change = ReleasedNotches { photo: app.session.active(), ..Default::default() };
     let (mut space_held, now) = ctx.input(|i| (i.key_down(egui::Key::Space), raw.time.unwrap_or(i.time + f64::from(raw.predicted_dt))));
     let mut contact = hand_contact(ctx);
     let line = ctx.options(|o| o.input_options.line_scroll_speed).max(1.0);
@@ -80,6 +82,7 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
         }
         let continuing = Contact::advance(&mut contact, e, now);
         if let Some(at) = pointer.filter(|p| target.rect.contains(*p))
+            && !navigator.as_ref().is_some_and(|nav| nav.rect.contains(at))
             && !space_held
             && !continuing
             && matches!(
@@ -135,7 +138,8 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
     let id = brush_wheel_id();
     let now = ui.input(|i| i.time);
     // A later pointer move must not redirect or discard an already captured notch.
-    let released = ui.data_mut(|d| d.remove_temp::<ReleasedNotches>(released_notches()));
+    // A shortcut can select another photo between the raw hook and this pass.
+    let released = ui.data_mut(|d| d.remove_temp::<ReleasedNotches>(released_notches())).filter(|r| r.photo == app.session.active());
     let at = released.map(|r| r.at).or_else(|| crate::panels::wheel_hover_pos(ui.ctx(), resp));
     // with each spot's radius as it is now: the wheel may have just resized it
     let hovered = ui
