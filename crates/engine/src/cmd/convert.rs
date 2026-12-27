@@ -1115,9 +1115,9 @@ pub(crate) fn reload_wb_op(ph: &lightcraft_catalog::Photo, info: &crate::media::
         (None, None)
     };
     if mode != ph.source_relative_wb {
-        Some(Op::SetSourceWb { id: ph.id, wb, relative: mode, file_fact: true })
+        Some(Op::SetSourceWb { id: ph.id, wb, relative: mode })
     } else {
-        (wb != ph.as_shot_wb).then_some(Op::SetAsShotWb { id: ph.id, wb, file_fact: true })
+        (wb != ph.as_shot_wb).then_some(Op::SetAsShotWb { id: ph.id, wb })
     }
 }
 

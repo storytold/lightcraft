@@ -780,7 +780,7 @@ fn v18_and_v19_can_still_journal_source_facts_during_a_deferred_lens_upgrade() {
         files.set(SNAPSHOT, snap_at(version, &base, ""));
         let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
         let (mut journal, _, _) = Journal::open(Box::new(store)).unwrap();
-        journal.append(&[Op::SetSourceWb { id, wb: Some((5200.0, 3.0)), relative: Some(true), file_fact: false }]).unwrap();
+        journal.append(&[Op::SetSourceWb { id, wb: Some((5200.0, 3.0)), relative: Some(true) }]).unwrap();
         drop(journal);
         let (_, catalog, report) = Journal::open(Box::new(files)).unwrap();
         assert_eq!((report.upgraded_from, report.replayed), (Some(version), 1));
@@ -2430,7 +2430,7 @@ fn source_facts_are_refused_only_below_format_18() {
         files.set(SNAPSHOT, snap_at(version, &catalog, ""));
         let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
         let (mut journal, _, _) = Journal::open(Box::new(store)).unwrap();
-        let fact = Op::SetSourceWb { id, wb: None, relative: None, file_fact: false };
+        let fact = Op::SetSourceWb { id, wb: None, relative: None };
         assert_eq!(journal.append(&[fact]).is_ok(), accepted, "left at format {version}");
     }
 }
@@ -2461,81 +2461,4 @@ fn film_search_tokens_wait_for_the_format_22_snapshot() {
             assert_eq!(journal.append(&[op]).is_ok(), accepted, "{search:?}");
         }
     }
-}
-
-/// Review of #6885: a browsed raw's as-shot white balance read from its file is recorded with a `file_fact` (format
-/// 36) that moves the record's browse baseline with it. An older build's record has none and replays as that build
-/// applied it, leaving the record changed, as the snapshot that build wrote holds it: one library reads back the same
-/// whether its log or its snapshot holds the write. Before, replay moved the baseline of every such write, so a
-/// compaction decided whether the record counted as changed.
-#[test]
-fn a_white_balance_read_classifies_a_browsed_record_alike_from_log_and_snapshot() {
-    let mut base = Catalog::new();
-    let id = base.alloc_photo_id();
-    let mut p = Photo::new(id, Source::File { path: "/pics/IMG_1.ARW".into() }, "IMG_1.ARW", "ARW", 60, 40, "2026-08-01T10:00:00");
-    p.as_shot_wb = Some((6500.0, 0.0));
-    p.local = true;
-    p.set_local_baseline();
-    base.apply(Op::AddPhoto { photo: Box::new(p.clone()) }).unwrap();
-    let read = Some((4986.0, -2.0));
-    let open = |snapshot: &Catalog, log: &str| {
-        let files = MemStore::new();
-        files.set(SNAPSHOT, snap_at(32, snapshot, ""));
-        files.set(LOG, log.as_bytes().to_vec());
-        let (_, catalog, _) = Journal::open(Box::new(files)).unwrap();
-        catalog.photo(id).unwrap().untouched_local()
-    };
-    // an older build: its record (no `file_fact`), or its snapshot holding the write over the unchanged baseline
-    let old_record: Op = serde_json::from_value(serde_json::json!({"op": "setAsShotWb", "id": id.0, "wb": [4986.0, -2.0]})).unwrap();
-    let from_log = open(&base, &format!("{}\n", encode_record(3, &old_record)));
-    let mut written = Catalog::new();
-    p.as_shot_wb = read;
-    written.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
-    let from_snapshot = open(&written, "");
-    assert!(!from_snapshot, "the older build's snapshot holds a changed record");
-    assert_eq!(from_log, from_snapshot, "the older build's log reads back as its snapshot");
-    // this build: the read moves the baseline, and says so in the record
-    let mut live = base.clone();
-    let fact = Op::SetAsShotWb { id, wb: read, file_fact: true };
-    live.apply(fact.clone()).unwrap();
-    assert!(live.photo(id).unwrap().untouched_local(), "a fact of the file is no change of the person's");
-    assert!(open(&base, &format!("{}\n", encode_record(3, &fact))), "the log replays the baseline that moved");
-    assert!(open(&live, ""), "a snapshot holds it");
-}
-
-/// Review of #6885: on a library whose format 36 upgrade was put off (its snapshot can't be written), a white balance
-/// read from the file is written as a plain write, so it and every change after it still save. Reopening replays it
-/// as an older build's write would: the read is kept, the browsed record counts as changed (the safe side).
-#[test]
-fn a_white_balance_read_saves_as_a_plain_write_while_the_upgrade_is_deferred() {
-    let mut base = Catalog::new();
-    let id = base.alloc_photo_id();
-    let mut p = Photo::new(id, Source::File { path: "/pics/IMG_1.ARW".into() }, "IMG_1.ARW", "ARW", 60, 40, "2026-08-01T10:00:00");
-    p.as_shot_wb = Some((6500.0, 0.0));
-    p.local = true;
-    p.set_local_baseline();
-    base.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
-    let files = MemStore::new();
-    files.set(SNAPSHOT, snap_at(32, &base, ""));
-    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
-    let (mut journal, _, report) = Journal::open(Box::new(blocked)).unwrap();
-    assert_eq!(report.upgraded_from, None, "the upgrade is deferred");
-
-    let read = Some((4986.0, -2.0));
-    let mut ops = [Op::Batch { ops: vec![Op::SetAsShotWb { id, wb: read, file_fact: true }] }, Op::SetRating { id, rating: 4 }];
-    journal.omit_deferred_file_facts(&mut ops);
-    assert!(!journal.needs_snapshot_for(&ops));
-    journal.append(&ops).unwrap();
-    drop(journal);
-
-    let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
-    let photo = reopened.photo(id).unwrap();
-    assert_eq!((photo.as_shot_wb, photo.rating), (read, 4), "the read and the later change are saved");
-    assert!(!photo.untouched_local(), "replayed as an older build's write");
-
-    // once the library is at this build's format, the fact is kept as it is
-    let (mut current, _, _) = Journal::open(Box::new(MemStore::new())).unwrap();
-    let mut fact = [Op::SetAsShotWb { id, wb: read, file_fact: true }];
-    current.omit_deferred_file_facts(&mut fact);
-    assert!(matches!(fact[0], Op::SetAsShotWb { file_fact: true, .. }));
 }

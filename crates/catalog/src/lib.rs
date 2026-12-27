@@ -303,20 +303,12 @@ pub enum Op {
     SetAsShotWb {
         id: PhotoId,
         wb: Option<(f64, f64)>,
-        /// The app read it from the file itself (a decode, Reload): a Local record still at its browse baseline stays
-        /// there, the baseline following the fact ([`Photo::local_baseline`]). Records written before format 36 have
-        /// none and replay as they were written: the write leaves the baseline where it was.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        file_fact: bool,
     },
     /// Source white balance verified from the file when its camera and catalog metadata disagree.
     SetSourceWb {
         id: PhotoId,
         wb: Option<(f64, f64)>,
         relative: Option<bool>,
-        /// As [`Op::SetAsShotWb`]'s `file_fact`.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        file_fact: bool,
     },
     /// The name shown for a colour label (`None` = its colour's name).
     SetLabelName {
@@ -1474,23 +1466,19 @@ impl Catalog {
                 let p = self.photo_mut(id)?;
                 Op::SetSidecarReadProfile { id, profile: std::mem::replace(&mut p.sidecar_read_profile, profile) }
             }
-            Op::SetAsShotWb { id, wb, file_fact } => {
+            Op::SetAsShotWb { id, wb } => {
                 if wb.is_some_and(|(t, tint)| !(t.is_finite() && tint.is_finite())) {
                     return Err(CatalogError::Invalid("as-shot white balance is not a number".into()));
                 }
                 let p = self.photo_mut(id)?;
-                let old = p.following_baseline(file_fact, |p| std::mem::replace(&mut p.as_shot_wb, wb));
-                Op::SetAsShotWb { id, wb: old, file_fact }
+                Op::SetAsShotWb { id, wb: std::mem::replace(&mut p.as_shot_wb, wb) }
             }
-            Op::SetSourceWb { id, wb, relative, file_fact } => {
+            Op::SetSourceWb { id, wb, relative } => {
                 if wb.is_some_and(|(t, tint)| !(t.is_finite() && tint.is_finite())) {
                     return Err(CatalogError::Invalid("as-shot white balance is not a number".into()));
                 }
                 let p = self.photo_mut(id)?;
-                let (wb, relative) = p.following_baseline(file_fact, |p| {
-                    (std::mem::replace(&mut p.as_shot_wb, wb), std::mem::replace(&mut p.source_relative_wb, relative))
-                });
-                Op::SetSourceWb { id, wb, relative, file_fact }
+                Op::SetSourceWb { id, wb: std::mem::replace(&mut p.as_shot_wb, wb), relative: std::mem::replace(&mut p.source_relative_wb, relative) }
             }
             Op::SetFile { id, file_name, source } => {
                 if file_name.trim().is_empty() {

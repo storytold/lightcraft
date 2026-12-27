@@ -129,6 +129,8 @@ fn choosing_gives_the_photo_and_its_copies_the_profile_in_one_undo_step() {
         assert_eq!(p.embedded_lens.as_ref().map(|l| l.source), Some(LensSource::Chosen), "photo {id}");
         assert_eq!(p.meta.lens, "Testcam 18-55mm f/3.5-5.6");
         assert!(p.develop.optics.lens_profile);
+        // a change of the person's: History lists it, so a catalogue import keeps it as one (#3434)
+        assert!(p.edited_here(), "photo {id}: {:?}", p.history);
     }
     s.execute("edit.undo", &serde_json::json!({})).unwrap();
     let p = s.catalog.photo(PhotoId(1)).unwrap();

@@ -19,10 +19,7 @@
 //! that moment ([`Photo::local_baseline`]). It is untouched while its state still hashes to that
 //! fingerprint, i.e. *any* change since — develop settings or history, versions, rating, flag,
 //! label, any metadata (title, caption, keywords, location, copyright…), capture time, crop,
-//! rename or relink, culling scores, file content — keeps it. A raw's as-shot white balance read
-//! again from its file by a decode is the app's own bookkeeping: the baseline follows it (the op
-//! says so, from format 36; an older build's write replays as that build applied it).
-//! Records without a fingerprint
+//! rename or relink, culling scores, file content — keeps it. Records without a fingerprint
 //! (browsed before fingerprints existed) are judged by their data alone and kept unless every
 //! user-editable field is still empty / default: no rating, flag or label; develop settings equal
 //! to the import defaults (Remove Hot Pixels on or off, #4255) with no history, versions or edit
@@ -104,20 +101,6 @@ impl Photo {
     pub fn set_local_baseline(&mut self) {
         self.local_baseline = None;
         self.local_baseline = Some(self.fingerprint());
-    }
-
-    /// Change a fact of the photo's file the app reads itself (its as-shot white balance, read again by a decode or
-    /// a reload) with `change`: when `file_fact`, a record still at its browse baseline stays there, the baseline
-    /// following the fact, so it stays untouched; one the person changed stays changed. The op says so itself
-    /// ([`crate::Op::SetAsShotWb`]'s `file_fact`), so a journal replays to the same baseline, and an op an older build
-    /// wrote, without it, replays as that build applied it, as a snapshot it wrote holds it.
-    pub(crate) fn following_baseline<T>(&mut self, file_fact: bool, change: impl FnOnce(&mut Photo) -> T) -> T {
-        let at_baseline = file_fact && self.local_baseline.is_some_and(|b| b == self.fingerprint());
-        let old = change(self);
-        if at_baseline {
-            self.set_local_baseline();
-        }
-        old
     }
 
     /// A Local record nothing was changed on since it was browsed (see the module docs). Says

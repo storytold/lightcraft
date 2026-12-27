@@ -4,7 +4,7 @@
 //! to the file's own correction. The photo's Lens field takes the profile's name, so the Optics panel, the Lens column
 //! and the Lens filter say which lens it is. One undo step.
 
-use lightcraft_catalog::{Op, PhotoId, Source};
+use lightcraft_catalog::{HistoryStep, Op, PhotoId, Source};
 use lightcraft_develop::LensSource;
 use serde_json::{Value, json};
 
@@ -72,7 +72,15 @@ pub(crate) fn ops_for(
         if !f.develop.optics.lens_profile {
             let mut d = (*f.develop).clone();
             d.optics.lens_profile = true;
-            ops.push(Op::SetDevelop { id: f.id, settings: std::sync::Arc::new(d), label: "Lens Corrections".into(), edited: Some((s.clock)()) });
+            let settings = std::sync::Arc::new(d);
+            let label = "Lens Corrections";
+            ops.push(Op::SetDevelop { id: f.id, settings: settings.clone(), label: label.into(), edited: Some((s.clock)()) });
+            // a change of the person's, in History as every other one (a first edit also lists where it started)
+            if f.history.is_empty() {
+                let start = HistoryStep { label: lightcraft_catalog::IMPORT_STEP.into(), settings: f.develop.clone(), start: true };
+                ops.push(Op::PushHistory { id: f.id, step: start });
+            }
+            ops.push(Op::PushHistory { id: f.id, step: HistoryStep { label: label.into(), settings, start: false } });
         }
     }
     Ok(ops)

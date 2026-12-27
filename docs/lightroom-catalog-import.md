@@ -81,10 +81,13 @@ image is skipped with the same reasons; it does not resolve to the record whose 
 into that record's photo.
 Virtual copies count as added records too; reimport reports zero additions when all
 records already exist. Existing LightCraft
-edits are preserved by default; `updateExisting=true` explicitly replaces them. Settings a photo has
-only from its own file (its embedded XMP or XMP sidecar), read when this import added it or when it
-was browsed in Local and not changed since, are not such edits: the catalog's settings replace them,
-and `preservedExistingEdits` doesn't count them. Persistent import
+edits are preserved by default; `updateExisting=true` explicitly replaces them. An edit is a change
+made in LightCraft, which History lists: settings a photo has only from its own file (its embedded XMP
+or XMP sidecar, read by an import or while browsing in Local) or from an earlier catalog import are not
+such edits, whatever else (a rating, a label) changed since. The catalog's settings replace them, and
+`preservedExistingEdits` doesn't count them. A cached XMP packet that gives such a photo a develop
+setting goes on its import look, so a slider its file set and the packet leaves out doesn't stay; a
+packet with no usable setting leaves the file's look. Persistent import
 identity prevents reimport from duplicating virtual copies and collections. One undo step reverses
 catalog changes; any saved recovery archives remain available. When the catalog's data can't be
 applied (for example collections it can't match safely, from a catalog with no identity at a

@@ -447,8 +447,6 @@ pub fn commit_prepared(s: &mut crate::Session, mut prepared: PreparedLightroom) 
     // (set aside first: the undo mark below is taken with the oldest step out, as the import's commits will see it)
     let before = s.before_step();
     let undo0 = s.undo.len();
-    // (where the import's records start in the library's log, and whether anything is written to it meanwhile)
-    let (log0, saved0) = (s.pending_log.len(), saved_seq(s));
     prepared.normal.revalidate_add(s);
     let options = ImportOptions { mode: ImportMode::Add, on_deleted: crate::import::OnDeleted::Skip, ..ImportOptions::default() };
     let now = prepared.now.clone();
@@ -461,9 +459,6 @@ pub fn commit_prepared(s: &mut crate::Session, mut prepared: PreparedLightroom) 
         }
     };
     let file_step = s.committed_step(&before);
-    // (the upgrade a country code its photos get needs, a metadata preset's, saves the queue before the file step's
-    // commit, the edits queued before the import included: the import's records then start the queue)
-    let (log0, saved0) = if saved_seq(s) == saved0 { (log0, saved0) } else { (0, saved_seq(s)) };
     let applied = match lightroom_catalog::apply_prepared(
         s,
         prepared.data,
@@ -478,9 +473,6 @@ pub fn commit_prepared(s: &mut crate::Session, mut prepared: PreparedLightroom) 
     ) {
         Ok(applied) => {
             s.step_kept(before);
-            if saved_seq(s) == saved0 {
-                one_log_record(s, log0);
-            }
             applied
         }
         // The file step has made the catalog's originals records, and photos browsed in Local the library's. A catalog
@@ -507,25 +499,6 @@ pub fn commit_prepared(s: &mut crate::Session, mut prepared: PreparedLightroom) 
     let path = prepared.token.library_dir().map(|dir| dir.join("Interop/lightroom-index.json"));
     let bytes = if path.is_some() { Some(serde_json::to_vec(&applied.index).map_err(|e| error(e.to_string()))?) } else { None };
     Ok(LightroomCompletion { report, finalization: LightroomArchiveFinalization { path, bytes } })
-}
-
-/// The sequence number of the last change written to the open library's log.
-fn saved_seq(s: &crate::Session) -> Option<u64> {
-    s.library.as_ref().map(|lib| lib.journal().seq())
-}
-
-/// The records the import queued for the library's log from `log0` on (its file step's, then the catalogue's) become one
-/// record, as they are one undo step: a save cut short keeps both or neither. Not when the log was saved between them
-/// (the catalogue step's country codes, from its packets, needed the library's upgrade, which saved the file step's
-/// record first): a save cut short then keeps the file step's photos with their files' settings, and a retry keeps
-/// those over the catalogue's, as edits made in the library. The file step's alone would leave the
-/// photos it added with their files' settings, and a retry would take those for edits made in the library and keep
-/// them over the catalogue's (#3434).
-fn one_log_record(s: &mut crate::Session, log0: usize) {
-    if s.pending_log.len() > log0.saturating_add(1) {
-        let ops = s.pending_log.split_off(log0);
-        s.pending_log.push(lightcraft_catalog::Op::Batch { ops });
-    }
 }
 
 /// The catalog's originals by what the import does with them.

@@ -70,7 +70,7 @@
 //! filters before v21, film fields (film notes, film rules and film search tokens) before v25,
 //! DNG origins before v27, Fujifilm recipes before v28, JPEG-only filters before v29, enabled
 //! infrared settings before v30, sensor promotion history before v31, country codes before v32 and mask effects (Grain,
-//! section eyes, Point Color) before v33 and as-shot white balance read from a browsed file before v36.)
+//! section eyes, Point Color) before v33.)
 //!
 //! Every format, what it adds and which build wrote it first is one row of [`FORMATS`]: the
 //! newest row that is in this build ([`Format::here`]) is [`VERSION`], what this build writes.
@@ -239,12 +239,6 @@ pub const FORMATS: &[Format] = &[
     ),
     format(34, "a library states what its missing develop settings read as (#800)", FIELDS, "`catalog.snap` `defaults`"),
     format(35, "Lens Blur bokeh shapes", FIELDS, "`LensBlur.bokeh` (develop settings, left out while Circle)"),
-    format(
-        36,
-        "an as-shot white balance read from the file leaves a browsed photo untouched",
-        FIELDS,
-        "`Op::SetAsShotWb.file_fact`, `Op::SetSourceWb.file_fact`",
-    ),
 ];
 
 /// The catalog format this build writes (and the newest it reads): the newest of [`FORMATS`]
@@ -287,9 +281,6 @@ const SENSOR_PROMOTION_FORMAT_VERSION: u32 = 31;
 /// The format that records and replays a photo's country code (`Meta.country_code`), which only the library holds; an
 /// older reader silently drops it.
 const COUNTRY_CODE_FORMAT_VERSION: u32 = 32;
-/// The format that records an as-shot white balance the app read from the file as such (`file_fact`), moving a Local
-/// record's browse baseline with it; an older reader would apply it as a plain write and count the record changed.
-const FILE_FACT_WB_FORMAT_VERSION: u32 = 36;
 /// The format that preserves the masks' Grain, section eyes and Point Color.
 const MASK_EFFECTS_FORMAT_VERSION: u32 = 33;
 /// The first format whose snapshot states what a record's missing develop settings read as (`"defaults"`). Nothing
@@ -1600,47 +1591,11 @@ impl Journal {
         }
     }
 
-    /// Write as-shot white balance reads as plain writes while the format 36 upgrade is deferred, so a library that
-    /// couldn't be upgraded at open goes on saving every change. The live catalog keeps the moved browse baseline for
-    /// the next snapshot; until one is written, reopening replays the read as an older build wrote it (the browsed
-    /// record counts as changed, the safe side).
-    pub fn omit_deferred_file_facts(&mut self, ops: &mut [Op]) {
-        if self.behind.is_none_or(|version| version >= FILE_FACT_WB_FORMAT_VERSION) {
-            return;
-        }
-        let mut pending: Vec<_> = ops.iter_mut().collect();
-        while let Some(op) = pending.pop() {
-            let file_fact = match op {
-                Op::SetAsShotWb { file_fact, .. } | Op::SetSourceWb { file_fact, .. } => file_fact,
-                Op::Batch { ops } => {
-                    pending.extend(ops);
-                    continue;
-                }
-                _ => continue,
-            };
-            if !*file_fact {
-                continue;
-            }
-            // An upgrade snapshot in flight brings the log to this build's format: let it finish first, so a
-            // record written after it keeps the fact it can replay.
-            if self.snapshot_running() {
-                if let Err(e) = self.wait() {
-                    log::warn!("catalog: finishing the deferred upgrade before a white balance read: {e}");
-                }
-                if self.behind.is_none() {
-                    return;
-                }
-            }
-            *file_fact = false;
-        }
-    }
-
     /// Whether `ops` hold what a reader of the library's older format cannot replay, so a snapshot
     /// must upgrade it first: source facts before v18, measured lens shading before v20, smart album
     /// filters on missing metadata before v21, film notes and film rules before v25, DNG origins before v27,
     /// Fujifilm recipes before v28, enabled infrared settings before v30, sensor promotion history before v31,
-    /// country codes before v32, mask effects (Grain, section eyes, Point Color) before v33, and as-shot white balance
-    /// read from the file before v36 (which [`Self::omit_deferred_file_facts`] writes as plain writes instead). Check each change
+    /// country codes before v32, and mask effects (Grain, section eyes, Point Color) before v33. Check each change
     /// against its own minimum version. In this build's format, this always returns false. Other format changes can
     /// still be written when an upgrade is deferred.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
@@ -1653,7 +1608,6 @@ impl Journal {
         let infrared = behind < INFRARED_FORMAT_VERSION;
         let code = self.needs_snapshot_for_country_code();
         let sensor_promotion = behind < SENSOR_PROMOTION_FORMAT_VERSION;
-        let file_fact_wb = behind < FILE_FACT_WB_FORMAT_VERSION;
         let mask_effects = behind < MASK_EFFECTS_FORMAT_VERSION;
         let mut pending: Vec<_> = ops.iter().collect();
         while let Some(op) = pending.pop() {
@@ -1664,7 +1618,6 @@ impl Journal {
                 Op::SetCountryCode { .. } if code => return true,
                 Op::SetMeta { meta, .. } if code && !meta.country_code.is_empty() => return true,
                 Op::Relink { kind: Some(_), .. } | Op::SetSourceWb { .. } if facts => return true,
-                Op::SetAsShotWb { file_fact: true, .. } | Op::SetSourceWb { file_fact: true, .. } if file_fact_wb => return true,
                 Op::AddPhoto { photo } if (facts && photo.source_relative_wb.is_some()) || (film && has_film_notes(&photo.meta)) => return true,
                 Op::SetEmbeddedLens { lens: Some(lens), .. } if shading && has_attenuation(lens) => return true,
                 Op::AddPhoto { photo } if shading && photo.embedded_lens.as_deref().is_some_and(has_attenuation) => return true,
@@ -1691,7 +1644,7 @@ impl Journal {
         }
         if self.needs_snapshot_for(ops) {
             return Err(CatalogError::Io(format!(
-                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins, Fujifilm recipes, infrared settings, sensor promotion history, country codes, mask effects or white balance read from a file"
+                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins, Fujifilm recipes, infrared settings, sensor promotion history, country codes or mask effects"
             )));
         }
         let t0 = web_time::Instant::now();

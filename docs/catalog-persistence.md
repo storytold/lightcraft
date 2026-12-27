@@ -119,9 +119,7 @@ copies of the files beside the library, byte for byte:
   go on being appended to the library as it is, so that they can be saved at all where there is no room for a copy of
   its files. Changes carrying enabled infrared settings require a format 30 snapshot first. Changes carrying a
   country code require a format 32 snapshot first; when that snapshot can't be written, setting a code (typed, pasted
-  or from a metadata preset, at import too) is refused, so that later changes still save. An as-shot white balance read
-  from a raw's file, which leaves a photo browsed in Local unchanged, is recorded as such once the library is at format
-  36; until then, the read is saved as a plain write, so reopening counts the photo as changed. Changes carrying a mask's
+  or from a metadata preset, at import too) is refused, so that later changes still save. Changes carrying a mask's
   Grain, section eyes or Point Color require a format 33 snapshot first. Changes carrying a Lens Blur bokeh shape other
   than Circle don't wait for a format 35 snapshot: they are logged under a tag that older versions refuse. If an older
   snapshot or a replayed log record already contains enabled infrared settings or any of those mask effects, or the
