@@ -6,7 +6,10 @@
 #   .venv-fit-look/bin/python tools/fit_look.py probe/ list.txt assets/camera-looks/X-T5.json out.json
 #
 # PROBE_DIR holds <stem>.tif per raw from the probe_look example: the CIELAB colour each pixel hands the look, as the
-# app renders the photo (the look's input is the same for every look of a model, so one probe serves them all).
+# app renders the photo (the look's input is the same for every look of a model, so one probe serves them all). The
+# pixels are L*/100 and (a*, b* - min) / (max - min) of the grid, each raised to 563/256; `pairs` reverses both.
+# <stem>.json beside it records the calibration probe_look was built with, which must be that of LOOKS: after baking a
+# new starting grid, put it in assets/camera-looks/ and run probe_look again.
 # LIST names, per look, the raws to fit and the folder of the camera's conversions in that look: a line
 # "#look ID" starts a block, then "STEM<TAB>JPEG_DIR" lines (JPEG_DIR/<stem>.jpg). LOOKS is the look file to start
 # from, in the version 2 packed format: its forward matrix and grid are kept, and its nodes are the prior where
@@ -22,6 +25,7 @@
 # usage: fit_look.py PROBE_DIR LIST LOOKS.json OUT.json [--smooth S (0.3)] [--prior P (0.001)] [--edge E (300)] [--val LIST]
 import base64
 import json
+import math
 import os
 import sys
 import zlib
@@ -48,6 +52,34 @@ def lab_of_xyz(xyz):
     t = xyz / w
     f = np.where(t > (6 / 29) ** 3, np.cbrt(np.maximum(t, 0)), t / (3 * (6 / 29) ** 2) + 4 / 29)
     return np.stack([116 * f[..., 1] - 16, 500 * (f[..., 0] - f[..., 1]), 200 * (f[..., 1] - f[..., 2])], -1)
+
+
+def check_probe(probe_dir, stem, looks):
+    """Exit unless STEM has a complete probe made with the camera calibration of the look file `looks`."""
+    record = os.path.join(probe_dir, stem + ".json")
+    try:
+        with open(record, encoding="utf-8") as f:
+            made = json.load(f)
+        probed, wanted = made["input"], looks["input"]
+
+        def numbers(x):
+            return [n for v in x for n in numbers(v)] if isinstance(x, list) else [float(x)]
+
+        def same(a, b):
+            if a is None or b is None:
+                return a is b
+            a, b = numbers(a), numbers(b)
+            return len(a) == len(b) and all(math.isclose(x, y, rel_tol=1e-9, abs_tol=1e-9) for x, y in zip(a, b))
+
+        matches = (made["model"] == looks["model"]
+                   and all(same(probed[k], wanted[k]) for k in ("forward_matrix", "white", "lightness", "ab"))
+                   and same(made["raw_exposure_bias"], looks.get("raw_exposure_bias")))
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        sys.exit(f"{record}: no usable probe record ({e!r}): run probe_look on this raw")
+    if not matches:
+        sys.exit(f"{record}: probed with another camera calibration than the look file's: build probe_look with that file and probe again")
+    if not os.path.isfile(os.path.join(probe_dir, stem + ".tif")):
+        sys.exit(f"{probe_dir}: no {stem}.tif: run probe_look on this raw")
 
 
 def pairs(probe_dir, stem, jpg_dir, edge, lax, abx):
@@ -198,6 +230,9 @@ def main():
     if not blocks:
         sys.exit(f"{listing}:1: training listing contains no #look blocks")
     val = read_listing(opt["--val"], look_ids) if opt["--val"] else {}
+    # every probe is checked before any look is fitted
+    for stem in sorted({stem for rows in (*blocks.values(), *val.values()) for stem, _ in rows}):
+        check_probe(probe_dir, stem, f)
     D = second_diff(lax, abx)
     n = lax[2] * abx[2] * abx[2]
     unfitted = []

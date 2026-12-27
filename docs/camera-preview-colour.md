@@ -398,11 +398,11 @@ Against the limits (PROVIA and PRO Neg. Std 0.61, ASTIA 0.64, PRO Neg. Hi and Cl
 **Limits.** The X-T4 only: other bodies sharing its sensor may render alike but are not measured. The monochrome film
 simulations, Grain, Color Chrome Effect, Color Chrome FX Blue and the camera's highlight, shadow, colour and sharpness
 settings are not part of the looks (each is the camera's default). A smart preview holds the plain decode, and since
-encoding version 5 also the matrix and table it was made with, so while the original is offline a look is shown and
-exported from it approximately. A smart preview from an older version has neither: the photo is shown with its starting
-look, the Edit and Profiles panels say so (`profiles.menu` as `notice`), and an export fails until the original is back or
-another profile is chosen. Only the previews of raws from a camera with measured looks are rebuilt for version 5; the
-previews of every other photo stay as they are. Convert to DNG skips a photo with a look, which would lose it. A colour or luminance range mask
+encoding version 5 (the X-T4) or 6 (the X-T5) also the matrix and table it was made with, so while the original is
+offline a look is shown and exported from it approximately. A smart preview from before that has neither: the photo is
+shown with its starting look, the Edit and Profiles panels say so (`profiles.menu` as `notice`), and an export fails
+until the original is back or another profile is chosen. Only the previews of raws from a camera with measured looks are
+rebuilt for version 6; the previews of every other photo stay as they are. Convert to DNG skips a photo with a look, which would lose it. A colour or luminance range mask
 selects on the look's decode, whose saturated colours differ a little from the plain one's. A photo with an AI-denoised picture is decoded plainly,
 and so is every photo in the web build, which has no separate decode for looks: their looks undo the table
 approximately. So does a look previewed on a photo without one, in the loupe while it is hovered and in the profile
@@ -422,12 +422,13 @@ and ISO (125 to 12,800). The fit used 62 raws and held out 18 from 12 other shoo
   the grid (`crates/engine/examples/bake_look.rs`). This form was the limit found for the X-T4 above: 2.86 CIE76 dE
   mean on the held-out photos.
 - **Node fit.** The `probe_look` example swaps a look for one whose nodes hold their own CIELAB coordinates; trilinear
-  interpolation reproduces that exactly, so a 32-bit linear export through it is, per pixel, the colour the app hands
-  the look, after decoding, lens corrections, capture sharpening and the exposure bias. In the TIFF each coordinate is
-  scaled to 0–1 over its grid range and raised to 563/256 (the linear form of an Adobe RGB value), which
-  `tools/fit_look.py` undoes. It pairs those with the camera's conversions shrunk to 300 px (edges and borders left out, where the two lens corrections
-  and resamplings differ) and fits every node by least squares with a second-difference smoothness penalty, the
-  starting grid as a weak prior where the photos have no colour. The smoothness weight was chosen on 12 of the 62 (PROVIA).
+  interpolation reproduces that exactly, so a 32-bit linear export through it holds, per pixel, the colour the app
+  hands the look, after decoding, lens corrections, capture sharpening and the exposure bias: not as CIELAB numbers, but
+  as L/100 and a and b scaled from the grid's range to 0..1, each raised to 563/256 (the looks' Adobe RGB gamma).
+  `tools/fit_look.py` reverses both steps, pairs those with the camera's conversions shrunk to 300 px (edges and
+  borders left out, where the two lens corrections and resamplings differ) and fits every node by least squares with a
+  second-difference smoothness penalty, the starting grid as a weak prior where the photos have no colour. The
+  smoothness weight was chosen on 12 of the 62 (PROVIA).
 
 On the 18 held-out raws, exported by `lightcraft-cli` at a 1,200-pixel long edge and compared with the camera's sRGB
 conversion at 200 px (the median over photos of each photo's mean ΔE2000; a coarser measure than the X-T4's flat
