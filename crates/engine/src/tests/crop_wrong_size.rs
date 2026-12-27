@@ -80,11 +80,12 @@ fn cropping_a_photo_whose_file_has_another_shape_warns_until_it_is_reloaded() {
 fn a_small_thumbnail_does_not_hide_a_slightly_wrong_size() {
     let dir = TestDir::new("crop-slightly-wrong-size");
     let file = dir.join("DSC_0024.png");
-    std::fs::write(&file, png(1200, 800)).unwrap();
+    std::fs::write(&file, png(2400, 1600)).unwrap();
     let mut s = Session::new().with_fs();
     let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
     let id = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
-    std::fs::write(&file, png(1200, 758)).unwrap();
+    // (off by just more than is let pass at this size, and by less than that at half of it)
+    std::fs::write(&file, png(2400, 1521)).unwrap();
     for thumbnail_first in [false, true] {
         s.media.forget(id);
         s.media.rendered.clear();
