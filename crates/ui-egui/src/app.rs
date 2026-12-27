@@ -326,6 +326,7 @@ impl LightcraftApp {
             export: None,
             export_queue: Default::default(),
             tasks: Default::default(),
+            thumbs_status_waiting: Vec::new(),
             recipes: Default::default(),
             lens_lookup: None,
             last_export_result: None,

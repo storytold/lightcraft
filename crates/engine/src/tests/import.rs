@@ -10039,6 +10039,100 @@ fn thumbnail_folders_the_command_refuses_are_not_used_when_a_library_opens() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A chosen thumbnail cache folder is asked about each time it appears, not only when the library
+/// opens (issue #903): one missing at open that comes back inside another library, and one there
+/// at open whose path later leads to another library's folder (another drive mounted there, with
+/// no look while it was away), are not used: nothing is written there, the library says why as
+/// when it opens, and the status says why. Back as a folder of its own, it is used again.
+#[test]
+fn a_chosen_thumbnail_folder_is_asked_about_each_time_it_appears() {
+    const C: &str = "library.thumbnailCacheLocation";
+    let root = temp_dir("thumbappear");
+    let (lib, drive) = (root.join("lib"), root.join("drive"));
+    std::fs::create_dir_all(&drive).unwrap();
+    let img = lightcraft_raster::Rgba8 { width: 4, height: 4, data: vec![[7, 8, 9, 255]; 16] };
+    let key = |n: &str| lightcraft_preview::hash_bytes(n.as_bytes());
+    let count = |d: &std::path::Path| lightcraft_preview::disk::stats(d, lightcraft_preview::disk::Place::Chosen).0;
+    // another library comes to be at `at` (a drive mounted there that holds one), with its `thumbs`
+    let other_library = |at: &std::path::Path| {
+        let mut o = Session::new().with_fs();
+        o.open_library(at, false).unwrap();
+        drop(o);
+        std::fs::create_dir_all(at.join("thumbs")).unwrap();
+    };
+    let (s, _) = thumbs_session(&lib);
+    drop(s);
+
+    // missing when the library opens, back inside another library
+    let chosen = drive.join("other").join("thumbs");
+    thumbs_prefs(&lib, &chosen);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let said = s.take_library_warnings().join(" ");
+    assert!(said.contains("not available") && !said.contains("can't be used"), "{said}");
+    assert!(!s.media.rendered.disk().unwrap().put(key("away"), &img), "nothing is written while it is away");
+    other_library(&drive.join("other"));
+    assert!(!s.media.rendered.disk().unwrap().put(key("inside"), &img), "written into another library's folder");
+    assert_eq!(count(&chosen), 0);
+    let said = s.take_library_warnings().join(" ");
+    assert!(said.contains("can't be used") && said.contains("library"), "said as when it opens: {said}");
+    assert!(s.take_library_warnings().is_empty(), "said once");
+    let loc = s.execute(C, &json!({})).unwrap();
+    assert_eq!(loc["available"], false, "{loc}");
+    assert!(loc["reason"].as_str().is_some_and(|r| r.contains("library")), "the status says why: {loc}");
+    // its thumbnails are neither read nor moved nor deleted
+    let err = s.execute(C, &json!({"reset": true, "existing": "move", "wait": true})).unwrap_err().to_string();
+    assert!(err.contains("can't be moved or deleted"), "{err}");
+
+    // gone again, back as a folder of its own: used again
+    std::fs::rename(drive.join("other"), root.join("other-elsewhere")).unwrap();
+    assert!(!s.media.rendered.disk().unwrap().put(key("gone"), &img));
+    std::fs::create_dir_all(&chosen).unwrap();
+    assert!(s.media.rendered.disk().unwrap().put(key("own"), &img), "back as a folder of its own, it is used");
+    assert!(s.media.rendered.disk().unwrap().get(key("own")).is_some());
+    assert_eq!(count(&chosen), 1);
+    let loc = s.execute(C, &json!({})).unwrap();
+    assert_eq!((loc["available"].clone(), loc["reason"].clone()), (json!(true), Value::Null), "{loc}");
+    drop(s);
+
+    // there when the library opens, then its path leads to another library's folder (nothing looked
+    // while it was away)
+    let chosen = drive.join("x").join("thumbs");
+    std::fs::create_dir_all(&chosen).unwrap();
+    thumbs_prefs(&lib, &chosen);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert!(s.take_library_warnings().is_empty());
+    assert!(s.media.rendered.disk().unwrap().put(key("x"), &img));
+    std::fs::rename(drive.join("x"), root.join("x-before")).unwrap();
+    other_library(&drive.join("x"));
+    assert!(!s.media.rendered.disk().unwrap().put(key("x-other"), &img), "written into another library's folder");
+    assert_eq!(count(&chosen), 0);
+    let said = s.take_library_warnings().join(" ");
+    assert!(said.contains("can't be used"), "{said}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The library's own `thumbs` folder written into prefs.json as an absolute path is its default
+/// when the library opens, as it is for the command that chooses it: used, and not reported.
+#[test]
+fn the_library_s_own_thumbs_named_in_its_prefs_is_its_default() {
+    let lib = temp_dir("thumbownabs");
+    let (s, key) = thumbs_session(&lib);
+    drop(s);
+    thumbs_prefs(&lib, &lib.join("thumbs"));
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let said = s.take_library_warnings().join(" ");
+    assert!(!said.contains("thumbnail"), "{said}");
+    let loc = s.execute("library.thumbnailCacheLocation", &json!({})).unwrap();
+    assert_eq!((loc["custom"].clone(), loc["available"].clone()), (json!(false), json!(true)), "{loc}");
+    assert!(s.media.rendered.disk().unwrap().get(key).is_some(), "its thumbnails are used");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// Discard Preview Cache is refused, with what to do, while thumbnails are being moved into the
 /// thumbnail cache folder: the move would bring them back after it reported success. It works once
 /// the move has ended (issue #903).
@@ -10111,7 +10205,7 @@ fn a_retried_thumbnail_folder_is_not_removed_by_the_cleanup_of_the_failed_change
     std::fs::create_dir(&blocked).unwrap();
     let (go, wait) = std::sync::mpsc::channel();
     let (ended, done) = std::sync::mpsc::channel();
-    s.thumbs_unmake_hold = Some((wait, ended));
+    s.thumbs_unmake_hold = Some(crate::cmd::previews::UnmakeHold { go: Some(wait), done: Some(ended), ..Default::default() });
     assert!(s.execute(C, &ask).is_err());
     assert!(to.is_dir(), "the removal waits");
     std::fs::remove_dir(&blocked).unwrap();
@@ -10125,6 +10219,48 @@ fn a_retried_thumbnail_folder_is_not_removed_by_the_cleanup_of_the_failed_change
     drop(s);
     let _ = std::fs::remove_dir_all(&lib);
     let _ = std::fs::remove_dir_all(&away);
+}
+
+/// A removal of a folder made for a refused thumbnail folder change that hangs on the folder (a
+/// sleeping share) holds nobody else: another refused change adds its folder at once (from the
+/// window's thread) and a change that takes another folder is not held; one that takes the folder
+/// being removed waits for the removal to end, and then finds it gone (issue #903).
+#[test]
+fn a_hanging_removal_of_a_made_thumbnail_folder_holds_no_other_change() {
+    use crate::cmd::previews::{UnmakeHold, claim_unmaking, unmake_thumbs_folder};
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+    let base = temp_dir("thumbunmake-hang");
+    let (a, b, c) = (base.join("a"), base.join("b"), base.join("c"));
+    for d in [&a, &b, &c] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let ((inside, entered), (release, held)) = (channel(), channel());
+    let (ended, done) = channel();
+    unmake_thumbs_folder(a.clone(), Some(UnmakeHold { working: Some((inside, held)), done: Some(ended), ..Default::default() }));
+    entered.recv_timeout(Duration::from_secs(20)).unwrap();
+    // the claim of the folder being removed waits for the removal
+    let (claimed_tx, claimed) = channel();
+    let a2 = a.clone();
+    std::thread::spawn(move || claimed_tx.send(claim_unmaking(&a2)));
+    // another change's folder is added, and another is claimed, while the removal hangs
+    let (others_tx, others) = channel();
+    let (b2, c2) = (b.clone(), c.clone());
+    std::thread::spawn(move || {
+        let (b_done_tx, b_done) = channel();
+        unmake_thumbs_folder(b2, Some(UnmakeHold { done: Some(b_done_tx), ..Default::default() }));
+        let claimed_c = claim_unmaking(&c2);
+        others_tx.send((b_done.recv_timeout(Duration::from_secs(20)).is_ok(), claimed_c))
+    });
+    let meanwhile = others.recv_timeout(Duration::from_secs(20));
+    let claim_meanwhile = claimed.try_recv();
+    release.send(()).unwrap();
+    assert_eq!(meanwhile, Ok((true, false)), "another change waited for the removal that hangs");
+    assert!(claim_meanwhile.is_err(), "the folder being removed was claimed before its removal ended");
+    assert_eq!(claimed.recv_timeout(Duration::from_secs(20)), Ok(false), "a folder removed meanwhile is no longer pending");
+    done.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert!(!a.exists() && !b.exists() && c.is_dir(), "each removal took its own folder only");
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// A move that kept thumbnails in a shard shared with the new folder (a link the new cache does not

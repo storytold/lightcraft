@@ -119,16 +119,25 @@ pub(crate) fn ask(app: &mut LightcraftApp, p: &Value, reply: Sender<Value>) -> O
 }
 
 /// Answer a request that only asks where the thumbnail cache folder is: the status as it is now
-/// (no file system work), and what a worker finds of the folder, when it has looked.
+/// (no file system work), and what a worker finds of the folder, when it has looked. A look already
+/// running for the same status (the same library and folder) answers this request too: a caller
+/// that asks again and again while the folder does not answer (a sleeping share) starts one.
 fn status(app: &mut LightcraftApp, reply: Sender<Value>) -> Outcome {
     use lightcraft_engine::cmd::previews::{thumbs_status_job, with_thumbs_probe};
     let (mut status, probe) = thumbs_status_job(&app.session);
+    let key = format!("{}|{}|{}", app.session.library_generation(), status["custom"], status["path"]);
+    let running = app.thumbs_status_waiting.iter().any(|(k, _)| *k == key);
+    app.thumbs_status_waiting.push((key.clone(), reply));
+    if running {
+        return Outcome::Later;
+    }
+    let ended = key.clone();
     let started = crate::tasks::spawn(
         app,
         STATUS,
         None,
         move || lightcraft_engine::guard::catch(STATUS, probe),
-        move |_, _, found| {
+        move |app, _, found| {
             let answer = match found {
                 Ok(found) => {
                     with_thumbs_probe(&mut status, &found);
@@ -137,11 +146,22 @@ fn status(app: &mut LightcraftApp, reply: Sender<Value>) -> Outcome {
                 Err(e) => control::failure(e),
             };
             // (a caller that gave up has no one to send to)
-            let _ = reply.send(answer);
+            for (_, reply) in app.thumbs_status_waiting.extract_if(.., |(k, _)| *k == ended) {
+                let _ = reply.send(answer.clone());
+            }
         },
     );
     match started {
         Ok(()) => Outcome::Later,
-        Err(e) => Outcome::Done(control::failure(e)),
+        Err(e) => {
+            let answer = control::failure(e);
+            // (this caller is answered by the return; any other waiting for it, here)
+            let mut waiting: Vec<_> = app.thumbs_status_waiting.extract_if(.., |(k, _)| *k == key).map(|(_, r)| r).collect();
+            waiting.pop();
+            for reply in waiting {
+                let _ = reply.send(answer.clone());
+            }
+            Outcome::Done(answer)
+        }
     }
 }

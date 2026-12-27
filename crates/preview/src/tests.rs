@@ -1720,6 +1720,115 @@ fn a_shard_of_the_same_identity_is_kept_and_an_unknown_one_fails() {
 /// listed, and a file that can't be removed are each counted in what the clear says, and the bytes
 /// on disk are then not known (counted again by the next look), never 0. Each, once it can, is
 /// cleared.
+/// A count that could not list a shard (a folder of another user on a shared drive, a damaged
+/// entry) is kept as what the cache knows of: later writes go by it without listing the folder
+/// again, as when everything was listed, and a look at the size does not list it either; but the
+/// bytes on disk are not known (`known_size`), only that the cache holds at least that much.
+#[test]
+fn a_count_that_missed_a_shard_is_not_made_again_by_every_write() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let root = temp_dir("partial-count");
+    let dir = root.join("chosen");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_, kb) = two_shards();
+    let shard = kb.to_string()[..2].to_string();
+    let unlistable = |p: std::path::PathBuf| super::disk::UNLISTABLE.with(|u| *u.borrow_mut() = vec![p]);
+    assert!(DiskCache::chosen(&dir, 1 << 30).put(kb, &gradient(8, 8, 2)));
+    unlistable(dir.join(&shard));
+    check(DiskCache::chosen(&dir, 1 << 30));
+    // the library's own folder too
+    let own = root.join("library-thumbs");
+    assert!(DiskCache::new(&own, 1 << 30).put(kb, &gradient(8, 8, 2)));
+    unlistable(own.join(&shard));
+    check(DiskCache::new(&own, 1 << 30));
+    fn check(d: DiskCache) {
+        let scans = Arc::new(AtomicUsize::new(0));
+        let counted = scans.clone();
+        d.set_hold(Arc::new(move |at| {
+            if at == "scan" {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+        for i in 0..12u8 {
+            assert!(d.put(hash_bytes(&[i, 9]), &gradient(8, 8, i)));
+        }
+        assert_eq!(scans.load(Ordering::SeqCst), 1, "only the first write listed the folder");
+        assert_eq!(d.known_size(), None, "the bytes on disk are not known");
+        let floor = d.partly_counted().expect("what it found is kept");
+        for _ in 0..3 {
+            assert_eq!(d.size(), floor, "a look at the size gives what it knows of");
+        }
+        assert_eq!(scans.load(Ordering::SeqCst), 1, "a look at the size does not list the folder again");
+        let (_, ka) = two_shards();
+        assert!(d.put(ka, &gradient(8, 8, 3)));
+        assert!(d.partly_counted().is_some_and(|b| b > floor), "writes add to it");
+        assert_eq!(scans.load(Ordering::SeqCst), 1);
+        // listed in full again (the folder is counted afresh): known again
+        super::disk::UNLISTABLE.with(|u| u.borrow_mut().clear());
+        d.forget_size();
+        assert!(d.size() > floor);
+        assert_eq!(scans.load(Ordering::SeqCst), 2);
+        assert!(d.known_size().is_some() && d.partly_counted().is_none());
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A chosen folder is asked about (the rule the library gives) when the cache first sees it, and
+/// again each time it appears: after it was away, or when its path leads to another folder with no
+/// look while it was away. A refused one is neither written, read, pruned nor cleared, its refusal
+/// is told once, and a folder that appears as one the rule allows is used again (issue #903).
+#[test]
+fn a_chosen_folder_is_asked_about_each_time_it_appears() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let root = temp_dir("chosen-appears");
+    let dir = root.join("drive").join("thumbs");
+    let d = DiskCache::chosen(&dir, 1 << 30);
+    let (asked, refuse) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(true)));
+    let (a, r) = (asked.clone(), refuse.clone());
+    d.set_admit(Arc::new(move |_| {
+        a.fetch_add(1, Ordering::SeqCst);
+        r.load(Ordering::SeqCst).then(|| "it is in a library".to_string())
+    }));
+    let key = |i: u8| hash_bytes(&[i, 7]);
+    assert!(!d.put(key(0), &gradient(8, 8, 0)));
+    assert_eq!((asked.load(Ordering::SeqCst), d.look()), (0, disk::Look::Away), "nothing is asked of a folder that is not there");
+    // appears, refused
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 1..4 {
+        assert!(!d.put(key(i), &gradient(8, 8, i)), "written into a refused folder");
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "asked once for one appearance");
+    assert_eq!(d.take_refusal().as_deref(), Some("it is in a library"));
+    assert_eq!(d.take_refusal(), None, "told once");
+    assert!(d.refused().is_some());
+    // what is there is neither read, pruned nor cleared
+    let theirs = DiskCache::chosen(&dir, 1 << 30);
+    assert!(theirs.put(key(9), &gradient(8, 8, 9)));
+    assert!(d.get(key(9)).is_none() && d.dims(key(9)).is_none(), "read from a refused folder");
+    d.set_budget(0);
+    d.prune();
+    let c = d.clear();
+    assert!(!c.complete() && c.removed == 0 && c.stopped.as_deref().is_some_and(|s| s.contains("library")), "{c:?}");
+    assert!(thumb_in(&dir, key(9)).is_file(), "its files are as they were");
+    d.set_budget(1 << 30);
+    // away, then back as a folder the rule allows: used again
+    std::fs::rename(root.join("drive"), root.join("drive-before")).unwrap();
+    assert!(!d.put(key(4), &gradient(8, 8, 4)));
+    refuse.store(false, Ordering::SeqCst);
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(d.put(key(5), &gradient(8, 8, 5)), "back as a folder of its own, it is used");
+    assert!(d.get(key(5)).is_some() && d.refused().is_none());
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    // its path leads to another folder, with no look while it was away: asked again
+    refuse.store(true, Ordering::SeqCst);
+    std::fs::rename(root.join("drive"), root.join("drive-second")).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(!d.put(key(6), &gradient(8, 8, 6)), "written into another folder at its path");
+    assert_eq!(asked.load(Ordering::SeqCst), 3);
+    assert!(d.take_refusal().is_some());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn a_clear_that_could_not_list_or_remove_everything_says_so() {
     let root = temp_dir("clear-partial");

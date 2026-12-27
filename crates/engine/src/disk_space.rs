@@ -157,7 +157,7 @@ impl crate::Session {
         // a chosen folder that is not there now (its drive unplugged) is not measured: its parent
         // is on another drive (issue #903)
         // (nor one that is not used, the rule refuses it)
-        let (chosen, refused) = (self.thumbs_dir.is_some(), self.thumbs_refused.is_some());
+        let (chosen, refused) = (self.thumbs_dir.is_some(), self.thumbs_refusal().is_some());
         let read_now = move || {
             if chosen && (refused || !crate::cmd::previews::thumbs_there(&dir)) {
                 log::info!("disk space: the thumbnail cache folder {} is not available: not measured", dir.display());

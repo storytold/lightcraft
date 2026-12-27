@@ -100,6 +100,11 @@ pub struct DiskCache {
     /// `total` as last stored ([`UNKNOWN`] when not known), read without the lock by
     /// [`DiskCache::known_size`]: a frame never waits on a write or a count stuck on a share.
     shown: AtomicU64,
+    /// `total` came from a listing that missed a folder or entry ([`Listing::complete`]): it is
+    /// what the cache knows of (writes and prunes go by it, as by any total, without listing the
+    /// folder again), but not the bytes on disk, so [`DiskCache::known_size`] says `None`. Stored
+    /// with `total`, under its lock.
+    partial: AtomicBool,
     /// Bumped whenever `total` is stored or files are taken away, so a count made without the
     /// lock ([`DiskCache::size`]) is kept only when nothing changed while it was made.
     changes: AtomicU64,
@@ -111,9 +116,43 @@ pub struct DiskCache {
     read: Mutex<std::collections::HashSet<u128>>,
     /// Asked before anything in the folder is written, renamed or removed (issue #3240).
     gate: OnceLock<WriteGate>,
+    /// A [`Self::chosen`] folder's rule ([`DiskCache::set_admit`]), asked once each time the folder
+    /// appears ([`DiskCache::look`]).
+    admit: OnceLock<Admit>,
+    /// What [`DiskCache::look`] found of a chosen folder since it last appeared.
+    seen: Mutex<Seen>,
+    /// `seen` refused the folder: reads miss too (looked at without the lock and without the
+    /// file system).
+    shut: AtomicBool,
     /// Tests: called where a slow share holds the cache ([`DiskCache::set_hold`]).
     #[cfg(any(test, feature = "test-support"))]
     hold: OnceLock<Hold>,
+}
+
+/// The rule a [`DiskCache::chosen`] folder must meet to be used ([`DiskCache::set_admit`]): why
+/// the folder (the path given) is refused, or `None`.
+pub type Admit = Arc<dyn Fn(&Path) -> Option<String> + Send + Sync>;
+
+/// What [`DiskCache::look`] found of the cache's folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Look {
+    /// It is there and may be used (always, for the library's own folder).
+    Usable,
+    /// A chosen folder that is not there now (its drive unplugged, a share not mounted).
+    Away,
+    /// A chosen folder that is there but the rule refuses ([`Admit`]): why.
+    Refused(String),
+}
+
+/// What [`DiskCache::look`] found of a chosen folder since it last appeared.
+#[derive(Default)]
+struct Seen {
+    /// The folder it was found to be (`None`: not seen since it was last away).
+    id: Option<FolderId>,
+    /// Why the rule refused that folder.
+    refused: Option<String>,
+    /// A refusal not yet taken ([`DiskCache::take_refusal`]).
+    news: Option<String>,
 }
 
 /// What [`DiskCache::set_hold`] calls.
@@ -201,6 +240,7 @@ impl DiskCache {
             budget: AtomicU64::new(budget),
             total: Mutex::new(None),
             shown: AtomicU64::new(UNKNOWN),
+            partial: AtomicBool::new(false),
             changes: AtomicU64::new(0),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -208,6 +248,9 @@ impl DiskCache {
             pruned: AtomicBool::new(false),
             read: Mutex::new(Default::default()),
             gate: OnceLock::new(),
+            admit: OnceLock::new(),
+            seen: Mutex::new(Seen::default()),
+            shut: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
             hold: OnceLock::new(),
         }
@@ -250,7 +293,8 @@ impl DiskCache {
 
     /// Tests: `hold` is called where a slow share would hold the cache, to hold it there: with
     /// `"scan"` when the folder was listed (inside a write when it counts the folder first, with
-    /// the lock a write takes held), and with `"write"` inside a write, before its file is made.
+    /// the lock a write takes held), with `"write"` inside a write, before its file is made, and
+    /// with `"look"` when a chosen folder is looked at ([`DiskCache::look`]).
     /// Set once. Only in tests and with the `test-support` feature (a shipped build has no hook).
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_hold(&self, hold: Hold) {
@@ -278,6 +322,62 @@ impl DiskCache {
         let _ = self.gate.set(gate);
     }
 
+    /// Ask `admit` when this [`Self::chosen`] cache's folder is first seen, and again each time it
+    /// appears after being away or as another folder (another drive mounted at its path): a folder
+    /// it refuses is not used (nothing is read, written, pruned or removed there, as when it is
+    /// away) until it appears again as one it allows. The library gives one that refuses a folder
+    /// in a library's folder (issue #903): a chosen folder that was missing when the library opened
+    /// may come back inside another library. Set once, where the cache is made.
+    pub fn set_admit(&self, admit: Admit) {
+        let _ = self.admit.set(admit);
+    }
+
+    /// Whether the folder may be used now: for the library's own folder always (nothing is looked
+    /// at); a [`Self::chosen`] one is looked at (one `stat`, as a write does anyway), and the rule
+    /// ([`Self::set_admit`]) is asked once each time it appears: when first seen, after it was away
+    /// and when its path leads to another folder than before. Its answer stands until then.
+    pub fn look(&self) -> Look {
+        if self.make_dir {
+            return Look::Usable;
+        }
+        self.held("look");
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(id) = dir_id(&self.dir) else {
+            // (away: the next appearance is asked about again)
+            (seen.id, seen.refused) = (None, None);
+            self.shut.store(false, Ordering::Release);
+            return Look::Away;
+        };
+        if seen.id.as_ref() != Some(&id) {
+            // (asked with the lock held: once per appearance, whichever thread sees it first)
+            let why = self.admit.get().and_then(|admit| admit(&self.dir));
+            if why.is_some() {
+                seen.news.clone_from(&why);
+            }
+            (seen.id, seen.refused) = (Some(id), why);
+            self.shut.store(seen.refused.is_some(), Ordering::Release);
+        }
+        match &seen.refused {
+            Some(why) => Look::Refused(why.clone()),
+            None => Look::Usable,
+        }
+    }
+
+    /// Why the rule refused the folder at a [`Self::look`] since this was last asked (each refusal
+    /// is given once), or `None`: for the library to say so, as it does when it opens.
+    pub fn take_refusal(&self) -> Option<String> {
+        self.seen.lock().unwrap_or_else(|e| e.into_inner()).news.take()
+    }
+
+    /// Why the folder is not used, when the rule refused it at the last [`Self::look`] (nothing is
+    /// looked at here).
+    pub fn refused(&self) -> Option<String> {
+        if !self.shut.load(Ordering::Acquire) {
+            return None;
+        }
+        self.seen.lock().unwrap_or_else(|e| e.into_inner()).refused.clone()
+    }
+
     /// Whether the folder may be changed now: there is no gate, or it says so.
     fn writable(&self) -> bool {
         self.gate.get().is_none_or(|g| g())
@@ -302,6 +402,10 @@ impl DiskCache {
     /// The file's bytes: under its name, or under the name it had before ([`OLD_EXT`]), which
     /// it then no longer has.
     fn read(&self, key: Hash128) -> Option<(PathBuf, Entry)> {
+        // (a chosen folder the rule refused is not read either)
+        if self.shut.load(Ordering::Acquire) {
+            return None;
+        }
         let p = self.path(key);
         // a shard that is a symlink (or junction) leads outside the cache: nothing is read
         // through it, under either name
@@ -370,6 +474,9 @@ impl DiskCache {
     /// big enough without loading it.
     pub fn dims(&self, key: Hash128) -> Option<(usize, usize)> {
         use std::io::Read;
+        if self.shut.load(Ordering::Acquire) {
+            return None;
+        }
         let p = self.path(key);
         if !p.parent().is_some_and(is_real_dir) {
             return None;
@@ -419,16 +526,15 @@ impl DiskCache {
         // Serialize the file replacement and its size accounting. A repeated render of
         // the same key replaces its JPEG; it must not count as another cache entry.
         let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
-        let mut known = true;
         let used = match *total {
             Some(used) => used,
             None => {
                 // (a chosen folder gone since its shard was made: the write is skipped)
                 let Some(listing) = self.listed() else { return false };
                 let used = listing.files.iter().map(|f| f.1).sum();
-                // (a listing that missed a shard is no total: it is counted again by the next look)
-                known = listing.complete();
-                self.store(&mut total, known.then_some(used));
+                // (a listing that missed a shard is kept as what the cache knows of, not as the
+                // bytes on disk: later writes go by it without listing the folder again)
+                self.store_listed(&mut total, used, listing.complete());
                 used
             }
         };
@@ -445,7 +551,7 @@ impl DiskCache {
         }
         self.writes.fetch_add(1, Ordering::Relaxed);
         let used = used.saturating_sub(old_len).saturating_add(bytes.len() as u64);
-        self.store(&mut total, known.then_some(used));
+        self.store(&mut total, Some(used));
         let over = used > self.budget();
         drop(total);
         if over {
@@ -462,7 +568,7 @@ impl DiskCache {
     /// the system drive (the write is skipped). Whether the shard is a real folder now.
     fn make_shard(&self, shard: &Path) -> bool {
         if !self.make_dir {
-            if !self.dir.is_dir() {
+            if self.look() != Look::Usable {
                 return false;
             }
             let _ = std::fs::create_dir(shard);
@@ -481,7 +587,8 @@ impl DiskCache {
     }
 
     /// Whether this is a [`Self::chosen`] folder that is not there now (on an unplugged drive, or
-    /// a share that is not mounted). Its listing says nothing of what it holds.
+    /// a share that is not mounted). Its listing says nothing of what it holds. (Whether it may be
+    /// used is [`Self::look`].)
     fn away(&self) -> bool {
         !self.make_dir && !self.dir.is_dir()
     }
@@ -489,11 +596,12 @@ impl DiskCache {
     /// The listing every count, prune and clear goes by, with how many folders or entries could
     /// not be listed (the cache's folder itself among them: a share that answers a look but not a
     /// listing); `None` when the cache is [`Self::chosen`] and its folder is not there before or
-    /// after it is listed (a drive unplugged meanwhile). Neither is ever taken for an empty folder:
+    /// after it is listed (a drive unplugged meanwhile), or the rule refuses it ([`Self::look`]:
+    /// it is not listed then). Neither is ever taken for an empty folder:
     /// a missing chosen folder's bytes are never remembered as 0 and nothing is said to be cleared
     /// there, and a listing that missed anything ([`Listing::complete`]) is no total.
     fn listed(&self) -> Option<Listing> {
-        if self.away() {
+        if self.look() != Look::Usable {
             return None;
         }
         let mut unlisted = 0usize;
@@ -658,12 +766,22 @@ impl DiskCache {
     }
 
     /// Set the bytes on disk (held lock `t`), for [`Self::known_size`] too, and note the change
-    /// for a count made meanwhile ([`Self::size`]).
+    /// for a count made meanwhile ([`Self::size`]). A total from a listing that missed something
+    /// stays [`Self::partial`] until it is forgotten (`None`) or listed again.
     fn store(&self, t: &mut Option<u64>, bytes: Option<u64>) {
         // (u64::MAX bytes is not a cache: the most stored is one less, so it never reads as unknown)
         *t = bytes.map(|b| b.min(UNKNOWN - 1));
+        if t.is_none() {
+            self.partial.store(false, Ordering::Release);
+        }
         self.shown.store(t.unwrap_or(UNKNOWN), Ordering::Release);
         self.changes.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// [`Self::store`] the bytes a listing found, `complete` or not ([`Listing::complete`]).
+    fn store_listed(&self, t: &mut Option<u64>, bytes: u64, complete: bool) {
+        self.partial.store(!complete, Ordering::Release);
+        self.store(t, Some(bytes));
     }
 
     /// Whether everything in the folder is the cache's: its own marks, and shard folders that
@@ -730,20 +848,22 @@ impl DiskCache {
             }
         }
         let mut t = self.total.lock().unwrap_or_else(|e| e.into_inner());
-        // (a listing that missed a shard is no total: it is counted again by the next look)
-        self.store(&mut t, (unlisted == 0).then_some(total));
+        // (a listing that missed a shard: what it found is kept, as what the cache knows of)
+        self.store_listed(&mut t, total, unlisted == 0);
     }
 
-    /// Bytes on disk (scans if not yet known). A [`Self::chosen`] folder that is not there now (on
+    /// Bytes on disk (scans if not yet counted). A [`Self::chosen`] folder that is not there now (on
     /// an unplugged drive) counts as empty without being remembered so: it is counted once it is
-    /// back. (Any other missing folder is empty: it is made with the first write.)
+    /// back. (Any other missing folder is empty: it is made with the first write.) When the count
+    /// missed a folder or entry ([`Self::partly_counted`]) this is the bytes it found, an
+    /// understatement, and the folder is not listed again for it.
     ///
     /// The folder is listed without holding the lock a write takes ([`Self::known_size`] never
     /// waits on either). The count is kept only when nothing was written, pruned, removed or
     /// forgotten while it was made: otherwise it is given once and the next look counts again.
     pub fn size(&self) -> u64 {
-        if let Some(known) = self.known_size() {
-            return known;
+        if let Some(counted) = self.counted() {
+            return counted;
         }
         let before = self.changes.load(Ordering::Acquire);
         let Some(listing) = self.listed() else { return 0 };
@@ -752,18 +872,30 @@ impl DiskCache {
         match *t {
             Some(known) => known,
             None => {
-                if self.changes.load(Ordering::Acquire) == before && listing.complete() {
-                    self.store(&mut t, Some(counted));
+                if self.changes.load(Ordering::Acquire) == before {
+                    self.store_listed(&mut t, counted, listing.complete());
                 }
                 counted
             }
         }
     }
 
-    /// Bytes on disk when already known, without reading the folder or waiting on a write or a
-    /// count (`None` until [`Self::size`], a write or a prune has counted them): for a frame.
-    pub fn known_size(&self) -> Option<u64> {
+    /// The bytes the cache has counted, complete or not, without reading anything.
+    fn counted(&self) -> Option<u64> {
         Some(self.shown.load(Ordering::Acquire)).filter(|&b| b != UNKNOWN)
+    }
+
+    /// Bytes on disk when already known, without reading the folder or waiting on a write or a
+    /// count (`None` until [`Self::size`], a write or a prune has counted them, and while the count
+    /// missed a folder or entry: [`Self::partly_counted`]): for a frame.
+    pub fn known_size(&self) -> Option<u64> {
+        self.counted().filter(|_| !self.partial.load(Ordering::Acquire))
+    }
+
+    /// The bytes found by a count that could not list a folder or entry of the cache (the cache
+    /// holds at least that much: the bytes on disk are not known), or `None`: nothing read.
+    pub fn partly_counted(&self) -> Option<u64> {
+        self.counted().filter(|_| self.partial.load(Ordering::Acquire))
     }
 
     /// Remove every cache file, and say what was done ([`Cleared::complete`] only when every one is
@@ -780,7 +912,7 @@ impl DiskCache {
             return c;
         }
         let Some(listing) = self.listed() else {
-            c.stopped = Some(NOT_THERE.into());
+            c.stopped = Some(self.refused().unwrap_or_else(|| NOT_THERE.into()));
             return c;
         };
         c.unlisted = listing.unlisted;
@@ -802,7 +934,10 @@ impl DiskCache {
             c.stopped = Some(NOT_THERE.into());
         }
         let mut t = self.total.lock().unwrap_or_else(|e| e.into_inner());
-        self.store(&mut t, c.complete().then_some(0));
+        match c.complete() {
+            true => self.store_listed(&mut t, 0, true),
+            false => self.store(&mut t, None),
+        }
         c
     }
 }
@@ -827,6 +962,21 @@ fn list_dir(p: &Path) -> std::io::Result<std::fs::ReadDir> {
 /// Whether `p` is a directory itself, not a symlink or Windows reparse point to one.
 fn is_real_dir(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
+}
+
+/// The identity of `p` ([`FolderId`]) when it is a folder (through links), else `None`: one look.
+fn dir_id(p: &Path) -> Option<FolderId> {
+    let m = std::fs::metadata(p).ok().filter(std::fs::Metadata::is_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(FolderId::Node(m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        std::fs::canonicalize(p).ok().map(FolderId::Path)
+    }
 }
 
 /// The thumbnails cached in `dir` of `place` (not the temp files of a write cut short): how many,

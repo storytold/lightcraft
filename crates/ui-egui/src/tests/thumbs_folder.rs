@@ -241,13 +241,36 @@ fn a_thumbnail_folder_status_request_looks_at_the_folder_on_a_worker() {
     let mut s = lightcraft_engine::Session::new().with_fs();
     s.open_library(&lib, false).unwrap();
     s.execute(C, &json!({"path": chosen.to_string_lossy(), "existing": "leave"})).unwrap();
+    // the look at the folder does not end until it is let go (or 30 s pass): a sleeping share
+    let open = Arc::new(AtomicBool::new(false));
+    let (entered, inside) = std::sync::mpsc::channel();
+    let entered = std::sync::Mutex::new(entered);
+    let (gate_open, until) = (open.clone(), Instant::now() + Duration::from_secs(30));
+    s.media.rendered.disk().unwrap().set_hold(Arc::new(move |at| {
+        if at == "look" {
+            let _ = entered.lock().unwrap().send(std::thread::current().id());
+            while !gate_open.load(Ordering::SeqCst) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }));
     let mut h = Headless::new(LightcraftApp::new(s, Services { png: None, ..Default::default() }), [1000.0, 700.0], 1.0);
     // (not run by the frame as any command: answered later, by the task that looks)
     let (tx, rx) = std::sync::mpsc::channel();
     let started = crate::thumbs_folder::ask(&mut h.app, &json!({}), tx);
     assert!(matches!(started, Some(crate::control::Outcome::Later)), "the frame looks at the folder itself");
-    assert!(h.app.tasks.labels().iter().any(|l| l.contains("Thumbnail")), "{:?}", h.app.tasks.labels());
+    let looker = inside.recv_timeout(T).expect("the folder was looked at");
+    assert_ne!(looker, std::thread::current().id(), "the frame looked at the folder");
+    // frames run, unanswered, while the look is held; a second request waits for the same look
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    assert!(matches!(crate::thumbs_folder::ask(&mut h.app, &json!({}), tx2), Some(crate::control::Outcome::Later)));
+    frames_without_answer(&mut h, &rx, 20);
+    assert!(rx2.try_recv().is_err());
+    assert_eq!(h.app.tasks.labels().iter().filter(|l| l.contains("Thumbnail Cache Status")).count(), 1, "{:?}", h.app.tasks.labels());
+    assert!(inside.try_recv().is_err(), "the folder was looked at again while the first look ran");
+    open.store(true, Ordering::SeqCst);
     let reply = answer(&mut h, &rx);
+    assert_eq!(reply, answer(&mut h, &rx2), "one look answers both");
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["result"]["path"], chosen.to_string_lossy().as_ref(), "{reply}");
     assert_eq!((reply["result"]["available"].clone(), reply["result"]["thumbnails"].clone()), (json!(true), json!(false)), "{reply}");

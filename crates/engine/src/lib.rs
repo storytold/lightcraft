@@ -1007,7 +1007,7 @@ pub struct Session {
     /// Tests: the next removal of a folder made for a refused thumbnail folder change waits for
     /// the first, and tells the second when it ended.
     #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(crate) thumbs_unmake_hold: Option<(std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>)>,
+    pub(crate) thumbs_unmake_hold: Option<crate::cmd::previews::UnmakeHold>,
     /// Untouched Local records of folders not browsed for this many days are forgotten when the
     /// library opens (0 = never; persisted in prefs.json). See `cmd/browse.rs`.
     pub forget_local_days: u32,
