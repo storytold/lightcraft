@@ -4732,6 +4732,40 @@ fn smoothing_a_steep_pooled_join_keeps_the_photos_curve_and_still_reaches_the_po
 }
 
 #[test]
+fn a_dro_photos_curve_and_the_pooled_one_are_lowered_before_they_are_joined() {
+    let encoded = |v: f32| v.max(0.0).powf(1.0 / 2.2);
+    let (mut changed, mut lowered) = (0, 0);
+    // pooled curves as bright as the camera's and brighter (a DRO JPEG), dark photos of them ending at several levels
+    for scale in [1.0f32, 1.3, 1.6, 2.0] {
+        let curve = move |x: f32| (camera_curve(x) * scale).min(0.98);
+        for (last, end) in [(0.9f32, 0.1f32), (0.9, 0.04), (0.3, 0.2), (0.9, 0.02), (0.5, 0.01)] {
+            let pooled = sampled(curve, 0.0005, last);
+            for ratio in [0.5f32, 0.3, 0.1, 0.05] {
+                let photo = sampled(|x| ratio * curve(x), 0.0005, end);
+                let look = CameraLook { matrix: Mat3::IDENTITY, tone: photo, hue_sat: None };
+                let tone = with_pooled_tone(look, Some(Mat3::IDENTITY), Some(pooled), true).tone;
+                changed += usize::from(tone != extend_tone(&look_fit::dro_off(&photo), &pooled));
+                // smoothed by the render, the photo's own tones are where smoothing its lowered curve alone puts them
+                let (smoothed, alone) = (colour::smoothed_tone(&tone), colour::smoothed_tone(&look_fit::dro_off(&photo)));
+                for [x, _] in photo.knots() {
+                    let change = (encoded(smoothed.apply(*x)) - encoded(alone.apply(*x))).abs();
+                    assert!(change <= THIN_TOLERANCE + 1e-5, "{scale} {end} {ratio} {x}: {} codes", change * 255.0);
+                }
+                // and past them the pooled curve is lowered too: never above it lowered, 2 and 3 EV past the photo's end
+                let under = look_fit::dro_off(&pooled);
+                for x in [4.0 * end, 8.0 * end].into_iter().filter(|x| *x < last) {
+                    let over = encoded(smoothed.apply(x)) - encoded(under.apply(x));
+                    assert!(over <= 0.5 / 255.0, "{scale} {end} {ratio} {x}: {} codes over", over * 255.0);
+                    lowered += usize::from(encoded(pooled.apply(x)) - encoded(under.apply(x)) > 2.0 / 255.0);
+                }
+            }
+        }
+    }
+    // the cases reach both: joins the lowered pooled curve changes, and pooled curves above Sony's without DRO
+    assert!(changed > 0 && lowered > 0, "{changed} {lowered}");
+}
+
+#[test]
 fn a_pooled_tone_curve_spans_dark_and_bright_photos() {
     // camera RGB grey (white balanced): a dark photo's pixels and a bright one's, through one camera curve
     let matrix = Mat3::IDENTITY;
@@ -4797,11 +4831,11 @@ fn only_a_look_with_the_profiles_colour_continues_along_its_pooled_curve() {
     let dark = sampled(|x| 0.9 * camera_curve(x), 0.0005, 0.02);
     let with = |matrix| CameraLook { matrix, tone: dark, hue_sat: None };
     // the profile's colour: the curve goes on along the pooled one
-    assert_eq!(with_pooled_tone(with(profile), Some(profile), Some(pooled)).tone, extend_tone(&dark, &pooled));
+    assert_eq!(with_pooled_tone(with(profile), Some(profile), Some(pooled), false).tone, extend_tone(&dark, &pooled));
     // the photo's own matrix (the profile's colour rejected): its curve as fitted
-    assert_eq!(with_pooled_tone(with(Mat3::IDENTITY), Some(profile), Some(pooled)).tone, dark);
-    assert_eq!(with_pooled_tone(with(profile), None, Some(pooled)).tone, dark);
-    assert_eq!(with_pooled_tone(with(profile), Some(profile), None).tone, dark);
+    assert_eq!(with_pooled_tone(with(Mat3::IDENTITY), Some(profile), Some(pooled), false).tone, dark);
+    assert_eq!(with_pooled_tone(with(profile), None, Some(pooled), false).tone, dark);
+    assert_eq!(with_pooled_tone(with(profile), Some(profile), None, false).tone, dark);
 }
 
 #[test]

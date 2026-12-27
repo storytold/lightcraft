@@ -52,9 +52,8 @@ pub(super) fn fit_preview_with(
         fit_tone_only_with(unclipped.as_ref().unwrap_or(&sensor), &reference, Some(colour), &bright)
     };
     let Some(look) = with_profile_colour(fitted, colour, pooled, tone_only) else { return (None, black_and_white) };
-    // the camera's own curve past what this photo's JPEG showed
-    let look = with_pooled_tone(look, profile_matrix, pooled);
-    let look = if dro { with_dro_off_tone(look) } else { look };
+    // the camera's own curve past what this photo's JPEG showed, both without DRO when the JPEG has it
+    let look = with_pooled_tone(look, profile_matrix, pooled, dro);
     if lightcraft_pipeline::profiling() {
         eprintln!(
             "[profile] {:?} camera look: {:?}, {:?}, hue/sat table {}, camera profile available {}, DRO tone replaced {dro}",
@@ -93,10 +92,15 @@ pub(super) fn measured_colour(raw: &RawImage, transform: &CameraTransform) -> Op
 
 /// `look` with its tone curve continued along the camera profile's `pooled` one ([`extend_tone`]), when the look
 /// takes the profile's colour (`profile_matrix`). A look fitted with the photo's own matrix keeps its curve: the pooled
-/// one maps luminance through the profile's matrix, which that photo's colours don't go through.
-pub(super) fn with_pooled_tone(look: CameraLook, profile_matrix: Option<Mat3>, pooled: Option<CameraTone>) -> CameraLook {
+/// one maps luminance through the profile's matrix, which that photo's colours don't go through. With `dro` (the JPEG
+/// shows Sony's Dynamic Range Optimizer) both curves are first lowered to Sony's without it ([`dro_off`]), so the join
+/// is the last change to the curve before the render smooths it: `extend_tone` settles the join on the curve the
+/// render gets, and lowering the joined curve afterwards had moved the photo's own tones, smoothed, by up to 13 codes.
+pub(super) fn with_pooled_tone(look: CameraLook, profile_matrix: Option<Mat3>, pooled: Option<CameraTone>, dro: bool) -> CameraLook {
+    let lowered = |tone: CameraTone| if dro { dro_off(&tone) } else { tone };
+    let look = CameraLook { tone: lowered(look.tone), ..look };
     match (pooled, profile_matrix) {
-        (Some(pooled), Some(matrix)) if look.matrix == matrix => CameraLook { tone: extend_tone(&look.tone, &pooled), ..look },
+        (Some(pooled), Some(matrix)) if look.matrix == matrix => CameraLook { tone: extend_tone(&look.tone, &lowered(pooled)), ..look },
         _ => look,
     }
 }
