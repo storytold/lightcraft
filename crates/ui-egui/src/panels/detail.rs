@@ -571,6 +571,16 @@ fn face_boxes(
     if app.ui.name_edit.as_ref().is_some_and(|e| e.photo != id.0) {
         app.ui.name_edit = None;
     }
+    // the photo's faces can change under an open box (a command removes one): the box stays with its own face, and
+    // closes when that is gone
+    if let Some(e) = app.ui.name_edit.as_mut()
+        && photo.meta.regions.get(e.index).is_none_or(|r| r.rect != e.rect)
+    {
+        match photo.meta.regions.iter().position(|r| r.rect == e.rect) {
+            Some(index) => e.index = index,
+            None => app.ui.name_edit = None,
+        }
+    }
     let hints = super::faces::hints_for(app, id.0);
     let people = if app.ui.name_edit.is_some() { app.caches.person_names(&app.session.catalog) } else { Default::default() };
     // while the name box is open and recognition is not set up, the box offers the next step
@@ -586,7 +596,13 @@ fn face_boxes(
             let _ = app.run("photo.removeRegion", json!({"id": id.0, "index": index}));
         }
         Some(RegionEdit::Name(index, name)) => {
-            let _ = app.run("faces.setName", json!({"id": id.0, "index": index, "name": name}));
+            if let Err(why) = app.run("faces.setName", json!({"id": id.0, "index": index, "name": name})) {
+                // the box comes back on the name that was refused (too long, say), instead of moving on without it
+                app.toast(ui.ctx(), why);
+                let rect = photo.meta.regions.get(index).map(|r| r.rect).unwrap_or_default();
+                let input = crate::name_box::NameBoxState::refused(name, ui.ctx().cumulative_pass_nr());
+                app.ui.name_edit = Some(crate::state::NameEdit { photo: id.0, index, rect, input });
+            }
         }
         Some(RegionEdit::Resize(index, r)) => {
             let _ = app.run("photo.setRegion", json!({"id": id.0, "index": index, "rect": {"x0": r.x0, "y0": r.y0, "x1": r.x1, "y1": r.y1}}));

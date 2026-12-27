@@ -98,6 +98,11 @@ impl NameBoxState {
         NameBoxState { typed: text.clone(), text, edited: false, picked: None, age: 0, drawn: pass, opened: pass, first_frame: None }
     }
 
+    /// The box again, on a name that could not be saved: what was typed is still there and still counts as typed.
+    pub fn refused(text: impl Into<String>, pass: u64) -> Self {
+        NameBoxState { edited: true, ..Self::open(text, pass) }
+    }
+
     /// The user changed the text or chose a listed name.
     pub fn touched(&self) -> bool {
         self.edited || self.picked.is_some()

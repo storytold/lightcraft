@@ -444,6 +444,44 @@ fn tab_on_a_photos_only_face_saves_and_closes_the_box() {
 }
 
 #[test]
+fn a_name_that_cannot_be_saved_stays_in_the_box() {
+    let (mut h, id) = loupe([None, None, None]);
+    open(&mut h, 0);
+    let long = "x".repeat(201);
+    type_text(&mut h, &long);
+    for leave in ["tab", "enter"] {
+        key(&mut h, leave);
+        assert_eq!(names(&h, id), [None, None, None]);
+        assert_eq!(h.app.ui.name_edit.as_ref().map(|e| e.index), Some(0), "{leave} does not leave the face");
+        assert_eq!(shown(&h), long);
+    }
+    type_text(&mut h, "Cy");
+    key(&mut h, "tab");
+    assert_eq!(names(&h, id), [n("Cy"), None, None]);
+    assert_eq!(h.app.ui.name_edit.as_ref().map(|e| e.index), Some(1));
+}
+
+#[test]
+fn the_box_stays_with_its_face_when_the_photos_faces_change() {
+    let (mut h, id) = loupe([None, None, None]);
+    open(&mut h, 1);
+    type_text(&mut h, "Cy");
+    // something else removes the first face: the one being named is now first in the list
+    set_regions(&mut h, id, vec![region(0.1 + 0.3, None), region(0.1 + 0.3 * 2.0, None)]);
+    step(&mut h);
+    key(&mut h, "enter");
+    assert_eq!(names(&h, id), [n("Cy"), None]);
+    // and when the face itself is removed, the box closes
+    set_regions(&mut h, id, (0..3).map(|i| region(0.1 + 0.3 * i as f64, None)).collect());
+    step(&mut h);
+    open(&mut h, 1);
+    set_regions(&mut h, id, vec![region(0.1, None), region(0.1 + 0.3 * 2.0, None)]);
+    step(&mut h);
+    assert!(h.app.ui.name_edit.is_none());
+    assert_eq!(names(&h, id), [None, None]);
+}
+
+#[test]
 fn a_screenshot_drawn_off_screen_leaves_the_open_box_alone() {
     let (mut h, _) = loupe([None, None, None]);
     open(&mut h, 0);
