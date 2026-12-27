@@ -7,6 +7,7 @@ use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect};
 
 use crate::headless::HeadlessView;
+use crate::lens_db::Picked;
 use crate::widgets::take_registries;
 
 const FACE: &str = "combo:lensProfile";
@@ -15,7 +16,7 @@ struct Frames {
     ctx: egui::Context,
     time: f64,
     names: Vec<String>,
-    chosen: Option<String>,
+    shown: Picked,
     picked: Vec<String>,
     asked: usize,
     rects: Vec<(String, Rect)>,
@@ -31,7 +32,7 @@ impl Frames {
         let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::default(), Arc::new(craft::window::system::NoWindows));
         craft::ui::install(&ctx, spec).unwrap();
         let names = ["Othercam 35mm f/2", "Testcam 18-55mm f/3.5-5.6", "Testcam 50mm f/1.8"].map(str::to_owned).to_vec();
-        let mut f = Self { ctx, time: 0.0, names, chosen: None, picked: vec![], asked: 0, rects: vec![], nodes: vec![] };
+        let mut f = Self { ctx, time: 0.0, names, shown: Picked::Nothing, picked: vec![], asked: 0, rects: vec![], nodes: vec![] };
         f.settle();
         f
     }
@@ -45,7 +46,7 @@ impl Frames {
             let names = &self.names;
             let asked = &mut self.asked;
             ui.set_max_width(260.0);
-            let picked = super::show(ui, 7, self.chosen.as_deref(), || {
+            let picked = super::show(ui, 7, &self.shown, || {
                 *asked += 1;
                 names.clone()
             });
@@ -129,7 +130,7 @@ fn typing_narrows_the_lenses_and_the_keys_pick_one() {
     assert!(!f.open(), "picking closes it");
     assert_eq!(f.asked, 1, "the lenses were asked for once");
     // the chosen profile is the field's value, for screen readers too
-    f.chosen = Some("Testcam 50mm f/1.8".into());
+    f.shown = Picked::Chosen("Testcam 50mm f/1.8".into());
     f.settle();
     assert_eq!(f.combo().value(), Some("Testcam 50mm f/1.8"));
 }
@@ -160,7 +161,7 @@ fn escape_closes_without_a_pick() {
 #[test]
 fn the_closed_field_steps_no_lens() {
     let mut f = Frames::new();
-    f.chosen = Some("Testcam 18-55mm f/3.5-5.6".into());
+    f.shown = Picked::Chosen("Testcam 18-55mm f/3.5-5.6".into());
     f.settle();
     // Tab gives the closed field the keyboard
     f.key(Key::Tab);
@@ -170,4 +171,31 @@ fn the_closed_field_steps_no_lens() {
     assert!(!f.open());
     assert!(f.picked.is_empty(), "{:?}", f.picked);
     assert_eq!(f.combo().value(), Some("Testcam 18-55mm f/3.5-5.6"), "the field still shows the chosen lens");
+}
+
+/// A profile only remembered for the photo's camera and lens, which the photo may not have, is named by the field but is
+/// not its value: picking it from the list applies it, where picking the photo's own is no change.
+#[test]
+fn a_remembered_profile_the_field_shows_can_still_be_picked() {
+    let mut f = Frames::new();
+    f.shown = Picked::Chosen("Testcam 50mm f/1.8".into());
+    f.settle();
+    f.click_face();
+    f.frame(vec![Event::Text("testcam 50".to_owned())]);
+    f.settle();
+    f.key(Key::ArrowDown);
+    f.key(Key::Enter);
+    assert!(f.picked.is_empty(), "the photo's own profile again is no choice: {:?}", f.picked);
+
+    f.shown = Picked::Suggested("Testcam 50mm f/1.8".into());
+    f.settle();
+    let field = f.combo();
+    assert_ne!(field.value(), Some("Testcam 50mm f/1.8"), "not said to be the photo's profile");
+    assert!([field.value(), field.placeholder()].iter().flatten().any(|v| v.contains("Testcam 50mm f/1.8")), "but named: {field:?}");
+    f.click_face();
+    f.frame(vec![Event::Text("testcam 50".to_owned())]);
+    f.settle();
+    f.key(Key::ArrowDown);
+    f.key(Key::Enter);
+    assert_eq!(f.picked, ["Testcam 50mm f/1.8"], "a remembered one is applied to the photo when chosen");
 }

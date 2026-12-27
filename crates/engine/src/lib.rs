@@ -57,6 +57,7 @@ pub mod fonts;
 pub mod guard;
 pub mod import;
 mod import_move;
+pub mod lens_memory;
 pub mod lens_profiles;
 pub mod lensfun_download;
 pub mod library;

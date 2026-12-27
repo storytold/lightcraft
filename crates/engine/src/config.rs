@@ -260,6 +260,8 @@ impl Session {
             crate::lensfun_download::recover(d);
         }
         crate::lens_profiles::use_dir(dir);
+        // the profiles chosen by hand for lenses a file doesn't name live in the settings folder, read by the same hosts
+        crate::lens_memory::use_dir(config_dir());
         self
     }
 
