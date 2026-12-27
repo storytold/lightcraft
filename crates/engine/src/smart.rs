@@ -4,7 +4,8 @@
 //! 0..1 by a stored factor, sRGB-encoded and saved as a JPEG after a one-line header. The header
 //! also keeps the decoder's file-local camera tone curve (Sony ARW camera look), which is applied
 //! at render time and is not baked into the pixels, and the file's other decoder facts (its colour
-//! model, gain table map and semantic mattes) ride in a tail after the JPEG, so offline edits
+//! model, gain table map, semantic mattes and, for a camera with measured looks, how the pixels
+//! relate to the camera's own colour) ride in a tail after the JPEG, so offline edits
 //! interpret the stored pixels the same way the online source did.
 
 use std::path::{Path, PathBuf};
@@ -393,10 +394,25 @@ const FACTS_ENCODE_VERSION: u64 = 3;
 /// reads as 0, which makes every proxy from before this version stale. Version 2 is the first to
 /// record the field at all (a version 1 proxy is stored at JPEG quality 92, which this build
 /// raises to [`JPEG_QUALITY`]); version 3 is the first to store the decoder facts in the tail;
-/// version 4 adds Apple ProRAW's profile curve for Lightroom's tone chain (process V17). A stale
-/// proxy whose original is offline is kept as it is (see [`is_stale`]).
+/// version 4 adds Apple ProRAW's profile curve for Lightroom's tone chain (process V17); version 5
+/// adds the source colour facts needed for measured camera looks, which only a camera with measured looks has
+/// (see [`ENCODE_VERSION_MEASURED`]). A stale proxy whose original is offline is kept as it is (see [`is_stale`]).
 /// Crate-visible so the look-marker test pins the marker format to it instead of to a literal.
-pub(crate) const ENCODE_VERSION: u64 = 4;
+pub(crate) const ENCODE_VERSION: u64 = 5;
+
+/// The first [`ENCODE_VERSION`] whose proxy of a photo shot on a camera with measured looks is up to date: version 5 is
+/// the first to store the colour facts those looks render from. A photo of another camera gets nothing new from
+/// version 5, so its version 4 proxy stays current and is not rebuilt for it.
+const ENCODE_VERSION_MEASURED: u64 = 5;
+
+/// The first [`ENCODE_VERSION`] whose proxy is up to date for every other photo (the last bump that changed the
+/// pixels or facts every photo has).
+pub(crate) const ENCODE_VERSION_PLAIN: u64 = 4;
+
+/// The oldest encoding version that is up to date for a photo, by whether its camera has measured looks.
+const fn required_encode_version(measured: bool) -> u64 {
+    if measured { ENCODE_VERSION_MEASURED } else { ENCODE_VERSION_PLAIN }
+}
 
 /// The version of how a raw's preview-size source is decoded from its sensor data, apart from the camera-look fit
 /// (`camera_preview::LOOK_VERSION`). A smart preview keeps that source, so a raw's proxy written by an older one is
@@ -410,7 +426,8 @@ pub(crate) const ENCODE_VERSION: u64 = 4;
 /// sensors under about 4600 px on the long side, X-Trans under about 5760 px) demosaic the white-balanced mosaic with
 /// the clip mask (#1328).
 /// 2: downsized lossless Sony ILCE-7M4, ILCE-7RM5 and ILCE-7CM2 ARWs carry their baked-in white balance in the colour model (#4078).
-pub const SOURCE_VERSION: u32 = 2;
+/// 3: RX1RM3 raw sources carry the baseline exposure and separate baked-in and remaining YCbCr white-balance gains.
+pub const SOURCE_VERSION: u32 = 3;
 
 /// The header field that records [`SOURCE_VERSION`].
 const SOURCE_FIELD: &str = "source_version";
@@ -433,6 +450,9 @@ struct SmartFacts {
     lens_attenuation: Option<lightcraft_develop::EmbeddedVignette>,
     camera_color: Option<lightcraft_pipeline::CameraColor>,
     local_tone: Option<lightcraft_pipeline::local_tone::LocalTone>,
+    /// How the pixels relate to the camera's own colour, for a camera with measured looks.
+    #[serde(default, deserialize_with = "lenient_fact")]
+    camera_rgb: Option<lightcraft_pipeline::looks::CameraRgb>,
     /// `SourceInfo::default_tone`. Smart previews are built without the photo's imported camera profile,
     /// but can still carry the default-tone offset of a DNG whose embedded edits prevented a preview fit.
     #[serde(default)]
@@ -547,6 +567,9 @@ fn stored_facts(head: &serde_json::Value, bytes: &[u8]) -> Option<(SmartFacts, M
 
 /// Encode a source image and its decoder facts (the camera tone curve and the [`SourceInfo`] the
 /// render interprets settings against, if given) as a smart preview.
+///
+/// The pixels are the plain decode's whatever the photo's profile is: a source decoded for a measured look has its
+/// starting colour completed first, so the preview serves every profile and every copy of the photo.
 pub fn encode(img: &Rgb32f, info: Option<&SourceInfo>) -> Result<Vec<u8>, String> {
     encode_with_lens_key(img, info, crate::lens_profiles::cache_key())
 }
@@ -558,6 +581,12 @@ pub(crate) fn encode_with_lens_key(img: &Rgb32f, info: Option<&SourceInfo>, lens
     if info.and_then(|i| i.mattes.as_deref()).is_some_and(|mattes| mattes.iter().take(MAX_STORED_MATTES + 1).count() > MAX_STORED_MATTES) {
         return Err(format!("smart preview can store at most {MAX_STORED_MATTES} semantic mattes"));
     }
+    let camera = info.and_then(|i| i.camera_rgb.as_deref());
+    let mut plain = None;
+    if let Some(c) = camera.filter(|c| c.deferred) {
+        c.apply_starting_colour(plain.insert(img.clone()));
+    }
+    let img = plain.as_ref().unwrap_or(img);
     // scale so all but the brightest 0.05 % fit into 0..1
     let mut lum: Vec<f32> = img.data.iter().map(|c| c[0].max(c[1]).max(c[2])).filter(|v| v.is_finite()).collect();
     let scale = if lum.is_empty() {
@@ -620,6 +649,7 @@ pub(crate) fn encode_with_lens_key(img: &Rgb32f, info: Option<&SourceInfo>, lens
             lens_attenuation,
             camera_color: i.camera_color.as_deref().cloned(),
             local_tone: i.local_tone.as_deref().cloned(),
+            camera_rgb: camera.map(|c| lightcraft_pipeline::looks::CameraRgb { deferred: false, ..c.clone() }),
             default_tone: i.default_tone,
             proraw: i.proraw.as_deref().cloned(),
             mattes: matte_list,
@@ -701,6 +731,8 @@ fn decode_proxy(bytes: &[u8], compatibility: Compatibility) -> Result<(Rgb32f, O
         lens: f.lens,
         camera_color: f.camera_color.map(Arc::new),
         camera_tone: tone,
+        // (missing from a preview made before version 5: a measured look can't render from it, `camera_looks::missing`)
+        camera_rgb: f.camera_rgb.filter(|c| !c.deferred && c.is_usable()).map(Arc::new),
         camera_tone_rgb: f.camera_tone_rgb,
         default_tone: f.default_tone,
         mattes: (!mattes.is_empty()).then(|| Arc::new(mattes)),
@@ -908,32 +940,34 @@ fn complete_header(path: &Path) -> Option<serde_json::Value> {
 
 /// Whether the complete proxy at `path` is out of date for a photo and must be rebuilt: written by
 /// an older encoding of its own pixels ([`ENCODE_VERSION`], i.e. a lower JPEG quality) — this
-/// reaches every proxy — or, when the photo takes the per-file camera look (`look`,
+/// reaches every proxy, except that the latest bump only reaches a photo whose camera has measured looks
+/// (`measured`, [`crate::camera_looks::for_photo`]; see [`ENCODE_VERSION_MEASURED`]) — or, when the photo takes the per-file camera look (`look`,
 /// [`lightcraft_catalog::Photo::fitted_look`]), by an older camera-look fit than this build's (so
 /// its stored curve, and the colour baked into its pixels, are out of date; the fit only reaches
 /// those raws, so a JPEG's or DNG's proxy is never stale for it), or a different loaded lens
 /// database used to align that fit. A proxy from a newer build is
 /// left alone (rebuilding it here would only undo that build's work), as is one that can't be
 /// read: those are [`is_valid`]'s business.
-pub fn is_stale_for(path: &Path, look: bool) -> bool {
-    complete_header(path).is_some_and(|head| header_is_stale(&head, look, crate::lens_profiles::cache_key()))
+pub fn is_stale_for(path: &Path, look: bool, measured: bool) -> bool {
+    complete_header(path).is_some_and(|head| header_is_stale(&head, look, measured, crate::lens_profiles::cache_key()))
 }
 
 /// Compare only identities from the same fit/encoding generation. Newer proxies remain usable,
 /// including offline: staleness is a rebuild hint, never a decoding requirement.
-fn header_is_stale(head: &serde_json::Value, look: bool, lens_key: u64) -> bool {
+fn header_is_stale(head: &serde_json::Value, look: bool, measured: bool, lens_key: u64) -> bool {
     let enc = header_encode_version(head);
     let fit = header_look_version(head);
     let current_fit = u64::from(crate::camera_preview::LOOK_VERSION);
-    enc < ENCODE_VERSION
+    enc < required_encode_version(measured)
         || (look
             && (fit < current_fit
-                || (fit == current_fit && enc == ENCODE_VERSION && head.get(LENS_FIELD).and_then(serde_json::Value::as_u64) != Some(lens_key))))
+                || (fit == current_fit && enc <= ENCODE_VERSION && head.get(LENS_FIELD).and_then(serde_json::Value::as_u64) != Some(lens_key))))
 }
 
-/// [`is_stale_for`] for a photo that takes the per-file camera look: both conditions apply.
+/// [`is_stale_for`] for a photo that takes the per-file camera look and whose camera has measured looks: every
+/// condition applies.
 pub fn is_stale(path: &Path) -> bool {
-    is_stale_for(path, true)
+    is_stale_for(path, true, true)
 }
 
 /// The `(LOOK_VERSION, SOURCE_VERSION)` the complete proxy at `path` was written by (a missing or malformed one: 0), or

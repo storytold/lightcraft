@@ -2728,5 +2728,6 @@
   "Force Quit": "Forza uscita",
   "Cancel Quit": "Annulla uscita",
   "Waiting for Trash to finish": "In attesa del termine dell'operazione sul Cestino",
-  "Wait for Move Files to Trash to finish before switching libraries": "Attendi la fine dello spostamento dei file nel Cestino prima di cambiare libreria"
+  "Wait for Move Files to Trash to finish before switching libraries": "Attendi la fine dello spostamento dei file nel Cestino prima di cambiare libreria",
+  "the craft-fonts families": "le famiglie di craft-fonts"
 }

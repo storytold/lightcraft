@@ -9,8 +9,8 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 use crate::sidecar::{SidecarNaming, find_sidecar, sidecar_candidates};
@@ -40,7 +40,7 @@ struct Folder {
 pub struct ListedFolders {
     folders: HashMap<PathBuf, Folder>,
     /// folder → whether its time is still the listed one, for the batch being handled.
-    checked: Mutex<HashMap<PathBuf, bool>>,
+    checked: Mutex<HashMap<PathBuf, Arc<OnceLock<bool>>>>,
     /// How often the disk was asked after all about a sidecar (for the tests).
     pub(crate) asked: AtomicUsize,
     /// How many folders' times were looked at (for the tests).
@@ -82,6 +82,35 @@ impl ListedFolders {
         self.folders.insert(folder.to_path_buf(), listed);
     }
 
+    /// The folders that hold `files` and were not listed yet.
+    pub(crate) fn unlisted(&self, files: &[String]) -> Vec<PathBuf> {
+        let mut seen: HashSet<&Path> = HashSet::new();
+        let dirs = files.iter().filter_map(|f| Path::new(f).parent());
+        dirs.filter(|d| !self.folders.contains_key(*d) && seen.insert(*d)).map(Path::to_path_buf).collect()
+    }
+
+    /// List the folders `dirs`, several at once, each counted in `done`. A photo in a folder without `.xmp` files is then
+    /// looked up without a question to the disk ([`ListedFolders::find_for_import`]).
+    pub(crate) fn list(&mut self, dirs: &[PathBuf], done: &AtomicUsize, cancel: &std::sync::atomic::AtomicBool) {
+        // (each worker reduces its folder's entries to what is kept before the next: the names of every folder
+        // are not held until the last is listed)
+        let listings = super::files::at_once(dirs, cancel, |dir| {
+            let compact = crate::walk::list_folder(dir, cancel).map(|(names, complete, modified)| {
+                let mut one = ListedFolders::default();
+                one.note(dir, names, complete, modified);
+                // (only the `.xmp` names are asked for)
+                one.forget_files();
+                one
+            });
+            done.fetch_add(1, Ordering::Relaxed);
+            compact
+        });
+        for listed in listings.into_iter().flatten().flatten() {
+            self.absorb(listed);
+        }
+        self.forget_files();
+    }
+
     /// A new batch of files is handled: look at the folders' times again. A folder's time is looked at
     /// once per batch, by the first lookup in it (a look for each photo would cost the round trip each
     /// that the listing saves), so a sidecar added there while the batch is handled is not seen until
@@ -101,15 +130,21 @@ impl ListedFolders {
     fn unchanged(&self, dir: &Path, listed: Option<SystemTime>) -> bool {
         // (no time to compare with: not trusted, and the disk is not asked)
         let Some(listed) = listed else { return false };
-        let mut checked = self.checked.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(known) = checked.get(dir) {
-            return *known;
-        }
-        self.looked.fetch_add(1, Ordering::Relaxed);
-        let now = std::fs::metadata(dir).and_then(|m| m.modified()).ok();
-        let same = now == Some(listed);
-        checked.insert(dir.to_path_buf(), same);
-        same
+        // (the lock only finds or makes the folder's cell: the disk is asked outside it, so the first lookups in
+        // other folders are not held up by this round trip; a lookup in the same folder waits for the answer in the
+        // cell, so the folder is still looked at once)
+        let cell = {
+            let mut checked = self.checked.lock().unwrap_or_else(|e| e.into_inner());
+            match checked.get(dir) {
+                Some(cell) => Arc::clone(cell),
+                None => Arc::clone(checked.entry(dir.to_path_buf()).or_default()),
+            }
+        };
+        *cell.get_or_init(|| {
+            self.looked.fetch_add(1, Ordering::Relaxed);
+            let now = std::fs::metadata(dir).and_then(|m| m.modified()).ok();
+            now == Some(listed)
+        })
     }
 
     /// Take over `walked`'s folders, which are newer than the ones held for them.
@@ -127,10 +162,10 @@ impl ListedFolders {
             && self.folders.get(dir).is_some_and(|f| f.files.contains(name) && self.unchanged(dir, f.modified))
     }
 
-    /// Whether the listing of `original`'s folder shows that none of its sidecar names is there.
+    /// Whether the listing of `original`'s folder shows that none of its sidecar names `candidates` is there.
     /// `false` where it can't say: the folder was not listed (or not completely), or a name is
     /// one the disk may resolve another way.
-    fn rules_out(&self, original: &str, naming: SidecarNaming) -> bool {
+    fn rules_out(&self, original: &str, mut candidates: impl Iterator<Item = PathBuf>) -> bool {
         let path = Path::new(original);
         let Some(dir) = path.parent() else { return false };
         let Some((xmp, modified)) = self.folders.get(dir).and_then(|f| Some((f.xmp.as_ref()?, f.modified))) else { return false };
@@ -138,18 +173,23 @@ impl ListedFolders {
         if !original.ends_with(name) || crate::sync::asks_the_disk(name) || !crate::sync::plain_name(name) || !self.unchanged(dir, modified) {
             return false;
         }
-        sidecar_candidates(original, naming)
+        candidates
             .all(|c| c.file_name().and_then(|n| n.to_str()).is_some_and(|n| crate::sync::plain_name(n) && !xmp.contains(&n.to_ascii_lowercase())))
     }
 
     /// [`crate::sidecar::find_sidecar_for_import`], without asking the disk where the listing shows
     /// there is none: a file that owns its stem sidecar ([`crate::sidecar::ImportStems`]) is looked
-    /// up as [`ListedFolders::find`] does; one that doesn't reads only its own `<file>.xmp`.
+    /// up as [`ListedFolders::find`] does; one that doesn't reads only its own `<file>.xmp`, and the disk is not asked
+    /// either where the listing shows that there is none.
     pub(crate) fn find_for_import(&self, stems: &crate::sidecar::ImportStems, naming: SidecarNaming, original: &str) -> Option<PathBuf> {
         #[cfg(test)]
         self.lookers.lock().unwrap_or_else(|e| e.into_inner()).insert(std::thread::current().id());
         if stems.owns(original) {
             return self.find(original, naming);
+        }
+        let own = crate::sidecar::SidecarLookup { naming, owns_stem: false, region_frame: Default::default() };
+        if self.rules_out(original, own.candidates(original)) {
+            return None;
         }
         self.asked.fetch_add(1, Ordering::Relaxed);
         crate::sidecar::find_sidecar_for_import(stems, naming, original)
@@ -157,7 +197,7 @@ impl ListedFolders {
 
     /// [`find_sidecar`], without asking the disk where the listing shows there is none.
     pub(crate) fn find(&self, original: &str, naming: SidecarNaming) -> Option<PathBuf> {
-        if self.rules_out(original, naming) {
+        if self.rules_out(original, sidecar_candidates(original, naming)) {
             return None;
         }
         self.asked.fetch_add(1, Ordering::Relaxed);
