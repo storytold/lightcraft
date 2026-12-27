@@ -27,6 +27,15 @@ fn same_faces(a: &[Embedding], b: &[Embedding]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| Arc::ptr_eq(a, b))
 }
 
+/// How many times each embedding is in `faces`: two faces of a photo with the same box have one between them.
+fn counts(faces: &[Embedding]) -> HashMap<usize, usize> {
+    let mut counts = HashMap::with_capacity(faces.len());
+    for face in faces {
+        *counts.entry(address(face)).or_insert(0) += 1;
+    }
+    counts
+}
+
 /// Someone named in the library.
 pub(crate) struct Person {
     /// The lower-cased name.
@@ -89,7 +98,7 @@ fn nearest_chain(faces: &[Embedding]) -> Vec<Embedding> {
 
 /// Put `input` in order, starting from what `last` worked out. The result is the same as without it.
 pub(crate) fn arrange(input: &Input, last: &Order) -> Order {
-    let same = input.faces.len() == last.faces.len() && input.faces.iter().all(|e| last.place(e).is_some());
+    let same = counts(&input.faces) == counts(&last.faces);
     let faces = if same { last.faces.clone() } else { nearest_chain(&input.faces) };
     let was: Vec<Option<usize>> = faces.iter().map(|e| last.place(e)).collect();
     let mut compared = 0;
@@ -272,6 +281,14 @@ mod tests {
         assert_eq!(renamed.suggestion(place).map(|s| s.0.as_str()), Some("Robert"));
         // un-naming takes a face away from Ann
         after(&renamed, &input(vec![person("Ann", &[&ann]), person("Robert", &[&bob])], &all));
+    }
+
+    #[test]
+    fn a_face_listed_twice_does_not_stand_in_for_one_that_left() {
+        let (a, b, c, d) = (face(0, 0.0), face(0, 0.25), face(0, 0.45), face(7, 0.65));
+        let first = after(&Order::default(), &input(Vec::new(), &[&a, &b, &c, &d]));
+        // as many faces as before, and none that is new
+        after(&first, &input(Vec::new(), &[&a, &a, &c, &d]));
     }
 
     #[test]

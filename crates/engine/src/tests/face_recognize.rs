@@ -688,6 +688,7 @@ fn an_order_kept_after_a_failed_run_does_not_offer_a_name_nobody_has_any_more() 
     s.execute("faces.nameFaces", &json!({"faces": [{"photo": a.0, "index": 0}], "name": "Anna"})).unwrap();
     let failed = s.execute("faces.unnamed", &json!({})).unwrap();
     assert_eq!((failed["total"].clone(), failed["ordering"].clone()), (json!(1), json!(false)), "the face is listed and nothing is on its way");
+    assert_eq!((before["outdated"].clone(), failed["outdated"].clone()), (json!(false), json!(true)), "and the answer says it is an older order");
     assert_eq!(offered(&failed), None, "{failed}");
     // nothing is tried again until something changes
     let done = s.faces.arrange.ended;
@@ -697,6 +698,7 @@ fn an_order_kept_after_a_failed_run_does_not_offer_a_name_nobody_has_any_more() 
     set_regions(&mut s, a, vec![region(0.1, Some("Anna")), region(0.8, None)]);
     let after = s.execute("faces.unnamed", &json!({})).unwrap();
     assert!(after["faces"].as_array().unwrap().iter().any(|f| f["suggestion"]["name"] == "Anna"), "{after}");
+    assert_eq!(after["outdated"], false);
     let _ = std::fs::remove_dir_all(&d);
 }
 

@@ -195,6 +195,8 @@ struct Arranged {
     ready: bool,
     /// The order is still being worked out: this is the last finished one.
     ordering: bool,
+    /// Working out the order for the library as it is now failed: this is an earlier one.
+    outdated: bool,
     /// A name for some faces, when the faces already named say so with confidence: `(photo, index)` to `(name, score)`.
     suggestions: std::collections::HashMap<(u64, usize), (String, f32)>,
 }
@@ -202,6 +204,7 @@ struct Arranged {
 /// `faces.unnamed {limit?: 600, wait?: true}`: the faces nobody has named, to be named a group at a time. With recognition
 /// running, faces that look alike are next to each other, and a face the named faces recognise carries the name they
 /// suggest. With `wait: false` the answer is the last finished order, and `ordering` says when a newer one is on its way.
+/// `outdated` says that the last try to work one out failed, so that the order and the names are from before it.
 fn unnamed(s: &mut Session, p: &Value) -> Result<Value> {
     let limit = p.get("limit").and_then(Value::as_u64).map_or(600, |n| usize::try_from(n).unwrap_or(600)).clamp(1, MAX_UNNAMED);
     let mut all: Vec<(u64, usize, lightcraft_geom::Rect)> = Vec::new();
@@ -225,7 +228,9 @@ fn unnamed(s: &mut Session, p: &Value) -> Result<Value> {
             json!({"photo": photo, "index": index, "rect": rect_json(rect), "view": rect_json(&view), "suggestion": suggestion})
         })
         .collect();
-    Ok(json!({"total": total, "faces": faces, "ordered": arranged.ordered, "ready": arranged.ready, "ordering": arranged.ordering}))
+    Ok(
+        json!({"total": total, "faces": faces, "ordered": arranged.ordered, "ready": arranged.ready, "ordering": arranged.ordering, "outdated": arranged.outdated}),
+    )
 }
 
 /// What looking for faces that resemble a person found.
@@ -842,7 +847,7 @@ mod imp {
     /// faces are put as the last finished run had them, those it did not know after them, and `ordering` says that a run
     /// is at work (`faces.pump` takes its result in).
     pub fn arrange_unnamed(s: &mut Session, all: &mut Vec<(u64, usize, Rect)>, limit: usize, wait: bool) -> super::Arranged {
-        let none = super::Arranged { ordered: false, ready: false, ordering: false, suggestions: Default::default() };
+        let none = super::Arranged { ordered: false, ready: false, ordering: false, outdated: false, suggestions: Default::default() };
         let Some(dir) = s.face_models_dir.clone() else { return none };
         if !enabled_cached(s, &dir) {
             return none;
@@ -883,7 +888,8 @@ mod imp {
         placed.sort_by_key(|(at, _)| *at);
         // an order from before a rename must not offer the old name: the one shown while a newer one is on its way, and
         // the one kept when the run for this state failed
-        let older = ordering || s.faces.arrange.is_outdated();
+        let outdated = s.faces.arrange.is_outdated();
+        let older = ordering || outdated;
         let named: std::collections::HashSet<&str> = if older {
             s.catalog.photos().filter(|ph| ph.in_library()).flat_map(|ph| ph.meta.regions.iter().filter_map(|r| r.name.as_deref())).collect()
         } else {
@@ -898,7 +904,7 @@ mod imp {
             .collect();
         let ordered = placed.first().is_some_and(|((group, _), _)| *group == 0);
         all.extend(placed.into_iter().map(|(_, face)| face));
-        super::Arranged { ordered, ready: true, ordering, suggestions }
+        super::Arranged { ordered, ready: true, ordering, outdated, suggestions }
     }
 
     /// Whether face recognition is switched on, looked up at most once a second.
@@ -1226,7 +1232,7 @@ mod imp {
     }
 
     pub fn arrange_unnamed(_: &mut Session, _: &mut Vec<(u64, usize, lightcraft_geom::Rect)>, _: usize, _: bool) -> super::Arranged {
-        super::Arranged { ordered: false, ready: false, ordering: false, suggestions: Default::default() }
+        super::Arranged { ordered: false, ready: false, ordering: false, outdated: false, suggestions: Default::default() }
     }
 }
 
@@ -1273,7 +1279,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Unnamed Faces",
             [],
             None,
-            "{limit?: 600, wait?: true} → {total, faces: [{photo, index, rect, view, suggestion: {name, score} | null}], ordered, ready, ordering} — the faces nobody has named; with recognition running, look-alikes are next to each other and a face the named ones recognise carries the name they suggest. The order is worked out on a background thread. With `wait: false` the answer comes at once, in the last finished order (faces it did not know come after it), and `ordering: true` says a newer one is being worked out: `faces.pump` takes it in, then ask again. `view` is the box to show the face by. Name them with `faces.nameFaces`",
+            "{limit?: 600, wait?: true} → {total, faces: [{photo, index, rect, view, suggestion: {name, score} | null}], ordered, ready, ordering, outdated} — the faces nobody has named; with recognition running, look-alikes are next to each other and a face the named ones recognise carries the name they suggest. The order is worked out on a background thread. With `wait: false` the answer comes at once, in the last finished order (faces it did not know come after it), and `ordering: true` says a newer one is being worked out: `faces.pump` takes it in, then ask again. `outdated: true` says that working one out failed, so the order and the names are from before that. `view` is the box to show the face by. Name them with `faces.nameFaces`",
             super::always,
             unnamed
         ),
