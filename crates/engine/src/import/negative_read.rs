@@ -183,13 +183,19 @@ impl ScanReader {
         p.meta = info.meta.clone();
         super::defaults::apply_default_look(self.start.look(), &self.luts, info.camera_detail.as_ref(), &mut p);
         if let Some(sc) = sidecar {
-            let develop = SidecarData { develop: sc.develop.clone(), ..Default::default() };
+            let develop = SidecarData {
+                develop: sc.develop.clone(),
+                // (the crop and saved Upright are placed by these: without them the prediction differs from the commit)
+                frame: sc.frame,
+                placed_upright: sc.placed_upright,
+                ..Default::default()
+            };
             crate::sidecar::merge_into(&mut p, &develop, &self.luts, &self.now);
         }
         let mut on_the_way = Vec::new();
         if let Some(preset) = &self.preset {
             on_the_way.push(p.develop.clone());
-            let fits = |id: &str| crate::presets::profile_fits(&self.luts, id, crate::presets::photo_camera(&p.meta));
+            let fits = |id: &str| crate::presets::profile_fits(&self.luts, id, &p);
             let (d, _) = crate::presets::apply_preset_to_photo(preset, &p.develop, None, 1.0, &crate::media::source_info(&p), &fits);
             p.develop = Arc::new(d);
         }

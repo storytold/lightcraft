@@ -627,12 +627,12 @@ pub(crate) struct Seen {
 impl Seen {
     /// What the grid shows: the order and the date headers that lay it out.
     pub(crate) fn grid(app: &LightcraftApp) -> Self {
-        Self::of(&app.session.sort, app.session.source, app.session.selection.active, Some(app.ui.thumb_size))
+        Self::of(&app.session.view_sort(), app.session.source, app.session.selection.active, Some(app.ui.thumb_size))
     }
 
     /// What the filmstrip shows: the order (it has no date headers).
     pub(crate) fn strip(app: &LightcraftApp) -> Self {
-        Self::of(&app.session.sort, app.session.source, app.session.selection.active, None)
+        Self::of(&app.session.view_sort(), app.session.source, app.session.selection.active, None)
     }
 
     /// `thumb_size` is the grid's thumbnail size, which resolves its date grouping; `None` is the filmstrip.
@@ -1145,7 +1145,11 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     }
     // sizing and SDK measuring passes only paint: they sense, publish and act on nothing. A selectable list item, as
     // the filmstrip's thumbnail (`widgets::announce_cell`)
-    let target = host::Target::new(spoken).drag().selected(selected).list_item();
+    let mut target = host::Target::new(spoken).drag().selected(selected).list_item();
+    if let Some(note) = deleted_note(&photo) {
+        // (`photo_spoken` ends with it)
+        target = target.tooltip_in_name(note);
+    }
     // the grid's one Tab stop is the active photo's cell (see `show_inner`); the others take the pointer only
     let target = if stop { target } else { target.pointer_only() };
     let key = ("cell", id.0);
@@ -1396,8 +1400,16 @@ fn follow_focus(ctx: &egui::Context, response: &egui::Response, id: PhotoId, act
     }
 }
 
+/// When a photo in Recently Deleted was moved there, as its thumbnail's hover and spoken name say it.
+pub(crate) fn deleted_note(photo: &lightcraft_catalog::Photo) -> Option<String> {
+    photo.deleted.then(|| match &photo.deleted_at {
+        Some(at) => crate::i18n::tr_format!("Deleted {date}", date = crate::i18n::display_time(at)),
+        None => crate::i18n::tr("Deletion date not recorded").into(),
+    })
+}
+
 /// What a screen reader says for a photo's thumbnail, in the grid and in the filmstrip: the file,
-/// then rating / flag / label.
+/// then rating / flag / label, and for a photo in Recently Deleted when it was moved there.
 pub(crate) fn photo_spoken(catalog: &lightcraft_catalog::Catalog, photo: &lightcraft_catalog::Photo) -> String {
     let mut spoken = photo.file_name.clone();
     if photo.rating > 0 {
@@ -1410,6 +1422,9 @@ pub(crate) fn photo_spoken(catalog: &lightcraft_catalog::Catalog, photo: &lightc
     }
     if let Some(l) = photo.label {
         spoken.push_str(&crate::i18n::tr_format!(", {} label", crate::i18n::color_label(catalog, l)));
+    }
+    if let Some(note) = deleted_note(photo) {
+        spoken.push_str(&format!(", {note}"));
     }
     spoken
 }
@@ -2391,6 +2406,17 @@ pub(crate) fn preset_export_done(app: &mut LightcraftApp, ctx: &egui::Context, r
 }
 
 fn context_menu_delete(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    if crate::panels::trash_files::local_delete(app) {
+        if Row::new(crate::i18n::tr(crate::panels::trash_files::MENU_LABEL))
+            .enabled(crate::panels::trash_files::local_delete_enabled(app))
+            .named("button:contextTrashFiles")
+            .show(ui)
+            && let Err(e) = crate::menubar::run_item(app, "photo.delete", json!({}))
+        {
+            app.toast_error(ui.ctx(), e);
+        }
+        return;
+    }
     if crate::menubar::selection_deleted(app) {
         if Row::new(crate::i18n::tr("Restore")).show(ui)
             && let Err(e) = app.run("photo.restore", json!({}))

@@ -130,6 +130,9 @@ pub struct RawDecode<'a> {
     pub dcp: Option<&'a DcpProfile>,
     /// Replace a raw's single outlier photosites first ([`DevelopSettings`] `detail.nr_outliers`).
     pub outliers: bool,
+    /// Decode for a measured look ([`crate::files::load_vec_for_look`]): a camera with looks leaves its starting
+    /// colour's hue/saturation table to the look's finishing stage.
+    pub for_look: bool,
     /// Fit the camera look for an infrared photo.
     pub infrared: bool,
     /// The profile chosen by hand for the photo ([`lightcraft_develop::LensSource::Chosen`], issue #1049), which the
@@ -440,6 +443,7 @@ impl SourceRef {
                     outliers: *outliers,
                     infrared: *infrared,
                     lens: lens.as_deref(),
+                    ..RawDecode::default()
                 };
                 // (asked before the file is read: a profile that changes during the decode may not be in it)
                 let profiles = crate::camera_profiles::profiles_key();
@@ -565,12 +569,24 @@ pub struct ProbeInfo {
     /// A raw variant that can't be decoded yet: why. The file is described (and will be shown and
     /// edited) from its embedded preview; see [`lightcraft_catalog::Photo::preview_only`].
     pub preview_only: Option<String>,
+    /// How the stored image is turned into the oriented one `width × height` describes (the
+    /// file's EXIF orientation, as the decoder applies it); `None` when not known. Lightroom's
+    /// saved Upright matrices are in the stored frame ([`crate::crs::SavedUpright`]). Unlike
+    /// [`Self::orientation`] (what the file states, for face regions), it is known for every
+    /// file the decoder reads.
+    pub frame_orientation: Option<lightcraft_geom::Orientation>,
     /// A DNG that LightCraft wrote itself (its Software tag says so): the writer keeps no Exif IFD or
     /// MakerNote, so the file holds no film recipe whatever its source raw had.
     pub generated_dng: bool,
 }
 
 impl ProbeInfo {
+    /// The stored image's frame: its orientation and its size before that orientation, when both
+    /// are known (see [`crate::sidecar::SidecarData::set_frame`]).
+    pub fn stored_frame(&self) -> Option<crate::sidecar::StoredFrame> {
+        crate::sidecar::StoredFrame::of_shown(self.frame_orientation?, f64::from(self.width), f64::from(self.height))
+    }
+
     /// The file develops as a raw: not one shown from its embedded preview, which is a rendered file
     /// ([`lightcraft_catalog::Photo::develops_raw`] once the photo is made from this).
     pub fn develops_raw(&self) -> bool {

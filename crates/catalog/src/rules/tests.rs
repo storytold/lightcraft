@@ -248,19 +248,20 @@ fn same_content_as_another_photo() {
     // the twin goes to Recently Deleted: the other is alone, and counts as touched (album counts and views
     // follow an edit through the photos it touched); restored, both again
     let before = cat.revision;
-    cat.apply(Op::SetDeleted { id: PhotoId(2), deleted: true }).unwrap();
+    cat.apply(Op::SetDeleted { id: PhotoId(2), deleted: true, deleted_at: None }).unwrap();
     assert_eq!(same(&cat), Vec::<u64>::new());
     assert_eq!(cat.touched_since(before), Some(vec![PhotoId(1), PhotoId(2)]));
-    cat.apply(Op::SetDeleted { id: PhotoId(2), deleted: false }).unwrap();
+    cat.apply(Op::SetDeleted { id: PhotoId(2), deleted: false, deleted_at: None }).unwrap();
     assert_eq!(same(&cat), vec![1, 2]);
     // a batch that fails midway is undone as a whole: nothing changed
-    let bad = Op::Batch { ops: vec![Op::SetDeleted { id: PhotoId(2), deleted: true }, Op::SetRating { id: PhotoId(2), rating: 9 }] };
+    let bad =
+        Op::Batch { ops: vec![Op::SetDeleted { id: PhotoId(2), deleted: true, deleted_at: None }, Op::SetRating { id: PhotoId(2), rating: 9 }] };
     assert!(cat.apply(bad).is_err());
     assert_eq!(same(&cat), vec![1, 2]);
     // a copy of the catalog (made to count in the background) knows nothing yet, and while no smart album asks
     // its edits follow no contents; once one asks, they touch the twins, so counts made before them can follow
     let mut copy = cat.clone();
-    copy.apply(Op::SetDeleted { id: PhotoId(3), deleted: true }).unwrap();
+    copy.apply(Op::SetDeleted { id: PhotoId(3), deleted: true, deleted_at: None }).unwrap();
     let mut album = crate::Album::new(crate::AlbumId(1), "Twins");
     album.smart = Some(Box::new(crate::Filter {
         rule_set: Some(rs(json!({"rules": [{"field": "sameContent", "op": "is", "value": true}]}))),
@@ -268,7 +269,7 @@ fn same_content_as_another_photo() {
     }));
     copy.apply(Op::AddAlbum { album }).unwrap();
     let before = copy.revision;
-    copy.apply(Op::SetDeleted { id: PhotoId(2), deleted: true }).unwrap();
+    copy.apply(Op::SetDeleted { id: PhotoId(2), deleted: true, deleted_at: None }).unwrap();
     assert_eq!(copy.touched_since(before), Some(vec![PhotoId(1), PhotoId(2)]));
     // the Local photo is imported for real
     cat.apply(Op::SetLocal { id: PhotoId(7), local: false }).unwrap();
