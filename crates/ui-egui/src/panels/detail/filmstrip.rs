@@ -204,6 +204,9 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
             }
             let on_screen = left < vp.right() && left + cell_w > vp.left();
             crate::panels::grid::note_in_view(ui.ctx(), seen_key, scrolls, keep, on_screen);
+        } else {
+            // hidden from the strip, so no longer on screen: its return doesn't scroll back to it
+            crate::panels::grid::note_in_view(ui.ctx(), seen_key, false, false, false);
         }
         let padded = vp.expand2(vec2(cell_w * 4.0, 0.0));
         let start = ((padded.left() / cell_w).ceil() as usize).saturating_sub(1).min(ids.len());

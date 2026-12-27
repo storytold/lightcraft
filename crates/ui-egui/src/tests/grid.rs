@@ -638,3 +638,31 @@ fn a_filter_during_the_second_windows_glide_still_ends_on_the_active_photo() {
     let tile = crate::control::widget_hit(&h.app, &format!("secondPhoto:{}", target.0));
     assert!(tile.is_some_and(|w| w.interact_rect.is_positive()), "the active photo is out of the second window's grid");
 }
+
+/// An active photo an edit hid is not one the strips still show: a later filter change leaves a strip scrolled
+/// elsewhere where it is.
+#[test]
+fn a_strip_scrolled_away_from_a_hidden_active_photo_stays_there_when_it_returns() {
+    for (window, tile) in [(false, "film:"), (true, "secondPhoto:")] {
+        let mut h = grid(ViewMode::Detail);
+        let target = PhotoId(2050);
+        run(&mut h, "library.filter", json!({"flags": ["pick", "none"]}));
+        select(&mut h, target);
+        if window {
+            run(&mut h, "view.secondWindow", json!({"view": "grid"}));
+        }
+        let shown = |h: &Headless| crate::control::widget_hit(&h.app, &format!("{tile}{}", target.0)).is_some_and(|w| w.interact_rect.is_positive());
+        assert!(shown(&h), "{tile}");
+        // named, so it stays active though the view no longer shows it
+        run(&mut h, "photo.reject", json!({"ids": [target.0]}));
+        assert_eq!(h.app.session.selection.active, Some(target));
+        let near = if window { "secondPhoto:2049" } else { "film:2049" };
+        let r = h.request("ui.hoverWidget", json!({"id": near}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.request("ui.scroll", json!({"dy": 100_000.0}), T);
+        h.settle(SETTLE);
+        run(&mut h, "library.clearFilter", json!({}));
+        assert_eq!(h.app.session.selection.active, Some(target));
+        assert!(!shown(&h), "{tile} scrolled back to the photo");
+    }
+}

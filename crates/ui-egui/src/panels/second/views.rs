@@ -52,6 +52,9 @@ pub(super) fn grid(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 ui.scroll_to_rect(at, None);
             }
             thumbnails::note_in_view(ui.ctx(), seen_key, scrolls, keep, ui.clip_rect().intersects(at));
+        } else {
+            // as in the filmstrip: a photo hidden from the grid is no longer on screen
+            thumbnails::note_in_view(ui.ctx(), seen_key, false, false, false);
         }
         let (first, end) = crate::widgets::visible_rows(area.top(), pitch, rows, ui.clip_rect().expand2(vec2(0.0, pitch)));
         for row in first..end {

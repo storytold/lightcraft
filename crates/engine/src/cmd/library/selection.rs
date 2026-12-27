@@ -127,7 +127,16 @@ impl Session {
         let mut listed: HashSet<_> = self.visible_base_shared().1.iter().copied().collect();
         // an open drag ends before the view is read, if the selection may move: what it commits (to the other
         // selected photos too, with Auto Sync) can change what the view lists
-        let returning = self.displaced.as_ref().and_then(|d| d.original.active).is_some_and(|a| listed.contains(&a));
+        let returning = self.displaced.as_ref().is_some_and(|d| match d.original.active {
+            Some(a) if !listed.contains(&a) => false,
+            // the active photo is back already: only more of its selection coming back moves anything
+            Some(a) if self.selection.active == Some(a) => {
+                let held: HashSet<_> = self.selection.ids.iter().copied().collect();
+                d.original.ids.iter().any(|id| listed.contains(id) && !held.contains(id))
+            }
+            Some(a) => !before.contains(&a),
+            None => false,
+        });
         if self.interaction.is_some() && (returning || !self.selection.active.is_some_and(|a| listed.contains(&a))) {
             self.end_open_edit();
             listed = self.visible_base_shared().1.iter().copied().collect();
@@ -161,6 +170,12 @@ impl Session {
         let anchor = previous.active.or_else(|| self.displaced.as_ref().and_then(|d| d.original.active));
         let shown: HashSet<_> = visible.iter().copied().collect();
         let mut selection = previous.clone();
+        // after a view that showed nothing, what is waiting to return is still what is selected
+        if previous.active.is_none()
+            && let Some(d) = &self.displaced
+        {
+            selection.ids.clone_from(&d.original.ids);
+        }
         selection.ids.retain(|id| shown.contains(id));
         // a collapsed stack stands in for its own photos; else the neighbour, among the selected ones still shown
         let stack = anchor.and_then(|a| self.catalog.stack_of(a)).filter(|st| st.collapsed);

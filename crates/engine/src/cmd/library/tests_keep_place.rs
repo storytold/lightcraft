@@ -314,3 +314,40 @@ fn an_open_edit_ends_before_the_view_picks_the_photo_that_stands_in() {
     let shown = s.visible().to_vec();
     assert!(s.selection.active.is_some_and(|a| shown.contains(&a)), "active {:?} is not shown: {shown:?}", s.selection.active);
 }
+
+#[test]
+fn a_photo_list_growing_during_a_drag_ends_it_only_to_give_something_back() {
+    let mut s = six();
+    for (id, rating) in [(2, 5), (3, 3), (4, 1)] {
+        run(&mut s, "photo.rate", json!({"ids": [id], "rating": rating}));
+    }
+    run(&mut s, "develop.autoSync", json!({"on": true}));
+    run(&mut s, "library.select", json!({"ids": [2, 3, 4], "active": 3}));
+    run(&mut s, "library.filter", json!({"rating": 4}));
+    run(&mut s, "library.filter", json!({"rating": 2}));
+    run(&mut s, "develop.beginInteraction", json!({"label": "Exposure"}));
+    run(&mut s, "develop.set", json!({"control": "light.exposure", "value": 1.5}));
+    // an import batch arrives while photo 4 still waits to come back: nothing to give back yet
+    let before = s.view_listing();
+    s.keep_active_in_view(&before);
+    assert!(s.interaction.is_some(), "the drag goes on");
+    // photo 4 comes back into the selection: the drag ends first, so it doesn't take the edit
+    run(&mut s, "library.clearFilter", json!({}));
+    assert_eq!(s.selection.ids.len(), 3);
+    assert!(s.interaction.is_none());
+    let exposure = |id| s.develop_of(PhotoId(id)).map(|d| d.light.exposure);
+    assert_eq!((exposure(2), exposure(4)), (Some(1.5), Some(0.0)));
+}
+
+#[test]
+fn passing_through_a_view_that_showed_nothing_keeps_to_the_selected_photos() {
+    let mut s = six();
+    for (id, rating) in [(1, 5), (4, 5)] {
+        run(&mut s, "photo.rate", json!({"ids": [id], "rating": rating}));
+    }
+    run(&mut s, "library.select", json!({"ids": [1, 3], "active": 3}));
+    run(&mut s, "library.filter", json!({"text": "no such photo"}));
+    run(&mut s, "library.filter", json!({"text": "", "rating": 4}));
+    // as going there directly: the selected photo still shown, not the neighbour
+    assert_eq!(s.selection, Selection::single(PhotoId(1)));
+}
