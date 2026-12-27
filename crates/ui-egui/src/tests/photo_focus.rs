@@ -740,8 +740,8 @@ fn tab_goes_on_from_the_focused_photo_out_of_view() {
     assert_eq!(selected(&h).len(), 3, "the selection stays");
 }
 
-/// Paged back into view, partly at first, the focused photo owns its keys again: Enter selects it alone and the grid
-/// stays.
+/// Paged back into view, the focused photo owns its keys again: Enter selects it alone and the view stays the grid.
+/// (Partly in view: `a_key_for_the_focused_photo_in_view_or_partly_in_view_acts_at_once`.)
 #[test]
 fn a_focused_photo_paged_back_into_view_owns_its_keys_again() {
     let (mut h, order) = three_selected_and_focused();
@@ -817,4 +817,34 @@ fn a_screen_readers_click_on_the_focused_photo_out_of_view_acts_and_its_show_men
         assert_eq!(cell_and_view(&h, order[0]), before, "{how:?}: the grid does not move");
         assert_eq!(selected(&h).len(), 3, "{how:?}: the selection stays");
     }
+}
+
+/// A person who uses only the mouse sees nothing move: a right click on the active photo partly in view opens its
+/// menu, and a click that closes it (the menu may give the keyboard focus back to the photo) leaves the grid where it
+/// was, as before the photos were a Tab stop.
+#[test]
+fn closing_a_photo_menu_with_the_mouse_leaves_the_grid_where_it_was() {
+    let (mut h, order) = three_selected();
+    // scroll down by a third of the photo's height, so its top is cut off
+    let (cell, view) = cell_and_view(&h, order[0]);
+    let at = view.center();
+    assert_eq!(h.request("ui.move", json!({"x": at.x, "y": at.y}), T)["ok"], true);
+    let dy = cell.top() - view.top() + cell.height() / 3.0;
+    let r = h.request("ui.scroll", json!({"dx": 0.0, "dy": -dy, "source": "trackpad"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    still(&mut h);
+    let (cell, view) = cell_and_view(&h, order[0]);
+    assert!(shows_part(cell, view) && !view.contains_rect(cell), "the photo is partly in view: {cell:?} in {view:?}");
+    let before = h.app.grid_scroll;
+    let on = egui::pos2(cell.center().x, cell.bottom() - 12.0);
+    let r = h.request("ui.click", json!({"x": on.x, "y": on.y, "button": "right"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    still(&mut h);
+    assert!(menu_open(&h), "the photo's menu opened");
+    // (on the photo, left of where the menu hangs from the pointer)
+    let r = h.request("ui.click", json!({"x": on.x - 60.0, "y": on.y}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    still(&mut h);
+    assert!(!menu_open(&h), "the click closed the menu");
+    assert_eq!(h.app.grid_scroll, before, "the grid did not move");
 }
