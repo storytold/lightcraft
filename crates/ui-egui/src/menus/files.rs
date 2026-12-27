@@ -413,10 +413,11 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
     });
     if !problems.is_empty() {
         let shown = format!("{text} · {}", problems.join(" · "));
-        // what saving doesn't put right: a photo without a copy, or a copy left unstacked
+        // what saving doesn't put right: a photo without a copy, a copy left unstacked, or what the notes say (a photo
+        // left as it was, a copy back from Recently Deleted)
         let rest = match shortfall {
             Some(s) => Some(format!("{text} · {s}")),
-            None => (!stacked).then_some(text),
+            None => (!stacked || !notes.is_empty()).then_some(text),
         };
         app.ui.toast_once_saved = rest.map(|rest| (shown.clone(), rest));
         show(app, shown, true);

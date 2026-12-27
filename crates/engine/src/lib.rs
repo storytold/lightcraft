@@ -872,6 +872,9 @@ pub struct Session {
     pub before: HashMap<PhotoId, Arc<DevelopSettings>>,
     /// File probes from the last import review (`library.importPreview`), reused by the import.
     pub import_probes: std::collections::HashMap<String, media::ProbeInfo>,
+    /// What library files held when an import last read or added them, with their stamps: a match by content counts only
+    /// while the photo's file still holds it, and an unchanged file is not read again to tell ([`import::holder`]).
+    pub content_memo: import::ContentMemo,
     /// Serialize duplicate claims with ownership changes. Workers resolve any new paths off the UI thread.
     cleanup_identity: Arc<std::sync::Mutex<()>>,
     cleanup_changes: Vec<std::sync::mpsc::Sender<(PhotoId, Option<String>)>>,
@@ -1085,6 +1088,7 @@ impl Session {
             recent_keywords: Vec::new(),
             before: Default::default(),
             import_probes: Default::default(),
+            content_memo: Default::default(),
             cleanup_identity: Arc::default(),
             cleanup_changes: Vec::new(),
             folder_changes: None,

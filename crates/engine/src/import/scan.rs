@@ -16,6 +16,8 @@ pub struct ScanInput {
     cache: HashMap<String, ProbeInfo>,
     /// The folders the scan listed, for the import that follows.
     listed: ListedFolders,
+    /// What library files held when they were last read ([`crate::Session::content_memo`]).
+    memo: super::ContentMemo,
 }
 
 /// The library's photos of `files`: path → (photo, its summary as a candidate that is there
@@ -116,6 +118,7 @@ impl ScanInput {
             library,
             cache: std::mem::take(&mut s.import_probes),
             listed: ListedFolders::default(),
+            memo: s.content_memo.clone(),
         };
         (input, paths.to_vec())
     }
@@ -429,6 +432,16 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
         .chain(by_path.values().filter(|(_, c, _)| c.local).filter_map(|(_, _, h)| h.as_deref()));
     let mut seen_hash: HashMap<String, Option<u64>> =
         library_hashes(input.library.photos().filter(|p| !p.local), probed_hashes).into_iter().map(|(h, id)| (h, Some(id.0))).collect();
+    // A library photo whose file no longer holds the content it stored is no copy of anything by it, as the import
+    // decides it ([`super::holder`]): looked at here, on the scan's thread (a photo in Recently Deleted is offered for
+    // Restore, which checks its file itself)
+    let counts = |q: &Photo| !q.local && !q.deleted;
+    seen_hash.retain(|h, id| {
+        let Some(first) = id.map(PhotoId).filter(|first| input.library.photo(*first).is_some_and(|p| counts(p))) else { return true };
+        let found = super::holder(&input.library, first, h, &input.memo, counts);
+        *id = found.id.map(|i| i.0);
+        id.is_some()
+    });
     let mut out = Vec::with_capacity(files.len());
     let mut kept = HashMap::new();
     // (a content's browsed first copy: its path, until the first file of its own with that content stands in for it)

@@ -1,4 +1,4 @@
-use super::{Deserialize, MediaKind, Photo, PhotoId, Serialize};
+use super::{Deserialize, MediaKind, Photo, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ImportMode {
@@ -92,11 +92,6 @@ pub struct ImportOptions {
     /// one skipped as a duplicate, restored from Recently Deleted, or joined from a browsed
     /// folder (Local) is never touched, as the preset and keywords never are.
     pub recipe: Vec<(String, f64)>,
-    /// Library photos whose files are known to hold other bytes than the content hash the library stored for them
-    /// (the caller compared the files): that stale hash proves nothing, so no file is skipped as a duplicate of them
-    /// or restores them from Recently Deleted by content. A match by path still counts. Empty (the default): every
-    /// stored hash is trusted, as reading every matched file again would double the reading of a card imported twice.
-    pub stale_content: Vec<PhotoId>,
 }
 
 /// A separate folder can keep undated files out of the dated folders, without changing
@@ -287,6 +282,11 @@ pub struct ImportReport {
     pub kept: Vec<Kept>,
     /// (path, error)
     pub failed: Vec<(String, String)>,
+    /// Library photos whose files hold other bytes now than the content the library stored for them (an editor saved
+    /// over them; or gone from their folder): a file with their old bytes was not taken for their duplicate. Their
+    /// records are left as they were (Reload from Disk or Synchronize Folder brings them up to date).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<u64>,
     /// [`ImportOptions::backup`]: the backup copies made.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub backups: Vec<BackupCopy>,

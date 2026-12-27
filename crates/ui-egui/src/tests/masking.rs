@@ -2003,6 +2003,57 @@ fn edit_in_opens_the_copies_made_and_says_which_photos_got_none() {
     h.settle(SETTLE);
 }
 
+/// Review of #5593: Edit In left an earlier copy that changed on disk as it was, made and stacked its new copy, and the
+/// library could not be saved. Once a retry saves it, the toast drops what it said about the save but keeps the warning
+/// about the changed copy, for as long as it would have stayed. Before, "Library saved" replaced the whole toast, so the
+/// warning was gone at once.
+#[test]
+fn edit_in_keeps_its_warning_when_a_failed_save_is_retried() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-ext-save-warning-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img = lightcraft_raster::Rgba8 { width: 32, height: 24, data: vec![[90, 120, 150, 255]; 32 * 24] };
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    std::fs::write(dir.join("a.png"), png).unwrap();
+    let services = Services { png: None, open_with: Some(Box::new(|_: &str, _: &str| Ok(()))), ..Default::default() };
+    let store = super::unsaved::Flaky::default();
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    let stores = lightcraft_engine::library::LibraryStores {
+        dir: "flaky".into(),
+        catalog: Box::new(store.clone()),
+        files: Box::new(lightcraft_catalog::MemStore::new()),
+        on_disk: false,
+    };
+    session.open_library_in(stores, true).unwrap();
+    let app = LightcraftApp::new(session, services);
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.app.ui.settings.external_editor = "PhotoCraft".into();
+    exec(&mut h, "library.import", json!({"paths": [dir.join("a.png").to_string_lossy()]}));
+    let file = h.app.session.catalog.photos().find(|p| p.file_name == "a.png").expect("imported").id.0;
+    let first = exec(&mut h, "photo.editInExternal", json!({"ids": [file]}));
+    let first_path = first["path"].as_str().unwrap().to_string();
+    let first_name = std::path::Path::new(&first_path).file_name().unwrap().to_string_lossy().to_string();
+    // another editor saved something this version can't decode over the copy, and the library can't be saved
+    std::fs::write(&first_path, b"saved by another editor").unwrap();
+    store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = exec(&mut h, "photo.editInExternal", json!({"ids": [file]}));
+    assert_eq!(r["stacked"], true, "{r}");
+    assert!(r.get("notMade").is_none(), "{r}");
+    let unsaved = r["notSaved"].as_str().expect("the save's error").to_string();
+    let warning = format!("{first_name} changed on disk and could not be read again; it was left as it was");
+    let (text, until, _) = h.app.ui.toast.clone().expect("a toast");
+    assert!(text.contains(&warning) && text.contains(&unsaved), "{text}");
+    store.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    exec(&mut h, "library.info", json!({}));
+    h.step();
+    h.step();
+    let (after, still, _) = h.app.ui.toast.clone().expect("a toast");
+    assert!(after.contains(&warning) && !after.contains(&unsaved), "the warning stays, the save's part goes: {after}");
+    assert_eq!(still, until, "{after}");
+    let _ = std::fs::remove_dir_all(&dir);
+    h.settle(SETTLE);
+}
+
 /// Edit in PhotoCraft: a PSD copy (what PhotoCraft saves back to), handed to "PhotoCraft" for
 /// the host to find; when the host can't find it, no copy is made.
 #[test]

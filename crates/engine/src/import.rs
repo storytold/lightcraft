@@ -39,6 +39,7 @@ mod auto_read;
 mod commit;
 mod defaults;
 mod files;
+mod held;
 mod job;
 mod naming;
 mod negative_read;
@@ -64,6 +65,8 @@ pub use files::{
     launch_path, launch_path_until,
 };
 pub(crate) use files::{expand_noting, probe_all, probe_paths, probe_with};
+pub use held::ContentMemo;
+pub(crate) use held::{Holds, holder};
 #[cfg(test)]
 use job::PreparedItem;
 #[cfg(not(target_arch = "wasm32"))]

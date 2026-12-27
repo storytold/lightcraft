@@ -2996,7 +2996,11 @@ fn external_edit_reusing_a_copy_keeps_the_warning_about_a_changed_copy_met_first
         // a second copy of the same render, added after the first
         let second_path = dir.join("beach-Edit-2.tif").to_string_lossy().to_string();
         std::fs::copy(&first_path, &second_path).unwrap();
-        let added = s.execute("library.import", &json!({"paths": [second_path], "staleContent": [first_id]})).unwrap();
+        // (added as a photo of its own while the first copy's file held other bytes, then put back)
+        let render = std::fs::read(&first_path).unwrap();
+        std::fs::write(&first_path, b"saved over for a moment").unwrap();
+        let added = s.execute("library.import", &json!({"paths": [second_path]})).unwrap();
+        std::fs::write(&first_path, &render).unwrap();
         let second_id = added["imported"][0].as_u64().expect("the second copy is a photo of its own");
         // import meets the newer photo of a content hash first
         let ((changed, changed_path), (same, same_path)) =
@@ -3118,10 +3122,11 @@ fn external_edit_never_reloads_a_trashed_copy_changed_into_a_readable_file() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Review of #5593 (r8): the trashed copy's path still exists but can't be read (here a folder stands where its file
-/// was). An existing file that can't be read proves nothing: Edit In leaves the trashed record in Recently Deleted as
-/// it was, warns about it and adds the render. Before, the read error counted as "same bytes", so the record was restored,
-/// then rejected by the reuse check, and Edit In failed with the photo out of Recently Deleted.
+/// Review of #5593 (r8): the trashed copy's path still exists but is no file (here a folder stands where its file was).
+/// It holds no photo, so import takes nothing for its duplicate: Edit In leaves the trashed record in Recently Deleted as
+/// it was, warns about it (a trashed photo changed on disk) and adds the render. Before, the read error counted as "same
+/// bytes", so the record was restored, then rejected by the reuse check, and Edit In failed with the photo out of
+/// Recently Deleted.
 #[test]
 fn external_edit_leaves_a_trashed_copy_it_cannot_read_deleted() {
     let (mut s, orig, first_id, first_path, dir) = trashed_edit_copy("extedit-trashed-unreadable");
@@ -3139,51 +3144,51 @@ fn external_edit_leaves_a_trashed_copy_it_cannot_read_deleted() {
     assert_eq!(warnings.len(), 1, "{again}");
     assert_eq!(warnings[0]["id"], json!(first_id.0));
     assert_eq!(warnings[0]["path"], json!(first_path));
-    assert_eq!(warnings[0]["reason"], json!("unreadable"), "{again}");
+    assert_eq!(warnings[0]["reason"], json!("trashed"), "{again}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Review of #5593 (r8): more photos hold the render's stale content hash than Edit In examines (`MAX_STALE_MATCHES`),
-/// and the one import meets after the last retry is a changed copy in Recently Deleted. Edit In gives up with an error,
-/// and that copy, which it never proved, stays in Recently Deleted as it was. Before, the step after the loop restored
-/// whatever trashed photo the last import met without checking it; the reuse check then rejected it, so Edit In failed
-/// with that photo back in the library. With exactly `MAX_STALE_MATCHES` changed photos the last retry adds the render.
+/// Review of #5593 (root cause): many photos hold the render's content hash, as the library stored it, and an editor
+/// saved over every file but, in one case, the oldest. Import looks at each in turn (newest first) and takes none of the
+/// changed ones for the render's duplicate, so there is no limit on how many: with all of them changed (the first in
+/// Recently Deleted) the render is added, one warning per changed copy, and the trashed copy stays as it was; with the
+/// oldest left as it was, that copy is reused and the warnings about the others met first are kept. Before, Edit In
+/// proved each match itself and imported again, at most 8 times, then failed with the render removed.
 #[test]
-fn external_edit_never_restores_a_trashed_match_it_did_not_examine() {
-    for changed in [crate::cmd::convert::MAX_STALE_MATCHES, crate::cmd::convert::MAX_STALE_MATCHES + 1] {
-        let (mut s, orig, first_id, first_path, dir) = trashed_edit_copy(&format!("extedit-trashed-cap-{changed}"));
-        // more copies of the same render, each added with the content hash the trashed copy holds
+fn external_edit_looks_at_every_photo_holding_the_renders_content() {
+    for (copies, oldest_unchanged) in [(9, false), (12, false), (9, true)] {
+        let (mut s, orig, first_id, first_path, dir) = trashed_edit_copy(&format!("extedit-many-{copies}-{oldest_unchanged}"));
+        let render = std::fs::read(&first_path).unwrap();
+        std::fs::write(&first_path, b"edited in another app").unwrap();
+        // more copies of the same render: each is added while every earlier one holds other bytes, then saved over
         let mut held = vec![first_id.0];
-        for n in 2..=changed {
+        let mut paths = vec![first_path.clone()];
+        for n in 2..=copies {
             let path = dir.join(format!("beach-Edit-{n}.tif")).to_string_lossy().to_string();
-            std::fs::copy(&first_path, &path).unwrap();
-            let added = s.execute("library.import", &json!({"paths": [path], "staleContent": held})).unwrap();
-            held.push(added["imported"][0].as_u64().expect("a photo of its own"));
+            std::fs::write(&path, &render).unwrap();
+            let added = s.execute("library.import", &json!({"paths": [path], "onDeleted": "skip"})).unwrap();
+            held.push(added["imported"][0].as_u64().unwrap_or_else(|| panic!("a photo of its own: {added}")));
             std::fs::write(&path, format!("edited in another app {n}")).unwrap();
+            paths.push(path);
+        }
+        if oldest_unchanged {
+            std::fs::write(&paths[1], &render).unwrap();
         }
         let hash = s.catalog.photo(first_id).unwrap().content_hash.clone();
         assert!(held.iter().all(|id| s.catalog.photo(PhotoId(*id)).unwrap().content_hash == hash), "all hold the render's hash");
-        std::fs::write(&first_path, b"edited in another app").unwrap();
         let before = serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap();
         let undo_before = s.undo.len();
-        let files = || std::fs::read_dir(&dir).unwrap().count();
-        let files_before = files();
-        let r = s.execute("photo.editExternal", &json!({"ids": [orig.0]}));
-        if changed > crate::cmd::convert::MAX_STALE_MATCHES {
-            let e = r.as_ref().expect_err("too many changed copies").to_string();
-            assert!(
-                e.contains("(also: ") && e.contains("beach-Edit-2.tif changed on disk") && e.contains("left as it was"),
-                "the error keeps the warnings: {e}"
-            );
-            assert_eq!(s.undo.len(), undo_before, "nothing to undo");
-            assert_eq!(files(), files_before, "no stray render");
+        let at = format!("{copies} copies, the oldest unchanged {oldest_unchanged}");
+        let again = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap_or_else(|e| panic!("{at}: {e}"));
+        let warnings = again["warnings"].as_array().unwrap_or_else(|| panic!("{at}: warnings: {again}"));
+        if oldest_unchanged {
+            assert_eq!(again["id"], json!(held[1]), "{at}: the unchanged copy is reused: {again}");
+            assert_eq!(warnings.len(), copies - 2, "{at}: one warning per changed copy met before it: {again}");
         } else {
-            let again = r.unwrap_or_else(|e| panic!("the last retry adds the render: {e}"));
-            assert!(!held.contains(&again["id"].as_u64().unwrap()), "{again}");
-            assert_eq!(again["warnings"].as_array().map(Vec::len), Some(changed), "one warning per changed copy: {again}");
-            assert_eq!(s.undo.len(), undo_before + 1, "one undo step");
+            assert!(!held.contains(&again["id"].as_u64().unwrap()), "{at}: the render is added: {again}");
+            assert_eq!(warnings.len(), copies, "{at}: one warning per changed copy: {again}");
         }
-        let at = format!("{changed} changed copies");
+        assert_eq!(s.undo.len(), undo_before + 1, "{at}: one undo step");
         assert_eq!(serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap(), before, "{at}: still in Recently Deleted, as it was");
         assert_eq!(std::fs::read(&first_path).unwrap(), b"edited in another app");
         let _ = std::fs::remove_dir_all(dir);

@@ -631,9 +631,6 @@ fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
 /// Most photos one Edit In renders (each becomes a full-size file on disk and a library photo).
 const MAX_EDIT_COPIES: usize = 50;
 
-/// Most library photos with a stale content hash one Edit In brings up to date before it gives up on adding its render.
-pub(crate) const MAX_STALE_MATCHES: usize = 8;
-
 /// `e` with what Edit In left as it was (`warnings`, each with its `warning` text) said in its message, so a failure
 /// after some photos were handled does not hide them.
 fn with_warnings(e: crate::EngineError, warnings: &[Value]) -> crate::EngineError {
@@ -705,95 +702,52 @@ fn edit_copy_inner(
     let disk = crate::export::Disk { publish_new: Some(lightcraft_catalog::safe_file::write_new_group_durable), exists: &taken, ..native };
     let files = crate::export::export_batch(s, &[id], opts, &to, &mut write, disk).map_err(|e| bad(C, e))?;
     let out = files.first().and_then(|entry| entry["path"].as_str()).ok_or_else(|| bad(C, "nothing was written"))?.to_string();
-    // A photo in Recently Deleted is matched by its content hash too, and that hash may be just as stale: import is
-    // told to leave a trashed match where it is (`onDeleted: skip`, so it comes back among the duplicates, as a photo in
-    // the library does), and Edit In proves every match ([`prove_match`]) before anything changes or restores it.
-    let import = |s: &mut Session, stale_content: &[u64]| {
-        s.execute("library.import", &json!({"paths": [out], "staleContent": stale_content, "onDeleted": "skip"}))
-    };
-    let mut r = import(s, &[])?;
-    // A library photo import took the render for by content, while its file holds other bytes now (or can't be read):
-    // an editor saved over that file, and the content hash the library stored for it went stale. Edit In has just proved
-    // that photo is no copy of the render, so the next import is told so (`staleContent`: its stored hash is no proof of
-    // a duplicate) and adds the render. Once the render is in the library (added, or a copy reused), each photo in the
-    // library proved so that is also this photo's own edit copy (its name and folder) is reloaded from disk, by Reload
-    // from Disk itself (`photo.reload`: everything its file says now, its size, dimensions, content hash and what it
-    // reads of the file, for it and the virtual copies that share the file); any other photo is left as it was, with a
-    // warning. When its file can't be read (a variant the editor saved that this version can't decode, or a file still
-    // being written) the reload changes nothing: the photo keeps its record, so Synchronize Folder still flags it as
-    // changed, and the failure is a warning beside the render added, not a reason to add nothing. When Edit In fails
-    // after all (a later match proves nothing, or there are too many), nothing was reloaded: the catalog and the undo
-    // history stay as they were. A photo in Recently Deleted (or sharing its file with one) is never reloaded: what the
-    // person trashed stays exactly as it was, and a warning names it. (Import compares hashes only: reading every matched
-    // file again would double the reading of a card imported twice. Several photos may hold the stale hash: each is
-    // proved in turn, at most `MAX_STALE_MATCHES` of them.)
-    let mut stale_content = Vec::new();
-    let mut to_reload: Vec<(lightcraft_catalog::PhotoId, String)> = Vec::new();
-    let mut examined = 0;
+    // A photo in Recently Deleted is matched by its content too: import is told to leave a trashed match where it is
+    // (`onDeleted: skip`, so it comes back among the duplicates, as a photo in the library does), and Edit In restores
+    // only its own edit copy ([`prove_match`]).
+    // A match counts only while the photo's file still holds the content the library stored for it: once an editor
+    // saved over the last edit copy, the render is no copy of it, so import adds it and names that photo among
+    // `changed` ([`crate::import::holder`]).
     let name = opts.file_name_for(&ph, 1);
-    let reuse = loop {
-        // (`None` for a photo whose file is gone: there is nothing to read again)
-        let (stale, unreadable) = match prove_match(s, &r, &out, &name, &dir) {
-            Proof::Nothing | Proof::NotReusable => break None,
-            Proof::Copy(copy) => break Some(copy),
-            Proof::Stale(stale, unreadable) => (stale, Some(unreadable)),
-            Proof::Gone(gone) => (gone, None),
-        };
-        if examined == MAX_STALE_MATCHES || stale_content.contains(&stale.0) {
-            // proved no copy of the render, but no more retries: this match is neither reloaded nor restored
-            let _ = std::fs::remove_file(&out);
-            left_changed(s, warnings, &to_reload);
-            let how_many = if examined == MAX_STALE_MATCHES { format!("more than {MAX_STALE_MATCHES} ") } else { String::new() };
-            return Err(bad(
-                C,
-                format!(
-                    "the edit copy was not added: {how_many}library photos hold its content and changed on disk since the library read them (Synchronize Folder, then try again)"
-                ),
-            ));
+    // An edit copy in Recently Deleted whose file is gone holds no file import could match, but an unchanged render is
+    // that copy again: it is restored and relinked to the render (#3617), as Restore follows a photo's content
+    if let Some(copy) = trashed_copy_for(s, &out, &name, &dir) {
+        let (copy, path, restored, stacked) = reused_copy(s, copy, id, &out)?;
+        let mut copy = stacked_result(json!({"path": path, "id": copy, "original": id.0}), stacked);
+        if restored {
+            copy["restored"] = json!(true);
         }
-        examined += 1;
-        // the photos that share its file (its virtual copies) hold the same stale hash: all are proved by that file
+        return Ok(copy);
+    }
+    let r = s.execute("library.import", &json!({"paths": [out], "onDeleted": "skip"}))?;
+    // Each photo import found changed on disk: only this photo's own edit copy (in its folder, named as Edit In names
+    // it: [`is_edit_copy_name`]) is reloaded from disk once the render is in the library, by Reload from Disk itself
+    // (`photo.reload`: everything its file says now, for it and the virtual copies that share the file). Any other
+    // photo that once held these bytes (a delivery copy in another folder, say) is no business of Edit In: its record
+    // is left as it was (Synchronize Folder finds it changed) and a warning says so, as for one in Recently Deleted,
+    // which stays exactly as the person trashed it. One whose file is gone is left as it is, flagged missing.
+    let mut to_reload: Vec<(lightcraft_catalog::PhotoId, String)> = Vec::new();
+    let mut seen_files: Vec<String> = Vec::new();
+    let changed = r["changed"].as_array().into_iter().flatten().filter_map(Value::as_u64).map(lightcraft_catalog::PhotoId);
+    for stale in changed {
         let file = photo_path(s, stale);
-        let family: Vec<lightcraft_catalog::PhotoId> =
-            s.catalog.photos().filter(|p| p.id == stale || matches!(&p.source, Source::File { path } if *path == file)).map(|p| p.id).collect();
-        stale_content.extend(family.iter().map(|p| p.0));
-        let trashed = family.iter().any(|p| s.catalog.photo(*p).is_some_and(|p| p.deleted));
-        // (`reason`, for a frontend to tell them apart: "unreadable", "trashed" for a file that was read and differs, or
-        // "changed" for one read that is not this photo's edit copy)
-        let failure = match unreadable {
-            None => None,
-            Some(Some(why)) => {
-                Some((file.clone(), "unreadable", format!("{file} changed on disk since the library read it, and could not be read ({why})")))
-            }
-            Some(None) if trashed => {
-                Some((file.clone(), "trashed", format!("{file} changed on disk since the library read it, and its photo is in Recently Deleted")))
-            }
-            // Only this photo's own edit copy (in its folder, named as Edit In names it: [`is_edit_copy_name`]) is
-            // reloaded: an editor saved over it. Any other photo that once held these bytes (a delivery copy in another
-            // folder, say) is no business of Edit In: its stored hash still proves nothing about the render, which is
-            // added, but its record is left exactly as it was (Synchronize Folder finds it changed) and a warning says so.
-            Some(None) if !is_edit_copy_name(&name, &dir, &file) => {
-                Some((file.clone(), "changed", format!("{file} changed on disk since the library read it")))
-            }
-            // (reloaded only once the render is in the library, below: a later match can still end Edit In with an
-            // error, which must leave the catalog and the undo history as they were)
-            Some(None) => {
-                to_reload.push((stale, file.clone()));
-                None
-            }
-        };
-        if let Some((path, reason, why)) = failure {
-            push_failure(s, warnings, stale, path, reason, why);
+        if file.is_empty() || seen_files.contains(&file) || !Path::new(&file).exists() {
+            continue;
         }
-        r = match import(s, &stale_content) {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = std::fs::remove_file(&out);
-                left_changed(s, warnings, &to_reload);
-                return Err(e);
-            }
-        };
-    };
+        seen_files.push(file.clone());
+        let family: Vec<&Photo> = s.catalog.photos().filter(|p| matches!(&p.source, Source::File { path } if *path == file)).map(|p| &**p).collect();
+        // (`reason`, for a frontend to tell them apart: "trashed" or "changed")
+        if family.iter().any(|p| p.deleted) {
+            let why = format!("{file} changed on disk since the library read it, and its photo is in Recently Deleted");
+            push_failure(s, warnings, stale, file, "trashed", why);
+        } else if !is_edit_copy_name(&name, &dir, &file) {
+            push_failure(s, warnings, stale, file.clone(), "changed", format!("{file} changed on disk since the library read it"));
+        } else {
+            let owner = s.catalog.photo(stale).and_then(|p| file_owner(s, p)).map_or(stale, |o| o.id);
+            to_reload.push((owner, file));
+        }
+    }
+    let reuse = prove_match(s, &r, &out, &name, &dir);
     // the warnings gathered on the way are the caller's: in the result, or said in the message of an error
     let (copy, path, restored, stacked) = match (r["imported"].get(0).and_then(Value::as_u64), reuse) {
         (Some(new), _) => {
@@ -854,28 +808,13 @@ fn left_changed(s: &Session, warnings: &mut Vec<Value>, to_reload: &[(lightcraft
     }
 }
 
-/// What Edit In knows of the library photo the import of its render matched, before anything reloads or restores it.
-enum Proof {
-    /// Import added the render, or matched no photo (it failed, or matched one without a record).
-    Nothing,
-    /// An edit copy of this photo holding exactly the render (or one in Recently Deleted whose file is gone, which then
-    /// follows the render): the copy to reuse.
-    Copy(lightcraft_catalog::PhotoId),
-    /// Its file holds other bytes than the render, or exists and can't be read (why): its stored content hash went stale
-    /// and proves nothing.
-    Stale(lightcraft_catalog::PhotoId, Option<String>),
-    /// A photo in the library whose file is gone (and those sharing that file): its stored content hash, read from a file
-    /// that is no longer there, proves nothing about the render, which is added as a photo of its own. The photo is never
-    /// reused, relinked or changed: its file may be on a volume that is only offline, and it stays flagged as missing.
-    Gone(lightcraft_catalog::PhotoId),
-    /// The render's bytes, but not this photo's edit copy (same bytes alone don't make one): never reused, restored or
-    /// changed.
-    NotReusable,
-}
-
-/// Prove the photo `r` (the import of the render `out`) matched: Edit In reuses (and restores from Recently Deleted)
-/// only a [`Proof::Copy`], and reloads only a [`Proof::Stale`] photo in the library that is this photo's edit copy by
-/// its name and folder. `name` is the render's file name and `dir` its folder.
+/// The edit copy of this photo that the import of the render `out` (`r`) matched, to reuse (and restore from Recently
+/// Deleted), if it is one. `name` is the render's file name and `dir` its folder.
+///
+/// Import matched it by content only while its file holds the content the library stored for it, or can't be looked
+/// at ([`crate::import::holder`]), so its file is asked again here, through the same memory (its stamp alone, unless it
+/// changed since): a copy is reused only while its file holds exactly the render. A file that can't be read proves
+/// nothing. (A trashed copy whose file is gone is no match of import's: [`trashed_copy_for`] finds it before.)
 ///
 /// Only the name proves which photo a copy was made from: in `dir` and named as Edit In names this photo's copy now
 /// (`<name>-Edit…`). Nothing else does. Same bytes don't; neither does a stack with the original (anyone can stack an
@@ -884,21 +823,16 @@ enum Proof {
 /// was renamed is not reused while it holds exactly the render: Edit In fails with the "same content" error and
 /// changes nothing (that copy and its file are left as they were). Only a stored link from a copy to its original
 /// can prove the rename case (#6138).
-fn prove_match(s: &Session, r: &Value, out: &str, name: &str, dir: &str) -> Proof {
+fn prove_match(s: &Session, r: &Value, out: &str, name: &str, dir: &str) -> Option<lightcraft_catalog::PhotoId> {
     if r["imported"].get(0).is_some() {
-        return Proof::Nothing;
+        return None;
     }
-    let Some(ph) = r["duplicates"].get(0).and_then(|d| d["existing"].as_u64()).and_then(|i| s.catalog.photo(lightcraft_catalog::PhotoId(i))) else {
-        return Proof::Nothing;
-    };
-    let Source::File { path } = &ph.source else { return Proof::NotReusable };
+    let ph = r["duplicates"].get(0).and_then(|d| d["existing"].as_u64()).and_then(|i| s.catalog.photo(lightcraft_catalog::PhotoId(i)))?;
+    let Source::File { path } = &ph.source else { return None };
     // Of the photos holding the matched content, import names the newest: a virtual copy of the edit copy shares its
     // file, bytes and hash. The edit copy is the photo whose file it is ([`file_owner`]): a virtual copy is never
     // restacked or restored while its master holds the file.
-    let owner = file_owner(s, ph);
-    // the file itself proves what the photo holds: the content hash import matched goes stale once an editor saves over
-    // the file. A file that exists but can't be read proves nothing either way; a confirmed missing one is the case of a
-    // trashed copy whose file is gone, which [`reused_copy`] relinks to the render when it restores it.
+    let owner = file_owner(s, ph)?;
     // A match by the render's own path proves nothing about content (that record never read this file): the render is
     // never placed at a path a record holds ([`edit_copy`]), so such a record was not made from it and is never reused.
     // The record can still name the render's own file by another spelling of its path (a `.` or `..` segment, the other
@@ -906,37 +840,49 @@ fn prove_match(s: &Session, r: &Value, out: &str, name: &str, dir: &str) -> Proo
     // copy only when the content hash it stored is the render's, and its name is the render's own; the render is kept
     // as its file ([`reused_copy`]).
     if path == out {
-        return Proof::NotReusable;
+        return None;
     }
+    let stored = crate::cmd::missing::stored_hash(ph)?;
     let is_render = is_same_file(path, out);
-    if is_render && crate::cmd::missing::stored_hash(ph).is_none_or(|h| crate::cmd::missing::file_hash(out).as_deref() != Some(h)) {
-        return Proof::NotReusable;
+    if is_render && crate::cmd::missing::file_hash(out).as_deref() != Some(stored) {
+        return None;
     }
-    let same = match Path::new(path).try_exists() {
-        Ok(false) => Err(None),
-        Ok(true) => crate::import_move::same_bytes(Path::new(out), Path::new(path)).map_err(|e| Some(e.to_string())),
-        Err(e) => Err(Some(e.to_string())),
-    };
-    let copy = match same {
-        Ok(false) => return Proof::Stale(ph.id, None),
-        Err(Some(why)) => return Proof::Stale(ph.id, Some(why)),
-        Ok(true) => true,
-        // A file that is gone is followed to the render only for an owner in Recently Deleted that is the one record of
-        // that file: restoring and relinking it while a photo in the library (or another record, in Recently Deleted)
-        // still points at the old path would leave a master and its virtual copies on different files. Otherwise the
-        // whole file family stays as it is and the render is added as its own photo.
-        Err(None) if !owner.is_some_and(|o| o.deleted && !s.catalog.photos().any(|p| p.id != o.id && p.source == o.source)) => {
-            return Proof::Gone(ph.id);
-        }
-        // (relinked only onto a path no other record holds, as import does)
-        Err(None) => !s.catalog.photos().any(|p| matches!(&p.source, Source::File { path } if path == out)),
-    };
+    let copy = is_render || s.content_memo.holds(path, stored) == crate::import::Holds::Yes;
     // only a copy this command could have made: next to the original and named `<name>-Edit…` (see above)
     let named = if is_render { out } else { path.as_str() };
-    match owner {
-        Some(owner) if copy && is_edit_copy_name(name, dir, named) => Proof::Copy(owner.id),
-        _ => Proof::NotReusable,
+    (copy && is_edit_copy_name(name, dir, named)).then_some(owner.id)
+}
+
+/// The edit copy of this photo in Recently Deleted that the render `out` brings back ([`edit_copy`]): its file is gone,
+/// it is the one record of that file and no virtual copy (restoring and relinking one record while another still points
+/// at the old path would leave a master and its virtual copies on different files), it is named and placed as this
+/// photo's edit copy ([`is_edit_copy_name`]), and the content hash it stored is the render's. The newest such copy; the
+/// render is read only when there is one to compare.
+fn trashed_copy_for(s: &Session, out: &str, name: &str, dir: &str) -> Option<lightcraft_catalog::PhotoId> {
+    // (relinked only onto a path no other record holds, as import does)
+    if s.catalog.photos().any(|p| matches!(&p.source, Source::File { path } if path == out)) {
+        return None;
     }
+    let mut candidates: Vec<&Photo> = s
+        .catalog
+        .photos()
+        .filter(|p| p.deleted && p.copy_of.is_none())
+        .filter(|p| match &p.source {
+            Source::File { path } => {
+                is_edit_copy_name(name, dir, path)
+                    && matches!(Path::new(path).try_exists(), Ok(false))
+                    && !s.catalog.photos().any(|q| q.id != p.id && q.source == p.source)
+            }
+            Source::Demo { .. } => false,
+        })
+        .map(|p| &**p)
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let render = crate::cmd::missing::file_hash(out)?;
+    candidates.sort_by_key(|p| std::cmp::Reverse(p.id.0));
+    candidates.into_iter().find(|p| crate::cmd::missing::stored_hash(p) == Some(render.as_str())).map(|p| p.id)
 }
 
 /// The photo whose file `ph`, a photo import matched, holds: the one Edit In may reuse. A photo that is no virtual copy

@@ -9184,32 +9184,6 @@ fn a_bare_auto_sidecar_is_read_on_the_profile_of_a_preset_without_white_balance(
     }
 }
 
-/// `staleContent` names library photos whose files are known to hold other bytes than their stored content hash
-/// says: a file with that hash is imported as a photo of its own instead of being skipped as their duplicate, while a
-/// match by path still counts, and a bad list is refused before anything is imported (#5593).
-#[test]
-fn import_does_not_take_a_file_for_a_copy_of_a_photo_with_a_stale_hash() {
-    let dir = temp_dir("stale-content");
-    let (a, b) = (dir.join("a.png"), dir.join("b.png"));
-    write_png(&a, 3);
-    std::fs::copy(&a, &b).unwrap();
-    let mut s = Session::new().with_fs();
-    s.execute("library.import", &json!({"paths": [a.to_string_lossy()]})).unwrap();
-    let had = s.active().unwrap();
-    let r = s.execute("library.import", &json!({"paths": [b.to_string_lossy()]})).unwrap();
-    assert_eq!(r["duplicates"][0]["existing"], json!(had.0), "{r}");
-    let e = s.execute("library.import", &json!({"paths": [b.to_string_lossy()], "staleContent": ["x"]})).unwrap_err();
-    assert!(e.to_string().contains("staleContent"), "{e}");
-    assert_eq!(s.catalog.len(), 1);
-    let r = s.execute("library.import", &json!({"paths": [b.to_string_lossy()], "staleContent": [had.0]})).unwrap();
-    assert_eq!(r["imported"].as_array().map(Vec::len), Some(1), "{r}");
-    assert_eq!(s.catalog.len(), 2);
-    // (by path, the photo is still the one the library has)
-    let r = s.execute("library.import", &json!({"paths": [a.to_string_lossy()], "staleContent": [had.0]})).unwrap();
-    assert_eq!(r["imported"].as_array().map(Vec::len), Some(0), "{r}");
-    let _ = std::fs::remove_dir_all(dir);
-}
-
 /// A lossless conversion changes the photo's content identity but not its raw data: a raw whose decoding did not change
 /// keeps the Smart Preview it was edited from, so it still edits with its original offline.
 #[test]
@@ -9345,5 +9319,175 @@ fn convert_to_dng_replaces_source_facts_without_reusing_old_sensor_proxies() {
         assert_eq!(s.catalog.photo(id).unwrap(), &after);
         assert_eq!(after.source, Source::File { path: output.into() });
         assert_eq!(std::fs::read(&raw).unwrap(), input);
+    }
+}
+
+/// Issue #4252 (#5593): `scan.png` was imported, then saved over in another editor; the untouched scan, kept in a
+/// backup folder, holds the bytes the library stored for that photo, which its file no longer holds. It is no copy of
+/// anything in the library, so it is imported (by library.import, which the import dialog's job also runs, and by Auto
+/// Import), and the photo found changed is reported, its record left as it was; the preview doesn't mark it as
+/// imported. Undo takes it out again, and the next import adds it again. Before, it was refused as a duplicate of
+/// `scan.png`.
+#[test]
+fn a_file_holding_the_old_bytes_of_a_photo_saved_over_since_is_imported() {
+    let dir = temp_dir("stale-old-bytes");
+    let (scan, backup) = (dir.join("scan.png"), dir.join("backup/scan.png"));
+    write_png(&scan, 3);
+    std::fs::create_dir_all(backup.parent().unwrap()).unwrap();
+    std::fs::copy(&scan, &backup).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [scan]})).unwrap();
+    let had = s.active().unwrap();
+    let before = serde_json::to_value(&**s.catalog.photo(had).unwrap()).unwrap();
+    // a real duplicate while the file is as the library read it
+    let r = s.execute("library.import", &json!({"paths": [backup]})).unwrap();
+    assert_eq!(r["duplicates"][0]["existing"], json!(had.0), "{r}");
+    assert!(r.get("changed").is_none(), "{r}");
+    // saved over in another editor
+    write_png(&scan, 4);
+    let preview = s.execute("library.importPreview", &json!({"paths": [backup]})).unwrap();
+    assert_eq!(preview["duplicates"], 0, "the preview offers it: {preview}");
+    assert_eq!(preview["candidates"][0]["duplicate"], Value::Null, "{preview}");
+    let r = s.execute("library.import", &json!({"paths": [backup]})).unwrap();
+    assert_eq!(ids(&r, "imported"), 1, "{r}");
+    assert_eq!(r["changed"], json!([had.0]), "{r}");
+    assert_eq!(serde_json::to_value(&**s.catalog.photo(had).unwrap()).unwrap(), before, "the changed photo's record is left as it was");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.len(), 1, "undo takes it out");
+    let r = s.execute("library.import", &json!({"paths": [backup]})).unwrap();
+    assert_eq!(ids(&r, "imported"), 1, "imported again: {r}");
+    let _ = std::fs::remove_dir_all(dir);
+
+    // Auto Import: the old bytes arrive in the watched folder
+    let root = temp_dir("stale-old-bytes-auto");
+    let (lib, watch) = (root.join("Library"), root.join("Watch"));
+    let scan = root.join("scan.png");
+    write_png(&scan, 3);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [scan]})).unwrap();
+    let had = s.active().unwrap();
+    std::fs::create_dir_all(&watch).unwrap();
+    std::fs::copy(&scan, watch.join("arrival.png")).unwrap();
+    write_png(&scan, 4);
+    s.execute("library.autoImport", &json!({"folder": watch, "copy": false})).unwrap();
+    s.execute("library.autoImportScan", &json!({})).unwrap();
+    let r = s.execute("library.autoImportScan", &json!({})).unwrap();
+    assert_eq!(ids(&r, "imported"), 1, "{r}");
+    assert_eq!(s.catalog.photos().filter(|p| p.content_hash == s.catalog.photo(had).unwrap().content_hash).count(), 2);
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// #5593: whether a library photo's file still holds the content a match names is asked of the disk by its stamp: a
+/// file is read only when its stamp changed since the library last read (or added) it. A real duplicate, the preview
+/// of one, and a card imported again read none of the library's files; a file saved over is read once, and not again
+/// while it stays as it is.
+#[test]
+fn import_reads_a_library_file_only_when_its_stamp_changed() {
+    let root = temp_dir("stale-reads");
+    let (lib, card) = (root.join("Library"), root.join("card"));
+    for n in 0..3u8 {
+        write_png(&card.join(format!("IMG_{n}.png")), 10 + n);
+    }
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let first = s.execute("library.import", &json!({"paths": [card], "mode": "copy"})).unwrap();
+    assert_eq!(ids(&first, "imported"), 3, "{first}");
+    let reads = s.content_memo.reads();
+    let preview = s.execute("library.importPreview", &json!({"paths": [card]})).unwrap();
+    assert_eq!(preview["duplicates"], 3, "{preview}");
+    let again = s.execute("library.import", &json!({"paths": [card], "mode": "copy"})).unwrap();
+    assert_eq!((ids(&again, "imported"), ids(&again, "duplicates")), (0, 3), "{again}");
+    assert_eq!(s.content_memo.reads(), reads, "a card imported before reads none of the library's files");
+    // one of the library's copies saved over: read once, then known
+    let copy = s.catalog.photos().find(|p| p.file_name == "IMG_1.png").map(|p| p.library_file().unwrap().to_string()).unwrap();
+    write_png(Path::new(&copy), 99);
+    let r = s.execute("library.import", &json!({"paths": [card], "mode": "copy"})).unwrap();
+    assert_eq!((ids(&r, "imported"), ids(&r, "duplicates")), (1, 2), "{r}");
+    assert_eq!(s.content_memo.reads(), reads + 1, "only the changed file is read");
+    let r = s.execute("library.import", &json!({"paths": [card], "mode": "copy"})).unwrap();
+    assert_eq!((ids(&r, "imported"), ids(&r, "duplicates")), (0, 3), "{r}");
+    assert_eq!(s.content_memo.reads(), reads + 1, "and not again");
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// #5593: a library photo whose file can't be looked at proves nothing either way: with its folder gone too (an
+/// offline volume), a file of its content is still its duplicate, as before. A file gone from a folder that is there
+/// holds nothing: the incoming file, the only one left with those bytes, is imported (the photo is reported changed).
+#[test]
+fn an_offline_original_still_counts_and_a_deleted_one_does_not() {
+    for offline in [true, false] {
+        let dir = temp_dir(&format!("stale-offline-{offline}"));
+        let (orig, other) = (dir.join("volume/a.png"), dir.join("card/a.png"));
+        write_png(&orig, 5);
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::copy(&orig, &other).unwrap();
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [orig]})).unwrap();
+        let had = s.active().unwrap();
+        if offline {
+            std::fs::remove_dir_all(dir.join("volume")).unwrap();
+        } else {
+            std::fs::remove_file(&orig).unwrap();
+        }
+        let r = s.execute("library.import", &json!({"paths": [other]})).unwrap();
+        if offline {
+            assert_eq!(r["duplicates"][0]["existing"], json!(had.0), "offline: {r}");
+        } else {
+            assert_eq!(ids(&r, "imported"), 1, "deleted: {r}");
+            assert_eq!(r["changed"], json!([had.0]), "{r}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// #5593: many library photos hold one stored content hash (each added while the earlier ones' files held other bytes),
+/// a virtual copy among them. Import looks at them newest first, with no limit on how many: a file of that content is
+/// a duplicate of the newest one whose file still holds it, and the ones met before it are reported changed (a virtual
+/// copy with its master, its shared file read once); when none holds it, the file is imported. Only the files whose
+/// stamps changed since they were last read are read.
+#[test]
+fn import_looks_at_every_photo_holding_a_content() {
+    for unchanged in [Some(3usize), None] {
+        let dir = temp_dir(&format!("stale-many-{unchanged:?}"));
+        let incoming = dir.join("in/old.png");
+        write_png(&incoming, 7);
+        let mut s = Session::new().with_fs();
+        let mut photos = Vec::new();
+        for n in 0..12 {
+            let path = dir.join(format!("p{n}.png"));
+            std::fs::copy(&incoming, &path).unwrap();
+            let r = s.execute("library.import", &json!({"paths": [path]})).unwrap();
+            let id = r["imported"][0].as_u64().unwrap_or_else(|| panic!("photo {n} is a photo of its own: {r}"));
+            photos.push((PhotoId(id), path.clone()));
+            write_png(&path, 100 + n as u8);
+        }
+        // a virtual copy of the newest
+        let vc = s.execute("photo.virtualCopy", &json!({"ids": [photos[11].0.0]})).unwrap();
+        let vc = PhotoId(vc["ids"][0].as_u64().or_else(|| vc["id"].as_u64()).unwrap_or_else(|| panic!("{vc}")));
+        if let Some(n) = unchanged {
+            std::fs::copy(&incoming, &photos[n].1).unwrap();
+        }
+        let reads = s.content_memo.reads();
+        let r = s.execute("library.import", &json!({"paths": [incoming]})).unwrap();
+        let changed: Vec<u64> = r["changed"].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
+        assert!(changed.contains(&vc.0) && changed.contains(&photos[11].0.0), "the virtual copy with its master: {r}");
+        match unchanged {
+            Some(n) => {
+                assert_eq!(r["duplicates"][0]["existing"], json!(photos[n].0.0), "{r}");
+                assert_eq!(changed.len(), 12 - n, "the newer ones and the virtual copy: {r}");
+                // (the files saved over were read by the imports that added the next ones and are known: only the
+                // newest, saved over after its import, and the one put back are read)
+                assert_eq!(s.content_memo.reads() - reads, 2, "only the files whose stamps changed are read: {r}");
+            }
+            None => {
+                assert_eq!(ids(&r, "imported"), 1, "{r}");
+                assert_eq!(changed.len(), 13, "{r}");
+                assert_eq!(s.content_memo.reads() - reads, 1, "only the newest file, saved over after its import, is read: {r}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

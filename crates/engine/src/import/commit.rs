@@ -707,11 +707,8 @@ fn prepared_hashes(s: &Session, opts: &ImportOptions, items: &[PreparedItem]) ->
         PreparedItem::Ready(r) if r.generated_dng && !opts.local => r.info.content_hash.as_deref(),
         _ => None,
     });
-    // (a photo in `stale_content` owns no content by its stored hash)
-    let mut hashes = super::scan::library_hashes(
-        s.catalog.photos().filter(|p| !(p.local || p.deleted && opts.on_deleted == OnDeleted::Fresh || opts.stale_content.contains(&p.id))),
-        converted,
-    );
+    let mut hashes =
+        super::scan::library_hashes(s.catalog.photos().filter(|p| !(p.local || p.deleted && opts.on_deleted == OnDeleted::Fresh)), converted);
     // A same-source virtual copy also has the DNG hash. Match the deleted master,
     // just as preparation did when it found the incoming raw's alias.
     if opts.on_deleted == OnDeleted::Restore {
@@ -738,12 +735,11 @@ fn prepared_hashes(s: &Session, opts: &ImportOptions, items: &[PreparedItem]) ->
 }
 
 /// Deleted records that Fresh can replace, indexed by their last known hash and path.
-/// A record in `opts.stale_content` is replaced only by its path: its stored hash proves nothing.
-fn fresh_replacement_targets(s: &Session, opts: &ImportOptions) -> (HashMap<String, PhotoId>, HashMap<String, PhotoId>) {
+fn fresh_replacement_targets(s: &Session, on_deleted: OnDeleted) -> (HashMap<String, PhotoId>, HashMap<String, PhotoId>) {
     let (mut hashes, mut paths) = (HashMap::new(), HashMap::new());
-    if opts.on_deleted == OnDeleted::Fresh {
+    if on_deleted == OnDeleted::Fresh {
         for photo in s.catalog.photos().filter(|p| p.deleted) {
-            if let Some(hash) = photo.content_hash.as_ref().filter(|_| !opts.stale_content.contains(&photo.id)) {
+            if let Some(hash) = &photo.content_hash {
                 hashes.insert(hash.clone(), photo.id);
             }
             if let Source::File { path } = &photo.source {
@@ -807,10 +803,27 @@ fn restore_by_origin(s: &Session, ready: ReadyFile, id: PhotoId, cleanup: &mut V
     PreparedItem::Duplicate { path: ready.path, existing: Some(id), reason: "content", hash: Some(raw), restore: RestoreTarget::Keep, file: None }
 }
 
-/// The library's photos by content, leaving out `stale`: photos whose files hold other bytes than their stored hash.
-fn existing_hashes(s: &Session, stale: &[PhotoId]) -> HashMap<String, PhotoId> {
+/// [`super::holder`] at commit: photo `id`, which import matched by content `hash`, or another photo that still holds
+/// it; `None` when none does. The photos found changed go to the report. A photo in Recently Deleted is looked at only
+/// when the import leaves it there (Restore checks the file itself), one added by this import not at all.
+fn holder_now(s: &Session, opts: &ImportOptions, id: PhotoId, hash: &str, report: &mut ImportReport) -> Option<PhotoId> {
+    let skip = opts.on_deleted == OnDeleted::Skip;
+    let counts = |q: &Photo| !q.local && (!q.deleted || skip);
+    if !s.catalog.photo(id).is_some_and(|p| counts(p)) {
+        return Some(id);
+    }
+    let found = super::holder(&s.catalog, id, hash, &s.content_memo, counts);
+    for c in found.changed {
+        if !report.changed.contains(&c.0) {
+            report.changed.push(c.0);
+        }
+    }
+    found.id
+}
+
+fn existing_hashes(s: &Session) -> HashMap<String, PhotoId> {
     let mut index = HashMap::new();
-    for photo in s.catalog.photos().filter(|p| !p.local && !stale.contains(&p.id)) {
+    for photo in s.catalog.photos().filter(|p| !p.local) {
         if let Some(hash) = &photo.content_hash {
             index.entry(hash.clone()).or_insert(photo.id);
         }
@@ -957,7 +970,12 @@ pub fn commit_batch(
 ) -> crate::Result<ImportReport> {
     check_promotions(s, &mut prepared);
     let now = now.to_string();
-    let mut report = ImportReport { scanned: prepared.scanned, skipped: prepared.skipped, ..Default::default() };
+    let mut report = ImportReport {
+        scanned: prepared.scanned,
+        skipped: prepared.skipped,
+        changed: prepared.changed.iter().map(|id| id.0).collect(),
+        ..Default::default()
+    };
     let mut default_denoiser = None;
     let mut ops = Vec::new();
     let mut unverified_dng_paths = Vec::new();
@@ -974,7 +992,7 @@ pub fn commit_batch(
         regenerate: &prepared.regenerate,
     };
     // Fresh: trashed photos a new import replaces (by content or by file), each removed once
-    let (trash_hash, trash_path) = fresh_replacement_targets(s, opts);
+    let (trash_hash, trash_path) = fresh_replacement_targets(s, opts.on_deleted);
     let mut purge: Vec<PhotoId> = Vec::new();
     let mut purged: std::collections::HashSet<PhotoId> = Default::default();
     let mut existing_by_hash = None;
@@ -1001,13 +1019,28 @@ pub fn commit_batch(
             }
             PreparedItem::UnverifiedDngPath { id, path, hash } => unverified_dng_paths.push((id, path, hash)),
             PreparedItem::Duplicate { path, existing, reason, hash, restore, file } => {
+                let looked_up = existing.is_none();
                 let existing = existing.or_else(|| {
                     let h = hash.as_ref()?;
                     batch.owners.get(h).copied().or_else(|| {
-                        let index = existing_by_hash.get_or_insert_with(|| existing_hashes(s, &opts.stale_content));
+                        let index = existing_by_hash.get_or_insert_with(|| existing_hashes(s));
                         index.get(h).copied()
                     })
                 });
+                // A match by content counts only while the photo's file still holds it. Preparation looked at the photos it
+                // matched, on its own thread; one looked up here (the file earlier in this import that had the content was
+                // not added) is looked at as preparation would (by its stamp alone, unless it changed since it was read).
+                let existing = match (existing, hash.as_deref()) {
+                    (Some(id), Some(h)) if looked_up && reason == "content" => match holder_now(s, opts, id, h, &mut report) {
+                        Some(id) => Some(id),
+                        None => {
+                            let why = "the library photo with the same content changed on disk since the library read it: import the file again";
+                            report.failed.push((path, why.into()));
+                            continue;
+                        }
+                    },
+                    (existing, _) => existing,
+                };
                 if existing.is_none() && reason == "content" && opts.convert_dng {
                     report.failed.push((path, "the matching conversion was not imported".into()));
                     continue;
