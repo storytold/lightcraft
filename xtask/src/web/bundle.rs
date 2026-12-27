@@ -152,7 +152,11 @@ fn install_page(stage: &Path, out: &Path, install: &mut impl FnMut(&Path, &Path)
         fs::remove_dir(&backup)?;
         return Err(error);
     }
-    fs::remove_dir_all(backup)
+    // The new page is live. A leftover backup must not prevent retirement of obsolete assets.
+    if let Err(error) = fs::remove_dir_all(&backup) {
+        eprintln!("warning: published site but could not remove {}: {error}", backup.display());
+    }
+    Ok(())
 }
 
 fn fingerprint(out: &Path, file: &str) -> Result<String, String> {
@@ -324,6 +328,31 @@ mod tests {
         assert!(!out.join("fonts/ui/old.ttf").exists());
         assert_eq!(fs::read(out.join("fonts/custom.txt")).unwrap(), b"keep");
         assert!(!backup.exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn backup_cleanup_failure_after_commit_still_retires_obsolete_assets() {
+        let base = std::env::temp_dir().join(format!("lightcraft-web-cleanup-{}", std::process::id()));
+        fs::create_dir(&base).unwrap();
+        let out = base.join("site");
+        let stage = base.join("next");
+        fs::create_dir(&out).unwrap();
+        fs::create_dir(&stage).unwrap();
+        fs::write(out.join(INDEX), b"old page").unwrap();
+        fs::write(out.join("worker.js.br"), b"obsolete").unwrap();
+        fs::write(stage.join(INDEX), b"new page").unwrap();
+        publish(&stage, &out, |src, dst| {
+            fs::rename(src, dst)?;
+            // Make the empty backup disappear just before cleanup, without relying on permissions.
+            if src == stage.join(INDEX) {
+                fs::remove_dir(stage.with_added_extension("previous"))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::read(out.join(INDEX)).unwrap(), b"new page");
+        assert!(!out.join("worker.js.br").exists());
         fs::remove_dir_all(base).unwrap();
     }
 
