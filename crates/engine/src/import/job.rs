@@ -61,11 +61,12 @@ pub struct ImportJob {
     anyway_records: Vec<(String, PhotoId)>,
     /// Those files by [`crate::import_move::compare_key`] (made once, for the first file to import anyway).
     anyway_keys: Option<HashMap<PathBuf, PhotoId>>,
-    /// A Move's: the files of the library's records (trashed and browsed ones too), until
+    /// A Move's: the library's records (trashed and browsed ones too) with their files, until
     /// [`ImportJob::note_sources_in_use`] first needs them as `record_keys`.
-    move_records: Vec<String>,
-    /// Those files by [`crate::import_move::compare_key`] (made once, for the first batch with a source to remove).
-    record_keys: Option<HashMap<PathBuf, Vec<String>>>,
+    move_records: Vec<(PhotoId, String)>,
+    /// Those records by their file's [`crate::import_move::compare_key`] (made once, for the first batch with a
+    /// source to remove).
+    record_keys: Option<HashMap<PathBuf, Vec<PhotoId>>>,
     /// The folders those keys and the sources' were worked out from, each looked at once.
     file_keys: crate::import_move::FileKeys,
     pub(super) probe: Option<crate::media::FileProbe>,
@@ -107,9 +108,10 @@ pub struct Prepared {
     pub(super) anyway: std::collections::HashSet<String>,
     pub(super) items: Vec<PreparedItem>,
     /// A Move's sources that are also a library record's file under another spelling of its path
-    /// (`a/./b.jpg`, a link to it or a linked folder) → the paths of the records that have it: the commit
-    /// never removes them while one of those records is still in the library.
-    pub(crate) in_use: HashMap<PathBuf, Vec<String>>,
+    /// (`a/./b.jpg`, a link to it or a linked folder) → every record that had it when the batch was
+    /// prepared: the commit never removes a source while one of those records is still in the library
+    /// with that file (looked up by id in the library as it is after the commit).
+    pub(crate) in_use: HashMap<PathBuf, Vec<PhotoId>>,
 }
 
 #[derive(Debug)]
@@ -443,7 +445,7 @@ impl ImportJob {
         let moves = self.mode == ImportMode::Move && !self.opts.local;
         for p in library.photos() {
             if moves && let Source::File { path } = &p.source {
-                self.move_records.push(path.clone());
+                self.move_records.push((p.id, path.clone()));
             }
             // a trashed photo is replaced by a fresh import, so it doesn't count as a duplicate
             if p.deleted && fresh {
@@ -514,7 +516,8 @@ impl ImportJob {
 
     /// A Move's sources that a library record has as its file under another spelling of its path, in
     /// `out.in_use`: worked out here, off the session's thread, with one look at each folder of the
-    /// library ([`crate::import_move::FileKeys`]), and kept by the commit. The library can't gain such a
+    /// library ([`crate::import_move::FileKeys`]), by record id: the commit looks each one up in the library
+    /// as it is then (purged, still there, or since pointed at another file). The library can't gain such a
     /// record between here and the commit: this import's own records are its destinations.
     fn note_sources_in_use(&mut self, out: &mut Prepared) {
         let sources: Vec<PathBuf> = out
@@ -530,17 +533,17 @@ impl ImportJob {
         }
         let keys = &mut self.file_keys;
         let records = self.record_keys.get_or_insert_with(|| {
-            let mut by_key: HashMap<PathBuf, Vec<String>> = HashMap::new();
-            for path in std::mem::take(&mut self.move_records) {
+            let mut by_key: HashMap<PathBuf, Vec<PhotoId>> = HashMap::new();
+            for (id, path) in std::mem::take(&mut self.move_records) {
                 if let Some(key) = keys.key(Path::new(&path)) {
-                    by_key.entry(key).or_default().push(path);
+                    by_key.entry(key).or_default().push(id);
                 }
             }
             by_key
         });
         for src in sources {
-            if let Some(record) = keys.key(&src).and_then(|key| records.get(&key)) {
-                out.in_use.insert(src, record.clone());
+            if let Some(ids) = keys.key(&src).and_then(|key| records.get(&key)) {
+                out.in_use.insert(src, ids.clone());
             }
         }
     }

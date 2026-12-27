@@ -364,7 +364,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     let mut report = ImportReport { scanned: prepared.scanned, skipped: prepared.skipped, ..Default::default() };
     let mut default_denoiser = None;
     let anyway = prepared.anyway;
-    let mut in_use = prepared.in_use;
+    let in_use = prepared.in_use;
     let mut ops = Vec::new();
     // Move: placed at the destination, sources untouched until the records are committed
     // (with its backup: where it was made, or why it wasn't, so the source stays)
@@ -581,22 +581,6 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     // A failed catalog commit must not mark the source as complete.
     s.complete_watched_copies(finished);
     if !placed.is_empty() {
-        // (a record this commit purged, a trashed photo the import replaced, no longer uses its file:
-        // only the records the committed library still has keep a source)
-        if !in_use.is_empty() {
-            let kept: HashSet<&str> = s
-                .catalog
-                .photos()
-                .filter_map(|p| match &p.source {
-                    Source::File { path } => Some(path.as_str()),
-                    _ => None,
-                })
-                .collect();
-            in_use.retain(|_, records| {
-                records.retain(|r| kept.contains(r.as_str()));
-                !records.is_empty()
-            });
-        }
         finish_moves(s, placed, &in_use, log0, &mut report);
     }
     Ok(report)
@@ -724,7 +708,7 @@ fn note_no_backup_in_place(s: &Session, opts: &ImportOptions, id: PhotoId, repor
 fn finish_moves(
     s: &mut Session,
     placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)>,
-    in_use: &HashMap<PathBuf, Vec<String>>,
+    in_use: &HashMap<PathBuf, Vec<PhotoId>>,
     log0: usize,
     report: &mut ImportReport,
 ) {
@@ -738,12 +722,13 @@ fn finish_moves(
         }
         return;
     }
+    let mut keys = crate::import_move::FileKeys::default();
     for (p, backup) in placed {
         let from = p.src.to_string_lossy().to_string();
         // (another record names the source another way, `a/./b.jpg` or through a link: it is that photo's file;
-        // worked out when the batch was prepared, [`super::job::ImportJob::note_sources_in_use`])
-        if let Some(other) = in_use.get(&p.src).and_then(|records| records.first()) {
-            let reason = format!("it is also the file of {other} in the library: the original stays; the photo uses the copy at {}", p.dst.display());
+        // the records were found when the batch was prepared, [`super::job::ImportJob::note_sources_in_use`])
+        if let Some(user) = in_use.get(&p.src).and_then(|ids| source_user(&s.catalog, &mut keys, &p.src, ids)) {
+            let reason = format!("{user}: the original stays; the photo uses the copy at {}", p.dst.display());
             report.kept.push(Kept { path: from, reason });
             continue;
         }
@@ -774,6 +759,30 @@ fn finish_moves(
     if s.pending_log.len() < before && !auto.is_empty() {
         s.auto_write_sidecars(&auto);
     }
+}
+
+/// Why a Move's source `src` stays: of the records that had it as their file when the batch was prepared
+/// (`ids`), the one the library has now (after the commit) that still does, a live one named before one in
+/// Recently Deleted. A record this commit purged (a trashed photo the import replaced) is gone and keeps
+/// nothing; one pointed at another file since keeps nothing either. When a record's file can't be looked
+/// at, whether it is the source can't be told, so the source stays. `None`: nothing uses the source.
+fn source_user(catalog: &lightcraft_catalog::Catalog, keys: &mut crate::import_move::FileKeys, src: &Path, ids: &[PhotoId]) -> Option<String> {
+    let src_key = keys.key(src);
+    let mut found: Option<(u8, String)> = None;
+    for id in ids {
+        let Some(p) = catalog.photo(*id) else { continue };
+        let Source::File { path } = &p.source else { continue };
+        let (rank, why) = match (&src_key, keys.key(Path::new(path))) {
+            (Some(a), Some(b)) if *a != b => continue,
+            (Some(_), Some(_)) if !p.deleted => (0, format!("it is also the file of {path} in the library")),
+            (Some(_), Some(_)) => (1, format!("it is also the file of {path}, a photo in Recently Deleted")),
+            _ => (2, format!("it may be the file of {path} (one of the two could not be looked at)")),
+        };
+        if found.as_ref().is_none_or(|(r, _)| rank < *r) {
+            found = Some((rank, why));
+        }
+    }
+    found.map(|(_, why)| why)
 }
 
 /// The current local time as ISO 8601 (`YYYY-MM-DDTHH:MM:SS`, UTC on targets without a clock

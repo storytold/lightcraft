@@ -7864,9 +7864,9 @@ fn a_move_as_new_removes_the_source_of_the_trashed_photo_it_replaces() {
             assert!(s.catalog.photo(old).is_some_and(|p| p.deleted), "the trashed photo is not replaced: {r}");
             assert!(a.is_file() && moved == 0, "so its file stays: {r}");
             assert!(
-                kept.iter()
-                    .any(|k| k["path"] == a.to_string_lossy().as_ref() && k["reason"].as_str().is_some_and(|w| w.contains("also the file of"))),
-                "{r}"
+                kept.iter().any(|k| k["path"] == a.to_string_lossy().as_ref()
+                    && k["reason"].as_str().is_some_and(|w| w.contains("also the file of") && w.contains("Recently Deleted"))),
+                "the reason names the photo as one in Recently Deleted: {r}"
             );
         } else {
             assert!(s.catalog.photo(old).is_none(), "the trashed photo is replaced: {r}");
@@ -7874,6 +7874,121 @@ fn a_move_as_new_removes_the_source_of_the_trashed_photo_it_replaces() {
         }
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&dest);
+    }
+}
+
+/// Two records of one file under two spellings: one in Recently Deleted with the file's content, which a
+/// Move set to "Import as new" replaces, and one still in the library whose content is stale (the file
+/// changed after it was added, then changed back). The purged record keeps nothing, the live one keeps
+/// the source: it is that photo's file.
+#[test]
+fn a_move_as_new_keeps_a_source_a_live_record_still_uses_when_it_replaces_a_trashed_one() {
+    let src = temp_dir("move-fresh-two-records");
+    let dest = temp_dir("move-fresh-two-records-dest");
+    let a = src.join("a.png");
+    let spelled = |dots: &str| format!("{}/{dots}a.png", src.to_string_lossy());
+    write_png(&a, 1);
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [spelled("./")]})).unwrap();
+    let trashed = PhotoId(r["imported"][0].as_u64().unwrap());
+    write_png(&a, 9);
+    let r = s.execute("library.import", &json!({"paths": [spelled("")]})).unwrap();
+    let live = PhotoId(r["imported"][0].as_u64().unwrap());
+    write_png(&a, 1);
+    s.execute("photo.delete", &json!({"ids": [trashed.0]})).unwrap();
+    let args = json!({"paths": [spelled("././")], "mode": "move", "destination": dest.to_string_lossy(), "organize": "flat", "onDeleted": "fresh"});
+    let r = s.execute("library.import", &args).unwrap();
+    assert_eq!(ids(&r, "imported"), 1, "{r}");
+    assert!(s.catalog.photo(trashed).is_none(), "the trashed record is replaced: {r}");
+    assert!(s.catalog.photo(live).is_some_and(|p| !p.deleted), "{r}");
+    assert!(a.is_file(), "the live photo's file stays: {r}");
+    let kept = r.get("kept").and_then(Value::as_array).cloned().unwrap_or_default();
+    assert!(
+        kept.iter().any(|k| k["reason"].as_str().is_some_and(|w| w.contains(&format!("also the file of {} in the library", spelled(""))))),
+        "the reason names the live photo, not the purged one: {r}"
+    );
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&dest);
+}
+
+/// A record that had a Move's source as its file when the batch was prepared is looked up again after the
+/// commit: pointed at another file since, it keeps nothing; pointed at the same file under another spelling
+/// (its folder's real path, say), it still keeps the source.
+#[test]
+fn a_move_looks_up_again_a_record_pointed_elsewhere_after_it_was_prepared() {
+    use crate::import::{ImportJob, ImportMode, ImportOptions, Organize, commit_prepared};
+    use lightcraft_catalog::{Op, Source};
+    for elsewhere in [true, false] {
+        let src = temp_dir(&format!("move-in-use-relinked-{elsewhere}"));
+        let dest = temp_dir(&format!("move-in-use-relinked-dest-{elsewhere}"));
+        let a = src.join("a.png");
+        write_png(&a, 1);
+        write_png(&src.join("other.png"), 2);
+        let mut s = Session::new().with_fs();
+        let r = s.execute("library.import", &json!({"paths": [a.to_string_lossy()]})).unwrap();
+        let record = PhotoId(r["imported"][0].as_u64().unwrap());
+        write_png(&a, 9);
+        let alias = format!("{}/./a.png", src.to_string_lossy());
+        let opts = ImportOptions {
+            mode: ImportMode::Move,
+            destination: Some(dest.to_string_lossy().into_owned()),
+            organize: Organize::Flat,
+            ..Default::default()
+        };
+        let mut job = ImportJob::new(&mut s, opts).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let prepared = job.prepare(std::slice::from_ref(&alias), &cancel);
+        assert_eq!(prepared.in_use.get(Path::new(&alias)), Some(&vec![record]), "{:?}", prepared.in_use);
+        let (name, path) = if elsewhere {
+            ("other.png", src.join("other.png").to_string_lossy().into_owned())
+        } else {
+            ("a.png", format!("{}/././a.png", src.to_string_lossy()))
+        };
+        s.catalog.apply(Op::Relink { id: record, file_name: name.into(), source: Source::File { path }, format: None, kind: None }).unwrap();
+        let report = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+        if elsewhere {
+            assert!(!a.exists() && report.moved.len() == 1, "nothing uses the source any more: {report:?}");
+        } else {
+            assert!(a.is_file() && report.moved.is_empty() && report.kept.len() == 1, "the record still uses it: {report:?}");
+        }
+        assert!(src.join("other.png").is_file(), "{elsewhere}");
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+}
+
+/// A Move set to "Import as new" over a photo in Recently Deleted at the source's own path purges that
+/// record, but a live photo that reaches the same file through a link still uses it: the source stays,
+/// and the reason names that photo.
+#[cfg(unix)]
+#[test]
+fn a_move_as_new_keeps_a_source_a_surviving_alias_uses() {
+    let src = temp_dir("move-fresh-alias");
+    let lib = temp_dir("move-fresh-alias-lib");
+    let dest = temp_dir("move-fresh-alias-dest");
+    let a = src.join("a.png");
+    write_png(&a, 1);
+    let link = lib.join("fav.png");
+    std::os::unix::fs::symlink(&a, &link).unwrap();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [a.to_string_lossy()]})).unwrap();
+    let trashed = PhotoId(r["imported"][0].as_u64().unwrap());
+    write_png(&a, 9);
+    s.execute("library.import", &json!({"paths": [link.to_string_lossy()]})).unwrap();
+    write_png(&a, 1);
+    s.execute("photo.delete", &json!({"ids": [trashed.0]})).unwrap();
+    let args =
+        json!({"paths": [a.to_string_lossy()], "mode": "move", "destination": dest.to_string_lossy(), "organize": "flat", "onDeleted": "fresh"});
+    let r = s.execute("library.import", &args).unwrap();
+    assert!(s.catalog.photo(trashed).is_none(), "the trashed record is replaced: {r}");
+    assert!(a.is_file() && link.is_file(), "the linked photo's file stays: {r}");
+    assert!(
+        r["kept"].as_array().is_some_and(|k| k.iter().any(|k| k["path"] == a.to_string_lossy().as_ref()
+            && k["reason"].as_str().is_some_and(|w| w.contains(&format!("{} in the library", link.to_string_lossy()))))),
+        "{r}"
+    );
+    for d in [&src, &lib, &dest] {
+        let _ = std::fs::remove_dir_all(d);
     }
 }
 

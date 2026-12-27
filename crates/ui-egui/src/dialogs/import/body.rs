@@ -709,10 +709,6 @@ fn recipe_section(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
     });
 }
 
-/// A cell's tooltip: path, size, format and capture time, after, for an unreadable file, the error
-/// the scan hit (issue #3342), so "Unreadable" says why. The error comes first, without the path a
-/// scan error starts with: a tooltip doesn't scroll, so what a deep path pushes past the window's
-/// edge is lost.
 /// What a duplicate by content matches, for its tooltip: an earlier file of this import, or a photo
 /// of the library, live or in Recently Deleted.
 pub(super) fn match_line(catalog: &lightcraft_catalog::Catalog, c: &super::ImportCandidate) -> Option<String> {
@@ -731,6 +727,10 @@ pub(super) fn match_line(catalog: &lightcraft_catalog::Catalog, c: &super::Impor
     }
 }
 
+/// A cell's tooltip: path, size, format and capture time, after, for an unreadable file, the error
+/// the scan hit (issue #3342), so "Unreadable" says why. The error comes first, without the path a
+/// scan error starts with: a tooltip doesn't scroll, so what a deep path pushes past the window's
+/// edge is lost.
 pub(super) fn candidate_tip(c: &super::ImportCandidate) -> String {
     let reason = |e: &'_ str| e.strip_prefix(c.path.as_str()).and_then(|r| r.strip_prefix(':')).map(str::to_owned).unwrap_or_else(|| e.to_owned());
     let error = c.error.as_deref().map(reason);
