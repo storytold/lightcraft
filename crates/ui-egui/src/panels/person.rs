@@ -180,6 +180,15 @@ pub(crate) fn handle_bulk_key(app: &mut LightcraftApp, ctx: &egui::Context) -> b
     true
 }
 
+/// A painted line of text that says how a section stands, put in the accessibility tree too.
+fn status_line(ui: &mut egui::Ui, id: &str, at: Pos2, text: &str) {
+    let color = Tokens::get(ui.ctx()).text_dim;
+    let line = ui.painter().text(at, Align2::LEFT_CENTER, text, Tokens::role(ui, TypeRole::Body), color);
+    if super::detail::host::live(ui) {
+        ui.interact(line, ui.scope_id().with(id), Sense::hover()).widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+    }
+}
+
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
     let t = Tokens::get(ui.ctx());
     let now = ui.input(|i| i.time);
@@ -260,6 +269,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
         Some(format!("{}  {} / {}", crate::i18n::tr("Finding faces"), page.matching.0, page.matching.1))
     } else if more.is_empty() && page.pending > 0 {
         Some(format!("Looking through your photos… {} left", page.pending))
+    } else if more.is_empty()
+        && (app.session.people_follow_source() || app.session.people_filter_for_more(name) != lightcraft_catalog::Filter::default())
+    {
+        // (scanning brings none here: the look-alikes may be in the photos the source and the filters leave out)
+        Some(crate::i18n::tr_format!("No other faces in these photos look like {}", shown_name))
     } else if more.is_empty() {
         Some(format!("No other faces look like {shown_name} yet. Faces appear here as your photos are scanned."))
     } else {
@@ -284,13 +298,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
             first..last
         };
         if page.total == 0 {
-            ui.painter().text(
-                pos2(area.left() + PAD, area.top() + PAD + NONE_H / 2.0),
-                Align2::LEFT_CENTER,
-                crate::i18n::tr_format!("No named faces of {} in these photos", shown_name),
-                Tokens::role(ui, TypeRole::Body),
-                t.text_dim,
-            );
+            let none = crate::i18n::tr_format!("No named faces of {} in these photos", shown_name);
+            status_line(ui, "person-none", pos2(area.left() + PAD, area.top() + PAD + NONE_H / 2.0), &none);
         }
         let mut shown = 0;
         for row in visible(PAD, confirmed_rows) {
@@ -312,13 +321,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
             Some(n) => n.clone(),
             None => format!("Faces that look like {shown_name}. Click to confirm one, ↑ for all above, or × to hide."),
         };
-        ui.painter().text(
-            pos2(area.left() + PAD, area.top() + more_top + 36.0),
-            Align2::LEFT_CENTER,
-            sub,
-            Tokens::role(ui, TypeRole::Body),
-            t.text_dim,
-        );
+        status_line(ui, "person-more", pos2(area.left() + PAD, area.top() + more_top + 36.0), &sub);
         if !recognising {
             // beside the heading, above the line of text (which can be long)
             let r = Rect::from_min_size(pos2(title.right() + 14.0, heading.y - 12.0), vec2(120.0, 24.0));

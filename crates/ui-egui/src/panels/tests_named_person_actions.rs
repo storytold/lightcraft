@@ -233,6 +233,26 @@ fn named_person_sizing_and_measurement_publish_no_action_targets_or_side_effects
     }
 }
 
+/// With nothing to list, both sections say why, in words a screen reader gets too. A look-alike may be in the photos a
+/// filter leaves out, so then More does not say to wait for the scan; a person filter for the page's own person does not
+/// narrow More.
+#[test]
+fn named_person_empty_sections_say_whether_the_view_is_narrowed() {
+    for (filter, narrowed) in [(json!({"text": ""}), false), (json!({"person": REQUESTED}), false), (json!({"rating": 5}), true)] {
+        let mut f = Frames::new();
+        f.app.session.execute("library.filter", &filter).unwrap();
+        let scope = f.app.caches.people_scope(&f.app.session);
+        let cached = f.app.caches.person_page.as_mut().unwrap();
+        cached.4 = Arc::new(PersonPage { name: CANONICAL.into(), in_library: 2, ready: true, ..Default::default() });
+        cached.5 = scope;
+        f.settle();
+        let said = |text: &str| f.nodes.iter().any(|node| node.value().or(node.label()) == Some(text));
+        assert!(said("No named faces of Jane Doe in these photos"), "{filter}");
+        assert_eq!(said("No other faces in these photos look like Jane Doe"), narrowed, "{filter}");
+        assert_eq!(said("No other faces look like Jane Doe yet. Faces appear here as your photos are scanned."), !narrowed, "{filter}");
+    }
+}
+
 #[test]
 fn named_person_empty_engine_name_falls_back_to_requested_identity() {
     for id in ["person:rename", "person:photos"] {

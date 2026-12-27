@@ -201,7 +201,7 @@ fn view_scope(p: &Value, c: &str, view: impl FnOnce() -> Filter) -> Result<Optio
 fn photos_of(s: &Session, filter: &Filter) -> std::collections::HashSet<lightcraft_catalog::PhotoId> {
     // "in the last…" rules count back from the session clock, as the view's do
     lightcraft_catalog::rules::set_now(Some((s.clock)()));
-    s.catalog.query(filter, &lightcraft_catalog::Sort::default()).into_iter().collect()
+    s.catalog.matching(filter)
 }
 
 /// How the unnamed faces were laid out.

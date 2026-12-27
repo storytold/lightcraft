@@ -1000,6 +1000,12 @@ impl Catalog {
         self.photos().filter(|p| filter.matches_in(p, self, &prepared)).count()
     }
 
+    /// The photos that match `filter`, to look ids up in: [`Catalog::query`] without its sorting.
+    pub fn matching(&self, filter: &Filter) -> std::collections::HashSet<PhotoId> {
+        let prepared = filter.prepare(self);
+        self.photos().filter(|p| filter.matches_in(p, self, &prepared)).map(|p| p.id).collect()
+    }
+
     /// Whether the album can have a Custom Order (a regular album, not a smart album or folder).
     pub fn has_custom_order(&self, id: AlbumId) -> bool {
         self.album(id).is_some_and(|a| !a.folder && a.smart.is_none())
