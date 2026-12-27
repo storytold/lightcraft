@@ -149,37 +149,59 @@ impl MediaCache {
     /// into a directory a later clear emptied (`dir` may be the same one). `gate` is asked before
     /// the cache changes its folder (`lightcraft_preview::DiskCache::set_gate`).
     pub fn attach_disk_cache(&mut self, dir: &std::path::Path, disk_bytes: u64, gate: Option<WriteGate>) {
-        self.rendered.retire();
         let cache = PreviewCache::with_disk(rendered_budget(self.budget), dir, disk_bytes);
         if let (Some(disk), Some(gate)) = (cache.disk(), gate) {
             disk.set_gate(gate);
         }
-        self.rendered = Arc::new(cache);
+        self.replace_rendered(cache);
     }
 
     /// [`Self::attach_disk_cache`] for a folder the person chose (issue #903): it is never made, so
     /// while it is missing (its drive unplugged) thumbnails are kept in memory only, and nothing is
     /// written in its place ([`lightcraft_preview::DiskCache::chosen`]). It is used only while its
-    /// owner file holds the library's `word`.
-    pub fn attach_chosen_disk_cache(&mut self, dir: &std::path::Path, disk_bytes: u64, word: &str) {
-        self.rendered.retire();
-        let disk = lightcraft_preview::DiskCache::chosen(dir, disk_bytes, word);
-        self.rendered = Arc::new(PreviewCache::with_disk_cache(rendered_budget(self.budget), disk));
+    /// owner file holds the library's `word`; `claimed` is a claim of the folder not made yet
+    /// ([`lightcraft_preview::disk::Claim`]), or none.
+    pub fn attach_chosen_disk_cache(&mut self, dir: &std::path::Path, disk_bytes: u64, word: &str, claimed: lightcraft_preview::disk::Claimed) {
+        let disk = lightcraft_preview::DiskCache::chosen(dir, disk_bytes, word).with_claim(claimed);
+        self.replace_rendered(PreviewCache::with_disk_cache(rendered_budget(self.budget), disk));
     }
 
-    /// Take the rendered-thumbnail cache in use off this one without retiring it (a memory-only one
-    /// that nothing holds takes its place, so attaching the next one does not wait): for the
-    /// caller to retire off the UI thread, since that waits for its writes in flight (issue #903).
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn unhook_rendered(&mut self) -> Arc<PreviewCache> {
-        std::mem::replace(&mut self.rendered, Arc::new(PreviewCache::memory(0)))
+    /// Put `fresh` in the place of the rendered-thumbnail cache in use, which is retired: its
+    /// writes in flight end first, and none comes after. When either keeps its thumbnails in a
+    /// folder the person chose (issue #903), nothing here looks at or waits on a folder (the
+    /// chosen one may be a sleeping share, and so may the library holding its own): the old
+    /// cache is retired, and the fresh one makes its first look (which
+    /// proves the folder the library's and opens its reads, or says why not:
+    /// [`lightcraft_preview::DiskCache::take_notice`]), on a thread of their own. (Where no thread
+    /// can be started, the fresh cache's first write looks, and the old one is retired here.)
+    /// Between two caches of the library's own folder this is as it always was.
+    fn replace_rendered(&mut self, fresh: PreviewCache) {
+        let fresh = Arc::new(fresh);
+        let old = std::mem::replace(&mut self.rendered, fresh.clone());
+        let chosen = |c: &PreviewCache| c.disk().is_some_and(lightcraft_preview::DiskCache::is_chosen);
+        let fresh_chosen = chosen(&fresh);
+        if !chosen(&old) && !fresh_chosen {
+            old.retire();
+            return;
+        }
+        let late = old.clone();
+        let work = move || {
+            late.retire();
+            if let Some(d) = fresh.disk().filter(|_| fresh_chosen) {
+                d.look();
+            }
+        };
+        if std::thread::Builder::new().name("lc-thumbs-attach".into()).spawn(work).is_err() {
+            log::warn!("thumbnail cache: could not start a thread to look at its folder");
+            old.retire();
+        }
     }
 
     /// [`Self::set_disk_cache_bytes`] for a folder the person chose ([`Self::attach_chosen_disk_cache`]).
     pub fn set_chosen_disk_cache_bytes(&mut self, dir: &std::path::Path, disk_bytes: u64, word: &str) {
         match self.rendered.disk().filter(|d| d.dir() == dir) {
             Some(d) => d.set_budget(disk_bytes),
-            None => self.attach_chosen_disk_cache(dir, disk_bytes, word),
+            None => self.attach_chosen_disk_cache(dir, disk_bytes, word, Default::default()),
         }
     }
 

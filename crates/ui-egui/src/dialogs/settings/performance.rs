@@ -519,14 +519,9 @@ fn preview_cache_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
     let away = location.as_ref().is_some_and(|(loc, _)| loc["available"].as_bool() == Some(false));
     #[cfg(target_arch = "wasm32")]
     let away = false;
-    // (a count that could not list every folder of the cache: what it found, said to be a floor)
-    let partly = app.session.media.rendered.disk().and_then(lightcraft_preview::DiskCache::partly_counted);
     let used = match used {
         None => crate::i18n::tr("memory only").to_string(),
         Some(_) if away => crate::i18n::tr("folder not available").to_string(),
-        Some(None) if let Some(b) = partly => {
-            format!("{} {:.1} MB ({})", crate::i18n::tr("at least"), b as f64 / 1048576.0, crate::i18n::tr("some of its folders could not be read"))
-        }
         Some(None) => crate::i18n::tr("Counting…").to_string(),
         Some(Some(b)) => format!("{:.1} MB", b as f64 / 1048576.0),
     };
@@ -682,7 +677,7 @@ fn thumb_cache_folder(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, lo
         ui,
         t,
         crate::i18n::tr(
-            "A fast local drive keeps the grid quick when the library itself is on a network or slow drive. Libraries may share a folder: each keeps it within its own size limit, and moving, deleting or discarding thumbnails there affects all of them. Thumbnails are made again when needed.",
+            "A fast local drive keeps the grid quick when the library itself is on a network or slow drive. A chosen folder is this library's: LightCraft marks it so, and won't use a folder marked by another library. Thumbnails are made again when needed.",
         ),
     );
 }

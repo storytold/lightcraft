@@ -153,11 +153,12 @@ fn settings_draws_while_the_thumbnail_cache_in_use_is_counted_or_written() {
     assert_eq!(disk.known_size(), Some(lightcraft_preview::DiskCache::chosen(&chosen, 1 << 30, &word).size()));
 }
 
-/// A change asked to `wait` over the control channel runs its move on a worker: the window keeps
-/// drawing frames while the move waits for a write to the old folder in flight, and the caller is
-/// answered when the move ends, with what it did.
+/// A change asked to `wait` over the control channel is answered once the change is made, as any
+/// change from the window: its move runs in the background (`wait` is for the command line and
+/// MCP), the window keeps drawing frames while the move waits for a write to the old folder in
+/// flight, and the job says when it ends.
 #[test]
-fn a_waited_thumbnail_move_runs_off_the_window() {
+fn a_thumbnail_move_asked_to_wait_from_the_window_is_answered_at_once() {
     let dir = tempfile::tempdir().unwrap();
     let (lib, away) = (dir.path().join("lib"), dir.path().join("away"));
     std::fs::create_dir_all(&away).unwrap();
@@ -183,21 +184,23 @@ fn a_waited_thumbnail_move_runs_off_the_window() {
     let mut h = Headless::new(LightcraftApp::new(s, Services { png: None, ..Default::default() }), [1000.0, 700.0], 1.0);
 
     let rx = h.send("engine.execute", json!({"command": C, "params": {"reset": true, "existing": "move", "wait": true}})).unwrap();
-    // (the change is made once the check's worker has ended: waited for, with a bound)
-    let t0 = Instant::now();
-    while h.app.session.thumb_cache_dir() != Some(lib.join("thumbs")) {
-        assert!(t0.elapsed() < T, "the new folder was never put in use");
-        frames_without_answer(&mut h, &rx, 1);
-    }
-    frames_without_answer(&mut h, &rx, 20);
+    let reply = answer(&mut h, &rx);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(h.app.session.thumb_cache_dir(), Some(lib.join("thumbs")), "the new folder is in use");
+    assert_eq!((reply["result"]["job"]["action"].clone(), reply["result"]["job"]["running"].clone()), (json!("move"), json!(true)), "{reply}");
     assert!(!writer.is_finished(), "the window waited for the write to the old folder");
     open.store(true, Ordering::SeqCst);
-    let reply = answer(&mut h, &rx);
     assert!(writer.join().unwrap());
-    assert_eq!(reply["ok"], true, "{reply}");
-    assert!(reply["result"]["handled"].as_u64().is_some_and(|n| n >= 1), "{reply}");
-    assert!(reply["result"]["stopped"].is_null(), "{reply}");
-    assert_eq!(reply["result"]["job"]["running"], false, "{reply}");
+    let t0 = Instant::now();
+    let job = loop {
+        let r = h.request("engine.execute", json!({"command": C, "params": {}}), T);
+        if r["result"]["job"]["running"] == false {
+            break r["result"]["job"].clone();
+        }
+        assert!(t0.elapsed() < T, "the move never ended: {r}");
+        h.step();
+    };
+    assert!(job["handled"].as_u64().is_some_and(|n| n >= 1) && job["stopped"].is_null(), "{job}");
 }
 
 /// With the chosen thumbnail folder's drive unplugged, Settings ▸ Performance says on its "In use"
@@ -315,23 +318,14 @@ fn a_thumbnail_folder_status_request_looks_at_the_folder_on_a_worker() {
     assert!(matches!(started, Some(crate::control::Outcome::Later)), "the frame looks at the folder itself");
     let looker = inside.recv_timeout(T).expect("the folder was looked at");
     assert_ne!(looker, std::thread::current().id(), "the frame looked at the folder");
-    // frames run, unanswered, while the look is held; a second request waits for the same look
-    let (tx2, rx2) = std::sync::mpsc::channel();
-    assert!(matches!(crate::thumbs_folder::ask(&mut h.app, &json!({}), tx2), Some(crate::control::Outcome::Later)));
+    // frames run, unanswered, while the look is held
     frames_without_answer(&mut h, &rx, 20);
-    assert!(rx2.try_recv().is_err());
-    assert_eq!(h.app.tasks.labels().iter().filter(|l| l.contains("Thumbnail Cache Status")).count(), 1, "{:?}", h.app.tasks.labels());
-    assert!(inside.try_recv().is_err(), "the folder was looked at again while the first look ran");
-    // the size counted before the requests is no longer known: the answer says it as it is now
-    h.app.session.media.rendered.disk().unwrap().forget_size();
     std::fs::rename(&aside, &chosen).unwrap();
     open.store(true, Ordering::SeqCst);
     let reply = answer(&mut h, &rx);
-    assert_eq!(reply, answer(&mut h, &rx2), "one look answers both");
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["result"]["path"], chosen.to_string_lossy().as_ref(), "{reply}");
     assert_eq!((reply["result"]["available"].clone(), reply["result"]["thumbnails"].clone()), (json!(true), json!(true)), "{reply}");
-    assert!(reply["result"]["bytes"].is_null(), "the status of when the first request came: {reply}");
     // and over the control channel
     let r = h.request("engine.execute", json!({"command": C, "params": {}}), T);
     assert_eq!(r["result"]["available"], true, "{r}");

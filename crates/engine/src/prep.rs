@@ -982,6 +982,9 @@ impl Session {
         if self.cache_mb == 0
             && self.prep.reservations.is_empty()
             && let Some(disk) = self.media.rendered.disk()
+            // (a chosen folder not proven the library's yet, its first look still to come: read
+            // nothing, decide nothing, until it is)
+            && disk.readable()
             && (disk.take_pruned() || pending)
             && !views.0.is_empty()
         {

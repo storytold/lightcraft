@@ -2475,55 +2475,60 @@ pub(crate) fn thumbs_unavailable(dir: &std::path::Path) -> String {
 /// Discard Preview Cache (`library.clearPreviews`) in two parts, so the window never waits on a
 /// chosen thumbnail cache folder (a sleeping share, issue #903): this one, on the session's
 /// thread, discards the previews in memory at once; for a chosen folder it returns the rest, which
-/// deletes the folder's thumbnails on any thread, with a row in the activity stack, and gives the
-/// command's answer. The library's own folder is cleared here, as it always was (`None`).
+/// deletes the folder's thumbnails on any thread as a thumbnail folder job ([`ThumbsJob`], with a
+/// row in the activity stack), and gives the command's answer. The library's own folder is cleared
+/// here, as it always was (`None`).
 pub fn clear_previews_job(s: &mut Session) -> Result<Option<Box<dyn FnOnce() -> Result<Value> + Send>>> {
-    // (a move of thumbnails into the folder would bring them back after the discard)
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(busy) = thumbs_moving_in(s) {
-        return Err(crate::EngineError::Other(busy));
-    }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(dir) = s.thumbs_dir.clone().filter(|_| s.media.rendered.disk().is_some()) {
-        return Ok(Some(discard_chosen(s, dir)));
+        return discard_chosen(s, dir).map(Some);
     }
-    let cleared = s.media.rendered.clear();
+    s.media.rendered.clear();
     s.media.clear_sources();
     s.forget_preview_sizes();
-    // (what could be cleared is; what was not is said, never as success)
-    match s.media.rendered.disk().filter(|_| !cleared.complete()) {
-        Some(d) => Err(crate::EngineError::Other(not_cleared(d.dir(), &cleared))),
-        None => Ok(None),
-    }
+    Ok(None)
 }
 
-/// [`clear_previews_job`] for the chosen folder `dir`: a fresh cache of the folder takes the place
-/// of the one in use at once (nothing in memory, a new generation), so nothing here waits for a
-/// read or write of the folder in flight; the rest retires the one in use (that waits for them, and
-/// none comes after) and then deletes the folder's thumbnails.
+/// [`clear_previews_job`] for the chosen folder `dir`, refused while another thumbnail folder job
+/// runs ([`thumbs_busy`]). A fresh cache of the folder takes the place of the one in use at once
+/// (nothing in memory, a new generation; it takes over a claim of the folder not made yet), so
+/// nothing here waits for a read or write of the folder in flight; the rest retires the one in use
+/// (that waits for them, and none comes after) and then deletes the folder's thumbnails.
 #[cfg(not(target_arch = "wasm32"))]
-fn discard_chosen(s: &mut Session, dir: PathBuf) -> Box<dyn FnOnce() -> Result<Value> + Send> {
-    let old = s.media.unhook_rendered();
-    s.attach_thumb_cache();
+fn discard_chosen(s: &mut Session, dir: PathBuf) -> Result<Box<dyn FnOnce() -> Result<Value> + Send>> {
+    if let Some(busy) = thumbs_busy(s) {
+        return Err(crate::EngineError::Other(format!(
+            "{busy}: nothing was discarded. Wait for it to end, or stop it in the activity list, then discard the preview cache again."
+        )));
+    }
+    let old = s.media.rendered.clone();
+    s.attach_thumb_cache(old.disk().map(lightcraft_preview::DiskCache::claimed).unwrap_or_default());
     s.media.clear_sources();
     s.forget_preview_sizes();
     let cache = s.media.rendered.clone();
-    let row = s.activity.start("thumbnailFolder", "Deleting thumbnails", Cancel::No);
-    row.detail(&dir.to_string_lossy());
-    Box::new(move || {
-        // (a mark the folder's change asked for and the cache used before has not written yet)
-        if let Some(d) = old.disk() {
-            d.finish_claim();
-        }
+    let (job, row) = s.start_thumbs_job("clear", dir.clone(), lightcraft_preview::disk::Place::Chosen, Cancel::No);
+    // (a rest dropped unrun, or that ends unexpectedly, still ends the job: nothing is refused for it)
+    let ended = ThumbsJobEnd(job.clone());
+    Ok(Box::new(move || {
+        let _ended = ended;
         old.retire();
         drop(old);
         let cleared = cache.disk().map(lightcraft_preview::DiskCache::clear).unwrap_or_default();
         drop(row);
-        match cleared.complete() {
+        let answer = match cleared.complete() {
             true => super::ok(),
             false => Err(crate::EngineError::Other(not_cleared(&dir, &cleared))),
-        }
-    })
+        };
+        job.end(lightcraft_preview::disk::Handled {
+            done: cleared.removed,
+            total: cleared.removed.saturating_add(cleared.failed),
+            failed_count: cleared.failed.saturating_add(cleared.unlisted),
+            unlisted: cleared.unlisted,
+            stopped: cleared.stopped,
+            ..Default::default()
+        });
+        answer
+    }))
 }
 
 /// What Discard Preview Cache says when [`lightcraft_preview::disk::DiskCache::clear`] did not
@@ -2551,19 +2556,20 @@ pub(crate) fn not_cleared(dir: &std::path::Path, c: &lightcraft_preview::disk::C
     format!("{start}: {}.", parts.join(", "))
 }
 
-/// Why Discard Preview Cache is refused now: thumbnails are being moved into the thumbnail cache
-/// folder in use (they would come back after the discard), or `None`. The discard is refused, not
-/// the move stopped: a stop takes effect only between files, so a move stopped for it could still
-/// bring one back, and it would end what the person asked for before without telling them. A
-/// delete of the folder used before is no reason: it never writes into the folder in use.
+/// The one rule for work on the library's thumbnail cache folders: one job at a time
+/// ([`ThumbsJob`]: a change's move or delete, or Discard Preview Cache of a chosen folder). Why
+/// another can't start now, or `None`. Asked by both, and by the change again when it is made
+/// (its check runs on a worker meanwhile); Settings shows the job running. A running job is
+/// waited for, never stopped for another: a stop takes effect only between files, and it would end
+/// what the person asked for before without telling them.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn thumbs_moving_in(s: &Session) -> Option<String> {
-    let job = s.thumbs_job.as_ref().filter(|j| j.action == "move" && j.running())?;
-    let to = s.thumb_cache_dir().map(|d| d.display().to_string()).unwrap_or_default();
-    Some(format!(
-        "Thumbnails are being moved from {} into the thumbnail cache folder {to}: nothing was discarded. Wait for the move to end, or stop it in the activity list, then discard the preview cache again.",
-        job.from.display()
-    ))
+pub(crate) fn thumbs_busy(s: &Session) -> Option<String> {
+    let job = s.thumbs_job.as_ref().filter(|j| j.running())?;
+    let doing = match job.action {
+        "move" => "being moved",
+        _ => "being deleted",
+    };
+    Some(format!("the thumbnails of {} are still {doing}", job.from.display()))
 }
 
 /// Whether the thumbnail cache folder `dir` can be read now: an absolute path to a folder. A
@@ -2595,11 +2601,13 @@ fn inside_a_library(dir: &std::path::Path) -> Option<std::path::PathBuf> {
         .map(std::path::Path::to_path_buf)
 }
 
-/// The move or delete of the thumbnails left in the folder used before (issue #903): it runs on a
-/// thread of its own with a row in the activity stack, after the new folder is already in use.
+/// Work on a thumbnail cache folder (issue #903), one at a time ([`thumbs_busy`]): the move or
+/// delete of the thumbnails left in the folder used before, after the new folder is already in
+/// use, or Discard Preview Cache of a chosen folder. It runs off the session's thread with a row in
+/// the activity stack.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct ThumbsJob {
-    /// "move" or "discard".
+    /// "move" or "discard" (a change's), or "clear" (Discard Preview Cache).
     action: &'static str,
     from: PathBuf,
     /// Whose folder `from` is (which names in it are thumbnails).
@@ -2616,6 +2624,11 @@ pub(crate) struct ThumbsJob {
 impl ThumbsJob {
     fn running(&self) -> bool {
         self.result.lock().unwrap_or_else(PoisonError::into_inner).is_none()
+    }
+
+    /// It ended, having done `h`.
+    fn end(&self, h: lightcraft_preview::disk::Handled) {
+        *self.result.lock().unwrap_or_else(PoisonError::into_inner) = Some(h);
     }
 
     fn json(&self) -> Value {
@@ -2636,6 +2649,33 @@ impl ThumbsJob {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Session {
+    /// Start a [`ThumbsJob`] on `from` (whose folder it is: `place`), with its activity row.
+    fn start_thumbs_job(
+        &mut self,
+        action: &'static str,
+        from: PathBuf,
+        place: lightcraft_preview::disk::Place,
+        cancel: Cancel,
+    ) -> (Arc<ThumbsJob>, crate::activity::TaskGuard) {
+        let label = match action {
+            "move" => "Moving thumbnails",
+            _ => "Deleting thumbnails",
+        };
+        let row = self.activity.start("thumbnailFolder", label, cancel);
+        row.detail(&from.to_string_lossy());
+        let job = Arc::new(ThumbsJob {
+            action,
+            from,
+            place,
+            task_id: row.id(),
+            progress: Mutex::new((0, 0)),
+            result: Mutex::new(None),
+            settled: AtomicBool::new(false),
+        });
+        self.thumbs_job = Some(job.clone());
+        (job, row)
+    }
+
     /// Take in the end of a thumbnail move: when it did not move every thumbnail (or moved none),
     /// what the background preparation knows it has prepared is not all in the new folder, so it is
     /// forgotten (and prepared again into the new one). Called after every command and every frame
@@ -2764,9 +2804,10 @@ pub struct ThumbsChecked {
     existing: crate::smart::Existing,
     /// The library's word once the change is made: its word, or a new one when it has none yet.
     word: String,
-    /// The chosen folder holds no owner file yet: the cache marks it as the library's when the
-    /// change is made ([`lightcraft_preview::DiskCache::claim`]), never before.
-    claim: bool,
+    /// The chosen folder holds no owner file yet: the first look of its cache after the change is
+    /// made marks it as the library's, if it is still this folder then
+    /// ([`lightcraft_preview::disk::Claim`]); never before.
+    claim: Option<lightcraft_preview::disk::Claim>,
     /// The check made the chosen folder (it was not there): said when the change is then refused,
     /// and declared a cache folder when it is made.
     made: Option<PathBuf>,
@@ -2790,8 +2831,8 @@ pub fn thumbs_change_job(s: &Session, p: &Value) -> Result<Option<impl FnOnce() 
     if !reset && chosen.is_none() {
         return Ok(None);
     }
-    if s.thumbs_job.as_ref().is_some_and(|j| j.running()) {
-        return Err(bad(C, "the thumbnails of the folder used before are still being moved or deleted: wait for it, or stop it (activity.cancel)"));
+    if let Some(busy) = thumbs_busy(s) {
+        return Err(bad(C, format!("{busy}: wait for it, or stop it (activity.cancel)")));
     }
     let lib_dir = s
         .library
@@ -2858,7 +2899,7 @@ fn thumbs_change_check(
     // marked as another library's is never taken, so no library empties, moves into or prunes
     // another's folder.
     let word = from.word.clone().filter(|w| !w.trim().is_empty()).unwrap_or_else(disk::new_word);
-    let claim = match custom.as_ref().map(|_| disk::owner_word(&new_dir)) {
+    let claim_it = match custom.as_ref().map(|_| disk::owner_word(&new_dir)) {
         None => false,
         Some(Ok(None)) => true,
         Some(Ok(Some(w))) if w == word => false,
@@ -2885,6 +2926,7 @@ fn thumbs_change_check(
         if !current_there && from.chosen.is_some() {
             return Err(bad(C, format!("{} is not available — reconnect the drive or choose another folder", current.display())));
         }
+        let claim = claim_it.then(|| claim_of(&new_dir, false, None)).transpose()?;
         let gate: Box<dyn Fn() -> bool + Send + Sync> = Box::new(|| false);
         return Ok(ThumbsChecked { from, custom, same: true, existing: Existing::Leave, word, claim, made: None, gate });
     }
@@ -2935,6 +2977,7 @@ fn thumbs_change_check(
     // change is made, and a refusal says it was made and left, empty.
     let made = (!new_dir.exists()).then(|| new_dir.clone());
     crate::smart::check_writable(&new_dir).map_err(|e| bad(C, format!("{e}{}", made_note(made.as_deref()))))?;
+    let claim = claim_it.then(|| claim_of(&new_dir, made.is_some(), made.as_deref())).transpose()?;
     // The transfer is bound to the folders it starts on, and stops before touching one that is not
     // that folder any more: a chosen one by its owner file (the library's word: another drive at
     // its path has none), the library's own `thumbs` by its identity and the folder the library was
@@ -2963,6 +3006,15 @@ fn thumbs_change_check(
     Ok(ThumbsChecked { from, custom, same: false, existing, word, claim, made, gate })
 }
 
+/// The claim of the chosen folder `dir` as the check found it ([`lightcraft_preview::disk::Claim`];
+/// `tag`: it was made for the cache, `made`: by this check, for the refusal).
+#[cfg(not(target_arch = "wasm32"))]
+fn claim_of(dir: &Path, tag: bool, made: Option<&Path>) -> Result<lightcraft_preview::disk::Claim> {
+    lightcraft_preview::disk::Claim::of(dir, tag).map_err(|e| {
+        bad("library.thumbnailCacheLocation", format!("{}: {e}, so it can't be marked as this library's{}", dir.display(), made_note(made)))
+    })
+}
+
 /// What a refused change of the thumbnail cache folder adds when its check made the folder.
 #[cfg(not(target_arch = "wasm32"))]
 fn made_note(made: Option<&Path>) -> String {
@@ -2970,90 +3022,30 @@ fn made_note(made: Option<&Path>) -> String {
 }
 
 /// The last part of [`thumbs_change_job`]: make the change the check found can be made, unless
-/// the session changed meanwhile (another library, another folder, a move started). The setting is
-/// saved first: when that fails nothing has changed. The new folder is used at once; the cache used
-/// before is retired off this thread (that waits for its writes in flight, which may be stuck on a
-/// sleeping share): by the move or delete itself before it touches a file, so nothing lands in the
-/// old folder after its thumbnails were moved or deleted. The reply's `available` and `thumbnails`
-/// are `null`: the folder is not looked at here. With `wait` the move or delete runs here before
-/// the answer (see [`thumbs_change_make`] to run it elsewhere).
+/// the session changed meanwhile (another library, another folder, a thumbnail folder job
+/// started). The setting is saved first: when that fails nothing has changed. The new folder is
+/// used at once; nothing here looks at or waits on a folder: the cache used before is retired off
+/// this thread (that waits for its writes in flight, which may be stuck on a sleeping share), and
+/// the new one's first look (which marks a folder the change chose as the library's) is made
+/// there too. The move or delete runs in the background ([`ThumbsJob`]); with `wait` it runs here
+/// before the answer, on the caller's thread (the command line and MCP; the window answers at
+/// once, [`thumbs_change_make`]). The reply's `available` and `thumbnails` are `null`: the folder
+/// is not looked at here.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn thumbs_change_apply(s: &mut Session, checked: ThumbsChecked) -> Result<Value> {
-    Ok(match thumbs_change_make(s, checked)? {
-        ThumbsApplied::Made(r) => r,
-        ThumbsApplied::Waiting(work) => {
-            let ended = work.run();
-            thumbs_change_ended(s, ended)
-        }
-    })
+    let wait = checked.from.wait;
+    make_change(s, checked, wait)
 }
 
-/// What [`thumbs_change_make`] did.
+/// [`thumbs_change_apply`] for the window, which never waits on a folder: a move or delete always
+/// runs in the background, also when the request asks to `wait` (its row and `job` say when it ends).
 #[cfg(not(target_arch = "wasm32"))]
-pub enum ThumbsApplied {
-    /// The change is made, and its answer given (a move or delete runs in the background).
-    Made(Value),
-    /// The change is made; the move or delete the caller asked to `wait` for is to be run, on any
-    /// thread, and answered by [`thumbs_change_ended`] on the session's thread.
-    Waiting(ThumbsWork),
-}
-
-/// The move or delete of a change asked to `wait` for it ([`ThumbsApplied::Waiting`]).
-#[cfg(not(target_arch = "wasm32"))]
-pub struct ThumbsWork {
-    run: Box<dyn FnOnce() + Send + 'static>,
-    job: Arc<ThumbsJob>,
-    /// The status as the change left it (its library and folders), for the answer.
-    status: Value,
-    /// (a work dropped unrun ends its job, as stopped: a later change is never refused for it)
-    _unrun: ThumbsJobEnd,
+pub fn thumbs_change_make(s: &mut Session, checked: ThumbsChecked) -> Result<Value> {
+    make_change(s, checked, false)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl ThumbsWork {
-    /// Move or delete the thumbnails: it may wait on a sleeping share, so not on a frame.
-    pub fn run(self) -> ThumbsEnded {
-        (self.run)();
-        ThumbsEnded { job: self.job, status: self.status }
-    }
-}
-
-/// A move or delete [`ThumbsWork::run`] ran, for [`thumbs_change_ended`].
-#[cfg(not(target_arch = "wasm32"))]
-pub struct ThumbsEnded {
-    job: Arc<ThumbsJob>,
-    status: Value,
-}
-
-/// The answer to a change asked to `wait`, once its move or delete ran ([`ThumbsWork::run`]): built
-/// from the change's own library and folders, as it left them, never from what is open when the
-/// move ends (another library may be, by then).
-#[cfg(not(target_arch = "wasm32"))]
-pub fn thumbs_change_ended(s: &mut Session, ended: ThumbsEnded) -> Value {
-    s.settle_thumbs_job();
-    thumbs_job_reply(ended.status, &ended.job)
-}
-
-/// `status` (as the change left it), with the move or delete `job` and how it ended when it has.
-#[cfg(not(target_arch = "wasm32"))]
-fn thumbs_job_reply(mut status: Value, job: &ThumbsJob) -> Value {
-    status["job"] = job.json();
-    let mut r = status;
-    if let Some(h) = job.result.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
-        r["handled"] = json!(h.done);
-        r["failed"] = json!(h.failed);
-        r["failedCount"] = json!(h.failed_count);
-        r["unlistedCount"] = json!(h.unlisted);
-        r["kept"] = json!(h.kept);
-        r["stopped"] = json!(h.stopped);
-    }
-    r
-}
-
-/// [`thumbs_change_apply`], but a move or delete asked to `wait` for is given back to run
-/// ([`ThumbsApplied::Waiting`]): the window runs it on a worker and answers when it ends.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn thumbs_change_make(s: &mut Session, checked: ThumbsChecked) -> Result<ThumbsApplied> {
+fn make_change(s: &mut Session, checked: ThumbsChecked, wait: bool) -> Result<Value> {
     use crate::smart::Existing;
     use lightcraft_preview::disk;
     const C: &str = "library.thumbnailCacheLocation";
@@ -3063,7 +3055,7 @@ pub fn thumbs_change_make(s: &mut Session, checked: ThumbsChecked) -> Result<Thu
         && s.thumb_cache_dir().as_ref() == Some(&from.current)
         && s.thumbs_dir == from.chosen
         && s.thumbs_owner == from.word
-        && !s.thumbs_job.as_ref().is_some_and(|j| j.running());
+        && thumbs_busy(s).is_none();
     if !unchanged {
         return Err(bad(C, format!("the thumbnail cache folder changed while the new one was being checked: try again{note}")));
     }
@@ -3080,23 +3072,16 @@ pub fn thumbs_change_make(s: &mut Session, checked: ThumbsChecked) -> Result<Thu
         true => e,
         false => crate::EngineError::Other(format!("{e}{note}")),
     })?;
-    // the cache in use is taken off the session before the new one is attached, so attaching it
-    // does not wait for the old one's writes
-    let old = s.media.unhook_rendered();
-    s.attach_thumb_cache();
-    // the change is made: the new cache's first look, off this thread, marks the chosen folder as
-    // the library's when it is not (and declares it a cache when it was made for it), and opens its
-    // reads once it is proven
+    // the change is made: the new cache's first look, off this thread, makes the claim (or drops
+    // it, when the folder at the path is not the one checked) and opens its reads once it is proven
+    let old = s.media.rendered.clone();
+    s.attach_thumb_cache(Arc::new(Mutex::new(claim)));
     let fresh = s.media.rendered.clone();
-    if let Some(d) = fresh.disk().filter(|_| claim) {
-        d.claim(made.is_some());
-    }
     if same {
-        retire_later(old, fresh);
         let mut r = thumbs_status_job(s).0;
         r["handled"] = json!(0);
         r["same"] = json!(true);
-        return Ok(ThumbsApplied::Made(r));
+        return Ok(r);
     }
     // a free-space read still running is for the old folder's drive: its answer is dropped and the
     // new folder's drive read soon
@@ -3107,44 +3092,30 @@ pub fn thumbs_change_make(s: &mut Session, checked: ThumbsChecked) -> Result<Thu
     }
     let action = match existing {
         Existing::Leave => {
-            retire_later(old, fresh);
             let mut r = thumbs_status_job(s).0;
             r["handled"] = json!(0);
-            return Ok(ThumbsApplied::Made(r));
+            return Ok(r);
         }
         Existing::Move => "move",
         Existing::Discard => "discard",
     };
-    let current = from.current;
     let stop = Arc::new(AtomicBool::new(false));
-    let label = if action == "move" { "Moving thumbnails" } else { "Deleting thumbnails" };
-    let task = s.activity.start("thumbnailFolder", label, Cancel::Flag(stop.clone()));
-    task.detail(&current.to_string_lossy());
-    let job = Arc::new(ThumbsJob {
-        action,
-        from: current.clone(),
-        place: from.place,
-        task_id: task.id(),
-        progress: Mutex::new((0, 0)),
-        result: Mutex::new(None),
-        settled: AtomicBool::new(false),
-    });
-    s.thumbs_job = Some(job.clone());
+    let (job, task) = s.start_thumbs_job(action, from.current, from.place, Cancel::Flag(stop.clone()));
     // stopped by its row's ✕, and when the new cache is retired (another library opened): what is
     // not handled by then stays in the old folder, nothing is lost
-    let cache = s.media.rendered.clone();
     #[cfg(test)]
     let hold = s.thumbs_job_hold.take();
     let run = {
         let job = job.clone();
+        // (a worker that ends unexpectedly, or never starts, still ends the job: nothing is refused for it)
+        let ended = ThumbsJobEnd(job.clone());
         move || {
-            // (a worker that ends unexpectedly still ends the job: a change is never refused for it)
-            let _ended = ThumbsJobEnd(job.clone());
+            let _ended = ended;
             // the writes in flight into the old folder end first, and none comes after
             old.retire();
             drop(old);
-            // (the new cache's first look: the new folder is marked as the library's first, when the
-            // change chose it, since the move's gate asks for the mark)
+            // (the new cache's look: the new folder is marked as the library's first, when the change
+            // chose it, since the move's gate asks for the mark)
             if let Some(d) = fresh.disk() {
                 d.look();
             }
@@ -3153,18 +3124,18 @@ pub fn thumbs_change_make(s: &mut Session, checked: ThumbsChecked) -> Result<Thu
                 let _ = hold.recv();
             }
             let row = task;
-            let stopped = || stop.load(Ordering::Relaxed) || cache.generation() == u64::MAX;
+            let stopped = || stop.load(Ordering::Relaxed) || fresh.generation() == u64::MAX;
             let progress = |done: usize, total: usize| {
                 *job.progress.lock().unwrap_or_else(PoisonError::into_inner) = (done, total);
                 row.progress(done as u64, total as u64);
             };
             let ctl = disk::Control { stop: &stopped, progress: &progress, gate: &*gate };
-            let h = match cache.disk() {
+            let h = match fresh.disk() {
                 Some(d) if job.action == "move" => disk::move_all(&job.from, job.place, d.dir(), &ctl),
                 Some(d) => disk::remove_all(&job.from, job.place, d.dir(), &ctl),
                 None => disk::Handled { stopped: Some("no thumbnail cache folder in use".into()), ..Default::default() },
             };
-            if let Some(d) = cache.disk().filter(|_| job.action == "move" && h.done > 0) {
+            if let Some(d) = fresh.disk().filter(|_| job.action == "move" && h.done > 0) {
                 // the thumbnails moved in are counted again by the next look
                 d.forget_size();
             }
@@ -3181,20 +3152,33 @@ pub fn thumbs_change_make(s: &mut Session, checked: ThumbsChecked) -> Result<Thu
             }
             // (the row goes first: a job reported ended has no row left)
             drop(row);
-            *job.result.lock().unwrap_or_else(PoisonError::into_inner) = Some(h);
+            job.end(h);
         }
     };
-    if from.wait {
-        let status = thumbs_status_job(s).0;
-        return Ok(ThumbsApplied::Waiting(ThumbsWork { run: Box::new(run), _unrun: ThumbsJobEnd(job.clone()), job, status }));
+    if wait {
+        run();
+        s.settle_thumbs_job();
+    } else if let Err(e) = std::thread::Builder::new().name("lc-thumbs-folder".into()).spawn(run) {
+        // the folder changed already; the thumbnails stay in the old one (nothing is moved)
+        job.end(disk::Handled { stopped: Some(format!("could not start: {e}")), ..Default::default() });
     }
-    if let Err(e) = std::thread::Builder::new().name("lc-thumbs-folder".into()).spawn(run) {
-        // the folder changed already; the thumbnails stay in the old one (the closure, with the
-        // cache used before, was dropped unrun: that cache is not retired, and nothing is moved)
-        *job.result.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some(disk::Handled { stopped: Some(format!("could not start: {e}")), ..Default::default() });
+    Ok(thumbs_job_reply(thumbs_status_job(s).0, &job))
+}
+
+/// `status`, with the move or delete `job` and how it ended when it has.
+#[cfg(not(target_arch = "wasm32"))]
+fn thumbs_job_reply(mut status: Value, job: &ThumbsJob) -> Value {
+    status["job"] = job.json();
+    let mut r = status;
+    if let Some(h) = job.result.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+        r["handled"] = json!(h.done);
+        r["failed"] = json!(h.failed);
+        r["failedCount"] = json!(h.failed_count);
+        r["unlistedCount"] = json!(h.unlisted);
+        r["kept"] = json!(h.kept);
+        r["stopped"] = json!(h.stopped);
     }
-    Ok(ThumbsApplied::Made(thumbs_job_reply(thumbs_status_job(s).0, &job)))
+    r
 }
 
 /// Ends a [`ThumbsJob`] whose worker ended without saying how (it panicked): it counts as stopped.
@@ -3208,25 +3192,6 @@ impl Drop for ThumbsJobEnd {
         if result.is_none() {
             *result = Some(lightcraft_preview::disk::Handled { stopped: Some("ended unexpectedly".into()), ..Default::default() });
         }
-    }
-}
-
-/// Retire the thumbnail cache used before on a thread of its own: that waits for its writes in
-/// flight, which a sleeping share can hold. Where no thread can be started it is not retired: a
-/// render still holding it may then write one more thumbnail into the folder left, which is kept
-/// as it is anyway. Then `fresh`, the cache now in use, makes its first look: it marks a folder the
-/// change chose as the library's, and opens its reads once the folder is proven (without that
-/// thread its first write does it).
-#[cfg(not(target_arch = "wasm32"))]
-fn retire_later(old: Arc<lightcraft_preview::PreviewCache>, fresh: Arc<lightcraft_preview::PreviewCache>) {
-    let retire = move || {
-        old.retire();
-        if let Some(d) = fresh.disk() {
-            d.look();
-        }
-    };
-    if std::thread::Builder::new().name("lc-thumbs-retire".into()).spawn(retire).is_err() {
-        log::warn!("thumbnail cache: could not start a thread to retire the cache used before");
     }
 }
 
@@ -3310,7 +3275,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Thumbnail Cache Location",
             [],
             None,
-            "{path?: absolute folder, reset?: bool, existing?: move|leave|discard, wait?: bool} — without path/reset: where this library keeps its thumbnail cache → {path, default, custom, available, thumbnails: any cached, bytes: known size or null, job: the last move/delete {action, from, taskId, running, done, total, handled?, failedCount?, unlistedCount? (failures that are folders or entries that could not be listed: how many thumbnails were left is not known), kept? (thumbnails left because their shard folder is also the one of that name in the folder in use, a bind mount or a link: never moved or deleted), failed? (at most 20), stopped?}}. With path (or reset = back to `thumbs` in the library): use that folder instead, saved with the library (it must exist or have an existing parent, accept writes, and not be inside a library's folder or the folder in use; never falls back to another drive; a chosen folder missing when the library opens is reported, and thumbnails stay in memory until it is back). The folder in use chosen again (by any name: a link, `..`, letter case) only changes the setting and looks at the folder again (`same: true`); a chosen folder that is missing is not made again. Thumbnails already in the old folder need `existing` when there are any: leave them (the new folder fills as the grid renders), or move or discard them in the background (activity kind `thumbnailFolder`; `wait` runs it before answering → also {handled, failed, failedCount, unlistedCount, kept, stopped}; from the app's control channel it runs on a worker and is answered when it ends); a change is refused while a move runs. From the app's control channel a change is answered once its folders were looked at on a worker, with `available` and `thumbnails` null (ask again for them). Libraries may share a folder: each keeps it within its own size limit, and moving, deleting or discarding there affects all of them",
+            "{path?: absolute folder, reset?: bool, existing?: move|leave|discard, wait?: bool} — without path/reset: where this library keeps its thumbnail cache → {path, default, custom, available, thumbnails: any cached, bytes: known size or null, job: the last thumbnail folder job {action: move|discard (a change's) or clear (Discard Preview Cache), from, taskId, running, done, total, handled?, failedCount?, unlistedCount? (failures that are folders or entries that could not be listed: how many thumbnails were left is not known), kept? (thumbnails left because their shard folder is also the one of that name in the folder in use, a bind mount or a link: never moved or deleted), failed? (at most 20), stopped?}}. With path (or reset = back to `thumbs` in the library): use that folder instead, saved with the library (it must exist or have an existing parent, accept writes, and not be inside a library's folder or the folder in use; never falls back to another drive; a chosen folder missing when the library opens is reported, and thumbnails stay in memory until it is back). The folder in use chosen again (by any name: a link, `..`, letter case) only changes the setting and looks at the folder again (`same: true`); a chosen folder that is missing is not made again. Thumbnails already in the old folder need `existing` when there are any: leave them (the new folder fills as the grid renders), or move or discard them in the background (activity kind `thumbnailFolder`; from the command line and MCP `wait` runs it before answering → also {handled, failed, failedCount, unlistedCount, kept, stopped}; the app answers at once, and `job` says when it ends); one thumbnail folder job runs at a time: a change is refused while a move, a delete or Discard Preview Cache of a chosen folder runs, and that discard while either of the others runs. From the app's control channel a change is answered once its folders were looked at on a worker, with `available` and `thumbnails` null (ask again for them). A chosen folder is marked as this library's (a file `.lightcraft-thumbs-owner` holding a word saved with the library) and used only while it holds that word: a folder marked by another library can't be chosen, and two libraries share one only when one's settings were copied from the other's",
             always,
             thumbs_location
         ),

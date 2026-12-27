@@ -15,15 +15,20 @@
   its files touched. Two libraries share a folder only when one's settings were copied from the other's; a Delete
   or Discard in one then empties it for both, and each renders what it needs again. A folder without the mark (a
   backup restored without it, say) is reported and not used until you choose it again in Settings; a folder marked
-  as another library's can't be chosen. A folder made for a change that then fails (the library's settings can't
-  be saved, say) stays, empty, and the message says so.
-- If the chosen folder is missing when the library opens, LightCraft says so and keeps thumbnails in memory only;
-  nothing is written to the library's drive instead. While it is missing, Settings says so on its In use row.
-  Discard Preview Cache discards the previews in memory at once and deletes a chosen folder's thumbnails in the
-  background; it says how many files it could not delete or list, and is refused while thumbnails are being moved
-  into the folder.
+  as another library's can't be chosen. The mark is written only into the folder that was checked when you chose
+  it: if that folder is gone, or another one is at its path, by the time it is written, nothing is written and you
+  are asked to choose it again. A folder made for a change that then fails (the library's settings can't be saved,
+  say) stays, empty, and the message says so.
+- Opening a library never waits on its chosen folder (a sleeping share, say): the folder is looked at in the
+  background, and its thumbnails are read once it has answered. If it is missing, or not the library's, LightCraft
+  says so then, and keeps thumbnails in memory only; nothing is written to the library's drive instead. While it is
+  missing, Settings says so on its In use row. Discard Preview Cache discards the previews in memory at once and
+  deletes a chosen folder's thumbnails in the background, and says how many files it could not delete or list. One
+  such job runs at a time: a change of folder and Discard Preview Cache each wait for the other to end. A library
+  that keeps its thumbnails in its own folder discards them as before.
 - Automation and the command line use `library.thumbnailCacheLocation {path?, reset?, existing?: move|leave|discard,
-  wait?}`. The web version keeps its thumbnails in the browser and has no such setting.
+  wait?}` (`wait` holds the answer until a move or delete ends from the command line and MCP; the app answers at
+  once). The web version keeps its thumbnails in the browser and has no such setting.
 
 ### Preview Color Grading Blending at full saturation
 - Hold Alt (Option on macOS) while dragging **Blending** to see how the tonal ranges mix. The preview shows wheels

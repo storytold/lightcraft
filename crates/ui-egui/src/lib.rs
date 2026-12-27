@@ -539,10 +539,6 @@ pub struct LightcraftApp {
     pub export_queue: std::collections::VecDeque<export_task::Queued>,
     /// Background file-system work of other commands (Find Missing Photos, auto import…).
     pub tasks: tasks::Tasks,
-    /// Control-channel callers waiting for the thumbnail cache folder's status, by what it is the
-    /// status of: one look at the folder answers all of them (`thumbs_folder::status`).
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) thumbs_status_waiting: Vec<(String, std::sync::mpsc::Sender<serde_json::Value>)>,
     /// Recipes read off the UI thread for photos imported before they were stored.
     pub(crate) recipes: fuji_recipe::Recipes,
     pub(crate) lens_lookup: Option<lens_db::Lookup>,

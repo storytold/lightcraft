@@ -332,8 +332,6 @@ impl LightcraftApp {
             export: None,
             export_queue: Default::default(),
             tasks: Default::default(),
-            #[cfg(not(target_arch = "wasm32"))]
-            thumbs_status_waiting: Vec::new(),
             recipes: Default::default(),
             lens_lookup: None,
             last_export_result: None,
