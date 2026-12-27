@@ -3,8 +3,9 @@
 //! ([`super::negative::ConvertPlan`]), for the app to read the scans on a worker thread: [`PastePlan::new`] (the session:
 //! the parameters and the settings each photo will have), [`PastePlan::run`] (no session: reads and measures, stoppable,
 //! with progress) and [`PasteRun::apply`] (the session: refuses when the targets, the library or the history moved
-//! meanwhile, else writes one undo step). The commands do the three at once. No photo is ever written converted without
-//! the measurement it was waiting for: a paste that stops or is refused writes nothing.
+//! meanwhile, else writes one undo step). The commands do the three at once. A paste that stops or is refused writes
+//! nothing; a photo that can't be measured (its scan doesn't read, or has no tonal range) converts from the preset's
+//! levels, as in place, and is listed in `notMeasured`.
 //!
 //! A paste written later than it was asked for is journaled when it is written, in the order of the undo steps, as the
 //! call [`PasteRun::call`]: the asked call with its photos (`ids`) and the photo its settings come from (`from`) named,
