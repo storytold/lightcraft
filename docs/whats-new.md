@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### A photo too large for this computer's memory is an error, not a crash
+- When a photo's file states a size whose decode needs more than this computer's memory and swap together (at
+  least twice its memory, unless a container limits memory and swap together), or more than the app may address
+  (a `ulimit`, a 32-bit build, the web), opening, previewing or exporting it now fails with a message that says how
+  much memory it needs, instead of closing the app and losing unsaved work. This holds on Linux, Windows and FreeBSD,
+  and on macOS (whose swap grows as needed) for the address-space limit, in the app, the command line, automation
+  and on the web. Large raws, panoramas and scans that open today still open, and a raw that can't be decoded still
+  shows its embedded preview, unless its samples alone, or that preview, can't fit (#4790).
+- Not covered yet: a photo that passes this check can still close the app later, while it is rendered, on a computer
+  that is short of memory. Merge frames, a watermark image, map tiles, a raw's embedded preview read on its own, and
+  the raw decodes of DNG export, conversion and denoise are not checked.
+
 ### The import review keeps up with big scans
 - The import review no longer copies its whole list of files on every frame, and its counts and file type buttons
   no longer build a piece of text per file when the file's type is already in upper case (a lower-case extension,

@@ -29,6 +29,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod binned;
+pub use binned::binned_area;
 mod bridge;
 pub mod color;
 mod convert;
@@ -43,6 +44,7 @@ pub mod kelvin_presets;
 pub use craft_raw::lens_metadata;
 pub mod opcodes;
 pub mod profile;
+mod reads;
 mod saturation;
 pub mod semantic;
 pub use craft_raw::sparse;
@@ -113,12 +115,37 @@ pub fn decode(bytes: &[u8]) -> Result<RawImage> {
     decode_with(bytes, Mode::Full)
 }
 
+/// How many times `craft-raw` read a raw file's image for this crate on this thread (every read: its header, and
+/// for some formats and modes its samples too; [`decode_reduced`] counts its lookup of a smaller copy and its read
+/// of the whole picture's header): for tests that check a file's samples are unpacked once.
+#[doc(hidden)]
+pub fn raw_reads_on_this_thread() -> u64 {
+    reads::count()
+}
+
+/// [`decode`] refusing a file whose header declares more than `max_samples` samples, with [`RawError::Limit`], as
+/// for a file over the decoder's own limit: each format's decoder counts what its header declares (`width × height`,
+/// with the samples per pixel where it knows them) against it before it unpacks any (most allocate the samples only
+/// after it; a few of their layouts are held only to the decoder's own limit). No header is read before the decode.
+pub fn decode_within(bytes: &[u8], max_samples: usize) -> Result<RawImage> {
+    if probe(bytes).is_none() {
+        return Err(RawError::NotRaw);
+    }
+    convert::decode_full_within(bytes, max_samples)
+}
+
 /// [`decode`] at a smaller size, for a picture whose default crop needs a long edge of only `min_long` px: a DNG
 /// that keeps reduced-resolution copies of its LinearRaw image (Lightroom's HDR and panorama merges keep 256 to 2048
 /// px ones) decodes the smallest that covers it. The image has the full one's levels, colour and metadata; its
 /// active area and crop are scaled to its size. `Ok(None)` when the file keeps no such copy: decode it whole.
 pub fn decode_reduced(bytes: &[u8], min_long: usize) -> Result<Option<RawImage>> {
-    convert::decode_reduced(bytes, min_long)
+    decode_reduced_within(bytes, min_long, usize::MAX)
+}
+
+/// [`decode_reduced`] refusing, before its samples are read, a copy that holds more than `max_samples` samples
+/// (`width × height × samples per pixel`): an error, as for a file over the decoder's own limit.
+pub fn decode_reduced_within(bytes: &[u8], min_long: usize, max_samples: usize) -> Result<Option<RawImage>> {
+    convert::decode_reduced(bytes, min_long, max_samples)
 }
 
 /// Everything [`decode`] learns about a raw file except its samples: geometry, orientation, CFA,
@@ -131,9 +158,17 @@ pub fn decode_reduced(bytes: &[u8], min_long: usize) -> Result<Option<RawImage>>
 /// Olympus ORF: the bit depth of 16-bit files, and the CFA phase of files without an Exif `CFAPattern`; Pentax PEF
 /// without crop tags: dark borders; Epson ERF and Mamiya MEF: the white balance, estimated from the samples).
 /// Those read the samples they need and drop them; a compressed NEF reads only the rows its masked columns are
-/// judged from (issue #708).
+/// judged from (issue #708). [`probe_geometry`] skips the ERF and MEF white balance.
 pub fn probe_info(bytes: &[u8]) -> Result<RawInfo> {
     decode_with(bytes, Mode::Header).map(RawImage::into_info)
+}
+
+/// [`probe_info`] for the picture's size alone (geometry, CFA, opcode lists), when even the samples a few formats
+/// read for the rest would cost too much: before a merge is planned. Epson ERF and Mamiya MEF
+/// are not decoded in full for a white balance here (`wb_multipliers` is `None` unless the file records one);
+/// their samples are still unpacked once to measure the white level.
+pub fn probe_geometry(bytes: &[u8]) -> Result<RawInfo> {
+    decode_with(bytes, Mode::Geometry).map(RawImage::into_info)
 }
 
 /// How much of a file a decoder reads.
@@ -144,6 +179,8 @@ pub(crate) enum Mode {
     /// Headers only: the returned image has no samples, and black/white levels measured from
     /// the samples are placeholders. Only [`RawImage::into_info`] may look at it.
     Header,
+    /// [`Mode::Header`] without the white balance ERF and MEF measure from their samples ([`probe_geometry`]).
+    Geometry,
 }
 
 fn decode_with(bytes: &[u8], mode: Mode) -> Result<RawImage> {
@@ -190,6 +227,11 @@ impl RawInfo {
         let c = self.crop.clipped(self.active_area.width, self.active_area.height);
         let (w, h) = if c.width > 1 && c.height > 1 { (c.width, c.height) } else { (self.active_area.width, self.active_area.height) };
         (w, stretched_height(h, self.pixel_aspect))
+    }
+
+    /// [`RawImage::can_bin`] of the decoded image, from its header.
+    pub fn can_bin(&self, k: usize) -> bool {
+        binned::can_bin(self.cfa.as_ref(), self.cpp, self.pixel_aspect, k)
     }
 }
 

@@ -74,12 +74,26 @@ pub(super) fn embedded_preview_size(bytes: &[u8]) -> Option<(u32, u32)> {
 
 /// The embedded preview of a raw file as a working-space image no larger than `max_edge`, oriented.
 pub fn load_embedded_preview(bytes: &[u8], max_edge: usize) -> Option<(Rgb32f, SourceInfo)> {
+    load_embedded_preview_within(bytes, max_edge, crate::memory::admission::Ceiling::default())?.ok()
+}
+
+/// [`load_embedded_preview`] with the picture it picks admitted against `ceiling` before it is decoded
+/// ([`crate::memory::admission::admit_image`]): `Some(Err(why))` when it can't be held, `None` when the file keeps none.
+pub(super) fn load_embedded_preview_within(
+    bytes: &[u8],
+    max_edge: usize,
+    ceiling: crate::memory::admission::Ceiling,
+) -> Option<Result<(Rgb32f, SourceInfo), String>> {
     // always the largest JPEG: a source's geometry must not depend on its size level (previews match exports)
-    let d = decode_raw_preview(bytes, fit_box(max_edge), None)?;
+    let stand_in = stand_in_image(bytes, None)?;
+    if let Err(why) = crate::memory::admission::admit_image(&stand_in, max_edge, ceiling) {
+        return Some(Err(why));
+    }
+    let d = decode_stand_in(bytes, &stand_in, fit_box(max_edge))?;
     let orientation = d.orientation;
     let img = d.into_working();
     let img = if img.width.max(img.height) > max_edge { fit(&img, max_edge, max_edge, Filter::Mitchell) } else { img };
-    Some((img.oriented(preview_orientation(bytes, orientation)), SourceInfo::default()))
+    Some(Ok((img.oriented(preview_orientation(bytes, orientation)), SourceInfo::default())))
 }
 
 /// The embedded preview of a raw file for display (sRGB, oriented, no larger than `max_edge`): the
@@ -108,7 +122,7 @@ pub fn embedded_preview_srgb(bytes: &[u8], max_edge: usize) -> Option<lightcraft
 
 /// Decode options fitting into a `max_edge` square; `usize::MAX` (a full-size load) or any edge past
 /// `u32::MAX` asks for the largest box rather than wrapping to a small one.
-pub(super) fn fit_box(max_edge: usize) -> lightcraft_codecs::DecodeOptions {
+pub(crate) fn fit_box(max_edge: usize) -> lightcraft_codecs::DecodeOptions {
     let e = u32::try_from(max_edge).unwrap_or(u32::MAX);
     lightcraft_codecs::DecodeOptions::fit(e, e)
 }

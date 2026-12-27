@@ -71,18 +71,19 @@ impl PhotoSize {
     /// From the file's header, as an import reads it, without decoding pixels: `None` when it
     /// can't be read, or the format has no header reader (its "header" would be a decode).
     pub(crate) fn from_header(bytes: &[u8]) -> Option<PhotoSize> {
-        use lightcraft_codecs::Format;
         let file = bytes.len() as u64;
         if lightcraft_raw::probe(bytes).is_some() {
-            let info = lightcraft_raw::probe_info(bytes).ok()?;
-            let (w, h) = info.developed_size();
-            let size = PhotoSize::new(u32::try_from(w).ok()?, u32::try_from(h).ok()?, file)?;
-            let sensor = (info.width as u64).saturating_mul(info.height as u64).saturating_mul(info.cpp.max(1) as u64);
-            let active = (info.active_area.width as u64).saturating_mul(info.active_area.height as u64);
-            // `lightcraft_raw::RawImage::develop` demosaics the whole active area of every raw, then
-            // crops it (no Bayer AHD window of the default crop alone since it moved to craft-develop)
-            return Some(PhotoSize { samples: size.samples.max(sensor), active: size.active.max(active), whole: true, ..size });
+            // the geometry alone: an ERF's or MEF's import probe decodes its samples for a white balance
+            return PhotoSize::of_raw(&lightcraft_raw::probe_geometry(bytes).ok()?, file);
         }
+        PhotoSize::of_image(bytes)
+    }
+
+    /// [`PhotoSize::from_header`] of `bytes` read as an image, also when they are a raw's (a raw read as the TIFF it is,
+    /// or the JPEG it keeps as its preview): the picture its image decoder decodes.
+    pub(crate) fn of_image(bytes: &[u8]) -> Option<PhotoSize> {
+        use lightcraft_codecs::Format;
+        let file = bytes.len() as u64;
         match lightcraft_codecs::sniff(bytes)? {
             Format::Jpeg
             | Format::Png
@@ -98,6 +99,18 @@ impl PhotoSize {
         }
         let (w, h) = lightcraft_codecs::read_size(bytes).ok()?;
         PhotoSize::new(w, h, file)
+    }
+
+    /// A raw's, from its header (`file`: the file's bytes).
+    pub(crate) fn of_raw(info: &lightcraft_raw::RawInfo, file: u64) -> Option<PhotoSize> {
+        let (w, h) = info.developed_size();
+        let size = PhotoSize::new(u32::try_from(w).ok()?, u32::try_from(h).ok()?, file)?;
+        let sensor = (info.width as u64).saturating_mul(info.height as u64).saturating_mul(info.cpp.max(1) as u64);
+        let active = (info.active_area.width as u64).saturating_mul(info.active_area.height as u64);
+        // the whole active area: a merge plans with this (a Bayer raw developed whole with AHD demosaics its default
+        // crop alone, beside a float copy of the area, so a plan may count more than that raw holds); the decode's
+        // floor takes that window into account (`crate::memory::admission`)
+        Some(PhotoSize { samples: size.samples.max(sensor), active: size.active.max(active), whole: true, ..size })
     }
 
     fn px(self) -> f64 {

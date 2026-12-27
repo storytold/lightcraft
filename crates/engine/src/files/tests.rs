@@ -1441,6 +1441,208 @@ fn dng_with_preview(raw: &lightcraft_raw::RawImage, jpeg: &[u8], xmp: Option<Str
 
 const CONVERTER: Option<&str> = Some("Adobe DNG Converter");
 
+/// Issue #4790: the embedded preview a raw that can't be decoded shows instead is admitted as the picture it is, before
+/// it is decoded: past the ceiling it is a memory error, within it the preview is shown as before.
+#[test]
+fn the_preview_a_raw_falls_back_to_is_admitted_before_it_is_decoded() {
+    use crate::memory::admission::{Ceiling, admit_image};
+    let file = cr3_with_preview(48, 32);
+    assert!(lightcraft_raw::decode(&file).is_err(), "the raw can't be decoded");
+    let ceiling = |bytes: u64| Ceiling { ram: Some(bytes / 2), swap: Some(0), ..Default::default() };
+    let jpeg = lightcraft_raw::embedded_preview(&file).unwrap();
+    // the least an (even) ceiling must hold for the preview's decode, as an image file of its own is priced
+    let need = |edge| {
+        let (mut lo, mut hi) = (0u64, 1u64 << 40);
+        while hi - lo > 2 {
+            let mid = (lo + hi) / 4 * 2;
+            if admit_image(&jpeg, edge, ceiling(mid)).is_ok() { hi = mid } else { lo = mid }
+        }
+        hi
+    };
+    let (small, whole) = (need(24), need(usize::MAX));
+    assert!(small > 2 && whole > 2);
+    let display = |c| super::load::load_vec_reduced_within(file.clone(), 24, c).map(|(img, info, _)| (img, info));
+    let full = |c| super::load::load_vec_within(file.clone(), usize::MAX, c);
+    for (read, need, what) in [(&display as &dyn Fn(Ceiling) -> Result<_, String>, small, "display read"), (&full, whole, "full read")] {
+        let refused = read(ceiling(need - 2)).map(|_| ()).unwrap_err();
+        assert!(refused.contains("memory"), "{what}: refused before it is decoded: {refused}");
+        let (img, info) = read(ceiling(need)).unwrap();
+        assert!(!info.raw && img.width > 0, "{what}: within the ceiling, the preview");
+        let (img, info) = read(Default::default()).unwrap();
+        assert!(!info.raw && img.width > 0, "{what}: as before");
+    }
+}
+
+/// Issue #4790: a raw this computer could never hold is an error for a full read (export) and for a display read
+/// alike, although it holds an embedded JPEG: callers take what the loader returns as the photo, and a photo with a
+/// Smart Preview falls back to it only on an error.
+#[test]
+fn a_raw_refused_for_memory_is_an_error_although_it_holds_a_preview() {
+    let mut raw = dng_fit_scene();
+    raw.opcodes.list3.clear();
+    let file = dng_with_preview(&raw, &dng_fit_jpeg(&raw), None, None);
+    assert!(load_embedded_preview(&file, 96).is_some(), "the file holds a preview");
+    let tiny = crate::memory::admission::Ceiling { ram: Some(1_000), swap: Some(0), ..Default::default() };
+    let why = super::load::load_vec_within(file.clone(), usize::MAX, tiny).map(|_| ()).unwrap_err();
+    assert!(why.contains("memory"), "full read: {why}");
+    let why = super::load::load_vec_reduced_within(file.clone(), 96, tiny).map(|_| ()).unwrap_err();
+    assert!(why.contains("memory"), "display read: {why}");
+    // with room for it, the raw itself is developed
+    let (_, info) = super::load::load_vec_within(file.clone(), usize::MAX, Default::default()).unwrap();
+    assert!(info.raw, "the raw, not its preview");
+    let (_, info, _) = super::load::load_vec_reduced_within(file, 96, Default::default()).unwrap();
+    assert!(info.raw, "the raw, not its preview");
+}
+
+/// Set the 16-bit value of `tag` in every IFD of the little-endian TIFF `file` (IFD0, its chain and its SubIFDs) that
+/// has a CFA pattern: the raw image's.
+fn patch_raw_ifd_short(file: &mut [u8], tag: u16, value: u16) {
+    let u16_at = |f: &[u8], at: usize| u16::from_le_bytes(f[at..at + 2].try_into().unwrap());
+    let u32_at = |f: &[u8], at: usize| u32::from_le_bytes(f[at..at + 4].try_into().unwrap()) as usize;
+    let mut queue = vec![u32_at(file, 4)];
+    let mut patched = 0;
+    while let Some(ifd) = queue.pop() {
+        if ifd == 0 || ifd + 2 > file.len() {
+            continue;
+        }
+        let count = u16_at(file, ifd) as usize;
+        let entry = |i: usize| ifd + 2 + 12 * i;
+        let has = |f: &[u8], t: u16| (0..count).any(|i| u16_at(f, entry(i)) == t);
+        for i in 0..count {
+            let e = entry(i);
+            if u16_at(file, e) == 330 {
+                let n = u32_at(file, e + 4);
+                if n == 1 { queue.push(u32_at(file, e + 8)) } else { (0..n).for_each(|k| queue.push(u32_at(file, u32_at(file, e + 8) + 4 * k))) }
+            }
+        }
+        if has(file, 33422) {
+            for i in 0..count {
+                if u16_at(file, entry(i)) == tag {
+                    file[entry(i) + 8..entry(i) + 10].copy_from_slice(&value.to_le_bytes());
+                    patched += 1;
+                }
+            }
+        }
+        queue.push(u32_at(file, entry(count)));
+    }
+    assert!(patched > 0, "no raw IFD with tag {tag}");
+}
+
+/// Issue #4790: a raw whose samples can't be decoded (damaged, or a variant not supported yet) gets the answer it got
+/// before on a computer too small to develop it, its embedded preview with the reason, not a memory error, wherever
+/// that preview can be held (priced as an image of its own before it is decoded); a raw that decodes is still refused
+/// there, with a memory error and not its preview (an export must not take the preview for the photo).
+#[test]
+fn a_raw_that_cant_be_decoded_keeps_its_preview_where_it_couldnt_be_developed() {
+    use crate::memory::admission::{Ceiling, admit_image};
+    let mut raw = dng_fit_scene();
+    raw.opcodes.list3.clear();
+    let good = dng_with_preview(&raw, &dng_fit_jpeg(&raw), None, None);
+    // GoPro's VC-5 compression: its header reads, its samples are not decoded
+    let mut unsupported = good.clone();
+    patch_raw_ifd_short(&mut unsupported, 259, 9);
+    assert!(lightcraft_raw::probe_geometry(&unsupported).is_ok() && lightcraft_raw::decode(&unsupported).is_err(), "the fixture");
+    let preview = lightcraft_raw::embedded_preview(&unsupported).unwrap();
+    // its preview exactly when that can be held, else a memory error: never the raw
+    let shown = |edge, ceiling| match super::load::load_vec_within(unsupported.clone(), edge, ceiling) {
+        Ok((_, info)) => !info.raw,
+        Err(why) => {
+            assert!(why.contains("memory"), "{edge}: {why}");
+            false
+        }
+    };
+    // room for the samples (memory and swap: twice `ram`), and for nothing developed beside them
+    let info = lightcraft_raw::probe_geometry(&good).unwrap();
+    let samples = (info.width * info.height * info.cpp) as u64;
+    let room = Ceiling { ram: Some(samples), swap: Some(0), ..Default::default() };
+    for edge in [usize::MAX, 96] {
+        let why = super::load::load_vec_within(good.clone(), edge, room).map(|_| ()).unwrap_err();
+        assert!(why.contains("memory"), "{edge}: the raw that decodes is refused: {why}");
+        assert_eq!(shown(edge, room), admit_image(&preview, edge, room).is_ok(), "{edge}: its embedded preview where it can be held");
+        assert!(shown(edge, Default::default()), "{edge}: the same answer with room");
+        let (_, info) = super::load::load_vec_within(good.clone(), edge, Default::default()).unwrap();
+        assert!(info.raw, "{edge}: with room, the raw itself");
+    }
+    // no room even for the samples: the raw that decodes is refused by its decoder before they are unpacked; the
+    // unsupported one gets its preview where that can be held, as on main (its decoder refuses its variant before it
+    // counts its samples)
+    let none = Ceiling { ram: Some(samples / 2), swap: Some(0), ..Default::default() };
+    assert!(super::load::load_vec_within(good, usize::MAX, none).map(|_| ()).unwrap_err().contains("memory"));
+    for edge in [96, usize::MAX] {
+        assert_eq!(shown(edge, none), admit_image(&preview, edge, none).is_ok(), "{edge}: its embedded preview where it can be held");
+    }
+}
+
+/// A Pentax PEF, `w` × `h` (at least 256 a side) uncompressed 12-bit samples in 16-bit words (a dark border of 4 px
+/// around a brighter picture), with no maker note: so no crop tags, and its picture is found from its samples.
+fn pef_without_crop_tags(w: u32, h: u32) -> Vec<u8> {
+    use craft_tiff::{IfdBuilder, ImageData, TiffWriter, Value, tags as t};
+    let px = |x: u32, y: u32| if x < 4 || y < 4 || x >= w - 4 || y >= h - 4 { 0u16 } else { 600 + (x * 7 + y * 13) as u16 % 900 };
+    let strip: Vec<u8> = (0..h).flat_map(|y| (0..w).flat_map(move |x| px(x, y).to_be_bytes())).collect();
+    let mut ifd = IfdBuilder::new();
+    ifd.set(t::IMAGE_WIDTH, Value::Long(vec![w]));
+    ifd.set(t::IMAGE_LENGTH, Value::Long(vec![h]));
+    ifd.set(t::BITS_PER_SAMPLE, Value::Short(vec![12]));
+    ifd.set(t::COMPRESSION, Value::Short(vec![1]));
+    ifd.set(t::PHOTOMETRIC, Value::Short(vec![t::photometric::CFA]));
+    ifd.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![2, 2]));
+    ifd.set(t::CFA_PATTERN_EP, Value::Byte(vec![0, 1, 1, 2]));
+    ifd.set(t::MAKE, Value::Ascii("PENTAX Corporation".into()));
+    ifd.set(t::MODEL, Value::Ascii("PENTAX K-1".into()));
+    ifd.set_image(ImageData::Strips { rows_per_strip: h, strips: vec![strip] });
+    TiffWriter::new(craft_tiff::ByteOrder::Big, false).write(&[ifd]).unwrap()
+}
+
+/// Issue #4790: a raw's samples are unpacked once per load, held to the ceiling by its decoder itself: no header read
+/// before the decode, which for a PEF without crop tags (as for an ERF, an MEF, an ORF and a NEF's first rows) would
+/// unpack its samples a second time. Past the ceiling it is refused with a memory error before its samples are held.
+/// Every read `craft-raw` makes for the app is counted where it is made (`lightcraft_raw`'s reads module, the only
+/// caller `clippy.toml` allows), on the thread it runs on: the loads run on a pool of one thread, so the reads of
+/// their parallel work (the `rayon::join` beside the starting colour, `par_iter`s) are counted too.
+#[test]
+fn a_raw_is_read_once_and_its_samples_held_to_the_ceiling_by_its_decoder() {
+    let (w, h) = (320u32, 288u32);
+    let pef = pef_without_crop_tags(w, h);
+    assert_eq!(lightcraft_raw::probe(&pef), Some(lightcraft_raw::RawFormat::Pef), "the fixture");
+    let info = lightcraft_raw::probe_info(&pef).unwrap();
+    assert!(info.active_area.width < w as usize, "its picture is found from its samples: {:?}", info.active_area);
+    let mut dng_raw = dng_fit_scene();
+    dng_raw.opcodes.list3.clear();
+    let dng = lightcraft_raw::write_dng(&dng_raw, &Default::default()).unwrap();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    let reads = |read: &(dyn Fn() + Sync)| {
+        pool.install(|| {
+            let before = lightcraft_raw::raw_reads_on_this_thread();
+            read();
+            lightcraft_raw::raw_reads_on_this_thread() - before
+        })
+    };
+    for bytes in [&pef, &dng] {
+        for edge in [96, usize::MAX] {
+            let n = reads(&|| assert!(super::load::load_vec_within(bytes.clone(), edge, Default::default()).unwrap().1.raw));
+            assert_eq!(n, 1, "{edge}: its samples are unpacked once");
+        }
+        // a thumbnail first looks for a smaller copy kept in the file (none in these): that lookup, then one read
+        let lookup = reads(&|| assert!(lightcraft_raw::decode_reduced_within(bytes, 96, usize::MAX).unwrap().is_none()));
+        let n = reads(&|| assert!(super::load_vec_reduced_within(bytes.clone(), 96, Default::default()).unwrap().1.raw));
+        assert_eq!(n, lookup + 1, "a thumbnail: its samples are unpacked once beside the lookup ({lookup})");
+    }
+    // samples alone past the ceiling (16-bit: 2 B each), refused by the decoder before it holds them: a memory error,
+    // once, never the decode's own error or a preview
+    let samples = u64::from(w) * u64::from(h);
+    let below = crate::memory::admission::Ceiling { ram: Some(samples - 1), swap: Some(0), ..Default::default() };
+    let n = reads(&|| {
+        let why = super::load::load_vec_within(pef.clone(), usize::MAX, below).map(|_| ()).unwrap_err();
+        assert!(why.contains("memory") && why.contains("samples alone"), "{why}");
+    });
+    assert_eq!(n, 1, "refused: its samples are read once");
+    // samples within it: decoded, then its development is refused from what was decoded
+    let samples_only = crate::memory::admission::Ceiling { ram: Some(samples), swap: Some(0), ..Default::default() };
+    let why = super::load::load_vec_within(pef, usize::MAX, samples_only).map(|_| ()).unwrap_err();
+    assert!(why.contains("memory") && why.contains(&format!("{} × {}", info.developed_size().0, info.developed_size().1)), "{why}");
+    assert!(!why.contains("samples alone"), "{why}");
+}
+
 /// A camera JPEG made from the corrected scene teaches one tone to the DNG's existing fit.
 /// The source pixels stay uncorrected, including when the file is rotated.
 #[test]
@@ -1940,6 +2142,26 @@ fn exports_never_develop_a_dngs_reduced_copy() {
     assert!(!load_vec_reduced(bytes.clone(), 1024, Default::default()).unwrap().2, "no copy covers 1024 px");
     let (full, _) = load_vec(bytes.clone(), 512, Default::default()).unwrap();
     assert!(g(&copy) > 4.0 * g(&full), "the fixture's copy is much brighter: {} vs {}", g(&copy), g(&full));
+
+    // Issue #4790: on a computer too small for the whole image (10 MB memory and swap: 4.3 MB of samples
+    // beside an 8.6 MB picture), the copy's thumbnail is admitted on the copy's own size, which its decoder
+    // checks before reading it; a thumbnail no copy covers decodes the whole image, so it is admitted as
+    // that, and refused
+    let small = crate::memory::admission::Ceiling { ram: Some(5_000_000), swap: Some(0), ..Default::default() };
+    assert!(super::load::load_vec_reduced_within(bytes.clone(), 512, small).is_ok_and(|(_, _, used)| used));
+    let why = super::load::load_vec_reduced_within(bytes.clone(), 1024, small).map(|_| ()).unwrap_err();
+    assert!(why.contains("memory"), "{why}");
+    // a smaller request selects the same 600 px copy: it is the copy that must fit, not the request. The copy is
+    // priced as a whole raw is, by its own samples per pixel (3): its 540 000 16-bit samples beside its 180 000 px
+    // float picture, 3.24 MB, so 4.3 MB holds it and 3 MB doesn't (a 256 px picture would fit either)
+    let (copy_samples, copy_held) = (540_000u64, 540_000 * 2 + 180_000 * 12);
+    let holding = |bytes: u64| crate::memory::admission::Ceiling { ram: Some(bytes / 2), swap: Some(0), ..Default::default() };
+    let fits = holding(copy_samples * 8);
+    assert!(super::load::load_vec_reduced_within(bytes.clone(), 256, fits).is_ok_and(|(_, _, used)| used), "the copy, as before");
+    assert!(super::load::load_vec_reduced_within(bytes.clone(), 512, holding(copy_held + 2)).is_ok_and(|(_, _, used)| used));
+    // refused at its own price, not traded for the larger picture: the error names the copy's size, not the image's
+    let why = super::load::load_vec_reduced_within(bytes.clone(), 256, holding(copy_held - 2)).map(|_| ()).unwrap_err();
+    assert!(why.contains("memory") && !why.contains(&format!("{} × {}", w - 8, h - 4)), "{why}");
 
     let dir = std::env::temp_dir().join(format!("lc-reduced-export-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

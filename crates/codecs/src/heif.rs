@@ -30,6 +30,16 @@ pub(crate) fn decode(_bytes: &[u8], _opts: &DecodeOptions) -> Result<Decoded> {
 }
 
 #[cfg(not(feature = "heif"))]
+pub(crate) fn decode_from(_bytes: &[u8], _opts: &DecodeOptions, _thumbnail_pixels: u64, _primary: bool) -> Result<Option<Decoded>> {
+    Err(Error::Unsupported(F, NOT_IN_BUILD))
+}
+
+#[cfg(not(feature = "heif"))]
+pub(crate) fn canvas_bytes(_bytes: &[u8]) -> Option<u64> {
+    None
+}
+
+#[cfg(not(feature = "heif"))]
 pub(crate) fn header(_bytes: &[u8]) -> Result<(u32, u32, u16)> {
     Err(Error::Unsupported(F, NOT_IN_BUILD))
 }
@@ -50,11 +60,27 @@ pub(crate) fn header(bytes: &[u8]) -> Result<(u32, u32, u16)> {
     Ok((info.width, info.height, 1))
 }
 
+/// Bytes of the 16-bit RGB (RGBA with an alpha image) canvas the primary image is decoded to at its coded size, before
+/// the container's crop and turns: from the container alone.
+#[cfg(feature = "heif")]
+pub(crate) fn canvas_bytes(bytes: &[u8]) -> Option<u64> {
+    let info = craft_heif::probe(bytes).ok()?;
+    let channels: u64 = if info.has_alpha { 4 } else { 3 };
+    Some(u64::from(info.coded_width).saturating_mul(u64::from(info.coded_height)).saturating_mul(channels * 2))
+}
+
 #[cfg(feature = "heif")]
 pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
+    decode_from(bytes, opts, opts.max_pixels, true)?.ok_or_else(|| Error::Malformed(F, "no image decoded".into()))
+}
+
+/// The thumbnail a small decode reads when it can (one of at most `thumbnail_pixels`, refused before it is
+/// decoded), else the primary image (`primary`; without it, `Ok(None)`).
+#[cfg(feature = "heif")]
+pub(crate) fn decode_from(bytes: &[u8], opts: &DecodeOptions, thumbnail_pixels: u64, primary: bool) -> Result<Option<Decoded>> {
     // The container alone: the declared size is checked before any pixel is decoded.
     let info = craft_heif::probe(bytes).map_err(err)?;
-    if (info.width as u64).saturating_mul(info.height as u64) > opts.max_pixels {
+    if primary && (info.width as u64).saturating_mul(info.height as u64) > opts.max_pixels {
         return Err(Error::TooLarge(info.width as u64, info.height as u64));
     }
     let options = craft_heif::Options { max_pixels: opts.max_pixels, apply_transforms: true, ..Default::default() };
@@ -63,6 +89,7 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     // hundredth of the work of the 12 MP photo.
     let thumb = match opts.max_size {
         Some((mw, mh)) if mw > 0 && mh > 0 && mw.max(mh) < info.width.max(info.height) => {
+            let options = craft_heif::Options { max_pixels: options.max_pixels.min(thumbnail_pixels), ..options };
             craft_heif::decode_thumbnail(bytes, mw.max(mh), &options).ok().flatten().filter(|t| {
                 // Only a thumbnail of the same picture: same orientation and aspect within 1 %.
                 let aspect = |w: u32, h: u32| w as f64 / h.max(1) as f64;
@@ -73,7 +100,8 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     };
     let mut decoded = match thumb {
         Some(t) => t,
-        None => craft_heif::decode(bytes, &options).map_err(err)?,
+        None if primary => craft_heif::decode(bytes, &options).map_err(err)?,
+        None => return Ok(None),
     };
     let c = decoded.colour;
     let cicp = craft_image_codecs::cicp::Cicp { primaries: c.primaries, transfer: c.transfer, matrix: c.matrix, full_range: c.full_range };
@@ -111,7 +139,7 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     let mut result = finish(F, raw, meta, (info.width, info.height), opts)?;
     // HEIF samples are integer, also when HDR decoding made them float (`bit_depth` stays the file's)
     result.float = false;
-    Ok(result)
+    Ok(Some(result))
 }
 
 #[cfg(test)]
@@ -164,5 +192,45 @@ mod tests {
         // An ftyp with no meta box: a video track, not a still.
         let r = crate::decode(b"\0\0\0\x18ftypmsf1\0\0\0\0msf1hevc", crate::DecodeOptions::default());
         assert!(matches!(&r, Err(crate::Error::Unsupported(Format::Heif, why)) if why.contains("sequence")), "{r:?}");
+    }
+
+    /// Each picture a decode may pick is held to its own price: a thumbnail over `copy_pixels` is not decoded (the
+    /// whole picture is, when `whole`), and nothing is decoded when neither may be.
+    #[cfg(feature = "heif")]
+    #[test]
+    fn decode_within_holds_each_picture_it_may_pick_to_its_price() {
+        use craft_heif::testdata::{Spec, build};
+        let light = |_: u32, _: u32| [200u16, 128, 128];
+        let dark = |_: u32, _: u32| [40u16, 128, 128];
+        let file = build(&Spec { thumbnail: Some(&dark), ..Spec::new(256, 192, &light) });
+        let small = crate::DecodeOptions::fit(100, 100);
+        let thumb = 128 * 96;
+        // which picture was decoded: the dark thumbnail or the light primary
+        let pick = |d: Option<crate::Decoded>| d.map(|d| if d.image.data[0][1] < 0.2 { "thumbnail" } else { "primary" });
+        let within = |copy, whole| pick(crate::decode_within(&file, small, copy, whole).unwrap());
+        assert_eq!(within(thumb, true), Some("thumbnail"), "the thumbnail at its price");
+        assert_eq!(within(thumb, false), Some("thumbnail"), "the thumbnail alone");
+        assert_eq!(within(thumb - 1, true), Some("primary"), "a thumbnail past its price: the whole picture");
+        assert_eq!(within(thumb - 1, false), None, "neither");
+        assert_eq!(pick(crate::decode(&file, small).ok()), within(u64::MAX, true), "an ordinary decode");
+        let pixels = [10u8, 120, 230, 80, 40, 20];
+        let png =
+            crate::encode::encode_png(&crate::encode::EncodeImage::new(2, 1, 3, crate::encode::Samples::U8(&pixels)), &Default::default()).unwrap();
+        assert!(crate::decode_within(&png, small, 0, true).unwrap().is_some(), "another format: its one picture");
+        assert!(crate::decode_within(&png, small, u64::MAX, false).unwrap().is_none(), "nothing it may pick");
+    }
+
+    /// The canvas a decode fills is the coded picture, before its crop: larger than the picture the size tells.
+    #[cfg(feature = "heif")]
+    #[test]
+    fn the_decode_canvas_is_the_coded_picture() {
+        use craft_heif::testdata::{Prop, Spec, build};
+        let grey = |_: u32, _: u32| [128u16, 128, 128];
+        let cropped = build(&Spec { props: vec![Prop::Clap(64, 48, 0, 0)], ..Spec::new(256, 192, &grey) });
+        let (w, h) = crate::read_size(&cropped).unwrap();
+        let canvas = crate::decode_canvas_bytes(&cropped).unwrap();
+        assert!(u64::from(w) * u64::from(h) < 256 * 192, "the size told is the cropped picture's");
+        assert!(canvas >= 256 * 192 * 3 * 2, "the coded picture's 16-bit RGB samples: {canvas}");
+        assert_eq!(crate::decode_canvas_bytes(HEIC_HEADER), None, "a container that can't be read");
     }
 }

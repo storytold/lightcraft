@@ -6,6 +6,7 @@
 //! report more. A binary built with a heap profiler installs [`set_heap_stats`] (e.g.
 //! `lightcraft-cli` with `--features dhat-heap`) to add live/peak heap bytes.
 
+pub mod admission;
 pub mod pressure;
 
 use std::sync::atomic::{AtomicUsize, Ordering};

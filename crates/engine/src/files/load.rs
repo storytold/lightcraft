@@ -1,8 +1,9 @@
 use super::colour::bin_factor;
-use super::preview::{fit_box, load_embedded_preview};
+use super::preview::{fit_box, load_embedded_preview_within};
 use super::probe::preview_reason;
 use super::{Arc, CameraColourModel, DcpProfile, DenoiseSpec, Filter, HIGHLIGHT_CLIP, Orientation, Rgb32f, SourceInfo, fit, xy_to_temp_tint};
 use crate::media::RawDecode;
+use crate::memory::admission::Ceiling;
 
 /// Decode a file into a linear Rec.2020 image no larger than `max_edge`, oriented.
 ///
@@ -20,13 +21,17 @@ pub fn load_bytes_with(bytes: &[u8], max_edge: usize, dcp: Option<&DcpProfile>) 
 
 /// [`load_bytes`] decoding a raw file as `with` says.
 pub fn load_bytes_decoded(bytes: &[u8], max_edge: usize, with: RawDecode<'_>) -> Result<(Rgb32f, SourceInfo), String> {
-    rayon::scope(|_| load_bytes_now(std::borrow::Cow::Borrowed(bytes), max_edge, None, false, with).map(|(img, _, info, _)| (img, info)))
+    rayon::scope(|_| {
+        load_bytes_now(std::borrow::Cow::Borrowed(bytes), max_edge, None, false, with, Ceiling::of_process()).map(|(img, _, info, _)| (img, info))
+    })
 }
 
 /// [`load_bytes`] taking the file's bytes: a raw file's bytes are freed as soon as it is decoded
 /// (less memory held while it is developed).
 pub fn load_vec(bytes: Vec<u8>, max_edge: usize, with: RawDecode<'_>) -> Result<(Rgb32f, SourceInfo), String> {
-    rayon::scope(move |_| load_bytes_now(std::borrow::Cow::Owned(bytes), max_edge, None, false, with).map(|(img, _, info, _)| (img, info)))
+    rayon::scope(move |_| {
+        load_bytes_now(std::borrow::Cow::Owned(bytes), max_edge, None, false, with, Ceiling::of_process()).map(|(img, _, info, _)| (img, info))
+    })
 }
 
 /// [`load_vec`] for a thumbnail: a DNG that keeps reduced-resolution copies of its raw image (Lightroom's HDR and
@@ -34,7 +39,8 @@ pub fn load_vec(bytes: Vec<u8>, max_edge: usize, with: RawDecode<'_>) -> Result<
 /// it did: such a picture is not the full image, and an export never renders from it.
 pub fn load_vec_reduced(bytes: Vec<u8>, max_edge: usize, with: RawDecode<'_>) -> Result<(Rgb32f, SourceInfo, bool), String> {
     rayon::scope(move |_| {
-        load_bytes_now(std::borrow::Cow::Owned(bytes), max_edge, None, true, with).map(|(img, _, info, reduced)| (img, info, reduced))
+        load_bytes_now(std::borrow::Cow::Owned(bytes), max_edge, None, true, with, Ceiling::of_process())
+            .map(|(img, _, info, reduced)| (img, info, reduced))
     })
 }
 
@@ -55,7 +61,8 @@ pub fn load_vec_pair(
     with: RawDecode<'_>,
 ) -> Result<(Rgb32f, Option<Rgb32f>, SourceInfo), String> {
     rayon::scope(move |_| {
-        load_bytes_now(std::borrow::Cow::Owned(bytes), max_edge, Some(spec), false, with).map(|(img, twin, info, _)| (img, twin, info))
+        load_bytes_now(std::borrow::Cow::Owned(bytes), max_edge, Some(spec), false, with, Ceiling::of_process())
+            .map(|(img, twin, info, _)| (img, twin, info))
     })
 }
 
@@ -80,6 +87,19 @@ fn denoised_camera_rgb(raw: &lightcraft_raw::RawImage, spec: &DenoiseSpec, facto
         let whole = product::read(&spec.product, &spec.key, 1).ok()?;
         Some(raw.finish_demosaiced(whole))
     }
+}
+
+/// [`load_vec`] (a full read, as export makes) within `ceiling`, for tests that ask what a smaller computer would admit.
+#[cfg(test)]
+pub(crate) fn load_vec_within(bytes: Vec<u8>, max_edge: usize, ceiling: Ceiling) -> Result<(Rgb32f, SourceInfo), String> {
+    load_bytes_now(std::borrow::Cow::Owned(bytes), max_edge, None, false, RawDecode::default(), ceiling).map(|(img, _, info, _)| (img, info))
+}
+
+/// [`load_vec_reduced`] within `ceiling`, for tests that ask what a smaller computer would admit.
+#[cfg(test)]
+pub(crate) fn load_vec_reduced_within(bytes: Vec<u8>, max_edge: usize, ceiling: Ceiling) -> Result<(Rgb32f, SourceInfo, bool), String> {
+    load_bytes_now(std::borrow::Cow::Owned(bytes), max_edge, None, true, RawDecode::default(), ceiling)
+        .map(|(img, _, info, reduced)| (img, info, reduced))
 }
 
 /// How a raw of a camera with measured looks relates to its camera colour ([`lightcraft_pipeline::looks::CameraRgb`]):
@@ -128,29 +148,56 @@ fn load_bytes_now(
     denoise: Option<&DenoiseSpec>,
     allow_reduced: bool,
     with: RawDecode<'_>,
+    ceiling: Ceiling,
 ) -> Result<(Rgb32f, Option<Rgb32f>, SourceInfo, bool), String> {
     let (dcp, for_look) = (with.dcp, with.for_look);
+    // a thumbnail (`allow_reduced`, never an export) of a DNG that keeps smaller copies of its raw image
+    // (merges) develops the smallest that covers it; a denoised photo's twin needs the full mosaic
+    let may_reduce = allow_reduced && denoise.is_none() && max_edge < usize::MAX;
+    // A picture this computer could never hold is refused before any of it is decoded (#4790): a smaller
+    // copy kept in the file by its decoder, which refuses one past the ceiling before reading it; the
+    // whole picture before it is decoded, as the loader will read it.
+    let admit = || crate::memory::admission::admit_file(&bytes, max_edge, ceiling);
     if lightcraft_raw::probe(&bytes).is_some() {
-        // a thumbnail (`allow_reduced`, never an export) of a DNG that keeps smaller copies of its raw image
-        // (Lightroom's merges) develops the smallest that covers it; a denoised photo's twin needs the full mosaic
-        let reduced = (allow_reduced && denoise.is_none() && max_edge < usize::MAX)
-            .then(|| lightcraft_raw::decode_reduced(&bytes, max_edge).ok().flatten())
-            .flatten();
+        use crate::memory::admission;
+        let reduced =
+            may_reduce.then(|| lightcraft_raw::decode_reduced_within(&bytes, max_edge, ceiling.raw_copy_samples()).ok().flatten()).flatten();
         let used_reduced = reduced.is_some();
         let decoded = match reduced {
             Some(r) => Ok(r),
-            None => lightcraft_raw::decode(&bytes),
+            // decoded once: its samples are held to what the ceiling holds by the decoder itself, which counts what the
+            // header declares before it unpacks any (no header is read before the decode: a few formats' header reads
+            // unpack the samples themselves); what is developed from them is admitted below, from what was decoded, so
+            // a raw that can't be decoded still shows its embedded JPEG
+            None => {
+                let cap = ceiling.raw_samples();
+                match lightcraft_raw::decode_within(&bytes, cap) {
+                    Err(lightcraft_raw::RawError::Limit(_)) if cap < lightcraft_raw::MAX_SAMPLES => return Err(admission::samples_refused(ceiling)),
+                    decoded => decoded,
+                }
+            }
         };
         let mut raw = match decoded.map_err(|e| preview_reason(&bytes, e)) {
             Ok(r) => r,
             Err(Ok(why)) => {
-                // show the camera's embedded JPEG (rendered, not raw) until the variant is supported
-                return load_embedded_preview(&bytes, max_edge)
-                    .map(|(img, info)| (img, None, info, false))
-                    .ok_or_else(|| super::probe::no_preview_error(&why));
+                // show the camera's embedded JPEG (rendered, not raw) until the variant is supported, admitted as the
+                // picture it is before it is decoded
+                return match load_embedded_preview_within(&bytes, max_edge, ceiling) {
+                    Some(preview) => preview.map(|(img, info)| (img, None, info, false)),
+                    None => Err(super::probe::no_preview_error(&why)),
+                };
             }
             Err(Err(e)) => return Err(e),
         };
+        // A raw whose development can't be held is an error for every caller, also one with an embedded JPEG: its
+        // callers (export, Smart Previews, white balance measurements, caches) take what is returned as the photo,
+        // and a photo with a Smart Preview falls back to it on an error. Its samples are dropped before the error
+        // is returned. A smaller copy is priced as the whole raw is, and refused, not traded for the larger picture.
+        let info = raw.info();
+        if let Err(why) = admission::admit_raw(&info, bytes.len() as u64, max_edge, ceiling) {
+            drop(raw);
+            return Err(why);
+        }
         // single outlier photosites, replaced in the mosaic before anything is developed from it (#1345)
         if with.outliers {
             let t = web_time::Instant::now();
@@ -161,7 +208,6 @@ fn load_bytes_now(
         }
         // Embedded lens corrections are applied by the pipeline ("Enable Profile Corrections"), not baked in
         // (removed before the camera look's binned sensor proxy too, which needs an empty `OpcodeList3`).
-        let info = raw.info();
         let lens = crate::lens_profiles::for_raw(&info, || lightcraft_meta::extract(&bytes));
         // the camera look is fitted with the profile the render applies: one chosen by hand over one looked up here, as a
         // looked-up one would be (the share its camera JPEG shows); a file's own correction is what that JPEG shows, so
@@ -359,7 +405,16 @@ fn load_bytes_now(
             used_reduced,
         ));
     }
-    let d = lightcraft_codecs::decode(&bytes, fit_box(max_edge)).map_err(|e| e.to_string())?;
+    // Every picture the decoder may pick is priced before it is decoded: the whole one by its admission, a smaller copy
+    // kept in the file (a HEIF's thumbnail, which serves a small request even when the whole picture can't be held) by
+    // the decoder, against the ceiling, whichever way the whole one's admission went.
+    let whole = admit();
+    let d = match (lightcraft_codecs::decode_within(&bytes, fit_box(max_edge), ceiling.image_copy_pixels(), whole.is_ok()), whole) {
+        (Ok(Some(d)), _) => d,
+        (_, Err(why)) => return Err(why),
+        (Err(e), Ok(())) => return Err(e.to_string()),
+        (Ok(None), Ok(())) => return Err("no image decoded".into()),
+    };
     drop(bytes);
     let orientation = Orientation::from_exif(d.orientation);
     let (img, alpha) = d.into_working_with_alpha();

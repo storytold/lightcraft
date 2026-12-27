@@ -12,6 +12,110 @@ pub(crate) fn decode(_: &[u8], _: &DecodeOptions) -> Result<Decoded> {
     Err(Error::Unsupported(F, "AVIF decoding is not included in this build"))
 }
 
+#[cfg(not(all(feature = "avif", not(target_arch = "wasm32"))))]
+pub(crate) fn canvas_bytes(_: &[u8]) -> Option<u64> {
+    None
+}
+
+/// Bytes of the 16-bit canvas the decoder fills at the primary image's stored size (its `ispe`), before the
+/// container's `clap` crop and turns make it the picture [`header`] tells: from the container alone. Its three colour
+/// channels; an alpha plane would add a fourth, so this is the least it holds. `None` for a primary image that is not
+/// a single AV1 item with an `ispe` (a grid's canvas comes from its own data, not read here) and when the boxes can't
+/// be read.
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+pub(crate) fn canvas_bytes(bytes: &[u8]) -> Option<u64> {
+    let (w, h) = stored_size(bytes)?;
+    Some(u64::from(w).saturating_mul(u64::from(h)).saturating_mul(3 * 2))
+}
+
+/// The child boxes of `b`: (type, payload); `None` when one's size doesn't fit.
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+fn child_boxes(mut b: &[u8]) -> Option<Vec<([u8; 4], &[u8])>> {
+    let mut out = Vec::new();
+    while b.len() >= 8 {
+        let size32 = u32::from_be_bytes(b.get(..4)?.try_into().ok()?);
+        let kind: [u8; 4] = b.get(4..8)?.try_into().ok()?;
+        let (head, size) = match size32 {
+            0 => (8, b.len() as u64),
+            1 => (16, u64::from_be_bytes(b.get(8..16)?.try_into().ok()?)),
+            s => (8, u64::from(s)),
+        };
+        let size = usize::try_from(size).ok().filter(|&s| s >= head && s <= b.len())?;
+        out.push((kind, b.get(head..size)?));
+        // (as the decoder caps them)
+        if out.len() > 4096 {
+            return None;
+        }
+        b = b.get(size..)?;
+    }
+    Some(out)
+}
+
+/// The stored size (`ispe`) of the primary item of an AVIF when it is an `av01` item, read as the decoder reads it.
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+fn stored_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let be = |b: &[u8], at: usize, n: usize| b.get(at..at.checked_add(n)?).map(|s| s.iter().fold(0u32, |a, &x| (a << 8) | u32::from(x)));
+    let meta = child_boxes(bytes)?.into_iter().find(|(t, _)| t == b"meta")?.1.get(4..)?;
+    let children = child_boxes(meta)?;
+    let full = |kind: &[u8; 4]| children.iter().find(|(t, _)| t == kind).map(|(_, b)| *b);
+    // pitm: version, flags, then the primary item's id (16 bits in version 0); the decoder keeps the last one
+    let pitm = children.iter().rev().find(|(t, _)| t == b"pitm").map(|(_, b)| *b)?;
+    let wide_id = |version: u8| if version == 0 { 2 } else { 4 };
+    let primary = be(pitm, 4, wide_id(*pitm.first()?))?;
+    // iinf: the primary item must be an AV1 image (entries of version 2 and later: id, 32 bits past version 2,
+    // protection index, type; the decoder skips older ones and takes an item's first entry)
+    let iinf = full(b"iinf")?;
+    let entries = child_boxes(iinf.get(4 + wide_id(*iinf.first()?)..)?)?;
+    let kind = entries.iter().filter(|(t, _)| t == b"infe").find_map(|(_, e)| {
+        let n = match *e.first()? {
+            0 | 1 => return None,
+            2 => 2,
+            _ => 4,
+        };
+        (be(e, 4, n)? == primary).then(|| e.get(4 + n + 2..4 + n + 6))?
+    })?;
+    if kind != b"av01" {
+        return None;
+    }
+    // every ipco's properties form one list, and every ipma's associations one list, as the decoder joins them
+    let (mut props, mut ipmas) = (Vec::new(), Vec::new());
+    for (_, iprp) in children.iter().filter(|(t, _)| t == b"iprp") {
+        for (t, b) in child_boxes(iprp)? {
+            if &t == b"ipco" {
+                props.extend(child_boxes(b)?);
+                // (the decoder refuses more than 65,536)
+                if props.len() > 1 << 16 {
+                    return None;
+                }
+            } else if &t == b"ipma" {
+                ipmas.push(b);
+            }
+        }
+    }
+    for ipma in ipmas {
+        let (version, wide) = (*ipma.first()?, ipma.get(3)? & 1 != 0);
+        let mut at = 8usize;
+        for _ in 0..be(ipma, 4, 4)? {
+            let id = be(ipma, at, wide_id(version))?;
+            at = at.checked_add(wide_id(version))?;
+            let count = usize::from(*ipma.get(at)?);
+            at = at.checked_add(1)?;
+            for _ in 0..count {
+                let index = if wide { be(ipma, at, 2)? & 0x7fff } else { be(ipma, at, 1)? & 0x7f };
+                at = at.checked_add(if wide { 2 } else { 1 })?;
+                let prop = (index as usize).checked_sub(1).and_then(|i| props.get(i));
+                if id == primary
+                    && let Some((t, b)) = prop
+                    && t == b"ispe"
+                {
+                    return Some((be(b, 4, 4)?, be(b, 8, 4)?)).filter(|&(w, h)| w > 0 && h > 0);
+                }
+            }
+        }
+    }
+    None
+}
+
 #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
 fn err(e: craft_image_codecs::CodecError) -> Error {
     match e {
@@ -139,6 +243,86 @@ mod tests {
         assert_eq!(crate::decode(&cropped, exact).map(|d| (d.source_width, d.source_height)).unwrap(), (16, 16));
         let below = DecodeOptions { max_pixels: 512 * 512 - 1, ..DecodeOptions::default() };
         assert!(crate::decode(&cropped, below).is_err());
+    }
+
+    /// Issue #4790: the canvas a cropped AVIF's decode fills is its stored picture, not the picture its crop leaves,
+    /// as for a HEIF; an uncropped one's is its own picture.
+    #[test]
+    fn the_decode_canvas_of_a_cropped_avif_is_its_stored_picture() {
+        let pixels = [90u8, 140, 200].repeat(512 * 512);
+        let image = crate::encode::EncodeImage::new(512, 512, 3, crate::encode::Samples::U8(&pixels));
+        let full = crate::encode::encode_avif(&image, 60, 10, &crate::encode::EncodeMeta::default()).unwrap();
+        let cropped = with_clap(&full, 16, 16);
+        assert!(crate::decode_canvas_bytes(&cropped).unwrap() >= 512 * 512 * 3 * 2, "its stored picture's 16-bit samples");
+        assert_eq!(crate::decode_canvas_bytes(&full), crate::decode_canvas_bytes(&cropped), "the crop changes no canvas");
+        assert_eq!(crate::decode_canvas_bytes(&full[..40]), None, "a container that can't be read");
+    }
+
+    /// The stored size is read from every `ipco` and `ipma` of every `iprp`, joined as the decoder joins them: an
+    /// `ispe` in a later property box, or associated by a later `ipma`, is the primary item's all the same.
+    #[test]
+    fn the_stored_size_is_found_across_every_property_box() {
+        let bx = |t: &[u8; 4], body: &[u8]| [&(8 + body.len() as u32).to_be_bytes()[..], t, body].concat();
+        let full = |t: &[u8; 4], body: &[u8]| bx(t, &[&[0u8, 0, 0, 0][..], body].concat());
+        let words = |v: &[u32]| v.iter().flat_map(|x| x.to_be_bytes()).collect::<Vec<u8>>();
+        let ispe = full(b"ispe", &words(&[2048, 1536]));
+        let clap = bx(b"clap", &words(&[64, 1, 48, 1, 0, 1, 0, 1]));
+        // item 1 associated with property `index` (1-based in the joined list)
+        let ipma = |index: u8| full(b"ipma", &[&words(&[1])[..], &[0, 1, 1, 0x80 | index]].concat());
+        let file = |iprps: Vec<Vec<u8>>| {
+            let infe = bx(b"infe", &[&[2u8, 0, 0, 0, 0, 1, 0, 0][..], b"av01", b"\0"].concat());
+            let mut meta = [full(b"pitm", &[0, 1]), full(b"iinf", &[&[0u8, 1][..], &infe].concat())].concat();
+            meta.extend(iprps.into_iter().flatten());
+            [bx(b"ftyp", b"avif\0\0\0\0avifmif1miaf"), full(b"meta", &meta)].concat()
+        };
+        let one = file(vec![bx(b"iprp", &[bx(b"ipco", &[ispe.clone(), clap.clone()].concat()), ipma(1), ipma(2)].concat())]);
+        assert_eq!(stored_size(&one), Some((2048, 1536)), "the fixture");
+        // the ispe in a second ipco, associated by a second ipma
+        let split = file(vec![bx(b"iprp", &[bx(b"ipco", &clap), bx(b"ipco", &ispe), ipma(1), ipma(2)].concat())]);
+        assert_eq!(stored_size(&split), Some((2048, 1536)), "a second ipco and ipma");
+        // the same in a second iprp
+        let two = file(vec![bx(b"iprp", &[bx(b"ipco", &clap), ipma(1)].concat()), bx(b"iprp", &[bx(b"ipco", &ispe), ipma(2)].concat())]);
+        assert_eq!(stored_size(&two), Some((2048, 1536)), "a second iprp");
+    }
+
+    /// The primary item is found as the decoder finds it: the last `pitm` names it, and its type is that of its first
+    /// item entry of version 2 or later (of any such version). A larger item the decoder never decodes is not priced.
+    #[test]
+    fn the_stored_size_is_that_of_the_item_the_decoder_decodes() {
+        let bx = |t: &[u8; 4], body: &[u8]| [&(8 + body.len() as u32).to_be_bytes()[..], t, body].concat();
+        let full = |t: &[u8; 4], v: u8, body: &[u8]| bx(t, &[&[v, 0, 0, 0][..], body].concat());
+        let words = |v: &[u32]| v.iter().flat_map(|x| x.to_be_bytes()).collect::<Vec<u8>>();
+        let infe = |id: u16, kind: &[u8; 4]| full(b"infe", 2, &[&id.to_be_bytes()[..], &[0, 0], kind, b"\0"].concat());
+        // item 1 is 64 × 48, item 2 is 8192 × 8192
+        let iprp = bx(
+            b"iprp",
+            &[
+                bx(b"ipco", &[full(b"ispe", 0, &words(&[64, 48])), full(b"ispe", 0, &words(&[8192, 8192]))].concat()),
+                full(b"ipma", 0, &[&words(&[2])[..], &[0, 1, 1, 0x81, 0, 2, 1, 0x82]].concat()),
+            ]
+            .concat(),
+        );
+        let file = |head: Vec<u8>, entries: Vec<Vec<u8>>| {
+            let n = entries.len() as u16;
+            let iinf = full(b"iinf", 0, &[&n.to_be_bytes()[..], &entries.concat()].concat());
+            let meta = [head, iinf, iprp.clone()].concat();
+            [bx(b"ftyp", b"avif\0\0\0\0avifmif1miaf"), full(b"meta", 0, &meta)].concat()
+        };
+        let items = || vec![infe(1, b"av01"), infe(2, b"av01")];
+        let pitm = |id: u8| full(b"pitm", 0, &[0, id]);
+        assert_eq!(stored_size(&file(pitm(1), items())), Some((64, 48)), "the fixture");
+        assert_eq!(stored_size(&file(pitm(2), items())), Some((8192, 8192)), "the fixture");
+        // two pitm boxes: the last names the primary item
+        let two = file([pitm(2), pitm(1)].concat(), items());
+        assert_eq!(header(&two).ok().map(|(w, h, _)| (w, h)), Some((64, 48)), "the decoder's primary item");
+        assert_eq!(stored_size(&two), Some((64, 48)), "the last pitm");
+        // item 1's first entry is of version 3 (a 32-bit id) and says it is a grid: no single AV1 item to price
+        let v3 = full(b"infe", 3, &[&words(&[1])[..], &[0, 0], b"grid", b"\0"].concat());
+        assert_eq!(stored_size(&file(pitm(1), [vec![v3.clone()], items()].concat())), None, "a grid");
+        // as of any later version
+        let v4 = file(pitm(1), [vec![[&v3[..8], &[4], &v3[9..]].concat()], items()].concat());
+        assert!(header(&v4).is_err(), "the decoder takes it for a grid, whose data this file lacks");
+        assert_eq!(stored_size(&v4), None, "a grid, version 4");
     }
 
     fn be32(b: &[u8], at: usize) -> usize {

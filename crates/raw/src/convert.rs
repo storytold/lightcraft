@@ -5,7 +5,7 @@
 //! - [`Metadata`] from the file's Exif (a CRW, which has none, from its own records), with the developed size;
 //! - DNG and Hasselblad samples stuck below the stated white level raised to it ([`RawImage::lift_clipped_samples`]);
 //! - Epson ERF and Mamiya MEF, which record no white balance, get one estimated from their preview
-//!   ([`crate::wb_estimate`]); their header probe decodes the samples for it, as before;
+//!   ([`crate::wb_estimate`]); their header probe decodes the samples for it, as before (not the geometry probe);
 //! - Nikon bodies whose files record no white-balance presets get LightCraft's built-in ones
 //!   ([`crate::kelvin_builtin`]);
 //! - downsized lossless Sony ILCE-7M4, ILCE-7RM5 and ILCE-7CM2 ARWs carry their baked-in white balance as `AnalogBalance`.
@@ -17,16 +17,28 @@ use lightcraft_meta::{DateTime, Metadata};
 use crate::{ColorData, Mat3, Mode, Orientation, RawFormat, RawImage, Rect, Result};
 
 pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
+    decode_in(bytes, mode, &craft_raw::Limits::default())
+}
+
+/// [`decode`] of the samples too, within the decoder's sample cap `max_samples` (`crate::decode_within`).
+pub(crate) fn decode_full_within(bytes: &[u8], max_samples: usize) -> Result<RawImage> {
+    let mut limits = craft_raw::Limits::default();
+    limits.max_samples = limits.max_samples.min(max_samples);
+    decode_in(bytes, Mode::Full, &limits)
+}
+
+fn decode_in(bytes: &[u8], mode: Mode, limits: &craft_raw::Limits) -> Result<RawImage> {
     let format = crate::probe(bytes);
-    // the white balance of these two is measured from the samples, so the probe decodes them too
-    let estimate_wb = matches!(format, Some(RawFormat::Erf | RawFormat::Mef));
+    // the white balance of these two is measured from the samples, so the probe decodes them too (not the
+    // geometry probe, which needs no white balance)
+    let estimate_wb = mode != Mode::Geometry && matches!(format, Some(RawFormat::Erf | RawFormat::Mef));
     let (mut img, balanced_with) = if mode == Mode::Full || estimate_wb {
-        let raw = craft_raw::decode(bytes)?;
+        let raw = crate::reads::decode_with(bytes, limits)?;
         let metadata = metadata(bytes, raw.format, &raw.camera, raw.info().developed_size());
         let balanced_with = raw.color.balanced_with;
         (image(raw, metadata), balanced_with)
     } else {
-        let info = craft_raw::probe_info(bytes)?;
+        let info = crate::reads::probe_info(bytes)?;
         let metadata = metadata(bytes, info.format, &info.camera, info.developed_size());
         let balanced_with = info.color.balanced_with;
         (header_image(info, metadata), balanced_with)
@@ -34,17 +46,19 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     if estimate_wb && img.wb_multipliers.is_none() {
         img.wb_multipliers = estimated_wb(bytes, &img);
     }
-    if mode == Mode::Header {
+    if mode != Mode::Full {
         img.data = craft_raw::RawData::U16(Vec::new());
     }
     finish(bytes, &mut img, balanced_with);
     Ok(img)
 }
 
-pub(crate) fn decode_reduced(bytes: &[u8], min_long: usize) -> Result<Option<RawImage>> {
-    let Some(raw) = craft_raw::decode_reduced(bytes, min_long, &craft_raw::Limits::default())? else { return Ok(None) };
+pub(crate) fn decode_reduced(bytes: &[u8], min_long: usize, max_samples: usize) -> Result<Option<RawImage>> {
+    let mut limits = craft_raw::Limits::default();
+    limits.max_samples = limits.max_samples.min(max_samples);
+    let Some(raw) = crate::reads::decode_reduced(bytes, min_long, &limits)? else { return Ok(None) };
     // the developed size of the whole picture, which the metadata reports whatever copy the samples come from
-    let full = craft_raw::probe_info(bytes)?;
+    let full = crate::reads::probe_info(bytes)?;
     let metadata = metadata(bytes, full.format, &full.camera, full.developed_size());
     let balanced_with = raw.color.balanced_with;
     let mut img = image(raw, metadata);
@@ -315,6 +329,52 @@ fn rgb_preview(bytes: &[u8]) -> Option<(&[u8], usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Mamiya MEF (`w` × `h`, 12-bit packed samples of a smooth ramp), built as the format's own tests build one.
+    fn mef(w: u32, h: u32) -> Vec<u8> {
+        use craft_tiff::{ByteOrder, IfdBuilder, ImageData, TiffWriter, Value};
+        let px: Vec<u16> = (0..w * h).map(|i| (400 + (i % w) * 3 + (i / w) * 2) as u16 & 0xfff).collect();
+        let strip: Vec<u8> = px.chunks(2).flat_map(|p| [(p[0] >> 4) as u8, ((p[0] & 15) << 4) as u8 | (p[1] >> 8) as u8, p[1] as u8]).collect();
+        let mut raw = IfdBuilder::new();
+        raw.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![0]));
+        raw.set(t::IMAGE_WIDTH, Value::Long(vec![w]));
+        raw.set(t::IMAGE_LENGTH, Value::Long(vec![h]));
+        raw.set(t::BITS_PER_SAMPLE, Value::Short(vec![12]));
+        raw.set(t::COMPRESSION, Value::Short(vec![1]));
+        raw.set(t::PHOTOMETRIC, Value::Short(vec![t::photometric::CFA]));
+        raw.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![2, 2]));
+        raw.set(t::CFA_PATTERN_EP, Value::Byte(vec![0, 1, 1, 2]));
+        raw.set_image(ImageData::Strips { rows_per_strip: h, strips: vec![strip] });
+        let mut ifd0 = IfdBuilder::new();
+        ifd0.set(t::MAKE, Value::Ascii("Mamiya-OP Co.,Ltd.".into()));
+        ifd0.set(t::MODEL, Value::Ascii("MAMIYA ZD".into()));
+        ifd0.add_sub_ifd(raw);
+        TiffWriter::new(ByteOrder::Big, false).write(&[ifd0]).unwrap()
+    }
+
+    /// Issue #4790: the size probe of an MEF (as of an ERF) reads its size without decoding its samples for a
+    /// white balance, as the import probe does: the same geometry, no measured white.
+    #[test]
+    fn the_geometry_probe_estimates_no_white_balance() {
+        let f = mef(64, 48);
+        let full = crate::probe_info(&f).unwrap();
+        assert!(full.wb_multipliers.is_some(), "the import probe measures a white from the samples");
+        let geometry = crate::probe_geometry(&f).unwrap();
+        assert_eq!(geometry.wb_multipliers, None, "nothing measured: no samples decoded");
+        assert_eq!((geometry.width, geometry.height, geometry.developed_size()), (full.width, full.height, full.developed_size()));
+        assert_eq!((geometry.active_area, geometry.cfa, geometry.cpp), (full.active_area, full.cfa, full.cpp));
+    }
+
+    /// Issue #4790: a decode within a sample cap refuses a file that declares more samples, before it unpacks them,
+    /// with the decoder's limit error, and decodes one within it as an unlimited decode does.
+    #[test]
+    fn a_decode_within_a_sample_cap_refuses_a_larger_file() {
+        let f = mef(64, 48);
+        assert!(matches!(crate::decode_within(&f, 64 * 48 - 1), Err(crate::RawError::Limit(_))));
+        let within = crate::decode_within(&f, 64 * 48).unwrap();
+        assert_eq!(within.data, crate::decode(&f).unwrap().data);
+        assert!(matches!(crate::decode_within(b"not a raw", usize::MAX), Err(crate::RawError::NotRaw)));
+    }
 
     // Illuminant A and D65 neutral multipliers of a Fujifilm GFX 100 RAF (its 0xf00c record), green = 1.
     const A: [f32; 3] = [1.1125828, 1.0, 2.7880795];

@@ -45,9 +45,22 @@ pub(crate) fn clipped_white(model: &lightcraft_color::Mat3) -> [f32; 3] {
 /// instead of a ~1.2 s full demosaic; zooming in still uses the full-size source).
 /// `None` = demosaic at full size.
 pub fn bin_factor(raw: &lightcraft_raw::RawImage, max_edge: usize) -> Option<usize> {
-    let c = raw.crop.clipped(raw.active_area.width, raw.active_area.height);
-    let long = if c.width > 1 && c.height > 1 { c.width.max(c.height) } else { raw.active_area.width.max(raw.active_area.height) };
+    bin_factor_of(raw.crop, raw.active_area, |k| raw.can_bin(k), max_edge)
+}
+
+/// [`bin_factor`] of a raw from its header, before it is decoded (what its decode will hold: #4790).
+pub(crate) fn header_bin_factor(info: &lightcraft_raw::RawInfo, max_edge: usize) -> Option<usize> {
+    bin_factor_of(info.crop, info.active_area, |k| info.can_bin(k), max_edge)
+}
+
+/// (Only a factor whose area gives a block on each side: [`lightcraft_raw::binned_area`], as the binning reads it, so
+/// that the loader never falls back to a whole develop admission didn't price.)
+fn bin_factor_of(crop: lightcraft_raw::Rect, active: lightcraft_raw::Rect, can_bin: impl Fn(usize) -> bool, max_edge: usize) -> Option<usize> {
+    let c = crop.clipped(active.width, active.height);
+    let long = if c.width > 1 && c.height > 1 { c.width.max(c.height) } else { active.width.max(active.height) };
     let need = (max_edge.saturating_mul(9) / 10).max(1);
     let need3 = (max_edge.saturating_mul(3) / 4).max(1);
-    [8usize, 6, 4, 3, 2].into_iter().find(|&k| raw.can_bin(k) && (long / k >= need || (k == 3 && !raw.can_bin(2) && long / k >= need3)))
+    [8usize, 6, 4, 3, 2].into_iter().find(|&k| {
+        can_bin(k) && lightcraft_raw::binned_area(crop, active, k).is_some() && (long / k >= need || (k == 3 && !can_bin(2) && long / k >= need3))
+    })
 }
