@@ -516,12 +516,34 @@ mod imp {
         view
     }
 
+    /// What the grid asks for: its source and filters, with the rules of every smart album they look into (a smart album
+    /// can test another one). It changes with the source, a filter or such rules, not when an edit changes which photos
+    /// match.
+    fn view_asked(s: &Session) -> String {
+        let mut asked = format!("{:?}|{:?}|{:?}|{:?}", s.source, s.filter, s.browse, s.library_folder);
+        let mut albums = s.filter.albums_tested();
+        if let crate::LibrarySource::Album(id) = s.source {
+            albums.push(id);
+        }
+        let mut seen = HashSet::new();
+        while let Some(id) = albums.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(rules) = s.catalog.album(id).and_then(|album| album.smart.as_deref()) {
+                asked.push_str(&format!("|{id:?} {rules:?}"));
+                albums.extend(rules.albums_tested());
+            }
+        }
+        asked
+    }
+
     /// Make the scan's queue: when it ran dry with the catalog changed since, and, while photos are waiting in it, when
-    /// the grid's source or filters changed since it was made. The grid's photos that need work come first, then the
-    /// rest of the library ([`pending`]). The photos a worker is busy with are not queued twice.
+    /// the grid's source, filters or smart album rules changed since it was made ([`view_asked`]). The grid's photos
+    /// that need work come first, then the rest of the library ([`pending`]). The photos a worker is busy with are not
+    /// queued twice.
     fn fill_queue(s: &mut Session) {
-        // what the grid asks for: it changes with the source or a filter, not when an edit changes which photos match
-        let asked = format!("{:?}|{:?}|{:?}|{:?}", s.source, s.filter, s.browse, s.library_folder);
+        let asked = view_asked(s);
         let view_changed = !s.faces.queue.is_empty() && s.faces.queue_view.as_ref() != Some(&asked);
         let ran_dry = s.faces.in_flight.is_empty() && s.faces.queue.is_empty() && s.faces.queue_stamp != Some(s.catalog.revision);
         if !view_changed && !ran_dry {
@@ -1169,6 +1191,27 @@ mod imp {
             s.filter.person = Some("Bob".into());
             fill_queue(&mut s);
             assert!(next_up(&s).first() == Some(&p[3]) && !next_up(&s).contains(&p[1]));
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn the_queue_follows_a_change_of_the_rules_of_the_smart_album_in_the_grid() {
+            let (mut s, d) = loaded("scan-view-rules");
+            let p = five_photos(&mut s);
+            let inner = s.execute("album.createSmart", &json!({"name": "Inner", "rules": {"person": "Ann"}})).unwrap()["id"].as_u64().unwrap();
+            let tests_inner = json!({"ruleSet": {"rules": [{"field": "album", "op": "is", "value": inner}]}});
+            let outer = s.execute("album.createSmart", &json!({"name": "Outer", "rules": tests_inner})).unwrap()["id"].as_u64().unwrap();
+            // the album itself in the grid, then one whose rules look into it
+            for shown in [inner, outer] {
+                s.execute("album.setRules", &json!({"id": inner, "rules": {"person": "Ann"}})).unwrap();
+                s.source = crate::LibrarySource::Album(lightcraft_catalog::AlbumId(shown));
+                fill_queue(&mut s);
+                assert_eq!(next_up(&s).first(), Some(&p[1]), "Ann's photo, album {shown}");
+                // photos are waiting, and the same album now asks for others
+                s.execute("album.setRules", &json!({"id": inner, "rules": {"person": "Bob"}})).unwrap();
+                fill_queue(&mut s);
+                assert_eq!(next_up(&s).first(), Some(&p[3]), "Bob's photo, album {shown}");
+            }
             let _ = std::fs::remove_dir_all(&d);
         }
 

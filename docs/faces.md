@@ -269,7 +269,8 @@ Turning recognition on starts a scan of the whole library, once, in the backgrou
   searched once: `face-scanned.bin` in the library folder remembers which, so a photo whose boxes you remove is not boxed
   again. These boxes are LightCraft's own bookkeeping: not an undo step, never written to a sidecar.
 - The photos the grid shows go first: the folder, album or filter you are looking at, with every photo of a stack it
-  shows. When you choose another one while photos are still waiting, its photos go first from then on. After them comes
+  shows. When you choose another one, or change the rules of the smart album shown, while photos are still waiting, its
+  photos go first from then on. After them comes
   the rest of the library. In both parts, photos you have named faces in go first, then the rest. Raw files are read through the camera's embedded preview (much
   faster than decoding the raw); everything else is rendered at 2048 pixels.
 - **How hard it works follows what you are doing.** The app tells the engine on every call to `faces.pump`, which is made
