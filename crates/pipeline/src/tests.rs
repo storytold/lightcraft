@@ -399,6 +399,8 @@ fn drafts_keep_wide_planes_across_a_noise_reduction_change_and_full_renders_do_n
     let draft = RenderRequest { quality: Quality::Draft, ..RenderRequest::fit(160, 160) };
     let full = RenderRequest { quality: Quality::Full, ..draft };
     let mut s = typical_edits();
+    // (the last process whose Clarity reads such a plane)
+    s.process = Process::V41.version();
     s.effects.clarity = 60.0;
     s.detail.sharpen_amount = 80.0;
     render_cached(&src, &info, &s, &draft, &cache);
@@ -616,17 +618,22 @@ fn stage_cache_bytes_count_mask_alphas_and_the_chroma_plane() {
 fn exposure_after_spatial_filters_equals_exposing_the_source() {
     // The pipeline filters the image before exposure and applies exposure per pixel; filters on
     // log luminance are shift-equivariant, so this must equal scaling the source.
+    // (Not V46's Clarity: it is measured on the picture before Exposure, and a lighter source is another picture.)
     let src = scene();
     let info = SourceInfo { raw: true, ..Default::default() };
-    let mut s = typical_edits();
-    s.light.exposure = 1.3;
-    let a = render(&src, &info, &s, &RenderRequest::fit(200, 200)).image;
-    let g = 2f32.powf(1.3);
-    let scaled = src.map(|c| c.map(|v| v * g));
-    s.light.exposure = 0.0;
-    let b = render(&scaled, &info, &s, &RenderRequest::fit(200, 200)).image;
-    let d = max_diff(&a, &b);
-    assert!(d <= 2, "max difference {d}");
+    for (process, clarity) in [(Process::V41, typical_edits().effects.clarity), (Process::LATEST, 0.0)] {
+        let mut s = typical_edits();
+        s.process = process.version();
+        s.effects.clarity = clarity;
+        s.light.exposure = 1.3;
+        let a = render(&src, &info, &s, &RenderRequest::fit(200, 200)).image;
+        let g = 2f32.powf(1.3);
+        let scaled = src.map(|c| c.map(|v| v * g));
+        s.light.exposure = 0.0;
+        let b = render(&scaled, &info, &s, &RenderRequest::fit(200, 200)).image;
+        let d = max_diff(&a, &b);
+        assert!(d <= 2, "{process:?}: max difference {d}");
+    }
 }
 
 #[test]

@@ -28,6 +28,7 @@
 pub mod auto;
 pub mod blemish;
 mod bridge;
+pub mod clarity;
 pub mod color_table;
 pub mod colorops;
 pub mod crystal;
@@ -416,6 +417,8 @@ pub struct Prepared {
     pub dark: Option<Arc<Plane>>,
     /// The whole-frame haze map for V30 Dehaze ([`Plan::haze`]).
     pub haze: Option<Arc<haze::HazeMap>>,
+    /// The whole photo's map for V46 Clarity ([`Plan::clarity`]).
+    pub clarity: Option<Arc<clarity::ClarityMap>>,
     /// Blurred chromaticity (`rgb / Y`) for local Moiré / Noise.
     pub chroma_blur: Option<Arc<Rgb32f>>,
     /// Airlight of `dark` (before exposure).
@@ -645,6 +648,9 @@ pub struct Plan<'a> {
     pub fixed_air: Option<f32>,
     /// V30 Dehaze's proxy of the whole output frame, shared across sizes and windows.
     pub haze: Option<Arc<haze::HazeMap>>,
+    /// V46 Clarity's map of the whole uncropped photo, shared across crops, sizes and windows. `None` without Clarity
+    /// and for a photo of one tone, which it leaves alone.
+    pub clarity: Option<Arc<clarity::ClarityMap>>,
     /// Process V18 with Highlights: the whole frame's tonal range ([`hs_range`]), from a small render of it so that
     /// every render of the photo (a window, a preview, an export) shares it.
     pub hs_range: Option<hs_range::FrameRange>,
@@ -675,8 +681,8 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     plan_with(src, info, s, req, true)
 }
 
-// Scene-linear taps and brush validation use the frame without measuring a haze map.
-fn plan_with<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &RenderRequest, dehaze: bool) -> Plan<'a> {
+// Scene-linear taps and brush validation use the frame without measuring the haze and Clarity maps (`maps`).
+fn plan_with<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &RenderRequest, maps: bool) -> Plan<'a> {
     let (resolved, profile_look_applied) = profiles::resolve(s, info);
     let mut settings: Cow<'a, DevelopSettings> = match resolved {
         Cow::Borrowed(b) => upright::resolve(src, info, b),
@@ -713,7 +719,8 @@ fn plan_with<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &
         local::frame_range(src, info, s, &frame, pw.max(1), ph.max(1))
     });
     let hs_range = hs_range.flatten();
-    let haze = (dehaze && haze::wanted(s)).then(|| haze::for_frame(src, info, s, &frame));
+    let haze = (maps && haze::wanted(s)).then(|| haze::for_frame(src, info, s, &frame));
+    let clarity = if maps && clarity::wanted(s) { clarity::for_frame(src, info, s, &frame) } else { None };
     let full = (frame.clone(), full_w, full_h);
     let (frame, w, h) = match req.window {
         Some(win) => {
@@ -809,6 +816,7 @@ fn plan_with<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &
         eyes,
         fixed_air,
         haze,
+        clarity,
         hs_range,
         keep,
         mattes: info.mattes.clone(),
@@ -851,6 +859,7 @@ pub fn colour_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc
                     eyes: Vec::new(),
                     fixed_air: None,
                     haze: None,
+                    clarity: None,
                     hs_range: None,
                     keep: None,
                     mattes: None,
@@ -903,6 +912,7 @@ pub fn black_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<f32>
                 eyes: Vec::new(),
                 fixed_air: None,
                 haze: None,
+                clarity: None,
                 keep: None,
                 mattes: None,
                 full: p.full.clone(),
@@ -1505,6 +1515,8 @@ mod color_table_tests;
 mod tests;
 #[cfg(test)]
 mod tests_blacks;
+#[cfg(test)]
+mod tests_clarity;
 #[cfg(test)]
 mod tests_dehaze;
 #[cfg(test)]

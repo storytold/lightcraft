@@ -173,14 +173,19 @@ pub enum Process {
     /// scale OkLCh chroma after the tone map.
     /// Processes 38 to 40 are taken by open work and render as V37 in this build.
     V41,
+    /// V41, with Clarity as two operations measured on the whole, uncropped photo before Exposure: negative blends
+    /// towards a wide blur by the pixel's own lightness, positive adds edge-aware detail at every size and pushes
+    /// tones away from the photo's mean (`lightcraft_pipeline::clarity`, `docs/clarity.md`, issue #209); V1 to V41
+    /// keep their single band. Processes 42 to 45 are taken by open work and render as V41 in this build.
+    V46,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10; 20 and 21 name none and render as V19; 25 names none and renders as V24; 27 names none and
     /// renders as V26; 29 names none and renders as V28; 32 to 36 name none and render as V31; 38 to 40
-    /// name none and render as V37).
-    pub const ALL: [Process; 25] = [
+    /// name none and render as V37; 42 to 45 name none and render as V41).
+    pub const ALL: [Process; 26] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -206,8 +211,9 @@ impl Process {
         Process::V31,
         Process::V37,
         Process::V41,
+        Process::V46,
     ];
-    pub const LATEST: Process = Process::V41;
+    pub const LATEST: Process = Process::V46;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -236,6 +242,7 @@ impl Process {
             Process::V31 => ProcessVersion(31),
             Process::V37 => ProcessVersion(37),
             Process::V41 => ProcessVersion(41),
+            Process::V46 => ProcessVersion(46),
         }
     }
 }

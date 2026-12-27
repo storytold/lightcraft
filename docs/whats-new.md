@@ -7,6 +7,12 @@
   that already have a tint at saturation 100. Release Alt to see your actual colours again while you keep dragging
   (#6526).
 
+### Clarity, both ways
+- Clarity now brings out detail of every size without the wide halos it used to draw, and negative Clarity softens the
+  middle tones and leaves black and white nearly as they are (issue #209). It works on the whole photo, so a crop, a
+  zoomed view and the export all show the same.
+- Photos you have already edited keep their look. Photo ▸ Update to Current Process moves one to the new Clarity.
+
 ### Lightroom Upright comes across
 - Photos edited in Lightroom with Upright Auto, Full, Level or Vertical now keep the correction Lightroom saved
   with the edit instead of being analysed again (issue #205), so they open framed as they are in Lightroom. Upright

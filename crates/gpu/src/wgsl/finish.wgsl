@@ -1,8 +1,8 @@
 // The per-pixel stage: a straight port of `lightcraft_pipeline::finish` (keep in step with it).
-// Bindings: img (rgb, pre-exposure), log_l, base, clar, tex, dark (legacy dark plane or V30's
+// Bindings: img (rgb, pre-exposure), log_l, base, clar (a plane up to V41, V46's map), tex, dark (legacy dark plane or V30's
 // interleaved haze coefficients), masks (NMASK planes, then chromaticity when HAS_CHROMA), aux
 // (tone LUT | chroma curve | sRGB LUT | curve LUTs | mask terms | mask Point Color | light operators |
-// profile tables | haze compensation | grain tables), out
+// profile tables | haze compensation | Clarity curves | grain tables), out
 // (packed RGBA8 or three words per pixel for a deep render, see `F_DEEP`).
 
 // `lightcraft_pipeline::finish::PAINT_LEVEL`: where a painted corner settles, as a fraction of white.
@@ -1139,6 +1139,104 @@ fn hz_dehaze(c: vec3<f32>, ab: vec2<f32>, gain: f32, shoulder: f32, k: f32) -> v
     return c * shoulder;
 }
 
+// --- process V46's Clarity: `lightcraft_pipeline::clarity::ClarityMap`, its cells in `clar`
+
+// `clarity::table`: the `n` entries at `aux` offset `o`, spread evenly over `lo..hi`, at `v`.
+fn cl_table(o: u32, n: u32, lo: f32, hi: f32, v: f32) -> f32 {
+    let f = clamp((v - lo) / (hi - lo), 0.0, 1.0) * f32(n - 1u);
+    let i = min(u32(f), n - 2u);
+    return aux[o + i] + (aux[o + i + 1u] - aux[o + i]) * (f - f32(i));
+}
+
+// `NeutralCurve::scene`
+fn cl_scene(light: f32) -> f32 {
+    let o = pu(F_CLM_OFF);
+    return cl_table(o + CL_CURVE_N, CL_CURVE_N, aux[o], aux[o + CL_CURVE_N - 1u], light);
+}
+
+// Value `k` of the map between its pixels `ax` and `ay` (see `hz_axis`).
+fn cl_cell(ax: vec3<f32>, ay: vec3<f32>, k: u32) -> f32 {
+    let w = pu(F_CLM_W);
+    let r0 = u32(ay.x) * w;
+    let r1 = u32(ay.y) * w;
+    let x0 = u32(ax.x);
+    let x1 = u32(ax.y);
+    let top = mix(clar[(r0 + x0) * CL_STRIDE + k], clar[(r0 + x1) * CL_STRIDE + k], ax.z);
+    let below = mix(clar[(r1 + x0) * CL_STRIDE + k], clar[(r1 + x1) * CL_STRIDE + k], ax.z);
+    return mix(top, below, ay.z);
+}
+
+// `clarity::amplify` at the finest levels.
+fn cl_amplify(d: f32, range: f32) -> f32 {
+    let q = min(abs(d) / range, CL_FAR);
+    return sign(d) * q * range * CL_DETAIL * exp(-(q / CL_WIDTH) * (q / CL_WIDTH));
+}
+
+fn cl_surround(e: f32, i: u32, ax: vec3<f32>, ay: vec3<f32>) -> f32 {
+    return cl_amplify(e - (pf(F_CLM_TONE0) + pf(F_CLM_TONE_STEP) * f32(i)), pf(F_CLM_RANGE)) - cl_cell(ax, ay, 2u + i);
+}
+
+// `ClarityMap::detail` and `Stats::curve`: what +100 adds to the tone `e`.
+fn cl_change(e: f32, ax: vec3<f32>, ay: vec3<f32>) -> f32 {
+    let f = clamp((e - pf(F_CLM_TONE0)) / pf(F_CLM_TONE_STEP), 0.0, f32(CL_TONES - 1u));
+    let i = min(u32(f), CL_TONES - 2u);
+    let detail = cl_cell(ax, ay, 0u) + mix(cl_surround(e, i, ax, ay), cl_surround(e, i + 1u, ax, ay), f - f32(i));
+    let d = e - pf(F_CLM_MEAN);
+    let room = pf(F_CLM_ROOM_UP);
+    let u = clamp(d / room, 0.0, 1.0);
+    let w = clamp(-d / pf(F_CLM_ROOM_DOWN), 0.0, 1.0);
+    let x = clamp((e - pf(F_CLM_DARK)) / pf(F_CLM_RANGE), 0.0, 1.0);
+    let v = 1.0 - u;
+    return detail + CL_DOWN * min(d, 0.0) + CL_UP * room * u * v * v * v + CL_SPREAD * pf(F_CLM_SPREAD) * (1.0 - x)
+        - pf(F_CLM_HOLD_LIGHT) * u - pf(F_CLM_HOLD_DARK) * w;
+}
+
+// `NeutralCurve::tone`
+fn cl_tone(y: f32) -> f32 {
+    var x = 0.0;
+    if (pu(F_CLM_RAW) != 0u) {
+        x = CL_RAW_TOE * y / (1.0 - (1.0 - CL_RAW_TOE) * y);
+    } else {
+        x = -log(1.0 - y * CL_SHOULDER_TOP) / CL_SHOULDER;
+    }
+    return log2(x / GREY + CL_FLOOR);
+}
+
+// `NeutralCurve::untone`
+fn cl_untone(e: f32) -> f32 {
+    let x = max(GREY * (exp2(e) - CL_FLOOR), 0.0);
+    if (pu(F_CLM_RAW) != 0u) {
+        return x / (CL_RAW_TOE + (1.0 - CL_RAW_TOE) * x);
+    }
+    return (1.0 - exp(-CL_SHOULDER * x)) / CL_SHOULDER_TOP;
+}
+
+// `ClarityMap::stops`: the gain (stops) that `amount` gives the output pixel `x, y` of scene log luminance `ev`.
+fn cl_stops(ev: f32, x: u32, y: u32, amount: f32) -> f32 {
+    let px = f32(x) + 0.5;
+    let py = f32(y) + 0.5;
+    let o = F_CLM_AFF;
+    let ax = hz_axis(pf(o) * px + pf(o + 2u) * py + pf(o + 4u), pu(F_CLM_W));
+    let ay = hz_axis(pf(o + 1u) * px + pf(o + 3u) * py + pf(o + 5u), pu(F_CLM_H));
+    let light = cl_table(pu(F_CLM_OFF), CL_CURVE_N, CL_EV_LO, CL_EV_HI, ev);
+    let yl = min(exp2(light), 1.0);
+    var to = 0.0;
+    if (amount > 0.0) {
+        let e = cl_tone(yl);
+        to = cl_untone(e + amount * cl_change(e, ax, ay));
+    } else {
+        let a = -amount;
+        var l = yl * 24389.0 / 27.0;
+        if (yl > 216.0 / 24389.0) {
+            l = 116.0 * pow(yl, 1.0 / 3.0) - 16.0;
+        }
+        let weight = cl_table(pu(F_CLM_OFF) + 2u * CL_CURVE_N, CL_WEIGHTS_N, 0.0, 100.0, l);
+        to = yl + a * (1.0 + CL_BEND * (1.0 - a)) * weight * (cl_cell(ax, ay, 1u) - yl);
+    }
+    let after = light + log2(max(to / yl, 1e-6));
+    return clamp(cl_scene(after) - cl_scene(light), -CL_MAX_STOPS, CL_MAX_STOPS);
+}
+
 @compute @workgroup_size(16, 16)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = pu(F_W);
@@ -1170,7 +1268,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // adds its haze after it)
     var shoulder = exposure_scale(c, gain, pf(F_EXPO_KNEE));
     let l_pre = log_l[i];
-    let l0 = l_pre + ev;
 
     // --- local (mask) contributions
     var lt: array<f32, MASK_SUMS>;
@@ -1197,6 +1294,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let l_temp = lt[1];
     let l_tint = lt[2];
     let l_noise = lt[14];
+    let cl = pf(F_CLAR) + lt[9];
+
+    // --- V46's Clarity: one gain on the scene light, before all that follows
+    var l0 = l_pre + ev;
+    if (pu(F_CLM_W) != 0u && cl != 0.0 && hz_finite(cl)) {
+        let stops = cl_stops(l_pre, x, y, clamp(cl, -1.0, 1.0));
+        c = c * exp2(stops);
+        l0 = l0 + stops;
+        // (read again here only: moved below this branch for every process, V22 to V41 would round differently)
+        shoulder = exposure_scale(c, gain, pf(F_EXPO_KNEE));
+    }
 
     // --- local Moiré (and the colour part of Noise): chromaticity towards its blur
     let mt = clamp(lt[15] + 0.5 * max(l_noise, 0.0), -1.0, 1.0);
@@ -1293,7 +1401,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (lt[3] != 0.0) {
         delta += lt[3] * 0.14 * clamp(l1, -6.0, 4.0);
     }
-    let cl = pf(F_CLAR) + lt[9];
     if (cl != 0.0 && pu(F_HAS_CLAR) != 0u) {
         let det = clamp(l_pre - clar[i], -2.5, 2.5);
         let q = base / 3.2;
