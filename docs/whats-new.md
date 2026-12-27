@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Preview Color Grading Blending at full saturation
+- Hold Alt (Option on macOS) while dragging **Blending** to see how the tonal ranges mix. The preview shows wheels
+  that already have a tint at saturation 100. Release Alt to see your actual colours again while you keep dragging
+  (#6526).
+
 ### Lightroom Upright comes across
 - Photos edited in Lightroom with Upright Auto, Full, Level or Vertical now keep the correction Lightroom saved
   with the edit instead of being analysed again (issue #205), so they open framed as they are in Lightroom. Upright
@@ -284,6 +289,11 @@
   library again. On desktop, LightCraft backs up the old catalog files in the library folder before upgrading.
   See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
 
+### Left and Right on a button in the Edit panel no longer change the photo
+- After Tab had gone from a slider to a button in the Edit panel, such as 3-Way in Color Grading, Left and Right still
+  went to the next photo, as they do on a slider. Now only a focused slider passes them on, also when Tab and Right
+  arrive together: a Right that follows the Tab is judged by the control the Tab moved to (issue #7023).
+
 ### Cancelling HDR for Each Bracket Set always stops it
 - When you cancelled **HDR for Each Bracket Set** at the moment one of its merges finished, the next set was merged
   anyway. The merge that finished is still added, and nothing is merged after it.
@@ -302,6 +312,11 @@
 - With tasks running and changes that can't be saved, LightCraft asks twice before it quits. **Quit Anyway** at the first
   question and **Cancel** at the second dropped the photos that still waited to be imported, for example ones opened from
   Finder, without a word. They are imported now (issue #6948).
+
+### Opening a library after an update leaves online-only originals in the cloud
+- An update that changes how raws are decoded or how camera looks are fitted renews the Smart Previews made before it
+  when the library opens. That downloaded originals a cloud folder keeps online only. Now their older Smart Previews
+  stay, and **Build Smart Previews** renews them when you ask for it (issue #7148).
 
 ### Saving metadata keeps the title of a sidecar LightCraft never read
 - With automatic XMP writing on, the first change to a photo whose sidecar was never read (a Lightroom catalog

@@ -302,6 +302,22 @@ impl RenderJob {
         self.view_settings(s, bits)
     }
 
+    /// Preview Blending at full saturation for wheels that already have a tint.
+    /// Like the wheel eyes, this affects only the view render and skips its persistent caches.
+    pub fn with_saturated_grading(self) -> Self {
+        let mut grading = self.settings.grading;
+        for wheel in [&mut grading.shadows, &mut grading.midtones, &mut grading.highlights, &mut grading.global] {
+            if wheel.sat > 0.0 {
+                wheel.sat = 100.0;
+            }
+        }
+        if grading == self.settings.grading {
+            return self;
+        }
+        let s = DevelopSettings { grading, ..(*self.settings).clone() };
+        self.view_settings(s, 1 << 5)
+    }
+
     /// Preview the global edits alone. The masks and their individual visibility stay on the
     /// photo, and exporting or building a thumbnail still uses those original settings.
     pub fn without_masks(self) -> Self {
