@@ -145,6 +145,9 @@ fn load_bytes_now(
             }
             Err(Err(e)) => return Err(e),
         };
+        // the exposure bias a RAF's header records: the decoder keeps its negative as the baseline exposure, 0 when the
+        // file has none (read before a camera profile replaces `raw.color`)
+        let raw_exposure_bias = Some(-raw.color.baseline_exposure).filter(|b| *b != 0.0);
         // single outlier photosites, replaced in the mosaic before anything is developed from it (#1345)
         if with.outliers {
             let t = web_time::Instant::now();
@@ -216,12 +219,12 @@ fn load_bytes_now(
             },
             || dng_mattes(&bytes, &info),
         );
-        // Read the exposure metadata for measured looks while the RAF bytes are still available.
+        // the exposure metadata measured looks need, while the RAF bytes are still available
         let look_model =
             raw.metadata.model.clone().filter(|m| raw.format != lightcraft_raw::RawFormat::Dng && !crate::camera_looks::for_model(m).is_empty());
-        let look_exposure = look_model.as_deref().map_or(1.0, |model| {
-            crate::camera_looks::exposure(model, lightcraft_meta::fujifilm_raw_exposure_bias(&bytes), lightcraft_meta::fujifilm_dynamic_range(&bytes))
-        });
+        let look_exposure = look_model
+            .as_deref()
+            .map_or(1.0, |model| crate::camera_looks::exposure(model, raw_exposure_bias, lightcraft_meta::fujifilm_dynamic_range(&bytes)));
         drop(bytes);
         // Previews and thumbnails bin the mosaic straight to (about) the size they need; only
         // larger levels (exports, 1:1) demosaic the whole sensor.

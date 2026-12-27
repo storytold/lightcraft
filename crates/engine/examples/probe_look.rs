@@ -47,11 +47,12 @@ fn main() -> Result<(), String> {
         ExportOptions::from_params(&json!({"format": "tiff", "bitDepth": 32, "colorSpace": "adobeRgb", "longEdge": edge, "tiffCompression": "none"}))
             .map_err(|e| e.to_string())?;
     // one probe per file name: two raws of the same name (another folder, a camera's numbering wrapping round) would
-    // overwrite each other's probe, and the fit would pair one raw's probe with the other's conversion
+    // overwrite each other's probe, and the fit would pair one raw's probe with the other's conversion (names that
+    // differ only in case are one file on Windows and macOS)
     let stem_of = |raf: &str| std::path::Path::new(raf).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let mut seen = std::collections::HashMap::new();
     for raf in rafs {
-        if let Some(first) = seen.insert(stem_of(raf), raf) {
+        if let Some(first) = seen.insert(stem_of(raf).to_lowercase(), raf) {
             return Err(format!("{first} and {raf} have the same name: rename one, or probe them into different folders"));
         }
     }

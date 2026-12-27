@@ -170,7 +170,7 @@ fn main() -> Result<(), String> {
         looks.push(serde_json::json!({
             "id": id,
             "name": name,
-            "description": format!("Fitted to the {model}'s own {name} conversions. Not made or endorsed by Fujifilm."),
+            "description": format!("Fitted to the {model}'s own conversions ({id}). Not made or endorsed by the camera's maker."),
             "packed": pack_nodes(&codes, nl, nab)?,
         }));
     }

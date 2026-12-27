@@ -305,6 +305,14 @@ pub fn find(id: &str) -> Option<&'static Look> {
 mod tests {
     use super::*;
 
+    /// A look's name is plain words; which of the camera's film simulations it renders is in the description.
+    fn assert_plainly_named(l: &Look) {
+        let films = ["velvia", "provia", "astia", "chrome", "neg.", "eterna", "reala", "fuji"];
+        let names_a_film = films.iter().any(|w| l.name.to_lowercase().contains(w));
+        assert!(!names_a_film && !l.name.contains('('), "“{}” is a plain name", l.name);
+        assert!(l.description.contains("film simulation") && l.description.contains(&l.model), "{}: {}", l.name, l.description);
+    }
+
     /// The nine bundled X-T4 looks parse, register, match the camera and render white and grey sensibly.
     #[test]
     fn the_bundled_x_t4_looks_parse_and_register() {
@@ -313,10 +321,7 @@ mod tests {
         let mut ids = std::collections::HashSet::new();
         for l in &list {
             assert!(ids.insert(l.id.clone()), "{} twice", l.id);
-            // the names are plain words; which of the camera's film simulations was measured is in the description
-            let names_a_film = ["velvia", "provia", "astia", "chrome", "neg.", "eterna", "fuji"].iter().any(|w| l.name.to_lowercase().contains(w));
-            assert!(!names_a_film && !l.name.contains('('), "“{}” is a plain name", l.name);
-            assert!(l.description.contains("film simulation") && l.description.contains("X-T4"), "{}: {}", l.name, l.description);
+            assert_plainly_named(l);
             assert!(l.id.starts_with("look:x-t4/"), "{}", l.id);
             assert!(lightcraft_pipeline::looks::get(&l.id).is_some(), "{} registered", l.id);
             assert!(find(&l.id).is_some());
@@ -540,6 +545,7 @@ mod tests {
         let mut ids = std::collections::HashSet::new();
         for look in looks {
             assert!(look.id.starts_with("look:x-t5/") && ids.insert(&look.id), "{}", look.id);
+            assert_plainly_named(look);
             assert!(lightcraft_pipeline::looks::get(&look.id).is_some(), "{} registered", look.id);
         }
     }

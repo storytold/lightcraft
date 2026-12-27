@@ -10,7 +10,6 @@
 //! - [`extract`] — all of the above for a whole file (JPEG, PNG, WebP, TIFF/DNG/raw, PSD/PSB, Canon CR3,
 //!   HEIF/HEIC/AVIF).
 //! - [`fujifilm_dynamic_range`] — the dynamic range a Fujifilm raw was developed at, from its maker note.
-//! - [`fujifilm_raw_exposure_bias`] — the signed exposure bias from a Fujifilm RAF header.
 //! - [`cr3`] — the Canon CR3 container (metadata blocks, XMP, the JPEG and raw tracks).
 //! - [`heif`] — the HEIF/HEIC/AVIF container's Exif and XMP items (no HEVC decoder needed).
 #![forbid(unsafe_code)]
@@ -70,7 +69,7 @@ pub fn embedded(bytes: &[u8]) -> Embedded {
 }
 pub use exif::{from_tiff, read_exif, strip_exif_header, try_read_exif, try_read_exif_with, write_exif};
 pub use focus::FocusPoint;
-pub use fujifilm::{fujifilm_dynamic_range, fujifilm_raw_exposure_bias};
+pub use fujifilm::fujifilm_dynamic_range;
 pub use iptc::parse_iptc;
 pub use lightcraft_geom::{Orientation, Rect};
 pub use xmp::{CRS_NS, LC_NS, RegionFrame, XmpData, XmpError, XmpValue, parse_xmp, write_xmp, write_xmp_lc};

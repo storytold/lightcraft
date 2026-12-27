@@ -236,8 +236,9 @@ pub struct CameraRgb {
     /// The photo was decoded for a look: the decode left `hue_sat` out and kept channels below 0. A look undoes
     /// `matrix` alone; the finishing stage applies the table and the clip to a render without one ([`Starting`]).
     pub deferred: bool,
-    /// The gain the camera applies to this raw before its look: 2 for a DR200 raw, which it exposed a stop darker
-    /// and brightens back, 1 for DR100.
+    /// The gain on camera RGB before the look: from the raw's exposure bias against the one the looks were made at when
+    /// both are known, else from the dynamic range setting (2 for a DR200 raw, which the camera exposed a stop darker
+    /// and brightens back, 1 for DR100).
     pub exposure: f32,
 }
 

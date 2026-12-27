@@ -350,11 +350,11 @@ look (0 %) to the measured look (100 %). Looks render on the CPU, as LUT profile
   it over 100. The per-file fit absorbs this into its tone curve today, which is why it only shows once a fixed rendering
   is applied; 62 % of the contributor's X-T4 raws are DR200. DR400 is not measured.
   A look file can specify the reference EV used to fit its looks (`raw_exposure_bias`). For the X-T5,
-  `lightcraft_meta::fujifilm_raw_exposure_bias(bytes)` reads the raw exposure bias from RAF header record
-  `0x9650`, and `camera_looks::exposure` adjusts the raw by the difference from that reference. At DR100,
+  the decoder's baseline exposure is the negative of the raw exposure bias in RAF header record `0x9650`, and
+  `camera_looks::exposure` adjusts the raw by the difference from that reference. At DR100,
   the X-T5 records −1.72 EV from ISO 250 and −0.72 EV at ISO 125 and 200. Scaling by dynamic range alone
   made those ISO 125 and 200 photos a stop too bright (about 17 ΔE76 from the camera's conversion,
-  compared with 2.5 to 4.6 ΔE76 after applying the bias). Dynamic range scaling applies when either bias
+  compared with 0.9 to 2.4 ΔE76 for the fitted looks with the bias applied). Dynamic range scaling applies when either bias
   is unavailable, including for the X-T4, whose look file has no reference EV.
 - **Scale.** Camera RGB is taken relative to the sensor's full range (16,383 at 14 bits), as the looks were measured, not
   to the white level estimated from a clipped frame (`white_from_data`), which sits a little below it.
@@ -419,12 +419,13 @@ and ISO (125 to 12,800). The fit used 62 raws and held out 18 from 12 other shoo
 
 - **Starting grid.** Per simulation, a profile in the starting look's form (matrix and hue/saturation table, then a
   tone and chroma curve pooled over the photos as their median on the exposure-bias-corrected scale) is baked into
-  the grid (`crates/engine/examples/bake_look.rs`). This form was the limit found for the X-T4 above: 2.96 CIE76 dE
+  the grid (`crates/engine/examples/bake_look.rs`). This form was the limit found for the X-T4 above: 2.86 CIE76 dE
   mean on the held-out photos.
 - **Node fit.** The `probe_look` example swaps a look for one whose nodes hold their own CIELAB coordinates; trilinear
   interpolation reproduces that exactly, so a 32-bit linear export through it is, per pixel, the colour the app hands
-  the look, after decoding, lens corrections, capture sharpening and the exposure bias. `tools/fit_look.py` pairs
-  those with the camera's conversions shrunk to 300 px (edges and borders left out, where the two lens corrections
+  the look, after decoding, lens corrections, capture sharpening and the exposure bias. In the TIFF each coordinate is
+  scaled to 0–1 over its grid range and raised to 563/256 (the linear form of an Adobe RGB value), which
+  `tools/fit_look.py` undoes. It pairs those with the camera's conversions shrunk to 300 px (edges and borders left out, where the two lens corrections
   and resamplings differ) and fits every node by least squares with a second-difference smoothness penalty, the
   starting grid as a weak prior where the photos have no colour. The smoothness weight was chosen on 12 of the 62 (PROVIA).
 
@@ -432,22 +433,24 @@ On the 18 held-out raws, exported by `lightcraft-cli` at a 1,200-pixel long edge
 conversion at 200 px (the median over photos of each photo's mean ΔE2000; a coarser measure than the X-T4's flat
 blocks, so not directly comparable with its table):
 
-| Look | LightCraft's starting look | Starting grid | Fitted |
-|---|---:|---:|---:|
-| Standard (PROVIA) | 4.00 | 2.18 | 1.24 |
-| Vivid (Velvia) | 5.46 | 2.48 | 1.40 |
-| Soft (ASTIA) | 4.00 | 2.25 | 1.25 |
-| Muted (Classic Chrome) | 4.96 | 2.35 | 1.11 |
-| Natural (REALA ACE) | 3.88 | 2.31 | 1.25 |
-| Portrait Hi (PRO Neg. Hi) | 4.90 | 2.26 | 1.18 |
-| Portrait (PRO Neg. Std) | 3.79 | 2.16 | 1.13 |
-| Negative (Classic Neg.) | 6.86 | 3.72 | 1.11 |
-| Nostalgic (Nostalgic Neg.) | 4.28 | 2.50 | 1.30 |
-| Cinema (ETERNA) | 3.85 | 2.05 | 1.09 |
-| Bleach Bypass (ETERNA Bleach Bypass) | 7.21 | 2.57 | 0.97 |
+| Look | Film simulation | LightCraft's starting look | Starting grid | Fitted |
+|---|---|---:|---:|---:|
+| Standard | PROVIA | 3.24 | 2.15 | 1.16 |
+| Vivid | Velvia | 4.64 | 2.39 | 1.31 |
+| Soft | ASTIA | 3.68 | 2.20 | 1.20 |
+| Muted | Classic Chrome | 4.39 | 2.26 | 1.03 |
+| Natural | REALA ACE | 3.70 | 2.23 | 1.19 |
+| Portrait Hi | PRO Neg. Hi | 4.36 | 2.23 | 1.08 |
+| Portrait | PRO Neg. Std | 3.53 | 2.11 | 1.06 |
+| Negative | Classic Neg. | 6.74 | 3.67 | 1.04 |
+| Nostalgic | Nostalgic Neg. | 3.55 | 2.45 | 1.24 |
+| Cinema | ETERNA | 3.31 | 1.98 | 1.04 |
+| Bleach Bypass | ETERNA Bleach Bypass | 7.16 | 2.53 | 0.90 |
 
-Every held-out photo is nearer the camera in every simulation after the node fit (ΔE76). The largest errors
-were 2.9 to 3.6 ΔE76 on a warm ISO 2,500 frame. The fit covers the X-T5 at DR100. DR200 and DR400 rely on
+Every held-out photo is nearer the camera in every simulation after the node fit (ΔE76). The largest error
+is 3.5 ΔE76, on a warm ISO 2,500 frame (Velvia). The nodes were first fitted in October 2026, through a decode that
+clipped channels below 0, and fitted again in December through the current one; on the held-out photos the two fits
+measure alike (medians within 0.02). The fit covers the X-T5 at DR100. DR200 and DR400 rely on
 the exposure bias correction, and colours absent from the 80 photos rely on the starting grid. The limits
 above on monochrome simulations, camera effects and rendering also apply.
 

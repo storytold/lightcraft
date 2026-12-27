@@ -209,7 +209,8 @@ fn corpus_cr2_as_shot_white_balance() {
     eprintln!("CR2 as-shot WB checked on {seen} files");
 }
 
-/// The raw exposure bias Fujifilm RAFs record in their header (record `0x9650`, ExifTool’s `RawExposureBias`).
+/// The raw exposure bias Fujifilm RAFs record in their header (record `0x9650`, ExifTool’s `RawExposureBias`), which
+/// the decoder gives as its negative, the baseline exposure: the fitted X-T5 looks are scaled by it.
 #[test]
 fn corpus_raf_exposure_bias() {
     let dir = corpus_root().join("raw");
@@ -221,7 +222,8 @@ fn corpus_raf_exposure_bias() {
             lightcraft_testkit::skip!(Corpus, "{name} absent");
             continue;
         };
-        assert_eq!(lightcraft_meta::fujifilm_raw_exposure_bias(&bytes), Some(bias), "{name}");
+        let raw = lightcraft_raw::decode(&bytes).unwrap();
+        assert!((raw.color.baseline_exposure + bias).abs() < 1e-9, "{name}: {}", raw.color.baseline_exposure);
         seen += 1;
     }
     eprintln!("RAF raw exposure biases checked on {seen} files");

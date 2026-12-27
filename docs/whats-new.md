@@ -5,7 +5,7 @@
 ### Fujifilm X-T5 film simulation looks
 - Open the profile browser on an X-T5 raw and choose from eleven colour film simulations under **X-T5 looks, fitted**,
   including REALA ACE and Nostalgic Neg. On 18 photos held out of the fit, the median difference from the camera's
-  conversion was 1.0 to 1.4 ΔE2000 depending on the simulation. The looks account for the camera's one-stop
+  conversion was 0.9 to 1.3 ΔE2000 depending on the simulation. The looks account for the camera's one-stop
   exposure difference at ISO 125 and 200. LightCraft fitted the looks independently from the camera's own conversions.
 
 ### The import review keeps up with big scans
