@@ -242,8 +242,10 @@ keeps labelled momentum. Over the photo, a reported wheel input (including a smo
 mouse wheel in points) or new gesture goes straight to the tool.
 The tool combines wheel adjustments captured on release in one frame at the last
 captured notch's position. Moving the pointer afterwards cannot redirect them.
-The Navigator is excluded. If the active photo changes before the tool can apply
-the adjustment, the adjustment is discarded. Remove also discards a captured
+An ordinary turn before Space-down still requires the pointer to end the frame
+over the photo. The Navigator is excluded. If the active photo changes or the
+user switches between Remove and Masking before the tool can apply the
+adjustment, the adjustment is discarded. Remove also discards a captured
 adjustment if another edit has changed the photo's develop settings since the
 spot outlines were drawn. This can cost a wheel notch, but prevents editing the
 wrong spot after a deletion or crop change. Resizing or feathering a spot with

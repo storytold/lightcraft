@@ -110,6 +110,9 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
         grips.push((i, false, tq, r));
         bodies.push((i, false, target, r));
     }
+    // The keys can move a target or source after its outline was drawn.
+    let photo = app.session.active();
+    let revision = photo.and_then(|id| app.session.catalog.photo(id)).map(|p| std::sync::Arc::downgrade(&p.develop)).unwrap_or_default();
     if spot_keys(app, ui, map, d, &grips) {
         return;
     }
@@ -118,8 +121,6 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
     let hit = |q: Pos2| spot_under(&bodies, active, q);
     let hover = resp.hover_pos().and_then(hit);
     // the mouse wheel resizes the spot under the pointer instead of the brush (`brush_wheel`, next frame)
-    let photo = app.session.active();
-    let revision = photo.and_then(|id| app.session.catalog.photo(id)).map(|p| std::sync::Arc::downgrade(&p.develop)).unwrap_or_default();
     let cached = SpotBodies { photo, revision, image: map.rect, bodies: bodies.clone(), active, long };
     ui.data_mut(|m| m.insert_temp(egui::Id::unique(SPOT_BODIES), cached));
     let brush = spot_brush(&app.ui.tool);

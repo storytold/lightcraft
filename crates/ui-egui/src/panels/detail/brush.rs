@@ -41,6 +41,7 @@ fn released_notches() -> egui::Id {
 #[derive(Clone, Copy, Default)]
 struct ReleasedNotches {
     photo: Option<PhotoId>,
+    panel: RightPanel,
     at: Pos2,
     size: f32,
     feather: f32,
@@ -68,21 +69,31 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
     };
     let navigator = ctx.read_response(egui::Id::unique("navigator"));
     let mut pointer = crate::panels::wheel_hover_pos(ctx, &target);
-    let mut change = ReleasedNotches { photo: app.session.active(), ..Default::default() };
+    let on_photo = |p: &Pos2| target.rect.contains(*p) && !navigator.as_ref().is_some_and(|nav| nav.rect.contains(*p));
+    let motion = |e: &egui::Event| match e {
+        egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } => Some(Some(*pos)),
+        egui::Event::PointerGone => Some(None),
+        _ => None,
+    };
+    // A turn before Space-down also needs separating from the hand's zoom,
+    // but only a turn after Space-up survives leaving the photo.
+    let ends_on_photo = raw.events.iter().rev().find_map(motion).unwrap_or(pointer).filter(on_photo).is_some();
+    let mut released = false;
+    let mut change = ReleasedNotches { photo: app.session.active(), panel: app.ui.right, ..Default::default() };
     let (mut space_held, now) = ctx.input(|i| (i.key_down(egui::Key::Space), raw.time.unwrap_or(i.time + f64::from(raw.predicted_dt))));
     let mut contact = hand_contact(ctx);
     let line = ctx.options(|o| o.input_options.line_scroll_speed).max(1.0);
     raw.events.retain(|e| {
         // The previous response predates pointer movement in this batch.
-        match e {
-            egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } => pointer = Some(*pos),
-            egui::Event::PointerGone => pointer = None,
-            egui::Event::Key { key: egui::Key::Space, pressed, .. } => space_held = *pressed,
-            _ => {}
+        if let Some(pos) = motion(e) {
+            pointer = pos;
+        }
+        if let egui::Event::Key { key: egui::Key::Space, pressed, .. } = e {
+            space_held = *pressed;
+            released |= !space_held;
         }
         let continuing = Contact::advance(&mut contact, e, now);
-        if let Some(at) = pointer.filter(|p| target.rect.contains(*p))
-            && !navigator.as_ref().is_some_and(|nav| nav.rect.contains(at))
+        if let Some(at) = pointer.filter(on_photo)
             && !space_held
             && !continuing
             && matches!(
@@ -94,9 +105,12 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
             && let Some((size, feather)) = brush_delta(e, line)
         {
             contact = None;
-            change.at = at;
-            change.size += size;
-            change.feather += feather;
+            // Never forward a photo notch to a sidebar control or the hand.
+            if released || ends_on_photo {
+                change.at = at;
+                change.size += size;
+                change.feather += feather;
+            }
             return false;
         }
         true
@@ -144,15 +158,16 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
     let settings = bodies.as_ref().and(photo).and_then(|id| app.session.catalog.photo(id)).map(|p| &p.develop);
     // Shortcuts can change the photo, crop or spot indices before this pass.
     // Discard the whole Remove notch if the last outlines describe another edit.
-    let released = ui.data_mut(|d| d.remove_temp::<ReleasedNotches>(released_notches())).filter(|r| r.photo == photo).filter(|_| {
-        if right != RightPanel::Remove {
-            return true;
-        }
-        let (Some(b), Some(d), Some(image)) = (&bodies, settings, app.image_rect) else { return false };
-        b.photo == photo
-            && b.revision.ptr_eq(&std::sync::Arc::downgrade(d))
-            && [b.image, image].iter().all(|rect| rect.is_positive() && rect.is_finite())
-    });
+    let released =
+        ui.data_mut(|d| d.remove_temp::<ReleasedNotches>(released_notches())).filter(|r| r.photo == photo && r.panel == right).filter(|_| {
+            if right != RightPanel::Remove {
+                return true;
+            }
+            let (Some(b), Some(d), Some(image)) = (&bodies, settings, app.image_rect) else { return false };
+            b.photo == photo
+                && b.revision.ptr_eq(&std::sync::Arc::downgrade(d))
+                && [b.image, image].iter().all(|rect| rect.is_positive() && rect.is_finite())
+        });
     let at = released.map(|r| r.at).or_else(|| crate::panels::wheel_hover_pos(ui.ctx(), resp));
     // with each spot's radius as it is now: the wheel may have just resized it
     let hovered = bodies

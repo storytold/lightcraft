@@ -1293,6 +1293,100 @@ fn a_release_notch_after_hand_zoom_hits_the_spot_now_under_the_pointer() {
 }
 
 #[test]
+fn a_notch_before_space_down_still_requires_hover_at_frame_end() {
+    use egui::{Event, MouseWheelSource::Wheel, TouchPhase::Move};
+    for (leave, after) in [(true, false), (true, true), (false, false)] {
+        let mut h = detail(Some("panel.remove"));
+        let canvas = h.app.canvas_rect.unwrap();
+        h.events.push(Event::PointerMoved(canvas.center()));
+        h.step();
+        let size = h.app.ui.remove_size;
+        let first = scroll(1.0, Move, Wheel);
+        h.events.extend([first.clone(), space_key(true), space_key(false)]);
+        if after {
+            h.events.extend([scroll(-1.0, Move, Wheel), Event::PointerGone]);
+        } else if leave {
+            h.events.push(Event::PointerMoved(canvas.right_center() + egui::vec2(40.0, 0.0)));
+        }
+        h.step();
+        assert!(!h.view.ctx.input(|i| i.raw.events.contains(&first)), "the photo notch leaked to another control");
+        h.step();
+        assert_eq!(h.app.ui.zoom, Zoom::Percent(100.0));
+        let expected = if after {
+            size / 1.1
+        } else if leave {
+            size
+        } else {
+            size * 1.1
+        };
+        assert!((h.app.ui.remove_size - expected).abs() < f32::EPSILON);
+    }
+}
+
+#[test]
+fn a_release_notch_cannot_switch_between_remove_and_the_mask_brush() {
+    use egui::{Event::PointerMoved, Key, MouseWheelSource::Wheel, TouchPhase::Move};
+    let mut h = detail(Some("panel.masking"));
+    for id in ["maskNew:brush", "icon:remove"] {
+        let r = h.request("ui.clickWidget", json!({"id": id}), T);
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    assert_eq!(h.app.ui.right, RightPanel::Remove);
+    let canvas = h.app.canvas_rect.unwrap();
+    let size = h.app.ui.brush_size;
+    h.events.push(PointerMoved(canvas.center()));
+    h.step();
+    space(&mut h, "down");
+    h.time += 0.5;
+    // H closes Remove and restores the previous Masking brush before the tool pass.
+    h.events.extend([
+        space_key(false),
+        scroll(1.0, Move, Wheel),
+        PointerMoved(canvas.right_center() + egui::vec2(40.0, 0.0)),
+        key_event(Key::H, true),
+        key_event(Key::H, false),
+    ]);
+    h.step();
+    assert_eq!(h.app.ui.right, RightPanel::Masking);
+    assert_eq!(h.app.ui.tool, "brush");
+    assert_eq!(h.app.ui.brush_size, size);
+}
+
+#[test]
+fn a_release_notch_cannot_use_an_outline_moved_by_keyboard() {
+    use egui::{Event, Key, Modifiers, MouseWheelSource::Wheel, TouchPhase::Move};
+    for (handle, pin) in [("spot:0:target", "spotPin:0"), ("spot:0:source", "spotSource:0")] {
+        let mut h = detail(Some("panel.remove"));
+        h.app.ui.tool_overlay = crate::state::ToolOverlay::Always;
+        h.app.run("spot.add", json!({"mode":"heal", "points":[[0.5,0.5]], "size":0.005, "source":[0.0,0.2]})).unwrap();
+        h.step();
+        let position = |h: &Headless| h.app.widgets.iter().find(|(id, _)| id == pin).unwrap().1.center();
+        let old = position(&h);
+        let before = develop(&h);
+        h.events.push(Event::PointerMoved(old));
+        h.step();
+        space(&mut h, "down");
+        h.view.ctx.memory_mut(|m| m.request_focus(crate::canvas_keys::id(handle)));
+        h.step();
+        h.time += 0.5;
+        h.events.push(Event::ModifiersChanged(Modifiers::SHIFT));
+        for pressed in [true, false] {
+            h.events.push(Event::Key { key: Key::ArrowDown, physical_key: None, pressed, repeat: false, modifiers: Modifiers::SHIFT });
+        }
+        h.step();
+        let moved = develop(&h);
+        assert_ne!(before.spots, moved.spots);
+        let sidebar = h.app.canvas_rect.unwrap().right_center() + egui::vec2(40.0, 0.0);
+        h.events.extend([Event::ModifiersChanged(Modifiers::NONE), space_key(false), scroll(1.0, Move, Wheel), Event::PointerMoved(sidebar)]);
+        h.step();
+        assert!(position(&h).distance(old) > 20.0);
+        assert_eq!(develop(&h).spots, moved.spots);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(develop(&h).spots, before.spots);
+    }
+}
+
+#[test]
 fn a_release_notch_cannot_resize_the_spot_that_replaces_a_deleted_one() {
     use egui::{Event::PointerMoved, Key::Delete, MouseWheelSource::Wheel, TouchPhase::Move};
     let mut h = detail(Some("panel.remove"));
