@@ -434,7 +434,7 @@ mod tests {
             .call("engine.execute", json!({"command": "app.export", "params": {"dir": dir.to_string_lossy(), "longEdge": 64, "format": "png"}}))
             .unwrap();
         assert_eq!(r["files"].as_array().map(Vec::len), Some(1));
-        let name = h.session.catalog.photo(lightcraft_catalog::PhotoId(ids[0])).unwrap().file_name.clone();
+        let name = h.session.catalog.photo(PhotoId(ids[0])).unwrap().file_name.clone();
         let stem = std::path::Path::new(&name).file_stem().unwrap().to_string_lossy().into_owned();
         assert!(r["files"][0]["path"].as_str().is_some_and(|p| p.contains(&stem)), "{r}");
         let _ = std::fs::remove_dir_all(&dir);
