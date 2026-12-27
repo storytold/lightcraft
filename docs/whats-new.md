@@ -4,8 +4,10 @@
 
 ### Red eye leaves dark noise alone
 - Red Eye Correction no longer takes the noise in a raw photo's deepest shadows for red. A near-black pixel whose
-  green and blue dipped below black counted as fully red and was turned black (#5638). Now a red has to stand above
-  the photo's noise to count. A red pupil barely brighter than that noise may keep a trace more red than before.
+  green and blue dipped below black counted as fully red and was turned black (#5638). Now a red counts only from a
+  quarter of the photo's measured noise at black, and fully from half of it. A red pupil that dark may keep a trace
+  more red than before. This is for raw photos on process V19 or later with Color noise reduction on; all others
+  are corrected as before.
 
 ### The import review keeps up with big scans
 - The import review no longer copies its whole list of files on every frame, and its counts and file type buttons
