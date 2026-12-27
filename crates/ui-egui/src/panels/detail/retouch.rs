@@ -163,23 +163,21 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
         && (resp.drag_started() || resp.dragged() || resp.clicked() || resp.drag_stopped_by(egui::PointerButton::Primary))
     {
         let n = map.norm(q);
-        match &mut app.gesture {
-            // a point every r/4 of movement; a held pointer stores nothing, and the release adds where it ended
-            Some(Gesture::Spot { points, .. }) => {
-                let last = points.last().map(|l| map.screen(*l));
-                if last.is_none_or(|l| spot_outline::adds_point(l, q, r, resp.drag_stopped_by(egui::PointerButton::Primary))) {
-                    points.push(n);
-                }
+        // a press starts a stroke: a gesture a release that never reached the photo left behind (the
+        // button let go outside it, a window that lost the drag) is dropped, not continued
+        if resp.drag_started() || resp.clicked() {
+            if let Some(photo) = app.session.active() {
+                app.gesture = Some(Gesture::Spot { photo, points: vec![n] });
             }
-            // a stroke starts with a press, not part-way through a drag: one ended for another photo
-            // ([`LightcraftApp::cancel_retouch_gesture`]) paints nothing more until the button is let go
-            _ if !(resp.drag_started() || resp.clicked()) => {}
-            _ => {
-                if let Some(photo) = app.session.active() {
-                    app.gesture = Some(Gesture::Spot { photo, points: vec![n] });
-                }
+        } else if let Some(Gesture::Spot { points, .. }) = &mut app.gesture {
+            // a point every r/4 of movement; a held pointer stores nothing, and the release adds where it ended
+            let last = points.last().map(|l| map.screen(*l));
+            if last.is_none_or(|l| spot_outline::adds_point(l, q, r, resp.drag_stopped_by(egui::PointerButton::Primary))) {
+                points.push(n);
             }
         }
+        // (no press and no stroke being painted: one ended for another photo
+        // ([`LightcraftApp::cancel_retouch_gesture`]) paints nothing more until the button is let go)
     }
     if let Some(Gesture::Spot { photo, points }) = &app.gesture
         && Some(*photo) == app.session.active()
