@@ -2658,8 +2658,12 @@ fn assert_spike_spread(inside: usize) {
     for (a, b) in fitted.knots().iter().zip(rendered.knots()) {
         assert_eq!(a[0], b[0], "the scene knots do not move");
     }
-    assert_eq!(fitted.knots()[..15], rendered.knots()[..15]);
-    assert_eq!(fitted.knots()[16 + inside..], rendered.knots()[16 + inside..]);
+    let (start, end) = (15, 16 + inside);
+    let band_contrast = |tone: &CameraTone| tone.knots()[end][1] - tone.knots()[start][1];
+    assert!(band_contrast(&rendered) < band_contrast(&fitted), "the steep band loses contrast between its ends ({inside} interior knots)");
+    // The first shoulder knot on each side and all knots beyond them stay fixed.
+    assert_eq!(fitted.knots()[..start], rendered.knots()[..start]);
+    assert_eq!(fitted.knots()[end + 1..], rendered.knots()[end + 1..]);
     // read back as LightCraft does (32 knots over 12 stops), against the tags of the unsmoothed look
     let tagged = crate::files::dng_tone_curve(&tagged).expect("the tagged tone curve");
     let t = lightcraft_raw::color::camera_transform_of(&ColorData::default(), Xy::new(0.36, 0.37));
