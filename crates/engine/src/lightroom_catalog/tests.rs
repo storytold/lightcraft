@@ -626,10 +626,10 @@ fn a_new_library_takes_the_catalog_develop_over_the_files_own_xmp() {
 /// Review of #6885: a catalog row with no usable develop text, only the XMP packet the catalog cached, gives a photo
 /// whose settings came from its own file the packet's settings on the photo's import look: a slider the file's sidecar
 /// set and the packet leaves out is the file's older edit, not kept. So for a new import, a browsed record not changed
-/// since, a new record of an original whose bytes match another library photo's, and a photo an earlier row of the
-/// same file gave only metadata (a caption). So too for the third row of a matching-bytes original whose second row,
-/// untouched, put it back to the state it was made with (its file's alone). Before, the packet merged onto the
-/// sidecar's settings and the file's Contrast stayed.
+/// since (its original there or offline), a new record of an original whose bytes match another library photo's, and a
+/// photo an earlier row of the same file gave only metadata (a caption). So too for the third row of a matching-bytes
+/// original whose second row, untouched, put it back to the state it was made with (its file's alone). Before, the
+/// packet merged onto the sidecar's settings and the file's Contrast stayed.
 #[test]
 fn a_cached_xmp_only_row_doesnt_keep_the_files_other_sliders() {
     use SqlValue::{Integer as I, Null as N, Text as T};
@@ -641,7 +641,7 @@ fn a_cached_xmp_only_row_doesnt_keep_the_files_other_sliders() {
         )
     };
     let caption_only = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:description><rdf:Alt><rdf:li xml:lang="x-default">Harbour</rdf:li></rdf:Alt></dc:description></rdf:Description></rdf:RDF></x:xmpmeta>"#;
-    for case in ["new", "browsed", "same bytes", "after a caption row", "same bytes, after an untouched row"] {
+    for case in ["new", "browsed", "browsed, original offline", "same bytes", "after a caption row", "same bytes, after an untouched row"] {
         let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-6885-cached-{}-{}", case.replace(' ', "-"), std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Photos")).unwrap();
@@ -683,7 +683,7 @@ fn a_cached_xmp_only_row_doesnt_keep_the_files_other_sliders() {
         }));
         let path = read(&source).unwrap().photos[0].path.clone();
         let earlier = match case {
-            "browsed" => Some((path.clone(), true)),
+            "browsed" | "browsed, original offline" => Some((path.clone(), true)),
             // another photo of the library with the same bytes, no sidecar of its own
             "same bytes" | "same bytes, after an untouched row" => {
                 std::fs::create_dir_all(dir.join("Other")).unwrap();
@@ -697,6 +697,10 @@ fn a_cached_xmp_only_row_doesnt_keep_the_files_other_sliders() {
             let files = import.prepare_files(vec![file], &AtomicBool::new(false));
             let id = PhotoId(crate::import::commit_prepared(&mut s, &import.opts, import.now(), files).unwrap().imported[0]);
             assert_eq!(s.catalog.photo(id).unwrap().develop.light.contrast > 0.0, local, "{case}: only browsing read the sidecar");
+        }
+        if case == "browsed, original offline" {
+            // (the import doesn't promote the Local record: it finds it with its original gone)
+            std::fs::remove_dir_all(dir.join("Photos")).unwrap();
         }
         let mut job = crate::lightroom_job::LightroomJob::new(&mut s, source, false).unwrap();
         let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
@@ -808,6 +812,88 @@ fn a_cached_packet_after_an_untouched_cropped_row_keeps_the_crop_but_not_the_fil
             assert_eq!(p.develop.crop, look.crop, "{case}: the file's crop goes with its other settings: {r}");
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+/// Review of #6885: a catalog row's cached packet starts from the import look only when it brings develop settings and
+/// the photo's settings are still only its own file's. A packet with metadata alone (a caption) leaves the file's
+/// settings (its sidecar's Contrast) as they are, and a packet after an edited row composes onto that row's settings
+/// (its Contrast stays). Both for a new import's photo and for a new record of an original whose bytes match another
+/// library photo's.
+#[test]
+fn a_cached_packet_starts_from_the_import_look_only_over_the_files_own_settings() {
+    use SqlValue::{Integer as I, Null as N, Text as T};
+    let xmp = |settings: &str| {
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" {settings}/>
+</rdf:RDF></x:xmpmeta>"#
+        )
+    };
+    let caption_only = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:description><rdf:Alt><rdf:li xml:lang="x-default">Harbour</rdf:li></rdf:Alt></dc:description></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    for same_bytes in [false, true] {
+        for after_edited_row in [false, true] {
+            let case = format!("same bytes {same_bytes}, after an edited row {after_edited_row}");
+            let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-6885-files-own-{same_bytes}-{after_edited_row}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("Photos")).unwrap();
+            std::fs::write(dir.join("Photos/test.ARW"), b"original").unwrap();
+            std::fs::write(dir.join("Photos/test.xmp"), xmp(r#"crs:Exposure2012="+1.00" crs:Contrast2012="+30""#)).unwrap();
+            let mut tables = one_row(photo_tables((dir.to_str().unwrap(), "")));
+            if after_edited_row {
+                // two rows for the file: the first edited, its settings in its develop text (a lower Contrast); the
+                // second edited, its settings only in its cached packet
+                let first = tables[3].2[0].clone();
+                let mut second = first.clone();
+                second[1] = T("fixture-image-2".into());
+                tables[3].2 = vec![first, second];
+                tables.push((
+                    "Adobe_imageDevelopSettings",
+                    "id_local INTEGER PRIMARY KEY, image, text, hasDevelopAdjustmentsEx",
+                    vec![vec![N, I(1), T("s = { Contrast2012 = -20 }".into()), I(1)]],
+                ));
+                tables.push((
+                    "Adobe_AdditionalMetadata",
+                    "id_local INTEGER PRIMARY KEY, image, xmp",
+                    vec![vec![N, I(2), T(xmp(r#"crs:Exposure2012="-0.50""#))]],
+                ));
+            } else {
+                // one row, its packet a caption alone
+                tables.push(("Adobe_AdditionalMetadata", "id_local INTEGER PRIMARY KEY, image, xmp", vec![vec![N, I(1), T(caption_only.into())]]));
+            }
+            let source = dir.join("source.lrcat");
+            std::fs::write(&source, native_catalog_rows(&tables, None)).unwrap();
+            let mut s = crate::Session::new();
+            // (with same bytes, every file probed has the same content hash)
+            s.media.file_probe = Some(Arc::new(move |_| {
+                let content_hash = same_bytes.then(|| "same-bytes".to_string());
+                Ok(crate::media::ProbeInfo { format: "ARW".into(), width: 20, height: 10, file_size: 8, content_hash, ..Default::default() })
+            }));
+            let path = read(&source).unwrap().photos[0].path.clone();
+            if same_bytes {
+                // another photo of the library with the same bytes, no sidecar of its own
+                std::fs::create_dir_all(dir.join("Other")).unwrap();
+                std::fs::write(dir.join("Other/copy.ARW"), b"original").unwrap();
+                let file = dir.join("Other/copy.ARW").to_string_lossy().to_string();
+                let mut import = crate::import::ImportJob::new(&mut s, crate::import::ImportOptions::default()).unwrap();
+                let files = import.prepare_files(vec![file], &AtomicBool::new(false));
+                crate::import::commit_prepared(&mut s, &import.opts, import.now(), files).unwrap();
+            }
+            let mut job = crate::lightroom_job::LightroomJob::new(&mut s, source, false).unwrap();
+            let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
+            let r = crate::lightroom_job::commit_prepared(&mut s, prepared).unwrap().report;
+            assert_eq!(s.catalog.len(), if same_bytes { 2 } else { 1 }, "{case}: one record for the file: {r}");
+            let p = s.catalog.photos().find(|p| matches!(&p.source, Source::File { path: at } if *at == path)).unwrap();
+            let look = p.import_defaults();
+            if after_edited_row {
+                assert!(p.develop.light.exposure < 0.0, "{case}: the packet's Exposure: {r}");
+                assert!(p.develop.light.contrast < look.light.contrast, "{case}: the first row's Contrast stays: {r}");
+            } else {
+                assert!(p.develop.light.exposure > look.light.exposure, "{case}: the file's Exposure stays: {r}");
+                assert!(p.develop.light.contrast > look.light.contrast, "{case}: the file's Contrast stays: {r}");
+                assert_eq!(p.meta.caption, "Harbour", "{case}: the packet's caption: {r}");
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 }
 /// Review of #6885: the import's file step and its catalogue step are one record of the library's log, as they are one
