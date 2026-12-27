@@ -418,6 +418,18 @@ mod tests {
     }
 
     #[test]
+    fn rating_a_large_selection_needs_neither_a_walk_nor_a_file_check() {
+        let mut cat = catalog(MAX_FOLLOWED + 1);
+        let a = files(&["gone_0.jpg", "gone_1.jpg"]);
+        let mut m = MissingCount::default();
+        assert_eq!(settle(&mut m, &cat, &a), 2);
+        let ops = cat.photos().map(|p| Op::SetRating { id: p.id, rating: 4 }).collect();
+        cat.apply(Op::Batch { ops }).unwrap();
+        assert_eq!(m.update(&cat, 1, &a), (2, false), "no file needs a new check");
+        assert_eq!(m.walks(), 1, "only the opening walk");
+    }
+
+    #[test]
     fn more_changes_than_can_be_followed_walk_the_library_again_and_report_it() {
         let mut cat = catalog(SCAN_STEP);
         let a = files(&["gone_0.jpg", "gone_1.jpg"]);

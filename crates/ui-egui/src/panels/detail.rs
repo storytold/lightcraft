@@ -70,7 +70,7 @@ use masks::{RegionContext, RegionEdit, color_range_pick, mask_overlay, region_ov
 pub(crate) use retouch::spot_brush;
 use retouch::{eye_overlay, remove_overlay};
 pub(crate) use wb_loupe::State as WbLoupeState;
-use window::{WindowCtx, WindowRequest, WindowView, draw_window, request_window};
+use window::{WindowCtx, WindowRequest, WindowView, draw_window, frame_size, request_window};
 pub(crate) use window::{WindowScope, overlay_supports_window};
 
 /// An in-progress on-canvas gesture.
@@ -324,6 +324,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let windowable_view = windows && hover_key.is_none() && crate::region::same_aspect(display_aspect, aspect);
     let holding = navigating || app.size_hold.holding(now);
     let window_edge = if holding { plan.window_edge } else { retry_edge };
+    if windows && hover_key.is_some() && crate::region::same_aspect(display_aspect, aspect) {
+        keep_window_source_while_hovering(app, id, window_edge.map(|edge| frame_size(edge, aspect)), !crop_tool);
+    }
     let window_ctx = WindowCtx {
         scope: window_scope,
         overlay,
@@ -1011,6 +1014,18 @@ fn proof_surround(app: &LightcraftApp, p: &egui::Painter, canvas: Rect) {
     p.text(pos2(canvas.right() - 16.0, canvas.top() + 14.0), Align2::RIGHT_CENTER, label, Tokens::role_ctx(p.ctx(), TypeRole::Body), t.proof_text);
 }
 
+/// A hovered look suppresses the windows, but they come back when the hover ends: keep the
+/// original they read, so that does not decode the photo again once the grace period is over.
+/// `frame` is the size of the frame the windows are cut from. The level is the one the window's
+/// job asks for, which a crop raises (a tight crop can need the original although its frame fits
+/// the preview).
+fn keep_window_source_while_hovering(app: &mut LightcraftApp, id: PhotoId, frame: Option<(usize, usize)>, with_crop: bool) {
+    let Some((fw, fh)) = frame else { return };
+    if app.session.render_job(id, fw, fh, false, with_crop).is_some_and(|job| job.needs_full_source()) {
+        app.need_full_source(id);
+    }
+}
+
 /// Request the window renders, remember which sides have one, and release the slot of a side without.
 fn request_windows(
     app: &mut LightcraftApp,
@@ -1026,6 +1041,9 @@ fn request_windows(
         refused |= matches!(request, WindowRequest::Refused);
         all_admitted &= matches!(request, WindowRequest::Admitted(_));
         if let WindowRequest::Admitted(view) | WindowRequest::Deferred(Some(view)) = request {
+            if view.needs_full_source {
+                app.need_full_source(view.photo);
+            }
             windows.push((v, view));
         }
     }
@@ -1455,7 +1473,7 @@ fn request_main(app: &mut LightcraftApp, ui: &egui::Ui, a: &LoupeAsk, [rw, rh]: 
         let job = loupe_request_job(app, job, interacting, fit_px);
         let job = job.with_overlay(overlay).with_proof(app.ui.soft_proof.then_some(app.ui.proof));
         let job = view_edits(app, job);
-        app.renderer.request(Slot::Main, job, 100);
+        app.request_view_render(Slot::Main, job, 100);
         // the photo on screen comes first: background preparation waits while it is being made
         // (only then: this runs every loupe frame, and a render already shown asks for nothing)
         if app.renderer.is_pending(Slot::Main) {
@@ -1495,7 +1513,7 @@ fn request_hover(app: &mut LightcraftApp, a: &LoupeAsk, [sw, sh]: [usize; 2]) ->
                 // (the same display fit as the After view, drawn texel for texel like it)
                 let job = job.with_display_fit(a.fit_px[0], a.fit_px[1]);
                 let key = job.key;
-                app.renderer.request(Slot::Hover, job, 105);
+                app.request_view_render(Slot::Hover, job, 105);
                 (key, h.label)
             })
         }
@@ -1508,7 +1526,7 @@ fn request_before(app: &mut LightcraftApp, a: &LoupeAsk, [sw, sh]: [usize; 2]) {
     if let Some(job) = app.session.render_job(a.id, sw.max(8), sh.max(8), true, a.with_crop) {
         // (the same display fit as the After view, so both panes are the same texture size)
         let job = if a.interacting { job } else { job.with_display_fit(a.fit_px[0], a.fit_px[1]) };
-        app.renderer.request(Slot::Before, job, 90);
+        app.request_view_render(Slot::Before, job, 90);
     }
 }
 
@@ -2231,6 +2249,7 @@ mod tests {
             full: (6000, 4000),
             window: PixelWindow { x: 0, y: 1000, w: 3000, h: 2000 },
             settings: 0,
+            needs_full_source: true,
         };
         let r = window_cover(&[(v, w)]).unwrap();
         assert_eq!(r, Rect::from_min_max(pos2(100.0, 150.0), pos2(400.0, 350.0)), "the window's share of the drawn rect");
