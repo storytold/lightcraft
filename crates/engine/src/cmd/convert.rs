@@ -1339,16 +1339,17 @@ mod tests {
         let [legacy, current] = [true, false].map(dng_of);
         let image = |dng: &[u8]| DngImage::of(&lightcraft_raw::decode(dng).unwrap());
         assert_ne!(image(&legacy), image(&current), "the two conversions differ in colour");
-        // how a photo that isn't infrared develops: As Shot white, white-balance gains and colour matrix
-        let develop = |mut r: lightcraft_raw::RawImage, file: &[u8]| {
-            let (xy, t, _, _) = starting_colour_for_photo(&mut r, file, None, None, false);
+        // how a photo that isn't infrared develops: the As Shot it shows, and at As Shot its white-balance gains and
+        // colour matrix
+        let develop = |r: lightcraft_raw::RawImage, file: &[u8]| {
+            let mut opened = r.clone();
+            let (xy, t, _, _) = starting_colour_for_photo(&mut opened, file, None, None, false);
+            let (temp, tint) = crate::files::as_shot_shown(&r, &opened.color, xy);
             let m: Vec<f64> = t.matrix.0.iter().flatten().copied().collect();
-            ([xy.x, xy.y], t.wb, m)
+            ([temp, tint], t.wb, m)
         };
         let close = |a: &([f64; 2], [f32; 3], Vec<f64>), b: &([f64; 2], [f32; 3], Vec<f64>)| {
-            a.0.iter().zip(&b.0).all(|(x, y)| (x - y).abs() < 2e-3)
-                && a.1.iter().zip(&b.1).all(|(x, y)| (x - y).abs() < 2e-3)
-                && a.2.iter().zip(&b.2).all(|(x, y)| (x - y).abs() < 2e-3)
+            a.0 == b.0 && a.1.iter().zip(&b.1).all(|(x, y)| (x - y).abs() < 2e-3) && a.2.iter().zip(&b.2).all(|(x, y)| (x - y).abs() < 2e-3)
         };
         let on_raw = develop(raw.clone(), &bytes);
         let develop_of = |dng: &[u8]| develop(lightcraft_raw::decode(dng).unwrap(), dng);
@@ -1388,7 +1389,8 @@ mod tests {
             assert_eq!(kept, image(photo_colour), "{what}: Redo checks the photo's own colour");
             assert_eq!(image(&written), image(photo_colour), "{what}: the DNG the photo is on holds the photo's colour");
             if !neutral {
-                assert!(close(&develop_of(&written), &on_raw), "{what}: the photo develops after converting as before");
+                let after = develop_of(&written);
+                assert!(close(&after, &on_raw), "{what}: the photo develops after converting as before: {after:?} vs {on_raw:?}");
             }
             let _ = std::fs::remove_dir_all(&dir);
         }
