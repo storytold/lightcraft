@@ -301,7 +301,7 @@ const BOKEH_FORMAT_VERSION: u32 = 35;
 pub(crate) const DELETION_DATE_FORMAT_VERSION: u32 = 36;
 /// The format that keeps the reference of an imported profile this library doesn't have (`Profile.reference`); an older
 /// reader keeps the placeholder id and silently drops the Look it stands for.
-const PROFILE_REFERENCE_FORMAT_VERSION: u32 = 37;
+pub(crate) const PROFILE_REFERENCE_FORMAT_VERSION: u32 = 37;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///

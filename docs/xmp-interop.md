@@ -683,7 +683,8 @@ LightCraft's develop settings leaves another app's `crs:Look` as it is, and so d
 an imported one this library doesn't have and whose settings keep no reference to it (settings from before references
 were kept: the existing reference is then all that names it, and it stays until the profile is imported or the photo
 is given another profile). Settings that keep the reference write it, replacing a file's reference to another
-profile. A file whose reference names that same profile (by UUID when both have one, else by name and group) keeps
+profile, as for a profile this library has: also one another app wrote after LightCraft's last save, one of its own
+built-in profiles included (a read beside LightCraft's settings never takes those). A file whose reference names that same profile (by UUID when both have one, else by name and group) keeps
 its reference as it is, with every member another app wrote beside the name (the profile's parameters, its copyright):
 another app then sees that reference at the amount it had, without a UUID the settings may have gained since, as
 before references were kept; the photo's own amount, name, group and UUID are in `lc:settings` beside it. Read back
@@ -695,7 +696,9 @@ no profile here gives the photo an id no import can give (the settings' id may b
 to one imported later), and its settings keep the reference (name, group, UUID) beside that id. When the packet's
 `lc:settings` already keep a reference to the profile the file's reference names (also when only one of them has a
 UUID), the settings' reference and amount stand: the file's never replaces them, whether LightCraft saved last or
-another app did without choosing another profile; a reference to another profile does. The profile's other
+another app did without choosing another profile; a reference to another profile does. A UUID only the file's
+reference has is that profile's: the settings' reference takes it (and the id it gives), so a UUID either side knows
+is kept. The profile's other
 data (its parameters, its copyright) is only in the sidecar the reference came from. Every packet written from the
 settings names the profile again by name, group and UUID, at the photo's amount: a save over a sidecar naming another
 profile or none, a fresh sidecar, an exported original or DNG, a converted copy, and the virtual copies, synced and

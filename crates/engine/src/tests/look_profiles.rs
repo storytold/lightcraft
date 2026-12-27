@@ -3910,15 +3910,22 @@ fn a_reference_with_a_new_uuid_survives_a_save_and_a_read() {
 
 /// Issue #5771: whichever app saved last, a read keeps the reference LightCraft's settings name as long as the file
 /// names the same profile, at the settings' amount (as for any profile this library doesn't have); another profile in
-/// the file replaces it. The other app changing only the amount of the file's reference, or adding a UUID the settings
-/// don't have, leaves the photo as it was; the other app choosing Profile B puts the photo on B.
+/// the file replaces it. The other app changing only the amount of the file's reference leaves the photo as it was; a
+/// UUID it adds to the same profile is taken into the settings' reference (with the id it gives), and kept through
+/// later saves and reads; the other app choosing Profile B puts the photo on B.
 #[test]
 fn a_read_keeps_the_settings_reference_unless_the_file_names_another_profile() {
     let a = json!({"name": "Profile A", "group": "Pack A", "amount": 100.0});
-    let their_edits: [(&str, fn(String) -> String, Option<&str>); 3] = [
+    // (what the photo's reference is then: None, as it was; else its name, group and UUID)
+    type Now = Option<(&'static str, Option<&'static str>, Option<&'static str>)>;
+    let their_edits: [(&str, fn(String) -> String, Now); 3] = [
         ("another amount", |t| t.replacen(" crs:Amount=\"1\"", " crs:Amount=\"0.3\"", 1), None),
-        ("a UUID added", |t| t.replacen(" crs:Amount=\"1\"", " crs:Amount=\"1\" crs:UUID=\"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC\"", 1), None),
-        ("another profile", |t| t.replacen("crs:Name=\"Profile A\"", "crs:Name=\"Profile B\"", 1), Some("Profile B")),
+        (
+            "a UUID added",
+            |t| t.replacen(" crs:Amount=\"1\"", " crs:Amount=\"1\" crs:UUID=\"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC\"", 1),
+            Some(("Profile A", Some("Pack A"), Some("cccccccccccccccccccccccccccccccc"))),
+        ),
+        ("another profile", |t| t.replacen("crs:Name=\"Profile A\"", "crs:Name=\"Profile B\"", 1), Some(("Profile B", Some("Pack A"), None))),
     ];
     for (edit, their_edit, now) in their_edits {
         let src = temp_dir("lastsave");
@@ -3939,9 +3946,20 @@ fn a_read_keeps_the_settings_reference_unless_the_file_names_another_profile() {
         s.execute("photo.readMetadataFromFile", &json!({"ids": [photo.0]})).unwrap();
         let read = s.develop_of(photo).unwrap();
         assert_eq!(read.profile.amount, 60.0, "{edit}: the settings' amount");
-        match now {
-            None => assert_eq!(read, ours, "{edit}: the other app saved last"),
-            Some(name) => assert_eq!(read.profile.unresolved().map(|r| r.name.as_str()), Some(name), "{edit}"),
+        let Some((name, group, uuid)) = now else {
+            assert_eq!(read, ours, "{edit}: the other app saved last");
+            let _ = std::fs::remove_dir_all(&src);
+            let _ = std::fs::remove_dir_all(&lib);
+            continue;
+        };
+        let reference = read.profile.unresolved().cloned();
+        let named = reference.as_ref().map(|r| (r.name.as_str(), r.group.as_deref(), r.uuid.as_deref()));
+        assert_eq!(named, Some((name, group, uuid)), "{edit}");
+        // the same settings through later saves and reads, whatever the file says then
+        for round in 0..2 {
+            s.save_sidecar(photo).unwrap();
+            s.execute("photo.readMetadataFromFile", &json!({"ids": [photo.0]})).unwrap();
+            assert_eq!(s.develop_of(photo).unwrap(), read, "{edit}, {round}: read again");
         }
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&lib);

@@ -701,13 +701,20 @@ fn resolved_develop<'a>(sc: &'a SidecarData, luts: &[crate::cmd::lut_profiles::L
             // reference the settings keep is the one LightCraft wrote them with: a file's that names the same profile
             // ([`crate::profile_refs::same_profile`]) never replaces it, whether the save kept the file's own (with
             // less in it, or another amount, [`look_reference_replaced`]) or the other app saved last without
-            // changing the profile; only another profile's does. The amount is the settings', as for any profile this
-            // library doesn't have.
+            // changing the profile; only another profile's does. A UUID only the file's has is the same profile's
+            // UUID: the settings' reference takes it (and the id it gives), so a UUID either side knows is kept, as one
+            // only the settings have is. The amount is the settings', as for any profile this library doesn't have.
             crate::profile_refs::Resolved::NotImported => {
-                if s.profile.unresolved().is_some_and(|r| crate::profile_refs::same_profile(&crate::profile_refs::look_of(r), look)) {
-                    return std::borrow::Cow::Borrowed(&sc.develop);
-                }
-                let reference = crate::profile_refs::reference_of(look);
+                let file = crate::profile_refs::reference_of(look);
+                let reference = match s.profile.unresolved() {
+                    Some(r) if crate::profile_refs::same_profile(&crate::profile_refs::look_of(r), look) => {
+                        if r.uuid.is_some() || file.uuid.is_none() {
+                            return std::borrow::Cow::Borrowed(&sc.develop);
+                        }
+                        lightcraft_develop::ProfileReference { uuid: file.uuid, ..r.clone() }
+                    }
+                    _ => file,
+                };
                 let mut s = s.clone();
                 s.profile.set_unresolved(reference);
                 return std::borrow::Cow::Owned(Some(DevelopPatch::Full(s)));

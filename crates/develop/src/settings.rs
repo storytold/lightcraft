@@ -722,15 +722,12 @@ impl ProfileReference {
         spaced.trim().to_string()
     }
 
-    /// The prefix of the id settings name an unresolved reference by: an imported profile's prefix with a character no
-    /// import puts in an id, so it is never a profile of the library.
-    pub const ID_PREFIX: &'static str = "lut:~";
-
     /// The id settings name this reference by while it finds no profile: its UUID, else its name, lower case, after
-    /// [`Self::ID_PREFIX`]. The same reference always gives the same id.
+    /// `lut:~` (an imported profile's prefix with a character no import puts in an id, so it is never a profile of the
+    /// library). The same reference always gives the same id.
     pub fn id(&self) -> String {
         let uuid = self.uuid.as_deref().map(str::trim).filter(|u| !u.is_empty());
-        format!("{}{}", Self::ID_PREFIX, uuid.map_or_else(|| self.name.trim().to_lowercase(), str::to_ascii_lowercase))
+        format!("lut:~{}", uuid.map_or_else(|| self.name.trim().to_lowercase(), str::to_ascii_lowercase))
     }
 }
 

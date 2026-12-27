@@ -233,7 +233,7 @@ fn fixture_ops(version: u32) -> Vec<Op> {
     if version >= crate::journal::DELETION_DATE_FORMAT_VERSION {
         ops.push(Op::SetDeleted { id: PhotoId(8), deleted: true, deleted_at: Some("2026-10-11T10:00:00".into()) });
     }
-    if version >= 37 {
+    if version >= crate::journal::PROFILE_REFERENCE_FORMAT_VERSION {
         ops.extend(profile_reference_ops());
     }
     ops
