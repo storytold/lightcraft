@@ -164,6 +164,9 @@ impl LightcraftApp {
         self.renderer.measure_scopes = panels::scopes::drawn(self);
         self.renderer.measure_lab = self.ui.histogram && self.ui.histogram_mode == crate::state::HistogramMode::Lab;
         self.renderer.scope_region = self.ui.scope_region;
+        // Alt may have changed since the last frame: the renders collected now are judged against what it wants now
+        let alt = ctx.input(|i| i.modifiers.alt);
+        self.renderer.want_preview_states(panels::detail::active_previews_saturated_grading(self, alt));
         self.renderer.poll(ctx, &mut self.session);
         self.expire_full_sources(ctx);
         merge::poll(self, ctx);
