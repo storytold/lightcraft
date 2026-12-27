@@ -10,6 +10,7 @@ use std::ops::Deref;
 
 use craft::behavior::{Granularity, Metrics, NavMove, PressPhase, Sense};
 use craft::ui::contract::ShowContainer as _;
+use craft::ui::contract::overlay::Opener;
 use craft::ui::contract::{Common, Component, Cx, Focus as _, NoValue, Outcome, PaintUi, Pointer as _, Props as _, Role, Show as _, Trigger};
 use craft::ui::menu::Menu;
 use craft::ui::runtime::access::Access;
@@ -321,7 +322,34 @@ pub(super) fn context_menu_with_badge(ui: &mut Ui, response: &Response, badge: O
     }
     let menu = Menu::context(label.to_owned(), response).id_salt(("lc-context-menu", response.id));
     let menu = if let Some(badge) = badge { menu.opened_by(badge, Trigger::Context) } else { menu };
-    menu.show(ui, |ui, _| body(ui));
+    // A closing menu gives the keyboard focus to its opener, also when a right-click opened it and the opener did not
+    // have the focus. The photo or thumbnail then kept the arrows from Previous / Next Photo, with nothing on screen to
+    // say so. After such a right-click the opener does not keep the focus, as a click on a [`target`] leaves none; a
+    // menu opened from the keyboard still gives it back.
+    let ctx = ui.ctx().clone();
+    let openers = || [Some(response), badge].into_iter().flatten();
+    let clicked = openers().any(|opener| Opener::context_release_at(opener).is_some())
+        && !openers().any(|opener| ctx.memory(|memory| memory.has_focus(opener.id)));
+    let mut drawn = false;
+    let closed = menu
+        .show(ui, |ui, _| {
+            drawn = true;
+            body(ui);
+        })
+        .closed;
+    // the frame that menu was last drawn in: the focus can come back a pass after it
+    let key = response.id.with("lc-right-click-menu");
+    let frame = ctx.cumulative_frame_nr();
+    if !clicked && ctx.data(|data| data.get_temp::<u64>(key)).is_none_or(|last| last.saturating_add(2) < frame) {
+        return;
+    }
+    if clicked || drawn {
+        ctx.data_mut(|data| data.insert_temp(key, frame));
+    }
+    ctx.memory_mut(|memory| openers().for_each(|opener| memory.surrender_focus(opener.id)));
+    if closed.is_some() {
+        ctx.request_repaint();
+    }
 }
 
 /// LightCraft's own vector icon as the glyph of a framework button (a leading or trailing icon, 16 points).

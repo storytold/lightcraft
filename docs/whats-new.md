@@ -298,6 +298,10 @@
   `IMG.jpg` now, unless the file has more than one name on disk (hard links) or its drive gives no full 128-bit file
   id: then LightCraft can't tell and still numbers the name (issue #6854).
 
+### Left and Right go on working after a photo's right-click menu
+- After a photo's right-click menu had been used or closed, Left and Right no longer moved between the photos until you
+  clicked in the photo: the menu left the keyboard focus on the photo it was opened on. Now they go on as before, in
+  the Detail view, the filmstrip and the grid. A menu opened from the keyboard still gives the focus back to its photo.
 ### Build Previews goes on after a camera profile is saved
 - A camera profile saved while previews were being built, for example by a calibration running at the same time, made
   every raw photo still to come fail, each after it had been read and rendered in full. These photos are now set
