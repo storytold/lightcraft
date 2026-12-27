@@ -711,6 +711,9 @@ pub struct Session {
     /// The filter `library.toggleFilters` put aside (Library > Enable Filters off); not persisted.
     pub(crate) shelved_filter: Option<Filter>,
     pub sort: Sort,
+    /// Recently Deleted's own sort, so that looking there leaves the library's order as it was (its
+    /// date grouping is not used). See [`Session::chosen_sort`].
+    pub deleted_sort: Sort,
     pub selection: Selection,
     /// The grid order for the current source/filter/sort (cached by catalog revision, and kept through an edit
     /// that changed nothing the view reads: see [`Session::visible`]).
@@ -1012,6 +1015,13 @@ pub struct Session {
     /// Builds that were replaced before a frontend announced them, including builds still draining
     /// ([`Session::take_unreported_builds`]).
     unreported_builds: Vec<std::sync::Arc<cmd::previews::PreviewBuild>>,
+    /// The builds of the open library that run on a worker, for the photos they set aside.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) follow_ups: Vec<cmd::previews::FollowUp>,
+    /// The builds whose follow-up waits in line, each with the id of its waiting task, so that taking that task out of
+    /// the line also says that nothing follows ([`Session::cancel_follow_up`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) queued_follow_ups: Vec<(u64, std::sync::Arc<cmd::previews::PreviewBuild>)>,
     /// Develop defaults applied on import (persisted in prefs.json).
     pub import_defaults: import::ImportDefaults,
     /// Disk budget of the library's thumbnail cache in MB (0 = default; persisted in prefs.json).
@@ -1096,6 +1106,7 @@ impl Session {
             filter: Filter::default(),
             shelved_filter: None,
             sort: Sort::default(),
+            deleted_sort: view::recently_deleted_sort(),
             selection: Selection::default(),
             visible: Vec::new().into(),
             visible_key: None,
@@ -1225,6 +1236,10 @@ impl Session {
             prep: Default::default(),
             loupe_edge: 0,
             unreported_builds: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            follow_ups: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            queued_follow_ups: Vec::new(),
             slideshow_export: None,
             import_defaults: import::ImportDefaults::default(),
             cache_mb: 0,
@@ -1343,24 +1358,49 @@ impl Session {
 
     /// Start the tasks waiting in line whose lane is free ([`crate::activity`]), each by running the command it was
     /// asked with. One that can't start is logged and the next in line goes on. Every frontend gets this after each
-    /// command; the app also calls it every frame, for a lane that frees while nothing is asked.
+    /// command; the app also calls it every frame, and the MCP server while [`Session::has_waiting`], for a lane that
+    /// frees while nothing is asked.
     pub fn start_waiting(&mut self) {
         if self.depth > 0 || self.starting_waiting {
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
+        cmd::previews::line_up_follow_ups(self);
+        #[cfg(not(target_arch = "wasm32"))]
         self.apply_smart_whites();
         self.starting_waiting = true;
         // (bounded: each turn takes one task out of a line that is at most this long)
         for _ in 0..activity::MAX_WAITING {
-            let Some(w) = self.activity.take_ready() else { break };
+            #[cfg(not(target_arch = "wasm32"))]
+            let next = self.activity.take_ready_if(|r| !cmd::previews::held_back(self, r));
+            #[cfg(target_arch = "wasm32")]
+            let next = self.activity.take_ready();
+            let Some(w) = next else { break };
+            // (it starts now: it is no longer a waiting follow-up that can be cancelled)
+            #[cfg(not(target_arch = "wasm32"))]
+            let follow_up = self.queued_follow_ups.iter().position(|(id, _)| *id == w.id).map(|at| self.queued_follow_ups.remove(at).1);
             let r = self.dispatch(&w.request.command, &w.request.params, false);
             self.activity.started();
             if let Err(e) = r {
                 log::warn!("{}: a task that waited could not start: {e}", w.request.command);
+                // (a follow-up that can't start is not coming: the build it follows stops saying that it does)
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(build) = follow_up {
+                    build.nothing_follows.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         }
         self.starting_waiting = false;
+    }
+
+    /// Whether [`Session::start_waiting`] has something to start once a running task ends: a task in line, or the
+    /// follow-up of a preview build.
+    pub fn has_waiting(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.follow_ups.is_empty() {
+            return true;
+        }
+        !self.activity.waiting().is_empty()
     }
 
     /// Run `f` as command `id` with what [`Session::execute`] does around every command: the
@@ -3333,14 +3373,35 @@ impl Session {
         }
     }
 
-    /// The sort the library is shown in: [`Session::sort`], except that a Custom Order left over from an
+    /// The sort chosen for the source shown, which `library.sort` changes: [`Session::deleted_sort`]
+    /// in Recently Deleted, else [`Session::sort`].
+    pub fn chosen_sort(&self) -> lightcraft_catalog::Sort {
+        match self.source {
+            LibrarySource::RecentlyDeleted => lightcraft_catalog::Sort { group: self.sort.group, ..self.deleted_sort },
+            _ => self.sort,
+        }
+    }
+
+    /// Change [`Session::chosen_sort`]. The date grouping is one choice for every source.
+    pub(crate) fn choose_sort(&mut self, sort: lightcraft_catalog::Sort) {
+        match self.source {
+            LibrarySource::RecentlyDeleted => {
+                self.deleted_sort = sort;
+                self.sort.group = sort.group;
+            }
+            _ => self.sort = sort,
+        }
+    }
+
+    /// The sort the library is shown in: [`Session::chosen_sort`], except that a Custom Order left over from an
     /// album is capture date in a view it doesn't sort (the grid, its date headers and the Sort menus all
     /// go by this, so they agree).
     pub fn view_sort(&self) -> lightcraft_catalog::Sort {
-        if self.sort.key == lightcraft_catalog::SortKey::Custom && self.custom_order_album().is_none() {
-            lightcraft_catalog::Sort { key: lightcraft_catalog::SortKey::CaptureDate, ..self.sort }
+        let sort = self.chosen_sort();
+        if sort.key == lightcraft_catalog::SortKey::Custom && self.custom_order_album().is_none() {
+            lightcraft_catalog::Sort { key: lightcraft_catalog::SortKey::CaptureDate, ..sort }
         } else {
-            self.sort
+            sort
         }
     }
 
@@ -3424,7 +3485,7 @@ impl Session {
         let clock_changed = self.visible_clock_minute.as_deref().is_some_and(|cached| current_minute != Some(cached));
         if clock_changed || !self.keep_visible(availability) {
             let key = ViewKey::of(self, true, availability);
-            let shown = format!("{:?}|{:?}|{:?}|{:?}|{:?}", self.source, self.filter, self.sort, self.browse, self.library_folder);
+            let shown = format!("{:?}|{:?}|{:?}|{:?}|{:?}", self.source, self.filter, self.chosen_sort(), self.browse, self.library_folder);
             // What a held view is told apart by: what is shown and how, and for a smart album its rules (rules that were
             // changed ask something else). Not the checks of Missing Photos below: they fill the view in, they are
             // no other view.
@@ -3842,7 +3903,7 @@ impl ViewKey {
         ViewKey {
             revision: s.catalog.revision,
             source: s.source,
-            view: filtered.then(|| (s.filter.clone(), s.sort)),
+            view: filtered.then(|| (s.filter.clone(), s.chosen_sort())),
             browse: s.browse.clone(),
             library_folder: s.library_folder.clone(),
             availability,
@@ -3852,7 +3913,7 @@ impl ViewKey {
     /// Whether this is the key of the view `s` shows now, at whatever revision.
     fn is(&self, s: &Session, filtered: bool, availability: Option<u64>) -> bool {
         let view = match &self.view {
-            Some((f, sort)) => filtered && *f == s.filter && *sort == s.sort,
+            Some((f, sort)) => filtered && *f == s.filter && *sort == s.chosen_sort(),
             None => !filtered,
         };
         self.source == s.source && view && self.browse == s.browse && self.library_folder == s.library_folder && self.availability == availability

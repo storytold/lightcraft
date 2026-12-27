@@ -157,7 +157,8 @@ impl Sort {
             | SortKey::Flag
             | SortKey::FileSize
             | SortKey::Random
-            | SortKey::Custom => false,
+            | SortKey::Custom
+            | SortKey::DeleteDate => false,
         }
     }
 }

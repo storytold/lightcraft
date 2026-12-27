@@ -451,7 +451,7 @@ mod tests {
         assert!(refused(chosen(0.01), &|id| Op::SetEmbeddedLens { id, lens: chosen(0.05) }), "another profile chosen");
         assert!(refused(None, &|id| Op::SetEmbeddedLens { id, lens: lens(LensSource::Database, 0.05) }), "the database's profile looked up");
         assert!(!refused(None, &|id| Op::SetEmbeddedLens { id, lens: lens(LensSource::File, 0.05) }), "the file's own correction noted");
-        assert!(refused(None, &|id| Op::SetDeleted { id, deleted: true }), "deleted");
+        assert!(refused(None, &|id| Op::SetDeleted { id, deleted: true, deleted_at: None }), "deleted");
     }
 
     /// While the photo is being adjusted the spots are not added, and the message is for the user, not for a caller.
