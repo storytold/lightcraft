@@ -22,9 +22,17 @@ fn demo_with_selection() -> Headless {
 
 /// The registered widget (`field:…`, `check:…`, `button:…`) that has the keyboard focus.
 fn focused(h: &Headless) -> Option<String> {
-    let id = h.view.ctx.memory(|m| m.focused())?;
-    let rect = h.view.ctx.read_response(id)?.rect;
-    h.app.widgets.iter().find(|(_, r)| *r == rect).map(|(w, _)| w.clone())
+    let id = h.view.ctx.memory(|memory| memory.focused())?;
+    let response = h.view.ctx.read_response(id)?;
+    if let Some(record) = craft::ui::runtime::focus::focused_rec(&h.view.ctx) {
+        if record.stop.part.is_some() || id != record.stop.root || !response.enabled() || !response.has_focus() {
+            return None;
+        }
+        let owners = h.app.widget_hits.iter().filter(|(_, hit)| hit.id == record.stop.id).map(|(name, _)| name).collect::<Vec<_>>();
+        assert!(owners.len() <= 1, "one registered alias for the actual focused SDK owner: {owners:?}");
+        return owners.first().map(|name| (*name).clone());
+    }
+    h.app.widgets.iter().find(|(_, rect)| *rect == response.rect).map(|(name, _)| name.clone())
 }
 
 fn key(h: &mut Headless, params: serde_json::Value) {
@@ -51,7 +59,7 @@ fn tab_order(dialog: Dialog) -> Vec<String> {
 
 #[test]
 fn new_album_opens_on_its_name_and_tab_reaches_the_check_box_cancel_and_ok() {
-    let order = tab_order(Dialog::NewAlbum { name: "Trip".into(), folder: false, parent: None, include_selected: true });
+    let order = tab_order(Dialog::NewAlbum { name: "Trip".into(), folder: false, parent: None, include_selected: true, ids: None });
     assert_eq!(order[..4], ["field:albumName", "check:albumIncludeSelected", "button:dialogCancel", "button:dialogOk"], "{order:?}");
 }
 
@@ -80,7 +88,7 @@ fn save_metadata_preset_opens_on_its_name_and_tab_reaches_cancel_and_ok() {
 #[test]
 fn shift_tab_goes_back_from_ok_to_the_name() {
     let mut h = demo_with_selection();
-    h.app.ui.dialog = Some(Dialog::NewAlbum { name: "Trip".into(), folder: false, parent: None, include_selected: true });
+    h.app.ui.dialog = Some(Dialog::NewAlbum { name: "Trip".into(), folder: false, parent: None, include_selected: true, ids: None });
     for _ in 0..4 {
         h.step();
     }
@@ -97,7 +105,7 @@ fn shift_tab_goes_back_from_ok_to_the_name() {
 #[test]
 fn the_name_still_takes_typing_and_enter_after_opening() {
     let mut h = demo_with_selection();
-    h.app.ui.dialog = Some(Dialog::NewAlbum { name: String::new(), folder: false, parent: None, include_selected: false });
+    h.app.ui.dialog = Some(Dialog::NewAlbum { name: String::new(), folder: false, parent: None, include_selected: false, ids: None });
     for _ in 0..4 {
         h.step();
     }
@@ -113,7 +121,7 @@ fn the_name_still_takes_typing_and_enter_after_opening() {
 #[test]
 fn escape_still_cancels_after_tabbing_away_from_the_name() {
     let mut h = demo_with_selection();
-    h.app.ui.dialog = Some(Dialog::NewAlbum { name: "Trip".into(), folder: false, parent: None, include_selected: true });
+    h.app.ui.dialog = Some(Dialog::NewAlbum { name: "Trip".into(), folder: false, parent: None, include_selected: true, ids: None });
     for _ in 0..4 {
         h.step();
     }
@@ -125,7 +133,7 @@ fn escape_still_cancels_after_tabbing_away_from_the_name() {
 #[test]
 fn a_click_on_a_check_box_leaves_return_confirming_the_name() {
     let mut h = demo_with_selection();
-    h.app.ui.dialog = Some(Dialog::NewAlbum { name: "Trip".into(), folder: false, parent: None, include_selected: true });
+    h.app.ui.dialog = Some(Dialog::NewAlbum { name: "Trip".into(), folder: false, parent: None, include_selected: true, ids: None });
     for _ in 0..4 {
         h.step();
     }
@@ -142,7 +150,7 @@ fn a_click_on_a_check_box_leaves_return_confirming_the_name() {
 #[test]
 fn a_refused_return_leaves_the_name_focused_for_the_correction() {
     let mut h = demo_with_selection();
-    h.app.ui.dialog = Some(Dialog::NewAlbum { name: String::new(), folder: false, parent: None, include_selected: false });
+    h.app.ui.dialog = Some(Dialog::NewAlbum { name: String::new(), folder: false, parent: None, include_selected: false, ids: None });
     for _ in 0..4 {
         h.step();
     }

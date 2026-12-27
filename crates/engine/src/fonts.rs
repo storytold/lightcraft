@@ -5,6 +5,8 @@
 //! empty and LightCraft uses only its own bundled fonts (Inter). Both the egui UI and the export
 //! watermark renderer read it from here.
 
+pub use craft_fonts_build::ServedFace;
+
 /// A font from the optional craft-fonts build input (empty unless built with `CRAFT_FONTS_DIR`).
 pub struct CraftFont {
     pub family: &'static str,
@@ -15,6 +17,15 @@ pub struct CraftFont {
 }
 
 include!(concat!(env!("OUT_DIR"), "/craft_fonts.rs"));
+
+/// The craft-fonts faces the web build fetches from `fonts/ui/` beside the wasm when UI text
+/// needs their script (empty unless built for `wasm32` with `CRAFT_FONTS_DIR`).
+#[cfg(target_arch = "wasm32")]
+pub static SERVED_FONTS: &[ServedFace] = include!(concat!(env!("OUT_DIR"), "/craft_fonts_served.rs"));
+
+/// Native builds embed every craft-fonts face directly instead of serving them over HTTP.
+#[cfg(not(target_arch = "wasm32"))]
+pub static SERVED_FONTS: &[ServedFace] = &[];
 
 impl CraftFont {
     /// Whether the font is meant for `script` (ISO 15924, e.g. `"Jpan"`).
@@ -105,7 +116,8 @@ mod tests {
         assert!(japanese(CRAFT_FONTS).next().is_some(), "craft-fonts carries Japanese faces");
         // Every script face that ships is a UI fallback, and has the glyphs of its script (#736).
         use ab_glyph::Font;
-        for (script, text) in [("Thai", "ภาพถ่ายสวัสดี๑๒๓"), ("Arab", "صورة"), ("Geor", "ფოტო")] {
+        for (script, text) in [("Thai", "ภาพถ่ายสวัสดี๑๒๓"), ("Arab", "صورة"), ("Geor", "ფოტო"), ("Hebr", "תמונות טנזניה ךםןףץ־׳״ָׁ₪")]
+        {
             let Some(face) = ui_fallback(CRAFT_FONTS, "Latn", "Regular").into_iter().find(|f| f.covers(script)) else { continue };
             let font = ab_glyph::FontRef::try_from_slice(face.bytes).expect("parses");
             assert!(text.chars().all(|c| font.glyph_id(c).0 != 0), "{} draws {script}", face.family);

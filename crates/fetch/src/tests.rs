@@ -30,6 +30,12 @@ fn pinned() -> FileSpec<'static> {
 struct Server {
     base: String,
     hits: Arc<AtomicUsize>,
+    /// `/stall` requests the server read (a retried `/good` or a connection that sent nothing is no stall).
+    stalls: Arc<AtomicUsize>,
+    /// `/stall` connections the server had to end itself, after `STALL_HOLD` without the client letting go.
+    held_stalls: Arc<AtomicUsize>,
+    /// `/stall` connections that ended, by either side.
+    ended_stalls: Arc<AtomicUsize>,
 }
 
 /// Serve on 127.0.0.1; the first path segment picks the behaviour.
@@ -37,17 +43,20 @@ fn server() -> Server {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());
     let hits = Arc::new(AtomicUsize::new(0));
-    let h = hits.clone();
+    let stalls = Arc::new(AtomicUsize::new(0));
+    let held_stalls = Arc::new(AtomicUsize::new(0));
+    let ended_stalls = Arc::new(AtomicUsize::new(0));
+    let (h, st, d, e) = (hits.clone(), stalls.clone(), held_stalls.clone(), ended_stalls.clone());
     std::thread::spawn(move || {
         for s in l.incoming().flatten() {
-            let h = h.clone();
-            std::thread::spawn(move || handle(s, &h));
+            let (h, st, d, e) = (h.clone(), st.clone(), d.clone(), e.clone());
+            std::thread::spawn(move || handle(s, &h, &st, &d, &e));
         }
     });
-    Server { base, hits }
+    Server { base, hits, stalls, held_stalls, ended_stalls }
 }
 
-fn handle(mut s: TcpStream, hits: &AtomicUsize) {
+fn handle(mut s: TcpStream, hits: &AtomicUsize, stalls: &AtomicUsize, held_stalls: &AtomicUsize, ended_stalls: &AtomicUsize) {
     let n = hits.fetch_add(1, Ordering::SeqCst);
     let mut r = BufReader::new(s.try_clone().unwrap());
     let mut first = String::new();
@@ -99,10 +108,20 @@ fn handle(mut s: TcpStream, hits: &AtomicUsize) {
             let _ = s.write_all(b"0\r\nX-Trailer: 1\r\n\r\n");
         }
         "stall" => {
-            // half the file, then nothing
+            stalls.fetch_add(1, Ordering::SeqCst);
+            // half the file, then nothing until the client hangs up, or for STALL_HOLD: shorter than any
+            // timeout of `Options::default()`, so a client that ignores `quick()`'s is let go by the server
             let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes());
             let _ = s.write_all(&body[..body.len() / 2]);
-            std::thread::sleep(Duration::from_secs(5));
+            let _ = s.set_read_timeout(Some(STALL_HOLD));
+            match std::io::Read::read(&mut s, &mut [0u8; 1]) {
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                    held_stalls.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+            drop(s);
+            ended_stalls.fetch_add(1, Ordering::SeqCst);
         }
         "slow" => {
             let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes());
@@ -139,6 +158,10 @@ fn tmp(name: &str) -> PathBuf {
     d
 }
 
+/// How long `/stall` holds a connection the client doesn't let go of: 8 times `quick()`'s stall
+/// timeout, and shorter than any timeout of `Options::default()`.
+const STALL_HOLD: Duration = Duration::from_secs(5);
+
 fn quick() -> Options {
     Options { connect_timeout: Duration::from_secs(2), stall_timeout: Duration::from_millis(600), attempts: 2, token_env: None }
 }
@@ -147,6 +170,32 @@ fn run(files: &[FileSpec<'_>], mirrors: &[String], dir: &Path, cancel: &AtomicBo
     let mut seen = Vec::new();
     let r = download(files, mirrors, dir, &quick(), cancel, &mut |p| seen.push(p.clone()));
     (r, seen)
+}
+
+#[test]
+fn early_hints_are_followed_by_the_final_response() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/early", listener.local_addr().unwrap());
+    let body = payload();
+    let served = body.clone();
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        while request.read_line(&mut line).unwrap_or(0) > 0 && !line.trim().is_empty() {
+            line.clear();
+        }
+        stream.write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n").unwrap();
+        stream.flush().unwrap();
+        stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", served.len()).as_bytes()).unwrap();
+        stream.write_all(&served).unwrap();
+    });
+    let dir = tmp("early-hints");
+    let (result, _) = run(&[pinned()], &[url], &dir, &AtomicBool::new(false));
+    worker.join().unwrap();
+    result.unwrap();
+    assert_eq!(std::fs::read(dir.join("model.bin")).unwrap(), body);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -235,6 +284,25 @@ fn a_link_at_the_partial_name_is_never_written_through() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #6006: appending refuses a link even when it appears after the check, since the open itself doesn't follow one.
+#[cfg(unix)]
+#[test]
+fn the_append_open_refuses_a_link() {
+    let dir = tmp("append-link");
+    std::fs::create_dir_all(&dir).unwrap();
+    let victim = dir.join("victim.txt");
+    std::fs::write(&victim, b"keep").unwrap();
+    let part = part_path(&dir, "model.bin");
+    std::os::unix::fs::symlink(&victim, &part).unwrap();
+    assert!(open_append(&part).is_err(), "a link was followed");
+    std::fs::remove_file(&part).unwrap();
+    std::fs::write(&part, b"abc").unwrap();
+    std::io::Write::write_all(&mut open_append(&part).unwrap(), b"def").unwrap();
+    assert_eq!(std::fs::read(&part).unwrap(), b"abcdef", "a plain file is appended to");
+    assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_416_or_a_bad_complete_part_starts_over() {
     let srv = server();
@@ -279,6 +347,45 @@ fn chunked_bodies_and_unpinned_files() {
     let _ = std::fs::remove_dir_all(&dir2);
 }
 
+/// An unpinned file is never fetched over plain HTTP from outside loopback, and a redirect
+/// to one is refused before connecting; pinned files and loopback test servers keep working.
+#[test]
+fn unpinned_files_refuse_plain_http_outside_loopback() {
+    let unpinned = || FileSpec { name: "vocab.json", size: None, sha256: None, max: 1 << 20 };
+    let url = |s: &str| crate::http::Url::parse(s).unwrap();
+    assert!(allows_plain_http(&unpinned(), &url("https://mirror.example/vocab.json")));
+    assert!(allows_plain_http(&unpinned(), &url("http://127.0.0.1:8080/vocab.json")));
+    assert!(allows_plain_http(&unpinned(), &url("http://[::1]:8080/vocab.json")));
+    assert!(!allows_plain_http(&unpinned(), &url("http://mirror.example/vocab.json")));
+    assert!(allows_plain_http(&pinned(), &url("http://mirror.example/model.bin")));
+    let dir = tmp("unpinned-http");
+    let (r, _) = run(&[unpinned()], &["http://192.0.2.1/vocab.json".to_string()], &dir, &AtomicBool::new(false));
+    let e = r.unwrap_err().to_string();
+    assert!(e.contains("plain http") && e.contains("SHA-256"), "{e}");
+    assert!(!dir.join("vocab.json").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // a redirect from a loopback test server to another host over plain HTTP is refused too
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let worker = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let mut line = String::new();
+        while r.read_line(&mut line).unwrap_or(0) > 0 && !line.trim().is_empty() {
+            line.clear();
+        }
+        let _ = s.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://192.0.2.1/vocab.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    });
+    let dir2 = tmp("unpinned-redirect");
+    let (r, _) = run(&[unpinned()], &[format!("http://127.0.0.1:{port}/redirect")], &dir2, &AtomicBool::new(false));
+    worker.join().unwrap();
+    let e = r.unwrap_err().to_string();
+    assert!(e.contains("plain http") && e.contains("SHA-256"), "{e}");
+    assert!(!dir2.join("vocab.json").exists());
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
 #[test]
 fn a_server_sending_too_much_is_cut_off() {
     let srv = server();
@@ -289,15 +396,84 @@ fn a_server_sending_too_much_is_cut_off() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Serve response headers and the first body bytes, then wait for the test before finishing. A client
+/// that only checks its cap at EOF cannot pass: the connection remains open until after the call.
+fn serve_until_released(first: Vec<u8>, rest: Vec<u8>) -> (String, std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (release, wait) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        if let Some(Ok(mut stream)) = listener.incoming().next() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+            }
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(&first);
+            let _ = stream.flush();
+            if wait.recv().is_ok() {
+                let _ = stream.write_all(&rest);
+                let _ = stream.flush();
+            }
+        }
+    });
+    (base, release, handle)
+}
+
+/// A close-delimited answer announces no length either: bytes already past the cap are refused
+/// without waiting for the server to close the connection.
+#[test]
+fn a_close_delimited_body_over_the_limit_is_cut_off_before_eof() {
+    let (base, release, server) = serve_until_released(vec![b'x'; 1500], vec![b'x'; 1500]);
+    let dir = tmp("close-delimited-limit");
+    let f = FileSpec { name: "vocab.json", size: None, sha256: None, max: 1000 };
+    let (r, _) = run(&[f], &[base], &dir, &AtomicBool::new(false));
+    let e = r.unwrap_err().to_string();
+    assert!(e.contains("more than"), "{e}");
+    assert!(!dir.join("vocab.json").exists() && !part_path(&dir, "vocab.json").exists());
+    release.send(()).unwrap();
+    server.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A chunked answer announces no length: the size cap is enforced as its chunks arrive, for both
+/// an unpinned file's `max` and a pinned file's exact size, and no partial file is left behind.
+#[test]
+fn a_chunked_body_over_the_limit_is_cut_off() {
+    let srv = server();
+    let specs = [
+        FileSpec { name: "vocab.json", size: None, sha256: None, max: 1000 },
+        FileSpec { name: "model.bin", size: Some(1000), sha256: None, max: 1000 },
+    ];
+    for (i, f) in specs.iter().enumerate() {
+        let dir = tmp(&format!("chunked-limit-{i}"));
+        let e = run(std::slice::from_ref(f), &[format!("{}/chunked", srv.base)], &dir, &AtomicBool::new(false)).0.unwrap_err().to_string();
+        assert!(e.contains("more than"), "{e}");
+        assert!(!dir.join(f.name).exists() && !part_path(&dir, f.name).exists(), "{} left behind", f.name);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[test]
 fn a_stalled_server_times_out_and_the_next_mirror_finishes() {
     let srv = server();
     let dir = tmp("stall");
-    let t = Instant::now();
+    // a connection that is no `/stall` request (as a retried `/good` would be) is not counted as a stalled one
+    drop(TcpStream::connect(srv.base.trim_start_matches("http://")).unwrap());
     let (r, _) = run(&[pinned()], &[format!("{}/stall", srv.base), format!("{}/good", srv.base)], &dir, &AtomicBool::new(false));
     r.unwrap();
-    assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
     assert_eq!(std::fs::read(dir.join("model.bin")).unwrap(), payload());
+    // the client let go of every stalled connection itself: the server never had to end one. `stalls` is
+    // read afresh on every pass, since a late handler may count its request after the download returned.
+    let t = Instant::now();
+    while srv.ended_stalls.load(Ordering::SeqCst) < srv.stalls.load(Ordering::SeqCst) && t.elapsed() < STALL_HOLD * 2 {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (stalled, held) = (srv.stalls.load(Ordering::SeqCst), srv.held_stalls.load(Ordering::SeqCst));
+    assert!(stalled > 0 && held == 0, "{stalled} stalled, {held} ended by the server");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -305,21 +481,21 @@ fn a_stalled_server_times_out_and_the_next_mirror_finishes() {
 fn cancel_stops_quickly_and_keeps_the_part_for_later() {
     let srv = server();
     let dir = tmp("cancel");
-    let cancel = Arc::new(AtomicBool::new(false));
-    let c = cancel.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(400));
-        c.store(true, Ordering::SeqCst);
+    // timeouts only a hang reaches: this is about Cancel, not a server that seems to stall
+    let patient = Options { connect_timeout: Duration::from_secs(60), stall_timeout: Duration::from_secs(60), ..quick() };
+    // Cancel once the first bytes are in, while the server is still sending
+    let cancel = AtomicBool::new(false);
+    let r = download(&[pinned()], &[format!("{}/slow", srv.base)], &dir, &patient, &cancel, &mut |p| {
+        if p.done > 0 {
+            cancel.store(true, Ordering::SeqCst);
+        }
     });
-    let t = Instant::now();
-    let (r, _) = run(&[pinned()], &[format!("{}/slow", srv.base)], &dir, &cancel);
     assert_eq!(r, Err(DownloadError::Cancelled));
-    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
     assert!(!dir.join("model.bin").exists());
     let kept = std::fs::metadata(part_path(&dir, "model.bin")).map(|m| m.len()).unwrap_or(0);
     assert!(kept > 0 && kept < 300_000, "{kept}");
     // and the next run resumes it
-    run(&[pinned()], &[format!("{}/good", srv.base)], &dir, &AtomicBool::new(false)).0.unwrap();
+    download(&[pinned()], &[format!("{}/good", srv.base)], &dir, &patient, &AtomicBool::new(false), &mut |_| ()).unwrap();
     assert_eq!(std::fs::read(dir.join("model.bin")).unwrap(), payload());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -424,4 +600,169 @@ fn hostile_file_specs_are_rejected_before_touching_disk() {
         assert!(matches!(run(&specs, &[], &dir, &cancel).0, Err(DownloadError::Invalid(_))));
         assert!(!dir.exists());
     }
+}
+
+#[test]
+fn copies_from_a_local_folder_mirror_and_checks_the_hash() {
+    let src = tmp("local-src");
+    let dst = tmp("local-dst");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("model.bin"), payload()).unwrap();
+    // a bare absolute path and a file:// URL are both mirrors (passed as a default, which is not split on spaces
+    // or commas the way the environment's list is: the temp folder may hold either)
+    let m = mirrors(None, None, &[src.to_str().unwrap()]);
+    assert_eq!(m, vec![file_url(&src)]);
+    let (r, prog) = run(&[pinned()], &m, &dst, &AtomicBool::new(false));
+    r.unwrap();
+    assert_eq!(std::fs::read(dst.join("model.bin")).unwrap(), payload());
+    assert!(prog.last().is_some_and(|p| p.done == p.total));
+
+    // a damaged local copy is rejected and never moved into place
+    let bad = tmp("local-bad");
+    std::fs::create_dir_all(&bad).unwrap();
+    let mut damaged = payload();
+    damaged[7] ^= 1;
+    std::fs::write(bad.join("model.bin"), damaged).unwrap();
+    let dst2 = tmp("local-dst2");
+    let (r, _) = run(&[pinned()], &[file_url(&bad)], &dst2, &AtomicBool::new(false));
+    assert!(matches!(r, Err(DownloadError::AllMirrorsFailed { .. })), "{r:?}");
+    assert!(!dst2.join("model.bin").exists() && !dst2.join("model.bin.part").exists());
+
+    // a missing folder, a relative path and a directory in place of a file are errors, not panics
+    let (r, _) = run(&[pinned()], &["file:///nonexistent/model-mirror".to_string()], &dst2, &AtomicBool::new(false));
+    assert!(r.is_err());
+    assert!(mirrors(Some("file://relative/dir"), None, &[]).is_empty());
+    std::fs::create_dir_all(src.join("dir.bin")).unwrap();
+    let dir_spec = FileSpec { name: "dir.bin", size: None, sha256: None, max: 10 };
+    let (r, _) = run(&[dir_spec], &[file_url(&src)], &dst2, &AtomicBool::new(false));
+    assert!(r.is_err());
+    for d in [&src, &dst, &bad, &dst2] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// The `file://` URL of a local folder (its own `%` escaped, as [`mirrors`] does: the temp folder may hold one).
+fn file_url(p: &Path) -> String {
+    format!("file://{}", p.display().to_string().replace('%', "%25"))
+}
+
+/// A filesystem root is a usable mirror, and a file in it is found under one separator (CodeRabbit on #3010).
+#[test]
+fn a_root_folder_mirror_keeps_its_separator() {
+    assert_eq!(keep_root("file:"), "file:///");
+    assert_eq!(keep_root("file:///D:"), "file:///D:/");
+    assert_eq!(keep_root("file:///models"), "file:///models");
+    assert_eq!(file_url_in("file:///", "model.bin"), "file:///model.bin");
+    #[cfg(unix)]
+    {
+        assert_eq!(mirrors(None, None, &["/"]), ["file:///"]);
+        assert_eq!(local_path("file:///model.bin"), Some(PathBuf::from("/model.bin")));
+    }
+}
+
+/// A file name with a literal `%20` in it is copied from a local mirror under that very name, not as a space
+/// (CodeRabbit on #3010).
+#[test]
+fn a_local_mirror_keeps_a_file_names_percent_signs() {
+    let src = tmp("local-percent-src");
+    let dst = tmp("local-percent-dst");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("model%20.bin"), payload()).unwrap();
+    let p = payload();
+    let spec = FileSpec { name: "model%20.bin", size: Some(p.len() as u64), sha256: Some(leak(sha_hex(&p))), max: p.len() as u64 };
+    let (r, _) = run(&[spec], &[file_url(&src)], &dst, &AtomicBool::new(false));
+    r.unwrap();
+    assert_eq!(std::fs::read(dst.join("model%20.bin")).unwrap(), payload());
+    for d in [&src, &dst] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// A leftover `.part` that is a hard link to the local mirror's file is replaced, never truncated through: the
+/// mirror's file keeps its bytes (CodeRabbit on #3010).
+#[cfg(unix)]
+#[test]
+fn a_hard_linked_part_never_empties_the_local_source() {
+    let src = tmp("local-link-src");
+    let dst = tmp("local-link-dst");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&dst).unwrap();
+    std::fs::write(src.join("model.bin"), payload()).unwrap();
+    std::fs::hard_link(src.join("model.bin"), dst.join("model.bin.part")).unwrap();
+    let (r, _) = run(&[pinned()], &[file_url(&src)], &dst, &AtomicBool::new(false));
+    r.unwrap();
+    assert_eq!(std::fs::read(src.join("model.bin")).unwrap(), payload(), "the mirror's file is untouched");
+    assert_eq!(std::fs::read(dst.join("model.bin")).unwrap(), payload());
+    for d in [&src, &dst] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// A local source whose length on reading differs from the one its metadata gave (here a /proc file, whose size
+/// reads as 0: as a file rewritten after its size was checked) is not kept as a partial for the next mirror to
+/// resume (CodeRabbit on #3010).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_local_copy_that_comes_out_another_length_leaves_no_partial() {
+    let dst = tmp("local-changed-dst");
+    std::fs::create_dir_all(&dst).unwrap();
+    let part = dst.join("status.part");
+    let r = copy_local(Path::new("/proc/self/status"), &part, 1 << 20, None, &AtomicBool::new(false), &mut |_, _| {});
+    assert!(matches!(r, Err(Fail::NextMirror(_))), "the next mirror is tried");
+    assert!(!part.exists(), "the partial is removed");
+    let _ = std::fs::remove_dir_all(&dst);
+}
+
+#[test]
+fn file_urls_are_percent_decoded_but_bare_paths_keep_their_percent_signs() {
+    // (absolute on every platform: `/models/…` has no drive on Windows, where it is not an absolute path)
+    let percent = std::env::temp_dir().join("50%20off");
+    let bare = mirrors(None, None, &[percent.to_str().unwrap()]);
+    assert_eq!(bare.len(), 1);
+    assert_eq!(local_path(&bare[0]), Some(percent));
+    let spaced = std::env::temp_dir().join("my sam3");
+    assert_eq!(local_path(&format!("file://{}", spaced.to_str().unwrap().replace('%', "%25").replace(' ', "%20"))), Some(spaced));
+    for hostile in ["file:///x%", "file:///x%2", "file:///x%zz", "file:///x%ff", "file:///x%0a"] {
+        assert_eq!(local_path(hostile), None, "{hostile}");
+    }
+}
+
+#[test]
+fn names_differing_only_in_case_are_one_file() {
+    let spec = |name| FileSpec { name, size: Some(1), sha256: None, max: 1 };
+    assert!(super::validate_files(&[spec("Model.bin")]).is_ok());
+    assert!(super::validate_files(&[spec("Model.bin"), spec("model.BIN")]).is_err());
+}
+
+/// A caller's `User-Agent` replaces the default one instead of adding a second header.
+#[test]
+fn a_callers_user_agent_replaces_the_default() {
+    fn user_agents(headers: &[(&str, String)]) -> Vec<String> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = crate::http::Url::parse(&format!("http://{}/t", listener.local_addr().unwrap())).unwrap();
+        let worker = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            let mut agents = Vec::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("user-agent")
+                {
+                    agents.push(v.trim().to_string());
+                }
+            }
+            socket.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").unwrap();
+            agents
+        });
+        let cancel = AtomicBool::new(false);
+        let limits = crate::http::Limits { connect: Duration::from_secs(5), stall: Duration::from_secs(5), cancel: &cancel, deadline: None };
+        assert_eq!(crate::http::get(&url, headers, &limits).unwrap().status, 204);
+        worker.join().unwrap()
+    }
+    assert_eq!(user_agents(&[]), vec![format!("LightCraft/{}", env!("CARGO_PKG_VERSION"))]);
+    assert_eq!(user_agents(&[("User-Agent", "LightCraft/1 (+https://example.org)".into())]), vec!["LightCraft/1 (+https://example.org)"]);
 }

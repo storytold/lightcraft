@@ -11,6 +11,10 @@
 //!   control-channel method names itself (rendering with the engine's pipeline and encoding with
 //!   `lightcraft-codecs`), so agents can develop photos and look at the result without a window.
 //!
+//! - [`live::Live`] (plain `lightcraft-cli mcp` with the suite's `AI-MCP` flag) sends each call to
+//!   the open window while the ArtCraft Launcher's switch lets agents use LightCraft, found through
+//!   the connection file the app publishes, and otherwise to a [`Headless`] session.
+//!
 //! Entry points: [`Server::serve_stdio`] (process stdin), [`Server::serve`] (caller-managed
 //! streams), and [`Server::handle_line`] (one message).
 #![forbid(unsafe_code)]
@@ -18,15 +22,38 @@
 
 mod backend;
 mod base64;
+mod command_params;
 mod headless;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod live;
 mod server;
 mod tools;
+#[cfg(not(target_arch = "wasm32"))]
+mod window;
 
 pub use backend::{Backend, ProgressHook, Remote};
 pub use base64::{base64_decode, base64_encode};
-pub use headless::{Headless, encode_image, expand_paths, write_image};
+pub use headless::{Headless, encode_image, expand_paths, expand_startup_paths, write_image};
 pub use server::{PROTOCOL_VERSION, Server};
 pub use tools::{COMMAND_TOOL_PREFIX, ToolResult, call_tool, command_tool_name, helper_tools, tool_definitions};
+
+/// Whether a command's result carries `notSaved` (the library couldn't be saved) beside what it did: Edit In's copies,
+/// or the report of files erased for good. The command answers with that instead of an error, so a runner of several
+/// commands counts the step as failed, as it does a failed save of any other command.
+fn result_not_saved(result: &serde_json::Value) -> bool {
+    (result["copies"].is_array() || result["erased"].as_u64().is_some_and(|n| n > 0)) && result["notSaved"].is_string()
+}
+
+/// Whether an export's result lists a photo that failed (`{photo, file, error}` in `files`) beside the files it wrote.
+fn result_left_photos_out(result: &serde_json::Value) -> bool {
+    result["files"].as_array().is_some_and(|files| files.iter().any(|f| f["file"].is_string() && f["error"].is_string()))
+}
+
+/// Whether a command that answered with a result still counts as failed for a runner of several commands: the library
+/// couldn't be saved, or an export left photos out.
+pub fn result_failed(result: &serde_json::Value) -> bool {
+    result_not_saved(result) || result_left_photos_out(result)
+}
 
 /// Default control-channel address of the desktop app (`lightcraft --control 7980`).
 pub const DEFAULT_ADDR: &str = "127.0.0.1:7980";

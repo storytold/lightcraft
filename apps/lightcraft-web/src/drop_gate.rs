@@ -197,7 +197,10 @@ mod tests {
         assert_eq!(got.pending, Some(vec!["web/hash/photo.png".to_string()]));
         assert!(queues.dropped.is_empty() && queues.pending.is_empty(), "the host consumed both queues");
 
-        queues.app.notices.push("The settings file could not be read and was reset.".into());
+        queues.app.notices.push(lightcraft_ui_egui::panels::notices::Notice::new(
+            lightcraft_ui_egui::panels::notices::SETTINGS_FILE_PROBLEM,
+            "The settings file could not be read and was reset.",
+        ));
         queues.dropped.push("late-drop".into());
         queues.pending.push("web/hash/late.png".into());
         assert!(drain_ready(&mut queues, false).is_none(), "a prompt still owns input");

@@ -26,6 +26,22 @@ fn leave_redo_entry(s: &mut Session, id: lightcraft_catalog::PhotoId) {
 }
 
 #[test]
+fn smart_album_from_an_exclusion_search_shrinks_as_children_are_tagged() {
+    let mut s = Session::with_demo();
+    let id = s.visible_cloned()[0];
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "keywords": []})).unwrap();
+    s.execute("library.filter", &json!({"text": "-keyword:Occasion"})).unwrap();
+    let album = s.execute("album.createSmart", &json!({"name": "Needs an occasion"})).unwrap();
+    s.execute("library.clearFilter", &json!({})).unwrap();
+    s.execute("library.source", &json!({"kind": "album", "id": album["id"]})).unwrap();
+    assert!(s.visible_cloned().contains(&id));
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "addKeywords": ["Occasion|Family"]})).unwrap();
+    assert!(!s.visible_cloned().contains(&id));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.visible_cloned().contains(&id));
+}
+
+#[test]
 fn smart_album_from_view_updates_live_and_persists() {
     let dir = temp_dir("smart");
     let mut s = open(&dir);
@@ -73,6 +89,289 @@ fn smart_album_from_view_updates_live_and_persists() {
     s2.execute("album.delete", &json!({"id": id})).unwrap();
     assert!(s2.catalog.album(lightcraft_catalog::AlbumId(id)).is_none());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn missing_metadata_filter_validates_fields_and_saves_a_live_album() {
+    let mut s = Session::with_demo();
+    let id = s.visible_cloned()[0];
+    s.execute("photo.setMeta", &json!({"ids":[id.0],"caption":" "})).unwrap();
+    s.execute("library.filter", &json!({"missing":"caption"})).unwrap();
+    for (command, params) in [
+        ("catalog.query", json!({"filter":{"missing":"captin"}})),
+        ("catalog.query", json!({"filter":{"ruleSet":{"rules":[{"field":"missing","op":"is","value":"captin"}]}}})),
+        ("library.filter", json!({"missing":"captin"})),
+        ("library.filter", json!({"ruleSet":{"rules":[{"field":"missing","op":"is","value":"captin"}]}})),
+    ] {
+        let err = s.execute(command, &params).unwrap_err();
+        assert!(err.to_string().contains("captin"), "{err}");
+    }
+    assert_eq!(s.filter.missing.as_deref(), Some("caption"));
+    let album = s.execute("album.createSmart", &json!({"name":"Needs a caption"})).unwrap();
+    let chip = crate::filter_chips(&s.filter, &s.catalog).pop().unwrap();
+    s.execute("library.filter", &chip.clear).unwrap();
+    assert_eq!(s.filter, Default::default());
+    s.execute("library.source", &json!({"kind":"album","id":album["id"]})).unwrap();
+    assert!(s.visible_cloned().contains(&id));
+    s.execute("photo.setMeta", &json!({"ids":[id.0],"caption":"A summer day"})).unwrap();
+    assert!(!s.visible_cloned().contains(&id));
+}
+
+/// Blank titles and captions in four combinations on the first four photos, so each missing
+/// condition selects some photos and not others.
+fn blank_titles_and_captions(s: &mut Session) -> Vec<lightcraft_catalog::PhotoId> {
+    let ids: Vec<_> = s.visible_cloned().into_iter().take(4).collect();
+    let fields = [("t", "c"), ("t", ""), ("", "c"), ("", "")];
+    for (id, (title, caption)) in ids.iter().zip(fields) {
+        s.execute("photo.setMeta", &json!({"ids": [id.0], "title": title, "caption": caption})).unwrap();
+    }
+    ids
+}
+
+#[test]
+fn missing_filter_accepts_any_case_and_stores_the_key() {
+    let mut s = Session::with_demo();
+    s.execute("library.filter", &json!({"missing": " Caption "})).unwrap();
+    assert_eq!(s.filter.missing.as_deref(), Some("caption"));
+    let n = s.execute("catalog.query", &json!({"filter": {"missing": "Caption"}})).unwrap()["total"].as_u64();
+    assert_eq!(n, Some(s.visible().len() as u64));
+}
+
+#[test]
+fn editing_a_jpeg_album_keeps_its_file_type_unless_explicitly_cleared() {
+    let mut s = Session::new();
+    s.execute("library.filter", &json!({"jpegOnly":true})).unwrap();
+    let id = s.execute("album.createSmart", &json!({"name":"JPEG picks"})).unwrap()["id"].as_u64().unwrap();
+    let album = lightcraft_catalog::AlbumId(id);
+    s.execute("album.setRules", &json!({"id":id,"replace":true,"rules":{"rating":4}})).unwrap();
+    let filter = s.catalog.album(album).unwrap().smart.as_ref().unwrap();
+    assert!(filter.jpeg_only, "editing a different rule must not widen the album");
+    assert_eq!(filter.rating, 4);
+    s.execute("album.setRules", &json!({"id":id,"replace":true,"rules":{"jpegOnly":false}})).unwrap();
+    assert!(!s.catalog.album(album).unwrap().smart.as_ref().unwrap().jpeg_only);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.catalog.album(album).unwrap().smart.as_ref().unwrap().jpeg_only);
+}
+
+#[test]
+fn saving_a_jpeg_album_view_keeps_an_incompatible_source_kind() {
+    use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+    let mut s = Session::new();
+    let photo = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "one.jpg", "JPEG", 64, 64, "2026-01-01T00:00:00");
+    s.commit("Add JPEG", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let raw = s.execute("album.createSmart", &json!({"name":"Raw", "rules":{"kind":"raw"}})).unwrap();
+    s.execute("library.source", &json!({"kind":"album","id":raw["id"]})).unwrap();
+    s.execute("library.filter", &json!({"jpegOnly":true})).unwrap();
+    let album = s.execute("album.createSmart", &json!({"name":"JPEG in Raw"})).unwrap()["id"].clone();
+    s.execute("library.source", &json!({"kind":"album","id":album})).unwrap();
+    s.execute("library.filter", &json!({"kind":"image"})).unwrap();
+    assert!(s.visible().is_empty());
+    let saved = s.execute("album.createSmart", &json!({"name":"Current view"})).unwrap();
+    assert_eq!(saved["count"], 0, "the JPEG does not satisfy the source album");
+    let edited = s.execute("album.setRules", &json!({"id":album,"fromView":true})).unwrap();
+    assert_eq!(edited["count"], 0, "saving over the source keeps the same intersection");
+}
+
+#[test]
+fn intersecting_an_empty_rule_set_with_a_kind_keeps_the_album_editable() {
+    use lightcraft_catalog::{AlbumId, Op, Photo, PhotoId, Source};
+    for mode in ["all", "none", "any"] {
+        let mut s = Session::new();
+        let photo = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "one.jpg", "JPEG", 64, 64, "2026-01-01T00:00:00");
+        s.commit("Add JPEG", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        let rules = json!({"kind":"image","jpegOnly":true,"ruleSet":{"match":mode,"rules":[]}});
+        let created = s.execute("album.createSmart", &json!({"name":"Album","rules":rules})).unwrap();
+        let id = AlbumId(created["id"].as_u64().unwrap());
+        s.execute("library.source", &json!({"kind":"album","id":id.0})).unwrap();
+        s.execute("library.filter", &json!({"kind":"raw"})).unwrap();
+        let saved = s.execute("album.setRules", &json!({"id":id.0,"fromView":true})).unwrap();
+        assert_eq!(saved["count"], 0);
+        let filter = s.catalog.album(id).unwrap().smart.as_ref().unwrap();
+        let problems = filter.rule_set.as_ref().unwrap().check_for(&s.catalog, Some(id));
+        assert!(problems.is_empty(), "{mode}: {problems:?}");
+        let cleared = s.execute("album.setRules", &json!({"id":id.0,"rules":{"kind":null}})).unwrap();
+        assert_eq!(cleared["count"], created["count"], "clearing Raw restores the original {mode} predicate");
+    }
+}
+
+#[test]
+fn replacing_a_plain_media_filter_still_accepts_photos_of_other_kinds() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut s = Session::new();
+    for (id, format, kind) in [(1, "JPEG", MediaKind::Image), (2, "RAW", MediaKind::Raw)] {
+        let mut photo = Photo::new(PhotoId(id), Source::Demo { scene: 0 }, format, format, 64, 64, "2026-01-01T00:00:00");
+        photo.kind = kind;
+        photo.rating = 5;
+        s.commit("Add", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    let raw = s.execute("album.createSmart", &json!({"name":"Raw", "rules":{"kind":"raw"}})).unwrap();
+    let rules = json!({"ruleSet":{"rules":[{"field":"rating","op":"is","value":5}]}});
+    let patch = s.execute("album.setRules", &json!({"id":raw["id"],"rules":rules})).unwrap();
+    assert_eq!(patch["count"], raw["count"]);
+    let replaced = s.execute("album.setRules", &json!({"id":raw["id"],"replace":true,"rules":rules})).unwrap();
+    assert_eq!(replaced["count"], 2);
+}
+
+#[test]
+fn replacing_rules_keeps_both_types_of_a_jpeg_view_until_one_is_cleared() {
+    use lightcraft_catalog::{AlbumId, MediaKind};
+    let mut s = Session::new();
+    let raw = s.execute("album.createSmart", &json!({"name":"Raw", "rules":{"kind":"raw"}})).unwrap();
+    s.execute("library.source", &json!({"kind":"album","id":raw["id"]})).unwrap();
+    s.execute("library.filter", &json!({"jpegOnly":true})).unwrap();
+    let id = s.execute("album.createSmart", &json!({"name":"JPEG in Raw"})).unwrap()["id"].as_u64().unwrap();
+    let types = |s: &Session| {
+        let f = s.catalog.album(AlbumId(id)).unwrap().smart.as_ref().unwrap();
+        (f.kind, f.jpeg_only)
+    };
+    assert_eq!(types(&s), (Some(MediaKind::Raw), true));
+    for (rules, expected) in [
+        (json!({"rating":4}), (Some(MediaKind::Raw), true)),
+        (json!({"jpegOnly":false}), (Some(MediaKind::Raw), false)),
+        (json!({"kind":null}), (None, true)),
+    ] {
+        s.execute("album.setRules", &json!({"id":id,"replace":true,"rules":rules})).unwrap();
+        assert_eq!(types(&s), expected);
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
+#[test]
+fn jpeg_and_merged_choices_replace_each_other_in_either_order() {
+    let mut s = Session::new();
+    s.execute("library.filter", &json!({"jpegOnly":true,"rating":2})).unwrap();
+    s.execute("library.filter", &json!({"merged":"hdr"})).unwrap();
+    assert!(!s.filter.jpeg_only, "picking a merged result replaces JPEG");
+    assert_eq!(s.filter.merged.as_deref(), Some("hdr"));
+    assert_eq!(s.filter.rating, 2);
+    s.execute("library.filter", &json!({"jpegOnly":true})).unwrap();
+    assert!(s.filter.jpeg_only);
+    assert_eq!(s.filter.merged, None, "picking JPEG replaces a merged result");
+    s.execute("library.filter", &json!({"rating":3})).unwrap();
+    assert!(s.filter.jpeg_only, "unrelated edits keep JPEG");
+    s.execute("library.filter", &json!({"merged":null})).unwrap();
+    assert!(s.filter.jpeg_only, "clearing the absent merged choice keeps JPEG");
+    s.execute("library.filter", &json!({"merged":"panorama"})).unwrap();
+    s.execute("library.filter", &json!({"merged":null,"jpegOnly":true})).unwrap();
+    assert!(s.filter.jpeg_only && s.filter.merged.is_none());
+    let before = s.filter.clone();
+    assert!(s.execute("library.filter", &json!({"jpegOnly":true,"merged":"hdr"})).is_err());
+    assert_eq!(s.filter, before, "a refused call changes nothing");
+    s.execute("library.filter", &json!({"jpegOnly":false,"merged":"hdr"})).unwrap();
+    assert!(!s.filter.jpeg_only);
+    assert_eq!(s.filter.merged.as_deref(), Some("hdr"));
+}
+
+#[test]
+fn a_jpeg_filter_on_photos_has_one_removable_type_chip() {
+    let mut s = Session::new();
+    s.execute("library.filter", &json!({"kind":"image","jpegOnly":true,"rating":3})).unwrap();
+    let chips = crate::filter_chips(&s.filter, &s.catalog);
+    assert!(!chips.iter().any(|c| c.clear.get("kind").is_some() && c.clear.get("jpegOnly").is_none()));
+    let jpeg = chips.iter().find(|c| c.clear.get("jpegOnly").is_some()).unwrap();
+    s.execute("library.filter", &jpeg.clear).unwrap();
+    assert!(!s.filter.jpeg_only);
+    assert_eq!(s.filter.rating, 3);
+}
+
+#[test]
+fn editing_a_missing_metadata_album_keeps_its_condition() {
+    let mut s = Session::with_demo();
+    blank_titles_and_captions(&mut s);
+    let created = s.execute("album.createSmart", &json!({"name": "Needs a caption", "rules": {"missing": "caption"}})).unwrap();
+    let (id, count) = (created["id"].clone(), created["count"].clone());
+    assert!(count.as_u64().unwrap() > 0 && (count.as_u64().unwrap() as usize) < s.catalog.photos().filter(|p| p.in_library()).count());
+    // the edit dialog replaces the rules and renames: the condition it does not show stays
+    let edited = s.execute("album.setRules", &json!({"id": id, "replace": true, "rules": {"rating": 0}, "name": "Renamed"})).unwrap();
+    assert_eq!(edited["count"], count);
+    let rules = s.catalog.album(lightcraft_catalog::AlbumId(id.as_u64().unwrap())).unwrap().smart.clone().unwrap();
+    assert_eq!(rules.missing.as_deref(), Some("caption"));
+    // unless the call drops it
+    s.execute("album.setRules", &json!({"id": id, "replace": true, "rules": {"missing": null}})).unwrap();
+    let rules = s.catalog.album(lightcraft_catalog::AlbumId(id.as_u64().unwrap())).unwrap().smart.clone().unwrap();
+    assert_eq!(rules.missing, None);
+}
+
+#[test]
+fn saving_a_view_keeps_edits_beside_an_unrecognised_stored_missing_field() {
+    use lightcraft_catalog::{Album, AlbumId, Filter, Op};
+    let mut s = Session::with_demo();
+    // A smart album saved by a version that knows another metadata field.
+    let future = Filter { missing: Some("altText".into()), ..Filter::default() };
+    let id = s.catalog.alloc_album_id();
+    let mut album = Album::new(id, "Future field");
+    album.smart = Some(Box::new(future));
+    s.commit("Load album", Op::AddAlbum { album }).unwrap();
+    s.execute("library.source", &json!({"kind": "album", "id": id.0})).unwrap();
+    s.execute("library.filter", &json!({"rating": 4})).unwrap();
+    let copy = s.execute("album.createSmart", &json!({"name": "Rated"})).unwrap();
+    s.execute("album.setRules", &json!({"id": id.0, "fromView": true})).unwrap();
+    for saved in [id, AlbumId(copy["id"].as_u64().unwrap())] {
+        let rules = s.catalog.album(saved).unwrap().smart.as_ref().unwrap();
+        assert_eq!(rules.missing.as_deref(), Some("altText"));
+        assert_eq!(rules.rating, 4);
+    }
+    // Editing another field is fine, but an explicit unknown key stays an error.
+    s.execute("album.setRules", &json!({"id": id.0, "rules": {"rating": 2}})).unwrap();
+    assert!(s.execute("album.setRules", &json!({"id": id.0, "rules": {"missing": "altText"}})).is_err());
+    let rules = s.catalog.album(id).unwrap().smart.as_ref().unwrap();
+    assert_eq!(rules.rating, 2);
+    assert_eq!(rules.missing.as_deref(), Some("altText"));
+}
+
+#[test]
+fn applying_a_stored_preset_allows_edits_but_not_explicit_unknown_fields() {
+    let mut s = Session::with_demo();
+    s.filter.missing = Some("altText".into());
+    s.execute("filter.savePreset", &json!({"name": "Future field"})).unwrap();
+    s.execute("library.filter", &json!({"missing": null})).unwrap();
+    s.execute("filter.applyPreset", &json!({"name": "Future field"})).unwrap();
+    s.execute("library.filter", &json!({"rating": 3})).unwrap();
+    assert!(s.execute("library.filter", &json!({"missing": "altText", "rating": 1})).is_err());
+    assert_eq!(s.filter.rating, 3);
+    assert_eq!(s.filter.missing.as_deref(), Some("altText"));
+    s.execute("library.filter", &json!({"missing": null})).unwrap();
+    assert_eq!(s.filter.missing, None);
+    assert_eq!(s.filter.rating, 3);
+}
+
+#[test]
+fn saving_a_filtered_missing_metadata_album_view_keeps_both_conditions() {
+    let mut s = Session::with_demo();
+    let ids = blank_titles_and_captions(&mut s);
+    let album = s.execute("album.createSmart", &json!({"name": "No title", "rules": {"missing": "title"}})).unwrap()["id"].clone();
+    s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+    s.execute("library.filter", &json!({"missing": "caption"})).unwrap();
+    let mut view = s.visible_cloned();
+    view.sort();
+    assert!(view.contains(&ids[3]) && !ids[..3].iter().any(|id| view.contains(id)), "no title and no caption: {view:?}");
+    for command in ["album.createSmart", "album.setRules"] {
+        let params = if command == "album.createSmart" { json!({"name": "Both"}) } else { json!({"id": album, "fromView": true}) };
+        let saved = s.execute(command, &params).unwrap();
+        let id = if command == "album.createSmart" { saved["id"].clone() } else { album.clone() };
+        s.execute("library.clearFilter", &json!({})).unwrap();
+        s.execute("library.source", &json!({"kind": "album", "id": id})).unwrap();
+        let mut got = s.visible_cloned();
+        got.sort();
+        assert_eq!(got, view, "{command}: the saved album holds the photos of the view");
+        if command == "album.createSmart" {
+            s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+            s.execute("library.filter", &json!({"missing": "caption"})).unwrap();
+        }
+    }
+}
+
+#[test]
+fn catalog_query_upgrades_old_album_rules_before_testing_missing_metadata() {
+    let mut s = Session::with_demo();
+    let plain = s.execute("album.create", &json!({"name": "Plain", "addSelected": false})).unwrap()["id"].clone();
+    let rule = |op: &str| json!({"field": "album", "op": op, "value": plain});
+    let ask = |s: &mut Session, filter: serde_json::Value| s.execute("catalog.query", &json!({"filter": filter}));
+    let old = ask(&mut s, json!({"ruleSet": {"rules": [rule("gte")]}})).unwrap();
+    let with_missing = ask(&mut s, json!({"missing": "caption", "ruleSet": {"rules": [rule("gte")]}})).unwrap();
+    let upgraded = ask(&mut s, json!({"missing": "caption", "ruleSet": {"rules": [rule("isNot")]}})).unwrap();
+    assert!(old["total"].as_u64().unwrap() >= with_missing["total"].as_u64().unwrap());
+    assert_eq!(with_missing["total"], upgraded["total"]);
 }
 
 #[test]
@@ -146,6 +445,33 @@ fn virtual_copies_are_independent_and_persist() {
     let s2 = open(&dir);
     assert_eq!(s2.catalog.to_snapshot(), expect);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn virtual_copy_batch_writes_shared_memberships_once_and_undoes_together() {
+    use lightcraft_catalog::{AlbumId, Op, PhotoId};
+
+    let mut s = Session::with_demo();
+    let ids = s.visible_cloned();
+    let (a, b) = (ids[0], ids[1]);
+    let album = s.execute("album.create", &json!({"name": "Batch", "addSelected": false})).unwrap();
+    let album = AlbumId(album["id"].as_u64().unwrap());
+    s.execute("album.addPhotos", &json!({"id": album.0, "ids": [a.0, b.0]})).unwrap();
+    s.execute("stack.group", &json!({"ids": [a.0, b.0], "top": a.0})).unwrap();
+    let before = s.pending_log.len();
+    let result = s.execute("photo.virtualCopy", &json!({"ids": [a.0, b.0, a.0]})).unwrap();
+    let made: Vec<_> = result["ids"].as_array().unwrap().iter().map(|v| PhotoId(v.as_u64().unwrap())).collect();
+    let expected = vec![a, made[2], made[0], b, made[1]];
+    assert_eq!(s.catalog.album(album).unwrap().photos, expected);
+    assert_eq!(s.catalog.stack_of(a).unwrap().photos, expected);
+    let [Op::Batch { ops }] = &s.pending_log[before..] else { panic!("expected one journal batch") };
+    assert_eq!(ops.iter().filter(|op| matches!(op, Op::SetAlbumPhotos { id, .. } if *id == album)).count(), 1);
+    assert_eq!(ops.iter().filter(|op| matches!(op, Op::SetStack { .. })).count(), 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.album(album).unwrap().photos, vec![a, b]);
+    assert!(made.iter().all(|id| s.catalog.photo(*id).is_none()));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.catalog.stack_of(a).unwrap().photos, expected);
 }
 
 #[test]
@@ -380,6 +706,35 @@ fn filters_are_not_restored_when_a_library_reopens() {
 }
 
 #[test]
+fn unknown_filter_fields_cannot_broaden_a_query_or_overwrite_a_view() {
+    let dir = temp_dir("filter-fields");
+    let mut s = open(&dir);
+    assert!(!s.visible().is_empty());
+    let absent = json!({"camera":"nonexistent-model"});
+    assert_eq!(s.execute("library.filter", &absent).unwrap()["count"], 0);
+    let before = s.filter.clone();
+    for (command, params) in [
+        ("catalog.query", json!({"filter":{"cameraModel":"nonexistent-model"}})),
+        ("library.filter", json!({"camera":null, "cameraModel":"nonexistent-model"})),
+        ("album.createSmart", json!({"name":"Unintended", "rules":{"cameraModel":"nonexistent-model"}})),
+    ] {
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains("`cameraModel`") && error.contains("`camera`"), "{error}");
+    }
+    assert_eq!(s.filter, before);
+    assert!(s.visible().is_empty());
+    assert_eq!(s.execute("catalog.query", &json!({"filter":absent})).unwrap()["total"], 0);
+    // A field skipped when serializing defaults must still be recognized.
+    s.execute("library.filter", &json!({"camera":null, "flags":["pick"]})).unwrap();
+    assert_eq!(s.filter.flags, vec![Flag::Pick]);
+    // The command check must not make an older reader discard a preset written by a newer one.
+    let preset: crate::cmd::filters::FilterPreset =
+        serde_json::from_value(json!({"name":"Future", "filter":{"camera":"A", "futureField":true}})).unwrap();
+    assert_eq!(preset.filter.camera.as_deref(), Some("A"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn filter_chips_clear_one_filter_and_total_ignores_the_filter() {
     let dir = temp_dir("chips");
     let mut s = open(&dir);
@@ -499,4 +854,74 @@ fn stack_toggle_by_ids_leaves_the_selection_alone() {
     assert_eq!(s.commits(), commits);
     // without `ids` the selection still decides (a loose photo selected: not available)
     assert!(matches!(s.execute("stack.toggle", &json!({})), Err(crate::EngineError::Disabled(..))));
+}
+
+/// Add to Album with a collapsed stack selected (its top photo) adds every photo of the stack, so the
+/// album still holds them all once the stack is ungrouped; an expanded stack adds only what is selected,
+/// and `ids` adds exactly the photos named (issue #4977).
+#[test]
+fn add_to_album_takes_a_collapsed_stack_whole() {
+    let mut s = Session::with_demo();
+    let v: Vec<u64> = s.visible_cloned().iter().take(3).map(|p| p.0).collect();
+    s.execute("stack.group", &json!({"ids": [v[0], v[1]], "top": v[0]})).unwrap();
+    let album =
+        |s: &mut Session, name: &str| s.execute("album.create", &json!({"name": name, "addSelected": false})).unwrap()["id"].as_u64().unwrap();
+    let held = |s: &Session, a: u64| {
+        let mut p: Vec<u64> = s.catalog.album(lightcraft_catalog::AlbumId(a)).unwrap().photos.iter().map(|p| p.0).collect();
+        p.sort_unstable();
+        p
+    };
+    let mut both = vec![v[0], v[1]];
+    both.sort_unstable();
+
+    s.execute("library.select", &json!({"ids": [v[0]]})).unwrap();
+    let a = album(&mut s, "Collapsed");
+    s.execute("album.addPhotos", &json!({"id": a})).unwrap();
+    s.execute("stack.ungroup", &json!({"ids": [v[0]]})).unwrap();
+    assert_eq!(held(&s, a), both, "the photo under the top came along");
+
+    s.execute("stack.group", &json!({"ids": [v[0], v[1]], "top": v[0], "collapsed": false})).unwrap();
+    s.execute("library.select", &json!({"ids": [v[0]]})).unwrap();
+    let b = album(&mut s, "Expanded");
+    s.execute("album.addPhotos", &json!({"id": b})).unwrap();
+    assert_eq!(held(&s, b), vec![v[0]], "an expanded stack shows each photo: only the selected one");
+
+    s.execute("stack.toggle", &json!({"ids": [v[0]], "collapsed": true})).unwrap();
+    let c = album(&mut s, "Named");
+    s.execute("album.addPhotos", &json!({"id": c, "ids": [v[0]]})).unwrap();
+    assert_eq!(held(&s, c), vec![v[0]], "ids are taken as named");
+}
+
+#[test]
+fn every_album_gesture_takes_a_collapsed_stack_whole_even_with_its_top_filtered_out() {
+    let mut s = Session::with_demo();
+    let v: Vec<u64> = s.visible_cloned().iter().take(3).map(|p| p.0).collect();
+    s.execute("stack.group", &json!({"ids": [v[0], v[1], v[2]], "top": v[0]})).unwrap();
+    // the top fails the filter, so the grid shows the stack as its second photo
+    s.execute("photo.rate", &json!({"ids": [v[0]], "rating": 0})).unwrap();
+    s.execute("photo.rate", &json!({"ids": [v[1], v[2]], "rating": 5})).unwrap();
+    s.execute("library.filter", &json!({"rating": 5})).unwrap();
+    let shown: Vec<u64> = s.visible_cloned().iter().map(|p| p.0).collect();
+    assert!(shown.contains(&v[1]) && !shown.contains(&v[0]), "the stack shows as a photo other than its top");
+    s.execute("library.select", &json!({"ids": [v[1]]})).unwrap();
+    let held = |s: &Session, a: u64| {
+        let mut p: Vec<u64> = s.catalog.album(lightcraft_catalog::AlbumId(a)).unwrap().photos.iter().map(|p| p.0).collect();
+        p.sort_unstable();
+        p
+    };
+    let mut all = v.clone();
+    all.sort_unstable();
+
+    let added = s.execute("album.create", &json!({"name": "Added", "addSelected": false})).unwrap()["id"].as_u64().unwrap();
+    s.execute("album.addPhotos", &json!({"id": added})).unwrap();
+    assert_eq!(held(&s, added), all, "Add to Album brings the hidden top and the rest");
+
+    let created = s.execute("album.create", &json!({"name": "Created", "addSelected": true})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(held(&s, created), all, "New Album with the selection brings the whole stack");
+
+    let r = s.execute("album.toggleTarget", &json!({})).unwrap();
+    let target = r["album"].as_u64().unwrap();
+    assert_eq!(held(&s, target), all, "B adds the whole stack to the target album");
+    s.execute("album.toggleTarget", &json!({})).unwrap();
+    assert!(held(&s, target).is_empty(), "B again takes the whole stack out, not just the photo shown");
 }

@@ -122,7 +122,7 @@ fn same(a: &str, b: &str) -> bool {
 pub type RunTile = Arc<dyn Fn(&[f32]) -> Result<Vec<f32>, Error> + Send + Sync>;
 
 /// A server's settings.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ServerOptions {
     /// Shared secret every request must carry (at least [`MIN_TOKEN`] characters).
     pub token: String,
@@ -131,10 +131,29 @@ pub struct ServerOptions {
     pub timeout: Duration,
 }
 
+impl std::fmt::Debug for ServerOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerOptions")
+            .field("token", &"<redacted>")
+            .field("max_connections", &self.max_connections)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
 impl Default for ServerOptions {
     fn default() -> Self {
         ServerOptions { token: String::new(), max_connections: 8, timeout: Duration::from_secs(120) }
     }
+}
+
+/// How long the server waits after a failed accept. Accepting can keep failing, for example while the process has no
+/// file descriptors left, and retrying at once would keep a core busy until it recovers.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
+/// The connections `incoming` accepts, calling `wait` after each failed accept.
+fn accepted<T>(incoming: impl Iterator<Item = std::io::Result<T>>, mut wait: impl FnMut()) -> impl Iterator<Item = T> {
+    incoming.filter_map(move |conn| conn.map_err(|_| wait()).ok())
 }
 
 /// Serve `model` (tiles of `tile` cells, run by `run` on `device`) until the listener fails. `log` gets one line per event.
@@ -155,8 +174,7 @@ pub fn serve(
     }
     let active = Arc::new(AtomicUsize::new(0));
     let shared = Arc::new((model, device));
-    for conn in listener.incoming() {
-        let Ok(stream) = conn else { continue };
+    for stream in accepted(listener.incoming(), || std::thread::sleep(ACCEPT_RETRY)) {
         let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_else(|_| "?".into());
         if active.load(Ordering::SeqCst) >= opts.max_connections.max(1) {
             let mut s = stream;
@@ -563,5 +581,17 @@ mod tests {
         assert_eq!(Remote::new("tcp://100.1.2.3/", TOKEN, "a", T).address(), "100.1.2.3:7990");
         assert_eq!(Remote::new("box:8000", TOKEN, "a", T).address(), "box:8000");
         assert_eq!(Remote::new("[::1]", TOKEN, "a", T).address(), "[::1]:7990");
+    }
+
+    /// A failed accept is followed by a wait before the next one, so a listener that keeps failing does not spin, and
+    /// the connections around the failures still come through.
+    #[test]
+    fn a_failed_accept_waits_before_the_next() {
+        let failed = || Err(std::io::Error::other("no file descriptors left"));
+        let incoming = vec![failed(), Ok(1), failed(), failed(), Ok(2)];
+        let mut waits = 0;
+        let connections: Vec<i32> = accepted(incoming.into_iter(), || waits += 1).collect();
+        assert_eq!(connections, [1, 2]);
+        assert_eq!(waits, 3, "one wait per failed accept");
     }
 }

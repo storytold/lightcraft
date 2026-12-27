@@ -39,7 +39,11 @@ fn ids(s: &mut Session) -> Vec<String> {
 
 /// A look different from the defaults in every section.
 fn custom(s: &mut Session) {
-    run(s, "slideshow.playback", json!({"slideDuration": 7.5, "fadeDuration": 0.5, "fadeColor": "#102030", "randomOrder": true, "repeat": false}));
+    run(
+        s,
+        "slideshow.playback",
+        json!({"slideDuration": 7.5, "fadeDuration": 0.5, "fadeColor": "#102030", "randomOrder": true, "repeat": false, "panAndZoom": true, "panAndZoomAmount": 0.8}),
+    );
     run(
         s,
         "slideshow.layout",
@@ -179,6 +183,27 @@ fn update_rename_delete_export_import() {
     assert!(!ids(&mut s).contains(&"user:OURS".to_string()));
     assert!(err(&mut s, "slideshow.templates.delete", json!({"id": "user:OURS"})).contains("no slideshow template"));
     assert!(err(&mut s, "slideshow.templates.delete", json!({"id": "builtin:plain-black"})).contains("built-in"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_long_name_already_taken_imports_under_a_free_one() {
+    let (mut s, dir) = session("longname");
+    // longer than a file stem, so a suffix after the whole name would not reach the file name
+    let long = "x".repeat(NAME_MAX - 10);
+    let first = run(&mut s, "slideshow.templates.save", json!({"name": long}))["id"].as_str().unwrap().to_string();
+    let file = dir.join("out").join("long.json").to_string_lossy().to_string();
+    run(&mut s, "slideshow.templates.export", json!({"id": first, "path": file}));
+    let mut all = vec![first];
+    for _ in 0..2 {
+        let r = run(&mut s, "slideshow.templates.import", json!({"path": file}));
+        assert_eq!(r["renamed"], true, "{r}");
+        let id = r["id"].as_str().unwrap().to_string();
+        assert!(!all.contains(&id), "{id} is taken: {all:?}");
+        all.push(id);
+    }
+    let listed = ids(&mut s);
+    assert!(all.iter().all(|id| listed.contains(id)), "{all:?} in {listed:?}");
     let _ = std::fs::remove_dir_all(dir);
 }
 

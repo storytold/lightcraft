@@ -114,7 +114,8 @@ fn esc_in_an_external_editing_box_leaves_settings_open_too() {
     steps(&mut h);
     let before = h.app.ui.settings.external_editor.clone();
     click(&mut h, "field:externalEditor");
-    h.request("ui.text", json!({"text": "Example Editor"}), T);
+    // typed by the user: what a client types here doesn't stay (#2551)
+    h.events.push(egui::Event::Text("Example Editor".into()));
     steps(&mut h);
     key(&mut h, "Escape");
     assert_eq!(h.app.ui.settings.external_editor, before, "Esc gives the text back");
@@ -143,4 +144,26 @@ fn using_the_edit_menu_does_not_save_a_half_typed_text() {
     assert!(settings_open(&h, "import"), "Esc closed the menu only");
     key(&mut h, "Enter");
     assert_eq!(copyright(&mut h), json!("Example Name"));
+}
+
+#[test]
+fn settings_checkboxes_update_only_their_own_store() {
+    let mut h = demo();
+    let library_value = |h: &mut Headless| h.app.run("library.preferences", json!({})).unwrap()["import"]["perCamera"].as_bool().unwrap();
+    let original_library = library_value(&mut h);
+    let original_app = h.app.ui.settings.import_dropped_directly;
+    show(&mut h, "import");
+    click(&mut h, "check:settings.importDropped");
+    assert_eq!(h.app.ui.settings.import_dropped_directly, !original_app);
+    assert_eq!(library_value(&mut h), original_library);
+    click(&mut h, "check:settings.perCamera");
+    assert_eq!(library_value(&mut h), !original_library);
+    assert_eq!(h.app.ui.settings.import_dropped_directly, !original_app);
+    key(&mut h, "Escape");
+    assert!(h.app.ui.dialog.is_none());
+    show(&mut h, "import");
+    click(&mut h, "check:settings.perCamera");
+    click(&mut h, "check:settings.importDropped");
+    assert_eq!(library_value(&mut h), original_library);
+    assert_eq!(h.app.ui.settings.import_dropped_directly, original_app);
 }

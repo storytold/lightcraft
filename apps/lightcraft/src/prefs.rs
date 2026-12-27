@@ -1,4 +1,5 @@
 use super::{LibraryProblem, LightcraftApp, UiState};
+use lightcraft_ui_egui::panels::library_problem::{Launch, remember_default_library};
 
 /// Where the system keeps monitor profiles, for the Choose Profile dialog to start in: the user's
 /// own profiles first (Linux: colord / DisplayCAL; macOS: ColorSync), then the system's.
@@ -24,12 +25,23 @@ pub(crate) fn config_dir() -> Option<std::path::PathBuf> {
 /// The window at the size it was last used at, zoomed if it was (`window`), or at the usual size
 /// when nothing is remembered. A zoomed window is given the size it goes back to. Where it
 /// opens is the system's to say.
-pub(crate) fn as_remembered(builder: egui::ViewportBuilder, window: Option<lightcraft_ui_egui::window_place::WindowPlace>) -> egui::ViewportBuilder {
+///
+/// Windows: a window built maximized could open covering half the screen while
+/// the system took it for maximized, so there (`maximize_later`) it is built at its size and
+/// maximized once it shows ([`lightcraft_ui_egui::window_place::StartPlace`]).
+pub(crate) fn as_remembered(
+    builder: egui::ViewportBuilder,
+    window: Option<lightcraft_ui_egui::window_place::WindowPlace>,
+    maximize_later: bool,
+) -> egui::ViewportBuilder {
     let builder = builder.with_inner_size(window.map_or(lightcraft_ui_egui::window_place::DEFAULT_SIZE, |w| w.size));
     // (only ever asked to zoom: asked not to, macOS un-zooms a window whose size fills the screen
     // to a size of its own choosing)
-    if window.is_some_and(|w| w.zoomed) { builder.with_maximized(true) } else { builder }
+    if window.is_some_and(|w| w.zoomed) && !maximize_later { builder.with_maximized(true) } else { builder }
 }
+
+/// Windows maximizes a remembered maximized window once it shows (see [`as_remembered`]).
+pub(crate) const MAXIMIZE_LATER: bool = cfg!(target_os = "windows");
 
 /// `<config>/ui.json`, the saved UI state and app settings — `None` when nothing is read or
 /// written: `LIGHTCRAFT_NO_PREFS` (tests, scripts) or no home folder.
@@ -40,6 +52,9 @@ pub(crate) fn prefs_path() -> Option<std::path::PathBuf> {
     config_dir().map(|d| d.join("ui.json"))
 }
 
+/// Loaded state, warning, write protection and any pending rollback-compatible rewrite.
+type LoadedPrefs = (Option<UiState>, Option<String>, bool, bool);
+
 /// The saved UI state and app settings (`<config>/ui.json`), if any, and a warning for the user
 /// when the file exists but can't be used (issue #103): a damaged file is kept as
 /// `ui.json.corrupt-<unix time>` first, so the next save can't lose the library location in it;
@@ -47,56 +62,32 @@ pub(crate) fn prefs_path() -> Option<std::path::PathBuf> {
 ///
 /// A `--memory` session reads the settings (so it looks like the user's app) but writes nothing
 /// (issue #164), so a damaged file is left as it is there, not set aside.
-pub(crate) fn load_prefs(in_memory: bool) -> (Option<UiState>, Option<String>, bool) {
-    let Some(path) = prefs_path() else { return (None, None, false) };
+pub(crate) fn load_prefs(in_memory: bool) -> LoadedPrefs {
+    let Some(path) = prefs_path() else { return (None, None, false, false) };
     load_prefs_at(&path, !in_memory)
 }
 
-/// Compatibility recovery is limited to persisted docking, not runtime UiState commands. An
-/// arrangement from an older docking version starts again from the default without a warning.
-fn decode_saved_ui(bytes: &[u8]) -> Result<(UiState, bool), String> {
-    let mut saved: serde_json::Value = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
-    let fields = saved.as_object_mut().ok_or("settings must be an object")?;
-    lightcraft_ui_egui::docking::drop_outdated(fields);
-    let recovered =
-        fields.get("docking").is_some_and(|value| match serde_json::from_value::<Option<lightcraft_ui_egui::docking::Workspace>>(value.clone()) {
-            Ok(Some(workspace)) => lightcraft_ui_egui::docking::validate(&workspace).is_err(),
-            Ok(None) => false,
-            Err(_) => true,
-        });
-    if recovered {
-        fields.remove("docking");
-    }
-    // A settings file from before the startup dialog existed has no `seenVersion` key: the file
-    // is there, so this is an installation that has been run, due What's New — never the
-    // first-run tour. Shared with the browser's loader, which runs the same migration on its
-    // stored `ui.json` (`startup::migrate_legacy_seen_version` carries the full story).
-    lightcraft_ui_egui::startup::migrate_legacy_seen_version(fields);
-    let ui = serde_json::from_value(saved).map_err(|error| error.to_string())?;
-    Ok((ui, recovered))
-}
-
-pub(crate) fn load_prefs_at(path: &std::path::Path, set_aside_damaged: bool) -> (Option<UiState>, Option<String>, bool) {
+pub(crate) fn load_prefs_at(path: &std::path::Path, set_aside_damaged: bool) -> LoadedPrefs {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, None, false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, None, false, false),
         Err(e) => {
             let msg = format!("The app settings ({}) couldn't be read: {e}. Defaults are used, and the file isn't overwritten.", path.display());
-            return (None, Some(msg), true);
+            return (None, Some(msg), true, false);
         }
     };
-    match decode_saved_ui(&bytes) {
-        Ok((ui, false)) => (Some(ui.sanitized()), None, false),
-        Ok((ui, true)) => {
+    match lightcraft_ui_egui::docking::decode_prefs_migrating(&bytes) {
+        Ok((ui, false, migration)) => (Some(ui.sanitized()), None, false, migration.is_some()),
+        Ok((ui, true, migration)) => {
             let msg = format!(
                 "The saved panel layout in {} couldn't be restored. Other settings were loaded; the original file is preserved and settings won't be saved this session.",
                 path.display()
             );
-            (Some(ui.sanitized()), Some(msg), true)
+            (Some(ui.sanitized()), Some(msg), true, migration.is_some())
         }
         Err(e) if !set_aside_damaged => {
             let msg = format!("The app settings ({}) are damaged ({e}). Defaults are used; nothing is saved in this session.", path.display());
-            (None, Some(msg), true)
+            (None, Some(msg), true, false)
         }
         Err(e) => {
             let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -110,7 +101,7 @@ pub(crate) fn load_prefs_at(path: &std::path::Path, set_aside_damaged: bool) -> 
                 "The app settings ({}) are damaged ({e}); {what}. Defaults are used — reopen your library with Settings → Open Library… if it isn't shown.",
                 path.display()
             );
-            (None, Some(msg), kept.is_err())
+            (None, Some(msg), kept.is_err(), false)
         }
     }
 }
@@ -150,6 +141,8 @@ pub(crate) struct PrefsWriter {
     /// Where to write; `None` writes nothing (`--memory`, `LIGHTCRAFT_NO_PREFS`, no home folder).
     pub(crate) path: Option<std::path::PathBuf>,
     pub(crate) written: Vec<u8>,
+    /// A legacy file still needs rewriting even if the UI matches the startup snapshot.
+    pub(crate) migration: bool,
     pub(crate) library: String,
     pub(crate) checked: f64,
     /// The last write failed (reported once until a write works).
@@ -161,11 +154,77 @@ pub(crate) struct PrefsWriter {
     /// When the window was first looked at: its watch goes by the clock from then on, not by
     /// the interface's time, which stands still while the window is hidden.
     pub(crate) window_since: Option<std::time::Instant>,
+    /// The window as it first shows: maximized then on Windows, fitted to a smaller screen.
+    /// `None` once done, and in tests.
+    pub(crate) start: Option<lightcraft_ui_egui::window_place::StartPlace>,
+    /// The launch and the library folder it opened, until that library is remembered as the one
+    /// last opened ([`PrefsWriter::remember_default`]).
+    pub(crate) default_library: Option<(Launch, std::path::PathBuf)>,
 }
 
 impl PrefsWriter {
-    pub(crate) fn save(&mut self, app: &LightcraftApp) -> Result<(), String> {
-        self.save_ui(&app.ui, app.library_problem.as_ref().is_some_and(LibraryProblem::saves_nothing))
+    pub(crate) fn save(&mut self, app: &mut LightcraftApp) -> Result<(), String> {
+        self.remember_default(app);
+        let pending = self.migration;
+        self.save_ui(&app.ui, app.library_problem.as_ref().is_some_and(LibraryProblem::saves_nothing))?;
+        if pending && !self.migration {
+            app.notices.push(lightcraft_ui_egui::panels::notices::Notice::new(
+                "Settings saved",
+                lightcraft_ui_egui::i18n::tr("The zoom settings update is complete. Older versions can read your library location again."),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Do not silently allow rollback while an early Last Used file is still on disk.
+    pub(crate) fn finish_migration(&mut self, app: &mut LightcraftApp, temporary: bool) {
+        use lightcraft_ui_egui::panels::notices::{Notice, SETTINGS_NOT_SAVED};
+        if !self.migration {
+            return;
+        }
+        if self.path.is_none() || self.keep_file || temporary {
+            app.notices.push(Notice::new(SETTINGS_NOT_SAVED, lightcraft_ui_egui::i18n::tr(
+                "Saving is disabled. Reopen with saving enabled before switching to an older version, or open the library explicitly with --library.",
+            )));
+            return;
+        }
+        if let Err(e) = self.save_ui(&app.ui, false) {
+            self.report_failure(app, e);
+        }
+    }
+
+    fn report_failure(&mut self, app: &mut LightcraftApp, error: String) {
+        use lightcraft_ui_egui::panels::notices::{Notice, SETTINGS_NOT_SAVED};
+        if !self.failing {
+            log::warn!("{error}");
+            let guidance = if self.migration {
+                lightcraft_ui_egui::i18n::tr(
+                    "LightCraft keeps trying. Wait for the settings update to finish before switching to an older version, or open the library explicitly with --library.",
+                )
+            } else {
+                lightcraft_ui_egui::i18n::tr("LightCraft keeps trying.")
+            };
+            app.notices.push(Notice::new(SETTINGS_NOT_SAVED, format!("{error}. {guidance}")));
+        }
+        self.failing = true;
+        self.library = app.ui.settings.library_path.clone();
+    }
+
+    /// A library opened from the default location becomes the one last opened (issue #6044) once
+    /// its catalog is on disk: a first snapshot that couldn't be written leaves none until a later
+    /// change is saved, and remembering it before that would report a library that never was
+    /// there. Another library opened meanwhile is the one to remember instead.
+    pub(crate) fn remember_default(&mut self, app: &mut LightcraftApp) {
+        let Some((launch, dir)) = &self.default_library else { return };
+        let still_open = app.session.library.as_ref().is_some_and(|l| l.on_disk && l.dir == *dir);
+        if still_open && !lightcraft_engine::library::is_library(dir) {
+            return;
+        }
+        // (not a path the settings file can't hold as it is: not UTF-8)
+        if still_open && let Some(dir) = dir.to_str() {
+            remember_default_library(&mut app.ui.settings, launch, dir);
+        }
+        self.default_library = None;
     }
 
     /// Write `ui` if it changed since the last write; `temporary` (the library couldn't be
@@ -178,14 +237,30 @@ impl PrefsWriter {
         if let Some(workspace) = &ui.docking {
             lightcraft_ui_egui::docking::validate(workspace)?;
         }
-        let bytes = serde_json::to_vec_pretty(ui).map_err(|e| e.to_string())?;
-        if bytes == self.written {
-            return Ok(());
-        }
+        let bytes = lightcraft_ui_egui::docking::encode_prefs(ui).map_err(|e| e.to_string())?;
+        let migration = if bytes == self.written {
+            if !self.migration {
+                return Ok(());
+            }
+            // Another instance may have changed the library or finished the migration since launch.
+            let current = std::fs::read(&path).map_err(|e| format!("reading the app settings failed: {e}"))?;
+            let (_, recovered, migration) = lightcraft_ui_egui::docking::decode_prefs_migrating(&current)?;
+            if recovered {
+                return Err("The saved panel layout couldn't be restored. The settings file was left untouched.".into());
+            }
+            if migration.is_none() {
+                self.migration = false;
+                return Ok(());
+            }
+            migration
+        } else {
+            None
+        };
         path.parent()
             .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| write_atomic(&path, &bytes))
+            .and_then(|()| write_atomic(&path, migration.as_deref().unwrap_or(&bytes)))
             .map_err(|e| format!("saving the app settings failed: {e}"))?;
+        self.migration = false;
         self.written = bytes;
         self.library = ui.settings.library_path.clone();
         Ok(())
@@ -221,7 +296,24 @@ impl PrefsWriter {
         // `run_logic` pass has no fresh content rect: keep the last known placement.
         let remembered = app.ui.window.and_then(lightcraft_ui_egui::window_place::WindowPlace::checked);
         let at = self.window_since.get_or_insert_with(std::time::Instant::now).elapsed().as_secs_f64();
-        if !hidden {
+        // (while the window is being placed it is not remembered: it may not be as it will be; a
+        // hidden pass's stale size places nothing)
+        let placing = self.start.is_some();
+        if let Some(start) = &mut self.start {
+            if !hidden {
+                for command in start.step(&seen, at, zoom) {
+                    ctx.send_viewport_cmd(command);
+                }
+            } else {
+                // (hidden: nothing to place by, but the time limit still runs)
+                start.idle(at);
+            }
+            match start.waits() {
+                Some(wait) => ctx.request_repaint_after(wait),
+                None => self.start = None,
+            }
+        }
+        if !hidden && !placing {
             app.ui.window = self.window.note(remembered, &seen, at);
         }
         if let Some(wait) = self.window.waits(at) {
@@ -236,15 +328,7 @@ impl PrefsWriter {
         self.checked = now;
         match self.save(app) {
             Ok(()) => self.failing = false,
-            Err(e) => {
-                if !self.failing {
-                    log::warn!("{e}");
-                    app.notices.push(format!("{e}. LightCraft keeps trying."));
-                }
-                self.failing = true;
-                // don't retry every frame
-                self.library = app.ui.settings.library_path.clone();
-            }
+            Err(e) => self.report_failure(app, e),
         }
     }
 }

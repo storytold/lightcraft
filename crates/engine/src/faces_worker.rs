@@ -1,23 +1,23 @@
 //! The heavy part of scanning faces, run off the session thread, on a few threads at once.
 //!
-//! For one photo: render it (upright, uncropped, default settings), find its faces with the YuNet detector (when installed)
-//! so each region can be aligned by landmarks, cut each region out and run the recognition model. A photo that has
-//! no face regions at all and has not been searched yet also gets its detections back, with their embeddings, so the
-//! scan decodes each photo once. The session thread only prepares the job (which needs the catalog) and later ingests
-//! the result, so the window never waits for a model.
+//! For one photo: render it (upright, uncropped, default settings), turn it as the user did (Rotate Left/Right), find its
+//! faces with the YuNet detector (when installed) so each region can be aligned by landmarks, cut each region out and run
+//! the recognition model. A photo that has no face regions at all and has not been searched yet also gets its detections
+//! back, with their embeddings, so the scan decodes each photo once. The session thread only prepares the job (which needs
+//! the catalog) and later ingests the result, so the window never waits for a model.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::Duration;
 
 use lightcraft_catalog::PhotoId;
 use lightcraft_faces::align::{FaceCrop, Rgb, align_to_template, crop_box};
 use lightcraft_faces::runtime::Embedder;
 use lightcraft_faces::yunet::{Detector, Face, Options};
-use lightcraft_geom::Rect;
+use lightcraft_geom::{Orientation, Rect};
 
+use crate::activity::Activity;
 use crate::media::{PreviewLoader, RenderJob};
 
 /// Long edge of the picture faces are cut from.
@@ -142,7 +142,7 @@ pub(crate) fn gpu_pace(pace: Pace) -> (usize, f32) {
 pub(crate) struct Prepared {
     /// `<model id>@<sha256>` the embeddings are for.
     pub tag: String,
-    /// The session's face epoch when this was prepared: another library has been opened since if it differs.
+    /// The scan this was prepared for. A stopped scan or a model or library change invalidates it.
     pub epoch: u64,
     pub id: PhotoId,
     /// The photo's content key ([`crate::media::content_key`]) when this was prepared: its file was replaced (Reload
@@ -157,6 +157,9 @@ pub(crate) struct Prepared {
     /// The YuNet detector, when the user has installed it: faces are aligned by its landmarks, and it finds the faces of
     /// photos that have none. Without it a scan only embeds the faces the photos already have, cut by their boxes.
     pub detector: Option<Arc<Detector>>,
+    /// The user's Rotate Left/Right (`develop.orientation`) when this was prepared. The picture is turned by it; the
+    /// boxes stay on the EXIF-oriented photo and are carried to the turned picture and back.
+    pub turn: Orientation,
 }
 
 /// The embeddings made for a [`Prepared`]; `None` for a face that could not be embedded.
@@ -171,6 +174,8 @@ pub(crate) struct Done {
     pub detect_wanted: bool,
     /// What the detector found (their embeddings are in `results`); `None` when the photo could not be searched.
     pub found: Option<Vec<Rect>>,
+    /// The turn the picture was read at ([`Prepared::turn`]).
+    pub turn: Orientation,
 }
 
 fn overlap(a: &Rect, f: &Face) -> f32 {
@@ -192,7 +197,7 @@ fn face_rect(f: &Face) -> Option<Rect> {
 
 /// Do the work for one photo. Never panics: whatever goes wrong, its faces come back as `None`.
 pub(crate) fn process(p: Prepared, embedder: &Embedder) -> Done {
-    let Prepared { tag, epoch, id, content, job, preview, todo, detect, detector } = p;
+    let Prepared { tag, epoch, id, content, job, preview, todo, detect, detector, turn } = p;
     let fallback = |todo: Vec<Rect>| todo.into_iter().map(|r| (r, None, r)).collect::<Vec<_>>();
     let rects = todo.clone();
     let run = catch_unwind(AssertUnwindSafe(|| {
@@ -204,6 +209,9 @@ pub(crate) fn process(p: Prepared, embedder: &Embedder) -> Done {
                 Err(_) => return (fallback(todo), None),
             },
         };
+        // faces are looked for and cut out the way the user turned the photo (a raw's embedded preview too)
+        let image = image.into_oriented(turn);
+        let back = turn.inverse();
         let (w, h) = (image.width, image.height);
         let rgb: Vec<u8> = image.data.iter().flat_map(|px| [px[0], px[1], px[2]]).collect();
         // the detector's landmarks, where it finds the same face: faces are aligned by them, not cut by a box
@@ -216,20 +224,22 @@ pub(crate) fn process(p: Prepared, embedder: &Embedder) -> Done {
         let mut faces: Vec<(Rect, Option<Vec<u8>>, Rect)> = todo
             .into_iter()
             .map(|rect| {
-                let best = found.iter().map(|f| (overlap(&rect, f), f)).filter(|(o, _)| *o >= MATCH_IOU).max_by(|a, b| a.0.total_cmp(&b.0));
+                // the region on the turned picture (`rect` stays as it is: the index is keyed by it)
+                let shown = turn.map_norm_rect(rect);
+                let best = found.iter().map(|f| (overlap(&shown, f), f)).filter(|(o, _)| *o >= MATCH_IOU).max_by(|a, b| a.0.total_cmp(&b.0));
                 let crop = match best {
                     Some((_, f)) => align_to_template(&img, &scaled(f), iw, ih),
                     None => crop_box(
                         &img,
                         FaceCrop {
-                            bounds: (rect.x0 as f32 * w as f32, rect.y0 as f32 * h as f32, rect.x1 as f32 * w as f32, rect.y1 as f32 * h as f32),
+                            bounds: (shown.x0 as f32 * w as f32, shown.y0 as f32 * h as f32, shown.x1 as f32 * w as f32, shown.y1 as f32 * h as f32),
                             padding: BOX_PAD,
                             output_size: (iw, ih),
                         },
                     ),
                 };
                 // shown by the detector's box where it found this face: every face then has the same tightness
-                let view = best.and_then(|(_, f)| face_rect(f)).unwrap_or(rect);
+                let view = best.and_then(|(_, f)| face_rect(f)).map_or(rect, |r| back.map_norm_rect(r));
                 (rect, crop, view)
             })
             .collect();
@@ -238,7 +248,7 @@ pub(crate) fn process(p: Prepared, embedder: &Embedder) -> Done {
             detected.map(|found| {
                 let mut rects = Vec::new();
                 for f in found.iter().filter(|f| f.score >= REGION_SCORE) {
-                    let Some(rect) = face_rect(f) else { continue };
+                    let Some(rect) = face_rect(f).map(|r| back.map_norm_rect(r)) else { continue };
                     faces.push((rect, align_to_template(&img, &scaled(f), iw, ih), rect));
                     rects.push(rect);
                 }
@@ -248,13 +258,13 @@ pub(crate) fn process(p: Prepared, embedder: &Embedder) -> Done {
             None
         };
         let crops: Vec<&[u8]> = faces.iter().filter_map(|(_, c, _)| c.as_deref()).collect();
-        let mut embedded = embedder.embed_batch(&crops).into_iter();
+        let mut embedded = embedder.embed_faces(&crops).into_iter();
         let results: Vec<(Rect, Option<Vec<f32>>, Rect)> =
             faces.into_iter().map(|(rect, crop, view)| (rect, crop.and_then(|_| embedded.next().and_then(Result::ok)), view)).collect();
         (results, new_faces)
     }));
     let (results, found) = run.unwrap_or_else(|_| (fallback(rects), None));
-    Done { tag, epoch, id, content, results, detect_wanted: detect, found }
+    Done { tag, epoch, id, content, results, detect_wanted: detect, found, turn }
 }
 
 type Job = (Arc<Embedder>, Prepared);
@@ -262,21 +272,47 @@ type Job = (Arc<Embedder>, Prepared);
 /// How many photos may be worked on at once, changed at any moment by the pace: a thread that has a job waits here until
 /// fewer than that are running. A pace of zero holds every job where it is, with nothing decoded.
 struct Limit {
-    allowed: AtomicUsize,
     /// The pace the limit was last set for (a [`Pace`] as a number): the pool a photo's parallel work uses.
     pace: AtomicU8,
-    running: Mutex<usize>,
+    slots: Mutex<Slots>,
     wake: Condvar,
 }
 
+/// Deciding that a job still belongs to this scan and admitting it must be one operation.
+struct Slots {
+    epoch: Option<u64>,
+    allowed: usize,
+    running: usize,
+    /// Jobs from this scan that have not yet sent a result, including queued jobs.
+    outstanding: usize,
+    on_drain: Option<Activity>,
+}
+
 impl Limit {
-    fn new() -> Limit {
-        Limit { allowed: AtomicUsize::new(0), pace: AtomicU8::new(Pace::Normal as u8), running: Mutex::new(0), wake: Condvar::new() }
+    fn new(epoch: u64) -> Limit {
+        Limit {
+            pace: AtomicU8::new(Pace::Normal as u8),
+            slots: Mutex::new(Slots { epoch: Some(epoch), allowed: 0, running: 0, outstanding: 0, on_drain: None }),
+            wake: Condvar::new(),
+        }
     }
 
     fn set(&self, n: usize, pace: Pace) {
         self.pace.store(pace as u8, Ordering::Relaxed);
-        self.allowed.store(n, Ordering::Relaxed);
+        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        let previous = std::mem::replace(&mut slots.allowed, n);
+        drop(slots);
+        if n > previous {
+            self.wake.notify_all();
+        }
+    }
+
+    fn set_epoch(&self, epoch: Option<u64>) {
+        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        slots.epoch = epoch;
+        slots.outstanding = 0;
+        slots.on_drain = None;
+        drop(slots);
         self.wake.notify_all();
     }
 
@@ -284,20 +320,31 @@ impl Limit {
         Pace::from_u8(self.pace.load(Ordering::Relaxed))
     }
 
-    /// Wait for a place; the limit is looked at again whenever it changes and at least every 100 ms.
-    fn enter(&self) {
-        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        while *running >= self.allowed.load(Ordering::Relaxed) {
-            running = self.wake.wait_timeout(running, Duration::from_millis(100)).unwrap_or_else(PoisonError::into_inner).0;
+    /// Wait for a place or for the scan to end. A paused queue needs no polling.
+    fn enter(&self, epoch: u64) -> bool {
+        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        while slots.epoch == Some(epoch) {
+            if slots.running < slots.allowed {
+                slots.running += 1;
+                return true;
+            }
+            slots = self.wake.wait(slots).unwrap_or_else(PoisonError::into_inner);
         }
-        *running += 1;
+        false
     }
 
-    fn leave(&self) {
-        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        *running = running.saturating_sub(1);
-        drop(running);
+    fn leave(&self, epoch: u64) {
+        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        slots.running = slots.running.saturating_sub(1);
+        if slots.epoch == Some(epoch) {
+            slots.outstanding = slots.outstanding.saturating_sub(1);
+        }
+        let notify = if slots.outstanding == 0 { slots.on_drain.take() } else { None };
+        drop(slots);
         self.wake.notify_one();
+        if let Some(activity) = notify {
+            activity.wake();
+        }
     }
 }
 
@@ -346,12 +393,19 @@ pub(crate) struct Worker {
     limit: Arc<Limit>,
 }
 
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // A thread waiting for a place in a paused scan must also be able to leave.
+        self.limit.set_epoch(None);
+    }
+}
+
 impl Worker {
-    pub fn start(threads: usize) -> Option<Worker> {
+    pub fn start(threads: usize, epoch: u64) -> Option<Worker> {
         let (jobs, job_rx) = channel::<Job>();
         let (done_tx, done) = channel::<Done>();
         let job_rx = Arc::new(Mutex::new(job_rx));
-        let limit = Arc::new(Limit::new());
+        let limit = Arc::new(Limit::new(epoch));
         let mut started = 0;
         for i in 0..threads.clamp(1, MAX_WORKERS) {
             let (rx, tx, limit) = (job_rx.clone(), done_tx.clone(), limit.clone());
@@ -361,10 +415,14 @@ impl Worker {
                     // the session (the only sender) is dropped
                     let next = rx.lock().unwrap_or_else(PoisonError::into_inner).recv();
                     let Ok((embedder, prepared)) = next else { break };
-                    limit.enter();
+                    if !limit.enter(prepared.epoch) {
+                        continue;
+                    }
+                    let epoch = prepared.epoch;
                     let done = process_in_background(prepared, &embedder, limit.pace());
-                    limit.leave();
-                    if tx.send(done).is_err() {
+                    let sent = tx.send(done);
+                    limit.leave(epoch);
+                    if sent.is_err() {
                         break;
                     }
                 }
@@ -381,8 +439,33 @@ impl Worker {
         self.limit.set(n, pace);
     }
 
+    pub fn set_epoch(&self, epoch: u64) {
+        self.limit.set_epoch(Some(epoch));
+    }
+
+    pub fn drained(&self) -> bool {
+        self.limit.slots.lock().unwrap_or_else(PoisonError::into_inner).outstanding == 0
+    }
+
     pub fn submit(&self, embedder: Arc<Embedder>, prepared: Prepared) -> bool {
-        self.jobs.send((embedder, prepared)).is_ok()
+        let mut slots = self.limit.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.jobs.send((embedder, prepared)).is_err() {
+            return false;
+        }
+        slots.outstanding += 1;
+        true
+    }
+
+    /// Arm one wake after the last result is available, even if workers finish out of
+    /// order or the last one finished between submission and this call.
+    pub fn wake_when_done(&self, activity: &Activity) {
+        let mut slots = self.limit.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        if slots.outstanding == 0 {
+            drop(slots);
+            activity.wake();
+        } else {
+            slots.on_drain = Some(activity.clone());
+        }
     }
 
     /// Everything finished since the last call.
@@ -394,6 +477,8 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
 
     #[test]
     fn the_pace_sets_how_much_of_the_machine_the_scan_may_use() {
@@ -413,21 +498,38 @@ mod tests {
     }
 
     #[test]
+    fn a_paused_reserve_cannot_start_after_the_scan_is_replaced() {
+        let worker = Worker::start(1, 0).unwrap();
+        let limit = worker.limit.clone();
+        worker.set_epoch(1);
+        worker.allow(1, Pace::Light);
+        assert!(!limit.enter(0), "the previous scan's file should not be opened");
+        assert!(limit.enter(1));
+        limit.leave(1);
+        worker.allow(0, Pace::Pause);
+        let (tx, rx) = channel();
+        let waiter = std::thread::spawn(move || tx.send(limit.enter(1)));
+        drop(worker);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(false), "closing a paused scan releases waiting jobs");
+        waiter.join().unwrap().unwrap();
+    }
+
+    #[test]
     fn the_limit_holds_threads_to_the_pace_and_can_change_at_any_moment() {
-        let limit = Arc::new(Limit::new());
+        let limit = Arc::new(Limit::new(0));
         let (now, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let started = Arc::new(AtomicUsize::new(0));
         let threads: Vec<_> = (0..6)
             .map(|_| {
                 let (limit, now, peak, started) = (limit.clone(), now.clone(), peak.clone(), started.clone());
                 std::thread::spawn(move || {
-                    limit.enter();
+                    assert!(limit.enter(0));
                     started.fetch_add(1, Ordering::SeqCst);
                     let n = now.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(n, Ordering::SeqCst);
                     std::thread::sleep(Duration::from_millis(40));
                     now.fetch_sub(1, Ordering::SeqCst);
-                    limit.leave();
+                    limit.leave(0);
                 })
             })
             .collect();
@@ -445,7 +547,7 @@ mod tests {
         }
         assert_eq!(started.load(Ordering::SeqCst), 6);
         assert!(peak.load(Ordering::SeqCst) >= 2, "it did run in parallel");
-        assert_eq!(*limit.running.lock().unwrap(), 0, "every place was given back");
+        assert_eq!(limit.slots.lock().unwrap().running, 0, "every place was given back");
     }
 
     #[test]

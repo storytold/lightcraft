@@ -42,7 +42,13 @@ pub fn read_zip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     read_zip_limited(bytes, MAX_ZIP_ENTRY, MAX_ZIP_TOTAL)
 }
 
-fn read_zip_limited(bytes: &[u8], max_entry: usize, max_total: usize) -> Result<Vec<(String, Vec<u8>)>, String> {
+pub(crate) fn read_zip_limited(bytes: &[u8], max_entry: usize, max_total: usize) -> Result<Vec<(String, Vec<u8>)>, String> {
+    read_zip_spending(bytes, max_entry, max_total, &mut 0)
+}
+
+/// [`read_zip_limited`] that adds to `spent` the bytes of each entry as it is unpacked, so they
+/// are counted when a later entry fails; an entry that fails for size spends its whole limit.
+pub(crate) fn read_zip_spending(bytes: &[u8], max_entry: usize, max_total: usize, spent: &mut usize) -> Result<Vec<(String, Vec<u8>)>, String> {
     let u16_at = |o: usize| bytes.get(o..o.checked_add(2)?).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
     let u32_at = |o: usize| bytes.get(o..o.checked_add(4)?).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
     // offsets from the file, added up without overflowing (a 32-bit build reads them too)
@@ -53,7 +59,7 @@ fn read_zip_limited(bytes: &[u8], max_entry: usize, max_total: usize) -> Result<
     let count = u16_at(eocd + 10).ok_or("bad zip")?;
     let mut at = u32_at(eocd + 16).ok_or("bad zip")?;
     let mut out = Vec::new();
-    let mut total = 0usize;
+    let total = spent;
     for _ in 0..count {
         if !bytes.get(at..).is_some_and(|b| b.starts_with(b"PK\x01\x02")) {
             return Err("bad zip central directory".into());
@@ -76,18 +82,40 @@ fn read_zip_limited(bytes: &[u8], max_entry: usize, max_total: usize) -> Result<
         }
         let data_at = add(add(add(local, 30)?, u16_at(add(local, 26)?).ok_or("bad zip")?)?, u16_at(add(local, 28)?).ok_or("bad zip")?)?;
         let data = bytes.get(data_at..add(data_at, csize)?).ok_or_else(|| format!("{name}: truncated"))?;
-        let left = max_total.saturating_sub(total);
+        let left = max_total.saturating_sub(*total);
         let limit = max_entry.min(left);
         let too_big = || format!("{name}: unpacks to more than {} MB, too much for a preset", limit >> 20);
         let content = match method {
-            0 if data.len() > limit => return Err(too_big()),
+            0 if data.len() > limit => {
+                *total = total.saturating_add(limit);
+                return Err(too_big());
+            }
             0 => data.to_vec(),
-            8 => miniz_oxide::inflate::decompress_to_vec_with_limit(data, usize_.max(1).saturating_mul(2).saturating_add(1024).min(limit)).map_err(
-                |e| if matches!(e.status, miniz_oxide::inflate::TINFLStatus::HasMoreOutput) { too_big() } else { format!("{name}: {e:?}") },
-            )?,
+            8 => {
+                // the entry's own stated size, with slack, caps the inflate below `limit`
+                let cap = usize_.max(1).saturating_mul(2).saturating_add(1024);
+                match miniz_oxide::inflate::decompress_to_vec_with_limit(data, cap.min(limit)) {
+                    Ok(v) => v,
+                    Err(e) if matches!(e.status, miniz_oxide::inflate::TINFLStatus::HasMoreOutput) && cap < limit => {
+                        // not over the budget: only what was unpacked is spent
+                        *total = total.saturating_add(e.output.len());
+                        return Err(format!("{name}: unpacks to more than its stated size"));
+                    }
+                    Err(e) if matches!(e.status, miniz_oxide::inflate::TINFLStatus::HasMoreOutput) => {
+                        // past the budget (or the entry limit): its whole limit is spent
+                        *total = total.saturating_add(limit);
+                        return Err(too_big());
+                    }
+                    Err(e) => {
+                        // what a corrupt stream unpacked before failing was still unpacked: charge it
+                        *total = total.saturating_add(e.output.len());
+                        return Err(format!("{name}: {:?}", e.status));
+                    }
+                }
+            }
             m => return Err(format!("{name}: unsupported compression method {m}")),
         };
-        total = total.saturating_add(content.len());
+        *total = total.saturating_add(content.len());
         out.push((name, content));
     }
     Ok(out)
@@ -139,7 +167,11 @@ impl LuaParser<'_> {
             if self.s[self.i..].starts_with(b"--") {
                 self.i += 2;
                 if let Some(level) = self.long_bracket_level() {
-                    let _ = self.long_string(level);
+                    // an unterminated long comment runs to the end (as in Lua): going on past its
+                    // opening would search the rest of the file again for every such opening
+                    if self.long_string(level).is_err() {
+                        self.i = self.s.len();
+                    }
                 } else {
                     while self.i < self.s.len() && self.s[self.i] != b'\n' {
                         self.i += 1;
@@ -501,6 +533,24 @@ pub fn group_from_dir(dir: &str) -> Option<String> {
     dir.split(['/', '\\']).rev().find(|p| !p.is_empty() && !generic(p) && !bundle(p)).map(str::to_string)
 }
 
+/// The group a profile (a Look) at `inner` in a zip named `zip_stem` goes to when it names none: the group of the
+/// entry's folder in the zip, else of the zip's name ([`group_from_dir`]), else none (the profile's `Imported`). It
+/// depends on the zip alone, never on how the import found it (the zip chosen itself, or a folder holding it), so both
+/// import commands and both ways of finding a zip give the same profile (a profile without a UUID is found again by
+/// its name and group). A preset in the zip still falls back to the folder the zip was found in.
+pub fn zip_look_group(inner: &str, zip_stem: &str) -> Option<String> {
+    inner.rsplit_once('/').and_then(|(d, _)| group_from_dir(d)).or_else(|| group_from_dir(zip_stem))
+}
+
+/// The group a file found in imported folder `top` goes to when it names none: [`group_from_dir`] of the path from
+/// `top` (inclusive) to the file's folder. Both import commands group a folder's files by it, so a profile file without
+/// a group of its own lands in the same group (and is the same profile) whichever one reads it.
+pub fn folder_group(top: &Path, file: &Path) -> Option<String> {
+    let base = top.parent().unwrap_or(Path::new(""));
+    let rel = file.parent().and_then(|d| d.strip_prefix(base).ok())?;
+    group_from_dir(&rel.to_string_lossy())
+}
+
 pub(crate) fn build(props: &Props, values: &crate::crs_masks::Values, name: String, group: Option<String>, from_photo: bool) -> Option<Imported> {
     let (mut settings, mut unmapped) = crate::crs::to_partial_report(props, Some(values), crate::crs::Target::Any, crate::crs_masks::DEFAULT_ASPECT);
     if from_photo && let Some(o) = settings.as_object_mut() {
@@ -537,8 +587,68 @@ pub(crate) fn build(props: &Props, values: &crate::crs_masks::Values, name: Stri
 }
 
 /// Read the presets in file `name` (`bytes`); `group` names the group when the file doesn't
-/// (its folder). Zip bundles are read recursively.
+/// (its folder). Zip bundles are read recursively. A profile written as XMP
+/// (`crs:PresetType="Look"`) is not a preset: see [`read_presets_and_profiles`]. A zip's entries that
+/// can't be read are passed over when others give presets (an archive none of whose entries can be
+/// read is an error with each one's reason); [`read_presets_and_profiles`] names them one by one.
 pub fn read_presets(name: &str, bytes: &[u8], group: Option<String>) -> Result<Vec<Imported>, String> {
+    let read = read_presets_and_profiles(name, bytes, group);
+    let presets = read.presets?;
+    if presets.is_empty()
+        && let Some((entry, e)) = read.entry_errors.first()
+    {
+        return Err(format!("{entry}: {e}"));
+    }
+    if presets.is_empty() && !read.profiles.is_empty() {
+        return Err("a profile, not a preset (Import Profiles reads it)".into());
+    }
+    Ok(presets)
+}
+
+/// What [`read_presets_and_profiles`] found in one file.
+pub struct ReadFile {
+    /// Its presets (`Err`: none could be read, and why).
+    pub presets: Result<Vec<Imported>, String>,
+    /// The profiles written as XMP among them, given even when the presets fail.
+    pub profiles: Vec<crate::look_profiles::LookFile>,
+    /// The entries of a zip that couldn't be read while others could: `(path inside the zip,
+    /// reason)`. Each is a failure of its own, reported next to what the zip gave.
+    pub entry_errors: Vec<(String, String)>,
+}
+
+/// Read the presets in file `name` (`bytes`), and the profiles written as XMP among them (a pack
+/// mixes the two; those go to the imported profiles, never to the presets). `group` names the
+/// group when the file doesn't (its folder). Zip bundles are read recursively. The profiles found
+/// are given even when the presets fail, and a zip's damaged entries are given one by one next to
+/// what it held that could be read (a zip holding good presets or profiles and a damaged one gives
+/// the good ones and names the damaged one).
+pub fn read_presets_and_profiles(name: &str, bytes: &[u8], group: Option<String>) -> ReadFile {
+    read_with_effects(name, bytes, group, |_, _| false)
+}
+
+/// [`read_presets_and_profiles`] for a file that may hold mask effects too: a ZIP can contain mask effects
+/// beside develop presets and profiles, and each entry belongs to just one reader. `take_effect(entry, bytes)`
+/// takes an entry of a zip as a mask effect (true: it is one, read or reported by the effect reader); the other
+/// entries are read here. A zip that gave mask effects only is not a failure. Individual failures are kept
+/// alongside the successes of either reader.
+pub(crate) fn read_with_effects(name: &str, bytes: &[u8], group: Option<String>, mut take_effect: impl FnMut(&str, &[u8]) -> bool) -> ReadFile {
+    let mut profiles = Vec::new();
+    let mut entry_errors = Vec::new();
+    let presets = read(name, bytes, group.clone(), group, &mut take_effect, &mut profiles, &mut entry_errors);
+    ReadFile { presets, profiles, entry_errors }
+}
+
+/// `look_group`: the group a profile (a Look) read here goes to when it names none; `group` the one a preset does.
+/// They differ inside a zip ([`zip_look_group`]). `take_effect`: see [`read_with_effects`] (asked of a zip's entries).
+fn read(
+    name: &str,
+    bytes: &[u8],
+    group: Option<String>,
+    look_group: Option<String>,
+    take_effect: &mut dyn FnMut(&str, &[u8]) -> bool,
+    profiles: &mut Vec<crate::look_profiles::LookFile>,
+    entry_errors: &mut Vec<(String, String)>,
+) -> Result<Vec<Imported>, String> {
     let path = Path::new(name);
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Preset".into());
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
@@ -546,21 +656,48 @@ pub fn read_presets(name: &str, bytes: &[u8], group: Option<String>) -> Result<V
         "zip" => {
             let mut out = Vec::new();
             let mut errors = Vec::new();
-            for (inner, data) in read_zip(bytes)? {
+            let profiles_before = profiles.len();
+            let mut local = false;
+            let entries = read_zip(bytes)?;
+            // what the archive's entries left of the unpack budget: the Luminar packs inside it
+            // (archives themselves) unpack within it, not each with a budget of its own
+            let mut budget = MAX_ZIP_TOTAL.saturating_sub(entries.iter().map(|(_, d)| d.len()).sum());
+            for (inner, data) in entries {
+                if take_effect(&inner, &data) {
+                    local = true;
+                    continue;
+                }
                 let iext = Path::new(&inner).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
                 if !(PRESET_EXTS.contains(&iext.as_str()) || iext == crate::presets::LCPRESET_EXT) || iext == "zip" {
                     continue;
                 }
                 let dir_group =
                     inner.rsplit_once('/').and_then(|(d, _)| group_from_dir(d)).or_else(|| group_from_dir(&stem)).or_else(|| group.clone());
-                match read_presets(&inner, &data, dir_group) {
+                // a local adjustment preset is a mask effect's to read (and report), not a preset
+                if crate::cmd::mask_effect_files::parse_bytes(&inner, &data).is_some() {
+                    continue;
+                }
+                let read = if iext == "mplumpack" {
+                    crate::preset_luminar::read_mplumpack_within(&inner, &data, &mut budget)
+                } else {
+                    // (zips inside are passed over above: no entry errors come from below)
+                    read(&inner, &data, dir_group, zip_look_group(&inner, &stem), &mut |_, _| false, profiles, &mut Vec::new())
+                };
+                match read {
                     Ok(v) => out.extend(v),
-                    Err(e) => errors.push(format!("{inner}: {e}")),
+                    Err(e) => errors.push((inner, e)),
                 }
             }
-            if out.is_empty() {
-                return Err(if errors.is_empty() { "no presets in this archive".into() } else { errors.join("; ") });
+            // nothing could be read (and no mask effect was taken): the archive fails, with each entry's reason
+            if out.is_empty() && profiles.len() == profiles_before && !local {
+                return Err(if errors.is_empty() {
+                    "no presets in this archive".into()
+                } else {
+                    errors.iter().map(|(i, e)| format!("{i}: {e}")).collect::<Vec<_>>().join("; ")
+                });
             }
+            // else what could be read is given, and each damaged entry is a failure of its own
+            entry_errors.extend(errors);
             Ok(out)
         }
         "lmp" => crate::preset_luminar::read_lmp(name, bytes, group).map(|i| vec![i]),
@@ -576,6 +713,12 @@ pub fn read_presets(name: &str, bytes: &[u8], group: Option<String>) -> Result<V
             let text = String::from_utf8_lossy(bytes);
             let d = lightcraft_meta::parse_xmp(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
             let props = &d.properties;
+            if crate::look_profiles::is_look(props) {
+                // (a profile whose copy is larger than the library can read back is this file's failure: a zip's other
+                // entries are still read)
+                profiles.push(crate::look_profiles::from_props(props, &d.values, &stem, look_group, text.trim_start_matches('\u{feff}'))?);
+                return Ok(Vec::new());
+            }
             let name = props.get("crs:Name").and_then(|v| v.first()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or(stem);
             build(props, &d.values, name, group, false).map(|i| vec![i]).ok_or_else(|| "no develop settings in this XMP file".into())
         }
@@ -772,6 +915,68 @@ text]], z = ZSTR "loc" }"#,
     }
 
     #[test]
+    fn packs_inside_a_zip_share_its_unpack_budget() {
+        // two packs unpacking to 2 MB each on a 3 MB budget: the first spends it, the second is refused
+        let pad = vec![b' '; 2 << 20];
+        let pack = zip(&[("a.lmp", b"<plist/>"), ("pad.txt", &pad)], true);
+        let mut budget = 3 << 20;
+        let first = crate::preset_luminar::read_mplumpack_within("one.mplumpack", &pack, &mut budget).unwrap_err();
+        assert!(!first.contains("too much"), "{first}");
+        assert_eq!(budget, (1 << 20) - 8);
+        let second = crate::preset_luminar::read_mplumpack_within("two.mplumpack", &pack, &mut budget).unwrap_err();
+        assert!(second.contains("too much"), "{second}");
+    }
+
+    #[test]
+    fn a_pack_that_fails_part_way_still_spends_what_it_unpacked() {
+        // 2 MB unpacks, then an entry that does not fit the 3 MB budget: the next pack gets nothing
+        let pad = vec![b' '; 2 << 20];
+        let pack = zip(&[("a.txt", &pad), ("b.txt", &pad)], true);
+        let mut budget = 3 << 20;
+        let first = crate::preset_luminar::read_mplumpack_within("one.mplumpack", &pack, &mut budget).unwrap_err();
+        assert!(first.contains("too much"), "{first}");
+        assert_eq!(budget, 0);
+    }
+
+    #[test]
+    fn a_corrupt_deflate_entry_spends_what_it_unpacked() {
+        // 2 MB declared, the stream cut in half: it unpacks a part, then fails; the budget keeps the part
+        let pad = vec![b' '; 2 << 20];
+        let deflated = miniz_oxide::deflate::compress_to_vec(&pad, 6);
+        let mut pack = zip(&[("a.txt", &deflated[..deflated.len() / 2])], false);
+        let central = 30 + "a.txt".len() + deflated.len() / 2;
+        pack[8] = 8; // local header: method deflate
+        pack[central + 10] = 8; // central header: method deflate
+        pack[central + 24..central + 28].copy_from_slice(&(pad.len() as u32).to_le_bytes());
+        let mut budget = 3 << 20;
+        let err = crate::preset_luminar::read_mplumpack_within("one.mplumpack", &pack, &mut budget).unwrap_err();
+        assert!(!err.contains("too much"), "{err}");
+        assert!(budget < 3 << 20, "{budget}");
+    }
+
+    #[test]
+    fn an_unterminated_long_comment_ends_the_template() {
+        // 20 000 openings of a long comment that never closes: each used to search the rest of
+        // the file for its close (seconds to minutes); now the first ends the file
+        let text = format!("s = {{ a = 1 }} {}", "--[==[ ".repeat(20_000));
+        let t = std::time::Instant::now();
+        let _ = parse_lua(&text);
+        assert!(t.elapsed().as_secs() < 5, "took {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn an_entry_past_its_stated_size_spends_only_what_it_unpacked() {
+        // the stated size (1 byte) caps the inflate at 1026 bytes, far below the 1 MB limit
+        let mut lying = zip(&[("a.xmp", &vec![b' '; 10_000])], true);
+        let cd = lying.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        lying[cd + 24..cd + 28].copy_from_slice(&1u32.to_le_bytes());
+        let mut spent = 0;
+        let e = read_zip_spending(&lying, 1 << 20, 1 << 20, &mut spent).unwrap_err();
+        assert!(e.contains("stated size"), "{e}");
+        assert!(spent > 0 && spent <= 2048, "{spent}");
+    }
+
+    #[test]
     fn zip_bombs_are_refused() {
         // an entry unpacking past the limit (3 MB of zeros pack into a few kB): refused, named
         let zeros = vec![0u8; 3 << 20];
@@ -816,6 +1021,20 @@ text]], z = ZSTR "loc" }"#,
         }
         assert!(read_presets("empty.zip", &zip(&[("a.txt", b"x")], true), None).is_err());
         assert!(read_presets("bad.zip", b"not a zip", None).is_err());
+    }
+
+    /// A zip's good presets are read when another of its entries is malformed, as `read_presets` always gave them;
+    /// only an archive with nothing readable is an error. Before, the first malformed entry failed the whole read.
+    #[test]
+    fn a_zips_good_presets_are_read_past_a_malformed_entry() {
+        let z = zip(&[("Pack/Film/Warm Fade.lrtemplate", TEMPLATE.as_bytes()), ("Pack/Film/Broken.lrtemplate", b"not a template")], true);
+        let v = read_presets("pack.zip", &z, None).unwrap();
+        let names: Vec<_> = v.iter().map(|i| i.preset.name.as_str()).collect();
+        assert_eq!(names, ["Warm Fade"]);
+        // (the entry is still named by the read that reports entries)
+        assert_eq!(read_presets_and_profiles("pack.zip", &z, None).entry_errors.len(), 1);
+        let only_broken = zip(&[("Pack/Broken.lrtemplate", b"not a template")], true);
+        assert!(read_presets("broken.zip", &only_broken, None).unwrap_err().contains("Broken.lrtemplate"));
     }
 
     #[test]

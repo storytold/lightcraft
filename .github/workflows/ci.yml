@@ -1,34 +1,96 @@
 name: CI
 
-# Quality gates for every push to main and every pull request (`cargo xtask ci`), through the
-# suite's shared gate workflow in craft-common-actions.
+# Quality gates for every push to main and every pull request, through the suite's shared gate
+# workflow in craft-common-actions: a lint leg runs `cargo xtask ci --lint` and four test legs run
+# `cargo xtask ci --shard k/4`, which together are `cargo xtask ci`. The lint leg is its own check
+# (`gate / lint (ubuntu-24.04)`), next to `gate / gate (ubuntu-24.04)` for the shards; the nightly
+# candidate policy requires both (.github/nightly-signing-policy.json). Test builds are stripped, and
+# main runs save a rolling cache of the compiled workspace crates that pull requests restore; the
+# nightly run builds cold from source instead, as a check on the restored state.
 on:
   push:
     branches: [main]
   pull_request:
+    # `labeled` so adding `full-ci` reruns the gate in full; the job skips other labels.
+    types: [opened, synchronize, reopened, labeled]
+  schedule:
+    - cron: "37 3 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# A newer push to a PR branch cancels its older run; every push to main runs to the end.
+# A newer push to a PR branch cancels its older run; every push to main runs to the end. A label other
+# than `full-ci` gets a group of its own, so it cancels nothing.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}${{ github.event.action == 'labeled' && github.event.label.name != 'full-ci' && format('-label-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   gate:
+    if: github.event.action != 'labeled' || github.event.label.name == 'full-ci'
+    # cache-replace deletes the rolling cache entries the new one replaces, which needs actions: write.
+    # A job-level block replaces the defaults, so contents: read is repeated.
+    permissions:
+      contents: read
+      actions: write
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
+      # Every push to main runs its CI at once: no commit is superseded, so each has a result
+      # (the nightly signer needs one for its exact commit).
+      main-ci-interval-minutes: 0
       # Same craft-fonts commit as release.yml.
       craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
-      timeout-minutes: 90
-      # A green run takes about 40 min. A hung test is stopped at 80 min, so the log lists the
-      # processes still running and the leg fails as timed out instead of being cancelled at 90.
-      gate-timeout-minutes: 80
+      # The lint checks (fmt, clippy, heif, parity, layers, assets, roots, wasm) on their own leg, beside the tests.
+      lint-command: cargo xtask ci --lint
+      # The lint leg also runs gate.yml's unreached-Rust-files check: a PR fails when it adds a .rs file no mod,
+      # #[path] or include! reaches. `diff` (gate.yml's default) checks only the files the PR adds.
+      unreached-rs-mode: diff
+      # The tests in 4 shards: each runs the module paths xtask/shard-map.json gives it, and shard 4 runs every test
+      # the map doesn't list, so a new test always runs (xtask/src/shard.rs). Shard 1 also runs the doctests, the
+      # GPU probe and the translation-gaps report, which the map doesn't count. Measured on #5096's first run (cold
+      # lint cache): shards 20 / 30 / 23 / 22 min, of which 10-13 compiling; lint 28 min. Rebalance with
+      # `cargo xtask shard-map` when one shard's tests take over 1.5x the others' (allow for shard 1's extra work).
+      test-shards: 4
+      # Keep memory headroom: locally the full UI suite peaked at 14.61 GiB with four threads and 12.10 GiB with two.
+      # Pull requests (not `full-ci`, not `integration-*`) run `--affected`, against the merge commit's first
+      # parent, which the shallow checkout lacks until fetched. A failed fetch keeps the full shard.
+      shard-command: |
+        affected=()
+        if ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !startsWith(github.head_ref, 'integration-') }}; then
+          if git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA"; then
+            affected=(--affected --base HEAD^1)
+          else
+            echo "::warning::Could not fetch the PR base. Running the full shard."
+          fi
+        fi
+        RUST_TEST_THREADS=2 cargo xtask ci --shard "$GATE_SHARD/$GATE_SHARDS" "${affected[@]}"
+      # A cold build (no rolling entry to restore: the nightly run, a Cargo.lock or toolchain change) compiled for
+      # 26-33 min a shard on the fork, then ~17 min of tests; a hung test is still stopped well before the
+      # unsharded gate's 140.
+      timeout-minutes: 80
+      gate-timeout-minutes: 70
       # xtask ci runs cargo test: the demo scene cache is per process, so nextest is slower here.
       tools: ""
+      # Stripped test builds: binaries about a third the size, so the rolling cache entry below fits the
+      # repository's 10 GB Actions cache (older dependency-only entries use ~9.5 GB now and age out).
+      # Panics keep file:line; backtraces lose function names.
+      dev-strip: true
+      # CI only: drops Cargo.toml's line tables for the dev profile's workspace crates.
+      dev-debug: "0"
+      # The dependency cache also keeps the compiled workspace crates as one rolling entry, saved by shard 1 on
+      # main pushes and restored by every leg, so a PR rebuilds only the crates its diff touches.
+      cache-workspace-crates: true
+      # GB cap on the entry before compression; over it the largest test executables are dropped first.
+      cache-max-size: "6"
+      # The app binaries depend on nearly the whole workspace, so a cached copy is stale on any change. Not
+      # lightcraft-ui-egui's: dropping it made every PR leg in EffectCraft relink it.
+      cache-drop-executables: lightcraft lightcraft-cli lightcraft-web
+      # The saving leg deletes the entries its new one replaces, so old ones don't fill the 10 GB budget.
+      cache-replace: true
+      # The nightly run restores nothing and builds from source: a safety net for restored source mtimes.
+      cold-build: ${{ github.event_name == 'schedule' }}
       packages: >-
         pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
         libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
