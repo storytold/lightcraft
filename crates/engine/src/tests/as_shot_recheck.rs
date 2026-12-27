@@ -31,10 +31,15 @@ fn probing(s: &mut Session, white: (f64, f64), reads: &Arc<AtomicUsize>) {
 /// Two raws imported while their white was read as `stored`; the first is the active one. The files read as
 /// [`RIGHT`] now.
 fn imported(tag: &str, stored: (f64, f64)) -> (Session, Vec<PhotoId>, Arc<AtomicUsize>) {
+    imported_files(tag, stored, &["a.dng", "b.dng"])
+}
+
+/// [`imported`] for raws of these `names`.
+fn imported_files(tag: &str, stored: (f64, f64), names: &[&str]) -> (Session, Vec<PhotoId>, Arc<AtomicUsize>) {
     let dir = std::env::temp_dir().join(format!("lc-as-shot-recheck-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let paths: Vec<String> = ["a.dng", "b.dng"].iter().map(|n| dir.join(n).to_string_lossy().into_owned()).collect();
+    let paths: Vec<String> = names.iter().map(|n| dir.join(n).to_string_lossy().into_owned()).collect();
     for (i, p) in paths.iter().enumerate() {
         std::fs::write(p, [i as u8; 16]).unwrap();
     }
@@ -43,7 +48,7 @@ fn imported(tag: &str, stored: (f64, f64)) -> (Session, Vec<PhotoId>, Arc<Atomic
     probing(&mut s, stored, &reads);
     s.execute("library.import", &json!({"paths": paths})).unwrap();
     let ids: Vec<PhotoId> = s.catalog.photos().map(|p| p.id).collect();
-    assert_eq!(ids.len(), 2);
+    assert_eq!(ids.len(), names.len());
     s.execute("library.select", &json!({"ids": [ids[0].0]})).unwrap();
     probing(&mut s, RIGHT, &reads);
     reads.store(0, Ordering::Relaxed);
@@ -162,6 +167,20 @@ fn auto_sync_carries_only_the_number_that_moved() {
     s.auto_sync = true;
     s.execute("develop.merge", &json!({"settings": {"wb": {"mode": "custom", "temp": 5500.0, "tint": RIGHT.1, "scale": "kelvin"}}})).unwrap();
     assert_eq!((wb(&s, ids[0]), wb(&s, ids[1])), ((5500.0, RIGHT.1), (5500.0, 42.0)));
+}
+
+/// The active photo need not be a selected one: its own stored white still says which number moved.
+#[test]
+fn auto_sync_reads_the_white_of_an_active_photo_outside_the_selection() {
+    let (mut s, ids, _) = imported_files("outside", WRONG, &["a.dng", "b.dng", "c.dng"]);
+    for (id, tint) in [(ids[1], 42), (ids[2], 7)] {
+        s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+        s.execute("develop.wb", &json!({"temp": 3000, "tint": tint})).unwrap();
+    }
+    s.selection = crate::Selection { ids: vec![ids[1], ids[2]], active: Some(ids[0]) };
+    s.auto_sync = true;
+    s.execute("develop.merge", &json!({"settings": {"wb": {"mode": "custom", "temp": 5500.0, "tint": RIGHT.1, "scale": "kelvin"}}})).unwrap();
+    assert_eq!(ids.iter().map(|&id| wb(&s, id)).collect::<Vec<_>>(), [(5500.0, RIGHT.1), (5500.0, 42.0), (5500.0, 7.0)]);
 }
 
 /// Another raw at the photo's path now isn't the photo: its white isn't recorded, nor is it read at every edit.

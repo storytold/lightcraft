@@ -2736,8 +2736,11 @@ impl Session {
         }
         if self.auto_sync_applies(id, label) && self.develop_of(id).is_some_and(|d| d.wb != requested.wb) {
             // the others keep the number that didn't move: this photo's as-shot white says which one moved, and each
-            // of them starts from its own
-            let ids = self.selection.ids.clone();
+            // of them starts from its own (the photo edited need not be among the selected ones)
+            let mut ids = self.selection.ids.clone();
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
             self.recheck_as_shot_wb(&ids);
         }
         let own_auto = self.own_auto_wb(id, &requested, label);
