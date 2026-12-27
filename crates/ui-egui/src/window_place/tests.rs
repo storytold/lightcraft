@@ -687,46 +687,41 @@ fn a_window_clamped_to_its_screen_before_it_shows_is_still_fitted() {
     assert!(s.step(&clamped, 0.0, 1.0).is_empty() && s.done());
 }
 
-/// A first launch (nothing remembered) on a screen smaller than the default size: eframe clamps the default to the
-/// whole screen, taskbar included, so the window is fitted within the screen like a remembered one (issue #2472). It
-/// is never larger on either side than the default it was built at: a side the screen has room for stays as it was.
+/// A first launch (nothing remembered): the window is built at the default size, and eframe clamps it to a smaller
+/// screen, taskbar included. Each side of the default that reaches its screen (within a point and a half) is fitted
+/// within it, so the desktop's bars along that side stay in view; a side the screen has room for stays as it was built
+/// (issue #2472). A screen as large as the default on one side only (2048 × 1000 points) is fitted on that side.
 #[test]
-fn a_first_launch_on_a_small_screen_is_fitted_within_it() {
+fn a_first_launch_leaves_room_on_each_side_the_default_reaches() {
     use egui::ViewportCommand as C;
-    // (screen, fitted): screens in system points, with the default clamped to them by eframe before it shows
-    let screens = [
-        // smaller on both sides: 1366 × 768 at 100 %, 1280 × 720 points at 150 %, 1093 × 614 points at 125 %
-        ([1366.0, 768.0], true),
-        ([1280.0, 720.0], true),
-        ([1093.0, 614.0], true),
-        // smaller on one side only: narrower, and shorter (1440 × 900)
-        ([1536.0, 1100.0], true),
-        ([1440.0, 900.0], true),
-        // wider but shorter (2560 × 1080 at 125 %), taller but narrower
-        ([2048.0, 864.0], true),
-        ([1280.0, 1200.0], true),
-        // exactly the default size (3200 × 2000 at 200 %), and half a point off it either way (a fractional scale):
-        // the default covers all of these, and a window that covers its screen is never remembered
-        (DEFAULT_SIZE, true),
-        ([1600.5, 1000.5], true),
-        ([1599.5, 999.5], true),
-        // smaller than the window's minimum
-        ([800.0, 500.0], true),
-        // larger on both sides, and larger by more than the point and a half a covering window is allowed: left as
-        // the default opened
-        ([2560.0, 1440.0], false),
-        ([1920.0, 1080.0], false),
-        ([DEFAULT_SIZE[0] + 2.0, DEFAULT_SIZE[1] + 2.0], false),
-    ];
+    // screens in pixels, each at the system's scales 1, 1.25 and 2 (its size in system points is the pixels over the
+    // scale), with a few in points that are exactly or about the default on one side or both
+    let pixels = [[1366.0, 768.0], [1600.0, 1000.0], [2048.0, 1000.0], [1600.0, 2560.0], [1920.0, 1080.0]];
+    let mut screens: Vec<[f32; 2]> = Vec::new();
+    for scale in [1.0_f32, 1.25, 2.0] {
+        screens.extend(pixels.iter().map(|p| [p[0] / scale, p[1] / scale]));
+    }
+    screens.extend([
+        [1600.5, 1000.5],
+        [1599.5, 999.5],
+        [1601.0, 2000.0],
+        [3000.0, 1001.0],
+        [1536.0, 1100.0],
+        [2048.0, 864.0],
+        [800.0, 500.0],
+        [2560.0, 1440.0],
+        [DEFAULT_SIZE[0] + 2.0, DEFAULT_SIZE[1] + 2.0],
+    ]);
     for zoom in [1.0_f32, 1.25, 2.0] {
         let min = [MIN_SIZE[0] * zoom, MIN_SIZE[1] * zoom];
-        for (screen, fitted) in screens {
+        for &screen in &screens {
+            let reaches = [0, 1].map(|i| DEFAULT_SIZE[i] >= screen[i] - 1.5);
             let clamped = [DEFAULT_SIZE[0].min(screen[0]), DEFAULT_SIZE[1].min(screen[1])];
             let seen = Seen { size: Some(clamped), screen: Some(screen), ..Default::default() };
             let mut s = StartPlace::new(false).remembered(None);
             let told = s.step(&seen, 0.0, zoom);
             assert!(s.done());
-            if !fitted {
+            if !reaches[0] && !reaches[1] {
                 assert!(told.is_empty(), "{told:?} on {screen:?} at {zoom}");
                 continue;
             }
@@ -735,52 +730,73 @@ fn a_first_launch_on_a_small_screen_is_fitted_within_it() {
             let fit = [asked.x * zoom, asked.y * zoom];
             for i in 0..2 {
                 let at = format!("{fit:?} on {screen:?} at {zoom}");
-                // within the screen, and no larger than the default it was built at (or the minimum, where the
-                // interface's zoom makes that larger)
-                assert!(fit[i] <= screen[i] + 0.01 && fit[i] <= DEFAULT_SIZE[i].max(min[i]) + 0.01, "{at}");
-                // nine tenths of the whole screen, or the minimum where that is larger: the taskbar and the window's
-                // frame are not measured, so at 125 % only 614 − 560 = 54 points are left for them
-                assert!(fit[i] <= (screen[i] * 0.9).max(min[i]) + 0.01, "{at}");
-                // never below the minimum, unless the screen is smaller than that
+                // within the screen, and never below the minimum unless the screen is smaller than that
+                assert!(fit[i] <= screen[i] + 0.01, "{at}");
                 assert!(fit[i] >= min[i].min(screen[i]) - 0.01, "{at}");
-                // a side the screen has room for stays as the default was built
-                if DEFAULT_SIZE[i] <= screen[i] * 0.9 && min[i] <= DEFAULT_SIZE[i] {
-                    assert!((fit[i] - DEFAULT_SIZE[i]).abs() < 0.01, "{at}");
-                }
-                // and a side the minimum leaves room on no longer covers the screen
-                if min[i] < screen[i] {
-                    assert!(fit[i] < screen[i], "{at}");
+                if reaches[i] {
+                    // a side that reached its screen leaves room along it, unless the minimum fills the screen
+                    if min[i] < screen[i] {
+                        assert!(fit[i] < screen[i] - 1.5, "{at}");
+                    }
+                    // nine tenths of it, or the minimum where that is larger: the taskbar and frame are not measured
+                    assert!(fit[i] <= (screen[i] * 0.9).max(min[i]) + 0.01, "{at}");
+                } else {
+                    // a side the screen has room for stays as the default was built (or the minimum, if larger)
+                    assert!((fit[i] - DEFAULT_SIZE[i].max(min[i]).min(screen[i])).abs() < 0.01, "{at}");
                 }
             }
-            if zoom == 1.0 && fit[0] < screen[0] - 2.0 && fit[1] < screen[1] - 2.0 {
-                relaunched_at_the_same_size(screen, fit);
+            if fit[0] < screen[0] - 2.0 && fit[1] < screen[1] - 2.0 {
+                launches_settle(screen, fit, zoom);
             }
         }
     }
-    // a size the person chose on a larger screen, as large as this one: theirs to keep, unlike the default
-    let equal = Seen { size: Some(DEFAULT_SIZE), screen: Some(DEFAULT_SIZE), ..Default::default() };
-    let mut s = StartPlace::new(false).remembered(Some(DEFAULT_SIZE));
-    assert!(s.step(&equal, 0.0, 1.0).is_empty() && s.done());
     // opened maximized (the system fits it to the work area): left alone
     let maximized = Seen { zoomed: true, size: Some([1366.0, 728.0]), screen: Some([1366.0, 768.0]), ..Default::default() };
     let mut s = StartPlace::new(false).remembered(None);
     assert!(s.step(&maximized, 0.0, 1.0).is_empty());
 }
 
-/// The window fitted on a first launch (`fit`, on `screen`) is remembered once it has rested, and the next launch
+/// A size the person chose keeps its own rule on the same screens: it is fitted only when larger than the screen,
+/// and one as large as the screen on a side, or on both, is theirs to keep (a review thread on #6963 asked that a
+/// saved 1600 × 1000 stays on such a screen).
+#[test]
+fn a_saved_size_is_fitted_only_when_larger_than_its_screen() {
+    use egui::ViewportCommand as C;
+    let kept = [
+        ([1600.0, 1000.0], [1600.0, 1000.0]),
+        ([1600.0, 1000.0], [2048.0, 1000.0]),
+        ([1600.0, 1000.0], [1600.0, 2560.0]),
+        ([1600.0, 1000.0], [1920.0, 1080.0]),
+        ([1366.0, 768.0], [1366.0, 768.0]),
+    ];
+    for (saved, screen) in kept {
+        let seen = Seen { size: Some(saved), screen: Some(screen), ..Default::default() };
+        let mut s = StartPlace::new(false).remembered(Some(saved));
+        assert!(s.step(&seen, 0.0, 1.0).is_empty() && s.done(), "{saved:?} on {screen:?}");
+    }
+    // larger on one side: fitted on both, as before
+    let seen = Seen { size: Some([1600.0, 864.0]), screen: Some([2048.0, 864.0]), ..Default::default() };
+    let mut s = StartPlace::new(false).remembered(Some([1600.0, 1000.0]));
+    let Some(C::InnerSize(asked)) = s.step(&seen, 0.0, 1.0).last().cloned() else { panic!("not fitted") };
+    assert!(asked.x < 2048.0 && asked.y < 864.0, "{asked:?}");
+}
+
+/// The window fitted on a first launch (`fit`, on `screen`) is remembered once it has rested, and every later launch
 /// opens at that size and leaves it as it is (issue #2472).
-fn relaunched_at_the_same_size(screen: [f32; 2], fit: [f32; 2]) {
+fn launches_settle(screen: [f32; 2], fit: [f32; 2], zoom: f32) {
     let fitted = Seen { size: Some(fit), screen: Some(screen), ..Default::default() };
     for live in [true, false] {
-        let mut watch = WindowWatch::told_live(live);
         let mut remembered = None;
-        for frame in 0..10 {
-            remembered = watch.note(remembered, &fitted, 1.0 + f64::from(frame) * 0.1);
+        for launch in 0..3 {
+            let mut watch = WindowWatch::told_live(live);
+            for frame in 0..10 {
+                remembered = watch.note(remembered, &fitted, 1.0 + f64::from(frame) * 0.1);
+            }
+            let kept = remembered.and_then(WindowPlace::checked);
+            assert_eq!(kept, Some(place(fit, false)), "remembered on {screen:?}, launch {launch}");
+            let mut next = StartPlace::new(false).remembered(kept.map(|w| w.size));
+            assert!(next.step(&fitted, 0.0, zoom).is_empty() && next.done(), "refitted on {screen:?}, launch {launch}");
         }
-        let kept = remembered.and_then(WindowPlace::checked);
-        assert_eq!(kept, Some(place(fit, false)), "remembered on {screen:?}");
-        let mut next = StartPlace::new(false).remembered(kept.map(|w| w.size));
-        assert!(next.step(&fitted, 0.0, 1.0).is_empty() && next.done(), "refitted on {screen:?}");
     }
 }
 

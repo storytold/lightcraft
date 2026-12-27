@@ -394,11 +394,10 @@ impl StartPlace {
     }
 
     /// The size the window was remembered at and built with (`size`, system points; `None` when nothing was
-    /// remembered and it was built at [`DEFAULT_SIZE`]): a window built larger than its screen, or on a first launch
-    /// covering all of it, is fitted to it (a first window no larger on either side than it was built at) even when it
-    /// was clamped to the whole screen before it was first seen (eframe clamps 1600 × 1000 to the full size of a
-    /// 1366 × 768 screen, taskbar included, and a window that covers its screen is never remembered, so without this
-    /// every launch would open that way).
+    /// remembered and it was built at [`DEFAULT_SIZE`]). A remembered size larger than its screen is fitted to it. On a
+    /// first launch each side of the default that reaches its screen is fitted, the other kept, even when eframe
+    /// clamped the window to the whole screen before it was first seen (1600 × 1000 on a 1366 × 768 screen, taskbar
+    /// included; 2048 × 1000 points keeps 1600 across and fits 1000 down).
     pub fn remembered(mut self, size: Option<[f32; 2]>) -> StartPlace {
         self.first_launch = size.is_none();
         self.remembered = Some(size.unwrap_or(DEFAULT_SIZE)).filter(|s| s.iter().all(|v| v.is_finite()));
@@ -427,34 +426,39 @@ impl StartPlace {
         let shown = *self.shown.get_or_insert(now);
         if !self.maximize {
             self.done = true;
-            // remembered larger than this screen, or on a first launch covering all of it (a screen of exactly the
-            // default size, or within a point and a half of it, as [`covers`] has it): fitted to it, and never larger
-            // than it (a screen smaller than the window's minimum lowers the minimum to the screen). A window that
-            // covers its screen is never remembered, so without the fit a first window would open that way at every
-            // launch. A size the person chose is kept when it is no larger than the screen, and so is the size seen,
-            // as a window the person made as large as the screen is theirs to keep; a screen larger than the default
-            // size by more than that leaves the default as it is.
-            let larger = |s: [f32; 2]| s[0] > screen[0] + SAME_WITHIN || s[1] > screen[1] + SAME_WITHIN;
-            let first_launch = self.first_launch;
-            let built_too_large = |s: [f32; 2]| larger(s) || (first_launch && covers(s, screen));
-            if !seen.zoomed && (larger(size) || self.remembered.is_some_and(built_too_large)) {
-                // (`seen` is in the system's points, the commands in the interface's)
-                let zoom = interface_zoom(zoom);
-                let min = native_min(zoom);
-                // a first window is no larger on either side than the default it was built at: a side the screen
-                // has room for (a wide but short screen) stays as it was built
-                let built = self.remembered.filter(|_| first_launch);
-                let side = |i: usize| {
-                    let fit = screen[i] * FIT_TO_SCREEN;
-                    built.map_or(fit, |b| fit.min(b[i])).max(min[i]).min(screen[i])
-                };
-                let fit = [side(0), side(1)];
-                // a minimum larger than the fitted size (a small screen, a zoomed interface) is lowered to it first
-                let mut told = min_within(fit, zoom);
-                told.push(egui::ViewportCommand::InnerSize(egui::vec2(fit[0] / zoom, fit[1] / zoom)));
-                return told;
+            if seen.zoomed {
+                return Vec::new();
             }
-            return Vec::new();
+            // (`seen` is in the system's points, the commands in the interface's)
+            let zoom = interface_zoom(zoom);
+            let min = native_min(zoom);
+            // a side fitted to its screen: nine tenths of it, never below the minimum nor larger than the screen (a
+            // screen smaller than the window's minimum lowers the minimum to the screen)
+            let fitted = |i: usize| (screen[i] * FIT_TO_SCREEN).max(min[i]).min(screen[i]);
+            let fit = if self.first_launch {
+                // a first launch, built at the default size: each side that reaches its screen (within a point and a
+                // half) is fitted, so the desktop's bars along it stay in view; a side the screen has room for stays
+                // as it was built (2048 × 1000 opens 1600 × 900)
+                let built = self.remembered.unwrap_or(DEFAULT_SIZE);
+                let reaches = |i: usize| built[i] >= screen[i] - SAME_WITHIN || size[i] > screen[i] + SAME_WITHIN;
+                if !reaches(0) && !reaches(1) {
+                    return Vec::new();
+                }
+                let side = |i: usize| if reaches(i) { fitted(i) } else { built[i].max(min[i]).min(screen[i]) };
+                [side(0), side(1)]
+            } else {
+                // a size the person chose: fitted only when it is larger than this screen (a display unplugged, a
+                // smaller one, another scale); one as large as the screen is theirs to keep
+                let larger = |s: [f32; 2]| s[0] > screen[0] + SAME_WITHIN || s[1] > screen[1] + SAME_WITHIN;
+                if !larger(size) && !self.remembered.is_some_and(larger) {
+                    return Vec::new();
+                }
+                [fitted(0), fitted(1)]
+            };
+            // a minimum larger than the fitted size (a small screen, a zoomed interface) is lowered to it first
+            let mut told = min_within(fit, zoom);
+            told.push(egui::ViewportCommand::InnerSize(egui::vec2(fit[0] / zoom, fit[1] / zoom)));
+            return told;
         }
         let fills = size[0] >= screen[0] * MAXIMIZED_ACROSS && size[1] >= screen[1] * MAXIMIZED_DOWN;
         match self.asked {

@@ -3,12 +3,13 @@
 ## Unreleased
 
 ### The first window fits a small screen
-- On a screen smaller than 1600 × 1000 points on either side, or exactly that size, such as a 1366 × 768 laptop, the
-  first launch no longer opens a window that covers the whole screen. Each side opens at nine tenths of the screen or
-  at its default size, whichever is smaller, but never below the window's smallest size (900 × 560 points), and the
-  window reopens at that size next time (#2472). The taskbar and the window's title bar are not measured: on a very
-  small screen or at a large display scale (1366 × 768 at 125 %), they can still cover the bottom of the window, which
-  can't be made smaller than that.
+- On a screen no larger than 1600 × 1000 points on one side or both (to within a point and a half), such as a
+  1366 × 768 laptop or a 2048 × 1000 display, the first launch no longer opens a window that reaches the edges of the
+  screen on that side. Each such side opens at nine tenths of the screen, the other side at its default size, never
+  below the window's smallest size (900 × 560 points at the interface's normal size), and the window reopens at that
+  size next time (#2472). The taskbar and the window's title bar are not measured: on a very small screen or at a
+  large display scale (1366 × 768 at 125 %), they can still cover the bottom of the window, which can't be made
+  smaller than that.
 
 ### Move Files to Trash in the app
 - On macOS and other Unix systems, choose **Photo ▸ Move Files to Trash…** or use a photo's grid menu. The app asks
