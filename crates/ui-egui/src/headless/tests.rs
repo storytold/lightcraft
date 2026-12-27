@@ -6235,7 +6235,8 @@ fn display_profile_converts_previews() {
     use crate::render::Slot;
     let dir = std::env::temp_dir().join(format!("lightcraft-display-ui-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let p3 = dir.join("p3.icc");
+    // The command, the saved setting and the loader must agree on the exact filename.
+    let p3 = dir.join("p3.icc\u{a0}");
     std::fs::write(&p3, lightcraft_codecs::icc::write_named(lightcraft_codecs::NamedSpace::DisplayP3)).unwrap();
     let bad = dir.join("bad.icc");
     std::fs::write(&bad, b"not a profile").unwrap();
