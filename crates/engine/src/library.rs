@@ -1845,12 +1845,22 @@ impl Session {
     /// library that could not upgrade at open, try before changing either one.
     /// A failed upgrade then leaves the log available for older-format edits.
     pub(crate) fn prepare_filter_save(&mut self, filter: &lightcraft_catalog::Filter) -> Result<()> {
-        if !self.library.as_ref().is_some_and(|lib| lib.journal.needs_snapshot_for_filter(filter)) {
+        self.prepare_upgrade(|journal| journal.needs_snapshot_for_filter(filter))
+    }
+
+    /// [`Self::prepare_filter_save`] for `ops` about to be committed: when the upgrade they need can't be written they are
+    /// refused before they are applied, instead of waiting in the queue and keeping every later edit from being saved.
+    pub(crate) fn prepare_ops_save(&mut self, ops: &[lightcraft_catalog::Op]) -> Result<()> {
+        self.prepare_upgrade(|journal| journal.needs_snapshot_for(ops))
+    }
+
+    fn prepare_upgrade(&mut self, needed: impl Fn(&lightcraft_catalog::Journal) -> bool) -> Result<()> {
+        if !self.library.as_ref().is_some_and(|lib| needed(&lib.journal)) {
             return Ok(());
         }
         self.persist()?;
         if let Some(lib) = self.library.as_mut()
-            && lib.journal.needs_snapshot_for_filter(filter)
+            && needed(&lib.journal)
         {
             let saved = snapshot_for_upgrade(&mut lib.journal, &self.catalog, 0, self.interaction.as_ref());
             note_upgrade_kept(lib);

@@ -139,6 +139,7 @@ fn reject_faces(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let photos = ops.len();
     if !ops.is_empty() {
+        s.prepare_ops_save(&ops)?;
         s.commit(if names == 1 { "Reject Name" } else { "Reject Names" }, Op::Batch { ops })?;
         s.skip_auto_write = true;
     }

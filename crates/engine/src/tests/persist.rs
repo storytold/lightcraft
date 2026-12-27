@@ -201,6 +201,37 @@ fn a_missing_preset_cannot_be_read_without_its_condition_by_an_older_build() {
     assert!(report.upgraded_from.is_none(), "the snapshot must already be current when the preset is written");
 }
 
+/// A rejection needs catalog format 26. In a library whose upgrade can't be written it is refused and changes nothing, so
+/// the edits after it are still saved.
+#[test]
+fn a_rejected_face_that_cannot_be_saved_does_not_keep_later_edits_from_being_saved() {
+    use lightcraft_catalog::{Catalog, Op, Photo, Source};
+
+    let store = Flaky { snapshots_only: true, ..Default::default() };
+    let mut catalog = Catalog::new();
+    let id = catalog.alloc_photo_id();
+    let mut photo = Photo::new(id, Source::Demo { scene: 0 }, "a.jpg", "JPEG", 64, 64, "");
+    photo.meta.regions.push(super::face_recognize::region(0.1, None));
+    catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":25,\"seq\":0,\"catalog\":{}}}\n", catalog.to_snapshot());
+    store.files.set("catalog.snap", snapshot.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false);
+    let rejected = |s: &Session| s.catalog.photo(id).unwrap().meta.regions[0].rejected.clone();
+
+    let reject = json!({"faces": [{"photo": id.0, "index": 0}], "name": "Ann"});
+    let undo = s.undo.len();
+    assert!(s.execute("faces.reject", &reject).is_err());
+    assert_eq!((rejected(&s).len(), s.undo.len()), (0, undo), "nothing changed");
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 4})).unwrap();
+    assert_eq!(s.unsaved(), None);
+    assert_eq!(open(&store.crash_copy(), false).catalog.photo(id).unwrap().rating, 4);
+
+    store.set_failing(false);
+    s.execute("faces.reject", &reject).unwrap();
+    assert_eq!(rejected(&open(&store.crash_copy(), false)), ["Ann"]);
+}
+
 #[test]
 fn source_fact_upgrade_saves_the_committed_catalog_during_an_interaction() {
     use lightcraft_catalog::{Catalog, MediaKind, Op, Photo, Source};
