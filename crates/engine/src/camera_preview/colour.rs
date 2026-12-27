@@ -257,17 +257,32 @@ const MIN_SPIKE_RATIO: f64 = 2.0;
 /// segment included, is the curve's own shape (an ordinary toe or shoulder) and is left as it is.
 const MAX_SPIKE_WIDTH: f64 = std::f64::consts::LN_2;
 
-/// `knots` with each elasticity spike spread: a run of one or more segments no wider than [`MAX_SPIKE_WIDTH`], whose
-/// end-to-end elasticity is more than [`MAX_SPIKE_ELASTICITY`] above, and [`MIN_SPIKE_RATIO`] times, that of the segment
-/// before it and of the one after it. The knots of the run move onto the straight log-log line between the unchanged outer ends of the run and its two
-/// neighbouring segments, so the band's slope is spread over them and monotonicity is kept. Knots away from a spike do
-/// not move, and a curve without one is returned as it is.
+/// Sample each side of a very narrow band over at least half a stop. Adjacent segments can be part
+/// of the same rise when the quantile knots bunch together. In #3865 the slope remained elevated
+/// across several such segments, although the further shoulders were much gentler. Require both a
+/// sizeable absolute rise and a proportional rise above the steeper shoulder.
+const SPIKE_NEIGHBOURHOOD: f64 = MAX_SPIKE_WIDTH / 2.0;
+const MIN_NEIGHBOURHOOD_EXCESS: f64 = 0.75;
+const MIN_NEIGHBOURHOOD_RATIO: f64 = 1.5;
+
+/// Spread sharp rises of elasticity over the segment on either side, or over a wider brightness
+/// neighbourhood if immediate neighbours mask the rise. Redistribute the affected window's
+/// output on the log-log line between its existing endpoints. The new slope is the original
+/// window's average, keeping monotonicity and the total contrast across the window.
 fn flatten_spikes(knots: [[f32; 2]; 32]) -> [[f32; 2]; 32] {
     let u: [f64; 32] = std::array::from_fn(|i| f64::from(knots[i][0]).ln());
     let mut v: [f64; 32] = std::array::from_fn(|i| (f64::from(knots[i][1]) + ELASTICITY_BLACK).ln());
     if u.iter().chain(v.iter()).any(|x| !x.is_finite()) || u.windows(2).any(|w| w[1] <= w[0]) {
         return knots;
     }
+    // The nearest knots at least half a stop away keep the comparison on a brightness scale
+    // even when the fit samples the JPEG densely. Without a knot within a stop the comparison
+    // would span too much of the curve.
+    let left = u.map(|x| u.partition_point(|&k| k <= x - SPIKE_NEIGHBOURHOOD).checked_sub(1).filter(|&i| x - u[i] <= MAX_SPIKE_WIDTH));
+    let right = u.map(|x| {
+        let i = u.partition_point(|&k| k < x + SPIKE_NEIGHBOURHOOD);
+        u.get(i).filter(|&&k| k - x <= MAX_SPIKE_WIDTH).map(|_| i)
+    });
     let mut moved = [false; 32];
     for _ in 0..64 {
         let slope = |a: usize, b: usize| (v[b] - v[a]) / (u[b] - u[a]);
@@ -275,12 +290,22 @@ fn flatten_spikes(knots: [[f32; 2]; 32]) -> [[f32; 2]; 32] {
         let spike = (1..30)
             .flat_map(|a| (a + 1..31).map(move |b| (a, b)))
             .filter(|&(a, b)| u[b] - u[a] <= MAX_SPIKE_WIDTH)
-            .map(|(a, b)| (a, b, slope(a, b), slope(a - 1, a).max(slope(b, b + 1))))
-            .filter(|&(_, _, run, flank)| run - flank > MAX_SPIKE_ELASTICITY && run > MIN_SPIKE_RATIO * flank)
-            .max_by(|x, y| (x.2 - x.3).total_cmp(&(y.2 - y.3)));
-        let Some((a, b, _, _)) = spike else { break };
-        let (lo, hi) = (a - 1, b + 1);
-        for k in a..=b {
+            .filter_map(|(a, b)| {
+                let run = slope(a, b);
+                let flank = slope(a - 1, a).max(slope(b, b + 1));
+                if run - flank > MAX_SPIKE_ELASTICITY && run > MIN_SPIKE_RATIO * flank {
+                    return Some((a - 1, b + 1, run - flank));
+                }
+                if u[b] - u[a] > SPIKE_NEIGHBOURHOOD {
+                    return None;
+                }
+                let (lo, hi) = (left[a]?, right[b]?);
+                let flank = slope(lo, a).max(slope(b, hi));
+                (run - flank > MIN_NEIGHBOURHOOD_EXCESS && run > MIN_NEIGHBOURHOOD_RATIO * flank).then_some((lo, hi, run - flank))
+            })
+            .max_by(|x, y| x.2.total_cmp(&y.2));
+        let Some((lo, hi, _)) = spike else { break };
+        for k in lo + 1..hi {
             v[k] = v[lo] + (v[hi] - v[lo]) * (u[k] - u[lo]) / (u[hi] - u[lo]);
             moved[k] = true;
         }

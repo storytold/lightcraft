@@ -2672,6 +2672,58 @@ fn assert_spike_spread(inside: usize) {
     );
 }
 
+/// Clustered knots can hide a sharp change of contrast from the immediate-neighbour check (#3865).
+/// A steep slope sustained over a wider brightness range remains part of the fitted curve.
+#[test]
+fn fitted_tone_spreads_clustered_slope_rises_and_keeps_broad_contrast() {
+    let fitted_tone = |broad| {
+        let mut scene_ev = -7.0f64;
+        let mut display_ev = 0.004f64.log2();
+        let mut knots = [[0.0; 2]; 32];
+        knots[0] = [scene_ev.exp2() as f32, (display_ev.exp2() - ELASTICITY_BLACK) as f32];
+        for (i, knot) in knots[1..].iter_mut().enumerate() {
+            let width = if (9..23).contains(&i) { 0.11 } else { 0.22 };
+            let slope = if broad {
+                if (9..22).contains(&i) { 2.4 } else { 0.8 }
+            } else {
+                match i {
+                    11 | 12 => 1.45,
+                    13 => 2.4,
+                    14 => 1.8,
+                    _ => 0.8,
+                }
+            };
+            scene_ev += width;
+            display_ev += slope * width;
+            *knot = [scene_ev.exp2() as f32, (display_ev.exp2() - ELASTICITY_BLACK) as f32];
+        }
+        let tone = CameraTone::new(knots).unwrap();
+        tone.with_chroma(tone.chroma().map(|_| 0.85)).unwrap()
+    };
+    let peak = |tone: &CameraTone| {
+        tone.knots()
+            .windows(2)
+            .map(|w| {
+                ((f64::from(w[1][1]) + ELASTICITY_BLACK) / (f64::from(w[0][1]) + ELASTICITY_BLACK)).ln()
+                    / (f64::from(w[1][0]) / f64::from(w[0][0])).ln()
+            })
+            .fold(0.0, f64::max)
+    };
+    let narrow = fitted_tone(false);
+    assert!(peak(&narrow) < MAX_TONE_ELASTICITY);
+    let (rendered, _) = rendered_and_tagged(narrow);
+    assert!(peak(&rendered) < 0.75 * peak(&narrow), "the slope spike is spread: {}", peak(&rendered));
+    assert!(rendered.knots().windows(2).all(|w| w[1][1] >= w[0][1]));
+    assert!(rendered.knots().iter().zip(narrow.knots()).all(|(a, b)| a[0] == b[0]));
+    assert_eq!(rendered.knots().first(), narrow.knots().first());
+    assert_eq!(rendered.knots().last(), narrow.knots().last());
+    assert_eq!(rendered.chroma(), narrow.chroma());
+
+    let broad = fitted_tone(true);
+    let (rendered, _) = rendered_and_tagged(broad);
+    assert_eq!(rendered, broad, "the sustained contrast stays where it was fitted");
+}
+
 /// A smooth camera curve, with no band steeper than its neighbours, keeps its knots in the render, and the tags
 /// carry the render's curve sampled densely.
 #[test]
