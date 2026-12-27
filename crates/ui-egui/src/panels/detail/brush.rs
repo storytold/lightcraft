@@ -80,7 +80,7 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
                     let _ = app.run("spot.select", json!({"index": index}));
                 }
                 // while a spot is dragged, the turn is part of the drag's undo step
-                if !matches!(app.gesture, Some(super::Gesture::SpotMove { held: Some(_), .. })) {
+                if !matches!(&app.gesture, Some(super::Gesture::SpotMove { spot, held: Some(h), .. }) if h.holds(app, *spot)) {
                     if ui.data(|d| d.get_temp::<(usize, f64)>(egui::Id::unique(WHEEL_EDIT))).is_none() {
                         let _ = app.run("develop.beginInteraction", json!({"label": "Edit Spot"}));
                     }

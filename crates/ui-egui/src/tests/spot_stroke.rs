@@ -345,3 +345,30 @@ fn the_wheel_resizes_a_dragged_spot_and_the_drag_goes_on() {
     assert!(after.points[0].y > turned.points[0].y + 0.1, "{turned:?} {after:?}");
     assert_eq!(h.app.session.undo.len(), steps + 1);
 }
+
+/// A drag belongs to the photo it began on: another one made active meanwhile keeps its spots, also when one of them is
+/// where the dragged one was.
+#[test]
+fn a_pin_drag_leaves_another_photos_equal_spot_alone() {
+    let mut h = remove_tool();
+    let a = h.app.session.active().expect("active photo");
+    let b = h.app.session.visible_cloned().into_iter().find(|&id| id != a).expect("a second photo");
+    pointer(&mut h, "down", 0.4, 0.4);
+    pointer(&mut h, "up", 0.4, 0.4);
+    pointer(&mut h, "down", 0.4, 0.4);
+    pointer(&mut h, "drag", 0.4, 0.45);
+    pointer(&mut h, "drag", 0.4, 0.5);
+    let dragged = spots(&h);
+    let mut d = (*h.app.session.develop_of(b).expect("settings")).clone();
+    d.spots = dragged.clone();
+    h.app.session.set_develop(b, d, "spot").expect("set");
+    assert!(h.app.session.interaction.is_some(), "the drag goes on");
+    h.app.session.selection = lightcraft_engine::Selection::single(b);
+    h.step();
+    pointer(&mut h, "drag", 0.4, 0.6);
+    pointer(&mut h, "drag", 0.4, 0.7);
+    pointer(&mut h, "up", 0.4, 0.7);
+    assert_eq!(h.app.session.active(), Some(b));
+    assert_eq!(spots(&h), dragged);
+    assert_eq!(h.app.session.develop_of(a).expect("settings").spots, dragged);
+}

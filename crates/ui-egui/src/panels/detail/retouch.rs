@@ -3,7 +3,8 @@ use super::masks::{pin, pins_live};
 use super::{DevelopSettings, Gesture, LightcraftApp, Point, Pos2, Rect, Stroke, ToolOverlay, json, register, vec2};
 use crate::panels::spot_outline;
 use crate::theme::Tokens;
-use lightcraft_develop::SpotMode;
+use lightcraft_catalog::PhotoId;
+use lightcraft_develop::{Spot, SpotMode};
 
 // ------------------------------------------------------------------------ remove
 
@@ -45,20 +46,27 @@ pub(crate) fn spot_brush(tool: &str) -> Option<&'static str> {
     }
 }
 
-/// The spot a drag moves: the drag's undo step, and where the spot was after the drag last moved it.
+/// The spot a drag moves: the drag's undo step, the photo, and the spot as the drag last left it, but for its size and
+/// feather, which the wheel and the keys may change meanwhile.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HeldSpot {
     interaction: u64,
-    points: Vec<Point>,
-    source_offset: Option<Point>,
+    photo: PhotoId,
+    spot: Spot,
 }
 
 impl HeldSpot {
     /// Spot `spot` of the active photo as it is now, held by the running interaction.
     fn of(app: &LightcraftApp, spot: usize) -> Option<Self> {
-        let d = app.session.develop_of(app.session.active()?)?;
-        let s = d.spots.get(spot)?;
-        Some(Self { interaction: app.session.interaction_serial()?, points: s.points.clone(), source_offset: s.source_offset })
+        let photo = app.session.active()?;
+        let d = app.session.develop_of(photo)?;
+        let spot = Spot { size: 0.0, feather: 0.0, ..d.spots.get(spot)?.clone() };
+        Some(Self { interaction: app.session.interaction_serial()?, photo, spot })
+    }
+
+    /// Whether the drag still has its undo step and its spot, at place `spot` of the active photo.
+    pub(super) fn holds(&self, app: &LightcraftApp, spot: usize) -> bool {
+        Self::of(app, spot).as_ref() == Some(self)
     }
 }
 
@@ -155,7 +163,7 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
     if let Some(Gesture::SpotMove { spot, source, mut held }) = app.gesture.clone() {
         // The spot is known by its place in the list. An undo, or a script, may have put another one there (issue
         // #7122), or ended the drag's undo step: then the drag is over, though the button is still down.
-        if let Some(h) = held.take_if(|h| HeldSpot::of(app, spot).as_ref() != Some(&*h)) {
+        if let Some(h) = held.take_if(|h| !h.holds(app, spot)) {
             if app.session.interaction_serial() == Some(h.interaction) {
                 let _ = app.run("develop.endInteraction", json!({}));
             }
