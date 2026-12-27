@@ -638,7 +638,7 @@ fn find_missing_says_when_a_local_photo_keeps_the_file() {
     // rated no more: found, and nothing to explain
     app.session.execute("edit.undo", &json!({})).unwrap();
     let r = run_item(&mut app, "file.findMissing", json!({"folder": new, "wait": true})).unwrap();
-    assert_eq!((r["found"].as_array().map(Vec::len), &r["heldLocal"]), (Some(1), &json!(0)), "{r}");
+    assert_eq!((r["found"].as_array().map(Vec::len), r.get("heldLocal")), (Some(1), None), "{r}");
     let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
     assert!(!toast.contains("in Local"), "{toast}");
     let _ = std::fs::remove_dir_all(&dir);

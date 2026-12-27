@@ -516,8 +516,12 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
         }
     }
     let mut out = FindPlan { found, missing, ambiguous }.to_json();
-    out["replacedLocal"] = json!(replaced.len());
-    out["heldLocal"] = json!(held_local);
+    // (left out when there are none: the usual answer stays as it was)
+    for (key, n) in [("replacedLocal", replaced.len()), ("heldLocal", held_local)] {
+        if n > 0 {
+            out[key] = json!(n);
+        }
+    }
     Ok(out)
 }
 
@@ -553,7 +557,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find Missing Photos",
             [],
             None,
-            "{folder} — relink every missing photo whose file is somewhere in the folder: same name and size (and content, when the library knows its hash), or — renamed — same size and content; or {found, missing, ambiguous} — relink what a search already found (the app searches on a worker thread; photos relinked meanwhile and files now in use are skipped). A file only browsed in Local gives way: its Local record is removed in the same undo step, unless it was rated, edited or put in an album there (then the photo stays missing) → {found: [{id, from, to, by: name|content}], missing, ambiguous: [{id, from, candidates}] (several same-name candidates and no hash to tell them apart: skipped), replacedLocal: Local records removed, heldLocal: photos left missing because their file's Local record holds something}",
+            "{folder} — relink every missing photo whose file is somewhere in the folder: same name and size (and content, when the library knows its hash), or — renamed — same size and content; or {found, missing, ambiguous} — relink what a search already found (the app searches on a worker thread; photos relinked meanwhile and files now in use are skipped). A file only browsed in Local gives way: its Local record is removed in the same undo step, unless it was rated, edited or put in an album there (then the photo stays missing) → {found: [{id, from, to, by: name|content}], missing, ambiguous: [{id, from, candidates}] (several same-name candidates and no hash to tell them apart: skipped), replacedLocal: Local records removed, heldLocal: photos left missing because their file's Local record holds something (each left out when 0)}",
             always,
             find_missing
         ),
