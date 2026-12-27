@@ -60,7 +60,8 @@ fn measure<T>(
     kind: Measurement,
     run: fn(&craft_develop::raster::Rgb32f, &craft_develop::local::WbSource, &craft_develop_model::DevelopSettings) -> T,
 ) -> T {
-    let s = s.effective();
+    let user = s.effective();
+    let s = crate::profiles::effective(&user, info);
     let mut settings = crate::bridge::to_craft_settings(&s);
     let source = crate::bridge::to_craft_wb_source(info);
     let matrix = crate::colorops::scene_colour_matrix(&s);
@@ -98,12 +99,41 @@ pub fn scene_log_mean(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> O
 
 /// Auto tone settings for `src`.
 pub fn auto_tone(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> AutoTone {
-    measure(src, info, s, Measurement::Tone, craft_develop::auto::auto_tone)
+    let mut a = measure(src, info, s, Measurement::Tone, craft_develop::auto::auto_tone);
+    let [exp, con, hi, sh, wh, bl, vib, sat] = crate::profiles::slider_deltas(
+        s,
+        info,
+        [
+            "light.exposure",
+            "light.contrast",
+            "light.highlights",
+            "light.shadows",
+            "light.whites",
+            "light.blacks",
+            "color.vibrance",
+            "color.saturation",
+        ],
+    );
+    a.exposure = (a.exposure - exp).clamp(-5.0, 5.0);
+    a.contrast = (a.contrast - con).clamp(-100.0, 100.0);
+    a.highlights = (a.highlights - hi).clamp(-100.0, 100.0);
+    a.shadows = (a.shadows - sh).clamp(-100.0, 100.0);
+    a.whites = (a.whites - wh).clamp(-100.0, 100.0);
+    a.blacks = (a.blacks - bl).clamp(-100.0, 100.0);
+    a.vibrance = (a.vibrance - vib).clamp(-100.0, 100.0);
+    a.saturation = (a.saturation - sat).clamp(-100.0, 100.0);
+    a
 }
 
 /// Auto B&W mix for `src`.
 pub fn auto_bw_mix(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> [f64; 8] {
-    measure(src, info, s, Measurement::Bw, craft_develop::auto::auto_bw_mix)
+    let mut mix = measure(src, info, s, Measurement::Bw, craft_develop::auto::auto_bw_mix);
+    let deltas =
+        crate::profiles::slider_deltas(s, info, ["bw.red", "bw.orange", "bw.yellow", "bw.green", "bw.aqua", "bw.blue", "bw.purple", "bw.magenta"]);
+    for (v, d) in mix.iter_mut().zip(deltas) {
+        *v = (*v - d).clamp(-100.0, 100.0);
+    }
+    mix
 }
 
 /// Auto white balance `(temp, tint)` for `src`.
@@ -349,5 +379,114 @@ mod tests {
         s.set_section_enabled("channelMixer", false);
         s.set_section_enabled("calibration", false);
         check(&s);
+    }
+
+    fn with_look(id: &str, look: DevelopSettings, supports_amount: bool) -> SourceInfo {
+        let mut info = raw();
+        info.profiles.set(id, crate::imported::Registration { look: Some(crate::profiles::Look::new(&look, supports_amount)), ..Default::default() });
+        info
+    }
+
+    fn apply_tone(s: &mut DevelopSettings, a: AutoTone) {
+        s.light.exposure = a.exposure;
+        s.light.contrast = a.contrast;
+        s.light.highlights = a.highlights;
+        s.light.shadows = a.shadows;
+        s.light.whites = a.whites;
+        s.light.blacks = a.blacks;
+        s.color.vibrance = a.vibrance;
+        s.color.saturation = a.saturation;
+    }
+
+    #[test]
+    fn auto_tone_subtracts_imported_profile_share() {
+        let src = Rgb32f::filled(32, 16, [0.18; 3]);
+        let plain = DevelopSettings::default();
+        let target = auto_tone(&src, &raw(), &plain);
+
+        let mut look = DevelopSettings::default();
+        look.light.exposure = 1.0;
+        look.light.contrast = 20.0;
+        look.color.saturation = 15.0;
+
+        for (supports_amount, amount, k) in [(true, 100.0, 1.0), (true, 50.0, 0.5), (true, 0.0, 0.0), (false, 0.0, 1.0)] {
+            let info = with_look("test:bright", look.clone(), supports_amount);
+            let mut s = plain.clone();
+            s.profile.id = "test:bright".into();
+            s.profile.amount = amount;
+            // Start near the +5 EV clamp limit so subtracting (eff - s) would lose half the profile's share.
+            s.light.exposure = 4.5;
+            let a = auto_tone(&src, &info, &s);
+            assert!((a.exposure - (target.exposure - k)).abs() < 1e-12, "supports={supports_amount} amount={amount}: {}", a.exposure);
+            apply_tone(&mut s, a);
+            let eff = crate::profiles::effective(&s, &info);
+            assert!((eff.light.exposure - target.exposure).abs() < 1e-12);
+            assert!((eff.light.contrast - target.contrast).abs() < 1e-12);
+            assert!((eff.color.saturation - target.saturation).abs() < 1e-12);
+        }
+
+        // Unclamped profile delta above +5 EV at 200% still lands on the target when rendered.
+        let dark = Rgb32f::filled(32, 16, [0.18 / 32.0; 3]);
+        let dark_target = auto_tone(&dark, &raw(), &plain);
+        assert!(dark_target.exposure > 1.0, "dark scene wants > +1 EV: {}", dark_target.exposure);
+        let mut strong = DevelopSettings::default();
+        strong.light.exposure = 3.0;
+        let info = with_look("test:strong", strong, true);
+        let mut s = plain.clone();
+        s.profile.id = "test:strong".into();
+        s.profile.amount = 200.0;
+        let a = auto_tone(&dark, &info, &s);
+        assert!((a.exposure - (dark_target.exposure - 6.0)).abs() < 1e-12);
+        apply_tone(&mut s, a);
+        let eff = crate::profiles::effective(&s, &info);
+        assert!((eff.light.exposure - dark_target.exposure).abs() < 1e-12);
+    }
+
+    #[test]
+    fn auto_measures_imported_profile_scene_and_bw_share() {
+        let src = Rgb32f::from_fn(32, 16, |x, _| if x < 16 { [0.15, 0.05, 0.02] } else { [0.02, 0.04, 0.14] });
+        let plain = DevelopSettings::default();
+        let mut look = DevelopSettings::default();
+        look.light.exposure = 1.5;
+        std::mem::swap(&mut look.channel_mixer.red, &mut look.channel_mixer.blue);
+        look.bw_mix.red = 20.0;
+        look.bw_mix.blue = -15.0;
+        let info = with_look("test:look", look.clone(), true);
+
+        let mut s = plain.clone();
+        s.profile.id = "test:look".into();
+        s.profile.amount = 100.0;
+        // Disabling Light zeroes user sliders before the profile applies, matching render order.
+        s.light.exposure = -2.0;
+        s.set_section_enabled("light", false);
+
+        let m = crate::colorops::scene_colour_matrix(&look);
+        let swapped = src.map(|p| crate::colorops::calibrate(p, m.as_ref(), 0.0));
+        let gain = 2f32.powf(1.5);
+        let exposed_swapped = swapped.map(|p| p.map(|v| v * gain));
+
+        assert_eq!(scene_log_mean(&src, &info, &s), scene_log_mean(&swapped, &raw(), &plain));
+        let expected_tone = auto_tone(&swapped, &raw(), &plain);
+        let got_tone = auto_tone(&src, &info, &s);
+        let mut after_tone = s.clone();
+        apply_tone(&mut after_tone, got_tone);
+        after_tone.set_section_enabled("light", true);
+        let eff_tone = crate::profiles::effective(&after_tone, &info);
+        assert!((eff_tone.light.exposure - expected_tone.exposure).abs() < 1e-12);
+
+        let expected_bw = auto_bw_mix(&exposed_swapped, &raw(), &plain);
+        let got_bw = auto_bw_mix(&src, &info, &s);
+        assert_eq!(got_bw[0], (expected_bw[0] - 20.0).clamp(-100.0, 100.0));
+        assert_eq!(got_bw[5], (expected_bw[5] + 15.0).clamp(-100.0, 100.0));
+        let mut after_bw = s.clone();
+        let b = &mut after_bw.bw_mix;
+        [b.red, b.orange, b.yellow, b.green, b.aqua, b.blue, b.purple, b.magenta] = got_bw;
+        let eff_bw = crate::profiles::effective(&after_bw, &info);
+        assert_eq!(eff_bw.bw_mix.bands(), expected_bw);
+
+        // Auto Fix stays idempotent with an imported profile that offsets Exposure.
+        let once = auto_fix(&src, &info, &s);
+        let twice = auto_fix(&src, &info, &once);
+        assert_eq!(once, twice);
     }
 }

@@ -9,7 +9,7 @@ use lightcraft_catalog::PhotoId;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd};
-use crate::trash_job::{TrashFinish, TrashPlan, TrashRetryReports};
+use crate::trash_job::{TrashFinish, TrashPlan, TrashRetryReports, TrashWork};
 use crate::{Result, Session};
 
 /// What to do with files on a disk without a Trash.
@@ -62,13 +62,18 @@ pub(crate) fn recently_deleted_retry_ids(s: &Session, report: &str, command: &st
 }
 
 pub(crate) fn trash_files(s: &mut Session, ids: &[PhotoId], no_trash: NoTrash<'_>, command: &str) -> Result<Value> {
+    trash_files_with_scope(s, ids, no_trash, command, false)
+}
+
+fn trash_files_with_scope(s: &mut Session, ids: &[PhotoId], no_trash: NoTrash<'_>, command: &str, include_local: bool) -> Result<Value> {
     let previous = TrashRetryReports::for_library(s);
     if let NoTrash::Retry(report) = no_trash
-        && (ids.is_empty() || !previous.is_some_and(|p| ids.iter().all(|id| p.contains(report, *id) && s.catalog.photo(*id).is_some())))
+        && (ids.is_empty()
+            || !previous.is_some_and(|p| ids.iter().all(|id| p.contains(report, *id, include_local) && s.catalog.photo(*id).is_some())))
     {
         return Err(bad(command, "`retryOf` does not match the requested photos in this library session"));
     }
-    let plan = TrashPlan::new(s, ids, command)?;
+    let plan = if include_local { TrashPlan::including_local(s, ids, command) } else { TrashPlan::new(s, ids, command) }?;
     let report = new_report_id(command)?;
     let cancel = AtomicBool::new(false);
     let mut survey = plan.survey(&cancel, None);
@@ -86,12 +91,47 @@ pub(crate) fn trash_files(s: &mut Session, ids: &[PhotoId], no_trash: NoTrash<'_
         s.end_interaction()?;
     }
     let work = plan.work(s, survey, &erase, &cancel, None)?;
+    let result = finish_work(s, work, &report, command);
+    // erased files can't come back: the report of them survives a failed save (#6624)
+    if result.as_ref().is_ok_and(|value| value["erased"].as_u64().is_some_and(|n| n > 0)) {
+        s.not_saved_in_result = true;
+    }
+    result
+}
+
+/// Commit `work`, note what can be retried under `report`, and keep what is left to put back.
+fn finish_work(s: &mut Session, work: TrashWork, report: &str, command: &str) -> Result<Value> {
     let TrashFinish { mut result, recovery, retry_survey } = work.finish(s, command);
     if let Ok(value) = &mut result {
-        retry_survey.remember_for_retry(s, &report, value);
+        retry_survey.remember_for_retry(s, report, value);
     }
     s.keep_trash_recovery(recovery);
     result
+}
+
+impl Session {
+    /// Erase only files from a Local Trash report after the separate Erase Files confirmation.
+    pub fn erase_after_local_trash(&mut self, ids: &[PhotoId], report: &str) -> Result<Value> {
+        const C: &str = "photo.trashFiles";
+        self.execute_fn(C, |s| trash_files_with_scope(s, ids, NoTrash::Retry(report), C, true))
+    }
+
+    /// Finish background Trash work ([`crate::trash_job::ResolvedTrashPlan::work_real`]) as
+    /// `photo.trashFiles` does, and save. `c` is the command named in errors. The answer is the
+    /// command's: with `retryOf` when files in `noTrash` can be erased by a second call, and with
+    /// `notSaved` when the library could not be saved (the files have moved, so the report of
+    /// them is not lost). A Local run ([`crate::trash_job::TrashPlan::including_local`]) that
+    /// takes records out also has `removedFromMyPhotos`: how many of them were in My Photos.
+    pub fn finish_trash(&mut self, work: TrashWork, c: &str) -> Result<Value> {
+        self.execute_fn(c, |s| {
+            let report = new_report_id(c)?;
+            let result = finish_work(s, work, &report, c);
+            if result.is_ok() {
+                s.not_saved_in_result = true;
+            }
+            result
+        })
+    }
 }
 
 pub(super) fn specs() -> Vec<CommandSpec> {
@@ -105,7 +145,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Retry Restoring Files from Trash",
             [],
             None,
-            "{} → {restored, pendingRestores} — retries pending restores outside undo history in this session. If Undo was blocked and Redo is still available, run Redo, clear the obstruction, then run Undo again.",
+            "{} → {restored, pendingRestores} — retries pending restores outside undo history in this session; refused while files are being moved to the Trash. If Undo was blocked and Redo is still available, run Redo, clear the obstruction, then run Undo again.",
             always,
             |s, p| {
                 const C: &str = "library.retryTrashRestores";
@@ -113,7 +153,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
                     return Err(bad(C, "expected an empty object"));
                 }
                 let before = s.pending_trash_restores();
-                if let Some(why) = s.retry_trash_restores() {
+                if let Some(why) = s.retry_trash_restores()? {
                     return Err(crate::EngineError::Other(format!("{why} ({} still pending)", s.pending_trash_restores())));
                 }
                 Ok(json!({"restored": before, "pendingRestores": 0}))
@@ -124,7 +164,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Move Files to Trash",
             [],
             None,
-            "{id?: photoId, ids?: [photoIds], noTrash?: keep|delete, retryOf?: string} → {removed, trashed, erased, missing, shared, sidecarsLeft, noTrash: [ids], retryOf?: string, changedOriginals: [ids], failed: [{id, path, why}], skipped, stopped, pendingRestores} — removes photos from the library and moves their originals and unshared XMP sidecars to the system Trash. Targets ids first, then id, then the selection or active photo. Works on library photos, including Recently Deleted. Local-only photos are skipped. Trash moves are one undo step and restorations depend on the files still being in the Trash and their original destinations being free. Other photos that use a file or sidecar keep it. A missing file in a reachable folder lets its photo leave. An unreachable folder or a failed move leaves the photo in the library. Files on disks without a Trash stay by default and their photo IDs are returned in noTrash, with a retryOf report ID. For a direct delete, use noTrash: \"delete\" with the selected or named photos. Where the system cannot tell in advance that a disk has no Trash (as on Linux), the first noTrash: \"delete\" call erases nothing: it returns the photo in noTrash with a retryOf, and erasing needs a second call with that report. To retry a report, pass the approved IDs in ids with retryOf and noTrash: \"delete\". The report limits which IDs are allowed without selecting them. If changedOriginals lists an ID, verify the current file and get fresh approval before using the new report. Reports expire when superseded or when this library session ends. Erased files cannot be restored and their sidecars stay. The operation runs on the session thread and stopped is always zero. Unavailable on Windows and in the browser.",
+            "{id?: photoId, ids?: [photoIds], noTrash?: keep|delete, retryOf?: string} → {removed, trashed, erased, missing, shared, sidecarsLeft, noTrash: [ids], retryOf?: string, changedOriginals: [ids], failed: [{id, path, why}], skipped, stopped, pendingRestores, notSaved?} — removes photos from the library and moves their originals and unshared XMP sidecars to the system Trash. Targets ids first, then id, then the selection or active photo. Works on library photos, including Recently Deleted. Local-only photos are skipped. Trash moves are one undo step and restorations depend on the files still being in the Trash and their original destinations being free. Other photos that use a file or sidecar keep it. A missing file in a reachable folder lets its photo leave. An unreachable folder or a failed move leaves the photo in the library. Files on disks without a Trash stay by default and their photo IDs are returned in noTrash, with a retryOf report ID. For a direct delete, use noTrash: \"delete\" with the selected or named photos. Where the system cannot tell in advance that a disk has no Trash (as on Linux), the first noTrash: \"delete\" call erases nothing: it returns the photo in noTrash with a retryOf, and erasing needs a second call with that report. To retry a report, pass the approved IDs in ids with retryOf and noTrash: \"delete\". The report limits which IDs are allowed without selecting them. If changedOriginals lists an ID, verify the current file and get fresh approval before using the new report. Reports expire when superseded or when this library session ends. Erased files cannot be restored and their sidecars stay. If files were erased and the catalog then could not be saved, the result still comes back, with the save's error as `notSaved` (the change is kept and the save retried). The operation runs on the session thread and stopped is always zero. Unavailable on Windows and in the browser.",
             always,
             |s, p| {
                 const C: &str = "photo.trashFiles";

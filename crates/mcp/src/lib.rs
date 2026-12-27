@@ -37,11 +37,22 @@ pub use headless::{Headless, encode_image, expand_paths, expand_startup_paths, w
 pub use server::{PROTOCOL_VERSION, Server};
 pub use tools::{COMMAND_TOOL_PREFIX, ToolResult, call_tool, command_tool_name, helper_tools, tool_definitions};
 
-/// Whether a command's result is Edit In's copies with `notSaved`: the library couldn't be saved. The command
-/// answers with the copies instead of an error, so a runner of several commands counts the step as failed, as it
-/// does a failed save of any other command.
-pub fn copies_not_saved(result: &serde_json::Value) -> bool {
-    result["copies"].is_array() && result["notSaved"].is_string()
+/// Whether a command's result carries `notSaved` (the library couldn't be saved) beside what it did: Edit In's copies,
+/// or the report of files erased for good. The command answers with that instead of an error, so a runner of several
+/// commands counts the step as failed, as it does a failed save of any other command.
+fn result_not_saved(result: &serde_json::Value) -> bool {
+    (result["copies"].is_array() || result["erased"].as_u64().is_some_and(|n| n > 0)) && result["notSaved"].is_string()
+}
+
+/// Whether an export's result lists a photo that failed (`{photo, file, error}` in `files`) beside the files it wrote.
+fn result_left_photos_out(result: &serde_json::Value) -> bool {
+    result["files"].as_array().is_some_and(|files| files.iter().any(|f| f["file"].is_string() && f["error"].is_string()))
+}
+
+/// Whether a command that answered with a result still counts as failed for a runner of several commands: the library
+/// couldn't be saved, or an export left photos out.
+pub fn result_failed(result: &serde_json::Value) -> bool {
+    result_not_saved(result) || result_left_photos_out(result)
 }
 
 /// Default control-channel address of the desktop app (`lightcraft --control 7980`).

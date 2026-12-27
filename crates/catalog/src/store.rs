@@ -21,6 +21,9 @@ const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
+/// Waits for a requested catalog log flush. It can be moved to a worker.
+pub type FlushLog = Box<dyn FnOnce() -> io::Result<()> + Send>;
+
 /// A flat namespace of named files with the few operations the journal needs.
 pub trait Store: Send {
     /// The whole file, or `None` if it doesn't exist.
@@ -104,6 +107,11 @@ pub trait Store: Send {
     /// are still held and retried, never dropped.
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+    /// Request a flush and return its completion. Stores without a log worker flush immediately.
+    fn flush_later(&mut self) -> io::Result<FlushLog> {
+        self.flush()?;
+        Ok(Box::new(|| Ok(())))
     }
     /// Records handed over by [`Store::append`] that can't be written yet (a write or sync on the
     /// store's own thread failed: they are held and retried), and why. `None`: nothing held back.
@@ -342,6 +350,26 @@ pub(crate) fn check_staging(folder: &OpenedFolder, path: &Path, file: &std::fs::
     check_held_file(path, file, "the snapshot staging file was replaced")
 }
 
+/// Remove the staging file of a save that failed, unless the folder or the name came to belong to another save. Where
+/// Windows gives no file IDs, any plain file at the name counts as ours, as in [`check_staging`]. On Windows it goes by
+/// its handle, when the caller's handle closes, so a file that takes the name between the check and the removal is
+/// safe; only where that is refused and the volume gives no file ID is it removed by name.
+pub(crate) fn discard_staging(folder: &OpenedFolder, path: &Path, file: &std::fs::File) {
+    let ours = check_staging(folder, path, file).is_ok();
+    #[cfg(windows)]
+    let ours =
+        ours && (crate::safe_file::open_file_id(file).is_none() || check_held_file(path, file, "the snapshot staging file was replaced").is_ok());
+    if !ours {
+        return;
+    }
+    #[cfg(windows)]
+    if crate::safe_file::discard_open_output(file).is_err() && crate::safe_file::open_file_id(file).is_none() {
+        let _ = std::fs::remove_file(path);
+    }
+    #[cfg(not(windows))]
+    let _ = std::fs::remove_file(path);
+}
+
 /// Check that `path` still names the regular file held open by the caller.
 pub(crate) fn check_held_file(path: &Path, file: &std::fs::File, replaced: &'static str) -> io::Result<()> {
     let named = std::fs::symlink_metadata(path)?;
@@ -425,14 +453,12 @@ impl Store for FsStore {
             f.write_all(data)?;
             f.sync_all()?;
             check_staging(&self.folder, &tmp, &f)?;
-            std::fs::rename(&tmp, self.path(name))
+            crate::safe_file::rename_over(&tmp, &self.path(name), Some(&f))
         })();
         if let Err(e) = staged {
             // no staging file is left beside the library (a kept copy is all or nothing), unless it is no longer ours: a
-            // folder or a name that came to belong to another save keeps its file (see `check_staging`)
-            if check_staging(&self.folder, &tmp, &f).is_ok() {
-                let _ = std::fs::remove_file(&tmp);
-            }
+            // folder or a name that came to belong to another save keeps its file
+            discard_staging(&self.folder, &tmp, &f);
             return Err(e);
         }
         self.sync_dir();
@@ -494,18 +520,14 @@ impl Store for FsStore {
         let n = match written {
             Ok(n) => n,
             Err(e) => {
-                if check_staging(&self.folder, &tmp, &file).is_ok() {
-                    let _ = std::fs::remove_file(&tmp);
-                }
+                discard_staging(&self.folder, &tmp, &file);
                 return Err(e);
             }
         };
         check_staging(&self.folder, &tmp, &file)?;
-        if let Err(e) = std::fs::rename(&tmp, self.path(name)) {
+        if let Err(e) = crate::safe_file::rename_over(&tmp, &self.path(name), Some(&file)) {
             // (as in `write_atomic`: the staging file goes unless it came to belong to another save)
-            if check_staging(&self.folder, &tmp, &file).is_ok() {
-                let _ = std::fs::remove_file(&tmp);
-            }
+            discard_staging(&self.folder, &tmp, &file);
             return Err(e);
         }
         self.sync_dir();
@@ -642,6 +664,14 @@ impl Store for FsStore {
 
     fn flush(&mut self) -> io::Result<()> {
         self.flush_log()
+    }
+
+    fn flush_later(&mut self) -> io::Result<FlushLog> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(writer) = &self.log {
+            return writer.flush_later();
+        }
+        Ok(Box::new(|| Ok(())))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -882,6 +912,23 @@ mod tests_failed_write {
         let mut store = FsStore::open(&dir).unwrap();
         assert!(store.write_atomic_with("catalog.log", &mut |w| w.write_all(b"[1]")).is_err());
         assert!(!dir.join("catalog.log.tmp").exists(), "a staging file was left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A save that fails after another program put its own file at the staging name leaves that file alone.
+    #[test]
+    fn a_failed_write_keeps_another_programs_staging_file() {
+        let dir = std::env::temp_dir().join(format!("lc-staging-taken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = FsStore::open(&dir).unwrap();
+        let tmp = dir.join("catalog.snap.tmp");
+        let mut taken = |_: &mut dyn std::io::Write| {
+            std::fs::rename(&tmp, dir.join("moved"))?;
+            std::fs::write(&tmp, b"theirs")?;
+            Err(std::io::Error::other("the content could not be written"))
+        };
+        assert!(store.write_atomic_with("catalog.snap", &mut taken).is_err());
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"theirs");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

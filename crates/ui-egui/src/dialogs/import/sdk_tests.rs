@@ -312,6 +312,8 @@ fn import_event_field_follows_active_templates_and_the_example_matches_the_copy(
     assert!(!has_event(&r.h));
     click(&mut r.h, "combo:importOrganize");
     click(&mut r.h, "button:importOrganize-custom");
+    edit(&mut r.h, "field:importFolderTemplate", "{unfinished/{event}");
+    assert!(has_event(&r.h), "the second folder expands independently");
     edit(&mut r.h, "field:importFolderTemplate", "{event}");
     assert!(has_event(&r.h));
     edit(&mut r.h, "field:importEvent", "Evening");
@@ -326,7 +328,7 @@ fn import_event_field_follows_active_templates_and_the_example_matches_the_copy(
     assert!(!path.exists(), "the preview writes nothing");
     let saved = serde_json::to_value(draft(&r.h)).unwrap();
     let restored: ImportDialog = serde_json::from_value(saved).unwrap();
-    assert!(restored.event.is_empty() && restored.needs_event(), "only the template survives the review");
+    assert!(restored.event.is_empty() && restored.needs_event(&r.h.app), "only the template survives the review");
     click(&mut r.h, "button:dialogOk");
     assert!(r.h.step_until(T, |h| h.app.import.is_none()));
     assert_eq!(std::fs::read(path).unwrap(), r.originals[0]);

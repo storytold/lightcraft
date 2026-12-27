@@ -7,11 +7,9 @@ use crate::{DecodeOptions, Decoded, Error, Format, Result};
 /// small file is refused at import as before.
 const HEADER_DECODE_MAX_PIXELS: u64 = 4_000_000;
 
-/// Stored size for the import probe (issue #2553). The probe used to decode these in full, and a
-/// few-dozen-byte file declaring a gigapixel canvas allocated gigabytes. The size now comes from the
-/// header and must be one the file's bytes can fill; only a canvas small enough to be cheap is
-/// decoded (to catch truncation). Orientation is always 1: neither format carries EXIF here.
-pub(crate) fn header(bytes: &[u8], format: Format) -> Result<(u32, u32, u16)> {
+/// Stored size for memory planning. Check that the canvas is one the file's bytes can fill
+/// (issue #2553) without decoding the pixels.
+pub(crate) fn size(bytes: &[u8], format: Format) -> Result<(u32, u32)> {
     if format == Format::Gif {
         let info = craft_gif::scan(bytes, 1).ok_or_else(|| Error::Malformed(format, "invalid GIF header".into()))?;
         let (w, h) = (u32::from(info.width), u32::from(info.height));
@@ -20,11 +18,7 @@ pub(crate) fn header(bytes: &[u8], format: Format) -> Result<(u32, u32, u16)> {
         if craft_gif::palette(bytes).is_none() {
             return Err(Error::Malformed(format, "GIF has no readable colour table".into()));
         }
-        if u64::from(w).saturating_mul(u64::from(h)) <= HEADER_DECODE_MAX_PIXELS {
-            let decoded = decode(bytes, format, &DecodeOptions::fit(64, 64))?;
-            return Ok((decoded.source_width, decoded.source_height, decoded.orientation));
-        }
-        return Ok((w, h, 1));
+        return Ok((w, h));
     }
     if format == Format::Bmp {
         let (w, h) = craft_image_codecs::bmp_probe::dimensions(bytes).ok_or_else(|| Error::Malformed(format, "invalid BMP header".into()))?;
@@ -41,6 +35,12 @@ pub(crate) fn header(bytes: &[u8], format: Format) -> Result<(u32, u32, u16)> {
         return Err(Error::Malformed(format, "zero dimension".into()));
     }
     check_fillable(format, bytes, w, h)?;
+    Ok((w, h))
+}
+
+/// The import probe also decodes small canvases to catch truncation.
+pub(crate) fn header(bytes: &[u8], format: Format) -> Result<(u32, u32, u16)> {
+    let (w, h) = size(bytes, format)?;
     if u64::from(w).saturating_mul(u64::from(h)) <= HEADER_DECODE_MAX_PIXELS {
         let d = decode(bytes, format, &DecodeOptions::fit(64, 64))?;
         return Ok((d.source_width, d.source_height, d.orientation));
@@ -195,6 +195,14 @@ mod tests {
         b.extend_from_slice(&[2, 0, 2, 0, 0x00, 0, 0]);
         b.extend_from_slice(blocks);
         b
+    }
+
+    #[test]
+    fn merge_size_does_not_try_to_decode_a_gif() {
+        // A 2×2 GIF with a global colour table and an invalid first LZW code.
+        let bytes = b"GIF89a\x02\x00\x02\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff,\x00\x00\x00\x00\x02\x00\x02\x00\x00\x02\x01\xff\x00;";
+        assert_eq!(crate::read_size(bytes).unwrap(), (2, 2));
+        assert!(crate::read_header(bytes).is_err());
     }
 
     /// A GIF decoder allocates its frame buffer at the image descriptor's declared

@@ -563,6 +563,11 @@ impl Session {
         for b in content.bytes() {
             h = mix(h, u64::from(b));
         }
+        // (the settings name an imported profile only by its id, which a new version of it keeps)
+        let profile = self.media.camera_profile_salt(p, &d.profile.id);
+        if profile != 0 {
+            h = mix(mix(h, profile as u64), (profile >> 64) as u64);
+        }
         Some((h, d))
     }
 
@@ -887,9 +892,7 @@ impl Session {
         if self.committed_step(&before).is_some() {
             self.undo.pop();
         }
-        if let Some(oldest) = before.oldest {
-            self.undo.insert(0, oldest);
-        }
+        drop(self.undo.splice(..0, before.oldest));
         self.restore_redo(before.redo);
         match done {
             Ok(()) => polled.changed = true,

@@ -365,6 +365,13 @@ fn sample(count: usize, items: impl Iterator<Item = String>) -> String {
     }
 }
 
+/// A file of the batch with the profile of the library it replaces (its index), if any.
+type TargetedLook = (LookFile, Option<usize>);
+
+/// A row of the report's `skipped` with the place, in the list of kept files, of the file that replaces it (`None` for
+/// one that nothing replaces).
+type SkippedRow = (Value, Option<usize>);
+
 /// `looks` (each file with the profile of the library it replaces, `lib`'s index) with one file for each profile:
 /// the last one read, where the last one would stand after the import anyway. Files stand for one profile when they
 /// share a UUID (a folder and its zip, two versions in a pack), when they replace the same profile of the library, or
@@ -386,8 +393,7 @@ fn sample(count: usize, items: impl Iterator<Item = String>) -> String {
 ///
 /// Each `skipped` row comes with the place in the kept list of the file that replaces it (`None` for a `not imported`
 /// row), so [`add`] can say so when that file then fails.
-#[allow(clippy::type_complexity)]
-fn last_of_each(looks: Vec<(LookFile, Option<usize>)>, lib: &[LutProfile]) -> (Vec<(LookFile, Option<usize>)>, Vec<(Value, Option<usize>)>) {
+fn last_of_each(looks: Vec<TargetedLook>, lib: &[LutProfile]) -> (Vec<TargetedLook>, Vec<SkippedRow>) {
     let n = looks.len();
     // union-find over the files; each group's UUIDs (more than one only through a library profile they all replace):
     // all that is asked of them is whether there is none, one (which) or more, so joining two groups is one step
@@ -541,7 +547,7 @@ fn last_of_each(looks: Vec<(LookFile, Option<usize>)>, lib: &[LutProfile]) -> (V
 /// is, and so what the import keeps, is then the same whatever order the files are read in, and no profile with a
 /// UUID is lost to a namesake. Everything is looked up in indexes built once, so a batch of thousands of files over a
 /// library of thousands of profiles takes time linear in their sizes.
-fn with_targets(looks: Vec<LookFile>, lib: &[LutProfile]) -> (Vec<(LookFile, Option<usize>)>, Vec<Value>) {
+fn with_targets(looks: Vec<LookFile>, lib: &[LutProfile]) -> (Vec<TargetedLook>, Vec<Value>) {
     use std::collections::{BTreeSet, HashMap};
     let mut named: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
     let entries = lib
