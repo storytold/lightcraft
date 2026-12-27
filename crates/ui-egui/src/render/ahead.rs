@@ -2,8 +2,8 @@
 //! decode, a thumbnail), by the job's key (the photo and its look), with how it went and what it
 //! holds (its request and estimated working memory). It is the one place that says what the
 //! look-ahead has asked for: the planner asks for what has no entry, leaving Detail drops the
-//! unfinished entries as a whole, and a finished outcome stays until its key changes or its photo
-//! leaves the plan.
+//! unfinished entries as a whole (and notes their photos, asked for again on return), and a
+//! finished stand-in or decode stays until its key changes or its photo leaves the plan.
 //!
 //! Whether an unfinished job is still queued or already running is the job queue's to say
 //! ([`super::Renderer::is_queued`]): a copy here would go stale the moment a worker takes the job.
@@ -34,10 +34,6 @@ pub(crate) enum Outcome {
     Done,
     /// The job failed: not asked again while its key stays.
     Failed,
-    /// A thumbnail asked for without the render to fall back to: the camera preview could not be
-    /// read. The look-ahead doesn't ask that again while the key stays; a view that shows the photo
-    /// asks with the render, which this doesn't block.
-    Unreadable,
 }
 
 /// One job the look-ahead asked for.
@@ -45,7 +41,7 @@ pub(crate) enum Outcome {
 pub(crate) struct Attempt {
     pub work: Work,
     pub photo: PhotoId,
-    /// The job's key: a stand-in's or decode's, a thumbnail's render key.
+    /// The job's key: a stand-in's or decode's (0 for a thumbnail, whose outcome is the photo's).
     pub key: u64,
     /// Where it runs.
     pub slot: Slot,
@@ -79,9 +75,9 @@ pub(crate) struct Attempts {
     /// Running jobs nobody waits for any more (their result is thrown away when it arrives):
     /// request id → estimated memory, held until the worker is done.
     let_go: Vec<(u64, u64)>,
-    /// Bumped when unfinished entries are dropped as a whole (Detail left, the renderer reset): the
-    /// planner then asks again for what has no entry, though its plan is the same.
-    revision: u64,
+    /// The photos whose unfinished entries were dropped or let go since the planner last looked
+    /// (Detail left): its plan is the same, and it asks again for those photos alone.
+    dropped: Vec<PhotoId>,
 }
 
 impl Attempts {
@@ -165,23 +161,20 @@ impl Attempts {
 
     /// The look-ahead asked for the thumbnail request `request` in `slot` (just made, or one it had
     /// that a view's ask took over in between): it is ours, wanted, and holds at least `cost`.
-    pub(crate) fn own_thumbnail(&mut self, photo: PhotoId, key: Option<u64>, slot: Slot, request: u64, cost: u64) {
+    pub(crate) fn own_thumbnail(&mut self, photo: PhotoId, slot: Slot, request: u64, cost: u64) {
         match self.at_mut(slot).filter(|a| a.pending() && a.request == request) {
             Some(a) => {
                 a.outcome = Outcome::Pending { wanted: true, ours: true };
                 a.cost = a.cost.max(cost);
-                if let Some(key) = key {
-                    a.key = key;
-                }
             }
-            None => self.ask(Work::Thumbnail, photo, key.unwrap_or(0), slot, request, cost),
+            None => self.ask(Work::Thumbnail, photo, 0, slot, request, cost),
         }
     }
 
     /// The result of `request` in `slot` arrived (the slot's request): how it went. A stand-in's or
-    /// decode's outcome stays; a thumbnail's is the photo's thumbnail itself, or its failure, which
-    /// the renderer keeps for every view, except a camera preview that couldn't be read. `None`:
-    /// forgotten (an answer that is stale already: asked again).
+    /// decode's outcome stays; a thumbnail's entry goes, as the renderer keeps its outcome for every
+    /// view (the photo's thumbnail, or its failure; a camera preview asked for without the render
+    /// is asked again as any view would). `None`: forgotten (an answer that is stale already).
     pub(crate) fn finished(&mut self, slot: Slot, request: u64, outcome: Option<Outcome>) {
         let Some(at) = self.list.iter().position(|a| a.in_slot(slot) && a.request == request) else { return };
         let Some(a) = self.list.get_mut(at) else { return };
@@ -228,12 +221,6 @@ impl Attempts {
         self.at(slot).is_some_and(|a| a.ours() && a.request == request)
     }
 
-    /// Whether a thumbnail of `photo` under `key` was asked for without its render and its camera
-    /// preview couldn't be read.
-    pub(crate) fn unreadable(&self, photo: PhotoId, key: u64) -> bool {
-        self.list.iter().any(|a| a.work == Work::Thumbnail && a.photo == photo && a.key == key && a.outcome == Outcome::Unreadable)
-    }
-
     /// The entries of `work`.
     pub(crate) fn of(&self, work: Work) -> impl Iterator<Item = &Attempt> + '_ {
         self.list.iter().filter(move |a| a.work == work)
@@ -263,28 +250,33 @@ impl Attempts {
         self.let_go.iter().filter(|&&(r, _)| r == request).map(|&(_, c)| c).chain(attached).fold(0, u64::saturating_add)
     }
 
-    /// Whether any job of the look-ahead is queued or running.
-    pub(crate) fn any_pending(&self) -> bool {
-        !self.let_go.is_empty() || self.list.iter().any(Attempt::pending)
+    /// Whether a job of the look-ahead's own is in flight (`in_flight`: the renderer has its slot's
+    /// job queued or running), or one let go still runs.
+    pub(crate) fn any_in_flight(&self, in_flight: impl Fn(Slot) -> bool) -> bool {
+        !self.let_go.is_empty() || self.list.iter().any(|a| a.ours() && in_flight(a.slot))
     }
 
-    /// Unfinished entries were dropped as a whole: see `revision`.
-    pub(crate) fn bump(&mut self) {
-        self.revision = self.revision.wrapping_add(1);
+    /// `photo`'s unfinished work was dropped or let go: see `dropped`.
+    pub(crate) fn note_dropped(&mut self, photo: PhotoId) {
+        if !self.dropped.contains(&photo) {
+            self.dropped.push(photo);
+        }
     }
 
-    pub(crate) const fn revision(&self) -> u64 {
-        self.revision
+    /// The photos noted by [`Self::note_dropped`] since the last call.
+    pub(crate) fn take_dropped(&mut self) -> Vec<PhotoId> {
+        std::mem::take(&mut self.dropped)
     }
 
-    /// Forget every entry (the renderer starts over); jobs still running keep their memory counted.
+    /// Forget every entry (the renderer starts over, and the planner with it); jobs still running
+    /// keep their memory counted.
     pub(crate) fn clear(&mut self, running: impl Fn(&Attempt) -> bool) {
         for a in std::mem::take(&mut self.list) {
             if a.pending() && running(&a) {
                 self.let_go(&a);
             }
         }
-        self.bump();
+        self.dropped.clear();
     }
 }
 
@@ -293,16 +285,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_finished_thumbnail_keeps_only_an_unreadable_preview() {
+    fn a_finished_thumbnail_leaves_no_entry_and_a_stand_in_keeps_its_outcome() {
         let mut r = Attempts::default();
-        let (a, b) = (Slot::ThumbQuick(PhotoId(1)), Slot::ThumbQuick(PhotoId(2)));
-        r.ask(Work::Thumbnail, PhotoId(1), 10, a, 5, 100);
-        r.ask(Work::Thumbnail, PhotoId(2), 20, b, 6, 100);
-        assert_eq!(r.held(), 200);
+        let (a, b, s) = (Slot::ThumbQuick(PhotoId(1)), Slot::ThumbQuick(PhotoId(2)), Slot::QuickAhead(0));
+        r.ask(Work::Thumbnail, PhotoId(1), 0, a, 5, 100);
+        r.ask(Work::Thumbnail, PhotoId(2), 0, b, 6, 100);
+        r.ask(Work::StandIn, PhotoId(3), 30, s, 7, 100);
+        assert_eq!(r.held(), 300);
         r.finished(a, 5, Some(Outcome::Done));
-        r.finished(b, 6, Some(Outcome::Unreadable));
-        assert!(r.at(a).is_none() && r.at(b).is_none(), "a finished thumbnail holds no slot");
-        assert!(r.unreadable(PhotoId(2), 20) && !r.unreadable(PhotoId(2), 21) && !r.unreadable(PhotoId(1), 10));
+        r.finished(b, 6, Some(Outcome::Failed));
+        r.finished(s, 7, Some(Outcome::Failed));
+        assert!(r.of(Work::Thumbnail).next().is_none(), "a finished thumbnail is the renderer's to keep");
+        assert_eq!(r.stand_in_key(s), Some(30), "a failed stand-in stays under its key");
         assert_eq!(r.held(), 0);
     }
 

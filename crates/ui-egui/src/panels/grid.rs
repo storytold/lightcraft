@@ -947,32 +947,18 @@ pub fn request_thumb(app: &mut LightcraftApp, id: PhotoId, size: usize, priority
 /// aside, see `NeighbourPlan::thumbnail_fallback`), and nothing is recorded as failed: a view that
 /// asks for the thumbnail later gets the ordinary fallback.
 pub(crate) fn request_thumb_with(app: &mut LightcraftApp, id: PhotoId, size: usize, priority: u32, fallback: bool) {
-    request_thumb_unless(app, id, size, priority, fallback, |_, _| false);
-}
-
-/// [`request_thumb_with`], unless `skip` says no to the thumbnail's render key (the look-ahead's
-/// own record of what it asked for). Returns that key when the thumbnail's job was built (and asked
-/// for, unless skipped).
-pub(crate) fn request_thumb_unless(
-    app: &mut LightcraftApp,
-    id: PhotoId,
-    size: usize,
-    priority: u32,
-    fallback: bool,
-    skip: impl FnOnce(&crate::render::Renderer, u64) -> bool,
-) -> Option<u64> {
     // (the grid's trim keeps what any view asked for in this frame or the last, see `evict_thumbs`)
     app.renderer.thumb_asked(id);
     // A slider drag changes the photo every frame: its thumbnail follows once the drag ends, so its
     // renders (a raw decode the first time) don't compete with the loupe's drafts.
     if app.session.interaction.as_ref().is_some_and(|i| i.photo == id) && app.renderer.thumb(id).is_some() {
-        return None;
+        return;
     }
     let bucket = lightcraft_engine::media::thumb_bucket(size);
     if let Some(photo) = app.session.catalog.photo(id)
         && app.renderer.thumb_current(photo, bucket, priority)
     {
-        return None;
+        return;
     }
     // The camera's embedded preview is this photo's thumbnail (unedited raw): once its quick render
     // has arrived there is nothing left to ask for. Without this the grid would rebuild the render
@@ -980,7 +966,7 @@ pub(crate) fn request_thumb_unless(
     if let Some(photo) = app.session.catalog.photo(id)
         && (app.renderer.thumb_quick_is_final(photo, bucket, priority) || app.renderer.thumb_quick_pending(photo, bucket, priority))
     {
-        return None;
+        return;
     }
     // Several cells can show one photo at different sizes (a print page's cells). Before any
     // thumbnail arrives, a caller at another bucket would replace the pending request every frame
@@ -989,22 +975,18 @@ pub(crate) fn request_thumb_unless(
     if let Some(photo) = app.session.catalog.photo(id)
         && app.renderer.thumb_pending_other_bucket(photo, bucket, priority)
     {
-        return None;
+        return;
     }
-    let job = app.session.thumb_job(id, size)?;
+    let Some(job) = app.session.thumb_job(id, size) else { return };
     #[cfg(test)]
     {
         app.renderer.thumb_jobs_built += 1;
-    }
-    let key = job.key;
-    if skip(&app.renderer, key) {
-        return Some(key);
     }
     let mut quick = if app.renderer.textures.contains_key(&Slot::Thumb(id)) { None } else { app.session.quick_thumb_job(&job) };
     // (a thumbnail left behind by an edit undone suppresses the preview request, and the direct render
     // below would develop the original: not for a request made without room for that)
     if !fallback && quick.is_none() && app.session.catalog.photo(id).is_some_and(|p| app.session.embedded_thumb_is_final(p)) {
-        return None;
+        return;
     }
     // A cached render is a stand-in for whatever comes next; an embedded camera preview of an
     // unedited raw is the picture itself, so no sensor decode is scheduled behind it.
@@ -1034,7 +1016,6 @@ pub(crate) fn request_thumb_unless(
         }
         None => app.renderer.request(Slot::Thumb(id), job, priority),
     }
-    Some(key)
 }
 
 /// Whether a photo's grid thumbnail is already the picture it should show, so the render of the raw

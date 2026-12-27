@@ -36,10 +36,6 @@ pub struct LookAhead {
     room: u64,
     /// What the renderer's look-ahead jobs held when the plan was made ([`crate::render::Renderer::ahead_held`]).
     held: u64,
-    /// The renderer's record of attempts as the plan last asked from it
-    /// ([`crate::render::Renderer::ahead_revision`]): when its unfinished entries were dropped since
-    /// (Detail was left), the plan stands and what has no entry is asked for again.
-    asked_at: u64,
     /// Planned neighbours whose thumbnail was left to the view that has a request in flight for it:
     /// asked for here once that view lets go of it.
     held_back: Vec<PhotoId>,
@@ -186,10 +182,10 @@ pub(crate) fn update(app: &mut LightcraftApp, id: PhotoId, edge: usize, crop: bo
     }
     // (a view that held a neighbour's thumbnail request no longer does: the plan stands, the request is made now)
     let released = app.look_ahead.held_back.iter().any(|&nid| !app.renderer.thumbnail_held_by_view(nid));
-    // (the record of attempts lost its unfinished entries: they are asked for again)
-    let dropped = app.look_ahead.asked_at != app.renderer.ahead_revision();
+    // (the photos whose unfinished work was dropped since, when Detail was left: asked for again)
+    let dropped = app.renderer.take_ahead_dropped();
     // what the look-ahead's jobs hold changes when one is done: that frees room for new work
-    if !changed && !released && !dropped && app.look_ahead.room == room && app.look_ahead.held == app.renderer.ahead_held() {
+    if !changed && !released && dropped.is_empty() && app.look_ahead.room == room && app.look_ahead.held == app.renderer.ahead_held() {
         return;
     }
     // Settle the obsolete work of all three queues first: queued jobs are dropped, and running ones
@@ -238,36 +234,36 @@ pub(crate) fn update(app: &mut LightcraftApp, id: PhotoId, edge: usize, crop: bo
         return;
     }
     // (the renderer's record says what was asked for: only what has no entry is asked for now)
-    if changed || dropped || plan.quick != app.look_ahead.plan.quick {
+    if changed || !dropped.is_empty() || plan.quick != app.look_ahead.plan.quick {
         app.renderer.submit_ahead(jobs, AHEAD_PRIORITY);
     }
-    if changed
-        || released
-        || dropped
-        || plan.thumbnails != app.look_ahead.plan.thumbnails
-        || plan.thumbnail_fallback != app.look_ahead.plan.thumbnail_fallback
-    {
-        app.look_ahead.held_back.clear();
+    // (a finished thumbnail leaves no entry: with the plan unchanged, only the photos whose work was dropped)
+    let all =
+        changed || released || plan.thumbnails != app.look_ahead.plan.thumbnails || plan.thumbnail_fallback != app.look_ahead.plan.thumbnail_fallback;
+    if all || !dropped.is_empty() {
+        if all {
+            app.look_ahead.held_back.clear();
+        }
         for &i in &plan.thumbnails {
             let nid = app.look_ahead.targets[i].1;
+            if (!all && !dropped.contains(&nid)) || app.look_ahead.held_back.contains(&nid) {
+                continue;
+            }
             // (a view's request for this photo stays in flight: taking it over would make it ours to cancel)
             if app.renderer.thumbnail_held_by_view(nid) {
                 app.look_ahead.held_back.push(nid);
                 continue;
             }
             let existing = app.renderer.existing_thumbnails(nid);
-            // (the render behind an unreadable camera preview only where the plan set its room aside;
-            // without it, a camera preview found unreadable under the same key isn't read again)
+            // (the render behind an unreadable camera preview only where the plan set its room aside)
             let fallback = plan.thumbnail_fallback.contains(&i);
-            let skip = |r: &crate::render::Renderer, key: u64| !fallback && r.ahead_unreadable(nid, key);
-            let key = crate::panels::grid::request_thumb_unless(app, nid, AHEAD_THUMB_EDGE, AHEAD_PRIORITY + 2, fallback, skip);
-            app.renderer.remember_ahead_thumbnails(nid, existing, app.look_ahead.costs[i].thumbnail_held(fallback), key);
+            crate::panels::grid::request_thumb_with(app, nid, AHEAD_THUMB_EDGE, AHEAD_PRIORITY + 2, fallback);
+            app.renderer.remember_ahead_thumbnails(nid, existing, app.look_ahead.costs[i].thumbnail_held(fallback));
         }
     }
     app.look_ahead.plan = plan;
     app.look_ahead.room = room;
     app.look_ahead.held = app.renderer.ahead_held();
-    app.look_ahead.asked_at = app.renderer.ahead_revision();
 }
 
 /// Detail shows no photo: nothing is planned, and everything the look-ahead holds goes (its
@@ -282,7 +278,7 @@ pub(crate) fn clear(app: &mut LightcraftApp) {
 
 /// The Detail view is no longer shown: the look-ahead's queued and running work goes and its finished
 /// outcomes stay, see [`crate::render::Renderer::drop_ahead_work`]. The plan stays too: on return the
-/// planner asks again for what the renderer's record has no entry for. Runs on every frame outside
+/// planner asks again for the photos whose work was dropped. Runs on every frame outside
 /// Detail, whatever the last plan did (one that did not settle left work its passes asked for).
 pub(super) fn leave(app: &mut LightcraftApp) {
     app.renderer.drop_ahead_work();

@@ -1394,29 +1394,27 @@ impl Renderer {
 
     /// The Detail view is no longer shown: the look-ahead's unfinished work goes as a whole, and its
     /// finished outcomes stay ([`ahead::Attempts`]): a stand-in made (going back and stepping to a
-    /// neighbour shows it at once), one that failed, a thumbnail whose camera preview couldn't be read
-    /// (neither is tried again while its key stays). Queued jobs are dropped. A running stand-in is
-    /// detached: its result is thrown away when it arrives, so no stand-in is made outside the plan's
-    /// budget. A running decode or thumbnail can't be stopped and its result is used (the source
-    /// caches, the photo's thumbnail), so it is let go: its memory counts until it ends, and a plan
-    /// on return may take it back. A thumbnail request a view took over stays. The record's revision
-    /// moves, so the planner asks again for what has no entry. Cheap when there is nothing to drop
-    /// (it runs every frame outside Detail).
+    /// neighbour shows it at once) or one that failed (not tried again while its key stays). Queued
+    /// jobs are dropped. A running stand-in is detached: its result is thrown away when it arrives,
+    /// so no stand-in is made outside the plan's budget. A running decode or thumbnail can't be
+    /// stopped and its result is used (the source caches, the photo's thumbnail), so it is let go:
+    /// its memory counts until it ends, and a plan on return may take it back. A thumbnail request a
+    /// view took over stays. The photos of what went are noted: on return the planner asks again for
+    /// those alone. Runs every frame outside Detail and finds nothing to do once its work is let go.
     pub(crate) fn drop_ahead_work(&mut self) {
-        let ours: Vec<(ahead::Work, Slot)> = [ahead::Work::StandIn, ahead::Work::Decode, ahead::Work::Thumbnail]
+        let ours: Vec<(ahead::Work, Slot, PhotoId, bool)> = [ahead::Work::StandIn, ahead::Work::Decode, ahead::Work::Thumbnail]
             .into_iter()
             .flat_map(|w| {
                 self.ahead
                     .of(w)
-                    .filter(|a| matches!(a.outcome, ahead::Outcome::Pending { ours: true, .. }))
-                    .map(|a| (a.work, a.slot))
+                    .filter_map(|a| match a.outcome {
+                        ahead::Outcome::Pending { wanted, ours: true } => Some((a.work, a.slot, a.photo, wanted)),
+                        _ => None,
+                    })
                     .collect::<Vec<_>>()
             })
             .collect();
-        if ours.is_empty() {
-            return;
-        }
-        for (work, slot) in ours {
+        for (work, slot, photo, wanted) in ours {
             if self.drop_queued(slot) {
                 if let Slot::ThumbQuick(id) = slot {
                     self.forget_quick_note(id);
@@ -1427,11 +1425,14 @@ impl Renderer {
                 self.ahead.detach(slot, true);
                 self.pending.remove(&slot);
                 self.requests.remove(&slot);
-            } else {
+            } else if wanted {
                 self.ahead.unwant(slot);
+            } else {
+                // (let go on an earlier frame, still running: nothing changed)
+                continue;
             }
+            self.ahead.note_dropped(photo);
         }
-        self.ahead.bump();
     }
 
     /// Let go of `slot`'s GPU-resident texture: its registration with the window, and the frame
@@ -1798,16 +1799,10 @@ impl Renderer {
         self.ahead.orphaned()
     }
 
-    /// Changes when the look-ahead's unfinished work was dropped as a whole (see
-    /// [`ahead::Attempts`]): the planner asks again for what has no entry.
-    pub(crate) fn ahead_revision(&self) -> u64 {
-        self.ahead.revision()
-    }
-
-    /// Whether the look-ahead's thumbnail of `photo` under `key`, asked for without its render, found
-    /// the camera preview unreadable.
-    pub(crate) fn ahead_unreadable(&self, photo: PhotoId, key: u64) -> bool {
-        self.ahead.unreadable(photo, key)
+    /// The photos whose look-ahead work was dropped or let go since the last call (Detail was left,
+    /// see [`Self::drop_ahead_work`]): the plan stands, and those photos are asked for again.
+    pub(crate) fn take_ahead_dropped(&mut self) -> Vec<PhotoId> {
+        self.ahead.take_dropped()
     }
 
     /// Test seam: the look-ahead's stand-in slots that hold an attempt (made, on its way or failed) and its key.
@@ -1901,7 +1896,8 @@ impl Renderer {
     }
 
     pub(crate) fn neighbours_pending(&self) -> bool {
-        self.ahead.any_pending() || self.pending.keys().any(|s| matches!(s, Slot::Prefetch(_) | Slot::QuickAhead(_)))
+        self.ahead.any_in_flight(|s| self.pending.contains_key(&s))
+            || self.pending.keys().any(|s| matches!(s, Slot::Prefetch(_) | Slot::QuickAhead(_)))
     }
 
     /// Whether another view (not the look-ahead) has a thumbnail request in flight for `id`. The
@@ -1923,7 +1919,7 @@ impl Renderer {
     ///
     /// A request kept from before (a job asked for with the render to fall back to stays as it was,
     /// whatever a later ask leaves out) keeps the larger of the memory it holds and `cost`.
-    pub(crate) fn remember_ahead_thumbnails(&mut self, id: PhotoId, existing: [Option<u64>; 2], cost: u64, key: Option<u64>) {
+    pub(crate) fn remember_ahead_thumbnails(&mut self, id: PhotoId, existing: [Option<u64>; 2], cost: u64) {
         // (what a request cancelled before it started held is nobody's)
         let pending = &self.pending;
         self.ahead.retain(|a| !a.pending() || pending.contains_key(&a.slot));
@@ -1932,7 +1928,7 @@ impl Renderer {
             if let Some(request) = self.requests.get(&slot)
                 && Some(request.id) != old
             {
-                self.ahead.own_thumbnail(id, key, slot, request.id, if charged { 0 } else { cost });
+                self.ahead.own_thumbnail(id, slot, request.id, if charged { 0 } else { cost });
                 charged = true;
             }
         }
@@ -2920,14 +2916,13 @@ impl Renderer {
 
     /// How the look-ahead's attempt in `slot` went, if `r` was one and the slot's own request (`current`);
     /// an online-only answer gone stale is asked for again, see [`ahead::Attempts::finished`].
-    fn note_ahead_outcome(&mut self, slot: Slot, r: &RenderResult, deferred: bool, current: bool) {
+    fn note_ahead_outcome(&mut self, slot: Slot, r: &RenderResult, current: bool) {
         if !current {
             return;
         }
         let outcome = match &r.rendered {
             Ok(_) => Some(ahead::Outcome::Done),
             Err(e) if e == lightcraft_engine::media::ONLINE_ONLY && self.online_only_is_stale(r.photo, r.request_id) => None,
-            Err(_) if deferred => Some(ahead::Outcome::Unreadable),
             Err(_) => Some(ahead::Outcome::Failed),
         };
         self.ahead.finished(slot, r.request_id, outcome);
@@ -2982,7 +2977,7 @@ impl Renderer {
             };
             // (a look-ahead thumbnail asked for without the render to fall back to)
             let deferred = self.take_deferred_fallback(slot, r.request_id);
-            self.note_ahead_outcome(slot, &r, deferred, ours);
+            self.note_ahead_outcome(slot, &r, ours);
             if slot.is_view() {
                 self.shown_ids.insert(slot, r.request_id);
             }

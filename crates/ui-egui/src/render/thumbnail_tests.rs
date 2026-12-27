@@ -2422,7 +2422,7 @@ fn shrinking_look_ahead_drops_only_neighbour_owned_requests() {
     for id in [neighbour, PhotoId(3)] {
         let existing = app.renderer.existing_thumbnails(id);
         crate::panels::grid::request_thumb(&mut app, id, 256, 88);
-        app.renderer.remember_ahead_thumbnails(id, existing, 0, None);
+        app.renderer.remember_ahead_thumbnails(id, existing, 0);
         assert!(app.renderer.is_pending(Slot::ThumbQuick(id)));
     }
     app.renderer.thumb_asked(neighbour);
@@ -2767,7 +2767,7 @@ fn a_replaced_running_thumbnail_worker_stays_counted() {
     let id = PhotoId(2);
     let existing = app.renderer.existing_thumbnails(id);
     crate::panels::grid::request_thumb_with(&mut app, id, 256, 88, true);
-    app.renderer.remember_ahead_thumbnails(id, existing, 1000, None);
+    app.renderer.remember_ahead_thumbnails(id, existing, 1000);
     let t0 = std::time::Instant::now();
     while previews.load(Ordering::SeqCst) == 0 {
         assert!(t0.elapsed() < std::time::Duration::from_secs(20), "the thumbnail never started");
@@ -2777,7 +2777,7 @@ fn a_replaced_running_thumbnail_worker_stays_counted() {
     // asked for again at another size (an edit moved its key): the new request replaces the one that runs
     let existing = app.renderer.existing_thumbnails(id);
     crate::panels::grid::request_thumb_with(&mut app, id, 1024, 200, true);
-    app.renderer.remember_ahead_thumbnails(id, existing, 400, None);
+    app.renderer.remember_ahead_thumbnails(id, existing, 400);
     assert_eq!(app.renderer.ahead_orphaned(), 1000, "the running worker's memory is counted");
     drop(held);
 }
@@ -2792,7 +2792,7 @@ fn a_running_look_ahead_thumbnail_a_view_replaces_stays_counted() {
     let id = PhotoId(2);
     let existing = app.renderer.existing_thumbnails(id);
     crate::panels::grid::request_thumb_with(&mut app, id, 256, 88, true);
-    app.renderer.remember_ahead_thumbnails(id, existing, 1000, None);
+    app.renderer.remember_ahead_thumbnails(id, existing, 1000);
     let t0 = std::time::Instant::now();
     while previews.load(Ordering::SeqCst) == 0 {
         assert!(t0.elapsed() < std::time::Duration::from_secs(20), "the thumbnail never started");
@@ -2819,7 +2819,7 @@ fn a_queued_look_ahead_thumbnail_a_view_replaces_holds_nothing() {
     let id = PhotoId(2);
     let existing = app.renderer.existing_thumbnails(id);
     crate::panels::grid::request_thumb_with(&mut app, id, 256, 88, true);
-    app.renderer.remember_ahead_thumbnails(id, existing, 1000, None);
+    app.renderer.remember_ahead_thumbnails(id, existing, 1000);
     assert!(app.renderer.pool.is_queued(Slot::ThumbQuick(id)));
     crate::panels::grid::request_thumb(&mut app, id, 1024, 200);
     assert_eq!(app.renderer.ahead_orphaned(), 0);
@@ -2871,7 +2871,7 @@ fn dropped_running_decodes_and_thumbnails_keep_counting_until_they_finish() {
     app.renderer.note_ahead_cost(Slot::Prefetch(0), 1000);
     let existing = app.renderer.existing_thumbnails(PhotoId(3));
     crate::panels::grid::request_thumb(&mut app, PhotoId(3), 256, 88);
-    app.renderer.remember_ahead_thumbnails(PhotoId(3), existing, 500, None);
+    app.renderer.remember_ahead_thumbnails(PhotoId(3), existing, 500);
     wait(&mut app, &|_| decoding.load(Ordering::SeqCst) > 0 && reading.load(Ordering::SeqCst) > 0, "the jobs never started");
     assert_eq!(app.renderer.ahead_orphaned(), 0, "wanted work is the plan's to count");
     // the plan drops both while they run
@@ -3969,8 +3969,9 @@ fn leave_and_return(app: &mut crate::LightcraftApp, id: u64) {
 }
 
 // Each outcome of a look-ahead attempt (queued, done, failed, camera preview unreadable) against each
-// way the plan is met again (leave and return, a step, a reload, an edit, a library switch): exactly
-// what did not finish, whose key changed, or that is new to the plan is asked for (review of #7034)
+// way the plan is met again (leave and return, a step, a reload, an edit, a library switch): a return
+// asks for exactly what did not finish; a step, a reload or an edit asks for what changed or is new to
+// the plan, and for a camera preview that couldn't be read, as any view would (review of #7034)
 #[test]
 fn the_look_ahead_asks_again_only_for_what_did_not_finish_or_changed() {
     use std::collections::BTreeSet;
@@ -4006,21 +4007,24 @@ fn the_look_ahead_asks_again_only_for_what_did_not_finish_or_changed() {
         assert_eq!(ahead_asked(&app), none, "round {round}: a return asks for nothing that finished");
     }
     // a step: the photos new to the plan (7 ahead, 1 behind) are asked for; photo 3, still in it, only
-    // where the step makes its job another one (a stand-in now allowed the render to fall back to)
+    // where the step makes its stand-in another job (one now allowed the render to fall back to), and
+    // its thumbnail, whose camera preview a step reads again as any view does
     look(&mut app, 2);
     let step = ahead_asked(&app);
     let r = &app.renderer;
     let again: Vec<Slot> =
         r.ahead_tried().into_iter().map(|(s, _)| s).filter(|&s| r.is_pending(s) && r.ahead.at(s).is_some_and(|a| a.photo == PhotoId(3))).collect();
     assert!(again.iter().all(|s| r.ahead_fallback.contains(s)), "photo 3's failed stand-in is not asked again as it was");
-    assert!(!step.contains(&("thumbnail", 3)), "nor its unreadable camera preview: {step:?}");
+    assert!(step.contains(&("thumbnail", 3)), "a step asks for the unreadable camera preview again: {step:?}");
     let new: BTreeSet<_> = step.iter().copied().filter(|&(_, p)| p != 3).collect();
     assert_eq!(photos(&new), [1, 7].into(), "{step:?}");
     leave_and_return(&mut app, 2);
-    assert_eq!(ahead_asked(&app), step, "left while those were queued: the return asks for them again, and not for photo 3");
+    assert_eq!(ahead_asked(&app), step, "left while those were queued: the return asks for exactly them again");
     run_all(&mut app, &ctx);
-    leave_and_return(&mut app, 2);
-    assert_eq!(ahead_asked(&app), none);
+    for round in 0..2 {
+        leave_and_return(&mut app, 2);
+        assert_eq!(ahead_asked(&app), none, "round {round}: photo 3's unreadable camera preview isn't read again on a return");
+    }
     // a reload (the file changed): photo 3's key changes, so it alone is asked for again
     let op = Op::SetContent {
         id: PhotoId(3),
@@ -4050,6 +4054,50 @@ fn the_look_ahead_asks_again_only_for_what_did_not_finish_or_changed() {
     look(&mut app, 2);
     let again = ahead_asked(&app);
     assert_eq!(photos(&again), [1, 3, 4, 5, 6, 7].into(), "{again:?}");
+}
+
+// Given a neighbour whose camera preview couldn't be read when Detail planned, when the renderer's
+// own retry signal fires (its file found back, or a build of previews filled the online-only cache)
+// and the loupe steps on, then the look-ahead asks for that thumbnail again and it arrives, as on
+// main: the look-ahead keeps no failure record of its own past those signals (review of #7034)
+#[test]
+fn a_retry_signal_brings_back_a_neighbours_unreadable_camera_preview_on_the_next_step() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for signal in ["files found back", "online-only retry"] {
+        let (mut app, ctx) = raw_loupe(9);
+        let readable = Arc::new(AtomicBool::new(false));
+        let here = Arc::new(AtomicBool::new(signal != "files found back"));
+        let r = readable.clone();
+        app.session.media.preview_loader = Some(Arc::new(move |path: &str, _| {
+            (path != "r3.cr3" || r.load(Ordering::SeqCst)).then(|| lightcraft_raster::Rgba8 {
+                width: 4,
+                height: 4,
+                data: vec![[200, 100, 50, 255]; 16],
+            })
+        }));
+        let h = here.clone();
+        app.session.media.availability.set_probe(Arc::new(move |p: &str| p != "r3.cr3" || h.load(Ordering::SeqCst)));
+        app.session.sort.key = lightcraft_catalog::SortKey::FileName;
+        app.session.sort.ascending = true;
+        app.ui.view = crate::state::ViewMode::Detail;
+        crate::panels::detail::update_look_ahead(&mut app, PhotoId(1), 64, true, ALL, ROOMY);
+        assert!(ahead_asked(&app).contains(&("thumbnail", 3)), "{signal}: photo 3's thumbnail is asked for");
+        run_all(&mut app, &ctx);
+        assert!(app.renderer.thumb(PhotoId(3)).is_none(), "{signal}: its camera preview couldn't be read");
+        readable.store(true, Ordering::SeqCst);
+        if signal == "files found back" {
+            let h = here.clone();
+            h.store(true, Ordering::SeqCst);
+            app.session.media.availability.set_probe(Arc::new(move |p: &str| p != "r3.cr3" || h.load(Ordering::SeqCst)));
+            app.renderer.poll(&ctx, &mut app.session);
+        } else {
+            app.renderer.retry_online_only(None);
+        }
+        crate::panels::detail::update_look_ahead(&mut app, PhotoId(2), 64, true, ALL, ROOMY);
+        assert!(ahead_asked(&app).contains(&("thumbnail", 3)), "{signal}: the step asks for it again: {:?}", ahead_asked(&app));
+        run_all(&mut app, &ctx);
+        assert!(app.renderer.thumb(PhotoId(3)).is_some(), "{signal}: and it arrives");
+    }
 }
 
 // Given a neighbour's stand-in running when Detail is left, then its memory stays counted until its
