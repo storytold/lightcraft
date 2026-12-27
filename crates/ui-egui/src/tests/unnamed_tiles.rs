@@ -243,6 +243,26 @@ fn tab_and_shift_tab_move_the_box_between_tiles_and_save_only_typed_text() {
 }
 
 #[test]
+fn the_box_stays_with_its_face_when_a_face_of_the_photo_is_removed() {
+    // the face being named is removed: the box closes, and the face that takes its place in the list is not named
+    let (mut h, [_, p1, _]) = people();
+    ok(&mut h, "ui.clickWidget", json!({"id": strip(p1, 0)}));
+    ok(&mut h, "ui.text", json!({"text": "Bo Ek"}));
+    let remove = json!({"command": "photo.removeRegion", "params": {"id": p1.0, "index": 0}});
+    ok(&mut h, "engine.execute", remove.clone());
+    key(&mut h, "enter");
+    assert_eq!((names(&h, p1), at(&h)), (vec![None], None));
+    // the face before it is removed: the box goes along with its own face
+    let (mut h, [_, p1, _]) = people();
+    ok(&mut h, "ui.clickWidget", json!({"id": strip(p1, 1)}));
+    ok(&mut h, "ui.text", json!({"text": "Bo Ek"}));
+    ok(&mut h, "engine.execute", remove);
+    assert_eq!((at(&h), shown(&h)), (Some((p1.0, 0)), "Bo Ek".to_string()));
+    key(&mut h, "enter");
+    assert_eq!(names(&h, p1), [n("Bo Ek")]);
+}
+
+#[test]
 fn tab_to_a_tile_out_of_view_scrolls_there_and_keeps_the_box() {
     let many = (0..90).map(|i| region(f64::from(i) * 0.005, None)).collect();
     let (mut h, _) = people_with([many, Vec::new(), Vec::new()]);

@@ -33,6 +33,8 @@ impl Dialog {
 pub struct NameEdit {
     pub photo: u64,
     pub index: usize,
+    /// The face's box in the photo, which tells the face apart when the photo's list of faces changes under an open box.
+    pub rect: lightcraft_geom::Rect,
     pub input: crate::name_box::NameBoxState,
 }
 

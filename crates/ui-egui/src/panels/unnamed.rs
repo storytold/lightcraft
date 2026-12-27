@@ -112,7 +112,23 @@ fn strip_label(suggestion: Option<&str>) -> String {
 /// Open the name box on face `f`: its suggested name filled in and selected, or empty.
 fn open(app: &mut LightcraftApp, ctx: &egui::Context, f: &UnnamedFace) {
     let input = crate::name_box::NameBoxState::open(f.suggestion.clone().unwrap_or_default(), ctx.cumulative_pass_nr());
-    app.ui.name_edit = Some(crate::state::NameEdit { photo: f.photo, index: f.index, input });
+    let photo = app.session.catalog.photo(lightcraft_catalog::PhotoId(f.photo));
+    let rect = photo.and_then(|p| p.meta.regions.get(f.index)).map(|r| r.rect).unwrap_or_default();
+    app.ui.name_edit = Some(crate::state::NameEdit { photo: f.photo, index: f.index, rect, input });
+}
+
+/// The photo's faces can change under an open name box (a command removes one): the box stays with its own face, and
+/// closes when that is gone.
+pub fn follow_edit(app: &mut LightcraftApp) {
+    let Some(e) = app.ui.name_edit.as_mut() else { return };
+    let photo = app.session.catalog.photo(lightcraft_catalog::PhotoId(e.photo));
+    let regions = photo.map(|p| p.meta.regions.as_slice()).unwrap_or_default();
+    if regions.get(e.index).is_none_or(|r| r.rect != e.rect) {
+        match regions.iter().position(|r| r.rect == e.rect) {
+            Some(index) => e.index = index,
+            None => app.ui.name_edit = None,
+        }
+    }
 }
 
 /// The faces the name box on `face` names: every selected face, in the order shown, when `face` is one of them; else `face`

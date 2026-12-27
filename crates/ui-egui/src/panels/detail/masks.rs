@@ -474,10 +474,12 @@ fn open_name_edit(
     index: usize,
     hints: Option<&crate::panels::faces::Hints>,
 ) -> crate::state::NameEdit {
-    let name = photo.meta.regions.get(index).and_then(|r| r.name.clone());
+    let region = photo.meta.regions.get(index);
+    let name = region.and_then(|r| r.name.clone());
+    let rect = region.map(|r| r.rect).unwrap_or_default();
     let suggestion = hints.and_then(|h| h.by_index.get(&index)).and_then(|h| h.suggestion.as_ref()).map(|(n, _)| n.clone());
     let start = name.or(suggestion).unwrap_or_default();
-    crate::state::NameEdit { photo: photo.id.0, index, input: crate::name_box::NameBoxState::open(start, ctx.cumulative_pass_nr()) }
+    crate::state::NameEdit { photo: photo.id.0, index, rect, input: crate::name_box::NameBoxState::open(start, ctx.cumulative_pass_nr()) }
 }
 
 /// The face Tab (or Shift-Tab) leads to from face `index`: the next or previous face of the photo, going round. None when
