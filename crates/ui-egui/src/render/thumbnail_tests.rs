@@ -3853,3 +3853,82 @@ fn leaving_detail_keeps_the_loupes_finished_stand_in() {
     app.renderer.request_quick(Slot::Preview, job, 110);
     assert!(!app.renderer.is_pending(Slot::Preview), "and it is not made again on return");
 }
+
+// Given a look-ahead plan that did not settle (its passes queued stand-ins and thumbnails, then left
+// no plan behind), when another view is shown, then that work still leaves the queue; and a plan
+// that did settle is made again on return, so what was dropped is asked for again (AutoCraft on #7034)
+#[test]
+fn leaving_the_loupe_after_a_plan_that_did_not_settle_drops_its_queued_look_ahead() {
+    let (mut app, _ctx) = raw_loupe(9);
+    let stand_ins = |r: &Renderer| r.pending.keys().filter(|s| matches!(s, Slot::QuickAhead(_))).count();
+    let thumbnails = |r: &Renderer| r.ahead_thumbnails.keys().filter(|s| r.pending.contains_key(s)).count();
+    app.ui.view = crate::state::ViewMode::Detail;
+    crate::panels::detail::update_look_ahead(&mut app, PhotoId(2), 64, true, ALL, 384 << 20);
+    app.look_ahead.unsettle();
+    assert!(stand_ins(&app.renderer) > 0 && thumbnails(&app.renderer) > 0, "the passes queued stand-ins and thumbnails");
+    app.ui.view = crate::state::ViewMode::PhotoGrid;
+    crate::panels::compare::prepare(&mut app);
+    assert_eq!((stand_ins(&app.renderer), thumbnails(&app.renderer), app.renderer.pool.queued()), (0, 0, 0), "nothing of it is left to run");
+    // a settled plan: left, and made again on return
+    app.ui.view = crate::state::ViewMode::Detail;
+    crate::panels::detail::update_look_ahead(&mut app, PhotoId(2), 64, true, ALL, 384 << 20);
+    let asked = stand_ins(&app.renderer);
+    assert!(asked > 0, "the look-ahead asks again");
+    app.ui.view = crate::state::ViewMode::PhotoGrid;
+    crate::panels::compare::prepare(&mut app);
+    assert_eq!(stand_ins(&app.renderer), 0);
+    app.ui.view = crate::state::ViewMode::Detail;
+    crate::panels::detail::update_look_ahead(&mut app, PhotoId(2), 64, true, ALL, 384 << 20);
+    assert_eq!(stand_ins(&app.renderer), asked, "back in Detail, the dropped stand-ins are asked for again");
+}
+
+// Given a neighbour whose stand-in failed, when Detail is left and shown again, then it is not tried
+// again (only queued or running work loses its mark), until its file changes: then it is (AutoCraft on #7034)
+#[test]
+fn a_neighbour_stand_in_that_failed_is_not_made_again_on_return() {
+    let (mut app, ctx) = raw_loupe(4);
+    // (photo 3's camera preview can't be read, and its file isn't there to render)
+    app.session.media.preview_loader = Some(Arc::new(|path: &str, _| {
+        (path != "r3.cr3").then(|| lightcraft_raster::Rgba8 { width: 4, height: 4, data: vec![[200, 100, 50, 255]; 16] })
+    }));
+    let tried = |r: &Renderer, key: u64| r.quick_tried.iter().find(|(s, k)| matches!(s, Slot::QuickAhead(_)) && **k == key).map(|(s, _)| *s);
+    let look = |app: &mut crate::LightcraftApp| crate::panels::detail::update_look_ahead(app, PhotoId(2), 64, true, ALL, 384 << 20);
+    app.ui.view = crate::state::ViewMode::Detail;
+    look(&mut app);
+    let k3 = quick(&mut app, 3, 64).key;
+    let slot = tried(&app.renderer, k3).expect("photo 3 is made ahead");
+    while app.renderer.pool.run_inline(1) > 0 {
+        app.renderer.poll(&ctx, &mut app.session);
+    }
+    assert!(!app.renderer.textures.contains_key(&slot) && !app.renderer.is_pending(slot), "photo 3's stand-in failed");
+    assert!(app.renderer.textures.keys().any(|s| matches!(s, Slot::QuickAhead(_))), "the others were made");
+    for _ in 0..2 {
+        app.ui.view = crate::state::ViewMode::PhotoGrid;
+        crate::panels::compare::prepare(&mut app);
+        app.ui.view = crate::state::ViewMode::Detail;
+        look(&mut app);
+        assert_eq!(tried(&app.renderer, k3), Some(slot), "the failed attempt keeps its place");
+        let asked: Vec<Slot> = app.renderer.pending.keys().copied().filter(|s| matches!(s, Slot::QuickAhead(_))).collect();
+        assert!(asked.is_empty(), "no stand-in is asked for again on return: {asked:?}");
+    }
+    // the file changed (Reload): its stand-in is another one, asked for
+    let op = Op::SetContent {
+        id: PhotoId(3),
+        width: 6000,
+        height: 4000,
+        file_size: 7,
+        content_hash: Some("changed".into()),
+        preview_only: None,
+        preview_checked: String::new(),
+    };
+    app.session.catalog.apply(op).unwrap();
+    let changed = quick(&mut app, 3, 64).key;
+    assert_ne!(changed, k3);
+    app.ui.view = crate::state::ViewMode::PhotoGrid;
+    crate::panels::compare::prepare(&mut app);
+    app.ui.view = crate::state::ViewMode::Detail;
+    look(&mut app);
+    assert!(tried(&app.renderer, k3).is_none(), "the old attempt is let go");
+    let slot = tried(&app.renderer, changed).expect("the changed file's stand-in is asked for");
+    assert!(app.renderer.is_pending(slot));
+}

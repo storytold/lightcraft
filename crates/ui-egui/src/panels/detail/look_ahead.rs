@@ -96,6 +96,13 @@ impl LookAhead {
         Some(at)
     }
 
+    /// Test seam: the state a plan that did not settle within [`PLAN_PASSES`] leaves (no plan, while
+    /// the work its passes asked for stays).
+    #[cfg(test)]
+    pub(crate) fn unsettle(&mut self) {
+        self.made_for = None;
+    }
+
     #[cfg(test)]
     fn targets_n(&self, ids: &[PhotoId], i: usize, ahead: usize, behind: usize) -> Vec<PhotoId> {
         self.targets_at(ids, i, ahead, behind).into_iter().map(|(_, id)| id).collect()
@@ -258,12 +265,14 @@ pub(super) fn clear(app: &mut LightcraftApp) {
 
 /// The Detail view is no longer shown: drop the look-ahead's queued and running work (stand-ins,
 /// prepared decodes, thumbnails) but keep the finished stand-ins, so a quick return and a step to a
-/// neighbour shows it at once; the next plan keeps those it still wants.
+/// neighbour shows it at once; the next plan keeps those it still wants. Runs on every frame outside
+/// Detail, whatever the last plan did: one that did not settle left no plan behind
+/// (`made_for` is empty) but kept the work its passes had asked for. Once that work is gone, each
+/// step finds nothing to do.
 pub(super) fn leave(app: &mut LightcraftApp) {
-    if app.look_ahead.made_for.take().is_some() {
-        app.renderer.drop_ahead_work();
-        app.renderer.retain_ahead_thumbnails(&[]);
-    }
+    app.look_ahead.made_for = None;
+    app.renderer.drop_ahead_work();
+    app.renderer.retain_ahead_thumbnails(&[]);
     app.renderer.retain_prefetches(&[]);
 }
 

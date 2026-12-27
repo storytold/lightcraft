@@ -1402,11 +1402,13 @@ impl Renderer {
     }
 
     /// The Detail view is no longer shown: drop the look-ahead's stand-ins still queued or running
-    /// (a running one's result is thrown away when it arrives), but keep the finished ones, which
-    /// stay inside the look-ahead's budget: going back and stepping to a neighbour shows it at once.
+    /// (a running one's result is thrown away when it arrives), which are then asked for again on
+    /// return, but keep the finished ones, which stay inside the look-ahead's budget: going back and
+    /// stepping to a neighbour shows it at once. A finished attempt that failed keeps its mark too, so
+    /// it is not tried again while its photo (and so its key) stays the same.
     pub(crate) fn drop_ahead_work(&mut self) {
         for s in (0..AHEAD_SLOTS).map(Slot::QuickAhead) {
-            if self.textures.contains_key(&s) || !(self.pending.contains_key(&s) || self.quick_tried.contains_key(&s)) {
+            if self.textures.contains_key(&s) || !self.pending.contains_key(&s) {
                 continue;
             }
             self.drop_queued(s);
