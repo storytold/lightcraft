@@ -1387,6 +1387,8 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         q.content_hash = q.content_hash.map(|h| format!("{h}:dup{}", new.0));
         q.copy_of = None;
         q.copy_name = None;
+        // a duplicate of a photo in Recently Deleted is there too, but was not moved there when its original was
+        q.deleted_at = None;
         q.history.clear();
         q.versions.retain(|v| !v.auto);
         let mut ops = vec![Op::AddPhoto { photo: Box::new(q) }];
