@@ -3249,6 +3249,8 @@ struct ImportNews {
     profile_rows: Vec<Value>,
     /// Where in `parts` what is said of them goes: where the profile half, which runs first, left off.
     profile_at: Option<usize>,
+    /// Why what was imported could not be written to disk (it stays in memory, and the next save writes it).
+    not_saved: Option<String>,
 }
 
 /// Merge the preset half's profile rows (`later`) into those of the import so far (`rows`): one row per profile id. A
@@ -3469,6 +3471,7 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
         if v["effects"].as_array().is_some_and(|e| !e.is_empty()) {
             news.parts.push(crate::panels::mask_effects::import_toast(v));
         }
+        news.not_saved = v["notSaved"].as_str().map(str::to_string);
         // profiles read from XMP among the files (a zip handed to both halves has them reported by the profile half:
         // said once, unless a later file of this half changed one; a profile file imported again on its own is
         // reported as already imported)
@@ -3512,7 +3515,7 @@ fn toast_import_news(app: &mut LightcraftApp, ctx: &egui::Context, news: &Import
     let mut msg = news.parts.join(" · ");
     if news.problems.is_empty() {
         if !msg.is_empty() {
-            app.toast(ctx, msg);
+            toast_with_unsaved(app, ctx, msg, news.not_saved.as_deref(), false);
         }
         return;
     }
@@ -3523,7 +3526,26 @@ fn toast_import_news(app: &mut LightcraftApp, ctx: &egui::Context, news: &Import
     } else {
         msg += &crate::i18n::tr_format!(" · {} failed: {}", news.problems.len(), detail);
     }
-    app.toast_error(ctx, msg);
+    toast_with_unsaved(app, ctx, msg, news.not_saved.as_deref(), true);
+}
+
+/// Show `msg` and, when what it tells of could not be written to disk, why. It is told here: the app's own notice of
+/// a failed save would replace this toast. Once the save works, a toast still up keeps `msg`.
+fn toast_with_unsaved(app: &mut LightcraftApp, ctx: &egui::Context, msg: String, not_saved: Option<&str>, error: bool) {
+    let shown = match not_saved {
+        Some(e) => {
+            let shown = msg.clone() + &crate::i18n::tr_format!(" · not written to disk yet: {error}", error = e);
+            app.ui.unsaved_seen = true;
+            app.ui.toast_once_saved = Some((shown.clone(), msg));
+            shown
+        }
+        None => msg,
+    };
+    if error || not_saved.is_some() {
+        app.toast_error(ctx, shown);
+    } else {
+        app.toast(ctx, shown);
+    }
 }
 
 /// The `file.importPresets` command. Its dialog is titled after the menu item: File ▸ Import

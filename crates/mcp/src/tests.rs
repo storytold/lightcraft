@@ -1369,6 +1369,14 @@ fn a_batch_stops_at_copies_that_could_not_be_saved() {
     assert_eq!(v["results"][0]["result"]["copies"][0]["id"], 1, "{v}");
 }
 
+/// An import that added its rows but could not write them to disk (#7125) counts as failed for a runner of several
+/// commands; the same rows saved do not.
+#[test]
+fn an_import_that_could_not_be_saved_counts_as_failed() {
+    assert!(crate::result_failed(&json!({"imported": [{"name": "Glow"}], "failed": [], "notSaved": "disk full"})));
+    assert!(!crate::result_failed(&json!({"imported": [{"name": "Glow"}], "failed": []})));
+}
+
 /// The report of files erased for good comes back with `notSaved` when the library can't be saved (#6624): a batch
 /// keeps it, counts the step as failed and stops there.
 #[test]

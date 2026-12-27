@@ -238,6 +238,10 @@
   `IMG.jpg` now, unless the file has more than one name on disk (hard links) or its drive gives no full 128-bit file
   id: then LightCraft can't tell and still numbers the name (issue #6854).
 
+### Importing mask effects when the disk is full
+- Mask effects that were imported but could not be written to disk were reported only as an error, as if nothing had
+  been imported. The import now says what it added, and that it isn't on disk yet (issue #7125).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory

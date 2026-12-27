@@ -133,6 +133,38 @@ fn failed_append_fails_the_command_and_is_retried() {
     assert_eq!((p.rating, p.flag), (4, Flag::Pick));
 }
 
+/// Effect presets imported on a full disk (#7125): the effects are in the list, so both imports still say what they
+/// brought, with the save's error, and the next save writes them.
+#[test]
+fn imported_effects_are_told_even_when_they_cannot_be_saved() {
+    let dir = super::TestDir::new("effects-unsaved");
+    let file = |name: &str| {
+        let path = dir.join(format!("{name}.lceffect"));
+        std::fs::write(&path, json!([{"name": name, "adjust": {"exposure": 0.5}}]).to_string()).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let (glow, haze) = (file("Glow"), file("Haze"));
+    let store = Flaky::default();
+    let mut s = open(&store, true).with_fs();
+    store.set_failing(true);
+
+    let direct = s.execute("mask.importEffects", &json!({"path": glow})).expect("the effect is told");
+    assert_eq!(direct["imported"][0]["name"], "Glow", "{direct}");
+    let mixed = s.execute("preset.import", &json!({"paths": [haze]})).expect("the effect is told");
+    assert_eq!(mixed["effects"][0]["name"], "Haze", "{mixed}");
+    for r in [&direct, &mixed] {
+        assert!(r["notSaved"].as_str().is_some_and(|e| e.contains("disk full")), "{r}");
+    }
+    assert!(s.unsaved().is_some(), "still to be written");
+
+    store.set_failing(false);
+    s.execute("library.info", &json!({})).unwrap();
+    assert_eq!(s.unsaved(), None);
+    drop(s); // no close: like a crash
+    let names: Vec<String> = open(&store, true).mask_effects.iter().map(|e| e.name.clone()).collect();
+    assert_eq!(names, ["Glow", "Haze"]);
+}
+
 /// Edit In on a full disk: one photo got its copy, the next failed, and then the catalog could not be saved either
 /// (#6116). The copy made and the photo without one are still told, with the save's error; the change stays queued.
 #[test]

@@ -65,6 +65,28 @@ fn a_cube_only_import_reports_the_profiles() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Mask effects that were imported but could not be written to disk (#7125): the notice says both, and the app's own
+/// notice of the failed save doesn't replace it.
+#[test]
+fn imported_effects_that_could_not_be_saved_say_both() {
+    let dir = temp_dir("unsaved");
+    let lib = dir.join("library");
+    // preferences that can't be read are never overwritten, so they can't be saved either
+    std::fs::create_dir_all(lib.join("prefs.json")).unwrap();
+    let effect = dir.join("Glow.lceffect");
+    std::fs::write(&effect, r#"[{"name": "Glow", "adjust": {"exposure": 0.5}}]"#).unwrap();
+    let mut h = app();
+    h.app.session.open_library(&lib, false).unwrap();
+    let r = import(&mut h, &[&effect]);
+    assert_eq!(r["result"]["effects"][0]["name"], "Glow", "{r}");
+    let why = r["result"]["notSaved"].as_str().expect("the save's error").to_string();
+    h.step();
+    let t = toast(&h);
+    assert!(t.contains("1 mask effect") && t.contains(&why), "{t}");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A `.cube` that can't be imported says which file and why.
 #[test]
 fn a_broken_cube_says_why() {

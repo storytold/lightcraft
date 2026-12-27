@@ -110,16 +110,20 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     failed.extend(effect_failed.into_iter().map(|(f, e)| json!([f, e])));
-    let (effects, dividers) = mef::add_found(s, effects, group.as_deref(), dry)?;
-    Ok(json!({
+    let effects = mef::add_found(s, effects, group.as_deref(), dry);
+    let mut v = json!({
         "imported": imported,
         "skipped": skipped,
         "failed": failed,
-        "effects": effects,
-        "effectDividers": dividers,
+        "effects": effects.imported,
+        "effectDividers": effects.dividers,
         "lookProfiles": added.rows,
         "lookProfilesSkipped": added.skipped,
-    }))
+    });
+    if let Some(e) = effects.not_saved {
+        v["notSaved"] = json!(e);
+    }
+    Ok(v)
 }
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
@@ -156,7 +160,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Presets",
             [],
             None,
-            "{paths: [file or folder], group?, dryRun?} — .lcpreset, XMP presets, .lrtemplate, photos carrying edits (DNG/JPEG/TIFF \"DNG presets\"), Luminar looks (.lmp, .mplumpack collections) and .zip bundles of these; folders give their name as group; crs: fields mapped per docs/xmp-interop.md; local adjustment presets (Lightroom .lrtemplate, Camera Raw local .xmp, .lceffect) become mask effects (`mask.effects`; divider presets become their groups); profiles written as XMP (crs:PresetType=\"Look\", also inside zips and folders) become imported profiles, never presets (as with profile.import); a profile the preset names applies when it was imported (before or after) → {imported: [{id,name,group,file,unmapped,profile: {name, id}|null}], skipped, failed, effects: [{name,group,file,unmapped}], effectDividers: [{name,group,file}], lookProfiles: [{id,name,group,existing?,colorTable?,note?}], lookProfilesSkipped: [[file, \"replaced by <file>\" | \"not imported: …\" (no UUID, and two profiles with different UUIDs have its name and group; or its profile's versions replace different profiles of the library, none with its UUID)]]}",
+            "{paths: [file or folder], group?, dryRun?} — .lcpreset, XMP presets, .lrtemplate, photos carrying edits (DNG/JPEG/TIFF \"DNG presets\"), Luminar looks (.lmp, .mplumpack collections) and .zip bundles of these; folders give their name as group; crs: fields mapped per docs/xmp-interop.md; local adjustment presets (Lightroom .lrtemplate, Camera Raw local .xmp, .lceffect) become mask effects (`mask.effects`; divider presets become their groups); profiles written as XMP (crs:PresetType=\"Look\", also inside zips and folders) become imported profiles, never presets (as with profile.import); a profile the preset names applies when it was imported (before or after) → {imported: [{id,name,group,file,unmapped,profile: {name, id}|null}], skipped, failed, effects: [{name,group,file,unmapped}], effectDividers: [{name,group,file}], lookProfiles: [{id,name,group,existing?,colorTable?,note?}], lookProfilesSkipped: [[file, \"replaced by <file>\" | \"not imported: …\" (no UUID, and two profiles with different UUIDs have its name and group; or its profile's versions replace different profiles of the library, none with its UUID)]], notSaved?: error (the mask effects were added but not written to disk yet)}",
             always,
             import
         ),
