@@ -1005,8 +1005,10 @@ impl LocalListings {
             tell(app, crate::i18n::tr("Some Local folders could not be listed").to_string());
         }
         if notify_cap {
-            let count = MAX_LOCAL_EXPAND_DIRS.to_string();
-            tell(app, crate::i18n::tr("Only the first {count} subfolders were opened; expand the rest separately").replace("{count}", &count));
+            tell(
+                app,
+                crate::i18n::tr_format!("Only the first {count} subfolders were opened; expand the rest separately", count = MAX_LOCAL_EXPAND_DIRS),
+            );
         }
     }
 }
@@ -1439,8 +1441,7 @@ mod tests {
     fn cap_notice(h: &mut crate::headless::Headless, request: u64) -> String {
         let ctx = egui::Context::default();
         super::LocalListings { capped: [capped_row("/c", "/c", request)].into(), ..super::LocalListings::default() }.publish(&mut h.app, &ctx);
-        let count = super::MAX_LOCAL_EXPAND_DIRS.to_string();
-        crate::i18n::tr("Only the first {count} subfolders were opened; expand the rest separately").replace("{count}", &count)
+        crate::i18n::tr_format!("Only the first {count} subfolders were opened; expand the rest separately", count = super::MAX_LOCAL_EXPAND_DIRS)
     }
 
     /// The failed-save toast expired before a cap notice came: the notice is a toast of its own, and the save that
@@ -2511,10 +2512,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Each expansion has a budget of its own, and a row the person collapsed inside it uses none: a later place still
-    /// opens after a large expansion used all of its own, and the folders after a collapsed one get its slot.
+    /// Each expansion has a budget of its own, and a row the person collapsed before the expansion reached it uses none:
+    /// a later place still opens after a large expansion used all of its own, and the folders after that collapsed row
+    /// get its slot. A row the expansion already opened keeps its slot when collapsed later (not covered here).
     #[test]
-    fn a_later_place_and_the_folders_after_a_collapsed_row_keep_their_budget() {
+    fn a_later_place_and_the_folders_after_a_row_collapsed_before_the_expansion_keep_their_budget() {
         let dir = std::env::temp_dir().join(format!("lc-ui-expand-budget-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (big, later) = (dir.join("Big"), dir.join("Later"));

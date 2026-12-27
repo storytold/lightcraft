@@ -438,7 +438,8 @@ fn collapsed_descendant(target: &FocusedFolder, focused: &FocusedFolder) -> bool
 /// appears under overlapping places (for example, `Pictures` at top level vs. inside `Home`); when
 /// omitted, the most specific containing place is used. The chosen `place` is returned in the result.
 /// A Local expansion opens at most `descendantLimit` ([`local::MAX_LOCAL_EXPAND_DIRS`]) folders below the
-/// expanded one, each expansion with a budget of its own; folders the person collapsed inside it use none. Listings
+/// expanded one, each expansion with a budget of its own. A folder the person collapsed before the expansion reached it
+/// uses none of that budget; one the expansion already opened keeps its slot when the person collapses it later. Listings
 /// load in the background, so the reply cannot yet say whether the cap was reached: a toast says so when it is, and
 /// `ui.inspect` lists the expansion under `localExpansion.capped`.
 pub(crate) fn folder_branch_command(
