@@ -9,8 +9,8 @@
   choice between any and all.
 - Edit Smart Album… shows the people of a smart album as rules and keeps them on Save. Rules on People and Keywords have a
   new operator, "is exactly", which matches the whole name only ("is" also matches one level of Family|Ann).
-- Catalog format 22 stores the several people of a smart album and the "is exactly" operator. Once this version
-  has opened a library, older versions refuse it, as with every format change.
+- Catalog format 22 stores the several people of a smart album and the "is exactly" operator. Older versions refuse a
+  library once it is upgraded to this format; when the upgrade fails, the library keeps its previous format.
 
 ### The Before view no longer shows your edits while it renders
 - Switching to an edited photo with Before showing (the Before view, Side by Side, Top/Bottom and both wipes) no
