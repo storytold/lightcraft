@@ -346,7 +346,55 @@ fn the_wheel_resizes_a_dragged_spot_and_the_drag_goes_on() {
     assert_eq!(h.app.session.undo.len(), steps + 1);
 }
 
-/// Once something else has ended a drag, the wheel leaves the spots alone until the button is up.
+/// The wheel turned while a pin is dragged is for the dragged spot, also when another one is selected and in the way.
+#[test]
+fn the_wheel_in_a_pin_drag_leaves_another_spot_alone() {
+    let mut h = remove_tool();
+    for x in [0.3, 0.6] {
+        let r = h.request("engine.execute", json!({"command": "spot.add", "params": {"mode": "heal", "points": [[x, 0.4]], "size": 0.04}}), T);
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    h.step();
+    pointer(&mut h, "down", 0.3, 0.4);
+    pointer(&mut h, "drag", 0.45, 0.4);
+    pointer(&mut h, "drag", 0.6, 0.4);
+    let r = h.request("engine.execute", json!({"command": "spot.select", "params": {"index": 1}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    let before = spots(&h);
+    wheel(&mut h, 1.0, egui::Modifiers::NONE);
+    let after = spots(&h);
+    assert!(after[0].size > before[0].size, "{before:?} {after:?}");
+    assert_eq!(after[1], before[1]);
+    pointer(&mut h, "up", 0.6, 0.4);
+}
+
+/// A pin drag that begins in the frame of a wheel turn goes on: the turn's undo step ends, not the drag's.
+#[test]
+fn a_wheel_turn_as_a_pin_drag_begins_does_not_end_it() {
+    let mut h = remove_tool();
+    pointer(&mut h, "down", 0.4, 0.4);
+    pointer(&mut h, "up", 0.4, 0.4);
+    let (before, steps) = (spots(&h)[0].clone(), h.app.session.undo.len());
+    pointer(&mut h, "down", 0.4, 0.4);
+    // (the turn and the first movement in one frame)
+    h.events.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, 1.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: egui::Modifiers::NONE,
+    });
+    pointer(&mut h, "drag", 0.4, 0.45);
+    assert!(spots(&h)[0].size > before.size, "the wheel turned in that frame");
+    pointer(&mut h, "drag", 0.4, 0.6);
+    pointer(&mut h, "drag", 0.4, 0.7);
+    pointer(&mut h, "up", 0.4, 0.7);
+    assert!(spots(&h)[0].points[0].y > before.points[0].y + 0.2, "{:?}", spots(&h)[0]);
+    assert_eq!(h.app.session.undo.len(), steps + 2, "the turn and the drag");
+}
+
+/// Once something else has ended a drag, the wheel leaves the spots and the brush alone until the button is up.
 #[test]
 fn the_wheel_waits_for_the_release_of_an_ended_drag() {
     let turn = |h: &mut Headless| {
@@ -371,6 +419,12 @@ fn the_wheel_waits_for_the_release_of_an_ended_drag() {
     let (ended, steps) = (spots(&h), h.app.session.undo.len());
     turn(&mut h);
     turn(&mut h);
+    // away from every spot too, where the wheel sizes the brush
+    let brush = h.app.ui.remove_size;
+    pointer(&mut h, "drag", 0.8, 0.5);
+    turn(&mut h);
+    assert_eq!((h.app.ui.remove_size, h.app.session.active_spot), (brush, Some(0)));
+    pointer(&mut h, "drag", 0.4, 0.5);
     assert_eq!(spots(&h), ended);
     assert_eq!(h.app.session.undo.len(), steps);
     pointer(&mut h, "up", 0.4, 0.5);
