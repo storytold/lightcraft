@@ -1202,7 +1202,13 @@ pub(crate) fn superseded_read_ops(
     take_names && !shared.is_empty() && !same_bytes.is_empty()
 }
 
-/// [`reload_ops`] where a target flagged `true` is held back: its promotion to sensor decoding waits, so it takes
+pub(super) struct ReloadTarget {
+    pub(super) id: lightcraft_catalog::PhotoId,
+    pub(super) held: bool,
+    pub(super) keep_unhashed: bool,
+}
+
+/// [`reload_ops`] where a held target's promotion to sensor decoding waits, so it takes
 /// every fact of the file except that promotion. It keeps its preview-only state and the stamp that state had (so
 /// it is checked again), and gets no sensor white balance.
 /// `member` tells how each target is treated. Returns whether there were names to measure the family against
@@ -1216,19 +1222,38 @@ pub(crate) fn reload_ops_held(
     targets: impl IntoIterator<Item = (lightcraft_catalog::PhotoId, bool)>,
     member: impl Fn(lightcraft_catalog::PhotoId) -> Member,
 ) -> bool {
+    let targets = targets.into_iter().map(|(id, held)| ReloadTarget { id, held, keep_unhashed: false });
+    reload_ops_for_targets(cat, id, info, ops, changed, targets, member)
+}
+
+/// [`reload_ops_held`] with control over whether a target keeps its path-based preview key.
+pub(super) fn reload_ops_for_targets(
+    cat: &lightcraft_catalog::Catalog,
+    id: lightcraft_catalog::PhotoId,
+    info: &crate::media::ProbeInfo,
+    ops: &mut Vec<Op>,
+    changed: &mut Vec<lightcraft_catalog::PhotoId>,
+    targets: impl IntoIterator<Item = ReloadTarget>,
+    member: impl Fn(lightcraft_catalog::PhotoId) -> Member,
+) -> bool {
     let Some(ph) = cat.photo(id) else { return false };
     let mut lookup_changed = false;
     let mut clear_misses = Vec::new();
     // Only current same-file family members share a probe.
     let targets: Vec<_> =
-        targets.into_iter().filter_map(|(id, held)| Some((cat.photo(id)?, held))).filter(|(c, _)| shares_reload_source(c, ph)).collect();
+        targets.into_iter().filter_map(|target| Some((cat.photo(target.id)?, target))).filter(|(c, _)| shares_reload_source(c, ph)).collect();
     let root = cat.photo(ph.copy_of.unwrap_or(ph.id)).filter(|root| shares_reload_source(root, ph)).map(|root| &**root);
     let chosen = targets.iter().filter(|(c, _)| member(c.id) == Member::Chosen).map(|(c, _)| &c.meta).collect();
     let shared = shared_names(root, chosen);
     // film gear noted on any photo of the file is not the device, for every one of them
     let device = without_film_gear(info, targets.iter().map(|(c, _)| &c.meta).chain(root.map(|root| &root.meta)));
-    for (c, held) in targets {
-        let info = &super::missing::facts_for(info.clone(), c, held);
+    for (c, target) in targets {
+        let held = target.held;
+        let mut info = super::missing::facts_for(info.clone(), c, held);
+        if target.keep_unhashed && unchanged_unhashed_source(c, &info) {
+            info.content_hash = None;
+        }
+        let info = &info;
         let generated = shares_generated_dng(cat, c, info);
         let role = member(c.id);
         let metadata = if matches!(role, Member::Chosen | Member::Fills) {
@@ -1270,7 +1295,21 @@ pub(crate) fn reload_ops_held(
     !shared.is_empty()
 }
 
-/// Whether `op` only sets the content facts `ph` already has (a held-back photo's stamp, kept as it was).
+/// An unchanged header-probed original keeps its path-based key through Reload and rechecks.
+/// Refreshing a preview-only reason or version stamp does not change its decoding mode.
+pub(crate) fn unchanged_unhashed_source(photo: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> bool {
+    let (Some(original), Source::File { path }) = (&photo.header_probe_source, &photo.source) else { return false };
+    photo.content_hash.is_none()
+        && original.path == *path
+        && Some(original.modified) == info.file_modified_stamp
+        && photo.file_size == info.file_size
+        && (photo.width, photo.height) == (info.width, info.height)
+        && photo.kind == info.kind
+        && photo.format == info.format
+        && photo.preview_only.is_some() == info.preview_only.is_some()
+}
+
+/// Whether `op` only sets the content facts `ph` already has.
 fn restates(ph: &lightcraft_catalog::Photo, op: &Op) -> bool {
     matches!(op, Op::SetContent { width, height, file_size, content_hash, preview_only, preview_checked, .. }
         if (*width, *height) == (ph.width, ph.height)
