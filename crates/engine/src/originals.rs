@@ -124,8 +124,6 @@ pub struct OriginalGuard {
     siblings: std::sync::Mutex<HashMap<PathBuf, std::collections::BTreeSet<String>>>,
 }
 
-type ResolvedLinks<'a> = HashMap<String, Vec<&'a ProtectedPath>>;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ProtectedPath {
     path: PathBuf,
@@ -196,24 +194,23 @@ impl OriginalGuard {
     /// `Err` (a message for the user) when writing `target` would replace a protected file, or
     /// create a protected sidecar that isn't there yet.
     pub fn check(&self, target: &Path) -> Result<(), String> {
-        self.check_target(target, false, &Default::default())
+        self.check_target(target, false)
     }
 
-    /// Resolve the links afresh after waiting for the writer lock. Share the result
-    /// across the image and its sidecars, and skip it entirely for new files.
-    pub(crate) fn check_export_group(&self, files: &[String]) -> Result<(), String> {
-        let links = std::cell::OnceCell::new();
-        files.iter().try_for_each(|f| self.check_target(Path::new(f), false, &links))
+    /// Recheck each destination after waiting for the writer lock. A known link
+    /// can change between the image check and the check of its sidecar.
+    pub(crate) fn check_export_group(&self, files: impl IntoIterator<Item = impl AsRef<Path>>) -> Result<(), String> {
+        files.into_iter().try_for_each(|f| self.check(f.as_ref()))
     }
 
     /// [`Self::check`] plus hard links: a screenshot target must not replace an original reached
     /// through a link with a different name. The per-entry identity scan is limited to this
     /// long-lived, user-visible destination check, not every ordinary export overwrite.
     pub fn check_identity(&self, target: &Path) -> Result<(), String> {
-        self.check_target(target, true, &Default::default())
+        self.check_target(target, true)
     }
 
-    fn check_target<'a>(&'a self, target: &Path, hard_links: bool, links: &std::cell::OnceCell<ResolvedLinks<'a>>) -> Result<(), String> {
+    fn check_target(&self, target: &Path, hard_links: bool) -> Result<(), String> {
         if std::fs::symlink_metadata(target).is_err() {
             return self.check_new(target); // nothing there to replace
         }
@@ -258,25 +255,12 @@ impl OriginalGuard {
             return Ok(());
         }
         // An imported symlink can have a different name from the file it points to, and a write to
-        // that file would change what the library reads. Its resolved name equals the target's
-        // resolved name, so ordinary exports only look up the target's own names.
-        let symlinks = links.get_or_init(|| self.resolve_symlinks());
-        for n in &names {
-            for entry in symlinks.get(n).into_iter().flatten() {
-                refuse_if_same(&entry.path, &entry.what)?;
-            }
+        // that file would change what the library reads. Compare the discovered links by identity
+        // each time, even if they pointed elsewhere when checking the previous file.
+        for entry in self.symlinks.get_or_init(|| self.find_symlinks()) {
+            refuse_if_same(&entry.path, &entry.what)?;
         }
         Ok(())
-    }
-
-    fn resolve_symlinks(&self) -> ResolvedLinks<'_> {
-        let mut out = ResolvedLinks::new();
-        for entry in self.symlinks.get_or_init(|| self.find_symlinks()) {
-            if let Some(name) = std::fs::canonicalize(&entry.path).ok().and_then(|c| c.file_name().map(|n| name_key(&n.to_string_lossy()))) {
-                out.entry(name).or_default().push(entry);
-            }
-        }
-        out
     }
 
     /// Include dangling links, which can resolve again later. Only ask individual
@@ -584,9 +568,39 @@ mod tests {
         assert!(g.check(&d.join("out/other.jpg")).is_ok(), "an ordinary existing file");
         let symlinks = g.symlinks.get().expect("built by the first existing target");
         assert_eq!(symlinks.len(), 1, "only the symlink is resolved: {symlinks:?}");
-        assert_eq!(g.resolve_symlinks().values().flatten().count(), 1);
+        assert!(same_file(&symlinks[0].path, &real));
         assert!(g.others.get().is_none(), "an export overwrite doesn't scan every original");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_known_link_can_return_to_the_sidecar_between_export_group_checks() {
+        use std::os::unix::fs::symlink;
+
+        let d = crate::tests_xmp::temp_dir("sidecar-retarget");
+        let image = d.join("export.jpg");
+        let sidecar = d.join("export.xmp");
+        let other = d.join("other.xmp");
+        let link = d.join("photo.xmp");
+        std::fs::write(&image, b"image").unwrap();
+        std::fs::write(&sidecar, b"edits").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        symlink(&sidecar, &link).unwrap();
+        let mut guard = OriginalGuard::default();
+        guard.add(&d.join("photo.jpg"), "photo.jpg");
+        assert!(guard.check(&sidecar).is_err());
+        std::fs::remove_file(&link).unwrap();
+        symlink(&other, &link).unwrap();
+        // The iterator advances only after the image has passed its check.
+        let files = std::iter::once(&image).chain(std::iter::once_with(|| {
+            std::fs::remove_file(&link).unwrap();
+            symlink(&sidecar, &link).unwrap();
+            &sidecar
+        }));
+        let err = guard.check_export_group(files).unwrap_err();
+        assert!(err.contains("export.xmp") && err.contains("XMP sidecar of photo.jpg"), "{err}");
+        let _ = std::fs::remove_dir_all(d);
     }
 
     /// The symlink index is built by the first check; an original added after it must still be
@@ -677,9 +691,9 @@ mod tests {
         g.add(&link, "IMG_1.jpg");
         assert!(g.check(&other).is_ok(), "an ordinary existing file");
         assert!(g.check(&d.join("out/missing.jpg")).is_ok(), "the link's missing file is a free name");
-        assert_eq!(g.symlinks.get().expect("built by the first existing target").len(), 1);
-        let symlinks = g.resolve_symlinks();
-        assert!(symlinks.is_empty(), "a dangling link resolves to no file: {symlinks:?}");
+        let symlinks = g.symlinks.get().expect("built by the first existing target");
+        assert_eq!(symlinks.len(), 1);
+        assert!(!symlinks[0].path.try_exists().unwrap(), "a dangling link resolves to no file");
         std::fs::write(d.join("out/missing.jpg"), b"back").unwrap();
         assert!(g.check(&d.join("out/missing.jpg")).is_err());
         let _ = std::fs::remove_dir_all(&d);
@@ -749,7 +763,7 @@ mod tests {
         let refused = g.check(&real);
         // the plain original in the same unlisted folder is asked too, and isn't taken for a link
         let allowed = g.check(&other);
-        let resolved = g.resolve_symlinks().values().flatten().count();
+        let resolved = g.symlinks.get().expect("built by the first existing target").len();
         std::fs::set_permissions(d.join("lib"), std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(refused.unwrap_err().contains("original of IMG_1.jpg"));
         assert!(allowed.is_ok(), "an ordinary existing file: {allowed:?}");
