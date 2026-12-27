@@ -11,10 +11,11 @@
 ### Recently Deleted remembers when each photo was deleted
 - LightCraft now keeps the date and time a photo moved to Recently Deleted, and Recently Deleted lists the latest
   first. Hover a thumbnail there or open the Info panel to read it; screen readers hear it with the file name.
-- Sort by Date Deleted is in the Sort menus there (`library.sort` key `deleteDate`). The sort you choose in Recently
-  Deleted is kept apart from your library's, so changing one leaves the other as it was.
-- Photos deleted before this version have no date, and none is made up for them: they say so and come after the
-  dated ones. Restoring a photo clears its date; deleting it again gives it a new one, and Undo keeps the old.
+- Sort by Date Deleted is in the Sort menus there (`library.sort` key `deleteDate`). The sort key and direction you
+  choose in Recently Deleted are kept apart from your library's; the date grouping is one choice for both.
+- Photos deleted before this version have no date, and none is made up for them: they say so and count as the
+  oldest, so they come last when the newest is first. Restoring a photo clears its date; deleting it again gives it a
+  new one, and Undo keeps the old. A duplicate made of a photo there is dated when it is made.
 - This changes the library's format (36). Older versions of LightCraft can't open an upgraded library; the files
   from before are kept beside it, as for any upgrade (#2690).
 - In the browser version, the dates LightCraft records (when a photo was imported, edited or deleted) are now your

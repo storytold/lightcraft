@@ -1382,6 +1382,8 @@ impl Session {
             self.profile_recent = f.profile_recent.into_iter().filter(known).take(crate::presets::RECENT_PROFILES).collect();
         }
         // view state
+        // (a library with no saved view must not take over the last one's order here)
+        self.deleted_sort = crate::view::recently_deleted_sort();
         if let Some(v) = settings.read::<ViewFile>(files.as_mut(), "view.json") {
             self.source = v.source;
             self.browse = v.browse;
@@ -1396,7 +1398,7 @@ impl Session {
                 }
             }
             self.sort = v.sort;
-            self.deleted_sort = v.deleted_sort.unwrap_or_else(crate::view::recently_deleted_sort);
+            self.deleted_sort = v.deleted_sort.unwrap_or(self.deleted_sort);
             self.selection = v.selection;
             // each photo once: the file is plain JSON, and a selection never repeats one
             let mut seen = std::collections::HashSet::new();
