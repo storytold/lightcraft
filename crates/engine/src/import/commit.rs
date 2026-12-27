@@ -1091,8 +1091,8 @@ pub(super) fn reassign_twins(prepared: &mut Prepared, skipped: &std::collections
 }
 
 /// The catalog half of an import: add the photos [`ImportJob::prepare`] readied (one undoable op;
-/// a Move's sources are removed once it is saved). On a failed commit a Move's placed files are
-/// taken back.
+/// a Move's sources are removed once it is saved). On a failed commit what the batch wrote is
+/// taken back by the cleanup job: a Move's placed files, a Copy's copies and the backup copies it made.
 pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepared: Prepared) -> crate::Result<ImportReport> {
     let mut cleanup = ImportCleanup::default();
     let mut committed = commit_batch(s, opts, now, prepared, &mut cleanup);
@@ -1104,7 +1104,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
         report.moved.extend(done.moved);
         report.kept.extend(done.kept);
     }
-    // (also after a failed commit: a Move's placed files are taken back)
+    // (also after a failed commit: what the batch wrote is taken back)
     let left = cleanup.job(s).map(|job| job()).unwrap_or_default();
     match committed {
         Ok(mut report) => {
@@ -1127,8 +1127,8 @@ pub(crate) fn claim_busy() -> crate::EngineError {
 /// that were not added, to [`ImportCleanup::job`] after the last batch (also when a commit failed), and a Move's
 /// originals to [`ImportCleanup::take_moves`]: this reads none of the photos' files. Refused ("try again") while a
 /// worker is removing a Move's original the batch names at this moment (a restore, a promotion or an addition of a file
-/// named like it): nothing is catalogued, and what the batch wrote is taken back as for a cancelled import (a Move's
-/// placed files, a Copy's copies and the backup copies it made).
+/// named like it): nothing is catalogued, and what the batch wrote (a Move's placed files, a Copy's copies and the
+/// backup copies it made) is left to [`ImportCleanup::job`] to take back, as after a failed commit.
 pub fn commit_batch(
     s: &mut Session,
     opts: &ImportOptions,

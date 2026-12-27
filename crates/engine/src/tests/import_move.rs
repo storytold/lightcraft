@@ -2104,8 +2104,9 @@ fn a_refused_copy_batch_leaves_no_copies_behind() {
 /// change under way: a change that reserved an original's name ends on that same thread. Here Move Files to Trash of a
 /// library photo whose file is `x.png` was planned (it holds the name from then until its commit), and the plan is held
 /// by another thread, as the window's survey and work threads hold it; a Move import of another `x.png` comes back
-/// while the Trash still holds the name, with that original kept and why. Issue #5353 (review: the window froze for
-/// good when an import from the control channel met a running Trash).
+/// while the Trash still holds the name, with that original kept and why; another original of the same run, `y.png`,
+/// whose name nothing reserves, is still moved. Issue #5353 (review: the window froze for good when an import from the
+/// control channel met a running Trash).
 #[test]
 fn a_move_run_in_place_keeps_an_original_whose_name_a_change_under_way_reserved() {
     let (base, mut s, _waiting) = committed_move("in-place-reserved", false);
@@ -2118,15 +2119,18 @@ fn a_move_run_in_place_keeps_an_original_whose_name_a_change_under_way_reserved(
     });
     let card2 = base.join("card2");
     write_png(&card2.join("x.png"), 31);
+    write_png(&card2.join("y.png"), 32);
     let p = json!({"paths": [card2.to_string_lossy()], "mode": "move", "destination": base.join("out2").to_string_lossy(), "organize": "flat"});
     let r = s.execute("library.import", &p).expect("the import goes in");
     let held = !holder.is_finished();
     let _ = release.send(());
     holder.join().unwrap();
     assert!(held, "the import came back while the Trash still held the name: {r}");
-    assert_eq!((len(&r, "imported"), len(&r, "moved"), len(&r, "kept")), (1, 0, 1), "{r}");
+    assert_eq!((len(&r, "imported"), len(&r, "moved"), len(&r, "kept")), (2, 1, 1), "{r}");
+    assert!(r["kept"][0]["path"].as_str().unwrap().ends_with("x.png"), "{r}");
     assert!(r["kept"][0]["reason"].as_str().unwrap().contains("a change under way"), "{r}");
-    assert_eq!(files_under(&card2), ["x.png"], "the original stays");
+    assert_eq!(files_under(&card2), ["x.png"], "the reserved original stays, the other one is moved");
+    assert_eq!(files_under(&base.join("out2")), ["x.png", "y.png"]);
     let _ = std::fs::remove_dir_all(&base);
 }
 
