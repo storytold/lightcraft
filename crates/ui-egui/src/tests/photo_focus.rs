@@ -299,7 +299,7 @@ fn tab_into_the_grid_brings_the_active_photo_far_away_wholly_into_view() {
     assert_eq!(h.app.session.active(), Some(order[0]), "the page keys scroll and leave the active photo");
     assert!(tab_until(&mut h, false, on_a_thumbnail), "Tab never reached a photo of the grid");
     assert_eq!(focused_name(&h), thumb(order[0]), "Tab enters on the active photo");
-    h.settle(SETTLE);
+    still(&mut h);
     let (cell, view) = cell_and_view(&h, order[0]);
     assert!(view.contains_rect(cell), "the press that entered brought the photo wholly into view: {cell:?} in {view:?}");
     assert_eq!(focused_name(&h), thumb(order[0]), "and it keeps the focus");
@@ -381,8 +381,9 @@ fn an_arrow_typed_after_tabbing_through_the_grid_in_one_pass_leaves_the_photos_a
     assert_eq!(h.app.session.active(), Some(order[2]), "the arrow did not move the photos");
 }
 
-/// Tab with an arrow in the same pass brings the focus to the Detail view's photo and moves to the next photo; the
-/// photo keeps the focus, and the screen reader hears the photo the focus lands on once, not again as a move.
+/// Tab with an arrow typed in one batch brings the focus to the Detail view's photo and moves to the next photo; the
+/// photo keeps the focus. The app runs the arrow in the pass after the Tab (#7023), so the focus lands first and the
+/// arrow is a move: the screen reader hears the photo moved to, and a later arrow is said too.
 #[test]
 fn an_arrow_typed_with_the_tab_into_the_detail_photo_moves_to_the_next_photo() {
     // the Tabs that bring the focus to the photo from the view as it opens: all but the last, then that one with an arrow
@@ -412,11 +413,12 @@ fn an_arrow_typed_with_the_tab_into_the_detail_photo_moves_to_the_next_photo() {
     for _ in 0..3 {
         h.step();
     }
-    assert!(said(&h).is_empty(), "the photo the focus lands on is not read again as a move: {:?}", said(&h));
+    assert!(said(&h).contains(&file(&h, next)), "the photo moved to is said: {:?}", said(&h));
     // a later arrow is a move, and is said
     key(&mut h, "ArrowRight", false);
-    assert_ne!(h.app.session.active(), Some(next));
-    assert!(!said(&h).is_empty(), "the next move is said");
+    let after = h.app.session.active().expect("an active photo");
+    assert_ne!(after, next);
+    assert!(said(&h).contains(&file(&h, after)), "the next move is said: {:?}", said(&h));
 }
 
 /// Whether a ring in the theme's focus colour runs around the Detail view's photo area.
@@ -560,7 +562,24 @@ fn selected(h: &Headless) -> Vec<lightcraft_catalog::PhotoId> {
 fn press(h: &mut Headless, key: egui::Key, shift: bool) {
     let modifiers = if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
     h.events.extend([true, false].map(|pressed| egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers }));
+    still(h);
+}
+
+/// Runs frames until nothing is pending and the grid's scroll has stopped gliding (a scroll to a photo far away glides
+/// for longer than `settle`'s few quiet frames).
+fn still(h: &mut Headless) {
     h.settle(SETTLE);
+    let mut unmoved = 0;
+    let mut at = h.app.grid_scroll;
+    for _ in 0..MAX_PRESSES {
+        h.step();
+        unmoved = if h.app.grid_scroll == at { unmoved + 1 } else { 0 };
+        at = h.app.grid_scroll;
+        if unmoved >= 3 {
+            return;
+        }
+    }
+    panic!("the grid never stopped scrolling");
 }
 
 /// The keys that act on the focused photo itself: Enter and Space activate it (select it alone, as a click does),
@@ -625,7 +644,7 @@ fn wheel_away(h: &mut Headless, id: lightcraft_catalog::PhotoId, how: Away) {
     let away = (0..MAX_PRESSES).any(|_| {
         let r = h.request("ui.scroll", json!({"dx": 0.0, "dy": -0.5 * view.height(), "source": "trackpad"}), T);
         assert_eq!(r["ok"], true, "{r}");
-        h.settle(SETTLE);
+        still(h);
         let (cell, view) = cell_and_view(h, id);
         how.holds(cell, view)
     });
@@ -707,13 +726,13 @@ fn enter_opens_the_photo_after_its_menu_closed_and_the_wheel_took_it_far_away() 
 fn tab_goes_on_from_the_focused_photo_out_of_view() {
     let (mut h, order) = three_selected_and_focused();
     press(&mut h, egui::Key::Tab, false);
-    let after = h.view.ctx.memory(|m| m.focused());
-    assert!(after.is_some() && !on_a_thumbnail(&h), "Tab leaves the photos for the next control");
+    assert!(h.view.ctx.memory(|m| m.focused()).is_some() && !on_a_thumbnail(&h), "Tab leaves the photos for the next control");
     press(&mut h, egui::Key::Tab, true);
     assert_eq!(focused_name(&h), thumb(order[0]), "Shift+Tab comes back to the photo");
     page_away(&mut h, order[0], Away::BeyondThePrefetch);
     press(&mut h, egui::Key::Tab, false);
-    assert_eq!(h.view.ctx.memory(|m| m.focused()), after, "Tab from the photo out of view goes on to the same next control");
+    // (the next control after the photo: a date header of the rows in view, or what follows the grid)
+    assert!(h.view.ctx.memory(|m| m.focused()).is_some() && !on_a_thumbnail(&h), "Tab from the photo out of view goes on to the next control");
     press(&mut h, egui::Key::Tab, true);
     assert_eq!(focused_name(&h), thumb(order[0]), "Shift+Tab comes back to the photo");
     let (cell, view) = cell_and_view(&h, order[0]);
@@ -783,7 +802,7 @@ fn a_screen_readers_click_on_the_focused_photo_out_of_view_acts_and_its_show_men
             target_node: node,
             data: None,
         }));
-        h.settle(SETTLE);
+        still(h);
     };
     for how in [Away::OnePage, Away::BeyondThePrefetch] {
         let (mut h, order) = three_selected_and_focused();
