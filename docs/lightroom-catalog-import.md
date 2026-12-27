@@ -169,8 +169,10 @@ or unreadable develop text, the record keeps its settings as supplied by the pre
 A crop, masks and heal and clone spots are placed on the image as the camera stored it, whether they come from the
 develop text or from the catalog's cached XMP (spots come only from the XMP). All of them are turned into the photo's
 frame the same way: the catalog's orientation, then the photo's own Rotate Left / Right and Flip, with a straightened
-crop's angle turned to match and a spot's source turned with its spot. A spot's size is a share of the long edge, so
-it doesn't change.
+crop's angle turned to match and a spot's source turned with its spot. The cached XMP gives a spot's size as a share
+of the stored image's width, and LightCraft keeps it as a share of the long edge: it is converted with the stored
+image's width and height from the catalog, so a spot on an image stored taller than wide keeps its size, and a turn
+doesn't change it.
 
 Supported sliders, curves and mask structures remain editable. The rendering is approximate, with gaps in camera
 profiles, Adobe AI models, some masking and retouch fields, and process-version algorithms. The report lists

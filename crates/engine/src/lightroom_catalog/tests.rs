@@ -2252,30 +2252,37 @@ fn cached_xmp_crops_land_where_the_develop_texts_do() {
 }
 
 /// A catalog photo's heal and clone spots are on the stored image like its crop (issue #6950): a spot the cached XMP
-/// places at one corner of its crop, with its source at the opposite corner, lands on that corner of the crop the photo
-/// ends with, and its source on the opposite one, for every catalog orientation, straightened or not, with the
-/// photo's own Rotate and Flip kept on update. Its size is a fraction of the long edge and doesn't change.
+/// places at one corner of its crop, with its source at the opposite corner, lands on the corner that stored point
+/// turns to, and its source on the opposite one; both dabs of a brushed spot turn the same way. This holds for every
+/// catalog orientation, straightened or not, with the photo's own Rotate and Flip kept on update. A spot's size is a
+/// fraction of the stored width in the packet and of the long edge here, so it depends on the stored image's shape
+/// and on nothing else: a stored portrait image gets a smaller one, a landscape or square one keeps `SizeX`.
 #[test]
 fn catalog_spots_land_where_the_crops_corners_do() {
+    const SIZE_X: f64 = 0.01;
+    const RADIUS: f64 = 0.03;
     let packet = |angle: f64| {
         format!(
             r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="+0.5" crs:HasCrop="True" crs:CropLeft="0.1" crs:CropTop="0.2" crs:CropRight="0.6" crs:CropBottom="0.9" crs:CropAngle="{angle}">
  <crs:RetouchAreas><rdf:Seq>
   <rdf:li><rdf:Description crs:SpotType="clone" crs:SourceState="sourceSetExplicitly" crs:SourceX="0.6" crs:OffsetY="0.9" crs:Opacity="1" crs:Feather="0">
-   <crs:Masks><rdf:Seq><rdf:li crs:What="Mask/Ellipse" crs:X="0.1" crs:Y="0.2" crs:SizeX="0.01" crs:SizeY="0.015"/></rdf:Seq></crs:Masks>
+   <crs:Masks><rdf:Seq><rdf:li crs:What="Mask/Ellipse" crs:X="0.1" crs:Y="0.2" crs:SizeX="{SIZE_X}" crs:SizeY="0.015"/></rdf:Seq></crs:Masks>
+  </rdf:Description></rdf:li>
+  <rdf:li><rdf:Description crs:SpotType="heal" crs:SourceState="sourceAutoComputed" crs:Opacity="1" crs:Feather="0.5">
+   <crs:Masks><rdf:Seq><rdf:li crs:What="Mask/Paint" crs:Radius="{RADIUS}"><crs:Dabs><rdf:Seq><rdf:li>d 0.1 0.2</rdf:li><rdf:li>d 0.6 0.9</rdf:li></rdf:Seq></crs:Dabs></rdf:li></rdf:Seq></crs:Masks>
   </rdf:Description></rdf:li>
  </rdf:Seq></crs:RetouchAreas>
 </rdf:Description></rdf:RDF></x:xmpmeta>"#
         )
     };
-    // (catalog orientation, straighten angle, the photo's own orientation) → (crop, spot)
-    let import = |code: &str, angle: f64, user: Orientation| {
+    // (catalog orientation, stored width and height, straighten angle, the photo's own orientation) → (crop, spots)
+    let import = |code: &str, (w, h): (u32, u32), angle: f64, user: Orientation| {
         let mut data = sample();
         data.photos.truncate(1);
         data.photos[0].image.remove("masterImage");
         data.photos[0].image.insert("orientation".into(), json!(code));
-        data.photos[0].image.insert("fileWidth".into(), json!(30));
-        data.photos[0].image.insert("fileHeight".into(), json!(20));
+        data.photos[0].image.insert("fileWidth".into(), json!(w));
+        data.photos[0].image.insert("fileHeight".into(), json!(h));
         (data.photos[0].settings, data.photos[0].xmp) = (String::new(), packet(angle));
         let mut s = crate::Session::new();
         apply(&mut s, data.clone(), false).unwrap();
@@ -2286,27 +2293,58 @@ fn catalog_spots_land_where_the_crops_corners_do() {
         }
         let p = s.catalog.photo(id).unwrap();
         assert_eq!(p.develop.orientation, user, "{code}: the photo keeps its own rotation");
-        assert_eq!(p.develop.spots.len(), 1, "{code}, {user:?}: {:?}", p.develop.spots);
-        (p.develop.crop.geometry, p.develop.spots[0].clone())
+        assert_eq!(p.develop.spots.len(), 2, "{code}, {user:?}: {:?}", p.develop.spots);
+        (p.develop.crop.geometry, p.develop.spots.clone())
+    };
+    // a point of the unit square as `o` shows it, written out by hand (Rotate90 turns clockwise)
+    let turn = |o: Orientation, (x, y): (f64, f64)| match o {
+        Orientation::Normal => (x, y),
+        Orientation::FlipH => (1.0 - x, y),
+        Orientation::Rotate180 => (1.0 - x, 1.0 - y),
+        Orientation::FlipV => (x, 1.0 - y),
+        Orientation::Transpose => (y, x),
+        Orientation::Rotate90 => (1.0 - y, x),
+        Orientation::Transverse => (1.0 - y, 1.0 - x),
+        Orientation::Rotate270 => (y, 1.0 - x),
     };
     let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9;
-    let (_, upright) = import("AB", 0.0, Orientation::Normal);
     let mut turned = 0;
     for code in ["AB", "BC", "CD", "DA", "BA", "CB", "DC", "AD"] {
-        for user in [Orientation::Normal, Orientation::Rotate90, Orientation::FlipH, Orientation::Transverse] {
-            let (crop, spot) = import(code, 0.0, user);
-            let r = crop.rect;
-            let at = (spot.points[0].x, spot.points[0].y);
-            let offset = spot.source_offset.expect("an explicit source");
-            let source = (at.0 + offset.x, at.1 + offset.y);
-            let corners = [(r.x0, r.y0), (r.x1, r.y0), (r.x0, r.y1), (r.x1, r.y1)];
-            assert!(corners.iter().any(|&c| near(c, at)), "{code}, {user:?}: the spot {at:?} is on no corner of {r:?}");
-            assert!(near(source, (r.x0 + r.x1 - at.0, r.y0 + r.y1 - at.1)), "{code}, {user:?}: the source {source:?} for the spot {at:?} in {r:?}");
-            assert_eq!(spot.size, upright.size, "{code}, {user:?}: the size is the long edge's, in every orientation");
-            turned += usize::from(!near(at, (0.1, 0.2)));
-            // straightening turns the crop's frame, not the picture: the spot stays where it was
-            let (_, straightened) = import(code, 4.0, user);
-            assert_eq!(straightened, spot, "{code}, {user:?}: a straightened crop moves no spot");
+        let catalog = lightroom_orientation(code).unwrap();
+        for (w, h) in [(30, 20), (20, 30), (20, 20)] {
+            // the packet's SizeX is a fraction of the stored width; ours of the long edge
+            let size = SIZE_X * f64::from(w) / f64::from(w.max(h));
+            for user in [Orientation::Normal, Orientation::Rotate90, Orientation::FlipH, Orientation::Transverse] {
+                let (crop, spots) = import(code, (w, h), 0.0, user);
+                let r = crop.rect;
+                let want = turn(user, turn(catalog, (0.1, 0.2)));
+                let opposite = turn(user, turn(catalog, (0.6, 0.9)));
+                let case = format!("{code}, {w}x{h}, {user:?}");
+                assert!(
+                    near(want, (r.x0, r.y0)) || near(want, (r.x1, r.y0)) || near(want, (r.x0, r.y1)) || near(want, (r.x1, r.y1)),
+                    "{case}: {want:?} in {r:?}"
+                );
+                let clone = &spots[0];
+                let at = (clone.points[0].x, clone.points[0].y);
+                assert!(near(at, want), "{case}: the spot is at {at:?}, the corner its stored point turns to is {want:?}");
+                let offset = clone.source_offset.expect("an explicit source");
+                let source = (at.0 + offset.x, at.1 + offset.y);
+                assert!(near(source, (r.x0 + r.x1 - at.0, r.y0 + r.y1 - at.1)), "{case}: the source {source:?} for the spot {at:?} in {r:?}");
+                assert!(near(source, opposite), "{case}: the source {source:?} is not the turned {opposite:?}");
+                assert!((clone.size - size).abs() < 1e-12, "{case}: size {} for {size}", clone.size);
+                if w >= h {
+                    assert_eq!(clone.size.to_bits(), SIZE_X.to_bits(), "{case}: a landscape or square image keeps its size exactly");
+                }
+                let brushed = &spots[1];
+                let dabs: Vec<(f64, f64)> = brushed.points.iter().map(|p| (p.x, p.y)).collect();
+                assert_eq!(dabs.len(), 2, "{case}: {dabs:?}");
+                assert!(near(dabs[0], want) && near(dabs[1], opposite), "{case}: the dabs {dabs:?} for {want:?} and {opposite:?}");
+                assert_eq!(brushed.size, RADIUS, "{case}: a brush's radius is read as it is");
+                turned += usize::from(!near(at, (0.1, 0.2)));
+                // straightening turns the crop's frame, not the picture: the spots stay where they were
+                let (_, straightened) = import(code, (w, h), 4.0, user);
+                assert_eq!(straightened, spots, "{case}: a straightened crop moves no spot");
+            }
         }
     }
     assert!(turned > 0, "the cases include spots the frame turns");

@@ -367,6 +367,19 @@ pub fn parse_sidecar(xmp: &str, target: crate::crs::Target) -> std::result::Resu
 
 /// [`parse_sidecar`], reading face regions that don't say how the photo was turned in the frame `frame` says.
 pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcraft_meta::RegionFrame) -> std::result::Result<SidecarData, String> {
+    parse_sidecar_shaped(xmp, target, frame, crate::crs_masks::DEFAULT_ASPECT)
+}
+
+/// [`parse_sidecar_with`] for a packet whose stored image (before orientation) is known to be `aspect` wide / high:
+/// the `crs:` spot sizes and radial masks are fractions of its width and height, ours of its long edge, so they are
+/// read with it. (Without it they are read for [`crate::crs_masks::DEFAULT_ASPECT`], the shape [`merge_into`] re-fits
+/// radial masks from.)
+pub fn parse_sidecar_shaped(
+    xmp: &str,
+    target: crate::crs::Target,
+    frame: lightcraft_meta::RegionFrame,
+    aspect: f64,
+) -> std::result::Result<SidecarData, String> {
     let d = lightcraft_meta::parse_xmp(xmp).map_err(|e| e.to_string())?;
     let hint = d.region_frame_hint();
     let stored_regions = frame == lightcraft_meta::RegionFrame::Stored && hint.is_some();
@@ -437,7 +450,7 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
     out.develop = match full {
         Some(s) => Some(DevelopPatch::Full(Box::new(s))),
         None if crate::crs::has_adjustments(&d.properties) => {
-            let (partial, unmapped) = crate::crs::to_partial_report(&d.properties, Some(&d.values), target, crate::crs_masks::DEFAULT_ASPECT);
+            let (partial, unmapped) = crate::crs::to_partial_report(&d.properties, Some(&d.values), target, aspect);
             // Lightroom's default profiles are named by nearly every sidecar; our own starting look stands
             // in for them, so only another profile is worth a warning
             let profile = crate::crs::camera_profile_name(&d.properties)

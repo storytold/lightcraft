@@ -1396,18 +1396,25 @@ fn catalog_masks(partial: &mut Value, orientation: Orientation) {
     }
 }
 
+/// The shape of the photo `photo` as merged: its width / height, or the sidecar default without a size.
+fn merged_aspect(photo: &Photo) -> f64 {
+    if photo.width > 0 && photo.height > 0 { photo.width as f64 / photo.height as f64 } else { crate::crs_masks::DEFAULT_ASPECT }
+}
+
+/// The stored image's width / height the catalog's packet is read with ([`crate::sidecar::parse_sidecar_shaped`]): the
+/// catalog row's, or the photo's own size when the row gives none.
+fn packet_aspect(stored_aspect: f64, photo: &Photo) -> f64 {
+    if stored_aspect.is_finite() && stored_aspect > 0.0 { stored_aspect } else { merged_aspect(photo) }
+}
+
 /// The catalog's XMP geometry uses the same stored image as the develop row's ([`stored_geometry_in_frame`]); its crop
 /// is left to `sidecar::merge_into`, which turns it through the packet's stored frame.
-/// The packet's radials come fitted to the sidecar default aspect and `sidecar::merge_into` re-fits them to the
-/// photo's size, so they are fitted to the stored image to be turned (a quarter turn swaps the
-/// radii) and handed back in the default aspect, for that re-fit to undo.
-fn catalog_xmp_geometry(partial: &mut Value, orientation: Orientation, stored_aspect: f64, photo: &Photo) {
-    use crate::crs_masks::{DEFAULT_ASPECT, refit_radials};
-    let merged = if photo.width > 0 && photo.height > 0 { photo.width as f64 / photo.height as f64 } else { DEFAULT_ASPECT };
-    let fit = if stored_aspect.is_finite() && stored_aspect > 0.0 { stored_aspect } else { merged };
-    refit_radials(partial, DEFAULT_ASPECT, fit);
+/// The packet is read for the stored image's shape ([`packet_aspect`]), so its spots and radials are turned as they
+/// are (a quarter turn swaps the radii). `sidecar::merge_into` re-fits radials from the sidecar default aspect to the
+/// photo's size, so they are handed back in the default aspect, for that re-fit to undo.
+fn catalog_xmp_geometry(partial: &mut Value, orientation: Orientation, photo: &Photo) {
     stored_geometry_in_frame(partial, orientation, StoredCrop::Elsewhere);
-    refit_radials(partial, merged, DEFAULT_ASPECT);
+    crate::crs_masks::refit_radials(partial, merged_aspect(photo), crate::crs_masks::DEFAULT_ASPECT);
 }
 
 fn strip_lua_sentinels(value: &mut crate::preset_import::Lua) -> usize {
@@ -1747,7 +1754,8 @@ fn merge_catalog_xmp(
     now: &str,
 ) -> Result<(crate::sidecar::Merged, Vec<String>), String> {
     let XmpShape { orientation, stored_aspect, offline, untouched, crop_frame } = shape;
-    let mut sc = crate::sidecar::parse_sidecar_with(xmp, crate::crs::Target::for_photo(p), frame)?;
+    // (an unusable stored size leaves the photo a side of 0, so the swap below can't change this aspect)
+    let mut sc = crate::sidecar::parse_sidecar_shaped(xmp, crate::crs::Target::for_photo(p), frame, packet_aspect(stored_aspect, p))?;
     if untouched {
         sc.develop = None;
     }
@@ -1768,7 +1776,7 @@ fn merge_catalog_xmp(
         strip_xmp_sentinels(partial);
         // the packet's masks and spots are on the stored image like the develop text's; its crop is turned by the
         // same frame in merge_into (`crop_frame`, below)
-        catalog_xmp_geometry(partial, in_photo_frame(orientation, p.develop.orientation), stored_aspect, p);
+        catalog_xmp_geometry(partial, in_photo_frame(orientation, p.develop.orientation), p);
     }
     // Catalog XMP crops use the same stored frame as the develop row, even when that row is missing,
     // invalid or contains no crop fields. Catalog Upright encoding remains unverified: keep its

@@ -17,6 +17,8 @@
   as it already did for the crop and the masks. This covers photos taken in portrait or turned in the catalog, and
   photos you turned or flipped in LightCraft before updating them. Before, such a spot was placed as if the photo
   were upright, so it repaired a different part of the picture, and its source was taken from the wrong place.
+- A spot from the cached XMP on an image the camera stored taller than wide now keeps its size. Before, it came out
+  larger by the image's height over its width (one and a half times on a 2:3 image).
 
 ### Preview Color Grading Blending at full saturation
 - Hold Alt (Option on macOS) while dragging **Blending** to see how the tonal ranges mix. The preview shows wheels
