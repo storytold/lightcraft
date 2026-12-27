@@ -1440,6 +1440,8 @@ struct SmartJob {
     /// The photos a verified build of this job's proxy teaches ([`smart_whites_by_path`]).
     whites: Arc<[SmartWhiteTarget]>,
     refresh_only: bool,
+    /// Whether an original is online only: a refresh leaves it alone, since reading it downloads it.
+    online_only: fn(&Path) -> bool,
     id: lightcraft_catalog::PhotoId,
     path: crate::smart::PreviewPath,
     source: Option<crate::media::SourceRef>,
@@ -1709,6 +1711,10 @@ const ORIGINAL_DIFFERS: &str = "the original changed on disk; use Reload from Di
 #[cfg(not(target_arch = "wasm32"))]
 const ORIGINAL_UNAVAILABLE: &str = "original unavailable; reconnect it and use Build Smart Previews";
 
+/// What a refresh nobody asked for says of an original that is only in the cloud.
+#[cfg(not(target_arch = "wasm32"))]
+const ORIGINAL_ONLINE_ONLY: &str = "the original is online only";
+
 /// Decode a job's source. With `hash` (a reading is to be learned from it), the original must still hold that content.
 #[cfg(not(target_arch = "wasm32"))]
 fn load_original(source: crate::media::SourceRef, hash: Option<&str>) -> std::result::Result<crate::media::DecodedSource, String> {
@@ -1742,8 +1748,8 @@ struct SmartCounts {
     /// Of those, proxies written by an older camera-look fit (or, for raws, raw decode) that were rebuilt from their
     /// online originals.
     refreshed: usize,
-    /// Of those kept as they were: out of date, but the original can't be read now (offline), so
-    /// the stored look stays and the next run with the original online rebuilds them.
+    /// Of those kept as they were: out of date, but the original can't be read now (offline), or a refresh would
+    /// download it (online only), so the stored look stays and the next build with the original there rebuilds them.
     stale_kept: usize,
     /// Of those kept as they were: written by a newer build (a look, encode or raw decode version above this build's).
     newer_kept: usize,
@@ -2059,7 +2065,7 @@ fn build_smart_once(
     state: Option<(&PreviewBuild, &TaskGuard)>,
     n: &mut SmartCounts,
 ) -> std::result::Result<SmartLook, String> {
-    let SmartJob { path, source, ages, availability, refresh_only, whites, .. } = job;
+    let SmartJob { path, source, ages, availability, refresh_only, online_only, whites, .. } = job;
     let (ages, refresh_only) = (*ages, *refresh_only);
     let hash = whites.first().map(|target| target.hash.as_str());
     // A retired folder gets nothing: do not decode an original only to throw the result away at the lock.
@@ -2086,7 +2092,10 @@ fn build_smart_once(
     let mut mismatch = false;
     let mut differs = false;
     let prepared = (!newer_target && (!valid || stale)).then(|| {
-        let original = source.clone().and_then(original_only).ok_or_else(|| ORIGINAL_UNAVAILABLE.to_string()).and_then(|s| load_original(s, hash));
+        let original = source.clone().and_then(original_only).ok_or_else(|| ORIGINAL_UNAVAILABLE.to_string()).and_then(|s| match &s {
+            crate::media::SourceRef::File { path, .. } if refresh_only && online_only(Path::new(path)) => Err(ORIGINAL_ONLINE_ONLY.into()),
+            _ => load_original(s, hash),
+        });
         unavailable = original.is_err();
         differs = original.as_ref().is_err_and(|e| e == ORIGINAL_DIFFERS);
         original.and_then(|src| {
@@ -2191,6 +2200,7 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
         jobs.push(SmartJob {
             whites: whites.get(path.write_path()).cloned().unwrap_or_default(),
             refresh_only: false,
+            online_only: s.media.online_only,
             id,
             path,
             source,
@@ -2280,7 +2290,8 @@ fn pending_discard_retains_the_proxy_an_unselected_photo_regains_on_undo() {
 /// Refresh existing proxies for the Compact encoding, preview-fitted look, and raw-source versions.
 /// Every file photo can need an encoding refresh. Vendor raws and DNGs can need a look refresh,
 /// and photos developed from sensor data can need a raw-source refresh. A worker checks the
-/// versions and reads available originals. Offline originals keep their existing proxies.
+/// versions and reads available originals. Photos with an offline or online-only original keep their existing proxies
+/// (reading an online-only one would download it).
 /// The folder is never created and no missing proxy is built.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::thread::JoinHandle<()>> {
@@ -2298,6 +2309,7 @@ pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::threa
             SmartJob {
                 whites: whites.get(path.write_path()).cloned().unwrap_or_default(),
                 refresh_only: true,
+                online_only: s.media.online_only,
                 id: p.id,
                 path,
                 source: Some(s.media.origin_ref_of(p, max_edge)),
@@ -2336,7 +2348,7 @@ fn refresh_stale(dir: &Path, jobs: Vec<SmartJob>, folder: &FolderEpoch) {
                 return;
             }
             Ok(n) => log::info!(
-                "smart previews: {} refreshed to the current camera look and raw decode, {} kept (original offline)",
+                "smart previews: {} refreshed to the current camera look and raw decode, {} kept (original offline or online only)",
                 n.refreshed,
                 n.stale_kept
             ),
@@ -2398,16 +2410,32 @@ fn smart_location(s: &mut Session, p: &Value) -> Result<Value> {
     if new_dir == current {
         return Ok(location_json(s));
     }
+    let existing = str_param(p, "existing")
+        .map(|x| crate::smart::Existing::parse(x).ok_or_else(|| bad(C, "existing must be move, leave or discard")))
+        .transpose()?;
     let whites = s.smart_whites.clone();
     let gate = whites.try_publication()?;
+    // The folder in use by another name that the system recognises (a link, letter case, `..`):
+    // nothing to move, only the name is saved. Other names (a share under another host name) go
+    // through migrate, which never removes a preview that is its own destination (issue #6896). Only
+    // an identity that is known to be the same counts: a folder whose identity can't be read, or
+    // that only a lower-case path comparison would equate, goes through migrate too.
+    if lightcraft_catalog::safe_file::same_file_identity(&new_dir, &current) == Some(true) {
+        crate::smart::check_writable(&new_dir).map_err(|e| bad(C, e))?;
+        retire_smart_folder(s, &gate);
+        s.smart_previews_dir = custom;
+        s.media.smart_dir = Some(new_dir);
+        drop(gate);
+        s.save_prefs()?;
+        let mut r = location_json(s);
+        r["handled"] = json!(0);
+        r["failed"] = json!([]);
+        return Ok(r);
+    }
     // the new place must work before anything moves; there is no fallback to another drive
     crate::smart::check_writable(&new_dir).map_err(|e| bad(C, e))?;
     let (held, _) = crate::smart::stats(&current);
-    let existing = match str_param(p, "existing") {
-        Some(x) => Some(crate::smart::Existing::parse(x).ok_or_else(|| bad(C, "existing must be move, leave or discard"))?),
-        None if held == 0 => Some(crate::smart::Existing::Leave),
-        None => None,
-    };
+    let existing = existing.or((held == 0).then_some(crate::smart::Existing::Leave));
     let Some(existing) = existing else {
         return Err(bad(C, format!("{held} smart preview(s) are in {}: pass existing = move, leave or discard", current.display())));
     };
@@ -2467,7 +2495,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Smart Previews Location",
             [],
             None,
-            "{path?: absolute folder, reset?: bool, existing?: move|leave|discard} — without path/reset: where this library keeps its smart previews → {path, default, custom, available, count, bytes}. With path (or reset = back to `Smart Previews` in the library): use that folder instead (must exist or have an existing parent, and accept writes; never falls back to another drive). Smart previews already in the old folder need `existing`: move them, leave them (build again), or discard them → also {handled, failed}",
+            "{path?: absolute folder, reset?: bool, existing?: move|leave|discard} — without path/reset: where this library keeps its smart previews → {path, default, custom, available, count, bytes}. With path (or reset = back to `Smart Previews` in the library): use that folder instead (must exist or have an existing parent, and accept writes; never falls back to another drive). Smart previews already in the old folder need `existing`: move them, leave them (build again), or discard them → also {handled, failed}. A smart preview is never removed while the new folder holds it only as the same file under another name (the folder in use chosen by another name keeps its previews; handled 0). A file that is not a smart preview of LightCraft (another name, other contents, a link or a folder) is never moved, replaced or deleted: it stays and is listed in failed",
             always,
             smart_location
         ),
@@ -2755,6 +2783,7 @@ mod smart_provenance_tests {
         SmartJob {
             whites: Default::default(),
             refresh_only: false,
+            online_only: |_| false,
             id: photo.id,
             path: PreviewPath::new(dir, photo),
             source: Some(source),

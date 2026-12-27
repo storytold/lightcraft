@@ -157,7 +157,7 @@ fn the_list_checks_each_library_and_selects_the_last_one() {
     let (gone, plain, file) =
         (dir.join("Gone").to_string_lossy().into_owned(), plain.to_string_lossy().into_owned(), file.to_string_lossy().into_owned());
     // another program has it open: listing doesn't take locks, so it is found when opened
-    let lock = lightcraft_catalog::LibraryLock::acquire(Path::new(&held_path), "another LightCraft").unwrap();
+    let lock = crate::tests_fixtures::lock_as_another_process(Path::new(&held_path), "another LightCraft");
 
     let mut settings = AppSettings {
         recent_libraries: vec![gone.clone(), held_path.clone(), a.clone(), plain.clone(), file.clone(), b.clone()],
@@ -240,7 +240,7 @@ fn listing_the_libraries_leaves_every_folder_byte_identical() {
         let _ = std::fs::remove_file(fresh.join(f));
     }
     std::fs::create_dir_all(dir.join("Plain")).unwrap();
-    let lock = lightcraft_catalog::LibraryLock::acquire(Path::new(&held_path), "another LightCraft").unwrap();
+    let lock = crate::tests_fixtures::lock_as_another_process(Path::new(&held_path), "another LightCraft");
     let recent = vec![free.clone(), fresh_path.clone(), held_path.clone(), dir.join("Plain").to_string_lossy().into_owned()];
     let before = snapshot(&dir);
     // (mtime granularity: a write in the same instant would still change contents or add files)
@@ -333,7 +333,7 @@ fn return_opens_the_selected_library_and_a_failure_says_why() {
     let mut h = asking(vec![a.clone(), b.clone()], &b, None);
     assert_eq!(h.app.library_problem.as_ref().unwrap().chooser.as_ref().unwrap().selected, Some(1));
     // another program takes Beta after the window opened: Open says so and keeps the window
-    let lock = lightcraft_catalog::LibraryLock::acquire(Path::new(&b), "another LightCraft").unwrap();
+    let lock = crate::tests_fixtures::lock_as_another_process(Path::new(&b), "another LightCraft");
     h.request("ui.key", json!({"key": "Enter"}), T);
     settle(&mut h);
     assert!(h.app.session.library.is_none());
@@ -889,7 +889,7 @@ fn a_failed_open_or_an_unreadable_catalog_doesnt_mark_a_library_missing() {
     assert!(h.step_until(T, answered));
     assert_eq!(h.app.recent_checks.exists(&held), Some(true));
     // another program has it: Open from the launch window fails
-    let lock = lightcraft_catalog::LibraryLock::acquire(Path::new(&held), "another LightCraft").unwrap();
+    let lock = crate::tests_fixtures::lock_as_another_process(Path::new(&held), "another LightCraft");
     settle(&mut h);
     let r = h.request("ui.clickWidget", json!({"id": "button:libraryOpen"}), T);
     assert_eq!(r["ok"], true, "{r} {:?}", h.app.widgets.iter().map(|(w, _)| w.clone()).filter(|w| w.contains("library")).collect::<Vec<_>>());

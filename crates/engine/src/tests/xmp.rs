@@ -312,9 +312,10 @@ fn mixed_face_operations_write_only_the_ordinary_photos() {
             check(&s, 5);
             if action == "faces.ignore" {
                 s.merge_undo(2, "face A and rating B");
-                // Merge an already mixed entry again; the positive write targets must survive.
+                // Flatten the previous batch as continuing Lightroom imports do. The positive
+                // write targets must survive this too.
                 s.execute("photo.rate", &json!({"ids": [b.0], "rating": 3})).unwrap();
-                s.merge_undo(2, "merged again");
+                s.merge_lightroom_undo(2, true);
                 for _ in 0..2 {
                     s.execute("edit.undo", &json!({})).unwrap();
                     check(&s, 0);
@@ -3604,6 +3605,71 @@ fn reload_picks_up_changed_files() {
     assert_eq!(r["reloaded"], json!([id.0]));
     assert_ne!(s.thumb_job(id, 128).unwrap().key, key0, "the UI sees a new render key");
     assert_ne!(s.render_now(id, 32, 32).unwrap().image.data, before, "renders the new pixels");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Reload keeps the preview key of an unchanged sparse import, then adopts a new hash
+/// when the same path holds changed bytes with identical size and probe facts.
+#[test]
+fn reload_preserves_a_header_probed_photo_until_the_file_changes() {
+    let dir = temp_dir("reload-unhashed");
+    let f = dir.join("x.cr3");
+    let mut bytes = crate::files::tests::sparse_cr3_with_preview();
+    let write_at = |bytes: &[u8], secs| {
+        use std::time::{Duration, UNIX_EPOCH};
+        std::fs::write(&f, bytes).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&f).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+    };
+    write_at(&bytes, 1_700_000_000);
+    let mut s = Session::new().with_fs();
+    let opts = crate::import::ImportOptions { headers_only: true, ..Default::default() };
+    let report = crate::import::import_with(&mut s, &[f.to_string_lossy().into_owned()], &opts).unwrap();
+    let id = lightcraft_catalog::PhotoId(report.imported[0]);
+    let ph = s.catalog.photo(id).unwrap();
+    assert!(ph.header_probe_source.is_some() && ph.content_hash.is_none(), "a real sparse import");
+    let original_shape = (ph.width, ph.height, ph.file_size);
+    let (undo0, key0) = (s.undo.len(), s.thumb_job(id, 128).unwrap().key);
+    let reload = json!({"id": id.0});
+    assert_eq!(s.execute("photo.reload", &reload).unwrap()["reloaded"], json!([]), "the same file is unchanged");
+    assert_eq!(s.undo.len(), undo0, "no Reload Changed Files step");
+    assert_eq!(s.thumb_job(id, 128).unwrap().key, key0, "previews keep their key");
+    assert!(s.catalog.photo(id).unwrap().content_hash.is_none());
+
+    *bytes.last_mut().unwrap() = 1;
+    write_at(&bytes, 1_700_000_004);
+    assert_eq!(s.execute("photo.reload", &reload).unwrap()["reloaded"], json!([id.0]));
+    let changed = s.catalog.photo(id).unwrap();
+    let expected_hash = lightcraft_preview::hash_bytes(&bytes).to_string();
+    assert_eq!((changed.width, changed.height, changed.file_size), original_shape);
+    assert_eq!(changed.content_hash.as_deref(), Some(expected_hash.as_str()));
+    assert_ne!(s.thumb_job(id, 128).unwrap().key, key0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Read Metadata from File probes the whole original, hash included. A header-probed photo whose file is as imported
+/// stays without a hash, so its keys (and the smart preview's file name, derived from its content key) stay too.
+#[test]
+fn read_metadata_keeps_an_unchanged_header_probed_photo_unhashed() {
+    let dir = temp_dir("read-unhashed");
+    let f = dir.join("x.cr3");
+    std::fs::write(&f, crate::files::tests::sparse_cr3_with_preview()).unwrap();
+    let mut s = Session::new().with_fs();
+    let opts = crate::import::ImportOptions { headers_only: true, ..Default::default() };
+    let report = crate::import::import_with(&mut s, &[f.to_string_lossy().into_owned()], &opts).unwrap();
+    let id = lightcraft_catalog::PhotoId(report.imported[0]);
+    let ph = s.catalog.photo(id).unwrap();
+    assert!(ph.header_probe_source.is_some() && ph.content_hash.is_none(), "a real sparse import");
+    let (proxy0, packet) = (crate::smart::file_name(ph), s.sidecar_packet_of(ph));
+    let key0 = s.thumb_job(id, 128).unwrap().key;
+    std::fs::write(crate::sidecar::sidecar_path(&f.to_string_lossy(), crate::sidecar::SidecarNaming::Stem), packet).unwrap();
+
+    let r = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(r["read"].as_array().map(Vec::len), Some(1), "the sidecar was read: {r}");
+    let ph = s.catalog.photo(id).unwrap();
+    assert!(ph.content_hash.is_none(), "no hash adopted from the read");
+    assert_eq!(crate::smart::file_name(ph), proxy0, "the smart preview keeps its file name");
+    assert_eq!(s.thumb_job(id, 128).unwrap().key, key0, "previews keep their key");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

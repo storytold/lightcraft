@@ -634,7 +634,7 @@ fn v13_analysis_loads_unarranged_and_is_upgraded() {
 }
 
 #[test]
-fn upgrades_from_v15_through_v36_preserve_denoiser_choices_and_prior_ignored_faces() {
+fn upgrades_from_v15_through_v37_preserve_denoiser_choices_and_prior_ignored_faces() {
     // Include an intentionally unpinned denoise edit: these earlier builds already migrated the
     // old global model, so opening their catalogs must not ask for it or pin the edit to it.
     let body = r#"{"photos":{
@@ -647,7 +647,7 @@ fn upgrades_from_v15_through_v36_preserve_denoiser_choices_and_prior_ignored_fac
     // From format 16, a lens lookup stamp can appear alongside an earlier feature build's ignored region.
     let lens_record = r#"{"op":"setLensChecked","id":2,"checked":"1:00000000000000ff"}"#;
     // Earlier Face Ignore builds stamped 34 without defaults; snapshots from 35 on stated them.
-    for version in 15..=36 {
+    for version in 15..=37 {
         let defaults = if version >= 35 { format!("\"defaults\":{},", crate::stored::base().0) } else { String::new() };
         let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{version},\"seq\":0,{defaults}\"catalog\":{body}}}").into_bytes();
         let store = MemStore::new();
@@ -1371,6 +1371,7 @@ fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
         9 => Some((include_str!("fixtures/v9-catalog.snap.json"), include_str!("fixtures/v9-catalog.log.jsonl"))),
         36 => Some((include_str!("fixtures/v36-catalog.snap.json"), include_str!("fixtures/v36-catalog.log.jsonl"))),
         37 => Some((include_str!("fixtures/v37-catalog.snap.json"), include_str!("fixtures/v37-catalog.log.jsonl"))),
+        38 => Some((include_str!("fixtures/v38-catalog.snap.json"), include_str!("fixtures/v38-catalog.log.jsonl"))),
         _ => None,
     }
 }
@@ -2002,7 +2003,7 @@ fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved()
     use lightcraft_develop::{EmbeddedLens, EmbeddedVignette, VignettePolynomial};
     use lightcraft_meta::RegionKind;
 
-    for version in 18..=36 {
+    for version in 18..=37 {
         let (base, log, _) = legacy_parts();
         let files = MemStore::new();
         let defaults = if version >= 34 { format!("\"defaults\":{},", crate::stored::base().0) } else { String::new() };
