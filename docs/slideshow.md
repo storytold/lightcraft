@@ -60,7 +60,11 @@ for an ordinary photo in an inaccessible folder. Restore access to the file or f
 
 For JPEGs, LightCraft prepares the sequence in a new hidden `.lc-slides-…` folder inside the destination.
 It also checks all names before publishing the first slide. If you cancel or the export fails, LightCraft
-tries to remove new slides and restore the previous files. If another program has changed a file, check the paths in the error message or `slideshow.exportStatus` before restoring anything
+tries to remove new slides and restore the previous files. If a library link now points to a slide
+or LightCraft cannot check the link, it leaves the published file in place. If the name is vacant
+but now reserved or unverifiable, it stays vacant. In either case, check the error for the location
+of any previous file. Restore access and check which file the library should use before moving it.
+If another program has changed a file, check the paths in the error message or `slideshow.exportStatus` before restoring anything
 by hand. Pass the original `taskId` to `slideshow.exportStatus` after starting another export. You can look up
 the last eight exports in this session. A successful export warns if a backup could not be removed.
 
@@ -92,6 +96,7 @@ in the list, which might be `Trip-00002.jpg`. Check the contents before restorin
 can leave an empty reservation or an incomplete file. Files ending in `.ready` are newly rendered JPEGs.
 
 If another program moves the hidden folder outside the destination, LightCraft stops automatic recovery.
+The error lists published outputs still awaiting rollback, including new files without a backup.
 Use the location in the error message when available, or look for the moved folder and its `slides.json`.
 A new export leaves existing recovery folders alone. A power loss can interrupt recovery.
 

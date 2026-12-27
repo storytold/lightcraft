@@ -231,6 +231,10 @@ struct Slide {
 }
 
 impl Slide {
+    fn folder(&self) -> Result<&Path, String> {
+        self.part.part.parent().ok_or_else(|| "missing slideshow folder".into())
+    }
+
     fn backup(&self) -> PathBuf {
         self.part.part.with_file_name(format!("{:03}.prev", self.number))
     }
@@ -244,11 +248,10 @@ impl Slide {
             return Err(CANCELLED.into());
         }
         let target = &self.part.target;
-        let folder = self.part.part.parent().ok_or("missing slideshow folder")?;
         match fs::symlink_metadata(target) {
             Ok(m) if m.is_file() || m.is_symlink() => {
                 let old = identify(target)?;
-                guard.recheck_slideshow_target(target, folder)?;
+                guard.recheck_slideshow_target(target, self.folder()?)?;
                 let backup = self.backup();
                 #[cfg(unix)]
                 {
@@ -268,12 +271,14 @@ impl Slide {
                 self.previous = Some(take(staging, target, &backup, &old).map_err(|e| format!("{}: {e}", target.display()))?);
             }
             Ok(_) => return Err(format!("{} is not a file", target.display())),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => guard.recheck_slideshow_target(target, folder)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("{}: {e}", target.display())),
         }
         if cancelled() {
             return Err(CANCELLED.into());
         }
+        // A catalogued link can claim the name while the previous slide is in staging.
+        guard.recheck_slideshow_target(target, self.folder()?)?;
         self.check_output()?;
         #[cfg(windows)]
         {
@@ -335,6 +340,8 @@ impl Slide {
         }
         if let Some(old) = &self.previous {
             let backup = self.backup();
+            // Even an exclusive restore can fill a newly reserved original's name.
+            guard.recheck_slideshow_target(target, self.folder()?)?;
             if !self.can_restore(old, &backup) {
                 return Err(format!("{} changed during export", backup.display()));
             }
@@ -607,7 +614,15 @@ impl Sequence {
         let result = if moved.get() { Err("Slideshow folder moved during export".into()) } else { result.and_then(|()| self.check_dir()) };
         if let Err(mut error) = result {
             for index in (0..self.slides.len()).rev() {
-                self.locate_staging().map_err(|e| format!("Cannot undo export. {e}"))?;
+                if let Err(e) = self.locate_staging() {
+                    error.push_str(&format!("\nCannot undo export. {e}"));
+                    // The manifest includes unattempted slides. Name only published
+                    // outputs still awaiting undo, including those with no backup.
+                    for slide in self.slides[..=index].iter().filter(|s| s.part.done || s.linked) {
+                        error.push_str(&format!("\nCheck published file: {}", slide.part.target.display()));
+                    }
+                    return Err(error);
+                }
                 let slide = &mut self.slides[index];
                 if let Err(e) = slide.undo(&self.staging, guard) {
                     error.push_str(&format!("\nCould not undo {}: {e}", slide.part.target.display()));
@@ -1646,14 +1661,112 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn rollback_keeps_a_published_slide_when_a_hidden_link_could_have_adopted_it() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        for (previous, adopt) in [(false, true), (true, true), (true, false)] {
+            let root = Scratch::claim("jpeg-hidden-adoption");
+            let lib = root.0.join("lib");
+            fs::create_dir(&lib).unwrap();
+            let photo = lib.join("photo.jpg");
+            let target = root.0.join("first.jpg");
+            fs::write(&photo, b"photo").unwrap();
+            if previous {
+                fs::write(&target, b"before").unwrap();
+            }
+            let mut guard = OriginalGuard::default();
+            guard.add(&photo, "photo.jpg");
+            let mut seq = Sequence::new(&root.0).unwrap();
+            seq.stage(target.clone(), b"published").unwrap();
+            seq.stage(root.0.join("next.jpg"), b"next").unwrap();
+            let saved = seq.slides[0].backup();
+            let result = seq.publish(
+                &mut guard,
+                || {
+                    if !fs::read(&target).is_ok_and(|bytes| bytes == b"published") {
+                        return false;
+                    }
+                    if adopt {
+                        fs::rename(&photo, lib.join("old.jpg")).unwrap();
+                        symlink(&target, &photo).unwrap();
+                    }
+                    fs::set_permissions(&lib, fs::Permissions::from_mode(if adopt { 0o000 } else { 0o111 })).unwrap();
+                    true
+                },
+                &mut vec![],
+            );
+            let denied = fs::symlink_metadata(&photo).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied);
+            fs::set_permissions(&lib, fs::Permissions::from_mode(0o755)).unwrap();
+            let error = result.unwrap_err();
+            if !adopt {
+                assert_eq!(error, CANCELLED);
+                assert_eq!(fs::read(&target).unwrap(), b"before");
+                assert_eq!(fs::read(&photo).unwrap(), b"photo");
+                continue;
+            }
+            assert_eq!(fs::read(&photo).unwrap(), b"published", "{error}");
+            assert!(error.contains(&*target.to_string_lossy()), "{error}");
+            if denied {
+                assert!(error.contains(&*lib.to_string_lossy()), "{error}");
+            }
+            if previous {
+                assert_eq!(fs::read(&saved).unwrap(), b"before");
+                assert!(saved.with_file_name("slides.json").exists() && error.contains(&*saved.to_string_lossy()), "{error}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn neither_publication_nor_restore_fills_a_newly_reserved_name() {
+        use std::os::unix::fs::symlink;
+        for (published, cancel) in [(false, true), (true, true), (false, false)] {
+            let root = Scratch::claim("jpeg-reserved-again");
+            let target = root.0.join("first.jpg");
+            let photo = root.0.join("photo.jpg");
+            fs::write(&target, b"before").unwrap();
+            symlink("other.jpg", &photo).unwrap();
+            let mut guard = OriginalGuard::default();
+            guard.add(&photo, "photo.jpg");
+            let mut seq = Sequence::new(&root.0).unwrap();
+            seq.stage(target.clone(), b"published").unwrap();
+            seq.stage(root.0.join("next.jpg"), b"next").unwrap();
+            let saved = seq.slides[0].backup();
+            let result = seq.publish(
+                &mut guard,
+                || {
+                    if !saved.exists() || target.exists() != published {
+                        return false;
+                    }
+                    if published {
+                        fs::remove_file(&target).unwrap();
+                    }
+                    fs::remove_file(&photo).unwrap();
+                    symlink(&target, &photo).unwrap();
+                    cancel
+                },
+                &mut vec![],
+            );
+            let error = result.unwrap_err();
+            assert!(photo.is_symlink() && !photo.exists() && !target.exists(), "{error}");
+            assert_eq!(fs::read(&saved).unwrap(), b"before");
+            assert!(error.contains("original of photo.jpg") && error.contains(&*saved.to_string_lossy()), "{error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn rollback_leaves_recovery_outside_the_export_folder_untouched() {
         let root = Scratch::claim("jpeg-moved-away");
         let folder = root.0.join("export");
         let target = folder.join("slide.jpg");
         let mut seq = Sequence::new(&folder).unwrap();
+        let new = folder.join("new.jpg");
+        let planned = folder.join("planned.jpg");
+        seq.stage(new.clone(), b"published").unwrap();
         fs::write(&target, b"before").unwrap();
         seq.stage(target, b"output").unwrap();
-        let saved = seq.slides[0].backup();
+        seq.stage(planned.clone(), b"planned").unwrap();
+        let saved = seq.slides[1].backup();
         let dir = seq.dir.clone();
         let moved = root.0.join("elsewhere");
         let result = seq.publish(
@@ -1669,6 +1782,8 @@ mod tests {
             &mut Vec::new(),
         );
         let error = result.unwrap_err();
+        assert_eq!(fs::read(&new).unwrap(), b"published");
+        assert!(error.contains(CANCELLED) && error.contains(&*new.to_string_lossy()) && !error.contains(&*planned.to_string_lossy()), "{error}");
         assert!(error.contains("slides.json") && !error.contains(&*saved.to_string_lossy()), "{error}");
         assert!(error.contains(&*saved.file_name().unwrap().to_string_lossy()), "{error}");
         assert!(dir.is_symlink());

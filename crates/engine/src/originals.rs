@@ -260,15 +260,7 @@ impl OriginalGuard {
         if self.slideshow.is_none() {
             self.refresh_slideshow_links();
         }
-        for (folder, links) in self.slideshow.iter().flatten() {
-            if let Some(e) = &links.unreadable {
-                return Err(format!(
-                    "{}: cannot check library files in {} ({e}). Restore access to this folder and retry.",
-                    target.display(),
-                    folder.display()
-                ));
-            }
-        }
+        self.check_slideshow_access(target)?;
         match std::fs::symlink_metadata(target) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return self.check_new(target, Some(staging)),
             Err(e) => return Err(format!("{}: {e}", target.display())),
@@ -293,7 +285,22 @@ impl OriginalGuard {
             return Err(format!("{}: {e}", target.display()));
         }
         self.refresh_slideshow_links();
+        self.check_slideshow_access(target)?;
         self.check(target)
+    }
+
+    /// A library link may have adopted a published slide since the last check.
+    fn check_slideshow_access(&self, target: &Path) -> Result<(), String> {
+        for (folder, links) in self.slideshow.iter().flatten() {
+            if let Some(e) = &links.unreadable {
+                return Err(format!(
+                    "{}: cannot check library files in {} ({e}). Restore access to this folder and retry.",
+                    target.display(),
+                    folder.display()
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// A plain original can become a link between slides. Re-list changed folders
