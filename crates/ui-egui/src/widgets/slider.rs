@@ -575,7 +575,7 @@ fn publish(
 /// click when its own primary press is released without moving, pending craft-libs#10848.
 fn stationary_readout_release(ctx: &egui::Context, owner: egui::Id, enabled: bool) -> bool {
     let key = owner.with("lc-readout-hold");
-    let saved = ctx.data_mut(|data| data.remove_temp::<PressStart>(key));
+    let saved = ctx.data_mut(|data| data.remove_temp::<Option<PressStart>>(key)).flatten();
     if !enabled {
         return false;
     }
@@ -595,7 +595,7 @@ fn stationary_readout_release(ctx: &egui::Context, owner: egui::Id, enabled: boo
     }
     if state.buttons.contains(Buttons::PRIMARY) {
         if pointer::held_press_in(ctx, owner).is_some() {
-            ctx.data_mut(|data| data.insert_temp(key, start));
+            ctx.data_mut(|data| data.insert_temp(key, Some(start)));
         }
         return false;
     }

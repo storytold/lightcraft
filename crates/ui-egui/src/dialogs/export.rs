@@ -319,6 +319,7 @@ pub(super) fn group_checklist(ui: &mut egui::Ui, tag: &str, groups: &mut Vec<Str
     use craft::ui::layout_components::Row;
 
     let measuring = ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx());
+    let enabled = ui.is_enabled();
     let key_of = |g: &SettingsGroup| serde_json::to_value(g).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
     ui.columns(2, |cols| {
         for (i, g) in SettingsGroup::ALL.iter().enumerate() {
