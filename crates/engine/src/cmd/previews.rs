@@ -2044,7 +2044,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Smart Previews Location",
             [],
             None,
-            "{path?: absolute folder, reset?: bool, existing?: move|leave|discard} — without path/reset: where this library keeps its smart previews → {path, default, custom, available, count, bytes}. With path (or reset = back to `Smart Previews` in the library): use that folder instead (must exist or have an existing parent, and accept writes; never falls back to another drive). Smart previews already in the old folder need `existing`: move them, leave them (build again), or discard them → also {handled, failed}. A smart preview is never removed while the new folder holds it only as the same file under another name (the folder in use chosen by another name keeps its previews; handled 0)",
+            "{path?: absolute folder, reset?: bool, existing?: move|leave|discard} — without path/reset: where this library keeps its smart previews → {path, default, custom, available, count, bytes}. With path (or reset = back to `Smart Previews` in the library): use that folder instead (must exist or have an existing parent, and accept writes; never falls back to another drive). Smart previews already in the old folder need `existing`: move them, leave them (build again), or discard them → also {handled, failed}. A smart preview is never removed while the new folder holds it only as the same file under another name (the folder in use chosen by another name keeps its previews; handled 0). A file that is not a smart preview of LightCraft (another name, other contents, a link or a folder) is never moved, replaced or deleted: it stays and is listed in failed",
             always,
             smart_location
         ),

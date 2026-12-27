@@ -19,6 +19,9 @@
   mount) no longer deletes its smart previews with **Move them** or **Delete them**. A smart preview is never
   removed from the old folder while the new folder shows it under another name; when LightCraft can't
   check the new folder, the preview is kept and the error reported (#6896).
+- Moving or deleting smart previews, and putting back one a crash left aside, never moves, replaces or deletes a
+  file in either folder that is not a smart preview of LightCraft (another name or other contents, a link, a
+  folder). It stays where it is, and the change of folder lists it as not handled.
 
 ### Imported virtual copies keep their own keywords and caption
 - File ▸ Import Lightroom Catalog… no longer gives a virtual copy its original's keywords or caption when the copy
