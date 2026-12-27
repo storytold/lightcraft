@@ -2,11 +2,11 @@
 
 ## Unreleased
 
-### Catalog crops from cached XMP follow the photo's orientation
-- A catalog import now turns a crop it reads from the catalog's cached XMP into the photo's frame, as it already
-  did for a crop in the catalog's develop settings and for the XMP's masks. This covers photos taken in portrait or
-  turned in the catalog, straightened crops, and photos you turned in LightCraft before updating them. Before, such
-  a crop was placed as if the photo were upright, so it cut a different part of the picture.
+### Catalog heal and clone spots follow the photo's orientation
+- A catalog import now turns the heal and clone spots it reads from the catalog's cached XMP into the photo's frame,
+  as it already did for the crop and the masks. This covers photos taken in portrait or turned in the catalog, and
+  photos you turned or flipped in LightCraft before updating them. Before, such a spot was placed as if the photo
+  were upright, so it repaired a different part of the picture, and its source was taken from the wrong place.
 
 ### Preview Color Grading Blending at full saturation
 - Hold Alt (Option on macOS) while dragging **Blending** to see how the tonal ranges mix. The preview shows wheels
