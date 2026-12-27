@@ -79,27 +79,29 @@ fn a_drag_ends_the_interaction_it_began() {
 /// are, and its release does not commit the client's edit for it.
 #[test]
 fn a_drag_leaves_the_interaction_another_client_began() {
-    for ending in ["cancel", "release"] {
+    for ending in ["cancel", "release", "hidden"] {
         let mut h = panel();
-        drag_to_15(&mut h);
-        // the automation command: its own interaction, and one live edit of the Contrast
-        h.app.run("develop.beginInteraction", json!({"label": "Contrast"})).expect("the client's interaction");
+        drag(&mut h, SliderOut { drag_started: true, ..Default::default() });
+        let old = h.app.session.interaction.clone().expect("the drag's interaction");
+        // With no intervening edit, the photo, label and original settings are shared.
+        h.app.run("develop.beginInteraction", json!({"label": "Exposure"})).expect("the client's interaction");
+        let replacement = h.app.session.interaction.clone().expect("the replacement");
+        assert_ne!(old.serial, replacement.serial);
+        assert_eq!(old.photo, replacement.photo);
+        assert_eq!(old.label, replacement.label);
+        assert!(std::sync::Arc::ptr_eq(&old.original, &replacement.original));
         h.app.run("develop.set", json!({"control": "light.contrast", "value": 25.0})).expect("the client's edit");
-        assert_eq!(value(&h, "light.exposure"), 1.5, "the client's begin committed the drag");
         let undo = h.app.session.undo.len();
-        // the slider is ended after all: the control's id still names it, the interaction is not its own
-        let out = if ending == "cancel" {
-            SliderOut { cancelled: true, ..Default::default() }
-        } else {
-            SliderOut { drag_stopped: true, ..Default::default() }
-        };
-        drag(&mut h, out);
-        assert_eq!(value(&h, "light.contrast"), 25.0, "{ending}: the client's settings stand");
-        assert!(
-            h.app.session.interaction.as_ref().is_some_and(|i| i.label == "Contrast"),
-            "{ending}: the client's interaction is still open: {:?}",
-            h.app.session.interaction
-        );
+        let before = settings(&h);
+        drag(&mut h, SliderOut { value: Some(1.5), ..Default::default() });
+        assert_eq!(settings(&h), before, "{ending}: an old update cannot edit the replacement");
+        match ending {
+            "cancel" => drag(&mut h, SliderOut { cancelled: true, ..Default::default() }),
+            "release" => drag(&mut h, SliderOut { value: Some(2.0), drag_stopped: true, ..Default::default() }),
+            _ => crate::panels::edit::end_hidden_drag(&mut h.app, "light.exposure"),
+        }
+        assert_eq!(settings(&h), before, "{ending}: the client's settings stand");
+        assert_eq!(h.app.session.interaction_serial(), Some(replacement.serial), "{ending}: the client's interaction stays open");
         assert_eq!(h.app.session.undo.len(), undo, "{ending}: and nothing was committed");
         assert!(h.app.ui.dragging_control.is_none() && h.app.ui.dragging_interaction.is_none(), "{ending}: the slider lets go of it");
         // the client's own commit still works, and still is the one undo step
@@ -110,13 +112,135 @@ fn a_drag_leaves_the_interaction_another_client_began() {
     }
 }
 
+#[test]
+fn a_rejected_begin_does_not_own_a_live_interaction() {
+    let mut h = panel();
+    h.app.run("develop.beginInteraction", json!({"label": "Client edit"})).expect("the client's interaction");
+    let serial = h.app.session.interaction_serial().expect("the client's serial");
+    let before = settings(&h);
+    let undo = h.app.session.undo.len();
+    let mut spec = *lightcraft_develop::controls::find("light.exposure").expect("the Exposure control");
+    // The engine rejects this reserved history label before touching the existing interaction.
+    spec.label = lightcraft_catalog::IMPORT_STEP;
+    let began = crate::panels::edit::apply_slider_out(
+        &mut h.app,
+        &spec,
+        SliderOut { drag_started: true, value: Some(1.5), ..Default::default() },
+        |app, v| app.run("develop.set", json!({"control": spec.id, "value": v})),
+    );
+    assert!(!began && h.app.ui.dragging_interaction.is_none() && h.app.ui.dragging_control.is_none());
+    drag(&mut h, SliderOut { value: Some(2.0), ..Default::default() });
+    drag(&mut h, SliderOut { value: Some(2.5), drag_stopped: true, ..Default::default() });
+    drag(&mut h, SliderOut { cancelled: true, ..Default::default() });
+    crate::panels::edit::end_hidden_drag(&mut h.app, spec.id);
+    assert_eq!(settings(&h), before);
+    assert_eq!(h.app.session.interaction_serial(), Some(serial));
+    assert_eq!(h.app.session.undo.len(), undo);
+}
+
+/// A begin can fail after it installed its interaction: it first commits the interaction that was open, and the save
+/// of that commit fails (`NotSaved`). The new interaction is the drag's all the same: its values land and its release
+/// ends it, so no interaction is left open that nothing owns.
+#[test]
+fn a_begin_that_errs_after_installing_its_interaction_still_owns_it() {
+    use lightcraft_catalog::{Op, Photo, PhotoId, Source, fault};
+    use lightcraft_engine::Session;
+
+    for ending in ["release", "cancel", "one-shot"] {
+        let dir = tempfile::tempdir().unwrap();
+        let library_dir = dir.path().canonicalize().unwrap().join("library");
+        fault::write_on_caller(&library_dir, true);
+        let mut session = Session::new();
+        session.open_library(&library_dir, false).unwrap();
+        let photo = Photo::new(PhotoId(1), Source::File { path: "photo.jpg".into() }, "photo.jpg", "JPEG", 100, 80, "2026-10-12");
+        session.commit("Import", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        session.persist().unwrap();
+        let mut app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+        app.run("library.select", json!({"ids": [1]})).expect("select the photo");
+        // an interaction left open with an edit in it: beginning another commits it, which queues a log entry
+        app.run("develop.beginInteraction", json!({"label": "Client edit"})).expect("the client's interaction");
+        app.run("develop.set", json!({"control": "light.contrast", "value": 25.0})).expect("the client's edit");
+        let client = app.session.interaction_serial().expect("the client's serial");
+        let spec = lightcraft_develop::controls::find("light.exposure").expect("the Exposure control");
+        let mut set = |app: &mut LightcraftApp, v: f64| app.run("develop.set", json!({"control": "light.exposure", "value": v}));
+        let one_shot = ending == "one-shot";
+        fault::install(&library_dir, std::sync::Arc::new(|_| Err(std::io::Error::other("disk full"))));
+        let began = crate::panels::edit::apply_slider_out(
+            &mut app,
+            spec,
+            SliderOut { drag_started: true, drag_stopped: one_shot, value: one_shot.then_some(1.5), ..Default::default() },
+            &mut set,
+        );
+        fault::remove(&library_dir);
+        fault::write_on_caller(&library_dir, false);
+        assert_ne!(app.session.interaction_serial(), Some(client), "{ending}: the begin replaced the client's interaction");
+        if ending == "one-shot" {
+            assert!(!began, "{ending}: a typed value is not a live drag");
+            assert_eq!(value_in(&app, "light.exposure"), 1.5, "{ending}: the typed value is applied");
+        } else {
+            assert!(began, "{ending}: the drag is live");
+            assert!(app.ui.dragging_interaction.is_some() && app.ui.dragging_control.as_deref() == Some("light.exposure"), "{ending}");
+            crate::panels::edit::apply_slider_out(&mut app, spec, SliderOut { value: Some(1.5), ..Default::default() }, &mut set);
+            assert_eq!(value_in(&app, "light.exposure"), 1.5, "{ending}: the drag's values are applied");
+            let out = if ending == "cancel" {
+                SliderOut { cancelled: true, ..Default::default() }
+            } else {
+                SliderOut { drag_stopped: true, ..Default::default() }
+            };
+            crate::panels::edit::apply_slider_out(&mut app, spec, out, &mut set);
+            let expected = if ending == "cancel" { 0.0 } else { 1.5 };
+            assert_eq!(value_in(&app, "light.exposure"), expected, "{ending}");
+        }
+        assert!(app.session.interaction.is_none(), "{ending}: no interaction is left open without an owner");
+        assert!(app.ui.dragging_control.is_none() && app.ui.dragging_interaction.is_none(), "{ending}: and the slider lets go");
+    }
+}
+
+fn value_in(app: &LightcraftApp, control: &str) -> f64 {
+    let photo = app.session.active().expect("an active photo");
+    let spec = lightcraft_develop::controls::find(control).expect("a known control");
+    lightcraft_develop::controls::get(&app.session.develop_of(photo).unwrap_or_default(), control).unwrap_or(spec.default)
+}
+
+#[test]
+fn an_old_release_does_not_clear_another_widgets_marker() {
+    for old_drag in [false, true] {
+        let mut h = panel();
+        if old_drag {
+            drag(&mut h, SliderOut { drag_started: true, ..Default::default() });
+        }
+        h.app.run("develop.beginInteraction", json!({"label": "Other widget"})).expect("the other widget's interaction");
+        let serial = h.app.session.interaction_serial();
+        // A direct adapter can display the same control without having started a shared drag.
+        let foreign = if old_drag { "light.contrast" } else { "light.exposure" };
+        h.app.ui.dragging_control = Some(foreign.into());
+        drag(&mut h, SliderOut { drag_stopped: true, ..Default::default() });
+        assert_eq!(h.app.session.interaction_serial(), serial);
+        assert_eq!(h.app.ui.dragging_control.as_deref(), Some(foreign));
+        assert!(h.app.ui.dragging_interaction.is_none());
+    }
+}
+
+#[test]
+fn a_one_shot_slider_edit_commits_once() {
+    let mut h = panel();
+    let before = settings(&h);
+    let undo = h.app.session.undo.len();
+    drag(&mut h, SliderOut { value: Some(2.0), drag_started: true, drag_stopped: true, ..Default::default() });
+    assert_eq!(value(&h, "light.exposure"), 2.0);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert!(h.app.session.interaction.is_none() && h.app.ui.dragging_interaction.is_none() && h.app.ui.dragging_control.is_none());
+    h.app.session.undo_step().expect("undo the one-shot edit");
+    assert_eq!(settings(&h), before);
+}
+
 /// The owner identifies one engine interaction, not a control: the interaction a drag began is its own until another
 /// begins, and no two interactions share an owner.
 #[test]
 fn an_owner_names_one_interaction() {
     let mut h = panel();
     drag_to_15(&mut h);
-    let owner = h.app.ui.dragging_interaction.clone().expect("the drag's owner");
+    let owner = h.app.ui.dragging_interaction.as_ref().expect("the drag's owner").owner.clone();
     let live = h.app.session.interaction.clone().expect("the drag's interaction");
     assert!(owner.owns(&live) && owner.is_live(&h.app.session));
     // another client's interaction is not the owner's, though it edits the same photo
