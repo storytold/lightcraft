@@ -3807,3 +3807,49 @@ fn the_grid_asks_again_only_when_its_photos_profile_content_changes() {
     let (_, job) = take_job(&work);
     assert_ne!(job.key, first, "under the new content's key");
 }
+
+/// Leaving Detail drops the loupe's stand-ins still queued (they would run before the grid's
+/// thumbnails) and lets them be asked for again on return, but keeps what other views queued:
+/// the second window's view and the grid's thumbnails (CodeRabbit on #7034).
+#[test]
+fn leaving_detail_drops_the_loupes_queued_stand_ins_and_asks_again_on_return() {
+    let (mut app, _ctx) = raw_loupe(2);
+    for (slot, priority) in [(Slot::Preview, 110), (Slot::QuickFull, 98)] {
+        let job = quick(&mut app, 2, 64);
+        app.renderer.request_quick(slot, job, priority);
+        assert!(app.renderer.is_pending(slot) && app.renderer.quick_asked(slot), "{slot:?} waits");
+    }
+    let second = app.session.loupe_job(PhotoId(1), 64, 64, true).expect("the second window's view");
+    app.renderer.request(Slot::Second, second, 95);
+    let thumb = quick(&mut app, 1, 64);
+    app.renderer.request_quick(Slot::ThumbQuick(PhotoId(1)), thumb, 30);
+    crate::panels::detail::leave(&mut app);
+    for slot in [Slot::Preview, Slot::QuickFull] {
+        assert!(!app.renderer.is_pending(slot), "{slot:?}'s queued stand-in is dropped outside Detail");
+        assert!(!app.renderer.quick_asked(slot), "and no longer counts as asked for");
+    }
+    assert!(app.renderer.is_pending(Slot::Second), "the second window keeps its queued view");
+    assert!(app.renderer.is_pending(Slot::ThumbQuick(PhotoId(1))), "the grid keeps its queued thumbnail");
+    // back in Detail, the loupe asks for its stand-in again and gets it
+    let job = quick(&mut app, 2, 64);
+    app.renderer.request_quick(Slot::Preview, job, 110);
+    assert!(app.renderer.is_pending(Slot::Preview), "the stand-in is asked for again on return");
+}
+
+/// A stand-in the loupe already has stays when Detail is left, so going back shows it at once with
+/// nothing asked for again (CodeRabbit on #7034).
+#[test]
+fn leaving_detail_keeps_the_loupes_finished_stand_in() {
+    let (mut app, ctx) = raw_loupe(2);
+    let job = quick(&mut app, 2, 64);
+    let key = job.key;
+    app.renderer.request_quick(Slot::Preview, job, 110);
+    while app.renderer.pool.run_inline(1) > 0 {}
+    app.renderer.poll(&ctx, &mut app.session);
+    assert_eq!(app.renderer.textures.get(&Slot::Preview).map(|t| t.key), Some(key), "the stand-in is made");
+    crate::panels::detail::leave(&mut app);
+    assert_eq!(app.renderer.textures.get(&Slot::Preview).map(|t| t.key), Some(key), "its picture stays outside Detail");
+    let job = quick(&mut app, 2, 64);
+    app.renderer.request_quick(Slot::Preview, job, 110);
+    assert!(!app.renderer.is_pending(Slot::Preview), "and it is not made again on return");
+}

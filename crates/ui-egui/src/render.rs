@@ -362,7 +362,8 @@ pub trait RenderOffload {
     /// Finished jobs since the last call: (slot, result, run time in ms).
     fn finished(&mut self) -> Vec<(Slot, RenderResult, f64)>;
     /// The views' stage caches are let go of (every way one leaves the renderer: [`Renderer::release`],
-    /// [`Renderer::leave_detail`], [`Renderer::forget_all`]): an offload that keeps its own per-view caches drops them, and a job of those views it was given before this call doesn't fill them again.
+    /// [`Renderer::leave_detail`], [`Renderer::forget_all`]): an offload that keeps its own per-view
+    /// caches drops them, and a job of those views it was given before this call doesn't fill them again.
     fn retire_stages(&mut self, _views: &[Slot]) {}
 }
 
@@ -847,6 +848,38 @@ impl Slot {
     pub fn is_view(self) -> bool {
         matches!(self, Slot::Main | Slot::Region | Slot::RegionBefore | Slot::Before | Slot::Hover | Slot::HdrHistogram | Slot::Scopes)
     }
+
+    /// Whether only the Detail view asks for this slot, so that leaving Detail drops its queued job
+    /// and stage cache ([`Renderer::leave_detail`]). Every kind of slot is named (no wildcard): one
+    /// added later has to be placed here.
+    pub fn only_in_detail(self) -> bool {
+        match self {
+            // the loupe, its zoomed-in windows (After and Before), Before, Hover, and the loupe's
+            // stand-ins: the photo's while Main renders it, and the full-size camera preview
+            Slot::Main | Slot::Region | Slot::RegionBefore | Slot::Before | Slot::Hover | Slot::Preview | Slot::QuickFull => true,
+            // the look-ahead's own work, also Detail's: dropped by its own leave
+            // (`Renderer::drop_ahead_work`, `retain_prefetches`), which keeps count of the memory
+            // its running jobs still hold
+            Slot::QuickAhead(_) | Slot::Prefetch(_) => false,
+            // asked for by views other than Detail too: the grid, filmstrip and Compare
+            // (thumbnails), the right panel (histograms, scopes, profile and preset browsers),
+            // Compare and Reference, the second window (it borrows only Main's finished picture),
+            // the slideshow and its settings, the import dialog
+            Slot::Thumb(_)
+            | Slot::ThumbQuick(_)
+            | Slot::Compare(_)
+            | Slot::CompareRegion(_)
+            | Slot::Variant(_)
+            | Slot::Import(_)
+            | Slot::Second
+            | Slot::SecondTile(_)
+            | Slot::Slide(_)
+            | Slot::SlidePreview
+            | Slot::HdrHistogram
+            | Slot::CurveHistogram
+            | Slot::Scopes => false,
+        }
+    }
 }
 
 /// Render workers of an app built by this crate's own tests. Most of them build an app, several
@@ -1314,34 +1347,30 @@ impl Renderer {
         self.free_native(slot);
     }
 
-    /// The views only Detail shows: the loupe, its zoomed-in windows (After and Before), Before and Hover.
-    const DETAIL_VIEWS: [Slot; 5] = [Slot::Main, Slot::Region, Slot::RegionBefore, Slot::Before, Slot::Hover];
-
-    /// The Detail view is no longer shown: let go of what only it uses. The stage caches of the
-    /// loupe, its zoomed-in windows, Before and Hover go (a slider drag's intermediate images, often
-    /// over 100 MB), here and in an offload's workers, and so does the queued work of those views and of
-    /// the full-size camera preview (a queued job holds its view's stage cache, and an edit not rendered
-    /// yet is rendered on return rather than in a view that doesn't show it), but every finished picture
-    /// stays (the loupe, Before, Hover, the camera preview; the windows' are released by
-    /// [`crate::panels::compare::prepare`]), so going back shows them at once and only the first edit
-    /// there redoes every stage. A job already running finishes and lets go of its stage cache; its
-    /// picture is kept unless a newer request of its view was still queued behind it (a drag's draft with
-    /// its final render waiting): that request is dropped, so the draft is too, and the edit renders on
-    /// return. Cheap when there is nothing to let go of (it runs every frame outside Detail).
+    /// The Detail view is no longer shown: let go of what only it uses ([`Slot::only_in_detail`]). The
+    /// stage caches of the loupe, its zoomed-in windows, Before and Hover go (a slider drag's
+    /// intermediate images, often over 100 MB), here and in an offload's workers, and so does the
+    /// queued work of those views and of the loupe's stand-ins (a queued job holds its view's stage
+    /// cache, an edit not rendered yet is rendered on return rather than in a view that doesn't show
+    /// it, and a stand-in would run before the grid's thumbnails); a dropped stand-in is asked for
+    /// again on return. Every finished picture stays (the loupe, Before, Hover, the stand-ins; the
+    /// windows' are released by [`crate::panels::compare::prepare`]), so going back shows them at
+    /// once and only the first edit there redoes every stage. A job already running finishes and
+    /// lets go of its stage cache; its picture is kept unless a newer request of its view was still
+    /// queued behind it (a drag's draft with its final render waiting): that request is dropped, so
+    /// the draft is too, and the edit renders on return. Cheap when there is nothing to let go of
+    /// (it runs every frame outside Detail).
     pub fn leave_detail(&mut self) {
-        for slot in [Slot::Main, Slot::Region, Slot::RegionBefore] {
-            // (`pending` also holds a running job: only a queued one is dropped)
-            if self.pending.contains_key(&slot) && self.is_queued(slot) {
-                self.drop_queued(slot);
-            }
-        }
-        for slot in [Slot::Before, Slot::Hover, Slot::QuickFull] {
-            // (a dropped stand-in is asked for again on return: it no longer counts as asked for)
-            if self.pending.contains_key(&slot) && self.drop_queued(slot) {
+        let asked: Vec<Slot> = self.pending.keys().copied().filter(|s| s.only_in_detail()).collect();
+        for slot in asked {
+            // (`pending` also holds a running job: only a queued one is dropped, and no longer
+            // counts as asked for)
+            if self.drop_queued(slot) {
                 self.quick_tried.remove(&slot);
             }
         }
-        self.drop_stages(&Self::DETAIL_VIEWS);
+        let held: Vec<Slot> = self.stages.keys().copied().filter(|s| s.only_in_detail()).collect();
+        self.drop_stages(&held);
     }
 
     /// Let go of `views`' stage caches: the only way one leaves the map ([`Self::release`],

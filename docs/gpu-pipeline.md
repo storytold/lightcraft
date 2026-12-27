@@ -650,10 +650,11 @@ A view's stages keep an uploaded source only up to 96 MB (a Preview-level source
 - Leaving the Detail view (for the grid, Compare, Reference, Survey, Map, People) lets go at once
   of the stage caches of the loupe, its zoomed-in windows, Before and Hover (in the browser, the
   render workers drop theirs too, and a job sent to them before that renders without them), the
-  queued work of those views and of the full-size camera preview (an edit not rendered yet is
-  rendered on return), the zoomed-in windows' pictures, and the look-ahead's work (queued and
+  queued work of those views and of the loupe's stand-ins (the photo's while the loupe renders it,
+  and the full-size camera preview; an edit not rendered yet is rendered on return, a dropped
+  stand-in asked for again), the zoomed-in windows' pictures, and the look-ahead's work (queued and
   running stand-ins, prepared decodes and thumbnails). A render already running finishes and then
-  lets go of its stage cache. Finished pictures stay (the loupe, Before, Hover, the camera preview
+  lets go of its stage cache. Finished pictures stay (the loupe, Before, Hover, the stand-ins
   and finished look-ahead stand-ins): going back shows them with no new render, and only the first
   edit there rebuilds the stages (issue #6792). The scopes, the histogram and the tone curve's
   histogram keep theirs: their panels show in every view. Starting the renderer over (another
