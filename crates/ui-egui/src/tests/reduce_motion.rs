@@ -1,5 +1,6 @@
 //! Headless tests of Settings ▸ Interface ▸ Reduce motion (`view.reduceMotion`): the click-zoom lands
-//! at once, egui's own easing stops, the activity bar's sweep stands still; with it off, all as before.
+//! at once, egui's own easing stops, a trackpad scroll stops at a panel's edge instead of bouncing, the activity bar's
+//! sweep stands still; with it off, all as before.
 
 use std::time::Duration;
 
@@ -127,16 +128,21 @@ fn egui_easing_stops_with_reduce_motion_on_and_returns_when_off() {
     let still = egui::style::ScrollAnimation::none();
     assert_eq!(h.view.ctx.global_style().animation_time, 0.08);
     assert_eq!(h.view.ctx.global_style().scroll_animation, egui::style::ScrollAnimation::default());
+    let bounces = |h: &Headless| h.view.ctx.global_style().spacing.scroll.kinetic.rubber_band;
+    assert!(bounces(&h));
     run(&mut h, "view.reduceMotion", json!({"on": true}));
     assert_eq!(h.view.ctx.global_style().animation_time, 0.0);
     assert_eq!(h.view.ctx.global_style().scroll_animation, still, "scrolling to a photo jumps");
+    assert!(!bounces(&h), "a scroll stops at the edge (#5737)");
     // a theme change restyles egui: the easing stays off
     run(&mut h, "view.appearance", json!({"mode": "light"}));
     assert_eq!(h.view.ctx.global_style().animation_time, 0.0);
     assert_eq!(h.view.ctx.global_style().scroll_animation, still);
+    assert!(!bounces(&h));
     run(&mut h, "view.reduceMotion", json!({"on": false}));
     assert_eq!(h.view.ctx.global_style().animation_time, 0.08);
     assert_eq!(h.view.ctx.global_style().scroll_animation, egui::style::ScrollAnimation::default());
+    assert!(bounces(&h));
 }
 
 #[test]
@@ -310,4 +316,60 @@ fn a_busy_button_shows_a_still_dot_when_reduced_and_a_turning_arc_when_not() {
     assert!(still.iter().any(|s| s.contains("Circle")), "a dot is painted: {still:?}");
     let turning = shapes(false);
     assert!(!turning.iter().any(|s| s.contains("Circle")), "an arc, not a dot: {turning:?}");
+}
+
+/// The Edit panel with every section open, so it scrolls, and the pointer over it.
+fn edit_panel() -> Headless {
+    let mut h = detail();
+    let r = h.request("ui.set", json!({"right": "edit", "openSections": ["light", "color", "effects", "detail", "optics"]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let panel = rect(&h, "panel:right_panel");
+    let r = h.request("ui.move", json!({"x": panel.center().x, "y": panel.center().y}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h
+}
+
+fn rect(h: &Headless, id: &str) -> egui::Rect {
+    h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r).unwrap_or_else(|| panic!("no widget {id}"))
+}
+
+fn slider_top(h: &Headless, id: &str) -> f32 {
+    rect(h, id).top()
+}
+
+/// Two fingers on the trackpad pull the Edit panel, already at its top, further down, then let go. Returns how far
+/// the first slider moved down at most, and how far from where it started it came to rest.
+fn pull_the_edit_panel_past_its_top(h: &mut Headless) -> (f32, f32) {
+    let id = "slider:light.exposure";
+    let start = slider_top(h, id);
+    let mut pulled = 0.0_f32;
+    for i in 0..15 {
+        let phase = if i == 0 { "start" } else { "move" };
+        let r = h.request("ui.scroll", json!({"dy": 40.0, "source": "trackpad", "phase": phase}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        pulled = pulled.max(slider_top(h, id) - start);
+    }
+    let r = h.request("ui.scroll", json!({"dy": 0.0, "source": "trackpad", "phase": "end"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..90 {
+        h.step();
+        pulled = pulled.max(slider_top(h, id) - start);
+    }
+    h.settle(SETTLE);
+    (pulled, slider_top(h, id) - start)
+}
+
+/// Issue #5737: the bounce at the top of a panel is gone with reduce motion on, and stays with it off.
+#[test]
+fn a_trackpad_scroll_stops_at_the_top_of_a_panel_with_reduce_motion_on() {
+    let mut h = edit_panel();
+    let (pulled, rest) = pull_the_edit_panel_past_its_top(&mut h);
+    assert!(pulled > 0.0, "with motion on the panel is pulled past its top: {pulled}");
+    assert_eq!(rest, 0.0, "and springs back");
+    run(&mut h, "view.reduceMotion", json!({"on": true}));
+    let (pulled, rest) = pull_the_edit_panel_past_its_top(&mut h);
+    assert_eq!((pulled, rest), (0.0, 0.0), "with reduce motion on it stays at its top");
 }

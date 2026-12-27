@@ -65,9 +65,14 @@ fn scope_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
         crate::widgets::register_response(row.widget, shown.response.rect, &shown.response);
         if shown.ran {
-            let _ = app.run(row.command, json!({}));
-            let now = crate::panels::scopes::shown(&app.ui, row.scope);
-            app.toast(ui.ctx(), crate::i18n::tr(if now { row.shown_message } else { row.hidden_message }));
+            match app.run(row.command, json!({})) {
+                Ok(_) => {
+                    let now = crate::panels::scopes::shown(&app.ui, row.scope);
+                    app.toast(ui.ctx(), crate::i18n::tr(if now { row.shown_message } else { row.hidden_message }));
+                }
+                // a locked workspace keeps the scope's dock panel
+                Err(error) => app.toast(ui.ctx(), error),
+            }
         }
     }
     use crate::state::HistogramMode;

@@ -47,6 +47,9 @@ pub struct Filter {
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "null_as_empty")]
     pub flags: Vec<Flag>,
     pub kind: Option<MediaKind>,
+    /// Only JPEG images. This narrows the Photos kind without turning a file format into a media kind.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub jpeg_only: bool,
     pub edited: Option<bool>,
     /// Virtual copies only (`true`) or originals only (`false`); `None` = both (#5029).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -347,6 +350,20 @@ fn has_person(p: &Photo, name: &str) -> bool {
 }
 
 impl Filter {
+    /// Constraints outside the editable rule group. Replacing rules releases a deleted
+    /// source album, so the preview must release it too. The editor sends the retained
+    /// kind explicitly, including on the next save after the JPEG condition is cleared.
+    pub fn album_rule_scope(&self, catalog: &Catalog) -> Self {
+        Self {
+            library_folder: self.library_folder.clone(),
+            album: self.album.filter(|id| catalog.album(*id).is_some()),
+            missing: self.missing.clone(),
+            jpeg_only: self.jpeg_only,
+            kind: self.kind,
+            ..Default::default()
+        }
+    }
+
     /// The labels that `label` and `labels` (with [`Filter::unlabeled`]) let through together (they
     /// AND), in `labels`' order; `None` when neither is set, empty when they exclude each other or
     /// only the photos without a label pass ([`Filter::unlabeled_shown`]). The chip and the filter
@@ -418,11 +435,30 @@ impl Filter {
         if let Some(k) = self.kind {
             v.push(format!("kind {}", format!("{k:?}").to_lowercase()));
         }
+        if self.jpeg_only {
+            v.push("JPEG".into());
+        }
+        if let Some(m) = &self.merged {
+            // the filter bar's Type names
+            v.push(match m.as_str() {
+                "hdr" => "HDR".into(),
+                "panorama" => "panoramas".into(),
+                "hdrPanorama" => "HDR panoramas".into(),
+                "any" => "merged".into(),
+                // (no such type: it matches nothing)
+                other => format!("merged “{other}”"),
+            });
+        }
         if let Some(e) = self.edited {
             v.push(if e { "edited".into() } else { "unedited".into() });
         }
         if let Some(c) = self.virtual_copy {
             v.push(if c { "virtual copies".into() } else { "originals".into() });
+        }
+        if let Some(a) = self.album {
+            // named as an Album rule names it
+            let name = cat.and_then(|c| c.album(a)).map_or_else(|| format!("#{}", a.0), |a| format!("“{}”", a.name));
+            v.push(format!("album {name}"));
         }
         for (name, val) in [
             ("keyword", &self.keyword),
@@ -447,11 +483,17 @@ impl Filter {
             (None, Some(b)) => v.push(format!("captured until {b}")),
             _ => {}
         }
+        if let Some(d) = &self.imported_from {
+            v.push(format!("imported from {d}"));
+        }
         if !self.text.trim().is_empty() {
             v.push(format!("“{}”", self.text.trim()));
         }
         if let Some(rs) = self.rule_set.as_ref().filter(|r| !r.rules.is_empty()) {
             v.push(cat.map_or_else(|| rs.describe(), |c| rs.describe_with(c)));
+        }
+        if self.only_none || !self.only.is_empty() {
+            v.push(format!("only {} photos", if self.only_none { 0 } else { self.only.len() }));
         }
         if v.is_empty() { "all photos".into() } else { v.join(", ") }
     }
@@ -580,6 +622,12 @@ impl Filter {
         }
         if self.flag.is_some_and(|f| f != p.flag) || self.label.is_some_and(|l| Some(l) != p.label) || self.kind.is_some_and(|k| k != p.kind) {
             return false;
+        }
+        if self.jpeg_only {
+            let jpeg = p.format.eq_ignore_ascii_case("jpeg") || p.format.eq_ignore_ascii_case("jpg");
+            if p.kind != MediaKind::Image || !jpeg {
+                return false;
+            }
         }
         if self.edited.is_some_and(|e| e != p.is_edited()) {
             return false;

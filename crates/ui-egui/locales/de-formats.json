@@ -336,5 +336,19 @@
   "Add “{keyword}” to {n} photo{}": "„{keyword}“ zu {n} Foto{} hinzufügen",
   "Rule {n} of {m}: {what}. Move with the arrow keys": "Regel {n} von {m}: {what}. Mit den Pfeiltasten verschieben",
   "Group {n} of {m}: match {mode}, {count} inside. Move with the arrow keys": "Gruppe {n} von {m}: erfülle {mode}, {count} darin. Mit den Pfeiltasten verschieben",
-  ", rating {} of 5": ", Bewertung: {} von 5"
+  ", rating {} of 5": ", Bewertung: {} von 5",
+  "Move the files of {n} photos to the Trash?": "Die Dateien von {n} Fotos in den Papierkorb legen?",
+  "{n} photos are on a disk that has no Trash. Erase their files for good?": "{n} Fotos liegen auf einem Datenträger ohne Papierkorb. Ihre Dateien endgültig löschen?",
+  "…and {n} more": "…und {n} weitere",
+  "Files erased: {files} (photos out of the library: {photos})": "Gelöschte Dateien: {files} (aus der Bibliothek entfernte Fotos: {photos})",
+  "Files moved to the Trash: {files} (photos out of the library: {photos})": "In den Papierkorb gelegte Dateien: {files} (aus der Bibliothek entfernte Fotos: {photos})",
+  "Stopped: photos not reached stay in the library: {n}": "Angehalten: Fotos, die nicht erreicht wurden, bleiben in der Bibliothek: {n}",
+  "Files moved to the Trash: {trashed}, files erased: {erased} (photos out of the library: {photos})": "In den Papierkorb gelegte Dateien: {trashed}, gelöschte Dateien: {erased} (aus der Bibliothek entfernte Fotos: {photos})",
+  "Photos that could not be moved stay in the library ({n}): {why}": "Fotos, die nicht verschoben werden konnten, bleiben in der Bibliothek ({n}): {why}",
+  "Photos whose file was already gone: {n}": "Fotos, deren Datei bereits fehlte: {n}",
+  "Sidecars left in place: {n}": "An ihrem Ort belassene Begleitdateien: {n}",
+  "Files other photos still use, kept: {n}": "Dateien, die andere Fotos noch verwenden (behalten): {n}",
+  "Another library was opened while files were moving to the Trash: {note}": "Während Dateien in den Papierkorb gelegt wurden, wurde eine andere Bibliothek geöffnet: {note}",
+  "Files changed since the question, not erased: {n}": "Seit der Frage geänderte Dateien, nicht gelöscht: {n}",
+  "Photos out of the library: {photos}": "Aus der Bibliothek entfernte Fotos: {photos}"
 }

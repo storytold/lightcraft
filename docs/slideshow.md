@@ -50,9 +50,10 @@ are on; random order, repeat, manual slideshow and pan and zoom are playback cho
 The export runs on a worker thread with a row in the activity stack ("Exporting slideshow": slides done, or frames for
 video, and the slide being rendered; ✕ or `activity.cancel {id: taskId}` stops it). Every output is written as
 `<file>.part` and renamed when complete, so a cancelled, failed or interrupted export leaves nothing behind (for a JPEG
-sequence, all files are renamed at the end). A photo that can't be rendered (its file gone or unreadable) is skipped
-and named in the result's `warnings`; a full disk or an unwritable folder is an error. An original in the library is
-never overwritten (`check_write_target` before and after).
+sequence, all files are renamed at the end). A photo that can't be rendered (its file gone or unreadable, a model
+it needs not installed, an id not in the library) is counted in the result's `skipped` and named in its `warnings`; a
+full disk or an unwritable folder is an error. An original in the library is never overwritten (`check_write_target`
+before and after).
 
 Encoding speed (rav1e speed 10, measured 2026-10-11 on a 32-thread Linux machine shared with other work): one minute of
 slideshow (15 slides of 4 s with 1 s fades, 30 fps: 435 encoded frames) took 35 s at 720p and 74 s at 1080p, slide

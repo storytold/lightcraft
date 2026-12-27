@@ -26,6 +26,15 @@ const NAME_H: f32 = 26.0;
 /// The unnamed-faces heading and its hints.
 const SECTION_H: f32 = 70.0;
 
+/// The people to offer for `typed` (trimmed, lower case) in a name box: the names that start with it, then those that have
+/// it further in ("Doe, Jane" for "jane"), each in the order given.
+pub(crate) fn names_matching<'a>(people: &'a [String], typed: &str) -> Vec<&'a String> {
+    let found = people.iter().filter_map(|p| Some((p.to_lowercase().find(typed)? == 0, p)));
+    let (mut names, inside): (Vec<_>, Vec<_>) = found.partition(|(first, _)| *first);
+    names.extend(inside);
+    names.into_iter().map(|(_, p)| p).collect()
+}
+
 /// `thumb` (the thumbnail slider, 90 to 480) as a position between `low` and `high`.
 fn between(thumb: f32, low: f32, high: f32) -> f32 {
     let f = (thumb - 90.0) / (480.0 - 90.0);
@@ -282,6 +291,13 @@ mod tests {
         assert_eq!((badge_count(6110), badge_count(1), badge_count(999_999)), ("6110".to_string(), "1".to_string(), "999999".to_string()));
         assert_eq!(photo_count_text(6110), "6110 photos");
         assert_eq!(photo_count_text(1), "1 photo");
+    }
+
+    #[test]
+    fn a_name_is_offered_wherever_it_has_what_is_typed_and_first_when_it_starts_with_it() {
+        let people = ["Ann Smith", "Doe, Jane", "Jane Roe", "Zoë Janeway"].map(String::from);
+        assert_eq!(names_matching(&people, "jane"), ["Jane Roe", "Doe, Jane", "Zoë Janeway"]);
+        assert!(names_matching(&people, "janet").is_empty());
     }
 
     #[test]

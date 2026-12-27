@@ -2,6 +2,12 @@
 
 ARW, NEF, RW2, RAF, CR3, CR2, CRW, PEF, SRW, ORF, ERF and MRW decoding supply sensor data and camera white-balance multipliers (CRW only on the D60/10D/300D; on the other CRW bodies the fitted matrix absorbs the white balance), but currently no measured camera colour matrix — with one exception: the Canon EOS D60, whose matrices we measured on a ColorChecker (`crates/raw/src/chart_table.rs`). They give a D60 CRW its colour when its JPEG look cannot be fitted, and its white balance in Kelvin (below); an accepted fit still wins. Treating camera RGB as linear sRGB produces a dark, muted default rendering. The loader now estimates a file-local starting look from that file's embedded camera JPEG, only when a usable camera matrix is absent. All output pixels still come from the RAW sensor data; there is no JPEG replacement or uniform saturation boost.
 
+**Infrared conversions (issue #5533).** For a photo taken with a converted camera, turn on **Infrared camera look** under **Profile**. LightCraft tries the photo’s own embedded JPEG before a shared camera profile. It allows a channel to depend mostly on a different sensor channel and lets neutral colours carry a tint. The numeric and image-quality checks still apply, so the fit can still fail and use the usual fallback. The setting starts off and stays with the photo. Auto Sync leaves it alone. Undo or Reset restores the previous or import look. Rebuild the Smart Preview while the original is online to use the new look offline.
+
+The option is available for sensor RAWs that use the per-photo fit. An imported DCP takes precedence. For automation, use `develop.infrared` with `{"enabled":true}` on the active photo, or supply `{"infrared":true}` in the JSON file passed to `lightcraft-cli render --settings`.
+
+**Convert to DNG** skips a RAW if it or any virtual copy sharing its source uses the infrared look. DNG cannot reproduce this fit. To convert, turn off **Infrared camera look** on each affected photo first. **Copy as DNG** at import copies such a RAW as it is and says so (`notConverted` in the result of `library.import`), and **Photo Merge** refuses to merge one.
+
 ## Geometry validation scope
 
 Historical pre-rebase validation on five private Canon PowerShot G7 X Mark II photographs showed that native fixed-mount lookup plus the gated profile/framing correspondence path reproduced the validated local correction. Four full-resolution renders removed the large pink sky regions and substantially reduced skin posterization. Four other RAWs (Sony A7 III, Canon 5D, 6D and 7D) and four JPEGs stayed pixel-identical at 1600 px; without a configured matching profile the tested G7 X II frame stayed unchanged. CPU and Metal differed by at most one 8-bit level on a full-resolution frame. The camera JPEG is a visual reference, not a colorimetric ground truth; private files are not included. Synthetic regression tests are the reproducible coverage in the repository. These observations do not establish all-camera colour correctness.
@@ -222,7 +228,7 @@ on a 4× finer proxy roughly halves it in a simulation, but the acceptance gates
 
 ## Camera profiles (pooled per model)
 
-One photo can show too little of a colour for its own fit to learn it: in a second shot of the lime shirt only a few dozen proxy pixels show it, next to a hillside of foliage at the same hue that the camera renders differently, and the shirt stayed yellow (hue 68° against the JPEG's 82°; a 192-pixel proxy only reached 74°). `lightcraft-cli calibrate [--max N] [--out DIR] FOLDERS…` therefore pools the colour pairs of many ARWs, NEFs or RAFs per camera model — each against its own embedded JPEG, at a 192-pixel proxy, at most 4000 pairs per photo, files spread evenly over the folders — and fits one matrix (from white-balanced camera RGB, so no single photo's white point is baked in) and one hue/saturation/value table. Models need at least 5 usable photos.
+One photo can show too little of a colour for its own fit to learn it: in a second shot of the lime shirt only a few dozen proxy pixels show it, next to a hillside of foliage at the same hue that the camera renders differently, and the shirt stayed yellow (hue 68° against the JPEG's 82°; a 192-pixel proxy only reached 74°). `lightcraft-cli calibrate [--max N] [--out DIR] FOLDERS…` therefore pools the colour pairs of many ARWs, NEFs, RAFs, CRWs, CR2s or CR3s per camera model — each against its own embedded JPEG, at a 192-pixel proxy, at most 4000 pairs per photo, files spread evenly over the folders — and fits one matrix (from white-balanced camera RGB, so no single photo's white point is baked in) and one hue/saturation/value table. Models need at least 5 usable photos.
 
 Profiles are JSON files `<model>.json` in `$LIGHTCRAFT_CAMERA_PROFILES`, else `<config>/camera-profiles` (macOS `~/Library/Application Support/LightCraft/camera-profiles`); a local profile replaces a built-in one. Built-in profiles live in `assets/camera-profiles/` (listed in `assets/ATTRIBUTION.md`) and are compiled in, so the app, CLI and web build share them: ILCE-7M4, fitted to 597 photos (2.2 million colour pairs) shot in 2026, mostly with the Standard creative style and DRO Auto; ILCE-7CR, 125 photos, and ILCA-99M2, 144 photos (both below); ILCE-7RM5, 220 photos (Standard creative style); X-H2S, 201 photos; X-T4, 545 photos; NIKON Z 6_2, 296 photos; NIKON Z 8, 261 photos; NIKON D5300, 264 photos; NIKON D780, 255 photos; NIKON D750, 276 photos; NIKON D90, 102 photos (below). They hold aggregate colour statistics only. A photo of a profiled model takes its colour from the profile and fits only its own tone and chroma curves (picture styles vary per shot; with Sony's DRO on, that tone curve is then lowered as described below); the acceptance gates still apply. A rejected profile fit retries the photo's own colour and tone fit; when no look fits at all, the photo keeps the profile's colour (below). Files are read once per process and validated (version, bounded invertible matrix, table shape and finite data); a damaged file is ignored with a warning. The profiles folder's contents are part of the render cache keys, so thumbnails rendered before a profile existed are redone; smart previews built before keep their colour until rebuilt.
 
@@ -282,6 +288,120 @@ That comparison favours the per-file fit by construction (it is fitted to that v
 
 Fitted from 102 usable photos of the 107 shot with the Standard Picture Control among 3,557 D90 NEFs (one photographer; 5 gave tone only), 366,581 colour pairs, with a hue/saturation table and a pooled tone curve. The library is mostly Landscape (3,002 photos) and Vivid (395): a first fit to 300 photos sampled from all of it (289 usable, 245 of them Landscape) rendered reds, skin and yellows 2–3° redder and more saturated than a Standard camera JPEG, as another photographer's 340 D90 NEFs showed on #2093. A profile has one colour whatever the Picture Control, so it is fitted to Standard, the camera's default. Against the camera JPEG, unedited (mean CIE76 ΔE at 200 px), on 48 held-out Standard photos: 2.90 per file, 2.80 with the profile (median 2.71 both; 23 photos closer, 18 farther), 3.19 with the first fit; the public raw.pixls.us D90 file (`nef-nikon-d90.nef`, Standard, not used for fitting): 3.04 per file, 3.27 with the profile, 3.51 with the first fit. On a saturated red bag in sun (one of the held-out photos) the profile is the closest to the camera JPEG: ΔE on the bag 7.59 with its own fit, 5.67 with the profile, 6.52 with the first fit, which rendered it more saturated than the camera did.
 
+## Measured camera looks (Fujifilm X-T4 film simulations)
+
+A camera's picture styles do more than a colour matrix can. Fujifilm's film simulations render saturated colours
+lighter or darker than their luminance alone predicts, and Classic Neg. tints its greys, cooler in the shadows and
+warmer in the highlights. The form the starting look and the pooled profiles use (matrix, luminance-restoring
+hue/saturation table, luminance tone curve, chroma curve) holds neither: fitted per film simulation to the charts below,
+it reached medians of 1.1 to 3.1 ΔE2000 on photos, and 0.8 to 2.0 with a value-scaling table and per-channel curves
+(95th percentiles up to 4.5). So each of the X-T4's nine colour film simulations is a **measured look**: a 3D lookup
+from white-balanced camera RGB to the colour the camera writes, and a profile of its own (`look:x-t4/provia` to
+`look:x-t4/eterna-bleach-bypass`) that the profile browser lists for X-T4 raws under "X-T4 looks, measured"
+(`develop.profile` refuses one for any other photo, Paste, Sync, Auto Sync and presets leave such a photo its own
+profile while carrying the other settings, and the profile menu (and `profiles.menu`) lists a look, in its favourites,
+recent and groups, only where it renders; `crates/pipeline/src/looks.rs`, `crates/engine/src/camera_looks.rs`,
+`assets/camera-looks/X-T4.json`). The names are plain words ("Vivid", "Muted"); each look's description, shown as its
+tooltip, says which of the camera's film simulations it was measured from and that it is not made or endorsed by
+Fujifilm. A DNG made from an X-T4 raw has no looks: its decoder develops it with the file's own colour.
+
+**How they were measured.** The X-T4's USB raw conversion mode renders a raw in a chosen film simulation, so the camera
+is the measuring instrument. Copies of the CC0 raw.pixls.us X-T4 file 3913 had their sensor data replaced by patches of
+known colour, in the uncompressed layout `raf.rs` reads: six training charts with a regular grid of 3,906 colours over
+18 exposure levels, each placed twice. The camera converted every chart into all nine looks in Adobe RGB (it renders
+once and clips into its output space, and Adobe RGB clips half as many chart patches as sRGB or fewer). It corrects
+distortion and vignetting as it converts; both were measured on chart grids and compensated, so patches read correctly
+to the corners. Per look, a grid of 17 × 29 × 29 nodes over CIELAB (D50) of the camera colour, taken through the X-T4's
+D65 forward matrix from `spectral_table.rs`, holds the camera's Adobe RGB output (gamma 563/256): the least-squares fit
+to the patches with a second-difference smoothness penalty, a clipped output counting as a bound rather than a value.
+No Fujifilm data, profile or software is used. The asset stores each node as three 16-bit numbers (steps of 1/8192,
+under a thirtieth of an 8-bit level), packed losslessly in each look's `packed`: each number's difference from what its
+neighbours before it on the grid predict, zlib-compressed and in base64 (`camera_looks::packed_codes` documents the
+layout), 0.4 MB for the nine looks. The file format is version 2; version 1 also stored nodes as hexadecimal (`nodes`),
+which LightCraft no longer reads.
+
+**How they render.** A look is the whole rendering from scene to display, so it takes the place of the starting look's
+tone map and chroma curve. In the finishing stage, after exposure, white balance, Highlights, Shadows, Texture, Clarity,
+Dehaze, local adjustments and Calibration (which act on the scene colour, as they would on the camera's sensor), the
+pixel is taken back to camera RGB and looked up. Contrast, Whites and Blacks then adjust the look's display colour as
+they adjust a rendered photo (`ToneMap::display`, not applied at 0); from process V4, Contrast and Blacks are the
+calibrated operators that follow it instead, as they follow the starting look (`light_v3`). Saturation, Vibrance, the
+Colour Mixer, Colour Grading, the vignette, curves and grain follow as usual. Amount blends from the photo's starting
+look (0 %) to the measured look (100 %). Looks render on the CPU, as LUT profiles do.
+
+- **Camera colour.** A look needs the starting colour the decode applied undone exactly. An X-T4 raw starts from the
+  bundled profile's matrix and hue/saturation table, and the table can map two camera colours to one: on a grid of
+  object colours up to chroma 90, the worst 1 % come back from the decoded pixel more than 2.9 ΔE76 from the camera
+  colour that produced it, up to 24, mostly yellow greens near hue 120 to 150, because another camera colour decodes to
+  the same pixel. The plain decode also clips the channel a saturated colour has below 0 in Rec.2020. So a photo whose
+  profile is a look is decoded with the matrix alone and keeps such channels (`files::load_vec_for_look`; the media cache
+  keeps that decode apart from the plain one, so switching to or from a look decodes the photo again). Everything before
+  the look, white balance and healing included, keeps them too, and a look renders on the CPU, so they reach it. For any
+  render of that decode without a look (the other profiles' thumbnails, before and after, and the starting look that Amount
+  blends with), the finishing stage first completes the starting colour as the plain decode has it: the table at the
+  as-shot white balance, then the clip, then the edits (`looks::Starting`). At Amount 0 a photo so renders like the plain
+  decode, whatever its white balance and local adjustments are. A look previewed on a photo decoded plainly, as in the profile browser's thumbnails while another
+  profile is applied, undoes the table by a few fixed-point steps, which is close except in those colours.
+- **Dynamic range.** At DR200 and DR400 the camera exposes the sensor one or two stops darker and brightens its rendering
+  back, whatever dynamic range a conversion asks for. Unscaled, DR200 photos came out a stop dark through a look (a
+  median of 9.3 ΔE2000 from the camera on 17 such photos). The decoder reads the dynamic range from the camera JPEG's maker note
+  (`0x140b` AutoDynamicRange, `0x1403` DevelopmentDynamicRange when it was set by hand; on all 570 raws checked they
+  agreed with the dynamic range the camera itself reported converting them at) and the look takes camera RGB scaled by
+  it over 100. The per-file fit absorbs this into its tone curve today, which is why it only shows once a fixed rendering
+  is applied; 62 % of the contributor's X-T4 raws are DR200. DR400 is not measured.
+- **Scale.** Camera RGB is taken relative to the sensor's full range (16,383 at 14 bits), as the looks were measured, not
+  to the white level estimated from a clipped frame (`white_from_data`), which sits a little below it.
+
+**Validation.** Each look's limit was set before the results, from the camera's own looks: half the median distance
+between the camera's renders of that look and of its nearest other look, at most 1.0 ΔE2000 (on held-out charts and on
+photos separately). Photos are compared over flat areas: the mean colour of 8 × 8-pixel blocks on a 780 × 520 frame
+whose lightness varies by less than 1 L* (standard deviation), with blocks touching a sensor channel above 95 % of white
+left out, against the camera's conversion of the same raw. By this measure the camera's conversion and its original JPEG
+differ by a median of 0.14.
+
+| Look | Film simulation measured | Held-out charts, mean | Validation photos (489), median / 95th percentile | Sealed test photos (292), median / 95th percentile | Public raws (3), median | Starting look, validation photos, median |
+|---|---|---:|---:|---:|---:|---:|
+| Standard | PROVIA | 0.45 | 0.57 / 0.97 | 0.57 / 1.02 | 0.41 | 2.10 |
+| Vivid | Velvia | 0.43 | 0.54 / 1.02 | 0.58 / 1.26 | 0.34 | 3.63 |
+| Soft | ASTIA | 0.48 | 0.56 / 1.03 | 0.58 / 1.15 | 0.44 | 2.70 |
+| Portrait Hi | PRO Neg. Hi | 0.42 | 0.53 / 0.95 | 0.56 / 0.98 | 0.41 | 2.96 |
+| Portrait | PRO Neg. Std | 0.43 | 0.56 / 1.04 | 0.57 / 1.40 | 0.42 | 2.85 |
+| Muted | Classic Chrome | 0.40 | 0.48 / 0.83 | 0.52 / 1.00 | 0.36 | 3.01 |
+| Cinema | ETERNA | 0.44 | 0.59 / 1.07 | 0.60 / 1.28 | 0.48 | 3.38 |
+| Negative | Classic Neg. | 0.43 | 0.50 / 0.89 | 0.51 / 0.92 | 0.37 | 5.42 |
+| Bleach Bypass | ETERNA Bleach Bypass | 0.44 | 0.53 / 0.88 | 0.55 / 0.87 | 0.40 | 6.53 |
+
+The held-out charts are six charts the fit never saw, with other colours and layouts, including charts of only dark
+and only bright colours. The photos are the contributor's own X-T4 raws with enough flat area, chosen by script from
+about 14,000 for colour, lighting, lens and ISO coverage. The looks are fitted from the charts alone; the photos were
+split into a validation set and a test set before any look was measured on them, and the test set stayed sealed until
+this form was final. Only these aggregate figures are shared. Photo and public-raw figures
+are this implementation: `lightcraft-cli` exporting each raw through each look in Adobe RGB at a 1,200-pixel long edge,
+with the embedded lens corrections on, clipped into sRGB as the camera clips (the camera's own sRGB JPEG is the
+reference). They sit a median of 0.14 from the lookup applied straight to camera RGB read from the sensor and
+framed through the camera's own lens correction, with 0.13 to 0.17 on each lens (XF16-55, XF70-300 and a 13 mm lens).
+On 96 to 100 % of the photos where the camera's two looks differ by at least 0.4, each look is nearer the camera's
+render of it than of its nearest other look.
+Exported into sRGB directly, LightCraft maps colours outside sRGB in by desaturating them, where the camera clips them;
+on the public raws that costs Velvia most (median 0.34 → 1.79) and barely changes ETERNA (0.48 → 0.47) and Bleach
+Bypass (0.40).
+
+Against the limits (PROVIA and PRO Neg. Std 0.61, ASTIA 0.64, PRO Neg. Hi and Classic Chrome 0.72, ETERNA 0.85, the rest 1.0): every look passes on both photo sets and on each of the public raws, and every 95th percentile in both sets is within 2.0. The lookup alone, without LightCraft's pipeline, passes on both photo sets (medians 0.45 to 0.54).
+
+**Limits.** The X-T4 only: other bodies sharing its sensor may render alike but are not measured. The monochrome film
+simulations, Grain, Color Chrome Effect, Color Chrome FX Blue and the camera's highlight, shadow, colour and sharpness
+settings are not part of the looks (each is the camera's default). A smart preview holds the plain decode, and since
+encoding version 5 also the matrix and table it was made with, so while the original is offline a look is shown and
+exported from it approximately. A smart preview from an older version has neither: the photo is shown with its starting
+look, the Edit and Profiles panels say so (`profiles.menu` as `notice`), and an export fails until the original is back or
+another profile is chosen. Only the previews of raws from a camera with measured looks are rebuilt for version 5; the
+previews of every other photo stay as they are. Convert to DNG skips a photo with a look, which would lose it. A colour or luminance range mask
+selects on the look's decode, whose saturated colours differ a little from the plain one's. A photo with an AI-denoised picture is decoded plainly,
+and so is every photo in the web build, which has no separate decode for looks: their looks undo the table
+approximately. So does a look previewed on a photo without one, in the loupe while it is hovered and in the profile
+browser's thumbnails: a preview renders from the photo's own decode, so moving over a look doesn't replace
+that decode in memory, and setting the look decodes for it. HDR renders show a look in SDR range.
+
 ## Sony Dynamic Range Optimizer (DRO)
 
 Sony bodies apply DRO, a local tone operator that brightens darker regions, to their JPEG (and the preview embedded in the ARW) only; the raw data are unchanged, and the factory default is DRO Auto. The tone curve fitted to that JPEG carried the brightening into the raw's starting look, so DRO photos opened lighter than in Lightroom, darktable, Photomator or Affinity, which develop the raw without it (issue #244). On 24 ILCE-7CR photos (Standard creative style) with Lightroom 9.5.1 default exports, mean L* at 200 px: with DRO off, Lightroom matches the camera JPEG (+0.15 L*, all within ±1.4) and LightCraft matches Lightroom (−0.19 L*, median ΔE76 3.6); with DRO Lv3 or Auto (8 photos), Lightroom is 2.4–10.7 L* darker than the camera JPEG and LightCraft followed the JPEG, +6.4 L* from Lightroom (median ΔE76 7.5). The tone curves fitted to 131 ILCE-7CR photos show where: at scene luminance 0.01, 0.02, 0.05 and 0.1 the median DRO Lv3/Auto curve is 8, 10, 9 and 6 L* above the DRO-off one, and from 0.3 up they agree.
@@ -319,6 +439,10 @@ A raw starts from the first of these that is available (`camera_preview::startin
 4. the model's spectral matrices, with LightCraft's default tone curve and no JPEG fit;
 5. the neutral fallback.
 
+A photo whose profile is a measured look takes the same starting colour, decoded with its matrix alone and without a
+camera profile's hue/saturation table: the look's finishing stage undoes that colour exactly, and a render of the photo
+without a look applies the table there instead (see "Measured camera looks").
+
 When no look fits a photo of a profiled model (step 2 and 3 both fail: a black-and-white JPEG has no colour, a dark one too few colour pairs), it keeps the profile's colour, with the tone curve fitted alone to its JPEG when that passes the checks of the black-and-white JPEG paragraph above (continued along the profile's pooled tone curve when it has one, below), else the pooled tone curve whole, else LightCraft's default tone curve (`with_profile_colour`). Without a profile, a black-and-white JPEG gives 4 and 5 the tone curve fitted to it. Without a profile, if every existing JPEG fit fails, a near-black frame may take the guarded tone-only fallback described above, after its spectral or neutral colour has been chosen.
 
 Before this, such a photo fell to 4 or 5 and the profile did nothing for it. Measured on two bracketed bursts of one NIKON D780 scene (a colourful woven runner in low sun, ISO 100, f/8, frames 1.1 to 3.7 EV under the burst's brightest, each rendered with Exposure raised by its measured offset and compared with the brightest frame, CIEDE2000 and chroma of the colourful areas), with a local profile pooled from 255 of the photographer's D780 photos: the five frames 2.8 EV or more under have no look (their camera JPEGs are nearly black) and rendered at 35-48% of the reference's chroma with hue off by up to 9° whether or not the profile existed; with the profile's colour kept they render at 88-99% of it, hue within 5°. Frames up to 2.3 EV under fit a look and are unchanged. The pushed frames remain 4-7 L\* darker than the reference: a dark photo's tone curve is fitted to its shadows only (or is the default curve), which the profile's colour doesn't change (the pooled tone curve, next, does).
@@ -341,7 +465,7 @@ should come before the full file-local fit for these models is open until one is
 
 ## Smart previews and the look version
 
-**Before downgrading**, check that you can reconnect your originals. Smart Preview names now include the RAW interpretation for all RAW formats, including DNG and ORF. An older build that looks up previews by file content alone may miss them. First [restore the pre-upgrade catalog](catalog-persistence.md#going-back-to-an-older-version) if the older build cannot read the upgraded library. Reconnect originals and run Build Smart Previews in the older build before going offline.
+**Before downgrading**, check that you can reconnect your originals. Smart Preview names now include the RAW interpretation for all RAW formats, including DNG and ORF. An older build that looks up previews by file content alone may miss them. Catalog format 30 protects the infrared setting from older writers. For builds that support only format 29 or earlier, [restore the pre-upgrade catalog](catalog-persistence.md#going-back-to-an-older-version) first. Reconnect originals and run Build Smart Previews in the older build before going offline.
 
 **After upgrading**, cached renders, grid thumbnails and loupe previews of RAW photos other than ORF that open from their embedded JPEG are keyed by that interpretation too, so the ones cached before the upgrade no longer match and are drawn again once. This is the same one-time cache loss as a render cache version bump. Photos developed from their sensor data keep their cache hits. If such a photo's original is offline and it has no Smart Preview, its grid thumbnail and loupe preview cannot be redrawn until the original is reconnected.
 
@@ -357,11 +481,27 @@ A proxy older than the constant is brought up to date by the existing Build Smar
 - when the library is opened and its smart previews folder has not been checked at this `LOOK_VERSION` (the `look-version` marker file in the folder), a background thread looks at those proxies, rebuilds the stale ones from their originals and then writes the marker, so the scan runs once per version bump, not at every opening (no proxy is created, nothing is shown, the UI never waits on a drive);
 - Build Smart Previews does the same for the photos it is run on (`refreshed` in its result), whatever the marker says;
 - when the original can't be read (offline drive), the proxy and its curve are kept exactly as they are (`staleKept`). The old version in its header is the mark: the next Build Smart Previews with the original online rebuilds it. A rebuilt proxy carries the current version, so nothing is rebuilt twice. A proxy is only ever rebuilt from the original, never from another proxy;
-- the two never write the same proxy at once: each proxy is checked and written under one lock.
+- the two decode outside the write lock, then recheck the folder and proxy identities under that lock before writing.
 
 Older RAW Smart Previews may have a content-only name. LightCraft can still use them when their stored decoder
-facts agree with the catalog, except that a sensor ORF also needs the current decoder identity. Without those facts, it cannot tell sensor data from the embedded JPEG. For an
-unusable preview, reconnect the original and choose **Build Smart Previews**. When the original is offline,
+facts agree with the catalog, except that a sensor ORF also needs the current decoder identity. For content-only
+previews made before version 3 of the Smart Preview format, LightCraft uses the catalog in place of missing
+decoder facts only for non-ORF RAW photos recorded as sensor-derived. Such a file cannot show whether it holds
+sensor pixels or the embedded preview's, so when Reload from Disk, Recheck Preview-Only Raws or Relink promotes a
+preview-only photo with such a file to sensor decoding, a verified sensor Smart Preview is built from the original first. The
+promotion waits (the photo stays preview-only) if that build fails, or if the Smart Previews folder was
+changed meanwhile. A chosen folder that can't be read (an unplugged drive) does not hold back a RAW other than
+ORF: it is promoted without a replacement, and a content-only preview there without decoder facts is not used
+afterwards. An ORF waits for that folder on Recheck Preview-Only Raws, because its preview-derived Smart Preview
+there is still to be moved. Only the promotion waits: Reload from Disk, Recheck Preview-Only Raws and Relink still give the
+photo the file's other facts (size, content hash, dimensions, metadata and lens data, but no sensor white balance),
+and report the reason as a warning (Reload `warnings`, Recheck `deferred`, Relink `warnings`). Relink also updates the
+photo's path. The catalog records
+the promotion and requires decoder facts from then on, including after reopening the library or moving its Smart
+Previews. An older catalog may have recorded a photo as sensor-derived without recording its earlier interpretation.
+The opening scan runs again (`PROXY_LAYOUT` 2) and rebuilds these proxies from available originals. While the original
+is offline, legacy pixels with unknown provenance may still be used for those older records. To repair an unusable preview,
+reconnect the original and choose **Build Smart Previews**. When the original is offline,
 the opening scan leaves the file in place and finishes so it need not scan the whole library on each open.
 
 A raw's proxy also holds the source its decode made, which the fit does not decide: previews of sensors too small to
@@ -384,8 +524,8 @@ for this decode change (83 is reserved by open #3943).
 A merge (HDR, panorama, HDR panorama) writes a linear DNG of the sources' camera RGB, with the reference frame's colour
 tags. A raw without colour matrices of its own has none to give, so its merge used to render with no camera colour: an
 HDR merge of CR2s came out green and dark (issue #965). Each source now goes through `starting_colour` as when it is
-opened alone, and `starting_colour_tags` writes the result as DNG tags: one forward matrix (from the look's matrix on
-top of the camera transform) with `AsShotNeutral`, the look's brightness of white as baseline exposure, its
+opened alone, and `starting_colour_tags` writes the result as DNG tags: one forward matrix (from the camera transform,
+which already holds an accepted JPEG fit's matrix; a look's own matrix, when it has one, goes on top) with `AsShotNeutral`, the look's brightness of white as baseline exposure, its
 hue/saturation table as `ProfileHueSatMap` and its tone curve as `ProfileToneCurve`. Raws with their own matrices (DNG)
 keep their tags. Without a look the tags give the colour the raw falls back to (spectral matrices or the neutral
 fallback).

@@ -26,7 +26,7 @@ photo's own tone instead: the file's DNG tone curve, or else the curve fitted to
 ## What V18 does
 
 For a raw whose profile has no tone curve (`SourceInfo::default_tone`, set by `files::load` when a camera profile
-without `ProfileToneCurve` is chosen):
+without `ProfileToneCurve` is chosen, or when an eligible DNG's embedded edits skip the preview fit):
 
 1. The base tone map's camera curve is the fitted default curve (`default_tone::curve`): a monotone curve through 12
    fitted knots, evenly spaced in stops from the chart's darkest grey step (0.002) to its white, sampled into 32
@@ -37,7 +37,21 @@ without `ProfileToneCurve` is chosen):
    follow as before ([curve-stage.md](curve-stage.md), [mixer-stage.md](mixer-stage.md),
    [grading-stage.md](grading-stage.md)).
 
-A raw without a camera profile, a profile with a tone curve of its own, and a rendered file are unchanged.
+A DNG can also use this curve without an imported profile (#4197). A preview that a raw converter rendered
+may already show the tone or colour edits of the embedded XMP (global sliders, local corrections or a manual
+lens vignette), and fitting the starting look to it would count the edits again at import. The fit is skipped
+when the XMP carries such edits and a preview in the DNG names the application that made it
+(`PreviewApplicationName`). A preview without that name is taken as the camera's own JPEG, which saving settings
+into the file leaves as it was: it is fitted, and the edits apply once on top. The preview's settings digest is
+not compared, so a converter's preview counts even when the XMP changed after it was rendered. A mask with
+a zero Amount does not count (an omitted Amount defaults to 100% and counts), nor does one whose only
+set sliders are Sharpness, Noise, Moiré or Defringe (the global detail and defringe settings do not
+count either). Nor does what the import leaves out, which
+cannot count twice: a creative profile (`crs:Look`) or a local correction without a supported component. A DNG
+otherwise eligible for the fit, whose preview the fit would accept, uses the default curve from V18 and
+keeps its own colour model. A DNG with no usable preview, with a preview that names no application, or with
+only a separate XMP sidecar, is unchanged. The exposure offset below is looked up by make and model for such a DNG too,
+unless the DNG states a baseline exposure.
 
 **The exposure offset.** The chart is a DNG with a baseline exposure of 0. For a raw of another format (RW2, ARW, NEF
 and so on) Camera Raw uses an exposure offset of its own per camera, which the file does not carry and LightCraft
@@ -49,18 +63,19 @@ does not know. `default_tone::camera_ev` holds the offsets:
 | Panasonic Lumix DC-S5 (RW2) | −0.04 | 6 photos from 6 days; with the offset 0.10 darker than Lightroom on average (0.44 lighter without) |
 | Panasonic Lumix DC-S5 II (DC-S5M2, RW2) | −0.03 | 6 photos from 6 days; 0.02 darker (0.32 lighter without) |
 | Panasonic Lumix DC-S5 IIX (DC-S5M2X, RW2) | −0.05 | 6 photos from 6 days; 0.06 darker (0.56 lighter without) |
-| Sony α7CR (ILCE-7CR, ARW) | +0.35 | 17 photos from 6 days: fitted on 6, one per day (0.06 darker), and checked on the 11 others (0.13 lighter); over all 17, 0.06 lighter (4.29 darker without) |
+| Sony α7CR (ILCE-7CR, ARW) | +0.35 | 28 photos from 13 days, on near-grey midtones and through a matrix-only profile of our own: 0.05 darker than Lightroom on average (5.92 darker without) |
 
 Lightness differences are OkLab × 100, the mean over the central three quarters of each frame, unedited, against
 Camera Raw's render through the same camera's Adobe Standard profile. Adding a camera takes about 5 photos: render
 them unedited through Camera Raw and LightCraft, and pick the offset that leaves the mean lightness difference at 0
-(about 11.8 per stop).
+(about 11.8 per stop). A camera can also be measured through a matrix-only profile, as the α7CR was. Then only even,
+near-grey midtones count, because a bare matrix renders strong colours a little darker.
 
 The α7CR was compared with Lightroom Classic 16.1 (process version 15.4) on one body with one 28-75 mm F2.8 lens, at
 ISO 100 to 6400. Lens corrections, sharpening and noise reduction were off in both programs.
 
 Other cameras get 0. Without the offset the S9 renders 1.1 lighter in lightness than Lightroom (OkLab × 100) and the
-α7CR 4.3 darker, so a camera not measured can be off by about that much, either way.
+α7CR 4.8 darker, so a camera not measured can be off by about that much, either way.
 
 An offset is a fact about the camera, read when the file is loaded, as a bundled camera profile is. Adding one
 therefore changes how that camera's photos render from V18 on without a new process: photos already edited through
@@ -99,13 +114,12 @@ With the measured grey steps instead of the fitted knots the series gives 0.69 a
 ## Limits
 
 - Five cameras' offsets are measured (the Lumix S9, S5, S5 II and S5 IIX, and the Sony α7CR). Other cameras render
-  with the chart's curve as it is, which would be 0.3 to 1.2 lighter than Lightroom on the four Lumix bodies and 4.3
+  with the chart's curve as it is, which would be 0.3 to 1.2 lighter than Lightroom on the four Lumix bodies and 4.8
   darker on the α7CR.
 - The curve is fitted for Camera Raw's process version 2012 (`crs:ProcessVersion` 11.0), one chart, grey steps up to
   the DNG's white. Above white it rolls off as V5's camera curves do, not as measured.
-- Smart previews are built without the imported camera profile, so a photo whose original is offline renders
-  without the profile, and so without this curve, until the original is back (as before). Building smart previews
-  with the selected profile would lift this; it is a change of its own.
+- Smart previews omit imported camera profiles. A DNG that uses the default curve because of embedded edits
+  retains that choice offline. An older preview keeps its previous look until rebuilt from the original.
 
 ## Revision history
 
@@ -115,4 +129,5 @@ With the measured grey steps instead of the fitted knots the series gives 0.69 a
 | 2026-11-24 | minor | The base curve is 12 fitted knots instead of the measured grey steps |
 | 2026-12-03 | patch | Renumbered from V9 to V17, on top of V16: main retired 9 |
 | 2026-12-03 | patch | Renumbered from V17 to V18, on top of V17: main took 17 for Apple ProRAW (#4196) |
-| 2026-12-22 | patch | Exposure offset for the Sony α7CR (ILCE-7CR) |
+| 2026-12-24 | patch | Use the default curve for DNGs whose embedded edits rule out preview fitting (#4197) |
+| 2026-12-27 | patch | Exposure offset for the Sony α7CR (ILCE-7CR); a DNG that states a baseline exposure gets no offset |

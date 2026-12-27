@@ -300,6 +300,19 @@ fn a_stored_filter_with_an_unknown_missing_value_loads_and_matches_nothing() {
     assert_eq!(rules::missing_key("altText"), None);
 }
 
+#[test]
+fn jpeg_filter_uses_photo_format_and_does_not_match_raw_or_jpeg_xl() {
+    let c = Catalog::new();
+    let f = Filter { jpeg_only: true, ..Default::default() };
+    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 1 }, "photo.jpg", "PNG", 64, 48, "2026-01-02T03:04:05");
+    for (format, expected) in [("PNG", false), ("JPEG XL", false), ("jPg", true), ("JPEG", true)] {
+        p.format = format.into();
+        assert_eq!(f.matches(&p, &c), expected, "{format}");
+    }
+    p.kind = MediaKind::Raw;
+    assert!(!f.matches(&p, &c));
+}
+
 /// A search word with a colon whose left part is not a known field ("10:30", "Re:") is plain
 /// text, not a fielded token that matches nothing.
 /// `flags` (#2588) matches any of its flags; a filter saved before it, with the single `flag`, reads
@@ -1031,6 +1044,35 @@ fn summaries_name_albums() {
     assert!(f.describe_with(&c).contains("album isn't “Excluded Photos”"));
 }
 
+/// A summary names the merge type, the album, the import date and a fixed list of photos: a smart
+/// album saved from a Type: HDR view, an album or Recently Added doesn't read "all photos".
+#[test]
+fn summaries_name_merged_album_and_recently_added() {
+    let mut c = Catalog::new();
+    c.apply(Op::AddAlbum { album: Album::new(AlbumId(4), "Road Trip") }).unwrap();
+    let all = Filter::default().describe();
+    for kind in ["hdr", "panorama", "hdrPanorama", "any"] {
+        let text = Filter { merged: Some(kind.into()), ..Default::default() }.describe();
+        assert_ne!(text, all, "{kind}");
+    }
+    assert!(Filter { merged: Some("hdr".into()), ..Default::default() }.describe().contains("HDR"));
+    // a type there isn't matches nothing: it doesn't read as `any`
+    assert!(Filter { merged: Some("other".into()), ..Default::default() }.describe().contains("other"));
+    let album = Filter { album: Some(AlbumId(4)), ..Default::default() };
+    assert!(album.describe_with(&c).contains("Road Trip"), "{}", album.describe_with(&c));
+    // without a catalog, and for an album that is gone, its number
+    assert!(album.describe().contains("#4"), "{}", album.describe());
+    assert!(Filter { album: Some(AlbumId(9)), ..Default::default() }.describe_with(&c).contains("#9"));
+    let recent = Filter { imported_from: Some("2026-03-14".into()), ..Default::default() };
+    assert!(recent.describe().contains("2026-03-14"), "{}", recent.describe());
+    // a fixed list of photos (Find Similar), or none of them
+    assert!(Filter { only: vec![PhotoId(1), PhotoId(2)], ..Default::default() }.describe().contains('2'));
+    assert_ne!(Filter { only_none: true, ..Default::default() }.describe(), all);
+    // next to the other conditions, not in place of them
+    let both = Filter { rating: 3, merged: Some("panorama".into()), ..Default::default() }.describe();
+    assert!(both.contains("rating") && both.to_lowercase().contains("panorama"), "{both}");
+}
+
 /// A chain of smart albums each testing the one before twice ("all of: album is X(k-1), album is
 /// X(k-1)") costs a pass per album, not 2^depth: each album's answer for a photo is worked out once
 /// per question. 25 albums deep stays instant.
@@ -1524,6 +1566,43 @@ fn photos_changed_since_names_the_photos_whose_read_aspects_changed() {
     c.apply(Op::SetRating { id: a, rating: 1 }).unwrap();
     assert_eq!(c.photos_changed_since(loaded, files), Some(vec![]));
     assert_eq!(c.photos_changed_since(old, files), None);
+}
+
+#[test]
+fn losing_a_touch_only_loses_the_answers_that_need_it() {
+    let mut c = Catalog::default();
+    let a = photo(&mut c, "a.jpg", "2026-01-01T10:00:00");
+    let b = photo(&mut c, "b.jpg", "2026-01-01T10:00:00");
+    let files = Aspects::PRESENCE.with(Aspects::FILE);
+    let ratings = || (0..MAX_TOUCHED).map(|i| Op::SetRating { id: a, rating: (i % 5) as u8 });
+    let start = c.revision;
+    c.apply(Op::Batch { ops: ratings().collect() }).unwrap();
+    assert_eq!(c.touched_since(start), Some(vec![a]), "the whole batch still fits");
+    c.apply(Op::SetFlag { id: b, flag: Flag::Pick }).unwrap();
+    assert_eq!(c.photos_changed_since(start, files), Some(vec![]));
+    assert_eq!(c.photos_changed_since(start, Aspects::FLAG), Some(vec![b]));
+    assert_eq!(c.photos_changed_since(start, Aspects::RATING), None);
+    assert_eq!(c.touched_since(start), None);
+    assert_eq!(c.aspects_since(start), None);
+
+    // A batch has one revision even when only part of it fits in the log.
+    let before = c.revision;
+    let mut ops: Vec<_> = ratings().collect();
+    ops.push(Op::RemovePhoto { id: b });
+    let undo = c.apply(Op::Batch { ops }).unwrap();
+    assert_eq!(c.photos_changed_since(before, files), Some(vec![b]), "the removal is still known");
+    assert_eq!(c.photos_changed_since(before, Aspects::RATING), None, "an edit from the same batch was dropped");
+    let after = c.revision;
+    c.apply(undo).unwrap();
+    assert_eq!(c.photos_changed_since(before, files), None, "the removal was evicted");
+    assert_eq!(c.photos_changed_since(after, files), None, "the undo added the photo back before the ratings, losing that note too");
+    let restored = c.revision;
+    let mut failed: Vec<_> = ratings().collect();
+    failed.push(Op::SetRating { id: PhotoId(9_999), rating: 1 });
+    assert!(c.apply(Op::Batch { ops: failed }).is_err());
+    assert_eq!(c.revision, restored);
+    assert_eq!(c.photos_changed_since(restored, files), Some(vec![]), "the failed edit changed no file");
+    assert_eq!(c.photos_changed_since(after, files), None, "the rollback did not restore the lost note");
 }
 
 /// What the catalog remembers of its latest ops: which photos each changed and what of them, as long as that can be

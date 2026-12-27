@@ -74,27 +74,43 @@ fn export_dialog_fits_a_short_window_and_its_button_exports() {
     }
 }
 
-// Scenario: with a watermark, the Export dialog still scrolls down to its last row (#5663: the preview was left out
-// of the measured height, so the rows under it ran past the end of the scroll)
+// Scenario: with or without a watermark, the Export dialog scrolls down to its last row, which ends up in the body's
+// visible area (#5663: the preview was left out of the measured height; #6664: rows measured shorter than they draw,
+// so the rows under them ran past the end of the scroll)
 #[test]
-fn export_dialog_with_a_watermark_scrolls_to_its_last_row() {
-    let mut h = export_dialog([1366.0, 690.0]);
-    if let Some(crate::state::Dialog::Export { opts, .. }) = &mut h.app.ui.dialog {
-        opts.watermark = Some(lightcraft_engine::export::Watermark { text: "© LightCraft".into(), ..Default::default() });
+fn export_dialog_scrolls_to_its_last_row() {
+    for size in [[800.0, 600.0], [1100.0, 700.0], [1366.0, 690.0]] {
+        for watermark in [true, false] {
+            let what = format!("at {size:?}, watermark {watermark}");
+            let mut h = export_dialog(size);
+            if watermark {
+                if let Some(crate::state::Dialog::Export { opts, .. }) = &mut h.app.ui.dialog {
+                    opts.watermark = Some(lightcraft_engine::export::Watermark { text: "© LightCraft".into(), ..Default::default() });
+                }
+                let shown = h.step_until(T, |h| h.app.widgets.iter().any(|(w, _)| w == "image:exportWatermarkPreview"));
+                assert!(shown, "{what}: the watermark preview is shown");
+                h.settle(T);
+            }
+            let dialog = rect(&h, "dialog:window");
+            h.request("ui.move", json!({"x": dialog.center().x, "y": dialog.center().y}), T);
+            for _ in 0..20 {
+                h.request("ui.scroll", json!({"dy": -2000.0}), T);
+                h.step();
+            }
+            h.settle(T);
+            let save = rect(&h, "button:exportSavePreset");
+            let footer = rect(&h, "button:dialogOk");
+            assert!(
+                save.bottom() <= footer.top() && save.top() >= dialog.top(),
+                "{what}: Save preset {save:?} is out of reach above the footer {footer:?}"
+            );
+            let body = rect(&h, "dialog:body");
+            for id in ["button:exportSavePreset", "field:exportPresetName"] {
+                let r = rect(&h, id);
+                assert!(body.expand(1.0).contains_rect(r), "{what}: {id} {r:?} is cut off by the body {body:?}");
+            }
+        }
     }
-    let shown = h.step_until(T, |h| h.app.widgets.iter().any(|(w, _)| w == "image:exportWatermarkPreview"));
-    assert!(shown, "the watermark preview is shown");
-    h.settle(T);
-    let dialog = rect(&h, "dialog:window");
-    h.request("ui.move", json!({"x": dialog.center().x, "y": dialog.center().y}), T);
-    for _ in 0..20 {
-        h.request("ui.scroll", json!({"dy": -2000.0}), T);
-        h.step();
-    }
-    h.settle(T);
-    let save = rect(&h, "button:exportSavePreset");
-    let footer = rect(&h, "button:dialogOk");
-    assert!(save.bottom() <= footer.top() && save.top() >= dialog.top(), "Save preset {save:?} is out of reach above the footer {footer:?}");
 }
 
 // Scenario: Cancel is on screen too, and closes the dialog

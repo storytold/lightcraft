@@ -52,7 +52,9 @@ fn run_batch(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (mut merged, mut failed) = (Vec::new(), Vec::new());
     for set in sets {
-        match s.merge_now(kind.clone(), finish.clone(), &set) {
+        // the sets keep one photo per file: a virtual copy asked for in its photo's place still counts for the check
+        let asked = s.catalog.asked_as_frames(&set, &ids);
+        match s.merge_now_asked(kind.clone(), finish.clone(), &set, &asked) {
             Ok(v) => merged.push(v),
             Err(e) => failed.push(json!({"photos": set.iter().map(|p| p.0).collect::<Vec<_>>(), "error": e.to_string()})),
         }

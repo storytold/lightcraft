@@ -10,7 +10,7 @@ use craft::theme::TypeRole;
 /// Keep a focus stop one row beyond each edge for Tab and Shift+Tab.
 /// Only visible thumbnails need painting or a cache entry.
 pub(super) fn grid(app: &mut LightcraftApp, ui: &mut egui::Ui) {
-    let ids = app.session.visible_shared().1;
+    let (generation, ids) = app.session.visible_shared();
     if ids.is_empty() {
         announce_live(&ui.label(crate::i18n::tr("No photos to show")));
         return;
@@ -22,7 +22,7 @@ pub(super) fn grid(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let active = app.session.active();
     let follow = thumbnails::follow_active(ui.ctx(), egui::Id::unique("second-grid-follow"), thumbnails::Seen::strip(app));
     // this grid has no date headers, so a new order only brings the active photo into view
-    let scroll_to = active.filter(|_| follow != thumbnails::Follow::Stay).and_then(|id| ids.iter().position(|&p| p == id));
+    let scroll_to = active.filter(|_| follow != thumbnails::Follow::Stay).and_then(|id| app.session.visible_position(generation, &ids, id));
     scroll.show(ui, |ui| {
         let rows = ids.len().div_ceil(columns);
         let pitch = edge + ui.spacing().item_spacing.y;

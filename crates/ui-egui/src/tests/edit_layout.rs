@@ -26,6 +26,7 @@ fn panel(width: f32) -> (Vec<egui::epaint::TextShape>, Vec<(String, Rect)>) {
         group: "Film Stocks".into(),
         file: String::new(),
         look: None,
+        imported_as: None,
     });
     // its LUT, loaded in the session's catalogue (`develop.profile` refuses an imported LUT it couldn't load): an
     // identity table
