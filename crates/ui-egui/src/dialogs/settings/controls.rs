@@ -97,6 +97,7 @@ pub(crate) fn slider(ui: &mut egui::Ui, owner: egui::Id, name: &str, shape: &Sha
                 "SpinButton" => "sliderValue",
                 _ => continue,
             };
+            crate::widgets::slider_wheel::consume_claim(ui, [element.id]);
             // A composite child may have an SDK arena response rather than an egui read_response.
             // Use that recorded child's real owner and stop bounds; this registers an alias only,
             // never another interactive widget or a guessed target.

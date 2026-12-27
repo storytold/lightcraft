@@ -29,6 +29,7 @@ mod focus;
 pub mod folder_metadata;
 pub mod geocode;
 mod grading;
+pub mod immich;
 pub mod keywords;
 pub(crate) mod lens_choice;
 pub mod lens_refresh;
@@ -51,6 +52,7 @@ mod preset_groups;
 pub mod previews;
 mod print;
 mod query;
+pub use face_detect::set_gpu_rendering;
 pub use query::gpu_status;
 pub mod recheck;
 pub mod reload;
@@ -231,6 +233,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(focus::specs());
         v.extend(folder_metadata::specs());
         v.extend(activity::specs());
+        v.extend(immich::specs());
         v
     })
 }

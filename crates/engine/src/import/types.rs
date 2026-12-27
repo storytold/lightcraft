@@ -50,6 +50,10 @@ pub struct ImportOptions {
     /// A file that is in Recently Deleted: restore (default), skip, or import afresh.
     pub on_deleted: OnDeleted,
     pub mode: ImportMode,
+    /// Copy: the files are temporary downloads the caller removes after the commit. No catalog record may point at
+    /// one, so a deleted photo whose own file is gone is restored onto a copy in the destination, and each copy is
+    /// matched against the library again when it is committed.
+    pub temporary_sources: bool,
     /// Applied to every imported photo (one History entry).
     pub preset: Option<lightcraft_develop::Preset>,
     /// Added to every imported photo.
@@ -171,7 +175,7 @@ impl Organize {
 }
 
 /// A file found by [`scan`], for the import review.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ImportCandidate {
     pub path: String,
