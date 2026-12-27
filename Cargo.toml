@@ -322,3 +322,5 @@ eframe = { git = "https://github.com/storytold/egui.git", rev = "f911a070a7083bf
 egui_demo_lib = { git = "https://github.com/storytold/egui.git", rev = "f911a070a7083bfb9b470d4aa9fd3497fc48a0ca" }
 egui_inspection = { git = "https://github.com/storytold/egui.git", rev = "f911a070a7083bfb9b470d4aa9fd3497fc48a0ca" }
 winit = { git = "https://github.com/storytold/winit.git", rev = "60d49bec0ab21a0f085dd0f89587771d42fdeda4" }
+# Cargo ignores craft-libs' patch when it is a dependency, so repeat it here.
+linesweeper = { git = "https://github.com/storytold/craft-libs", rev = "fe6f6953630cf1f984a3f18a72814f12ad15539e" }
