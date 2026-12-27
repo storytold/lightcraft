@@ -1215,7 +1215,7 @@ fn worker_at_unlink(
             let _ = gate.lock().unwrap().recv_timeout(std::time::Duration::from_secs(60));
         }
     });
-    let worker = std::thread::spawn(move || moves.run(&|| false));
+    let worker = std::thread::spawn(move || moves.run(crate::import::MoveThread::Worker, &|| false));
     if at.recv_timeout(std::time::Duration::from_secs(60)).is_err() {
         panic!("the worker never reached the unlink: {:?}", outcome(worker.join().unwrap()));
     }
@@ -1256,7 +1256,7 @@ fn run_moves_holding(
             let _ = gate.recv_timeout(std::time::Duration::from_secs(60));
         }
     });
-    let worker = std::thread::spawn(move || moves.run(&|| false));
+    let worker = std::thread::spawn(move || moves.run(crate::import::MoveThread::Worker, &|| false));
     at.recv_timeout(std::time::Duration::from_secs(60)).expect("the worker waits for the change under way");
     meanwhile();
     drop(reserved);
@@ -1267,7 +1267,7 @@ fn run_moves_holding(
 /// Run a Move's removals on another thread, as the desktop's import does.
 fn run_moves_elsewhere(cleanup: &mut crate::import::ImportCleanup, stop: bool) -> (usize, Vec<String>) {
     let moves = cleanup.take_moves().expect("the batch left originals to remove");
-    let done = std::thread::spawn(move || moves.run(&|| stop)).join().unwrap();
+    let done = std::thread::spawn(move || moves.run(crate::import::MoveThread::Worker, &|| stop)).join().unwrap();
     assert!(cleanup.take_moves().is_none(), "taken once");
     (done.moved.len(), done.kept.into_iter().map(|k| k.reason).collect())
 }
@@ -1334,7 +1334,7 @@ fn a_move_worker_keeps_the_original_on_every_way_out() {
     let (base, s, mut cleanup) = committed_move("closed", false);
     let moves = cleanup.take_moves().unwrap();
     drop(s);
-    let done = moves.run(&|| false);
+    let done = moves.run(crate::import::MoveThread::Worker, &|| false);
     assert_eq!((done.moved.len(), done.kept.len()), (0, 2), "{:?}", done.kept);
     assert_eq!(files_under(&base.join("card")), ["a.png", "b.png"]);
     let _ = std::fs::remove_dir_all(&base);
@@ -1411,7 +1411,7 @@ fn a_poisoned_claim_still_lets_the_library_and_the_move_worker_through() {
     assert!(s.move_claim.state.is_poisoned());
     let a = photo_id(&s, "a.png");
     s.execute("photo.delete", &json!({"ids": [a]})).unwrap();
-    let done = std::thread::spawn(move || moves.run(&|| false)).join().unwrap();
+    let done = std::thread::spawn(move || moves.run(crate::import::MoveThread::Worker, &|| false)).join().unwrap();
     assert_eq!((done.moved.len(), done.kept.len()), (1, 1), "{:?}", done.kept);
     assert_eq!(files_under(&base.join("card")), ["a.png"]);
     let _ = std::fs::remove_dir_all(&base);
@@ -1708,7 +1708,7 @@ fn closing_the_library_keeps_the_originals_a_worker_holds() {
     let moves = cleanup.take_moves().unwrap();
     let claim = s.move_claim();
     s.close_library().unwrap();
-    let done = std::thread::spawn(move || moves.run(&|| false)).join().unwrap();
+    let done = std::thread::spawn(move || moves.run(crate::import::MoveThread::Worker, &|| false)).join().unwrap();
     drop(claim);
     assert_eq!((done.moved.len(), done.kept.len()), (0, 2), "{:?}", done.kept);
     assert!(done.kept.iter().all(|k| k.reason.contains("closed")), "{:?}", done.kept);
@@ -2019,7 +2019,7 @@ impl StartsTheWorker {
                 let _ = waits.send(());
             }
         });
-        *self.worker.lock().unwrap() = Some(std::thread::spawn(move || moves.run(&|| false)));
+        *self.worker.lock().unwrap() = Some(std::thread::spawn(move || moves.run(crate::import::MoveThread::Worker, &|| false)));
         waiting.recv_timeout(std::time::Duration::from_secs(60)).expect("the worker passes over the original being renamed");
     }
 }
@@ -2100,6 +2100,60 @@ fn a_refused_copy_batch_leaves_no_copies_behind() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A Move run in place, on the thread that owns the session (the CLI, MCP, the control channel), never waits for a
+/// change under way: a change that reserved an original's name ends on that same thread. Here Move Files to Trash of a
+/// library photo whose file is `x.png` was planned (it holds the name from then until its commit), and the plan is held
+/// by another thread, as the window's survey and work threads hold it; a Move import of another `x.png` comes back
+/// while the Trash still holds the name, with that original kept and why. Issue #5353 (review: the window froze for
+/// good when an import from the control channel met a running Trash).
+#[test]
+fn a_move_run_in_place_keeps_an_original_whose_name_a_change_under_way_reserved() {
+    let (base, mut s, _waiting) = committed_move("in-place-reserved", false);
+    let other = another_photo(&mut s, &base);
+    let plan = crate::trash_job::TrashPlan::new(&s, &[lightcraft_catalog::PhotoId(other)], "photo.trashFiles").unwrap();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _ = released.recv_timeout(std::time::Duration::from_secs(30));
+        drop(plan);
+    });
+    let card2 = base.join("card2");
+    write_png(&card2.join("x.png"), 31);
+    let p = json!({"paths": [card2.to_string_lossy()], "mode": "move", "destination": base.join("out2").to_string_lossy(), "organize": "flat"});
+    let r = s.execute("library.import", &p).expect("the import goes in");
+    let held = !holder.is_finished();
+    let _ = release.send(());
+    holder.join().unwrap();
+    assert!(held, "the import came back while the Trash still held the name: {r}");
+    assert_eq!((len(&r, "imported"), len(&r, "moved"), len(&r, "kept")), (1, 0, 1), "{r}");
+    assert!(r["kept"][0]["reason"].as_str().unwrap().contains("a change under way"), "{r}");
+    assert_eq!(files_under(&card2), ["x.png"], "the original stays");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A cancel that comes between two originals (set as the first one is unlinked) keeps the second: the worker reads the
+/// flag before each original, not once per batch, and the kept one says the import was stopped. Issue #5353 (review:
+/// cover a cancel between two originals).
+#[test]
+fn a_cancel_between_two_originals_keeps_the_second() {
+    let (base, _s, mut cleanup) = committed_move("cancel-between", false);
+    let mut moves = cleanup.take_moves().expect("the batch left originals to remove");
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let set = cancel.clone();
+    moves.hook(move |stage, _| {
+        if stage == crate::import::MoveStage::Unlink {
+            set.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let stopped = move || cancel.load(std::sync::atomic::Ordering::SeqCst);
+    let done = std::thread::spawn(move || moves.run(crate::import::MoveThread::Worker, &stopped)).join().unwrap();
+    let (moved, kept) = outcome(done);
+    assert_eq!((moved, kept.len()), (1, 1), "{kept:?}");
+    assert!(kept[0].contains("stopped"), "{kept:?}");
+    assert_eq!(files_under(&base.join("card")).len(), 1, "the second original stays");
+    assert_eq!(files_under(&base.join("out")), ["a.png", "b.png"]);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// A Trash that is a folder, or with `erase` a disk without one whose files are erased (as approved), that races a
 /// Move's worker for `a.png`: right before it takes that file it starts the worker (`moves`) and lets the file go only
 /// once the worker has compared the original and either waits for it (a change under way reserved its name) or is
@@ -2145,7 +2199,7 @@ impl RacingBin {
                 let _ = gate.recv_timeout(std::time::Duration::from_secs(60));
             }
         });
-        *self.worker.lock().unwrap() = Some(std::thread::spawn(move || moves.run(&|| false)));
+        *self.worker.lock().unwrap() = Some(std::thread::spawn(move || moves.run(crate::import::MoveThread::Worker, &|| false)));
         let stage = at.recv_timeout(std::time::Duration::from_secs(60)).expect("the worker compared a.png");
         *self.seen.lock().unwrap() = Some(stage);
         Some(go)
@@ -2439,7 +2493,7 @@ fn the_cleanup_takes_back_what_a_move_placed_for_photos_not_added() {
             let report = commit_batch(&mut s, &opts, now, first, &mut cleanup).unwrap();
             // (the added photo's original goes on the Move's worker, issue #5353)
             let moves = cleanup.take_moves().expect("the added photo's original waits for the worker");
-            let moved = std::thread::spawn(move || moves.run(&|| false).moved.len()).join().unwrap();
+            let moved = std::thread::spawn(move || moves.run(crate::import::MoveThread::Worker, &|| false).moved.len()).join().unwrap();
             assert_eq!((report.moved.len(), moved, report.duplicates.len()), (0, 1, 1), "{case}");
         }
         assert!(placed.is_file(), "{case}: the commit leaves the file to the cleanup");

@@ -731,6 +731,11 @@ impl Written {
 /// original still holds what the import read. A file another process changed or put there since is left where it is, and so
 /// is one whose original is gone or was replaced: it may be the last copy. Returns the files that stay.
 pub(crate) fn remove_written(files: &[Written]) -> Vec<PathBuf> {
+    remove_written_claimed(files, &mut |remove| remove())
+}
+
+/// [`remove_written`], each removal run by `claim` (which may refuse it: the file stays).
+pub(crate) fn remove_written_claimed(files: &[Written], claim: &mut dyn FnMut(&mut dyn FnMut() -> bool) -> bool) -> Vec<PathBuf> {
     let stays = |w: &&Written| {
         if w.original.temporary && fs::symlink_metadata(&w.original.path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
             return !remove_orphan(w);
@@ -738,7 +743,7 @@ pub(crate) fn remove_written(files: &[Written]) -> Vec<PathBuf> {
         let same = |original: &mut File| {
             hash_file(&w.path).is_ok_and(|h| h == w.content) && w.original.content.is_some_and(|c| hash_open_file(original).is_ok_and(|h| h == c))
         };
-        !remove_ours(&w.path, Some(&w.made), &w.original.path, same, &mut |remove| remove())
+        !remove_ours(&w.path, Some(&w.made), &w.original.path, same, claim)
     };
     files.iter().filter(stays).map(|w| w.path.clone()).collect()
 }

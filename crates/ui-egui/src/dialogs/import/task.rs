@@ -234,7 +234,9 @@ impl Moves {
         {
             let _ = (n, ctx);
             let (stop, cancel) = (self.stop.clone(), self.cancel.clone());
-            done.push(run_moves(n, |done| files.run_into(&move || stopped(&stop, cancel.as_deref()), done)));
+            done.push(run_moves(n, |done| {
+                files.run_into(lightcraft_engine::import::MoveThread::Session, &move || stopped(&stop, cancel.as_deref()), done)
+            }));
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -245,7 +247,9 @@ impl Moves {
                 let work = move || {
                     for files in jobs {
                         let n = files.len();
-                        let r = run_moves(n, |done| files.run_into(&|| stopped(&stop, cancel.as_deref()), done));
+                        let r = run_moves(n, |done| {
+                            files.run_into(lightcraft_engine::import::MoveThread::Worker, &|| stopped(&stop, cancel.as_deref()), done)
+                        });
                         if report.send(r).is_err() {
                             break;
                         }

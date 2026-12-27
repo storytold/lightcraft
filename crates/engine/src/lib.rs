@@ -4021,6 +4021,8 @@ pub(crate) fn orientation_change(from: lightcraft_geom::Orientation, to: lightcr
 pub struct MoveClaim {
     state: std::sync::Mutex<MoveClaimState>,
     retired: std::sync::atomic::AtomicBool,
+    /// Told when a reservation ends or the claim is retired (a worker waits for that, [`MoveClaim::wait_for_release`]).
+    released: std::sync::Condvar,
 }
 
 #[derive(Debug, Default)]
@@ -4039,7 +4041,19 @@ impl MoveClaim {
     }
 
     pub(crate) fn retire(&self) {
+        // (under the state, so a worker about to wait sees it before, or is woken)
+        let _state = self.state();
         self.retired.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.released.notify_all();
+    }
+
+    /// Wait, at most `limit`, until one of `keys` is reserved no more or the claim is retired. Only a worker of its
+    /// own waits ([`import::MoveThread::Worker`]): a reservation ends on the thread that owns the session.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn wait_for_release(&self, keys: &[&str], limit: std::time::Duration) {
+        let held = |state: &mut MoveClaimState| !self.retired() && keys.iter().all(|k| state.reserved.contains_key(*k));
+        // (a poisoned state is still whole, see `state`; the wait ends either way)
+        drop(self.released.wait_timeout_while(self.state(), limit, held));
     }
 
     pub(crate) fn retired(&self) -> bool {
@@ -4096,6 +4110,7 @@ pub(crate) struct MoveReservation {
 impl Drop for MoveReservation {
     fn drop(&mut self) {
         release_counts(&mut self.claim.state().reserved, &self.keys);
+        self.claim.released.notify_all();
     }
 }
 

@@ -19,7 +19,8 @@
   name, adding a file of that name, undoing the import) asks you to try again in a moment, before any file is moved or
   anything is added; everything else, other imports and Synchronize Folder included, goes ahead at once, and so does
   opening another library. A change under way when the worker reaches an original of a name it uses is waited for, and
-  the original is looked at again afterwards.
+  the original is looked at again afterwards. An import with Move from the command line or an automation client, which
+  removes its originals before it answers, waits for no change: such an original stays, and the import says why.
 
 ### The import review keeps up with big scans
 - The import review no longer copies its whole list of files on every frame, and its counts and file type buttons
