@@ -1292,8 +1292,8 @@ fn find_missing_undo_restores_a_content_claim_before_a_name_only_relink() {
     assert_eq!(s.execute("library.findMissing", &retry.to_json()).unwrap()["found"], json!([]));
     // A redo that restores membership can revive a content claim too.
     s.execute("edit.undo", &json!({})).unwrap();
-    s.commit("Delete", Op::SetDeleted { id: a, deleted: true }).unwrap();
-    s.commit("Restore", Op::SetDeleted { id: a, deleted: false }).unwrap();
+    s.commit("Delete", Op::SetDeleted { id: a, deleted: true, deleted_at: None }).unwrap();
+    s.commit("Restore", Op::SetDeleted { id: a, deleted: false, deleted_at: None }).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
     let pending = search(&s);
     assert_eq!(pending.found[0].id, b);
@@ -3782,7 +3782,7 @@ fn assisted_culling_stacks_two_bursts_and_leaves_deleted_photos_out() {
     }
     let [soft, sharp, softer, d, e] = files.map(|f| by_name(&s, f.0));
     let ids: Vec<u64> = [soft, sharp, softer, d, e].iter().map(|p| p.0).collect();
-    s.commit("t", lightcraft_catalog::Op::SetDeleted { id: sharp, deleted: true }).unwrap();
+    s.commit("t", lightcraft_catalog::Op::SetDeleted { id: sharp, deleted: true, deleted_at: None }).unwrap();
     let n = s.commits();
     let r = s.execute("photo.analyze", &json!({"ids": ids, "stackGroups": true})).unwrap();
     assert_eq!((r["groups"].clone(), r["stacks"].clone()), (json!(2), json!(2)), "{r}");
@@ -4902,7 +4902,7 @@ fn smart_previews_from_an_older_look_fit_are_refreshed() {
 }
 
 fn smart_look_refresh_for(format: &str) {
-    let mut case = SmartLookCase::new(format);
+    let mut case = SmartLookCase::new("refresh", format);
     assert_current_smart_look_is_not_rebuilt(&mut case);
     let (old_bytes, png_bytes) = keep_offline_previews(&mut case);
     refresh_online_previews(&mut case, &old_bytes, &png_bytes);
@@ -4925,9 +4925,10 @@ struct SmartLookCase {
 }
 
 impl SmartLookCase {
-    fn new(format: &str) -> Self {
-        let src = temp_dir(&format!("smartlook-src-{format}"));
-        let lib = temp_dir(&format!("smartlook-lib-{format}"));
+    /// (`tag` keeps the folders of tests that run at the same time apart)
+    fn new(tag: &str, format: &str) -> Self {
+        let src = temp_dir(&format!("smartlook-src-{tag}-{format}"));
+        let lib = temp_dir(&format!("smartlook-lib-{tag}-{format}"));
         std::fs::write(src.join("a.dng"), crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
         write_png(&src.join("b.png"), 9);
         let mut session = Session::new().with_fs();
@@ -5035,6 +5036,42 @@ fn refresh_online_previews(case: &mut SmartLookCase, old_bytes: &[u8], png_bytes
     let r = case.session.execute("library.smartPreviews", &json!({})).unwrap();
     assert_eq!(r["refreshed"], 1, "{r}");
     assert_eq!(crate::smart::decode(&std::fs::read(&case.file).unwrap()).unwrap().1, None, "this fit gives no curve: none is kept");
+}
+
+/// Issue #7148: the refresh when a library opens leaves an original that is only in the cloud alone, since reading it
+/// downloads it. Build Smart Previews, which the user asks for, reads it.
+#[test]
+fn the_opening_refresh_does_not_read_an_online_only_original() {
+    use std::sync::atomic::Ordering;
+    let mut case = SmartLookCase::new("online-only", "ARW");
+    case.session.execute("library.smartPreviews", &json!({})).unwrap();
+    // (a damaged preview is rebuilt by the refresh too, when its original is here)
+    for damaged in [false, true] {
+        if damaged {
+            std::fs::write(&case.file, b"cut short").unwrap();
+        } else {
+            edit_smart_header(&case.file, |h| h["look_version"] = json!(0));
+        }
+        std::fs::write(case.dir.join("look-version"), b"0\n").unwrap();
+        let kept = std::fs::read(&case.file).unwrap();
+        for online_only in [true, false] {
+            case.session.media.online_only = if online_only { |p| p.ends_with("a.dng") } else { |_| false };
+            case.session.media.forget(case.id);
+            case.calls.store(0, Ordering::SeqCst);
+            std::fs::write(case.dir.join("look-version"), b"0\n").unwrap();
+            crate::cmd::previews::refresh_stale_smart_previews(&mut case.session).unwrap().join().unwrap();
+            assert_eq!(case.calls.load(Ordering::SeqCst), usize::from(!online_only), "damaged: {damaged}");
+            assert_eq!(std::fs::read(&case.file).unwrap() == kept, online_only, "damaged: {damaged}");
+        }
+    }
+    edit_smart_header(&case.file, |h| h["look_version"] = json!(0));
+    case.session.media.online_only = |_| true;
+    case.session.media.forget(case.id);
+    case.calls.store(0, Ordering::SeqCst);
+    let r = case.session.execute("library.smartPreviews", &json!({})).unwrap();
+    assert_eq!((r["refreshed"].as_u64(), case.calls.load(Ordering::SeqCst)), (Some(1), 1), "{r}");
+    let _ = std::fs::remove_dir_all(&case.src);
+    let _ = std::fs::remove_dir_all(&case.lib);
 }
 
 /// Issue #1534 (review): a proxy's encoding version is migrated independently of the per-file
@@ -5649,8 +5686,13 @@ fn raw_sidecar_rating_and_crop_survive_naming_and_encoding_variants() {
         assert_eq!((ids(&r, "imported"), r["sidecars"].as_u64()), (1, Some(1)), "{name}: {r}");
         let p = s.catalog.photos().next().unwrap();
         assert_eq!(p.rating, 3, "{name}");
-        let c = p.develop.to_json()["crop"]["geometry"].clone();
-        assert!((c["rect"]["x0"].as_f64().unwrap_or(0.0) - 0.2).abs() < 1e-6, "{name}: {c}");
+        let c = p.develop.crop.geometry;
+        // The stored 60 by 40 frame turns by -1.5 degrees about its centre. Check the
+        // converted corners, rather than the unconverted CropLeft written in the packet.
+        let expected = [0.1931222829585667, 0.11191669674832003, 0.8068777170414335, 0.8880833032516801];
+        let edges = [c.rect.x0, c.rect.y0, c.rect.x1, c.rect.y1];
+        assert!(edges.into_iter().zip(expected).all(|(got, want)| (got - want).abs() < 1e-9), "{name}: {c:?}");
+        assert_eq!(c.angle, -1.5, "{name}: {c:?}");
         if name == "lower-full" {
             // a move takes that sidecar along
             let dest = temp_dir("sc-variant-dest");
@@ -5658,6 +5700,7 @@ fn raw_sidecar_rating_and_crop_survive_naming_and_encoding_variants() {
             let args = json!({"paths": [src.to_string_lossy()], "mode": "move", "destination": dest.to_string_lossy(), "organize": "flat"});
             let r = s.execute("library.import", &args).unwrap();
             assert_eq!(s.catalog.photos().next().unwrap().rating, 3, "{r}");
+            assert_eq!(s.catalog.photos().next().unwrap().develop.crop.geometry, c, "{r}");
             assert!(std::fs::read_dir(&dest).unwrap().flatten().any(|e| e.file_name().to_string_lossy().to_lowercase().ends_with(".xmp")), "{r}");
             assert!(!src.join(file).exists(), "no sidecar left behind: {r}");
             let _ = std::fs::remove_dir_all(&dest);
@@ -7946,7 +7989,7 @@ fn copy_as_dng_restore_uses_the_verified_output_across_batches() {
         let Source::File { path: old } = session.catalog.photo(id).unwrap().source.clone() else { panic!("file photo") };
         let output = std::fs::read(&old).unwrap();
         assert_ne!(output, raw);
-        session.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
+        session.catalog.apply(Op::SetDeleted { id, deleted: true, deleted_at: None }).unwrap();
 
         if *case != 0 {
             // A new job sees the deleted record and verifies that its old DNG is still intact.
@@ -8051,7 +8094,7 @@ fn legacy_copy_as_dng_restores_only_the_matching_converted_sensor() {
             })
             .unwrap();
         s.catalog.apply(Op::SetDngOrigin { id, origin: None }).unwrap();
-        s.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
+        s.catalog.apply(Op::SetDeleted { id, deleted: true, deleted_at: None }).unwrap();
         let before = s.catalog.photo(id).unwrap().clone();
         if replaced {
             let mut other = lightcraft_raw::decode(&std::fs::read(&original).unwrap()).unwrap();
@@ -8130,7 +8173,7 @@ fn assert_regenerated_dng_copies(s: &mut Session, id: PhotoId, raw_path: String,
     let preset = serde_json::from_value(json!({"id": "ir", "name": "IR", "group": "Mine", "settings": {"infrared": true}})).unwrap();
     let opts = ImportOptions { preset: Some(preset), ..opts };
     std::fs::remove_file(&repaired_path).unwrap();
-    s.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
+    s.catalog.apply(Op::SetDeleted { id, deleted: true, deleted_at: None }).unwrap();
     let recovered = crate::import::import_with(s, &[raw_path], &opts).unwrap();
     assert_eq!(recovered.restored, [id.0], "{recovered:?}");
     let master = s.catalog.photo(id).unwrap();
@@ -8308,7 +8351,7 @@ fn copy_as_dng_preserves_a_replaced_duplicate_output_and_refuses_it_for_restore(
         let id = PhotoId(report.imported[0]);
         let original = file_source_path(session.catalog.photo(id).unwrap());
         if deleted {
-            session.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
+            session.catalog.apply(Op::SetDeleted { id, deleted: true, deleted_at: None }).unwrap();
             std::fs::remove_file(&original).unwrap();
         }
         let mut job = ImportJob::new(&mut session, opts.clone()).unwrap();
@@ -8361,7 +8404,7 @@ fn a_reused_deleted_path_does_not_claim_a_dng_restore() {
     let id = PhotoId(report.imported[0]);
     let old = file_source_path(s.catalog.photo(id).unwrap());
     let wanted = std::fs::read(&old).unwrap();
-    s.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
+    s.catalog.apply(Op::SetDeleted { id, deleted: true, deleted_at: None }).unwrap();
     let other = changed_dng_sample(&wanted);
     std::fs::write(&old, &other).unwrap();
     let report = crate::import::import_with(&mut s, &[old.clone(), input], &opts).unwrap();
