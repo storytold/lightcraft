@@ -53,6 +53,16 @@
 - Guided Upright doesn't come across yet (Lightroom's guides aren't read), and the import report says so. The
   report no longer lists Lightroom's Upright analysis fields as adjustments that weren't imported.
 
+### Export with Previous tells automation how it went
+- In the desktop app, a control or MCP client that runs Export with Previous to a saved folder now gets its answer
+  once the folder has been checked: what the export gave, the Export dialog that opened to choose another folder, or
+  the error, instead of an early "running in the background" answer. When the previous settings came from the Export
+  dialog (they ask for a background export), what the export gives is only that it was accepted,
+  `{background: true, total}`, with `queued` when another export is running or waiting; the answer does not wait
+  for the files. Follow it in `ui.inspect` → `export`; `export.last` is the most recent export to finish (or a
+  waiting export that could not start), which may be another one when exports overlap. The window shows the same
+  messages as before.
+
 ### The import review keeps up with big scans
 - The import review no longer copies its whole list of files on every frame, and its counts and file type buttons
   no longer build a piece of text per file when the file's type is already in upper case (a lower-case extension,
