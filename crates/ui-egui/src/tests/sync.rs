@@ -565,20 +565,50 @@ fn find_missing_photos_here_looks_for_a_folder_that_is_gone_off_the_ui_thread() 
     assert_eq!(toast.as_deref(), Some("This folder is not on disk"));
 }
 
+/// Gives a folder its permissions back when dropped, also when an assertion fails (a
+/// folder left at mode 000 can't be removed).
+#[cfg(unix)]
+struct Unlock(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Drop for Unlock {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// A search that couldn't see a subfolder says so with what it found.
+#[cfg(unix)]
+#[test]
+fn find_missing_photos_says_when_part_of_the_folder_couldnt_be_searched() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Scratch::new("find-part-locked");
+    let mut h = changed_folder(&dir);
+    let locked = dir.0.join("elsewhere/locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    let p = json!({"command": "file.findMissing", "params": {"folder": dir.path("elsewhere"), "wait": true}});
+    let said = |h: &mut Headless| {
+        let r = h.request("engine.execute", p.clone(), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.app.ui.toast.as_ref().map(|(t, _, _)| t.clone()).unwrap_or_default().contains("Part of the folder couldn't be searched")
+    };
+    assert!(!said(&mut h), "all of it was searched");
+    let _unlock = Unlock(locked.clone());
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&locked).is_ok() {
+        lightcraft_testkit::skip!(System, "a folder with no permissions can still be read (running as root)");
+        return;
+    }
+    assert!(said(&mut h));
+}
+
 /// A look that fails without saying the folder is gone (here a parent folder it may not read, or the folder itself; a
 /// share that timed out is the same) isn't "not on disk", nor a search that found nothing.
 #[cfg(unix)]
 #[test]
 fn find_missing_photos_here_says_when_the_folder_couldnt_be_checked() {
     use std::os::unix::fs::PermissionsExt;
-    /// Gives the folder its permissions back, also when an assertion fails (a
-    /// folder left at mode 000 can't be removed).
-    struct Unlock(std::path::PathBuf);
-    impl Drop for Unlock {
-        fn drop(&mut self) {
-            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
-        }
-    }
     for lock_parent in [true, false] {
         let dir = Scratch::new("find-here-locked");
         let mut h = changed_folder(&dir);

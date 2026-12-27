@@ -2735,16 +2735,17 @@ fn find_missing_done(app: &mut LightcraftApp, ctx: &egui::Context, plan: Result<
             } else {
                 crate::i18n::tr_format!(" ({unsure} not confirmed: check with Locate)", unsure = unsure)
             };
-            app.toast(
-                ctx,
-                crate::i18n::tr_format!(
-                    "Found {n} missing photo{}; {left} still missing{unsure}",
-                    if n == 1 { "" } else { "s" },
-                    left = left,
-                    n = n,
-                    unsure = unsure
-                ),
+            let mut message = crate::i18n::tr_format!(
+                "Found {n} missing photo{}; {left} still missing{unsure}",
+                if n == 1 { "" } else { "s" },
+                left = left,
+                n = n,
+                unsure = unsure
             );
+            if v["incomplete"] == true {
+                message = format!("{message}. {}", crate::i18n::tr("Part of the folder couldn't be searched."));
+            }
+            app.toast(ctx, message);
             app.ui.last_find_missing = Some(v.clone());
             app.ui.last_find_missing_result = Some(Ok(v));
         }

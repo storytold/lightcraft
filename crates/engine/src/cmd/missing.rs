@@ -380,7 +380,8 @@ pub struct FoundFile {
 }
 
 /// A missing photo with several look-alike files (same name and size, no hash to tell them
-/// apart): skipped, never guessed.
+/// apart), or one that a search which didn't see the whole folder can't be sure of
+/// ([`FindPlan::incomplete`]): skipped, never guessed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AmbiguousFile {
     pub id: PhotoId,
@@ -399,12 +400,16 @@ pub struct FindPlan {
     /// In-scope photos that stay missing (the ambiguous ones included).
     pub missing: usize,
     pub ambiguous: Vec<AmbiguousFile>,
+    /// Part of the folder couldn't be searched (a subfolder that can't be listed, or more files than a
+    /// walk looks at): a photo's file may be there, and so may a look-alike of a file that was found.
+    pub incomplete: bool,
 }
 
 impl FindPlan {
-    /// `{found: [{id, from, to, by, verified}], missing, ambiguous: [{id, from, candidates}]}` — the
-    /// command's result. Snapshot fields and verified hashes travel only
-    /// from a worker to the commit, never in a public command result.
+    /// `{found: [{id, from, to, by, verified}], missing, ambiguous: [{id, from, candidates}]}`, and
+    /// `incomplete: true` when part of the folder couldn't be searched — the command's result.
+    /// Snapshot fields and verified hashes travel only from a worker to the commit, never in a
+    /// public command result.
     pub fn to_json(&self) -> Value {
         let found: Vec<Value> = self
             .found
@@ -421,6 +426,9 @@ impl FindPlan {
             .collect();
         let ambiguous: Vec<Value> = self.ambiguous.iter().map(|a| json!({"id": a.id.0, "from": a.from, "candidates": a.candidates})).collect();
         let mut result = json!({"found": found, "missing": self.missing, "ambiguous": ambiguous});
+        if self.incomplete {
+            result["incomplete"] = json!(true);
+        }
         if let Some(revision) = self.snapshot_revision {
             result["snapshotRevision"] = json!(revision);
             if let Some(library) = self.snapshot_library {
@@ -466,6 +474,7 @@ impl FindPlan {
             found,
             missing,
             ambiguous,
+            incomplete: v.get("incomplete").and_then(Value::as_bool).unwrap_or(false),
         }
     }
 }
@@ -493,6 +502,8 @@ fn name_key(path: &str) -> String {
 /// 3. without a hash to confirm (or the file was edited in place): the one file with the same
 ///    name and size. Several such files are ambiguous: the photo is skipped and reported in
 ///    `ambiguous`, never guessed (two cameras' `IMG_0001.CR3` of one size are different photos).
+///    So is a single one when part of the folder couldn't be searched ([`FindPlan::incomplete`]):
+///    another may be in that part.
 ///
 /// Rules 1 and 2 run for every photo before rule 3: a file a photo's content confirms is that
 /// photo's, even when another photo with the same name and no size or hash on record comes first
@@ -511,14 +522,16 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
     if lost.is_empty() {
         return Ok(plan);
     }
-    // the walk below only counts the folders it can't list: a search that saw nothing must not end as "found 0"
+    // the walk below skips the folders it can't list: a search that saw nothing must not end as "found 0"
     if let Err(e) = std::fs::read_dir(folder) {
         return Err(format!("{folder}: this folder couldn't be listed: {e}"));
     }
     let in_use: HashSet<&str> = candidates.iter().map(|c| c.path.as_str()).collect();
     // file name (lower case) → candidate paths; size → paths (filled lazily)
     let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
-    let files: Vec<String> = crate::import::expand(&[folder.to_string()], None).into_iter().filter(|f| !in_use.contains(f.as_str())).collect();
+    let walked = crate::import::expand_report(&[folder.to_string()], None, crate::walk::Limits::default());
+    plan.incomplete = walked.truncated || walked.unreadable > 0 || walked.inaccessible > 0;
+    let files: Vec<String> = walked.files.into_iter().filter(|f| !in_use.contains(f.as_str())).collect();
     for f in &files {
         let name = name_key(f);
         if !name.is_empty() {
@@ -572,7 +585,8 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
         let verified = confirmed.is_some();
         let mut hit = confirmed;
         // 3. same name and size only (no hash, or the file was edited in place): one candidate
-        //    is taken, several are ambiguous and skipped rather than guessed
+        //    is taken, several are ambiguous and skipped rather than guessed, and so is one when
+        //    another may be in a part of the folder that couldn't be searched
         if hit.is_none() {
             let size = c.size;
             let named: Vec<&String> = by_name
@@ -580,7 +594,7 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
                 .map(|v| v.iter().filter(|f| !used.contains(*f) && (size == 0 || size_of(f) == Some(size))).collect())
                 .unwrap_or_default();
             match named.as_slice() {
-                [one] => hit = Some(((*one).clone(), MatchBy::Name)),
+                [one] if !plan.incomplete => hit = Some(((*one).clone(), MatchBy::Name)),
                 [] => {}
                 _ => {
                     plan.ambiguous.push(AmbiguousFile { id: c.id, from: c.path.clone(), candidates: named.iter().map(|f| (*f).clone()).collect() });
@@ -946,7 +960,7 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
             s.media.forget(f.id);
         }
     }
-    Ok(FindPlan { found, missing, ambiguous, ..FindPlan::default() }.to_json())
+    Ok(FindPlan { found, missing, ambiguous, incomplete: plan.incomplete, ..FindPlan::default() }.to_json())
 }
 
 /// Search `folder` (recursively) for each missing photo's file ([`plan_find_missing`]) and
@@ -998,7 +1012,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find Missing Photos",
             [],
             None,
-            "{folder} — relink every missing photo whose file is somewhere in the folder: same name and size (and content, when the library knows its hash), or — renamed — same size and content; or {found, missing, ambiguous} — relink what a search already found (the app searches on a worker thread; photos relinked meanwhile and files now in use are skipped) → {found: [{id, from, to, by: name|content, verified: the content hash matched}], missing, ambiguous: [{id, from, candidates}] (several same-name candidates and no hash to tell them apart: skipped)}",
+            "{folder} — relink every missing photo whose file is somewhere in the folder: same name and size (and content, when the library knows its hash), or — renamed — same size and content; or {found, missing, ambiguous} — relink what a search already found (the app searches on a worker thread; photos relinked meanwhile and files now in use are skipped) → {found: [{id, from, to, by: name|content, verified: the content hash matched}], missing, ambiguous: [{id, from, candidates}] (several same-name candidates and no hash to tell them apart: skipped), incomplete: true when part of the folder couldn't be searched (left out otherwise; a file with the same name and size but no matching hash is then listed in ambiguous, not relinked)}",
             always,
             find_missing
         ),

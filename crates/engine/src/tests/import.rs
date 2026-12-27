@@ -1069,6 +1069,31 @@ fn find_missing_fails_for_a_folder_it_cannot_list() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A subfolder that can't be listed may hold a photo's file, or a look-alike of the one that was found: a file with
+/// only the name and size is then left for the user to check, while one the content confirms is still relinked.
+#[test]
+fn find_missing_relinks_only_confirmed_files_when_a_subfolder_cannot_be_listed() {
+    let (dir, mut s) = renamed_and_ambiguous_scene("missing-incomplete");
+    let p = json!({"folder": dir.join("moved").to_string_lossy()});
+    match Unlistable::new(&dir.join("moved/real")) {
+        Some(_closed) => {
+            let r = s.execute("library.findMissing", &p).unwrap();
+            assert_eq!(r["incomplete"], true, "{r}");
+            assert_eq!(r["found"].as_array().map(Vec::len), Some(1), "{r}");
+            assert_eq!(r["found"][0]["verified"], true, "{r}");
+            assert_eq!(r["missing"], 2, "{r}");
+            let unsure: Vec<usize> = r["ambiguous"].as_array().unwrap().iter().map(|a| a["candidates"].as_array().unwrap().len()).collect();
+            assert_eq!(unsure, [1, 1], "the look-alikes that could be seen are offered: {r}");
+        }
+        None => lightcraft_testkit::skip!(System, "a folder can't be made unlistable here (running as root)"),
+    }
+    // the folder can be listed again: b's own file is there, and c has two look-alikes
+    let r = s.execute("library.findMissing", &p).unwrap();
+    assert!(r.get("incomplete").is_none(), "{r}");
+    assert_eq!(r["ambiguous"].as_array().map(Vec::len), Some(1), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A second copy of A has the name B is missing. With A located elsewhere the
 /// worker can only offer it to B. Undo makes A a contender again (#5539).
 #[test]
