@@ -875,12 +875,12 @@ fn probe_legacy_dng(path: &str, input: &str, hash: &str) -> Option<ProbeInfo> {
     crate::files::probe_bytes(path, &dng_bytes).ok()
 }
 
-/// Whether `dng` is a Copy as DNG of `source`: every tag and sample as its conversion gives them. A conversion from
-/// before typical camera colour (issue #2307) holds the neutral fallback where a new one may not; either is accepted.
+/// Whether `dng` is a Copy as DNG of `source`: every tag and sample as its conversion gives them, in any colour an
+/// earlier conversion may hold ([`crate::cmd::convert::conversion_colours`]).
 fn restores_dng(source: &lightcraft_raw::RawImage, bytes: &[u8], dng_bytes: &[u8], dng: &lightcraft_raw::RawImage) -> bool {
     let matches =
         |neutral| restore_reference(source.clone(), bytes, dng_bytes, neutral).is_some_and(|r| crate::cmd::convert::same_dng_image(&r, dng));
-    matches(false) || matches(true)
+    crate::cmd::convert::conversion_colours(false).iter().any(|&neutral| matches(neutral))
 }
 
 fn restore_reference(mut source: lightcraft_raw::RawImage, bytes: &[u8], dng: &[u8], neutral: bool) -> Option<lightcraft_raw::RawImage> {

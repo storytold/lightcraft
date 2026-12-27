@@ -165,8 +165,11 @@ impl WireJob {
         WireJob {
             cache_generation: job.cache_generation,
             source_identity: job.source_key.map(|key| key.to_string()),
+            // the worker decodes without the camera profile, so it gets the choice a decode without one is given
+            // ([`lightcraft_engine::media::RawDecode::infrared`]): under a profile the stored choice sets only the tone
+            // the profile keeps, and the infrared look is off
             infrared: match &job.source {
-                SourceRef::File { infrared, .. } => *infrared,
+                SourceRef::File { infrared, camera_profile, .. } => *infrared && camera_profile.is_none(),
                 SourceRef::Loaded(src) => src.infrared,
                 SourceRef::Fit { from, .. } => from.infrared,
                 SourceRef::Smart { .. } | SourceRef::Demo { .. } => false,
@@ -671,6 +674,32 @@ mod tests {
         add_over_budget_brush(&mut wire);
         let err = WorkerCore::default().render(&wire, None).err().unwrap_or_default();
         assert!(err.contains("dabs"), "{err}");
+    }
+
+    // Review of #6941: the worker decodes without the camera profile, so a file job under a profile sends the infrared
+    // choice a decode without one gets (off), not the stored choice the profile's kept tone follows
+    #[test]
+    fn a_file_job_under_a_camera_profile_sends_no_infrared_look() {
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned()[0];
+        let mut job = s.thumb_job(id, 128).unwrap();
+        let profile = lightcraft_raw::dcp::DcpProfile { name: "Test".into(), camera_model: "Test".into(), color: Default::default() };
+        let file = |camera_profile: Option<(String, Arc<lightcraft_raw::dcp::DcpProfile>)>| SourceRef::File {
+            path: "web/h1/a.nef".into(),
+            max_edge: 128,
+            loader: None,
+            fallback: None,
+            denoise: None,
+            camera_profile,
+            outliers: false,
+            infrared: true,
+            lens: None,
+            reduced: None,
+        };
+        job.source = file(None);
+        assert!(WireJob::from_job(&job, false, "Thumb").infrared, "without a profile the choice is sent");
+        job.source = file(Some(("dcp:test".into(), Arc::new(profile))));
+        assert!(!WireJob::from_job(&job, false, "Thumb").infrared, "under a profile the worker fits no infrared look");
     }
 
     // a job from before windows existed has none
