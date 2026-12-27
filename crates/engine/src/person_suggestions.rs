@@ -72,6 +72,8 @@ pub(crate) struct Suggestions {
     pub tag: String,
     pub index_edits: u64,
     pub stamp: Option<(u64, u64)>,
+    /// The photos the candidates come from (`None`: the library's), with the clock's minute when that decides them.
+    pub scope: Option<(lightcraft_catalog::Filter, Option<String>)>,
     gallery: Vec<Face>,
     candidates: Vec<Candidate>,
     next: usize,
@@ -88,6 +90,7 @@ impl Suggestions {
             tag,
             index_edits: 0,
             stamp: None,
+            scope: None,
             gallery: Vec::new(),
             candidates: Vec::new(),
             next: 0,

@@ -706,8 +706,7 @@ fn people_from_named_face_regions() {
     assert_eq!(q(Filter { text: "person:SAM".into(), ..Default::default() }), vec![e], "the search token finds a person, any case");
     assert!(q(Filter { person: Some("Jane Doe".into()), ..Default::default() }).contains(&a));
 
-    // other filters narrow who is offered (so picking a person never ends in an empty grid); the
-    // `person` filter itself does not
+    // filters narrow who is listed, the `person` filter as any other: to who is in that person's photos
     c.apply(Op::SetRating { id: b, rating: 3 }).unwrap();
     let names = |f: Filter| c.people_in(&f).into_iter().map(|p| (p.name, p.count)).collect::<Vec<_>>();
     let rated = Filter { rating: 1, ..Default::default() };
@@ -717,10 +716,11 @@ fn people_from_named_face_regions() {
         "only the rated photo's people, counted within it, spelled as first seen there"
     );
     assert_eq!(
-        names(Filter { person: Some("Sam".into()), ..rated }),
-        names(Filter { rating: 1, ..Default::default() }),
-        "the person filter is ignored"
+        names(Filter { person: Some("John Roe".into()), ..Default::default() }),
+        vec![("John Roe".to_string(), 2), ("JANE DOE".to_string(), 1)],
+        "everyone in John's photos, counted within them; not Sam, who is in none"
     );
+    assert_eq!(names(Filter { person: Some("Sam".into()), ..rated }), vec![], "Sam is in no rated photo");
     assert_eq!(names(Filter { rating: 5, ..Default::default() }), vec![], "nobody in the filtered photos");
 
     // the library's people only: a file only browsed in a folder, or a deleted photo, holds no one (a person's page

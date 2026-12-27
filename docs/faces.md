@@ -359,11 +359,13 @@ takes in what the scan found at most every ten seconds, and at once when the sca
 
 The cards and the unnamed faces are those of the photos the view shows: the source chosen in the sidebar (a folder, an
 album, Picks, Recently Added…), whose name follows the **Named People** title, narrowed by the filter bar (a date, a
-rating, a keyword…; a person filter aside). Show a shoot's folder to name the faces in it. All Photos, Missing Photos and
-Recently Deleted list everyone in the library, and a file only browsed in a folder holds no one until it is added to the
-library. A person's page, Rename Person and the suggested names still look at the whole library. With an "in the
-last N days" rule (in the filter bar or a smart album shown), the cards and the unnamed faces move on with the clock as
-the grid does.
+rating, a keyword, a person…). Show a shoot's folder to name the faces in it. A person filter selects photos as the other
+filters do: with it set to Ann, People lists everyone who is in a photo with her, with the number of those photos, and the
+unnamed faces in them. The chip above the cards removes a filter. All Photos, Missing Photos and
+Recently Deleted list everyone in the library, narrowed by the filter bar, and a file only browsed in a folder holds no
+one until it is added to the library. Rename Person and the suggested names still look at the whole library: someone named
+only in another folder is suggested too. With an "in the last N days" rule (in the filter bar or a smart album shown), the
+cards and the unnamed faces move on with the clock as the grid does.
 
 Right-click a person's card, or use **Rename Person…** on their page, to rename every face of that person in the library
 at once (`faces.renamePerson`). The name is matched the way the cards are grouped (trimmed, ignoring capitalization) and
@@ -387,6 +389,12 @@ with an equal or higher similarity score. Its tooltip names the person and shows
 Hover a suggestion or focus it with the keyboard and press `A` for the same action. The batch is one undo step;
 suggestions below that score, previously confirmed faces and hidden suggestions stay as they were. Nothing is named
 without this explicit action.
+
+Both lists come from the photos the view shows, as the cards do: with a folder chosen, the page holds the person's faces in
+that folder; under All Photos without a filter, all of them. More leaves out a person filter for the page's own person,
+which selects only photos where they are named already, and it still compares with every named face of theirs in the
+library. Someone who is named in the library but not in these photos keeps their page: it says so, and More goes on.
+
 **Show photos** puts their photos in the grid; **‹ People** or Escape goes back. "More" only holds faces the scan has
 already embedded, so it fills in as the scan goes; it shows faces scoring above four fifths of the model's suggestion bar,
 since you look at each one before anything is named.
@@ -436,7 +444,7 @@ reuses the pictures of its step instead of rendering every face again.
 
 All of this is reachable from the control channel, the CLI and MCP: `faces.models.list`, `faces.models.inspect {path}`,
 `faces.models.install {path, acknowledged: true, activate?}`, `faces.models.download {id, acknowledged: true}` (then `faces.models.downloads`, which also installs what has arrived, and `faces.models.downloadCancel {id}`), `faces.models.remove {id}`, `faces.models.select {id}`,
-`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.person {name, more?, budgetMs?, moreOnly?}` (a person's faces and the unnamed faces that look like them. Pass a matching budget of 1–20 ms to receive suggestions as candidates finish. Poll until `complete` is true. The `matching` counts show progress through the current set of candidates. Set `moreOnly` when the caller already holds the confirmed list), `faces.unnamed {limit?, scope?, wait?}` (every unnamed face, look-alikes together, with suggested names; `scope: "view"` keeps to the photos the view shows, as the People view does; `wait: false` answers at once with the last finished order and says in `ordering` whether a newer one is on its way), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step) and `faces.evaluate`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
+`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.person {name, more?, scope?, budgetMs?, moreOnly?}` (a person's faces and the unnamed faces that look like them; `scope: "view"` keeps to the photos the view shows, as their page does. Pass a matching budget of 1–20 ms to receive suggestions as candidates finish. Poll until `complete` is true. The `matching` counts show progress through the current set of candidates. Set `moreOnly` when the caller already holds the confirmed list), `faces.unnamed {limit?, scope?, wait?}` (every unnamed face, look-alikes together, with suggested names; `scope: "view"` keeps to the photos the view shows, as the People view does; `wait: false` answers at once with the last finished order and says in `ordering` whether a newer one is on its way), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step) and `faces.evaluate`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
 
 ## Find Blemishes
 

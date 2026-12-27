@@ -7,6 +7,16 @@
   that already have a tint at saturation 100. Release Alt to see your actual colours again while you keep dragging
   (#6526).
 
+### People follows the person filter, and a person's page follows the view
+- With a person filter set (by **Show photos** on their page, for example), People now lists everyone who is in a photo
+  with that person, how many of those photos they are in, and the unnamed faces in them. The filter used to change
+  nothing there, though its chip was shown above the cards; a smart album or a `person:` search for the same photos did.
+- A person's page shows their faces, and More, from the photos the view shows: the folder or album chosen in the sidebar,
+  narrowed by the filter bar. It used to cover the whole library always; it still does under All Photos without a filter.
+  More leaves out a person filter for that same person, and suggestions still compare with every named face in the library.
+- `faces.person` takes `scope: "view"`, as `faces.unnamed` does, and says in `inLibrary` how many faces the person has in
+  the whole library.
+
 ### Lightroom Upright comes across
 - Photos edited in Lightroom with Upright Auto, Full, Level or Vertical now keep the correction Lightroom saved
   with the edit instead of being analysed again (issue #205), so they open framed as they are in Lightroom. Upright
