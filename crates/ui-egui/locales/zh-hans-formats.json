@@ -349,6 +349,6 @@
   "Sidecars left in place: {n}": "保留在原处的附属文件：{n} 个",
   "Files other photos still use, kept: {n}": "其他照片仍在使用而保留的文件：{n} 个",
   "Another library was opened while files were moving to the Trash: {note}": "文件移到废纸篓期间打开了另一个图库：{note}",
-  "Files changed since the question, not erased: {n}": "确认后已更改、未删除的文件：{n} 个",
+  "Files changed since the question, not erased: {n}": "确认提示出现后已更改、未删除的文件：{n} 个",
   "Photos out of the library: {photos}": "移出图库的照片：{photos}"
 }

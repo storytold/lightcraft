@@ -10,7 +10,7 @@ LightCraft 支持多种界面语言（完整列表见 [localization.md](localiza
   未内嵌字体时构建会打印一条 `cargo::warning` 提示。
 - 翻译仅作用于显示层：命令 ID、照片文件名、模板占位符与用户输入的元数据均不做改动。
 - 尚未翻译的底层技术性错误、部分补充说明与发行说明仍以英文显示。
-- 网页版将 Noto Sans CJK SC 作为独立的 `lightcraft_zh_hans.otf` 文件随站点分发，在页面启动时按需加载，
+- 网页版将 Noto Sans CJK SC 作为独立的 `lightcraft_zh_hans.otf` 文件随站点分发，在页面启动时加载，
   既可正常显示简体中文，也避免将约 16 MB 字体打入受单文件体积限制的 WASM 中。部署时需上传整个
   `target/web-site/` 目录。未指定 `CRAFT_FONTS_DIR` 的开发构建仍缺少中文字体。
 - 日期分组标题与拍摄时间按中文习惯显示（如 `2026年9月20日 星期日`）。
