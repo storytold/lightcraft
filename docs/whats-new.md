@@ -34,6 +34,12 @@
 - Guided Upright doesn't come across yet (Lightroom's guides aren't read), and the import report says so. The
   report no longer lists Lightroom's Upright analysis fields as adjustments that weren't imported.
 
+### Dark photos keep their own shadows where the camera's curve takes over
+- A camera profile with a pooled tone curve carries a dark photo's curve on past what the camera's JPEG showed. When
+  the JPEG was much darker than that curve where it ended, the join was so steep that evening it out lifted the
+  brightest tones the JPEG did show by up to 34 levels out of 255. Those tones now stay as the JPEG showed them, and
+  pushed-up tones rise onto the camera's curve as steeply as the render allows from there (issue #6262).
+
 ### The import review keeps up with big scans
 - The import review no longer copies its whole list of files on every frame, and its counts and file type buttons
   no longer build a piece of text per file when the file's type is already in upper case (a lower-case extension,
