@@ -132,7 +132,7 @@
 - Unedited Sony α7CR (ILCE-7CR) raws developed with an imported camera profile that has no tone curve of its own, such
   as Adobe Standard, now start as bright as in Lightroom. They started about a third of a stop too dark. Photos you
   already edited with such a profile become brighter by the same amount, except those on a rendering process before 18.
-  A DNG that states its own baseline exposure keeps that alone. See [The default base curve](default-tone.md).
+  See [The default base curve](default-tone.md).
 
 ### Mask section eyes
 - The Light, Color, Effects, Detail and Point Color groups of the selected mask each have an eye on their header, like

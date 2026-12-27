@@ -112,26 +112,6 @@ fn a_profile_without_a_tone_curve_gets_the_default_curve_from_v18() {
     assert!((v17.apply(0.18) - lr.apply(0.18)).abs() > 0.01, "V17 keeps the file's own tone: {}", v17.apply(0.18));
 }
 
-/// The camera's exposure offset is for a file that doesn't carry one: a DNG that states a baseline exposure is developed
-/// at it, not at both. The profile's own baseline exposure offset doesn't count as the file's.
-#[test]
-fn a_dng_that_states_its_baseline_exposure_gets_no_camera_offset() {
-    let (make, model) = ("SONY", "ILCE-7CR");
-    let camera = lightcraft_pipeline::default_tone::camera_ev(make, model);
-    assert_ne!(camera, 0.0);
-    let metadata = lightcraft_meta::Metadata { make: Some(make.into()), model: Some(model.into()), ..Default::default() };
-    let mut raw = lightcraft_raw::decode(&crate::tests_xmp::synthetic_dng_with(None, metadata)).unwrap();
-    let mut profile = swapping_profile("Swap");
-    profile.color.baseline_exposure = -0.2;
-    let mut offset = |baseline: f64| {
-        raw.color.baseline_exposure = baseline;
-        let dng = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
-        crate::files::load_bytes_with(&dng, 64, Some(&profile)).unwrap().1.default_tone
-    };
-    assert_eq!(offset(0.0), Some(camera));
-    assert_eq!(offset(0.35), Some(0.0));
-}
-
 #[test]
 fn import_choose_cache_persist_and_delete() {
     let dir = temp_dir("session");

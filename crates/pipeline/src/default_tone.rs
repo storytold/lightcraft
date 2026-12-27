@@ -15,9 +15,9 @@ use crate::tone::CameraTone;
 use lightcraft_color::spline::MonotoneCurve;
 use lightcraft_develop::{DevelopSettings, Process};
 
-/// Exposure offsets per camera (make, model, stops) for a raw rendered through its Adobe Standard profile: the shift
-/// of the curve that leaves the camera's unedited photos no brighter or darker on average than the reference renders
-/// they were measured against. Each offset's photos, days and before/after error are in `docs/default-tone.md`, "The
+/// Exposure offsets per camera (make, model, stops) for a raw rendered through a profile without a tone curve: the
+/// shift of the curve that leaves the camera's unedited photos no brighter or darker on average than the reference
+/// renders they were measured against, over the tones compared. Each offset's photos, days and before/after error are in `docs/default-tone.md`, "The
 /// exposure offset"; the measurements stay outside the repository and only the fitted offsets are kept, as for the
 /// other V18 stages.
 const CAMERA_EV: [(&str, &str, f32); 5] = [

@@ -202,9 +202,6 @@ fn load_bytes_now(
         // (the white balance stays on the scale the file and its camera give, the one the catalog's
         // `Photo::relative_wb` and the quick previews use: a profile's matrices must not turn a relative white balance
         // into Kelvin, which would read existing edits as absolute temperatures)
-        // A DNG states the camera's exposure offset itself, as its baseline exposure (0: not stated). Read before the
-        // profile adds its own offset to it.
-        let states_exposure = raw.format == lightcraft_raw::RawFormat::Dng && raw.color.baseline_exposure != 0.0;
         let own_scale = dcp.map(|_| WbScaleOf::new(raw.format, &raw.color, raw.wb_multipliers, &raw.metadata));
         if let Some(p) = dcp {
             raw.color = p.applied_to(&raw.color);
@@ -328,11 +325,8 @@ fn load_bytes_now(
             .map(Arc::new);
         let local_tone = local_tone(&raw);
         // From process V18 a curve-less imported profile or an edited DNG that skipped the preview
-        // fit uses the default curve, shifted by the camera's measured exposure offset unless the file states one.
+        // fit uses the default curve, shifted by the camera's measured exposure offset.
         let default_tone = dcp.map_or(edited_dng_preview, |p| p.color.profile.tone_curve.is_none()).then(|| {
-            if states_exposure {
-                return 0.0;
-            }
             let m = &raw.metadata;
             lightcraft_pipeline::default_tone::camera_ev(m.make.as_deref().unwrap_or(""), m.model.as_deref().unwrap_or(""))
         });
