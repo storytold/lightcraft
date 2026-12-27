@@ -897,12 +897,14 @@ fn wide_zoom_keeps_distortion_and_shading_at_both_apertures() {
             assert!((vignette.gain_at_radius_squared(r * r) / expected - 1.0).abs() <= MAX_VIGNETTE_ERROR);
         }
         let warp = lens.warp.expect("wide-end distortion and lateral CA");
+        // the red plane reads a hair past the frame, so every plane is zoomed in by the one the planes need most
+        let z = (0..3).map(|ch| model_fill_zoom(profile, shot.focal, 6000.0, 4000.0, 2000.0, ch)).fold(1.0, f64::max);
         for ch in 0..3 {
             for i in 0..=1024 {
                 let r = f64::from(i) / 1024.0;
-                let rl = r * 3.25_f64.sqrt();
+                let rl = r * 3.25_f64.sqrt() / z;
                 let d = profile.distortion_ratio(shot.focal, rl);
-                let expected = r * d * profile.tca_ratio(shot.focal, ch, rl * d);
+                let expected = r / z * d * profile.tca_ratio(shot.focal, ch, rl * d);
                 let [k0, k1, k2, k3, ..] = warp.planes[ch];
                 let r2 = r * r;
                 let actual = r * (k0 + r2 * (k1 + r2 * (k2 + r2 * k3)));
@@ -928,15 +930,20 @@ fn warp_error_limit_scales_with_the_distortion_removed() {
     .unwrap();
     let strong = db.find_lens(None, "Strong zoom", None).unwrap();
     let warp = strong.correction(&shot(24.0)).and_then(|lens| lens.warp).expect("strong distortion");
+    // the warp is zoomed in to fill the frame: compare it with the model zoomed the same way, and measure the
+    // distortion removed on the profile before the zoom
+    let z = model_fill_zoom(strong, 24.0, 6000.0, 4000.0, 2000.0, 1);
+    assert!(z > 1.0, "the strong profile stretches the corner: zoom {z}");
     let (mut worst, mut removed) = (0.0_f64, 0.0_f64);
     for i in 0..=1024 {
         let r = f64::from(i) / 1024.0;
-        let expected = r * strong.distortion_ratio(24.0, r * 3.25_f64.sqrt());
+        let unzoomed = r * strong.distortion_ratio(24.0, r * 3.25_f64.sqrt());
+        let expected = r / z * strong.distortion_ratio(24.0, r * 3.25_f64.sqrt() / z);
         let [k0, k1, k2, k3, ..] = warp.planes[1];
         let r2 = r * r;
         let actual = r * (k0 + r2 * (k1 + r2 * (k2 + r2 * k3)));
         worst = worst.max((expected - actual).abs());
-        removed = removed.max((expected - r).abs());
+        removed = removed.max((unzoomed - r).abs());
     }
     assert!(worst < removed / 10.0, "error {worst} against {removed} removed");
     let weak = db.find_lens(None, "Weak zoom", None).unwrap();
