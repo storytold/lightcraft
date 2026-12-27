@@ -139,22 +139,49 @@ fn lock_held_by_another_process_is_released_when_it_dies() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Issue #2683: an owner note that names this process's id but that no lock of this process wrote
-/// (here written by hand while a child process holds the lock) names neither this process nor
-/// anyone else: who holds the lock is unknown.
+/// Issue #2683: a note another process wrote names it, also when its process id is this process's (each
+/// instance in its own PID namespace, as Flatpak runs them, has the same small id on one computer), and
+/// so does one of a released version, whose token has no process key or which has no token.
 #[test]
-fn a_note_with_this_process_id_that_it_did_not_write_names_no_one() {
+fn a_note_with_this_process_id_written_elsewhere_names_its_writer() {
     let _serial = serial();
-    let dir = temp_dir("not-mine");
+    let dir = temp_dir("same-pid");
     let mut child = spawn_holder(&dir);
-    let stranger = LockOwner { pid: std::process::id(), ..LockOwner::this_process("LightCraft") };
-    std::fs::write(dir.join(OWNER), serde_json::to_vec(&stranger).unwrap()).unwrap();
-    let e = LibraryLock::acquire(&dir, "LightCraft").unwrap_err();
+    let theirs: LockOwner = serde_json::from_slice(&std::fs::read(dir.join(OWNER)).unwrap()).unwrap();
+    let me = std::process::id();
+    let released = LockOwner { token: "0123456789abcdef".into(), ..theirs.clone() };
+    let tokenless = LockOwner { token: String::new(), ..theirs.clone() };
+    for note in [theirs, released, tokenless] {
+        let same_pid = LockOwner { pid: me, ..note };
+        std::fs::write(dir.join(OWNER), serde_json::to_vec(&same_pid).unwrap()).unwrap();
+        let e = LibraryLock::acquire(&dir, "LightCraft").unwrap_err();
+        assert!(matches!(&e, LockError::InUse(Some(who)) if *who == same_pid), "names its writer: {e:?}");
+        assert!(e.to_string().contains(&format!("process {me}")), "{e}");
+    }
     child.kill().unwrap();
     child.wait().unwrap();
-    assert!(matches!(e, LockError::InUse(None)), "who holds it is unknown: {e:?}");
-    let msg = e.to_string();
-    assert!(!msg.contains(&format!("process {}", std::process::id())) && !msg.contains("LightCraft"), "names no one: {msg}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #2683: a note this process wrote while no lock of it is on the file (one being taken or
+/// released in another thread, or a copy of one of its notes) names no one, whatever process id it
+/// carries: who holds the lock is unknown.
+#[test]
+fn a_note_this_process_wrote_without_its_lock_names_no_one() {
+    let _serial = serial();
+    let dir = temp_dir("mine-unheld");
+    let mut child = spawn_holder(&dir);
+    let child_pid = child.id();
+    for pid in [std::process::id(), child_pid] {
+        let ours = LockOwner { pid, ..LockOwner::this_process("LightCraft") };
+        std::fs::write(dir.join(OWNER), serde_json::to_vec(&ours).unwrap()).unwrap();
+        let e = LibraryLock::acquire(&dir, "LightCraft").unwrap_err();
+        assert!(matches!(e, LockError::InUse(None)), "who holds it is unknown: {e:?}");
+        let msg = e.to_string();
+        assert!(!msg.contains(&format!("process {pid}")) && !msg.contains("LightCraft"), "names no one: {msg}");
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -304,6 +331,15 @@ fn spawn_holder(dir: &std::path::Path) -> std::process::Child {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     child
+}
+
+/// The note a lock of another process with id `pid`, running `program`, writes: its token starts with
+/// another process's key.
+fn written_elsewhere(pid: u32, program: &str) -> LockOwner {
+    let ours = LockOwner::this_process(program);
+    let (key, rest) = ours.token.split_once('-').unwrap();
+    let theirs = !u64::from_str_radix(key, 16).unwrap();
+    LockOwner { pid, token: format!("{theirs:016x}-{rest}"), ..ours }
 }
 
 /// Run by [`spawn_holder`] in a child process: take the lock, say so, and wait to be killed.
@@ -527,13 +563,13 @@ fn a_lock_of_unknown_identity_is_told_by_its_note_s_token() {
         let e = refusal(dir, own, Some(ours.clone()));
         assert!(matches!(&e, LockError::InThisProcess(p) if p == "LightCraft"), "{e:?}");
     }
-    // a note this process didn't write, even with its id, still names no one; another's names it
+    // a note this process wrote names no one when no lock of it matches; another's names it
     let stranger = LockOwner { pid: std::process::id(), ..LockOwner::this_process("LightCraft") };
     assert!(matches!(refusal(dir, own_lock(&held, None), Some(stranger)), LockError::InUse(None)));
-    let other = LockOwner { pid: std::process::id().wrapping_add(1), host: "elsewhere-host".into(), ..LockOwner::this_process("someone") };
+    let other = LockOwner { host: "elsewhere-host".into(), ..written_elsewhere(std::process::id().wrapping_add(1), "someone") };
     assert!(matches!(refusal(dir, own_lock(&held, None), Some(other.clone())), LockError::InUse(Some(o)) if o == other));
     // this process's id on another computer is another process
-    let same_pid_elsewhere = LockOwner { pid: std::process::id(), host: "elsewhere-host".into(), ..LockOwner::this_process("someone") };
+    let same_pid_elsewhere = LockOwner { host: "elsewhere-host".into(), ..written_elsewhere(std::process::id(), "someone") };
     let e = refusal(dir, own_lock(&held, None), Some(same_pid_elsewhere.clone()));
     assert!(matches!(&e, LockError::InUse(Some(o)) if *o == same_pid_elsewhere), "{e:?}");
     assert!(e.to_string().contains("on elsewhere-host"), "{e}");
@@ -552,8 +588,8 @@ fn an_identity_match_decides_only_when_the_note_agrees_or_tells_nothing() {
     let me = std::process::id();
     let ours = LockOwner::this_process("LightCraft");
     let sibling = LockOwner::this_process("LightCraft");
-    let other = LockOwner { pid: me.wrapping_add(1), ..LockOwner::this_process("lightcraft-cli") };
-    let stale = LockOwner { pid: me.wrapping_add(2), ..LockOwner::this_process("LightCraft") };
+    let other = written_elsewhere(me.wrapping_add(1), "lightcraft-cli");
+    let stale = written_elsewhere(me.wrapping_add(2), "LightCraft");
     let tokenless = LockOwner { token: String::new(), ..other.clone() };
     let lock = |file, owner: &LockOwner, beside| Held { file, token: owner.token.clone(), program: "LightCraft".into(), beside };
     // a second lock of this process, elsewhere, whose note may have been copied
@@ -644,7 +680,7 @@ fn a_library_another_process_holds_under_a_shared_identity_is_told_by_its_note()
 fn a_stale_note_beside_a_lock_that_could_not_write_its_own_is_still_this_process_s() {
     let _serial = serial();
     let dir = temp_dir("stale-beside");
-    let crashed = LockOwner { pid: std::process::id().wrapping_add(1), ..LockOwner::this_process("LightCraft") };
+    let crashed = written_elsewhere(std::process::id().wrapping_add(1), "LightCraft");
     std::fs::write(dir.join(OWNER), serde_json::to_vec(&crashed).unwrap()).unwrap();
     crate::lock::NOTE_UNWRITABLE.set(true);
     let first = LibraryLock::acquire(&dir, "LightCraft");
@@ -654,7 +690,7 @@ fn a_stale_note_beside_a_lock_that_could_not_write_its_own_is_still_this_process
     let e = LibraryLock::acquire(&dir, "lightcraft-cli").unwrap_err();
     assert!(matches!(&e, LockError::InThisProcess(p) if p == "LightCraft"), "{e:?}");
     // a note written after the lock was taken is not the stale one: it names its writer
-    let later = LockOwner { pid: std::process::id().wrapping_add(3), ..LockOwner::this_process("lightcraft-cli") };
+    let later = written_elsewhere(std::process::id().wrapping_add(3), "lightcraft-cli");
     std::fs::write(dir.join(OWNER), serde_json::to_vec(&later).unwrap()).unwrap();
     let e = LibraryLock::acquire(&dir, "lightcraft-cli").unwrap_err();
     if crate::lock::file_id(&std::fs::File::open(dir.join(LOCK)).unwrap()).is_some() {

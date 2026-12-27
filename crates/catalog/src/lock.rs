@@ -50,8 +50,10 @@
 //!   can therefore be told that a program that can't be identified has the library (before the lock
 //!   is listed, or where identity is unknown before its note is written or after it is removed),
 //!   where a moment later it would be told it is this process's own or be given the lock.
-//!   Otherwise the note names who has the library open, unless it names this process, which then
-//!   doesn't hold it (or can't tell its file): who does is unknown.
+//!   Otherwise the note names who has the library open, unless this process wrote it, which only its
+//!   token tells ([`written_here`]; a process id can be another process's too, in its own PID namespace
+//!   on this computer): this process then doesn't hold it, or can't tell its file, and who does is
+//!   unknown.
 //! - File systems without lock support (some network shares): the library opens unlocked, with a
 //!   warning — refusing it would lock the user out of their own library. Locks over SMB/NFS are
 //!   advisory and depend on the server; the owner file is then the only hint.
@@ -89,7 +91,9 @@ pub struct LockOwner {
     pub since: u64,
     /// This lock's alone, also among those one process takes in the same second: the note is what
     /// tells the folder that was locked from every other ([`OpenedFolder::vouch`], issue #3240), so
-    /// no two may be the same. A count of locks mixed with a random key. Not a secret.
+    /// no two may be the same. This process's key ([`process_key`]), a dash, then a count of locks
+    /// mixed with a random key; released versions wrote 16 hex digits with no key, or no token at all.
+    /// Not a secret.
     pub token: String,
 }
 
@@ -127,12 +131,27 @@ fn host_name() -> String {
     env.or_else(|| std::fs::read_to_string("/etc/hostname").ok()).map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).unwrap_or_default()
 }
 
+/// A random value of this process's own, the same for its whole life and different in every other
+/// process, also one with the same process id (in another PID namespace, as each Flatpak instance
+/// has) on the same computer: the start of every token it makes, and the one sign that a note was
+/// written by this process ([`written_here`]).
+fn process_key() -> &'static str {
+    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| format!("{:016x}", RandomState::new().build_hasher().finish()))
+}
+
 /// A value no other lock's note has ([`LockOwner::token`]).
 fn lock_token() -> String {
     static LOCKS: AtomicU64 = AtomicU64::new(0);
     let mut h = RandomState::new().build_hasher();
     h.write_u64(LOCKS.fetch_add(1, Ordering::Relaxed));
-    format!("{:016x}", h.finish())
+    format!("{}-{:016x}", process_key(), h.finish())
+}
+
+/// A lock of this process wrote the note with `token` (`false` for notes of other processes, of
+/// released versions and without a token).
+fn written_here(token: &str) -> bool {
+    token.strip_prefix(process_key()).is_some_and(|rest| rest.starts_with('-'))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -325,13 +344,14 @@ pub(crate) fn refusal(dir: &Path, own: Own, note: Option<LockOwner>) -> LockErro
         }
         return LockError::InThisProcess(h.program.clone());
     }
-    // the note names this process only if it names this computer too (a share reaches other computers);
-    // it may be a copy, made with the folder, of a note one of this process's locks wrote elsewhere
-    if !note.as_ref().is_some_and(|n| n.pid == me && (n.host.is_empty() || n.host == host_name())) {
+    // only the token tells that this process wrote the note: a process id doesn't, as one in another PID
+    // namespace on this computer can have the same. A note of ours that no lock here matches is left from
+    // a lock being taken or released, or was copied with the folder from a library this process holds
+    if !token.is_some_and(written_here) {
         return LockError::InUse(note);
     }
     log::warn!(
-        "library {}: {LOCK} is held, so it was not opened. Its owner note names this process id ({me}) but this process doesn't hold the lock; who does is unknown",
+        "library {}: {LOCK} is held, so it was not opened. Its owner note was written by this process ({me}) but no lock of it is on this file; who holds it is unknown",
         dir.display()
     );
     LockError::InUse(None)
