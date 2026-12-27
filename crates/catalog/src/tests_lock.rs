@@ -497,20 +497,20 @@ fn dropping_the_lock_removes_its_own_note_from_its_own_folder() {
 /// Issue #2683: where the system can't tell a file's identity (some Windows volumes, other systems),
 /// this process's lock on it is recognised by the token in the owner note, so a second open in this
 /// process is not blamed on a program that can't be identified. Only the locks of unknown identity
-/// are tried that way, and only when none matches by identity.
+/// are tried that way.
 #[test]
 fn a_lock_of_unknown_identity_is_told_by_its_note_s_token() {
-    use crate::lock::{Held, own_lock, refusal};
+    use crate::lock::{Beside, Held, own_lock, refusal};
     let dir = std::path::Path::new("library");
     let ours = LockOwner::this_process("LightCraft");
     let held = vec![
-        Held { file: None, token: ours.token.clone(), program: "LightCraft".into() },
-        Held { file: Some((1, 2)), token: "elsewhere".into(), program: "lightcraft-cli".into() },
+        Held { file: None, token: ours.token.clone(), program: "LightCraft".into(), beside: Beside::Nothing },
+        Held { file: Some((1, 2)), token: "elsewhere".into(), program: "lightcraft-cli".into(), beside: Beside::Nothing },
     ];
     for id in [None, Some((3, 4))] {
         let own = own_lock(&held, id);
-        assert_eq!(own.program, None, "no identity matches");
-        assert!(own.unknown.iter().all(|(t, _)| *t != "elsewhere"), "a lock of known identity on another file is not a candidate");
+        assert!(own.same.is_empty(), "no identity matches");
+        assert!(own.unknown.iter().all(|h| h.token != "elsewhere"), "a lock of known identity on another file is not a candidate");
         let e = refusal(dir, own, Some(ours.clone()));
         assert!(matches!(&e, LockError::InThisProcess(p) if p == "LightCraft"), "{e:?}");
     }
@@ -519,9 +519,163 @@ fn a_lock_of_unknown_identity_is_told_by_its_note_s_token() {
     assert!(matches!(refusal(dir, own_lock(&held, None), Some(stranger)), LockError::InUse(None)));
     let other = LockOwner { pid: std::process::id().wrapping_add(1), host: "elsewhere-host".into(), ..LockOwner::this_process("someone") };
     assert!(matches!(refusal(dir, own_lock(&held, None), Some(other.clone())), LockError::InUse(Some(o)) if o == other));
+    // this process's id on another computer is another process
+    let same_pid_elsewhere = LockOwner { pid: std::process::id(), host: "elsewhere-host".into(), ..LockOwner::this_process("someone") };
+    let e = refusal(dir, own_lock(&held, None), Some(same_pid_elsewhere.clone()));
+    assert!(matches!(&e, LockError::InUse(Some(o)) if *o == same_pid_elsewhere), "{e:?}");
+    assert!(e.to_string().contains("on elsewhere-host"), "{e}");
     assert!(matches!(refusal(dir, own_lock(&held, None), None), LockError::InUse(None)));
-    // a match by identity wins over the note
-    let own = own_lock(&held, Some((1, 2)));
-    assert_eq!(own.program.as_deref(), Some("lightcraft-cli"));
-    assert!(matches!(refusal(dir, own, Some(ours)), LockError::InThisProcess(p) if p == "lightcraft-cli"));
+}
+
+/// Issue #2683: a match by identity is this process's lock only when the owner note in the refused
+/// folder agrees with it or tells nothing. Some systems give distinct files one identity (empty files
+/// on FAT and exFAT volumes on macOS), so a note written there after this process took its lock names
+/// who has that library open. Every pair of identity (same, other, unknown) and note (this lock's,
+/// another process's, stale, copied from another lock of this process, missing).
+#[test]
+fn an_identity_match_decides_only_when_the_note_agrees_or_tells_nothing() {
+    use crate::lock::{Beside, Held, own_lock, refusal};
+    let dir = std::path::Path::new("library");
+    let me = std::process::id();
+    let ours = LockOwner::this_process("LightCraft");
+    let sibling = LockOwner::this_process("LightCraft");
+    let other = LockOwner { pid: me.wrapping_add(1), ..LockOwner::this_process("lightcraft-cli") };
+    let stale = LockOwner { pid: me.wrapping_add(2), ..LockOwner::this_process("LightCraft") };
+    let tokenless = LockOwner { token: String::new(), ..other.clone() };
+    let lock = |file, owner: &LockOwner, beside| Held { file, token: owner.token.clone(), program: "LightCraft".into(), beside };
+    // a second lock of this process, elsewhere, whose note may have been copied
+    let sibling_held = Held { file: Some((9, 9)), token: sibling.token.clone(), program: "lightcraft-cli".into(), beside: Beside::Nothing };
+    let mine = |e: &LockError| matches!(e, LockError::InThisProcess(p) if p == "LightCraft");
+    let names = |e: &LockError, o: &LockOwner| matches!(e, LockError::InUse(Some(n)) if n == o);
+    let no_one = |e: &LockError| matches!(e, LockError::InUse(None));
+
+    for beside in [Beside::Nothing, Beside::Stale(stale.token.clone()), Beside::Stale(String::new()), Beside::Unknown] {
+        let could_not_read = beside == Beside::Unknown;
+        // the refused file has the identity of this process's lock
+        let held = vec![lock(Some((1, 1)), &ours, beside.clone()), sibling_held.clone()];
+        let same = |note: Option<&LockOwner>| refusal(dir, own_lock(&held, Some((1, 1))), note.cloned());
+        let case = format!("{beside:?}");
+        assert!(mine(&same(Some(&ours))), "same, this lock's note ({case})");
+        assert!(mine(&same(None)), "same, note missing ({case})");
+        assert!(mine(&same(Some(&tokenless))), "same, note without a token ({case})");
+        let e = same(Some(&other));
+        assert!(if could_not_read { mine(&e) } else { names(&e, &other) }, "same, another process's note ({case}): {e:?}");
+        let e = same(Some(&stale));
+        let stale_beside_it = beside == Beside::Stale(stale.token.clone());
+        assert!(if stale_beside_it || could_not_read { mine(&e) } else { names(&e, &stale) }, "same, stale note ({case}): {e:?}");
+        let e = same(Some(&sibling));
+        assert!(if could_not_read { mine(&e) } else { no_one(&e) }, "same, copied note of another of this process's locks ({case}): {e:?}");
+
+        // the refused file has another identity, or none
+        for id in [Some((2, 2)), None] {
+            let other_id = |note: Option<&LockOwner>| refusal(dir, own_lock(&held, id), note.cloned());
+            assert!(no_one(&other_id(Some(&ours))), "{id:?}, a copy of this lock's note ({case})");
+            assert!(no_one(&other_id(None)), "{id:?}, note missing ({case})");
+            assert!(names(&other_id(Some(&other)), &other), "{id:?}, another process's note ({case})");
+            assert!(names(&other_id(Some(&stale)), &stale), "{id:?}, stale note ({case})");
+            assert!(no_one(&other_id(Some(&sibling))), "{id:?}, copied note ({case})");
+        }
+        // this process's lock is of unknown identity: its token tells it, whatever the refused file's
+        let held = vec![lock(None, &ours, beside.clone()), sibling_held.clone()];
+        for id in [Some((2, 2)), None] {
+            let unknown = |note: Option<&LockOwner>| refusal(dir, own_lock(&held, id), note.cloned());
+            assert!(mine(&unknown(Some(&ours))), "unknown, this lock's note ({case})");
+            assert!(no_one(&unknown(None)), "unknown, note missing ({case})");
+            assert!(names(&unknown(Some(&other)), &other), "unknown, another process's note ({case})");
+            assert!(names(&unknown(Some(&stale)), &stale), "unknown, stale note ({case})");
+            assert!(no_one(&unknown(Some(&sibling))), "unknown, copied note ({case})");
+        }
+    }
+
+    // two of this process's locks share the identity: the one the note agrees with is named
+    let held = vec![
+        lock(Some((1, 1)), &ours, Beside::Nothing),
+        Held { file: Some((1, 1)), token: sibling.token.clone(), program: "lightcraft-cli".into(), beside: Beside::Nothing },
+    ];
+    let e = refusal(dir, own_lock(&held, Some((1, 1))), Some(sibling.clone()));
+    assert!(matches!(&e, LockError::InThisProcess(p) if p == "lightcraft-cli"), "{e:?}");
+    assert!(names(&refusal(dir, own_lock(&held, Some((1, 1))), Some(other.clone())), &other));
+}
+
+/// Issue #2683, end to end: on a system that gives distinct lock files one identity, a library that
+/// another process holds is not taken for the one this process holds: the other process's note
+/// names it, as it would without the match.
+#[test]
+fn a_library_another_process_holds_under_a_shared_identity_is_told_by_its_note() {
+    let _serial = serial();
+    let (a, b) = (temp_dir("shared-id-a"), temp_dir("shared-id-b"));
+    crate::lock::SHARED_IDENTITY.set(Some((7, 7)));
+    let first = LibraryLock::acquire(&a, "LightCraft").unwrap();
+    let mut child = spawn_holder(&b);
+    let e = LibraryLock::acquire(&b, "LightCraft").unwrap_err();
+    // and the library this process holds is still its own
+    let again = LibraryLock::acquire(&a, "lightcraft-cli").unwrap_err();
+    // with the child's note gone, the identity is all there is: it decides
+    std::fs::remove_file(b.join(OWNER)).unwrap();
+    let silent = LibraryLock::acquire(&b, "LightCraft").unwrap_err();
+    crate::lock::SHARED_IDENTITY.set(None);
+    let child_pid = child.id();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(matches!(&e, LockError::InUse(Some(o)) if o.pid == child_pid && o.program == "lightcraft-cli"), "{e:?}");
+    assert!(matches!(&again, LockError::InThisProcess(p) if p == "LightCraft"), "{again:?}");
+    assert!(matches!(&silent, LockError::InThisProcess(_)), "{silent:?}");
+    drop(first);
+    let _ = std::fs::remove_dir_all(&a);
+    let _ = std::fs::remove_dir_all(&b);
+}
+
+/// Issue #2683: a lock this process holds whose own note couldn't be written leaves the note that was
+/// already there (left by a program that crashed); a second open is still told it is this process's.
+#[test]
+fn a_stale_note_beside_a_lock_that_could_not_write_its_own_is_still_this_process_s() {
+    let _serial = serial();
+    let dir = temp_dir("stale-beside");
+    let crashed = LockOwner { pid: std::process::id().wrapping_add(1), ..LockOwner::this_process("LightCraft") };
+    std::fs::write(dir.join(OWNER), serde_json::to_vec(&crashed).unwrap()).unwrap();
+    crate::lock::NOTE_UNWRITABLE.set(true);
+    let first = LibraryLock::acquire(&dir, "LightCraft");
+    crate::lock::NOTE_UNWRITABLE.set(false);
+    let first = first.unwrap();
+    assert!(first.held() && first.note().is_none(), "held, with no note written");
+    let e = LibraryLock::acquire(&dir, "lightcraft-cli").unwrap_err();
+    assert!(matches!(&e, LockError::InThisProcess(p) if p == "LightCraft"), "{e:?}");
+    // a note written after the lock was taken is not the stale one: it names its writer
+    let later = LockOwner { pid: std::process::id().wrapping_add(3), ..LockOwner::this_process("lightcraft-cli") };
+    std::fs::write(dir.join(OWNER), serde_json::to_vec(&later).unwrap()).unwrap();
+    let e = LibraryLock::acquire(&dir, "lightcraft-cli").unwrap_err();
+    if crate::lock::file_id(&std::fs::File::open(dir.join(LOCK)).unwrap()).is_some() {
+        assert!(matches!(&e, LockError::InUse(Some(o)) if *o == later), "{e:?}");
+    }
+    drop(first);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #2683: what a lock that couldn't write its owner note records about the note already in
+/// its folder: that note's token, none, or (when it can't be read, or the path now leads to another
+/// folder) that any note there may be its folder's.
+#[test]
+fn a_lock_that_could_not_write_its_note_records_the_note_already_there() {
+    use crate::lock::{Beside, note_left};
+    let dir = temp_dir("left");
+    let folder = crate::opened_folder::OpenedFolder::at(&dir).ok();
+    assert_eq!(note_left(&dir, folder.as_ref()), Beside::Stale(String::new()), "no note");
+    let crashed = LockOwner::this_process("LightCraft");
+    std::fs::write(dir.join(OWNER), serde_json::to_vec(&crashed).unwrap()).unwrap();
+    assert_eq!(note_left(&dir, folder.as_ref()), Beside::Stale(crashed.token.clone()), "a stale note");
+    std::fs::write(dir.join(OWNER), b"not a note").unwrap();
+    assert_eq!(note_left(&dir, folder.as_ref()), Beside::Stale(String::new()), "something that is no note");
+    // unreadable: a folder at the note's name
+    std::fs::remove_file(dir.join(OWNER)).unwrap();
+    std::fs::create_dir_all(dir.join(OWNER)).unwrap();
+    assert_eq!(note_left(&dir, folder.as_ref()), Beside::Unknown, "unreadable");
+    std::fs::remove_dir_all(dir.join(OWNER)).unwrap();
+    // the path leads to another folder now
+    let moved = dir.with_file_name(format!("{}-moved", dir.file_name().unwrap().to_string_lossy()));
+    let _ = std::fs::remove_dir_all(&moved);
+    std::fs::rename(&dir, &moved).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    assert_eq!(note_left(&dir, folder.as_ref()), Beside::Unknown, "another folder at the path");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&moved);
 }

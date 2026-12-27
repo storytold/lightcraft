@@ -28,14 +28,21 @@
 //!   locked file. It's only a hint: it may be missing or left over from a crash. The note holds a
 //!   value no other lock's note has ([`LockOwner::token`]), so no two folders hold the same note.
 //! - A refused open is checked against the locks this process holds ([`HELD`], issue #2683): if one
-//!   of them is on the very file that refused it (same device and inode on Unix, same volume and file
-//!   ID on Windows; a held file keeps its number, so no other file has it meanwhile), the library
-//!   is being opened a second time in this process ([`LockError::InThisProcess`]), never blamed on
-//!   another program. Not the folder and not the note: a copy of the folder holds a copy of the note,
-//!   and the note may be missing (not yet written, already removed, or not writable). Only where the
-//!   system can't tell a file's identity does the note decide: a refusal whose note carries the
-//!   token of one of this process's locks of unknown identity is that lock's (a copy of that note in
-//!   a copied folder could then still be taken for it: on such systems nothing better is known).
+//!   of them is on a file with the same identity as the one that refused it (same device and inode
+//!   on Unix, same volume and file ID on Windows), the library is taken to be open in this process
+//!   already ([`LockError::InThisProcess`]), not blamed on another program. Not the folder: a copy of
+//!   the folder holds a copy of the note. The identity is usually that file's alone, but not always:
+//!   some systems give distinct files one number (empty files, as `catalog.lock` is, on FAT and
+//!   exFAT volumes on macOS), and two volumes can carry the same numbers (a sector-by-sector copy of
+//!   a drive). So a match decides only when the note in the refused folder agrees with that lock or
+//!   tells nothing: it is missing, unreadable or has no token, it is the note that lock wrote, or that
+//!   lock couldn't write its own and the note is the one that was already there (a stale note) or
+//!   what was there couldn't be read then. Any other note was written there after this process took
+//!   that lock, which no holder of that same file could do, so it names who has the library open, as
+//!   it would without a match. Only where the system can't tell a file's identity does the note's
+//!   token alone decide: a refusal whose note carries the token of one of this process's locks of
+//!   unknown identity is that lock's (a copy of that note in a copied folder could then still be
+//!   taken for it: on such systems nothing better is known).
 //!   Taking a lock and writing its note, removing the note and releasing the lock, and a refusal's
 //!   check and its reading of the note are each done under [`HELD`]'s mutex, so a refusal never sees
 //!   a lock half taken or half released, nor one of this process's held locks without the note it
@@ -129,9 +136,9 @@ pub enum LockError {
     /// Another program, or one that can't be identified, has the library open.
     #[error("{}", in_use_message(.0.as_ref()))]
     InUse(Option<LockOwner>),
-    /// This process already holds the library's lock, taken for the program named, and something
-    /// in it opened the library a second time (issue #2683). Nothing else has it open.
-    #[error("This library is already open in this {0}, which tried to open it a second time.")]
+    /// This process already holds the library's lock, taken for the program named (issue #2683):
+    /// the library is open in it, or was and a task on it hasn't finished. Nothing else has it open.
+    #[error("This library is already open in this {0} (or was, and a task on it hasn't finished), so it can't be opened a second time.")]
     InThisProcess(String),
 }
 
@@ -145,11 +152,38 @@ fn in_use_message(owner: Option<&LockOwner>) -> String {
 }
 
 /// A lock this process holds: the locked file's identity ([`file_id`], `None`: unknown), its note's
-/// [`LockOwner::token`] and the program it was taken for.
+/// [`LockOwner::token`], the program it was taken for and which owner note its folder may hold.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Held {
     pub(crate) file: Option<FileId>,
     pub(crate) token: String,
     pub(crate) program: String,
+    pub(crate) beside: Beside,
+}
+
+/// Which owner note the folder of a lock this process holds may hold, besides one with the lock's own
+/// token: nothing else can write one there while the lock is held.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Beside {
+    /// The lock wrote its own note: no other.
+    Nothing,
+    /// The lock couldn't write its own; the note already there then has this token (empty: there was
+    /// none, or one without a token).
+    Stale(String),
+    /// The lock couldn't write its own, nor read what was there: any note may be its folder's.
+    Unknown,
+}
+
+impl Held {
+    /// A note with `token` (not empty) can be in this lock's folder.
+    fn may_have(&self, token: &str) -> bool {
+        token == self.token
+            || match &self.beside {
+                Beside::Nothing => false,
+                Beside::Stale(stale) => stale == token,
+                Beside::Unknown => true,
+            }
+    }
 }
 
 /// Every lock this process holds now. Its mutex is held while a lock is taken and its owner note
@@ -173,6 +207,10 @@ pub(crate) fn file_id(file: &File) -> Option<FileId> {
     if UNKNOWN_IDENTITY.with(std::cell::Cell::get) {
         return None;
     }
+    #[cfg(test)]
+    if let Some(id) = SHARED_IDENTITY.with(std::cell::Cell::get) {
+        return Some(id);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -193,44 +231,49 @@ pub(crate) fn file_id(file: &File) -> Option<FileId> {
 thread_local! {
     /// Tests only: locks this thread takes act as on a system that can't tell a file's identity.
     pub(crate) static UNKNOWN_IDENTITY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests only: every lock file this thread opens has this identity, as on a system that gives
+    /// distinct files one number.
+    pub(crate) static SHARED_IDENTITY: std::cell::Cell<Option<FileId>> = const { std::cell::Cell::new(None) };
+    /// Tests only: locks this thread takes can't write their owner note.
+    pub(crate) static NOTE_UNWRITABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// What this process's locks say about a refused open of the file `id`.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Own {
-    /// The program of this process's lock on that very file (`None`: none matches its identity).
-    pub(crate) program: Option<String>,
-    /// The token and program of each of this process's locks whose file's identity is unknown: any
-    /// of them may be on this file, which only the owner note can then tell.
-    pub(crate) unknown: Vec<(String, String)>,
+    /// This process's locks on a file with that identity: it may be theirs (see [`refusal`]).
+    pub(crate) same: Vec<Held>,
+    /// This process's locks whose file's identity is unknown: any of them may be on this file, which
+    /// only the owner note's token can then tell.
+    pub(crate) unknown: Vec<Held>,
 }
 
-/// Look `id` up in `held` (see [`Own`]); the locks of unknown identity are only looked at when none
-/// matches.
+/// Look `id` up in `held` (see [`Own`]).
 pub(crate) fn own_lock(held: &[Held], id: Option<FileId>) -> Own {
-    if let Some(h) = id.and_then(|id| held.iter().find(|h| h.file == Some(id))) {
-        return Own { program: Some(h.program.clone()), unknown: Vec::new() };
+    Own {
+        same: held.iter().filter(|h| id.is_some() && h.file == id).cloned().collect(),
+        unknown: held.iter().filter(|h| h.file.is_none()).cloned().collect(),
     }
-    Own { program: None, unknown: held.iter().filter(|h| h.file.is_none()).map(|h| (h.token.clone(), h.program.clone())).collect() }
 }
 
 /// The refusal for a lock held when `dir` was opened, `own` being what this process's locks say
 /// about that file and `note` the owner note there (`None`: missing or unreadable).
 pub(crate) fn refusal(dir: &Path, own: Own, note: Option<LockOwner>) -> LockError {
     let me = std::process::id();
-    // where identities are unknown the note's token is the one sign that the lock is one of ours
-    let by_note = || {
-        let note = note.as_ref().filter(|n| !n.token.is_empty())?;
-        own.unknown.iter().find(|(token, _)| *token == note.token).map(|(_, program)| program.clone())
-    };
-    if let Some(program) = own.program.clone().or_else(by_note) {
-        // taken here only, never per lock: resolving it can take a while
-        let at = std::backtrace::Backtrace::force_capture();
-        log::error!(
-            "library {}: opened a second time by this process ({me}), which holds its lock for {program}. Second open at:\n{at}",
-            dir.display()
-        );
-        return LockError::InThisProcess(program);
+    let token = note.as_ref().map(|n| n.token.as_str()).filter(|t| !t.is_empty());
+    // a lock on a file of the same identity is this one, unless the note there was written after that
+    // lock was taken (the identity is then another file's too); where identities are unknown the
+    // note's token is the one sign that the lock is one of ours
+    let by_id = own.same.iter().find(|h| token.is_none_or(|t| h.may_have(t)));
+    let by_note = || own.unknown.iter().find(|h| token.is_some_and(|t| t == h.token));
+    if let Some(h) = by_id.or_else(by_note) {
+        // by design too: a library closed or switched away from keeps its lock until a task on it ends
+        log::warn!("library {}: not opened, because this process ({me}) still holds its lock, taken for {}", dir.display(), h.program);
+        if log::log_enabled!(log::Level::Debug) {
+            // only then: resolving a backtrace can take a while
+            log::debug!("library {}: refused open at:\n{}", dir.display(), std::backtrace::Backtrace::force_capture());
+        }
+        return LockError::InThisProcess(h.program.clone());
     }
     // the note names this process only if it names this computer too (a share reaches other computers);
     // it may be a copy, made with the folder, of a note one of this process's locks wrote elsewhere
@@ -287,7 +330,6 @@ impl LibraryLock {
             let mut held = held_locks();
             match file.try_lock() {
                 Ok(()) => {
-                    held.push(Held { file: id, token: owner.token.clone(), program: program.to_string() });
                     let note = serde_json::to_vec_pretty(&owner).ok().and_then(|json| match write_note(dir, folder.as_ref(), &json) {
                         Ok(()) => Some(json),
                         Err(e) => {
@@ -295,12 +337,13 @@ impl LibraryLock {
                             None
                         }
                     });
+                    let beside = if note.is_some() { Beside::Nothing } else { note_left(dir, folder.as_ref()) };
+                    held.push(Held { file: id, token: owner.token.clone(), program: program.to_string(), beside });
                     Ok(note)
                 }
                 // this process's lock on this very file, if it holds one, and the note there
                 Err(TryLockError::WouldBlock) => {
-                    let note =
-                        crate::safe_file::read_regular(dir.join(OWNER), 64 << 10).ok().and_then(|b| serde_json::from_slice::<LockOwner>(&b).ok());
+                    let note = read_note(dir).ok().flatten();
                     Err((own_lock(&held, id), note))
                 }
                 Err(TryLockError::Error(e)) => {
@@ -367,10 +410,35 @@ impl LibraryLock {
     }
 }
 
+/// The owner note in `dir` (`None`: there is none, or it isn't one).
+fn read_note(dir: &Path) -> io::Result<Option<LockOwner>> {
+    match crate::safe_file::read_regular(dir.join(OWNER), 64 << 10) {
+        Ok(b) => Ok(serde_json::from_slice::<LockOwner>(&b).ok()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// What a lock just taken in `dir` (opened as `folder`) that couldn't write its owner note leaves there.
+pub(crate) fn note_left(dir: &Path, folder: Option<&OpenedFolder>) -> Beside {
+    // a path that leads elsewhere now shows another folder's note
+    if folder.is_some_and(|f| f.check().is_err()) {
+        return Beside::Unknown;
+    }
+    match read_note(dir) {
+        Ok(note) => Beside::Stale(note.map(|n| n.token).unwrap_or_default()),
+        Err(_) => Beside::Unknown,
+    }
+}
+
 /// Write the owner note into `dir`: a new file in place of whatever is at the name (a link planted
 /// there in a library folder someone else prepared is removed, never written through, as for the
 /// staging files, #1502), and only while `dir` still leads to the folder the lock file was opened in.
 fn write_note(dir: &Path, folder: Option<&OpenedFolder>, json: &[u8]) -> io::Result<()> {
+    #[cfg(test)]
+    if NOTE_UNWRITABLE.with(std::cell::Cell::get) {
+        return Err(io::Error::other("note unwritable (test)"));
+    }
     if let Some(folder) = folder {
         folder.check()?;
     }
