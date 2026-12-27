@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### The import review keeps up with big scans
+- The import review no longer copies its whole list of files on every frame, and its counts and file type buttons
+  no longer build a piece of text per file when the file's type is already in upper case (a lower-case extension,
+  as on a file that could not be read, still builds one). On a test list of 20,000 files a frame took about a
+  third of the time it did before (#5354); other lists will differ.
+
 ### Point Color has a field you can drag
 - Under the sample swatches, a small field now sets a Point Color sample's Hue and Saturation together: drag right
   or left for hue, up or down for saturation. The cross in the middle is the sampled colour and the ring is the
@@ -219,6 +225,13 @@
   strong and turned the corners white. It is now applied for the smaller frame. For photos already in the library,
   select them and choose **Reload from Disk**. That keeps a profile you chose yourself under Optics: there, pick
   another profile and then yours again (issue #7048).
+
+### Catalog format 35 saves the Lens Blur bokeh shape
+- Lens Blur's out-of-focus highlights can take the shape Circle (as before), Bubble, 5-Blade, Ring or Cat Eye. The
+  shape is saved with the photo's settings, its history and its versions. Agents set it with `lensBlur.bokeh`.
+- **Older versions cannot open a library upgraded to format 35**, so they cannot drop a saved shape by saving the
+  library again. On desktop, LightCraft backs up the old catalog files in the library folder before upgrading.
+  See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
 
 ### An import the library refuses says why
 - When the library could not take the photos of an import (for example an older library in a folder that can't be written
