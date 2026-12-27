@@ -8,6 +8,15 @@
   a curved empty border along the edges (issue #3547). Barrel corrections are unchanged. A photo whose profile was
   looked up earlier gets the new correction after Photo ▸ Reload from Disk.
 
+### Fujifilm X-T5 film simulation looks
+- Open the profile browser on an X-T5 raw and choose from eleven colour film simulations under **X-T5 looks, fitted**,
+  including REALA ACE and Nostalgic Neg. On 18 photos held out of the fit, the median difference from the camera's
+  conversion was 0.9 to 1.3 ΔE2000 depending on the simulation. The looks account for the camera's one-stop
+  exposure difference at ISO 125 and 200. LightCraft fitted the looks independently from the camera's own conversions.
+- Smart Previews of X-T5 raws made before this update can't show these looks while the original is offline. They are
+  rebuilt when the library is opened with the originals online; for one that was offline then, run Build Smart Previews
+  once it is back. X-T4 Smart Previews made before this update are rebuilt the same way.
+
 ### Folders of albums show their photos
 - Clicking a folder in the sidebar's Albums section shows the photos of every album and smart album inside it,
   folders inside it included, each photo once. The grid is titled with the folder's name and follows the sort and
@@ -49,6 +58,16 @@
   Vertical and Full.
 - Guided Upright doesn't come across yet (Lightroom's guides aren't read), and the import report says so. The
   report no longer lists Lightroom's Upright analysis fields as adjustments that weren't imported.
+
+### Export with Previous tells automation how it went
+- In the desktop app, a control or MCP client that runs Export with Previous to a saved folder now gets its answer
+  once the folder has been checked: what the export gave, the Export dialog that opened to choose another folder, or
+  the error, instead of an early "running in the background" answer. When the previous settings came from the Export
+  dialog (they ask for a background export), what the export gives is only that it was accepted,
+  `{background: true, total}`, with `queued` when another export is running or waiting; the answer does not wait
+  for the files. Follow it in `ui.inspect` → `export`; `export.last` is the most recent export to finish (or a
+  waiting export that could not start), which may be another one when exports overlap. The window shows the same
+  messages as before.
 
 ### The import review keeps up with big scans
 - The import review no longer copies its whole list of files on every frame, and its counts and file type buttons
@@ -146,6 +165,20 @@
   CC0, so only send your own test shots you don't mind sharing. A file that is most likely damaged or over a size
   limit, one whose original hasn't been found on its drive (yet), or a codec LightCraft has no licence for gets
   no such link (issue #650).
+
+### Choosing the Smart Previews folder again by another name keeps its previews
+- Settings → Performance → Smart previews: choosing the folder already in use by another name (a link to it or to
+  the library, a `..` spelling, another letter case, a network share reached under another server name or a second
+  mount) no longer deletes its smart previews with **Move them** or **Delete them**. A smart preview is never
+  removed from the old folder while the new folder shows it under another name; when LightCraft can't
+  check the new folder, the preview is kept and the error reported (#6896).
+- Moving or deleting smart previews, and putting back one a crash left aside, never moves, replaces or deletes a
+  file in either folder that is not a smart preview of LightCraft (another name or other contents, a link, a
+  folder). It stays where it is, and the change of folder lists it as not handled. A smart preview that an earlier
+  version left cut short by a full drive or a crash, even an empty one, is still moved or deleted with the others.
+- A smart preview that a crash left set aside while previews were moved or deleted is counted with the folder's
+  previews, so the change of folder asks what to do with it. Move and Delete take it with the others even when its
+  name is taken; with Leave it goes back under its name when it can, or stays in the old folder.
 
 ### Imported virtual copies keep their own keywords and caption
 - File ▸ Import Lightroom Catalog… no longer gives a virtual copy its original's keywords or caption when the copy

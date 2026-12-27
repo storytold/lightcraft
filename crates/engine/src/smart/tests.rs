@@ -1,10 +1,37 @@
 use super::*;
 
+/// A smart preview of ours that is not complete: [`MAGIC`] then `rest`.
+fn ours(rest: &[u8]) -> Vec<u8> {
+    [MAGIC, rest].concat()
+}
+
+/// The file name of a flat smart preview: 32 times the hex digit `d`, then `.lcsp`.
+fn flat(d: char) -> String {
+    format!("{}.lcsp", d.to_string().repeat(32))
+}
+
 fn temp(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("lc-smart-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
+}
+
+/// A Unix socket at `at`. It is bound in a short folder and renamed into place (a rename keeps it a
+/// socket), as a bound path is limited to about 100 bytes (104 on macOS), which the test folders under
+/// a per-user temp folder exceed. A rename can't leave its file system: when `at` is on another one
+/// than `/tmp` (or `/tmp` can't be used), the socket is bound at `at` itself, as it was before.
+#[cfg(unix)]
+fn bind_socket(at: &Path) -> std::os::unix::net::UnixListener {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let short = Path::new("/tmp").join(format!("lc-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let bound = short.join("s");
+    let placed = std::fs::create_dir_all(&short)
+        .and_then(|()| std::os::unix::net::UnixListener::bind(&bound))
+        .and_then(|listener| std::fs::rename(&bound, at).map(|()| listener));
+    let _ = std::fs::remove_file(&bound);
+    let _ = std::fs::remove_dir(&short);
+    placed.unwrap_or_else(|_| std::os::unix::net::UnixListener::bind(at).unwrap())
 }
 
 #[test]
@@ -29,7 +56,21 @@ fn writable_probe_never_writes_through_a_planted_link() {
     std::os::unix::fs::symlink(&victim, &probe).unwrap();
     assert!(check_writable(&base).is_ok());
     assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
-    assert!(!probe.exists());
+    assert!(std::fs::symlink_metadata(&probe).unwrap().file_type().is_symlink(), "the link is not ours: it stays");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A file under the first probe name (someone's, or a probe a crash left) is never written or
+/// removed: the next name is probed, and only that probe goes.
+#[test]
+fn writable_probe_never_removes_a_file_it_did_not_create() {
+    let base = temp("probe-taken");
+    let taken = base.join(format!(".lightcraft-write-test-{}", std::process::id()));
+    std::fs::write(&taken, b"theirs").unwrap();
+    assert!(check_writable(&base).is_ok());
+    assert_eq!(std::fs::read(&taken).unwrap(), b"theirs");
+    let left: Vec<_> = std::fs::read_dir(&base).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(left, vec![taken], "only the probe created by the check is removed");
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -39,9 +80,9 @@ fn migrate_moves_leaves_or_discards() {
     let (a, b) = (base.join("a"), base.join("b"));
     std::fs::create_dir_all(&a).unwrap();
     std::fs::create_dir_all(&b).unwrap();
-    std::fs::write(a.join("1.lcsp"), b"one").unwrap();
+    std::fs::write(a.join(flat('1')), ours(b"one")).unwrap();
     std::fs::write(a.join("note.txt"), b"keep").unwrap();
-    assert_eq!(stats(&a), (1, 3));
+    assert_eq!(stats(&a), (1, 9));
     assert_eq!(migrate(&a, &b, Existing::Leave).0, 0);
     assert_eq!(stats(&a).0, 1);
     assert_eq!(migrate(&a, &b, Existing::Move).0, 1);
@@ -61,18 +102,193 @@ fn sharded_and_legacy_proxies_are_counted_and_moved() {
     std::fs::create_dir(&to).unwrap();
     let old = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2.lcsp";
     let new = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp";
-    std::fs::write(from.join(old), b"legacy").unwrap();
-    std::fs::write(from.join("a1").join(new), b"sharded").unwrap();
+    std::fs::write(from.join(old), ours(b"legacy")).unwrap();
+    std::fs::write(from.join("a1").join(new), ours(b"sharded")).unwrap();
     std::fs::write(from.join("a1").join("notes.txt"), b"user file").unwrap();
     std::fs::write(from.join("notes.lcsp.txt"), b"keep").unwrap();
-    assert_eq!(stats(&from), (2, 13));
+    // not the name of a preview: not counted, never moved
+    std::fs::write(from.join("notes.lcsp"), ours(b"keep")).unwrap();
+    assert_eq!(stats(&from), (2, 25));
     let (moved, failed) = migrate(&from, &to, Existing::Move);
     assert_eq!((moved, failed), (2, Vec::<String>::new()));
     assert_eq!(stats(&from), (0, 0));
-    assert_eq!(stats(&to), (2, 13));
-    assert_eq!(std::fs::read(to.join("b2").join(old)).unwrap(), b"legacy");
-    assert_eq!(std::fs::read(to.join("a1").join(new)).unwrap(), b"sharded");
+    assert_eq!(stats(&to), (2, 25));
+    assert_eq!(std::fs::read(to.join("b2").join(old)).unwrap(), ours(b"legacy"));
+    assert_eq!(std::fs::read(to.join("a1").join(new)).unwrap(), ours(b"sharded"));
     assert!(from.join("a1").join("notes.txt").exists());
+    assert_eq!(std::fs::read(from.join("notes.lcsp")).unwrap(), ours(b"keep"));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The new folder is the old one under a name no identity test is asked about (here `sub/..`; a share
+/// under another host name or a second mount in practice): Move and Delete keep every preview, in
+/// both layouts, valid or not, and leave nothing renamed aside (issue #6896).
+#[test]
+fn migrate_to_the_same_folder_by_another_name_keeps_every_preview() {
+    let base = temp("alias");
+    let from = base.join("from");
+    std::fs::create_dir_all(from.join("sub")).unwrap();
+    let alias = from.join("sub").join("..");
+    let img = lightcraft_scenes::demo_library()[0].render(64, 40);
+    let good = encode(&img, None).unwrap();
+    let files = [
+        (from.join("a1").join("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp"), good.clone()),
+        (from.join("c3").join("c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3.lcsp"), ours(b"cut short")),
+        (from.join("b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2.lcsp"), good.clone()),
+    ];
+    for what in [Existing::Discard, Existing::Move] {
+        for (path, bytes) in &files {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        let before = stats(&from);
+        let (done, failed) = migrate(&from, &alias, what);
+        assert!(failed.is_empty(), "{what:?}: {failed:?}");
+        // only a legacy preview filed into its shard has left its place, and only that is counted
+        let left = files.iter().filter(|(path, _)| !path.exists()).count();
+        assert_eq!(done, left, "{what:?}: a preview still in place is not counted as moved or deleted");
+        assert_eq!(stats(&from), before, "{what:?}: every preview is still in the folder");
+        let (_, aside) = scan(&from);
+        assert!(aside.is_empty(), "{what:?}: nothing left aside: {aside:?}");
+        // sharded previews stay where they are, byte for byte
+        for (path, bytes) in &files[..2] {
+            assert_eq!(&std::fs::read(path).unwrap(), bytes, "{what:?}: {}", path.display());
+        }
+        for (path, _) in &files {
+            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_file(from.join("b2").join(path.file_name().unwrap()));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A preview a crash left renamed aside is counted, and the next change of folder puts it back
+/// under its own name; a real second copy is still removed from the old folder.
+#[test]
+fn a_preview_left_aside_is_recovered_and_second_copies_still_go() {
+    let base = temp("aside");
+    let (a, b) = (base.join("a"), base.join("b"));
+    std::fs::create_dir_all(a.join("a1")).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let name = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp";
+    std::fs::write(a.join("a1").join(format!("{name}{ASIDE}")), [MAGIC, b"kept"].concat()).unwrap();
+    assert_eq!(stats(&a), (1, 10), "a preview set aside is counted");
+    assert_eq!(migrate(&a, &b, Existing::Leave).0, 0);
+    assert_eq!(std::fs::read(a.join("a1").join(name)).unwrap(), [MAGIC, b"kept"].concat(), "renamed back");
+    assert_eq!(stats(&a).0, 1);
+    // a complete copy at the destination that is a different file: the old one goes
+    let img = lightcraft_scenes::demo_library()[0].render(64, 40);
+    let good = encode(&img, None).unwrap();
+    std::fs::write(a.join("a1").join(name), &good).unwrap();
+    std::fs::create_dir_all(b.join("a1")).unwrap();
+    std::fs::write(b.join("a1").join(name), &good).unwrap();
+    assert_eq!(migrate(&a, &b, Existing::Move), (1, Vec::new()));
+    assert_eq!((stats(&a).0, stats(&b).0), (0, 1));
+    assert!(scan(&a).1.is_empty());
+    assert_eq!(migrate(&b, &a, Existing::Discard), (1, Vec::new()), "no file at the destination: a plain delete");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Delete them into a separate folder whose same-named file can't be read: that is no proof of the
+/// same file, so the preview is kept and the failure reported (not silently skipped).
+#[cfg(unix)]
+#[test]
+fn an_unreadable_destination_is_reported_not_taken_for_the_same_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = temp("unreadable");
+    let (a, b) = (base.join("a"), base.join("b"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let locked = b.join(flat('1'));
+    std::fs::write(&locked, b"other account").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // a socket can't be opened even by a privileged user, who reads the locked file anyway
+    let socket = b.join(flat('2'));
+    let _listener = bind_socket(&socket);
+    // a link that loops can't even be checked: no proof that nothing is there
+    std::os::unix::fs::symlink(flat('3'), b.join(flat('3'))).unwrap();
+    let mut names = vec![flat('2'), flat('3')];
+    // a FIFO without a writer, which a plain open waits on for ever
+    if std::process::Command::new("mkfifo").arg(b.join(flat('4'))).status().is_ok_and(|s| s.success()) {
+        names.push(flat('4'));
+    }
+    if std::fs::File::open(&locked).is_err() {
+        names.push(flat('1'));
+    }
+    for name in &names {
+        std::fs::write(a.join(name), ours(b"preview")).unwrap();
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let from = a.clone();
+    std::thread::spawn(move || tx.send(migrate(&from, &b, Existing::Discard)));
+    let (done, failed) = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("migrate never waits on a FIFO");
+    assert_eq!((done, failed.len()), (0, names.len()), "{failed:?}");
+    for name in &names {
+        assert_eq!(std::fs::read(a.join(name)).unwrap(), ours(b"preview"), "{name} kept under its name");
+    }
+    assert!(scan(&a).1.is_empty(), "nothing left aside");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Only a file named like a preview of its shard, plus the aside suffix, is taken for a preview set
+/// aside. One whose name was taken again by a damaged preview stays aside with Leave and is never
+/// overwritten by it; Move and Delete take it with the folder's other previews.
+#[test]
+fn only_our_set_aside_previews_are_recovered_and_none_is_overwritten() {
+    let name = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp";
+    for existing in [Existing::Leave, Existing::Move, Existing::Discard] {
+        let base = temp(&format!("aside-names-{existing:?}"));
+        let (a, b) = (base.join("a"), base.join("b"));
+        std::fs::create_dir_all(a.join("a1")).unwrap();
+        std::fs::create_dir_all(a.join("b2")).unwrap();
+        std::fs::create_dir_all(b.join("a1")).unwrap();
+        let strangers = [a.join("a1").join("notes.lcsp.aside"), a.join("b2").join("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp.aside")];
+        for path in &strangers {
+            std::fs::write(path, b"not ours").unwrap();
+        }
+        let earlier = a.join("a1").join(format!("{name}{ASIDE}"));
+        std::fs::write(&earlier, ours(b"earlier")).unwrap();
+        std::fs::write(a.join("a1").join(name), ours(b"later")).unwrap();
+        std::fs::write(b.join("a1").join(name), ours(b"separate copy")).unwrap();
+        let (done, failed) = migrate(&a, &b, existing);
+        if existing == Existing::Leave {
+            // both damaged: neither replaces the other, and the collision is reported
+            assert_eq!((done, failed.len()), (0, 1), "{failed:?}");
+            assert_eq!(std::fs::read(&earlier).unwrap(), ours(b"earlier"), "the earlier preview set aside is not overwritten");
+            assert_eq!(std::fs::read(a.join("a1").join(name)).unwrap(), ours(b"later"));
+            assert_eq!(scan(&a).1, vec![earlier]);
+        } else {
+            // the one set aside goes first, so it is not in the way of the other's proof
+            assert_eq!((done, failed.len()), (2, 0), "{existing:?}: {failed:?}");
+            assert_eq!(scan(&a), (Vec::new(), Vec::new()), "{existing:?}: nothing of ours is left in the old folder");
+        }
+        for path in &strangers {
+            assert_eq!(std::fs::read(path).unwrap(), b"not ours", "{existing:?}: {} left alone", path.display());
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+/// A preview set aside that can't be put back under its name is reported, not dropped in silence.
+#[cfg(unix)]
+#[test]
+fn a_failed_recovery_is_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = temp("aside-locked");
+    let (a, b) = (base.join("a"), base.join("b"));
+    let shard = a.join("a1");
+    std::fs::create_dir_all(&shard).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let aside = shard.join(format!("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp{ASIDE}"));
+    std::fs::write(&aside, [MAGIC, b"kept"].concat()).unwrap();
+    std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // a privileged user renames inside a read-only folder anyway: nothing to check then
+    if std::fs::write(shard.join("probe"), b"").is_err() {
+        let (done, failed) = migrate(&a, &b, Existing::Leave);
+        assert_eq!((done, failed.len()), (0, 1), "{failed:?}");
+        assert_eq!(std::fs::read(&aside).unwrap(), [MAGIC, b"kept"].concat());
+    }
+    std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o755)).unwrap();
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -84,16 +300,20 @@ fn damaged_proxies_are_invalid_and_never_kept_over_good_ones() {
     std::fs::create_dir_all(&b).unwrap();
     let img = lightcraft_scenes::demo_library()[0].render(64, 40);
     let good = encode(&img, None).unwrap();
-    std::fs::write(a.join("1.lcsp"), &good).unwrap();
-    assert!(is_valid(&a.join("1.lcsp")));
+    let name = flat('1');
+    let (src, dst) = (a.join(&name), b.join("11").join(&name));
+    std::fs::write(&src, &good).unwrap();
+    assert!(is_valid(&src));
+    std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
     for cut in [good.len() - 1, good.len() / 2, 10, 0] {
-        std::fs::write(b.join("1.lcsp"), &good[..cut]).unwrap();
-        assert!(!is_valid(&b.join("1.lcsp")), "cut at {cut}");
+        std::fs::write(&dst, &good[..cut]).unwrap();
+        assert!(!is_valid(&dst), "cut at {cut}");
     }
     assert!(!is_valid(&b.join("missing.lcsp")));
-    // moving onto a damaged copy replaces it instead of deleting the good one
-    assert_eq!(migrate(&a, &b, Existing::Move).0, 1);
-    assert_eq!(std::fs::read(b.join("1.lcsp")).unwrap(), good);
+    // moving onto a damaged copy of ours replaces it instead of deleting the good one
+    std::fs::write(&dst, &good[..good.len() / 2]).unwrap();
+    assert_eq!(migrate(&a, &b, Existing::Move), (1, Vec::new()));
+    assert_eq!(std::fs::read(&dst).unwrap(), good);
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -515,8 +735,8 @@ fn proraw_tone_travels_with_the_proxy() {
     assert_eq!(back.camera_tone, Some(camera_tone));
 }
 
-/// Version 5 only adds the colour facts of a camera with measured looks, so a version 4 proxy of any other photo is
-/// still current, and an older one is stale for every photo.
+/// Versions 5 and 6 only add the colour facts of a camera with measured looks, so a version 4 proxy of any other photo
+/// is still current, and an older one is stale for every photo.
 #[test]
 fn the_latest_encode_bump_only_stales_photos_of_cameras_with_measured_looks() {
     let fit = u64::from(crate::camera_preview::LOOK_VERSION);
@@ -524,7 +744,7 @@ fn the_latest_encode_bump_only_stales_photos_of_cameras_with_measured_looks() {
     for look in [true, false] {
         assert!(!header_is_stale(&head(ENCODE_VERSION_MEASURED), look, true, 123), "a current proxy");
         assert!(!header_is_stale(&head(ENCODE_VERSION_MEASURED), look, false, 123), "a current proxy");
-        assert!(header_is_stale(&head(ENCODE_VERSION_MEASURED - 1), look, true, 123), "a camera with measured looks needs version 5");
+        assert!(header_is_stale(&head(ENCODE_VERSION_MEASURED - 1), look, true, 123), "a camera with measured looks needs version 6");
         assert!(!header_is_stale(&head(ENCODE_VERSION_PLAIN), look, false, 123), "another camera keeps its version 4 proxy");
         assert!(header_is_stale(&head(ENCODE_VERSION_PLAIN - 1), look, false, 123), "an older encoding is stale for every photo");
     }
@@ -899,4 +1119,524 @@ fn reconnected_dng_proxy(compatible: bool) {
     assert!(source.info.unwrap().raw);
     assert_eq!(std::fs::read(&legacy).unwrap(), bytes, "routing does not discard retained data");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+thread_local! {
+    /// Runs in [`restore`] just before a preview set aside is put back under `name` (a test hook).
+    pub(super) static BEFORE_RESTORE: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+    /// Runs in [`recover`] after the preview set aside is checked, before the name is (a test hook).
+    pub(super) static BEFORE_NAME_CHECK: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+    /// Runs when a preview's header is read through a file already opened; its error is the read's (a test hook).
+    pub(super) static READ_FAULT: std::cell::Cell<Option<fn(&Path) -> std::io::Result<()>>> = const { std::cell::Cell::new(None) };
+}
+
+/// Move into a folder whose same-named preview opens but then can't be read (a failing drive or
+/// share): it may be complete, so neither file is replaced and the failure is reported; once it reads
+/// as damaged, it is replaced (review of #6896).
+#[test]
+fn move_never_replaces_a_destination_that_fails_while_read() {
+    let base = temp("move-read-fault");
+    let (a, b) = (base.join("a"), base.join("b"));
+    let name = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp";
+    std::fs::create_dir_all(a.join("a1")).unwrap();
+    std::fs::create_dir_all(b.join("a1")).unwrap();
+    let (src, dst) = (a.join("a1").join(name), b.join("a1").join(name));
+    let ours = [MAGIC, b"old"].concat();
+    let there = [MAGIC, b"damaged"].concat();
+    std::fs::write(&src, &ours).unwrap();
+    std::fs::write(&dst, &there).unwrap();
+    // only the destination (in `b`) fails: the old preview is read as usual
+    READ_FAULT.with(|hook| {
+        hook.set(Some(|path: &Path| if path.components().any(|c| c.as_os_str() == "b") { Err(std::io::Error::other("read failed")) } else { Ok(()) }))
+    });
+    let (done, failed) = migrate(&a, &b, Existing::Move);
+    READ_FAULT.with(|hook| hook.set(None));
+    assert_eq!((done, failed.len()), (0, 1), "{failed:?}");
+    assert!(failed[0].contains("read failed"), "the read error is said: {failed:?}");
+    assert_eq!(std::fs::read(&src).unwrap(), ours, "the old preview is kept");
+    assert_eq!(std::fs::read(&dst).unwrap(), there, "the destination is kept");
+    assert!(scan(&a).1.is_empty(), "nothing left aside");
+    // read to the end and found damaged: replaced as before
+    assert_eq!(migrate(&a, &b, Existing::Move), (1, Vec::new()));
+    assert_eq!(std::fs::read(&dst).unwrap(), ours);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A root `.lcsp` file not named as a smart preview is not ours, whatever it holds: it is not
+/// counted, and Move and Delete never move, set aside or delete it.
+#[test]
+fn a_file_not_named_as_a_preview_is_never_set_aside() {
+    let base = temp("not-named");
+    let (a, b) = (base.join("a"), base.join("b"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let complete = encode(&lightcraft_scenes::demo_library()[0].render(64, 40), None).unwrap();
+    for (what, theirs) in [(Existing::Discard, b"theirs".to_vec()), (Existing::Move, complete.clone())] {
+        std::fs::write(a.join("notes.lcsp"), &complete).unwrap();
+        std::fs::write(b.join("notes.lcsp"), &theirs).unwrap();
+        assert_eq!(stats(&a).0, 0, "{what:?}");
+        assert_eq!(migrate(&a, &b, what), (0, Vec::new()), "{what:?}");
+        assert_eq!(std::fs::read(a.join("notes.lcsp")).unwrap(), complete, "{what:?}");
+        assert_eq!(std::fs::read(b.join("notes.lcsp")).unwrap(), theirs, "{what:?}");
+        assert!(!a.join(format!("notes.lcsp{ASIDE}")).exists(), "{what:?}: nothing renamed aside");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The proof finds the destination unreadable and then can't put the preview back (another session
+/// published its name meanwhile): both errors are reported, naming where the preview is kept.
+#[cfg(unix)]
+#[test]
+fn a_failed_put_back_is_reported_with_the_earlier_error() {
+    let base = temp("put-back");
+    let (a, b) = (base.join("a"), base.join("b"));
+    let name = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp";
+    std::fs::create_dir_all(a.join("a1")).unwrap();
+    std::fs::create_dir_all(b.join("a1")).unwrap();
+    let src = a.join("a1").join(name);
+    std::fs::write(&src, ours(b"preview")).unwrap();
+    let _listener = bind_socket(&b.join("a1").join(name));
+    let open_err = crate::read_file::open_regular(b.join("a1").join(name)).unwrap_err().to_string();
+    BEFORE_RESTORE.with(|hook| hook.set(Some(|name: &Path| std::fs::write(name, b"newer").unwrap())));
+    let (done, failed) = migrate(&a, &b, Existing::Discard);
+    BEFORE_RESTORE.with(|hook| hook.set(None));
+    let mut aside = src.as_os_str().to_owned();
+    aside.push(ASIDE);
+    let aside = PathBuf::from(aside);
+    assert_eq!((done, failed.len()), (0, 1), "{failed:?}");
+    assert!(failed[0].contains(&open_err), "the destination's error is said: {failed:?}");
+    assert!(failed[0].contains(&aside.display().to_string()), "where the preview is kept is said: {failed:?}");
+    assert_eq!(std::fs::read(&aside).unwrap(), ours(b"preview"));
+    assert_eq!(std::fs::read(&src).unwrap(), b"newer");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A root file named like a preview set aside but not one (another name, or not a smart preview) is
+/// never renamed or removed; a flat preview set aside is put back (review of #6896).
+#[test]
+fn only_owned_flat_previews_set_aside_are_recovered() {
+    let base = temp("aside-flat");
+    let (a, b) = (base.join("a"), base.join("b"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let notes = a.join("notes.lcsp.aside");
+    let foreign = a.join("d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4.lcsp.aside");
+    std::fs::write(&notes, [MAGIC, b"not ours"].concat()).unwrap();
+    std::fs::write(&foreign, b"not a preview").unwrap();
+    let name = "e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5.lcsp";
+    std::fs::write(a.join(format!("{name}{ASIDE}")), [MAGIC, b"cut short"].concat()).unwrap();
+    // the foreign file under a name set aside stays, and is reported each time
+    let (done, failed) = migrate(&a, &b, Existing::Leave);
+    assert_eq!((done, failed.len()), (0, 1), "{failed:?}");
+    assert!(failed[0].contains("d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4.lcsp.aside"), "{failed:?}");
+    assert_eq!(std::fs::read(a.join(name)).unwrap(), [MAGIC, b"cut short"].concat(), "ours is put back");
+    let (done, failed) = migrate(&a, &b, Existing::Discard);
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(done, 1, "only our preview is deleted");
+    assert_eq!(std::fs::read(&notes).unwrap(), [MAGIC, b"not ours"].concat());
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"not a preview");
+    assert!(!a.join("notes.lcsp").exists() && !a.join("d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4.lcsp").exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Move into a folder whose same-named entry can't be opened (no permission, a FIFO, a socket):
+/// that may be the preview itself, so neither file is replaced and the failure is reported.
+#[cfg(unix)]
+#[test]
+fn move_never_replaces_a_destination_it_cannot_open() {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    let base = temp("move-unreadable");
+    let (a, b) = (base.join("a"), base.join("b"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    // the destinations sit where Move puts these previews: in the shard of their name
+    for shard in ["11", "22", "44"] {
+        std::fs::create_dir_all(b.join(shard)).unwrap();
+    }
+    let at = |name: &str| b.join(&name[..2]).join(name);
+    let mut names = vec![flat('2')];
+    let _listener = bind_socket(&at(&flat('2')));
+    if std::process::Command::new("mkfifo").arg(at(&flat('4'))).status().is_ok_and(|s| s.success()) {
+        names.push(flat('4'));
+    }
+    let locked = at(&flat('1'));
+    std::fs::write(&locked, b"other account").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // a privileged user reads the locked file anyway (not ours: kept and reported, tested elsewhere)
+    if std::fs::File::open(&locked).is_err() {
+        names.push(flat('1'));
+    }
+    for name in &names {
+        std::fs::write(a.join(name), ours(b"preview")).unwrap();
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (from, to) = (a.clone(), b.clone());
+    std::thread::spawn(move || tx.send(migrate(&from, &to, Existing::Move)));
+    let (done, failed) = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("migrate never waits on a FIFO");
+    assert_eq!((done, failed.len()), (0, names.len()), "{failed:?}");
+    for name in &names {
+        assert_eq!(std::fs::read(a.join(name)).unwrap(), ours(b"preview"), "{name} kept under its name");
+    }
+    assert!(std::fs::symlink_metadata(at(&flat('2'))).unwrap().file_type().is_socket());
+    if names.contains(&flat('4')) {
+        assert!(std::fs::symlink_metadata(at(&flat('4'))).unwrap().file_type().is_fifo());
+    }
+    if names.contains(&flat('1')) {
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(std::fs::read(&locked).unwrap(), b"other account");
+    }
+    assert!(scan(&a).1.is_empty(), "nothing left aside");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Another session publishes the preview while it is set aside: putting it back never replaces the
+/// newer file; the older one stays aside and the failure is reported (review of #6896).
+#[test]
+fn a_preview_published_while_one_is_aside_is_never_replaced() {
+    let base = temp("aside-race");
+    let from = base.join("from");
+    std::fs::create_dir_all(from.join("sub")).unwrap();
+    std::fs::create_dir_all(from.join("a1")).unwrap();
+    let src = from.join("a1").join("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp");
+    std::fs::write(&src, ours(b"older")).unwrap();
+    BEFORE_RESTORE.with(|hook| hook.set(Some(|name: &Path| std::fs::write(name, b"newer").unwrap())));
+    // the same folder by another name: the probe finds the preview gone, so it is put back
+    let (done, failed) = migrate(&from, &from.join("sub").join(".."), Existing::Discard);
+    BEFORE_RESTORE.with(|hook| hook.set(None));
+    assert_eq!((done, failed.len()), (0, 1), "{failed:?}");
+    assert_eq!(std::fs::read(&src).unwrap(), b"newer", "the newer preview is kept");
+    let (_, aside) = scan(&from);
+    assert_eq!(aside.len(), 1);
+    assert_eq!(std::fs::read(&aside[0]).unwrap(), ours(b"older"), "the older one is kept aside");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A crash during recovery leaves the name of a preview set aside taken: by our reservation (the
+/// fallback without hard links claims the name with [`MAGIC`] before the rename), or by the preview itself (after
+/// the hard link, before the aside name is removed). The next change of folder finishes the
+/// recovery: the complete preview ends up under its name and moves, nothing stays aside, and the
+/// reservation never moves in its place (review of #6896).
+#[test]
+fn recovery_interrupted_by_a_crash_is_finished_by_the_next_change_of_folder() {
+    let good = encode(&lightcraft_scenes::demo_library()[0].render(64, 40), None).unwrap();
+    let name = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp";
+    for (case, hard_links) in [("placeholder", false), ("same file", true)] {
+        let base = temp(&format!("aside-crash-{hard_links}"));
+        let (a, b) = (base.join("a"), base.join("b"));
+        std::fs::create_dir_all(a.join("a1")).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let aside = a.join("a1").join(format!("{name}{ASIDE}"));
+        std::fs::write(&aside, &good).unwrap();
+        if hard_links {
+            std::fs::hard_link(&aside, a.join("a1").join(name)).unwrap();
+        } else {
+            std::fs::write(a.join("a1").join(name), MAGIC).unwrap();
+        }
+        let _no_links = (!hard_links).then(lightcraft_catalog::safe_file::without_hard_links);
+        assert_eq!(migrate(&a, &b, Existing::Leave), (0, Vec::new()), "{case}");
+        assert_eq!(std::fs::read(a.join("a1").join(name)).unwrap(), good, "{case}: the preview is under its name");
+        assert!(scan(&a).1.is_empty(), "{case}: nothing left aside");
+        assert_eq!(migrate(&a, &b, Existing::Move), (1, Vec::new()), "{case}");
+        assert_eq!(std::fs::read(b.join("a1").join(name)).unwrap(), good, "{case}: the complete preview moved");
+        assert!(scan(&a).1.is_empty(), "{case}: nothing left aside");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+/// A name taken by a complete preview keeps it, and the copy set aside goes; a damaged preview set
+/// aside never replaces a damaged one under the name, and is reported instead (review of #6896).
+#[test]
+fn a_name_taken_again_is_kept_and_the_aside_copy_settled() {
+    let library = lightcraft_scenes::demo_library();
+    let (newer, older) = (encode(&library[0].render(64, 40), None).unwrap(), encode(&library[1].render(64, 40), None).unwrap());
+    let name = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp";
+    let base = temp("aside-taken");
+    let (a, b) = (base.join("a"), base.join("b"));
+    std::fs::create_dir_all(a.join("a1")).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let (aside, there) = (a.join("a1").join(format!("{name}{ASIDE}")), a.join("a1").join(name));
+    std::fs::write(&aside, &older).unwrap();
+    std::fs::write(&there, &newer).unwrap();
+    assert_eq!(migrate(&a, &b, Existing::Leave), (0, Vec::new()));
+    assert_eq!(std::fs::read(&there).unwrap(), newer, "the complete preview under the name is kept");
+    assert!(scan(&a).1.is_empty(), "the spare copy set aside is gone");
+    // both damaged: neither is taken for the other, both stay and the failure is reported
+    let damaged = [MAGIC, b"cut short"].concat();
+    std::fs::write(&aside, &damaged).unwrap();
+    std::fs::write(&there, MAGIC).unwrap();
+    let (done, failed) = migrate(&a, &b, Existing::Leave);
+    assert_eq!((done, failed.len()), (0, 1), "{failed:?}");
+    assert_eq!((std::fs::read(&aside).unwrap(), std::fs::read(&there).unwrap()), (damaged, MAGIC.to_vec()));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A complete preview another session publishes under the name while recovery checks the one set
+/// aside is kept, not replaced by the older one (review of #6896).
+#[test]
+fn a_preview_published_during_recovery_is_kept() {
+    let library = lightcraft_scenes::demo_library();
+    let older = encode(&library[1].render(64, 40), None).unwrap();
+    let name = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp";
+    let base = temp("aside-publish");
+    let (a, b) = (base.join("a"), base.join("b"));
+    std::fs::create_dir_all(a.join("a1")).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let (aside, there) = (a.join("a1").join(format!("{name}{ASIDE}")), a.join("a1").join(name));
+    std::fs::write(&aside, &older).unwrap();
+    std::fs::write(&there, b"").unwrap();
+    BEFORE_NAME_CHECK.with(|hook| {
+        hook.set(Some(|name: &Path| std::fs::write(name, encode(&lightcraft_scenes::demo_library()[0].render(64, 40), None).unwrap()).unwrap()))
+    });
+    let result = migrate(&a, &b, Existing::Leave);
+    BEFORE_NAME_CHECK.with(|hook| hook.set(None));
+    assert_eq!(result, (0, Vec::new()));
+    assert_ne!(std::fs::read(&there).unwrap(), older, "the preview published meanwhile is kept");
+    assert!(is_valid(&there));
+    assert!(scan(&a).1.is_empty(), "the spare copy set aside is gone");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A complete preview under the name that can't be read is never replaced by the one set aside:
+/// both stay and the failure is reported (review of #6896).
+#[cfg(unix)]
+#[test]
+fn an_unreadable_name_is_never_replaced() {
+    use std::os::unix::fs::PermissionsExt;
+    let library = lightcraft_scenes::demo_library();
+    let (newer, older) = (encode(&library[0].render(64, 40), None).unwrap(), encode(&library[1].render(64, 40), None).unwrap());
+    let name = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp";
+    let base = temp("aside-unreadable");
+    let (a, b) = (base.join("a"), base.join("b"));
+    std::fs::create_dir_all(a.join("a1")).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let (aside, there) = (a.join("a1").join(format!("{name}{ASIDE}")), a.join("a1").join(name));
+    std::fs::write(&aside, &older).unwrap();
+    std::fs::write(&there, &newer).unwrap();
+    std::fs::set_permissions(&there, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // a privileged user opens it anyway: nothing to check then
+    if std::fs::File::open(&there).is_err() {
+        let (done, failed) = migrate(&a, &b, Existing::Leave);
+        assert_eq!((done, failed.len()), (0, 1), "{failed:?}");
+        std::fs::set_permissions(&there, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(std::fs::read(&there).unwrap(), newer, "the preview under the name is kept");
+        assert_eq!(std::fs::read(&aside).unwrap(), older, "the one set aside stays");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Files at a preview's name that are not ours: readable data, data shorter than [`MAGIC`] that
+/// is no part of it (it begins as [`MAGIC`] does, then differs), a link to a preview of ours, a folder. None of them is ever replaced, moved or deleted.
+fn foreign(at: &Path, what: usize) {
+    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+    match what {
+        0 => std::fs::write(at, b"theirs").unwrap(),
+        1 => std::fs::write(at, b"LCX").unwrap(),
+        #[cfg(unix)]
+        2 => {
+            let target = at.with_extension("target");
+            std::fs::write(&target, ours(b"linked")).unwrap();
+            std::os::unix::fs::symlink(&target, at).unwrap();
+        }
+        _ => std::fs::create_dir(at).unwrap(),
+    }
+}
+
+/// What [`foreign`] put at `at` is still there, unchanged.
+fn foreign_kept(at: &Path, what: usize) -> bool {
+    let Ok(status) = std::fs::symlink_metadata(at) else { return false };
+    match what {
+        0 => std::fs::read(at).is_ok_and(|b| b == b"theirs"),
+        1 => status.is_file() && std::fs::read(at).is_ok_and(|b| b == b"LCX"),
+        2 => status.file_type().is_symlink() && std::fs::read(at).is_ok_and(|b| b == ours(b"linked")),
+        _ => status.is_dir(),
+    }
+}
+
+const FOREIGN: usize = if cfg!(unix) { 4 } else { 3 };
+fn foreign_kinds() -> impl Iterator<Item = usize> {
+    (0..FOREIGN).map(|i| if !cfg!(unix) && i >= 2 { i + 1 } else { i })
+}
+
+/// Recovery finds a file that is not ours under the name of a complete preview set aside: it is
+/// never replaced or touched, whatever is chosen, and it is reported. With Leave the preview stays
+/// aside; Move takes it to the new folder under its name, and Delete removes it (review of #6896).
+#[test]
+fn recovery_never_replaces_a_file_that_is_not_ours() {
+    let good = encode(&lightcraft_scenes::demo_library()[0].render(64, 40), None).unwrap();
+    let name = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp";
+    for what in foreign_kinds() {
+        for existing in [Existing::Leave, Existing::Move, Existing::Discard] {
+            let base = temp(&format!("recover-foreign-{what}-{existing:?}"));
+            let (a, b) = (base.join("a"), base.join("b"));
+            std::fs::create_dir_all(&b).unwrap();
+            let (aside, there) = (a.join("a1").join(format!("{name}{ASIDE}")), a.join("a1").join(name));
+            foreign(&there, what);
+            std::fs::write(&aside, &good).unwrap();
+            let (done, failed) = migrate(&a, &b, existing);
+            assert!(foreign_kept(&there, what), "{what} {existing:?}: the file at the name is kept");
+            let moved = std::fs::read(b.join("a1").join(name)).ok();
+            if existing == Existing::Leave {
+                assert_eq!((done, failed.len()), (0, 1), "{what}: {failed:?}");
+                assert!(failed[0].contains(&aside.display().to_string()), "{what}: the collision is reported: {failed:?}");
+                assert_eq!(std::fs::read(&aside).unwrap(), good, "{what}: the preview set aside is kept");
+            } else {
+                // Move and Delete also find the file at the name as a preview when it is a regular file
+                let seen = usize::from(what < 2);
+                assert_eq!((done, failed.len()), (1, seen), "{what} {existing:?}: {failed:?}");
+                assert!(failed.iter().all(|f| f.contains(&there.display().to_string())), "{what}: {failed:?}");
+                assert!(scan(&a).1.is_empty(), "{what} {existing:?}: nothing of ours stays aside");
+            }
+            assert_eq!(moved, (existing == Existing::Move).then(|| good.clone()), "{what} {existing:?}");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+}
+
+/// A preview set aside that can't go back is proved a second copy like any other (it is set aside
+/// once more for that), and one a crash left set aside twice is found and put back under its name.
+#[test]
+fn a_preview_set_aside_twice_is_ours_and_goes_back() {
+    let good = encode(&lightcraft_scenes::demo_library()[0].render(64, 40), None).unwrap();
+    let name = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp";
+    let base = temp("aside-twice");
+    let (a, b) = (base.join("a"), base.join("b"));
+    let (aside, there) = (a.join("a1").join(format!("{name}{ASIDE}")), a.join("a1").join(name));
+    foreign(&there, 0);
+    std::fs::write(&aside, &good).unwrap();
+    std::fs::create_dir_all(b.join("a1")).unwrap();
+    std::fs::write(b.join("a1").join(name), &good).unwrap();
+    let (done, failed) = migrate(&a, &b, Existing::Move);
+    assert_eq!((done, failed.len()), (1, 1), "the complete copy there proves it; the file not ours is reported: {failed:?}");
+    assert!(foreign_kept(&there, 0));
+    assert_eq!(scan(&a).1, Vec::<PathBuf>::new(), "nothing of ours stays aside");
+    assert_eq!(std::fs::read(b.join("a1").join(name)).unwrap(), good);
+    // what a crash inside that proof leaves
+    std::fs::remove_file(&there).unwrap();
+    let twice = a.join("a1").join(format!("{name}{ASIDE}{ASIDE}"));
+    std::fs::write(&twice, &good).unwrap();
+    assert_eq!(stats(&a).0, 1, "counted");
+    assert_eq!(migrate(&a, &b, Existing::Leave), (0, Vec::new()));
+    assert_eq!(std::fs::read(&there).unwrap(), good, "put back under its name");
+    assert!(!twice.exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Move finds a file that is not ours where the preview goes: it is never replaced, the preview
+/// stays in the old folder, and the collision is reported (review of #6896).
+#[test]
+fn move_never_replaces_a_file_that_is_not_ours() {
+    let good = encode(&lightcraft_scenes::demo_library()[0].render(64, 40), None).unwrap();
+    let name = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp";
+    for what in foreign_kinds() {
+        for src_bytes in [good.clone(), ours(b"cut short")] {
+            let base = temp(&format!("move-foreign-{what}"));
+            let (a, b) = (base.join("a"), base.join("b"));
+            let (src, dst) = (a.join("a1").join(name), b.join("a1").join(name));
+            std::fs::create_dir_all(a.join("a1")).unwrap();
+            std::fs::write(&src, &src_bytes).unwrap();
+            foreign(&dst, what);
+            let (done, failed) = migrate(&a, &b, Existing::Move);
+            assert_eq!((done, failed.len()), (0, 1), "{what}: {failed:?}");
+            assert!(foreign_kept(&dst, what), "{what}: the file at the destination is kept");
+            assert_eq!(std::fs::read(&src).unwrap(), src_bytes, "{what}: the preview stays where it was");
+            assert!(scan(&a).1.is_empty(), "{what}: nothing left aside");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+}
+
+/// A file under a preview's name in the old folder that is not ours is never moved or deleted, and
+/// it is reported; a file not ours under the name a preview is set aside by keeps that preview in
+/// place too (review of #6896).
+#[test]
+fn move_and_delete_never_touch_a_file_that_is_not_ours() {
+    let name = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp";
+    for existing in [Existing::Move, Existing::Discard] {
+        // (a link or a folder under a preview's name is never even counted as a preview)
+        for what in [0, 1] {
+            let base = temp(&format!("src-foreign-{what}"));
+            let (a, b) = (base.join("a"), base.join("b"));
+            std::fs::create_dir_all(&b).unwrap();
+            let src = a.join("a1").join(name);
+            foreign(&src, what);
+            let (done, failed) = migrate(&a, &b, existing);
+            assert_eq!((done, failed.len()), (0, 1), "{existing:?} {what}: {failed:?}");
+            assert!(foreign_kept(&src, what), "{existing:?} {what}: kept in the old folder");
+            assert!(std::fs::symlink_metadata(b.join("a1").join(name)).is_err(), "{existing:?} {what}: nothing moved");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+    // the aside name of a preview with a second copy is taken by a file not ours: both stay
+    let base = temp("aside-foreign");
+    let (a, b) = (base.join("a"), base.join("b"));
+    let (src, aside) = (a.join("a1").join(name), a.join("a1").join(format!("{name}{ASIDE}")));
+    std::fs::create_dir_all(a.join("a1")).unwrap();
+    std::fs::create_dir_all(b.join("a1")).unwrap();
+    std::fs::write(&src, ours(b"preview")).unwrap();
+    std::fs::write(b.join("a1").join(name), ours(b"copy")).unwrap();
+    std::fs::write(&aside, b"theirs").unwrap();
+    let (done, failed) = migrate(&a, &b, Existing::Discard);
+    assert_eq!((done, failed.len()), (0, 2), "{failed:?}");
+    assert_eq!((std::fs::read(&src).unwrap(), std::fs::read(&aside).unwrap()), (ours(b"preview"), b"theirs".to_vec()));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A preview of ours cut short before the end of [`MAGIC`] (empty included), as a write in place by
+/// an older build, its copy across drives or a reservation interrupted by a crash leaves it: it is
+/// ours and damaged, so Move moves it, Delete removes it, a complete preview replaces it at the
+/// destination and in recovery, and set aside it goes back under its name. Never reported as a
+/// file that is not ours (review of #6934).
+#[test]
+fn our_previews_cut_short_inside_the_magic_are_ours() {
+    let good = encode(&lightcraft_scenes::demo_library()[0].render(64, 40), None).unwrap();
+    let name = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp";
+    for len in [0, 3, MAGIC.len() - 1] {
+        let short = &MAGIC[..len];
+        // the source in the old folder: moved, or removed
+        for existing in [Existing::Move, Existing::Discard] {
+            let base = temp(&format!("short-src-{len}-{existing:?}"));
+            let (a, b) = (base.join("a"), base.join("b"));
+            let (src, dst) = (a.join("a1").join(name), b.join("a1").join(name));
+            std::fs::create_dir_all(a.join("a1")).unwrap();
+            std::fs::create_dir_all(&b).unwrap();
+            std::fs::write(&src, short).unwrap();
+            assert_eq!(stats(&a).0, 1, "{len}: counted");
+            assert_eq!(migrate(&a, &b, existing), (1, Vec::new()), "{len} {existing:?}");
+            assert!(std::fs::symlink_metadata(&src).is_err(), "{len} {existing:?}: gone from the old folder");
+            assert_eq!(stats(&a).0, 0, "{len} {existing:?}");
+            let moved = std::fs::read(&dst).ok();
+            assert_eq!(moved.as_deref(), (existing == Existing::Move).then_some(short), "{len} {existing:?}");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+        // at the destination: a complete preview replaces it
+        let base = temp(&format!("short-dst-{len}"));
+        let (a, b) = (base.join("a"), base.join("b"));
+        let (src, dst) = (a.join("a1").join(name), b.join("a1").join(name));
+        std::fs::create_dir_all(a.join("a1")).unwrap();
+        std::fs::create_dir_all(b.join("a1")).unwrap();
+        std::fs::write(&src, &good).unwrap();
+        std::fs::write(&dst, short).unwrap();
+        assert_eq!(migrate(&a, &b, Existing::Move), (1, Vec::new()), "{len}: destination");
+        assert_eq!(std::fs::read(&dst).unwrap(), good, "{len}: the complete preview replaced it");
+        assert!(std::fs::symlink_metadata(&src).is_err(), "{len}: moved");
+        let _ = std::fs::remove_dir_all(&base);
+        // under the name recovery wants: the complete preview set aside replaces it
+        let base = temp(&format!("short-name-{len}"));
+        let (a, b) = (base.join("a"), base.join("b"));
+        let (aside, there) = (a.join("a1").join(format!("{name}{ASIDE}")), a.join("a1").join(name));
+        std::fs::create_dir_all(a.join("a1")).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(&aside, &good).unwrap();
+        std::fs::write(&there, short).unwrap();
+        assert_eq!(migrate(&a, &b, Existing::Leave), (0, Vec::new()), "{len}: recovery");
+        assert_eq!(std::fs::read(&there).unwrap(), good, "{len}: the preview is back under its name");
+        assert!(scan(&a).1.is_empty(), "{len}: nothing left aside");
+        // set aside itself: it goes back under its free name, then moves
+        std::fs::remove_file(&there).unwrap();
+        std::fs::write(&aside, short).unwrap();
+        assert_eq!(migrate(&a, &b, Existing::Move), (1, Vec::new()), "{len}: aside");
+        assert!(scan(&a).1.is_empty() && stats(&a).0 == 0, "{len}: nothing left in the old folder");
+        assert_eq!(std::fs::read(b.join("a1").join(name)).unwrap(), short, "{len}: moved");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
