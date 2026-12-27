@@ -116,19 +116,9 @@ fn a_damaged_orf_sensor_still_imports_and_renders_its_embedded_preview() {
     assert!(lightcraft_codecs::decode(&rendered.bytes, Default::default()).is_ok());
 }
 
-/// A folder that Local already knows skips import. Recover just its listed, stale ORFs
-/// without importing them again or reusing the Smart Preview of the embedded JPEG.
-#[test]
-fn revisiting_a_local_folder_recovers_compressed_orfs_in_place() {
+fn mark_local_preview_only(s: &mut Session, id: PhotoId) {
     use lightcraft_catalog::{APP_VERSION, Op};
-    let dir = super::TestDir::new("orf-local-upgrade");
-    let file = dir.join("camera.ORF");
-    std::fs::write(&file, compressed_orf()).unwrap();
-    let mut s = Session::new().with_fs();
-    let browse = json!({"path": file.parent().unwrap()});
-    assert_eq!(s.execute("library.browse", &browse).unwrap()["new"], 1);
-    let id = s.active().unwrap();
-    let p = s.catalog.photo(id).unwrap().clone();
+    let p = s.catalog.photo(id).unwrap();
     assert!(p.local && p.develops_raw());
     s.apply_system(Op::SetContent {
         id,
@@ -140,6 +130,56 @@ fn revisiting_a_local_folder_recovers_compressed_orfs_in_place() {
         preview_checked: APP_VERSION.into(),
     })
     .unwrap();
+}
+
+/// Restoring a saved Local view does not run another folder scan.
+#[test]
+fn reopening_a_local_folder_rechecks_only_its_stale_orfs() {
+    let dir = super::TestDir::new("orf-local-reopen");
+    let lib = dir.join("library");
+    let folder = dir.join("photos");
+    let nested = folder.join("trip");
+    std::fs::create_dir_all(&nested).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let mut browse = |path: &Path| {
+        std::fs::write(path.join("camera.ORF"), compressed_orf()).unwrap();
+        s.execute("library.browse", &json!({"path": path, "subfolders": false})).unwrap();
+        let id = s.active().unwrap();
+        mark_local_preview_only(&mut s, id);
+        id
+    };
+    let child = browse(&nested);
+    let id = browse(&folder);
+    s.close_library().unwrap();
+    s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+
+    let result = s.execute("library.recheckPreviewOnly", &json!({})).unwrap();
+    assert_eq!(result["cleared"], json!([id.0]));
+    let photo = s.catalog.photo(id).unwrap();
+    assert!(photo.local && photo.develops_raw());
+    assert!(crate::cmd::recheck::stale(&mut s, false).is_empty());
+    s.browse.as_mut().unwrap().subfolders = true;
+    s.source = crate::LibrarySource::All;
+    assert!(crate::cmd::recheck::stale(&mut s, false).is_empty(), "a remembered folder is out of scope in My Photos");
+    s.source = crate::LibrarySource::Folder;
+    assert_eq!(s.execute("library.recheckPreviewOnly", &json!({})).unwrap()["cleared"], json!([child.0]));
+}
+
+/// A folder that Local already knows skips import. Recover just its listed, stale ORFs
+/// without importing them again or reusing the Smart Preview of the embedded JPEG.
+#[test]
+fn revisiting_a_local_folder_recovers_compressed_orfs_in_place() {
+    let dir = super::TestDir::new("orf-local-upgrade");
+    let file = dir.join("camera.ORF");
+    std::fs::write(&file, compressed_orf()).unwrap();
+    let mut s = Session::new().with_fs();
+    let browse = json!({"path": file.parent().unwrap()});
+    assert_eq!(s.execute("library.browse", &browse).unwrap()["new"], 1);
+    let id = s.active().unwrap();
+    let p = s.catalog.photo(id).unwrap().clone();
+    mark_local_preview_only(&mut s, id);
     let before = s.catalog.photo(id).unwrap().clone();
     let proxies = dir.join("proxies");
     s.media.smart_dir = Some(proxies.clone());
