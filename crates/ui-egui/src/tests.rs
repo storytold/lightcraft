@@ -94,6 +94,7 @@ mod lightroom_destination;
 mod lights_out;
 mod loading_cell;
 mod looping_albums;
+mod loupe_background;
 mod map_esri;
 mod map_filmstrip;
 mod map_filter;

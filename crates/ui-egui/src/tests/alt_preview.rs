@@ -105,21 +105,21 @@ fn j_paints_clipped_highlights_red_and_clipped_shadows_blue() {
     assert!(share_of(&h, red) < 0.01, "nothing blown at -5 EV: {}", share_of(&h, red));
 }
 
-/// Two patches near the current Orange and Blue band centres (OkLCh hues 52° and 251°).
-fn two_colour_photo(dir: &std::path::Path) -> lightcraft_engine::Session {
+/// Generate a temporary test photo from two solid colours supplied by the test.
+fn two_patch_photo(dir: &std::path::Path, left: [u8; 4], right: [u8; 4]) -> lightcraft_engine::Session {
     let (w, h) = (64usize, 32usize);
-    let data = (0..w * h).map(|i| if i % w < w / 2 { [255, 128, 0, 255] } else { [0, 147, 255, 255] }).collect();
+    let data = (0..w * h).map(|i| if i % w < w / 2 { left } else { right }).collect();
     let png = lightcraft_codecs::encode_png(
         &lightcraft_codecs::EncodeImage::rgba8(&lightcraft_raster::Rgba8 { width: w, height: h, data }),
         &Default::default(),
     )
     .unwrap();
-    let path = dir.join("two-colours.png");
+    let path = dir.join("two-patches.png");
     std::fs::write(&path, png).unwrap();
     let mut session = lightcraft_engine::Session::new().with_fs();
     let id = session.catalog.alloc_photo_id();
     let source = lightcraft_catalog::Source::File { path: path.to_string_lossy().into_owned() };
-    let photo = lightcraft_catalog::Photo::new(id, source, "two-colours.png", "PNG", w as u32, h as u32, "2026-01-01T10:00:00");
+    let photo = lightcraft_catalog::Photo::new(id, source, "two-patches.png", "PNG", w as u32, h as u32, "2026-01-01T10:00:00");
     session.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
     session.selection = lightcraft_engine::Selection::single(id);
     session
@@ -149,7 +149,9 @@ fn alt_during_a_colour_mixer_drag_greys_everything_outside_that_colours_band() {
     for (group, band) in [("hue", "orange"), ("sat", "orange"), ("lum", "orange"), ("hue", "blue")] {
         let control = format!("mixer.{band}.{group}");
         let dir = tempfile::tempdir().unwrap();
-        let app = LightcraftApp::new(two_colour_photo(dir.path()), Services { png: None, ..Default::default() });
+        // Near the current Orange and Blue band centres (OkLCh hues 52° and 251°).
+        let session = two_patch_photo(dir.path(), [255, 128, 0, 255], [0, 147, 255, 255]);
+        let app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
         let mut h = Headless::new(app, [1300.0, 2600.0], 1.0);
         let r = h.request("ui.set", json!({"view": "detail", "right": "edit"}), T);
         assert_eq!(r["ok"], true, "{r}");
@@ -211,4 +213,68 @@ fn alt_during_a_colour_mixer_drag_greys_everything_outside_that_colours_band() {
         let moved = lightcraft_develop::controls::get(&d, &control).expect("control");
         assert!(moved != 0.0, "{control}: the drag itself still moved the slider: {moved}");
     }
+}
+
+#[test]
+fn releasing_alt_restores_the_grading_preview_during_the_same_blending_drag() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = two_patch_photo(dir.path(), [80, 80, 80, 255], [172, 172, 172, 255]);
+    let app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1300.0, 2600.0], 1.0);
+    let r = h.request("ui.set", json!({"view": "detail", "right": "edit"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    if !h.app.ui.section_open("color") {
+        h.app.ui.toggle_section("color");
+    }
+    if !h.app.ui.flyout_open("grading") {
+        h.app.ui.toggle_flyout("grading");
+    }
+    h.app
+        .session
+        .execute(
+            "develop.set",
+            &json!({"values": {"grading.shadows.hue": 220, "grading.shadows.sat": 10, "grading.highlights.hue": 35, "grading.highlights.sat": 12}}),
+        )
+        .unwrap();
+    h.app.renderer.keep_pixels = true;
+    assert!(h.settle(SETTLE));
+
+    let id = h.app.session.active().unwrap();
+    let grading = |h: &Headless| h.app.session.develop_of(id).unwrap().grading;
+    let before = grading(&h);
+    let undo = h.app.session.undo.len();
+    let track = h.app.widgets.iter().find(|(w, _)| w == "slider:grading.blending").map(|(_, r)| *r).expect("Blending slider");
+    let from = track.center();
+    let to = from - egui::vec2(24.0, 0.0);
+    h.app.synthetic.push(Event::PointerMoved(from));
+    h.app.synthetic.push(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.app.synthetic.push(Event::PointerMoved(to));
+    assert!(h.settle(SETTLE));
+    assert_eq!(h.app.ui.dragging_control.as_deref(), Some("grading.blending"));
+    let serial = h.app.session.interaction_serial().expect("the Blending drag");
+    let during = grading(&h);
+    assert_ne!(during.blending, before.blending);
+    let normal = left_and_right(&h);
+
+    h.app.synthetic.push(Event::ModifiersChanged(Modifiers::ALT));
+    assert!(h.settle(SETTLE));
+    let (shadow, highlight) = left_and_right(&h);
+    let chroma = |[r, g, b]: [u8; 3]| r.max(g).max(b) - r.min(g).min(b);
+    assert!(chroma(shadow) > chroma(normal.0) && chroma(highlight) > chroma(normal.1), "preview {shadow:?}, {highlight:?} vs {normal:?}");
+    assert_eq!(grading(&h), during);
+    assert_eq!(h.app.session.undo.len(), undo);
+
+    h.app.synthetic.push(Event::ModifiersChanged(Modifiers::NONE));
+    assert!(h.settle(SETTLE));
+    assert_eq!(left_and_right(&h), normal, "releasing just Alt restores the real colours");
+    assert_eq!(h.app.session.interaction_serial(), Some(serial));
+    assert_eq!(grading(&h), during);
+
+    h.app.synthetic.push(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    assert!(h.settle(SETTLE));
+    assert!(h.app.session.interaction.is_none());
+    assert_eq!(grading(&h), during);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "only the Blending edit is undoable");
+    h.app.session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(grading(&h), before);
 }
