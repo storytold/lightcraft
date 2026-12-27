@@ -1519,13 +1519,14 @@ fn adjust_scene_pixel(
         }
         _ => 0.0,
     };
-    let raw = if clarity == 0.0 { raw } else { raw.map(|value| value * clarity.exp2()) };
+    // (`raw` stays the source's pixel: Moiré reads its chromaticity below, as the GPU does)
+    let lit = if clarity == 0.0 { raw } else { raw.map(|value| value * clarity.exp2()) };
     // The plain gain here. Process V22's compression towards white is read off this pixel (`exposure_scale`, so the
     // source's white lands on white also with Dehaze on) and applied after Dehaze, so Moiré, Defringe and Dehaze see
     // the plain gain's pixel exactly as V19's, and V22 is V19's result compressed instead of clipped. A negative
     // Dehaze is the exception: it adds its haze after the compression. A brush or mask's local Exposure takes the
     // same shoulder on its own gain, after it.
-    let mut color = if fp.gain == 1.0 { raw } else { raw.map(|value| value * fp.gain) };
+    let mut color = if fp.gain == 1.0 { lit } else { lit.map(|value| value * fp.gain) };
     let mut shoulder = exposure_scale(color, fp.gain, fp.expo_knee);
 
     let moire = (l_moire + 0.5 * l_noise.max(0.0)).clamp(-1.0, 1.0);
