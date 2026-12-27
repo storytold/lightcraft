@@ -109,3 +109,76 @@ fn a_spot_drag_cut_off_by_a_photo_change_leaves_the_next_photo_alone() {
     assert_eq!(develop(&h, second).spots, untouched, "the next photo's spot stays where it was");
     assert!(h.app.session.interaction.is_none(), "the drag's undo step is closed");
 }
+
+/// Where `ui.pointer` puts the fraction `(at, at)` of the photo.
+fn on_photo(h: &Headless, at: f32) -> egui::Pos2 {
+    let r = h.app.image_rect.expect("the loupe");
+    egui::pos2(r.left() + at * r.width(), r.top() + at * r.height())
+}
+
+fn button(pos: egui::Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE }
+}
+
+/// One frame holding exactly `events`, as a slow frame of the window does (`ui.pointer` gives each its own).
+fn frame(h: &mut Headless, events: Vec<egui::Event>) {
+    h.events.extend(events);
+    h.step();
+}
+
+fn spot_count(h: &Headless) -> usize {
+    h.app.session.catalog.photos().map(|p| p.develop.spots.len()).sum()
+}
+
+#[test]
+fn a_screenshot_taken_mid_press_keeps_the_press_on_its_photo() {
+    let mut h = loupe("panel.remove");
+    pointer(&mut h, "down", 0.4, 0.4);
+    let ctx = h.view.ctx.clone();
+    h.app.headless_screenshot(&ctx, false);
+    next_photo(&mut h);
+    pointer(&mut h, "drag", 0.5, 0.5);
+    pointer(&mut h, "drag", 0.6, 0.6);
+    pointer(&mut h, "up", 0.6, 0.6);
+    assert_eq!(spot_count(&h), 0);
+}
+
+#[test]
+fn a_right_button_stroke_stays_off_the_next_photo() {
+    let mut h = loupe("panel.remove");
+    let right = egui::PointerButton::Secondary;
+    let (a, b, c) = (on_photo(&h, 0.4), on_photo(&h, 0.5), on_photo(&h, 0.6));
+    frame(&mut h, vec![egui::Event::PointerMoved(a), button(a, right, true)]);
+    frame(&mut h, vec![egui::Event::PointerMoved(b)]);
+    next_photo(&mut h);
+    frame(&mut h, vec![egui::Event::PointerMoved(c)]);
+    frame(&mut h, vec![button(c, right, false)]);
+    assert_eq!(spot_count(&h), 0);
+}
+
+#[test]
+fn a_release_in_the_same_frame_as_the_next_press_still_belongs_to_its_photo() {
+    let mut h = loupe("panel.remove");
+    let left = egui::PointerButton::Primary;
+    let a = on_photo(&h, 0.4);
+    frame(&mut h, vec![egui::Event::PointerMoved(a), button(a, left, true)]);
+    next_photo(&mut h);
+    frame(&mut h, vec![button(a, left, false), button(a, left, true)]);
+    assert_eq!(spot_count(&h), 0, "the old click adds nothing");
+    frame(&mut h, vec![button(a, left, false)]);
+    assert_eq!(spot_count(&h), 1, "the new press is the new photo's own");
+}
+
+#[test]
+fn a_press_in_the_same_frame_as_a_keyboard_photo_step_belongs_to_the_photo_it_was_made_on() {
+    let mut h = loupe("panel.remove");
+    let first = h.app.session.active();
+    let (a, b) = (on_photo(&h, 0.4), on_photo(&h, 0.6));
+    frame(&mut h, vec![egui::Event::PointerMoved(a)]);
+    let key = egui::Event::Key { key: egui::Key::ArrowRight, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    frame(&mut h, vec![key, button(a, egui::PointerButton::Primary, true)]);
+    assert_ne!(h.app.session.active(), first, "the arrow stepped to another photo");
+    frame(&mut h, vec![egui::Event::PointerMoved(b)]);
+    frame(&mut h, vec![button(b, egui::PointerButton::Primary, false)]);
+    assert_eq!(spot_count(&h), 0);
+}

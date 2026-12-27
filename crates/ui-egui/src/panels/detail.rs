@@ -480,13 +480,27 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 /// nor its drag or release reaches the new photo. Crop and histogram drags know their own photo, and the hand
 /// goes on panning.
 fn leave_press_behind(app: &mut LightcraftApp, ui: &egui::Ui, resp: &mut egui::Response, id: PhotoId) {
-    let here = (app.session.library_generation(), id.0);
-    let (pressed, held) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.any_down() || i.pointer.any_released()));
-    if pressed {
-        app.press_photo = Some(here);
+    // a headless screenshot's frame has no pointer: it would take the held button for a release
+    if app.drawing_offscreen {
+        return;
     }
-    let Some(there) = app.press_photo else { return };
-    if there != here {
+    let here = (app.session.library_generation(), id.0);
+    let (pressed, released, down, held) = ui.input(|i| {
+        use egui::PointerButton::{Middle, Primary, Secondary};
+        let buttons = [Primary, Secondary, Middle];
+        let p = &i.pointer;
+        let pressed = buttons.iter().any(|b| p.button_pressed(*b));
+        (pressed, p.any_released(), buttons.iter().filter(|b| p.button_down(**b)).count(), p.any_down() || p.any_released())
+    });
+    // a second button pressed while one is held belongs to the first one's press
+    let fresh = pressed && down <= 1;
+    // the photo as the frame began: a keyboard step in this same frame has run since the button went down
+    let pressed_on = app.frame_photo.unwrap_or(here);
+    // a release in the same frame as a new press ends the older one, which is judged first
+    if fresh && (!released || app.press_photo.is_none()) {
+        app.press_photo = Some(pressed_on);
+    }
+    if let Some(there) = app.press_photo.filter(|there| *there != here) {
         use egui::response::Flags;
         resp.flags.remove(Flags::CLICKED | Flags::DRAG_STARTED | Flags::DRAG_STOPPED);
         // a picked gradient draws nothing with this press either
@@ -514,6 +528,9 @@ fn leave_press_behind(app: &mut LightcraftApp, ui: &egui::Ui, resp: &mut egui::R
                 app.end_drag();
             }
         }
+    }
+    if fresh && released {
+        app.press_photo = Some(pressed_on);
     }
     if !held {
         app.press_photo = None;
