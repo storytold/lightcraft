@@ -212,6 +212,37 @@ fn a_drag_tries_an_unreadable_file_once() {
     assert_eq!(reads.load(Ordering::Relaxed), 3);
 }
 
+/// With Auto Sync, an edit whose photo can't be read goes on with the white it started from: the file isn't tried again
+/// for the same command, nor when a drag ends, where a white read only then would make the Tint that didn't move look
+/// like a change to carry to the other photos.
+#[test]
+fn an_edit_keeps_the_white_it_started_from() {
+    for drag in [false, true] {
+        let (mut s, ids, reads) = imported(&format!("started-{drag}"), WRONG);
+        s.execute("library.select", &json!({"ids": [ids[1].0]})).unwrap();
+        s.execute("develop.wb", &json!({"temp": 3000, "tint": 42})).unwrap();
+        s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
+        s.auto_sync = true;
+        reads.store(0, Ordering::Relaxed);
+        let count = reads.clone();
+        s.media.file_probe = Some(Arc::new(move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+            Err("in use".into())
+        }));
+        if drag {
+            s.execute("develop.beginInteraction", &json!({"label": "Temp"})).unwrap();
+        }
+        s.execute("develop.set", &json!({"control": "wb.temp", "value": 5500})).unwrap();
+        if drag {
+            // readable from here on
+            probing(&mut s, RIGHT, &reads);
+            s.execute("develop.endInteraction", &json!({})).unwrap();
+        }
+        assert_eq!((wb(&s, ids[0]).0, wb(&s, ids[1])), (5500.0, (5500.0, 42.0)), "drag: {drag}");
+        assert_eq!(reads.load(Ordering::Relaxed), 1, "drag: {drag}");
+    }
+}
+
 /// An edit's read doesn't wait for the memory background work holds.
 #[test]
 fn the_read_does_not_wait_for_background_work() {

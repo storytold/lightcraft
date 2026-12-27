@@ -1387,6 +1387,10 @@ impl Session {
         let was_active = self.active();
         if self.depth == 0 {
             self.auto_wb_kept.clear();
+            // (a drag's commands are one edit)
+            if self.interaction.is_none() {
+                self.media.as_shot_unread.clear();
+            }
         }
         self.depth += 1;
         // (a command run by another counts for both: the outer one's photos are put back after it, with the inner one's
@@ -3215,6 +3219,7 @@ impl Session {
             self.apply_silent(Op::SetDevelop { id, settings: Arc::new(on), label: label.into(), edited: original_edited.clone() })?;
         }
         let original = self.develop_of(id).unwrap_or_default();
+        self.media.as_shot_unread.clear();
         self.interaction_serial = self.interaction_serial.wrapping_add(1);
         let serial = self.interaction_serial;
         self.interaction = Some(Interaction {

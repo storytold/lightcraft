@@ -1024,16 +1024,12 @@ impl crate::Session {
     /// Read the headers of `ids` again where the catalog's as-shot white balance can't be right: an earlier build
     /// stored about 1691 K / −190 for some raws (issue #6754), and an edit of one white balance number made before
     /// the photo is decoded would start from it. Such a value lies outside the sliders' range, so no other photo's
-    /// file is read. Each photo is read once. Another file that is at its path now says nothing about it. One that can't be read now (offline, or online-only: reading it would
-    /// download it) keeps its value; a later edit tries again, but not the next steps of the same drag. Bookkeeping,
-    /// not an undo step.
+    /// file is read. Each photo is read once. Another file that is at its path now says nothing about it. One that can't
+    /// be read now (offline, or online-only: reading it would download it) keeps its value; a later edit tries again,
+    /// but not the rest of the same command or drag. Bookkeeping, not an undo step.
     pub(crate) fn recheck_as_shot_wb(&mut self, ids: &[PhotoId]) {
         let Some(probe) = self.media.file_probe.clone() else { return };
         let fits = |control: &str, v: f64| lightcraft_develop::controls::find(control).is_none_or(|c| (c.min..=c.max).contains(&v));
-        let drag = self.interaction_serial();
-        if self.media.as_shot_unread.0 != drag {
-            self.media.as_shot_unread = (drag, Default::default());
-        }
         for &id in ids {
             let Some(p) = self.catalog.photo(id) else { continue };
             let impossible = p.as_shot_wb.is_some_and(|(temp, tint)| !fits("wb.temp", temp) || !fits("wb.tint", tint));
@@ -1041,17 +1037,16 @@ impl crate::Session {
             if !impossible || !p.develops_raw() || p.relative_wb() || self.media.as_shot_rechecked.contains(&id) {
                 continue;
             }
-            if self.media.as_shot_unread.1.contains(&id) {
+            if self.media.as_shot_unread.contains(&id) {
                 continue;
             }
             if self.media.availability.is_offline(path) || (self.media.online_only)(std::path::Path::new(path)) {
+                self.media.as_shot_unread.insert(id);
                 continue;
             }
             // (someone waits for the edit: the read doesn't queue behind background decodes)
             let Ok(info) = crate::memory::urgently(|| probe(path)) else {
-                if drag.is_some() {
-                    self.media.as_shot_unread.1.insert(id);
-                }
+                self.media.as_shot_unread.insert(id);
                 continue;
             };
             self.media.as_shot_rechecked.insert(id);

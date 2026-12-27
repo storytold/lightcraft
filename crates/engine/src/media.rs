@@ -81,9 +81,9 @@ pub struct MediaCache {
     unmeasurable_scans: HashMap<PhotoId, (NegativeFrame, Hash128)>,
     /// Photos whose header was read again for their as-shot white balance ([`crate::Session::recheck_as_shot_wb`]).
     pub(crate) as_shot_rechecked: HashSet<PhotoId>,
-    /// The photos whose header couldn't be read for that during a drag, with the drag's number
-    /// ([`crate::Session::interaction_serial`]): its next steps don't try them again.
-    pub(crate) as_shot_unread: (Option<u64>, HashSet<PhotoId>),
+    /// The photos whose header couldn't be read for that in the running command, or in the drag it belongs to: the rest
+    /// of it, a drag's commit included, doesn't try them again and goes on with the white it started from.
+    pub(crate) as_shot_unread: HashSet<PhotoId>,
     /// Full-resolution sources (about 275 MiB at 24 MP).
     full: Vec<cache::FullSource>,
     /// The one source the White Balance Selector reads that the preview slot does not have: one it loaded that the slot
