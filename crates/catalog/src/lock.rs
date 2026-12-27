@@ -43,11 +43,13 @@
 //!   token alone decide: a refusal whose note carries the token of one of this process's locks of
 //!   unknown identity is that lock's (a copy of that note in a copied folder could then still be
 //!   taken for it: on such systems nothing better is known).
-//!   Taking a lock and writing its note, removing the note and releasing the lock, and a refusal's
-//!   check and its reading of the note are each done under [`HELD`]'s mutex, so a refusal never sees
-//!   a lock half taken or half released, nor one of this process's held locks without the note it
-//!   wrote. Otherwise the note names who has the library open, unless it names this process, which
-//!   then doesn't hold it (or can't tell its file): who does is unknown.
+//!   Taking a lock and writing its note, and removing the note and releasing the lock, are each one
+//!   step, listed in [`HELD`] while under way; a step waits only for another one on a file of the
+//!   same identity, and a refused attempt reads the note and the list before it leaves the list. So
+//!   a refusal never sees one of this process's locks half taken or half released, nor without the
+//!   note it wrote, and a library on a share that doesn't answer holds up no other library.
+//!   Otherwise the note names who has the library open, unless it names this process, which then
+//!   doesn't hold it (or can't tell its file): who does is unknown.
 //! - File systems without lock support (some network shares): the library opens unlocked, with a
 //!   warning — refusing it would lock the user out of their own library. Locks over SMB/NFS are
 //!   advisory and depend on the server; the owner file is then the only hint.
@@ -62,7 +64,7 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Condvar, Mutex, PoisonError};
 
 use crate::opened_folder::OpenedFolder;
 
@@ -186,15 +188,128 @@ impl Held {
     }
 }
 
-/// Every lock this process holds now. Its mutex is held while a lock is taken and its owner note
-/// written, while the note is removed and the lock released, and while a refused open looks for its
-/// file here and reads the note, so the list, the notes and the OS's locks agree whenever it is read,
-/// except after an unlock that failed: the entry goes, but a copy of the handle that a spawning child
-/// still has keeps the OS lock until that copy is closed too.
-static HELD: Mutex<Vec<Held>> = Mutex::new(Vec::new());
+/// Every lock this process holds, takes or releases now. Its mutex covers this list only, never disk
+/// work: a step that waits on a share that doesn't answer stops no other library's open or close. The
+/// order of the steps for one library is kept by its entry's [`State`]: a step on a file (taking or
+/// releasing its lock, with its owner note) starts only when no other step on a file of the same
+/// identity is under way ([`Step::begin`]), and its entry says which step it is. So a refusal, which
+/// is told while its own attempt is still listed as being taken, never sees one of this process's
+/// locks half taken or half released, nor one without the note it wrote. Locks of unknown identity
+/// count as one file here: two paths to one file can't be told apart then. The list and the OS's
+/// locks agree except after an unlock that failed: the entry goes, but a copy of the handle that a
+/// spawning child still has keeps the OS lock until that copy is closed too.
+static HELD: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+/// Told whenever a step ends, for the steps waiting on it.
+static STEP_ENDED: Condvar = Condvar::new();
 
-fn held_locks() -> std::sync::MutexGuard<'static, Vec<Held>> {
+fn held_locks() -> std::sync::MutexGuard<'static, Vec<Entry>> {
     HELD.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A lock of this process in [`HELD`], and where it stands.
+#[derive(Debug)]
+struct Entry {
+    lock: Held,
+    state: State,
+}
+
+/// Where a lock of this process stands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum State {
+    /// Its file is being locked and its note written, or the attempt is being refused.
+    Taking,
+    /// Held, its note written (or known not to be).
+    Held,
+    /// Its note is being removed and its file unlocked.
+    Releasing,
+}
+
+/// A step on one lock's file under way, listed in [`HELD`] as [`State::Taking`] or
+/// [`State::Releasing`]. Ending it any way but [`Step::hold`] (a refusal, a failure, an early return
+/// or a panic) takes the lock's entry out of the list.
+struct Step {
+    token: String,
+    kept: bool,
+}
+
+impl Step {
+    /// Start a step for `lock` (new: taking it; listed already: releasing it) once no other step on a
+    /// file of the same identity is under way. A second opener of a library this process is taking or
+    /// releasing therefore waits for that step, on that library's disk only, and is then told as
+    /// after it: refused as this process's while held, or given the lock once released.
+    fn begin(lock: Held) -> Step {
+        let mut list = held_locks();
+        while list.iter().any(|e| e.state != State::Held && e.lock.token != lock.token && e.lock.file == lock.file) {
+            #[cfg(test)]
+            let _ = test_step(TestStep::Wait);
+            list = STEP_ENDED.wait(list).unwrap_or_else(PoisonError::into_inner);
+        }
+        match list.iter_mut().find(|e| e.lock.token == lock.token) {
+            Some(listed) => listed.state = State::Releasing,
+            None => list.push(Entry { lock: lock.clone(), state: State::Taking }),
+        }
+        Step { token: lock.token, kept: false }
+    }
+
+    /// The lock is taken: list it as held, with which note its folder may hold besides its own.
+    fn hold(mut self, beside: Beside) {
+        let mut list = held_locks();
+        if let Some(e) = list.iter_mut().find(|e| e.lock.token == self.token) {
+            e.lock.beside = beside;
+            e.state = State::Held;
+        }
+        self.kept = true;
+        STEP_ENDED.notify_all();
+    }
+
+    /// What this process's held locks say about the file `id`, whose lock this step was refused.
+    fn refused(self, id: Option<FileId>) -> Own {
+        let held: Vec<Held> = held_locks().iter().filter(|e| e.state == State::Held).map(|e| e.lock.clone()).collect();
+        own_lock(&held, id)
+    }
+}
+
+impl Drop for Step {
+    fn drop(&mut self) {
+        if !self.kept {
+            held_locks().retain(|e| e.lock.token != self.token);
+            STEP_ENDED.notify_all();
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum TestStep {
+    /// The OS lock call.
+    Lock,
+    /// Writing the owner note.
+    WriteNote,
+    /// Removing the owner note.
+    RemoveNote,
+    /// The OS unlock call.
+    Unlock,
+    /// About to wait for another step on the same file (the list's mutex is held: don't block here).
+    Wait,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: called at each [`TestStep`] of this thread's locks; an error fails that step.
+    #[allow(clippy::type_complexity)]
+    pub(crate) static STEP_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(TestStep) -> io::Result<()>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Tests only: how many of this process's locks (held, being taken or released) are on the file `id`.
+#[cfg(test)]
+pub(crate) fn listed(id: Option<FileId>) -> usize {
+    held_locks().iter().filter(|e| e.lock.file == id).count()
+}
+
+#[cfg(test)]
+fn test_step(step: TestStep) -> io::Result<()> {
+    STEP_HOOK.with(|h| h.borrow_mut().as_mut().map_or(Ok(()), |hook| hook(step)))
 }
 
 /// A file's volume and its number there.
@@ -324,36 +439,35 @@ impl LibraryLock {
         };
         let id = file_id(&file);
         let owner = LockOwner::this_process(program);
-        // the attempt, what it means for this process's locks and the owner note written or read, in one
-        // step (see HELD): a refusal never reads the note of this process's lock before it's written
-        let attempt = {
-            let mut held = held_locks();
-            match file.try_lock() {
-                Ok(()) => {
-                    let note = serde_json::to_vec_pretty(&owner).ok().and_then(|json| match write_note(dir, folder.as_ref(), &json) {
-                        Ok(()) => Some(json),
-                        Err(e) => {
-                            log::warn!("library {}: can't write {OWNER}: {e}", dir.display());
-                            None
-                        }
-                    });
-                    let beside = if note.is_some() { Beside::Nothing } else { note_left(dir, folder.as_ref()) };
-                    held.push(Held { file: id, token: owner.token.clone(), program: program.to_string(), beside });
-                    Ok(note)
-                }
-                // this process's lock on this very file, if it holds one, and the note there
-                Err(TryLockError::WouldBlock) => {
-                    let note = read_note(dir).ok().flatten();
-                    Err((own_lock(&held, id), note))
-                }
-                Err(TryLockError::Error(e)) => {
-                    drop(held);
-                    return Ok(unlocked(e));
-                }
+        // the attempt is listed as being taken until its note is written, or until it is told as refused:
+        // a refusal never reads the note of this process's lock before it's written (see HELD)
+        let step = Step::begin(Held { file: id, token: owner.token.clone(), program: program.to_string(), beside: Beside::Unknown });
+        #[cfg(test)]
+        let tried = test_step(TestStep::Lock).map_err(TryLockError::Error).and_then(|()| file.try_lock());
+        #[cfg(not(test))]
+        let tried = file.try_lock();
+        let note = match tried {
+            Ok(()) => {
+                let note = serde_json::to_vec_pretty(&owner).ok().and_then(|json| match write_note(dir, folder.as_ref(), &json) {
+                    Ok(()) => Some(json),
+                    Err(e) => {
+                        log::warn!("library {}: can't write {OWNER}: {e}", dir.display());
+                        None
+                    }
+                });
+                step.hold(if note.is_some() { Beside::Nothing } else { note_left(dir, folder.as_ref()) });
+                note
+            }
+            // this process's lock on this very file, if it holds one, and the note there
+            Err(TryLockError::WouldBlock) => {
+                let note = read_note(dir).ok().flatten();
+                return Err(refusal(dir, step.refused(id), note));
+            }
+            Err(TryLockError::Error(e)) => {
+                drop(step);
+                return Ok(unlocked(e));
             }
         };
-        // told outside the step: a refusal takes a backtrace
-        let note = attempt.map_err(|(mine, note)| refusal(dir, mine, note))?;
         // from now on the folder that holds this note is the locked one, whatever its numbers say
         if let (Some(folder), Some(json)) = (&folder, &note) {
             folder.vouch(json);
@@ -403,6 +517,10 @@ impl LibraryLock {
         if self.folder.as_ref().is_some_and(|f| f.check().is_err()) {
             return;
         }
+        #[cfg(test)]
+        if test_step(TestStep::RemoveNote).is_err() {
+            return;
+        }
         let path = self.dir.join(OWNER);
         if crate::opened_folder::holds_exactly(&path, ours) {
             let _ = std::fs::remove_file(&path);
@@ -439,6 +557,8 @@ fn write_note(dir: &Path, folder: Option<&OpenedFolder>, json: &[u8]) -> io::Res
     if NOTE_UNWRITABLE.with(std::cell::Cell::get) {
         return Err(io::Error::other("note unwritable (test)"));
     }
+    #[cfg(test)]
+    test_step(TestStep::WriteNote)?;
     if let Some(folder) = folder {
         folder.check()?;
     }
@@ -454,18 +574,20 @@ impl Drop for LibraryLock {
     /// gone, as before; until then the OS still holds a lock that [`HELD`] no longer lists.
     fn drop(&mut self) {
         if self.held {
-            // the note, the release and its entry in HELD in one step: after an unlock that worked, a
-            // refusal sees the lock held, listed and its note there, or none of them
-            let mut held = held_locks();
+            // listed as being released until the note is gone and the lock released: a refusal sees the
+            // lock held, listed and its note there, or none of them
+            let listed = held_locks().iter().find(|e| e.lock.token == self.token).map(|e| e.lock.clone());
+            let _step = listed.map(Step::begin);
             self.remove_own_note();
-            if let Some(f) = &self.file
-                && let Err(e) = f.unlock()
-            {
+            #[cfg(test)]
+            let unlocked = test_step(TestStep::Unlock).and_then(|()| self.file.as_ref().map_or(Ok(()), File::unlock));
+            #[cfg(not(test))]
+            let unlocked = self.file.as_ref().map_or(Ok(()), File::unlock);
+            if let Err(e) = unlocked {
                 log::warn!("library {}: can't release {LOCK}: {e}", self.dir.display());
                 // closing it releases the lock once no copy of the handle is left
                 self.file = None;
             }
-            held.retain(|h| h.token != self.token);
         }
     }
 }
