@@ -448,6 +448,7 @@ fn publish(
     let mut track = None;
     let mut value = None;
     let mut number_focus = None;
+    let mut reopen_value = None;
     let mut engaged = Engaged { rect: Rect::NOTHING, held: false };
     let ended = events.iter().any(|event| matches!(event, EditEvent::Set { .. } | EditEvent::Commit { .. } | EditEvent::Cancel { .. }));
     // Return or Escape gives the keyboard back too, as LightCraft's fields did (and the dialogs' number fields do):
@@ -526,6 +527,11 @@ fn publish(
             "sliderValue" => {
                 if value.is_none() {
                     value = Some(element.id);
+                    // The field already takes focus during the press. Keep tracking its pointer capture even while
+                    // it has focus, until a move cancels the click or a stationary release completes it.
+                    if real(ui) && stationary_readout_release(ui, element.id, rect, row.enabled && ui.is_enabled() && !keyed && !pending) {
+                        reopen_value = Some(element.id);
+                    }
                 }
                 if let Some(focus) = focus {
                     number_focus = Some(focus.stop.root);
@@ -561,11 +567,10 @@ fn publish(
     } else if keyed && number_focus.is_none() && ui.input(|input| input.pointer.any_released()) {
         ctx.data_mut(|data| data.insert_temp(pending_key, true));
     }
-    if let Some(value_id) = value
-        && real(ui)
-        && stationary_readout_release(ctx, value_id, row.enabled && ui.is_enabled() && !keyed && !pending && number_focus.is_none())
-    {
+    if let Some(value_id) = reopen_value {
+        // The SDK's stop for the component routes focus to its actual text widget, after the scrub ended.
         super::text_field::focus_id(ctx, value_id);
+        ctx.request_repaint();
     }
     ctx.data_mut(|data| data.insert_temp(id.with("engaged"), engaged));
     (track, value)
@@ -573,7 +578,8 @@ fn publish(
 
 /// The pinned framework treats a stationary hold on a click-and-drag part as a drag. Restore the readout's
 /// click when its own primary press is released without moving, pending craft-libs#10848.
-fn stationary_readout_release(ctx: &egui::Context, owner: egui::Id, enabled: bool) -> bool {
+fn stationary_readout_release(ui: &Ui, owner: egui::Id, rect: Rect, enabled: bool) -> bool {
+    let ctx = ui.ctx();
     let key = owner.with("lc-readout-hold");
     let saved = ctx.data_mut(|data| data.remove_temp::<Option<PressStart>>(key)).flatten();
     if !enabled {
@@ -594,7 +600,7 @@ fn stationary_readout_release(ctx: &egui::Context, owner: egui::Id, enabled: boo
         return false;
     }
     if state.buttons.contains(Buttons::PRIMARY) {
-        if pointer::held_press_in(ctx, owner).is_some() {
+        if pointer::held_press_in(ctx, owner).is_some_and(|press| press.origin == start.origin && press.part.is_none()) {
             ctx.data_mut(|data| data.insert_temp(key, Some(start)));
         }
         return false;
@@ -603,9 +609,9 @@ fn stationary_readout_release(ctx: &egui::Context, owner: egui::Id, enabled: boo
         return false;
     }
     let frame = pointer::frame(ctx);
-    frame.time - start.time > MAX_CLICK_TIME
-        && frame.pick_pos == Some(start.origin)
-        && pointer::press_winner_at(ctx, start.origin).is_some_and(|(winner, _)| winner == owner)
+    // Release clears the SDK's capture chain. Use the saved owner and check that the visible readout still contains
+    // the release point; resolving a fresh press can instead hit the field's separate text widget.
+    frame.time - start.time > MAX_CLICK_TIME && frame.pick_pos == Some(start.origin) && ui.rect_contains_pointer(rect)
 }
 
 /// Whether the key named `code` went down in this pass, for the reader `key`, which keeps its own memory of the key
