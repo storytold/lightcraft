@@ -697,12 +697,17 @@ fn resolved_develop<'a>(sc: &'a SidecarData, luts: &[crate::cmd::lut_profiles::L
                 return std::borrow::Cow::Borrowed(&sc.develop);
             }
             // (whether or not a profile here has the id now: one imported later could be given it). The reference
-            // stays with the settings: every packet written from them names the profile again (issue #5771)
+            // stays with the settings: every packet written from them names the profile again (issue #5771). A
+            // reference the settings keep is the one LightCraft wrote them with: a file's that names the same profile
+            // ([`crate::profile_refs::same_profile`]) never replaces it, whether the save kept the file's own (with
+            // less in it, or another amount, [`look_reference_replaced`]) or the other app saved last without
+            // changing the profile; only another profile's does. The amount is the settings', as for any profile this
+            // library doesn't have.
             crate::profile_refs::Resolved::NotImported => {
-                let reference = crate::profile_refs::reference_of(look);
-                if s.profile.unresolved() == Some(&reference) {
+                if s.profile.unresolved().is_some_and(|r| crate::profile_refs::same_profile(&crate::profile_refs::look_of(r), look)) {
                     return std::borrow::Cow::Borrowed(&sc.develop);
                 }
+                let reference = crate::profile_refs::reference_of(look);
                 let mut s = s.clone();
                 s.profile.set_unresolved(reference);
                 return std::borrow::Cow::Owned(Some(DevelopPatch::Full(s)));
@@ -1343,12 +1348,20 @@ pub fn sidecar_packet_with(
 /// and amount, in the photo's description, where the other app and [`crate::profile_refs::look_ref`]
 /// read them. `None` leaves the packet as it is.
 pub fn with_look(packet: String, look: Option<&Value>) -> String {
-    let Some(f) = look.and_then(look_edit::Fields::of) else { return packet };
-    let mut attrs = format!(r#"crs:Name="{}" crs:Amount="{}""#, f.name, f.amount);
-    if let Some(u) = &f.uuid {
-        attrs += &format!(r#" crs:UUID="{u}""#);
+    let Some(look) = look else { return packet };
+    // Each field as the file holds it: control characters as spaces (XML refuses them), a UUID in upper case, and
+    // escaped last, so no later step changes an escape (`&amp;` upper-cased is an entity no reader knows).
+    let text = |k: &str| look.get(k).and_then(Value::as_str).map(lightcraft_develop::ProfileReference::plain).filter(|s| !s.is_empty());
+    let Some(name) = text("name") else { return packet };
+    // the amount as a fraction (1 = 100 %), as the field is stored
+    let amount = look.get("amount").and_then(Value::as_f64).filter(|a| a.is_finite()).map_or(1.0, |a| (a / 100.0).clamp(0.0, 2.0));
+    let mut attrs = format!(r#"crs:Name="{}" crs:Amount="{amount}""#, xml_text(&name));
+    if let Some(u) = text("uuid") {
+        attrs += &format!(r#" crs:UUID="{}""#, xml_text(&u.to_ascii_uppercase()));
     }
-    let group = f.group_element(Some("crs"), Some("rdf")).unwrap_or_default();
+    let group = text("group")
+        .map(|g| format!(r#"<crs:Group><rdf:Alt><rdf:li xml:lang="x-default">{}</rdf:li></rdf:Alt></crs:Group>"#, xml_text(&g)))
+        .unwrap_or_default();
     let element = format!("\n   <crs:Look><rdf:Description {attrs}>{group}</rdf:Description></crs:Look>");
     // into the first description (the one a merge takes the photo's properties from), declaring the namespace
     let Some(start) = packet.find("<rdf:Description") else { return packet };
@@ -1362,6 +1375,12 @@ pub fn with_look(packet: String, look: Option<&Value>) -> String {
         format!("\n    xmlns:crs=\"{}\"", lightcraft_meta::CRS_NS)
     };
     if self_closing { format!("{head}{ns}>{element}\n  </rdf:Description>{tail}") } else { format!("{head}{ns}>{element}{tail}") }
+}
+
+/// `s` as XML text in an attribute or an element: the characters markup gives a meaning escaped. The last step of
+/// writing a field ([`with_look`]).
+fn xml_text(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
 /// The properties LightCraft writes and owns in a sidecar: replaced on every save (removed when
@@ -1431,8 +1450,9 @@ pub const CAPTURED_OWNED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateCr
 pub(crate) struct ProfileAtSave<'a> {
     /// The photo's profile is one this library knows, or one it doesn't whose reference the settings keep
     /// ([`Session::profile_reference_known`]), so the reference beside develop settings of ours ([`DEVELOP_OWNED`]) is
-    /// replaced as they are; otherwise (a profile this library doesn't have, named by no kept reference) the existing
-    /// reference is kept.
+    /// replaced as they are, unless it names that same profile this library doesn't have
+    /// ([`look_reference_replaced`]); otherwise (a profile this library doesn't have, named by no kept reference) the
+    /// existing reference is kept.
     pub known: bool,
     /// The profile the photo had when another app's sidecar (one without develop settings of ours) was last read into
     /// it, as recorded then ([`lightcraft_catalog::Photo::sidecar_read_profile`], [`merge_into`]): our read never
@@ -1445,7 +1465,9 @@ pub(crate) struct ProfileAtSave<'a> {
 }
 
 /// Whether a save of `fresh` over the sidecar `old` replaces (or removes) the profile reference (`crs:Look`) `old`
-/// holds. It does when `fresh` names a profile of its own, or when the photo's profile changed: beside our develop
+/// holds. It does when `fresh` names a profile of its own, except one this library doesn't have that `old` names too
+/// ([`crate::profile_refs::same_profile`]): that reference is the profile's as another app wrote it (its parameters,
+/// copyright…) and stays as it is (issue #5771). It does too when the photo's profile changed: beside our develop
 /// settings (`lc:settings`), the photo has another profile now than the one `old` records (an explicit change), or the
 /// reference is an imported profile's (written by us, [`with_look`]); beside the other app's settings (`old` has none
 /// of ours, the photo's first save after the other app's sidecar was read), the photo has another profile now than
@@ -1457,10 +1479,14 @@ fn look_reference_replaced(old: &str, fresh: &str, profile: &ProfileAtSave) -> b
     let parse = |t: &str| lightcraft_meta::parse_xmp(t.strip_prefix('\u{feff}').unwrap_or(t)).ok();
     let Some(old) = parse(old) else { return true };
     let Some(fresh) = parse(fresh) else { return true };
-    if crate::profile_refs::look_ref(&fresh.properties).is_some() {
-        return true;
-    }
     let Some(look) = crate::profile_refs::look_ref(&old.properties) else { return true };
+    if let Some(now) = crate::profile_refs::look_ref(&fresh.properties) {
+        // (the profile is one this library doesn't have, named by the settings' reference, and the file names it too:
+        // the file's reference stays as it is, with what else it says of the profile; our read takes the reference and
+        // amount from the settings beside it, [`resolved_develop`])
+        let not_here = matches!(crate::profile_refs::resolve(&now, profile.luts), crate::profile_refs::Resolved::NotImported);
+        return !(not_here && crate::profile_refs::same_profile(&look, &now));
+    }
     let profile_id = |settings: &str| {
         serde_json::from_str::<Value>(settings).ok().and_then(|v| v.pointer("/profile/id").and_then(Value::as_str).map(str::to_string))
     };
@@ -1482,31 +1508,6 @@ fn look_reference_replaced(old: &str, fresh: &str, profile: &ProfileAtSave) -> b
         (None, _) => false,
         (Some(_), None) => true,
     }
-}
-
-#[path = "sidecar/look_edit.rs"]
-mod look_edit;
-
-/// What a save of the packet `fresh` makes of the profile reference in the sidecar `old` ([`sidecar_contents`]): `Some`
-/// with the text to merge `fresh` into, whose reference is kept (left out of the properties the save owns). When
-/// both name the same profile ([`crate::profile_refs::same_profile`]), the file's reference is edited where it stands
-/// ([`look_edit::edited`]): the photo's name, group, UUID and amount, and every other member the file has as it is
-/// (the other app's parameters, copyright…); one that can't be edited for sure is kept as it is, at its old amount.
-/// `None` for any other file, whose reference [`look_reference_replaced`] decides on: another profile's is replaced
-/// whole (issue #5771).
-fn look_written<'a>(old: &'a str, fresh: &str) -> Option<std::borrow::Cow<'a, str>> {
-    let fresh = lightcraft_meta::parse_xmp(fresh).ok().and_then(|d| crate::profile_refs::look_ref(&d.properties))?;
-    let body = old.strip_prefix('\u{feff}').unwrap_or(old);
-    let was = lightcraft_meta::parse_xmp(body).ok().and_then(|d| crate::profile_refs::look_ref(&d.properties))?;
-    if !crate::profile_refs::same_profile(&was, &fresh) {
-        return None;
-    }
-    let edited = look_edit::Fields::of(&fresh).and_then(|f| look_edit::edited(body, &f));
-    Some(
-        edited.map_or(std::borrow::Cow::Borrowed(old), |e| {
-            std::borrow::Cow::Owned(format!("{}{e}", if body.len() < old.len() { "\u{feff}" } else { "" }))
-        }),
-    )
 }
 
 /// Write `data` to `path` atomically: a temp file next to it, synced, then renamed over it.
@@ -1554,7 +1555,7 @@ pub struct SidecarSaved {
 /// Returns (contents, merged, backup).
 ///
 /// `profile`: what the save knows of the photo's profile, which decides whether the existing profile reference is
-/// replaced ([`ProfileAtSave`]); a reference to the profile `fresh` names is edited where it stands ([`look_written`]).
+/// replaced ([`ProfileAtSave`]).
 fn sidecar_contents(
     path: &Path,
     fresh: String,
@@ -1574,14 +1575,9 @@ fn sidecar_contents(
     }
     let mut owned = owned_properties(&fresh, gps_owned, captured_owned);
     let text = std::str::from_utf8(&bytes);
-    let edited = text.ok().and_then(|old| look_written(old, &fresh));
-    if edited.is_some() || !profile.known || text.is_ok_and(|old| !look_reference_replaced(old, &fresh, profile)) {
+    if !profile.known || text.is_ok_and(|old| !look_reference_replaced(old, &fresh, profile)) {
         owned.retain(|p| !DEVELOP_OWNED.contains(p));
     }
-    let text = match &edited {
-        Some(e) => Ok(e.as_ref()),
-        None => text,
-    };
     let rules = lightcraft_meta::MergeRules { owned: &owned, owned_if_present: OWNED_IF_STATED };
     let why = match text {
         Ok(old) => match lightcraft_meta::merge_xmp(old, &fresh, rules) {
@@ -2215,7 +2211,8 @@ impl Session {
 
     /// Whether a sidecar save of settings `d` knows what to say of the profile reference (`crs:Look`) beside them: their
     /// profile is ours, a camera profile, a profile imported in this library, or one this library doesn't have whose
-    /// reference the settings keep (issue #5771: the fresh packet names it, and replaces the existing reference). An
+    /// reference the settings keep (issue #5771: the fresh packet names it, and replaces an existing reference to
+    /// another profile, [`look_reference_replaced`]). An
     /// imported profile's id this library doesn't have with no reference kept (settings from before references were
     /// kept) is the one case where the existing reference is all that names the profile: it is kept, and replaced once
     /// the profile resolves or the photo is given another profile.

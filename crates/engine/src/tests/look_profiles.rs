@@ -1892,8 +1892,8 @@ fn an_unresolved_profile_reference_is_written_everywhere_and_found_when_imported
 /// another such profile (by sync, paste, Auto Sync or a preset), replaces the file's reference with the photo's: name,
 /// group, UUID and amount, and reading the sidecar again keeps the photo on the new profile. Before, the save counted
 /// every such profile as unknown and kept the file's old reference beside the new settings, and the next read put the
-/// photo back on the old profile. Saves that keep the file's profile keep its reference whole, with the members
-/// another app wrote, its amount following the settings. Settings with such an id but no reference (from before
+/// photo back on the old profile. Saves that keep the file's profile keep its reference as it is, with the members
+/// another app wrote and its amount; read again, the amount is the settings'. Settings with such an id but no reference (from before
 /// references were kept) still leave the file's reference as it is: it is all that names their profile.
 #[test]
 fn a_save_over_a_sidecar_replaces_another_unresolved_reference() {
@@ -1925,7 +1925,8 @@ fn a_save_over_a_sidecar_replaces_another_unresolved_reference() {
     assert_keeps_look_members(&std::fs::read_to_string(&file).unwrap(), 100.0);
     s.execute("develop.merge", &json!({"settings": {"profile": {"amount": 60.0}}})).unwrap();
     s.save_sidecar(photo).unwrap();
-    assert_keeps_look_members(&std::fs::read_to_string(&file).unwrap(), 60.0);
+    // (the file's reference as it was, at its own amount: our read takes the amount from the settings beside it)
+    assert_keeps_look_members(&std::fs::read_to_string(&file).unwrap(), 100.0);
     s.execute("photo.readMetadataFromFile", &json!({"ids": [photo.0]})).unwrap();
     assert_eq!(reference(&s).map(|r| r.name), Some("Profile A".to_string()), "read again, the photo stays on A");
     assert_eq!(s.develop_of(photo).unwrap().profile.amount, 60.0);
@@ -2044,60 +2045,6 @@ fn assert_keeps_look_members(text: &str, amount: f64) {
     assert!(text.contains(LOOK_MEMBERS), "the reference keeps its members: {text}");
     let look = crate::profile_refs::look_ref(&lightcraft_meta::parse_xmp(text).unwrap().properties).unwrap_or_default();
     assert!(look["amount"].as_f64().is_some_and(|a| (a - amount).abs() < 1e-6), "at {amount}: {look}");
-}
-
-/// Issue #5771 review: a save that keeps the photo's imported profile keeps the file's reference to it whole (another
-/// app wrote it with the profile's parameters and copyright), its amount following the settings. Before, the fresh
-/// reference (name, group, UUID, amount) replaced it, and the members were lost for a reader without the profile.
-#[test]
-fn a_save_keeping_an_imported_profile_keeps_the_files_reference_whole() {
-    let src = temp_dir("keepref");
-    let lib = temp_dir("keepref-lib");
-    super::xmp::write_jpeg(&src.join("photo.jpg"), None);
-    let f = write(&src, "mb1.xmp", &mb1("keepref"));
-    let mut s = Session::new().with_fs();
-    s.open_library(&lib, false).unwrap();
-    s.execute("profile.import", &json!({"paths": [f]})).unwrap();
-    s.execute("library.import", &json!({"paths": [src.join("photo.jpg").to_string_lossy()]})).unwrap();
-    let p = the_profile(&s);
-    let photo = s.catalog.photos().next().unwrap().id;
-    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
-    s.execute("develop.profile", &json!({"id": p.id, "amount": 80})).unwrap();
-    s.save_sidecar(photo).unwrap();
-    let lightcraft_catalog::Source::File { path } = &s.catalog.photo(photo).unwrap().source else { panic!("not a file") };
-    let file = s.sidecar_lookup(photo).find(path).expect("a sidecar");
-    std::fs::write(&file, with_look_members(&std::fs::read_to_string(&file).unwrap())).unwrap();
-    s.execute("photo.increaseRating", &json!({})).unwrap();
-    s.save_sidecar(photo).unwrap();
-    assert_keeps_look_members(&std::fs::read_to_string(&file).unwrap(), 80.0);
-    s.execute("develop.profile", &json!({"id": p.id, "amount": 50})).unwrap();
-    s.save_sidecar(photo).unwrap();
-    assert_keeps_look_members(&std::fs::read_to_string(&file).unwrap(), 50.0);
-    // the reference written as an `rdf:parseType="Resource"` struct without an amount (it applies fully): written
-    // again with the photo's amount, every member it had kept
-    let text = std::fs::read_to_string(&file).unwrap();
-    let (start, end) = (text.find("<crs:Look>").unwrap(), text.find("</crs:Look>").unwrap() + "</crs:Look>".len());
-    // (the name and UUID as the last save wrote them, elements or attributes)
-    let was = crate::profile_refs::look_ref(&lightcraft_meta::parse_xmp(&text).unwrap().properties).unwrap();
-    let attr = |k: &str| {
-        let v = was[k.to_ascii_lowercase()].as_str().unwrap().to_string();
-        if k == "UUID" { v.to_ascii_uppercase() } else { v }
-    };
-    let group = &text[text.find("<crs:Group>").unwrap()..text.find("</crs:Group>").unwrap() + "</crs:Group>".len()];
-    let resource = format!(
-        "<crs:Look rdf:parseType=\"Resource\">\n    <crs:Name>{}</crs:Name>\n    {group}\n    <crs:UUID>{}</crs:UUID>\n    {LOOK_MEMBERS}\n   </crs:Look>",
-        attr("Name"),
-        attr("UUID")
-    );
-    std::fs::write(&file, format!("{}{resource}{}", &text[..start], &text[end..])).unwrap();
-    s.execute("develop.profile", &json!({"id": p.id, "amount": 70})).unwrap();
-    s.save_sidecar(photo).unwrap();
-    let saved = std::fs::read_to_string(&file).unwrap();
-    assert_keeps_look_members(&saved, 70.0);
-    let look = crate::profile_refs::look_ref(&lightcraft_meta::parse_xmp(&saved).unwrap().properties).unwrap();
-    assert_eq!((look["name"].as_str(), look["uuid"].as_str().map(str::to_ascii_uppercase)), (Some(attr("Name").as_str()), Some(attr("UUID"))));
-    let _ = std::fs::remove_dir_all(&src);
-    let _ = std::fs::remove_dir_all(&lib);
 }
 
 /// Issue #5771: syncing between two photos that each name a profile this library doesn't have gives the target the
@@ -3799,51 +3746,70 @@ fn look_members_in(text: &str) -> (bool, bool, Option<f64>) {
     (parameters, copyright, amount)
 }
 
+/// The forms another app's reference to Profile A can take in its sidecar ([`read_their_sidecar`] edits): as written,
+/// a document type, an entity a document type declares, a reference nested in the parameters, an amount with a type,
+/// a second reference.
+const THEIR_FORMS: [(&str, fn(String) -> String); 6] = [
+    ("as written", |t| t),
+    ("a document type", |t| format!("<!DOCTYPE x:xmpmeta>\n{}", t.strip_prefix('\u{feff}').unwrap_or(&t))),
+    ("an entity", |t| {
+        let body = t.strip_prefix('\u{feff}').unwrap_or(&t).to_string();
+        format!("<!DOCTYPE x:xmpmeta [<!ENTITY pa \"Pack A authors\">]>\n{}", body.replacen(">Pack A authors<", ">&pa;<", 1))
+    }),
+    ("a nested reference", |t| {
+        t.replacen(
+            "crs:Contrast2012=\"+12\"/>",
+            "crs:Contrast2012=\"+12\"><crs:Look><rdf:Description crs:Name=\"Inner\" crs:Amount=\"1\"/></crs:Look></rdf:Description>",
+            1,
+        )
+    }),
+    ("an amount with a type", |t| {
+        let (head, rest) = t.split_once(" crs:Amount=\"1\"").unwrap();
+        let (group_at, _) = rest.split_once("<crs:Group>").unwrap();
+        format!("{head}{group_at}<crs:Amount rdf:datatype=\"x\">1</crs:Amount><crs:Group>{}", rest.split_once("<crs:Group>").unwrap().1)
+    }),
+    ("two references", |t| {
+        let second = "<crs:Look><rdf:Description crs:Name=\"Profile A\"><crs:Group><rdf:Alt><rdf:li xml:lang=\"x-default\">Pack A</rdf:li></rdf:Alt></crs:Group></rdf:Description></crs:Look>";
+        t.replacen(
+            "<rdf:Description",
+            &format!("<rdf:Description rdf:about=\"\" xmlns:crs=\"{}\">{second}</rdf:Description>\n  <rdf:Description", lightcraft_meta::CRS_NS),
+            1,
+        )
+    }),
+];
+
+/// The profile reference (`crs:Look` element, the first) in the sidecar text `t`, as written.
+fn look_text(t: &str) -> String {
+    t[t.find("<crs:Look").unwrap()..t.rfind("</crs:Look>").unwrap()].to_string()
+}
+
 /// Issue #5771 review (R1): another app's sidecar names a profile this library doesn't have, with the members a reader
 /// without the profile needs (its parameters and copyright). Read, given another amount and saved over, the file keeps
-/// those members, whatever form its text takes: a document type declaration, a reference nested in the parameters, an
-/// amount with a type. Before, each of these made the save replace the file's reference with one of name, group, UUID
-/// and amount only. Read again, the settings are the ones saved. Every other packet written from the settings (a fresh
-/// sidecar, an exported original, a virtual copy, a synced photo) names the profile by name, group, UUID and amount:
-/// the members are the profile's, only in the sidecar they came from, never kept with the settings.
+/// its reference as it is, whatever form its text takes. Read again, the settings are the ones saved (amount and all),
+/// again and again. Every other packet written from the settings (a fresh sidecar, an exported original, a virtual
+/// copy, a synced photo) names the profile by name, group, UUID and amount: the members are the profile's, only in the
+/// sidecar they came from, never kept with the settings.
 #[test]
-fn a_save_over_keeps_every_member_of_the_files_look() {
+fn a_save_over_keeps_the_files_reference_to_the_same_profile() {
     let a = json!({"name": "Profile A", "group": "Pack A", "uuid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "amount": 100.0});
-    let forms: [(&str, fn(String) -> String); 4] = [
-        ("as written", |t| t),
-        ("a document type", |t| format!("<!DOCTYPE x:xmpmeta>\n{}", t.strip_prefix('\u{feff}').unwrap_or(&t))),
-        ("a nested reference", |t| {
-            t.replacen(
-                "crs:Contrast2012=\"+12\"/>",
-                "crs:Contrast2012=\"+12\"><crs:Look><rdf:Description crs:Name=\"Inner\" crs:Amount=\"1\"/></crs:Look></rdf:Description>",
-                1,
-            )
-        }),
-        ("an amount with a type", |t| {
-            let (head, rest) = t.split_once(" crs:Amount=\"1\"").unwrap();
-            let (group_at, _) = rest.split_once("<crs:Group>").unwrap();
-            format!("{head}{group_at}<crs:Amount rdf:datatype=\"x\">1</crs:Amount><crs:Group>{}", rest.split_once("<crs:Group>").unwrap().1)
-        }),
-    ];
-    for (form, edit) in forms {
+    for (form, edit) in THEIR_FORMS {
         let src = temp_dir("allmembers");
         let lib = temp_dir("allmembers-lib");
         let (mut s, photo, file) = photo_with_sidecar(&src, &lib);
         read_their_sidecar(&mut s, photo, &file, &a, edit);
         let before = std::fs::read_to_string(&file).unwrap();
-        assert_eq!(look_members_in(&before), (true, true, Some(100.0)), "{form}: as written");
-        let settings = s.develop_of(photo).unwrap();
-        assert!(settings.profile.unresolved().is_some(), "{form}: the reference is kept");
+        assert!(s.develop_of(photo).unwrap().profile.unresolved().is_some(), "{form}: the reference is kept");
         s.execute("develop.merge", &json!({"settings": {"profile": {"amount": 60.0}}})).unwrap();
-        s.save_sidecar(photo).unwrap();
-        let saved = std::fs::read_to_string(&file).unwrap();
-        assert_eq!(look_members_in(&saved), (true, true, Some(60.0)), "{form}: saved over: {saved}");
-        assert_eq!(saved.matches("<crs:Look").count(), before.matches("<crs:Look").count(), "{form}: no reference added: {saved}");
-        // read again: the same settings, so the same preview
         let saved_settings = s.develop_of(photo).unwrap();
-        s.execute("photo.readMetadataFromFile", &json!({"ids": [photo.0]})).unwrap();
-        let read = s.develop_of(photo).unwrap();
-        assert_eq!((read.profile.amount, &read, read.hash64()), (60.0, &saved_settings, saved_settings.hash64()), "{form}: read again");
+        for round in 0..3 {
+            s.save_sidecar(photo).unwrap();
+            let saved = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(look_text(&saved), look_text(&before), "{form}, {round}: the file's reference as it was: {saved}");
+            // read again: the same settings, so the same preview
+            s.execute("photo.readMetadataFromFile", &json!({"ids": [photo.0]})).unwrap();
+            let read = s.develop_of(photo).unwrap();
+            assert_eq!((read.profile.amount, &read, read.hash64()), (60.0, &saved_settings, saved_settings.hash64()), "{form}, {round}: read");
+        }
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&lib);
     }
@@ -3875,40 +3841,165 @@ fn a_save_over_keeps_every_member_of_the_files_look() {
 }
 
 /// Issue #5771 review (thread on `same_profile`): a sidecar names the profile by name and group alone; the photo is
-/// then given a reference to the same profile with its UUID. Saved over, the file names the UUID and keeps the members
-/// it had, and read again the photo keeps the UUID. Before, the save kept the file's reference without the UUID, and
-/// the read put the photo on a reference without one (another id).
+/// then given a reference to the same profile with its UUID, at another amount. Saved over, read again (and again),
+/// the photo keeps the UUID, the id it gives and its amount, whatever form the file's reference takes (one LightCraft
+/// can't rewrite either). Before, the read put the photo on the file's reference, without the UUID (another id); and a
+/// save that only edited the file's reference left that read for every file it couldn't edit.
 #[test]
-fn a_save_over_a_reference_without_uuid_writes_the_new_uuid() {
+fn a_reference_with_a_new_uuid_survives_a_save_and_a_read() {
     use lightcraft_develop::ProfileReference;
-    let src = temp_dir("uuidref");
-    let lib = temp_dir("uuidref-lib");
-    let (mut s, photo, file) = photo_with_sidecar(&src, &lib);
     let a = json!({"name": "Profile A", "group": "Pack A", "amount": 100.0});
-    read_their_sidecar(&mut s, photo, &file, &a, |t| t);
-    let reference = |s: &Session| s.develop_of(photo).unwrap().profile.unresolved().cloned();
-    assert_eq!(reference(&s).and_then(|r| r.uuid), None, "no UUID first");
     let with_uuid =
         ProfileReference { name: "Profile A".into(), group: Some("Pack A".into()), uuid: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()) };
-    s.execute("develop.merge", &json!({"settings": {"profile": {"id": with_uuid.id(), "reference": with_uuid}}})).unwrap();
-    s.save_sidecar(photo).unwrap();
-    let saved = std::fs::read_to_string(&file).unwrap();
-    assert_eq!(look_members_in(&saved), (true, true, Some(100.0)), "the file's members stay: {saved}");
-    let look = sidecar_look_on_disk(&s, photo).unwrap();
-    assert_eq!(look["uuid"].as_str(), with_uuid.uuid.as_deref(), "the file names the UUID: {saved}");
-    s.execute("photo.readMetadataFromFile", &json!({"ids": [photo.0]})).unwrap();
-    let read = reference(&s).unwrap();
-    assert_eq!((read.uuid.as_deref(), s.develop_of(photo).unwrap().profile.id.clone()), (with_uuid.uuid.as_deref(), with_uuid.id()), "read again");
+    for (form, edit) in THEIR_FORMS {
+        let src = temp_dir("uuidref");
+        let lib = temp_dir("uuidref-lib");
+        let (mut s, photo, file) = photo_with_sidecar(&src, &lib);
+        read_their_sidecar(&mut s, photo, &file, &a, edit);
+        let reference = |s: &Session| s.develop_of(photo).unwrap().profile.unresolved().cloned();
+        assert_eq!(reference(&s).map(|r| (r.name, r.uuid)), Some(("Profile A".into(), None)), "{form}: no UUID first");
+        s.execute("develop.merge", &json!({"settings": {"profile": {"id": with_uuid.id(), "reference": with_uuid, "amount": 60.0}}})).unwrap();
+        let saved = s.develop_of(photo).unwrap();
+        for round in 0..3 {
+            s.save_sidecar(photo).unwrap();
+            s.execute("photo.readMetadataFromFile", &json!({"ids": [photo.0]})).unwrap();
+            let read = s.develop_of(photo).unwrap();
+            assert_eq!(read.profile.unresolved(), Some(&with_uuid), "{form}, {round}: read again");
+            assert_eq!(
+                (read.profile.id.as_str(), read.profile.amount, read.hash64()),
+                (with_uuid.id().as_str(), 60.0, saved.hash64()),
+                "{form}, {round}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&lib);
+    }
+}
+
+/// Issue #5771: whichever app saved last, a read keeps the reference LightCraft's settings name as long as the file
+/// names the same profile, at the settings' amount (as for any profile this library doesn't have); another profile in
+/// the file replaces it. The other app changing only the amount of the file's reference, or adding a UUID the settings
+/// don't have, leaves the photo as it was; the other app choosing Profile B puts the photo on B.
+#[test]
+fn a_read_keeps_the_settings_reference_unless_the_file_names_another_profile() {
+    let a = json!({"name": "Profile A", "group": "Pack A", "amount": 100.0});
+    let their_edits: [(&str, fn(String) -> String, Option<&str>); 3] = [
+        ("another amount", |t| t.replacen(" crs:Amount=\"1\"", " crs:Amount=\"0.3\"", 1), None),
+        ("a UUID added", |t| t.replacen(" crs:Amount=\"1\"", " crs:Amount=\"1\" crs:UUID=\"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC\"", 1), None),
+        ("another profile", |t| t.replacen("crs:Name=\"Profile A\"", "crs:Name=\"Profile B\"", 1), Some("Profile B")),
+    ];
+    for (edit, their_edit, now) in their_edits {
+        let src = temp_dir("lastsave");
+        let lib = temp_dir("lastsave-lib");
+        let (mut s, photo, file) = photo_with_sidecar(&src, &lib);
+        read_their_sidecar(&mut s, photo, &file, &a, |t| t);
+        s.execute("develop.merge", &json!({"settings": {"profile": {"amount": 60.0}}})).unwrap();
+        s.save_sidecar(photo).unwrap();
+        let ours = s.develop_of(photo).unwrap();
+        // LightCraft saved last: the photo as it was
+        s.execute("photo.readMetadataFromFile", &json!({"ids": [photo.0]})).unwrap();
+        assert_eq!(s.develop_of(photo).unwrap(), ours, "{edit}: LightCraft saved last");
+        // the other app saved last
+        let text = std::fs::read_to_string(&file).unwrap();
+        let theirs = their_edit(text.clone());
+        assert_ne!(theirs, text, "{edit}: the edit applies");
+        std::fs::write(&file, theirs).unwrap();
+        s.execute("photo.readMetadataFromFile", &json!({"ids": [photo.0]})).unwrap();
+        let read = s.develop_of(photo).unwrap();
+        assert_eq!(read.profile.amount, 60.0, "{edit}: the settings' amount");
+        match now {
+            None => assert_eq!(read, ours, "{edit}: the other app saved last"),
+            Some(name) => assert_eq!(read.profile.unresolved().map(|r| r.name.as_str()), Some(name), "{edit}"),
+        }
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&lib);
+    }
+}
+
+/// Whether `text` holds only markup a strict XML reader accepts as far as escapes go: each `&` starts one of the
+/// entities XML predefines or a character reference, and no quoted attribute value holds `<`.
+fn escapes_are_strict(text: &str) -> bool {
+    let entities = text.split('&').skip(1).all(|after| {
+        let Some((name, _)) = after.split_once(';') else { return false };
+        matches!(name, "amp" | "lt" | "gt" | "quot" | "apos")
+            || name.strip_prefix("#x").is_some_and(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit()))
+            || name.strip_prefix('#').is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()))
+    });
+    let (mut in_tag, mut quote) = (false, None);
+    for c in text.chars() {
+        match (in_tag, quote, c) {
+            (_, Some(q), c) if c == q => quote = None,
+            (_, Some(_), '<') => return false,
+            (_, Some(_), _) => {}
+            (false, None, '<') => in_tag = true,
+            (true, None, '"' | '\'') => quote = Some(c),
+            (true, None, '>') => in_tag = false,
+            _ => {}
+        }
+    }
+    entities
+}
+
+/// Issue #5771 review (d8, finding 1): a reference whose name, group and UUID hold `&`, `<`, `>` and `"` is written by
+/// every writer (a fresh sidecar, a save over another profile's reference, an exported original, a virtual copy, a
+/// synced photo) as text a strict reader accepts, and reads back as the same reference, again and again. Before, the
+/// UUID was escaped and then upper-cased (`&AMP;`): a strict reader refused the whole file, and ours read it back as
+/// another UUID that grew with every save.
+#[test]
+fn markup_characters_in_a_reference_are_written_as_text_by_every_writer() {
+    use lightcraft_develop::ProfileReference;
+    let odd = ProfileReference { name: "A & B <x> \"q\"".into(), group: Some("G&<g>\"h\"".into()), uuid: Some("aa&<>\"bb".into()) };
+    let src = temp_dir("markupref");
+    let lib = temp_dir("markupref-lib");
+    super::xmp::write_jpeg(&src.join("other.jpg"), Some("2020-05-06T07:08:09"));
+    let (mut s, photo, file) = photo_with_sidecar(&src, &lib);
+    s.execute("library.import", &json!({"paths": [src.join("other.jpg").to_string_lossy()]})).unwrap();
+    let other = s.catalog.photos().find(|p| p.id != photo).unwrap().id;
+    // over another profile's reference (replaced), then fresh
+    read_their_sidecar(&mut s, photo, &file, &json!({"name": "Profile A", "group": "Pack A", "amount": 100.0}), |t| t);
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"profile": {"id": odd.id(), "reference": odd, "amount": 60.0}}})).unwrap();
+    let ours = s.develop_of(photo).unwrap();
+    assert_eq!(ours.profile.unresolved(), Some(&odd));
+    let names_odd = |what: &str, text: &str| {
+        assert!(escapes_are_strict(text), "{what}: {text}");
+        let look =
+            crate::profile_refs::look_ref(&lightcraft_meta::parse_xmp(text.strip_prefix('\u{feff}').unwrap_or(text)).unwrap().properties).unwrap();
+        assert_eq!(crate::profile_refs::reference_of(&look).id(), odd.id(), "{what}: {look}");
+        assert_eq!((look["name"].as_str(), look["group"].as_str()), (Some(odd.name.as_str()), odd.group.as_deref()), "{what}: {look}");
+        // (the UUID in upper case, as written; the reader gives it in lower case)
+        assert!(text.contains(r#"crs:UUID="AA&amp;&lt;&gt;&quot;BB""#), "{what}: {text}");
+        assert_eq!(look["uuid"].as_str(), odd.uuid.as_deref(), "{what}: {look}");
+    };
+    for (round, fresh) in [(0, false), (1, false), (2, true), (3, true)] {
+        if fresh {
+            std::fs::remove_file(&file).unwrap();
+        }
+        s.save_sidecar(photo).unwrap();
+        names_odd(&format!("saved, {round}"), &std::fs::read_to_string(&file).unwrap());
+        s.execute("photo.readMetadataFromFile", &json!({"ids": [photo.0]})).unwrap();
+        assert_eq!(s.develop_of(photo).unwrap(), ours, "read again, {round}");
+    }
+    let o = crate::export::ExportOptions { format: crate::export::ExportFormat::Original, ..Default::default() };
+    let e = crate::export::export_photo(&mut s, photo, &o, 1).unwrap();
+    names_odd("an exported original", &e.sidecars.iter().find(|(x, _)| *x == "xmp").map(|(_, b)| String::from_utf8_lossy(b).to_string()).unwrap());
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    let r = s.execute("photo.virtualCopy", &json!({"ids": [photo.0]})).unwrap();
+    let copy = lightcraft_catalog::PhotoId(r["ids"][0].as_u64().unwrap());
+    names_odd("a virtual copy", &s.sidecar_packet_of(s.catalog.photo(copy).unwrap()));
+    s.execute("library.select", &json!({"ids": [photo.0, other.0], "active": photo.0})).unwrap();
+    s.execute("develop.sync", &json!({})).unwrap();
+    names_odd("a synced photo", &s.sidecar_packet_of(s.catalog.photo(other).unwrap()));
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
 }
 
 /// Issue #5771 review (d7, finding 1): a member of the file's reference holding a character XML 1.0 forbids, written
-/// as a character reference (`&#1;`). A save over (another amount) leaves that member's bytes as the file had them and
-/// writes no forbidden character of its own: the reference's name, group and UUID come from JSON with control
-/// characters in them. Before, the member was read, kept in the settings and written raw (U+0001) into every packet.
+/// as a character reference (`&#1;`), stays as the file had it on a save over; and a reference named from JSON with
+/// control characters in it is written with none (a fresh sidecar), reading back as the same profile. Before, the
+/// member was read, kept in the settings and written raw (U+0001) into every packet.
 #[test]
-fn a_save_over_writes_no_character_xml_forbids() {
+fn a_save_writes_no_character_xml_forbids() {
     let src = temp_dir("ctrlmember");
     let lib = temp_dir("ctrlmember-lib");
     let (mut s, photo, file) = photo_with_sidecar(&src, &lib);
@@ -3919,50 +4010,19 @@ fn a_save_over_writes_no_character_xml_forbids() {
     let raw = json!({"name": "Profile A\u{1}", "group": "\u{0}Pack A", "uuid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\u{b}"});
     let taken: lightcraft_develop::ProfileReference = serde_json::from_value(raw.clone()).unwrap();
     s.execute("develop.merge", &json!({"settings": {"profile": {"id": taken.id(), "reference": raw, "amount": 60.0}}})).unwrap();
+    let forbidden = |c: char| matches!(c, '\u{0}'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}');
     s.save_sidecar(photo).unwrap();
     let saved = std::fs::read_to_string(&file).unwrap();
-    let forbidden = |c: char| matches!(c, '\u{0}'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}');
     assert!(!saved.chars().any(forbidden), "no forbidden character: {saved:?}");
     assert_eq!(saved.matches(odd).count(), 1, "the file's member as it was: {saved}");
-    assert_eq!(look_members_in(&saved), (true, true, Some(60.0)), "{saved}");
+    std::fs::remove_file(&file).unwrap();
+    s.save_sidecar(photo).unwrap();
+    let fresh = std::fs::read_to_string(&file).unwrap();
+    assert!(!fresh.chars().any(forbidden), "no forbidden character: {fresh:?}");
     let look = sidecar_look_on_disk(&s, photo).unwrap();
     assert_eq!((look["name"].clone(), look["group"].clone(), look["uuid"].clone()), (json!("Profile A"), json!("Pack A"), json!(taken.uuid)));
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
-}
-
-/// Issue #5771: a file's reference that can't be edited for sure (an entity a document type declares, which may stand
-/// for markup; two references) stays as it is on a save over, every member in it: never replaced by fewer.
-#[test]
-fn a_reference_that_cant_be_edited_stays_as_it_is() {
-    let a = json!({"name": "Profile A", "group": "Pack A", "uuid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "amount": 100.0});
-    let forms: [(&str, fn(String) -> String); 2] = [
-        ("an entity", |t| {
-            let body = t.strip_prefix('\u{feff}').unwrap_or(&t).to_string();
-            format!("<!DOCTYPE x:xmpmeta [<!ENTITY pa \"Pack A authors\">]>\n{}", body.replacen(">Pack A authors<", ">&pa;<", 1))
-        }),
-        ("two references", |t| {
-            t.replacen(
-                "<rdf:Description",
-                "<rdf:Description><crs:Look><rdf:Description crs:Name=\"Profile A\"/></crs:Look></rdf:Description>\n  <rdf:Description",
-                1,
-            )
-        }),
-    ];
-    for (form, edit) in forms {
-        let src = temp_dir("stuckref");
-        let lib = temp_dir("stuckref-lib");
-        let (mut s, photo, file) = photo_with_sidecar(&src, &lib);
-        read_their_sidecar(&mut s, photo, &file, &a, edit);
-        let before = std::fs::read_to_string(&file).unwrap();
-        let look_of = |t: &str| t[t.find("<crs:Look").unwrap()..t.rfind("</crs:Look>").unwrap()].to_string();
-        s.execute("develop.merge", &json!({"settings": {"profile": {"amount": 60.0}}})).unwrap();
-        s.save_sidecar(photo).unwrap();
-        let saved = std::fs::read_to_string(&file).unwrap();
-        assert_eq!(look_of(&saved), look_of(&before), "{form}: the file's reference as it was: {saved}");
-        let _ = std::fs::remove_dir_all(&src);
-        let _ = std::fs::remove_dir_all(&lib);
-    }
 }
 
 /// Issue #5771 review: a reference read from another app's sidecar with a tab in its element-form name and no UUID

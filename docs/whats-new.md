@@ -7,9 +7,9 @@
   that profile's name, group and UUID with its settings. A fresh sidecar, an exported original or DNG, a converted
   copy, a virtual copy, a synced, auto-synced or pasted photo and a preset made from it all name the profile again,
   also over a photo that named another such profile. Before, only a save over the first sidecar kept it. A save over a
-  sidecar naming the same profile keeps everything else the file says of it (its parameters, its copyright) and
-  brings its name, group, UUID and amount up to date. A sidecar that names a profile but holds no LightCraft settings
-  doesn't keep it yet.
+  sidecar naming the same profile leaves the file's reference as it is, with everything else it says of the profile
+  (its parameters, its copyright), and reading it back keeps the photo's own reference and amount. A sidecar that
+  names a profile but holds no LightCraft settings doesn't keep it yet.
 - Import the profile later and read the photo's sidecar again: the photo uses it. Choosing another profile drops the
   reference, so the photo no longer counts as edited for it and no file names it.
 

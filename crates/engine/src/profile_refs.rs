@@ -45,18 +45,13 @@ pub fn look_ref(props: &Props) -> Option<Value> {
 /// ([`lightcraft_develop::Profile::unresolved`]) write that reference back (name, group, UUID) at the settings'
 /// amount: a fresh sidecar, an exported original or DNG, a converted copy and every photo the settings were carried to
 /// name the profile as the photo's first sidecar did (issue #5771). The profile's other members (its parameters,
-/// copyright…) are only in the sidecar the reference came from, which a save over it keeps ([`crate::sidecar`]).
+/// copyright…) are only in the sidecar the reference came from, whose reference a save over it keeps
+/// ([`crate::sidecar`]).
 pub fn sidecar_look(d: &lightcraft_develop::DevelopSettings, luts: &[LutProfile]) -> Option<Value> {
     let Some(p) = luts.iter().find(|p| p.id == d.profile.id) else {
-        let r = d.profile.unresolved()?;
+        let mut v = look_of(d.profile.unresolved()?);
         let amount = d.profile.amount.clamp(0.0, 200.0);
-        let mut v = json!({"name": r.name, "amount": if amount.is_finite() { amount } else { 100.0 }});
-        if let Some(g) = &r.group {
-            v["group"] = json!(g);
-        }
-        if let Some(u) = &r.uuid {
-            v["uuid"] = json!(u);
-        }
+        v["amount"] = json!(if amount.is_finite() { amount } else { 100.0 });
         return Some(v);
     };
     let look = p.look.as_ref()?;
@@ -73,6 +68,18 @@ pub fn sidecar_look(d: &lightcraft_develop::DevelopSettings, luts: &[LutProfile]
 pub fn reference_of(look: &Value) -> lightcraft_develop::ProfileReference {
     let text = |k: &str| look.get(k).and_then(Value::as_str).map(lightcraft_develop::ProfileReference::plain).filter(|s| !s.is_empty());
     lightcraft_develop::ProfileReference { name: text("name").unwrap_or_default(), group: text("group"), uuid: text("uuid") }
+}
+
+/// A kept reference as a profile reference ([`look_ref`]'s `{name, group?, uuid?}`), the inverse of [`reference_of`].
+pub(crate) fn look_of(r: &lightcraft_develop::ProfileReference) -> Value {
+    let mut v = json!({"name": r.name});
+    if let Some(g) = &r.group {
+        v["group"] = json!(g);
+    }
+    if let Some(u) = &r.uuid {
+        v["uuid"] = json!(u);
+    }
+    v
 }
 
 /// What a preset's profile reference resolved to.
@@ -93,7 +100,8 @@ pub(crate) fn norm(s: &str) -> String {
 }
 
 /// Whether two profile references ([`look_ref`] values) name the same profile: by UUID when both have one, else by
-/// name and group, as [`resolve`] tells profiles apart.
+/// name and group, as [`resolve`] tells profiles apart. A UUID only one of them has doesn't make them two: the other
+/// app may write a reference without it, and a profile is found by name and group then.
 pub(crate) fn same_profile(a: &Value, b: &Value) -> bool {
     let text = |l: &Value, k: &str| l.get(k).and_then(Value::as_str).map(norm).filter(|s| !s.is_empty());
     match (text(a, "uuid"), text(b, "uuid")) {
