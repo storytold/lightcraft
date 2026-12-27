@@ -728,7 +728,7 @@ fn servers(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let key = str_param(a, "apiKey").unwrap_or_default().trim().to_string();
             if key.is_empty() || key.len() > 200 || key.chars().any(char::is_control) {
-                return Err(bad(CID, "`apiKey` is required — create one in Immich under Settings ▸ API keys"));
+                return Err(bad(CID, "`apiKey` is required — create one in Immich under Settings → API keys"));
             }
             let name = match str_param(a, "name").map(str::trim).filter(|n| !n.is_empty()) {
                 Some(n) if n.chars().count() <= 100 && !n.chars().any(char::is_control) => n.to_string(),
