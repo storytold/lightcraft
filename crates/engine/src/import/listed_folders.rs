@@ -89,6 +89,17 @@ impl ListedFolders {
         dirs.filter(|d| !self.folders.contains_key(*d) && seen.insert(*d)).map(Path::to_path_buf).collect()
     }
 
+    /// The folders that hold `files` and have no listing or a listing that changed since it was taken.
+    /// A listing with no usable time already leaves sidecar lookups to the disk.
+    pub(crate) fn folders_to_list(&self, files: &[String], cancel: &std::sync::atomic::AtomicBool) -> Vec<PathBuf> {
+        let mut seen = HashSet::new();
+        let dirs: Vec<&Path> = files.iter().filter_map(|f| Path::new(f).parent()).filter(|d| seen.insert(*d)).collect();
+        let needs_listing = super::files::at_once(&dirs, cancel, |dir| {
+            self.folders.get(*dir).is_none_or(|folder| folder.modified.is_some() && !self.unchanged(dir, folder.modified))
+        });
+        dirs.into_iter().zip(needs_listing).filter(|(_, needed)| *needed == Some(true)).map(|(dir, _)| dir.to_path_buf()).collect()
+    }
+
     /// List the folders `dirs`, several at once, each counted in `done`. A photo in a folder without `.xmp` files is then
     /// looked up without a question to the disk ([`ListedFolders::find_for_import`]).
     pub(crate) fn list(&mut self, dirs: &[PathBuf], done: &AtomicUsize, cancel: &std::sync::atomic::AtomicBool) {
@@ -112,9 +123,8 @@ impl ListedFolders {
     }
 
     /// A new batch of files is handled: look at the folders' times again. A folder's time is looked at
-    /// once per batch, by the first lookup in it (a look for each photo would cost the round trip each
-    /// that the listing saves), so a sidecar added there while the batch is handled is not seen until
-    /// the next batch.
+    /// once per batch for each listing (a look for each photo would cost the round trip each that the
+    /// listing saves), so a sidecar added there while the batch is handled is not seen until the next batch.
     pub(crate) fn new_batch(&self) {
         self.checked.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
@@ -149,7 +159,11 @@ impl ListedFolders {
 
     /// Take over `walked`'s folders, which are newer than the ones held for them.
     pub(crate) fn absorb(&mut self, walked: ListedFolders) {
-        self.folders.extend(walked.folders);
+        let checked = self.checked.get_mut().unwrap_or_else(|e| e.into_inner());
+        for (dir, folder) in walked.folders {
+            checked.remove(&dir);
+            self.folders.insert(dir, folder);
+        }
     }
 
     /// Whether a listing says `path` is a file, as it was found: the disk need not be asked.
