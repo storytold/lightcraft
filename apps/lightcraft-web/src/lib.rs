@@ -98,8 +98,11 @@ mod notices {
                 return;
             }
             if ui.toast.is_none() {
-                // The app's close button dismisses everything currently displayed.
-                *self = Self::default();
+                // The renderer also clears the composed toast at the first expiry.
+                // Only an earlier dismissal closes all lines together.
+                if self.shown.as_ref().is_some_and(|(_, end, _)| now <= *end) {
+                    *self = Self::default();
+                }
             } else if ui.toast != self.shown {
                 // The app can replace the toast on a later frame, even with no
                 // new refusals. Keep that action separately from our own text.
@@ -176,6 +179,7 @@ mod notices {
             let text = &ui.toast.as_ref().unwrap().0;
             assert!(text.contains("first.jpg, second.jpg") && text.contains("Added one"));
             assert_eq!(text.matches("first.jpg").count(), 1);
+            ui.toast = None; // the renderer expired the action before the next frame
             visible.show(Notices::default(), &mut ui, 3.1);
             let (text, until, _) = ui.toast.as_ref().unwrap();
             assert!(!text.contains("Added one") && text.contains("second.jpg"));
@@ -188,9 +192,16 @@ mod notices {
             visible.show(pending, &mut ui, deadline - 0.5);
             let text = &ui.toast.as_ref().unwrap().0;
             assert!(text.contains("first.jpg, second.jpg, third.jpg") && text.contains("Another drop") && text.contains("Backup failed"));
+            ui.toast = None; // the group expires before the action and the backup warning
             visible.show(Notices::default(), &mut ui, deadline + 0.1);
             let text = &ui.toast.as_ref().unwrap().0;
             assert!(!text.contains("first.jpg") && text.contains("Another drop") && text.contains("Backup failed"));
+            ui.toast = None;
+            visible.show(Notices::default(), &mut ui, deadline + 2.1);
+            assert_eq!(ui.toast.as_ref().unwrap().0, "Backup failed");
+            ui.toast = None; // dismiss the warning while it is still live
+            visible.show(Notices::default(), &mut ui, deadline + 2.2);
+            assert!(ui.toast.is_none());
         }
 
         #[test]
