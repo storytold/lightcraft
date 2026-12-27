@@ -897,16 +897,17 @@ mod imp {
             }
         }
         let Some(job) = &mut s.faces.suggestions else { return none };
+        let until = budget.map(|budget| Instant::now() + budget);
         job.step(budget);
         let bar = embedder.manifest().thresholds.match_cosine.unwrap_or(DEFAULT_THRESHOLD) * 0.8;
-        let items = job
-            .results_after_counter_examples(bar, limit)
+        let (found, whole) = job.results_after_counter_examples(bar, limit, until);
+        let items = found
             .into_iter()
             .map(|(face, score, like_rejected)| {
                 json!({"photo": face.key.0, "index": face.key.1, "rect": super::rect_json(&face.rect), "view": super::rect_json(&face.view), "score": score, "likeRejected": like_rejected})
             })
             .collect();
-        Similar { items, ready: true, pending, complete: job.current_complete(), matching: job.progress() }
+        Similar { items, ready: true, pending, complete: whole && job.current_complete(), matching: job.progress() }
     }
 
     /// `gallery` ranked against `query` without the people the face rejected (compared like people are).
