@@ -1184,3 +1184,50 @@ fn a_thumbnail_is_cut_from_the_decoded_full_source() {
     let cached = s.media.get(p.id, SourceLevel::Thumb).unwrap();
     assert_eq!((cached.width, cached.height), (512, 341), "a thumbnail-sized source is kept, not the full source");
 }
+
+/// Whether a read depends on the camera profiles is what it was asked for, decided before it loads: a raw developed
+/// from its file counts even when the read fails (its file is gone here), a decode of a raw in memory counts, and a
+/// rendered file, a raw shown from its embedded preview, a rendered source in memory and a demo scene do not.
+#[test]
+fn a_read_depends_on_the_camera_profiles_by_what_it_was_asked() {
+    let mut s = crate::Session::new();
+    let file = |id: u64, ext: &str, kind: MediaKind| {
+        let name = format!("lc-gone-{id}.{ext}");
+        let mut p = Photo::new(
+            PhotoId(id),
+            Source::File { path: format!("/nonexistent/{name}") },
+            &name,
+            &ext.to_uppercase(),
+            600,
+            400,
+            "2026-12-27T00:00:00",
+        );
+        p.kind = kind;
+        p
+    };
+    let mut embedded = file(3, "nef", MediaKind::Raw);
+    embedded.preview_only = Some("no decoder for this body".into());
+    let demo = Photo::new(PhotoId(4), Source::Demo { scene: 0 }, "demo", "DEMO", 600, 400, "2026-12-27T00:00:00");
+    let photos = [
+        file(1, "cr3", MediaKind::Raw),
+        file(2, "tif", MediaKind::Image),
+        embedded,
+        demo,
+        file(5, "cr3", MediaKind::Raw),
+        file(6, "cr3", MediaKind::Raw),
+    ];
+    for p in photos {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    // (in memory: a raw's decode of 5, a rendered source standing for 6)
+    let decoded = |raw: bool| DecodedSource::new(Arc::new(Rgb32f::new(8, 8)), Some(SourceInfo { raw, ..Default::default() }));
+    s.media.insert_source(PhotoId(5), SourceLevel::Preview, decoded(true));
+    s.media.insert_source(PhotoId(6), SourceLevel::Preview, decoded(false));
+    let asked: Vec<_> = (1..=6).map(|id| (PhotoId(id), None)).collect();
+    let reads = s.frame_reads(&asked, SourceLevel::Preview);
+    assert_eq!(reads.iter().map(FrameRead::profiled).collect::<Vec<_>>(), [true, false, false, false, true, false]);
+    assert!(reads[0].load().is_err(), "the raw's file is gone: the read fails, and still counts");
+    // (at the thumbnail level, 5 and 6 are fitted from what is in memory)
+    let reads = s.frame_reads(&asked, SourceLevel::Thumb);
+    assert_eq!(reads.iter().map(FrameRead::profiled).collect::<Vec<_>>(), [true, false, false, false, true, false]);
+}

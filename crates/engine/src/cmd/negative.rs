@@ -476,14 +476,14 @@ impl MeasurePlan {
         }
         let wanted: Vec<_> = asked.iter().filter_map(|(i, d)| Some((items.get(*i)?.0, Some(d.clone())))).collect();
         let reads = s.frame_reads(&wanted, SCAN);
+        let measured: std::collections::HashSet<usize> = asked.iter().map(|(i, _)| *i).collect();
         // (a photo measured here gets a new conversion; another one too when the paste changes it otherwise: the
         // commit's rule decides which of them take what is read)
         let on_auto: Vec<_> = items
             .iter()
             .enumerate()
             .filter(|(i, (id, d))| {
-                d.wb.mode == WbMode::Auto
-                    && (asked.iter().any(|(a, _)| a == i) || s.develop_of(*id).is_some_and(|before| crate::needs_own_auto(&before, d)))
+                d.wb.mode == WbMode::Auto && (measured.contains(i) || s.develop_of(*id).is_some_and(|before| crate::needs_own_auto(&before, d)))
             })
             .map(|(i, (id, d))| (i, *id, std::sync::Arc::new(d.clone())))
             .collect();
@@ -530,12 +530,13 @@ impl MeasurePlan {
         )?;
         // each photo's Auto on the positive the paste writes: with the measurement just found, or from the preset's
         // levels when its frame could not be measured
+        let found_at: std::collections::HashMap<usize, usize> = asked.iter().enumerate().map(|(k, (i, _))| (*i, k)).collect();
         let settings: Vec<DevelopSettings> = auto
             .iter()
             .map(|(i, d, _)| {
                 let mut next = (**d).clone();
-                if let Some(k) = asked.iter().position(|(a, _)| a == i) {
-                    next.negative.measured = found.get(k).and_then(|f| f.as_ref().ok()).cloned();
+                if let Some(k) = found_at.get(i) {
+                    next.negative.measured = found.get(*k).and_then(|f| f.as_ref().ok()).cloned();
                 }
                 next
             })
@@ -566,8 +567,8 @@ impl MeasurePlan {
 }
 
 impl Measured {
-    /// Whether a read used a camera profile: what was measured and read holds only with the camera profiles of the
-    /// plan.
+    /// Whether a read was asked of a raw developed with the camera profiles, loaded or not: what was measured and read
+    /// holds only with the camera profiles of the plan.
     pub(crate) fn profiled(&self) -> bool {
         self.reads.profiled
     }
@@ -753,8 +754,9 @@ impl Unchanged {
     }
 
     /// An error that says what moved and that nothing was changed, when the library, the history or a target's
-    /// settings or file moved since the plan of `c`, or the camera profiles did and a read was `profiled` (developed
-    /// with them: a JPEG or TIFF scan has none, and nothing made of it changes with them).
+    /// settings or file moved since the plan of `c`, or the camera profiles did and a read was `profiled` (asked of a
+    /// raw developed with them, whether it loaded or not: a JPEG or TIFF scan has none, and nothing made of it changes
+    /// with them).
     pub(crate) fn check(&self, s: &Session, c: &str, profiled: bool) -> Result<()> {
         let what = if s.library_generation() != self.library {
             "another library was opened"
@@ -781,6 +783,36 @@ impl Unchanged {
     /// measurement or an Auto made with them no longer holds. Every write of what a read made asks this.
     pub(crate) fn profiles_moved(recorded: u64) -> bool {
         crate::camera_profiles::profiles_key() != recorded
+    }
+}
+
+#[cfg(test)]
+impl MeasurePlan {
+    /// This plan as if the camera profiles changed after it was made, before its reads load.
+    pub(crate) fn with_profiles_moved(mut self) -> MeasurePlan {
+        self.reads = self.reads.into_iter().map(crate::media::FrameRead::with_profiles_moved).collect();
+        self.auto_reads = self.auto_reads.into_iter().map(crate::media::FrameRead::with_profiles_moved).collect();
+        self
+    }
+}
+
+#[cfg(test)]
+impl ConvertPlan {
+    /// This plan as if the camera profiles changed after it was made, before its reads load.
+    pub(crate) fn with_profiles_moved(mut self) -> ConvertPlan {
+        self.reads = self.reads.into_iter().map(crate::media::FrameRead::with_profiles_moved).collect();
+        self.unchanged = self.unchanged.with_other_profiles();
+        self
+    }
+}
+
+#[cfg(test)]
+impl RollPlan {
+    /// This plan as if the camera profiles changed after it was made, before its reads load.
+    pub(crate) fn with_profiles_moved(mut self) -> RollPlan {
+        self.reads = self.reads.into_iter().map(crate::media::FrameRead::with_profiles_moved).collect();
+        self.unchanged = self.unchanged.with_other_profiles();
+        self
     }
 }
 
@@ -815,13 +847,15 @@ fn read_batches<T: Send>(
     let stopped = || cancel.load(Ordering::Relaxed);
     let total = reads.len() as u64;
     progress(0, total);
-    let mut made = Reads::default();
+    // (decided by what was asked: a raw read that fails, or is refused below because the profiles changed under it,
+    // makes the run depend on them as much as one that loads)
+    let mut made = Reads { learned: Vec::new(), profiled: reads.iter().any(crate::media::FrameRead::profiled) };
     for (n, chunk) in reads.chunks(read_batch()).enumerate() {
         if stopped() {
             return None;
         }
         let first = n * read_batch();
-        let loaded: Vec<std::result::Result<(T, Option<LearnedFacts>, bool), String>> = chunk
+        let loaded: Vec<std::result::Result<(T, Option<LearnedFacts>), String>> = chunk
             .par_iter()
             .enumerate()
             .map(|(i, read)| {
@@ -835,7 +869,7 @@ fn read_batches<T: Send>(
                     return Err(crate::media::PROFILES_CHANGED.to_string());
                 }
                 let made = each(first + i, &source);
-                Ok((made, read.learned(&source), source.developed_with().is_some()))
+                Ok((made, read.learned(&source)))
             })
             .collect();
         if stopped() {
@@ -844,9 +878,8 @@ fn read_batches<T: Send>(
         for (i, got) in loaded.into_iter().enumerate() {
             sink(
                 first + i,
-                got.map(|(each_made, facts, profiled)| {
+                got.map(|(each_made, facts)| {
                     made.learned.extend(facts);
-                    made.profiled |= profiled;
                     each_made
                 }),
             );
@@ -861,7 +894,8 @@ fn read_batches<T: Send>(
 pub(crate) struct Reads {
     /// The photos' facts the decoders read, for [`Session::learn_from_reads`].
     learned: Vec<LearnedFacts>,
-    /// Whether a read was developed with the camera profiles (a raw): what was made of it holds only while they stay.
+    /// Whether a read was asked of a raw developed with the camera profiles ([`crate::media::FrameRead::profiled`]),
+    /// whether it loaded or not: what the run made holds only while they stay.
     profiled: bool,
 }
 

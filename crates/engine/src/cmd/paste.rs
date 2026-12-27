@@ -149,6 +149,16 @@ impl PastePlan {
 }
 
 #[cfg(test)]
+impl PastePlan {
+    /// This plan as if the camera profiles changed after it was made, before its reads load.
+    pub(crate) fn with_profiles_moved(mut self) -> PastePlan {
+        self.measure = std::mem::replace(&mut self.measure, MeasurePlan::none()).with_profiles_moved();
+        self.unchanged = self.unchanged.with_other_profiles();
+        self
+    }
+}
+
+#[cfg(test)]
 impl PasteRun {
     /// This run as if the camera profiles changed after its plan.
     pub(crate) fn with_other_profiles(mut self) -> PasteRun {

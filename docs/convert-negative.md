@@ -101,8 +101,8 @@ editing other photos does not. Each target on Auto white balance that may need a
 whose conversion the paste changes) has it read in the background too, from the pixels Auto reads everywhere else
 (the thumbnail size: one in memory, else one fitted from a larger one in memory, else the file), so writing the paste
 reads no file; AI masks pasted with the conversion do not change that. A target whose pixels did not load keeps its
-white balance (`autoWbKept`). A change of the camera profiles refuses the paste only when a raw was read, as a TIFF or
-JPEG scan is developed with none. Another paste or sync is refused until it is done, and says so.
+white balance (`autoWbKept`). A change of the camera profiles refuses the paste when it had a raw to read, whether that read
+loaded, failed or was refused because the profiles changed under it; a TIFF or JPEG scan is developed with none. Another paste or sync is refused until it is done, and says so.
 
 With both ticked the targets convert with the source's measurement, as a lab scans a roll. A
 saved selection, preset or command that names the old group, `negative`, means both. A copy states the whole

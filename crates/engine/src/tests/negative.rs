@@ -2749,6 +2749,69 @@ fn a_paste_is_refused_when_the_camera_profiles_change_before_it_is_written() {
     assert!(negative_of(&s, ids[1]).measured.is_some());
 }
 
+/// A change of the camera profiles after the plan, before the worker loads what the plan found in memory, makes every
+/// raw read stale: the worker refuses each. The run still depended on the profiles, so the write is refused as when the
+/// change lands after the reads: for a paste whose scans are raws, for one whose only raw read is a target's Auto
+/// (its scans are rendered sources), for Convert Negative and for a Roll. Nothing is written.
+#[test]
+fn a_stale_raw_read_refuses_the_paste_the_conversion_and_the_roll() {
+    use crate::cmd::negative::{ConvertPlan, RollPlan};
+    use crate::cmd::paste::PastePlan;
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let refused = |e: crate::EngineError, case: &str| {
+        let e = e.to_string();
+        assert!(e.contains("the camera profiles changed while the frames were read"), "{case}: {e}");
+    };
+    // a paste whose scan is a raw in memory
+    let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.5)]);
+    copy_from(&mut s, ids[0], json!(["convertNegative"]));
+    s.execute("library.select", &json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
+    let (before, commits) = (s.develop_of(crate::PhotoId(ids[1])).unwrap(), s.commits());
+    let plan = PastePlan::new(&mut s, "develop.paste", &json!({})).unwrap();
+    assert_eq!(plan.frames(), 1);
+    let run = plan.with_profiles_moved().run(&never, &|_, _| {}).unwrap();
+    refused(s.execute_fn("develop.paste", |s| run.apply(s)).unwrap_err(), "a raw scan");
+    assert_eq!((s.develop_of(crate::PhotoId(ids[1])).unwrap(), s.commits()), (before, commits), "nothing is pasted");
+    // a paste whose scan is a rendered source, and whose one raw read is the Auto of a target that keeps its measurement
+    let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.5), roll_frame(-1.5)]);
+    let kept = crate::PhotoId(ids[2]);
+    s.execute("library.select", &json!({"ids": [ids[2]], "active": ids[2]})).unwrap();
+    s.execute("develop.negative", &json!({"preset": "Gold 200"})).unwrap();
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    copy_from(&mut s, ids[0], json!(["convertNegative"]));
+    let rendered = lightcraft_pipeline::SourceInfo { raw: false, ..Default::default() };
+    s.media.forget(crate::PhotoId(ids[1]));
+    for level in [crate::media::SourceLevel::Thumb, crate::media::SourceLevel::Preview] {
+        s.media.insert_with_info(crate::PhotoId(ids[1]), level, std::sync::Arc::new(roll_frame(1.5)), rendered.clone());
+    }
+    s.execute("library.select", &json!({"ids": [ids[1], ids[2]], "active": ids[1]})).unwrap();
+    let (before, commits) = (s.develop_of(kept).unwrap(), s.commits());
+    let plan = PastePlan::new(&mut s, "develop.paste", &json!({})).unwrap();
+    assert_eq!(plan.frames(), 1, "the rendered scan of the one target to measure");
+    let run = plan.with_profiles_moved().run(&never, &|_, _| {}).unwrap();
+    refused(s.execute_fn("develop.paste", |s| run.apply(s)).unwrap_err(), "a raw Auto read");
+    assert_eq!((s.develop_of(kept).unwrap(), s.commits()), (before, commits), "nothing is pasted");
+    // (with the profiles there were, the same paste is written)
+    let run = PastePlan::new(&mut s, "develop.paste", &json!({})).unwrap().run(&never, &|_, _| {}).unwrap();
+    s.execute_fn("develop.paste", |s| run.apply(s)).unwrap();
+    assert!(negative_of(&s, ids[1]).measured.is_some());
+    // Convert Negative of several photos and a Roll, their scans raws in memory
+    for roll_of in [false, true] {
+        let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.0)]);
+        let commits = s.commits();
+        let e = if roll_of {
+            let run = RollPlan::new(&mut s, &json!({"photos": ids})).unwrap().with_profiles_moved().run(&never, &|_, _| {}).unwrap();
+            run.apply(&mut s).unwrap_err()
+        } else {
+            let run = ConvertPlan::new(&mut s, &json!({"photos": ids})).unwrap().with_profiles_moved().run(&never, &|_, _| {}).unwrap();
+            run.apply(&mut s).unwrap_err()
+        };
+        refused(e, if roll_of { "a roll" } else { "a conversion" });
+        assert_eq!(s.commits(), commits, "roll {roll_of}: nothing is written");
+        assert!(ids.iter().all(|id| !negative_of(&s, *id).enabled), "roll {roll_of}");
+    }
+}
+
 /// A paste measures the file a photo has: when the photo's file content changes at the same path before the paste
 /// is written (a reload of a file changed on disk), the measurement is of other bytes, and nothing is written.
 #[test]

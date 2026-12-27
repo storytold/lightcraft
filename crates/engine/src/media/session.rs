@@ -1381,10 +1381,35 @@ impl FrameRead {
         FrameRead { id, photo: None, source: Some(SourceRef::Loaded(Box::new(source))), learns: false, stores: false, other_profile: false }
     }
 
+    /// This read as if the camera profiles changed after it was planned: a decode in memory it would serve was made
+    /// with the profiles there were then.
+    #[cfg(test)]
+    pub(crate) fn with_profiles_moved(mut self) -> FrameRead {
+        match &mut self.source {
+            Some(SourceRef::Loaded(d)) => d.profiles = !d.profiles,
+            Some(SourceRef::Fit { from, .. }) => from.profiles = !from.profiles,
+            _ => {}
+        }
+        self
+    }
+
     /// What `source`, this read's, can teach the catalog.
     pub fn learned(&self, source: &super::source::DecodedSource) -> Option<LearnedFacts> {
         let info = source.info.clone().filter(|_| self.learns)?;
         Some(LearnedFacts { id: self.id, info, profiles: source.developed_with(), from_proxy: source.from_proxy })
+    }
+
+    /// Whether what this read was asked for is developed with the camera profiles: a raw developed from its sensor
+    /// data, decoded in memory or to be decoded from its file. Decided by what was asked, not by how the read turns
+    /// out, so a read that fails, or is refused because the profiles changed under it, counts as one that loaded.
+    /// A JPEG or TIFF, a smart preview, a raw shown from its embedded preview and a demo scene are developed with none.
+    pub(crate) fn profiled(&self) -> bool {
+        match &self.source {
+            Some(SourceRef::Loaded(d)) => d.developed_with().is_some(),
+            Some(SourceRef::Fit { from, .. }) => from.developed_with().is_some(),
+            Some(SourceRef::File { .. }) => self.photo.as_deref().is_some_and(Photo::develops_raw),
+            Some(SourceRef::Demo { .. } | SourceRef::Smart { .. }) | None => false,
+        }
     }
 
     /// Decode the source.
