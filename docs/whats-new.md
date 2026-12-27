@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Preview Color Grading Blending at full saturation
+- Hold Alt (Option on macOS) while dragging **Blending** to see how the tonal ranges mix. The preview shows wheels
+  that already have a tint at saturation 100. Release Alt to see your actual colours again while you keep dragging
+  (#6526).
+
 ### The import review keeps up with big scans
 - The import review no longer copies its whole list of files on every frame, and its counts and file type buttons
   no longer build a piece of text per file when the file's type is already in upper case (a lower-case extension,

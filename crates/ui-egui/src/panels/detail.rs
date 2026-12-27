@@ -1459,11 +1459,24 @@ fn loupe_request_job(
     job
 }
 
-/// The after image, its zoomed windows and the scopes must agree on what the eyes hide.
+fn preview_blending(app: &LightcraftApp) -> bool {
+    !app.ui.fullscreen
+        && app.ui.right == RightPanel::Edit
+        && app.ui.alt_held
+        && app
+            .ui
+            .dragging_interaction
+            .as_ref()
+            .is_some_and(|drag| drag.control == "grading.blending" && super::edit::captured_slider_is_live(app, drag))
+}
+
+/// Apply temporary develop previews to the after image, its zoomed windows and the scopes.
 pub(super) fn view_edits(app: &LightcraftApp, job: lightcraft_engine::media::RenderJob) -> lightcraft_engine::media::RenderJob {
     let id = job.photo;
+    let active = Some(id) == app.session.active();
     let job = job.with_hidden_grading(app.ui.grading_hidden_for(id));
-    if Some(id) == app.session.active() && app.mask_effects_hidden() { job.without_masks() } else { job }
+    let job = if active && preview_blending(app) { job.with_saturated_grading() } else { job };
+    if active && app.mask_effects_hidden() { job.without_masks() } else { job }
 }
 
 /// Request the loupe's own render at `[rw, rh]` (drafts during drags).
@@ -1877,7 +1890,9 @@ pub(crate) fn all_masks_showable(d: &DevelopSettings, busy: bool) -> bool {
 /// visualized range, Visualize Spots, the clipping warnings).
 pub(crate) fn view_overlay(app: &LightcraftApp, d: &DevelopSettings) -> lightcraft_pipeline::Overlay {
     use lightcraft_pipeline::{MaskView, Overlay};
-    if app.ui.fullscreen {
+    // Blending previews change the render itself. Like other Alt previews, they take priority
+    // over diagnostics such as Visualize HDR, which would grey out the colours being previewed.
+    if app.ui.fullscreen || preview_blending(app) {
         return Overlay::None;
     }
     // Lightroom's temporary previews: clipping, greyscale, sharpening detail / mask

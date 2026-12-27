@@ -106,7 +106,7 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
         if let Some(job) = app.session.render_job(id, edge, edge, false, app.ui.right != RightPanel::Crop) {
             // Include the preview in the job key so pressing or releasing Alt refreshes the histogram.
             let overlay = crate::panels::detail::view_overlay(app, &job.settings).for_hdr_histogram();
-            let job = job.with_overlay(overlay);
+            let job = crate::panels::detail::view_edits(app, job.with_overlay(overlay));
             if app.renderer.live_hdr_histogram.as_ref().is_none_or(|l| l.1 != job.key) {
                 app.renderer.request(Slot::HdrHistogram, job, 95);
             }
