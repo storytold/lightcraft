@@ -281,7 +281,7 @@ impl Session {
             let Source::File { path: from } = &p.source else { return None };
             let to = *to.get(from.as_str())?;
             crate::sidecar::sidecar_moved(p, |read| {
-                super::moves::sidecar_after_move(fs, from, to, share_of(shares, from, to).unwrap_or_default(), read)
+                super::moves::sidecar_after_move(fs, from, to, super::share_of(shares, from, to).unwrap_or_default(), read)
             })
         };
         self.catalog.photos().filter_map(record).collect()
