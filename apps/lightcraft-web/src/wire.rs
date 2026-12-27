@@ -755,10 +755,10 @@ mod tests {
         let id = lightcraft_engine::catalog::PhotoId(r["imported"][0].as_u64().unwrap());
         let replaced = crate::store::png_bytes(96, 64);
         std::fs::write(&file, &replaced).unwrap();
-        let worker = |s: &mut Session| {
+        let worker = |s: &mut Session, original: &[u8]| {
             let job = s.thumb_job(id, 64).unwrap();
             let wire = WireJob::from_job(&job, false, "Thumb");
-            let (rendered, shape) = WorkerCore::default().render_decoded(&wire, Some(&replaced)).unwrap();
+            let (rendered, shape) = WorkerCore::default().render_decoded(&wire, Some(original)).unwrap();
             lightcraft_engine::media::RenderResult {
                 request_id: job.request_id,
                 source_key: job.source_key,
@@ -776,13 +776,16 @@ mod tests {
                 decoded: serde_json::from_str(&serde_json::to_string(&shape).unwrap()).unwrap(),
             }
         };
-        let late = worker(&mut s);
+        let late = worker(&mut s, &replaced);
         s.accept(&late);
         assert!(s.stored_shape_is_wrong(id));
+        // the file changes once more, and the reload reads that one: a third shape, so the late render would be seen
+        let latest = crate::store::png_bytes(64, 160);
+        std::fs::write(&file, &latest).unwrap();
         s.execute("photo.reload", &serde_json::json!({"ids": [id.0]})).unwrap();
         s.accept(&late);
         assert!(!s.stored_shape_is_wrong(id), "the render was made from the file before the reload");
-        let now = worker(&mut s);
+        let now = worker(&mut s, &latest);
         s.accept(&now);
         assert!(!s.stored_shape_is_wrong(id));
         std::fs::remove_dir_all(&dir).unwrap();
