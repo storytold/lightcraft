@@ -49,7 +49,7 @@ pub use craft_raw::sparse;
 pub mod spectral;
 mod wb_estimate;
 
-pub use convert::{dng_lacks_analog_balance, is_supported_downsized_sony_arw};
+pub use convert::{dng_lacks_analog_balance, is_supported_downsized_sony_arw, samples_carry_white_balance};
 pub use craft_raw::{
     BlackLevel, Cfa, MAX_SAMPLES, PREVIEW_PREFIX, PreviewColorSpace, PreviewRange, RawData, RawError, RawFormat, Rect, Result, SemanticMask,
     bounded_preview, embedded_preview, embedded_preview_color_space, embedded_preview_covering, embedded_preview_dynamic_range_optimized,
@@ -232,6 +232,12 @@ pub struct ColorData {
     /// For the RX1RM3, only the gains already applied to the samples belong there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balanced_with: Option<[f32; 3]>,
+    /// The white these tags and the white-balance multipliers beside them name was estimated from the picture (an Epson
+    /// ERF's or Mamiya MEF's preview, else grey world), not recorded by the file. It still serves as the photo's As Shot,
+    /// but it is no white of the file's own ([`spectral::names_as_shot_white`]). Set where the estimate is made, and
+    /// kept by tags made from these ones.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wb_estimated: bool,
 }
 
 /// A decoded raw image.

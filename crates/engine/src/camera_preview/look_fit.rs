@@ -1,11 +1,11 @@
 use super::colour::{PROXY, file_local_look};
-use super::mono::{fit_tone_only_with, monochrome};
+use super::mono::{Grey, fit_tone_only_with};
 use super::pairs::{Attempt, FitPolicy, TONE_FITS, fit_attempt, fit_partial, search_ordered};
 use super::proxy::{CLIP_TOLERANCE, Cr3Framing, LensGeometry, MIN_PREVIEW_FRACTION, extend_tone, proxies, structure_agrees};
 use super::tone::FitContext;
 use super::{CameraLook, CameraTone, CameraTransform, HsvTable, Mat3, RawImage, Rgb32f, ToneMap, luminance_2020};
 
-/// The look fitted to the file's camera JPEG, and whether that JPEG is black and white ([`monochrome`]).
+/// The look fitted to the file's camera JPEG, and whether that JPEG is black and white ([`Grey`]).
 /// `embedded`: the file's embedded lens correction, whose vignetting the render applies ([`look_proxies`]).
 pub(super) fn fit_preview(
     raw: &RawImage,
@@ -14,7 +14,7 @@ pub(super) fn fit_preview(
     lens: Option<&LensGeometry>,
     embedded: Option<&lightcraft_develop::EmbeddedLens>,
     policy: FitPolicy,
-) -> (Option<CameraLook>, bool) {
+) -> (Option<CameraLook>, Grey) {
     let profile = raw.metadata.model.as_deref().and_then(crate::camera_profiles::get);
     fit_preview_with(raw, bytes, transform, lens, embedded, profile.as_deref(), policy)
 }
@@ -29,12 +29,12 @@ pub(super) fn fit_preview_with(
     embedded: Option<&lightcraft_develop::EmbeddedLens>,
     profile: Option<&crate::camera_profiles::CameraProfile>,
     policy: FitPolicy,
-) -> (Option<CameraLook>, bool) {
+) -> (Option<CameraLook>, Grey) {
     if !transform.matrix_is_fallback || !file_local_look(raw.format) {
-        return (None, false);
+        return (None, Grey::default());
     }
-    let Some((sensor, reference, clipped, jpeg_space)) = look_proxies(raw, bytes, transform, lens, embedded) else { return (None, false) };
-    let black_and_white = monochrome(&reference);
+    let Some((sensor, reference, clipped, jpeg_space)) = look_proxies(raw, bytes, transform, lens, embedded) else { return (None, Grey::default()) };
+    let grey = Grey::of(&reference);
     // A camera profile pooled from many photos knows colours this photo shows too little of.
     let colour = profile.and_then(|p| Some((p.matrix().mul(&transform.matrix.inverse()?), p.hue_sat.clone())));
     // Sony's Dynamic Range Optimizer (on by default) brightens the camera JPEG's darker regions,
@@ -51,7 +51,7 @@ pub(super) fn fit_preview_with(
         let bright = FitContext { grey: true, ..context };
         fit_tone_only_with(unclipped.as_ref().unwrap_or(&sensor), &reference, Some(colour), &bright)
     };
-    let Some(look) = with_profile_colour(fitted, colour, pooled, tone_only) else { return (None, black_and_white) };
+    let Some(look) = with_profile_colour(fitted, colour, pooled, tone_only) else { return (None, grey) };
     // the camera's own curve past what this photo's JPEG showed
     let look = with_pooled_tone(look, profile_matrix, pooled);
     let look = if dro { with_dro_off_tone(look) } else { look };
@@ -65,7 +65,7 @@ pub(super) fn fit_preview_with(
             profile.is_some()
         );
     }
-    (Some(look), black_and_white)
+    (Some(look), grey)
 }
 
 /// The colour of the camera model's measured spectral matrices ([`lightcraft_raw::spectral`]) in the space of the

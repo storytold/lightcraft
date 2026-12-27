@@ -60,33 +60,58 @@ pub(crate) enum CopyDngError {
 }
 
 /// The path of a verified raw copy may have been reused. Only give the resulting DNG the
-/// original raw's alias if the bytes supplied to the encoder really have that hash.
+/// original raw's alias if the bytes supplied to the encoder really have that hash. `infrared`: the photo develops in
+/// infrared mode, so its DNG keeps the neutral fallback's colour, never a typical camera's.
 pub(crate) fn write_dng_with(
     file_bytes: Option<&crate::merge::ByteReader>,
     path: &str,
     expected: Option<&str>,
+    infrared: bool,
 ) -> std::result::Result<WrittenDng, CopyDngError> {
     let (bytes, hash) = raw_input(file_bytes, path).map_err(CopyDngError::Conversion)?;
     if expected.is_some_and(|h| h != hash) {
         return Err(CopyDngError::Changed);
     }
-    let (dng, _) = encode_verified_dng(bytes, path, String::new()).map_err(CopyDngError::Conversion)?;
+    let (dng, _) = encode_verified_dng(bytes, path, String::new(), infrared).map_err(CopyDngError::Conversion)?;
     write_verified_dng(path, &dng).map_err(CopyDngError::Conversion)
 }
 
 type WrittenDng = (String, crate::media::ProbeInfo, std::fs::File);
 
 /// A matching DNG whose path is free is preferred. When every match is taken, return the first
-/// match for the caller to handle. Probe the actual bytes of a reused file, including its own hash.
+/// match for the caller to handle. Probe the actual bytes of a reused file, including its own hash. `neutral`: a
+/// photo on the raw has a stored infrared choice (under an imported camera profile), so the DNG keeps the neutral
+/// fallback's colour, never a typical camera's.
 fn write_or_find_dng_for(
     s: &Session,
     path: &str,
     packet: String,
+    neutral: bool,
     taken: &dyn Fn(&str) -> bool,
 ) -> std::result::Result<(WrittenDng, bool, String, DngImage), String> {
     let file_bytes = s.media.file_bytes.as_ref();
-    let (bytes, input_hash) = raw_input(file_bytes, path)?;
-    let (dng, decoded) = encode_verified_dng(bytes, path, packet)?;
+    let read = || {
+        let (bytes, input_hash) = raw_input(file_bytes, path)?;
+        let raw = lightcraft_raw::decode(&bytes).map_err(|e| format!("{path}: {e}"))?;
+        Ok((raw, bytes, input_hash))
+    };
+    write_or_find_dng(file_bytes, path, packet, neutral, taken, &read)
+}
+
+/// The raw a conversion starts from, its file's bytes and their hash.
+type RawRead = std::result::Result<(lightcraft_raw::RawImage, Vec<u8>, String), String>;
+
+/// [`write_or_find_dng_for`] with the raw at `path` as `read` gives it.
+fn write_or_find_dng(
+    file_bytes: Option<&crate::merge::ByteReader>,
+    path: &str,
+    packet: String,
+    neutral: bool,
+    taken: &dyn Fn(&str) -> bool,
+    read: &dyn Fn() -> RawRead,
+) -> std::result::Result<(WrittenDng, bool, String, DngImage), String> {
+    let (raw, bytes, input_hash) = read()?;
+    let (dng, decoded) = encode_verified_raw(raw, bytes, path, packet, neutral)?;
     let image = DngImage::of(&decoded);
     if let Some((existing, info)) = find_same_dng(file_bytes, path, &decoded, taken) {
         let file = crate::read_file::open_regular(&existing).map_err(|e| format!("{existing}: {e}"))?;
@@ -251,9 +276,25 @@ fn raw_input(file_bytes: Option<&crate::merge::ByteReader>, path: &str) -> std::
     Ok((bytes, input_hash))
 }
 
-fn encode_verified_dng(bytes: Vec<u8>, path: &str, packet: String) -> std::result::Result<(Vec<u8>, lightcraft_raw::RawImage), String> {
-    let mut raw = lightcraft_raw::decode(&bytes).map_err(|e| format!("{path}: {e}"))?;
-    crate::camera_preview::with_starting_colour(&mut raw, &bytes);
+fn encode_verified_dng(
+    bytes: Vec<u8>,
+    path: &str,
+    packet: String,
+    infrared: bool,
+) -> std::result::Result<(Vec<u8>, lightcraft_raw::RawImage), String> {
+    let raw = lightcraft_raw::decode(&bytes).map_err(|e| format!("{path}: {e}"))?;
+    encode_verified_raw(raw, bytes, path, packet, infrared)
+}
+
+/// [`encode_verified_dng`] of `raw`, decoded from its file's `bytes`.
+fn encode_verified_raw(
+    mut raw: lightcraft_raw::RawImage,
+    bytes: Vec<u8>,
+    path: &str,
+    packet: String,
+    infrared: bool,
+) -> std::result::Result<(Vec<u8>, lightcraft_raw::RawImage), String> {
+    crate::camera_preview::with_starting_colour_for(&mut raw, &bytes, infrared);
     drop(bytes);
     let dng = lightcraft_raw::write_dng(&raw, &lightcraft_raw::DngWriteOptions { xmp: (!packet.is_empty()).then_some(packet), ..Default::default() })
         .map_err(|e| e.to_string())?;
@@ -354,6 +395,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
             prepared = true;
         }
         let packet = s.sidecar_packet_of(&ph);
+        let neutral = neutral_dng_colour(group.clone());
         // A record of any photo in the library, a deleted one too (restoring it must not leave two photos on one
         // file), or a deleted record of only having browsed it in Local (restoring that one would do the same),
         // other than this photo and its virtual copies, that is on the DNG.
@@ -366,7 +408,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         // earlier in this batch (nothing is committed yet)
         let held_in_batch = |dng: &DngRef| batch.iter().any(|b| b.dng.same_file_as(dng));
         let input_stamp = crate::import::restore_stamp(path);
-        match write_or_find_dng_for(s, path, packet, &|dng| {
+        match write_or_find_dng_for(s, path, packet, neutral, &|dng| {
             let dng = DngRef::new(dng);
             held_in_library(&dng) || held_in_batch(&dng)
         }) {
@@ -516,6 +558,13 @@ fn carry_conversion_caches(s: &mut Session, before: &[std::sync::Arc<lightcraft_
 fn converted_source_group<'a>(photo: &'a Photo, copies: &'a [Arc<Photo>]) -> impl Iterator<Item = &'a Photo> + Clone {
     // Independently relinked copies keep their own source.
     copies.iter().map(Arc::as_ref).filter(move |copy| shares_reload_source(copy, photo)).chain(std::iter::once(photo))
+}
+
+/// Whether the DNG of the raw that `group` ([`converted_source_group`]) develops keeps the neutral fallback's colour,
+/// never a typical camera's (issue #2307): one of them stores the infrared choice. The infrared look itself was
+/// refused before this; this is the stored choice under an imported camera profile ([`crate::media::infrared_photo`]).
+fn neutral_dng_colour<'a>(mut group: impl Iterator<Item = &'a Photo>) -> bool {
+    group.any(|p| crate::media::infrared_photo(p, &p.develop))
 }
 
 fn relink_converted_source<'a>(
@@ -1454,6 +1503,102 @@ mod tests {
         let image = lightcraft_raster::Rgb32f::new(8, 8);
         let source = crate::media::source_info(photo);
         std::fs::write(path, crate::smart::encode(&image, Some(&source)).unwrap()).unwrap();
+    }
+
+    /// Issue #2307: Convert to DNG gives the DNG of a raw whose photo or same-file virtual copy stores the infrared
+    /// choice under an imported camera profile the neutral fallback's colour, as the loupe opens it.
+    #[test]
+    fn convert_to_dng_keeps_the_colour_of_a_stored_infrared_choice_under_a_profile() {
+        use lightcraft_catalog::MediaKind;
+        let mut photo = Photo::new(PhotoId(1), Source::File { path: "/shot.nef".into() }, "shot.nef", "NEF", 8, 8, "");
+        photo.kind = MediaKind::Raw;
+        Arc::make_mut(&mut photo.develop).profile.id = "dcp:test-profile".into();
+        let mut copy = photo.clone();
+        copy.id = PhotoId(2);
+        copy.copy_of = Some(PhotoId(1));
+        let neutral = |photo: &Photo, copy: &Photo| neutral_dng_colour(converted_source_group(photo, &[Arc::new(copy.clone())]));
+        assert!(!neutral(&photo, &copy), "no stored choice");
+        Arc::make_mut(&mut copy.develop).infrared = true;
+        assert!(!crate::media::uses_infrared(&copy, &copy.develop), "the infrared look is off under the profile");
+        assert!(neutral(&photo, &copy), "the copy's stored choice");
+        Arc::make_mut(&mut copy.develop).infrared = false;
+        Arc::make_mut(&mut photo.develop).infrared = true;
+        assert!(neutral(&photo, &copy), "the photo's stored choice");
+    }
+
+    /// Review of #6941: Convert to DNG reuses a DNG beside the raw only when it develops as the photo does now. A DNG
+    /// converted before typical camera colour (issue #2307) holds the neutral fallback's colour tags, so it is not
+    /// reused: it stays as it is and the new DNG, in the photo's colour, takes the next free name. An infrared photo,
+    /// whose DNG keeps the neutral fallback, reuses such a file and never one in a typical camera's colour. The raw
+    /// is read once in every case.
+    #[test]
+    fn converting_reuses_only_a_dng_that_develops_as_the_photo_does() {
+        use crate::camera_preview::{starting_colour_for_photo, with_starting_colour_for};
+        use std::cell::Cell;
+        let (raw, bytes) = crate::camera_preview::tests::grey_jpeg_raw();
+        let dng_of = |neutral: bool| {
+            let mut r = raw.clone();
+            with_starting_colour_for(&mut r, &bytes, neutral);
+            lightcraft_raw::write_dng(&r, &Default::default()).unwrap()
+        };
+        let [legacy, current] = [true, false].map(dng_of);
+        let image = |dng: &[u8]| DngImage::of(&lightcraft_raw::decode(dng).unwrap());
+        assert_ne!(image(&legacy), image(&current), "the two conversions differ in colour");
+        // how a photo that isn't infrared develops: the As Shot it shows, and at As Shot its white-balance gains and
+        // colour matrix
+        let develop = |r: lightcraft_raw::RawImage, file: &[u8]| {
+            let mut opened = r.clone();
+            let (xy, t, _, _) = starting_colour_for_photo(&mut opened, file, None, None, false);
+            let (temp, tint) = crate::files::as_shot_shown(&r, &opened.color, xy);
+            let m: Vec<f64> = t.matrix.0.iter().flatten().copied().collect();
+            ([temp, tint], t.wb, m)
+        };
+        let close = |a: &([f64; 2], [f32; 3], Vec<f64>), b: &([f64; 2], [f32; 3], Vec<f64>)| {
+            a.0 == b.0 && a.1.iter().zip(&b.1).all(|(x, y)| (x - y).abs() < 2e-3) && a.2.iter().zip(&b.2).all(|(x, y)| (x - y).abs() < 2e-3)
+        };
+        let on_raw = develop(raw.clone(), &bytes);
+        let develop_of = |dng: &[u8]| develop(lightcraft_raw::decode(dng).unwrap(), dng);
+        assert!(!close(&develop_of(&legacy), &on_raw), "an earlier neutral DNG develops otherwise than the photo now");
+        // (`neutral`, what, the DNG beside the raw if any, whether it is reused)
+        let cases: [(bool, &str, Option<&[u8]>, bool); 5] = [
+            (false, "an earlier neutral DNG", Some(&legacy), false),
+            (false, "this version's DNG", Some(&current), true),
+            (false, "no DNG beside the raw", None, false),
+            (true, "an infrared photo's own neutral DNG", Some(&legacy), true),
+            (true, "a typical camera's DNG for an infrared photo", Some(&current), false),
+        ];
+        for (n, (neutral, what, beside, reused)) in cases.into_iter().enumerate() {
+            let dir = std::env::temp_dir().join(format!("lc-convert-reuse-colour-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("shot.nef").to_string_lossy().to_string();
+            std::fs::write(&path, &bytes).unwrap();
+            if let Some(beside) = beside {
+                std::fs::write(dir.join("shot.dng"), beside).unwrap();
+            }
+            let reads = Cell::new(0);
+            let read = || {
+                reads.set(reads.get() + 1);
+                Ok((raw.clone(), bytes.clone(), "hash".to_string()))
+            };
+            let ((out, _, _), was_reused, _, kept) = write_or_find_dng(None, &path, String::new(), neutral, &|_| false, &read).unwrap();
+            assert_eq!(was_reused, reused, "{what}");
+            assert_eq!(reads.get(), 1, "{what}: one read of the raw");
+            let expected_name = if reused || beside.is_none() { "shot.dng" } else { "shot-2.dng" };
+            assert!(out.ends_with(expected_name), "{what}: {out}");
+            if let Some(beside) = beside {
+                assert_eq!(std::fs::read(dir.join("shot.dng")).unwrap(), beside, "{what}: the DNG beside the raw is left as it was");
+            }
+            let written = std::fs::read(&out).unwrap();
+            let photo_colour: &[u8] = if neutral { &legacy } else { &current };
+            assert_eq!(kept, image(photo_colour), "{what}: Redo checks the photo's own colour");
+            assert_eq!(image(&written), image(photo_colour), "{what}: the DNG the photo is on holds the photo's colour");
+            if !neutral {
+                let after = develop_of(&written);
+                assert!(close(&after, &on_raw), "{what}: the photo develops after converting as before: {after:?} vs {on_raw:?}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

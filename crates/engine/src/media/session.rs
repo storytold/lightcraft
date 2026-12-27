@@ -866,7 +866,7 @@ impl crate::Session {
         if !src.fits_profiles(crate::camera_profiles::profiles_key()) {
             return None;
         }
-        if src.infrared != uses_infrared(p, &p.develop) || r.source_key.is_some_and(|key| super::quick::source_identity(p, &p.develop) != key) {
+        if !super::cache::infrared_fits(src, p, &p.develop) || r.source_key.is_some_and(|key| super::quick::source_identity(p, &p.develop) != key) {
             return None;
         }
         self.keep_source(r.photo, r.level, src.clone()).then_some(())?;
@@ -1224,7 +1224,9 @@ impl crate::Session {
                         let requested_profile = self.media.camera_profile_of(&q).map(|c| c.0);
                         profiled = current_profile != requested_profile && requested_profile.is_some();
                         learns = current_profile == requested_profile && uses_infrared(p, &p.develop) == uses_infrared(&q, d);
-                        stores = learns && p.develop.removes_hot_pixels() == q.develop.removes_hot_pixels();
+                        stores = learns
+                            && p.develop.removes_hot_pixels() == q.develop.removes_hot_pixels()
+                            && super::infrared_photo(p, &p.develop) == super::infrared_photo(&q, d);
                         Arc::new(q)
                     }
                     _ => p.clone(),

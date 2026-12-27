@@ -58,6 +58,8 @@ pub struct PreviewPath {
     previous: Option<PathBuf>,
     raw: Option<bool>,
     infrared: bool,
+    /// The photo stores the infrared choice: a proxy loaded for it says so ([`crate::media::DecodedSource::infrared_photo`]).
+    infrared_photo: bool,
     orf: bool,
     trust_pre_facts: bool,
 }
@@ -66,13 +68,14 @@ impl PreviewPath {
     pub(crate) fn new(dir: &Path, p: &Photo) -> Self {
         let raw = raw_interpretation(p);
         let infrared = crate::media::uses_infrared(p, &p.develop);
+        let infrared_photo = crate::media::infrared_photo(p, &p.develop);
         let previous = raw.filter(|_| !infrared).map(|_| {
             let h = lightcraft_preview::Hasher128::new().str(&crate::media::content_key(p)).finish();
             shard(dir, &format!("{:032x}.lcsp", h.0))
         });
         let orf = p.format.eq_ignore_ascii_case("ORF");
         let trust_pre_facts = !p.sensor_promoted;
-        Self { dir: dir.to_path_buf(), current: sharded_file_path(dir, p), previous, raw, infrared, orf, trust_pre_facts }
+        Self { dir: dir.to_path_buf(), current: sharded_file_path(dir, p), previous, raw, infrared, infrared_photo, orf, trust_pre_facts }
     }
 
     /// Current and content-only legacy identities, including files retained only for recovery.
@@ -229,6 +232,7 @@ impl PreviewPath {
             match load_compatible(&path, compatibility) {
                 Ok(mut source) => {
                     source.infrared = self.infrared;
+                    source.infrared_photo = self.infrared_photo;
                     return Ok((path, source));
                 }
                 Err(e) if error.is_none() && !matches!(path.try_exists(), Ok(false)) => {
@@ -1123,6 +1127,7 @@ fn load_proxy(path: &Path, compatibility: Compatibility) -> Result<crate::media:
         camera_profile: None,
         outliers: false,
         infrared: false,
+        infrared_photo: false,
         lens: None,
         from_proxy: true,
         reduced: false,

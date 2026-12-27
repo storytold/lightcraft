@@ -34,6 +34,18 @@
 - Guided Upright doesn't come across yet (Lightroom's guides aren't read), and the import report says so. The
   report no longer lists Lightroom's Upright analysis fields as adjustments that weren't imported.
 
+### Raws shot in a black-and-white picture style keep their colour
+- A raw whose camera JPEG is grey (shot in a monochrome picture style, or a colour scene almost without colour) opened
+  with about half its colour when LightCraft has no camera profile or measured colour for that camera. It now starts
+  from a typical camera's colour: on the files measured, 0.88 to 1.24 of the colour of the same photo shot in colour,
+  where it was 0.42 to 0.60. It is approximate, and some cameras come out a little more colourful than their own
+  colour photos; a camera profile made with `lightcraft-cli calibrate` fits the colour to
+  your own colour photos. Only these photos change, edited ones included, and only when the raw records its white balance;
+  infrared photos (and their DNGs), photos whose camera JPEG has colour or too few lit pixels to tell, and raws
+  stored already white balanced (Sony's M and S size ARWs, Canon's sRAW and mRAW, Nikon's small NEFs) are
+  unchanged. Converting such a raw to DNG again writes a second DNG in the new colour beside the one converted
+  before, which is left as it was (#2307).
+
 ### The import review keeps up with big scans
 - The import review no longer copies its whole list of files on every frame, and its counts and file type buttons
   no longer build a piece of text per file when the file's type is already in upper case (a lower-case extension,

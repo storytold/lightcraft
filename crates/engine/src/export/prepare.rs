@@ -153,6 +153,9 @@ enum Work {
         dng: Option<DngCompression>,
         /// The photo uses the Infrared camera look, which a DNG of the raw data can't hold.
         infrared: bool,
+        /// The photo's infrared choice is stored, under an imported camera profile too: its DNG takes the neutral
+        /// fallback's colour, never a typical camera's ([`crate::media::infrared_photo`]).
+        neutral: bool,
         /// Lossy DNG: JPEG quality and the long edge to scale to (`None`: full size).
         quality: u8,
         lossy_edge: Option<u32>,
@@ -411,6 +414,7 @@ fn prepare_guarded(
             ),
             dng,
             infrared: crate::media::uses_infrared(p, &p.develop),
+            neutral: crate::media::infrared_photo(p, &p.develop),
             quality: o.quality,
             lossy_edge: o.resize.is_some().then(|| {
                 let (w, h) = output_size(p, o);
@@ -583,11 +587,20 @@ impl PreparedExport {
         })?
     }
 
+    /// For a DNG of the raw data, whether it takes the neutral fallback's colour (`Work::File::neutral`).
+    #[cfg(test)]
+    pub(super) fn dng_colour_neutral(&self) -> Option<bool> {
+        match &self.work {
+            Work::File { dng: Some(_), neutral, .. } => Some(*neutral),
+            _ => None,
+        }
+    }
+
     pub fn run(self) -> Result<Exported, String> {
         let file_name = self.file_name;
         match self.work {
             Work::Render(w) => w.render(file_name, &mut || Ok(true))?(),
-            Work::File { path, read, packet, dng, infrared, quality, lossy_edge, label, size, remove_location, locations_unknown } => {
+            Work::File { path, read, packet, dng, infrared, neutral, quality, lossy_edge, label, size, remove_location, locations_unknown } => {
                 // (as Convert to DNG does; said here, so the rest of a batch is still exported)
                 if infrared && dng.is_some() {
                     return Err(format!(
@@ -640,7 +653,7 @@ impl PreparedExport {
                     return Err(format!("{label}: DNG export needs a raw photo"));
                 }
                 let mut raw = lightcraft_raw::decode(&bytes).map_err(|e| format!("{label}: {e}"))?;
-                crate::camera_preview::with_starting_colour(&mut raw, &bytes);
+                crate::camera_preview::with_starting_colour_for(&mut raw, &bytes, neutral);
                 drop(bytes);
                 let compression = match dng {
                     DngCompression::Lossless => lightcraft_raw::DngCompression::Lj92 { tile: 256 },

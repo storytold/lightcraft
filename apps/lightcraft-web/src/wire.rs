@@ -673,6 +673,46 @@ mod tests {
         assert!(err.contains("dabs"), "{err}");
     }
 
+    // Review of #6941: the worker fits the infrared look its job names, and nothing else of the photo's infrared choice.
+    // Under an imported camera profile the engine's sources hold the stored choice beside a look that is off: a File,
+    // Loaded or Fit job sends no infrared look then; without a profile it sends the look.
+    #[test]
+    fn a_job_sends_the_infrared_look_and_not_the_stored_choice() {
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned()[0];
+        let mut job = s.thumb_job(id, 128).unwrap();
+        let profile =
+            lightcraft_raw::dcp::DcpProfile { name: "Test".into(), camera_model: "Test".into(), color: Default::default(), default_black_render: 0 };
+        for (look, camera_profile) in [(true, None), (false, Some(("dcp:test".to_string(), Arc::new(profile))))] {
+            let decoded = DecodedSource {
+                infrared: look,
+                infrared_photo: true,
+                ..DecodedSource::new(Arc::new(lightcraft_raster::Rgb32f::new(256, 192)), None)
+            };
+            let sources = [
+                SourceRef::File {
+                    path: "web/h1/a.nef".into(),
+                    max_edge: 128,
+                    loader: None,
+                    fallback: None,
+                    denoise: None,
+                    camera_profile: camera_profile.clone(),
+                    outliers: false,
+                    infrared: look,
+                    infrared_photo: true,
+                    lens: None,
+                    reduced: None,
+                },
+                SourceRef::Loaded(Box::new(decoded.clone())),
+                SourceRef::Fit { from: Box::new(decoded), max_edge: 128 },
+            ];
+            for source in sources {
+                job.source = source;
+                assert_eq!(WireJob::from_job(&job, false, "Thumb").infrared, look, "the look, not the stored choice");
+            }
+        }
+    }
+
     // a job from before windows existed has none
     #[test]
     fn a_job_without_a_window_field_has_no_window() {

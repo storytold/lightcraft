@@ -1776,6 +1776,7 @@ fn quit_warns_when_an_ordinary_render_outlasts_the_deadline() {
             camera_profile: None,
             outliers: false,
             infrared: false,
+            infrared_photo: false,
             lens: None,
             reduced: None,
         };

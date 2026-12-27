@@ -30,6 +30,9 @@ pub(super) struct Transfer {
     pub(super) dir: PathBuf,
     pub(super) how: How,
     pub(super) dng: AsDng,
+    /// The photo's settings store the infrared choice (under an imported camera profile too): its DNG keeps the
+    /// neutral fallback's colour.
+    pub(super) infrared: bool,
     /// [`ImportOptions::backup`]: the backup folder.
     pub(super) backup: Option<PathBuf>,
 }
@@ -168,7 +171,7 @@ pub(super) fn run_transfers(
 
 /// Copy or move one planned file (and Copy as DNG); its item.
 fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> PreparedItem {
-    let Transfer { path, mut info, sidecar, root, dir, how, dng, backup } = t;
+    let Transfer { path, mut info, sidecar, root, dir, how, dng, infrared, backup } = t;
     let mut input_hash = None;
     let mut original = crate::import_move::Original {
         path: PathBuf::from(&path),
@@ -219,7 +222,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
         let weight = usize::try_from(info.file_size).unwrap_or(usize::MAX).saturating_mul(6);
         let _permit = crate::memory::work_gate().acquire(weight);
         use crate::cmd::convert::CopyDngError;
-        match crate::cmd::convert::write_dng_with(file_bytes, &stored, info.content_hash.as_deref()) {
+        match crate::cmd::convert::write_dng_with(file_bytes, &stored, info.content_hash.as_deref(), infrared) {
             Ok((dng, output, file)) => {
                 // The DNG is published and verified: the photo is imported with it. The raw copy goes
                 // only while it is still the file we wrote; one that stays is reported, not failed.

@@ -29,6 +29,13 @@ pub use frame::fs_frame_probe;
 use fs::quick_image_srgb;
 pub use fs::{fs_hooks, fs_look_loader, fs_pair_loader, fs_reduced_loader};
 pub(crate) use load::{DngWhite, WbScaleOf, dng_tone_curve};
+
+/// The As Shot temperature and tint a raw shows when it opens, as loading gives it: on the scale of `before` (the raw as
+/// decoded) at the white `xy` its starting colour gives, read with the colour tags `after` that starting colour left.
+#[cfg(test)]
+pub(crate) fn as_shot_shown(before: &lightcraft_raw::RawImage, after: &lightcraft_raw::ColorData, xy: lightcraft_color::Xy) -> (f64, f64) {
+    WbScaleOf::new(before.format, &before.color, before.wb_multipliers, &before.metadata).as_shot(load::balanced_white(after, xy))
+}
 pub use load::{load_bytes, load_bytes_decoded, load_bytes_with, load_vec, load_vec_for_look, load_vec_pair, load_vec_reduced};
 #[cfg(test)]
 use preview::PLAN_PREFIX;

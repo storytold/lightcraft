@@ -27,6 +27,44 @@ pub(super) fn monochrome(reference: &Rgb32f) -> bool {
     reference.data.len() >= 256 && coloured.saturating_mul(1000) <= reference.data.len()
 }
 
+/// A camera JPEG pixel this bright (linear luminance) shows its colour beyond [`GREY_SPREAD`] unless it is grey.
+const LIT: f32 = 0.015;
+
+/// Whether the camera JPEG has too few lit pixels to tell a black-and-white picture style from a colour one: fewer
+/// than 256 pixels of luminance [`LIT`] or more, or fewer than one in 500 (twice the share of coloured pixels
+/// [`monochrome`] lets pass). Below that its pixels are too dark to show their colour, so a colour JPEG of a dark or
+/// pushed frame can pass [`monochrome`]. A low-key frame with enough lit grey pixels proves itself black and white,
+/// however much of it is black.
+pub(super) fn too_dark_to_tell(reference: &Rgb32f) -> bool {
+    let lit = reference.data.iter().filter(|p| luminance_2020(**p) >= LIT).count();
+    lit < 256 || lit.saturating_mul(500) < reference.data.len()
+}
+
+/// What a camera JPEG showed of colour, for the starting colour ([`super::colour::starting_colour_at`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Grey {
+    /// Black and white ([`monochrome`]): the JPEG teaches no colour, only its tone curve.
+    pub black_and_white: bool,
+    /// Also nearly black: too few lit pixels to tell a black-and-white picture style from a colour one
+    /// ([`too_dark_to_tell`]).
+    pub nearly_black: bool,
+}
+
+impl Grey {
+    /// What `reference`, a camera JPEG's proxy, shows.
+    pub(super) fn of(reference: &Rgb32f) -> Grey {
+        let black_and_white = monochrome(reference);
+        Grey { black_and_white, nearly_black: black_and_white && too_dark_to_tell(reference) }
+    }
+}
+
+impl From<bool> for Grey {
+    /// A JPEG black and white or not, with light enough to show its colour.
+    fn from(black_and_white: bool) -> Grey {
+        Grey { black_and_white, nearly_black: false }
+    }
+}
+
 /// The look of a raw whose camera JPEG is black and white ([`monochrome`]; issue #577) and gave no look with a camera
 /// profile's colour in [`fit_preview`] (or whose model has no profile). Such a JPEG has no colour to fit, so the photo
 /// would start from the spectral matrices or the neutral fallback with the default tone curve, about 1.3 EV darker

@@ -26,11 +26,12 @@ mod proxy;
 mod tone;
 
 #[cfg(test)]
-pub(crate) use colour::{PROFILE_PROXY, dng_colour, dng_tone_eligible, starting_colour};
+pub(crate) use colour::{PROFILE_PROXY, dng_colour, dng_tone_eligible, starting_colour, with_starting_colour};
 #[cfg(test)]
 use colour::{PROXY, starting_colour_at, starting_colour_with};
 pub(crate) use colour::{
-    correspondence_correction, file_local_look, starting_colour_at_file_gain, starting_colour_for_photo, starting_colour_tags, with_starting_colour,
+    correspondence_correction, file_local_look, neutral_may_change_dng_colour, starting_colour_at_file_gain, starting_colour_for_photo,
+    starting_colour_tags, with_starting_colour_for,
 };
 #[cfg(test)]
 use hue_sat::{fit_hue_sat, hue_saturation};
@@ -118,7 +119,9 @@ use tone::{FitContext, ToneFit, fit_tone, fit_tone_conditional, highlights};
 /// 40: DNG previews that may show embedded develop edits are skipped for tone and chroma fitting (#4197).
 /// 41: a fit that needs the grey anchor is refused when channels cancel too strongly in it (#6584).
 /// 42: RX1RM3 downsized YCbCr fits use the remaining white-balance gains.
-pub const LOOK_VERSION: u32 = 42;
+/// 43: a black-and-white camera JPEG of a model without a camera profile or spectral matrices takes a typical camera's
+/// colour instead of the neutral fallback when the file names its as-shot white and is no infrared photo (#2307).
+pub const LOOK_VERSION: u32 = 43;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {
@@ -129,4 +132,4 @@ pub(crate) struct CameraLook {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

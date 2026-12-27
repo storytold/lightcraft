@@ -169,7 +169,15 @@ pub(super) fn embedded_thumb_key(k: Hash128) -> Hash128 {
 /// Whether these settings request an infrared camera look from the photo's raw decoder. An imported camera profile
 /// replaces the fitted look, so the setting stays stored but is not in use while one is chosen.
 pub(crate) fn uses_infrared(p: &Photo, settings: &super::DevelopSettings) -> bool {
-    p.fitted_look() && settings.infrared && !crate::cmd::dcp_profiles::is_dcp_id(&settings.profile.id)
+    infrared_photo(p, settings) && !crate::cmd::dcp_profiles::is_dcp_id(&settings.profile.id)
+}
+
+/// Whether these settings store the infrared choice for a photo with a fitted look, whatever profile is chosen
+/// ([`super::RawDecode::infrared_photo`]): under an imported camera profile, which turns the infrared look off
+/// ([`uses_infrared`]), the tone the profile keeps from the camera JPEG is still fitted on the photo's own colour, never
+/// a typical camera's (issue #2307), and its DNGs keep the neutral fallback's colour.
+pub(crate) fn infrared_photo(p: &Photo, settings: &super::DevelopSettings) -> bool {
+    p.fitted_look() && settings.infrared
 }
 
 pub(crate) fn decoder_key(p: &Photo) -> u64 {
@@ -210,6 +218,11 @@ pub(super) fn source_identity(p: &Photo, settings: &super::DevelopSettings) -> H
     }
     if let Some(raw) = crate::smart::raw_interpretation(p) {
         k.str("raw-interpretation").u64(u64::from(raw));
+    }
+    // (the infrared look is in the decoder key; the stored choice only where the look doesn't imply it, so no key made
+    // before it changes)
+    if infrared_photo(p, settings) && !uses_infrared(p, settings) {
+        k.str("infrared-kept-tone");
     }
     let lens = lens_key(p);
     if lens != 0 {
