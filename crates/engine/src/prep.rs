@@ -1437,7 +1437,9 @@ impl Session {
         // (looked at after the rows: those stopped by their row are not counted again)
         #[cfg(not(target_arch = "wasm32"))]
         let without_row =
-            self.follow_ups.drain(..).filter(|f| (f.build.running() || f.build.again() > 0) && !f.build.cancel.swap(true, Ordering::Relaxed)).count();
+            self.follow_ups.iter().filter(|f| (f.build.running() || f.build.again() > 0) && !f.build.cancel.swap(true, Ordering::Relaxed)).count();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.drop_follow_ups();
         #[cfg(target_arch = "wasm32")]
         let without_row = 0;
         asked + without_row

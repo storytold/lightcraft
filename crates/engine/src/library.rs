@@ -1243,9 +1243,7 @@ impl Session {
         self.folder_metadata = None;
         // nor do tasks waiting in line carry over: they name the old library's photos and folders
         #[cfg(not(target_arch = "wasm32"))]
-        for f in self.follow_ups.drain(..) {
-            f.build.library_closed.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
+        self.drop_follow_ups();
         let dropped = self.activity.library_changed();
         if dropped > 0 {
             log::info!("library: {dropped} task(s) waiting in line were dropped with the old library");

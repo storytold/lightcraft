@@ -424,6 +424,42 @@ fn builds_wait_for_one_without_a_row_of_its_own() {
     assert_eq!(s.take_unreported_builds().len(), 2, "the one without a row and the first of the two");
 }
 
+/// Given ended builds whose follow-ups wait in line and which no frontend has announced yet, when the library is
+/// switched or every task cancelled, then they no longer say that a build follows.
+#[test]
+fn a_build_promises_no_follow_up_that_was_dropped_from_the_line() {
+    let dir = temp_dir("dropped-follow-up");
+    let mut s = Session::new().with_fs();
+    for switch in [true, false] {
+        let builds = [1, 2].map(|id| {
+            let build = Arc::new(PreviewBuild { total: 1, ..Default::default() });
+            build.outdated.lock().unwrap().push(id);
+            build.finished.store(true, Ordering::Release);
+            s.follow_ups.push(FollowUp { build: build.clone(), edge: Some(256), force: false });
+            build
+        });
+        // (one was replaced by the other, and another task has the lane)
+        s.keep_unreported_build(builds[0].clone());
+        s.preview_build = Some(builds[1].clone());
+        let row = s.activity.start("previews", "Building previews", Cancel::Yes);
+        s.start_waiting();
+        assert_eq!(tasks(&mut s).len(), 3, "both follow-ups wait");
+        assert_eq!(builds.each_ref().map(|b| b.again()), [1, 1]);
+        if switch {
+            s.open_library(&dir, true).unwrap();
+        } else {
+            s.execute("activity.cancel", &json!({"all": true})).unwrap();
+        }
+        assert_eq!(tasks(&mut s).len(), 1, "switched: {switch}");
+        assert_eq!(builds.each_ref().map(|b| b.again()), [0, 0], "switched: {switch}");
+        assert!(!s.take_unreported_builds().is_empty(), "still to be announced");
+        s.preview_build = None;
+        drop(row);
+    }
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The photos a build set aside (a camera profile was saved meanwhile) are built again once it has ended, whatever its
 /// size; not when it was stopped, nor after every task was cancelled, nor in the library opened after it.
 #[test]

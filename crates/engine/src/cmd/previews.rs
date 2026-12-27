@@ -84,8 +84,8 @@ pub struct PreviewBuild {
     /// Of those, the ones whose jobs were made before the camera profiles changed, set aside while the build runs: they
     /// are neither done nor failed, and are built again with new jobs ([`PreviewBuild::again`]).
     pub(crate) outdated: Mutex<Vec<u64>>,
-    /// The library was closed while it ran: nothing follows for the photos set aside.
-    pub(crate) library_closed: AtomicBool,
+    /// Nothing follows for the photos set aside any more ([`Session::drop_follow_ups`]).
+    pub(crate) nothing_follows: AtomicBool,
     /// Started by an automatic preparation plan. Explicit requests can also use background pacing.
     pub automatic: bool,
     /// Yield to the photo on screen and to foreground build requests.
@@ -244,9 +244,9 @@ impl PreviewBuild {
 
     /// How many photos the build left out because the camera profiles changed after it was asked for. A build of them
     /// follows once this one has ended (`line_up_follow_ups`), or the background preparation starts over. 0 when
-    /// the build was stopped or its library closed, as nothing follows then.
+    /// the build was stopped, its library closed or every task cancelled, as nothing follows then.
     pub fn again(&self) -> usize {
-        if self.stopping() || self.library_closed.load(Ordering::Relaxed) {
+        if self.stopping() || self.nothing_follows.load(Ordering::Relaxed) {
             return 0;
         }
         self.outdated.lock().unwrap_or_else(PoisonError::into_inner).len()
@@ -911,6 +911,19 @@ pub(crate) fn line_up_follow_ups(s: &mut Session) {
         // (the line is full: it is asked again when it is looked at next)
         if s.activity.enqueue(kind, label, f.request()).is_err() {
             s.follow_ups.push(f);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Session {
+    /// No build follows for the photos that builds have set aside so far: the library closes, or every task is cancelled.
+    /// Also of a build whose follow-up is in the line already, which is cleared next: the end of that build may not have
+    /// been announced yet ([`Session::take_unreported_builds`]).
+    pub(crate) fn drop_follow_ups(&mut self) {
+        let follow_ups = self.follow_ups.drain(..).map(|f| f.build);
+        for build in follow_ups.chain(self.unreported_builds.iter().cloned()).chain(self.preview_build.clone()) {
+            build.nothing_follows.store(true, Ordering::Relaxed);
         }
     }
 }
