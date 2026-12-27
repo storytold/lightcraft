@@ -828,11 +828,15 @@ enum Held {
 /// The one rule for "this is ours", used by every step of [`migrate`] and its recovery that renames
 /// over, writes over or deletes a name: a file there is ours only when it is a regular file of its
 /// own (not a link, folder, FIFO or socket), has the name of a smart preview (or of one set aside,
-/// [`preview_name`]) and starts as every smart preview does ([`MAGIC`], which the reader requires
-/// and every build has written). Anything else at the name is not ours: an `AlreadyExists` error,
-/// so it is never replaced, moved or deleted and the caller reports it. A file that can't be opened
-/// or read to the end is an error too (it may be a complete preview). The check reads a few bytes,
-/// and the header and the JPEG end marker of a preview.
+/// [`preview_name`]) and its bytes begin as a smart preview's do: they start with [`MAGIC`] (which
+/// the reader requires and every writer puts first), or they are all of the file and a part of
+/// [`MAGIC`] (empty included), as a write cut short leaves it: builds that wrote previews in place,
+/// a copy across drives by them, or the reservation of [`restore`] before its bytes are written.
+/// Such a file holds nothing but our own bytes, so it is a damaged preview of ours. Anything else at
+/// the name is not ours: an `AlreadyExists` error, so it is never replaced, moved or deleted and the
+/// caller reports it. A file that can't be opened or read to the end is an error too (it may be a
+/// complete preview). The check reads a few bytes, and the header and the JPEG end marker of a
+/// preview.
 fn held(path: &Path) -> std::io::Result<Held> {
     use std::io::{Read, Seek, SeekFrom};
     let status = match std::fs::symlink_metadata(path) {
@@ -851,7 +855,8 @@ fn held(path: &Path) -> std::io::Result<Held> {
     let mut head = Vec::with_capacity(MAGIC.len());
     (&mut file).take(MAGIC.len() as u64).read_to_end(&mut head)?;
     if head != MAGIC {
-        return Err(not_ours());
+        // shorter than MAGIC only at the end of the file: a write of ours cut short there
+        return if MAGIC.starts_with(&head) { Ok(Held::Damaged) } else { Err(not_ours()) };
     }
     #[cfg(test)]
     if let Some(fault) = tests::READ_FAULT.with(std::cell::Cell::get) {

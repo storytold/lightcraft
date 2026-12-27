@@ -21,7 +21,8 @@
   check the new folder, the preview is kept and the error reported (#6896).
 - Moving or deleting smart previews, and putting back one a crash left aside, never moves, replaces or deletes a
   file in either folder that is not a smart preview of LightCraft (another name or other contents, a link, a
-  folder). It stays where it is, and the change of folder lists it as not handled.
+  folder). It stays where it is, and the change of folder lists it as not handled. A smart preview that an earlier
+  version left cut short by a full drive or a crash, even an empty one, is still moved or deleted with the others.
 
 ### Imported virtual copies keep their own keywords and caption
 - File ▸ Import Lightroom Catalog… no longer gives a virtual copy its original's keywords or caption when the copy

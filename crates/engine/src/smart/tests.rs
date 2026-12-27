@@ -1380,13 +1380,13 @@ fn an_unreadable_name_is_never_replaced() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// Files at a preview's name that are not ours: readable data, an empty file, a link to a preview
-/// of ours, a folder. None of them is ever replaced, moved or deleted.
+/// Files at a preview's name that are not ours: readable data, data shorter than [`MAGIC`] that
+/// is no part of it (it begins as [`MAGIC`] does, then differs), a link to a preview of ours, a folder. None of them is ever replaced, moved or deleted.
 fn foreign(at: &Path, what: usize) {
     std::fs::create_dir_all(at.parent().unwrap()).unwrap();
     match what {
         0 => std::fs::write(at, b"theirs").unwrap(),
-        1 => std::fs::write(at, b"").unwrap(),
+        1 => std::fs::write(at, b"LCX").unwrap(),
         #[cfg(unix)]
         2 => {
             let target = at.with_extension("target");
@@ -1402,7 +1402,7 @@ fn foreign_kept(at: &Path, what: usize) -> bool {
     let Ok(status) = std::fs::symlink_metadata(at) else { return false };
     match what {
         0 => std::fs::read(at).is_ok_and(|b| b == b"theirs"),
-        1 => status.is_file() && status.len() == 0,
+        1 => status.is_file() && std::fs::read(at).is_ok_and(|b| b == b"LCX"),
         2 => status.file_type().is_symlink() && std::fs::read(at).is_ok_and(|b| b == ours(b"linked")),
         _ => status.is_dir(),
     }
@@ -1498,4 +1498,64 @@ fn move_and_delete_never_touch_a_file_that_is_not_ours() {
     assert_eq!((done, failed.len()), (0, 2), "{failed:?}");
     assert_eq!((std::fs::read(&src).unwrap(), std::fs::read(&aside).unwrap()), (ours(b"preview"), b"theirs".to_vec()));
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A preview of ours cut short before the end of [`MAGIC`] (empty included), as a write in place by
+/// an older build, its copy across drives or a reservation interrupted by a crash leaves it: it is
+/// ours and damaged, so Move moves it, Delete removes it, a complete preview replaces it at the
+/// destination and in recovery, and set aside it goes back under its name. Never reported as a
+/// file that is not ours (review of #6934).
+#[test]
+fn our_previews_cut_short_inside_the_magic_are_ours() {
+    let good = encode(&lightcraft_scenes::demo_library()[0].render(64, 40), None).unwrap();
+    let name = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp";
+    for len in [0, 3, MAGIC.len() - 1] {
+        let short = &MAGIC[..len];
+        // the source in the old folder: moved, or removed
+        for existing in [Existing::Move, Existing::Discard] {
+            let base = temp(&format!("short-src-{len}-{existing:?}"));
+            let (a, b) = (base.join("a"), base.join("b"));
+            let (src, dst) = (a.join("a1").join(name), b.join("a1").join(name));
+            std::fs::create_dir_all(a.join("a1")).unwrap();
+            std::fs::create_dir_all(&b).unwrap();
+            std::fs::write(&src, short).unwrap();
+            assert_eq!(stats(&a).0, 1, "{len}: counted");
+            assert_eq!(migrate(&a, &b, existing), (1, Vec::new()), "{len} {existing:?}");
+            assert!(std::fs::symlink_metadata(&src).is_err(), "{len} {existing:?}: gone from the old folder");
+            assert_eq!(stats(&a).0, 0, "{len} {existing:?}");
+            let moved = std::fs::read(&dst).ok();
+            assert_eq!(moved.as_deref(), (existing == Existing::Move).then_some(short), "{len} {existing:?}");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+        // at the destination: a complete preview replaces it
+        let base = temp(&format!("short-dst-{len}"));
+        let (a, b) = (base.join("a"), base.join("b"));
+        let (src, dst) = (a.join("a1").join(name), b.join("a1").join(name));
+        std::fs::create_dir_all(a.join("a1")).unwrap();
+        std::fs::create_dir_all(b.join("a1")).unwrap();
+        std::fs::write(&src, &good).unwrap();
+        std::fs::write(&dst, short).unwrap();
+        assert_eq!(migrate(&a, &b, Existing::Move), (1, Vec::new()), "{len}: destination");
+        assert_eq!(std::fs::read(&dst).unwrap(), good, "{len}: the complete preview replaced it");
+        assert!(std::fs::symlink_metadata(&src).is_err(), "{len}: moved");
+        let _ = std::fs::remove_dir_all(&base);
+        // under the name recovery wants: the complete preview set aside replaces it
+        let base = temp(&format!("short-name-{len}"));
+        let (a, b) = (base.join("a"), base.join("b"));
+        let (aside, there) = (a.join("a1").join(format!("{name}{ASIDE}")), a.join("a1").join(name));
+        std::fs::create_dir_all(a.join("a1")).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(&aside, &good).unwrap();
+        std::fs::write(&there, short).unwrap();
+        assert_eq!(migrate(&a, &b, Existing::Leave), (0, Vec::new()), "{len}: recovery");
+        assert_eq!(std::fs::read(&there).unwrap(), good, "{len}: the preview is back under its name");
+        assert!(scan(&a).1.is_empty(), "{len}: nothing left aside");
+        // set aside itself: it goes back under its free name, then moves
+        std::fs::remove_file(&there).unwrap();
+        std::fs::write(&aside, short).unwrap();
+        assert_eq!(migrate(&a, &b, Existing::Move), (1, Vec::new()), "{len}: aside");
+        assert!(scan(&a).1.is_empty() && stats(&a).0 == 0, "{len}: nothing left in the old folder");
+        assert_eq!(std::fs::read(b.join("a1").join(name)).unwrap(), short, "{len}: moved");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
