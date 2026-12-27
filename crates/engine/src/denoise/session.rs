@@ -33,9 +33,10 @@ impl Session {
         self.denoise.dirty
     }
 
-    /// The folder the products of the open library are kept in; `None` without a library on disk.
+    /// The folder the products of the open library are kept in; without a library on disk, the one the host lent
+    /// ([`Session::set_denoise_scratch_dir`]), else `None`.
     pub(crate) fn denoise_products_dir(&self) -> Option<PathBuf> {
-        self.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join(DIR))
+        self.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join(DIR)).or_else(|| self.denoise.scratch_dir.clone())
     }
 
     /// Refresh the installed models and the default without disturbing photos that still resolve to the same identity.

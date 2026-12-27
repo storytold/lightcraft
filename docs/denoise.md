@@ -280,6 +280,11 @@ It returns a clear error if it cannot produce the denoised result; it never sile
 exports the plain image instead. Unsupported sensor layouts retain manual noise
 reduction and report their limitation.
 
+`lightcraft-cli render` has no library, so it keeps the cleaned picture in a folder of its
+own in the system's temporary folder (`TMPDIR`, on Windows `TMP`) and removes it when it
+ends: about 90 MB for a 24-megapixel raw, made again on every run. When the denoiser can't
+take the file, the photo is written without AI Denoise and a line on stderr says so.
+
 ## Pure-Rust CPU and GPU execution
 
 The CPU executor reads a bounded subset of ONNX into checked network data. Convolutions

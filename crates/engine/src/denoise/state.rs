@@ -101,6 +101,8 @@ pub(super) struct Running {
 pub(crate) struct State {
     /// Where the models are kept (`None` where there is no file system).
     pub models_dir: Option<PathBuf>,
+    /// Where a session without a library on disk keeps its denoised pictures; its host removes the folder.
+    pub(crate) scratch_dir: Option<PathBuf>,
     /// Models being downloaded at the user's request.
     pub downloads: Downloads,
     pub(crate) install: Option<crate::cmd::denoise::InstallJob>,
@@ -140,6 +142,7 @@ impl Default for State {
     fn default() -> Self {
         State {
             models_dir: None,
+            scratch_dir: None,
             downloads: Downloads::default(),
             install: None,
             loader: default_loader(),

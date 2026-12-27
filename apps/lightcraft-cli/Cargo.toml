@@ -27,6 +27,7 @@ dhat = { workspace = true, optional = true }
 
 [dev-dependencies]
 lightcraft-testkit = { workspace = true }
+lightcraft-raw = { workspace = true }
 
 [features]
 # rawnind-model offers the RawNIND download (CC BY 4.0, terms shown first); nothing is bundled

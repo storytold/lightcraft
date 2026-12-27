@@ -292,6 +292,13 @@ impl Session {
         self.denoise.models_dir = dir;
         self.denoise.touch();
     }
+
+    /// Let AI denoise keep its pictures in `dir` while no library on disk is open (a command that develops one file). The
+    /// caller makes the folder and removes it. An open library's own folder comes first.
+    pub fn set_denoise_scratch_dir(&mut self, dir: Option<PathBuf>) {
+        self.denoise.scratch_dir = dir;
+        self.denoise.touch();
+    }
 }
 
 #[cfg(test)]

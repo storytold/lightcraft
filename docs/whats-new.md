@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Render a photo with AI Denoise from the command line
+- `lightcraft-cli render` now develops a raw whose settings use AI Denoise. It stopped with "Denoise needs a library on
+  disk" before, as it had no place for the cleaned picture; it now uses a temporary folder and removes it afterwards.
+
 ### The import review keeps up with big scans
 - The import review no longer copies its whole list of files on every frame, and its counts and file type buttons
   no longer build a piece of text per file when the file's type is already in upper case (a lower-case extension,
