@@ -163,13 +163,18 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
         && (resp.drag_started() || resp.dragged() || resp.clicked() || resp.drag_stopped_by(egui::PointerButton::Primary))
     {
         let n = map.norm(q);
+        let active = app.session.active();
         // a press starts a stroke: a gesture a release that never reached the photo left behind (the
         // button let go outside it, a window that lost the drag) is dropped, not continued
         if resp.drag_started() || resp.clicked() {
-            if let Some(photo) = app.session.active() {
+            if let Some(photo) = active {
                 app.gesture = Some(Gesture::Spot { photo, points: vec![n] });
             }
-        } else if let Some(Gesture::Spot { points, .. }) = &mut app.gesture {
+        } else if let Some(Gesture::Spot { photo, points }) = &mut app.gesture
+            // a photo command that does not pass through the run (`compare::advance`, Auto Advance after
+            // a rating) also switches photos: the stroke left on the old one takes no point on this one
+            && Some(*photo) == active
+        {
             // a point every r/4 of movement; a held pointer stores nothing, and the release adds where it ended
             let last = points.last().map(|l| map.screen(*l));
             if last.is_none_or(|l| spot_outline::adds_point(l, q, r, resp.drag_stopped_by(egui::PointerButton::Primary))) {

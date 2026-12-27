@@ -4842,6 +4842,47 @@ fn a_press_starts_a_new_remove_stroke_over_one_a_missed_release_left_behind() {
     assert!(spots[0].points.iter().all(|q| q.x > 0.1 && q.y > 0.1), "the press kept the points of the stroke left over: {:?}", spots[0].points);
 }
 
+/// Auto Advance after a rating moves to the next photo through the session, not a UI step: the stroke
+/// left on the old photo takes no point on the new one, and its release adds no spot to either.
+#[test]
+fn auto_advance_mid_stroke_takes_no_more_points_on_the_next_photo() {
+    let mut h = demo([1200.0, 800.0]);
+    let t = Duration::from_secs(10);
+    let ids = h.app.session.visible_cloned();
+    h.app.run("library.select", json!({"ids": [ids[0].0]})).unwrap();
+    h.request("ui.set", json!({"view": "detail", "right": "remove", "leftPanel": false, "filmstrip": false}), t);
+    h.app.ui.tool = "remove".into();
+    h.app.ui.auto_advance = true;
+    h.settle(SETTLE);
+    let at = h.app.canvas_rect.expect("the photo is on screen").center();
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.events.push(egui::Event::PointerMoved(at));
+    h.step();
+    h.events.push(button(at, true));
+    h.step();
+    h.events.push(egui::Event::PointerMoved(at + egui::vec2(14.0, 6.0)));
+    h.step();
+    h.step();
+    let points = |h: &Headless| match &h.app.gesture {
+        Some(crate::panels::detail::Gesture::Spot { points, .. }) => points.len(),
+        _ => 0,
+    };
+    let before = points(&h);
+    assert!(before > 0, "the stroke is under way");
+    h.request("ui.key", json!({"key": "2"}), t);
+    assert_eq!(h.app.session.active(), Some(ids[1]), "Auto Advance moved to the next photo");
+    h.events.push(egui::Event::PointerMoved(at + egui::vec2(200.0, 150.0)));
+    h.step();
+    h.step();
+    assert_eq!(points(&h), before, "the stroke took no point on the photo now active");
+    h.events.push(button(at + egui::vec2(200.0, 150.0), false));
+    h.step();
+    h.step();
+    for id in &ids[..2] {
+        assert!(h.app.session.develop_of(*id).unwrap().spots.is_empty(), "a spot was added to photo {}", id.0);
+    }
+}
+
 /// The hover targets of the frame that navigated still belong to the old photo; an Up in the very next frame (no repaint
 /// between) must nudge the new photo's value, not be lost on the old photo's row.
 #[test]
