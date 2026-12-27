@@ -122,6 +122,23 @@ fn arrows_step_after_the_menu(place: Place) {
         assert_eq!(h.app.session.active(), Some(ids[2]), "{place:?}, {close:?}: ← shows the previous one");
     }
 }
+
+/// The same after the menu of a control in the docked Edit panel, for which the dock's own widget holds the focus.
+#[test]
+fn the_arrows_step_through_the_photos_after_the_histograms_right_click_menu() {
+    for close in [Close::Escape, Close::Outside] {
+        let (mut h, ids) = on_third(Place::Loupe);
+        h.app.ui.right = crate::state::RightPanel::Edit;
+        h.settle(SETTLE);
+        let at = h.app.widgets.iter().find(|(name, _)| name == "histogram").map(|(_, rect)| rect.center()).expect("the histogram is on screen");
+        click(&mut h, at, egui::PointerButton::Secondary);
+        assert!(menu_open(&h), "the histogram's menu is open");
+        close_menu(&mut h, close);
+        key(&mut h, "ArrowRight", false);
+        assert_eq!(h.app.session.active(), Some(ids[3]), "{close:?}: → shows the next photo");
+    }
+}
+
 /// A menu opened from the keyboard on a focused photo gives the focus back to it, so a keyboard user keeps their place.
 #[test]
 fn a_photo_menu_opened_from_the_keyboard_gives_the_focus_back() {
@@ -133,4 +150,104 @@ fn a_photo_menu_opened_from_the_keyboard_gives_the_focus_back() {
     assert!(menu_open(&h), "Shift+F10 opens the photo's menu");
     close_menu(&mut h, Close::Escape);
     assert_eq!(h.view.ctx.memory(|memory| memory.focused()), Some(cell));
+}
+
+/// Ask for the menu of the control `id` as a screen reader does: with no pointer and wherever the focus is.
+fn ask_for_menu(h: &mut Headless, id: egui::Id) {
+    h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::ShowContextMenu,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: id.accesskit_id(),
+        data: None,
+    }));
+}
+
+fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE }
+}
+
+/// So does a menu asked for while the menu of a right-click on the same photo is still fading out.
+#[test]
+fn a_photo_menu_asked_for_as_a_right_click_menu_closes_gives_the_focus_back() {
+    let (mut h, ids) = on_third(Place::Grid);
+    h.view.ctx.enable_accesskit();
+    let cell = egui::Id::unique(("cell", ids[2].0));
+    let at = middle(&h, Place::Grid, ids[2]);
+    click(&mut h, at, egui::PointerButton::Secondary);
+    // off the menu, where the pointer opens no submenu
+    h.app.synthetic.push(egui::Event::PointerMoved(egui::pos2(600.0, 8.0)));
+    h.settle(SETTLE);
+    assert!(menu_open(&h), "the right-click's menu is open");
+    let (key, modifiers) = (egui::Key::Escape, egui::Modifiers::NONE);
+    h.events.extend([true, false].map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }));
+    assert!(h.step_until(T, |h| !menu_open(h)), "Escape closes it");
+    ask_for_menu(&mut h, cell);
+    h.settle(SETTLE);
+    assert!(menu_open(&h), "the photo's menu is open again");
+    close_menu(&mut h, Close::Escape);
+    assert_eq!(h.view.ctx.memory(|memory| memory.focused()), Some(cell));
+}
+
+/// So does a right-click's menu on a photo that had the focus already.
+#[test]
+fn a_right_click_menu_on_a_focused_photo_gives_the_focus_back() {
+    let (mut h, ids) = on_third(Place::Grid);
+    let cell = egui::Id::unique(("cell", ids[2].0));
+    h.view.ctx.memory_mut(|memory| memory.request_focus(cell));
+    h.settle(SETTLE);
+    let at = middle(&h, Place::Grid, ids[2]);
+    click(&mut h, at, egui::PointerButton::Secondary);
+    assert!(menu_open(&h), "the photo's menu is open");
+    close_menu(&mut h, Close::Escape);
+    assert_eq!(h.view.ctx.memory(|memory| memory.focused()), Some(cell));
+}
+
+/// A right-click elsewhere on the photo moves its open menu. The press closes the first menu, whose focus comes back while
+/// the button is still down if that is two frames or more.
+#[test]
+fn the_arrows_step_through_the_photos_after_a_second_right_click_on_the_photo() {
+    for held in 1..=4 {
+        let (mut h, ids) = on_third(Place::Grid);
+        let at = middle(&h, Place::Grid, ids[2]);
+        click(&mut h, at, egui::PointerButton::Secondary);
+        assert!(menu_open(&h), "the photo's menu is open");
+        let beside = at - egui::vec2(20.0, 20.0);
+        h.app.synthetic.push(egui::Event::PointerMoved(beside));
+        h.settle(SETTLE);
+        h.events.push(button(beside, true));
+        (0..held).for_each(|_| h.step());
+        assert!(held < 2 || !menu_open(&h), "held {held} frames: the press closed the first menu");
+        h.events.push(button(beside, false));
+        h.settle(SETTLE);
+        assert!(menu_open(&h), "held {held} frames: the photo's menu is open again");
+        close_menu(&mut h, Close::Escape);
+        key(&mut h, "ArrowRight", false);
+        assert_eq!(h.app.session.active(), Some(ids[3]), "held {held} frames: → shows the next photo");
+    }
+}
+
+/// The button comes up on one photo while the pointer moves on to the next in the same frame: whichever photo's menu
+/// that opens, the arrows work after it. Also when the press closed a menu of that next photo.
+#[test]
+fn the_arrows_step_through_the_photos_after_a_right_click_that_slides_to_the_next_photo() {
+    for (reopens, held) in [(false, 1), (true, 2), (true, 3)] {
+        let (mut h, ids) = on_third(Place::Grid);
+        let (from, to) = (middle(&h, Place::Grid, ids[2]), middle(&h, Place::Grid, ids[3]));
+        if reopens {
+            click(&mut h, to, egui::PointerButton::Secondary);
+            assert!(menu_open(&h), "the next photo's menu is open");
+        }
+        h.app.synthetic.push(egui::Event::PointerMoved(from));
+        h.settle(SETTLE);
+        h.events.push(button(from, true));
+        (0..held).for_each(|_| h.step());
+        assert!(!menu_open(&h), "the press closed the next photo's menu");
+        h.events.extend([button(from, false), egui::Event::PointerMoved(to)]);
+        h.settle(SETTLE);
+        assert!(menu_open(&h), "the menu of one of the two is open");
+        close_menu(&mut h, Close::Escape);
+        let before = h.app.session.active();
+        key(&mut h, "ArrowRight", false);
+        assert_ne!(h.app.session.active(), before, "a menu before: {reopens}, held {held} frames: → shows the next photo");
+    }
 }

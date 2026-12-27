@@ -10,11 +10,11 @@ use std::ops::Deref;
 
 use craft::behavior::{Granularity, Metrics, NavMove, PressPhase, Sense};
 use craft::ui::contract::ShowContainer as _;
-use craft::ui::contract::overlay::Opener;
+use craft::ui::contract::overlay::opened_from;
 use craft::ui::contract::{Common, Component, Cx, Focus as _, NoValue, Outcome, PaintUi, Pointer as _, Props as _, Role, Show as _, Trigger};
 use craft::ui::menu::Menu;
 use craft::ui::runtime::access::Access;
-use craft::ui::runtime::focus::{KeepKeys, KeyUse, NudgeMods};
+use craft::ui::runtime::focus::{KeepKeys, KeyUse, NudgeMods, is_focused};
 use craft::ui::style::{ComponentStyle, FocusLook, StyleCx};
 use egui::{Color32, Rect, Response, Ui};
 
@@ -322,33 +322,39 @@ pub(super) fn context_menu_with_badge(ui: &mut Ui, response: &Response, badge: O
     }
     let menu = Menu::context(label.to_owned(), response).id_salt(("lc-context-menu", response.id));
     let menu = if let Some(badge) = badge { menu.opened_by(badge, Trigger::Context) } else { menu };
-    // A closing menu gives the keyboard focus to its opener, also when a right-click opened it and the opener did not
-    // have the focus. The photo or thumbnail then kept the arrows from Previous / Next Photo, with nothing on screen to
-    // say so. After such a right-click the opener does not keep the focus, as a click on a [`target`] leaves none; a
-    // menu opened from the keyboard still gives it back.
+    // A closing menu gives the keyboard focus to its opener, also when the opener did not have it. The photo or control
+    // then kept the arrows from Previous / Next Photo. So the opener keeps the focus only when it had it as the menu
+    // opened: from the keyboard and for a screen reader it does, for a right-click only when it was focused before.
     let ctx = ui.ctx().clone();
-    let openers = || [Some(response), badge].into_iter().flatten();
-    let clicked = openers().any(|opener| Opener::context_release_at(opener).is_some())
-        && !openers().any(|opener| ctx.memory(|memory| memory.has_focus(opener.id)));
-    let mut drawn = false;
-    let closed = menu
-        .show(ui, |ui, _| {
-            drawn = true;
-            body(ui);
-        })
-        .closed;
-    // the frame that menu was last drawn in: the focus can come back a pass after it
-    let key = response.id.with("lc-right-click-menu");
+    let focused = || [Some(response), badge].into_iter().flatten().any(|opener| is_focused(&ctx, opener.id));
+    let had_focus = focused();
+    menu.show(ui, |ui, _| body(ui));
+    let open = opened_from(&ctx, response.id);
+    // (wherever the button came up: the menu opens under the pointer, which may have moved on to this photo since)
+    let right_click = ctx.input(|input| input.pointer.secondary_released());
+    // the last menu shown here: the frame it closed in (this one while it is open), whether it is open, and whether the
+    // opener keeps the focus, which comes back up to two frames after that (and one frame more, for a caller that leaves
+    // the menu out of a frame, as the Color Grading wheels do)
+    let key = response.id.with("lc-context-menu-focus");
     let frame = ctx.cumulative_frame_nr();
-    if !clicked && ctx.data(|data| data.get_temp::<u64>(key)).is_none_or(|last| last.saturating_add(2) < frame) {
-        return;
-    }
-    if clicked || drawn {
-        ctx.data_mut(|data| data.insert_temp(key, frame));
-    }
-    ctx.memory_mut(|memory| openers().for_each(|opener| memory.surrender_focus(opener.id)));
-    if closed.is_some() {
-        ctx.request_repaint();
+    let last = ctx.data(|data| data.get_temp::<(u64, bool, bool)>(key)).filter(|(at, ..)| at.saturating_add(3) >= frame);
+    let (at, keeps) = match last {
+        // (a right-click in the place of a menu that just closed: the focus may be on its way back from that one)
+        Some((at, was_open, keeps)) if was_open || !open || right_click => (if was_open || open { frame } else { at }, keeps),
+        _ if open => (frame, had_focus),
+        _ => return,
+    };
+    ctx.data_mut(|data| data.insert_temp(key, (at, open, keeps)));
+    if !keeps {
+        // (from the widget that holds it: the opener, or for a control in a docked panel the dock)
+        if focused()
+            && let Some(holder) = ctx.memory(|memory| memory.focused())
+        {
+            ctx.memory_mut(|memory| memory.surrender_focus(holder));
+        }
+        if !open {
+            ctx.request_repaint();
+        }
     }
 }
 
