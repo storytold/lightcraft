@@ -2365,30 +2365,44 @@ fn an_editor_lookup_edits_only_the_photos_still_there() {
     assert_eq!(r["error"].as_str(), Some(none.as_str()), "{r}");
     assert!(opened.lock().unwrap().is_empty() && h.app.session.catalog.len() == n, "no copy");
 
+    open_original_while_imports_are_undone(&mut h, &dir, &opened, &release_tx);
+    let _ = std::fs::remove_dir_all(&dir);
+    h.settle(SETTLE);
+}
+
+/// [`an_editor_lookup_edits_only_the_photos_still_there`] for Open Original, the photos leaving by
+/// an undo of their import while the editor lookup (released by `release_tx`) is held.
+fn open_original_while_imports_are_undone(
+    h: &mut Headless,
+    dir: &std::path::Path,
+    opened: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    release_tx: &std::sync::mpsc::Sender<()>,
+) {
+    use lightcraft_catalog::PhotoId;
     // Open Original the same way, the photos leaving by an undo of their import: the original of a
     // photo gone meanwhile isn't opened, the other is; with none left it is refused as with none.
     // Named by `ids`, the one gone is skipped as "no such photo", as when nothing is looked for
     let mut import = |name: &str, seed: u8| {
         let path = dir.join(name);
         write_test_png(&path, seed);
-        let r = exec(&mut h, "library.import", json!({"paths": [path.to_string_lossy()]}));
+        let r = exec(h, "library.import", json!({"paths": [path.to_string_lossy()]}));
         (PhotoId(r["imported"][0].as_u64().expect("imported")), path.to_string_lossy().into_owned())
     };
     let (a, b) = (import("a.png", 1), import("b.png", 2));
     let none = h.app.run("photo.openOriginalInExternal", json!({"ids": []})).unwrap_err();
     for named in [false, true] {
         opened.lock().unwrap().clear();
-        exec(&mut h, "library.select", json!({"ids": [a.0.0, b.0.0]}));
+        exec(h, "library.select", json!({"ids": [a.0.0, b.0.0]}));
         let given = if named { json!({"ids": [a.0.0, b.0.0]}) } else { json!({}) };
         let rx = h.send("engine.execute", json!({"command": "photo.openOriginalInExternal", "params": given})).unwrap();
         for _ in 0..3 {
             h.step();
         }
         // (b was imported last)
-        exec(&mut h, "edit.undo", json!({}));
+        exec(h, "edit.undo", json!({}));
         assert!(h.app.session.catalog.photo(b.0).is_none(), "the undo took b out");
         release_tx.send(()).unwrap();
-        let r = answer(&mut h, &rx).expect("answered");
+        let r = answer(h, &rx).expect("answered");
         assert_eq!(r["ok"], true, "{r}");
         assert_eq!(*opened.lock().unwrap(), vec![a.1.clone()], "only the original still in the library");
         let skipped = r["result"]["skipped"].as_array().cloned().unwrap_or_default();
@@ -2397,35 +2411,33 @@ fn an_editor_lookup_edits_only_the_photos_still_there() {
         } else {
             assert!(skipped.is_empty(), "a selected photo that left is left out, as the selection leaves it: {r}");
         }
-        exec(&mut h, "edit.redo", json!({}));
+        exec(h, "edit.redo", json!({}));
         assert!(h.app.session.catalog.photo(b.0).is_some(), "the redo brought b back");
     }
     let rx = h.send("engine.execute", json!({"command": "photo.openOriginalInExternal", "params": {"ids": [b.0.0]}})).unwrap();
     for _ in 0..3 {
         h.step();
     }
-    exec(&mut h, "edit.undo", json!({}));
+    exec(h, "edit.undo", json!({}));
     let gone = h.app.run("photo.openOriginalInExternal", json!({"ids": [b.0.0]})).unwrap_err();
     assert!(gone.contains("no such photo"), "{gone}");
     opened.lock().unwrap().clear();
     release_tx.send(()).unwrap();
-    let r = answer(&mut h, &rx).expect("answered");
+    let r = answer(h, &rx).expect("answered");
     assert_eq!(r["ok"], false, "{r}");
     assert_eq!(r["error"].as_str(), Some(gone.as_str()), "refused as a photo named that isn't there: {r}");
-    exec(&mut h, "library.select", json!({"ids": [a.0.0]}));
+    exec(h, "library.select", json!({"ids": [a.0.0]}));
     let rx = h.send("engine.execute", json!({"command": "photo.openOriginalInExternal", "params": {}})).unwrap();
     for _ in 0..3 {
         h.step();
     }
-    exec(&mut h, "edit.undo", json!({}));
+    exec(h, "edit.undo", json!({}));
     assert!(h.app.session.catalog.photo(a.0).is_none(), "the undo took a out");
     release_tx.send(()).unwrap();
-    let r = answer(&mut h, &rx).expect("answered");
+    let r = answer(h, &rx).expect("answered");
     assert_eq!(r["ok"], false, "{r}");
     assert_eq!(r["error"].as_str(), Some(none.as_str()), "{r}");
     assert!(opened.lock().unwrap().is_empty(), "nothing more opened");
-    let _ = std::fs::remove_dir_all(&dir);
-    h.settle(SETTLE);
 }
 
 /// Write a small PNG at `path`, told apart from others by `seed`.
@@ -2456,121 +2468,145 @@ enum Meanwhile {
 /// copies become the selection only when it is still the one they were asked from.
 #[test]
 fn an_editor_lookup_leaves_what_the_user_did_meanwhile() {
-    use lightcraft_catalog::PhotoId;
     for edit in [true, false] {
         for named in [false, true] {
             for meanwhile in [Meanwhile::Nothing, Meanwhile::Cleared, Meanwhile::Changed, Meanwhile::ActiveMoved, Meanwhile::ActiveRemoved] {
-                let case = format!("{} named={named} {meanwhile:?}", if edit { "Edit In" } else { "Open Original" });
-                let dir = std::env::temp_dir().join(format!("lc-ui-meanwhile-{}-{edit}-{named}-{meanwhile:?}", std::process::id()));
-                let _ = std::fs::remove_dir_all(&dir);
-                std::fs::create_dir_all(&dir).unwrap();
-                let opened: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
-                let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-                let release_rx = std::sync::Arc::new(std::sync::Mutex::new(release_rx));
-                let o = opened.clone();
-                let services = Services {
-                    png: None,
-                    check_editor: Some(Box::new(move |_: &str| {
-                        let (o, release) = (o.clone(), release_rx.clone());
-                        Ok(crate::EditorCheck::Lookup(Box::new(move || {
-                            let _ = release.lock().unwrap().recv();
-                            Ok(Some(Box::new(RecordingEditor(o)) as Box<dyn crate::FoundEditor>))
-                        })))
-                    })),
-                    ..Default::default()
-                };
-                let mut session = lightcraft_engine::Session::new().with_fs();
-                let names = ["x.png", "y.png", "z.png"];
-                let paths: Vec<String> = names
-                    .iter()
-                    .zip(1u8..)
-                    .map(|(name, seed)| {
-                        let path = dir.join(name);
-                        write_test_png(&path, seed);
-                        path.to_string_lossy().into_owned()
-                    })
-                    .collect();
-                let r = session.execute("library.import", &json!({"paths": paths})).unwrap();
-                let ids: Vec<u64> = r["imported"].as_array().unwrap().iter().filter_map(serde_json::Value::as_u64).collect();
-                assert_eq!(ids.len(), 3, "{case}: {r}");
-                let path_of = |id: u64| paths[ids.iter().position(|i| *i == id).unwrap()].clone();
-                let stem_of = |id: u64| names[ids.iter().position(|i| *i == id).unwrap()].trim_end_matches(".png").to_string();
-                let mut h = Headless::new(LightcraftApp::new(session, services), [1200.0, 800.0], 1.0);
-                h.app.ui.settings.external_editor = "/opt/studio/retoucher".into();
-                let looking = |h: &Headless| h.app.session.activity.list().iter().any(|row| row.kind == "editorLookup");
-
-                // x and y selected, x active
-                exec(&mut h, "library.select", json!({"ids": [ids[0], ids[1]], "active": ids[0]}));
-                let n = h.app.session.catalog.len();
-                let command = if edit { "photo.editInExternal" } else { "photo.openOriginalInExternal" };
-                let params = if named { json!({"ids": [ids[0], ids[1]]}) } else { json!({}) };
-                let rx = h.send("engine.execute", json!({"command": command, "params": params})).unwrap();
-                assert!(h.step_until(T, |h| looking(h)), "{case}: looked for");
-                match meanwhile {
-                    Meanwhile::Nothing => {}
-                    Meanwhile::Cleared => {
-                        exec(&mut h, "library.select", json!({"ids": []}));
-                        assert!(h.app.session.active().is_none(), "{case}");
-                    }
-                    Meanwhile::Changed => {
-                        exec(&mut h, "library.select", json!({"ids": [ids[2]]}));
-                    }
-                    Meanwhile::ActiveMoved => {
-                        exec(&mut h, "library.select", json!({"ids": [ids[0], ids[1]], "active": ids[1]}));
-                    }
-                    Meanwhile::ActiveRemoved => {
-                        exec(&mut h, "photo.deletePermanently", json!({"ids": [ids[0]]}));
-                        assert!(h.app.session.catalog.photo(PhotoId(ids[0])).is_none(), "{case}");
-                    }
-                }
-                let users = h.app.session.selection.clone();
-                release_tx.send(()).unwrap();
-                let r = answer(&mut h, &rx).expect("answered");
-                let handed = opened.lock().unwrap().clone();
-                // the photos asked for that are still there
-                let there: Vec<u64> = if meanwhile == Meanwhile::ActiveRemoved { vec![ids[1]] } else { vec![ids[0], ids[1]] };
-                if edit && named && meanwhile == Meanwhile::ActiveRemoved {
-                    // a photo the caller named that isn't there fails the copy, as on main
-                    assert_eq!(r["ok"], false, "{case}: {r}");
-                    assert!(r["error"].as_str().is_some_and(|e| e.contains(&format!("no photo {}", ids[0]))), "{case}: {r}");
-                    assert!(handed.is_empty() && h.app.session.catalog.len() == n - 1, "{case}: no copy");
-                    assert_eq!(h.app.session.selection, users, "{case}: the selection stays");
-                } else if edit {
-                    assert_eq!(r["ok"], true, "{case}: {r}");
-                    assert!(r["result"]["notMade"].is_null(), "{case}: {r}");
-                    let copies: Vec<u64> = r["result"]["copies"].as_array().unwrap().iter().filter_map(|c| c["id"].as_u64()).collect();
-                    let originals: Vec<u64> = r["result"]["copies"].as_array().unwrap().iter().filter_map(|c| c["original"].as_u64()).collect();
-                    assert_eq!(originals, there, "{case}: copies of the photos asked for, still there");
-                    assert_eq!(handed.len(), there.len(), "{case}: {handed:?}");
-                    for id in &there {
-                        assert!(handed.iter().any(|p| p.contains(&format!("{}-Edit", stem_of(*id)))), "{case}: {handed:?}");
-                    }
-                    let selection = &h.app.session.selection;
-                    if meanwhile == Meanwhile::Nothing {
-                        assert_eq!(selection.ids.iter().map(|id| id.0).collect::<Vec<_>>(), copies, "{case}: the copies are selected, as on main");
-                        assert_eq!(selection.active.map(|id| id.0), copies.first().copied(), "{case}");
-                    } else {
-                        assert_eq!(*selection, users, "{case}: what the user selected meanwhile stays selected");
-                    }
-                } else {
-                    assert_eq!(r["ok"], true, "{case}: {r}");
-                    let mut want: Vec<String> = there.iter().map(|id| path_of(*id)).collect();
-                    let mut got = handed.clone();
-                    want.sort();
-                    got.sort();
-                    assert_eq!(got, want, "{case}: the originals asked for, still there");
-                    let skipped = r["result"]["skipped"].as_array().cloned().unwrap_or_default();
-                    if named && meanwhile == Meanwhile::ActiveRemoved {
-                        assert!(skipped.len() == 1 && skipped[0]["id"] == ids[0] && skipped[0]["reason"] == "no such photo", "{case}: {r}");
-                    } else {
-                        assert!(skipped.is_empty(), "{case}: {r}");
-                    }
-                    assert_eq!(h.app.session.selection, users, "{case}: Open Original leaves the selection");
-                }
-                let _ = std::fs::remove_dir_all(&dir);
-                h.settle(SETTLE);
+                meanwhile_case(edit, named, meanwhile);
             }
         }
+    }
+}
+
+/// One case of [`an_editor_lookup_leaves_what_the_user_did_meanwhile`]: x and y selected (x active)
+/// of x, y and z; Edit In (`edit`) or Open Original asked for, with their `ids` or not (`named`);
+/// the user does `meanwhile` while the editor is looked for.
+fn meanwhile_case(edit: bool, named: bool, meanwhile: Meanwhile) {
+    let case = format!("{} named={named} {meanwhile:?}", if edit { "Edit In" } else { "Open Original" });
+    let dir = std::env::temp_dir().join(format!("lc-ui-meanwhile-{}-{edit}-{named}-{meanwhile:?}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let opened: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Arc::new(std::sync::Mutex::new(release_rx));
+    let o = opened.clone();
+    let services = Services {
+        png: None,
+        check_editor: Some(Box::new(move |_: &str| {
+            let (o, release) = (o.clone(), release_rx.clone());
+            Ok(crate::EditorCheck::Lookup(Box::new(move || {
+                let _ = release.lock().unwrap().recv();
+                Ok(Some(Box::new(RecordingEditor(o)) as Box<dyn crate::FoundEditor>))
+            })))
+        })),
+        ..Default::default()
+    };
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    let paths: Vec<String> = ["x.png", "y.png", "z.png"]
+        .iter()
+        .zip(1u8..)
+        .map(|(name, seed)| {
+            let path = dir.join(name);
+            write_test_png(&path, seed);
+            path.to_string_lossy().into_owned()
+        })
+        .collect();
+    let r = session.execute("library.import", &json!({"paths": paths})).unwrap();
+    let ids: Vec<u64> = r["imported"].as_array().unwrap().iter().filter_map(serde_json::Value::as_u64).collect();
+    assert_eq!(ids.len(), 3, "{case}: {r}");
+    let mut h = Headless::new(LightcraftApp::new(session, services), [1200.0, 800.0], 1.0);
+    h.app.ui.settings.external_editor = "/opt/studio/retoucher".into();
+    exec(&mut h, "library.select", json!({"ids": [ids[0], ids[1]], "active": ids[0]}));
+    let n = h.app.session.catalog.len();
+    let command = if edit { "photo.editInExternal" } else { "photo.openOriginalInExternal" };
+    let params = if named { json!({"ids": [ids[0], ids[1]]}) } else { json!({}) };
+    let rx = h.send("engine.execute", json!({"command": command, "params": params})).unwrap();
+    assert!(h.step_until(T, |h| h.app.session.activity.list().iter().any(|row| row.kind == "editorLookup")), "{case}: looked for");
+    do_meanwhile(&mut h, &ids, meanwhile);
+    let users = h.app.session.selection.clone();
+    release_tx.send(()).unwrap();
+    let r = answer(&mut h, &rx).expect("answered");
+    let handed = opened.lock().unwrap().clone();
+    // the photos asked for that are still there
+    let there: Vec<usize> = if meanwhile == Meanwhile::ActiveRemoved { vec![1] } else { vec![0, 1] };
+    if edit && named && meanwhile == Meanwhile::ActiveRemoved {
+        // a photo the caller named that isn't there fails the copy, as on main
+        assert_eq!(r["ok"], false, "{case}: {r}");
+        assert!(r["error"].as_str().is_some_and(|e| e.contains(&format!("no photo {}", ids[0]))), "{case}: {r}");
+        assert!(handed.is_empty() && h.app.session.catalog.len() == n - 1, "{case}: no copy");
+        assert_eq!(h.app.session.selection, users, "{case}: the selection stays");
+    } else if edit {
+        let stems: Vec<String> = there.iter().map(|i| ["x", "y", "z"][*i].to_string()).collect();
+        let originals: Vec<u64> = there.iter().map(|i| ids[*i]).collect();
+        check_edit_in_meanwhile(&case, &h, &r, &handed, &originals, &stems, meanwhile == Meanwhile::Nothing, &users);
+    } else {
+        assert_eq!(r["ok"], true, "{case}: {r}");
+        let mut want: Vec<String> = there.iter().map(|i| paths[*i].clone()).collect();
+        let mut got = handed.clone();
+        want.sort();
+        got.sort();
+        assert_eq!(got, want, "{case}: the originals asked for, still there");
+        let skipped = r["result"]["skipped"].as_array().cloned().unwrap_or_default();
+        if named && meanwhile == Meanwhile::ActiveRemoved {
+            assert!(skipped.len() == 1 && skipped[0]["id"] == ids[0] && skipped[0]["reason"] == "no such photo", "{case}: {r}");
+        } else {
+            assert!(skipped.is_empty(), "{case}: {r}");
+        }
+        assert_eq!(h.app.session.selection, users, "{case}: Open Original leaves the selection");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    h.settle(SETTLE);
+}
+
+/// What the user does in [`meanwhile_case`], with x, y and z (`ids`).
+fn do_meanwhile(h: &mut Headless, ids: &[u64], meanwhile: Meanwhile) {
+    match meanwhile {
+        Meanwhile::Nothing => {}
+        Meanwhile::Cleared => {
+            exec(h, "library.select", json!({"ids": []}));
+            assert!(h.app.session.active().is_none());
+        }
+        Meanwhile::Changed => {
+            exec(h, "library.select", json!({"ids": [ids[2]]}));
+        }
+        Meanwhile::ActiveMoved => {
+            exec(h, "library.select", json!({"ids": [ids[0], ids[1]], "active": ids[1]}));
+        }
+        Meanwhile::ActiveRemoved => {
+            exec(h, "photo.deletePermanently", json!({"ids": [ids[0]]}));
+            assert!(h.app.session.catalog.photo(lightcraft_catalog::PhotoId(ids[0])).is_none());
+        }
+    }
+}
+
+/// An Edit In of [`meanwhile_case`] that went ahead: the copies (`r`, opened in `handed`) are of
+/// `originals` (named by `stems`), and the selection is the copies when it was `unchanged`, else
+/// the user's (`users`).
+#[allow(clippy::too_many_arguments)]
+fn check_edit_in_meanwhile(
+    case: &str,
+    h: &Headless,
+    r: &serde_json::Value,
+    handed: &[String],
+    originals: &[u64],
+    stems: &[String],
+    unchanged: bool,
+    users: &lightcraft_engine::Selection,
+) {
+    assert_eq!(r["ok"], true, "{case}: {r}");
+    assert!(r["result"]["notMade"].is_null(), "{case}: {r}");
+    let copies: Vec<u64> = r["result"]["copies"].as_array().unwrap().iter().filter_map(|c| c["id"].as_u64()).collect();
+    let made_of: Vec<u64> = r["result"]["copies"].as_array().unwrap().iter().filter_map(|c| c["original"].as_u64()).collect();
+    assert_eq!(made_of, originals, "{case}: copies of the photos asked for, still there");
+    assert_eq!(handed.len(), stems.len(), "{case}: {handed:?}");
+    for stem in stems {
+        assert!(handed.iter().any(|p| p.contains(&format!("{stem}-Edit"))), "{case}: {handed:?}");
+    }
+    let selection = &h.app.session.selection;
+    if unchanged {
+        assert_eq!(selection.ids.iter().map(|id| id.0).collect::<Vec<_>>(), copies, "{case}: the copies are selected, as on main");
+        assert_eq!(selection.active.map(|id| id.0), copies.first().copied(), "{case}");
+    } else {
+        assert_eq!(selection, users, "{case}: what the user selected meanwhile stays selected");
     }
 }
 
