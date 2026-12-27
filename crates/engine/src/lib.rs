@@ -1525,7 +1525,7 @@ impl Session {
         self.commit_op(label, op, invalidate_reads, AutoWb::Refresh, &[], None)
     }
 
-    /// A committed edit (or a redone one) of the photo a drag is previewing comes after the drag's snapshot: what
+    /// A committed edit of the photo a drag is previewing comes after the drag's snapshot: what
     /// it leaves is where the interaction comes back to, and the drag's own previews from then on are drawn on top
     /// of it (CodeRabbit #4750). `changed` is the op that was applied.
     fn follow_edit_in_interaction(&mut self, changed: &Op) {
@@ -2383,11 +2383,10 @@ impl Session {
             _ => {}
         }
         let album_order = self.album_removal_order(&e.op);
-        // Finish the drag with its original Auto Sync selection. A new edit
-        // clears redo, so hold this entry out of the stack until it commits.
-        if (album_order.is_some() || e.album_selection.is_some())
-            && let Err(err) = self.end_interaction()
-        {
+        // A drag ends here, as it does with Undo: its edit is a step of its own, with its original Auto Sync
+        // selection, and what is redone may show another photo. A new edit clears redo, so hold this entry out of the
+        // stack until it commits.
+        if let Err(err) = self.end_interaction() {
             self.redo.push(e);
             return Err(err);
         }
@@ -2404,9 +2403,6 @@ impl Session {
         let (trash, note) = self.trash_step(e.trash.as_ref(), true, undo_label_text(&e.label));
         let album_selection = self.follow_album_change(album_order, e.album_selection);
         let sort = self.put_back_sort(e.sort);
-        // (a drag still open takes the redone edit as its start, as a committed one: its end must not put the
-        // white balance from before the redo back)
-        self.follow_edit_in_interaction(&e.op);
         self.show_undone(&e.op);
         self.reconcile_view();
         self.forget_stale_subject_requests();

@@ -263,6 +263,10 @@
   question and **Cancel** at the second dropped the photos that still waited to be imported, for example ones opened from
   Finder, without a word. They are imported now (issue #6948).
 
+### Redo during a drag
+- Redo pressed while a slider or a handle is still held first ends that drag, as Undo does. The drag is its own undo
+  step, and when the redone step shows another photo, the rest of the movement no longer changes that photo.
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory
