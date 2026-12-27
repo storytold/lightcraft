@@ -58,8 +58,8 @@ pub const BINS: usize = 1024;
 /// black and white points (the quantiles the black and white clips leave).
 #[derive(Clone, Copy, Debug)]
 pub struct ValueHistogram {
-    bins: [[u32; BINS]; 3],
-    count: u32,
+    bins: [[u64; BINS]; 3],
+    count: u64,
 }
 
 impl Default for ValueHistogram {
@@ -83,7 +83,7 @@ impl ValueHistogram {
         self.count = self.count.saturating_add(1);
     }
 
-    pub fn count(&self) -> u32 {
+    pub fn count(&self) -> u64 {
         self.count
     }
 
@@ -111,14 +111,14 @@ fn bin(v: f32) -> usize {
 }
 
 /// The first bin at which the cumulative count reaches `q` of `count` (`None` when empty).
-fn quantile_bin(bins: &[u32; BINS], count: u32, q: f32) -> Option<usize> {
+fn quantile_bin(bins: &[u64; BINS], count: u64, q: f32) -> Option<usize> {
     if count == 0 {
         return None;
     }
-    let target = libm::ceil(f64::from(q.clamp(0.0, 1.0)) * f64::from(count)).max(1.0) as u64;
+    let target = libm::ceil(f64::from(q.clamp(0.0, 1.0)) * count as f64).max(1.0) as u64;
     let mut seen = 0u64;
     for (i, n) in bins.iter().enumerate() {
-        seen += u64::from(*n);
+        seen = seen.saturating_add(*n);
         if seen >= target {
             return Some(i);
         }
@@ -130,6 +130,19 @@ fn quantile_bin(bins: &[u32; BINS], count: u32, q: f32) -> Option<usize> {
 mod tests {
     use super::*;
     use crate::color;
+
+    /// A roll can pool more samples than a `u32` counts: the quantiles still come from the whole count.
+    #[test]
+    fn quantiles_of_more_than_u32_max_samples_stay_apart() {
+        let big = u64::from(u32::MAX) / 2 + 1;
+        let mut bins = [0u64; BINS];
+        bins[100] = big;
+        bins[900] = big;
+        let count = bins.iter().sum::<u64>();
+        assert!(count > u64::from(u32::MAX));
+        let (dark, light) = (quantile_bin(&bins, count, 0.25), quantile_bin(&bins, count, 0.75));
+        assert_eq!((dark, light), (Some(100), Some(900)));
+    }
 
     const BASE: [f32; 3] = [0.6, 0.35, 0.15];
 
@@ -183,7 +196,7 @@ mod tests {
 
     #[test]
     fn quantile_edges() {
-        let mut bins = [0u32; BINS];
+        let mut bins = [0u64; BINS];
         bins[10] = 5;
         bins[500] = 5;
         assert_eq!(quantile_bin(&bins, 10, 0.0), Some(10));

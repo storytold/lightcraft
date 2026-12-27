@@ -326,6 +326,16 @@ impl Download {
     }
 }
 
+impl Download {
+    /// The download in progress started by itself (the person said yes earlier, nothing was clicked this run): its
+    /// row does not keep the machine awake ([`crate::activity::TaskGuard::set_automatic`]).
+    pub fn set_automatic(&self) {
+        if let Some(task) = self.job.as_ref().and_then(|j| j.task.as_ref()) {
+            task.set_automatic();
+        }
+    }
+}
+
 impl Drop for Download {
     /// Quitting while it runs stops it (the staged files stay for the next try to resume).
     fn drop(&mut self) {

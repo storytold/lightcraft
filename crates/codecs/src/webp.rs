@@ -20,7 +20,7 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
         },
         keep_orientation: true,
     };
-    let img = craft_image_codecs::decode_as_with(craft_image_codecs::Format::WebP, bytes, &ic_opts).map_err(|e| match e {
+    let mut img = craft_image_codecs::decode_as_with(craft_image_codecs::Format::WebP, bytes, &ic_opts).map_err(|e| match e {
         craft_image_codecs::CodecError::LimitExceeded(_) => Error::TooLarge(0, 0),
         other => err(other),
     })?;
@@ -28,10 +28,13 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     check_size(F, w as u64, h as u64, opts)?;
     let alpha = img.layout().has_alpha();
     let model = if img.layout().is_gray() { Model::Gray } else { Model::Rgb };
-    let buf = Buf::U8(img.as_u8().ok_or_else(|| err("expected 8-bit WebP samples"))?.to_vec());
-    let icc = img.icc;
-    let exif = img.meta.exif.map(|e| if e.starts_with(b"Exif\0\0") { e[6..].to_vec() } else { e });
-    let xmp = img.meta.xmp.map(|x| x.trim_end_matches('\0').to_string());
+    if img.sample_type() != craft_image_codecs::SampleType::U8 {
+        return Err(err("expected 8-bit WebP samples"));
+    }
+    let icc = img.icc.take();
+    let exif = img.meta.exif.take().map(|e| if e.starts_with(b"Exif\0\0") { e[6..].to_vec() } else { e });
+    let xmp = img.meta.xmp.take().map(|x| x.trim_end_matches('\0').to_string());
+    let buf = Buf::U8(img.into_data());
     let raw = Raw { width: w as usize, height: h as usize, model, alpha, premultiplied: false, buf, bit_depth: 8 };
     finish(F, raw, Meta { icc, exif, xmp, ..Default::default() }, (w, h), opts)
 }
@@ -41,29 +44,34 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
 /// animation frame), or one that runs past the end of the file (truncated). The compressed data
 /// itself is not checked.
 pub(crate) fn header(bytes: &[u8]) -> Result<(u32, u32, u16)> {
-    let mut p = 12usize;
-    let mut has_image = false;
-    let mut exif_chunk: Option<&[u8]> = None;
-    while let Some(h) = bytes.get(p..p.saturating_add(8)) {
-        let size = u32::from_le_bytes([h[4], h[5], h[6], h[7]]) as usize;
-        let end = p.saturating_add(8).saturating_add(size);
-        if matches!(&h[0..4], b"VP8 " | b"VP8L" | b"ANMF") {
-            if end > bytes.len() {
-                return Err(err("truncated image data"));
-            }
-            has_image = true;
-        } else if &h[0..4] == b"EXIF" && end <= bytes.len() && exif_chunk.is_none() {
-            exif_chunk = Some(&bytes[p + 8..end]);
-        }
-        p = end.saturating_add(size & 1);
-    }
-    if !has_image {
-        return Err(err("no image data"));
-    }
-    let (w, h) = craft_image_codecs::probe_size(bytes).map_err(err)?;
-    let orientation =
-        exif_chunk.map(|e| e.strip_prefix(b"Exif\0\0").unwrap_or(e)).map(crate::exif::summarize).unwrap_or_default().orientation.unwrap_or(1);
-    let (w, h) = if (5..=8).contains(&orientation) { (h, w) } else { (w, h) };
+    let (w, h, orientation) = craft_image_codecs::webp_probe::header(bytes).map_err(err)?;
     check_size(F, w as u64, h as u64, &DecodeOptions::default())?;
     Ok((w, h, orientation))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exif_orientation_mutation_parity() {
+        let exif = crate::exif::minimal_exif(6);
+        let image = crate::encode::EncodeImage::new(2, 3, 3, crate::encode::Samples::U8(&[80; 18]));
+        let base = crate::encode::encode_webp_lossless(&image, &crate::encode::EncodeMeta { exif: Some(&exif), ..Default::default() }).unwrap();
+        let marker = base.windows(4).position(|v| v == b"EXIF").unwrap();
+        for at in 0..exif.len() {
+            for value in [0, 255] {
+                let mut data = exif.clone();
+                data[at] = value;
+                let mut webp = base.clone();
+                webp[marker + 8..marker + 8 + data.len()].copy_from_slice(&data);
+                if let Ok((w, h)) = craft_image_codecs::probe_size(&webp) {
+                    let orientation = crate::exif::summarize(&data).orientation.unwrap_or(1);
+                    let _ = (w, h); // The stored 2 × 3 canvas never changes with EXIF.
+                    assert_eq!(header(&webp).unwrap(), (2, 3, orientation), "at {at}, value {value}");
+                } else {
+                    assert!(header(&webp).is_err());
+                }
+            }
+        }
+    }
 }

@@ -8,7 +8,7 @@
 use lightcraft_develop::{DevelopSettings, EmbeddedLens};
 use lightcraft_geom::{Affine, CropGeometry, Homography, Orientation, Point, Rect};
 use lightcraft_raster::resample::{Filter, resize};
-use lightcraft_raster::{Rgb32f, par_rows};
+use lightcraft_raster::{Plane, Rgb32f, par_rows};
 
 use crate::optics::{Warp, reorient_lens};
 
@@ -21,6 +21,9 @@ pub struct Frame {
     /// Source (EXIF-oriented) dimensions in pixels.
     pub src_w: usize,
     pub src_h: usize,
+    /// Dimensions `(w, h)` (px) of the original uncropped photo when the source buffer is a
+    /// smaller preview copy ([`crate::SourceInfo::native_size`]); `None` when the source buffer is the original.
+    pub native_size: Option<(usize, usize)>,
     /// User orientation (Rotate Left/Right, Flip) on top of the source.
     pub orient: Orientation,
     /// Oriented dimensions.
@@ -37,6 +40,14 @@ pub struct Frame {
     /// `lightcraft_develop::Mask::on_photo`); otherwise they are normalized coordinates of this
     /// frame's transformed image, like spots and the crop.
     pub masks_on_photo: bool,
+    /// Brush Flow is coverage per brush radius travelled (process V15, [`crate::masks::flow_per_radius`]),
+    /// not per dab.
+    pub brush_flow_per_radius: bool,
+    /// Filter of the area downscale ahead of the bilinear resample ([`Frame::sample`]); see
+    /// [`crate::Downscale`].
+    pub downscale: Filter,
+    /// A brush stroke's edge is feathered as one dab's is (process V16, [`crate::masks::stroke_feather`]).
+    pub brush_stroke_feather: bool,
 }
 
 /// Where a windowed [`Frame`]'s pixels sit in the full output: its offset and the full output's
@@ -72,6 +83,7 @@ impl Frame {
         let mut f = Frame {
             src_w,
             src_h,
+            native_size: None,
             orient,
             ow,
             oh,
@@ -82,6 +94,9 @@ impl Frame {
             warp: (!warp.is_identity()).then_some(warp),
             view: None,
             masks_on_photo: false,
+            brush_flow_per_radius: crate::masks::flow_per_radius(s),
+            downscale: Filter::Mitchell,
+            brush_stroke_feather: crate::masks::stroke_feather(s),
         };
         if apply_crop {
             f.constrain_to_image(s.geometry.constrain_crop);
@@ -168,6 +183,16 @@ impl Frame {
         let w = self.warp.get_or_insert_with(|| Warp::identity(self.ow, self.oh));
         w.ca[0] += ca[0];
         w.ca[2] += ca[1];
+    }
+
+    /// Constrain a trial crop when the final pixels are not available to
+    /// measure lateral CA. The outermost possible red and blue samples
+    /// protect both edges, since the scale is applied about the image centre.
+    /// `smallest_edge` is the long edge of the smallest source level that
+    /// can supply the estimate. The crop stays in native coordinates.
+    pub fn constrain_for_unmeasured_ca(&mut self, with_persp: bool, smallest_edge: usize) {
+        self.add_lateral_ca([crate::optics::lateral_ca_bound(self.src_w, self.src_h, smallest_edge); 2]);
+        self.constrain_to_image(with_persp);
     }
 
     /// Map a point of the transformed image (normalized) to the lens-corrected, pre-perspective image (normalized).
@@ -312,8 +337,12 @@ impl Frame {
     pub fn sample_plan(&self, src_w: usize, src_h: usize, w: usize, h: usize) -> SamplePlan {
         let (ow, oh) = if self.orient.swaps_axes() { (src_h, src_w) } else { (src_w, src_h) };
         let crop_px = self.crop.rect_px(self.ow, self.oh);
-        let k = crop_px.width() / w as f64;
-        let prefilter = (k > 1.25).then(|| (((ow as f64 / k).round() as usize).max(1), ((oh as f64 / k).round() as usize).max(1)));
+        // the larger of the two axes' reductions: the prefilter then takes every axis at least as small
+        // as its output needs, so the bilinear pass after it never minifies (and aliases) either one
+        let k = (crop_px.width() / w as f64).max(crop_px.height() / h as f64);
+        // Sharp exports use their selected filter for every downscale; keep smooth previews' threshold.
+        let threshold = if self.downscale == Filter::Lanczos3 { 1.0 } else { 1.25 };
+        let prefilter = (k > threshold).then(|| (((ow as f64 / k).round() as usize).max(1), ((oh as f64 / k).round() as usize).max(1)));
         let (bw, bh) = prefilter.unwrap_or((ow, oh));
         let (sx, sy) = (bw as f64 / ow as f64, bh as f64 / oh as f64);
         let mode = if self.warp.is_some() {
@@ -333,7 +362,7 @@ impl Frame {
         let o = oriented.as_ref().unwrap_or(src);
         let plan = self.sample_plan(src.width, src.height, w, h);
         let base = match plan.prefilter {
-            Some((nw, nh)) => std::borrow::Cow::Owned(resize(o, nw, nh, Filter::Mitchell)),
+            Some((nw, nh)) => std::borrow::Cow::Owned(resize(o, nw, nh, self.downscale)),
             None => std::borrow::Cow::Borrowed(o),
         };
         self.sample_base(base, plan, w, h)
@@ -355,7 +384,7 @@ impl Frame {
         let mut bases: Vec<((usize, usize), Rgb32f)> = Vec::new();
         for dims in plans.iter().filter_map(|p| p.1.prefilter) {
             if !bases.iter().any(|b| b.0 == dims) {
-                bases.push((dims, resize(o, dims.0, dims.1, Filter::Mitchell)));
+                bases.push((dims, resize(o, dims.0, dims.1, self.downscale)));
             }
         }
         plans
@@ -369,6 +398,20 @@ impl Frame {
                 frame.sample_base(base, plan, t.w, t.h)
             })
             .collect()
+    }
+
+    /// Where [`Frame::sample`] into a `w × h` output reads each plane of an output pixel from, in pixels of
+    /// the `src_w × src_h` source. `None` when its reads are not single source points: a turned source, or
+    /// a prefiltered (downscaled) one.
+    pub fn source_map(&self, src_w: usize, src_h: usize, w: usize, h: usize) -> Option<SourceMap> {
+        if self.orient != Orientation::Normal {
+            return None;
+        }
+        let plan = self.sample_plan(src_w, src_h, w, h);
+        if plan.prefilter.is_some() {
+            return None;
+        }
+        Some(SourceMap { plan, warp: self.warp.clone() })
     }
 
     /// The sampling of [`Frame::sample`] from the oriented, prefiltered source `base`.
@@ -390,6 +433,86 @@ impl Frame {
             (SampleMode::Warp(o2t), None) => affine(Affine::scale(plan.sx, plan.sy) * o2t),
             (SampleMode::Affine(xf), _) => affine(xf),
         }
+    }
+
+    /// [`Self::sample`] of a source flattened onto white (`lightcraft_codecs::to_working`) together
+    /// with its straight alpha `alpha` (the source's size), for an output that keeps transparency
+    /// (issue #2976). Colour and alpha are resampled with the same weights, and each output pixel
+    /// is unflattened after that, so the colour comes out alpha-weighted: no white from transparent
+    /// pixels is mixed into edges. Lens corrections: red and blue are unflattened with the alpha at
+    /// their own (chromatic aberration) positions, the output alpha follows green, and the vignette
+    /// gain applies to the unflattened colour. What the mapping brings in from outside the source
+    /// has alpha 0. Returns the straight colour and its alpha.
+    pub fn sample_with_alpha(&self, src: &Rgb32f, alpha: &Plane, w: usize, h: usize) -> (Rgb32f, Plane) {
+        let orient = |i: &Rgb32f| if self.orient == Orientation::Normal { None } else { Some(i.oriented(self.orient)) };
+        let (oriented, oriented_a) = (orient(src), if self.orient == Orientation::Normal { None } else { Some(alpha.oriented(self.orient)) });
+        let (o, oa) = (oriented.as_ref().unwrap_or(src), oriented_a.as_ref().unwrap_or(alpha));
+        let plan = self.sample_plan(src.width, src.height, w, h);
+        let (base, base_a) = match plan.prefilter {
+            Some((nw, nh)) => {
+                (std::borrow::Cow::Owned(resize(o, nw, nh, self.downscale)), std::borrow::Cow::Owned(resize(oa, nw, nh, self.downscale)))
+            }
+            None => (std::borrow::Cow::Borrowed(o), std::borrow::Cow::Borrowed(oa)),
+        };
+        // colour and alpha side by side, so one pass fills both
+        let mut both: Vec<[f32; 4]> = vec![[0.0; 4]; w.saturating_mul(h)];
+        let affine = |both: &mut Vec<[f32; 4]>, xf: Affine| {
+            par_rows(both, w, |y, row| {
+                for (x, px) in row.iter_mut().enumerate() {
+                    let p = xf.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5));
+                    let a = alpha_at(&base_a, p.x as f32, p.y as f32);
+                    let v = base.sample_bilinear(p.x as f32, p.y as f32).map(|f| unflatten(f, a));
+                    *px = [v[0], v[1], v[2], a];
+                }
+            });
+        };
+        match (plan.mode, self.warp.as_ref()) {
+            (SampleMode::Copy, _) => {
+                for ((px, v), &a) in both.iter_mut().zip(&base.data).zip(&base_a.data) {
+                    let v = v.map(|f| unflatten(f, a));
+                    *px = [v[0], v[1], v[2], a];
+                }
+            }
+            (SampleMode::Warp(o2t), Some(wp)) => {
+                let (per_channel, gain) = (wp.per_channel(), wp.has_gain());
+                let (sx, sy) = (plan.sx, plan.sy);
+                par_rows(&mut both, w, |y, row| {
+                    for (x, px) in row.iter_mut().enumerate() {
+                        let Some((c, g)) = wp.frame(&o2t, x, y) else {
+                            *px = [BLANK[0], BLANK[1], BLANK[2], 0.0];
+                            continue;
+                        };
+                        // (inside the frame: the warp has decided the point shows the image)
+                        let (gx, gy) = ((g.x * sx) as f32, (g.y * sy) as f32);
+                        let a = bilinear(&base_a, gx, gy);
+                        let mut v = base.sample_bilinear(gx, gy).map(|f| unflatten(f, a));
+                        if per_channel {
+                            for ch in [0usize, 2] {
+                                let q = wp.corrected_to_source(c, ch);
+                                let (qx, qy) = ((q.x * sx) as f32, (q.y * sy) as f32);
+                                v[ch] = unflatten(base.sample_bilinear(qx, qy)[ch], bilinear(&base_a, qx, qy));
+                            }
+                        }
+                        if gain {
+                            let k = wp.gain(g);
+                            v = v.map(|c| c * k);
+                        }
+                        *px = [v[0], v[1], v[2], a];
+                    }
+                });
+            }
+            // `sample_plan` plans a warp only when there is one; without it the same mapping is affine
+            (SampleMode::Warp(o2t), None) => affine(&mut both, Affine::scale(plan.sx, plan.sy) * o2t),
+            (SampleMode::Affine(xf), _) => affine(&mut both, xf),
+        }
+        let mut img = Rgb32f::new(w, h);
+        let mut a = Plane::new(w, h);
+        for ((p, o), px) in img.data.iter_mut().zip(a.data.iter_mut()).zip(&both) {
+            *p = [px[0], px[1], px[2]];
+            // The prefilter can ring a little past 0 and 1.
+            *o = if px[3].is_finite() { px[3].clamp(0.0, 1.0) } else { 0.0 };
+        }
+        (img, a)
     }
 
     /// The crop rectangle as a quad in normalized oriented coordinates (for overlays).
@@ -437,13 +560,44 @@ impl MaskMap {
     }
 }
 
+/// Output pixel → the source position each plane is read from ([`Frame::source_map`]).
+#[derive(Clone, Debug)]
+pub struct SourceMap {
+    plan: SamplePlan,
+    warp: Option<Warp>,
+}
+
+impl SourceMap {
+    /// Where plane `ch` of output pixel `(x, y)` is read from, in source pixels (pixel centres at `.5`);
+    /// `None` where the output shows no photo.
+    pub fn at(&self, x: usize, y: usize, ch: usize) -> Option<Point> {
+        let centre = Point::new(x as f64 + 0.5, y as f64 + 0.5);
+        let (sx, sy) = (self.plan.sx, self.plan.sy);
+        match (&self.plan.mode, self.warp.as_ref()) {
+            (SampleMode::Copy, _) => Some(centre),
+            (SampleMode::Warp(o2t), Some(wp)) => {
+                let (c, g) = wp.frame(o2t, x, y)?;
+                let q = if ch != 1 && wp.per_channel() { wp.corrected_to_source(c, ch) } else { g };
+                Some(Point::new(q.x * sx, q.y * sy))
+            }
+            (SampleMode::Warp(o2t), None) => Some((Affine::scale(sx, sy) * *o2t).apply(centre)),
+            (SampleMode::Affine(xf), _) => Some(xf.apply(centre)),
+        }
+    }
+
+    /// Whether every plane of every pixel is read from the same pixel of the source.
+    pub fn is_identity(&self) -> bool {
+        matches!(self.plan.mode, SampleMode::Copy)
+    }
+}
+
 /// How a render resamples its source (see [`Frame::sample_plan`]).
 #[derive(Clone, Debug)]
 pub struct SamplePlan {
     /// Oriented source size.
     pub ow: usize,
     pub oh: usize,
-    /// Size of the Mitchell prefilter (area downscale before the bilinear resample), if any.
+    /// Size of the prefilter ([`Frame::downscale`]: area downscale before the bilinear resample), if any.
     pub prefilter: Option<(usize, usize)>,
     /// Oriented-source px → prefiltered px.
     pub sx: f64,
@@ -499,6 +653,118 @@ fn sample_warped(base: &Rgb32f, sx: f64, sy: f64, wp: &Warp, o2t: Affine, w: usi
     out
 }
 
+/// Alpha below this keeps the white a pixel was flattened onto ([`unflatten`]).
+const VISIBLE: f32 = 1.0 / 1024.0;
+
+/// Whether a pixel of alpha `a` shows enough to have a colour of its own.
+#[inline]
+fn visible(a: f32) -> bool {
+    a.is_finite() && a >= VISIBLE
+}
+
+/// Rings [`bleed_colour`] fills: enough for output sharpening and small-radius detail (issue
+/// #3127 tracks the wide-radius stages).
+const BLEED_RINGS: usize = 32;
+
+/// Replace the white hidden under the transparent pixels around the visible ones with their
+/// colour, so that stages that read neighbouring pixels don't mix it into edges. Ring by ring from
+/// the visible pixels, at most [`BLEED_RINGS`], each pixel gets the average of its 8 neighbours
+/// that had a colour before its ring. Visible pixels and `alpha` stay as they are.
+pub(crate) fn bleed_colour(img: &mut Rgb32f, alpha: &Plane) {
+    let (w, h, n) = (img.width, img.height, img.data.len());
+    if (alpha.width, alpha.height) != (w, h) || alpha.data.len() != n || w.checked_mul(h) != Some(n) {
+        return;
+    }
+    let mut coloured: Vec<bool> = alpha.data.iter().map(|&a| visible(a)).collect();
+    if !coloured.contains(&true) || !coloured.contains(&false) {
+        return;
+    }
+    let neighbours = move |i: usize| {
+        let (x, y) = (i % w, i / w);
+        (y.saturating_sub(1)..=(y + 1).min(h - 1))
+            .flat_map(move |ny| (x.saturating_sub(1)..=(x + 1).min(w - 1)).map(move |nx| ny * w + nx))
+            .filter(move |&j| j != i)
+    };
+    // the pixels already coloured or waiting in a ring
+    let mut queued = coloured.clone();
+    let mut ring: Vec<usize> = (0..n).filter(|&i| !coloured[i] && neighbours(i).any(|j| coloured[j])).collect();
+    for &i in &ring {
+        queued[i] = true;
+    }
+    for _ in 0..BLEED_RINGS {
+        if ring.is_empty() {
+            break;
+        }
+        // all of the ring from the state before it, so the order within it doesn't matter
+        let fills: Vec<[f32; 3]> = ring
+            .iter()
+            .map(|&i| {
+                let (mut sum, mut count) = ([0.0f32; 3], 0.0f32);
+                for j in neighbours(i).filter(|&j| coloured[j]) {
+                    let v = img.data[j];
+                    sum = [sum[0] + v[0], sum[1] + v[1], sum[2] + v[2]];
+                    count += 1.0;
+                }
+                sum.map(|c| c / count.max(1.0))
+            })
+            .collect();
+        let mut next = Vec::new();
+        for (&i, fill) in ring.iter().zip(fills) {
+            img.data[i] = fill;
+            coloured[i] = true;
+            for j in neighbours(i) {
+                if !queued[j] {
+                    queued[j] = true;
+                    next.push(j);
+                }
+            }
+        }
+        ring = next;
+    }
+}
+
+/// Undo the flatten onto white (`f = c·a + (1 − a)` in linear light) of a value resampled with
+/// its alpha `a` (both with the same weights, so the result is the alpha-weighted colour). Pixels
+/// with almost no alpha keep the white: their colour is not recoverable. A prefilter's signed lobes
+/// next to an edge, divided by a small alpha, would over- and undershoot, so the colour is kept
+/// within what the flattened value allows: not below its own negative part (0 for a positive `f`;
+/// an opaque pixel's negative working-space channel, `a == 1`, passes through unchanged), and not
+/// above the larger of `f` and 1 (the divide can't invent a colour brighter than the flattened
+/// value or white; at `a == 1` the result is `f`).
+#[inline]
+fn unflatten(f: f32, a: f32) -> f32 {
+    if visible(a) { ((f - (1.0 - a)) / a).max(f.min(0.0)).min(f.max(1.0)) } else { f }
+}
+
+/// Bilinear alpha at pixel coordinates `(x, y)` of `a`; 0 off the image, which (as for a warp,
+/// `Warp::edges`) has a half-pixel margin, where its edge pixels extend.
+fn alpha_at(a: &Plane, x: f32, y: f32) -> f32 {
+    const MARGIN: f32 = 0.5;
+    let (w, h) = (a.width as f32, a.height as f32);
+    if !(x >= -MARGIN && y >= -MARGIN && x <= w + MARGIN && y <= h + MARGIN) {
+        return 0.0;
+    }
+    bilinear(a, x, y)
+}
+
+/// Bilinear sample of `a` at pixel coordinates `(x, y)`, with the weights of
+/// `Rgb32f::sample_bilinear` at the same point (the edge pixel past the edge); 0 for an empty
+/// plane or a coordinate that is not finite.
+pub(crate) fn bilinear(a: &Plane, x: f32, y: f32) -> f32 {
+    if a.data.is_empty() || !x.is_finite() || !y.is_finite() {
+        return 0.0;
+    }
+    let fx = x.clamp(-1.0, a.width as f32 + 1.0) - 0.5;
+    let fy = y.clamp(-1.0, a.height as f32 + 1.0) - 0.5;
+    let (x0, y0) = (fx.floor(), fy.floor());
+    let (tx, ty) = (fx - x0, fy - y0);
+    let (x0, y0) = (x0 as isize, y0 as isize);
+    let (p, q, r, t) = (a.get_clamped(x0, y0), a.get_clamped(x0 + 1, y0), a.get_clamped(x0, y0 + 1), a.get_clamped(x0 + 1, y0 + 1));
+    let top = p + (q - p) * tx;
+    let bot = r + (t - r) * tx;
+    top + (bot - top) * ty
+}
+
 /// Whole-image rectangle in normalized coordinates.
 pub const FULL: Rect = Rect::UNIT;
 
@@ -527,6 +793,24 @@ mod tests {
         let p = m.apply(Point::new(150.0, 100.0));
         assert!((p.x - 0.5).abs() < 1e-9 && (p.y - 0.5).abs() < 1e-9);
         assert!((f.px_per_long(300) - 300.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sharp_downscale_filters_mild_reductions_and_native_size_stays_identical() {
+        let src = Rgb32f::from_fn(100, 100, |x, y| [((x + y) % 2) as f32; 3]);
+        for filter in [Filter::Mitchell, Filter::Lanczos3] {
+            let mut f = Frame::new(100, 100, &DevelopSettings::default(), true);
+            f.downscale = filter;
+            let edge = if filter == Filter::Lanczos3 { 90 } else { 70 };
+            assert_eq!(f.sample_plan(100, 100, edge, edge).prefilter, Some((edge, edge)));
+            assert_eq!(f.sample(&src, edge, edge).data, resize(&src, edge, edge, filter).data);
+            if filter == Filter::Mitchell {
+                assert_eq!(f.sample_plan(100, 100, 90, 90).prefilter, None);
+            }
+            assert_eq!(f.sample_plan(100, 100, 100, 100).prefilter, None);
+            assert_eq!(f.sample(&src, 100, 100).data, src.data);
+            assert_eq!(f.sample_plan(100, 100, 110, 110).prefilter, None);
+        }
     }
 
     #[test]
@@ -594,5 +878,31 @@ mod tests {
         // the whole image, mirrored: output top-left is the image's bottom-right
         let p = f.out_to_norm(400, 200).apply(Point::new(0.0, 0.0));
         assert!((p.x - 1.0).abs() < 1e-9 && (p.y - 1.0).abs() < 1e-9, "{p:?}");
+    }
+
+    /// Review of #2976: a fully opaque pixel passes through the unflatten unchanged, including a
+    /// negative working-space channel (a wide-gamut colour the opaque path keeps) and one above 1.
+    #[test]
+    fn unflatten_keeps_opaque_pixels_as_they_are() {
+        for f in [-0.2f32, -0.0001, 0.0, 0.4, 1.0, 3.5] {
+            assert_eq!(unflatten(f, 1.0), f);
+        }
+    }
+
+    /// Review of #2976: at low alpha the divide can't undershoot below the flattened value's own
+    /// negative part, nor overshoot above the larger of it and 1 (a prefilter's ringing, ×1024).
+    #[test]
+    fn unflatten_bounds_the_colour_at_low_alpha() {
+        let a = 1.0 / 512.0;
+        // an error of ±0.01 around white, divided by a: ±5 without the bounds
+        assert_eq!(unflatten(1.01, a), 1.01);
+        assert!((unflatten(0.99, a) - 0.0).abs() < 1e-6);
+        assert_eq!(unflatten(-0.05, a), -0.05);
+        assert!(unflatten(1.0 - a * 0.5 + 0.02, a) <= 1.02);
+        // a colour inside the bounds is the exact inverse of the flatten
+        let (c, a) = (0.6f32, 0.5f32);
+        assert!((unflatten(c * a + (1.0 - a), a) - c).abs() < 1e-6);
+        // almost no alpha keeps the white
+        assert_eq!(unflatten(1.0, 0.0), 1.0);
     }
 }

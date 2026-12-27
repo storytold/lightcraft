@@ -456,6 +456,72 @@ fn holding_the_brush_still_adds_no_coverage() {
     assert_eq!(brush_dabs(&paused, &f, w, h).dabs, brush_dabs(&smooth, &f, w, h).dabs);
 }
 
+/// A straight Feather 0 stroke of radius 20 px along row 50 of a 400 × 100 frame on `process`.
+fn straight_stroke(process: lightcraft_develop::Process, flow: f64, points: Vec<Point>) -> Plane {
+    let (w, h) = (400, 100);
+    let d = DevelopSettings { process: process.version(), ..Default::default() };
+    let f = Frame::new(w, h, &d, true);
+    let s = BrushStroke { points, size: 0.05, feather: 0.0, flow, ..Default::default() };
+    shape_alpha(&MaskShape::Brush { strokes: vec![s] }, &f, w, h, &Rgb32f::new(w, h), &Plane::new(w, h), 0.0, None)
+}
+
+/// Process V15: Flow is the coverage a stroke adds per brush radius it travels, as Lightroom
+/// Classic's strokes measure on a grey card (Feather 0, straight strokes, #4045): a point the brush
+/// passes over for a length `L` is covered by `1 − (1 − flow)^(L / r)`, so the centre of a stroke
+/// (L = 2 r) by 41 % at Flow 25, 76 % at 50 and fully at 100 (Lightroom), and a point 0.6 radii off
+/// the centre line less. Process V14 adds the flow per dab, r/4 apart: 90 % at Flow 25.
+#[test]
+fn flow_is_coverage_per_radius_travelled_as_in_lightroom() {
+    use lightcraft_develop::Process;
+    let line = vec![Point::new(0.1, 0.5), Point::new(0.9, 0.5)];
+    for (flow, lightroom) in [(25.0, 0.41), (50.0, 0.76), (100.0, 1.0)] {
+        let a = straight_stroke(Process::V15, flow, line.clone());
+        let keep = 1.0 - flow as f32 / 100.0;
+        let centre = a.get(200, 50);
+        assert!((centre - (1.0 - keep.powi(2))).abs() < 0.03, "Flow {flow}: centre {centre}");
+        assert!((centre - lightroom).abs() < 0.05, "Flow {flow}: Lightroom covers {lightroom}, here {centre}");
+        // pixel row 62 is 12.5 px = 0.625 r off the line, under the brush for 2·√(1 − 0.625²) radii
+        let chord = 2.0 * (1.0 - 0.625f32 * 0.625).sqrt();
+        let off = a.get(200, 62);
+        assert!((off - (1.0 - keep.powf(chord))).abs() < 0.05, "Flow {flow}: 0.6 r off the line {off}");
+        assert!(off <= centre + 1e-6);
+    }
+    let old = straight_stroke(Process::V14, 25.0, line).get(200, 50);
+    assert!(old > 0.85, "V14 keeps the flow per dab: {old}");
+}
+
+/// Process V15: a stroke covers the same however densely its samples lie (a slow drag samples
+/// every pixel, a fast one far apart); before V15 a slow stroke laid more dabs and built up more.
+#[test]
+fn flow_does_not_depend_on_how_fast_the_stroke_was_painted() {
+    use lightcraft_develop::Process;
+    let fast = vec![Point::new(0.1, 0.5), Point::new(0.9, 0.5)];
+    // one sample per output pixel
+    let slow: Vec<Point> = (40..=360).map(|x| Point::new(x as f64 / 400.0, 0.5)).collect();
+    let (f, s) = (straight_stroke(Process::V15, 25.0, fast.clone()).get(200, 50), straight_stroke(Process::V15, 25.0, slow.clone()).get(200, 50));
+    assert!((f - s).abs() < 0.02, "fast {f} vs slow {s}");
+    let (f8, s8) = (straight_stroke(Process::V14, 25.0, fast).get(200, 50), straight_stroke(Process::V14, 25.0, slow).get(200, 50));
+    assert!(s8 > f8, "before V15 a slow stroke builds up more: {f8} vs {s8}");
+}
+
+/// A click (one dab) paints its flow on every process; Flow 100 paints fully.
+#[test]
+fn a_click_paints_its_flow() {
+    use lightcraft_develop::Process;
+    for p in [Process::V14, Process::V15] {
+        let a = straight_stroke(p, 40.0, vec![Point::new(0.5, 0.5)]);
+        assert!((a.get(200, 50) - 0.4).abs() < 1e-4, "{p:?}: {}", a.get(200, 50));
+    }
+    assert_eq!(travel_flow(1.0, 0.25, 1.0), 1.0);
+    assert_eq!(travel_flow(0.0, 1.0, 1.0), 0.0);
+    assert_eq!(travel_flow(f32::NAN, 1.0, 1.0), 0.0);
+    assert!((travel_flow(0.25, 1.0, 1.0) - 0.25).abs() < 1e-6, "one radius adds the flow");
+    assert!((travel_flow(0.25, 0.0, 0.0) - 0.25).abs() < 1e-6, "a degenerate radius counts one radius");
+    assert!((travel_flow(0.25, f64::INFINITY, 1.0) - 0.25).abs() < 1e-6);
+    assert!(travel_flow(0.25, 1e12, 1.0) > 0.999 && travel_flow(0.25, 1e12, 1.0) <= 1.0);
+    assert!(travel_flow(0.25, -5.0, 1.0) == 0.0, "no distance adds nothing");
+}
+
 /// Flow builds up by passes: going back over an area in the same stroke adds coverage.
 #[test]
 fn a_second_pass_builds_up_with_low_flow() {
@@ -641,7 +707,7 @@ fn many_far_flung_strokes_share_one_dab_budget() {
     let strokes = vec![s; 1000];
     let t = std::time::Instant::now();
     let mut out = Plane::new(w, h);
-    rasterize_brush(&strokes, &frame(w, h), w, h, &Rgb32f::new(w, h), &Plane::new(w, h), &mut out);
+    assert!(rasterize_brush(&strokes, &frame(w, h), None, &mut out).is_some());
     assert!(t.elapsed().as_secs() < 30, "took {:?}", t.elapsed());
     assert!(out.data.iter().any(|&v| v > 0.0), "the strokes crossing the photo still paint it");
 }
@@ -676,6 +742,108 @@ fn a_brush_mask_that_exactly_fills_the_budget_is_not_over_it() {
 }
 
 #[test]
+fn the_evaluated_mask_count_is_bounded_by_the_alpha_plane_memory() {
+    let fr = |w: f64, h: f64| Frame::new(w as usize, h as usize, &Default::default(), true);
+    // a 24 MP render keeps a couple of dozen planes, a 100 MP one fewer, and a huge one a single plane
+    let n = max_masks(&fr(6000.0, 4000.0), 6000, 4000);
+    assert!(n >= 16 && n as u64 * 6000 * 4000 * 4 <= MAX_ALPHA_BYTES);
+    let n = max_masks(&fr(10_000.0, 10_000.0), 10_000, 10_000);
+    assert!(n >= 1 && n as u64 * 10_000 * 10_000 * 4 <= MAX_ALPHA_BYTES);
+    assert_eq!(max_masks(&fr(20_000.0, 20_000.0), 20_000, 20_000), 1);
+    assert_eq!(max_masks(&fr(30_000.0, 30_000.0), 30_000, 30_000), 1);
+    assert!(max_masks(&fr(1.0, 1.0), 1, 1) >= 1000);
+    assert!(max_masks(&fr(1.0, 1.0), 0, 0) >= 1);
+}
+
+#[test]
+fn a_window_applies_the_same_masks_as_the_full_frame() {
+    let f = Frame::new(6000, 4000, &Default::default(), true);
+    let full = max_masks(&f, 6000, 4000);
+    let win = f.window(6000, 4000, crate::PixelWindow { x: 0, y: 0, w: 600, h: 400 });
+    assert_eq!(max_masks(&win, 600, 400), full);
+}
+
+#[test]
+fn a_preview_applies_the_same_masks_as_the_full_export() {
+    let f = Frame::new(6000, 4000, &Default::default(), true);
+    let export = max_masks(&f, 6000, 4000);
+    // downscaled preview of the full-resolution source
+    assert_eq!(max_masks(&f, 1600, 1067), export);
+    // proxy whose rounded aspect differs from the original (2560x1707 vs 5016x3344: 32 vs 31 if rounded)
+    let orig = Frame::new(5016, 3344, &Default::default(), true);
+    let orig_cap = max_masks(&orig, 5016, 3344);
+    let proxy = crate::frame_for(
+        &Rgb32f::new(2560, 1707),
+        &crate::SourceInfo { native_long: Some(5016), native_size: Some((5016, 3344)), ..Default::default() },
+        &Default::default(),
+        true,
+    );
+    assert_eq!(max_masks(&proxy, 2560, 1707), orig_cap);
+    // fallback when a caller only supplies native_long
+    let proxy_long =
+        crate::frame_for(&Rgb32f::new(1600, 1067), &crate::SourceInfo { native_long: Some(6000), ..Default::default() }, &Default::default(), true);
+    assert_eq!(max_masks(&proxy_long, 1600, 1067), export);
+    // an upscaled render still obeys the alpha-plane memory budget
+    let upscaled = max_masks(&f, 12_000, 8000);
+    assert!(upscaled < export && upscaled as u64 * 12_000 * 8000 * 4 <= MAX_ALPHA_BYTES);
+}
+
+#[test]
+fn evaluate_caps_visible_masks_at_max_masks() {
+    let win = Frame::new(13_000, 13_000, &Default::default(), true).window(13_000, 13_000, crate::PixelWindow { x: 0, y: 0, w: 4, h: 4 });
+    let shape = MaskShape::Linear { start: Point::new(0.0, 0.0), end: Point::new(1.0, 0.0) };
+    let mut masks = vec![
+        Mask {
+            id: 100,
+            visible: false,
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
+            ..Default::default()
+        },
+        Mask { id: 101, visible: true, components: Vec::new(), ..Default::default() },
+    ];
+    for id in 1..=20u32 {
+        masks.push(Mask {
+            id,
+            visible: true,
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
+            ..Default::default()
+        });
+    }
+    let img = Rgb32f::new(4, 4);
+    let log_l = Plane::new(4, 4);
+    let out = evaluate(&masks, &win, 4, 4, &img, &log_l, 0.0, None);
+    let ids: Vec<u32> = out.iter().map(|e| e.id).collect();
+    // three 13,000 x 13,000 planes fit the budget, a fourth does not
+    assert_eq!(ids, vec![1, 2, 3]);
+}
+
+/// The render's mask evaluation through the alpha cache keeps to the same budget as [`evaluate`]:
+/// it evaluates, and the cache then holds, only the first [`max_masks`] masks.
+#[test]
+fn evaluate_cached_caps_visible_masks_at_max_masks() {
+    let win = Frame::new(13_000, 13_000, &Default::default(), true).window(13_000, 13_000, crate::PixelWindow { x: 0, y: 0, w: 4, h: 4 });
+    let shape = MaskShape::Linear { start: Point::new(0.0, 0.0), end: Point::new(1.0, 0.0) };
+    let masks: Vec<Mask> = (1..=20u32)
+        .map(|id| Mask {
+            id,
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
+            ..Default::default()
+        })
+        .collect();
+    let (img, log_l) = (Rgb32f::new(4, 4), Plane::new(4, 4));
+    let want: Vec<u32> = evaluate(&masks, &win, 4, 4, &img, &log_l, 0.0, None).iter().map(|e| e.id).collect();
+    assert!(want.len() < masks.len(), "the budget must cut this list");
+    let mut cache = AlphaCache::default();
+    let keys = AlphaKeys { geo: 1, image: 2 };
+    // a cold cache, then a warm one
+    for _ in 0..2 {
+        let out = evaluate_cached(&masks, &win, (&img, &log_l), 0.0, None, keys, &mut cache);
+        assert_eq!(out.iter().map(|e| e.id).collect::<Vec<_>>(), want);
+        assert_eq!(cache.len(), want.len());
+    }
+}
+
+#[test]
 fn intersect_first_component_selects_its_shape() {
     let f = frame(100, 100);
     let img = Rgb32f::new(100, 100);
@@ -684,4 +852,274 @@ fn intersect_first_component_selects_its_shape() {
     let m = Mask { components: vec![MaskComponent { name: None, op: MaskOp::Intersect, invert: false, shape }], ..Default::default() };
     let a = evaluate_one(&m, &f, 100, 100, &img, &l, 0.0, None);
     assert!(a.get(50, 50) > 0.99 && a.get(5, 5) < 0.01, "intersect first: {} {}", a.get(50, 50), a.get(5, 5));
+}
+
+/// A straight stroke of radius 20 px along y = 50 of a 400 × 100 frame on `process`.
+fn feathered_stroke(process: lightcraft_develop::Process, flow: f64, feather: f64) -> Plane {
+    feathered_stroke_on(&DevelopSettings { process: process.version(), ..Default::default() }, flow, feather)
+}
+
+/// [`feathered_stroke`] on settings that were saved and reopened.
+fn feathered_stroke_on(d: &DevelopSettings, flow: f64, feather: f64) -> Plane {
+    let (w, h) = (400, 100);
+    let f = Frame::new(w, h, d, true);
+    let s = BrushStroke { points: vec![Point::new(0.1, 0.5), Point::new(0.9, 0.5)], size: 0.05, feather, flow, ..Default::default() };
+    shape_alpha(&MaskShape::Brush { strokes: vec![s] }, &f, w, h, &Rgb32f::new(w, h), &Plane::new(w, h), 0.0, None)
+}
+
+/// Process V16: at Flow 100 a stroke's edge falls off over the feather exactly as one dab's does;
+/// V1 to V15 accumulate the soft edges of overlapping dabs (r/4 apart) into a nearly hard one.
+#[test]
+fn a_stroke_is_feathered_as_one_dab_is() {
+    use lightcraft_develop::Process;
+    let r = 20.0;
+    for feather in [100.0, 50.0] {
+        let hard = r * (1.0 - feather / 100.0);
+        let new = feathered_stroke(Process::V16, 100.0, feather);
+        let old = feathered_stroke(Process::V15, 100.0, feather);
+        // rows below the line: pixel centre y + 0.5 is that far from it
+        for row in 50..72 {
+            let dd = row as f64 + 0.5 - 50.0;
+            let want = dab_alpha(dd, r, hard);
+            let got = new.get(200, row);
+            assert!((got - want).abs() < 0.02, "Feather {feather}: {dd} px off the line, {got} where one dab paints {want}");
+            assert!(old.get(200, row) >= got - 1e-6, "V15 is never the softer");
+        }
+        // halfway out at Feather 100 one dab paints 0.5; V15's stroke about 0.9
+        if feather == 100.0 {
+            assert!((new.get(200, 60) - 0.5).abs() < 0.05, "{}", new.get(200, 60));
+            assert!(old.get(200, 60) > 0.85, "V15 keeps its hard edge: {}", old.get(200, 60));
+        }
+    }
+}
+
+/// Process V16 below Flow 100: the centre builds up by Flow per radius travelled whatever the
+/// feather, as a hard brush's does under V15 (`1 − (1 − flow)²` for a straight stroke, 44 % at Flow 25,
+/// as Lightroom Classic measures, #4045), and the feather shapes only the edge. Under V15 a soft
+/// brush's falloff also weakened its centre (25 % at Flow 25), as each dab's flow was scaled by it.
+#[test]
+fn below_full_flow_the_centre_builds_up_whatever_the_feather_and_the_edge_falls_off() {
+    use lightcraft_develop::Process;
+    for flow in [25.0, 50.0] {
+        let new = feathered_stroke(Process::V16, flow, 100.0);
+        let hard = feathered_stroke(Process::V16, flow, 0.0);
+        let want = 1.0 - (1.0 - flow as f32 / 100.0).powi(2);
+        let n = new.get(200, 50);
+        assert!((n - want).abs() < 0.03, "Flow {flow}: centre {n}, {want} by Flow per radius travelled");
+        assert!((n - hard.get(200, 50)).abs() < 0.03, "Flow {flow}: as a hard brush's centre");
+        for row in 51..72 {
+            assert!(new.get(200, row) <= new.get(200, row - 1) + 1e-6, "Flow {flow}: falls off away from the line (row {row})");
+            assert!(new.get(200, row) <= hard.get(200, row) + 1e-6, "Flow {flow}: never more than the hard brush (row {row})");
+        }
+    }
+    let old = feathered_stroke(Process::V15, 25.0, 100.0).get(200, 50);
+    assert!(old < 0.3, "V15's soft brush is weaker at its centre: {old}");
+}
+
+/// A hard brush (Feather 0) paints the same on V15 and V16.
+#[test]
+fn a_hard_brush_is_unchanged_by_the_stroke_feather() {
+    use lightcraft_develop::Process;
+    for flow in [25.0, 100.0] {
+        assert_eq!(feathered_stroke(Process::V16, flow, 0.0).data, feathered_stroke(Process::V15, flow, 0.0).data, "Flow {flow}");
+    }
+}
+
+/// Process V16: a dab with no Flow (pen pressure 0) neither builds up nor sets the edge.
+#[test]
+fn a_dab_with_no_flow_shapes_nothing() {
+    let (mut build, mut edge) = (0.2, 0.3);
+    feather_dab(&mut build, &mut edge, 1.0, 0.0);
+    assert_eq!((build, edge), (0.2, 0.3));
+    feather_dab(&mut build, &mut edge, 0.6, 0.5);
+    assert!((build - 0.6).abs() < 1e-6 && (edge - 0.6).abs() < 1e-6, "{build} {edge}");
+}
+
+/// An Auto Mask stroke keeps V15's accumulation on V16: its edge follows the photo, not the feather.
+#[test]
+fn an_auto_mask_stroke_keeps_v9_accumulation() {
+    use lightcraft_develop::Process;
+    let (w, h) = (400, 100);
+    let img = Rgb32f::new(w, h);
+    let paint = |p: Process| {
+        let d = DevelopSettings { process: p.version(), ..Default::default() };
+        let f = Frame::new(w, h, &d, true);
+        let s = BrushStroke {
+            points: vec![Point::new(0.1, 0.5), Point::new(0.9, 0.5)],
+            size: 0.05,
+            feather: 100.0,
+            auto_mask: true,
+            ..Default::default()
+        };
+        assert!(!brush_dabs(&s, &f, w, h).feather_by_stroke);
+        shape_alpha(&MaskShape::Brush { strokes: vec![s] }, &f, w, h, &img, &Plane::new(w, h), 0.0, None)
+    };
+    assert_eq!(paint(Process::V16).data, paint(Process::V15).data);
+}
+
+#[test]
+fn local_auto_mask_keeps_the_full_frame_filter_fringe_when_painting_and_erasing() {
+    let (w, h) = (157, 113);
+    let f = frame(w, h);
+    let img = Rgb32f::from_fn(w, h, |x, y| {
+        let l = 0.1 + (y % 9) as f32 * 0.002;
+        if x % 23 < 12 { [l, l, l * 1.1] } else { [l * 1.2, l, l] }
+    });
+    let guide = img.map(crate::local::log_lum);
+    for (points, erase) in [
+        (vec![Point::new(0.57, 0.39)], false),
+        (vec![Point::new(0.01, 0.98)], true),
+        ((0..9).map(|i| Point::new(if i % 2 == 0 { 0.43 } else { 0.61 }, 0.39)).collect(), false),
+    ] {
+        let dense = points.len() > 1;
+        let stroke = BrushStroke { points, size: 0.065, feather: 30.0, auto_mask: true, erase, ..Default::default() };
+        let bd = brush_dabs(&stroke, &f, w, h);
+        if dense {
+            let (left, top, right, bottom) = stroke_bounds(&bd, w, h);
+            assert!(bd.dabs.len() as f64 * bd.r * bd.r > ((right - left) * (bottom - top)) as f64);
+        }
+        let raw = Plane::from_fn(w, h, |x, y| {
+            let pixel = Point::new(x as f64 + 0.5, y as f64 + 0.5);
+            bd.dabs.iter().enumerate().fold(0.0, |alpha, (k, &centre)| {
+                let reference = dab_pixel(centre, w, h);
+                let (r, hard, flow) = bd.dab(k);
+                let sim = auto_similarity(guide.get(x, y), chromaticity(img.get(x, y)), guide.data[reference], chromaticity(img.data[reference]));
+                accumulate(alpha, dab_alpha(pixel.dist(centre), r, hard) * sim, flow, bd.density)
+            })
+        });
+        let (sigma, eps) = auto_refine(bd.r);
+        let refined = guided_cross(&guide, &raw, sigma, eps);
+        let mut actual = Plane::filled(w, h, if erase { 1.0 } else { 0.0 });
+        assert!(rasterize_brush(&[stroke], &f, Some((&img, &guide)), &mut actual).is_some());
+        for ((&paint, q), a) in raw.data.iter().zip(refined.data).zip(actual.data) {
+            let coverage = paint.max(q);
+            let expected = if erase { 1.0 - coverage } else { coverage };
+            // Cropping changes where the Gaussian running sums start.
+            assert!((a - expected).abs() < 5e-5, "dense={dense}, erase={erase}: {a} versus {expected}");
+        }
+    }
+}
+
+/// Process V16's edge plane covers only the stroke's bounds: a stroke across the corner of the
+/// frame and one in the middle paint as a full-frame plane would (nothing outside the bounds).
+#[test]
+fn the_stroke_bounds_hold_every_dab() {
+    let (w, h) = (400, 100);
+    let d = DevelopSettings::default();
+    let f = Frame::new(w, h, &d, true);
+    for points in [vec![Point::new(-0.05, -0.1), Point::new(0.1, 0.2)], vec![Point::new(0.4, 0.5), Point::new(0.6, 0.55)]] {
+        let s = BrushStroke { points, size: 0.05, feather: 100.0, ..Default::default() };
+        let bd = brush_dabs(&s, &f, w, h);
+        let (x0, y0, x1, y1) = stroke_bounds(&bd, w, h);
+        assert!(x0 <= x1 && y0 <= y1 && x1 <= w && y1 <= h);
+        let a = shape_alpha(&MaskShape::Brush { strokes: vec![s] }, &f, w, h, &Rgb32f::new(w, h), &Plane::new(w, h), 0.0, None);
+        for y in 0..h {
+            for x in 0..w {
+                if !(x0..x1).contains(&x) || !(y0..y1).contains(&y) {
+                    assert_eq!(a.get(x, y), 0.0, "({x}, {y}) outside {:?}", (x0, y0, x1, y1));
+                }
+            }
+        }
+        assert!(a.data.iter().any(|v| *v > 0.5), "it painted");
+    }
+    assert_eq!(stroke_bounds(&brush_dabs(&BrushStroke::default(), &f, w, h), w, h), (0, 0, 0, 0), "no dabs");
+}
+
+/// A saved photo keeps its brush look: strokes saved on V8 (or 9), V10 (11, 12), V13 or V14 reopen
+/// on that process and render Flow per dab with every dab's falloff accumulated, as before V15; V15
+/// keeps the accumulated edge; only V16 feathers the stroke as one dab.
+#[test]
+fn a_saved_process_keeps_its_brush_look() {
+    let saved = |n: u32| DevelopSettings::from_json(&serde_json::json!({ "process": n })).unwrap();
+    for (flow, feather) in [(100.0, 100.0), (25.0, 100.0), (50.0, 60.0)] {
+        let before = feathered_stroke_on(&saved(14), flow, feather);
+        for n in [8, 9, 10, 11, 12, 13] {
+            assert_eq!(feathered_stroke_on(&saved(n), flow, feather).data, before.data, "saved V{n}: Flow {flow}, Feather {feather}");
+        }
+        let per_radius = feathered_stroke_on(&saved(15), flow, feather);
+        let by_stroke = feathered_stroke_on(&saved(16), flow, feather);
+        if flow < 100.0 {
+            assert_ne!(per_radius.data, before.data, "V15 builds up Flow per radius travelled (Flow {flow})");
+        }
+        assert_ne!(by_stroke.data, per_radius.data, "V16 feathers the stroke (Flow {flow}, Feather {feather})");
+    }
+}
+
+/// The alpha cache's key changes with everything an alpha is evaluated from (a stale key would
+/// put a stale mask on screen), and not with the mask's other sliders.
+#[test]
+fn alpha_keys_change_with_every_input_of_the_alpha() {
+    let keys = AlphaKeys { geo: 1, image: 2 };
+    let comp = |shape| MaskComponent { name: None, op: MaskOp::Add, invert: false, shape };
+    let one = |shape| Mask { components: vec![comp(shape)], ..Default::default() };
+    let radial = one(MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.3, ry: 0.2, angle: 0.0, feather: 50.0, invert: false });
+    let lum = one(MaskShape::LuminanceRange { lo: 0.3, hi: 0.7, lo_feather: 0.1, hi_feather: 0.1 });
+    let key = |m: &Mask| alpha_key(m, keys, 0.0);
+    // a stored segmentation of the same size with other logits
+    let object = |v: f32| {
+        let seg = Some(SegMask::from_logits(4, &[v; 16]));
+        one(MaskShape::Object { hint: vec![Point::new(0.5, 0.5)], exclude: vec![], seg, detail: vec![], edge: 0.0 })
+    };
+    assert_ne!(key(&object(4.0)), key(&object(-4.0)));
+    // a stored segmentation follows the photo's edges (#3272): it reads the image, not the exposure
+    let seg = Some(SegMask::from_logits(4, &[4.0; 16]));
+    let prompt = one(MaskShape::Prompt { text: "sky".into(), seg, detail: vec![], edge: 0.0 });
+    for m in [&object(4.0), &prompt] {
+        assert_ne!(alpha_key(m, AlphaKeys { image: 4, ..keys }, 0.0), key(m), "{:?}", m.components[0].shape);
+        assert_eq!(alpha_key(m, keys, 1.0), key(m));
+    }
+    let empty = one(MaskShape::Prompt { text: "sky".into(), seg: None, detail: vec![], edge: 0.0 });
+    assert_eq!(alpha_key(&empty, AlphaKeys { image: 4, ..keys }, 0.0), key(&empty), "nothing computed yet reads nothing");
+    let edits: [fn(&mut Mask); 8] = [
+        |m| m.refine = 10.0,
+        // (#3550: under a warp, the same coordinates on the photo and on the corrected frame differ)
+        |m| m.on_photo = !m.on_photo,
+        |m| m.invert = true,
+        |m| m.adjust.amount = 50.0,
+        |m| m.components[0].invert = true,
+        |m| m.components[0].op = MaskOp::Intersect,
+        |m| {
+            if let MaskShape::Radial { feather, .. } = &mut m.components[0].shape {
+                *feather = 50.5;
+            }
+        },
+        |m| {
+            let shape = MaskShape::Linear { start: Point::new(0.0, 0.0), end: Point::new(0.0, 1.0) };
+            m.components.push(MaskComponent { name: None, op: MaskOp::Subtract, invert: false, shape });
+        },
+    ];
+    for (i, edit) in edits.iter().enumerate() {
+        let mut m = radial.clone();
+        edit(&mut m);
+        assert_ne!(key(&m), key(&radial), "edit {i}");
+    }
+    let mut m = radial.clone();
+    (m.id, m.name, m.adjust.exposure, m.adjust.clarity) = (9, "Renamed".into(), 1.0, 30.0);
+    // (a component's name: `evaluate_one` never reads it)
+    m.components[0].name = Some("Renamed component".into());
+    assert_eq!(key(&m), key(&radial));
+    // the frame for every mask; the image and the exposure for the masks that read them
+    let (other_geo, other_image) = (AlphaKeys { geo: 3, ..keys }, AlphaKeys { image: 4, ..keys });
+    let refined = Mask { refine: 40.0, ..radial.clone() };
+    for m in [&radial, &lum, &refined] {
+        assert_ne!(alpha_key(m, other_geo, 0.0), key(m));
+    }
+    assert_eq!((alpha_key(&radial, other_image, 0.0), alpha_key(&radial, keys, 1.0)), (key(&radial), key(&radial)));
+    assert_ne!(alpha_key(&lum, other_image, 0.0), key(&lum));
+    assert_ne!(alpha_key(&lum, keys, 1.0), key(&lum));
+    assert_ne!(alpha_key(&refined, other_image, 0.0), key(&refined));
+    assert_eq!(alpha_key(&refined, keys, 1.0), key(&refined));
+}
+
+/// Alphas are only handed back to a render with the segmentation mattes they were evaluated
+/// with (another photo's mattes, or none, start empty).
+#[test]
+fn alpha_cache_is_tied_to_the_mattes() {
+    let (a, b) = (Arc::new(Mattes::default()), Arc::new(Mattes::default()));
+    let mut c = AlphaCache::<Plane>::default();
+    c.keep(Some(&a), vec![(1, Arc::new(Plane::new(2, 2)))]);
+    assert!(c.clone().take(Some(&b)).is_empty());
+    assert!(c.clone().take(None).is_empty());
+    assert_eq!(c.take(Some(&a)).len(), 1);
+    assert!(c.is_empty());
 }

@@ -24,6 +24,7 @@ log = { workspace = true }
 crc32fast = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+craft = { workspace = true }
 eframe = { workspace = true, features = ["default_fonts", "glow"] }
 egui = { workspace = true }
 wasm-bindgen = { workspace = true }
@@ -32,6 +33,9 @@ js-sys = { workspace = true }
 web-sys = { workspace = true, features = [
     "Blob",
     "BlobPropertyBag",
+    "AbortController",
+    "AbortSignal",
+    "Clipboard",
     "CustomEvent",
     "CustomEventInit",
     "CssStyleDeclaration",
@@ -67,6 +71,8 @@ web-sys = { workspace = true, features = [
     "MessageEvent",
     "Navigator",
     "Performance",
+    "RequestInit",
+    "Response",
     "StorageManager",
     "Url",
     "Window",

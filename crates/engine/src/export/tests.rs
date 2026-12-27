@@ -10,6 +10,112 @@ fn test_image() -> Rgba8 {
     img
 }
 
+#[test]
+fn export_subfolders_keep_literal_components_and_sanitize_expanded_values() {
+    let mut photo = crate::rename::sample_photo();
+    photo.meta.title = "Client/Proof".into();
+    let literal = ExportOptions::from_json(&json!({"subfolder": ".archive/{draft}"}));
+    assert_eq!(literal.subfolder_for(&photo, 1, None, None), ".archive/{draft}");
+
+    let mixed = ExportOptions::from_json(&json!({"subfolder": ".archive/{draft}/{TITLE}/{N:02}"}));
+    assert_eq!(mixed.subfolder_for(&photo, 7, None, None), ".archive/{draft}/Client-Proof/07");
+
+    let date = ExportOptions::from_json(&json!({"subfolder": "Exports/{date:%Y/%m}/{N:02}"}));
+    assert_eq!(date.subfolder_for(&photo, 7, None, None), "Exports/2026-01/07");
+
+    let braces = ExportOptions::from_json(&json!({"subfolder": "{date:%Y{Q}}/{DATE:%m{M}}"}));
+    assert_eq!(braces.subfolder_for(&photo, 1, None, None), "2026{Q}/01{M}");
+    let nested = ExportOptions::from_json(&json!({"subfolder": "{date:%Y{{Q}}}"}));
+    assert_eq!(nested.subfolder_for(&photo, 1, None, None), "2026{{Q}}");
+
+    let unclosed = ExportOptions::from_json(&json!({"subfolder": ".archive{draft/{date:%Y}"}));
+    assert_eq!(unclosed.subfolder_for(&photo, 1, None, None), ".archive{draft/2026");
+
+    let adjacent = ExportOptions::from_json(&json!({"subfolder": ".archive{draft{date:%Y}"}));
+    assert_eq!(adjacent.subfolder_for(&photo, 1, None, None), ".archive{draft2026");
+}
+
+#[test]
+fn export_subfolder_literal_text_keeps_its_folder_rules_beside_tokens() {
+    let mut photo = crate::rename::sample_photo();
+    photo.meta.title = "A:B".into();
+    let o = ExportOptions::from_json(&json!({"subfolder": "Client: {album}*/{title}"}));
+    assert_eq!(o.subfolder_for(&photo, 1, Some("Vacation"), None), "Client_ Vacation*/A-B");
+}
+
+#[test]
+fn export_subfolder_metadata_makes_portable_levels() {
+    let mut photo = crate::rename::sample_photo();
+    let o = ExportOptions::from_json(&json!({"subfolder": ".archive/{title}/Proofs"}));
+    for (title, expected) in
+        [("CON", "CON_"), ("con.notes", "con_.notes"), ("LPT¹", "LPT¹_"), (".hidden", "hidden"), (" Trip. ", "Trip"), ("...and then", "and then")]
+    {
+        photo.meta.title = title.into();
+        assert_eq!(o.subfolder_for(&photo, 1, None, None), format!(".archive/{expected}/Proofs"));
+    }
+    photo.meta.title = ".proofs".into();
+    let literal = ExportOptions::from_json(&json!({"subfolder": ".archive-{date:%Y}/{title}"}));
+    assert_eq!(literal.subfolder_for(&photo, 1, None, None), ".archive-2026/proofs");
+    photo.meta.title = "ON".into();
+    let combined = ExportOptions::from_json(&json!({"subfolder": "C{title}.notes"}));
+    assert_eq!(combined.subfolder_for(&photo, 1, None, None), "CON_.notes");
+    photo.meta.title = "..".into();
+    assert_eq!(o.subfolder_for(&photo, 1, None, None), ".archive/Proofs");
+}
+
+#[test]
+fn export_subfolder_limits_the_whole_level_at_a_character_boundary() {
+    let mut photo = crate::rename::sample_photo();
+    photo.meta.title = "é".repeat(100);
+    let o = ExportOptions::from_json(&json!({"subfolder": "AB{title}{title}/Next"}));
+    let folder = o.subfolder_for(&photo, 1, None, None);
+    let first = folder.strip_suffix("/Next").unwrap();
+    assert!(first.len() <= 255 && first.len() + 'é'.len_utf8() > 255);
+    assert!(format!("AB{0}{0}", photo.meta.title).starts_with(first));
+    photo.meta.title = format!("aux.{}", "a".repeat(300));
+    let device = ExportOptions::from_json(&json!({"subfolder": "{title}"})).subfolder_for(&photo, 1, None, None);
+    assert!(device.starts_with("aux_.") && device.len() <= 255);
+    photo.meta.title = format!("{}.next", "a".repeat(254));
+    let truncated = ExportOptions::from_json(&json!({"subfolder": "{title}/Next"})).subfolder_for(&photo, 1, None, None);
+    let first = truncated.strip_suffix("/Next").unwrap();
+    assert!(first.len() <= 255 && !first.ends_with('.'));
+}
+
+#[test]
+fn export_subfolder_distinguishes_export_clock_and_photo_date() {
+    let photo = crate::rename::sample_photo();
+    let now = chrono::NaiveDate::from_ymd_opt(2027, 12, 31).unwrap().and_hms_opt(23, 59, 59);
+    let o = ExportOptions::from_json(&json!({"subfolder": "{date}_{hour}/{date:%Y%m%d}"}));
+    assert_eq!(o.subfolder_for(&photo, 1, None, now), "20271231_2359/20260114");
+    let broken = ExportOptions::from_json(&json!({"subfolder": "{date:%Y/{title}"}));
+    assert_eq!(broken.subfolder_for(&photo, 1, None, now), "{date_%Y/Harbour");
+}
+
+#[test]
+fn export_subfolder_expansion_shares_one_byte_budget_across_levels() {
+    let mut photo = crate::rename::sample_photo();
+    let budget = craft_naming::MAX_EXPANDED_BYTES;
+    photo.meta.title = "é".repeat(60);
+    let level = photo.meta.title.repeat(2);
+    let repeats = budget / (level.len() + 1) + 2;
+    let options = ExportOptions::from_json(&json!({"subfolder": "start/".to_owned() + &"{title}{title}/".repeat(repeats) + "tail"}));
+    let folder = options.subfolder_for(&photo, 1, None, None);
+    assert!(folder.starts_with(&format!("start/{level}/")));
+    assert!(folder.len() <= budget && folder.len() + 'é'.len_utf8() >= budget);
+    assert!(folder.split('/').skip(1).all(|part| level.starts_with(part)));
+    assert!(!folder.contains("tail"));
+}
+
+#[test]
+fn export_subfolder_creator_token_uses_the_creator_override() {
+    let mut photo = crate::rename::sample_photo();
+    photo.meta.creator = "Catalog Ann".into();
+    let plain = ExportOptions::from_json(&json!({"subfolder": "{creator}/{date:%Y}"}));
+    assert_eq!(plain.subfolder_for(&photo, 1, None, None), "Catalog Ann/2026");
+    let over = ExportOptions { rights: Some(Box::new(RightsOverride { creator: Some("Studio|X".into()), ..Default::default() })), ..plain };
+    assert_eq!(over.subfolder_for(&photo, 1, None, None), "Studio-X/2026");
+}
+
 /// Issue #1670: removing a redundant alpha channel preserves samples and metadata.
 #[test]
 fn opaque_eight_bit_exports_are_rgb() {
@@ -47,6 +153,29 @@ fn eight_bit_exports_preserve_real_alpha() {
     }
 }
 
+/// Issue #2976: on a transparent area of an export that keeps alpha, the watermark composites
+/// over it and raises the alpha, so it shows; opaque pixels blend as before.
+#[test]
+fn watermark_shows_over_transparency() {
+    let wm = Watermark { text: "LC".into(), size: 0.3, opacity: 1.0, shadow: false, color: [255, 255, 255], ..Default::default() };
+    let mut clear = Rgba8::from_fn(200, 100, |_, _| [0, 0, 0, 0]);
+    draw_watermark(&mut clear, &wm);
+    let marked: Vec<&[u8; 4]> = clear.data.iter().filter(|p| p[3] > 0).collect();
+    assert!(!marked.is_empty(), "the mark raises the alpha");
+    assert!(marked.iter().all(|p| p[0] == 255 && p[1] == 255 && p[2] == 255), "in its own colour, not faded towards black");
+    assert!(marked.iter().any(|p| p[3] == 255));
+    let mut opaque = Rgba8::from_fn(200, 100, |_, _| [0, 0, 0, 255]);
+    draw_watermark(&mut opaque, &wm);
+    assert!(opaque.data.iter().all(|p| p[3] == 255));
+    let lit = |i: &Rgba8| i.data.iter().filter(|p| p[0] > 128).count();
+    assert!(lit(&opaque) > 0);
+    // straight-alpha deep images: the plane is raised the same way
+    let mut deep = DeepImage { width: 200, height: 100, space: OutputSpace::Srgb, samples: DeepSamples::U16(vec![0; 200 * 100 * 3]) };
+    let mut alpha = Plane::new(200, 100);
+    draw_watermark_deep_over(&mut deep, Some(&mut alpha), &wm);
+    assert!(alpha.data.iter().any(|&a| a > 0.99) && alpha.data.contains(&0.0));
+}
+
 #[test]
 fn formats_have_magic() {
     let img = test_image();
@@ -67,6 +196,49 @@ fn size_limit_respected() {
     assert!(b.len() <= kb as usize * 1024);
 }
 
+/// The quantisation tables of a JPEG: what its quality sets, whatever the pixels.
+fn quant_tables(jpeg: &[u8]) -> Vec<u8> {
+    let (mut i, mut tables) = (2, Vec::new());
+    while jpeg[i] == 0xFF && jpeg[i + 1] != 0xDA {
+        let len = usize::from(u16::from_be_bytes([jpeg[i + 2], jpeg[i + 3]]));
+        if jpeg[i + 1] == 0xDB {
+            tables.extend_from_slice(&jpeg[i + 4..i + 2 + len]);
+        }
+        i += 2 + len;
+    }
+    assert!(!tables.is_empty(), "no quantisation tables");
+    tables
+}
+
+// Issue #3033: a size limit can cut the quality far below the requested one, so each file says
+// what it settled on; without a limit the file is written at the requested quality and says nothing
+#[test]
+fn a_size_limit_reports_the_quality_it_settled_on() {
+    let mut s = crate::Session::with_demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(1).collect();
+    let limited = ExportOptions::from_json(&json!({"format": "jpeg", "quality": 90, "limitKb": 8, "width": 512}));
+    let (files, written, _) = lanes_batch(&mut s, &ids, &limited, 1, true, usize::MAX);
+    let files = files.unwrap();
+    let q = files[0]["quality"].as_u64().unwrap_or_else(|| panic!("no quality: {files:?}"));
+    assert!((1..90).contains(&q), "{files:?}");
+    assert!(files[0]["bytes"].as_u64().unwrap() <= 8 * 1024, "{files:?}");
+    // the number is the file's: it has the tables that quality writes (not the same bytes: a GPU
+    // render may differ from a CPU one by an LSB, see `shape`)
+    let at_q = encode_image(&test_image(), &ExportOptions { quality: q as u8, ..Default::default() }).unwrap();
+    assert_eq!(quant_tables(&written[0].1), quant_tables(&at_q), "reported quality {q}");
+    let plain = ExportOptions::from_json(&json!({"format": "jpeg", "quality": 90, "width": 512}));
+    let (files, _, _) = lanes_batch(&mut s, &ids, &plain, 1, true, usize::MAX);
+    assert!(files.unwrap()[0].get("quality").is_none());
+}
+
+#[test]
+fn a_size_limit_is_tight_below_half_a_bit_per_pixel() {
+    assert!(size_limit_is_tight(1024, 5152 * 7728), "1 MB over 40 MP is about 0.2 bits per pixel");
+    assert!(!size_limit_is_tight(1024, 1365 * 2048), "about 3 bits per pixel");
+    assert!(!size_limit_is_tight(200, 1365 * 2048), "0.6 bits per pixel: a smooth demo scene fits at quality 87");
+    assert!(!size_limit_is_tight(1024, 0));
+}
+
 #[test]
 fn hdr_jpeg_size_limit_respected() {
     let img = Rgba8::from_fn(256, 192, |x, y| {
@@ -82,12 +254,31 @@ fn hdr_jpeg_size_limit_respected() {
     let opts = ExportOptions { hdr: true, quality: 100, limit_kb: Some(u32::MAX), ..Default::default() };
     let full = encode_gain_map_jpeg(&img, &hdr, &opts, None).unwrap();
     let kb = (full.len() / 2048) as u32;
-    let limited = encode_gain_map_jpeg(&img, &hdr, &ExportOptions { limit_kb: Some(kb), ..opts.clone() }, None).unwrap();
+    let (limited, q) = encoding::encode_gain_map_with_quality(&img, &hdr, &ExportOptions { limit_kb: Some(kb), ..opts.clone() }, None).unwrap();
     assert!(limited.len() <= kb as usize * 1024, "{} bytes exceeds {kb} KB", limited.len());
+    assert!(q.is_some_and(|q| q < 100), "the limit lowered the quality: {q:?}");
     let decoded = lightcraft_codecs::gainmap::read_jpeg(&limited).unwrap();
     assert!(decoded.meta.alternate_headroom > 1.0, "the gain map must survive size limiting");
     let impossible = encode_gain_map_jpeg(&img, &hdr, &ExportOptions { limit_kb: Some(1), ..opts }, None);
     assert!(impossible.is_err_and(|e| e.contains("cannot fit within 1 KB")));
+}
+
+#[test]
+fn clipboard_watermark_survives_removal_of_the_graphic_during_rendering() {
+    let path = std::env::temp_dir().join(format!("lc-copy-mark-{}.png", std::process::id()));
+    let bytes = lightcraft_codecs::encode_png(&EncodeImage::rgba8(&test_image()), &EncodeMeta::default()).unwrap();
+    std::io::Write::write_all(&mut std::fs::File::create_new(&path).unwrap(), &bytes).unwrap();
+    let wm = Watermark { image: path.to_string_lossy().into(), opacity: 1.0, rotation: 90, ..Default::default() };
+    let logo = watermark_logo(&wm.image).unwrap();
+    let photo = test_image();
+    let mut expected = photo.clone();
+    draw_watermark(&mut expected, &wm);
+    std::fs::remove_file(path).unwrap();
+    assert!(photo.data != expected.data);
+    let options = ExportOptions { watermark: Some(wm), ..Default::default() };
+    let mut copy = photo;
+    encoding::finish_8bit_in_place(&mut copy, &options, Some(&logo));
+    assert!(copy.data == expected.data, "the validated logo must still be on the clipboard image");
 }
 
 #[test]
@@ -209,7 +400,7 @@ fn sharpen_increases_edge_contrast() {
     assert!(img.data[3][0] < 80 && img.data[4][0] > 170);
 }
 
-/// Output sharpening's pixels for every target and amount, pinned (its box blurs run row-parallel, which must not
+/// Output sharpening's pixels for every target and amount, pinned (its separable passes run row-parallel, which must not
 /// change a bit), on 8- and 16-bit images; with no target the image is left as it is.
 #[test]
 fn sharpened_pixels_are_pinned() {
@@ -234,16 +425,188 @@ fn sharpened_pixels_are_pinned() {
     assert_eq!(img, test_image());
 }
 const SHARPENED: [u64; 9] = [
-    0x1494_273e_0bdc_a61c,
-    0x3fbb_40c4_74f4_b0c3,
-    0xa27f_8ff5_82a0_99f9,
-    0x6550_6571_a38d_4d9f,
-    0x5e28_f4f3_fc8a_9685,
-    0xdc2b_6f65_9138_3b1d,
-    0x8ce6_f0b8_d8ed_8026,
-    0x92d8_12e7_4b2e_81fe,
-    0x139f_6d78_b1f2_a910,
+    0x1a04_82d5_edaa_37c8,
+    0xcb78_18b7_938e_beda,
+    0x0490_bb9e_2b64_3d00,
+    0x1662_0293_b8a2_2538,
+    0xa3f7_7957_1af3_1b39,
+    0x30b0_919c_7c6a_705b,
+    0x27ef_4e5b_42e6_d1ed,
+    0x1dc3_3b96_b2f9_c1b6,
+    0xdab7_1280_a47a_ffeb,
 ];
+
+/// Output sharpening (#2970): each step crisper than the one before, Screen / Standard roughly a
+/// typical web export's, and no wide light or dark rim along a strong edge (overshoot stays
+/// within a tenth of the edge's contrast). Colour is left alone: a grey edge stays grey.
+#[test]
+fn sharpen_steps_are_crisper_without_halos() {
+    let edge = || {
+        let mut img = Rgba8::new(32, 8);
+        for (i, p) in img.data.iter_mut().enumerate() {
+            let v = if i % 32 < 16 { 40 } else { 220 };
+            *p = [v, v, v, 255];
+        }
+        img
+    };
+    let mut last = 0u8;
+    for amount in [SharpenAmount::Low, SharpenAmount::Standard, SharpenAmount::High] {
+        let mut img = edge();
+        output_sharpen(&mut img, SharpenFor::Screen, amount);
+        let (dark, light) = (img.data[15], img.data[16]);
+        let spread = (40 - dark[0]).max(light[0] - 220);
+        assert!(spread >= last && spread > 0, "{amount:?}: {dark:?} {light:?}");
+        assert!(dark[0] >= 40 - 18 && light[0] <= 220 + 18, "{amount:?}: {dark:?} {light:?}");
+        assert!(dark[0] == dark[1] && dark[1] == dark[2] && light[0] == light[2], "grey stays grey");
+        assert_eq!(img.data[0][0], 40, "{amount:?}: flat areas untouched");
+        last = spread;
+    }
+    let mut none = edge();
+    output_sharpen(&mut none, SharpenFor::None, SharpenAmount::High);
+    assert_eq!(none.data, edge().data);
+}
+
+/// Output sharpening of a float image with NaN and infinite samples does not panic (#2970 review):
+/// they are sharpened as black and every result is finite.
+#[test]
+fn sharpen_deep_survives_non_finite_samples() {
+    let (nan, inf) = (f32::NAN, f32::INFINITY);
+    let mut samples = vec![0.5f32; 27];
+    samples[..9].copy_from_slice(&[nan, nan, nan, inf, inf, inf, -inf, nan, inf]);
+    samples[12] = nan;
+    samples[20] = inf;
+    for target in [SharpenFor::Screen, SharpenFor::Glossy, SharpenFor::Matte] {
+        let mut img = DeepImage { width: 3, height: 3, space: OutputSpace::Srgb, samples: DeepSamples::F32(samples.clone()) };
+        output_sharpen_deep(&mut img, target, SharpenAmount::High);
+        let DeepSamples::F32(out) = &img.samples else { panic!("expected F32 samples") };
+        assert!(out.iter().all(|v| v.is_finite() && *v >= 0.0), "{target:?}: {out:?}");
+    }
+    let mut all_nan = DeepImage { width: 3, height: 3, space: OutputSpace::Srgb, samples: DeepSamples::F32(vec![nan; 27]) };
+    output_sharpen_deep(&mut all_nan, SharpenFor::Screen, SharpenAmount::Standard);
+}
+
+/// Output sharpening works in place, a band of rows at a time: every pixel is bit for bit what filtering whole planes
+/// gives, for images that end around a band's edge or are smaller than a band or the filter, and for non-finite samples.
+#[test]
+fn banded_sharpening_matches_whole_image_sharpening() {
+    let band = encoding::SHARPEN_BAND;
+    for h in [3, 4, 7, band - 1, band, band + 1, band + 2, band + 3, band + 4, 2 * band + 1] {
+        assert_sharpens_like_whole_image(3, h, SharpenFor::Matte, SharpenAmount::High);
+    }
+    for target in [SharpenFor::Screen, SharpenFor::Glossy, SharpenFor::Matte] {
+        for amount in [SharpenAmount::Low, SharpenAmount::Standard, SharpenAmount::High] {
+            assert_sharpens_like_whole_image(8, band + 3, target, amount);
+        }
+    }
+}
+
+/// Noise in each sample type (the float one with samples out of range and non-finite ones), sharpened both ways.
+fn assert_sharpens_like_whole_image(w: usize, h: usize, target: SharpenFor, amount: SharpenAmount) {
+    let mut seed = 1u32;
+    let mut noise = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    let whole = |src: Vec<[f32; 3]>| unsharp_whole(w, h, &src, target, amount).unwrap().into_flattened();
+    let deep = |samples: DeepSamples| {
+        let mut img = DeepImage { width: w, height: h, space: OutputSpace::Srgb, samples };
+        output_sharpen_deep(&mut img, target, amount);
+        img.samples
+    };
+    let case = format!("{w} x {h}, {target:?}, {amount:?}");
+
+    let mut img = Rgba8 { width: w, height: h, data: (0..w * h).map(|_| noise().to_le_bytes()).collect() };
+    let mut want = img.clone();
+    let sharp = whole(img.data.iter().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect());
+    for (p, v) in want.data.iter_mut().zip(sharp.as_chunks::<3>().0) {
+        for c in 0..3 {
+            p[c] = v[c].round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    output_sharpen(&mut img, target, amount);
+    assert!(img == want, "8-bit, {case}");
+
+    let v: Vec<u16> = (0..w * h * 3).map(|_| noise() as u16).collect();
+    let sharp = whole(v.as_chunks::<3>().0.iter().map(|p| p.map(|x| x as f32)).collect());
+    let want: Vec<u16> = sharp.iter().map(|s| s.round().clamp(0.0, 65535.0) as u16).collect();
+    let DeepSamples::U16(got) = deep(DeepSamples::U16(v)) else { panic!("expected U16 samples") };
+    assert!(got == want, "16-bit, {case}");
+
+    let v: Vec<f32> = (0..w * h * 3)
+        .map(|_| match noise() % 64 {
+            0 => f32::NAN,
+            1 => f32::INFINITY,
+            2 => f32::NEG_INFINITY,
+            _ => noise() as f32 / u32::MAX as f32 * 3.0 - 1.0,
+        })
+        .collect();
+    let sharp = whole(v.as_chunks::<3>().0.iter().map(|p| p.map(|x| if x.is_finite() { x } else { 0.0 })).collect());
+    let want: Vec<u32> = sharp.iter().map(|s| s.max(0.0).to_bits()).collect();
+    let DeepSamples::F32(got) = deep(DeepSamples::F32(v)) else { panic!("expected F32 samples") };
+    assert!(got.iter().map(|s| s.to_bits()).eq(want), "float, {case}");
+}
+
+/// The sharpened values of `src` (`w × h`) from filters over whole planes: the reference for the banded [`output_sharpen`].
+fn unsharp_whole(w: usize, h: usize, src: &[[f32; 3]], target: SharpenFor, amount: SharpenAmount) -> Option<Vec<[f32; 3]>> {
+    let (sigma, base) = match target {
+        SharpenFor::None => return None,
+        SharpenFor::Screen => (0.7f32, 0.65f32),
+        SharpenFor::Glossy => (0.8, 0.85),
+        SharpenFor::Matte => (1.0, 1.05),
+    };
+    let k = base
+        * match amount {
+            SharpenAmount::Low => 0.5,
+            SharpenAmount::Standard => 1.0,
+            SharpenAmount::High => 1.6,
+        };
+    if w < 3 || h < 3 {
+        return None;
+    }
+    let luma: Vec<f32> = src.iter().map(|p| 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2]).collect();
+    let r = (3.0 * sigma).ceil() as isize;
+    let taps: Vec<f32> = (-r..=r).map(|d| (-((d * d) as f32) / (2.0 * sigma * sigma)).exp()).collect();
+    let norm: f32 = taps.iter().sum();
+    let taps: Vec<f32> = taps.iter().map(|t| t / norm).collect();
+    let gauss = |acc: f32, d: isize, v: f32| acc + v * taps[(d + r) as usize];
+    let blur = separable(&separable(&luma, w, h, r, true, 0.0, gauss), w, h, r, false, 0.0, gauss);
+    let lo = |acc: f32, _: isize, v: f32| acc.min(v);
+    let hi = |acc: f32, _: isize, v: f32| acc.max(v);
+    let lo = separable(&separable(&luma, w, h, 1, true, f32::INFINITY, lo), w, h, 1, false, f32::INFINITY, lo);
+    let hi = separable(&separable(&luma, w, h, 1, true, f32::NEG_INFINITY, hi), w, h, 1, false, f32::NEG_INFINITY, hi);
+    Some(
+        src.iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let (y, margin) = (luma[i], (hi[i] - lo[i]) * encoding::SHARPEN_OVERSHOOT);
+                // max/min rather than clamp: never panics, even on bounds a non-finite input left inverted or NaN.
+                let sharp = (y + (y - blur[i]) * k).max(lo[i] - margin).min(hi[i] + margin);
+                p.map(|v| v + sharp - y)
+            })
+            .collect(),
+    )
+}
+
+/// One pass of a separable filter over a `w × h` plane: each value folds (`f(acc, offset, value)`,
+/// from `init`) its neighbours up to `reach` away along a row (`horizontal`) or a column, edges repeated.
+fn separable(inp: &[f32], w: usize, h: usize, reach: isize, horizontal: bool, init: f32, f: impl Fn(f32, isize, f32) -> f32 + Sync) -> Vec<f32> {
+    let mut out = vec![0.0; inp.len()];
+    lightcraft_raster::par_rows(&mut out, w, |y, row| {
+        for (x, o) in row.iter_mut().enumerate() {
+            *o = (-reach..=reach).fold(init, |acc, d| {
+                let i = if horizontal {
+                    y * w + (x as isize + d).clamp(0, w as isize - 1) as usize
+                } else {
+                    (y as isize + d).clamp(0, h as isize - 1) as usize * w + x
+                };
+                f(acc, d, inp[i])
+            });
+        }
+    });
+    out
+}
 
 /// Exported files carry keywords as Lightroom Classic writes them: names flat in `dc:subject`
 /// (with the keywords containing them), full paths in `lr:hierarchicalSubject`, and nothing of
@@ -274,16 +637,21 @@ fn metadata_policies() {
     p.meta.usage_terms = "Editorial use only".into();
     p.meta.copyright_url = "https://example.com/rights".into();
     p.meta.shutter = "1/250".into();
+    p.meta.exposure_bias = Some(-0.5);
     p.meta.gps = Some((43.0, -110.0));
     let all = export_metadata(&p, &Catalog::new(), &ExportOptions::default()).unwrap();
     assert_eq!(all.model.as_deref(), Some("Synthetic X2"));
     assert!((all.exposure_time.unwrap() - 0.004).abs() < 1e-9);
+    // exposure compensation is a capture setting: it goes where the shutter time goes
+    assert_eq!(all.exposure_bias, p.meta.exposure_bias.map(f64::from));
     assert!(all.gps.is_some());
     let o = ExportOptions { metadata: MetadataPolicy::AllExceptCamera, remove_location: true, ..Default::default() };
     let m = export_metadata(&p, &Catalog::new(), &o).unwrap();
     assert!(m.model.is_none() && m.gps.is_none() && m.copyright.is_some());
+    assert!(m.exposure_time.is_none() && m.exposure_bias.is_none());
     let c = export_metadata(&p, &Catalog::new(), &ExportOptions { metadata: MetadataPolicy::Copyright, ..Default::default() }).unwrap();
     assert!(c.model.is_none() && c.gps.is_none() && c.copyright.as_deref() == Some("(c) Me"));
+    assert!(c.exposure_bias.is_none());
     // "copyright only" keeps all the copyright info: status, usage terms, info URL
     assert_eq!(
         (c.copyright_marked, c.usage_terms.as_deref(), c.copyright_url.as_deref()),
@@ -298,6 +666,135 @@ fn metadata_policies() {
     assert_eq!((back.copyright_marked, back.usage_terms.as_deref()), (Some(true), Some("Editorial use only")));
     assert_eq!(back.copyright_url.as_deref(), Some("https://example.com/rights"));
     assert!(back.gps.is_some());
+    assert_eq!(back.exposure_bias, all.exposure_bias);
+}
+
+#[test]
+fn rights_override_replaces_rights_in_the_file_only() {
+    use lightcraft_catalog::{Catalog, CopyrightStatus, Photo, PhotoId, Source};
+    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "a.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
+    p.meta.creator = "Ann Lee".into();
+    p.meta.copyright = "(c) Me".into();
+    p.meta.copyright_status = CopyrightStatus::Copyrighted;
+    p.meta.usage_terms = "Editorial use only".into();
+    p.meta.copyright_url = "https://example.com/rights".into();
+    let before = p.meta.clone();
+    let rights = RightsOverride {
+        creator: Some("Studio X".into()),
+        copyright_url: Some(String::new()),
+        copyright_status: Some(CopyrightStatus::PublicDomain),
+        ..Default::default()
+    };
+    for policy in [MetadataPolicy::Copyright, MetadataPolicy::All] {
+        let o = ExportOptions { metadata: policy, rights: Some(Box::new(rights.clone())), ..Default::default() };
+        let m = export_metadata(&p, &Catalog::new(), &o).unwrap();
+        let jpg = encode_with_metadata(&test_image(), &o, Some(&m)).unwrap();
+        let back = lightcraft_meta::extract(&jpg);
+        assert_eq!(back.artist.as_deref(), Some("Studio X"));
+        assert_eq!(back.copyright_url, None);
+        assert_eq!(back.copyright_marked, Some(false));
+        // fields the override leaves out keep the catalogue's values
+        assert_eq!((back.copyright.as_deref(), back.usage_terms.as_deref()), (Some("(c) Me"), Some("Editorial use only")));
+    }
+    assert_eq!(p.meta, before, "the catalogue record is not changed");
+    // no `metadata` to embed: nothing to override
+    let none = ExportOptions { metadata: MetadataPolicy::None, rights: Some(Box::new(rights)), ..Default::default() };
+    assert!(export_metadata(&p, &Catalog::new(), &none).is_none());
+}
+
+#[test]
+fn rights_params_are_checked_and_round_trip() {
+    let err = |v: serde_json::Value| ExportOptions::from_params(&v).unwrap_err().to_string();
+    assert!(err(json!({"rights": {"creater": "x"}})).contains("creater"));
+    assert!(err(json!({"rights": {"copyrightStatus": "maybe"}})).contains("copyrightStatus"));
+    assert!(err(json!({"metadata": "none", "rights": {"creator": "x"}})).contains("no effect"));
+    let o = ExportOptions::from_params(&json!({"rights": {"creator": "x", "copyrightStatus": "publicDomain"}})).unwrap();
+    assert_eq!(o.rights.as_ref().and_then(|r| r.creator.as_deref()), Some("x"));
+    // saved presets go through `to_json` / `from_json`
+    assert_eq!(ExportOptions::from_json(&o.to_json()).rights, o.rights);
+    assert_eq!(ExportOptions::from_json(&ExportOptions::default().to_json()).rights, None);
+}
+
+#[test]
+fn legacy_watermark_text_keeps_braces_literal_after_a_preset_round_trip() {
+    let text = "Proof {caption} · {filename}";
+    let mut p = crate::rename::sample_photo();
+    p.meta.caption = "Unpublished".into();
+    for input in [json!(text), json!({"text": text}), json!({"text":text,"photoTags":null})] {
+        let opts = ExportOptions::from_params(&json!({"watermark":input})).unwrap();
+        let mut wm = ExportOptions::from_params(&opts.to_json()).unwrap().watermark.unwrap();
+        wm.expand_text(&p, None);
+        assert_eq!(wm.text, text);
+    }
+}
+
+#[test]
+fn watermark_rights_can_replace_visible_text_without_embedding_metadata() {
+    let mut params = json!({
+        "format":"png", "metadata":"none", "rights":{"creator":"Studio", "copyright":"© Studio"},
+        "watermark":{"text":"{Creator} · {copyright}", "photoTags":true}
+    });
+    let opts = ExportOptions::from_params(&params).unwrap();
+    let p = crate::rename::sample_photo();
+    assert!(export_metadata(&p, &lightcraft_catalog::Catalog::new(), &opts).is_none());
+    let mut wm = ExportOptions::from_params(&opts.to_json()).unwrap().watermark.unwrap();
+    wm.expand_text(&p, opts.rights.as_deref());
+    assert_eq!(wm.text, "Studio · © Studio");
+
+    params["watermark"]["text"] = json!("{copyright}");
+    assert!(ExportOptions::from_params(&params).is_err(), "creator is unused");
+    params["rights"] = json!({"copyright":"© Studio"});
+    params["watermark"]["image"] = json!("logo.png");
+    assert!(ExportOptions::from_params(&params).is_err(), "graphics hide the text");
+}
+
+#[test]
+fn export_watermark_expands_photo_text_once_and_respects_rights() {
+    let mut p = crate::rename::sample_photo();
+    p.meta.caption = "Dawn / {title}\nPier".into();
+    p.meta.copyright = "Old notice".into();
+    let rights = RightsOverride { copyright: Some("New © / Notice".into()), creator: Some(String::new()), ..Default::default() };
+    let mut wm = Watermark {
+        text: "{caption} | {title} | {date} | {copyright} | {creator} | {filename} | {file} | {unknown}".into(),
+        photo_tags: true,
+        ..Default::default()
+    };
+    wm.expand_text(&p, Some(&rights));
+    // Braces in the resulting caption must never be treated as a second template.
+    wm.expand_text(&p, Some(&rights));
+    assert_eq!(wm.text, "Dawn / {title}\nPier | Harbour | 2026-01-14 | New © / Notice |  | IMG_0042 | IMG_0042.CR3 | {unknown}");
+    let mut graphic = Watermark { image: "logo.png".into(), text: "{caption}".into(), photo_tags: true, ..Default::default() };
+    graphic.expand_text(&p, None);
+    assert_eq!(graphic.text, "{caption}", "the hidden text of a graphic watermark is left alone");
+}
+
+#[test]
+fn batch_watermarks_render_each_caption_even_when_file_metadata_is_omitted() {
+    let mut s = crate::Session::with_demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(2).collect();
+    let captions = ["Sunrise", "Pier"];
+    for (id, caption) in ids.iter().zip(captions) {
+        s.execute("photo.setMeta", &json!({"ids":[id.0], "caption":caption})).unwrap();
+    }
+    let options = |text| {
+        ExportOptions::from_json(&json!({
+            "format":"png", "width":192, "metadata":"none", "watermark":{"text":text, "photoTags":true, "size":0.14, "opacity":1.0}
+        }))
+    };
+    let template = options("{caption}");
+    let jobs = prepare_batch(&mut s, &ids, &template).unwrap();
+    let pixels = |photo: Exported| lightcraft_codecs::decode_thumbnail(&photo.bytes, 512).unwrap().image.data;
+    for (i, job) in jobs.into_iter().enumerate() {
+        let id = job.photo;
+        let rendered = pixels(job.run().unwrap());
+        // Compare with both captions on the same photo. GPU and CPU renders may differ by an LSB.
+        let mut difference = |caption| {
+            let reference = pixels(export_photo(&mut s, id, &options(caption), i + 1).unwrap());
+            rendered.iter().flatten().zip(reference.iter().flatten()).map(|(a, b)| u64::from(a.abs_diff(*b))).sum::<u64>()
+        };
+        assert!(difference(captions[i]) < difference(captions[1 - i]));
+    }
+    assert_eq!(template.watermark.unwrap().text, "{caption}", "exporting must keep the preset reusable");
 }
 
 #[test]
@@ -446,7 +943,7 @@ fn biz_ud_vertical_watermarks_place_punctuation_at_the_top_right() {
     // BIZ UDMincho has no Unicode presentation-form characters: the old fallback drew 、。.
     assert_eq!(font.glyph_id('︑').0, 0);
     assert_eq!(font.glyph_id('︒').0, 0);
-    let data = harfrust::ShaperData::new(&harfrust::FontRef::new(entry.bytes).unwrap());
+    let data = harfrust::Font::new(entry.bytes, 0).unwrap();
     for ch in ['、', '。'] {
         let glyph = watermark_cell_glyphs(&font, &data, &ch.to_string(), true, 100.0, 0.0, 0.0).unwrap().remove(0);
         assert_ne!(glyph.id, font.glyph_id(ch), "the font's vertical alternate for {ch}");
@@ -519,7 +1016,7 @@ fn vertical_watermarks_keep_combining_marks_in_one_cell() {
 fn upright_watermark_cell_retains_multiple_glyphs() {
     use ab_glyph::{Font, ScaleFont};
     let font = ab_glyph::FontRef::try_from_slice(WATERMARK_FONT).unwrap();
-    let data = harfrust::ShaperData::new(&harfrust::FontRef::new(WATERMARK_FONT).unwrap());
+    let data = harfrust::Font::new(WATERMARK_FONT, 0).unwrap();
     // There is no precomposed A with a combining long solidus overlay.
     let glyphs = watermark_cell_glyphs(&font, &data, "A\u{338}", false, 30.0, 0.0, 0.0).unwrap();
     assert_eq!(glyphs.len(), 2, "retain the base and the separately positioned combining glyph");
@@ -963,6 +1460,36 @@ fn sixteen_bit_zip_tiff_is_never_larger_than_uncompressed() {
     }
 }
 
+/// Issue #5068: PNG Best is smaller than Fast and decodes to the same pixels, at 8 and 16 bit.
+#[test]
+fn png_best_compression_is_smaller_with_identical_pixels() {
+    assert_eq!(ExportOptions::default().png_compression, PngCompression::Fast, "Fast is the default");
+    let pixels = |bytes: &[u8]| {
+        let d = lightcraft_codecs::decode(bytes, Default::default()).expect("decodes");
+        let v: Vec<u32> = (0..d.image.height)
+            .flat_map(|y| (0..d.image.width).map(move |x| (x, y)))
+            .flat_map(|(x, y)| d.image.get(x, y).iter().map(|c| c.to_bits()).collect::<Vec<_>>())
+            .collect();
+        (d.bit_depth, v)
+    };
+    let r = noisy_render(0.01);
+    let opts = |bit_depth, png_compression| ExportOptions { format: ExportFormat::Png, bit_depth, png_compression, ..Default::default() };
+    let eight = |c| encode_image(&r.image, &opts(Some(8), c)).unwrap();
+    let sixteen = |c| {
+        assert!(matches!(r.deep.as_ref().unwrap().samples, DeepSamples::U16(_)));
+        encode_rendered(&r, &opts(Some(16), c), None).unwrap()
+    };
+    for (name, fast, best) in [
+        ("8-bit", eight(PngCompression::Fast), eight(PngCompression::Best)),
+        ("16-bit", sixteen(PngCompression::Fast), sixteen(PngCompression::Best)),
+    ] {
+        assert!(best.len() < fast.len(), "{name}: Best {} B is not smaller than Fast {} B", best.len(), fast.len());
+        assert_eq!(pixels(&best), pixels(&fast), "{name}: compression must not change pixels");
+    }
+    let o = opts(None, PngCompression::Best);
+    assert_eq!(ExportOptions::from_json(&o.to_json()).png_compression, PngCompression::Best, "presets keep the PNG compression");
+}
+
 #[test]
 fn sixteen_bit_tiff_and_png_have_no_banding() {
     let tiff = |bit_depth| ExportOptions { format: ExportFormat::Tiff, bit_depth, ..Default::default() };
@@ -1008,6 +1535,37 @@ fn float_tiff_is_linear_with_a_linear_profile() {
     for x in [0, 300, 700, 1023] {
         let (a, b) = (df.image.get(x, 1)[1], d16.image.get(x, 1)[1]);
         assert!((a - b).abs() < 2e-4, "{x}: {a} vs {b}");
+    }
+}
+
+#[test]
+fn prepared_deep_exports_keep_the_encoded_dimensions_and_depth() {
+    let mut s = crate::Session::with_demo();
+    let id = s.visible()[0];
+    for bit_depth in [16, 32] {
+        let opts = ExportOptions::from_json(&json!({"format": "tiff", "bitDepth": bit_depth, "width": 96}));
+        let photo = s.catalog.photo(id).unwrap();
+        let (w, h) = output_size(photo, &opts);
+        let preview = s.render_export(id, w, h, opts.effective_space(), opts.effective_depth()).unwrap();
+        let deep = preview.deep.expect("deep samples from an export render");
+        assert_eq!(preview.image, deep.to_rgba8());
+        assert_eq!(preview.histogram, lightcraft_raster::Histogram::of_srgb8(&preview.image));
+
+        let prepared = prepare_export(&mut s, id, &opts, 1).unwrap();
+        let gpu = lightcraft_gpu::available();
+        if gpu {
+            // A 96-pixel RGB row does not fit, so the export must use the CPU render.
+            lightcraft_gpu::inject_fault(lightcraft_gpu::Fault::Limit(1 << 10));
+        }
+        let file = prepared.run().unwrap();
+        if gpu {
+            assert!(file.gpu_fallback.as_deref().is_some_and(|why| why.contains("limit")));
+        }
+        let decoded = lightcraft_codecs::decode(&file.bytes, Default::default()).unwrap();
+        assert_eq!((file.width, file.height), (w, h));
+        assert_eq!((decoded.image.width, decoded.image.height), (w, h));
+        assert_eq!(decoded.bit_depth, bit_depth);
+        assert!(decoded.image.data.iter().flatten().any(|&sample| sample > 0.0));
     }
 }
 
@@ -1323,10 +1881,10 @@ fn watermark_params_are_validated() {
     use serde_json::json;
     let err = |w: serde_json::Value| ExportOptions::from_params(&json!({"watermark": w})).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(err(json!(5)).contains(
-        "`watermark` must be text or an object {text, vertical, size, opacity, anchor, insetX, insetY, inset, rotation, color, shadow, image, imageWidth}"
+        "`watermark` must be text or an object {text, photoTags, vertical, size, opacity, anchor, insetX, insetY, inset, rotation, color, shadow, image, imageWidth}"
     ));
     assert!(err(json!({"text": "x", "bogus": 1})).contains(
-        "unknown watermark key `bogus` (one of text, vertical, size, opacity, anchor, insetX, insetY, inset, rotation, color, shadow, image, imageWidth)"
+        "unknown watermark key `bogus` (one of text, photoTags, vertical, size, opacity, anchor, insetX, insetY, inset, rotation, color, shadow, image, imageWidth)"
     ));
     assert!(err(json!({"text": "x", "sizee": 0.1})).contains("did you mean `size`"));
     for size in [json!(3), json!(0.5001), json!(0), json!("big")] {
@@ -1347,6 +1905,7 @@ fn watermark_params_are_validated() {
     assert!(err(json!({"text": "x", "color": [255, 255]})).contains("`watermark.color` must be [r, g, b]"));
     assert!(err(json!({"text": "x", "color": [255, 255, 256]})).contains("`watermark.color`"));
     assert!(err(json!({"text": "x", "vertical": "yes"})).contains("`watermark.vertical` must be true or false"));
+    assert!(err(json!({"text": "{title}", "photoTags": "false"})).contains("`watermark.photoTags` must be true or false"));
     assert!(err(json!({"text": 7})).contains("`watermark.text` must be a string"));
     // the documented shapes pass and read as before
     let o = ExportOptions::from_params(&json!({"watermark": "© me"})).unwrap();
@@ -1383,7 +1942,7 @@ fn lanes_batch(
         seen.push((i, name.to_string()));
         i < cancel_at
     };
-    let files = run_batch_with(items, &mut Placer::new(o, &to, &mut write, &|_| false, stop_on_error), &mut progress, lanes);
+    let files = run_batch_with(items, &mut Placer::new(o, &to, &mut write, Disk::with_exists(&|_| false), stop_on_error), &mut progress, lanes);
     (files, written, seen)
 }
 
@@ -1478,8 +2037,9 @@ fn a_panic_in_progress_does_not_hang_the_lanes() {
             assert!(calls < 2, "progress panics on its second call");
             true
         };
-        let r =
-            crate::guard::catch("test batch", || run_batch_with(items, &mut Placer::new(&o, &to, &mut write, &|_| false, true), &mut progress, 2));
+        let r = crate::guard::catch("test batch", || {
+            run_batch_with(items, &mut Placer::new(&o, &to, &mut write, Disk::with_exists(&|_| false), true), &mut progress, 2)
+        });
         tx.send(r.and_then(|r| r)).ok();
     });
     let r = rx.recv_timeout(std::time::Duration::from_secs(60));
@@ -1512,6 +2072,34 @@ fn side_by_side_batches_report_failures_in_order() {
     assert_eq!(written.len(), 1, "only the photo before the failure");
 }
 
+/// Issue #2976: a file that can carry transparency, exported to a format that keeps it, has its
+/// alpha planes counted; any other export weighs what it did.
+#[test]
+fn alpha_planes_are_counted_only_where_transparency_can_be_kept() {
+    let dir = crate::tests_xmp::temp_dir("export-alpha-weight");
+    let img = Rgba8::from_fn(120, 80, |x, y| [(x * 2) as u8, (y * 3) as u8, 90, 255]);
+    let png = dir.join("logo.png");
+    std::fs::write(&png, encode_image(&img, &ExportOptions { format: ExportFormat::Png, ..Default::default() }).unwrap()).unwrap();
+    let jpg = dir.join("photo.jpg");
+    std::fs::write(&jpg, encode_image(&img, &ExportOptions::default()).unwrap()).unwrap();
+    let mut s = crate::Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [png.to_string_lossy(), jpg.to_string_lossy()]})).unwrap();
+    let id_of = |s: &crate::Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().id;
+    let (logo, photo) = (id_of(&s, "logo.png"), id_of(&s, "photo.jpg"));
+    let weight = |s: &mut crate::Session, id, format| prepare_export(s, id, &ExportOptions { format, ..Default::default() }, 1).unwrap().weight;
+    // the same output size in each format: the difference is the alpha planes alone
+    let (logo_png, logo_tiff, logo_jpeg) =
+        (weight(&mut s, logo, ExportFormat::Png), weight(&mut s, logo, ExportFormat::Tiff), weight(&mut s, logo, ExportFormat::Jpeg));
+    assert!(logo_png > logo_jpeg, "a PNG exported as PNG counts its alpha: {logo_png} vs {logo_jpeg}");
+    assert_eq!(logo_png, logo_tiff);
+    let (photo_png, photo_jpeg) = (weight(&mut s, photo, ExportFormat::Png), weight(&mut s, photo, ExportFormat::Jpeg));
+    assert_eq!(photo_png, photo_jpeg, "a JPEG source weighs the same in any format");
+    assert!(can_carry_alpha("png") && can_carry_alpha("TIF") && !can_carry_alpha("JPG") && !can_carry_alpha("NEF"));
+    // Photoshop files keep their merged transparency when decoded
+    assert!(can_carry_alpha("PSD") && can_carry_alpha("psb"), "PSD and PSB can carry transparency");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn export_weights_follow_the_source_and_output_sizes() {
     use crate::media::SourceLevel;
@@ -1526,6 +2114,114 @@ fn export_weights_follow_the_source_and_output_sizes() {
     assert!(render_weight(usize::MAX, 1, SourceLevel::Full, usize::MAX) > 0, "no overflow");
 }
 
+/// A raw's linear Rec.2020 near black as decoding leaves it since it stopped clamping channels at zero: a flat dark
+/// patch with sensor noise through a saturating camera matrix (a NIKON D780 profile's), so many channels are
+/// negative, and a few strongly out-of-gamut pixels. `clamped` is the same frame as decoding left it before.
+fn dark_frame_with_negative_channels(clamped: bool) -> lightcraft_raster::Rgb32f {
+    let m = [[3.48f32, -2.41, -0.06], [-0.41, 1.57, -0.16], [0.32, -1.86, 2.58]];
+    // ±0.004 of noise per channel, a hash of the position
+    let noise = |x: usize, y: usize, c: usize| {
+        let h = ((x * 7919 + y * 104_729 + c * 1_299_709) as u32).wrapping_mul(2_654_435_761);
+        (h >> 8) as f32 / (1u32 << 24) as f32 * 0.008 - 0.004
+    };
+    lightcraft_raster::Rgb32f::from_fn(192, 128, |x, y| {
+        let rgb = if (x * 3 + y) % 97 == 0 {
+            [-0.05, 0.01, -0.02]
+        } else {
+            let cam: [f32; 3] = std::array::from_fn(|c| 0.002 + noise(x, y, c));
+            std::array::from_fn(|i| m[i][0] * cam[0] + m[i][1] * cam[1] + m[i][2] * cam[2])
+        };
+        if clamped { rgb.map(|v: f32| v.max(0.0)) } else { rgb }
+    })
+}
+
+/// Exports `src` pushed +4 EV at half its size, rendered as an export renders it (the options' depth and colour
+/// space, a separate HDR render for a gain map JPEG) and written by the export's own encoders.
+fn export_dark_frame(src: &lightcraft_raster::Rgb32f, o: &ExportOptions) -> Vec<u8> {
+    let info = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
+    let mut s = lightcraft_develop::DevelopSettings::default();
+    s.light.exposure = 4.0;
+    s.hdr.enabled = o.hdr;
+    let render = |depth| {
+        let req = lightcraft_pipeline::RenderRequest { depth, space: o.effective_space(), ..lightcraft_pipeline::RenderRequest::fit(96, 96) };
+        lightcraft_pipeline::render(src, &info, &s, &req)
+    };
+    let r = render(o.effective_depth());
+    if o.hdr_output() && o.format == ExportFormat::Jpeg {
+        let hdr = render(OutputDepth::F32Hdr).deep.expect("an HDR render has float samples");
+        encode_gain_map_jpeg(&r.image, &hdr, o, None).unwrap()
+    } else {
+        encode_rendered(&r, o, None).unwrap()
+    }
+}
+
+/// Mean 8-bit sRGB of a decoded export.
+fn mean_srgb8(d: &lightcraft_codecs::Decoded) -> [f64; 3] {
+    let img = d.to_srgb8();
+    let n = img.data.len().max(1) as f64;
+    std::array::from_fn(|c| img.data.iter().map(|p| f64::from(p[c])).sum::<f64>() / n)
+}
+
+/// Negative channels from decoding reach the export encoders: a dark frame pushed +4 EV exports in every rendered
+/// format, depth and HDR mode as a file that decodes to the right size with finite samples (AVIF, which LightCraft
+/// can't decode, and the linear DNG are checked for their structure), and comes out less tinted than the same frame
+/// with its channels clamped at decoding. (At full size the white-balance clamp before noise reduction still zeroes
+/// them, #2598; the half-size export averages them first.)
+#[test]
+fn dark_frame_with_negative_channels_exports_in_every_format() {
+    let src = dark_frame_with_negative_channels(false);
+    assert!(src.data.iter().flatten().filter(|v| **v < 0.0).count() > src.data.len() / 4, "the source has few negatives");
+    let cases = [
+        (ExportFormat::Jpeg, None, false),
+        (ExportFormat::Jpeg, None, true),
+        (ExportFormat::Png, Some(8), false),
+        (ExportFormat::Png, Some(16), false),
+        (ExportFormat::Png, None, true),
+        (ExportFormat::Tiff, Some(8), false),
+        (ExportFormat::Tiff, Some(16), false),
+        (ExportFormat::Tiff, Some(32), false),
+        (ExportFormat::Tiff, Some(32), true),
+        (ExportFormat::Psd, Some(8), false),
+        (ExportFormat::Psd, Some(16), false),
+        (ExportFormat::Webp, None, false),
+        (ExportFormat::Avif, Some(8), false),
+        (ExportFormat::Avif, Some(10), false),
+        (ExportFormat::Avif, None, true),
+        (ExportFormat::Jxl, Some(8), false),
+        (ExportFormat::Jxl, Some(16), false),
+        (ExportFormat::Jxl, None, true),
+        (ExportFormat::RenderedDng, None, false),
+        (ExportFormat::RenderedDng, None, true),
+    ];
+    for (format, bit_depth, hdr) in cases {
+        let what = format!("{format:?}, {bit_depth:?} bits, HDR {hdr}");
+        let bytes = export_dark_frame(&src, &ExportOptions { format, bit_depth, hdr, ..Default::default() });
+        match format {
+            ExportFormat::Avif => assert_eq!(bytes.get(4..8), Some(&b"ftyp"[..]), "{what}"),
+            ExportFormat::RenderedDng => {
+                let dng = lightcraft_raw::decode(&bytes).unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!((dng.width, dng.height), (96, 64), "{what}");
+            }
+            _ => {
+                let d = lightcraft_codecs::decode(&bytes, Default::default()).unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!((d.width, d.height), (96, 64), "{what}");
+                assert!(d.image.data.iter().flatten().all(|v| v.is_finite()), "{what}: non-finite samples");
+                if format == ExportFormat::Jpeg && hdr {
+                    let gm = lightcraft_codecs::gainmap::read_jpeg(&bytes).unwrap_or_else(|| panic!("{what}: no gain map"));
+                    assert!(gm.meta.alternate_headroom.is_finite(), "{what}: gain map headroom");
+                }
+            }
+        }
+    }
+    let jpeg = ExportOptions::default();
+    let tint = |src| {
+        let m = mean_srgb8(&lightcraft_codecs::decode(&export_dark_frame(src, &jpeg), Default::default()).unwrap());
+        m.iter().copied().fold(f64::MIN, f64::max) - m.iter().copied().fold(f64::MAX, f64::min)
+    };
+    let (kept, clamped) = (tint(&src), tint(&dark_frame_with_negative_channels(true)));
+    assert!(kept < clamped / 2.0, "kept negatives tint the export by {kept:.1} codes, clamped ones by {clamped:.1}");
+}
+
 /// A catalog's file name never adds a folder level through the empty-naming fallback or the original's extension.
 #[test]
 fn file_name_fallback_and_extension_are_one_path_component() {
@@ -1537,6 +2233,117 @@ fn file_name_fallback_and_extension_are_one_path_component() {
     let f = empty(ExportFormat::Original).file_name_for(&named("x.a/../b"), 1);
     assert!(!f.contains(['/', '\\']), "{f}");
     assert_eq!(empty(ExportFormat::Jpeg).file_name_for(&named("IMG_1.jpg"), 1), "IMG_1.jpg");
+}
+
+/// A creator override also feeds the `{creator}` file-name token.
+#[test]
+fn rights_creator_override_feeds_the_creator_file_name_token() {
+    let mut p = named("IMG_1.jpg");
+    p.meta.creator = "Catalogue Person".into();
+    let plain = ExportOptions { naming: "{creator}-{name}".into(), ..Default::default() };
+    let over = ExportOptions { rights: Some(Box::new(RightsOverride { creator: Some("Studio X".into()), ..Default::default() })), ..plain.clone() };
+    let (a, b) = (plain.file_name_for(&p, 1), over.file_name_for(&p, 1));
+    assert!(b.starts_with("Studio X"), "{b}");
+    assert_ne!(a, b);
+}
+
+/// A creator override holding characters Windows cannot put in a file name still gives a creatable name.
+#[test]
+fn creator_override_with_reserved_characters_gives_a_creatable_file_name() {
+    let p = named("IMG_1.jpg");
+    let o = ExportOptions {
+        naming: "{creator}-{name}".into(),
+        rights: Some(Box::new(RightsOverride { creator: Some("Studio|X?".into()), ..Default::default() })),
+        ..Default::default()
+    };
+    let name = o.file_name_for(&p, 1);
+    assert!(name.contains("Studio"), "{name}");
+    assert!(!name.chars().any(|c| "<>:\"/\\|?*".contains(c) || c.is_control()), "{name}");
+}
+
+/// A creator override keeps its dots, like the catalogue creator does: "Dr." names the file the same either way.
+#[test]
+fn creator_override_keeps_its_dots_in_the_file_name() {
+    let mut cat = named("IMG_1.jpg");
+    cat.meta.creator = "Dr.".into();
+    let plain = ExportOptions { naming: "{creator}-{name}".into(), ..Default::default() };
+    let over = ExportOptions {
+        naming: "{creator}-{name}".into(),
+        rights: Some(Box::new(RightsOverride { creator: Some("Dr.".into()), ..Default::default() })),
+        ..Default::default()
+    };
+    assert_eq!(over.file_name_for(&named("IMG_1.jpg"), 1), plain.file_name_for(&cat, 1));
+}
+
+/// A name made only of dots (a creator of `.` or `..` under `{creator}`) never becomes a hidden file: the original stem is used.
+#[test]
+fn a_dots_only_creator_does_not_make_a_hidden_file_name() {
+    for format in [ExportFormat::Jpeg, ExportFormat::Original] {
+        for dots in [".", "..", " . "] {
+            let o = ExportOptions {
+                format,
+                naming: "{creator}".into(),
+                rights: Some(Box::new(RightsOverride { creator: Some(dots.into()), ..Default::default() })),
+                ..Default::default()
+            };
+            let name = o.file_name_for(&named("IMG_1.cr2"), 1);
+            assert!(name.starts_with("IMG_1"), "{dots:?} gave {name}");
+        }
+    }
+}
+
+/// A name that starts with a dot (a title `...and then` or `.22 calibre` under `{title}`) never becomes a hidden
+/// file: the leading dots are dropped, as Rename Photos and import naming drop them.
+#[test]
+fn a_name_starting_with_a_dot_does_not_make_a_hidden_file() {
+    for format in [ExportFormat::Jpeg, ExportFormat::Original] {
+        for title in ["...and then", ".22 calibre"] {
+            let o = ExportOptions { format, naming: "{title}".into(), ..Default::default() };
+            let mut p = named("IMG_1.cr2");
+            p.meta.title = title.into();
+            let name = o.file_name_for(&p, 1);
+            assert!(!name.starts_with('.'), "{title:?} gave the hidden file name {name:?}");
+            assert!(name.contains(title.trim_start_matches('.')), "{title:?} gave {name:?}");
+        }
+    }
+}
+
+/// A name Windows takes for a device (`CON`, `aux`, `LPT¹`, also before a further extension: `CON.notes.jpg` is
+/// `CON` there) gets a `_` after it, as slideshow template names do: Windows can't create that file in any folder.
+/// A title `.CON` came out as the hidden but creatable `.CON.jpg` before the leading dots were dropped.
+#[test]
+fn a_name_windows_takes_for_a_device_gets_an_underscore() {
+    for (format, title, want) in [
+        (ExportFormat::Jpeg, ".CON", "CON_.jpg"),
+        (ExportFormat::Jpeg, "CON", "CON_.jpg"),
+        (ExportFormat::Jpeg, "con.notes", "con_.notes.jpg"),
+        (ExportFormat::Jpeg, "LPT\u{b9}", "LPT\u{b9}_.jpg"),
+        (ExportFormat::Jpeg, "...com7", "com7_.jpg"),
+        (ExportFormat::Original, "aux", "aux_.cr2"),
+        (ExportFormat::Jpeg, "CONSOLE", "CONSOLE.jpg"),
+        (ExportFormat::Jpeg, "COM10", "COM10.jpg"),
+    ] {
+        let o = ExportOptions { format, naming: "{title}".into(), ..Default::default() };
+        let mut p = named("IMG_1.cr2");
+        p.meta.title = title.into();
+        assert_eq!(o.file_name_for(&p, 1), want, "{title:?}");
+    }
+}
+
+/// A name holding a character Windows doesn't allow in a file name (a title `Why?` or `"Hi"` under `{title}`) or a
+/// control character (a line break in a title) is written with `_` there, as `/ \ :` are: Windows refuses the
+/// file, and so do the exFAT and SMB volumes macOS writes to.
+#[test]
+fn a_name_never_holds_a_character_a_file_name_cannot() {
+    for format in [ExportFormat::Jpeg, ExportFormat::Original] {
+        for title in ["Why?", "\"Hi\"", "a*b<c>d|e", "two\nlines\tand a tab"] {
+            let o = ExportOptions { format, naming: "{title}".into(), ..Default::default() };
+            let mut p = named("IMG_1.cr2");
+            p.meta.title = title.into();
+            let name = o.file_name_for(&p, 1);
+            assert!(!name.chars().any(|c| matches!(c, '*' | '?' | '"' | '<' | '>' | '|') || c.is_control()), "{title:?} gave {name:?}");
+        }
+    }
 }
 
 /// A graphic is read within 8192 x 8192 pixels: a PNG header declaring more is refused before any pixel is allocated.
@@ -1571,4 +2378,526 @@ fn a_graphic_past_the_pixel_cap_is_refused_before_it_is_decoded() {
     let e = read_graphic(&path.to_string_lossy()).unwrap_err();
     assert!(e.contains("too large") || e.contains("10000"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two photos of one batch that get the same export name (a raw and the JPEG beside it, naming
+/// `{name}`) both reach the folder whatever the conflict policy: Overwrite and Skip are about files
+/// already on disk, not about a name an earlier photo of the same batch took.
+#[test]
+fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
+    let guard = crate::originals::OriginalGuard::default();
+    let exported = |bytes: &[u8]| Exported {
+        file_name: "IMG_0001.jpg".into(),
+        bytes: bytes.to_vec(),
+        width: 1,
+        height: 1,
+        sidecars: vec![("xmp", bytes.to_vec())],
+        gpu_fallback: None,
+        location_removed: None,
+        limit_quality: None,
+        transparency_warning: None,
+    };
+    for conflict in [Conflict::Overwrite, Conflict::Skip, Conflict::Unique] {
+        let o = ExportOptions { conflict, ..Default::default() };
+        let to = Destination { dir: "out".into(), exact: None };
+        let mut written = Vec::new();
+        let mut write = |p: &str, b: &[u8]| {
+            written.push((p.to_string(), b.to_vec()));
+            Ok(())
+        };
+        let mut placer = Placer::new(&o, &to, &mut write, Disk::with_exists(&|_| false), false);
+        for (i, bytes) in [b"raw", b"jpg"].into_iter().enumerate() {
+            placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), "IMG_0001.jpg".into(), None, None, &guard, Ok(exported(bytes))).unwrap();
+        }
+        let out = std::mem::take(&mut placer.out);
+        drop(placer);
+        assert!(out.iter().all(|f| f.get("skipped").is_none() && f.get("error").is_none()), "{conflict:?}: {out:?}");
+        let paths: std::collections::HashSet<_> = written.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths.len(), written.len(), "{conflict:?}: a file of the batch was written over: {written:?}");
+        assert_eq!(written.len(), 4, "{conflict:?}: both photos and both sidecars: {written:?}");
+    }
+}
+
+/// A photo whose sidecar fails after its image was written keeps its names: the batch goes on, and a later photo of
+/// the same name is numbered instead of replacing that image.
+#[test]
+fn a_photo_whose_sidecar_fails_is_not_replaced_by_a_later_one() {
+    let guard = crate::originals::OriginalGuard::default();
+    for conflict in [Conflict::Overwrite, Conflict::Skip, Conflict::Unique] {
+        let o = ExportOptions { conflict, ..Default::default() };
+        let to = Destination { dir: "out".into(), exact: None };
+        let mut written = Vec::new();
+        let mut sidecar_failed = false;
+        let mut write = |p: &str, _: &[u8]| {
+            if p.ends_with(".xmp") && !sidecar_failed {
+                sidecar_failed = true;
+                return Err("the disk said no".to_string());
+            }
+            written.push(p.to_string());
+            Ok(())
+        };
+        let mut placer = Placer::new(&o, &to, &mut write, Disk::with_exists(&|_| false), false);
+        for i in [1, 2] {
+            let e = image_with_sidecars(vec![("xmp", b"edits".to_vec())]);
+            placer.place(lightcraft_catalog::PhotoId(i), "image.jpg".into(), None, None, &guard, Ok(e)).unwrap();
+        }
+        let out = std::mem::take(&mut placer.out);
+        drop(placer);
+        assert!(out[0].get("error").is_some() && out[1].get("path").is_some(), "{conflict:?}: {out:?}");
+        assert_eq!(written, ["out/image.jpg", "out/image-2.jpg", "out/image-2.xmp"], "{conflict:?}");
+    }
+}
+
+/// With Overwrite, a name already on disk is still written over, and with Skip it is still
+/// skipped: the batch's own names don't change the policy for files that were there before.
+#[test]
+fn the_conflict_policy_still_applies_to_files_already_on_disk() {
+    let guard = crate::originals::OriginalGuard::default();
+    let exported = || Exported {
+        file_name: "a.jpg".into(),
+        bytes: b"new".to_vec(),
+        width: 1,
+        height: 1,
+        sidecars: Vec::new(),
+        gpu_fallback: None,
+        location_removed: None,
+        limit_quality: None,
+        transparency_warning: None,
+    };
+    for (conflict, want) in [(Conflict::Overwrite, Some("out/a.jpg")), (Conflict::Skip, None), (Conflict::Unique, Some("out/a-2.jpg"))] {
+        let o = ExportOptions { conflict, ..Default::default() };
+        let to = Destination { dir: "out".into(), exact: None };
+        let mut written = Vec::new();
+        let mut write = |p: &str, _: &[u8]| {
+            written.push(p.to_string());
+            Ok(())
+        };
+        let exists = |p: &str| p == "out/a.jpg";
+        let mut placer = Placer::new(&o, &to, &mut write, Disk::with_exists(&exists), false);
+        placer.place(lightcraft_catalog::PhotoId(1), "a.jpg".into(), None, None, &guard, Ok(exported())).unwrap();
+        drop(placer);
+        assert_eq!(written.first().map(String::as_str), want, "{conflict:?}");
+    }
+}
+
+/// Export `batch` (name, bytes) into `out` on a fake disk that holds `before` and tells letter case and Unicode forms
+/// apart or not (`blind`, as APFS: `Café` composed and decomposed are one name); the disk afterwards, sorted, and
+/// whether any photo was skipped or failed.
+fn export_on_disk(blind: bool, before: &[(&str, &[u8])], batch: &[(&str, &[u8])], conflict: Conflict) -> (Vec<(String, Vec<u8>)>, bool) {
+    use unicode_normalization::UnicodeNormalization;
+    let guard = crate::originals::OriginalGuard::default();
+    let fold = |a: &str| a.nfd().collect::<String>().to_lowercase();
+    let same = |a: &str, b: &str| if blind { fold(a) == fold(b) } else { a == b };
+    let o = ExportOptions { conflict, ..Default::default() };
+    let to = Destination { dir: "out".into(), exact: None };
+    let disk = std::cell::RefCell::new(before.iter().map(|(p, b)| (p.to_string(), b.to_vec())).collect::<Vec<_>>());
+    let mut write = |p: &str, b: &[u8]| {
+        let mut d = disk.borrow_mut();
+        d.retain(|(q, _)| !same(q, p));
+        d.push((p.to_string(), b.to_vec()));
+        Ok(())
+    };
+    let exists = |p: &str| disk.borrow().iter().any(|(q, _)| same(q, p));
+    let same_file = |a: &str, b: &str| same(a, b) && exists(a);
+    let mut placer = Placer::new(&o, &to, &mut write, Disk { publish_new: None, exists: &exists, same_file: &same_file }, false);
+    for (i, (name, bytes)) in batch.iter().enumerate() {
+        let e = Exported {
+            file_name: name.to_string(),
+            bytes: bytes.to_vec(),
+            width: 1,
+            height: 1,
+            sidecars: Vec::new(),
+            gpu_fallback: None,
+            location_removed: None,
+            limit_quality: None,
+            transparency_warning: None,
+        };
+        placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.to_string(), None, None, &guard, Ok(e)).unwrap();
+    }
+    let missed = placer.out.iter().any(|f| f.get("skipped").is_some() || f.get("error").is_some());
+    drop(placer);
+    let mut d = disk.into_inner();
+    d.sort();
+    (d, missed)
+}
+
+/// On a disk that doesn't tell letter case apart (macOS, Windows), two photos of one batch whose names differ only
+/// in case (titles `Sunset` and `sunset` named `{title}`) are one file: the second gets a number whatever the policy,
+/// as for the same name, instead of writing over the first (Overwrite) or being skipped because of it (Skip). Also
+/// when the folder already holds the file from an earlier export.
+#[test]
+fn photos_of_one_batch_whose_names_differ_only_in_case_never_replace_or_skip_each_other() {
+    // (also letters that are upper case already and fold to another one: the Kelvin sign, `ϴ`, `ẞ`)
+    for (first, second) in [("Sunset.jpg", "sunset.jpg"), ("\u{212a}.jpg", "k.jpg"), ("\u{3f4}.jpg", "\u{3b8}.jpg"), ("\u{1e9e}.jpg", "\u{df}.jpg")] {
+        let at = format!("out/{first}");
+        for conflict in [Conflict::Overwrite, Conflict::Skip, Conflict::Unique] {
+            for before in [&[][..], &[(at.as_str(), &b"old"[..])][..]] {
+                // (Skip keeps the file that was there, and the second photo's name in another case is that file)
+                if conflict == Conflict::Skip && !before.is_empty() {
+                    continue;
+                }
+                let (disk, missed) = export_on_disk(true, before, &[(first, b"one"), (second, b"two")], conflict);
+                let ours = disk.iter().filter(|(_, b)| b.as_slice() != b"old").count();
+                assert!(!missed, "{first:?} {conflict:?} {before:?}: {disk:?}");
+                assert_eq!(ours, 2, "{first:?} {conflict:?} {before:?}: both photos are on disk: {disk:?}");
+            }
+        }
+    }
+}
+
+/// On a disk that tells letter case apart, `Sunset.jpg` and `sunset.jpg` (or `IMG_0001.JPG` and `img_0001.jpg`) are
+/// two files: one already in the folder is still overwritten (Overwrite) or kept (Skip), as any file on disk is, and
+/// no photo gets a number.
+#[test]
+fn on_a_case_sensitive_disk_names_that_differ_only_in_case_stay_two_files() {
+    for (first, second) in [("Sunset.jpg", "sunset.jpg"), ("IMG_0001.JPG", "img_0001.jpg")] {
+        let at = |n: &str| format!("out/{n}");
+        for conflict in [Conflict::Overwrite, Conflict::Skip] {
+            for before in [&[][..], &[(at(second).as_str(), &b"old"[..])][..]] {
+                let (disk, _) = export_on_disk(false, before, &[(first, b"one"), (second, b"two")], conflict);
+                let kept = if conflict == Conflict::Skip && !before.is_empty() { b"old".to_vec() } else { b"two".to_vec() };
+                let mut want = vec![(at(first), b"one".to_vec()), (at(second), kept)];
+                want.sort();
+                assert_eq!(disk, want, "{conflict:?} {before:?}");
+            }
+        }
+    }
+}
+
+/// A name with an accent comes composed (`é`, U+00E9) or decomposed (`e` and U+0301): names read from macOS often are
+/// decomposed, typed titles composed. On a disk that doesn't tell the two forms apart (APFS, HFS+), two photos of one
+/// batch whose names differ only so are one file: the second gets a number whatever the policy, as for the same name.
+/// Also when the folder already holds the file from an earlier export.
+#[test]
+fn photos_of_one_batch_whose_names_differ_only_in_unicode_form_never_replace_or_skip_each_other() {
+    for (first, second) in [("Caf\u{e9}.jpg", "Cafe\u{301}.jpg"), ("\u{d55c}\u{ac15}.jpg", "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1161}\u{11bc}.jpg")] {
+        for conflict in [Conflict::Overwrite, Conflict::Skip, Conflict::Unique] {
+            let at = format!("out/{first}");
+            for before in [&[][..], &[(at.as_str(), &b"old"[..])][..]] {
+                // (Skip keeps the file that was there, and the second photo's name in another form is that file)
+                if conflict == Conflict::Skip && !before.is_empty() {
+                    continue;
+                }
+                let (disk, missed) = export_on_disk(true, before, &[(first, b"one"), (second, b"two")], conflict);
+                let ours = disk.iter().filter(|(_, b)| b.as_slice() != b"old").count();
+                assert!(!missed, "{first:?} {conflict:?} {before:?}: {disk:?}");
+                assert_eq!(ours, 2, "{first:?} {conflict:?} {before:?}: both photos are on disk: {disk:?}");
+            }
+        }
+    }
+}
+
+/// On a disk that tells Unicode forms apart (most Linux file systems, NTFS), a composed and a decomposed `Café.jpg`
+/// are two files: no photo gets a number, and one already in the folder is still overwritten (Overwrite) or kept
+/// (Skip).
+#[test]
+fn on_a_disk_that_tells_unicode_forms_apart_composed_and_decomposed_names_stay_two_files() {
+    let (first, second) = ("Caf\u{e9}.jpg", "Cafe\u{301}.jpg");
+    let at = |n: &str| format!("out/{n}");
+    for conflict in [Conflict::Overwrite, Conflict::Skip] {
+        for before in [&[][..], &[(at(second).as_str(), &b"old"[..])][..]] {
+            let (disk, _) = export_on_disk(false, before, &[(first, b"one"), (second, b"two")], conflict);
+            let kept = if conflict == Conflict::Skip && !before.is_empty() { b"old".to_vec() } else { b"two".to_vec() };
+            let mut want = vec![(at(first), b"one".to_vec()), (at(second), kept)];
+            want.sort();
+            assert_eq!(disk, want, "{conflict:?} {before:?}");
+        }
+    }
+}
+
+/// The same on the disk the tests run on: a composed and a decomposed `Café.jpg` exported twice with Overwrite keep
+/// both photos, in two files (APFS on macOS takes the names for one file: fails without the batch telling them
+/// apart; a Linux disk that tells them apart: passes either way).
+#[test]
+fn names_that_differ_only_in_unicode_form_keep_both_photos_on_the_real_disk() {
+    names_keep_both_photos_on_the_real_disk("unicode-form", "Caf\u{e9}.jpg", "Cafe\u{301}.jpg");
+}
+
+/// The same on the disk the tests run on, whichever kind it is (APFS on macOS doesn't tell case apart, most Linux
+/// file systems do): two exports of `Sunset.jpg` and `sunset.jpg` (or Greek `Φως.jpg` and `ΦΩΣ.jpg`, whose lower
+/// case differs in the final sigma, or the Kelvin sign and `k`, whose upper case differs) with Overwrite keep both
+/// photos, in two files.
+#[test]
+fn names_that_differ_only_in_case_keep_both_photos_on_the_real_disk() {
+    let folds = [("kelvin", "\u{212a}.jpg", "k.jpg"), ("theta", "\u{3f4}.jpg", "\u{3b8}.jpg"), ("sharp-s", "\u{1e9e}.jpg", "\u{df}.jpg")];
+    for (tag, first, second) in [("latin", "Sunset.jpg", "sunset.jpg"), ("greek", "Φως.jpg", "ΦΩΣ.jpg")].into_iter().chain(folds) {
+        names_keep_both_photos_on_the_real_disk(tag, first, second);
+    }
+}
+
+fn names_keep_both_photos_on_the_real_disk(tag: &str, first: &str, second: &str) {
+    let dir = std::env::temp_dir().join(format!("lc-export-case-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let guard = crate::originals::OriginalGuard::default();
+    let o = ExportOptions { conflict: Conflict::Overwrite, ..Default::default() };
+    let to = Destination { dir: dir.to_string_lossy().into_owned(), exact: None };
+    for round in 0..2 {
+        let mut write = crate::export::write_file;
+        let mut placer = Placer::new(&o, &to, &mut write, Disk::native(), false);
+        for (i, (name, bytes)) in [(first, b"one"), (second, b"two")].into_iter().enumerate() {
+            let e = Exported {
+                file_name: name.into(),
+                bytes: bytes.to_vec(),
+                width: 1,
+                height: 1,
+                sidecars: Vec::new(),
+                gpu_fallback: None,
+                location_removed: None,
+                limit_quality: None,
+                transparency_warning: None,
+            };
+            placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.into(), None, None, &guard, Ok(e)).unwrap();
+        }
+        assert!(placer.out.iter().all(|f| f.get("path").is_some()), "round {round}: {:?}", placer.out);
+        drop(placer);
+        let mut on_disk: Vec<Vec<u8>> = std::fs::read_dir(&dir).unwrap().map(|f| std::fs::read(f.unwrap().path()).unwrap()).collect();
+        on_disk.sort();
+        assert_eq!(on_disk, vec![b"one".to_vec(), b"two".to_vec()], "{first} and {second}, round {round}: both photos, in two files");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What was shot on film is embedded as `lc:` properties. Make, Model and LensModel stay the scanner's unless the
+/// export is told to write the film camera there: then they name the film camera and lens, the scanner is kept in
+/// `lc:scanCamera` and `lc:scanLens`, and reading the file back puts the scanner back as the photo's camera.
+#[test]
+fn film_notes_are_embedded_and_the_film_camera_replaces_the_scanner_only_when_asked() {
+    use lightcraft_catalog::{Catalog, Photo, PhotoId, Source};
+    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "scan.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
+    (p.meta.make, p.meta.camera) = ("Epson".into(), "Epson V600".into());
+    (p.meta.lens_make, p.meta.lens) = ("Optik".into(), "Scanner lens".into());
+    (p.meta.film_stock, p.meta.film_camera, p.meta.film_lens) = ("Portra 400".into(), "Pentax K1000".into(), "SMC 50mm f/2".into());
+    let embedded = |o: &ExportOptions| {
+        let m = export_metadata(&p, &Catalog::new(), o).unwrap();
+        let jpg = encode_with_metadata(&test_image(), o, Some(&m)).unwrap();
+        let xmp = lightcraft_meta::embedded(&jpg).xmp.expect("an XMP packet");
+        (lightcraft_meta::extract(&jpg), lightcraft_meta::parse_xmp(&xmp).unwrap().metadata.film, xmp)
+    };
+
+    let (exif, film, _) = embedded(&ExportOptions::default());
+    assert_eq!((exif.make.as_deref(), exif.model.as_deref(), exif.lens_model.as_deref()), (Some("Epson"), Some("V600"), Some("Scanner lens")));
+    assert_eq!(
+        (film.stock.as_deref(), film.camera.as_deref(), film.lens.as_deref()),
+        (Some("Portra 400"), Some("Pentax K1000"), Some("SMC 50mm f/2"))
+    );
+    assert_eq!((film.scan_camera, film.scan_lens), (None, None));
+
+    let no_camera = ExportOptions { metadata: MetadataPolicy::AllExceptCamera, ..Default::default() };
+    let (_, film, _) = embedded(&no_camera);
+    assert_eq!((film.stock.as_deref(), film.camera, film.lens), (Some("Portra 400"), None, None), "the stock is not camera identity");
+
+    let as_exif = ExportOptions { film_camera_as_exif: true, ..Default::default() };
+    let (exif, film, xmp) = embedded(&as_exif);
+    assert_eq!((exif.make, exif.model.as_deref(), exif.lens_model.as_deref()), (None, Some("Pentax K1000"), Some("SMC 50mm f/2")));
+    assert_eq!((film.scan_camera.as_deref(), film.scan_lens.as_deref()), (Some("Epson V600"), Some("Scanner lens")));
+    // the option does nothing under a policy that leaves the camera out
+    let (exif, _, _) = embedded(&ExportOptions { film_camera_as_exif: true, ..no_camera });
+    assert_eq!(exif.model, None);
+
+    // read back, as an import does: the file's Exif now says Pentax K1000, the packet says what it replaced
+    let mut back = Photo::new(PhotoId(2), Source::Demo { scene: 0 }, "scan.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
+    (back.meta.camera, back.meta.lens) = ("Pentax K1000".into(), "SMC 50mm f/2".into());
+    let sc = crate::sidecar::parse_sidecar(&xmp, crate::crs::Target::Rendered).unwrap();
+    crate::sidecar::merge_into(&mut back, &sc, &[], "now");
+    assert_eq!((back.meta.make.as_str(), back.meta.camera.as_str()), ("Epson", "Epson V600"), "camera and its make come back as they were");
+    assert_eq!((back.meta.lens_make.as_str(), back.meta.lens.as_str()), ("Optik", "Scanner lens"));
+    assert_eq!((back.meta.film_camera.as_str(), back.meta.film_stock.as_str()), ("Pentax K1000", "Portra 400"));
+
+    // a scanner field that was blank stays blank on re-import, and a lens maker comes back without a lens name
+    for (camera, lens_make, lens) in [("", "", ""), ("Epson V600", "Optik", "")] {
+        let mut q = p.clone();
+        q.meta.camera = camera.into();
+        q.meta.make = if camera.is_empty() { String::new() } else { "Epson".into() };
+        (q.meta.lens_make, q.meta.lens) = (lens_make.into(), lens.into());
+        let m = export_metadata(&q, &Catalog::new(), &as_exif).unwrap();
+        let jpg = encode_with_metadata(&test_image(), &as_exif, Some(&m)).unwrap();
+        let xmp = lightcraft_meta::embedded(&jpg).xmp.expect("an XMP packet");
+        let mut back = Photo::new(PhotoId(3), Source::Demo { scene: 0 }, "scan.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
+        (back.meta.camera, back.meta.lens) = ("Pentax K1000".into(), "SMC 50mm f/2".into());
+        let sc = crate::sidecar::parse_sidecar(&xmp, crate::crs::Target::Rendered).unwrap();
+        crate::sidecar::merge_into(&mut back, &sc, &[], "now");
+        assert_eq!((back.meta.camera.as_str(), back.meta.make.as_str()), (camera, q.meta.make.as_str()), "camera {camera:?}");
+        assert_eq!((back.meta.lens_make.as_str(), back.meta.lens.as_str()), (lens_make, lens), "lens {lens:?}");
+    }
+}
+
+/// `filmCameraAsExif` is a stored export option: off unless given, and refused when it is not a boolean.
+#[test]
+fn film_camera_as_exif_is_an_off_by_default_boolean_option() {
+    assert!(!ExportOptions::from_json(&json!({})).film_camera_as_exif);
+    assert!(ExportOptions::from_json(&json!({"filmCameraAsExif": true})).film_camera_as_exif);
+    assert!(ExportOptions::from_params(&json!({"filmCameraAsExif": "yes"})).is_err());
+}
+
+/// `filmCameraAsExif` replaces the scanner in Exif only where the file keeps it in XMP: an AVIF has no XMP, so its Exif
+/// keeps the scanner's Make and Model, while a JPEG gets the film camera.
+#[test]
+fn film_camera_as_exif_keeps_the_scanner_in_a_format_without_xmp() {
+    use lightcraft_catalog::{Catalog, Photo, PhotoId, Source};
+    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "scan.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
+    (p.meta.make, p.meta.camera) = ("Epson".into(), "Epson V600".into());
+    (p.meta.film_camera, p.meta.film_lens) = ("Pentax K1000".into(), "SMC 50mm f/2".into());
+    let exif_of = |format| {
+        let o = ExportOptions { format, film_camera_as_exif: true, ..Default::default() };
+        let m = export_metadata(&p, &Catalog::new(), &o).unwrap();
+        let file = encode_with_metadata(&test_image(), &o, Some(&m)).unwrap();
+        lightcraft_meta::extract(&file)
+    };
+    let avif = exif_of(ExportFormat::Avif);
+    assert_eq!((avif.make.as_deref(), avif.model.as_deref()), (Some("Epson"), Some("V600")));
+    let jpeg = exif_of(ExportFormat::Jpeg);
+    assert_eq!((jpeg.make, jpeg.model.as_deref()), (None, Some("Pentax K1000")));
+}
+
+#[test]
+fn late_export_collisions_preserve_the_winner_and_keep_the_group_together() {
+    let dir = std::env::temp_dir().join(format!("lc-late-export-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let guard = crate::originals::OriginalGuard::default();
+    for (ext, fallback) in [("jpg", false), ("xmp", false), ("jpg", true)] {
+        let _no_links = fallback.then(lightcraft_catalog::safe_file::without_hard_links);
+        let main = dir.join(format!("race-{ext}-{fallback}.jpg"));
+        let winner = main.with_extension(ext);
+        let to = Destination { dir: String::new(), exact: Some(main.to_string_lossy().into_owned()) };
+        for conflict in [Conflict::Skip, Conflict::Unique] {
+            let o = ExportOptions { conflict, ..Default::default() };
+            // The competing file exists at publication but was missing at the probe.
+            std::fs::write(&winner, b"winner").unwrap();
+            let disk = Disk { exists: &|_| false, ..Disk::native() };
+            let mut write = crate::export::write_file;
+            let mut placer = Placer::new(&o, &to, &mut write, disk, true);
+            let e = Exported {
+                file_name: "image.jpg".into(),
+                bytes: b"image".to_vec(),
+                width: 1,
+                height: 1,
+                sidecars: vec![("xmp", b"edits".to_vec())],
+                gpu_fallback: None,
+                location_removed: None,
+                limit_quality: None,
+                transparency_warning: None,
+            };
+            placer.place(lightcraft_catalog::PhotoId(1), "image.jpg".into(), None, None, &guard, Ok(e)).unwrap();
+            assert_eq!(std::fs::read(&winner).unwrap(), b"winner");
+            assert!(!main.with_extension(if ext == "jpg" { "xmp" } else { "jpg" }).exists());
+            if conflict == Conflict::Skip {
+                assert_eq!(placer.out[0]["skipped"], main.to_string_lossy().as_ref());
+            } else {
+                let renamed = dir.join(format!("race-{ext}-{fallback}-2.jpg"));
+                assert_eq!(std::fs::read(&renamed).unwrap(), b"image");
+                assert_eq!(std::fs::read(renamed.with_extension("xmp")).unwrap(), b"edits");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn image_with_sidecars(sidecars: Vec<(&'static str, Vec<u8>)>) -> Exported {
+    Exported {
+        file_name: "image.jpg".into(),
+        bytes: b"image".to_vec(),
+        width: 1,
+        height: 1,
+        sidecars,
+        gpu_fallback: None,
+        location_removed: None,
+        limit_quality: None,
+        transparency_warning: None,
+    }
+}
+
+/// The XMP is published, another writer wins the image name, and the rollback can't remove the XMP: the failure
+/// names the XMP left behind and is no collision, so Skip doesn't report a clean skip and Unique doesn't go on to a
+/// numbered name.
+#[test]
+fn an_incomplete_rollback_is_reported_with_the_file_left_behind() {
+    use lightcraft_catalog::safe_file::{IncompleteRollback, fail_rollback_removals, write_new_group};
+    let dir = std::env::temp_dir().join(format!("lc-export-rollback-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (image, xmp) = (dir.join("direct.jpg"), dir.join("direct.xmp"));
+    std::fs::write(&image, b"winner").unwrap();
+    let err = {
+        let _stuck = fail_rollback_removals();
+        write_new_group(&[(&xmp, b"edits"), (&image, b"image")]).unwrap_err()
+    };
+    assert_ne!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err}");
+    let rollback = err.get_ref().and_then(|e| e.downcast_ref::<IncompleteRollback>()).unwrap_or_else(|| panic!("{err}"));
+    assert_eq!(rollback.remaining.iter().map(|(p, _)| p).collect::<Vec<_>>(), [&xmp]);
+    assert_eq!(rollback.cause.kind(), std::io::ErrorKind::AlreadyExists);
+
+    let guard = crate::originals::OriginalGuard::default();
+    for conflict in [Conflict::Skip, Conflict::Unique] {
+        let main = dir.join(format!("race-{conflict:?}.jpg"));
+        let xmp = main.with_extension("xmp");
+        let to = Destination { dir: String::new(), exact: Some(main.to_string_lossy().into_owned()) };
+        let o = ExportOptions { conflict, ..Default::default() };
+        // The competing image exists at publication but was missing at the probe.
+        std::fs::write(&main, b"winner").unwrap();
+        let disk = Disk { exists: &|_| false, ..Disk::native() };
+        let mut write = crate::export::write_file;
+        let mut placer = Placer::new(&o, &to, &mut write, disk, false);
+        {
+            let _stuck = fail_rollback_removals();
+            let e = image_with_sidecars(vec![("xmp", b"edits".to_vec())]);
+            placer.place(lightcraft_catalog::PhotoId(1), "image.jpg".into(), None, None, &guard, Ok(e)).unwrap();
+        }
+        assert_eq!(placer.out.len(), 1, "{conflict:?}: {:?}", placer.out);
+        let entry = &placer.out[0];
+        assert!(entry.get("skipped").is_none() && entry.get("path").is_none(), "{conflict:?}: {entry}");
+        let error = entry["error"].as_str().unwrap_or_else(|| panic!("{conflict:?}: no error in {entry}"));
+        assert!(error.contains(xmp.to_string_lossy().as_ref()), "{conflict:?}: {error}");
+        assert_eq!(std::fs::read(&main).unwrap(), b"winner");
+        assert_eq!(std::fs::read(&xmp).unwrap(), b"edits", "{conflict:?}: the XMP the rollback could not remove");
+        assert!(!dir.join(format!("race-{conflict:?}-2.jpg")).exists(), "{conflict:?}: went on to a numbered name");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A single file on a destination that supplies no file ID (with hard links or without): a free name is written under
+/// Unique and Skip, and a name taken after the probe is neither replaced nor removed — Skip skips it, Unique moves on —
+/// and no temp file stays behind.
+#[test]
+fn a_single_export_without_file_ids_publishes_without_replacing_anything() {
+    use lightcraft_catalog::safe_file::{without_file_ids, without_hard_links};
+    let dir = std::env::temp_dir().join(format!("lc-export-no-file-id-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let guard = crate::originals::OriginalGuard::default();
+    let _no_ids = without_file_ids();
+    for fallback in [false, true] {
+        let _no_links = fallback.then(without_hard_links);
+        for conflict in [Conflict::Skip, Conflict::Unique] {
+            let o = ExportOptions { conflict, ..Default::default() };
+            let (free, taken) = (dir.join(format!("free-{fallback}-{conflict:?}.jpg")), dir.join(format!("taken-{fallback}-{conflict:?}.jpg")));
+            std::fs::write(&taken, b"theirs").unwrap();
+            for target in [&free, &taken] {
+                let to = Destination { dir: String::new(), exact: Some(target.to_string_lossy().into_owned()) };
+                // The taken name looks free at the probe, as when another writer creates it meanwhile.
+                let disk = Disk { exists: &|_| false, ..Disk::native() };
+                let mut write = crate::export::write_file;
+                let mut placer = Placer::new(&o, &to, &mut write, disk, true);
+                placer.place(lightcraft_catalog::PhotoId(1), "image.jpg".into(), None, None, &guard, Ok(image_with_sidecars(Vec::new()))).unwrap();
+                let entry = &placer.out[0];
+                if target == &free {
+                    assert_eq!(entry["path"], free.to_string_lossy().as_ref(), "{fallback} {conflict:?}: {entry}");
+                } else if conflict == Conflict::Skip {
+                    assert_eq!(entry["skipped"], taken.to_string_lossy().as_ref(), "{fallback} {conflict:?}: {entry}");
+                } else {
+                    let renamed = dir.join(format!("taken-{fallback}-{conflict:?}-2.jpg"));
+                    assert_eq!(entry["path"], renamed.to_string_lossy().as_ref(), "{fallback} {conflict:?}: {entry}");
+                    assert_eq!(std::fs::read(&renamed).unwrap(), b"image");
+                }
+            }
+            assert_eq!(std::fs::read(&free).unwrap(), b"image", "{fallback} {conflict:?}");
+            assert_eq!(std::fs::read(&taken).unwrap(), b"theirs", "{fallback} {conflict:?}: the taken name was replaced");
+        }
+    }
+    let left: Vec<_> =
+        std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with('.')).collect();
+    assert!(left.is_empty(), "temp files left: {left:?}");
+    let _ = std::fs::remove_dir_all(dir);
 }

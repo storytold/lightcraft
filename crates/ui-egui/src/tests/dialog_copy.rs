@@ -80,7 +80,7 @@ fn confirm_buttons_name_their_action() {
     }
     // a new smart album's rules are created; an existing one's are saved
     for (id, want) in [(None, "Create"), (Some(1), "Save")] {
-        let d = Dialog::SmartRules { id, name: "A".into(), rules: Default::default(), parent: None };
+        let d = Dialog::smart_rules(id, "A".into(), Default::default(), None);
         show(&mut h, d);
         assert_eq!(confirm_label(&h), want, "smart album rules {id:?}");
     }
@@ -98,6 +98,8 @@ fn one_field_prompts_name_what_they_do() {
         ("mask.renameEffect", "Rename"),
         ("mask.setEffectGroup", "Create"),
         ("preset.move", "Move"),
+        ("preset.createGroup", "Create"),
+        ("preset.renameGroup", "Rename"),
         ("app.newLibrary", "Create"),
         ("keyword.saveSet", "Save"),
         ("filter.savePreset", "Save"),

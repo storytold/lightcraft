@@ -2,7 +2,7 @@
 use super::builtin::{builtin_marker, forget_builtin_card};
 use super::gpu::GPU_SETUP_MARKER;
 use super::model::RunOn;
-use super::{DenoiserManifest, Deserialize, Duration, Path, PathBuf, Serialize, Value};
+use super::{DenoiseModelPin, DenoiserManifest, Deserialize, Duration, Path, PathBuf, Serialize, Value};
 
 /// Extension of a product file.
 pub const EXT: &str = "lcdn";
@@ -24,8 +24,11 @@ pub(super) const SETTINGS_TTL: Duration = Duration::from_secs(2);
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct Settings {
-    /// The installed model in use; `None`: denoise is off.
+    /// Default for new assignments. A missing model or no choice uses the built-in denoiser.
     pub model: Option<String>,
+    /// The old global choice, preserved for libraries opened after another library changes the default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub legacy_model: Option<DenoiseModelPin>,
     /// Photos with a Denoise amount above 0 that are being looked at (active, selected) get their picture made without
     /// being asked (`None`: yes).
     pub auto: Option<bool>,
@@ -64,8 +67,60 @@ pub(crate) fn read_capped(path: &Path, max: usize) -> Option<Vec<u8>> {
     (buf.len() <= max).then_some(buf)
 }
 
+fn read_settings_checked(dir: &Path) -> Result<Settings, String> {
+    use std::io::{ErrorKind, Read};
+    const MAX_BYTES: usize = 4096;
+    let path = dir.join("settings.json");
+    let file = match std::fs::File::open(&path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Settings::default()),
+        other => other.map_err(|e| format!("could not open {}: {e}", path.display()))?,
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    if bytes.len() > MAX_BYTES {
+        return Err(format!("{} exceeds the denoise settings limit of {MAX_BYTES} bytes", path.display()));
+    }
+    serde_json::from_slice(&bytes).map_err(|e| format!("could not read {}: {e}", path.display()))
+}
+
 pub(crate) fn read_settings(dir: &Path) -> Settings {
-    read_capped(&dir.join("settings.json"), 4096).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    read_settings_checked(dir).unwrap_or_default()
+}
+
+pub(super) fn builtin_pin() -> DenoiseModelPin {
+    let m = lightcraft_denoise::builtin::manifest();
+    DenoiseModelPin { id: m.id, version: m.version, sha256: None }
+}
+
+pub(super) fn configured_pin(dir: &Path, settings: &Settings) -> Result<DenoiseModelPin, String> {
+    if let Some(id) = &settings.model
+        && let Some(model) = installed_models(dir).into_iter().find(|model| model.manifest.id == *id)
+    {
+        return model.pin(None);
+    }
+    // The pre-pin engine also used its built-in denoiser if the chosen model had gone away.
+    Ok(builtin_pin())
+}
+
+/// Capture the pre-feature model before migrating a library or changing the installed models/default.
+pub(crate) fn ensure_legacy_settings(dir: &Path) -> Result<Settings, String> {
+    let mut settings = read_settings_checked(dir).map_err(|e| {
+        format!(
+            "{e}. Check read permissions or restore this file from a backup, then retry. \
+             To reset denoise settings, rename only settings.json and retry. \
+             Older edits without a saved model will then use the built-in denoiser."
+        )
+    })?;
+    if settings.legacy_model.is_none() {
+        settings.legacy_model = Some(configured_pin(dir, &settings)?);
+        write_settings(dir, &settings)?;
+    }
+    Ok(settings)
+}
+
+pub(crate) fn capture_legacy_pin(dir: Option<&Path>) -> Result<DenoiseModelPin, String> {
+    let Some(dir) = dir else { return Ok(builtin_pin()) };
+    ensure_legacy_settings(dir)?.legacy_model.ok_or_else(|| "could not preserve the legacy denoise model".into())
 }
 
 /// Write a file next to its final name and rename it into place.
@@ -92,12 +147,18 @@ pub(crate) struct Installed {
 }
 
 impl Installed {
-    /// Names the model file the cache is made with: a hash of the file as installed, so another file with the same id
-    /// never finds this one's products.
-    pub fn fingerprint(&self) -> String {
-        let sha = self.accepted.get("sha256").and_then(Value::as_str).or(self.manifest.sha256.as_deref()).unwrap_or("");
-        let len = std::fs::metadata(&self.onnx).map(|m| m.len()).unwrap_or(0);
-        format!("{}@{}:{len}", self.manifest.id, sha)
+    fn recorded_hash(&self) -> Option<&str> {
+        self.manifest.sha256.as_deref().or_else(|| self.accepted.get("sha256").and_then(Value::as_str))
+    }
+
+    /// The installer records the hash even for custom manifests that do not name one.
+    /// A manually provisioned folder may only have the weights and their manifest.
+    pub(super) fn pin(&self, previous_hash: Option<&str>) -> Result<DenoiseModelPin, String> {
+        let sha = match self.recorded_hash().or(previous_hash) {
+            Some(hash) => hash.to_owned(),
+            None => lightcraft_denoise::hash::sha256_file(&self.onnx).map_err(|e| format!("{}: {e}", self.onnx.display()))?,
+        };
+        Ok(DenoiseModelPin { id: self.manifest.id.clone(), version: self.manifest.version.clone(), sha256: Some(sha) })
     }
 }
 

@@ -128,6 +128,31 @@ fn header_matches_decode() {
     assert_eq!((o("jpeg 420 o6"), o("png rgba o8"), o("webp o6"), o("psd o8"), o("tiff o6"), o("jpeg 444 o0")), (6, 8, 6, 8, 6, 1));
 }
 
+/// The header probe's colour/compression policy is unchanged by the Clippy repair (#4264).
+/// These are header-only fixtures, not compressed image streams for the decoder.
+#[test]
+fn tiff_header_colour_and_compression_policy() {
+    for photometric in [0, 1, 2, 3, 4, 5, 6, 8, u16::MAX] {
+        for compression in [1, 4, 5, 6, 7, 8, 32773, 32946, u16::MAX] {
+            let mut ifd = craft_tiff::IfdBuilder::new()
+                .with(craft_tiff::tags::IMAGE_WIDTH, craft_tiff::Value::Long(vec![1]))
+                .with(craft_tiff::tags::IMAGE_LENGTH, craft_tiff::Value::Long(vec![1]))
+                .with(craft_tiff::tags::BITS_PER_SAMPLE, craft_tiff::Value::Short(vec![8, 8, 8]))
+                .with(craft_tiff::tags::SAMPLES_PER_PIXEL, craft_tiff::Value::Short(vec![3]))
+                .with(craft_tiff::tags::COMPRESSION, craft_tiff::Value::Short(vec![compression]))
+                .with(craft_tiff::tags::PHOTOMETRIC, craft_tiff::Value::Short(vec![photometric]));
+            ifd.set_image(craft_tiff::ImageData::Strips { rows_per_strip: 1, strips: vec![vec![0; 3]] });
+            let bytes = craft_tiff::TiffWriter::new(craft_tiff::ByteOrder::Little, false).write(&[ifd]).unwrap();
+            let accepted = match photometric {
+                0 | 1 | 2 | 3 | 5 => [1, 4, 5, 7, 8, 32773, 32946].contains(&compression),
+                6 => compression == 7, // YCbCr is supported only with JPEG compression.
+                _ => false,
+            };
+            assert_eq!(read_header(&bytes).is_ok(), accepted, "photometric={photometric}, compression={compression}");
+        }
+    }
+}
+
 /// Whenever the decode the probe used to run accepts a file (here: every cut of every fixture),
 /// the header agrees with it: reading headers never refuses a file that decodes. The reverse
 /// is checked for truncation, which the header readers detect.
@@ -437,4 +462,24 @@ fn mutated_files_agree_with_decode() {
     }
     assert!(decodable > 1000, "{decodable}");
     assert!(disagreements.is_empty(), "{disagreements:#?}");
+}
+
+/// `read_size` gives every format's `read_header` size, and a JPEG XL's from its headers alone (a
+/// merge plans its memory with it before decoding; `read_header` decodes a JPEG XL, small): the
+/// size a decode reports, also when the file is cut after its headers.
+#[test]
+fn read_size_reads_a_jpeg_xl_from_its_headers() {
+    for (name, bytes) in fixtures(160, 96) {
+        let h = read_header(&bytes).unwrap();
+        assert_eq!(read_size(&bytes).unwrap(), (h.width, h.height), "{name}");
+    }
+    for (w, h) in [(160usize, 96usize), (96, 160)] {
+        let e = encode_jxl(&EncodeImage::rgba8(&pixels(w, h)), &JxlOptions { lossless: true, ..Default::default() }, &EncodeMeta::default()).unwrap();
+        let d = decode(&e, DecodeOptions::default()).unwrap();
+        assert_eq!(read_size(&e).unwrap(), (d.source_width, d.source_height), "{w}×{h}");
+        assert_eq!(read_size(&e).unwrap(), (w as u32, h as u32));
+        assert!(decode(&e[..e.len() / 2], DecodeOptions::default()).is_err());
+        assert_eq!(read_size(&e[..e.len() / 2]).ok(), Some((w as u32, h as u32)), "headers alone");
+        assert!(read_size(&e[..8]).is_err(), "no headers");
+    }
 }

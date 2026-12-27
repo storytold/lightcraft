@@ -103,6 +103,19 @@ fn unknown_process_numbers_load_and_render_with_the_newest_known() {
     assert_eq!(max.process(), Process::LATEST);
     // a whole number written as a float is that number
     assert_eq!(DevelopSettings::from_json(&json!({"process": 2.0})).unwrap().process, ProcessVersion(2));
+    // 9 names no process: it renders as V8 and Update to Current Process applies
+    let reserved_v9 = DevelopSettings::from_json(&json!({"process": 9})).unwrap().process;
+    assert_eq!((reserved_v9.process(), reserved_v9.is_known(), reserved_v9.is_outdated()), (Process::V8, false, true));
+    // 11 and 12 name no process (12 is claimed by an open pull request): they fall back to V10, and Update applies
+    for claimed in [11, 12] {
+        let v = DevelopSettings::from_json(&json!({"process": claimed})).unwrap().process;
+        assert_eq!((v.process(), v.is_known(), v.is_outdated()), (Process::V10, false, true), "{claimed}");
+    }
+    // 20 and 21 name no process: they render as V19, and Update applies
+    for claimed in [20, 21] {
+        let v = DevelopSettings::from_json(&json!({"process": claimed})).unwrap().process;
+        assert_eq!((v.process(), v.is_known(), v.is_outdated()), (Process::V19, false, true), "{claimed}");
+    }
 }
 
 #[test]
@@ -160,3 +173,44 @@ fn the_process_is_not_an_edit_nor_part_of_copied_settings() {
 
 /// A process other than the latest: a newer LightCraft's number (no older one than V1 exists).
 const LATEST_PLUS_ONE: u32 = ProcessVersion::LATEST.0 + 1;
+
+#[test]
+fn local_grain_is_skipped_at_zero_and_old_masks_keep_their_json() {
+    // masks saved before local grain load with none, and save again without the key: files and the
+    // preview-cache key (`hash64`) of an existing photo with masks are unchanged
+    let v = legacy();
+    let s = DevelopSettings::from_json(&v).unwrap();
+    assert_eq!(s.masks[0].adjust.grain, 0.0);
+    assert_eq!(s.to_json()["masks"][0]["adjust"], v["masks"][0]["adjust"]);
+    assert!(s.to_json()["masks"][0]["adjust"].get("grain").is_none());
+    let mut with = s.clone();
+    with.masks[0].adjust.grain = 30.0;
+    assert_ne!(with.hash64(), s.hash64());
+    let back = DevelopSettings::from_json(&with.to_json()).unwrap();
+    assert_eq!(back.masks[0].adjust.grain, 30.0);
+    assert_eq!(back.to_json()["masks"][0]["adjust"]["grain"], 30.0);
+}
+
+#[test]
+fn mask_point_colors_are_skipped_while_empty_and_old_masks_keep_their_json() {
+    // masks saved before the mask Point Color load with none and save again without the key: files and the
+    // preview-cache key (`hash64`) of an existing photo with masks are unchanged
+    let v = legacy();
+    let s = DevelopSettings::from_json(&v).unwrap();
+    assert!(s.masks[0].point_colors.is_empty() && s.masks[0].point_colors_are_neutral());
+    assert!(s.to_json()["masks"][0].get("point_colors").is_none());
+    let mut with = s.clone();
+    with.masks[0].point_colors.push(PointColor { hue_shift: 30.0, ..Default::default() });
+    assert!(!with.masks[0].point_colors_are_neutral());
+    assert_ne!(with.hash64(), s.hash64());
+    let back = DevelopSettings::from_json(&with.to_json()).unwrap();
+    assert_eq!(back.masks[0].point_colors, with.masks[0].point_colors);
+    // the section eye: off = none in the effective copy, the stored samples stay
+    with.masks[0].set_section_enabled("pointColor", false);
+    assert!(with.effective().masks[0].point_colors.is_empty());
+    assert_eq!(with.masks[0].point_colors.len(), 1);
+    // a sample that shifts nothing is neutral
+    let mut flat = s.masks[0].clone();
+    flat.point_colors.push(PointColor::default());
+    assert!(flat.point_colors_are_neutral());
+}

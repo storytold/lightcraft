@@ -40,6 +40,21 @@ fn with_effect(s: &mut Session, name: &str, values: Value) {
 }
 
 #[test]
+fn sky_effect_is_remembered_for_sam_masks_and_background_results() {
+    let mut s = Session::with_demo();
+    with_effect(&mut s, "Dark sky", json!({"exposure": -1}));
+    let seg = lightcraft_develop::SegMask::from_logits(4, &[8.0; 16]);
+    s.execute("mask.add", &json!({"kind": "sky", "seg": seg})).unwrap();
+    s.execute("mask.applyEffect", &json!({"name": "Dark sky"})).unwrap();
+    assert_eq!(s.mask_tool_effects.get("sky").map(String::as_str), Some("Dark sky"));
+    for kind in ["sky", "prompt"] {
+        // Background SAM results are committed as stored Prompt shapes.
+        s.execute("mask.add", &json!({"kind": kind, "text": "sky", "seg": seg})).unwrap();
+        assert_eq!(mask_adjust(&s, s.active_mask.unwrap()).exposure, -1.0);
+    }
+}
+
+#[test]
 fn managing_effects() {
     let mut s = Session::with_demo();
     with_effect(&mut s, "Lift", json!({"shadows": 30}));
@@ -114,6 +129,89 @@ fn saving_some_sliders_and_amount() {
     // a mask that changes nothing has nothing to save as "changed"
     s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
     assert!(s.execute("mask.saveEffect", &json!({"name": "Empty", "fields": "changed"})).is_err());
+}
+
+#[test]
+fn local_grain_is_clamped_and_carried_by_effects() {
+    let mut s = Session::with_demo();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    let mid = s.active_mask.unwrap();
+    s.execute("mask.adjust", &json!({"values": {"grain": 250}})).unwrap();
+    assert_eq!(mask_adjust(&s, mid).grain, 100.0);
+    s.execute("mask.adjust", &json!({"values": {"grain": -5}})).unwrap();
+    assert_eq!(mask_adjust(&s, mid).grain, 0.0);
+    s.execute("mask.adjust", &json!({"values": {"grain": 40, "exposure": 0.5}})).unwrap();
+    // saved as "changed", the effect lists Grain; a full preset applies it too
+    s.execute("mask.saveEffect", &json!({"name": "Grainy", "fields": "changed"})).unwrap();
+    assert_eq!(s.mask_effects[0].fields, ["exposure", "grain"]);
+    s.execute("mask.saveEffect", &json!({"name": "Only grain", "fields": ["grain"]})).unwrap();
+    // a fresh mask has no `grain` in its JSON: the effect still sets it, and a partial one touches nothing else
+    s.execute("mask.add", &json!({"kind": "linear"})).unwrap();
+    let fresh = s.active_mask.unwrap();
+    assert_eq!(mask_adjust(&s, fresh).grain, 0.0);
+    s.execute("mask.applyEffect", &json!({"name": "Only grain", "remember": false})).unwrap();
+    let a = mask_adjust(&s, fresh);
+    assert_eq!((a.grain, a.exposure), (40.0, 0.0));
+    s.execute("mask.adjust", &json!({"values": {"grain": 0}})).unwrap();
+    s.execute("mask.applyEffect", &json!({"name": "Grainy", "remember": false})).unwrap();
+    let a = mask_adjust(&s, fresh);
+    assert_eq!((a.grain, a.exposure), (40.0, 0.5));
+    // and an effect whose only change is the grain is not empty
+    assert!(!s.mask_effects[1].is_empty());
+}
+
+fn mask_sections(s: &Session, id: u32) -> Vec<String> {
+    s.develop_of(s.active().unwrap()).unwrap().masks.iter().find(|m| m.id == id).unwrap().disabled_sections.clone()
+}
+
+#[test]
+fn mask_section_eyes_toggle_with_undo_and_travel_with_the_mask() {
+    let mut s = Session::with_demo();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    let mid = s.active_mask.unwrap();
+    s.execute("mask.adjust", &json!({"values": {"exposure": 1.0}})).unwrap();
+    assert!(mask_sections(&s, mid).is_empty());
+    // off (defaults to the active mask), on again, toggle; the values are never touched
+    s.execute("mask.sectionEnabled", &json!({"section": "tone", "enabled": false})).unwrap();
+    assert_eq!(mask_sections(&s, mid), ["tone"]);
+    assert_eq!(mask_adjust(&s, mid).exposure, 1.0);
+    s.execute("mask.sectionEnabled", &json!({"id": mid, "section": "tone", "enabled": false})).unwrap();
+    assert_eq!(mask_sections(&s, mid), ["tone"], "off twice stays one entry");
+    s.execute("mask.sectionEnabled", &json!({"section": "tone", "enabled": true})).unwrap();
+    assert!(mask_sections(&s, mid).is_empty());
+    s.execute("mask.sectionEnabled", &json!({"section": "pointColor"})).unwrap();
+    assert_eq!(mask_sections(&s, mid), ["pointColor"], "no `enabled` toggles");
+    // one undo step each
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(mask_sections(&s, mid).is_empty());
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(mask_sections(&s, mid), ["pointColor"]);
+    // unknown section / mask: an error listing the valid names, nothing changed
+    let e = s.execute("mask.sectionEnabled", &json!({"section": "bogus", "enabled": false})).unwrap_err().to_string();
+    assert!(e.contains("tone") && e.contains("pointColor") && e.contains("detail"), "{e}");
+    assert!(s.execute("mask.sectionEnabled", &json!({"enabled": false})).is_err());
+    assert!(s.execute("mask.sectionEnabled", &json!({"id": 999, "section": "tone"})).is_err());
+    // a value that is not a boolean is refused, not read as a toggle
+    for bad in [json!("false"), json!(0), json!(1), json!([])] {
+        let e = s.execute("mask.sectionEnabled", &json!({"section": "tone", "enabled": bad})).unwrap_err().to_string();
+        assert!(e.contains("enabled"), "{e}");
+    }
+    assert_eq!(mask_sections(&s, mid), ["pointColor"]);
+    // null is the same as absent: it toggles
+    s.execute("mask.sectionEnabled", &json!({"section": "tone", "enabled": null})).unwrap();
+    assert_eq!(mask_sections(&s, mid), ["pointColor", "tone"]);
+    s.execute("mask.sectionEnabled", &json!({"section": "tone", "enabled": true})).unwrap();
+    assert_eq!(mask_sections(&s, mid), ["pointColor"]);
+    // a synced mask keeps its disabled sections
+    s.execute("mask.sectionEnabled", &json!({"section": "effects", "enabled": false})).unwrap();
+    let active = s.active().unwrap().0;
+    let other_id = s.catalog.photos().map(|p| p.id.0).find(|id| *id != active).unwrap();
+    let ids = [active, other_id];
+    s.execute("library.select", &json!({"ids": ids, "active": active})).unwrap();
+    s.execute("develop.sync", &json!({"groups": ["masks"]})).unwrap();
+    let other = s.develop_of(lightcraft_catalog::PhotoId(ids[1])).unwrap();
+    let synced = other.masks.iter().find(|m| m.disabled_sections == ["pointColor", "effects"]);
+    assert!(synced.is_some_and(|m| m.adjust.exposure == 1.0), "{:?}", other.masks);
 }
 
 #[test]
@@ -219,12 +317,12 @@ fn lightroom_folder_import_groups_by_dividers_and_round_trips() {
             "the old divider effect is gone; folders and dividers give groups"
         );
         let sky = &r["effects"].as_array().unwrap().iter().find(|e| e["name"] == "12 Sky | Cloud").unwrap()["unmapped"];
-        assert_eq!(sky, &json!(["Grain"]));
+        assert_eq!(sky, &json!([]), "grain is a local slider now");
         // the effects' own import: a dry run changes nothing
         let r = s.execute("mask.importEffects", &json!({"path": src.to_string_lossy(), "dryRun": true, "group": "X"})).unwrap();
         assert_eq!(r["imported"].as_array().unwrap().len(), 4);
         assert!(s.mask_effects.iter().all(|e| e.group != "X"));
-        // export one group, everything; re-import keeps groups, stars and the kept grain
+        // export one group, everything; re-import keeps groups, stars and the grain
         s.execute("mask.favoriteEffect", &json!({"name": "21 Skin"})).unwrap();
         let out = lib.join("backup.lceffect");
         let r = s.execute("mask.exportEffects", &json!({"path": out.to_string_lossy(), "group": "retouching"})).unwrap();
@@ -237,7 +335,7 @@ fn lightroom_folder_import_groups_by_dividers_and_round_trips() {
         let r = s.execute("preset.import", &json!({"paths": [out.to_string_lossy()]})).unwrap();
         assert_eq!(r["effects"].as_array().unwrap().len(), 4);
         assert_eq!(s.mask_effects, before, "round trip");
-        assert_eq!(s.mask_effects[1].extra.get("grain"), Some(&json!(0.06)));
+        assert!((s.mask_effects[1].adjust.grain - 6.0).abs() < 1e-9, "the grain survives the export");
         s.close_library().unwrap();
     }
     let mut s = Session::new().with_fs();
@@ -247,13 +345,34 @@ fn lightroom_folder_import_groups_by_dividers_and_round_trips() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
-#[test]
-fn zips_and_camera_raw_xmp_presets_import() {
-    let lib = temp_dir("zip");
-    let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+const LOCAL_XMP: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
 <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:PresetType="Local" crs:LocalSaturation="-0.5">
  <crs:Name><rdf:Alt><rdf:li xml:lang="x-default">Mute</rdf:li></rdf:Alt></crs:Name>
 </rdf:Description></rdf:RDF></x:xmpmeta>"#;
+
+#[test]
+fn mask_effect_in_a_zip_does_not_hide_a_damaged_preset() {
+    let lib = temp_dir("mixed-zip");
+    let path = lib.join("bundle.zip");
+    let broken = "Looks/Broken.lcpreset";
+    let data = b"{";
+    let reason = crate::presets::parse_preset_file(broken, data).unwrap_err();
+    let zip = crate::preset_import::tests::zip(&[("Mute.xmp", LOCAL_XMP.as_bytes()), (broken, data)], true);
+    std::fs::write(&path, zip).unwrap();
+    let mut s = Session::with_demo();
+    for dry in [true, false] {
+        let r = s.execute("preset.import", &json!({"paths": [path], "dryRun": dry})).unwrap();
+        assert_eq!(r["effects"][0]["name"], "Mute", "{r}");
+        assert_eq!(r["failed"], json!([[format!("{}/{broken}", path.display()), reason]]));
+        assert_eq!(s.mask_effects.is_empty(), dry);
+    }
+    let _ = std::fs::remove_dir_all(lib);
+}
+
+#[test]
+fn zips_and_camera_raw_xmp_presets_import() {
+    let lib = temp_dir("zip");
+    let xmp = LOCAL_XMP;
     let develop_xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
 <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="0.5" crs:Name="Bright"/></rdf:RDF></x:xmpmeta>"#;
     let brush = lr_local("Brush A", "\t\tshadows2012 = 0.5,");
@@ -267,6 +386,7 @@ fn zips_and_camera_raw_xmp_presets_import() {
     let r = s.execute("preset.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
     assert_eq!(r["imported"].as_array().unwrap().len(), 1, "the develop XMP: {r}");
     assert_eq!(r["effects"].as_array().unwrap().len(), 2);
+    assert_eq!(r["failed"], json!([]));
     let got: Vec<(String, String)> = s.mask_effects.iter().map(|e| (e.name.clone(), e.group.clone())).collect();
     assert_eq!(got, [("Brush A".to_string(), "Skin Kit".to_string()), ("Mute".into(), "Skin Kit".into())]);
     assert_eq!(s.mask_effects[1].adjust.saturation, -50.0);
@@ -290,4 +410,122 @@ fn zips_and_camera_raw_xmp_presets_import() {
     }
     assert!(s.execute("mask.importEffects", &json!({})).is_err());
     let _ = std::fs::remove_dir_all(&lib);
+}
+
+fn mask_points(s: &Session, id: u32) -> Vec<lightcraft_develop::PointColor> {
+    s.develop_of(s.active().unwrap()).unwrap().masks.iter().find(|m| m.id == id).unwrap().point_colors.clone()
+}
+
+#[test]
+fn mask_point_color_commands_pick_set_delete_clear_and_undo() {
+    let mut s = Session::with_demo();
+    // the colour the photo's own picker reads there
+    let global = s.execute("pointColor.pick", &json!({"x": 0.5, "y": 0.08})).unwrap();
+    s.execute("pointColor.delete", &json!({"index": 0})).unwrap();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    let mid = s.active_mask.unwrap();
+    let r = s.execute("mask.pointColor.pick", &json!({"x": 0.5, "y": 0.08})).unwrap();
+    assert_eq!(r["index"], 0);
+    let picked = mask_points(&s, mid);
+    assert_eq!(picked.len(), 1);
+    assert!(picked[0].chroma > 0.01, "the sky has colour: {r}");
+    // with nothing in between, it is the same colour as the photo's picker
+    for k in ["lum", "chroma", "hue"] {
+        assert!((r[k].as_f64().unwrap() - global[k].as_f64().unwrap()).abs() < 1e-3, "{k}: {r} vs {global}");
+    }
+    assert!(s.develop_of(s.active().unwrap()).unwrap().point_colors.is_empty(), "the photo's own samples are untouched");
+    // a mask sample sees the colour tools that come before it (the photo's picker neutralizes them)
+    s.execute("develop.set", &json!({"control": "color.saturation", "value": 60})).unwrap();
+    let boosted = s.execute("mask.pointColor.pick", &json!({"id": mid, "x": 0.5, "y": 0.08})).unwrap();
+    assert!(boosted["chroma"].as_f64().unwrap() > r["chroma"].as_f64().unwrap() + 0.005, "{boosted} vs {r}");
+    assert_eq!(boosted["index"], 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(mask_points(&s, mid).len(), 1, "one undo step per pick");
+    // set: the given fields only, clamped to the photo's control ranges, one step
+    s.execute("mask.pointColor.set", &json!({"index": 0, "hueShift": 250, "range": -10, "variance": -40})).unwrap();
+    let p = &mask_points(&s, mid)[0];
+    assert_eq!((p.hue_shift, p.range, p.variance, p.sat_shift, p.hue_range), (100.0, 0.0, -40.0, 0.0, 50.0));
+    assert_eq!((p.lum, p.chroma, p.hue), (picked[0].lum, picked[0].chroma, picked[0].hue), "the sampled colour is kept");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(mask_points(&s, mid)[0].hue_shift, 0.0);
+    s.execute("edit.redo", &json!({})).unwrap();
+    // the cap is 8 per mask
+    for _ in 0..7 {
+        s.execute("mask.pointColor.pick", &json!({"x": 0.3, "y": 0.5})).unwrap();
+    }
+    assert_eq!(mask_points(&s, mid).len(), 8);
+    assert!(s.execute("mask.pointColor.pick", &json!({"x": 0.3, "y": 0.5})).is_err());
+    // delete one, then undo it
+    s.execute("mask.pointColor.delete", &json!({"index": 0})).unwrap();
+    assert_eq!(mask_points(&s, mid).len(), 7);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(mask_points(&s, mid).len(), 8);
+    // clear: all of them, one step
+    s.execute("mask.pointColor.clear", &json!({})).unwrap();
+    assert!(mask_points(&s, mid).is_empty());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(mask_points(&s, mid).len(), 8);
+    // survives the settings JSON
+    let d = (*s.develop_of(s.active().unwrap()).unwrap()).clone();
+    assert_eq!(lightcraft_develop::DevelopSettings::from_json(&d.to_json()).unwrap(), d);
+}
+
+#[test]
+fn mask_point_color_commands_reject_bad_input_and_change_nothing() {
+    let mut s = Session::with_demo();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    let mid = s.active_mask.unwrap();
+    s.execute("mask.pointColor.pick", &json!({"x": 0.5, "y": 0.08})).unwrap();
+    let before = mask_points(&s, mid);
+    for (cmd, args) in [
+        ("mask.pointColor.pick", json!({"y": 0.5})),
+        ("mask.pointColor.pick", json!({"id": 999, "x": 0.5, "y": 0.5})),
+        ("mask.pointColor.set", json!({"hueShift": 10})),
+        ("mask.pointColor.set", json!({"index": 0})),
+        ("mask.pointColor.set", json!({"index": 3, "hueShift": 10})),
+        ("mask.pointColor.set", json!({"index": 0, "hueShift": "a lot"})),
+        ("mask.pointColor.set", json!({"id": 999, "index": 0, "hueShift": 10})),
+        ("mask.pointColor.delete", json!({"index": 1})),
+        ("mask.pointColor.delete", json!({})),
+        ("mask.pointColor.clear", json!({"id": 999})),
+    ] {
+        assert!(s.execute(cmd, &args).is_err(), "{cmd} {args}");
+    }
+    assert_eq!(mask_points(&s, mid), before);
+    // no mask selected and none given
+    s.execute("mask.select", &json!({"id": null})).unwrap();
+    assert!(s.execute("mask.pointColor.pick", &json!({"x": 0.5, "y": 0.5})).is_err());
+    assert!(s.execute("mask.pointColor.clear", &json!({})).is_err());
+}
+
+/// The rendered pixel of the active photo at normalized `(x, y)`.
+fn rendered_pixel(s: &mut Session, x: f64, y: f64) -> [u8; 4] {
+    let id = s.active().unwrap();
+    let src = s.source_now(id, crate::media::SourceLevel::Thumb).unwrap();
+    let info = s.source_info(id);
+    let d = s.develop_of(id).unwrap();
+    let image = lightcraft_pipeline::render(&src, &info, &d, &lightcraft_pipeline::RenderRequest::fit(384, 384)).image;
+    image.data[(y * image.height as f64) as usize * image.width + (x * image.width as f64) as usize]
+}
+
+#[test]
+fn a_new_mask_point_color_sample_sees_the_masks_earlier_samples() {
+    let apart = |a: &Value, b: &Value| ((a["hue"].as_f64().unwrap() - b["hue"].as_f64().unwrap() + 180.0).rem_euclid(360.0) - 180.0).abs();
+    let mut s = Session::with_demo();
+    // a mask over the whole frame
+    s.execute("mask.add", &json!({"kind": "radial", "rx": 3.0, "ry": 3.0, "feather": 0.0})).unwrap();
+    let pick = json!({"x": 0.5, "y": 0.08});
+    let first = s.execute("mask.pointColor.pick", &pick).unwrap();
+    s.execute("mask.pointColor.set", &json!({"index": 0, "hueShift": 100})).unwrap();
+    let second = s.execute("mask.pointColor.pick", &pick).unwrap();
+    assert!(apart(&first, &second) > 15.0, "the second sample sees the first one's shift: {first} vs {second}");
+    // so adjusting it reaches the pixel it was picked from
+    let before = rendered_pixel(&mut s, 0.5, 0.08);
+    s.execute("mask.pointColor.set", &json!({"index": 1, "satShift": -100})).unwrap();
+    assert_ne!(rendered_pixel(&mut s, 0.5, 0.08), before);
+    // the mask's Amount mixes the result of its samples, not what each of them sees
+    s.execute("mask.pointColor.delete", &json!({"index": 1})).unwrap();
+    s.execute("mask.adjust", &json!({"values": {"amount": 50}})).unwrap();
+    let half = s.execute("mask.pointColor.pick", &pick).unwrap();
+    assert!(apart(&second, &half) < 2.0, "{second} vs {half}");
 }

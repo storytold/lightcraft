@@ -31,9 +31,11 @@ fn try_all(bytes: &[u8]) {
         let _ = decode_unguarded(bytes, f, &small_opts());
         let _ = decode_unguarded(bytes, f, &DecodeOptions { max_size: Some((8, 8)), max_pixels: 1 << 22 });
         let _ = read_header_unguarded(bytes, f);
+        let _ = read_size_unguarded(bytes, f);
     }
     let _ = decode(bytes, small_opts());
     let _ = read_header(bytes);
+    let _ = read_size(bytes);
     let _ = decode_thumbnail_with(bytes, &ThumbnailOptions { max_pixels: small_opts().max_pixels, ..ThumbnailOptions::new(16) });
     let _ = lightcraft_codecs::icc::parse(bytes);
     let _ = lightcraft_codecs::gainmap::read_jpeg(bytes);
@@ -289,6 +291,43 @@ fn thumbnail_respects_configured_source_pixel_limit() {
     assert!(matches!(decode_thumbnail_with(&bytes, &opts), Err(Error::TooLarge(3, 2))));
     opts.max_pixels = 6;
     assert_eq!(decode_thumbnail_with(&bytes, &opts).unwrap().image.width, 1);
+}
+
+/// A header claiming zero width or height is an error, never a decoded image with no pixels
+/// (downstream filters index into it).
+#[test]
+// End-to-end no-panic check: headers claiming a zero dimension are errors. The JPEG and PNG
+// readers already refuse these; `decode_unguarded`'s own final-output guard is tested directly in
+// the crate's unit tests.
+fn zero_size_headers_are_refused() {
+    let jpeg = seeds()[0].clone();
+    let sof = jpeg.windows(2).position(|m| m == [0xFF, 0xC0]).unwrap();
+    for at in [sof + 5, sof + 7] {
+        let mut j = jpeg.clone();
+        j[at..at + 2].copy_from_slice(&[0, 0]);
+        assert!(decode_unguarded(&j, Format::Jpeg, &small_opts()).is_err());
+    }
+    let png = seeds()[1].clone();
+    for at in [16, 20] {
+        let mut p = png.clone();
+        p[at..at + 4].copy_from_slice(&[0; 4]);
+        // repair the IHDR CRC so the dimension, not the checksum, is what gets refused
+        let crc = crc32(&p[12..29]);
+        p[29..33].copy_from_slice(&crc.to_be_bytes());
+        assert!(decode_unguarded(&p, Format::Png, &small_opts()).is_err());
+    }
+}
+
+/// CRC-32 (IEEE), as PNG chunks use.
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut c = !0u32;
+    for &b in bytes {
+        c ^= u32::from(b);
+        for _ in 0..8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+        }
+    }
+    !c
 }
 
 fn seeds() -> &'static Vec<Vec<u8>> {
