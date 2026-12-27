@@ -53,10 +53,12 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
         return;
     }
     let mut change = (0.0, 0.0);
-    let mut after = false;
+    let mut space_held = true;
     raw.events.retain(|e| {
-        after |= crate::space_hand::space_up(e);
-        if after
+        if let egui::Event::Key { key: egui::Key::Space, pressed, .. } = e {
+            space_held = *pressed;
+        }
+        if !space_held
             && matches!(e, egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page, .. })
             && crate::space_hand::fresh_scroll(e)
             && let Some((size, feather)) = brush_delta(e, 1.0)

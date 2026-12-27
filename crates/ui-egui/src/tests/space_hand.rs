@@ -799,7 +799,11 @@ fn opposite_notches_across_space_up_zoom_and_resize_independently() {
             h.events.push(scroll(-1.0, Move, Wheel));
         }
         h.step();
-        assert_eq!(h.app.ui.remove_size < size, both);
+        if both {
+            assert!((h.app.ui.remove_size - size / 1.1).abs() < f32::EPSILON);
+        } else {
+            assert_eq!(h.app.ui.remove_size, size);
+        }
         let first = h.app.ui.zoom;
         assert!(matches!(first, Zoom::Percent(z) if z > 200.0));
         for _ in 0..24 {
@@ -808,6 +812,50 @@ fn opposite_notches_across_space_up_zoom_and_resize_independently() {
         (first, h.app.ui.zoom)
     };
     assert_eq!(run(true), run(false));
+}
+
+#[test]
+fn pressing_space_again_in_one_frame_returns_the_wheel_to_the_hand() {
+    use egui::{MouseWheelSource::Wheel, TouchPhase::Move};
+    let run = |repress: bool, spot: bool, between: bool| {
+        let mut h = over_brush();
+        if spot {
+            h.app.run("spot.add", json!({"mode": "heal", "points": [[0.5, 0.5]], "size": 0.04, "source": [0.0, 0.2]})).unwrap();
+            h.step();
+            assert_eq!(h.app.session.active_spot, Some(0));
+        }
+        space(&mut h, "down");
+        let (size, settings, undo) = (h.app.ui.remove_size, develop(&h), h.app.session.undo.len());
+        h.events.push(scroll(1.0, Move, Wheel));
+        if repress {
+            h.events.push(space_key(false));
+            if between {
+                h.events.push(scroll(-1.0, Move, Wheel));
+            }
+            h.events.push(space_key(true));
+        }
+        h.events.push(scroll(1.0, Move, Wheel));
+        h.step();
+        let first = h.app.ui.zoom;
+        assert!(matches!(first, Zoom::Percent(z) if z > 200.0));
+        let expected = if between { size / 1.1 } else { size };
+        assert!((h.app.ui.remove_size - expected).abs() < f32::EPSILON);
+        assert!(h.app.session.interaction.is_none());
+        space(&mut h, "up");
+        for _ in 0..24 {
+            h.step();
+        }
+        assert_eq!(develop(&h), settings);
+        assert_eq!(h.app.session.undo.len(), undo);
+        (first, h.app.ui.zoom)
+    };
+    for spot in [true, false] {
+        let uninterrupted = run(false, spot, false);
+        assert_eq!(run(true, spot, false), uninterrupted, "both notches should zoom");
+        if !spot {
+            assert_eq!(run(true, false, true), uninterrupted, "only the middle notch should resize the brush");
+        }
+    }
 }
 
 #[test]
