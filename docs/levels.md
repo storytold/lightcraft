@@ -1,21 +1,21 @@
-# Whites and Blacks above 0 on raws (process V33)
+# Whites and Blacks above 0 on raws (process V43)
 
 > **Changes:** [revision history](#revision-history)
 
-From process V33 global Whites above 0 depends on the photo, and global Blacks above 0 acts on the scene before the base
-curve. The code is `crates/pipeline/src/levels.rs`. V1 to V32 render as before.
+From process V43 global Whites above 0 depends on the photo, and global Blacks above 0 acts on the scene before the base
+curve. The code is `crates/pipeline/src/levels.rs`. V1 to V42 render as before.
 
 ## The problem
 
 - **Whites** has been one fixed curve since V18 ([curve-stage.md](curve-stage.md)), fitted to grey charts that reach white. On
   such a picture Lightroom's Whites does little. On a photo without bright tones it does a lot: it moves the white point
   towards the photo's own tones. A fixed curve is too weak on dark photos and too strong on bright ones.
-- **Blacks** at positive amounts lifts too much. The operator of V4 to V32, since V31 in even steps (#1371,
+- **Blacks** at positive amounts lifts too much. The operator of V4 to V42, since V31 in even steps (#1371,
   [light-v3.md](light-v3.md)), acts after the base curve.
 
-## What V33 does
+## What V43 does
 
-It covers global sliders on raws, on every kind of base curve ([where](#where-v33-applies)). Below 0 both keep V32's operators:
+It covers global sliders on raws, on every kind of base curve ([where](#where-v43-applies)). Below 0 both keep V42's operators:
 the curve of Whites matched Lightroom's on the charts already, and Blacks moves in V31's even steps (#1371).
 
 Tones are in stops from middle grey (0.18), read from the mean of the three linear Rec.2020 channels as the base curve sees
@@ -34,8 +34,8 @@ itself (`levels::curve_ev`). A curve without an offset adds none.
    The upper bound is the photo's own: where Exposure or Highlights brightens a tone, it moves up with it. A bright sky pushed
    past a fixed bound would fall into one bin and all but stop to count, and Whites would jump to its strength on a dark photo.
 2. **The gain of the white point** (`white_gain`): `g = 1 / max(1 − K·t^1.76, 0.22)²` for `t` = slider / 100, where `K` falls
-   with the reach by a cubic from 1.18 at 0.18 to 0.04 at 1.1;
-   a reach outside these two counts as the nearer one.
+   with the reach by a cubic from 1.18 at 0.18 to 0.04 at 1.1; a reach outside these two
+   counts as the nearer one.
 3. **The curve** (`levels::whites`) on sRGB-encoded linear ProPhoto values, in the place of V18's curve, before the parametric and
    point curves. A value `e` is multiplied by up to `g`, less the darker it is, and a shoulder brings the result back. The
    curve is scaled so that black stays black and white stays white. It acts on each channel alone, not hue-preserving as
@@ -51,17 +51,17 @@ tone rises, so it never swaps two tones.
 
 CPU and GPU read the same two tables.
 
-### Where V33 applies
+### Where V43 applies
 
 | Photo | Global Whites and Blacks above 0 | Compared with Lightroom |
 |---|---|---|
-| Raw on an imported camera profile without a tone curve of its own, such as Adobe Standard | V33's rules | yes: raws of an ILCE-7CR and a DMC-G70, and charts |
-| Any other raw, for example on the camera look, on an imported profile with a tone curve, or a DNG on the default base curve because of its embedded edits | V33's rules | no |
-| Apple ProRAW on an imported camera profile, which takes it out of its own tone chain | V33's rules | no |
-| Apple ProRAW on its own profile, which renders in V17's tone chain | as on V32 | no |
-| JPEG, PNG, TIFF, HEIC and other rendered photos | as on V32 | no |
+| Raw on an imported camera profile without a tone curve of its own, such as Adobe Standard | V43's rules | yes: raws of an ILCE-7CR and a DMC-G70, and charts |
+| Any other raw, for example on the camera look, on a measured look such as an X-T4 film look, on an imported profile with a tone curve, or a DNG on the default base curve because of its embedded edits | V43's rules | no |
+| Apple ProRAW on an imported camera profile, which takes it out of its own tone chain | V43's rules | no |
+| Apple ProRAW on its own profile, which renders in V17's tone chain | as on V42 | no |
+| JPEG, PNG, TIFF, HEIC and other rendered photos | as on V42 | no |
 
-Both sliders in a mask, and both below 0, are as on V32 on all of them. HDR output follows the same table, but only SDR was
+Both sliders in a mask, and both below 0, are as on V42 on all of them. HDR output follows the same table, but only SDR was
 compared with Lightroom. Offline smart previews and the web version leave imported profiles out, so there a photo counts as one
 without.
 
@@ -80,25 +80,25 @@ version. For Blacks they remain an independent test.
 
 The error of the slider's effect: how far the change from 0 to the slider's value is from Lightroom's change, lightness RMS
 (OkLab × 100), mean over the 26 photos, lower is better. Both
-processes were rendered by LightCraft, with an exposure offset of +0.35 stops for the ILCE-7CR (#6542), which LightCraft does
+processes were rendered by LightCraft, under the numbers they first claimed, 32 and 33, and with an exposure offset of +0.35 stops for the ILCE-7CR (#6542), which LightCraft does
 not have yet. That offset was first found with Adobe's own profile of the camera. Measured again with our own matrix-only
 profile it comes out the same, so none of the numbers, which read tones with the offset, rests on that file.
 
-| | Lightroom's own change | V32 | V33 | Photos that gain |
+| | Lightroom's own change | V42 | V43 | Photos that gain |
 |---|---|---|---|---|
 | Whites +50 | 4.56 | 2.51 | 0.74 | 21 of 26 |
 | Whites +100 | 21.35 | 13.14 | 2.47 | 21 of 26 |
 | Blacks +50 | 3.15 | 1.29 | 0.51 | 22 of 26 |
 | Blacks +100 | 7.03 | 1.65 | 0.65 | 22 of 26 |
 
-With another slider set too, on five photos of the fit, the distance of the whole picture from Lightroom's, V32 → V33: Whites
+With another slider set too, on five photos of the fit, the distance of the whole picture from Lightroom's, V42 → V43: Whites
 +100 at Exposure +1 8.29 → 1.81 (all five closer) and at Exposure −1 19.54 → 2.07; Whites +50 with Highlights +50 4.03 → 2.71,
 three of five closer and the others worse by up to 1.0.
 
 ## Limits
 
-- Whites gets worse on 5 of the 26 photos, by up to 2.1: ones V32's fixed curve happened to fit. The largest error left at +100
-  is 6.9; under V32 it was 34.2. Blacks gets worse on 4 at either amount, by up to 0.7.
+- Whites gets worse on 5 of the 26 photos, by up to 2.1: ones V42's fixed curve happened to fit. The largest error left at +100
+  is 6.9; under V42 it was 34.2. Blacks gets worse on 4 at either amount, by up to 0.7.
 - Whites acts before the parametric and point curves, and Blacks after Shadows. Neither order was measured for amounts above 0.
 - The reach stands in for a measure we do not know. `K` meets the 43 measured cases within 0.04 on average and 0.08 at worst.
 - On nearly black pictures (nothing above −2 stops) the shape of Whites +100 no longer fits. The floor of 0.22 is chosen, not
@@ -113,12 +113,13 @@ three of five closer and the others worse by up to 1.0.
   by up to 0.11 while Dehaze was dragged, across such a gap. (On a photo of
   nearly one tone it would change more.)
 - Lightroom's Blacks above 0 follows the photo as well: the brighter its dark end, the more it lifts the dark tones, up to half
-  a stop more on pictures without any tone below −4 to −6 stops. V33's single curve leaves that out.
+  a stop more on pictures without any tone below −4 to −6 stops. V43's single curve leaves that out.
 - An HDR render keeps what lies above SDR white as V18 does ([curve-stage.md](curve-stage.md)).
 
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-26 | patch | Where V33 applies, who measured and fitted it, and why Dehaze is left out of the reach (review on #6877) |
-| 2026-12-25 | new | Process V33: Whites above 0 follows how far the photo's tones reach, Blacks above 0 lifts the scene (#523) |
+| 2026-12-27 | patch | Process 43, above main's 37 and Shadows' 42; first claimed as 33, with the same rules (review on #6877) |
+| 2026-12-26 | patch | Where the rules apply, who measured and fitted it, and why Dehaze is left out of the reach (review on #6877) |
+| 2026-12-25 | new | Whites and Blacks on raws, claimed as process 33: Whites above 0 follows how far the photo's tones reach, Blacks above 0 lifts the scene (#523) |

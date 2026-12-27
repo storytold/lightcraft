@@ -160,7 +160,7 @@ fn hs_above(d: f32) -> f32 {
     return 0.5 * (d + sqrt(d * d + HS_S_ROUND * HS_S_ROUND));
 }
 
-// `hs_range::ShadowRange::shadows` (process V32): global Shadows between the frame's light and its dark end.
+// `hs_range::ShadowRange::shadows` (process V42): global Shadows between the frame's light and its dark end.
 fn hs_range_shadows(ss: f32, level: f32) -> f32 {
     let knee = pf(F_SH_KNEE);
     let peak = pf(F_SH_PEAK);
@@ -172,7 +172,7 @@ fn hs_range_shadows(ss: f32, level: f32) -> f32 {
     return ss * (max(tent, 0.0) + rest);
 }
 
-// `FinishParams::shadow_mean` (process V32): what global Shadows adds to the base layer at pixel (x, y) before it reads
+// `FinishParams::shadow_mean` (process V42): what global Shadows adds to the base layer at pixel (x, y) before it reads
 // its tone there, from a small plane of the whole frame in `aux` (bilinear, clamped).
 fn shadow_mean(x: u32, y: u32) -> f32 {
     let size = vec2<u32>(pu(F_SH_MEAN_W), pu(F_SH_MEAN_H));
@@ -190,7 +190,7 @@ fn shadow_mean(x: u32, y: u32) -> f32 {
     return mix(mix(aux[upper + i0.x], aux[upper + i1.x], t.x), mix(aux[lower + i0.x], aux[lower + i1.x], t.x), t.y);
 }
 
-// `levels::BlacksLift::apply` (process V33): Blacks above 0, stops by the mean of the scene colour's channels.
+// `levels::BlacksLift::apply` (process V43): Blacks above 0, stops by the mean of the scene colour's channels.
 fn blacks_lift(c: vec3<f32>) -> vec3<f32> {
     let tone = log2(max(c.x + c.y + c.z, 3e-7) / (3.0 * GREY));
     let at = clamp((tone + pf(F_BLACKS_EV) - BLACKS_LO) / (BLACKS_HI - BLACKS_LO), 0.0, 1.0) * f32(BLACKS_N - 1u);
@@ -341,7 +341,7 @@ fn curve_stage(d: vec3<f32>) -> vec3<f32> {
     var e = vec3<f32>(srgb_exact(pc.x), srgb_exact(pc.y), srgb_exact(pc.z));
     let off = pu(F_STAGE_OFF);
     if (pu(F_STAGE_PHOTO_WHITES) != 0u) {
-        // process V33's Whites, per channel before the curves
+        // process V43's Whites, per channel before the curves
         for (var k = 0u; k < 3u; k++) {
             e[k] = stage_lut(off + 4u * CURVE_N, e[k]);
             pc[k] = srgb_linear(e[k]);
@@ -1290,7 +1290,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         } else {
             delta += hh * 1.7 * sstep(-1.0, 2.8, base);
         }
-        // from V32 global Shadows follows the frame, on the tone Highlights left; Shadows in masks keeps the fixed weight
+        // from V42 global Shadows follows the frame, on the tone Highlights left; Shadows in masks keeps the fixed weight
         let sh_range = pu(F_SH_RANGE) != 0u;
         if (sh_range) {
             delta += hs_range_shadows(pf(F_SH), base + shadow_mean(x, y) + delta);
@@ -1351,7 +1351,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (pu(F_CALIB) != 0u || pf(F_SHADOW_TINT) != 0.0) {
         c = calibrate(c);
     }
-    // --- process V33: Blacks above 0
+    // --- process V43: Blacks above 0
     if (pu(F_BLACKS) != 0u) {
         c = blacks_lift(c);
     }

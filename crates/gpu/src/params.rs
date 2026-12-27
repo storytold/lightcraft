@@ -366,7 +366,7 @@ fn haze_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams, haze: Optio
     }
 }
 
-/// Global Shadows relative to the frame (process V32, `hs_range::ShadowRange`), with its small plane appended to `aux`.
+/// Global Shadows relative to the frame (process V42, `hs_range::ShadowRange`), with its small plane appended to `aux`.
 fn shadow_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams) {
     let Some(r) = fp.shadow_range() else { return };
     p.b("SH_RANGE", true);
@@ -379,7 +379,7 @@ fn shadow_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams) {
     aux.extend_from_slice(&r.mean.data);
 }
 
-/// Process V33's Blacks above 0: its table.
+/// Process V43's Blacks above 0: its table.
 fn blacks_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams) {
     if let Some(lift) = &fp.blacks {
         p.b("BLACKS", true);
@@ -417,7 +417,7 @@ pub fn finish_block(
     let curve_off = aux.len();
     let stage_off = curve_off + fp.curves.as_ref().map_or(0, |c| c.len() * CURVE_N as usize);
     // process V18's stage (red, green, blue, then the base table) or the earlier processes' curves
-    // (and after the base table V18's Whites alone, when Refine Saturation needs it, or V33's, never both)
+    // (and after the base table V18's Whites alone, when Refine Saturation needs it, or V43's, never both)
     let tables = fp
         .curves
         .iter()

@@ -1,9 +1,9 @@
-//! Highlights (process V18) and global Shadows (process V32) relative to the photo's own tones
+//! Highlights (process V18) and global Shadows (process V42) relative to the photo's own tones
 //! (`docs/hs-range.md`).
 //!
 //! Up to V17 Highlights moves the base layer's log luminance by a fixed weight of its absolute level. From V18 it acts
 //! relative to the frame: on a photo with a wide tonal range it reaches further down and works harder. It takes the
-//! frame's range from the base layer's percentiles ([`FrameRange`]). From V32 global Shadows follows the frame too: it
+//! frame's range from the base layer's percentiles ([`FrameRange`]). From V42 global Shadows follows the frame too: it
 //! sets in just below the frame's mean light ([`FrameLight`]) and works hardest most of the way down to its dark end
 //! ([`ShadowRange`]). Shadows in masks keeps the fixed weight.
 
@@ -22,7 +22,7 @@ pub struct FrameRange {
     pub photo_span: Option<f32>,
     /// The frame's light, where Shadows reads it ([`shadows_relative`]).
     pub light: Option<FrameLight>,
-    /// The frame's tones, from process V33 on a raw, for Whites. They stay as they are before Exposure.
+    /// The frame's tones, from process V43 on a raw, for Whites. They stay as they are before Exposure.
     pub tones: Option<Arc<crate::levels::FrameTones>>,
 }
 
@@ -58,14 +58,14 @@ const S_DEPTH_MIN: f32 = 0.2;
 pub const S_SLOPE: f32 = 0.68;
 pub const S_ROUND: f32 = 0.45;
 /// A faint rest comes on top, `S_TAIL · (top − knee) · (top − tone)` stops: it fades out from the knee up to the bright end,
-/// and stays as it is there below the knee.
+/// with none above that, and below the knee it stays as it is there.
 pub const S_TAIL: f32 = 0.0125;
 /// Highlights lowers the frame's light by this share of what it changes at the knee.
 const S_FOLLOW: f32 = 0.3;
 /// Tones further than this from middle grey act as if they were there, so that an infinite base layer keeps a finite change.
 pub const S_BOUND: f32 = 32.0;
 
-/// Whether `s` uses the frame's range: process V18 with Highlights, globally or in a visible mask, or process V32 with
+/// Whether `s` uses the frame's range: process V18 with Highlights, globally or in a visible mask, or process V42 with
 /// global Shadows ([`shadows_relative`]).
 pub fn wanted(s: &lightcraft_develop::DevelopSettings, lr_tone: bool) -> bool {
     let v18 = s.process.process() >= Process::V18;
@@ -73,18 +73,18 @@ pub fn wanted(s: &lightcraft_develop::DevelopSettings, lr_tone: bool) -> bool {
         || shadows_relative(s, lr_tone)
 }
 
-/// Whether `s` moves global Shadows relative to the frame: from process V32, except in Apple ProRAW's own chain
+/// Whether `s` moves global Shadows relative to the frame: from process V42, except in Apple ProRAW's own chain
 /// (`lr_tone`, [`crate::proraw::active`]), which has its own Shadows.
 pub fn shadows_relative(s: &lightcraft_develop::DevelopSettings, lr_tone: bool) -> bool {
-    s.process.process() >= Process::V32 && s.light.shadows != 0.0 && !lr_tone
+    s.process.process() >= Process::V42 && s.light.shadows != 0.0 && !lr_tone
 }
 
-/// The filter that shrinks the photo to the render its range is measured on. Up to V31 it is the `output`'s own, a softer one
-/// for previews than for exports. From process V32 on it is that of exports, on which Shadows was measured, whatever the output
+/// The filter that shrinks the photo to the render its range is measured on. Up to V37 it is the `output`'s own, a softer one
+/// for previews than for exports. From process V42 on it is that of exports, on which Shadows was measured, whatever the output
 /// and the sliders: a preview renders like its export, and neither slider moves the other by leaving zero (reviews on #6877,
 /// #6879).
 pub(crate) fn proxy_filter(process: Process, output: Filter) -> Filter {
-    if process >= Process::V32 { Filter::Lanczos3 } else { output }
+    if process >= Process::V42 { Filter::Lanczos3 } else { output }
 }
 
 impl FrameRange {
@@ -143,7 +143,7 @@ fn percentile(sample: &mut [f32], q: f32) -> f32 {
     *sample.select_nth_unstable_by(((q * last as f32) as usize).min(last), f32::total_cmp).1
 }
 
-/// A frame's own light and its two ends, from process V32. It knows nothing of the slider that follows it: so far global
+/// A frame's own light and its two ends, from process V42. It knows nothing of the slider that follows it: so far global
 /// Shadows does ([`ShadowRange`]). Its tones are those of a base layer made from the mean of the three channels instead of
 /// luminance (log₂ from middle grey, after Exposure and Dehaze): of two colours as light as each other, blue lies higher than
 /// green.
@@ -181,7 +181,7 @@ impl FrameLight {
     }
 }
 
-/// Where global Shadows acts in a frame, from process V32, in the tones of its [`FrameLight`].
+/// Where global Shadows acts in a frame, from process V42, in the tones of its [`FrameLight`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShadowRange {
     /// Where the change sets in, just below the frame's light.
@@ -298,14 +298,14 @@ mod tests {
     }
 
     #[test]
-    fn only_v32_with_global_shadows_uses_the_range() {
+    fn only_v42_with_global_shadows_uses_the_range() {
         let shadows = |p: Process| {
             let mut s = on(p, 0.0);
             s.light.shadows = 40.0;
             s
         };
-        assert!(wanted(&shadows(Process::V32), false));
-        assert!(!wanted(&shadows(Process::V31), false));
+        assert!(wanted(&shadows(Process::V42), false));
+        assert!(!wanted(&shadows(Process::V37), false));
     }
 
     #[test]

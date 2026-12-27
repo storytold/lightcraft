@@ -27,6 +27,7 @@ fn swapping_profile(name: &str) -> DcpProfile {
         name: name.into(),
         camera_model: "LightCraft Test Camera".into(),
         color: ColorData { illuminant: [21, 0], color_matrix: [Some(xyz_to_cam), None], ..Default::default() },
+        default_black_render: 0,
     }
 }
 
@@ -112,7 +113,7 @@ fn a_profile_without_a_tone_curve_gets_the_default_curve_from_v18() {
 }
 
 /// Apple ProRAW renders in its own tone chain only on the file's own profile. An imported one takes it out, so it gets the
-/// tone of any raw on that profile, process V32's Shadows included (`docs/hs-range.md`).
+/// tone of any raw on that profile, process V42's Shadows included (`docs/hs-range.md`).
 #[test]
 fn an_imported_profile_takes_proraw_out_of_its_chain() {
     use lightcraft_raw::profile::ToneCurve;
@@ -129,6 +130,85 @@ fn an_imported_profile_takes_proraw_out_of_its_chain() {
     profile.color.profile.tone_curve = ToneCurve::from_tag(&[0.0, 0.0, 0.18, 0.45, 1.0, 1.0]);
     let curved = load(Some(&profile));
     assert!(curved.proraw.is_none() && curved.default_tone.is_none(), "a profile with one: its own");
+}
+
+/// Process V42 changes global Shadows, and a raw on a profile without a tone curve even without an edit
+/// (`docs/hs-range.md`). Photos saved with V37 before it show neither after the library is opened again: they render as on
+/// V31, which has the same tones, until Update to Current Process (review on #6877).
+#[test]
+fn photos_saved_with_process_37_keep_their_look_until_updated() {
+    let dir = temp_dir("v37");
+    let (lib, raw, dcp) = (dir.join("lib"), dir.join("IMG_0001.dng"), dir.join("Swap.dcp"));
+    std::fs::write(&raw, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    std::fs::write(&dcp, write_dcp(&swapping_profile("Swap")).unwrap()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let unedited = r["imported"][0].as_u64().unwrap();
+    let profile = s.execute("profile.import", &json!({"paths": [dcp.to_string_lossy()]})).unwrap()["imported"][0]["id"].clone();
+    let set = |s: &mut Session, id: u64, settings: serde_json::Value| {
+        s.execute("library.select", &json!({"ids": [id]})).unwrap();
+        s.execute("develop.merge", &json!({"settings": settings})).unwrap();
+    };
+    set(&mut s, unedited, json!({"process": 37, "profile": {"id": profile}}));
+    let shadows = s.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap();
+    set(&mut s, shadows, json!({"light": {"shadows": 60}}));
+    s.close_library().unwrap();
+    drop(s);
+
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    for id in [unedited, shadows] {
+        let shot = |s: &mut Session| s.render_now(PhotoId(id), 32, 24).unwrap().image;
+        assert_eq!(s.develop_of(PhotoId(id)).unwrap().process.0, 37);
+        let saved = shot(&mut s);
+        set(&mut s, id, json!({"process": 31}));
+        assert!(shot(&mut s) == saved, "photo {id} looks as it did");
+        set(&mut s, id, json!({"process": 37}));
+        s.execute("develop.updateProcess", &json!({"ids": [id]})).unwrap();
+        assert!(shot(&mut s) != saved, "photo {id} is updated");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Process V43 changes Whites and Blacks above 0 on raws (`docs/levels.md`). Photos saved with V42 or V37 before it keep their
+/// render after the library is opened again, until Update to Current Process.
+#[test]
+fn whites_and_blacks_saved_before_process_43_keep_their_look_until_updated() {
+    let dir = temp_dir("v42");
+    let (lib, raw) = (dir.join("lib"), dir.join("IMG_0001.dng"));
+    std::fs::write(&raw, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    let set = |s: &mut Session, id: u64, settings: serde_json::Value| {
+        s.execute("library.select", &json!({"ids": [id]})).unwrap();
+        s.execute("develop.merge", &json!({"settings": settings})).unwrap();
+    };
+    let shot = |s: &mut Session, id: u64| s.render_now(PhotoId(id), 32, 24).unwrap().image;
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let first = r["imported"][0].as_u64().unwrap();
+    let mut saved = Vec::new();
+    for (process, slider) in [(42, "whites"), (42, "blacks"), (37, "whites"), (37, "blacks")] {
+        s.execute("library.select", &json!({"ids": [first]})).unwrap();
+        let id = s.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap();
+        // V31 has the same tones as both on the photo's own curve
+        set(&mut s, id, json!({"process": 31, "light": {slider: 60}}));
+        let look = shot(&mut s, id);
+        set(&mut s, id, json!({"process": process}));
+        saved.push((id, process, look));
+    }
+    s.close_library().unwrap();
+    drop(s);
+
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    for (id, process, look) in saved {
+        assert_eq!(s.develop_of(PhotoId(id)).unwrap().process.0, process);
+        assert!(shot(&mut s, id) == look, "photo {id} looks as it did");
+        s.execute("develop.updateProcess", &json!({"ids": [id]})).unwrap();
+        assert!(shot(&mut s, id) != look, "photo {id} is updated");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1014,6 +1094,52 @@ pub(crate) fn own_auto_with(
     let mut d = settings.clone();
     crate::work_out_auto_wb(&src, &info, &mut d);
     d.wb
+}
+
+/// A camera profile that changes between the import's reads and the commit (deleted, replaced, or added where the settings
+/// name one that was missing): the Auto read with the old one is of pixels the photo no longer develops from, so it is not
+/// stored, neither for a plain raw nor for a converted negative. A profile the settings don't name changes nothing.
+#[test]
+fn an_auto_read_with_a_camera_profile_that_changed_since_is_not_used() {
+    use crate::import::{ImportJob, ImportOptions, commit_prepared};
+    let dir = temp_dir("auto-stale-profile");
+    let numbers = |wb: &lightcraft_develop::WhiteBalance| (wb.temp, wb.tint);
+    let import = |negative: bool, missing_first: bool, change: &dyn Fn(&mut Session, &str)| {
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut s, raw, id) = library_with_profile_and_raw(&dir);
+        let mut preset = auto_preset("user.0.stale", 3000.0, 40.0, &id);
+        if negative {
+            preset.settings["negative"] = json!({"enabled": true});
+        }
+        let profile = s.media.camera_profiles.get(&id).map(|p| (p.profile.clone(), p.fingerprint)).unwrap();
+        if missing_first {
+            s.media.camera_profiles.remove(&id);
+        }
+        let mut job = ImportJob::new(&mut s, ImportOptions { preset: Some(preset), ..Default::default() }).unwrap();
+        let prepared = job.prepare(&[raw.to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+        if missing_first {
+            s.media.camera_profiles.insert(id.clone(), crate::media::LoadedCameraProfile { profile: profile.0, fingerprint: profile.1 });
+        }
+        change(&mut s, &id);
+        let report = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+        (numbers(&s.catalog.photos().next().unwrap().develop.wb), report.not_measured.len())
+    };
+    let replace = |s: &mut Session, id: &str| {
+        let profile = std::sync::Arc::new(swapping_profile("Other"));
+        s.media.camera_profiles.insert(id.into(), crate::media::LoadedCameraProfile { profile, fingerprint: 77 });
+    };
+    let presets = (3000.0, 40.0);
+    for negative in [false, true] {
+        let (own, unmeasured) = import(negative, false, &|_, _| {});
+        assert_ne!(own, presets, "negative {negative}: the photo's own Auto");
+        assert_eq!(unmeasured, 0);
+        assert_eq!(import(negative, false, &|s, _| replace(s, "dcp:unrelated")), (own, 0), "negative {negative}: another profile added");
+        let stale = (presets, usize::from(negative));
+        assert_eq!(import(negative, false, &|s, id| drop(s.media.camera_profiles.remove(id))), stale, "negative {negative}: deleted");
+        assert_eq!(import(negative, false, &replace), stale, "negative {negative}: replaced");
+        assert_eq!(import(negative, true, &|_, _| {}), stale, "negative {negative}: added since");
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// The import look (a default preset's) may name another camera profile than the photo's settings do: it is measured

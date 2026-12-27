@@ -355,10 +355,10 @@ walks the drive.
   in their memory budgets.
 - From V30, Dehaze reads the same whole-frame haze map as the CPU. The finish shader samples its
   guided-filter coefficients at the pixel's position in the full frame, including in zoom windows and export bands.
-- From V32, global Shadows follows the light the CPU measured on the whole photo (`hs_range::ShadowRange`). The small
+- From V42, global Shadows follows the light the CPU measured on the whole photo (`hs_range::ShadowRange`). The small
   plane it adds to the base layer (`hs_range::FrameLight::mean`) lies in `aux`, and the finish shader samples it at the
   pixel's position in the full frame in the same way.
-- From V33, Whites above 0 on raws is a table of its own in the curve stage, built for the photo and read per channel before the base table, and Blacks above 0 reads
+- From V43, Whites above 0 on raws is a table of its own in the curve stage, built for the photo and read per channel before the base table, and Blacks above 0 reads
   its table (`levels::BlacksLift`) from `aux` before the tone map.
 - One command encoder per render. The only mid-render readback is the airlight samples for earlier
   processes when Dehaze recomputes the dark channel. Dropped buffers are recycled (exact size, ≤ 2 GB pool) once the
@@ -485,7 +485,7 @@ machine without a hardware GPU (a VM, a container) every GPU test skips.
 ```sh
 log="$(mktemp -d)/gpu-skips.jsonl"   # a new private directory; an absolute path, as tests run in crates/gpu
 LIGHTCRAFT_GPU_ALLOW_SOFTWARE=1 LIGHTCRAFT_SKIP_LOG="$log" cargo test -p lightcraft-gpu --tests
-grep '"need":"gpu"' "$log" | grep -v -e 'lost on purpose' -e 'memory never ran out'   # no output: only the two below skipped
+grep '"need":"gpu"' "$log" | grep -v -e 'not a Metal device' -e 'memory never ran out'   # no output: only the two below skipped
 ```
 
 - **Linux:** Mesa's lavapipe (Vulkan; `mesa-vulkan-drivers` on Debian and Ubuntu). Its storage
@@ -497,9 +497,8 @@ grep '"need":"gpu"' "$log" | grep -v -e 'lost on purpose' -e 'memory never ran o
 
 A machine with a hardware GPU picks it over the software adapter, variable or not. Each test that
 skips prints `skipped (gpu): …` and appends a line to the `LIGHTCRAFT_SKIP_LOG` file; with a software
-adapter the only ones left should be the device-loss test (`no GPU device, or one that can't be lost on
-purpose here`) and the device-memory test (`no GPU device, or its memory never ran out`: on lavapipe its
-allocations never fail, seen 2026-10-31). Measured 2026-10-11 on lavapipe and WARP, and again 2026-10-30 on lavapipe (Mesa's
+adapter the only ones left should be the device-loss test (`not a Metal device`: the real loss needs Metal) and the device-memory test
+(`its memory never ran out`: on lavapipe its allocations never fail, seen 2026-10-31). Measured 2026-10-11 on lavapipe and WARP, and again 2026-10-30 on lavapipe (Mesa's
 llvmpipe on LLVM 20, 143 compared renders), every compared render stayed within **max 1 LSB, mean ≤
 0.0003 LSB**, as on the M4 Pro. The equivalence binary takes about 20 s on lavapipe and several
 minutes on WARP.

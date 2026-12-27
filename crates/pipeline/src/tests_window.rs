@@ -170,11 +170,11 @@ fn highlights_take_the_frames_range_not_the_windows() {
     }
 }
 
-// Given process V32's Shadows, a window takes the tones and the colours' share of the whole frame, at 1:1 and enlarged
+// Given process V42's Shadows, a window takes the tones and the colours' share of the whole frame, at 1:1 and enlarged
 #[test]
 fn shadows_take_the_frames_tones_not_the_windows() {
     let mut s = DevelopSettings::default();
-    assert!(s.process.process() >= lightcraft_develop::Process::V32);
+    assert!(s.process.process() >= lightcraft_develop::Process::V42);
     for shadows in [-100.0, 100.0] {
         controls::set(&mut s, "light.shadows", shadows);
         for (x, y) in [(0, 0), (W - 400, H - 300), (300, 180)] {
@@ -570,12 +570,17 @@ fn auto_mask_strokes_match_the_whole_render() {
 // it is rendered with the blur's reach around it
 #[test]
 fn lens_blur_matches_the_whole_render_up_to_the_window_edges() {
-    lens_blur_window_matches(OutputDepth::U8);
-    lens_blur_window_matches(OutputDepth::U16);
+    use lightcraft_develop::Bokeh;
+    lens_blur_window_matches(OutputDepth::U8, Bokeh::Circle);
+    lens_blur_window_matches(OutputDepth::U16, Bokeh::Circle);
+    // shaped bokeh, Cat Eye's placed by the whole frame, not by the window
+    for b in [Bokeh::Blades5, Bokeh::Ring, Bokeh::CatEye] {
+        lens_blur_window_matches(OutputDepth::U8, b);
+    }
 }
 
 /// A high-bit-depth window grows for the lens blur too, and is cut back to the request.
-fn lens_blur_window_matches(depth: OutputDepth) {
+fn lens_blur_window_matches(depth: OutputDepth, bokeh: lightcraft_develop::Bokeh) {
     use lightcraft_develop::{Mask, MaskComponent, MaskOp, MaskShape};
     use lightcraft_geom::Point;
     let radial = MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 0.15, ry: 0.2, angle: 0.0, feather: 30.0, invert: false };
@@ -591,6 +596,7 @@ fn lens_blur_window_matches(depth: OutputDepth) {
     s.lens_blur.amount = 80.0;
     s.lens_blur.boost = 40.0;
     s.lens_blur.focus_mask = Some(4);
+    s.lens_blur.bokeh = bokeh;
     let deep = |win: Option<PixelWindow>| {
         let r = render(&scene(), &SourceInfo::default(), &s, &RenderRequest { window: win, depth, ..RenderRequest::fit(W, H) });
         if let Some(d) = &r.deep {
@@ -601,7 +607,7 @@ fn lens_blur_window_matches(depth: OutputDepth) {
     let (f, w) = (deep(None), deep(Some(MID)));
     assert_eq!((w.width, w.height), (MID.w, MID.h));
     let (max, mean) = compare_inset(&f, &w, MID, 0);
-    assert!(max <= 6 && mean <= 0.4, "max {max}, mean {mean:.3}");
+    assert!(max <= 6 && mean <= 0.4, "{bokeh:?}: max {max}, mean {mean:.3}");
     // and the blur shows: the whole render differs from the one without it
     let mut off = s.clone();
     off.lens_blur.enabled = false;

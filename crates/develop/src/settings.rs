@@ -163,21 +163,28 @@ pub enum Process {
     /// Contrast that scales the fitted Blacks displacements in proportion to the slider
     /// (`lightcraft_pipeline::light_v3`, issue #1371); V1 to V30 keep their Blacks.
     V31,
-    /// V31 with global Shadows between the frame's light and its dark end (`lightcraft_pipeline::hs_range`,
+    /// V31, with local Moiré and positive local Noise blurring each pixel's chromaticity weighted by its luminance over
+    /// the luminance around it (`lightcraft_pipeline::local::chroma_plane`, issue #2866), so dark noisy pixels no longer
+    /// tint the shadows of a mask; V1 to V31 average every pixel's chromaticity alike.
+    /// Processes 32 to 36 are taken by open work and render as V31 in this build.
+    V37,
+    /// V37, with global Shadows between the frame's light and its dark end (`lightcraft_pipeline::hs_range`,
     /// `docs/hs-range.md`, issue #523) and a default base curve that keeps the darkest tones
-    /// (`lightcraft_pipeline::default_tone`). V1 to V31 keep the fixed weight and the older curve.
-    V32,
-    /// V32 with global Whites above 0 on raws following how bright the photo's tones reach, and global Blacks above 0 on
+    /// (`lightcraft_pipeline::default_tone`); V1 to V37 keep the fixed weight and the older curve.
+    /// Processes 38 to 41 are taken by open work and render as V37 in this build.
+    V42,
+    /// V42 with global Whites above 0 on raws following how bright the photo's tones reach, and global Blacks above 0 on
     /// raws lifting the scene before the base curve (`lightcraft_pipeline::levels`, `docs/levels.md`, issue #523). V1 to
-    /// V32 use one Whites curve for every photo and lift Blacks after the base curve.
-    V33,
+    /// V42 use one Whites curve for every photo and lift Blacks after the base curve.
+    V43,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10; 20 and 21 name none and render as V19; 25 names none and renders as V24; 27 names none and
-    /// renders as V26; 29 names none and renders as V28).
-    pub const ALL: [Process; 25] = [
+    /// renders as V26; 29 names none and renders as V28; 32 to 36 name none and render as V31; 38 to 41 name none and
+    /// render as V37).
+    pub const ALL: [Process; 26] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -201,10 +208,11 @@ impl Process {
         Process::V28,
         Process::V30,
         Process::V31,
-        Process::V32,
-        Process::V33,
+        Process::V37,
+        Process::V42,
+        Process::V43,
     ];
-    pub const LATEST: Process = Process::V33;
+    pub const LATEST: Process = Process::V43;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -231,8 +239,9 @@ impl Process {
             Process::V28 => ProcessVersion(28),
             Process::V30 => ProcessVersion(30),
             Process::V31 => ProcessVersion(31),
-            Process::V32 => ProcessVersion(32),
-            Process::V33 => ProcessVersion(33),
+            Process::V37 => ProcessVersion(37),
+            Process::V42 => ProcessVersion(42),
+            Process::V43 => ProcessVersion(43),
         }
     }
 }
@@ -1984,7 +1993,7 @@ impl Default for RedEye {
 
 /// Lens Blur: a shallow depth of field added after the fact (`lightcraft_pipeline::lens_blur`).
 /// What stays sharp is the photo's subject, or the selection of the mask [`LensBlur::focus_mask`]
-/// names; everything else gets disc-shaped (bokeh) blur up to [`LensBlur::amount`].
+/// names; everything else gets bokeh blur ([`LensBlur::bokeh`]) up to [`LensBlur::amount`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LensBlur {
@@ -2024,6 +2033,50 @@ pub struct LensBlur {
     /// the shape's preset, in the middle of the crop.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub area: Option<FocusArea>,
+    /// The shape out-of-focus highlights take (Lightroom's Bokeh). Omitted while a circle, so
+    /// settings without it keep their JSON (and hash).
+    #[serde(skip_serializing_if = "Bokeh::is_circle")]
+    pub bokeh: Bokeh,
+}
+
+/// The shape of [`LensBlur`]'s out-of-focus highlights, as Lightroom's Bokeh.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Bokeh {
+    /// A disc with a bright rim and a softer middle.
+    Bubble,
+    /// A pentagon, as a lens stopped down with five aperture blades.
+    Blades5,
+    /// A doughnut, as a mirror lens.
+    Ring,
+    /// A disc that narrows towards the frame's edges into an almond along them, as a lens
+    /// vignetting its own aperture.
+    CatEye,
+    /// A disc. Also what a shape this build doesn't know reads as (so it is last: serde's
+    /// `other`).
+    #[default]
+    #[serde(other)]
+    Circle,
+}
+
+impl Bokeh {
+    pub const ALL: [Bokeh; 5] = [Bokeh::Circle, Bokeh::Bubble, Bokeh::Blades5, Bokeh::Ring, Bokeh::CatEye];
+
+    /// Whether this is the default (Circle), for skipping it in the JSON.
+    fn is_circle(&self) -> bool {
+        *self == Bokeh::Circle
+    }
+
+    /// The name shown on the shape's button (translated by the UI).
+    pub fn label(self) -> &'static str {
+        match self {
+            Bokeh::Circle => "Circle",
+            Bokeh::Bubble => "Bubble",
+            Bokeh::Blades5 => "5-Blade",
+            Bokeh::Ring => "Ring",
+            Bokeh::CatEye => "Cat Eye",
+        }
+    }
 }
 
 /// A fixed focus shape on the photo: an upright ellipse.
@@ -2131,6 +2184,7 @@ impl Default for LensBlur {
             transition: Self::DEFAULT_TRANSITION,
             shape: FocusShape::Auto,
             area: None,
+            bokeh: Bokeh::Circle,
         }
     }
 }

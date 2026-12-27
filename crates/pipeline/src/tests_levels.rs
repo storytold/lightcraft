@@ -1,4 +1,4 @@
-//! Whites and Blacks above 0 on raws (process V33, [`crate::levels`]) in whole renders.
+//! Whites and Blacks above 0 on raws (process V43, [`crate::levels`]) in whole renders.
 
 use lightcraft_develop::{DevelopSettings, Process};
 use lightcraft_raster::{Rgb32f, Rgba8};
@@ -42,26 +42,26 @@ fn level(img: &Rgba8, i: usize) -> f32 {
 }
 
 #[test]
-fn only_raws_above_zero_change_from_v32() {
+fn only_raws_above_zero_change_from_v42() {
     let src = photo(1.0);
     for (name, info) in raws() {
         for (whites, blacks) in [(60.0, 0.0), (0.0, 60.0)] {
             assert_ne!(
-                shot(&src, &info, &on(Process::V32, whites, blacks)).data,
-                shot(&src, &info, &on(Process::V33, whites, blacks)).data,
+                shot(&src, &info, &on(Process::V42, whites, blacks)).data,
+                shot(&src, &info, &on(Process::V43, whites, blacks)).data,
                 "{name}"
             );
         }
         for (whites, blacks) in [(0.0, 0.0), (-60.0, -60.0)] {
             assert_eq!(
-                shot(&src, &info, &on(Process::V32, whites, blacks)).data,
-                shot(&src, &info, &on(Process::V33, whites, blacks)).data,
+                shot(&src, &info, &on(Process::V42, whites, blacks)).data,
+                shot(&src, &info, &on(Process::V43, whites, blacks)).data,
                 "{name}"
             );
         }
     }
     let rendered = SourceInfo::default();
-    assert_eq!(shot(&src, &rendered, &on(Process::V32, 60.0, 60.0)).data, shot(&src, &rendered, &on(Process::V33, 60.0, 60.0)).data);
+    assert_eq!(shot(&src, &rendered, &on(Process::V42, 60.0, 60.0)).data, shot(&src, &rendered, &on(Process::V43, 60.0, 60.0)).data);
 }
 
 #[test]
@@ -69,7 +69,7 @@ fn whites_moves_the_same_tone_further_in_a_dark_photo() {
     for (name, info) in raws() {
         // step 8 of the bright photo has nearly the tone of step 9 of the one two stops darker
         let gain = |src: &Rgb32f, i: usize| {
-            level(&shot(src, &info, &on(Process::V33, 60.0, 0.0)), i) - level(&shot(src, &info, &on(Process::V33, 0.0, 0.0)), i)
+            level(&shot(src, &info, &on(Process::V43, 60.0, 0.0)), i) - level(&shot(src, &info, &on(Process::V43, 0.0, 0.0)), i)
         };
         let (bright, dark) = (gain(&photo(0.0), 8), gain(&photo(2.0), 9));
         assert!(bright > 1.0 && dark > 1.3 * bright, "{name}: {bright} {dark}");
@@ -80,9 +80,9 @@ fn whites_moves_the_same_tone_further_in_a_dark_photo() {
 fn blacks_lifts_the_dark_tones_on_every_raw_and_keeps_their_order() {
     for (name, info) in raws() {
         let (before, half, full) = (
-            shot(&photo(0.0), &info, &on(Process::V33, 0.0, 0.0)),
-            shot(&photo(0.0), &info, &on(Process::V33, 0.0, 50.0)),
-            shot(&photo(0.0), &info, &on(Process::V33, 0.0, 100.0)),
+            shot(&photo(0.0), &info, &on(Process::V43, 0.0, 0.0)),
+            shot(&photo(0.0), &info, &on(Process::V43, 0.0, 50.0)),
+            shot(&photo(0.0), &info, &on(Process::V43, 0.0, 100.0)),
         );
         let lift = |img: &Rgba8, i: usize| level(img, i) - level(&before, i);
         assert!(lift(&half, 4) > 1.0 && lift(&full, 4) > 1.5 * lift(&half, 4) && lift(&full, 9).abs() < 1.0, "{name}");
@@ -93,7 +93,7 @@ fn blacks_lifts_the_dark_tones_on_every_raw_and_keeps_their_order() {
 /// Whites acts on each channel alone: in linear ProPhoto a channel ends up where a grey of its value does.
 #[test]
 fn whites_treats_each_channel_like_a_grey() {
-    let mut s = on(Process::V33, 75.0, 0.0);
+    let mut s = on(Process::V43, 75.0, 0.0);
     s.curve.refine_saturation = 40.0;
     let stage = crate::curve_stage::CurveStage::for_photo(&s, Some(0.5)).unwrap();
     let (to, from) = crate::light_v3::prophoto_matrices();
@@ -114,7 +114,7 @@ fn the_cameras_exposure_offset_counts_as_light() {
     let raw = |ev: f32| SourceInfo { raw: true, default_tone: Some(ev), ..Default::default() };
     for (whites, blacks) in [(100.0, 0.0), (0.0, 100.0), (50.0, 50.0)] {
         for ev in [0.35, -0.1] {
-            let s = on(Process::V33, whites, blacks);
+            let s = on(Process::V43, whites, blacks);
             let (plain, offset) = (shot(&photo(1.0), &raw(0.0), &s), shot(&photo(1.0 + ev), &raw(ev), &s));
             for i in 0..10 {
                 assert!((level(&plain, i) - level(&offset, i)).abs() < 0.6, "{whites} {blacks} {ev}, step {i}");
@@ -133,7 +133,7 @@ fn a_crop_and_a_window_leave_whites_as_it_is() {
 
 fn crop_and_window_keep_whites(highlights: f64) {
     let (src, (_, info)) = (photo(1.0), raws()[0].clone());
-    let mut s = on(Process::V33, 80.0, 0.0);
+    let mut s = on(Process::V43, 80.0, 0.0);
     s.light.highlights = highlights;
     let whole = shot(&src, &info, &s);
     let window = PixelWindow { x: 300, y: 0, w: 300, h: H };
@@ -157,7 +157,7 @@ fn highlights_down_makes_whites_work_harder() {
     // step 5 lies below Highlights' reach
     let gain = |highlights: f64| {
         let at = |whites: f64| {
-            let mut s = on(Process::V33, whites, 0.0);
+            let mut s = on(Process::V43, whites, 0.0);
             s.light.highlights = highlights;
             level(&shot(&src, &info, &s), 5)
         };
@@ -177,7 +177,7 @@ fn a_preview_and_an_export_get_the_same_whites() {
         [if light { 4.0 } else { 0.18 * (-6.0 + x as f32 / 160.0).exp2() }; 3]
     });
     for (whites, highlights) in [(50.0, 0.0), (100.0, 0.0), (100.0, -100.0)] {
-        let mut s = on(Process::V33, whites, 0.0);
+        let mut s = on(Process::V43, whites, 0.0);
         s.light.highlights = highlights;
         let [preview, export] = [crate::Downscale::Smooth, crate::Downscale::Sharp]
             .map(|downscale| render(&src, &info, &s, &RenderRequest { downscale, ..RenderRequest::fit(960, 640) }).image);
@@ -191,7 +191,7 @@ fn no_slider_jumps_when_whites_or_blacks_leaves_zero() {
     let (_, info) = raws()[0].clone();
     let src = Rgb32f::from_fn(960, 640, |x, y| if (x * 7 + y * 13) % 97 == 0 { [2.0; 3] } else { [0.002 + 0.0002 * x as f32; 3] });
     let shot = |[highlights, shadows, dehaze]: [f64; 3], whites: f64, blacks: f64| {
-        let mut s = on(Process::V33, whites, blacks);
+        let mut s = on(Process::V43, whites, blacks);
         (s.light.highlights, s.light.shadows, s.effects.dehaze) = (highlights, shadows, dehaze);
         render(&src, &info, &s, &RenderRequest::fit(960, 640)).image
     };
