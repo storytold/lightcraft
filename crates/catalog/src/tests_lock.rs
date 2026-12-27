@@ -719,14 +719,17 @@ fn a_lock_that_could_not_write_its_note_records_the_note_already_there() {
     std::fs::create_dir_all(dir.join(OWNER)).unwrap();
     assert_eq!(note_left(&dir, folder.as_ref()), Beside::Unknown, "unreadable");
     std::fs::remove_dir_all(dir.join(OWNER)).unwrap();
-    // the path leads to another folder now
-    let moved = dir.with_file_name(format!("{}-moved", dir.file_name().unwrap().to_string_lossy()));
-    let _ = std::fs::remove_dir_all(&moved);
-    std::fs::rename(&dir, &moved).unwrap();
-    std::fs::create_dir_all(&dir).unwrap();
-    assert_eq!(note_left(&dir, folder.as_ref()), Beside::Unknown, "another folder at the path");
+    // the path leads to another folder now (Windows: no folder is told from another there, see `opened_folder`)
+    #[cfg(unix)]
+    {
+        let moved = dir.with_file_name(format!("{}-moved", dir.file_name().unwrap().to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&moved);
+        std::fs::rename(&dir, &moved).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(note_left(&dir, folder.as_ref()), Beside::Unknown, "another folder at the path");
+        let _ = std::fs::remove_dir_all(&moved);
+    }
     let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&moved);
 }
 
 /// How many of this process's listed locks have the identity of `dir`'s lock file.
