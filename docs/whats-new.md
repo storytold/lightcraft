@@ -233,6 +233,11 @@
   library again. On desktop, LightCraft backs up the old catalog files in the library folder before upgrading.
   See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
 
+### Changing only the letter case of a file name in a folder that can't be listed (Windows)
+- In a folder whose files you may change but not list, renaming `img.jpg` to `IMG.jpg` gave `IMG-1.jpg`. It gives
+  `IMG.jpg` now, unless the file has more than one name on disk (hard links) or its drive gives no full 128-bit file
+  id: then LightCraft can't tell and still numbers the name (issue #6854).
+
 ### White balance edits no longer start from a wrong As Shot value stored by an earlier version
 - Some raws, such as downsized Sony A7 IV files, were added with an impossible As Shot white balance (about 1691 K,
   tint −190). When an agent or a preset set only Temp or only Tint before the photo was opened, the other number came
