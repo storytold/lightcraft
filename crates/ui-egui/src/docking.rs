@@ -1216,10 +1216,15 @@ pub(crate) fn reveal_command(app: &mut crate::LightcraftApp, id: &str) -> Result
     Ok(())
 }
 
-/// Album and keyword rows on the dock layer can be covered even before egui has registered a new floating
-/// layer this pass. A floating row's own layer wins by egui's stacking order, regardless of frame containment.
+/// A docked row cannot own a floating frame. For overlapping floating panels, trust egui's stacking
+/// order except where a new or moved frame partly covers the row before its layer has caught up.
 pub(crate) fn panel_drop_target(ui: &egui::Ui, rect: egui::Rect, pointer: Option<egui::Pos2>) -> bool {
-    visible_target(ui, rect, pointer, |ctx, _, pos| drawn_dock(ctx).is_some_and(|(_, layer)| layer == ui.layer_id()) && floating_frame_at(ctx, pos))
+    visible_target(ui, rect, pointer, |ctx, visible, pos| {
+        let Some(dock) = drawn_dock(ctx) else { return under_floating_window(ctx, visible, pos) };
+        any_floating_frame(ctx, |frame| {
+            frame.drawn.contains(pos) && (dock.layer == ui.layer_id() || (dock.changed.contains(&frame.id) && !frame.drawn.contains_rect(visible)))
+        })
+    })
 }
 
 /// Check the target's actual egui layer even while a different widget owns the drag.
@@ -1264,6 +1269,7 @@ pub(crate) fn floating_frame_at(ctx: &egui::Context, pos: egui::Pos2) -> bool {
 
 /// A floating dock window's frame: where the area draws it, and that rect reaching up to the window's saved top.
 struct Frame {
+    id: u64,
     drawn: egui::Rect,
     protected: egui::Rect,
 }
@@ -1273,16 +1279,23 @@ fn drawn_key() -> egui::Id {
     egui::Id::unique("lightcraft-dock-drawn")
 }
 
-fn drawn_dock(ctx: &egui::Context) -> Option<(Arc<Workspace>, egui::LayerId)> {
+#[derive(Clone)]
+struct DrawnDock {
+    pass: u64,
+    workspace: Arc<Workspace>,
+    layer: egui::LayerId,
+    changed: Vec<u64>,
+}
+
+fn drawn_dock(ctx: &egui::Context) -> Option<DrawnDock> {
     let pass = ctx.cumulative_pass_nr();
-    let (at, drawn, layer) = ctx.data(|data| data.get_temp::<(u64, Arc<Workspace>, egui::LayerId)>(drawn_key()))?;
-    (at == pass).then_some((drawn, layer))
+    ctx.data(|data| data.get_temp::<DrawnDock>(drawn_key())).filter(|dock| dock.pass == pass)
 }
 
 /// The workspace whose floating windows are the ones on screen now: the layout the current pass draws, once the dock
 /// has begun to draw it; before that (the title bar comes first) the layout the last pass left.
 fn floating_layout(ctx: &egui::Context) -> Option<Arc<Workspace>> {
-    drawn_dock(ctx).map(|(drawn, _)| drawn).or_else(|| ctx.data(|data| data.get_temp::<Option<Arc<Workspace>>>(rendered_key())).flatten())
+    drawn_dock(ctx).map(|dock| dock.workspace).or_else(|| ctx.data(|data| data.get_temp::<Option<Arc<Workspace>>>(rendered_key())).flatten())
 }
 
 /// Whether `test` holds for the frame of a floating dock window, as the pass draws it.
@@ -1290,7 +1303,7 @@ fn any_floating_frame(ctx: &egui::Context, test: impl Fn(Frame) -> bool) -> bool
     let bounds = ctx.data(|data| data.get_temp::<(egui::Rect, f32, bool)>(float_bounds_key()));
     let Some(layout) = floating_layout(ctx) else { return false };
     layout.layout().floating.iter().any(|window| {
-        let Some((bounds, chrome, rtl)) = bounds else { return test(Frame { drawn: window.rect, protected: window.rect }) };
+        let Some((bounds, chrome, rtl)) = bounds else { return test(Frame { id: window.id, drawn: window.rect, protected: window.rect }) };
         // DockArea uses the first panel's limits for the entire floating frame, before fitting it to the body.
         let Some(&anchor) = window.panels().next() else { return false };
         let limits = panel_limits(anchor).around(egui::vec2(0.0, chrome));
@@ -1299,7 +1312,7 @@ fn any_floating_frame(ctx: &egui::Context, test: impl Fn(Frame) -> bool) -> bool
         let drawn = craft::ui::contract::keep_inside(frame, bounds).intersect(bounds);
         let mut protected = drawn;
         protected.min.y = protected.min.y.min(window.rect.top());
-        test(Frame { drawn, protected })
+        test(Frame { id: window.id, drawn, protected })
     })
 }
 
@@ -1744,10 +1757,24 @@ pub fn show(app: &mut crate::LightcraftApp, ui: &mut egui::Ui) {
     let shown = shown_workspace(&fit);
     // the windows this pass draws are the ones a drop over the document view or a panel is measured against, not
     // the layout the last pass left (a command between passes may have replaced it)
-    let drawn = Arc::new(workspace.clone());
     let pass = ui.ctx().cumulative_pass_nr();
     let layer = ui.layer_id();
-    ui.ctx().data_mut(|data| data.insert_temp(drawn_key(), (pass, drawn, layer)));
+    ui.ctx().data_mut(|data| {
+        // The last drawn layout predates the actions the renderer returned. Their effects appear this pass.
+        let previous = data.get_temp::<DrawnDock>(drawn_key());
+        let changed = workspace
+            .layout()
+            .floating
+            .iter()
+            .filter(|window| {
+                previous
+                    .as_ref()
+                    .is_none_or(|dock| !dock.workspace.layout().floating.iter().any(|old| old.id == window.id && old.rect == window.rect))
+            })
+            .map(|window| window.id)
+            .collect();
+        data.insert_temp(drawn_key(), DrawnDock { pass, workspace: Arc::new(workspace.clone()), layer, changed });
+    });
     let specs = specs();
     // the Info panel's map is this frame's only (`map.state` reports none once it is gone)
     app.mini_map = None;

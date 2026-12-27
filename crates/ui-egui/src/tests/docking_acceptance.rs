@@ -322,6 +322,50 @@ fn fully_covered_album_rejects_photos_but_floating_library_accepts_them() {
 }
 
 #[test]
+fn a_window_moved_over_a_floating_album_blocks_release_until_library_is_raised() {
+    let mut h = app();
+    let album = h.app.run("album.create", json!({"name":"A Dock Target","addSelected":false})).unwrap()["id"].as_u64().unwrap();
+    let key = format!("source:album:{album}");
+    dock(&mut h, json!({"operation":"float","panel":"library","rect":[400,100,400,750]}));
+    dock(&mut h, json!({"operation":"float","panel":"tools","rect":[900,100,330,700]}));
+    let row = rect(&h, &key);
+    let pos = row.center();
+    let exposed = row.left_center() + egui::vec2(32.0, 0.0);
+    let owner = h.view.ctx.layer_id_at(pos).unwrap();
+    let id = h.app.session.visible_cloned()[0];
+    h.app.synthetic.push(Event::PointerButton {
+        pos: egui::pos2(840.0, 500.0),
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    h.step();
+    h.app.synthetic.push(Event::PointerMoved(pos));
+    h.step();
+    assert_eq!(h.view.ctx.layer_id_at(pos), Some(owner));
+    h.app.ui.dragging_photos = Some(vec![id.0]);
+    let selection = h.app.session.selection.clone();
+    let undo = h.app.session.undo.len();
+    h.app.run("ui.dock", json!({"operation":"moveFloating","panel":"tools","rect":[pos.x-40.0,row.top()-60.0,330,700]})).unwrap();
+    h.app.synthetic.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.step();
+    assert!(rect(&h, &key).contains(pos));
+    assert!(h.app.session.catalog.album(lightcraft_catalog::AlbumId(album)).unwrap().photos.is_empty());
+    assert_eq!(h.app.session.selection, selection);
+    assert_eq!(h.app.session.undo.len(), undo);
+
+    // Raise the Library through its exposed side. The same partial intersection is now behind it.
+    h.step();
+    assert_ne!(h.view.ctx.layer_id_at(pos), Some(owner));
+    assert_eq!(h.view.ctx.layer_id_at(exposed), Some(owner));
+    release(&mut h, exposed);
+    assert_eq!(h.view.ctx.layer_id_at(pos), Some(owner));
+    h.app.ui.dragging_photos = Some(vec![id.0]);
+    release(&mut h, pos);
+    assert_eq!(h.app.session.catalog.album(lightcraft_catalog::AlbumId(album)).unwrap().photos, vec![id]);
+}
+
+#[test]
 fn fully_covered_keyword_rejects_photos_but_floating_tools_accepts_them() {
     let mut h = app();
     h.app.run("panel.keywords", json!({})).unwrap();
