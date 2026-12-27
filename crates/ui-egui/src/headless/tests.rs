@@ -4776,6 +4776,40 @@ fn a_remove_stroke_started_on_one_photo_lands_on_no_photo_after_the_photo_change
     assert!(h.app.session.develop_of(ids[0]).unwrap().spots.is_empty());
 }
 
+/// A step that stays on the photo already active (Right on the last one) leaves a Remove stroke
+/// painting: the gesture ends only when the active photo really changed.
+#[test]
+fn a_remove_stroke_survives_a_step_that_leaves_the_same_photo_active() {
+    let mut h = demo([1200.0, 800.0]);
+    let t = Duration::from_secs(10);
+    let ids = h.app.session.visible_cloned();
+    let last = *ids.last().expect("the demo shows photos");
+    h.app.run("library.select", json!({"ids": [last.0]})).unwrap();
+    h.request("ui.set", json!({"view": "detail", "right": "remove", "leftPanel": false, "filmstrip": false}), t);
+    h.app.ui.tool = "remove".into();
+    h.settle(SETTLE);
+    let at = h.app.canvas_rect.expect("the photo is on screen").center();
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let key = |key| egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.events.push(egui::Event::PointerMoved(at));
+    h.step();
+    h.events.push(button(at, true));
+    h.step();
+    h.events.push(egui::Event::PointerMoved(at + egui::vec2(14.0, 6.0)));
+    h.step();
+    h.step();
+    h.events.push(key(egui::Key::ArrowRight));
+    h.step();
+    assert_eq!(h.app.session.active(), Some(last), "the last photo stays active");
+    assert!(matches!(h.app.gesture, Some(crate::panels::detail::Gesture::Spot { .. })), "the stroke carries on: the photo did not change");
+    h.events.push(egui::Event::PointerMoved(at + egui::vec2(22.0, 10.0)));
+    h.step();
+    h.events.push(button(at + egui::vec2(22.0, 10.0), false));
+    h.step();
+    h.step();
+    assert_eq!(h.app.session.develop_of(last).unwrap().spots.len(), 1, "the stroke lands on the photo it began on");
+}
+
 /// The hover targets of the frame that navigated still belong to the old photo; an Up in the very next frame (no repaint
 /// between) must nudge the new photo's value, not be lost on the old photo's row.
 #[test]
