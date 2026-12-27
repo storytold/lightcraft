@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### HDR for Each Bracket Set keeps a failed set's message
+- A bracket set whose merge failed while it ran was named only until the next set's message replaced it. The message
+  after the batch's last merge now still says which set was not merged and why, as it does for a set refused before
+  its merge started (issue #7089).
+
 ### The import review keeps up with big scans
 - The import review no longer copies its whole list of files on every frame, and its counts and file type buttons
   no longer build a piece of text per file when the file's type is already in upper case (a lower-case extension,
