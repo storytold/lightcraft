@@ -75,8 +75,8 @@ pub fn fs_pair_loader() -> PairLoader {
 /// Their working memory is bounded by [`crate::memory::work_gate`]: background loads (grid
 /// thumbnails, neighbour prefetch: [`crate::memory::in_background`]) and import probes wait while
 /// too much is in flight, each counting its file's size times the expansion of decoding it;
-/// interactive loads (the loupe, exports) never wait — they are counted, so background work
-/// yields to them.
+/// interactive loads (the loupe, exports) and the probe an edit makes ([`crate::memory::urgently`])
+/// never wait — they are counted, so background work yields to them.
 pub fn fs_hooks() -> (FileLoader, FileProbe) {
     let loader: FileLoader =
         Arc::new(|path: &str, max_edge: usize, with: RawDecode<'_>| fs_load(path, max_edge, |bytes| load_vec(bytes, max_edge, with)));
@@ -86,7 +86,8 @@ pub fn fs_hooks() -> (FileLoader, FileProbe) {
         let file = crate::read_file::open_for_read(path).map_err(|e| format!("{path}: {e}"))?;
         let meta = file.metadata().ok();
         let len = meta.as_ref().map_or(0, |m| usize::try_from(m.len()).unwrap_or(usize::MAX));
-        let _permit = crate::memory::work_gate().acquire(len);
+        let gate = crate::memory::work_gate();
+        let _permit = if crate::memory::is_urgent() { gate.acquire_urgent(len) } else { gate.acquire(len) };
         let bytes = crate::read_file::read_open(file, crate::read_file::MAX_MEDIA_BYTES).map_err(|e| format!("{path}: {e}"))?;
         let mut info = probe_bytes(path, &bytes)?;
         info.file_modified = meta.as_ref().and_then(modified_iso);

@@ -102,15 +102,91 @@ fn a_recorded_scale_that_is_no_longer_needed_keeps_the_new_white() {
     assert_eq!(wb(&s, ids[0]), (5500.0, RIGHT.1));
 }
 
+/// Naming Custom with the one number doesn't bring back the stored tint, which As Shot never showed; at half amount too.
+#[test]
+fn one_number_named_with_custom_starts_from_the_same_white() {
+    let settings = json!({"wb": {"mode": "custom", "temp": 5500.0, "scale": "kelvin"}});
+    let preset = lightcraft_develop::Preset {
+        id: "user.warm-custom".into(),
+        name: "Warm".into(),
+        group: "User".into(),
+        settings: settings.clone(),
+        builtin: false,
+        favorite: false,
+    };
+    let cases = [
+        ("develop.merge", json!({"settings": settings}), 5500.0),
+        ("preset.apply", json!({}), 5500.0),
+        ("preset.apply", json!({"amount": 50}), 5000.0),
+    ];
+    for (i, (command, mut params, expected)) in cases.into_iter().enumerate() {
+        let (mut s, ids, _) = imported(&format!("custom{i}"), WRONG);
+        if command == "preset.apply" {
+            s.add_presets(vec![preset.clone()]);
+            params["id"] = json!(s.presets.last().unwrap().id);
+        }
+        s.execute(command, &params).unwrap();
+        let (temp, tint) = wb(&s, ids[0]);
+        assert!((temp - expected).abs() < 1.0 && (tint - RIGHT.1).abs() < 0.5, "{command} {params}: {temp} / {tint}");
+    }
+}
+
+/// Whatever the edit of the active photo needs itself, the photos Auto Sync carries its Temp to keep their own tint.
 #[test]
 fn auto_sync_starts_each_photo_from_its_own_white() {
-    let (mut s, ids, _) = imported("sync", WRONG);
-    s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0]})).unwrap();
-    s.auto_sync = true;
-    s.execute("develop.set", &json!({"control": "wb.temp", "value": 5500})).unwrap();
-    for id in ids {
-        assert_eq!(wb(&s, id), (5500.0, RIGHT.1));
+    let edits = [
+        ("develop.set", json!({"control": "wb.temp", "value": 5500})),
+        ("develop.resetControl", json!({"control": "wb.temp"})),
+        ("develop.merge", json!({"settings": {"wb": {"mode": "custom", "temp": 5500.0, "tint": 10.0, "scale": "kelvin"}}})),
+    ];
+    for (i, (command, params)) in edits.into_iter().enumerate() {
+        let (mut s, ids, _) = imported(&format!("sync{i}"), WRONG);
+        s.execute("develop.wb", &json!({"temp": 3000, "tint": 10})).unwrap();
+        s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0]})).unwrap();
+        s.auto_sync = true;
+        s.execute(command, &params).unwrap();
+        let (active, other) = (wb(&s, ids[0]), wb(&s, ids[1]));
+        assert!(active.0 != 3000.0 && active.1 == 10.0, "{command}: {active:?}");
+        assert_eq!(other, (active.0, RIGHT.1), "{command}");
     }
+}
+
+/// A file that can't be read is tried once in a drag, not at every step, and again by the next edit.
+#[test]
+fn a_drag_tries_an_unreadable_file_once() {
+    let (mut s, _, reads) = imported("drag", WRONG);
+    let count = reads.clone();
+    s.media.file_probe = Some(Arc::new(move |_| {
+        count.fetch_add(1, Ordering::Relaxed);
+        Err("damaged".into())
+    }));
+    s.begin_interaction("Temp").unwrap();
+    for temp in [5000, 5200, 5500] {
+        s.execute("develop.set", &json!({"control": "wb.temp", "value": temp})).unwrap();
+    }
+    s.end_interaction().unwrap();
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+    s.execute("develop.set", &json!({"control": "wb.temp", "value": 5600})).unwrap();
+    assert_eq!(reads.load(Ordering::Relaxed), 2);
+}
+
+/// An edit's read doesn't wait for the memory background work holds.
+#[test]
+fn the_read_does_not_wait_for_background_work() {
+    let path = std::env::temp_dir().join(format!("lc-as-shot-recheck-gate-{}.dng", std::process::id()));
+    std::fs::write(&path, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    let held = crate::memory::work_gate().acquire_urgent(usize::MAX);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let file = path.to_string_lossy().into_owned();
+    let reader = std::thread::spawn(move || {
+        let (_, probe) = crate::files::fs_hooks();
+        let _ = tx.send(crate::memory::urgently(|| probe(&file)).is_ok());
+    });
+    let read = rx.recv_timeout(std::time::Duration::from_secs(20));
+    drop(held);
+    reader.join().unwrap();
+    let _ = std::fs::remove_file(path);
+    assert_eq!(read, Ok(true));
 }
 
 /// A plausible value stays the catalog's until a decode, and its file isn't read; nor is an online-only file. One that

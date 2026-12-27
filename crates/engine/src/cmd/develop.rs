@@ -296,7 +296,7 @@ fn wb_mode_ignores_its_numbers(mode: WbMode, info: &lightcraft_pipeline::SourceI
 
 /// Bring a photo's settings onto the scale and mode a white balance partial names, so a one-field partial means
 /// what it says (issue #2910, and its review). `None` when the partial needs no such preparation: it names both
-/// numbers, neither, or a mode of its own. [`merge_settings_for_photo`] and `preset.apply` both start here, and
+/// numbers or neither. [`merge_settings_for_photo`] and `preset.apply` both start here, and
 /// both finish with `normalize_wb` so the photo ends on the scale it is edited on.
 pub(crate) fn prepare_photo_for_wb_partial(d: &DevelopSettings, partial: &Value, info: &lightcraft_pipeline::SourceInfo) -> Option<DevelopSettings> {
     if !wb_partial_names_one_field(partial) {
@@ -315,8 +315,10 @@ pub(crate) fn prepare_photo_for_wb_partial(d: &DevelopSettings, partial: &Value,
     // scale converted to the Kelvin / tint that renders the same
     lightcraft_pipeline::local::normalize_wb(&mut d, info);
     // a mode that answers its own white would swallow the partial's number: write the white the photo really
-    // renders as Custom values, so the number means what it says and the other field carries that white's look
-    if !wb.is_some_and(|wb| wb.contains_key("mode")) && wb_mode_ignores_its_numbers(d.wb.mode, info) {
+    // renders as Custom values, so the number means what it says and the other field carries that white's look.
+    // A partial that names Custom asks for just that: the stored numbers it would otherwise uncover were never shown
+    let ends_custom = wb.and_then(|wb| wb.get("mode")).is_none_or(|mode| mode == "custom");
+    if ends_custom && wb_mode_ignores_its_numbers(d.wb.mode, info) {
         let (t, tint) = lightcraft_pipeline::local::effective_wb(info, &d);
         (d.wb.mode, d.wb.temp, d.wb.tint) = (WbMode::Custom, t, tint);
     }
@@ -346,13 +348,6 @@ pub(crate) fn preset_keeps_wb_numbers(preset: &Value, before: &DevelopSettings, 
         && super::converts_alike(before, next)
 }
 
-/// [`Session::recheck_as_shot_wb`] before a white balance edit of the active photo `id`: for it and, with Auto Sync
-/// on, for the other selected photos the edit goes to.
-fn recheck_as_shot(s: &mut Session, id: PhotoId) {
-    let ids = if s.auto_sync { s.selection.ids.iter().copied().chain([id]).collect() } else { vec![id] };
-    s.recheck_as_shot_wb(&ids);
-}
-
 /// Whether `partial`'s white balance names one of the two numbers, and not both or neither: the partials
 /// [`prepare_photo_for_wb_partial`] prepares the photo for.
 pub(crate) fn wb_partial_names_one_field(partial: &Value) -> bool {
@@ -369,7 +364,8 @@ pub(crate) fn wb_partial_names_one_field(partial: &Value) -> bool {
 /// Partials naming both fields, or neither, mean the same as before. A photo whose white balance mode renders its
 /// own white — `As Shot`, or a named preset on a raw edited in Kelvin — has that white written out as Custom values
 /// first ([`wb_mode_ignores_its_numbers`]), because a mode that answers its own white would otherwise store the
-/// partial's number without any render reading it; a partial that names a `mode` itself stays authoritative.
+/// partial's number without any render reading it. That holds for a partial that names the mode `custom` too; one
+/// that names another mode stays authoritative.
 pub(crate) fn merge_settings_for_photo(
     d: &DevelopSettings,
     partial: &Value,
@@ -635,7 +631,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let id = active(s, "develop.set")?;
                 if one_wb_number {
-                    recheck_as_shot(s, id);
+                    s.recheck_as_shot_wb(&[id]);
                 }
                 let info = s.source_info(id);
                 let dims = crop_dims(s, id);
@@ -652,7 +648,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let delta = f64_req(p, "delta", "develop.adjust")?;
             let id = active(s, "develop.adjust")?;
             if c == "wb.temp" || c == "wb.tint" {
-                recheck_as_shot(s, id);
+                s.recheck_as_shot_wb(&[id]);
             }
             let (info, dims) = (s.source_info(id), crop_dims(s, id));
             edit_naming_wb(s, "develop.adjust", spec.label, c.starts_with("wb."), |d| {
@@ -686,7 +682,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 return Err(bad("develop.merge", why));
             }
             if wb_partial_names_one_field(&partial) {
-                recheck_as_shot(s, id);
+                s.recheck_as_shot_wb(&[id]);
             }
             let info = s.source_info(id);
             let before = s.develop_of(id).unwrap_or_default();
@@ -1085,7 +1081,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let mode: WbMode =
                     serde_json::from_value(p.get("mode").cloned().unwrap_or(json!("custom"))).map_err(|e| bad("develop.wb", e.to_string()))?;
                 let id = active(s, "develop.wb")?;
-                recheck_as_shot(s, id);
+                s.recheck_as_shot_wb(&[id]);
                 // (the pixels first: reading the photo again can change its facts)
                 let src = match mode {
                     WbMode::Auto => Some(s.source_now(id, SourceLevel::Thumb).map_err(|e| bad("develop.wb", e))?),

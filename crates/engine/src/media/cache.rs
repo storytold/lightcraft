@@ -70,6 +70,7 @@ impl Default for MediaCache {
             previews: Vec::new(),
             unmeasurable_scans: HashMap::new(),
             as_shot_rechecked: Default::default(),
+            as_shot_unread: None,
             full: Vec::new(),
             wb_held: None,
             profiles_key: None,

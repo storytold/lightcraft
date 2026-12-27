@@ -292,6 +292,7 @@ impl Drop for Permit<'_> {
 
 thread_local! {
     static BACKGROUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static URGENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Run `f` as background work (grid thumbnails, neighbour prefetch): its decodes wait at the
@@ -306,6 +307,20 @@ pub fn in_background<R>(f: impl FnOnce() -> R) -> R {
 /// Is this thread running background work ([`in_background`])?
 pub fn is_background() -> bool {
     BACKGROUND.with(|b| b.get())
+}
+
+/// Run `f`, whose probe of a file someone waits for (an edit): it is counted at the [`work_gate`] without waiting
+/// there, as interactive decodes are. Other probes wait, whichever thread runs them.
+pub fn urgently<R>(f: impl FnOnce() -> R) -> R {
+    let was = URGENT.with(|u| u.replace(true));
+    let r = f();
+    URGENT.with(|u| u.set(was));
+    r
+}
+
+/// Is this thread running work someone waits for ([`urgently`])?
+pub fn is_urgent() -> bool {
+    URGENT.with(|u| u.get())
 }
 
 /// The process-wide gate for decodes and import probes (limit: a quarter of the budget).
