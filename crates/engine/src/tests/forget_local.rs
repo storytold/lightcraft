@@ -320,7 +320,7 @@ fn opening_on_missing_photos_checks_no_originals() {
 /// whatever its days, forgets the untouched Local record. One rated there stays.
 #[test]
 fn local_records_of_library_photos_files_are_forgotten() {
-    use lightcraft_catalog::{Op, Source};
+    use lightcraft_catalog::Op;
     let root = temp_dir("doubled");
     let (old, new, lib) = (root.join("old"), root.join("new"), root.join("lib"));
     png(&old.join("a.png"), 1);
@@ -349,15 +349,7 @@ fn local_records_of_library_photos_files_are_forgotten() {
     // the state the old Find Missing Photos left
     let library: Vec<(lightcraft_catalog::PhotoId, String)> =
         s.catalog.photos().filter(|p| p.in_library()).map(|p| (p.id, p.file_name.clone())).collect();
-    let ops = library
-        .iter()
-        .map(|(id, name)| Op::Relink {
-            id: *id,
-            file_name: name.clone(),
-            source: Source::File { path: new.join(name).to_string_lossy().to_string() },
-            format: None,
-        })
-        .collect();
+    let ops = library.iter().map(|(id, name)| crate::cmd::missing::relink_op(*id, &new.join(name).to_string_lossy())).collect();
     s.commit("setup", Op::Batch { ops }).unwrap();
     look_elsewhere(&mut s);
     // (the preference is never: doubled records go anyway)
