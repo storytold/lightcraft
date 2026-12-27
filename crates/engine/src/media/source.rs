@@ -131,6 +131,9 @@ pub struct RawDecode<'a> {
     pub dcp: Option<&'a DcpProfile>,
     /// Replace a raw's single outlier photosites first ([`DevelopSettings`] `detail.nr_outliers`).
     pub outliers: bool,
+    /// Decode for a measured look ([`crate::files::load_vec_for_look`]): a camera with looks leaves its starting
+    /// colour's hue/saturation table to the look's finishing stage.
+    pub for_look: bool,
     /// Fit the camera look for an infrared photo.
     pub infrared: bool,
     /// The profile chosen by hand for the photo ([`lightcraft_develop::LensSource::Chosen`], issue #1049), which the
@@ -238,6 +241,11 @@ impl DecodedSource {
         }
     }
 
+    /// Facts learned from the original file. A Smart Preview's stored facts interpret its pixels only.
+    pub(crate) fn original_info(&self) -> Option<&SourceInfo> {
+        self.info.as_ref().filter(|_| !self.from_proxy)
+    }
+
     /// Whether this source can stand for one decoded with the camera profiles `key` stands for: a raw decode must match
     /// them, nothing else is developed with one.
     pub fn fits_profiles(&self, key: u64) -> bool {
@@ -253,7 +261,7 @@ impl DecodedSource {
     /// What the decode read of the photo's file, to correct the catalog with. None when the camera profiles changed since
     /// it began: a profile changes the as-shot white balance a decode reads.
     pub fn file_facts(&self) -> Option<&SourceInfo> {
-        self.info.as_ref().filter(|_| self.fits_profiles(crate::camera_profiles::profiles_key()))
+        self.original_info().filter(|_| self.fits_profiles(crate::camera_profiles::profiles_key()))
     }
 
     /// Whether this source can stand for one decoded with the chosen profile `lens` ([`RawDecode::lens`]): a raw decode
@@ -438,6 +446,7 @@ impl SourceRef {
                     outliers: *outliers,
                     infrared: *infrared,
                     lens: lens.as_deref(),
+                    ..RawDecode::default()
                 };
                 // (asked before the file is read: a profile that changes during the decode may not be in it)
                 let profiles = crate::camera_profiles::profiles_key();

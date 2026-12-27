@@ -39,6 +39,21 @@ pub fn photo_summary(p: &Photo) -> Value {
     })
 }
 
+/// [`photo_summary`] for `catalog.query`, with where to submit a sample of a preview-only raw when one could
+/// help (`previewOnlySample`: `{url, guidance, originalFound}`, else null; [`crate::files::raw_sample_wanted`]).
+/// `originalFound` says whether the original is known to be there ([`crate::files::raw_sample_original_found`]):
+/// `null` when nobody knows yet, since no query waits on a file system. Ineligible rows are never asked about.
+fn query_summary(s: &Session, p: &Photo) -> Value {
+    let mut v = photo_summary(p);
+    v["previewOnlySample"] = if p.preview_only.as_deref().is_some_and(crate::files::raw_sample_wanted) {
+        let found = crate::files::raw_sample_original_found(&p.source, &s.media.availability);
+        json!({"url": crate::files::RAW_SAMPLE_URL, "guidance": crate::files::RAW_SAMPLE_GUIDANCE, "originalFound": found})
+    } else {
+        Value::Null
+    };
+    v
+}
+
 fn fuji_recipe_value(recipe: Option<&lightcraft_meta::FujiRecipe>) -> Value {
     let Some(recipe) = recipe.filter(|recipe| !recipe.rows.is_empty()) else {
         return json!({"present": false});
@@ -351,6 +366,7 @@ pub fn gpu_status(wait: bool) -> Value {
     })
 }
 
+/// The query commands.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(read "catalog.query", "Query Photos", [], None, "{filter?: Filter, sort?: Sort, offset?, limit?} — omit filter to list the current view; omit sort to use the current library.sort", always, |s, p| {
@@ -368,7 +384,7 @@ pub fn specs() -> Vec<CommandSpec> {
             };
             let off = pagination_usize(p.get("offset").and_then(Value::as_u64).unwrap_or(0));
             let lim = pagination_usize(p.get("limit").and_then(Value::as_u64).unwrap_or(200));
-            let items: Vec<Value> = ids.iter().skip(off).take(lim).filter_map(|id| s.catalog.photo(*id)).map(|p| photo_summary(p)).collect();
+            let items: Vec<Value> = ids.iter().skip(off).take(lim).filter_map(|id| s.catalog.photo(*id)).map(|p| query_summary(s, p)).collect();
             let mut page = json!({"total": ids.len(), "photos": items});
             // Confirm this predicate on the page itself. A client can reconnect to
             // a window that ignores the filter between two successive calls.
@@ -406,8 +422,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 "visibleCount": n,
                 "activeMask": s.active_mask,
                 "activeSpot": s.active_spot,
-                "undo": s.undo.last().map(|u| u.label.clone()),
-                "redo": s.redo.last().map(|u| u.label.clone()),
+                "undo": s.undo.last().map(|u| crate::undo_label_text(&u.label).to_string()),
+                "redo": s.redo.last().map(|u| crate::undo_label_text(&u.label).to_string()),
                 "clipboard": s.clipboard.is_some(),
             }))
         }),
@@ -552,9 +568,12 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(read "presets.list", "List Presets", [], None, "{}", always, |s, _| {
             Ok(Value::Array(s.presets.iter().map(|p| json!({"id": p.id, "name": p.name, "group": p.group, "favorite": p.favorite, "builtin": p.builtin})).collect()))
         }),
-        cmd!(read "profiles.list", "List Profiles", [], None, "{} — every profile (built-in, then imported LUTs and XMP profiles marked `imported`; colorTable: supported | notSupported | missing | unreadable for an XMP profile with a colour table, tableError, curveAssumed, cameraModel, and all of it in words as note) with its group and favourite flag", always, |s, _| {
+        cmd!(read "profiles.list", "List Profiles", [], None, "{} — every profile (built-in, then measured camera looks with their camera model, then imported LUTs and XMP profiles marked `imported`; colorTable: supported | notSupported | missing | unreadable for an XMP profile with a colour table, tableError, curveAssumed, cameraModel, and all of it in words as note) with its group and favourite flag", always, |s, _| {
             let favorite = |id: &str| s.profile_favorites.iter().any(|f| f == id);
             let builtin = crate::presets::PROFILES.iter().map(|p| json!({"id": p.id, "name": p.name, "group": p.group, "favorite": favorite(p.id)}));
+            let looks = crate::camera_looks::all().iter().map(|l| {
+                json!({"id": l.id, "name": l.name, "group": l.group, "favorite": favorite(&l.id), "camera": l.model, "description": l.description})
+            });
             // imported LUT profiles too (#618), marked as in `profiles.menu`
             // (a profile read from XMP with a colour table says whether it is used: `colorTable`)
             let imported = s.lut_profiles.iter().map(|p| {
@@ -562,9 +581,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 p.report_fields_in(&mut v, &s.media.imported_profiles);
                 v
             });
-            Ok(Value::Array(builtin.chain(imported).collect()))
+            Ok(Value::Array(builtin.chain(looks).chain(imported).collect()))
         }),
-        cmd!(read "profiles.menu", "Profile Menu", [], None, "{} — favourites, recent (newest first) and groups", always, |s, _| Ok(s.profile_menu())),
+        cmd!(read "profiles.menu", "Profile Menu", [], None, "{} — favourites, recent (newest first) and groups; notice explains when the active photo needs its offline original to render its measured look", always, |s, _| Ok(s.profile_menu())),
         cmd!(read "history.list", "List History", [], None, "{id?} — returns {history: labels oldest first, cursor: index of the step the settings are at (later steps can be returned to), versions}", has_active, |s, p| {
             let id = photo_arg(s, p, "history.list")?;
             let ph = s.catalog.photo(id).ok_or_else(|| bad("history.list", "no such photo"))?;
@@ -574,9 +593,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 "versions": ph.versions.iter().map(|v| json!({"name": v.name, "created": v.created})).collect::<Vec<_>>(),
             }))
         }),
-        cmd!(query "app.gpu", "GPU Rendering", [], None, "{enabled?: bool, wait?: bool} — allow/forbid GPU rendering (CPU fallback; LIGHTCRAFT_GPU=0 forbids it for the process); returns {enabled, available, adapter, reason (why the GPU is off), lastFallback (latest render redone on the CPU, and why)}. wait: false never waits for a device still being created (available, adapter and reason are then null and the device is created in the background; with GPU rendering off they say so at once). Otherwise it starts the device when none exists yet and waits for it (up to 15 s; a device not there by then is answered like wait: false)", always, |_, p| {
+        cmd!(query "app.gpu", "GPU Rendering", [], None, "{enabled?: bool, wait?: bool} — allow/forbid GPU rendering (CPU fallback; LIGHTCRAFT_GPU=0 forbids it for the process); returns {enabled, available, adapter, reason (why the GPU is off), lastFallback (latest render redone on the CPU, and why)}. wait: false never waits for a device still being created (available, adapter and reason are then null and the device is created in the background; with GPU rendering off they say so at once). Otherwise it starts the device when none exists yet and waits for it (up to 15 s; a device not there by then is answered like wait: false)", always, |s, p| {
             if let Some(on) = p.get("enabled").and_then(Value::as_bool) {
-                lightcraft_gpu::set_enabled(on);
+                super::face_detect::set_gpu_rendering(s, on);
             }
             Ok(gpu_status(p.get("wait").and_then(Value::as_bool) != Some(false)))
         }),
