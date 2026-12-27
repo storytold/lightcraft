@@ -402,9 +402,10 @@ fn turn(h: &mut Headless) {
     h.step();
 }
 
-/// A drag let go of in the full-screen preview, where the Remove tool doesn't see the release, is over for the wheel.
+/// A drag let go of in the full-screen preview, where the Remove tool doesn't see the release, is over: the wheel and
+/// the brush work at once.
 #[test]
-fn the_wheel_works_after_a_pin_drag_let_go_of_in_the_full_screen_preview() {
+fn a_pin_drag_let_go_of_in_the_full_screen_preview_is_over() {
     let mut h = remove_tool();
     pointer(&mut h, "down", 0.4, 0.4);
     pointer(&mut h, "up", 0.4, 0.4);
@@ -426,6 +427,11 @@ fn the_wheel_works_after_a_pin_drag_let_go_of_in_the_full_screen_preview() {
     pointer(&mut h, "move", 0.4, 0.5);
     turn(&mut h);
     assert!(spots(&h)[0].size > before[0].size, "{before:?}");
+    pointer(&mut h, "down", 0.7, 0.3);
+    pointer(&mut h, "drag", 0.72, 0.3);
+    pointer(&mut h, "drag", 0.75, 0.3);
+    pointer(&mut h, "up", 0.75, 0.3);
+    assert_eq!(spots(&h).len(), before.len() + 1, "the first stroke paints");
 }
 
 /// Once something else has ended a drag, the wheel leaves the spots and the brush alone until the button is up.

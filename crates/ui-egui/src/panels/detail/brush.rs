@@ -18,6 +18,7 @@ fn brush_in_use(app: &LightcraftApp, right: RightPanel) -> bool {
 /// As in Lightroom, a smooth-scrolling mouse and a two-finger trackpad swipe do the same (a line's
 /// worth of points a notch) instead of zooming or panning; pinch and ⌘-wheel still zoom.
 pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, right: RightPanel) {
+    super::retouch::end_unseen_spot_drag(app, ui, resp);
     let id = egui::Id::unique("brush-wheel");
     let now = ui.input(|i| i.time);
     // the spot under the pointer now (last frame's outlines, this frame's pointer: it may have moved with the wheel)
@@ -70,13 +71,9 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
         ui.input_mut(|i| i.events.retain(|e| ours(e).is_none()));
         ui.data_mut(|d| d.insert_temp(id, true));
         let (k, df) = (1.1f32.powf(size.clamp(-10.0, 10.0)), 5.0 * feather.clamp(-10.0, 10.0));
-        // the spot drag under way, if any: its spot, or `None` once it lost that or its undo step (one released
-        // where the overlay didn't see it, such as in the full-screen preview, is over)
-        let down = ui.input(|i| i.pointer.any_down());
+        // the spot drag under way, if any: its spot, or `None` once it lost that or its undo step
         let drag = match &app.gesture {
-            Some(super::Gesture::SpotMove { spot, held, .. }) => {
-                Some(held.as_ref().filter(|h| h.holds(app, *spot)).map(|_| *spot)).filter(|spot| down || spot.is_some())
-            }
+            Some(super::Gesture::SpotMove { spot, held, .. }) => Some(held.as_ref().filter(|h| h.holds(app, *spot)).map(|_| *spot)),
             _ => None,
         };
         // while a spot is dragged the wheel is that spot's, also over another one

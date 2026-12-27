@@ -70,6 +70,19 @@ impl HeldSpot {
     }
 }
 
+/// A spot drag let go of where the photo didn't see it, such as in the full-screen preview, is over: kept, it would
+/// take the next click, stroke and wheel turn.
+pub(super) fn end_unseen_spot_drag(app: &mut LightcraftApp, ui: &egui::Ui, resp: &egui::Response) {
+    if resp.drag_stopped() || ui.input(|i| i.pointer.any_down()) {
+        return;
+    }
+    if let Some(Gesture::SpotMove { held, .. }) = app.gesture.take_if(|g| matches!(g, Gesture::SpotMove { .. }))
+        && held.is_some_and(|h| app.session.interaction_serial() == Some(h.interaction))
+    {
+        let _ = app.run("develop.endInteraction", json!({}));
+    }
+}
+
 /// The Remove tool on the photo: every spot's outline and pin (the selected one with its source),
 /// click a pin to select its spot, drag a target or source to move it, paint elsewhere to add one
 /// (only while a brush is chosen: with Mode ▸ None nothing is painted and no brush circle shows).
