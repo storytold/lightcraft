@@ -163,8 +163,9 @@ pub struct Known {
 
 /// Library photos whose stored paths don't name a staging folder. Such a path can still lead to a
 /// staged file, through a link to its folder. The disk is asked only about photos with the file
-/// name of a staged file that is there, once per fetch: a library can hold thousands of photos on
-/// a network share. (A link to the file itself under another name isn't noticed.)
+/// name of a staged file that is there, and remembered ([`Known::ask_again`]): a library can hold
+/// thousands of photos on a network share. (A link to the file itself under another name isn't
+/// noticed.)
 #[derive(Default)]
 struct Linked {
     /// The stored paths, by file name in lower case.
@@ -242,6 +243,11 @@ impl Known {
     fn in_use(&self, path: &Path) -> bool {
         self.in_use.contains(&path_key(path))
             || path.canonicalize().is_ok_and(|real| self.in_use.contains(&path_key(&real)) || self.linked.reaches(&real))
+    }
+
+    /// Forget what the disk said about photos reached through a link: a folder that was away may be back.
+    fn ask_again(&self) {
+        self.linked.found.take();
     }
 
     pub fn add(&mut self, file_name: &str, size: u64, captured: Option<&str>) {
@@ -493,9 +499,13 @@ pub fn fetch(source: &dyn Source, camera: &str, known: &Known, dir: &Path, progr
         }
     }
     let manifest = read_manifest(dir);
-    let used: Vec<&StagedFile> = manifest.values().filter(|e| known.in_use(&joined(dir, &e.path))).collect();
+    let used: Vec<&StagedFile> = manifest.values().filter(|e| !cancel.load(Ordering::Relaxed) && known.in_use(&joined(dir, &e.path))).collect();
     let (wanted, copies) = place(dir, camera, new, known, &used);
     out.copies = copies;
+    // a ✕ while a slow drive was asked about the library's photos: not every answer is in
+    if cancel.load(Ordering::Relaxed) {
+        return Err(Error::Cancelled);
+    }
     clean_staging(dir, &wanted.iter().map(|w| w.path.clone()).collect(), known);
     // what can be reused: staged, complete, and recorded as this very file from this camera
     let reusable: Vec<bool> = wanted
@@ -679,6 +689,7 @@ fn clean_staging(dir: &Path, keep: &HashSet<PathBuf>, known: &Known) {
     }
     let files = crate::import::expand_within(&[dir.to_string_lossy().to_string()], None, crate::walk::Limits::default()).0;
     let parts = walk_parts(dir);
+    known.ask_again();
     for f in files.into_iter().map(PathBuf::from).chain(parts) {
         if f.starts_with(dir)
             && reached_without_links(dir, &f)
@@ -1039,7 +1050,7 @@ mod tests {
         std::fs::write(&a, b"a").unwrap();
         std::fs::write(&b, b"b").unwrap();
         let mut c = lightcraft_catalog::Catalog::default();
-        let elsewhere = std::env::temp_dir().join("A.JPG");
+        let elsewhere = dir.parent().unwrap().parent().unwrap().join("elsewhere/A.JPG");
         for (id, path, deleted) in [(1, &a, false), (2, &b, true), (3, &elsewhere, false)] {
             let mut p =
                 Photo::new(PhotoId(id), Source::File { path: path.to_string_lossy().into_owned() }, "A.JPG", "JPEG", 8, 8, "2026-10-11T09:17:08");
@@ -1049,7 +1060,7 @@ mod tests {
         let k = Known::of(&c);
         assert!(k.in_use(&a) && k.in_use(&b));
         assert!(k.in_use(&a.canonicalize().unwrap()), "found with links resolved");
-        assert!(!k.in_use(&elsewhere), "only files in a staging folder are tracked");
+        assert!(!k.in_use(&elsewhere), "a photo of that name in another folder");
     }
 
     /// A library photo added through a link to its folder doesn't name the staging folder (#7088):
@@ -1071,7 +1082,7 @@ mod tests {
             std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(a.parent().unwrap()).output().unwrap().status.success();
         assert!(made, "can't link {link:?}");
         let mut c = lightcraft_catalog::Catalog::default();
-        for (id, folder, name) in [(1, link, "A.JPG"), (2, base.join("not-there"), "B.JPG")] {
+        for (id, folder, name) in [(1, link.clone(), "A.JPG"), (2, base.join("not-there"), "B.JPG")] {
             let path = folder.join(name).to_string_lossy().into_owned();
             let p = Photo::new(PhotoId(id), Source::File { path }, name, "JPEG", 8, 8, "2026-10-11T09:17:08");
             c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
@@ -1084,7 +1095,13 @@ mod tests {
         assert_staged(&cam, &r);
         assert!(!b.exists(), "a staged file no photo leads to is still cleaned away");
         // nothing on the camera any more: the cleanup leaves the original too
-        fetch(&fake(Vec::new()), "cam-1", &Known::of(&c), &dir, &Progress::default()).unwrap();
+        // (the link was away when it was first asked about, and is back)
+        let known = Known::of(&c);
+        let away = base.join("away");
+        std::fs::rename(&link, &away).unwrap();
+        assert!(!known.in_use(&a), "nothing leads to it now");
+        std::fs::rename(&away, &link).unwrap();
+        fetch(&fake(Vec::new()), "cam-1", &known, &dir, &Progress::default()).unwrap();
         assert!(a.is_file(), "the library's original stays");
         assert!(!Path::new(&r.staged[0]).exists());
     }
