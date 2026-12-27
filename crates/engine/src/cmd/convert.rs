@@ -552,6 +552,8 @@ fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
     let mut named = std::collections::HashSet::new();
     ids.retain(|id| named.insert(*id));
     if ids.is_empty() {
+        // `ids: []` is refused as with nothing selected: the selection rule first, as when no photo is named
+        has_active(s).map_err(|why| crate::EngineError::Disabled(C.to_string(), why))?;
         return Err(bad(C, "no active photo"));
     }
     if ids.len() > MAX_EDIT_COPIES {
@@ -1224,15 +1226,20 @@ pub fn edit_specs() -> Vec<CommandSpec> {
                 reload
             )
         },
-        cmd!(
-            "photo.editExternal",
-            "Edit Copy for External Editor",
-            [],
-            None,
-            "{ids?, colorSpace?: adobeRgb (default) | proPhoto | displayP3 | srgb, format?: tiff (default) | psd, bitDepth?: 16 (default) | 8, dir?} — render each selected photo (or `ids`, at most 50) with its edits as `<name>-Edit.tif` (or `.psd`, flat, which PhotoCraft saves back to in place) next to it, add each stacked on its original and select the copies → {path, id, original (the first copy), stacked, warning?, copies: [{path, id, original, stacked, warning?}], notMade?: [{id, error?}], notSaved?}; `stacked` is false, with a `warning`, when a copy was added but could not be stacked with its original (the top-level `stacked` is true only when every copy is stacked); the first photo that fails ends it: with no copy made that is the error, otherwise the result is of the copies made, and `notMade` names in order the photo that failed (with its `error`) and those not tried after it; `notSaved` is the error when the catalog could not be saved (the copies stay in the library and the save is retried) (the app then opens the copies in the external editor)",
-            has_active,
-            edit_external
-        ),
+        // the photos a call names are copied whatever is selected now: an Edit In that waited for its editor acts on
+        // the photos asked for, after the selection moved on (#4609)
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "photo.editExternal",
+                "Edit Copy for External Editor",
+                [],
+                None,
+                "{ids?, colorSpace?: adobeRgb (default) | proPhoto | displayP3 | srgb, format?: tiff (default) | psd, bitDepth?: 16 (default) | 8, dir?} — render each selected photo (or `ids`, at most 50) with its edits as `<name>-Edit.tif` (or `.psd`, flat, which PhotoCraft saves back to in place) next to it, add each stacked on its original and select the copies → {path, id, original (the first copy), stacked, warning?, copies: [{path, id, original, stacked, warning?}], notMade?: [{id, error?}], notSaved?}; `stacked` is false, with a `warning`, when a copy was added but could not be stacked with its original (the top-level `stacked` is true only when every copy is stacked); the first photo that fails ends it: with no copy made that is the error, otherwise the result is of the copies made, and `notMade` names in order the photo that failed (with its `error`) and those not tried after it; `notSaved` is the error when the catalog could not be saved (the copies stay in the library and the save is retried) (the app then opens the copies in the external editor)",
+                has_active,
+                edit_external
+            )
+        },
     ]
 }
 

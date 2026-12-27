@@ -2716,6 +2716,40 @@ fn external_edit_copy_is_stacked() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Edit In of photos the call names copies them whatever is selected (#4609: the app's Edit In that waited for its
+/// editor acts on the photos asked for, after the user cleared the selection); a call that names no photo, or an
+/// empty list, is still refused as with nothing selected.
+#[test]
+fn an_edit_copy_of_named_photos_needs_no_selection() {
+    let dir = temp_dir("extedit-named");
+    let (a, b) = (dir.join("a.png"), dir.join("b.png"));
+    write_png(&a, 3);
+    write_png(&b, 7);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [a.to_string_lossy(), b.to_string_lossy()]})).unwrap();
+    let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
+    assert_eq!(ids.len(), 2);
+    s.selection = Default::default();
+    // (what main gives a call that names nothing, with nothing selected)
+    let none = s.execute("photo.editExternal", &json!({})).unwrap_err().to_string();
+    assert!(none.contains("no photo selected"), "{none}");
+    assert_eq!(s.execute("photo.editExternal", &json!({"ids": []})).unwrap_err().to_string(), none, "an empty list is no photo");
+    assert_eq!(s.catalog.len(), 2, "no copy");
+    let r = s.execute("photo.editExternal", &json!({"ids": [ids[1]]})).expect("the photo named is copied");
+    assert_eq!(r["copies"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(r["copies"][0]["original"].as_u64(), Some(ids[1]), "{r}");
+    assert_eq!(s.catalog.len(), 3);
+    // a photo named that isn't there is still refused, by the command itself
+    let e = s.execute("photo.editExternal", &json!({"ids": [9999]})).unwrap_err().to_string();
+    assert!(e.contains("no photo 9999"), "{e}");
+    // with an active photo, an empty list is refused as on main, and makes no copy
+    s.selection = crate::Selection::single(PhotoId(ids[0]));
+    let e = s.execute("photo.editExternal", &json!({"ids": []})).unwrap_err().to_string();
+    assert!(e.contains("no active photo"), "{e}");
+    assert_eq!(s.catalog.len(), 3, "no copy");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Edit In on a destination that supplies no file ID (some Windows volumes), with hard links or without: the copy is
 /// still written (it used to be, as a temp file renamed into place), and a second one gets another name rather than
 /// replacing the first.

@@ -306,17 +306,25 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
         Some(crate::EditorCheck::Lookup(lookup)) => {
             // no copy is made before the editor is found; the copies are of the photos selected now
             let pinned = pin_targets(app, &mut params)?;
+            let asked = app.session.selection.clone();
             let pending = json!({"app": editor});
             look_up_then(app, lookup, pending, move |app, ctx, found| {
                 let mut params = params;
-                found
+                let present = app.session.selection.clone();
+                let r = found
                     .and_then(|found| {
                         if pinned {
                             still_there(app, &mut params)?;
                         }
                         edit_in_with(app, ctx, &editor, &params, found)
                     })
-                    .inspect_err(|e| edit_in_refused(app, ctx, e))
+                    .inspect_err(|e| edit_in_refused(app, ctx, e));
+                // the copies take the selection they were asked from; one the user chose meanwhile stays
+                // theirs (a rating or Delete pressed now goes where they meant it)
+                if present != asked {
+                    app.session.selection = present;
+                }
+                r
             })
         }
     }
@@ -331,8 +339,7 @@ fn pin_targets(app: &mut LightcraftApp, params: &mut Value) -> Result<bool, Stri
     if ids.is_empty() {
         return Err(no_photo_to_edit(app, params));
     }
-    let named = |key: &str| params.get(key).is_some_and(|v| !v.is_null());
-    if named("ids") || named("id") {
+    if names_photos(params) {
         return Ok(false);
     }
     if let Some(o) = params.as_object_mut() {
@@ -343,15 +350,18 @@ fn pin_targets(app: &mut LightcraftApp, params: &mut Value) -> Result<bool, Stri
 
 /// Leave out of `params`' photos (taken from the selection, [`pin_targets`]) those that left the
 /// library while the editor was looked for (an undo of their import, a removal), as the selection
-/// leaves them out; the others go on. When none is left, it is refused as with none.
-fn still_there(app: &mut LightcraftApp, params: &mut Value) -> Result<(), String> {
+/// leaves them out; the others go on. When none is left, it is refused as with none selected,
+/// whatever the removal selected afterwards.
+fn still_there(app: &LightcraftApp, params: &mut Value) -> Result<(), String> {
     let catalog = &app.session.catalog;
     let there: Vec<u64> = params["ids"]
         .as_array()
         .map(|ids| ids.iter().filter_map(Value::as_u64).filter(|id| catalog.photo(lightcraft_engine::catalog::PhotoId(*id)).is_some()).collect())
         .unwrap_or_default();
     if there.is_empty() {
-        return Err(no_photo_to_edit(app, params));
+        // (the engine's words for an Edit In with nothing selected: [`no_photo_to_edit`] would read the selection the
+        // removal left, which isn't what was asked for)
+        return Err(lightcraft_engine::EngineError::Disabled("photo.editExternal".into(), "no photo selected".into()).to_string());
     }
     if let Some(o) = params.as_object_mut() {
         o.insert("ids".into(), json!(there));
@@ -591,9 +601,11 @@ fn open_original_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value) 
         Some(crate::EditorCheck::Found(found)) => open_originals_with(app, ctx, files, skipped, editor, found),
         Some(crate::EditorCheck::Lookup(lookup)) => {
             let pending = json!({"app": editor});
+            let named = names_photos(p);
             look_up_then(app, lookup, pending, move |app, ctx, found| {
+                let mut skipped = skipped;
                 let r = found.and_then(|found| {
-                    let files = originals_still_there(app, files, &skipped)?;
+                    let files = originals_still_there(app, files, &mut skipped, named)?;
                     open_originals_with(app, ctx, files, skipped, editor, found)
                 });
                 if let Err(e) = &r {
@@ -606,18 +618,32 @@ fn open_original_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value) 
 }
 
 /// `files` without the originals of photos that left the library while the editor was looked
-/// for (an undo of their import, a removal), as the selection leaves them out; the others go on.
-/// When none is left, it is refused as with none.
+/// for (an undo of their import, a removal); the others go on. Taken from the selection, they are
+/// left out as the selection leaves them out; `named` by the caller, each is added to `skipped` as
+/// "no such photo", as a photo named that isn't there is when nothing is looked for. When none is
+/// left, it is refused as with none.
 fn originals_still_there(
     app: &LightcraftApp,
     mut files: Vec<(lightcraft_engine::catalog::PhotoId, String)>,
-    skipped: &[Value],
+    skipped: &mut Vec<Value>,
+    named: bool,
 ) -> Result<Vec<(lightcraft_engine::catalog::PhotoId, String)>, String> {
-    files.retain(|(id, _)| app.session.catalog.photo(*id).is_some());
+    files.retain(|(id, _)| {
+        let there = app.session.catalog.photo(*id).is_some();
+        if !there && named {
+            skipped.push(json!({"id": id.0, "reason": NO_SUCH_PHOTO}));
+        }
+        there
+    });
     if files.is_empty() {
         return Err(if skipped.is_empty() { NO_PHOTO.to_string() } else { nothing_to_open(skipped) });
     }
     Ok(files)
+}
+
+/// Whether the call `p` names its photos (`ids` or `id`) rather than acting on the selection.
+fn names_photos(p: &Value) -> bool {
+    ["ids", "id"].iter().any(|key| p.get(key).is_some_and(|v| !v.is_null()))
 }
 
 /// Open Original once its editor is known (`found`, see [`crate::EditorCheck`]): hand `files`
@@ -730,6 +756,9 @@ type Originals = (Vec<(lightcraft_engine::catalog::PhotoId, String)>, Vec<Value>
 /// Why Open Original opens nothing when it has no photo.
 const NO_PHOTO: &str = "no photo selected";
 
+/// Why Open Original skips a photo named that isn't in the library.
+const NO_SUCH_PHOTO: &str = "no such photo";
+
 fn originals(app: &LightcraftApp, p: &Value) -> Result<Originals, String> {
     let mut ids = app.session.targets(p).map_err(|e| e.to_string())?;
     ids.dedup();
@@ -750,7 +779,7 @@ fn originals(app: &LightcraftApp, p: &Value) -> Result<Originals, String> {
                 Err(reason) => skipped.push(json!({"id": id.0, "reason": reason})),
             },
             Some(_) => skipped.push(json!({"id": id.0, "reason": "a demo photo has no original file"})),
-            None => skipped.push(json!({"id": id.0, "reason": "no such photo"})),
+            None => skipped.push(json!({"id": id.0, "reason": NO_SUCH_PHOTO})),
         }
     }
     if files.is_empty() {
