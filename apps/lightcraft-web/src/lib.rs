@@ -45,3 +45,116 @@ mod safety;
 mod web;
 #[cfg(target_arch = "wasm32")]
 mod workers;
+
+#[cfg(any(test, target_arch = "wasm32"))]
+mod notices {
+    use lightcraft_ui_egui::{UiState, i18n::tr};
+
+    const SAMPLE: usize = 3;
+    const NOTICE_SECS: f64 = 8.0;
+
+    #[derive(Default)]
+    pub(crate) struct Notices {
+        pub messages: Vec<String>,
+        refused: usize,
+        names: Vec<String>,
+    }
+
+    pub(crate) fn memory_reason() -> &'static str {
+        tr("Photo not added. The originals would exceed this session's memory limit. Try a smaller file or enable browser storage.")
+    }
+
+    impl Notices {
+        pub fn refuse(&mut self, name: &str) {
+            self.refused = self.refused.saturating_add(1);
+            if self.names.len() < SAMPLE {
+                let mut chars = name.chars();
+                let mut short = chars.by_ref().take(48).collect::<String>().replace(['\r', '\n'], " ");
+                if chars.next().is_some() {
+                    short.push('…');
+                }
+                self.names.push(short);
+            }
+        }
+    }
+
+    // Async reads can finish in different frames. Keep the current group until its
+    // toast expires or is dismissed, without retaining every refused filename.
+    #[derive(Default)]
+    pub(crate) struct VisibleNotices {
+        batch: Notices,
+        until: f64,
+    }
+
+    impl VisibleNotices {
+        pub fn show(&mut self, pending: Notices, ui: &mut UiState, now: f64) {
+            if pending.messages.is_empty() && pending.refused == 0 {
+                return;
+            }
+            if now > self.until || ui.toast.is_none() {
+                self.batch = Notices::default();
+            }
+            let batch = &mut self.batch;
+            batch.refused = batch.refused.saturating_add(pending.refused);
+            batch.names.extend(pending.names.into_iter().take(SAMPLE - batch.names.len()));
+
+            let mut lines = pending.messages;
+            if batch.refused > 0 {
+                let names = batch.names.join(", ");
+                if batch.refused == 1 {
+                    lines.push(format!("{names}: {}", memory_reason()));
+                } else {
+                    let reason = tr("Photos not added: {count}. The originals would exceed this session's memory limit. Try smaller files or enable browser storage.")
+                        .replace("{count}", &batch.refused.to_string());
+                    let more = if batch.refused > SAMPLE { ", …" } else { "" };
+                    lines.push(format!("{reason}\n{names}{more}"));
+                }
+            }
+            self.until = now + NOTICE_SECS;
+            ui.toast = Some((lines.join("\n"), self.until, None));
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn refusals_share_one_toast_across_and_within_frames() {
+            let mut ui = UiState::default();
+            let mut visible = VisibleNotices::default();
+            visible.show(Notices::default(), &mut ui, 0.0);
+            assert!(ui.toast.is_none());
+            let mut pending = Notices::default();
+            pending.messages.push("Save failed".into());
+            pending.refuse("a.jpg");
+            pending.refuse("b.jpg");
+            visible.show(pending, &mut ui, 1.0);
+            let (text, until, _) = ui.toast.as_ref().unwrap();
+            assert!(text.contains("Save failed") && text.contains("a.jpg") && text.contains("b.jpg"));
+            assert!(*until > 1.0);
+
+            let mut pending = Notices::default();
+            for i in 0..1000 {
+                pending.refuse(&format!("file-{i}.jpg"));
+            }
+            assert_eq!(pending.names.len(), SAMPLE);
+            visible.show(pending, &mut ui, 2.0);
+            let text = &ui.toast.as_ref().unwrap().0;
+            assert!(text.contains("1002") && text.contains("a.jpg, b.jpg, file-0.jpg, …"));
+            assert!(!text.contains("file-1.jpg"));
+
+            let mut pending = Notices::default();
+            pending.refuse("next.jpg");
+            let expired = ui.toast.as_ref().unwrap().1 + 1.0;
+            visible.show(pending, &mut ui, expired);
+            assert_eq!(ui.toast.as_ref().unwrap().0, format!("next.jpg: {}", memory_reason()));
+
+            ui.toast = None;
+            let mut pending = Notices::default();
+            pending.refuse("after-dismissal.jpg");
+            visible.show(pending, &mut ui, expired + 0.1);
+            assert_eq!(ui.toast.as_ref().unwrap().0, format!("after-dismissal.jpg: {}", memory_reason()));
+        }
+    }
+}

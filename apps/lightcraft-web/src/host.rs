@@ -4,7 +4,8 @@
 //!
 //! - `lightcraft:ready` (to the parent): `{ version }`, the app is listening.
 //! - `lightcraft:failed` (to the parent): `{ error }`, the app couldn't start, or it refused a
-//!   `lightcraft:open` (a file larger than a library backup can hold, [`crate::backup::MAX_BYTES`]).
+//!   `lightcraft:open` (the backup size cap [`crate::backup::MAX_BYTES`], a storage write
+//!   failure, or the session's memory budget). A memory refusal names the file in the error.
 //! - `lightcraft:open` (from the parent): `{ name, bytes }`, bytes an `ArrayBuffer` or
 //!   `Uint8Array`. The photo is added to the library, as one dropped on the window is; `name`
 //!   gives the format (its extension), `photo.jpg` when missing.
@@ -117,6 +118,11 @@ pub enum Outgoing {
 }
 
 impl Outgoing {
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn memory_refused(name: &str) -> Self {
+        Self::Failed(format!("{name}: {}", crate::notices::memory_reason()))
+    }
+
     /// The message's fields, `type` first.
     pub fn fields(&self) -> Vec<(&'static str, Field)> {
         match self {
@@ -503,6 +509,12 @@ mod tests {
         assert_eq!(Incoming::parse(m.clone()), Some(Incoming::Cmd { id: "library.info".into(), params: "{}".into() }));
         m.params = Some(r#"{"rating": 5}"#.into());
         assert_eq!(Incoming::parse(m), Some(Incoming::Cmd { id: "library.info".into(), params: r#"{"rating": 5}"#.into() }));
+    }
+
+    #[test]
+    fn a_refused_open_identifies_the_original_and_the_reason() {
+        let failure = Outgoing::memory_refused("large.raw");
+        assert!(matches!(failure, Outgoing::Failed(error) if error.contains("large.raw") && error.contains(crate::notices::memory_reason())));
     }
 
     #[test]

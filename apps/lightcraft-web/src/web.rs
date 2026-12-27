@@ -34,9 +34,6 @@ fn accept_list() -> String {
 /// After a failed save, wait this long before trying again (ms).
 const SAVE_RETRY_MS: f64 = 2000.0;
 
-/// How long a notice stays on screen (s).
-const NOTICE_SECS: f64 = 8.0;
-
 /// How often view state, UI prefs and the thumbnail index are saved (ms).
 const SAVE_EVERY_MS: f64 = 1000.0;
 
@@ -107,21 +104,38 @@ impl Options {
     }
 }
 
+fn report_refusal(bridge: &crate::host::Bridge, failure: Outgoing) {
+    if !bridge.post(&failure) {
+        log::warn!("lightcraft: a refused open could not be reported to the page");
+    }
+}
+
 /// Queue a picked, dropped or host-supplied file only once its original has a home.
-async fn store_file(originals: Originals, backend: Option<Backend>, name: String, bytes: Vec<u8>, ctx: egui::Context) {
+async fn store_file(
+    originals: Originals,
+    backend: Option<Backend>,
+    name: String,
+    bytes: Vec<u8>,
+    ctx: egui::Context,
+    host: Option<crate::host::Bridge>,
+) {
     let hash = content_hash(&bytes);
     if let Some(b) = &backend
         && let Err(e) = b.write(&storage_key(&hash), &bytes).await
     {
         // a photo whose bytes aren't stored would be gone after a reload: don't add it
-        notice(format!("{name} was not added: browser storage refused it ({e}). Free up space or back up and clear old photos."));
+        let error = format!("{name} was not added: browser storage refused it ({e}). Free up space or back up and clear old photos.");
+        if let Some(bridge) = host {
+            report_refusal(&bridge, Outgoing::Failed(error.clone()));
+        }
+        notice(error);
         return;
     }
     if originals.added(&name, &hash, bytes, backend.is_some()).is_none() {
-        let reason = lightcraft_ui_egui::i18n::tr(
-            "Photo not added. The originals would exceed this session's memory limit. Try a smaller file or enable browser storage.",
-        );
-        notice(format!("{name}: {reason}"));
+        safety::memory_refused(&name);
+        if let Some(bridge) = host {
+            report_refusal(&bridge, Outgoing::memory_refused(&name));
+        }
         return;
     }
     ctx.request_repaint();
@@ -130,7 +144,7 @@ async fn store_file(originals: Originals, backend: Option<Backend>, name: String
 /// Read a browser `File` into storage.
 async fn read_file(originals: Originals, backend: Option<Backend>, file: web_sys::File, ctx: egui::Context) {
     match wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await {
-        Ok(buf) => store_file(originals, backend, file.name(), js_sys::Uint8Array::new(&buf).to_vec(), ctx).await,
+        Ok(buf) => store_file(originals, backend, file.name(), js_sys::Uint8Array::new(&buf).to_vec(), ctx, None).await,
         Err(e) => log::warn!("reading {}: {e:?}", file.name()),
     }
 }
@@ -546,6 +560,7 @@ struct WebApp {
     first_frame_logged: bool,
     /// The page title last set (`document.title`), so it is written only when it changes.
     title: String,
+    notices: crate::notices::VisibleNotices,
     last_save: f64,
     ui_prefs: PrefsWriter,
     bridge: Option<crate::host::Bridge>,
@@ -690,6 +705,7 @@ impl WebApp {
             bench: opts.bench.then(|| Bench::new(origin)),
             first_frame_logged: false,
             title: String::new(),
+            notices: Default::default(),
             last_save: 0.0,
             ui_prefs: ui_prefs.writer,
             bridge,
@@ -703,12 +719,17 @@ impl WebApp {
         for m in bridge.take_incoming() {
             match m {
                 Incoming::Open { name, bytes } => {
-                    wasm_bindgen_futures::spawn_local(store_file(self.originals.clone(), self.backend.clone(), name, bytes, ctx.clone()));
+                    wasm_bindgen_futures::spawn_local(store_file(
+                        self.originals.clone(),
+                        self.backend.clone(),
+                        name,
+                        bytes,
+                        ctx.clone(),
+                        Some(bridge.clone()),
+                    ));
                 }
                 Incoming::Refused(error) => {
-                    if !bridge.post(&Outgoing::Failed(error)) {
-                        log::warn!("lightcraft: a refused open could not be reported to the page");
-                    }
+                    report_refusal(&bridge, Outgoing::Failed(error));
                 }
                 Incoming::Cmd { id, params } => {
                     let r = match crate::automation::params(&params) {
@@ -758,7 +779,7 @@ impl WebApp {
             wasm_bindgen_futures::spawn_local(async move {
                 let name = egui::DroppedFile::path(f.as_ref()).to_string_lossy().to_string();
                 match egui::DroppedFile::bytes_async(f.as_ref()).await {
-                    Ok(bytes) => store_file(originals, backend, name, bytes, ctx).await,
+                    Ok(bytes) => store_file(originals, backend, name, bytes, ctx, None).await,
                     Err(e) => notice(lightcraft_ui_egui::i18n::dropped_file_unreadable(&name, &e.to_string())),
                 }
             });
@@ -924,13 +945,9 @@ impl WebApp {
 }
 
 impl eframe::App for WebApp {
-    /// eframe's non-drawing pass for the browser host: drain safety notices and queued inbox work,
+    /// eframe's non-drawing pass for the browser host: drain queued inbox work,
     /// load originals the UI requested, apply the cache budget, run the app's logic, then save.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        for text in safety::take_notices() {
-            let now = self.app.tick_now();
-            self.app.ui.toast = Some((text, now + NOTICE_SECS, None));
-        }
         self.run_inbox();
         self.run_host(ctx);
         self.load_originals(ctx);
@@ -960,7 +977,16 @@ impl eframe::App for WebApp {
         // blocking library window (over an already open library) keeps a stored drop queued.
         let ctx = ui.ctx().clone();
         self.import_dropped(&ctx);
+        // A successful import can set its own toast. Show refusals after that, before drawing.
+        let now = self.app.tick_now();
+        self.notices.show(safety::take_notices(), &mut self.app.ui, now);
         self.app.ui(ui);
+        // The drain and library.import are synchronous in this pass. Never sweep
+        // between them, or while queued/background imports still need the bytes.
+        if self.backend.is_none() {
+            let busy = self.app.import.is_some() || self.app.scan.is_some() || !self.app.waiting_import.files.is_empty();
+            self.originals.reclaim(&self.app.session, busy);
+        }
         // eframe's web runner ignores `ViewportCommand::Title`: name the open photo in the page title
         let title = self.app.page_title(self.pending_writes() || self.flushing.get());
         if title != self.title

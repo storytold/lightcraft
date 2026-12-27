@@ -11,8 +11,12 @@
 //! storage the bytes in memory are the only copy, so an import that won't fit is refused.
 
 use std::collections::HashMap;
+#[cfg(any(test, target_arch = "wasm32"))]
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
+#[cfg(any(test, target_arch = "wasm32"))]
+use lightcraft_engine::catalog::{Aspects, Op, Source};
 use lightcraft_engine::files::{load_bytes_decoded, probe_bytes};
 use lightcraft_engine::media::{FileLoader, FileProbe};
 
@@ -52,10 +56,41 @@ struct Inner {
     clock: u64,
     /// Catalog paths stored since the last [`Originals::take_pending`] (to import on the next frame).
     pending: Vec<String>,
+    #[cfg(any(test, target_arch = "wasm32"))]
+    unverified: HashSet<String>,
+    #[cfg(any(test, target_arch = "wasm32"))]
+    checked: Option<(u64, u64, usize, usize, usize)>,
     /// Hashes to load from storage.
     wanted: Vec<String>,
     /// Hashes being loaded.
     loading: std::collections::HashSet<String>,
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+fn source_hash(source: &Source) -> Option<&str> {
+    match source {
+        Source::File { path } => hash_of_path(path),
+        _ => None,
+    }
+}
+
+/// Only the operations that can bring an original path back into the catalog.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn keep_history<'a>(op: &'a Op, keep: &mut HashSet<&'a str>) {
+    let source = match op {
+        Op::AddPhoto { photo } => &photo.source,
+        Op::SetFile { source, .. } | Op::Relink { source, .. } => source,
+        Op::Batch { ops } => {
+            for child in ops {
+                keep_history(child, keep);
+            }
+            return;
+        }
+        _ => return,
+    };
+    if let Some(hash) = source_hash(source) {
+        keep.insert(hash);
+    }
 }
 
 impl Inner {
@@ -110,6 +145,8 @@ impl Originals {
             if other.checked_add(bytes.len())? > self.budget {
                 return None;
             }
+            #[cfg(any(test, target_arch = "wasm32"))]
+            g.unverified.insert(hash.to_owned());
         }
         g.insert(hash, bytes.into(), self.budget);
         let path = original_path(hash, name);
@@ -158,6 +195,59 @@ impl Originals {
     /// Paths added since the last call.
     pub fn take_pending(&self) -> Vec<String> {
         std::mem::take(&mut self.lock().pending)
+    }
+
+    /// Only for a memory-only session, after library.import and any queued import work finish.
+    /// A rejected file need not have changed the catalog at all. A duplicate, on the other
+    /// hand, may share bytes with an existing photo under a different name.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn reclaim(&self, session: &lightcraft_engine::Session, importing: bool) {
+        if importing {
+            return;
+        }
+        let mut g = self.lock();
+        if !g.pending.is_empty() {
+            return;
+        }
+        let catalog = &session.catalog;
+        let stamp = (session.library_generation(), catalog.revision, catalog.len(), session.undo.len(), session.redo.len());
+        let previous = g.checked.replace(stamp);
+        if g.bytes.is_empty() || (previous == Some(stamp) && g.unverified.is_empty()) {
+            return;
+        }
+        let mut unverified = std::mem::take(&mut g.unverified);
+        // In the usual case the new photo paths account for the entire batch. Do not
+        // walk a large library on each successful drop, a rating change or an idle frame.
+        if let Some((library, revision, count, undo, redo)) = previous
+            && library == stamp.0
+            && redo == 0
+            && session.redo.is_empty()
+            && session.undo.len() >= undo
+            && let Some(ids) = catalog.photos_changed_since(revision, Aspects::FILE.with(Aspects::PRESENCE))
+            && catalog.len().checked_sub(count) == Some(ids.len())
+        {
+            for id in &ids {
+                if let Some(photo) = catalog.photo(*id)
+                    && let Some(hash) = source_hash(&photo.source)
+                {
+                    unverified.remove(hash);
+                }
+            }
+            if unverified.is_empty() {
+                return;
+            }
+        }
+        let mut keep = HashSet::new();
+        for photo in catalog.photos() {
+            if let Some(hash) = source_hash(&photo.source) {
+                keep.insert(hash);
+            }
+        }
+        for step in session.undo.iter().chain(&session.redo) {
+            keep_history(&step.op, &mut keep);
+        }
+        g.bytes.retain(|hash, _| keep.contains(hash.as_str()));
+        g.total = g.bytes.values().map(|(bytes, _)| bytes.len()).sum();
     }
 
     /// (originals in memory, bytes).
@@ -259,6 +349,57 @@ mod tests {
         assert_eq!(s.get(&copy), s.get(&a));
         assert_eq!(s.get(&b).as_deref(), Some([3, 4].as_slice()));
         assert!(s.take_wanted().is_empty(), "no accepted original needs a reload");
+    }
+
+    #[test]
+    fn rejected_memory_import_releases_its_budget_only_after_the_queue_and_import_finish() {
+        let s = Originals { budget: 4, ..Originals::default() };
+        let mut session = lightcraft_engine::Session::new();
+        s.install(&mut session);
+        s.reclaim(&session, false);
+        let bad = s.added("broken.png", "broken", vec![0; 4], false).unwrap();
+        s.reclaim(&session, false);
+        assert!(s.contains(&bad), "waiting behind a dialog");
+        let paths = s.take_pending();
+        s.reclaim(&session, true);
+        assert!(s.contains(&bad), "still being imported");
+        let _ = session.execute("library.import", &json!({"paths": paths}));
+        assert!(session.catalog.is_empty());
+        s.reclaim(&session, false);
+        assert_eq!(s.usage(), (0, 0));
+        assert!(s.added("next.jpg", "next", vec![1; 4], false).is_some());
+    }
+
+    #[test]
+    fn a_shared_original_survives_a_refused_alias_and_undoable_removal() {
+        let bytes = png_bytes(20, 30);
+        let hash = content_hash(&bytes);
+        let s = Originals { budget: bytes.len(), ..Originals::default() };
+        let mut session = lightcraft_engine::Session::new();
+        s.install(&mut session);
+        let path = s.added("first.png", &hash, bytes.clone(), false).unwrap();
+        let paths = s.take_pending();
+        let r = session.execute("library.import", &json!({"paths": paths})).unwrap();
+        let id = r["imported"][0].as_u64().unwrap();
+        s.reclaim(&session, false);
+        s.added("unsupported.xyz", &hash, bytes.clone(), false).unwrap();
+        let paths = s.take_pending();
+        let _ = session.execute("library.import", &json!({"paths": paths}));
+        s.reclaim(&session, false);
+        assert_eq!(s.get(&path).as_deref(), Some(bytes.as_slice()));
+        session.execute("photo.delete", &json!({"ids": [id]})).unwrap();
+        s.reclaim(&session, false);
+        assert!(s.contains(&path));
+        session.execute("photo.deletePermanently", &json!({"ids": [id]})).unwrap();
+        s.reclaim(&session, false);
+        assert!(s.contains(&path), "Undo can restore the only catalog reference");
+        session.undo_step().unwrap();
+        s.reclaim(&session, false);
+        assert_eq!(s.get(&path).as_deref(), Some(bytes.as_slice()));
+        session.redo_step().unwrap();
+        session.undo.clear();
+        s.reclaim(&session, false);
+        assert_eq!(s.usage(), (0, 0), "the last reference is gone");
     }
 
     #[test]
