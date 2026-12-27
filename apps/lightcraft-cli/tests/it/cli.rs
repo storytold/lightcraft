@@ -1601,6 +1601,9 @@ fn render_applies_ai_denoise_and_leaves_no_temporary_files() {
     }
     assert_ne!(std::fs::read(&plain).unwrap(), std::fs::read(&clean).unwrap(), "the noise is reduced");
     assert_eq!(left(), Vec::<std::path::PathBuf>::new());
+    // a DNG keeps the raw data undeveloped, so there is nothing to denoise or to say
+    let o = render(&input, &tmp("denoise-render-copy.dng"), "100");
+    assert!(o.status.success() && !String::from_utf8_lossy(&o.stderr).contains("AI Denoise"), "{o:?}");
     // a file the denoiser can't take is written without it, and that is said
     let png = tmp("denoise-render-input.png");
     gradient_png(&png);

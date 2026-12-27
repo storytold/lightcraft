@@ -976,8 +976,8 @@ fn render(args: &[String]) -> Result<(), String> {
     // Add to Apple Photos: refused before anything is written when it can't be done
     let after = s.after_export(&o)?;
     // AI Denoise writes the cleaned picture to a file first; without a library that file is this run's own
-    let denoises = s.catalog.photo(lightcraft_engine::catalog::PhotoId(id)).is_some_and(|p| p.develop.denoise_amount() > 0.0)
-        && o.format != ExportFormat::Original;
+    let denoises =
+        s.catalog.photo(lightcraft_engine::catalog::PhotoId(id)).is_some_and(|p| p.develop.denoise_amount() > 0.0) && o.format.is_rendered();
     let scratch = denoises.then(ScratchDir::new).transpose()?;
     s.set_denoise_scratch_dir(scratch.as_ref().map(|d| d.0.clone()));
     let e = export_photo(&mut s, lightcraft_engine::catalog::PhotoId(id), &o, 1)?;
