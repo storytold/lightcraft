@@ -8,11 +8,13 @@ use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::value_drag::Slider;
 use egui::{Rect, Sense, pos2, vec2};
 use lightcraft_catalog::Flag;
+use lightcraft_develop::DevelopSettings;
+use lightcraft_pipeline::geometry::Frame;
 use serde_json::{Value, json};
 
 use crate::LightcraftApp;
 use crate::icons::{Icon, paint};
-use crate::state::{ViewMode, Zoom};
+use crate::state::{RightPanel, ViewMode, Zoom};
 use crate::theme::Tokens;
 use crate::widgets::{HitArea, icon_button};
 
@@ -273,11 +275,14 @@ fn settings_transfer_sdk(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens,
 /// button. It takes no room from anything else, is shortened with an ellipsis to fit (the tooltip then has it whole) and
 /// goes before anything would overlap. It is a toggle for the face boxes, as the button is.
 fn face_summary(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to: f32) {
-    let who = app
-        .session
-        .active()
-        .and_then(|id| app.session.catalog.photo(id))
-        .map(|p| crate::panels::face_summary::who(&p.meta.regions, p.develop.orientation, p.develop.crop.flip_h));
+    // the Photoshop-style crop tool draws the whole photo straight, whatever its angle (see `detail`'s `crop_display`)
+    let straight = app.ui.right == RightPanel::Crop && (!app.ui.settings.crop_lightroom() || app.ui.tool == "guidedUpright");
+    let who = app.session.active().and_then(|id| app.session.catalog.photo(id)).map(|p| {
+        // only what places the face boxes: they ignore the lens and perspective corrections, which cost more to work out
+        let placed = DevelopSettings { orientation: p.develop.orientation, crop: p.develop.crop, ..Default::default() };
+        let shown = Frame::new(p.width.max(1) as usize, p.height.max(1) as usize, &placed, !straight);
+        crate::panels::face_summary::who(&p.meta.regions, &shown)
+    });
     let text = who.as_ref().and_then(crate::panels::face_summary::text).unwrap_or_default();
     app.ui.face_summary.clone_from(&text);
     let room = to - from;
