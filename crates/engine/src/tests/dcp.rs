@@ -112,7 +112,7 @@ fn a_profile_without_a_tone_curve_gets_the_default_curve_from_v18() {
 }
 
 /// Apple ProRAW renders in its own tone chain only on the file's own profile. An imported one takes it out, so it gets the
-/// tone of any raw on that profile, process V32's Shadows included (`docs/hs-range.md`).
+/// tone of any raw on that profile, process V42's Shadows included (`docs/hs-range.md`).
 #[test]
 fn an_imported_profile_takes_proraw_out_of_its_chain() {
     use lightcraft_raw::profile::ToneCurve;

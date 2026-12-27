@@ -413,7 +413,7 @@ pub struct Prepared {
     pub chroma_blur: Option<Arc<Rgb32f>>,
     /// Airlight of `dark` (before exposure).
     pub air: f32,
-    /// The whole frame's tonal range for process V18's Highlights and process V32's Shadows (before exposure; [`Plan::hs_range`]).
+    /// The whole frame's tonal range for process V18's Highlights and process V42's Shadows (before exposure; [`Plan::hs_range`]).
     pub hs_range: Option<hs_range::FrameRange>,
     pub masks: Vec<masks::Evaluated>,
     /// Output pixels per unit of the source long edge.
@@ -644,7 +644,7 @@ pub struct Plan<'a> {
     pub fixed_air: Option<f32>,
     /// V30 Dehaze's proxy of the whole output frame, shared across sizes and windows.
     pub haze: Option<Arc<haze::HazeMap>>,
-    /// Process V18 with Highlights, or V32 with Shadows: the whole frame's tonal range ([`hs_range`]), from a small render of it so that
+    /// Process V18 with Highlights, or V42 with Shadows: the whole frame's tonal range ([`hs_range`]), from a small render of it so that
     /// every render of the photo (a window, a preview, an export) shares it. Shadows takes its tones from the uncropped photo.
     pub hs_range: Option<hs_range::FrameRange>,
     /// A windowed render works on a larger window when spots reach into it (see

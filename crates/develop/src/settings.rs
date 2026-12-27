@@ -166,7 +166,7 @@ pub enum Process {
     /// V31 with global Shadows between the frame's light and its dark end (`lightcraft_pipeline::hs_range`,
     /// `docs/hs-range.md`, issue #523) and a default base curve that keeps the darkest tones
     /// (`lightcraft_pipeline::default_tone`). V1 to V31 keep the fixed weight and the older curve.
-    V32,
+    V42,
 }
 
 impl Process {
@@ -197,9 +197,9 @@ impl Process {
         Process::V28,
         Process::V30,
         Process::V31,
-        Process::V32,
+        Process::V42,
     ];
-    pub const LATEST: Process = Process::V32;
+    pub const LATEST: Process = Process::V42;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -226,7 +226,7 @@ impl Process {
             Process::V28 => ProcessVersion(28),
             Process::V30 => ProcessVersion(30),
             Process::V31 => ProcessVersion(31),
-            Process::V32 => ProcessVersion(32),
+            Process::V42 => ProcessVersion(42),
         }
     }
 }

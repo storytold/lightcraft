@@ -1588,11 +1588,11 @@ fn default_tone_matches() {
     let mut h = v18();
     h.hdr.enabled = true;
     check("V18 default curve, HDR", &src, &plain, &h, &req);
-    // V32's darkest tones, in a dark frame
+    // V42's darkest tones, in a dark frame
     let dark = Arc::new(src.map(|c| c.map(|v| v / 64.0)));
-    let v32 = DevelopSettings { process: Process::V32.version(), ..Default::default() };
-    check("V32 default curve", &dark, &plain, &v32, &req);
-    check("V32 default curve, offset", &dark, &shifted, &v32, &req);
+    let v42 = DevelopSettings { process: Process::V42.version(), ..Default::default() };
+    check("V42 default curve", &dark, &plain, &v42, &req);
+    check("V42 default curve, offset", &dark, &shifted, &v42, &req);
 }
 
 /// Process V18's Highlights relative to the frame's tonal range (`hs_range`): the GPU uses the plan's range as the CPU
@@ -1617,7 +1617,7 @@ fn hs_range_matches() {
     check("V18 Highlights in a window", &src, &raw, &s, &win);
 }
 
-/// Process V32's Shadows relative to the frame, read through its small plane: both directions, with Highlights, Exposure,
+/// Process V42's Shadows relative to the frame, read through its small plane: both directions, with Highlights, Exposure,
 /// Dehaze and Shadows in a mask, in a window and at a zoom.
 #[test]
 fn hs_range_shadows_match() {
@@ -1627,18 +1627,18 @@ fn hs_range_shadows_match() {
     let src = scene(0, 960, 640);
     let raw = SourceInfo { raw: true, ..Default::default() };
     let req = RenderRequest::fit(720, 720);
-    let mut s = DevelopSettings { process: Process::V32.version(), ..Default::default() };
+    let mut s = DevelopSettings { process: Process::V42.version(), ..Default::default() };
     s.light.shadows = 100.0;
-    check("V32 Shadows +100", &src, &raw, &s, &req);
+    check("V42 Shadows +100", &src, &raw, &s, &req);
     s.light.shadows = -100.0;
-    check("V32 Shadows -100", &src, &raw, &s, &req);
+    check("V42 Shadows -100", &src, &raw, &s, &req);
     s.light.shadows = 70.0;
     s.light.highlights = -50.0;
     s.light.exposure = 0.7;
     s.effects.dehaze = 20.0;
-    check("V32 Shadows, Highlights, Exposure, Dehaze", &src, &raw, &s, &req);
+    check("V42 Shadows, Highlights, Exposure, Dehaze", &src, &raw, &s, &req);
     // (Exposure compresses a rendered source towards white)
-    check("V32 Shadows, Highlights, Exposure, Dehaze, rendered source", &src, &SourceInfo::default(), &s, &req);
+    check("V42 Shadows, Highlights, Exposure, Dehaze, rendered source", &src, &SourceInfo::default(), &s, &req);
     s.masks = vec![Mask {
         components: vec![MaskComponent {
             name: None,
@@ -1649,13 +1649,13 @@ fn hs_range_shadows_match() {
         adjust: lightcraft_develop::LocalAdjustments { exposure: 0.5, shadows: 40.0, ..Default::default() },
         ..Default::default()
     }];
-    check("V32 Shadows, in a mask too", &src, &raw, &s, &req);
+    check("V42 Shadows, in a mask too", &src, &raw, &s, &req);
     let zoomed = RenderRequest::fit(3600, 3600);
     for (req, window) in [
         (req, lightcraft_pipeline::PixelWindow { x: 400, y: 240, w: 320, h: 240 }),
         (zoomed, lightcraft_pipeline::PixelWindow { x: 1500, y: 900, w: 400, h: 300 }),
     ] {
-        check("V32 Shadows in a window", &src, &raw, &s, &RenderRequest { window: Some(window), ..req });
+        check("V42 Shadows in a window", &src, &raw, &s, &RenderRequest { window: Some(window), ..req });
     }
 }
 
