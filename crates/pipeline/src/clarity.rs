@@ -26,10 +26,10 @@ use lightcraft_geom::{CropGeometry, Point};
 use lightcraft_raster::resample::Filter;
 use lightcraft_raster::{Plane, Rgb32f, par_join, par_rows};
 
-use crate::SourceInfo;
 use crate::geometry::Frame;
 use crate::local::log_lum;
 use crate::tone::GREY;
+use crate::{SourceInfo, Src};
 
 /// Long edge (px) of the whole-frame render the map is measured on. The pyramid's levels count from this size.
 const EDGE: usize = 512;
@@ -553,6 +553,9 @@ const CACHE_KEEP: usize = 4;
 
 struct CacheEntry {
     key: u64,
+    /// The picture it was measured on. While this exists no other picture can have its address, and `Arc::make_mut`
+    /// moves an edited one to a new address.
+    source: Weak<Rgb32f>,
     local_tone: Option<Weak<crate::local_tone::LocalTone>>,
     map: Option<Arc<ClarityMap>>,
 }
@@ -575,7 +578,9 @@ pub fn clear_cache() {
 
 /// The map of the photo `frame` shows (part of), measured or reused. Slider amounts, Exposure and the crop are
 /// independent of it; lens corrections, perspective, white balance and what runs before them are part of its key.
-pub(crate) fn for_frame(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame) -> Option<Arc<ClarityMap>> {
+/// Only a shared source's map is reused: nothing tells whether a borrowed one was edited since.
+pub(crate) fn for_frame(source: &Src<'_>, info: &SourceInfo, s: &DevelopSettings, frame: &Frame) -> Option<Arc<ClarityMap>> {
+    let src = source.image();
     if src.data.is_empty() || src.width == 0 || src.height == 0 {
         return None;
     }
@@ -588,21 +593,16 @@ pub(crate) fn for_frame(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, fr
     let wb = crate::local::wb_matrix_for(info, s).map(|m| m.map(|r| r.map(f32::to_bits)));
     let negative = crate::negative::enabled(s).then(|| format!("{:?}", s.negative));
     let tones: Vec<u32> = curve.light.iter().map(|v| v.to_bits()).collect();
-    let key = crate::hash_of((
-        src.data.as_ptr() as usize,
-        crate::optics::fingerprint(src),
-        format!("{frame:?}"),
-        (w, h),
-        wb,
-        negative,
-        (tones, curve.raw),
-        s.process.process(),
-    ));
-    let find =
-        |entries: &[CacheEntry]| entries.iter().position(|e| e.key == key && e.local_tone.as_ref().map(Weak::as_ptr) == local_tone.map(Arc::as_ptr));
-    {
+    let key = crate::hash_of((format!("{frame:?}"), (w, h), wb, negative, (tones, curve.raw), s.process.process()));
+    let shared = source.shared();
+    let find = |entries: &[CacheEntry], of: &Arc<Rgb32f>| {
+        entries.iter().position(|e| {
+            e.key == key && e.source.as_ptr() == Arc::as_ptr(of) && e.local_tone.as_ref().map(Weak::as_ptr) == local_tone.map(Arc::as_ptr)
+        })
+    };
+    if let Some(of) = shared {
         let mut entries = cache();
-        if let Some(i) = find(&entries) {
+        if let Some(i) = find(&entries, of) {
             let e = entries.remove(i);
             let map = e.map.clone();
             entries.push(e);
@@ -617,11 +617,14 @@ pub(crate) fn for_frame(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, fr
         let valid = shown(&frame, w, h);
         ClarityMap::build(proxy.map(log_lum), valid.as_deref(), curve).map(Arc::new)
     });
+    let Some(of) = shared else { return map };
     let mut entries = cache();
-    if let Some(i) = find(&entries) {
+    if let Some(i) = find(&entries, of) {
         entries.remove(i);
     }
-    entries.push(CacheEntry { key, local_tone: local_tone.map(Arc::downgrade), map: map.clone() });
+    // (a picture that is gone can't be asked for again)
+    entries.retain(|e| e.source.strong_count() > 0);
+    entries.push(CacheEntry { key, source: Arc::downgrade(of), local_tone: local_tone.map(Arc::downgrade), map: map.clone() });
     if entries.len() > CACHE_KEEP {
         entries.remove(0);
     }

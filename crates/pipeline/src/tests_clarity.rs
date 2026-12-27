@@ -1,11 +1,13 @@
 //! Process V46 Clarity (`clarity.rs`): what holds whatever its numbers are.
 
+use std::sync::Arc;
+
 use lightcraft_develop::{DevelopSettings, LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape, Process, WbMode};
 use lightcraft_geom::{Point, Rect};
 use lightcraft_raster::{Rgb32f, Rgba8};
 
 use crate::clarity::STRIDE;
-use crate::{RenderRequest, SourceInfo, plan, render};
+use crate::{RenderRequest, SourceInfo, plan, plan_shared, render};
 
 const W: usize = 480;
 const H: usize = 320;
@@ -138,6 +140,23 @@ fn what_comes_after_clarity_leaves_its_map_alone() {
     let warm = map(&s, 400).expect("Clarity needs a map");
     assert!(first != warm, "white balance comes before it");
     assert!(map(&settings(0.0), 200).is_none() && map(&masked(0.0, 0.0), 200).is_none(), "no Clarity, no map");
+}
+
+#[test]
+fn an_edited_picture_gets_a_map_of_its_own() {
+    // one tone, which needs no map, and then a square of another that no quick look at a few pixels is sure to meet
+    let edit = |img: &mut Rgb32f| (0..32 * 32).for_each(|i| img.set(200 + i % 32, 200 + i / 32, [0.5; 3]));
+    let (info, s, req) = (SourceInfo::default(), settings(80.0), RenderRequest::fit(512, 512));
+    let mut own = Rgb32f::filled(512, 512, [0.1; 3]);
+    assert!(plan(&own, &info, &s, &req).clarity.is_none());
+    edit(&mut own);
+    assert!(plan(&own, &info, &s, &req).clarity.is_some(), "a borrowed picture is measured each time");
+
+    let mut shared = Arc::new(Rgb32f::filled(512, 512, [0.1; 3]));
+    assert!(plan_shared(&shared, &info, &s, &req).clarity.is_none());
+    edit(Arc::make_mut(&mut shared)); // (the same pixels in memory, edited)
+    let map = || plan_shared(&shared, &info, &s, &req).clarity.expect("the square needs a map");
+    assert!(Arc::ptr_eq(&map(), &map()), "the same picture's map is reused");
 }
 
 #[test]

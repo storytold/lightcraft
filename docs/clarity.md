@@ -16,7 +16,7 @@ or a tone slider doesn't change what Clarity does.
 Both directions need the whole photo. Its long edge sets every size, and its tones set the range and the mean. So one
 map is measured on a render of the uncropped photo of at most 512 px, and every render reads it in the photo's
 coordinates: previews, crops, zoomed windows and exports, on the CPU and the GPU. It takes about 13 MB for a 3:2 photo,
-and up to four are kept.
+and up to four are kept, each for as long as its picture is the one it was measured on.
 
 A mask scales the strength at each pixel. Its Clarity adds to the global one, and the sum is held to −100..100.
 

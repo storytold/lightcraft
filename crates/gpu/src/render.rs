@@ -995,7 +995,7 @@ pub(crate) fn render(
         fail(FailKind::Limit, format!("invalid {}×{} source with {} pixels", src.width, src.height, src.data.len()));
         return None;
     }
-    let plan = lightcraft_pipeline::plan(src, info, s, req);
+    let plan = lightcraft_pipeline::plan_shared(src, info, s, req);
     let (w, h) = (plan.w, plan.h);
     // only the masks this output evaluates go into the kernel's Point Color table
     if !crate::mask_points_fit(&plan.settings, lightcraft_pipeline::masks::evaluated(&plan.settings.masks, &plan.frame, w, h)) {
