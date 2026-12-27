@@ -42,11 +42,17 @@ pub const H_POW: f32 = 2.4;
 pub const H_REACH: f32 = 0.8;
 pub const H_AMP_MIN: f32 = 0.2;
 pub const H_SPAN_MAX: f32 = 8.0;
-/// The bright end of a frame's light, as a percentile of its tones ([`P_LO`] is the dark one).
-const L_TOP: f32 = 0.995;
+/// A frame's light and its two ends: this share of the photo lies above the bright end, as [`P_LO`] of it lies below the dark
+/// one.
+const L_HI: f64 = 0.005;
 /// The light is the mean without the tones less than `L_APART` stops below the bright end: a blank sky or a white backdrop
 /// does not count, however large it is, unless a little of the photo is brighter still.
-const L_APART: f32 = 0.25;
+const L_APART: f64 = 0.25;
+/// None of these limits is a line that a patch steps over: each is averaged from half to one and a half times its value, so what a
+/// small change of the photo does to Shadows stays small (review on #6877).
+const L_SOFT: (f64, f64) = (0.5, 1.5);
+/// Black starts to count, as in [`BLACK`], over so many stops to either side.
+const L_BLACK_SOFT: f32 = 1.0;
 /// Shadows sets in `S_KNEE` stops below the light. From there down it grows by `S_SLOPE` stops per stop until `S_PEAK` of
 /// the way to the dark end (which counts as at least `S_DEPTH_MIN` stops below), and then falls as steeply. Each corner is
 /// rounded over about `S_ROUND` stops.
@@ -91,12 +97,26 @@ impl FrameRange {
         FrameRange { lo: self.lo + ev, hi: self.hi + ev, light: self.light.map(|l| l.shifted(ev)), ..self }
     }
 
-    /// The range of base-layer values `base` (log₂ luminance before exposure `ev`), from what [`counted`] of it;
-    /// `None` without a finite value.
+    /// The range of base-layer values `base` (log₂ luminance before exposure `ev`), from every value above
+    /// [`BLACK`] (a proxy of [`PROXY_EDGE`] px holds about 100 000), or every value when all are black; `None`
+    /// without a finite value.
     pub fn of(base: &[f32], ev: f32) -> Option<FrameRange> {
-        let (_, mut sample) = counted(base, base)?;
-        let lo = percentile(&mut sample, P_LO) + ev;
-        Some(FrameRange { lo, hi: percentile(&mut sample, P_HI) + ev, photo_span: None, light: None })
+        let finite = || base.iter().copied().filter(|v| v.is_finite());
+        let mut sample: Vec<f32> = finite().filter(|&v| v > BLACK).collect();
+        if sample.is_empty() {
+            sample = finite().collect();
+        }
+        if sample.is_empty() {
+            return None;
+        }
+        // the two percentiles by selection: no sort of the whole proxy on every render
+        let last = sample.len() - 1;
+        let mut at = |q: f32| {
+            let i = ((q * last as f32) as usize).min(last);
+            *sample.select_nth_unstable_by(i, f32::total_cmp).1 + ev
+        };
+        let lo = at(P_LO);
+        Some(FrameRange { lo, hi: at(P_HI), photo_span: None, light: None })
     }
 
     /// Takes what Shadows reads from `photo`, the whole photo this frame is a crop of: its light, and how strong Highlights
@@ -123,38 +143,80 @@ impl FrameRange {
     }
 }
 
-/// What counts in a small render (a proxy of [`PROXY_EDGE`] px holds about 100 000 pixels): its finite `tones` where its base
-/// layer `base` is above [`BLACK`], or all of them when the whole of it is black, after their `base`; `None` without any.
-fn counted(base: &[f32], tones: &[f32]) -> Option<(Vec<f32>, Vec<f32>)> {
-    let finite = || base.iter().zip(tones).filter(|(b, t)| b.is_finite() && t.is_finite());
-    let mut sample: (Vec<f32>, Vec<f32>) = finite().filter(|(b, _)| **b > BLACK).unzip();
-    if sample.0.is_empty() {
-        sample = finite().unzip();
-    }
-    (!sample.0.is_empty()).then_some(sample)
-}
-
-/// Percentile `q` (0..1) of `sample`, which is not empty: by selection, no sort of the whole proxy on every render.
-fn percentile(sample: &mut [f32], q: f32) -> f32 {
-    let last = sample.len() - 1;
-    *sample.select_nth_unstable_by(((q * last as f32) as usize).min(last), f32::total_cmp).1
-}
-
 /// A frame's own light and its two ends, from process V42. It knows nothing of the slider that follows it: so far global
 /// Shadows does ([`ShadowRange`]). Its tones are those of a base layer made from the mean of the three channels instead of
 /// luminance (log₂ from middle grey, after Exposure and Dehaze): of two colours as light as each other, blue lies higher than
 /// green.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrameLight {
-    /// The dark end: the 2nd percentile.
+    /// The dark end: around the 2nd percentile.
     pub dark: f32,
-    /// The mean of the linear light, without the brightest tones.
+    /// The mean of the linear light, without an even area at the bright end.
     pub light: f32,
-    /// The bright end: the 99.5th percentile.
+    /// The bright end: around the 99.5th percentile.
     pub top: f32,
     /// How far the base layer of the channels' mean lies above the one of luminance, all over the frame (a small plane, read
     /// bilinearly): what to add to a render's base layer to read its tone.
     pub mean: Arc<Plane>,
+}
+
+/// A pixel of the small render that a frame's light is measured on.
+#[derive(Clone, Copy)]
+struct Sample {
+    /// Its tone before Dehaze and Exposure's compression.
+    photo: f32,
+    /// The tone that Shadows reads after them.
+    tone: f32,
+    /// How much of a pixel it counts for.
+    area: f64,
+}
+
+/// The part of `sorted` between two shares of the area it covers: each sample with its own share of that part.
+fn band(sorted: &[Sample], (from, to): (f64, f64)) -> Vec<(Sample, f64)> {
+    let area: f64 = sorted.iter().map(|s| s.area).sum();
+    let mut end = 0.0;
+    let share = |s: &Sample| {
+        let start = end;
+        end += s.area / area;
+        (*s, (end.min(to) - start.max(from)).max(0.0) / (to - from))
+    };
+    sorted.iter().map(share).filter(|(_, share)| *share > 0.0).collect()
+}
+
+/// The mean light of the tones of `sorted` (by [`Sample::photo`]) that lie below a cut, averaged over all cuts from half to one
+/// and a half times [`L_APART`] below each of the tones around the bright end `bright`. Where less than [`P_LO`] of the photo lies
+/// below a cut, its mean goes over into that of the whole photo, which is that of an even one.
+fn mean_light(sorted: &[Sample], bright: &[(Sample, f64)]) -> f64 {
+    // the bright tones above a level, by how far they are above it: from the sums over each one and those after it
+    let mut sums = vec![(0.0, 0.0)];
+    for (b, share) in bright.iter().rev() {
+        let (shares, tones) = sums[sums.len() - 1];
+        sums.push((shares + share, tones + share * f64::from(b.photo)));
+    }
+    let over = |level: f64| {
+        let (shares, tones) = sums[bright.len() - bright.partition_point(|(b, _)| f64::from(b.photo) <= level)];
+        tones - shares * level
+    };
+    let (near, far) = (L_SOFT.0 * L_APART, L_SOFT.1 * L_APART);
+    // the share of the cuts that lie above a tone
+    let above = |tone: f64| ((over(tone + near) - over(tone + far)) / (far - near)).clamp(0.0, 1.0);
+
+    let light = |s: &Sample| s.area * f64::from(s.tone).exp2();
+    let (all, area) = sorted.iter().fold((0.0, 0.0), |(sum, area), s| (sum + light(s), area + s.area));
+    let whole = (all / area).log2();
+    let (mut mean, mut cuts) = (0.0, 1.0);
+    let (mut sum, mut below) = (0.0, 0.0);
+    for s in sorted {
+        let left = above(f64::from(s.photo));
+        if left < cuts {
+            let part = f64::from(smooth(0.0, P_LO, (below / area) as f32));
+            mean += (cuts - left) * if part > 0.0 { whole + part * ((sum / below).log2() - whole) } else { whole };
+            cuts = left;
+        }
+        sum += light(s);
+        below += s.area;
+    }
+    mean
 }
 
 impl FrameLight {
@@ -164,11 +226,20 @@ impl FrameLight {
     pub fn of(photo: &[f32], tones: &[f32], mean: Plane) -> Option<FrameLight> {
         // What counts is settled in `photo`: both stages push tones together, apart or into black, and a sky that started or
         // stopped to count in the middle of a drag would make the dark parts jump.
-        let (photo, mut tones) = counted(photo, tones)?;
-        let blank = percentile(&mut photo.clone(), L_TOP) - L_APART;
-        let lit: Vec<f64> = photo.iter().zip(&tones).filter(|(p, _)| **p < blank).map(|(_, &t)| f64::from(t.exp2())).collect();
-        let (dark, top) = (percentile(&mut tones, P_LO), percentile(&mut tones, L_TOP));
-        let light = if lit.is_empty() { top } else { (lit.iter().sum::<f64>() / lit.len() as f64).log2() as f32 };
+        let finite = photo.iter().zip(tones).filter(|(p, t)| p.is_finite() && t.is_finite()).map(|(&photo, &tone)| Sample { photo, tone, area: 1.0 });
+        let above_black = |s: Sample| Sample { area: s.area * f64::from(smooth(BLACK - L_BLACK_SOFT, BLACK + L_BLACK_SOFT, s.photo)), ..s };
+        let mut seen: Vec<Sample> = finite.clone().map(above_black).filter(|s| s.area > 0.0).collect();
+        if seen.is_empty() {
+            seen = finite.collect(); // (all of it is black)
+        }
+        if seen.is_empty() {
+            return None;
+        }
+        let ends = [(L_SOFT.0 * f64::from(P_LO), L_SOFT.1 * f64::from(P_LO)), (1.0 - L_SOFT.1 * L_HI, 1.0 - L_SOFT.0 * L_HI)];
+        seen.sort_unstable_by(|a, b| a.tone.total_cmp(&b.tone));
+        let [dark, top] = ends.map(|end| band(&seen, end).iter().map(|(s, share)| share * f64::from(s.tone)).sum::<f64>() as f32);
+        seen.sort_unstable_by(|a, b| a.photo.total_cmp(&b.photo));
+        let light = mean_light(&seen, &band(&seen, ends[1])) as f32;
         Some(FrameLight { dark, light, top, mean: Arc::new(mean) })
     }
 
@@ -395,6 +466,31 @@ mod tests {
         assert!((light(5000, 2.0) - small).abs() < 0.1 && (light(5000, 0.0) - small).abs() < 0.1);
         // the same area within the photo's own tones does
         assert!(light(5000, -2.0) > small + 0.5, "{} {small}", light(5000, -2.0));
+    }
+
+    /// A blank sky does not count (above), a patch that is brighter still brings it in, and a deep area moves the dark end: all
+    /// of it bit by bit, by the tone of an area and by its size. A cut at one level and a percentile switched the light by five
+    /// stops there (review on #6877).
+    #[test]
+    fn no_small_change_of_a_photo_switches_its_light() {
+        // the review's photo: a deep area, a dark one, an even sky, and a small patch in it
+        let frame = |deep: (f32, usize), dark: usize, patch: (f32, usize)| {
+            let areas = [deep, (-5.0, dark), (0.0, 4000 - deep.1 - dark - patch.1), patch];
+            light_of(&areas.iter().flat_map(|&(tone, n)| std::iter::repeat_n(tone, n)).collect::<Vec<_>>())
+        };
+        let lift = |light: FrameLight| ShadowRange::of(&light).shadows(1.0, -5.0);
+        let sweeps: [(&str, Vec<f32>); 5] = [
+            ("the patch gets brighter", (0..=300).map(|i| lift(frame((-9.0, 100), 1100, (0.002 * i as f32, 40)))).collect()),
+            ("the patch grows", (0..=80).map(|n| lift(frame((-9.0, 100), 1100, (1.0, n)))).collect()),
+            ("the deep area grows", (0..=200).map(|n| lift(frame((-9.0, n), 1100, (1.0, 40)))).collect()),
+            ("the deep area turns black", (0..=800).map(|i| lift(frame((-12.0 - 0.005 * i as f32, 200), 1100, (1.0, 40)))).collect()),
+            ("something appears in an even photo", (0..=200).map(|n| frame((-9.0, 0), n, (0.0, 0)).light).collect()),
+        ];
+        for (what, values) in sweeps {
+            let (low, high) = values.iter().fold((f32::MAX, f32::MIN), |(low, high), v| (low.min(*v), high.max(*v)));
+            let step = values.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+            assert!(high - low > 0.5 && step < 0.1 * (high - low), "{what}: {step} of {} stops at once", high - low);
+        }
     }
 
     #[test]
