@@ -6,6 +6,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::headless::Headless;
+use crate::state::RightPanel;
 use crate::{LightcraftApp, Services};
 
 const T: Duration = Duration::from_secs(20);
