@@ -1127,6 +1127,15 @@ impl crate::Session {
         crate::camera_looks::missing(&p.develop, &info, from_proxy)
     }
 
+    /// Whether photo `id`'s file decoded to another shape than the catalog's size gives it: another picture took the
+    /// file's place, or the size was read wrong at import. Crops are worked out from the catalog's size, so a 3:2 crop
+    /// comes out as a strip (issue #7049); Reload from Disk reads the size again. `false` until the file is decoded, and
+    /// for a preview-only raw, whose embedded preview may be trimmed.
+    pub fn stored_shape_is_wrong(&self, id: PhotoId) -> bool {
+        let Some(p) = self.catalog.photo(id).filter(|p| p.preview_only.is_none()) else { return false };
+        self.media.decoded_shape_differs(id, (p.width as usize, p.height as usize))
+    }
+
     /// Prefer decoder facts to header-only metadata for pixel-statistics commands.
     pub fn source_info(&self, id: PhotoId) -> SourceInfo {
         self.catalog.photo(id).map_or_else(SourceInfo::default, |p| self.source_info_of(p))

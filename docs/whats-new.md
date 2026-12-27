@@ -233,6 +233,12 @@
   library again. On desktop, LightCraft backs up the old catalog files in the library folder before upgrading.
   See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
 
+### Crop says when a photo's stored size is wrong
+- Crops are worked out from the size LightCraft stored when it added the photo. When that no longer matches the file,
+  a 3:2 crop can come out as a long strip. That happens, for example, when a landscape picture takes the place of a
+  portrait one with the same name on a memory card. The Crop panel now says so, with a button that reloads the photo
+  from disk. For agents, the crop commands return a `warning` (issue #7049).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory

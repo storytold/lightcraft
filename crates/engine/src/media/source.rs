@@ -245,6 +245,22 @@ impl DecodedSource {
         self.info.as_ref().filter(|_| !self.from_proxy)
     }
 
+    /// Whether these pixels can be a picture of `stored` size (the catalog's, upright) made smaller. A decode for a preview
+    /// or thumbnail averages whole blocks of the sensor and rounds, so a few pixels and a few percent don't count.
+    /// Always `true` for what isn't the original's own picture: a smart preview, a reduced copy, a demo scene.
+    pub(crate) fn has_shape_of(&self, stored: (usize, usize)) -> bool {
+        if self.original_info().is_none() || self.reduced {
+            return true;
+        }
+        let (sw, sh, w, h) = (stored.0 as f64, stored.1 as f64, self.image.width as f64, self.image.height as f64);
+        if sw < 1.0 || sh < 1.0 || w < 1.0 || h < 1.0 {
+            return true;
+        }
+        // the side the stored shape gives the picture beside its long one
+        let (is, expected) = if w >= h { (h, w * sh / sw) } else { (w, h * sw / sh) };
+        (is - expected).abs() <= 2.0 + 0.05 * is.min(expected)
+    }
+
     /// Whether this source can stand for one decoded with the camera profiles `key` stands for: a raw decode must match
     /// them, nothing else is developed with one.
     pub fn fits_profiles(&self, key: u64) -> bool {

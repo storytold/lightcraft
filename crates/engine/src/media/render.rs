@@ -751,8 +751,12 @@ impl RenderJob {
                 } else {
                     Ok(())
                 };
+                // A view of a photo whose stored size is wrong is not kept: a later session has to decode the file to
+                // see that and say so (`Session::stored_shape_is_wrong`).
+                let right_shape = info.native_size.is_none_or(|stored| source.has_shape_of(stored));
                 if let Some((cache, key)) = &self.view_cache
                     && can_keep
+                    && right_shape
                     && self.request.quality == Quality::Full
                     && (display.is_none() || srgb.is_some())
                 {

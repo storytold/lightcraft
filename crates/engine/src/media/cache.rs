@@ -406,6 +406,18 @@ impl MediaCache {
         Some((s.info_or(header), s.from_proxy))
     }
 
+    /// Whether a decoded source of photo `id` in memory has another shape than its `stored` size
+    /// ([`DecodedSource::has_shape_of`]).
+    pub(super) fn decoded_shape_differs(&self, id: PhotoId, stored: (usize, usize)) -> bool {
+        self.full
+            .iter()
+            .filter(|e| e.photo == id)
+            .map(|e| &e.source)
+            .chain(self.previews.iter().filter(|e| e.0 == id).map(|e| &e.1))
+            .chain(self.thumbs.peek(&id))
+            .any(|s| !s.has_shape_of(stored))
+    }
+
     pub fn insert(&mut self, id: PhotoId, level: SourceLevel, img: Arc<Rgb32f>) {
         self.insert_source(id, level, DecodedSource::new(img, None));
     }
