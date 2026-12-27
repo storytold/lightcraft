@@ -27,3 +27,6 @@ x509-cert = { version = "0.2.5", features = ["builder"] }
 # a resumed download is opened without following a link (safe, no unsafe code)
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }
+
+[dev-dependencies]
+lightcraft-testkit = { workspace = true }
