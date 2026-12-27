@@ -641,26 +641,37 @@ fn selection(list: &[Item], planes: &[Vec<f32>; 3]) -> Vec<f32> {
     a
 }
 
-fn any_step() -> impl proptest::strategy::Strategy<Value = Step> {
+/// A step, `building` (Invert and shapes) or changing (mostly deletes, with Invert, shapes, duplicates and pastes
+/// between them).
+fn any_step(building: bool) -> proptest::strategy::BoxedStrategy<Step> {
     use proptest::strategy::Just;
     let op = proptest::prop_oneof![Just(MaskOp::Add), Just(MaskOp::Subtract), Just(MaskOp::Intersect)];
+    let shape = (0..3usize, op, proptest::bool::ANY).prop_map(|(k, op, inv)| Step::Shape(k, op, inv));
+    if building {
+        return proptest::prop_oneof![Just(Step::Invert), shape].boxed();
+    }
     proptest::prop_oneof![
-        3 => Just(Step::Invert),
-        4 => (0..3usize, op, proptest::bool::ANY).prop_map(|(k, op, inv)| Step::Shape(k, op, inv)),
-        4 => (0..8usize).prop_map(Step::Remove),
+        2 => Just(Step::Invert),
+        2 => shape,
+        6 => (0..8usize).prop_map(Step::Remove),
         1 => (0..8usize).prop_map(Step::Duplicate),
         1 => Just(Step::Paste),
     ]
+    .boxed()
 }
 
 proptest::proptest! {
-    #![proptest_config(proptest::prelude::ProptestConfig { cases: 512, ..Default::default() })]
+    #![proptest_config(proptest::prelude::ProptestConfig { cases: 1024, ..Default::default() })]
     /// Review of #5582 d7 and d8: a mask built and changed by any steps (shapes of each operation, inverted or not,
     /// Invert Mask, any number of deletes in any order, duplicates and pastes between them) renders, after every step,
     /// what the model's list says (`lightcraft_develop::Inversions`), at fractional coverage.
     #[test]
-    fn a_mask_renders_what_its_list_says_through_any_edits(steps in proptest::collection::vec(any_step(), 1..16)) {
+    fn a_mask_renders_what_its_list_says_through_any_edits(
+        built in proptest::collection::vec(any_step(true), 1..10),
+        changed in proptest::collection::vec(any_step(false), 1..12),
+    ) {
         use proptest::prelude::*;
+        let steps = [built, changed].concat();
         let f = frame(8, 8);
         let (img, l) = (Rgb32f::new(8, 8), Plane::new(8, 8));
         let ends = [Point::new(1.0, 0.0), Point::new(0.0, 1.0), Point::new(1.0, 1.0)];
