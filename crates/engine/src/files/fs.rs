@@ -1,4 +1,4 @@
-use super::load::{load_vec, load_vec_pair, load_vec_reduced};
+use super::load::{load_vec, load_vec_for_look, load_vec_pair, load_vec_reduced};
 use super::preview::{fit_box, fs_preview_loader, preview_orientation};
 use super::probe::probe_bytes;
 use super::{Arc, DenoiseSpec, FileLoader, FileProbe, Filter, PairLoader, ReducedLoader, fit};
@@ -13,12 +13,9 @@ pub(super) fn read_prefix(file: &mut std::fs::File, path: &str, total: u64) -> R
 
 /// The file's first `len` bytes, read from the start.
 pub(super) fn read_prefix_at(file: &mut std::fs::File, path: &str, len: u64) -> Result<Vec<u8>, String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let len = usize::try_from(len).map_err(|_| format!("{path}: file too large"))?;
-    let mut prefix = vec![0u8; len];
+    use std::io::{Seek, SeekFrom};
     file.seek(SeekFrom::Start(0)).map_err(|e| format!("{path}: {e}"))?;
-    file.read_exact(&mut prefix).map_err(|e| format!("{path}: {e}"))?;
-    Ok(prefix)
+    crate::read_file::read_exactly(file, len).map_err(|e| format!("{path}: {e}"))
 }
 
 /// The end of a Fuji RAF's preview block, from the two big-endian u32s every RAF header carries at
@@ -103,6 +100,12 @@ pub fn fs_reduced_loader() -> ReducedLoader {
     Arc::new(|path: &str, max_edge: usize, with: RawDecode<'_>| fs_load(path, max_edge, |bytes| load_vec_reduced(bytes, max_edge, with)))
 }
 
+/// The filesystem loader for a photo whose profile is a measured look: [`load_vec_for_look`] of the file, gated like
+/// [`fs_hooks`]' loader.
+pub fn fs_look_loader() -> FileLoader {
+    Arc::new(|path: &str, max_edge: usize, with: RawDecode<'_>| fs_load(path, max_edge, |bytes| load_vec_for_look(bytes, max_edge, with)))
+}
+
 /// Read `path` and `load` it, waiting on [`crate::memory::work_gate`] as [`fs_hooks`] explains.
 fn fs_load<T>(path: &str, max_edge: usize, load: impl FnOnce(Vec<u8>) -> Result<T, String>) -> Result<T, String> {
     let len = std::fs::metadata(path).map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX)).unwrap_or(0);
@@ -132,6 +135,7 @@ impl crate::Session {
         let (l, p) = fs_hooks();
         self.media.file_loader = Some(l);
         self.media.reduced_loader = Some(fs_reduced_loader());
+        self.media.look_loader = Some(fs_look_loader());
         self.media.file_probe = Some(p);
         self.media.preview_loader = Some(fs_preview_loader());
         self.media.denoise.loader = Some(fs_pair_loader());

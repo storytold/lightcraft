@@ -9,7 +9,7 @@ USAGE: lightcraft [OPTIONS] [FILES/FOLDERS…]   (files and folders are imported
 OPTIONS:
   --library DIR    open (or create) this library (env LIGHTCRAFT_LIBRARY; default: the last library opened, or
                    a list of the recent ones with Settings > General > At launch: Ask me or Alt/Option held,
-                   else ~/Pictures/LightCraft Library)
+                   else LightCraft Library in your Pictures folder)
   --no-demo        don't seed a new library with the procedural demo photos
   --memory         throwaway in-memory session (alias --demo); nothing is saved
   --control PORT   serve the JSON-lines control channel on 127.0.0.1:PORT (env LIGHTCRAFT_CONTROL_PORT;
@@ -22,7 +22,8 @@ ENVIRONMENT:
   LIGHTCRAFT_CONFIG_DIR=DIR   use this settings folder instead of the platform default (empty = no settings folder).
                    Without it, a portable.txt file next to the program puts the folder beside it (LightCraftData)
   LIGHTCRAFT_GPU_BACKEND=dx12|vulkan|metal|auto|off   graphics backend (default: DX12 on Windows, Metal on macOS,
-                   Vulkan on Linux; off = render on the CPU); else WGPU_BACKEND. LIGHTCRAFT_GPU=0: CPU rendering.
+                   Vulkan on Linux; off = render on the CPU); else WGPU_BACKEND. LIGHTCRAFT_GPU=0: CPU rendering;
+                   LIGHTCRAFT_GPU=1: GPU rendering even on older AMD cards on macOS, which start on the CPU.
   LIGHTCRAFT_SAM3_DIR=DIR   the SAM 3 model for Object / Describe masks (default: <settings folder>/models/sam3;
                    optional: LightCraft offers to download it when first needed)
   LIGHTCRAFT_SAM3_MIRRORS=URL,…   where to download the SAM 3 model from (base URLs, tried in order)
@@ -60,11 +61,12 @@ pub(crate) fn launch_library_choice(
 pub(crate) struct LaunchArgs {
     pub(crate) files: Vec<String>,
     pub(crate) library: Option<std::path::PathBuf>,
-    pub(crate) notices: Vec<String>,
+    pub(crate) notices: Vec<lightcraft_ui_egui::panels::notices::Notice>,
 }
 
 pub(crate) fn launch_imports_in(args: &[String], cwd: Option<&std::path::Path>, home: Option<&std::path::Path>) -> LaunchArgs {
     use lightcraft_engine::import::{LaunchPath, launch_deadline, launch_path_until};
+    use lightcraft_ui_egui::panels::notices::{self as heading, Notice};
     let (mut files, mut notices, mut library) = (Vec::new(), Vec::new(), None);
     // one deadline for every argument's library check: they all run before the window opens
     let deadline = launch_deadline();
@@ -73,13 +75,18 @@ pub(crate) fn launch_imports_in(args: &[String], cwd: Option<&std::path::Path>, 
             Some(LaunchPath::Library(dir)) if library.is_none() => library = Some(std::path::PathBuf::from(dir)),
             Some(LaunchPath::Library(dir)) => {
                 log::warn!("one library at a time: not opening {dir} given at launch");
-                notices.push(format!("{dir} was not opened: LightCraft opens one library at a time. Open it with File ▸ Open Library…"));
+                notices.push(Notice::new(
+                    heading::LIBRARY_NOT_OPENED,
+                    format!("{dir} was not opened: LightCraft opens one library at a time. Open it with File → Open Library…"),
+                ));
             }
             Some(LaunchPath::Import(p)) => files.push(p),
             Some(LaunchPath::Refused { path, why }) => {
                 log::warn!("not importing {path} given at launch: {why}");
-                notices
-                    .push(format!("{path} was not imported: it is {why}. To import from it, choose a folder inside it with File → Import Photos…"));
+                notices.push(Notice::new(
+                    heading::NOT_IMPORTED,
+                    format!("{path} was not imported: it is {why}. To import from it, choose a folder inside it with File → Import Photos…"),
+                ));
             }
             None => {}
         }
@@ -150,13 +157,16 @@ pub(crate) fn install_panic_hooks(logger: Option<&'static super::logging::AppLog
     }
 }
 
-/// What to tell the user when LightCraft stopped while running (`error`), and why when the GPU
-/// was lost (`lost`): GPU rendering is off from the next start.
-pub(crate) fn stopped_text(error: &str, lost: Option<&str>) -> String {
-    match lost {
+/// What to tell the user when LightCraft stopped while running, including any reported GPU failure.
+pub(crate) fn stopped_text(error: &str, gpu_failure: Option<&str>) -> String {
+    use lightcraft_ui_egui::i18n::tr;
+    match gpu_failure {
         Some(reason) => format!(
-            "{error}. The graphics driver reset the GPU ({reason}). LightCraft renders on the CPU from its next start; \
-             Settings → Performance → Use the GPU for rendering turns the GPU back on"
+            "{error}. {} ({reason}). {}",
+            tr("GPU failure"),
+            tr(
+                "LightCraft renders on the CPU from its next start. You can turn GPU rendering back on in Settings → Performance → Use the GPU for rendering."
+            ),
         ),
         None => error.to_string(),
     }

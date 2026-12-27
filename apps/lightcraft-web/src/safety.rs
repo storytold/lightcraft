@@ -3,7 +3,7 @@
 //! instead of a dead page after a panic, and backup / restore of the whole library
 //! ([`crate::backup`]).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use js_sys::{Reflect, Uint8Array};
@@ -16,12 +16,13 @@ use crate::backup::{
     ACTIVE_LIBRARY, README, ZipWriter, data_offset, find_central, original_entry, parse_central, restore_plan, restored_dir_name, tail_len,
     valid_hash, verify, verify_original,
 };
-use crate::files::{Files, LIBRARY_FILES};
+use crate::files::Files;
 use crate::store::storage_key;
 
 thread_local! {
     /// Messages for the user, shown by the app on its next frame.
     static NOTICES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static TAB_LOCK_HELD: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Queue a message for the user (shown for several seconds; also logged).
@@ -98,6 +99,11 @@ pub fn install_panic_hook() {
 /// The name of the lock that keeps a library to one tab.
 const TAB_LOCK: &str = "lightcraft-library";
 
+/// True only after this page has been granted the lock.
+pub fn tab_lock_held() -> bool {
+    TAB_LOCK_HELD.get()
+}
+
 /// Hold the library lock for as long as this page lives (Web Locks API). `Some(true)`: ours;
 /// `Some(false)`: another tab of this site has it; `None`: the browser can't tell (no Web Locks, or
 /// it refused the request).
@@ -112,7 +118,12 @@ pub async fn acquire_tab_lock() -> Option<bool> {
             let ours = !lock.is_null() && !lock.is_undefined();
             let _ = resolve.call1(&JsValue::NULL, &ours.into());
             // keep the lock until the page goes away: a promise that never settles
-            if ours { js_sys::Promise::new(&mut |_, _| {}).into() } else { JsValue::NULL }
+            if ours {
+                TAB_LOCK_HELD.set(true);
+                js_sys::Promise::new(&mut |_, _| {}).into()
+            } else {
+                JsValue::NULL
+            }
         });
         // a refused request never calls `cb`: settle with its error instead of waiting forever
         match request.call3(&locks, &TAB_LOCK.into(), &opts, &cb) {
@@ -166,19 +177,13 @@ pub async fn backup(files: Files, backend: Backend, names: HashMap<String, Strin
     let parts = js_sys::Array::new();
     let mut zip = ZipWriter::default();
     let mut bytes = 0f64;
-    let mut add = |zip: &mut ZipWriter, name: &str, data: &[u8]| -> Result<(), String> {
-        let header = zip.entry(name, data)?;
-        parts.push(&Uint8Array::from(&header[..]));
+    let mut emit = |header: &[u8], data: &[u8]| {
+        parts.push(&Uint8Array::from(header));
         parts.push(&Uint8Array::from(data));
         bytes += (header.len() + data.len()) as f64;
-        Ok(())
     };
-    add(&mut zip, "README.txt", README.as_bytes())?;
-    for name in LIBRARY_FILES {
-        if let Some(d) = files.get(name) {
-            add(&mut zip, &format!("library/{name}"), &d)?;
-        }
-    }
+    emit(&zip.entry("README.txt", README.as_bytes())?, README.as_bytes());
+    zip.library_entries(&files, &mut emit)?;
     let mut originals = 0;
     for hash in backend.list("originals").await? {
         if !valid_hash(&hash) {
@@ -187,7 +192,7 @@ pub async fn backup(files: Files, backend: Backend, names: HashMap<String, Strin
         match backend.read(&storage_key(&hash)).await {
             Ok(Some(data)) => {
                 let name = names.get(&hash).map_or("original", String::as_str);
-                add(&mut zip, &original_entry(&hash, name), &data)?;
+                emit(&zip.entry(&original_entry(&hash, name), &data)?, &data);
                 originals += 1;
             }
             Ok(None) => {}

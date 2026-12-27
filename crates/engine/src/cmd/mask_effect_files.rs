@@ -46,7 +46,6 @@ fn setting_label(key: &str) -> String {
     let k = key.trim_start_matches("Local");
     let lower = k.to_ascii_lowercase();
     match lower.as_str() {
-        "grain" => "Grain".into(),
         "toningluminance" => "Color luminance".into(),
         "pointcolors" => "Point Color".into(),
         "refinesaturation" => "Refine Saturation".into(),
@@ -95,8 +94,7 @@ fn delocalize(t: &str) -> &str {
 }
 
 /// A Lightroom local adjustment preset → an effect named after its title (else `stem`), and the
-/// settings we have no equivalent for (e.g. `Grain`, `Point Color`), which the effect keeps in
-/// `extra`.
+/// settings we have no equivalent for (e.g. `Point Color`), which the effect keeps in `extra`.
 pub fn parse_lr_local_template(text: &str, stem: &str) -> std::result::Result<(MaskEffect, Vec<String>), String> {
     let root = parse_lua(text.trim_start_matches('\u{feff}'))?;
     if root.get("type").and_then(Lua::str) != Some(LR_LOCAL_TYPE) {
@@ -136,7 +134,15 @@ fn build(name: String, values: Map<String, Value>, extra: Map<String, Value>) ->
 
 /// The local slider fields of a Camera Raw local correction preset: its top-level `crs:Local*`
 /// properties, or (a preset typed `Local` without them) its first correction's.
+///
+/// The file's declared type wins: a file typed anything but `Local` (a develop preset, a profile
+/// written as XMP, `crs:PresetType="Look"`) is never a local preset, whatever `crs:Local*` fields
+/// it also carries. Only a file that declares no type is judged by its fields.
 fn xmp_local_fields(d: &lightcraft_meta::XmpData) -> Option<Map<String, Value>> {
+    let declared = d.properties.get("crs:PresetType").and_then(|v| v.first()).map(|t| t.trim()).filter(|t| !t.is_empty());
+    if declared.is_some_and(|t| !t.eq_ignore_ascii_case("local")) {
+        return None;
+    }
     let mut out = Map::new();
     for (k, v) in &d.properties {
         if let Some(name) = k.strip_prefix("crs:").filter(|n| n.starts_with("Local") && !n.contains('/'))
@@ -148,10 +154,8 @@ fn xmp_local_fields(d: &lightcraft_meta::XmpData) -> Option<Map<String, Value>> 
     if !out.is_empty() {
         return Some(out);
     }
-    let typed_local = d.properties.get("crs:PresetType").and_then(|v| v.first()).is_some_and(|t| t.trim().eq_ignore_ascii_case("local"));
-    if !typed_local {
-        return None;
-    }
+    // (a preset typed `Local` without them: its first correction's)
+    declared?;
     let correction = crate::crs_masks::CONTAINERS.iter().find_map(|c| d.values.get(*c).and_then(|l| l.items().first()))?;
     let lightcraft_meta::XmpValue::Struct(m) = correction else { return None };
     for (k, v) in m {
@@ -270,29 +274,39 @@ fn effect_group_from_dir(dir: &str) -> Option<String> {
     group_from_dir(&kept.join("/"))
 }
 
+/// Take local presets from a ZIP, leaving the other entries for the develop preset reader.
+pub(super) fn zip_effects(
+    file: &str,
+    dir_group: Option<String>,
+    out: &mut Vec<Found>,
+    failed: &mut Vec<(String, String)>,
+) -> impl FnMut(&str, &[u8]) -> bool {
+    let zip_group = effect_group_from_dir(&stem_of(file)).or(dir_group);
+    move |inner, data| {
+        let Some(parsed) = parse_bytes(inner, data) else { return false };
+        let label = format!("{file}/{inner}");
+        match parsed {
+            Ok(list) => {
+                let inner_dir = inner.rsplit_once('/').map(|(d, _)| d).unwrap_or_default();
+                let group = effect_group_from_dir(inner_dir).or_else(|| zip_group.clone());
+                push(out, list, &label, format!("{file}/{inner_dir}"), group, inner);
+            }
+            Err(e) => failed.push((label, e)),
+        }
+        true
+    }
+}
+
 /// Effects found in `bytes` of file `file` (a `.zip` is opened: the local presets inside).
 /// `dir_group`: the group the file's folder gives. Errors are `(file, message)`.
 pub fn found_in(file: &str, bytes: &[u8], dir_group: Option<String>, out: &mut Vec<Found>, failed: &mut Vec<(String, String)>) -> bool {
     let dir = std::path::Path::new(file).parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
     if ext_of(file) == "zip" {
         let Ok(entries) = read_zip(bytes) else { return false };
-        let zip_group = effect_group_from_dir(&stem_of(file)).or(dir_group);
+        let mut take_effect = zip_effects(file, dir_group, out, failed);
         let mut any = false;
         for (inner, data) in entries {
-            let inner_dir = inner.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
-            let group = effect_group_from_dir(&inner_dir).or_else(|| zip_group.clone());
-            let label = format!("{file}/{inner}");
-            match parse_bytes(&inner, &data) {
-                Some(Ok(list)) => {
-                    any = true;
-                    push(out, list, &label, format!("{file}/{inner_dir}"), group, &inner);
-                }
-                Some(Err(e)) => {
-                    any = true;
-                    failed.push((label, e));
-                }
-                None => {}
-            }
+            any |= take_effect(&inner, &data);
         }
         return any;
     }
@@ -453,11 +467,10 @@ fn effect_files(paths: &[String]) -> Vec<(String, Option<String>, bool)> {
 
 /// Read a file of at most [`MAX_FILE`] bytes.
 pub fn read_capped(path: &str) -> std::result::Result<Vec<u8>, String> {
-    let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
-    if len > MAX_FILE {
-        return Err(format!("too large for a preset file ({} MB)", len >> 20));
-    }
-    std::fs::read(path).map_err(|e| e.to_string())
+    lightcraft_catalog::safe_file::read_regular(path, MAX_FILE).map_err(|e| match e.kind() {
+        std::io::ErrorKind::InvalidData => format!("too large for a preset file (more than {} MB)", MAX_FILE >> 20),
+        _ => e.to_string(),
+    })
 }
 
 pub fn import_effects(s: &mut Session, p: &Value) -> Result<Value> {
@@ -562,8 +575,9 @@ mod tests {
         assert!((e.adjust.texture + 30.0).abs() < 1e-9);
         assert!((e.adjust.noise - 10.0).abs() < 1e-9);
         assert!((e.adjust.amount - 100.0).abs() < 1e-9);
-        assert_eq!(unmapped, vec!["Color luminance".to_string(), "Grain".into(), "Point Color".into()]);
-        assert_eq!(e.extra.get("grain"), Some(&json!(0.25)), "kept for export");
+        assert_eq!(unmapped, vec!["Color luminance".to_string(), "Point Color".into()]);
+        assert_eq!(e.adjust.grain, 25.0, "grain is a local slider now");
+        assert!(!e.extra.contains_key("grain"));
         assert_eq!(e.extra["pointColors"][0]["HueRange"]["UpperFull"], json!(0.6));
         assert!(!e.extra.contains_key("refineSaturation"), "zero settings aren't kept");
     }
@@ -619,7 +633,8 @@ mod tests {
         let (e, unmapped) = parse_local_xmp(ACR, "file").unwrap();
         assert_eq!((e.name.as_str(), e.group.as_str()), ("Lift Shadows", "Faces"));
         assert_eq!((e.adjust.exposure, e.adjust.shadows), (1.0, 40.0));
-        assert_eq!(unmapped, vec!["Grain".to_string()]);
+        assert_eq!(e.adjust.grain, 20.0, "LocalGrain is a fraction, x100");
+        assert!(unmapped.is_empty(), "{unmapped:?}");
         // a develop preset is not one
         let develop = ACR
             .replace(

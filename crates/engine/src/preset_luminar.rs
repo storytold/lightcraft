@@ -182,6 +182,71 @@ fn curve_points(param: &Plist) -> Option<Vec<(f64, f64)>> {
     ok.then_some(pts)
 }
 
+/// How far from a moved-in end `faded()` puts its helper points: more than the curve editor's minimum gap between
+/// points (0.01), so the end has room to move on both sides.
+const HELPER_GAP: f64 = 0.02;
+
+/// The curve editor's minimum gap between points.
+const POINT_GAP: f64 = 0.01;
+
+/// How far the stored curve of a faded look may stray from the faded curve before `faded()` adds points, where the
+/// new points keep `POINT_GAP` from their neighbours; and where they would not (a segment under twice `POINT_GAP`).
+const FADE_TOLERANCE: f64 = 0.002;
+const NARROW_TOLERANCE: f64 = 0.004;
+
+/// The curve `pts` (sorted by x) at a layer's `opacity`: its points fade toward the identity. A curve that stops short
+/// of a corner holds flat beyond its end, and that part fades too, so it is no longer flat: it gets a point of its own
+/// at the corner. A point close to the end on either side keeps the bend there from reaching into the rest of the curve;
+/// they sit `HELPER_GAP` from the end (less only where the room is short), and a helper that would come closer than
+/// `POINT_GAP` to another point is left out, so the points can still be dragged. Where the stored curve still strays
+/// from the faded one by more than `FADE_TOLERANCE` (a steep segment next to a moved-in end), points are added there;
+/// in a segment under twice `POINT_GAP` wide that only happens past `NARROW_TOLERANCE`, and the new points may then sit
+/// closer than `POINT_GAP`: the fade is kept over the editor's spacing.
+fn faded(pts: &[(f64, f64)], opacity: f64) -> Vec<(f64, f64)> {
+    use lightcraft_color::spline::MonotoneCurve;
+    let curve = MonotoneCurve::new(pts);
+    let target = |x: f64| x + (curve.eval(x) - x) * opacity;
+    let mut xs: Vec<f64> = pts.iter().map(|p| p.0).collect();
+    if let (true, [first, second, ..], [.., before, last]) = (opacity < 1.0, pts, pts) {
+        let near = |room: f64| (room / 2.0).min(HELPER_GAP);
+        // the corners are kept; a helper only where it leaves `POINT_GAP` to every point already there
+        let mut helpers = Vec::new();
+        if first.0 > 0.0 {
+            xs.push(0.0);
+            helpers.extend([first.0 - near(first.0), first.0 + near(second.0 - first.0)]);
+        }
+        if last.0 < 1.0 {
+            xs.push(1.0);
+            helpers.extend([last.0 - near(last.0 - before.0), last.0 + near(1.0 - last.0)]);
+        }
+        for x in helpers {
+            if xs.iter().all(|&o| (o - x).abs() >= POINT_GAP - 1e-9) {
+                xs.push(x);
+            }
+        }
+        xs.sort_by(f64::total_cmp);
+        // bisect the segments where the stored curve strays from the faded one
+        for _ in 0..8 {
+            let stored = MonotoneCurve::new(&xs.iter().map(|&x| (x, target(x))).collect::<Vec<_>>());
+            let strays = |w: &[f64]| {
+                // a segment too narrow to split and keep `POINT_GAP` is split only for a visible error
+                let tolerance = if w[1] - w[0] < 2.0 * POINT_GAP { NARROW_TOLERANCE } else { FADE_TOLERANCE };
+                (1..8).any(|k| {
+                    let x = w[0] + (w[1] - w[0]) * f64::from(k) / 8.0;
+                    (stored.eval(x) - target(x)).abs() > tolerance
+                })
+            };
+            let split: Vec<f64> = xs.windows(2).filter(|w| w[1] - w[0] > 1e-4 && strays(w)).map(|w| (w[0] + w[1]) / 2.0).collect();
+            if split.is_empty() || xs.len() + split.len() > 256 {
+                break;
+            }
+            xs.extend(split);
+            xs.sort_by(f64::total_cmp);
+        }
+    }
+    xs.into_iter().map(|x| (x, target(x))).collect()
+}
+
 /// `MIPLSmartContrastEffect` → `SmartContrast`.
 fn short(effect: &str) -> &str {
     let e = effect.strip_prefix("MIPL").unwrap_or(effect);
@@ -237,8 +302,7 @@ impl Acc {
                         if let (Some(crs), Some(pts)) = (crs, curve_points(pv))
                             && !self.curves.contains_key(crs)
                         {
-                            // a curve at partial opacity: the points fade toward the identity
-                            self.curves.insert(crs.to_string(), pts.into_iter().map(|(x, y)| (x, x + (y - x) * opacity)).collect());
+                            self.curves.insert(crs.to_string(), faded(&pts, opacity));
                             continue;
                         }
                         if pv.get("OptionalData").is_some() {
@@ -292,7 +356,13 @@ pub fn read_lmp(path: &str, bytes: &[u8], group: Option<String>) -> Result<Impor
     acc.layers(layers.array(), 1.0);
     let mut props = Props::new();
     for (k, (v, (lo, hi))) in &acc.sums {
-        props.insert(format!("crs:{k}"), vec![format!("{}", v.clamp(*lo, *hi))]);
+        let mut v = v.clamp(*lo, *hi);
+        if k == "IncrementalTemperature" {
+            // Luminar's relative Temperature keeps our mired-shift scale (0.8 mired per step around
+            // 6500 K); `crs:IncrementalTemperature` counts 100 K per step, so carry the Kelvin over.
+            v = (crate::crs::mired_to_kelvin(v) - 6500.0) / 100.0;
+        }
+        props.insert(format!("crs:{k}"), vec![format!("{v}")]);
     }
     for (k, pts) in &acc.curves {
         props.insert(format!("crs:{k}"), pts.iter().map(|(x, y)| format!("{}, {}", x * 255.0, y * 255.0)).collect());
@@ -481,13 +551,67 @@ mod tests {
         assert_eq!(s["mixer"]["green"]["lum"], json!(4.0));
         assert_eq!(s["vignette"]["amount"], json!(-20.0));
         assert_eq!(s["vignette"]["midpoint"], json!(40.0));
-        assert!(s["wb"]["temp"].as_f64().unwrap() > 6500.0, "a warm shift: {}", s["wb"]);
+        let temp = s["wb"]["temp"].as_f64().unwrap();
+        assert!((temp - 7050.0).abs() < 1.0, "Temperature +15 keeps the 0.8 mired per step shift: {}", s["wb"]);
         let c = s["curve"]["master"].as_array().unwrap();
         assert_eq!(c.len(), 3);
         assert!((c[0]["y"].as_f64().unwrap() - 0.1).abs() < 1e-9 && (c[2]["y"].as_f64().unwrap() - 0.9).abs() < 1e-9);
         assert_eq!(i.unmapped, ["AIStructure.Boost", "OrtonFilter.Amount", "Contrast.Contrast", "Screened: blend mode Screen"]);
         assert!(s["light"]["contrast"] == json!(12.0), "the screen-blended layer isn't folded in");
         lightcraft_develop::DevelopSettings::default().merged(s).expect("valid develop settings");
+    }
+
+    #[test]
+    fn a_layers_opacity_fades_the_whole_curve() {
+        // a curve on a layer at `amount`, as the preset holds it
+        let curve = |pts: &[(f64, f64)], amount: f64| {
+            let data: String = pts.iter().map(|(x, y)| format!("<real>{x}</real><real>{y}</real>")).collect();
+            let rgb = format!("<key>RGB</key><dict><key>OptionalData</key><array><real>0.5</real>{data}</array></dict>");
+            let lmp = look(&layer("CurveLayer", amount, "Normal", &[("MIPLCurveEffect", rgb)], ""), "");
+            let i = read_presets("Curve.lmp", lmp.as_bytes(), None).unwrap().remove(0);
+            let held = i.preset.settings["curve"]["master"].as_array().unwrap().clone();
+            let held: Vec<_> = held.iter().map(|p| (p["x"].as_f64().unwrap(), p["y"].as_f64().unwrap())).collect();
+            (held.clone(), lightcraft_color::spline::MonotoneCurve::new(&held))
+        };
+        // the editor keeps points at least 0.01 apart: the stored points must leave room to edit
+        let roomy = |pts: &[(f64, f64)], amount: f64| {
+            let (held, c) = curve(pts, amount);
+            assert!(held.windows(2).all(|w| w[1].0 - w[0].0 >= 0.01 - 1e-9), "{pts:?} at {amount}: points too close: {held:?}");
+            c
+        };
+        // ends close to a corner or to each other: helpers that would crowd another point are left out
+        for pts in [&[(0.015, 0.2), (0.8, 0.8)][..], &[(0.2, 0.2), (0.23, 0.23)], &[(0.2, 0.2), (0.215, 0.22), (0.8, 0.8)]] {
+            for amount in [0.5, 0.9] {
+                roomy(pts, amount);
+            }
+        }
+        // a steep segment next to a moved-in end: the stored curve follows the fade inside it too
+        for pts in [&[(0.4, 0.1), (0.41, 0.9)][..], &[(0.2, 0.1), (0.5, 0.2), (0.51, 0.9)]] {
+            for amount in [0.5, 0.9] {
+                let (full, faded) = (curve(pts, 1.0).1, curve(pts, amount).1);
+                for x in (0..=10_000).map(|i| f64::from(i) / 10_000.0) {
+                    let (want, got) = (x + (full.eval(x) - x) * amount, faded.eval(x));
+                    assert!((want - got).abs() < 0.005, "{pts:?} at {amount}, x = {x}: {got}, not {want}");
+                }
+            }
+        }
+        // ends moved in from the corners, on one side or both, and a curve from corner to corner
+        for pts in [&[(0.2, 0.2), (0.8, 0.8)][..], &[(0.1, 0.0), (0.5, 0.6), (0.9, 1.0)], &[(0.0, 0.1), (0.7, 0.9)], &[(0.0, 0.1), (1.0, 0.9)]] {
+            let (full, half) = (roomy(pts, 1.0), roomy(pts, 0.5));
+            for x in (0..=100).map(|i| f64::from(i) / 100.0) {
+                let (want, got) = ((x + full.eval(x)) / 2.0, half.eval(x));
+                assert!((want - got).abs() < 0.005, "{pts:?} at {x}: {got}, not halfway to the full curve ({want})");
+            }
+        }
+    }
+
+    #[test]
+    fn relative_temperature_keeps_the_mired_scale() {
+        let lmp =
+            look(&layer("Wb", 1.0, "Normal", &[("MIPLWhiteBalanceEffect", param("Temperature", 20.0))], ""), "<key>Name</key><string>Warm</string>");
+        let i = read_presets("whatever.lmp", lmp.as_bytes(), None).unwrap().remove(0);
+        let temp = i.preset.settings["wb"]["temp"].as_f64().unwrap();
+        assert!((temp - 7254.0).abs() < 1.0, "+20 is 0.8 mired per step around 6500 K, not 100 K per step: {temp}");
     }
 
     #[test]

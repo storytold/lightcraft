@@ -8,17 +8,15 @@ use crate::icons::{Icon, paint};
 use crate::theme::Tokens;
 use crate::widgets::{icon_button, register};
 
+/// The id the top bar's whole rectangle is registered under (`LightcraftApp::widgets`); the desktop
+/// host reads it to size the macOS window buttons to the bar.
+pub const TITLEBAR_REGION: &str = "region:titlebar";
+
 /// The bar doubles as the window's title bar: dragging its empty space moves the window and a
 /// double-click acts as the system setting says. Made before the bar's widgets so they win the click.
 fn window_handle(ui: &mut egui::Ui, bar: Rect) {
-    register(ui, "region:titlebar", bar);
-    let resp = craft_window::title_bar::empty_area(ui, bar);
-    // A floating dock panel lying over the bar takes the press there, so the window may not move from under it (the
-    // empty area asks egui's layers, which do not hold the framework's floating windows).
-    if ui.ctx().pointer_hover_pos().is_some_and(|p| bar.contains(p) && crate::docking::floating_window_at(ui.ctx(), p)) {
-        let pass = ui.ctx().cumulative_pass_nr();
-        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("title_bar_window_movable"), (pass, false)));
-    }
+    register(ui, TITLEBAR_REGION, bar);
+    let resp = crate::title_bar::empty_area(ui, bar);
     crate::widgets::announce(&resp, crate::i18n::tr("Title bar"));
 }
 
@@ -42,7 +40,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let fill = if sheet { egui::Color32::TRANSPARENT } else { t.chrome };
     let panel = egui::Panel::top("top_bar")
         .exact_size(t.top_bar_h)
-        .frame(egui::Frame::NONE.fill(fill).inner_margin(egui::Margin { left, right: 12, top: 0, bottom: 0 }))
+        .frame(egui::Frame::NONE.fill(fill).inner_margin(egui::Margin { left, right: craft::theme::Space::S12.px() as i8, top: 0, bottom: 0 }))
         .show(ui, |ui| {
             crate::widgets::announce_region(ui, egui::accesskit::Role::Toolbar, crate::i18n::tr("Top bar"));
             let full = ui.max_rect();
@@ -78,20 +76,22 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 /// Sidebar toggle, back/forward and, without a native menu bar, the in-window menus.
 fn nav_buttons(app: &mut LightcraftApp, ui: &mut egui::Ui, search_left: f32) {
     ui.horizontal_centered(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+        ui.spacing_mut().item_spacing.x = gap.inline;
         if icon_button(ui, "sidebar", Icon::Sidebar, vec2(30.0, 30.0), app.ui.left_panel, true, crate::i18n::tr("Show/hide My Photos panel"))
             .clicked()
+            && let Err(error) = app.run("view.leftPanel", json!({}))
         {
-            let _ = app.run("view.leftPanel", json!({}));
+            app.toast_error(ui.ctx(), error);
         }
-        ui.add_space(8.0);
+        ui.add_space(gap.item);
         if icon_button(ui, "back", Icon::Back, vec2(30.0, 30.0), false, true, crate::i18n::tr("Back")).clicked() {
             let _ = app.run("view.back", json!({}));
         }
         icon_button(ui, "forward", Icon::Forward, vec2(30.0, 30.0), false, false, crate::i18n::tr("Forward"));
         if !app.native_menu {
             // no native menu bar (web, Windows, Linux): menus in the top bar
-            ui.add_space(10.0);
+            ui.add_space(gap.item);
             let room = search_left - ui.cursor().left() - 16.0;
             crate::menubar::show_in_window(app, ui, room);
         }
@@ -111,6 +111,7 @@ fn search_field(app: &mut LightcraftApp, ui: &mut egui::Ui, _t: &Tokens, sr: Rec
         let mut field = craft::ui::text::TextField::search(crate::i18n::tr("Search Photos"), Bind::bound(&mut app.ui.search))
             .id(crate::text_field::id("field:search"))
             .placeholder(crate::i18n::tr("Search Photos"))
+            .tooltip(crate::i18n::tr("Use keyword:Travel to find Travel and its subkeywords, or -keyword:Travel to exclude them.").to_owned())
             .limit(None);
         // A right-click while photos are carried (the primary button held) opens no Cut / Copy / Paste menu: the
         // field's own menu is asked for and none is given.
@@ -152,6 +153,7 @@ fn filter_button(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, sr: Rec
     if live && active > 0 {
         let c = fr.right_top() + vec2(-3.0, 8.0);
         ui.painter().circle_filled(c, 7.0, t.accent);
+        // drawn inside a 14 pt badge: an exact size, not a type role
         ui.painter().text(c, Align2::CENTER_CENTER, active.to_string(), t.semibold(9.5), t.canvas);
     }
     if fresp.is_some_and(|r| craft::ui::contract::clicked(&r)) {
@@ -240,6 +242,7 @@ fn right_icons(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, full: Rec
         if live && warn {
             let c = r.right_top() + vec2(-5.0, 6.0);
             ui.painter().circle_filled(c, 6.0, t.reject);
+            // drawn inside a 12 pt badge: an exact size, not a type role
             ui.painter().text(c, Align2::CENTER_CENTER, "!", t.semibold(9.5), t.canvas);
             register(ui, "indicator:unsaved", r);
         }

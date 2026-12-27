@@ -35,9 +35,8 @@ fn scrolled_actual_keyword_hit_map_excludes_hidden_rows_and_controls() {
     let first: Vec<u64> = h.app.session.visible_cloned().iter().take(1).map(|p| p.0).collect();
     h.app.run("library.select", json!({"ids": first})).expect("select a photo");
     ask(&mut h, "ui.set", json!({"view": "photoGrid", "right": "keywords"}));
-    let target = rect(&h, "keywordRow:Seam clip 25");
-    ask(&mut h, "ui.hoverWidget", json!({"id": "keywordList:topLevel"}));
-    ask(&mut h, "ui.scroll", json!({"dx": 0.0, "dy": -(target.top() - 300.0)}));
+    // rows far out of sight are not built (issue #4353): scroll until Seam clip 25 is, at y = 300
+    crate::tests::keyword_list::scroll_row_to(&mut h, "keywordRow:Seam clip 25", 300.0);
     // read_response can expose the previous pass while the automation registry already
     // contains the current pass. Let scroll easing actually stop before comparing them.
     let mut previous = rect(&h, "keywordRow:Seam clip 25");
@@ -60,11 +59,22 @@ fn scrolled_actual_keyword_hit_map_excludes_hidden_rows_and_controls() {
     assert_eq!(tick_hit.interact_rect, rect(&h, tick).expand(3.0), "receipt and actual control are from synchronized geometry");
     let mut map = std::collections::BTreeMap::new();
     let mut hidden = 0;
+    // built rows clipped away (the one either side of the view): built, yet no hit
+    let mut clipped = 0;
     let mut visible = 0;
     for n in 0..50 {
         let path = format!("Seam clip {n:02}");
         for prefix in ["keywordRow", "keywordShow", "keywordCheck"] {
             let widget = format!("{prefix}:{path}");
+            // a row far out of sight is not built: it publishes nothing and takes no hit anywhere
+            if !h.app.widgets.iter().any(|(name, _)| name == &widget) {
+                assert!(!h.app.widget_hits.iter().any(|(name, _)| name == &widget), "{widget}: no hit for a row not built");
+                if prefix == "keywordRow" {
+                    hidden += 1;
+                }
+                map.insert(widget, json!({"built": false}));
+                continue;
+            }
             let visual = rect(&h, &widget);
             let hit = h.app.widget_hits.iter().find(|(name, _)| name == &widget).expect("published real hit").1;
             if hit.interact_rect.is_positive() {
@@ -75,6 +85,7 @@ fn scrolled_actual_keyword_hit_map_excludes_hidden_rows_and_controls() {
                 }
             } else if prefix == "keywordRow" {
                 hidden += 1;
+                clipped += 1;
             }
             // Native checkbox aliases are 13-point hover probes over a 19-point real control.
             // Resolve the native control explicitly; the SDK alias is its actual response.
@@ -92,6 +103,7 @@ fn scrolled_actual_keyword_hit_map_excludes_hidden_rows_and_controls() {
         }
     }
     assert!(hidden > 0 && visible > 0, "the receipt covers clipped and shown rows");
+    assert!(clipped > 0, "the receipt covers a row built but clipped, not only rows out of sight");
     println!("KEYWORD_SCROLLED_HIT_MAP {}", serde_json::to_string(&map).unwrap());
     ask(&mut h, "ui.clickWidget", json!({"id": "keywordRow:Seam clip 25"}));
     assert_eq!(h.app.ui.keyword_list_selected.as_deref(), Some("Seam clip 25"));

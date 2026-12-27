@@ -136,3 +136,54 @@ fn rename_person_asks_before_merging() {
     assert_eq!(stored(&h, ids[0])[0].as_deref(), Some("Jane Doe"));
     assert_eq!(stored(&h, ids[1])[0].as_deref(), Some("John Roe"));
 }
+
+/// Escape goes back to the person page also after stepping to other photos in the loupe; once the loupe is left
+/// some other way, also within one frame (a script), Escape from a photo opened later goes to the grid.
+#[test]
+fn escape_returns_to_the_person_page_until_the_loupe_is_left() {
+    let mut h = demo();
+    let ids: Vec<_> = h.app.session.catalog.photos().map(|p| p.id).take(2).collect();
+    name_faces(&mut h, ids[0], vec![face(0.1, "Jane Doe")]);
+    name_faces(&mut h, ids[1], vec![face(0.3, "Jane Doe")]);
+    let open = |h: &mut Headless| {
+        h.request("engine.execute", json!({"command": "view.person", "params": {"name": "Jane Doe"}}), T);
+        h.step();
+        click(h, &format!("person-face:{}:0", ids[0].0));
+    };
+    let escape = |h: &mut Headless| {
+        let r = h.request("ui.key", json!({"key": "Escape"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        h.step();
+    };
+    open(&mut h);
+    let _ = h.app.run("library.next", json!({}));
+    if h.app.session.active() == Some(ids[0]) {
+        let _ = h.app.run("library.previous", json!({}));
+    }
+    h.step();
+    assert_ne!(h.app.session.active(), Some(ids[0]), "stepped to another photo");
+    escape(&mut h);
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::People);
+    assert_eq!(h.app.ui.person_page.as_deref(), Some("Jane Doe"));
+
+    open(&mut h);
+    let _ = h.app.run("view.photoGrid", json!({}));
+    h.step();
+    let _ = h.app.run("view.detail", json!({}));
+    h.step();
+    escape(&mut h);
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::PhotoGrid);
+
+    // the same, as one script: commands run in one frame, with no pass in between
+    open(&mut h);
+    for (command, params) in [
+        ("view.photoGrid", json!({})),
+        ("library.select", json!({"ids": [ids[1].0], "active": ids[1].0})),
+        ("view.detail", json!({})),
+        ("view.back", json!({})),
+    ] {
+        h.app.run(command, params).unwrap_or_else(|e| panic!("{command}: {e}"));
+    }
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::PhotoGrid, "a script that left the loupe doesn't go back to People");
+}

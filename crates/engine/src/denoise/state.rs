@@ -3,7 +3,7 @@ use super::products::{Active, Progress};
 use super::settings::Settings;
 use super::{Arc, Downloads, HashMap, Mutex, PathBuf, PhotoId, Serialize, VecDeque};
 
-/// Most photos waiting in the queue.
+/// Most photos waiting in the queue (one more while the photo of a stopped job waits to be made again).
 pub(super) const MAX_QUEUE: usize = 5000;
 
 /// Most selected photos the automatic queue looks at in one pump.
@@ -93,6 +93,9 @@ pub(super) struct Running {
     pub(super) progress: Arc<Progress>,
     pub(super) outcome: Arc<Mutex<Option<Outcome>>>,
     pub(super) started: web_time::Instant,
+    /// Stopped because the picture it makes stopped being its photo's. It stays stopped when the photo's key becomes
+    /// the job's again, so it no longer counts as that picture being made.
+    pub(super) superseded: bool,
 }
 
 pub(crate) struct State {

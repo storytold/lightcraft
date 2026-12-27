@@ -6,7 +6,7 @@ use serde_json::json;
 
 use crate::headless::Headless;
 use crate::{LightcraftApp, Services};
-use lightcraft_pipeline::ParametricCurve;
+use lightcraft_pipeline::{ParametricCurve, ParametricGraph};
 
 const T: Duration = Duration::from_secs(20);
 
@@ -38,6 +38,11 @@ fn exec(h: &mut Headless, command: &str, params: serde_json::Value) -> serde_jso
     let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
     assert_eq!(r["ok"], true, "{command}: {r}");
     r["result"].clone()
+}
+
+/// The parametric graph the panel draws for the selected photo's settings (its process decides fitted or analytic).
+fn graph(h: &Headless) -> ParametricGraph {
+    ParametricGraph::new(&develop(h))
 }
 
 fn develop(h: &Headless) -> lightcraft_develop::DevelopSettings {
@@ -211,6 +216,55 @@ fn dragging_a_point_between_close_neighbours_does_not_panic() {
     assert!(c[2].0 > 0.5 && c[2].0 < 0.515, "the dragged point stays between its neighbours: {c:?}");
 }
 
+/// A point close to a neighbour (points from a file) keeps its place when it is dragged down: it was put midway
+/// between two close neighbours, or a full gap away from one, which changed the curve sideways too. A drag towards the
+/// close neighbour doesn't bring it any closer.
+#[test]
+fn dragging_a_crowded_point_down_leaves_it_at_its_x() {
+    for (next, dx) in [(0.515, 0.0), (0.8, 0.0), (0.515, -0.05), (0.8, -0.05)] {
+        let mut h = curve_open("master");
+        let points = [[0.0, 0.0], [0.5, 0.2], [0.502, 0.6], [next, 0.9], [1.0, 1.0]];
+        exec(&mut h, "develop.curve", json!({"channel": "master", "points": points}));
+        h.step();
+        let side = curve_side(&mut h);
+        let r = h.request("ui.dragWidget", json!({"id": "curve", "fx": 0.502, "fy": 0.4, "dx": dx * side, "dy": 0.1 * side, "steps": 8}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        let c = pts(&develop(&h).curve.master);
+        assert!(c[2].1 < 0.55, "the point was dragged down: {c:?}");
+        // (to the right, as near as the pointer's own place on the graph)
+        let right = c[2].0 - 0.502;
+        assert!(right > -1e-6 && right < 0.003, "and not sideways: {c:?}");
+        assert_eq!((c[1], c[3].0), ((0.5, 0.2), next), "the neighbours stay: {c:?}");
+    }
+}
+
+/// A hand that wobbles to the side and back brings a crowded point back to where it was.
+#[test]
+fn a_crowded_point_goes_back_to_its_x_within_a_drag() {
+    let mut h = curve_open("master");
+    let points = [[0.0, 0.0], [0.5, 0.2], [0.502, 0.6], [0.8, 0.9], [1.0, 1.0]];
+    exec(&mut h, "develop.curve", json!({"channel": "master", "points": points}));
+    h.step();
+    let r = curve_graph_rect(&mut h);
+    let at = |x: f32, y: f32| egui::pos2(r[0] + x * r[2], r[1] + (1.0 - y) * r[3]);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.events.extend([egui::Event::PointerMoved(at(0.502, 0.6)), button(at(0.502, 0.6), true)]);
+    h.step();
+    let mut seen = vec![];
+    for (x, y) in [(0.55, 0.55), (0.6, 0.5), (0.502, 0.45), (0.502, 0.4)] {
+        h.events.push(egui::Event::PointerMoved(at(x, y)));
+        h.step();
+        seen.push(develop(&h).curve.master[2].x);
+    }
+    h.events.push(button(at(0.502, 0.4), false));
+    h.step();
+    let c = pts(&develop(&h).curve.master);
+    assert!(seen.iter().any(|x| *x > 0.55) && c[2].1 < 0.5, "the point followed the pointer: {seen:?} {c:?}");
+    let right = c[2].0 - 0.502;
+    assert!(right > -1e-6 && right < 0.003, "and is back at its x: {c:?}");
+}
+
 /// Points an agent sends out of order are stored in the order the curve runs, so the editor's
 /// neighbours are the curve's.
 #[test]
@@ -225,6 +279,61 @@ fn curve_points_from_an_agent_are_stored_in_order() {
     h.step();
     let c = pts(&develop(&h).curve.green);
     assert!(c[1].0 < c[2].0, "dragged up to its neighbour, not past it: {c:?}");
+}
+
+#[test]
+fn clicking_to_add_a_point_puts_it_on_the_curve() {
+    let mut h = curve_open("master");
+    exec(&mut h, "develop.curve", json!({"channel": "master", "points": [[0.0, 0.0], [1.0, 1.0]]}));
+    h.step();
+    // a click a few points below the straight line adds a point on it: the curve doesn't move
+    let r = h.request("ui.clickWidget", json!({"id": "curve", "fx": 0.3, "fy": 0.72}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    let c = pts(&develop(&h).curve.master);
+    assert_eq!(c.len(), 3, "{c:?}");
+    assert!((c[1].0 - 0.3).abs() < 0.01, "x follows the click: {c:?}");
+    assert!((c[1].1 - c[1].0).abs() < 1e-9, "the new point sits on the line: {c:?}");
+
+    // on a bent curve the new point takes the curve's value at the clicked x
+    exec(&mut h, "develop.curve", json!({"channel": "master", "points": S_CURVE}));
+    h.step();
+    let before = lightcraft_color::spline::MonotoneCurve::new(&S_CURVE.map(|[x, y]| (x, y)));
+    let r = h.request("ui.clickWidget", json!({"id": "curve", "fx": 0.5, "fy": 0.4}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    let c = pts(&develop(&h).curve.master);
+    assert_eq!(c.len(), 5, "{c:?}");
+    assert!((c[2].1 - before.eval(c[2].0)).abs() < 1e-9, "the new point sits on the curve: {c:?}");
+}
+
+/// A click, or a drag begun, on empty graph level with a point but too far above or below it to
+/// grab it, used to add a second point on top of the first, closer than a drag lets two points get
+/// (0.01): the curve fell off a cliff between them. Nothing is added now (and a refused drag
+/// leaves no `develop` interaction open); a point clear of the others is added as before.
+#[test]
+fn a_point_is_not_added_on_top_of_another() {
+    let mut h = curve_open("master");
+    exec(&mut h, "develop.curve", json!({"channel": "master", "points": [[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]]}));
+    h.step();
+    let undo_before = h.app.session.undo.len();
+    // level with the point at 0.5, a third of the graph above it
+    let r = h.request("ui.clickWidget", json!({"id": "curve", "fx": 0.502, "fy": 0.2}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert_eq!(pts(&develop(&h).curve.master).len(), 3, "a click above the point adds nothing");
+    let r = h.request("ui.dragWidget", json!({"id": "curve", "fx": 0.498, "fy": 0.2, "dx": 0.0, "dy": 20.0, "steps": 8}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert_eq!(pts(&develop(&h).curve.master).len(), 3, "nor does a drag started there");
+    assert_eq!(h.app.session.undo.len(), undo_before, "and neither is an edit");
+    // clear of the other points: added, as before
+    let r = h.request("ui.clickWidget", json!({"id": "curve", "fx": 0.6, "fy": 0.2}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    let c = pts(&develop(&h).curve.master);
+    assert_eq!(c.len(), 4, "{c:?}");
+    assert!(c.windows(2).all(|w| w[1].0 - w[0].0 >= 0.0099), "no two points closer than the drag's minimum: {c:?}");
 }
 
 /// The settings the parametric graph is drawn from: two neighbouring regions pushed opposite ways,
@@ -276,9 +385,10 @@ fn the_parametric_graph_paints_the_model_the_renderer_uses() {
     h.step();
     let settings = develop(&h).curve;
     assert_eq!(settings, c, "the sliders hold the folded shape");
-    let graph = curve_graph_rect(&mut h);
-    let painted = painted_param_curve(&h, graph);
-    let model = ParametricCurve::new(&c);
+    let model = graph(&h);
+    let rect = curve_graph_rect(&mut h);
+    let painted = painted_param_curve(&h, rect);
+    assert!(model.is_fitted(), "the demo photo is on the latest process, which renders the fitted regions");
     let mut checked = 0;
     for i in 0..=24 {
         let x = i as f64 / 24.0;
@@ -401,8 +511,8 @@ fn one_graph_drag_that_moves_several_regions_is_one_undo_step() {
 }
 
 /// The screen point where a drag should grab the curve: graph fraction `fx`, on the line itself.
-fn on_curve(r: [f32; 4], c: &lightcraft_develop::ToneCurve, fx: f32) -> [f32; 2] {
-    let y = ParametricCurve::new(c).at(fx as f64);
+fn on_curve(r: [f32; 4], g: &ParametricGraph, fx: f32) -> [f32; 2] {
+    let y = g.at(fx as f64);
     [r[0] + fx * r[2], r[1] + (1.0 - y as f32) * r[3]]
 }
 
@@ -415,9 +525,10 @@ fn dragging_the_curve_moves_the_region_slider() {
     h.step();
     let r = curve_graph_rect(&mut h);
     let c = develop(&h).curve;
+    let g = graph(&h);
     let undo_before = h.app.session.undo.len();
     // grab the line inside the Lights window (x = 0.625) and pull it down
-    let [x, y] = on_curve(r, &c, 0.625);
+    let [x, y] = on_curve(r, &g, 0.625);
     let d = h.request("ui.drag", json!({"x": x, "y": y, "toX": x, "toY": y + 0.08 * r[3], "steps": 8}), T);
     assert_eq!(d["ok"], true, "{d}");
     h.step();
@@ -430,8 +541,13 @@ fn dragging_the_curve_moves_the_region_slider() {
     // the graph really is redrawn below where the line was
     let graph = curve_graph_rect(&mut h);
     let painted = painted_param_curve(&h, graph)(0.625);
-    let before_level = ParametricCurve::new(&c).at(0.625);
+    let before_level = g.at(0.625);
     assert!(painted < before_level - 0.02, "the painted line followed the drag down: {painted} vs before {before_level}");
+    // and lands where the hand is: at most 0.08 lower, and at least that less the drag threshold (6 points), which
+    // swallows the hand's first steps (how many depends on how the framework starts a drag)
+    let moved = before_level - painted;
+    let threshold = 6.0 / r[3] as f64;
+    assert!(moved < 0.08 + 0.006 && moved > 0.08 - threshold - 0.006, "the line moved {moved} for a hand motion of 0.08");
     // and Undo takes the whole gesture back to where it started
     exec(&mut h, "edit.undo", json!({}));
     assert_eq!(develop(&h).curve, c, "undo restores the value the drag started from");
@@ -449,7 +565,7 @@ fn a_horizontal_drag_with_zero_vertical_motion_changes_nothing() {
     assert_eq!(before.darks, 60.0);
     assert_eq!(before.lights, 0.0);
     let r = curve_graph_rect(&mut h);
-    let [x, y] = on_curve(r, &before, 0.51);
+    let [x, y] = on_curve(r, &graph(&h), 0.51);
     // Drag purely horizontally from x=0.51: dx = 20 px, dy = 0
     let d = h.request("ui.drag", json!({"x": x, "y": y, "toX": x + 20.0, "toY": y, "steps": 6}), T);
     assert_eq!(d["ok"], true, "{d}");
@@ -465,16 +581,16 @@ fn a_horizontal_drag_with_zero_vertical_motion_changes_nothing() {
 fn dragging_the_curve_up_raises_the_region_slider() {
     let mut h = curve_open("parametric");
     let r = curve_graph_rect(&mut h);
-    let c = develop(&h).curve;
+    let g = graph(&h);
     // x = 0.375 is inside the Darks window
-    let [x, y] = on_curve(r, &c, 0.375);
+    let [x, y] = on_curve(r, &g, 0.375);
     let d = h.request("ui.drag", json!({"x": x, "y": y, "toX": x, "toY": y - 0.08 * r[3], "steps": 8}), T);
     assert_eq!(d["ok"], true, "{d}");
     h.step();
     let after = develop(&h).curve;
     assert!(after.darks > 0.0, "the Darks slider follows the line up: {}", after.darks);
     assert_eq!((after.shadows, after.lights, after.highlights), (0.0, 0.0, 0.0), "the other regions stay put: {after:?}");
-    assert!(ParametricCurve::new(&after).at(0.375) > ParametricCurve::new(&c).at(0.375), "the curve is drawn bent up at the Darks region");
+    assert!(graph(&h).at(0.375) > g.at(0.375), "the curve is drawn bent up at the Darks region");
 }
 
 /// Which region a drag moves is decided by where on the line it is grabbed: the same drag gesture
@@ -486,9 +602,9 @@ fn the_region_dragged_is_the_one_under_the_pointer() {
     {
         let mut h = curve_open("parametric");
         let r = curve_graph_rect(&mut h);
-        let c = develop(&h).curve;
-        assert_eq!(ParametricCurve::new(&c).region_at(fx as f64), region, "x = {fx} belongs to {control}");
-        let [x, y] = on_curve(r, &c, fx);
+        let g = graph(&h);
+        assert_eq!(g.region_at(fx as f64), region, "x = {fx} belongs to {control}");
+        let [x, y] = on_curve(r, &g, fx);
         let d = h.request("ui.drag", json!({"x": x, "y": y, "toX": x, "toY": y - 0.06 * r[3], "steps": 6}), T);
         assert_eq!(d["ok"], true, "{d}");
         h.step();
@@ -535,7 +651,7 @@ fn hovering_the_line_names_the_region_it_would_move() {
     exec(&mut h, "develop.set", json!({"control": "curve.lights", "value": 60}));
     h.step();
     let r = curve_graph_rect(&mut h);
-    let [x, y] = on_curve(r, &develop(&h).curve, 0.625);
+    let [x, y] = on_curve(r, &graph(&h), 0.625);
     let q = h.request("ui.move", json!({"x": x, "y": y}), T);
     assert_eq!(q["ok"], true, "{q}");
     h.step();
@@ -775,4 +891,240 @@ fn curve_channels_report_the_selection_and_the_input_caption_is_a_live_region() 
         assert_eq!((after.0, after.2, after.3), (before.0, before.2, before.3), "the same live node, and the focus stays: {before:?} then {after:?}");
         assert_ne!(after.1, before.1, "its text changes, which is what a screen reader hears");
     }
+}
+
+/// A hand on the graph, one frame at a time (60 per simulated second): where the tests below lift a
+/// rocking finger, `ui.drag` would only ever move the pointer at an even pace.
+struct Hand<'a> {
+    h: &'a mut Headless,
+    at: [f32; 2],
+}
+
+impl<'a> Hand<'a> {
+    fn press(h: &'a mut Headless, at: [f32; 2]) -> Self {
+        h.events.extend([egui::Event::PointerMoved(egui::pos2(at[0], at[1])), button(at, true)]);
+        h.step();
+        Self { h, at }
+    }
+
+    /// `frames` frames moving by `dy` points in all.
+    fn slide(&mut self, dy: f32, frames: usize) -> &mut Self {
+        for _ in 0..frames {
+            self.at[1] += dy / frames as f32;
+            self.h.events.push(egui::Event::PointerMoved(egui::pos2(self.at[0], self.at[1])));
+            self.h.step();
+        }
+        self
+    }
+
+    /// `frames` frames with the finger resting.
+    fn rest(&mut self, frames: usize) -> &mut Self {
+        for _ in 0..frames {
+            self.h.step();
+        }
+        self
+    }
+
+    fn lift(&mut self) {
+        self.h.events.push(button(self.at, false));
+        self.h.step();
+        self.h.step();
+    }
+
+    /// A last move of `dy` points and the release, in one frame.
+    fn lift_after(&mut self, dy: f32) {
+        self.at[1] += dy;
+        self.h.events.push(egui::Event::PointerMoved(egui::pos2(self.at[0], self.at[1])));
+        self.lift();
+    }
+}
+
+fn button(at: [f32; 2], pressed: bool) -> egui::Event {
+    egui::Event::PointerButton { pos: egui::pos2(at[0], at[1]), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }
+}
+
+/// A rocking finger that lifts springs back, and its contact point slides up for a few frames before
+/// the click ends (#4228): the parametric drag ends on the amount the hand rested at, as one undo step.
+#[test]
+fn lifting_the_finger_after_a_rest_keeps_the_rested_amount() {
+    let mut h = curve_open("parametric");
+    exec(&mut h, "develop.set", json!({"control": "curve.lights", "value": 60}));
+    h.step();
+    let before = develop(&h).curve;
+    let undo_before = h.app.session.undo.len();
+    let r = curve_graph_rect(&mut h);
+    let g = graph(&h);
+    let mut hand = Hand::press(&mut h, on_curve(r, &g, 0.625));
+    hand.slide(30.0, 10).rest(12);
+    let rested = develop(hand.h).curve.lights;
+    assert!(rested < 60.0, "the drag pulled Lights down: {rested}");
+    // the lift: 20 pt back up in four frames (67 ms), as measured on a trackpad
+    hand.slide(-20.0, 4);
+    assert!(develop(hand.h).curve.lights > rested, "the jerk itself still shows while the click is held");
+    hand.lift();
+    let after = develop(&h).curve;
+    assert_eq!(after.lights, rested, "the release keeps what the hand rested at, not the jerk");
+    assert_eq!(h.app.session.undo.len(), undo_before + 1, "one undo step for the gesture");
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(develop(&h).curve, before, "undo takes the whole gesture back");
+}
+
+/// The same for a point of the point curve, which follows the pointer's position, not its motion.
+#[test]
+fn lifting_the_finger_after_a_rest_leaves_the_point_where_it_rested() {
+    let mut h = curve_open("master");
+    exec(&mut h, "develop.curve", json!({"channel": "master", "points": [[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]]}));
+    h.step();
+    let undo_before = h.app.session.undo.len();
+    let r = curve_graph_rect(&mut h);
+    let mut hand = Hand::press(&mut h, [r[0] + 0.5 * r[2], r[1] + 0.5 * r[3]]);
+    hand.slide(30.0, 10).rest(12);
+    let rested = pts(&develop(hand.h).curve.master);
+    assert!(rested[1].1 < 0.45, "the drag pulled the point down: {rested:?}");
+    hand.slide(-20.0, 4);
+    assert!(pts(&develop(hand.h).curve.master)[1].1 > rested[1].1, "the jerk itself still moves the point while the click is held");
+    hand.lift();
+    assert_eq!(pts(&develop(&h).curve.master), rested, "the point stays where the hand rested");
+    assert_eq!(h.app.session.undo.len(), undo_before + 1, "one undo step for the gesture");
+}
+
+/// egui starts a drag only once the pointer has passed its threshold, so a pull of one frame lands
+/// the drag's first frame already where the hand then rests: the rest still counts as coming after
+/// a move, on both curves.
+#[test]
+fn a_rest_right_after_a_one_frame_pull_still_drops_the_jerk() {
+    let mut h = curve_open("parametric");
+    exec(&mut h, "develop.set", json!({"control": "curve.lights", "value": 60}));
+    h.step();
+    let r = curve_graph_rect(&mut h);
+    let g = graph(&h);
+    let mut hand = Hand::press(&mut h, on_curve(r, &g, 0.625));
+    hand.slide(30.0, 1).rest(12);
+    let rested = develop(hand.h).curve.lights;
+    assert!(rested < 60.0, "the pull moved Lights: {rested}");
+    hand.slide(-20.0, 4).lift();
+    assert_eq!(develop(&h).curve.lights, rested, "parametric: the release keeps the rested amount");
+
+    let mut h = curve_open("master");
+    exec(&mut h, "develop.curve", json!({"channel": "master", "points": [[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]]}));
+    h.step();
+    let r = curve_graph_rect(&mut h);
+    let mut hand = Hand::press(&mut h, [r[0] + 0.5 * r[2], r[1] + 0.5 * r[3]]);
+    hand.slide(30.0, 1).rest(12);
+    let rested = pts(&develop(hand.h).curve.master);
+    hand.slide(-20.0, 4).lift();
+    assert_eq!(pts(&develop(&h).curve.master), rested, "point curve: the point stays where the hand rested");
+}
+
+/// The release's own frame moves nothing on the graph, but how far the pointer went in it still
+/// counts: past a jerk's reach, the motion is the hand's and the drag keeps its last held value.
+#[test]
+fn a_release_frame_that_goes_farther_than_a_jerk_keeps_the_last_value() {
+    let mut h = curve_open("parametric");
+    exec(&mut h, "develop.set", json!({"control": "curve.lights", "value": 60}));
+    h.step();
+    let r = curve_graph_rect(&mut h);
+    let g = graph(&h);
+    let mut hand = Hand::press(&mut h, on_curve(r, &g, 0.625));
+    hand.slide(30.0, 10).rest(12).slide(-20.0, 4);
+    let held = develop(hand.h).curve.lights;
+    hand.lift_after(-crate::widgets::release_settle::JERK_DISTANCE);
+    assert_eq!(develop(&h).curve.lights, held, "parametric: the release keeps the last held amount");
+
+    let mut h = curve_open("master");
+    exec(&mut h, "develop.curve", json!({"channel": "master", "points": [[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]]}));
+    h.step();
+    let r = curve_graph_rect(&mut h);
+    let mut hand = Hand::press(&mut h, [r[0] + 0.5 * r[2], r[1] + 0.5 * r[3]]);
+    hand.slide(30.0, 10).rest(12).slide(-20.0, 4);
+    let held = pts(&develop(hand.h).curve.master);
+    hand.lift_after(-crate::widgets::release_settle::JERK_DISTANCE);
+    assert_eq!(pts(&develop(&h).curve.master), held, "point curve: the point stays where it was last held");
+}
+
+/// Picking another photo while the click is held ends the drag's interaction: the release does not
+/// put the first photo's rested value onto the second.
+#[test]
+fn changing_the_photo_before_the_release_leaves_the_new_photo_alone() {
+    for channel in ["parametric", "master"] {
+        let mut h = curve_open(channel);
+        if channel == "parametric" {
+            exec(&mut h, "develop.set", json!({"control": "curve.lights", "value": 60}));
+        } else {
+            exec(&mut h, "develop.curve", json!({"channel": "master", "points": [[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]]}));
+        }
+        h.step();
+        let first = h.app.session.active().expect("a photo");
+        let second = h.app.session.catalog.photos().map(|p| p.id).find(|&id| id != first).expect("a second photo");
+        let r = curve_graph_rect(&mut h);
+        let at = if channel == "parametric" { on_curve(r, &graph(&h), 0.625) } else { [r[0] + 0.5 * r[2], r[1] + 0.5 * r[3]] };
+        let mut hand = Hand::press(&mut h, at);
+        hand.slide(30.0, 10).rest(12).slide(-20.0, 3);
+        // no frame in between, so the release still comes within a jerk of the rest
+        hand.h.app.run("library.select", json!({"ids": [second.0], "active": second.0})).unwrap();
+        let before = develop(hand.h).curve;
+        hand.lift();
+        assert_eq!(h.app.session.active(), Some(second), "{channel}");
+        assert_eq!(develop(&h).curve, before, "{channel}: the release leaves the new photo's curve alone");
+    }
+}
+
+/// A curve changed from outside (an automation client) while the click is held is not overwritten
+/// with the rested point at the release, after the jerk or before the drag moves on.
+#[test]
+fn a_curve_changed_from_outside_during_the_hold_is_not_overwritten_at_the_release() {
+    let start = json!({"channel": "master", "points": [[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]]});
+    let outside = json!({"channel": "master", "points": [[0.0, 0.0], [0.25, 0.3], [0.75, 0.8], [1.0, 1.0]]});
+
+    // changed after the jerk, just before the release
+    let mut h = curve_open("master");
+    exec(&mut h, "develop.curve", start.clone());
+    h.step();
+    let r = curve_graph_rect(&mut h);
+    let mut hand = Hand::press(&mut h, [r[0] + 0.5 * r[2], r[1] + 0.5 * r[3]]);
+    hand.slide(30.0, 10).rest(12).slide(-20.0, 3);
+    hand.h.app.run("develop.curve", outside.clone()).unwrap();
+    let set = pts(&develop(hand.h).curve.master);
+    assert_eq!(set.len(), 4, "the outside change took: {set:?}");
+    hand.lift();
+    assert_eq!(pts(&develop(&h).curve.master), set, "the list stays as it was set");
+
+    // changed during the rest, with the drag carrying on over it
+    let mut h = curve_open("master");
+    exec(&mut h, "develop.curve", start);
+    h.step();
+    let r = curve_graph_rect(&mut h);
+    let mut hand = Hand::press(&mut h, [r[0] + 0.5 * r[2], r[1] + 0.5 * r[3]]);
+    hand.slide(30.0, 10).rest(6);
+    hand.h.app.run("develop.curve", outside).unwrap();
+    hand.rest(6).slide(-20.0, 3);
+    let held = pts(&develop(hand.h).curve.master);
+    assert_eq!(held.len(), 4, "the drag carries on over the new list: {held:?}");
+    hand.lift();
+    assert_eq!(pts(&develop(&h).curve.master), held, "the release keeps what was last held");
+}
+
+/// A drag that keeps moving until the click ends is the hand's own motion: it ends where the pointer
+/// was, even when it rested on the way.
+#[test]
+fn a_drag_that_moves_up_to_the_release_ends_where_the_pointer_was() {
+    let mut h = curve_open("parametric");
+    exec(&mut h, "develop.set", json!({"control": "curve.lights", "value": 60}));
+    h.step();
+    let r = curve_graph_rect(&mut h);
+    let g = graph(&h);
+    let mut hand = Hand::press(&mut h, on_curve(r, &g, 0.625));
+    // without a rest; then a rest followed by a pull too long to be a lifting finger
+    hand.slide(40.0, 6);
+    let moving = develop(hand.h).curve.lights;
+    hand.lift();
+    assert_eq!(develop(&h).curve.lights, moving, "a drag without a rest ends on its last frame");
+    let g = graph(&h);
+    let mut hand = Hand::press(&mut h, on_curve(r, &g, 0.625));
+    let pull = crate::widgets::release_settle::JERK_DISTANCE + 40.0;
+    assert!(pull < 0.5 * r[3], "the pull stays on the graph: {pull} of {}", r[3]);
+    hand.slide(-10.0, 4).rest(12).slide(-pull, 6);
+    let pulled = develop(hand.h).curve.lights;
+    hand.lift();
+    assert_eq!(develop(&h).curve.lights, pulled, "a quick pull after a pause is kept");
 }

@@ -134,6 +134,7 @@ fn pdf_has_a_page_per_slide_titles_included() {
     let r = export(&mut s, json!({"format": "pdf", "path": path, "size": 160, "quality": 80, "ids": ids}));
     assert_eq!((r["pages"].as_u64(), r["slides"].as_u64(), r["width"].as_u64(), r["height"].as_u64()), (Some(5), Some(5), Some(160), Some(90)));
     let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(r["bytes"].as_u64(), Some(bytes.len() as u64));
     assert!(bytes.starts_with(b"%PDF-1.4"));
     let pages = pdf_pages(&bytes);
     assert_eq!(pages.len(), 5);
@@ -153,7 +154,9 @@ fn pdf_has_a_page_per_slide_titles_included() {
     s.execute("slideshow.layout", &json!({"aspect": "4:3"})).unwrap();
     let r = export(&mut s, json!({"format": "pdf", "path": path, "size": 120, "fullScreen": false, "ids": ids}));
     assert_eq!((r["width"].as_u64(), r["height"].as_u64()), (Some(120), Some(90)));
-    assert!(!String::from_utf8_lossy(&std::fs::read(&path).unwrap()).contains("/FullScreen"));
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(r["bytes"].as_u64(), Some(bytes.len() as u64));
+    assert!(!String::from_utf8_lossy(&bytes).contains("/FullScreen"));
 }
 
 #[test]
@@ -336,6 +339,22 @@ fn late_video_cancellation_preserves_the_destination() {
         assert!(result.is_err_and(|error| error.contains("cancelled")), "{container}: expected cancellation");
         assert_eq!(dir.files(""), vec![name], "{container}: staged export was left behind");
     }
+}
+
+#[test]
+fn a_photo_left_out_before_rendering_counts_as_skipped() {
+    let dir = Scratch::new("prep");
+    let (mut s, mut ids) = session(1);
+    ids.push(999_999);
+    for (format, path) in [("pdf", "s.pdf"), ("jpeg", "seq"), ("video", "s.mp4")] {
+        let r = export(&mut s, json!({"format": format, "path": dir.path(path), "size": 64, "fps": 24, "ids": ids}));
+        assert_eq!((r["slides"].as_u64(), r["skipped"].as_u64()), (Some(1), Some(1)), "{format}: {r}");
+        assert!(r["warnings"][0].as_str().unwrap().contains("999999"), "{format}: {r}");
+    }
+    // only the unknown photo: still an error, and nothing written
+    let e = s.execute("slideshow.export", &json!({"format": "pdf", "path": dir.path("none.pdf"), "ids": [999_999], "wait": true})).unwrap_err();
+    assert!(e.to_string().contains("none of the photos"), "{e}");
+    assert!(dir.files("").iter().all(|f| f != "none.pdf" && !f.ends_with(".part")));
 }
 
 #[test]

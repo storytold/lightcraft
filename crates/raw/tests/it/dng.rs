@@ -435,7 +435,7 @@ fn non_finite_float_samples_decode_and_develop() {
     }
     raw.data = RawData::F32(vals.clone());
     raw.black = BlackLevel::uniform(0.0);
-    raw.white = vec![0.75];
+    raw.white = vec![1.0];
     for compression in [DngCompression::Uncompressed, DngCompression::Deflate { tile: 16, half: false }] {
         let bytes = write_dng(&raw, &DngWriteOptions { compression, ..Default::default() }).unwrap();
         let img = decode(&bytes).unwrap();
@@ -443,7 +443,7 @@ fn non_finite_float_samples_decode_and_develop() {
         let RawData::F32(got) = &img.data else { panic!("float data expected") };
         for (a, b) in vals.iter().zip(got) {
             let want = match *a {
-                f32::INFINITY => 0.75,
+                f32::INFINITY => 1.0,
                 v if v.is_finite() => v,
                 _ => 0.0,
             };

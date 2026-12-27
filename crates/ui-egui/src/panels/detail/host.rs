@@ -8,11 +8,12 @@
 use std::hash::Hash;
 use std::ops::Deref;
 
-use craft::behavior::{Metrics, PressPhase, Sense};
+use craft::behavior::{Granularity, Metrics, NavMove, PressPhase, Sense};
 use craft::ui::contract::ShowContainer as _;
-use craft::ui::contract::{Common, Component, Cx, NoValue, Outcome, PaintUi, Pointer as _, Props as _, Role, Show as _, Trigger};
+use craft::ui::contract::{Common, Component, Cx, Focus as _, NoValue, Outcome, PaintUi, Pointer as _, Props as _, Role, Show as _, Trigger};
 use craft::ui::menu::Menu;
 use craft::ui::runtime::access::Access;
+use craft::ui::runtime::focus::{KeepKeys, KeyUse, NudgeMods};
 use craft::ui::style::{ComponentStyle, FocusLook, StyleCx};
 use egui::{Color32, Rect, Response, Ui};
 
@@ -41,6 +42,12 @@ struct HostTarget {
     #[common]
     common: Common,
     drag: bool,
+    /// Announced as a selectable list item (a photo's thumbnail), not a button.
+    list_item: bool,
+    /// Keeps the four arrows while focused and reports them ([`Target::arrows`]).
+    arrows: bool,
+    /// The arrows taken this pass.
+    taken: Vec<(NavMove, bool)>,
     #[style_key]
     mode: Mode,
 }
@@ -57,7 +64,7 @@ impl Component for HostTarget {
         TargetStyle { focus: cx.focus_look(), metrics: Metrics::new() }
     }
 
-    const ALT_ROLES: &'static [Role] = &[Role::LABEL];
+    const ALT_ROLES: &'static [Role] = &[Role::LABEL, Role::LIST_ITEM];
 
     fn sense(&self) -> Sense {
         match self.mode {
@@ -71,10 +78,35 @@ impl Component for HostTarget {
 
     fn access(&self, access: &mut Access, _: &Cx<'_, Self>) {
         match self.mode {
+            // a list item carries AccessKit's selected state, which macOS reads as "selected"; a button's selected
+            // state is published as toggled, which macOS reads as a check box
+            Mode::Control | Mode::Pointer if self.list_item => {
+                access.role(Role::LIST_ITEM);
+            }
             Mode::Control | Mode::Pointer => {}
             Mode::Hover => {
                 access.role(Role::LABEL);
             }
+        }
+    }
+
+    fn keys(&self) -> KeyUse {
+        if self.arrows {
+            // plain and Shift arrows only: Cmd/Ctrl and Alt with an arrow stay the app's
+            Self::KEYS.with_keep(KeepKeys::BlockArrows).with_moves().with_nudge_mods(NudgeMods::STEPS)
+        } else {
+            Self::KEYS
+        }
+    }
+
+    fn update(&mut self, cx: &mut Cx<'_, Self>) {
+        if !self.arrows {
+            return;
+        }
+        while let Some((mv, mods)) = cx.intents().take_move_where(|mv, mods| {
+            matches!(mv, NavMove::Back | NavMove::Forward | NavMove::Up | NavMove::Down) && !mods.lead && !mods.fine && mods.by == Granularity::Unit
+        }) {
+            self.taken.push((mv, mods.extend));
         }
     }
 
@@ -94,7 +126,7 @@ impl Component for HostTarget {
         // egui's drag_stopped is only set while the press is still down, so the pass of the release is read from the
         // press itself (as mask_controls' HitOutput does)
         let drag_ended = matches!(cx.press().phase, PressPhase::Release { click: false, .. } | PressPhase::Cancel { .. });
-        HostOutput { response: cx.response.clone(), clicks, by_key, drag_ended }
+        HostOutput { response: cx.response.clone(), clicks, by_key, drag_ended, arrows: self.taken }
     }
 }
 
@@ -105,6 +137,7 @@ pub(crate) struct HostOutput {
     clicks: u32,
     by_key: bool,
     drag_ended: bool,
+    arrows: Vec<(NavMove, bool)>,
 }
 
 impl HostOutput {
@@ -122,6 +155,11 @@ impl HostOutput {
     /// `drag_stopped`, which the framework's response does not report on the pass of the release.
     pub fn drag_ended(&self) -> bool {
         self.drag_ended
+    }
+
+    /// The arrow moves a [`Target::arrows`] control took this pass, in order, each with whether Shift was held.
+    pub fn arrows(&self) -> &[(NavMove, bool)] {
+        &self.arrows
     }
 }
 
@@ -151,6 +189,10 @@ pub(crate) struct Target<'a> {
     pub drag: bool,
     /// Whether the target reads as the selected one.
     pub selected: bool,
+    /// Whether it reads as a selectable list item (a photo's thumbnail) rather than a button.
+    pub list_item: bool,
+    /// Whether it keeps the four arrow keys while focused.
+    pub arrows: bool,
     /// How it takes part in input.
     pub mode: Mode,
     _lifetime: std::marker::PhantomData<&'a ()>,
@@ -158,7 +200,16 @@ pub(crate) struct Target<'a> {
 
 impl<'a> Target<'a> {
     pub fn new(label: impl Into<String>) -> Self {
-        Target { label: label.into(), tooltip: String::new(), drag: false, selected: false, mode: Mode::Control, _lifetime: std::marker::PhantomData }
+        Target {
+            label: label.into(),
+            tooltip: String::new(),
+            drag: false,
+            selected: false,
+            list_item: false,
+            arrows: false,
+            mode: Mode::Control,
+            _lifetime: std::marker::PhantomData,
+        }
     }
 
     pub fn tooltip(mut self, tooltip: impl Into<String>) -> Self {
@@ -168,6 +219,12 @@ impl<'a> Target<'a> {
 
     pub fn drag(mut self) -> Self {
         self.drag = true;
+        self
+    }
+
+    /// Keep the plain and Shift arrows while focused; [`HostOutput::arrows`] reports them.
+    pub fn arrows(mut self) -> Self {
+        self.arrows = true;
         self
     }
 
@@ -182,6 +239,12 @@ impl<'a> Target<'a> {
         self
     }
 
+    /// A photo's thumbnail: a selectable list item, selected or not, as the filmstrip's (`widgets::announce_cell`).
+    pub fn list_item(mut self) -> Self {
+        self.list_item = true;
+        self
+    }
+
     /// Pointer-only: no Tab stop.
     pub fn pointer_only(mut self) -> Self {
         self.mode = Mode::Pointer;
@@ -192,20 +255,29 @@ impl<'a> Target<'a> {
 /// Show a host-painted target over `rect`, named `key` for egui. The caller registers its automation name with
 /// `register_response` when the pass is a live one.
 pub(crate) fn target(ui: &mut Ui, key: impl Hash + std::fmt::Debug, rect: Rect, spec: Target<'_>) -> HostOutput {
-    let mut control = HostTarget { common: Common::new(), drag: spec.drag, mode: spec.mode }
-        .id(egui::Id::unique(key))
-        .label(spec.label)
-        .selected(spec.selected)
-        .enabled(ui.is_enabled());
+    let mut control =
+        HostTarget { common: Common::new(), drag: spec.drag, list_item: spec.list_item, arrows: spec.arrows, taken: Vec::new(), mode: spec.mode }
+            .id(egui::Id::unique(key))
+            .label(spec.label)
+            .selected(spec.selected)
+            .enabled(ui.is_enabled());
     if !spec.tooltip.is_empty() {
         control = control.tooltip(spec.tooltip);
     }
     let out = control.show_at(ui, rect);
     // A pointer click acts and leaves no keyboard focus behind, as the raw click targets these replace did: a focused
-    // control makes the shell treat the next Escape as a text field's, so Escape would not go back from the photo.
-    // A key activation keeps its focus.
+    // control makes the shell treat the next Escape as a text field's (so Escape would not go back from the photo) and
+    // leaves an earlier sidebar list owning arrows and Space (#5836). A key activation keeps its focus.
     if out.clicked() && !out.by_key {
-        ui.ctx().memory_mut(|memory| memory.surrender_focus(out.response.id));
+        let stale = (!craft::ui::runtime::overlay::any_open(ui.ctx(), craft::ui::runtime::overlay::OpenFilter::Keys))
+            .then(|| craft::ui::runtime::focus::focused_rec(ui.ctx()).map(|rec| rec.stop.root))
+            .flatten();
+        ui.ctx().memory_mut(|memory| {
+            memory.surrender_focus(out.response.id);
+            if let Some(root) = stale {
+                memory.surrender_focus(root);
+            }
+        });
     }
     out
 }

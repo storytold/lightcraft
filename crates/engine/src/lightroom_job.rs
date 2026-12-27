@@ -30,21 +30,73 @@ fn cancelled() -> crate::EngineError {
     crate::EngineError::Cancelled(error("Lightroom import cancelled").to_string())
 }
 
+/// Save the recovery archive. It is best-effort: nothing reads it back during import, so an archive
+/// that can't be saved costs the archive (with a warning naming the folder), not the import. A
+/// folder that can't be written to at all is refused first, for the import index's sake.
+/// That warning goes first: the result window lists only the first few, and catalog warnings
+/// (one per unreadable record) can be many.
 fn stage_archive(archive_dir: Option<&Path>, data: &mut CatalogImport) -> crate::Result<Option<PathBuf>> {
     use crate::lightroom_archive::{Kept, MAX_ARCHIVE_BYTES};
     let Some(dir) = archive_dir else { return Ok(None) };
+    // The import index, unlike the archive, is required, and it is written only after the photos
+    // are imported. Refuse here, before anything changes, a folder it can't be written to (a link
+    // would take it outside the library), rather than import and then fail, where a retry could
+    // duplicate virtual copies.
+    require_index_folder(dir).map_err(|e| crate::EngineError::Other(format!("cannot import into this library: {e}")))?;
     let limit = MAX_ARCHIVE_BYTES >> 20;
-    Ok(match crate::lightroom_archive::store_best_effort(dir, data).map_err(error)? {
-        Kept::All(path) => Some(path),
-        Kept::WithoutSettings(path) => {
-            data.warnings.push(format!("Lightroom source archive exceeded {limit} MiB; archived without history-step and snapshot settings"));
-            Some(path)
+    // the archive is saved: the report names it, and the leftover is a warning of its own
+    let saved = |data: &mut CatalogImport, stored: crate::lightroom_archive::Stored| {
+        if let Some(problem) = stored.cleanup_failed {
+            data.warnings.insert(
+                0,
+                format!("Lightroom source archive saved as {}, but cleaning up {} failed: {problem}", stored.path.display(), dir.display()),
+            );
         }
-        Kept::Nothing => {
-            data.warnings.push(format!("Lightroom source archive exceeded {limit} MiB; archive skipped"));
+        Some(stored.path)
+    };
+    Ok(match crate::lightroom_archive::store_best_effort(dir, data) {
+        Ok(Kept::All(stored)) => saved(data, stored),
+        Ok(Kept::WithoutSettings(stored)) => {
+            let path = saved(data, stored);
+            data.warnings.insert(0, format!("Lightroom source archive exceeded {limit} MiB; archived without history-step and snapshot settings"));
+            path
+        }
+        Ok(Kept::Nothing) => {
+            data.warnings.insert(0, format!("Lightroom source archive exceeded {limit} MiB; archive skipped"));
+            None
+        }
+        Err(e) => {
+            data.warnings.insert(0, format!("Lightroom source archive not saved in {}: {e}; archive skipped", dir.display()));
             None
         }
     })
+}
+
+/// Check that `lightroom-index.json` can be written in `dir` (creating the folder, as the archive
+/// would): a real folder, not a link or a file, in which a file can be created and removed. The
+/// probe is a plain exclusive create, never a hard link, so volumes without them (exFAT, #3114) pass.
+fn require_index_folder(dir: &Path) -> Result<(), String> {
+    if let Err(e) = std::fs::symlink_metadata(dir) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("cannot read {}: {e}", dir.display()));
+        }
+        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create the folder {}: {e}", dir.display()))?;
+    }
+    crate::lightroom_archive::require_real_directory(dir)?;
+    let unwritable = |e: std::io::Error| format!("the Lightroom import index can't be written in {} ({e}); make the folder writable", dir.display());
+    let pid = std::process::id();
+    for slot in 0..64 {
+        let probe = dir.join(format!(".lightroom-index-probe-{pid}-{slot}.tmp"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+            Ok(file) => {
+                drop(file);
+                return std::fs::remove_file(&probe).map_err(unwritable);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(unwritable(e)),
+        }
+    }
+    Err(format!("no free name to check that {} is writable", dir.display()))
 }
 
 /// Memory identity of the library which owns a prepared completion.
@@ -79,6 +131,7 @@ impl LightroomLibraryToken {
 
 /// Filesystem-free result of catalog preparation.
 pub struct PreparedLightroom {
+    excluded_images: usize,
     pub(crate) data: CatalogImport,
     pub(crate) normal: Prepared,
     pub(crate) index: ImportIndex,
@@ -126,10 +179,17 @@ pub struct LightroomArchiveFinalization {
 impl LightroomArchiveFinalization {
     pub fn finish(self) -> crate::Result<()> {
         let (Some(path), Some(bytes)) = (self.path, self.bytes) else { return Ok(()) };
+        let failed =
+            |e: &dyn std::fmt::Display| crate::EngineError::Other(format!("could not write the Lightroom import index {}: {e}", path.display()));
         if bytes.len() > MAX_INDEX_BYTES {
-            return Err(error("Lightroom import index exceeds 16 MiB"));
+            return Err(failed(&"it exceeds 16 MiB"));
         }
-        lightcraft_catalog::safe_file::write_atomic(&path, &bytes).map_err(|e| error(e.to_string()))
+        // the archive refuses a linked `Interop` folder; now that its failure no longer stops the
+        // import, the index must refuse it too, or it would be written outside the library
+        if let Some(dir) = path.parent() {
+            crate::lightroom_archive::require_real_directory(dir).map_err(|e| failed(&e))?;
+        }
+        lightcraft_catalog::safe_file::write_atomic(&path, &bytes).map_err(|e| failed(&e))
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -154,6 +214,10 @@ pub enum LightroomStep {
     Catalog,
     /// Reading the photos the catalog names (headers, content hash): nearly all of the time.
     ReadPhotos,
+    /// Listing the folders of those photos, to know which sidecars are there.
+    Folders,
+    /// Looking for the XMP sidecars of the photos that were read.
+    Sidecars,
     /// Readying the photos that were read for the catalog.
     AddPhotos,
 }
@@ -166,6 +230,12 @@ pub struct LightroomProgress {
     pub catalog_done: Arc<AtomicUsize>,
     read_total: Arc<AtomicUsize>,
     read_done: Arc<AtomicUsize>,
+    /// The counts of the steps after the catalog are known.
+    counted: Arc<AtomicBool>,
+    folder_total: Arc<AtomicUsize>,
+    folder_done: Arc<AtomicUsize>,
+    sidecar_total: Arc<AtomicUsize>,
+    sidecar_done: Arc<AtomicUsize>,
     add_total: Arc<AtomicUsize>,
     add_done: Arc<AtomicUsize>,
     /// The catalog is read: the photos are next.
@@ -173,10 +243,12 @@ pub struct LightroomProgress {
 }
 
 impl LightroomProgress {
-    /// Reading the photos is nearly all of an import's time; the catalog and readying the photos
+    /// Reading the photos is nearly all of an import's time; the catalog, the sidecars and readying the photos
     /// take the rest of [`LightroomProgress::fraction`].
     const CATALOG_SHARE: f32 = 0.05;
     const READ_SHARE: f32 = 0.85;
+    const FOLDER_SHARE: f32 = 0.03;
+    const SIDECAR_SHARE: f32 = 0.03;
 
     /// The step under way, with how much of it is done and its total (0 while not yet known).
     pub fn step(&self) -> (LightroomStep, usize, usize) {
@@ -184,11 +256,24 @@ impl LightroomProgress {
         if !self.photos.load(Ordering::Relaxed) {
             return (LightroomStep::Catalog, load(&self.catalog_done), load(&self.catalog_total));
         }
+        // Nothing to read (every photo is already in the library) goes straight to adding, once that is known.
+        // The flag is read first, with `Acquire` (it is stored with `Release` after the totals): the totals read
+        // below are then the ones it vouches for, and never the 0 they start from.
+        let counted = self.counted.load(Ordering::Acquire);
         let (read_done, read_total) = (load(&self.read_done), load(&self.read_total));
+        if !counted {
+            return (LightroomStep::ReadPhotos, read_done, read_total);
+        }
+        let (folder_done, folder_total) = (load(&self.folder_done), load(&self.folder_total));
+        let (sidecar_done, sidecar_total) = (load(&self.sidecar_done), load(&self.sidecar_total));
         let (add_done, add_total) = (load(&self.add_done), load(&self.add_total));
-        // nothing to read (every photo is already in the library) goes straight to adding
-        if read_done < read_total || (read_total == 0 && add_done == 0) {
+        if read_done < read_total {
             (LightroomStep::ReadPhotos, read_done, read_total)
+        } else if folder_done < folder_total {
+            (LightroomStep::Folders, folder_done, folder_total)
+        } else if sidecar_done < sidecar_total {
+            // (on a slow drive this takes long enough to look stuck when it isn't counted, #6971)
+            (LightroomStep::Sidecars, sidecar_done, sidecar_total)
         } else {
             (LightroomStep::AddPhotos, add_done, add_total)
         }
@@ -201,13 +286,19 @@ impl LightroomProgress {
         match step {
             LightroomStep::Catalog => Self::CATALOG_SHARE * part,
             LightroomStep::ReadPhotos => Self::CATALOG_SHARE + Self::READ_SHARE * part,
-            LightroomStep::AddPhotos => Self::CATALOG_SHARE + Self::READ_SHARE + (1.0 - Self::CATALOG_SHARE - Self::READ_SHARE) * part,
+            LightroomStep::Folders => Self::CATALOG_SHARE + Self::READ_SHARE + Self::FOLDER_SHARE * part,
+            LightroomStep::Sidecars => Self::CATALOG_SHARE + Self::READ_SHARE + Self::FOLDER_SHARE + Self::SIDECAR_SHARE * part,
+            LightroomStep::AddPhotos => {
+                let before = Self::CATALOG_SHARE + Self::READ_SHARE + Self::FOLDER_SHARE + Self::SIDECAR_SHARE;
+                before + (1.0 - before) * part
+            }
         }
     }
 }
 
 /// A Lightroom import detached from the owner thread.
 pub struct LightroomJob {
+    file_types: Option<lightroom_catalog::FileTypes>,
     path: PathBuf,
     update_existing: bool,
     import: ImportJob,
@@ -225,16 +316,23 @@ impl LightroomJob {
         // duplicate by content becomes a record of its own, so its file and sidecar are read (#2589)
         let opts =
             ImportOptions { mode: ImportMode::Add, on_deleted: crate::import::OnDeleted::Skip, read_duplicates: true, ..ImportOptions::default() };
-        let import = ImportJob::new(s, opts)?;
+        let mut import = ImportJob::new(s, opts)?;
+        import.list_folders = true;
         let archive_dir = s.library.as_ref().filter(|library| library.on_disk).map(|library| library.dir.join("Interop"));
         let progress = LightroomProgress {
             read_total: Arc::clone(&import.read_total),
             read_done: Arc::clone(&import.read_done),
+            counted: Arc::clone(&import.counted),
+            folder_total: Arc::clone(&import.folder_total),
+            folder_done: Arc::clone(&import.folder_done),
+            sidecar_total: Arc::clone(&import.sidecar_total),
+            sidecar_done: Arc::clone(&import.sidecar_done),
             add_total: Arc::clone(&import.total),
             add_done: Arc::clone(&import.done),
             ..LightroomProgress::default()
         };
         Ok(Self {
+            file_types: None,
             path,
             update_existing,
             import,
@@ -243,6 +341,12 @@ impl LightroomJob {
             progress,
             placeholder: crate::cloud_files::path_is_placeholder,
         })
+    }
+
+    /// Restrict this job to the chosen original formats, before any original is probed.
+    pub fn with_file_types(mut self, types: Option<lightroom_catalog::FileTypes>) -> Self {
+        self.file_types = types;
+        self
     }
 
     /// Tests: tell online-only placeholders by `placeholder` (a test can't make a real one).
@@ -271,6 +375,11 @@ impl LightroomJob {
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled());
         }
+        // A backup (.zip) is unpacked into this folder while it is read, so refuse a linked or
+        // unwritable one first, before anything is unpacked through it.
+        if let Some(dir) = self.archive_dir.as_deref() {
+            require_index_folder(dir).map_err(|e| crate::EngineError::Other(format!("cannot import into this library: {e}")))?;
+        }
         // (reading stops with a message when `cancel` is set: the flag says it was cancelled)
         let mut data = lightroom_catalog::read_source(
             &self.path,
@@ -281,10 +390,11 @@ impl LightroomJob {
         )
         .map_err(|e| if cancel.load(Ordering::Relaxed) { cancelled() } else { error(e) })?;
         lightroom_catalog::validate_for_job(&data).map_err(error)?;
+        let selected = self.file_types.as_ref().map(|types| data.selected_masters(types)).transpose().map_err(error)?;
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled());
         }
-        let Originals { read: paths, missing: missing_sources, cloud_only } = original_paths(&data, self.placeholder, cancel)?;
+        let Originals { read: paths, missing: missing_sources, cloud_only } = original_paths(&data, selected.as_ref(), self.placeholder, cancel)?;
         // Catalog entries name files, never folders. Missing originals already have enough
         // catalog metadata for placeholders; probing them again only adds failed I/O and errors.
         // Complete the catalog step before the separate read/add photo progress starts.
@@ -296,10 +406,14 @@ impl LightroomJob {
             normal.rollback();
             return Err(cancelled());
         }
+        // The archive preserves catalog rows, including history for excluded
+        // photos. Filtering it would consume a retention slot for every choice.
         let archive_path = stage_archive(self.archive_dir.as_deref(), &mut data)?;
+        let excluded_images = selected.map_or(0, |ids| data.keep_masters(ids));
         let index_path = self.archive_dir.as_ref().map(|dir| dir.join("lightroom-index.json"));
         let index = lightroom_catalog::load_index(index_path.as_deref())?;
         Ok(PreparedLightroom {
+            excluded_images,
             data,
             normal,
             index,
@@ -379,6 +493,7 @@ pub fn commit_prepared(s: &mut crate::Session, mut prepared: PreparedLightroom) 
     };
     let mut report = applied.report;
     if let Some(o) = report.as_object_mut() {
+        o.insert("excludedImages".into(), serde_json::json!(prepared.excluded_images));
         o.insert("cloudOnly".into(), serde_json::json!(prepared.cloud_only.len()));
     }
     let path = prepared.token.library_dir().map(|dir| dir.join("Interop/lightroom-index.json"));
@@ -396,7 +511,12 @@ struct Originals {
     cloud_only: HashSet<String>,
 }
 
-fn original_paths(data: &CatalogImport, placeholder: fn(&Path) -> bool, cancel: &AtomicBool) -> crate::Result<Originals> {
+fn original_paths(
+    data: &CatalogImport,
+    selected: Option<&HashSet<i64>>,
+    placeholder: fn(&Path) -> bool,
+    cancel: &AtomicBool,
+) -> crate::Result<Originals> {
     let mut paths = Vec::new();
     let mut missing = HashSet::new();
     let mut cloud_only = HashSet::new();
@@ -405,7 +525,7 @@ fn original_paths(data: &CatalogImport, placeholder: fn(&Path) -> bool, cancel: 
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled());
         }
-        if lightroom_catalog::number_for_job(&photo.image, "masterImage") != 0 {
+        if lightroom_catalog::number_for_job(&photo.image, "masterImage") != 0 || selected.is_some_and(|ids| !ids.contains(&photo.source_id)) {
             continue;
         }
         let key = normalize(&photo.path);
@@ -423,7 +543,7 @@ fn original_paths(data: &CatalogImport, placeholder: fn(&Path) -> bool, cancel: 
     Ok(Originals { read: paths, missing, cloud_only })
 }
 
-fn normalize(path: &str) -> String {
+pub(crate) fn normalize(path: &str) -> String {
     let path = path.replace('\\', "/");
     if cfg!(windows) { path.to_lowercase() } else { path }
 }
@@ -443,6 +563,8 @@ mod tests {
             collection_content: Vec::new(),
             warnings: Vec::new(),
             skipped: Vec::new(),
+            keywords_read: true,
+            captions_read: true,
         }
     }
 
@@ -455,6 +577,7 @@ mod tests {
             token: LightroomLibraryToken::capture(s),
             missing_sources: HashSet::new(),
             cloud_only: HashSet::new(),
+            excluded_images: 0,
             update_existing: false,
             now: "2026-01-01T00:00:00".into(),
             cancelled: true,
@@ -480,17 +603,21 @@ mod tests {
                     path: path.into(),
                     image,
                     settings: String::new(),
+                    untouched: false,
                     xmp: String::new(),
                     keywords: Vec::new(),
                     history: Vec::new(),
                     snapshots: Vec::new(),
                     original: lightroom_catalog::Original::Local,
+                    caption: String::new(),
                 }],
                 collections: Vec::new(),
                 members: Vec::new(),
                 collection_content: Vec::new(),
                 warnings: Vec::new(),
                 skipped: Vec::new(),
+                keywords_read: true,
+                captions_read: true,
             },
             normal: Prepared::default(),
             index: ImportIndex::default(),
@@ -498,6 +625,7 @@ mod tests {
             token: LightroomLibraryToken::capture(s),
             missing_sources: [normalize(path)].into_iter().collect(),
             cloud_only: HashSet::new(),
+            excluded_images: 0,
             update_existing: false,
             now: "2026-01-01T00:00:00".into(),
             cancelled: false,
@@ -526,16 +654,30 @@ mod tests {
         p.photos.store(true, Ordering::Relaxed);
         assert_eq!(p.step(), (LightroomStep::ReadPhotos, 0, 0), "the photos are not counted yet");
         forward(&p);
-        set(&p.add_total, 100);
+        set(&p.add_total, 101);
+        set(&p.add_done, 1);
+        assert_eq!(p.step(), (LightroomStep::ReadPhotos, 0, 0), "a photo the library has, while the others are not counted yet");
+        forward(&p);
         set(&p.read_total, 100);
+        set(&p.folder_total, 10);
+        set(&p.sidecar_total, 100);
+        p.counted.store(true, Ordering::Relaxed);
         set(&p.read_done, 40);
         assert_eq!(p.step(), (LightroomStep::ReadPhotos, 40, 100));
         forward(&p);
         set(&p.read_done, 100);
-        set(&p.add_done, 25);
-        assert_eq!(p.step(), (LightroomStep::AddPhotos, 25, 100));
+        set(&p.folder_done, 4);
+        assert_eq!(p.step(), (LightroomStep::Folders, 4, 10));
         forward(&p);
-        set(&p.add_done, 100);
+        set(&p.folder_done, 10);
+        set(&p.sidecar_done, 60);
+        assert_eq!(p.step(), (LightroomStep::Sidecars, 60, 100), "not \"0 of 100\" added while the sidecars are looked for");
+        forward(&p);
+        set(&p.sidecar_done, 100);
+        set(&p.add_done, 25);
+        assert_eq!(p.step(), (LightroomStep::AddPhotos, 25, 101));
+        forward(&p);
+        set(&p.add_done, 101);
         forward(&p);
         assert!(p.fraction() > 0.999);
         // every photo already in the library: nothing to read
@@ -543,6 +685,7 @@ mod tests {
         known.photos.store(true, Ordering::Relaxed);
         set(&known.add_total, 5);
         set(&known.add_done, 5);
+        known.counted.store(true, Ordering::Relaxed);
         assert_eq!(known.step(), (LightroomStep::AddPhotos, 5, 5));
     }
 
@@ -626,6 +769,7 @@ mod tests {
                         path: format!("/missing/scale-{source_id}.jpg"),
                         image,
                         settings: if in_history { String::new() } else { bulk.clone() },
+                        untouched: false,
                         xmp: String::new(),
                         keywords: Vec::new(),
                         history: vec![std::collections::BTreeMap::from([(
@@ -634,6 +778,7 @@ mod tests {
                         )])],
                         snapshots: Vec::new(),
                         original: lightroom_catalog::Original::Local,
+                        caption: String::new(),
                     }
                 })
                 .collect();
@@ -649,6 +794,7 @@ mod tests {
                 token,
                 missing_sources: HashSet::new(),
                 cloud_only: HashSet::new(),
+                excluded_images: 0,
                 update_existing: false,
                 now: "2026-01-01T00:00:00".into(),
                 cancelled: false,
@@ -783,6 +929,88 @@ mod tests {
         }
     }
 
+    /// The archive is best-effort: a folder it can't be written to costs the archive, not the import.
+    #[test]
+    fn an_archive_that_cannot_be_written_is_a_warning_naming_its_folder() {
+        let dir = std::env::temp_dir().join(format!("lightcraft-lr-archive-unwritable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let interop = dir.join("Interop");
+        std::fs::create_dir_all(&interop).unwrap();
+        // one more entry than the archive scans (`MAX_SCAN`)
+        for i in 0..=1024 {
+            std::fs::write(interop.join(format!("other-{i}")), b"").unwrap();
+        }
+        let mut data = empty_data();
+        // more catalog warnings than the result window lists: the archive's must still be seen
+        data.warnings = (0..10).map(|i| format!("record {i}: unreadable XMP")).collect();
+        assert_eq!(stage_archive(Some(&interop), &mut data).unwrap(), None);
+        assert_eq!(data.warnings.len(), 11);
+        assert!(data.warnings[0].starts_with("Lightroom source archive not saved in "), "{}", data.warnings[0]);
+        assert!(data.warnings[0].contains(&*interop.to_string_lossy()), "{}", data.warnings[0]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An archive that is saved but whose cleanup fails afterwards (here an old archive can't be
+    /// retired) is still the import's archive: the report names it, and the cleanup is a warning.
+    #[test]
+    fn a_saved_archive_whose_cleanup_fails_is_reported_with_a_warning() {
+        let dir = std::env::temp_dir().join(format!("lightcraft-lr-archive-cleanup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let interop = dir.join("Interop");
+        std::fs::create_dir_all(&interop).unwrap();
+        let mut data = empty_data();
+        // an older archive, then this catalog's, then enough others to retire the older one
+        std::fs::write(interop.join("lightroom-import-0.lca"), b"older").unwrap();
+        let saved = crate::lightroom_archive::store(&interop, &data).unwrap().path;
+        assert_eq!(saved, interop.join("lightroom-import-1.lca"));
+        for i in 2..=crate::lightroom_archive::MAX_MANAGED_ARCHIVES {
+            std::fs::write(interop.join(format!("lightroom-import-{i}.lca")), format!("other {i}")).unwrap();
+        }
+        // retiring the older archive needs this name, which is taken
+        std::fs::write(interop.join(format!(".lightroom-retire-{}-0.tmp", std::process::id())), b"taken").unwrap();
+        assert_eq!(stage_archive(Some(&interop), &mut data).unwrap(), Some(saved.clone()));
+        assert!(saved.is_file());
+        assert_eq!(data.warnings.len(), 1, "{:?}", data.warnings);
+        let warning = &data.warnings[0];
+        assert!(warning.starts_with(&format!("Lightroom source archive saved as {}, but cleaning up", saved.display())), "{warning}");
+        assert!(warning.contains("retention temporary path already exists"), "{warning}");
+        assert_eq!(std::fs::read(interop.join("lightroom-import-0.lca")).unwrap(), b"older", "the older archive is kept");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A failed index write is an I/O error naming the file, not "invalid parameters".
+    #[test]
+    fn an_index_write_failure_names_the_index_file() {
+        let path = std::env::temp_dir().join(format!("lightcraft-lr-index-missing-{}", std::process::id())).join("lightroom-index.json");
+        let e = LightroomArchiveFinalization { path: Some(path.clone()), bytes: Some(b"{}".to_vec()) }.finish().unwrap_err();
+        assert!(matches!(e, crate::EngineError::Other(_)), "{e:?}");
+        assert!(e.to_string().starts_with(&format!("could not write the Lightroom import index {}", path.display())), "{e}");
+    }
+
+    /// A linked `Interop` folder (which the archive already refuses) must not receive the index:
+    /// it would land outside the library and could replace a file there.
+    #[cfg(unix)]
+    #[test]
+    fn an_index_write_refuses_a_linked_interop_folder() {
+        let root = std::env::temp_dir().join(format!("lightcraft-lr-index-linked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (library, outside) = (root.join("library"), root.join("outside"));
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("lightroom-index.json"), b"not ours").unwrap();
+        std::os::unix::fs::symlink(&outside, library.join("Interop")).unwrap();
+        let path = library.join("Interop/lightroom-index.json");
+        let e = LightroomArchiveFinalization { path: Some(path), bytes: Some(b"{}".to_vec()) }.finish().unwrap_err();
+        assert!(e.to_string().contains("is a link or a file, not a folder"), "{e}");
+        assert_eq!(std::fs::read(outside.join("lightroom-index.json")).unwrap(), b"not ours");
+        // preparation refuses the link before anything is imported
+        let mut data = empty_data();
+        let e = stage_archive(Some(&library.join("Interop")), &mut data).unwrap_err();
+        assert!(e.to_string().contains("is a link or a file, not a folder"), "{e}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn execute_fn_import_does_not_rewrite_source_sidecar() {
         let dir = std::env::temp_dir().join(format!("lightcraft-lr-job-sidecar-{}", std::process::id()));
@@ -826,6 +1054,66 @@ mod tests {
         (guard, source)
     }
 
+    /// A new photo whose default preset names a profile made for another camera keeps its own profile in the import's
+    /// file step; the catalogue, which gives it no other profile, leaves it so, and the import's report counts it. Before,
+    /// the catalogue step started every photo it found in the library as not kept, and the file step's count was lost.
+    #[test]
+    fn a_new_photo_that_kept_its_own_profile_in_the_file_step_is_reported() {
+        let (_dir, source) = catalog_with_original("kept-profile");
+        let mut s = crate::Session::new();
+        s.lut_profiles.push(crate::cmd::lut_profiles::LutProfile {
+            id: "lut:job-kept-s1".into(),
+            name: "Job Kept S1".into(),
+            group: "Job Kept".into(),
+            file: String::new(),
+            look: Some(crate::cmd::lut_profiles::LookInfo { camera_model: "Synthetic S1".into(), ..Default::default() }),
+            imported_as: None,
+        });
+        let preset = lightcraft_develop::Preset {
+            id: "user.job-kept".into(),
+            name: "Job kept".into(),
+            group: "User Presets".into(),
+            settings: serde_json::json!({"profile": {"id": "lut:job-kept-s1", "amount": 80}, "light": {"exposure": 0.3}}),
+            favorite: false,
+            builtin: false,
+        };
+        let pid = s.add_presets(vec![preset]).into_iter().next().unwrap();
+        (s.import_defaults.raw_preset, s.import_defaults.other_preset) = (Some(pid.clone()), Some(pid));
+        s.media.file_probe = Some(Arc::new(|_| {
+            let meta = lightcraft_catalog::Meta { camera: "Testmaker Synthetic X2".into(), ..Default::default() };
+            Ok(crate::media::ProbeInfo {
+                format: "ARW".into(),
+                width: 20,
+                height: 10,
+                kind: lightcraft_catalog::MediaKind::Raw,
+                meta,
+                ..Default::default()
+            })
+        }));
+        let mut job = LightroomJob::new(&mut s, source, false).unwrap().with_placeholder_check(|_| false);
+        let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
+        let report = commit_prepared(&mut s, prepared).unwrap().report;
+        let id = lightcraft_catalog::PhotoId(report["mapping"]["1"].as_u64().unwrap());
+        let photo = s.catalog.photo(id).unwrap();
+        assert_ne!(photo.develop.profile.id, "lut:job-kept-s1", "keeps its own profile: {report}");
+        assert!(photo.develop.light.exposure > 0.0, "and takes the rest of the preset: {report}");
+        assert_eq!(report["keptOwnProfile"], 1, "{report}");
+    }
+
+    /// A catalog names its originals one by one: looking for their sidecars asked the disk about a dozen names for each,
+    /// uncounted, and an import of 31,000 photos stood at "0 of 31503" (#6971). Their folders are listed instead.
+    #[test]
+    fn the_disk_is_not_asked_about_a_sidecar_the_originals_folder_does_not_have() {
+        let (dir, source) = catalog_with_original("listed-folder");
+        crate::import::tests_listed_folders::settle(&dir.0);
+        let mut s = crate::Session::new();
+        s.media.file_probe = Some(Arc::new(|_| Ok(crate::media::ProbeInfo { format: "ARW".into(), width: 20, height: 10, ..Default::default() })));
+        let mut job = LightroomJob::new(&mut s, source, false).unwrap().with_placeholder_check(|_| false);
+        job.prepare(&AtomicBool::new(false)).unwrap();
+        assert_eq!(job.import.listed.asked.load(Ordering::Relaxed), 0);
+        assert_eq!(job.progress().step(), (LightroomStep::AddPhotos, 1, 1), "the original was read, looked up and added");
+    }
+
     /// An online-only original (a Dropbox placeholder) is not read, so not downloaded (#4549): the photo comes from
     /// the catalog's record and is not reported missing, and the report counts it. A file that is here is read.
     #[test]
@@ -849,6 +1137,100 @@ mod tests {
             assert_eq!(report["missing"].as_array().map(Vec::len), Some(0), "not missing: {report}");
             let id = lightcraft_catalog::PhotoId(report["mapping"]["1"].as_u64().unwrap());
             assert_eq!(s.catalog.photo(id).unwrap().rating, 5, "the catalog's record: {report}");
+        }
+    }
+
+    /// Two catalogue rows for one online original the import adds (#6300): the file step commits the original before
+    /// the catalogue rows run, so the second row finds it in the library. Whether the second row is untouched or has
+    /// other edits, and whether `updateExisting` is on or off, the photo ends with the second row's develop state
+    /// (settings, edit mark and sidecar-read profile) as that row alone leaves it, not the first row's; the second
+    /// row's metadata still applies on top.
+    #[test]
+    fn two_rows_for_one_new_online_original_end_as_the_last_row() {
+        use crate::lightroom_catalog::tests::native_catalog_rows;
+        use crate::lightroom_sqlite::Value::{Integer as I, Null as N, Text as T};
+
+        let packet = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="-0.75"/>
+</rdf:RDF></x:xmpmeta>"#;
+
+        let import = |name: &str, include_first: bool, include_second: bool, second_untouched: bool, update_existing: bool| {
+            let dir = std::env::temp_dir().join(format!("lightcraft-lr-job-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("Photos")).unwrap();
+            let _guard = Fixture(dir.clone());
+            std::fs::write(dir.join("Photos/test.ARW"), b"raw bytes the import must not read").unwrap();
+
+            let mut images = Vec::new();
+            let mut develops = Vec::new();
+            let mut metadata = Vec::new();
+            if include_first {
+                images.push(vec![I(1), T("row-one".into()), I(1), T("ARW".into()), I(20), I(10), I(5), I(1)]);
+                develops.push(vec![N, I(1), T("s = { Exposure2012 = -0.75 }".into()), I(1)]);
+                metadata.push(vec![N, I(1), T(packet.into())]);
+            }
+            if include_second {
+                images.push(vec![I(2), T("row-two".into()), I(1), T("ARW".into()), I(20), I(10), I(3), I(0)]);
+                let (settings, flag) = if second_untouched { ("", -1) } else { ("s = { Contrast2012 = 20 }", 1) };
+                develops.push(vec![N, I(2), T(settings.into()), I(flag)]);
+            }
+            let tables = vec![
+                (
+                    "AgLibraryRootFolder",
+                    "id_local INTEGER PRIMARY KEY, absolutePath, name, relativePathFromCatalog",
+                    vec![vec![N, T(dir.to_str().unwrap().into()), T("Photos".into()), T("".into())]],
+                ),
+                ("AgLibraryFolder", "id_local INTEGER PRIMARY KEY, rootFolder, pathFromRoot", vec![vec![N, I(1), T("Photos/".into())]]),
+                ("AgLibraryFile", "id_local INTEGER PRIMARY KEY, folder, idx_filename", vec![vec![N, I(1), T("test.ARW".into())]]),
+                ("Adobe_images", "id_local INTEGER PRIMARY KEY, id_global, rootFile, fileFormat, fileWidth, fileHeight, rating, pick", images),
+                ("Adobe_imageDevelopSettings", "id_local INTEGER PRIMARY KEY, image, text, hasDevelopAdjustmentsEx", develops),
+                ("Adobe_AdditionalMetadata", "id_local INTEGER PRIMARY KEY, image, xmp", metadata),
+            ];
+            let source = dir.join("source.lrcat");
+            std::fs::write(&source, native_catalog_rows(&tables, None)).unwrap();
+
+            let mut s = crate::Session::new();
+            s.media.file_probe = Some(Arc::new(|_| {
+                Ok(crate::media::ProbeInfo {
+                    format: "ARW".into(),
+                    width: 20,
+                    height: 10,
+                    kind: lightcraft_catalog::MediaKind::Raw,
+                    ..Default::default()
+                })
+            }));
+            let mut job = LightroomJob::new(&mut s, source, update_existing).unwrap().with_placeholder_check(|_| false);
+            let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
+            let report = commit_prepared(&mut s, prepared).unwrap().report;
+            let key = if include_second { "2" } else { "1" };
+            let id = lightcraft_catalog::PhotoId(report["mapping"][key].as_u64().unwrap());
+            if include_first && include_second {
+                assert_eq!(report["mapping"]["1"].as_u64(), Some(id.0), "both rows share one record: {report}");
+                assert_eq!(report["imported"], 1, "{report}");
+            }
+            let photo = s.catalog.photo(id).unwrap();
+            ((*photo.develop).clone(), photo.edited.is_some(), photo.sidecar_read_profile.clone(), photo.rating)
+        };
+
+        for (second_untouched, update_existing) in [(true, false), (true, true), (false, false), (false, true)] {
+            let label = format!("{}-{}", if second_untouched { "untouched" } else { "edited" }, if update_existing { "update" } else { "keep" });
+            let first = import(&format!("first-{label}"), true, false, second_untouched, update_existing);
+            let alone = import(&format!("alone-{label}"), false, true, second_untouched, update_existing);
+            let both = import(&format!("both-{label}"), true, true, second_untouched, update_existing);
+
+            assert_eq!(first.0.light.exposure, -0.75, "{label}: first row sets exposure");
+            assert!(first.1, "{label}: first row marks the photo edited");
+            assert!(first.2.is_some(), "{label}: first row records the sidecar-read profile");
+            assert_eq!(both, alone, "{label}: photo ends as the second row alone");
+            assert_eq!(both.3, 3, "{label}: second row's rating applies");
+            if second_untouched {
+                assert_eq!(both.0.light.exposure, 0.0, "{label}: untouched second row clears exposure");
+                assert!(!both.1, "{label}: untouched second row is unedited");
+                assert_eq!(both.2, None, "{label}: untouched second row clears the sidecar-read profile");
+            } else {
+                assert_eq!(both.0.light.exposure, 0.0, "{label}: edited second row replaces exposure");
+                assert_ne!(both.0.light.contrast, lightcraft_develop::DevelopSettings::default().light.contrast, "{label}: second row sets contrast");
+            }
         }
     }
 }

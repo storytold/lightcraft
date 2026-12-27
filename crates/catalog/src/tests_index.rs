@@ -134,11 +134,20 @@ fn sorted_queries_keep_their_order() {
         let mut p = Photo::new(PhotoId(i as u64 + 1), Source::Demo { scene: 1 }, n, "JPEG", 60, 40, &format!("2026-01-0{}T00:00:00", 7 - i % 3));
         p.captured = (i % 2 == 0).then(|| format!("2025-0{}-01T00:00:00", 1 + i % 4));
         p.rating = (i % 3) as u8;
+        p.flag = [Flag::None, Flag::Reject, Flag::Pick][i % 3];
         c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
     }
     let all = Filter::default();
-    for key in [SortKey::CaptureDate, SortKey::ImportDate, SortKey::EditDate, SortKey::FileName, SortKey::Rating, SortKey::FileSize, SortKey::Random]
-    {
+    for key in [
+        SortKey::CaptureDate,
+        SortKey::ImportDate,
+        SortKey::EditDate,
+        SortKey::FileName,
+        SortKey::Rating,
+        SortKey::Flag,
+        SortKey::FileSize,
+        SortKey::Random,
+    ] {
         for ascending in [true, false] {
             let sort = Sort { key, ascending, seed: 7, ..Default::default() };
             // the comparison the query sorts by

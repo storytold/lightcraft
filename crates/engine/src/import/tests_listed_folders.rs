@@ -13,7 +13,7 @@ fn scratch(tag: &str) -> PathBuf {
 
 /// Make `dir` and the folders in it an hour old, so the walk vouches for their times
 /// (`walk::TIME_GRAIN`, two seconds) without the test waiting.
-fn settle(dir: &Path) {
+pub(crate) fn settle(dir: &Path) {
     let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         if e.file_type().is_ok_and(|t| t.is_dir()) {
@@ -99,6 +99,36 @@ fn a_listed_folder_without_sidecars_is_not_asked_about_them() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Given files named one by one by a catalog (`list_folders`), when they are imported, then their folders are listed
+/// first: a file without a sidecar is not asked about, also one whose stem sidecar belongs to the file beside it, and the
+/// sidecars that are there are read.
+#[test]
+fn the_folders_of_a_catalogs_files_are_listed_for_their_sidecars() {
+    let root = scratch("catalog");
+    let (plain, pairs) = (root.join("plain"), root.join("pairs"));
+    let mut named = Vec::new();
+    for (dir, names) in [(&plain, ["a.jpg", "b.jpg", "c.jpg", "d.jpg"]), (&pairs, ["e.jpg", "e.tif", "f.jpg", "g.jpg"])] {
+        std::fs::create_dir_all(dir).unwrap();
+        for name in names {
+            std::fs::write(dir.join(name), b"x").unwrap();
+            named.push(dir.join(name).to_string_lossy().to_string());
+        }
+    }
+    std::fs::write(pairs.join("e.xmp"), xmp(3)).unwrap();
+    std::fs::write(pairs.join("f.jpg.xmp"), xmp(4)).unwrap();
+    settle(&root);
+    let mut job = job(SidecarNaming::Stem);
+    job.list_folders = true;
+    let found = ratings(job.prepare_files(named, &AtomicBool::new(false)));
+    let rated: Vec<(&str, u8)> = found.iter().filter_map(|(n, r)| Some((n.as_str(), (*r)?))).collect();
+    assert_eq!((found.len(), rated), (8, vec![("e.jpg", 3), ("f.jpg", 4)]));
+    assert_eq!(job.listed.asked.load(Relaxed), 2, "only the two with a sidecar are asked about");
+    assert_eq!((job.sidecar_done.load(Relaxed), job.sidecar_total.load(Relaxed)), (8, 8), "every file is counted");
+    assert_eq!((job.folder_done.load(Relaxed), job.folder_total.load(Relaxed)), (2, 2), "and every folder");
+    assert!(crate::walk::list_folder(&plain, &AtomicBool::new(true)).is_none(), "a cancelled listing says nothing about the folder");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Given sidecars in every case and naming, when the folder is imported, then each is read, and
 /// only the photo without one is not asked about.
 #[test]
@@ -141,7 +171,7 @@ fn a_listing_that_cannot_say_leaves_the_disk_to_decide() {
     }
     let in_ = |d: &Path, n: &str| d.join(n).to_string_lossy().to_string();
     let mut l = listed_folders::ListedFolders::default();
-    let file = |n: &str| (std::ffi::OsString::from(n), crate::walk::EntryKind::File);
+    let file = |n: &str| (std::ffi::OsString::from(n), crate::walk::EntryKind::File(None));
     l.note(&partial, vec![file("a.jpg")], false, modified(&partial));
     l.note(&accents, vec![file("é.jpg"), file("a.jpg")], true, modified(&accents));
     l.note(&whole, vec![file("a.jpg"), file("b.xmp")], true, modified(&whole));
@@ -221,7 +251,7 @@ fn a_file_the_listing_does_not_know_is_still_checked() {
     settle(&root);
     let mut job = job(SidecarNaming::Stem);
     // (the folder is as listed: its time is the one the listing holds)
-    job.listed.note(&root, vec![("known.jpg".into(), crate::walk::EntryKind::File)], true, modified(&root));
+    job.listed.note(&root, vec![("known.jpg".into(), crate::walk::EntryKind::File(None))], true, modified(&root));
     let (known, unknown) = (root.join("known.jpg"), root.join("unknown.jpg"));
     let files = job.expand(&[known.to_string_lossy().to_string(), unknown.to_string_lossy().to_string()]);
     assert_eq!(files, [known.to_string_lossy().to_string(), unknown.join("inner.jpg").to_string_lossy().to_string()]);
@@ -387,7 +417,7 @@ fn a_folder_without_a_listed_time_costs_no_look() {
     let root = scratch("no-time");
     std::fs::write(root.join("a.jpg"), b"x").unwrap();
     let mut l = ListedFolders::default();
-    l.note(&root, vec![("a.jpg".into(), crate::walk::EntryKind::File)], true, None);
+    l.note(&root, vec![("a.jpg".into(), crate::walk::EntryKind::File(None))], true, None);
     assert!(!l.is_known_file(&root.join("a.jpg")));
     assert_eq!(l.looked.load(Relaxed), 0);
     let _ = std::fs::remove_dir_all(&root);

@@ -34,6 +34,7 @@ struct PaintedText {
     text: String,
     rect: Rect,
     clip: Rect,
+    rows: usize,
 }
 fn drain(mut output: egui::FullOutput) {
     output.textures_delta.clear();
@@ -184,9 +185,12 @@ impl Fixture {
         });
         fn texts(shape: &egui::Shape, clip: Rect, out: &mut Vec<PaintedText>) {
             match shape {
-                egui::Shape::Text(text) => {
-                    out.push(PaintedText { text: text.galley.job.text.clone(), rect: Rect::from_min_size(text.pos, text.galley.size()), clip })
-                }
+                egui::Shape::Text(text) => out.push(PaintedText {
+                    text: text.galley.job.text.clone(),
+                    rect: Rect::from_min_size(text.pos, text.galley.size()),
+                    clip,
+                    rows: text.galley.rows.len(),
+                }),
                 egui::Shape::Vec(shapes) => {
                     for shape in shapes {
                         texts(shape, clip, out);
@@ -380,6 +384,23 @@ impl Drop for Fixture {
             crate::widgets::take_registries(&self.ctx);
         }
         crate::i18n::set_language(self.prior_locale);
+    }
+}
+
+/// The longest English choice takes the room its neighbours don't need, rather than breaking inside the word.
+#[test]
+fn vignette_style_labels_keep_to_one_line() {
+    for width in [crate::state::RIGHT_WIDTH.min, crate::state::RIGHT_WIDTH.default] {
+        let f = Fixture::new(width, crate::i18n::Locale::En);
+        // Match inside the choice's own rect: other texts ("Color" section title) share the label.
+        let rows = std::array::from_fn::<_, 3, _>(|index| {
+            let rect = f.rect(&locator(index)).expand(1.0);
+            let label = OPTIONS[index].1;
+            let inside: Vec<_> = f.texts.iter().filter(|text| text.text == label && rect.intersects(text.rect)).collect();
+            assert_eq!(inside.len(), 1, "the label {label} is drawn once inside its choice; texts={:?}", f.texts);
+            inside[0].rows
+        });
+        assert_eq!(rows, [1; 3], "width={width}");
     }
 }
 

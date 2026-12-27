@@ -1,5 +1,5 @@
 use super::*;
-use crate::{ColorLabel, Flag, PhotoId, Source};
+use crate::{ColorLabel, Filter, Flag, PhotoId, Source};
 use serde_json::json;
 
 fn photo(id: u64) -> Photo {
@@ -748,6 +748,7 @@ fn related_fields_share_a_group() {
     same(&["keywords", "keywordCount", "person", "personCount"], "Keywords & People");
     same(&["title", "caption", "altText", "creator", "copyright", "copyrightStatus"], "Description");
     same(&["location", "city", "state", "country", "hasGps", "gpsArea", "gpsRadius"], "Location");
+    same(&["filmStock", "filmCamera", "filmLens"], "Film");
     for f in ["rating", "flag", "label", "text"] {
         assert_eq!(field_group(f), None, "{f} stays at the top level");
     }
@@ -1119,4 +1120,61 @@ fn destination_is_at_the_distance_and_unwrapped() {
     }
     let (_, lo) = destination(0.0, 179.9, 90.0, 50_000.0);
     assert!(lo > 180.0, "unwrapped: {lo}");
+}
+
+/// What was shot on film can be tested by a rule, found by the filter's fields and by the search text, and a
+/// photo with no film notes matches none of them.
+#[test]
+fn film_notes_are_found_by_rules_filter_and_search() {
+    let cat = Catalog::new();
+    let mut film = photo(1);
+    (film.meta.film_stock, film.meta.film_camera, film.meta.film_lens) = ("Kodak Portra 400".into(), "Pentax K1000".into(), "SMC 50mm f/2".into());
+    let digital = photo(2);
+    let rule = |field: &str, p: &Photo| rs(json!({"rules": [{"field": field, "op": "contains", "value": "portra"}]})).matches(p, &cat);
+    assert!(rule("filmStock", &film) && !rule("filmStock", &digital));
+    let by = |field: &str, value: &str, p: &Photo| rs(json!({"rules": [{"field": field, "op": "is", "value": value}]})).matches(p, &cat);
+    assert!(by("filmCamera", "pentax k1000", &film) && !by("filmCamera", "pentax k1000", &digital));
+    assert!(by("filmLens", "smc 50mm f/2", &film) && !by("filmLens", "smc 50mm f/2", &digital));
+    let q = |f: Filter, p: &Photo| f.matches(p, &cat);
+    assert!(q(Filter { film_stock: Some("PORTRA".into()), ..Default::default() }, &film));
+    assert!(!q(Filter { film_stock: Some("portra".into()), ..Default::default() }, &digital));
+    assert!(q(Filter { film_camera: Some("k1000".into()), film_lens: Some("50mm".into()), ..Default::default() }, &film));
+    assert!(!q(Filter { film_camera: Some("k1000".into()), film_lens: Some("85mm".into()), ..Default::default() }, &film));
+    assert!(q(Filter { text: "k1000".into(), ..Default::default() }, &film));
+    assert!(q(Filter { text: "film:portra".into(), ..Default::default() }, &film));
+    assert!(!q(Filter { text: "k1000".into(), ..Default::default() }, &digital));
+}
+
+/// A photo without film notes has the Text rule's text it had before the film fields (one space between the fields,
+/// none added for the empty ones), so an "is" rule sees the same string; a film stock is still found.
+#[test]
+fn rule_text_leaves_empty_film_fields_out() {
+    let mut p = photo(1);
+    p.meta.lens = "50mm".into();
+    p.meta.city = "Rome".into();
+    let m = &p.meta;
+    let people = p.people().join(" ");
+    let before = [
+        p.file_name.as_str(),
+        &m.title,
+        &m.caption,
+        &m.camera,
+        &m.lens,
+        &m.location,
+        &m.city,
+        &m.state,
+        &m.country,
+        &m.alt_text,
+        &p.format,
+        &m.keywords.join(" "),
+        &people,
+        p.copy_name.as_deref().unwrap_or(""),
+    ]
+    .join(" ");
+    assert_eq!(rule_text(&p), before.trim().to_lowercase());
+    p.meta.film_stock = "Portra 400".into();
+    let cat = Catalog::new();
+    let m = |value: &str| rs(json!({"rules": [{"field": "text", "op": "contains", "value": value}]})).matches(&p, &cat);
+    assert!(m("portra"), "a film stock is found");
+    assert!(rule_text(&p).contains("portra 400"));
 }

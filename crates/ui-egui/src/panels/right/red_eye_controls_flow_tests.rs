@@ -131,11 +131,7 @@ impl Fixture {
             let registry = crate::widgets::take_registries(root.ctx());
             for (name, _) in registry.0.iter().filter(|(name, _)| owned(name)) {
                 assert_eq!(registry.0.iter().filter(|(other, _)| other == name).count(), 1, "one rect per ACTUAL pass: {name}");
-                assert_eq!(
-                    registry.1.iter().filter(|(other, _)| other == name).count(),
-                    usize::from(!name.starts_with("sliderThumb:")),
-                    "one actual owner per pass: {name}"
-                );
+                assert_eq!(registry.1.iter().filter(|(other, _)| other == name).count(), 1, "one actual owner per pass: {name}");
             }
             final_registry = if root.ctx().will_discard() { (vec![], vec![]) } else { registry };
         });
@@ -704,9 +700,12 @@ fn red_eye_actual_parent_numeric_capture_cannot_retarget_photos_replacements_hid
     f.app.run("develop.endInteraction", json!({})).unwrap();
     f.app.run("develop.beginInteraction", json!({"label":"Foreign edit"})).unwrap();
     f.app.run("develop.set", json!({"control":"light.exposure","value":0.8})).unwrap();
+    let serial = f.app.session.interaction_serial().expect("the foreign interaction");
     let before = f.document();
     f.pointer(end, false);
     assert_eq!(f.document(), before, "lost capture cannot finish or cancel the foreign interaction");
+    assert_eq!(f.app.session.interaction_serial(), Some(serial));
+    assert!(f.app.ui.dragging_interaction.is_none() && f.app.ui.dragging_control.is_none(), "lost capture releases the old slider state");
     f.tab_to(&format!("sliderValue:{PUPIL}"));
     assert_eq!(f.document(), before, "natural focus cannot acquire the foreign interaction");
     f.key(Key::Enter);
@@ -803,7 +802,7 @@ fn red_eye_actual_parent_post_selection_immediate_enter_belongs_to_observed_catc
         expected_undo.push_str(", ");
     }
     expected_undo.push_str(&format!(
-        "UndoEntry {{ label: {:?}, op: {:?}, folder: None, retry_inverse: [], retry_sidecars: [], stem_shares: {{}} }}",
+        "UndoEntry {{ label: {:?}, op: {:?}, folder: None, retry_inverse: [], retry_sidecars: [], stem_shares: {{}}, album_selection: None, trash: None, sort: None, preserve_faces: None, leave_sidecars: false }}",
         "Catchlight", expected_inverse
     ));
     expected_undo.push(']');

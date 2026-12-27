@@ -7,7 +7,8 @@
 //! - Epson ERF and Mamiya MEF, which record no white balance, get one estimated from their preview
 //!   ([`crate::wb_estimate`]); their header probe decodes the samples for it, as before;
 //! - Nikon bodies whose files record no white-balance presets get LightCraft's built-in ones
-//!   ([`crate::kelvin_builtin`]).
+//!   ([`crate::kelvin_builtin`]);
+//! - downsized lossless Sony ILCE-7M4, ILCE-7RM5 and ILCE-7CM2 ARWs carry their baked-in white balance as `AnalogBalance`.
 
 use craft_tiff::{Tiff, tags as t};
 use lightcraft_color::Xy;
@@ -19,14 +20,16 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     let format = crate::probe(bytes);
     // the white balance of these two is measured from the samples, so the probe decodes them too
     let estimate_wb = matches!(format, Some(RawFormat::Erf | RawFormat::Mef));
-    let mut img = if mode == Mode::Full || estimate_wb {
+    let (mut img, balanced_with) = if mode == Mode::Full || estimate_wb {
         let raw = craft_raw::decode(bytes)?;
         let metadata = metadata(bytes, raw.format, &raw.camera, raw.info().developed_size());
-        image(raw, metadata)
+        let balanced_with = raw.color.balanced_with;
+        (image(raw, metadata), balanced_with)
     } else {
         let info = craft_raw::probe_info(bytes)?;
         let metadata = metadata(bytes, info.format, &info.camera, info.developed_size());
-        header_image(info, metadata)
+        let balanced_with = info.color.balanced_with;
+        (header_image(info, metadata), balanced_with)
     };
     if estimate_wb && img.wb_multipliers.is_none() {
         img.wb_multipliers = estimated_wb(bytes, &img);
@@ -34,7 +37,7 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     if mode == Mode::Header {
         img.data = craft_raw::RawData::U16(Vec::new());
     }
-    finish(&mut img);
+    finish(bytes, &mut img, balanced_with);
     Ok(img)
 }
 
@@ -43,17 +46,37 @@ pub(crate) fn decode_reduced(bytes: &[u8], min_long: usize) -> Result<Option<Raw
     // the developed size of the whole picture, which the metadata reports whatever copy the samples come from
     let full = craft_raw::probe_info(bytes)?;
     let metadata = metadata(bytes, full.format, &full.camera, full.developed_size());
+    let balanced_with = raw.color.balanced_with;
     let mut img = image(raw, metadata);
-    finish(&mut img);
+    finish(bytes, &mut img, balanced_with);
     Ok(Some(img))
 }
 
+const SONY_TONE_CURVE: u16 = 0x7010;
+
+/// The remaining white-balance gains `[R, G, B]` in an RX1RM3 downsized lossless YCbCr raw IFD.
+/// The full as-shot gains (`WB_RGGBLevels`, tag `0x7313`) divided by these gains give the
+/// `AnalogBalance` already baked into the samples.
+const SONY_YCBCR_WB: u16 = 0x7039;
+
 /// What LightCraft adds to every decoded file of these makers.
-fn finish(img: &mut RawImage) {
+fn finish(bytes: &[u8], img: &mut RawImage, balanced_with: Option<[f32; 3]>) {
     // DNG writers state a white level the sensor may never reach; samples stuck at the real saturation point are
     // raised to the white level so they count as clipped
     if matches!(img.format, RawFormat::Dng | RawFormat::CfaTiff) {
         img.lift_clipped_samples();
+    }
+    if img.format == RawFormat::Arw && img.metadata.model.as_deref().is_some_and(|m| m.trim().eq_ignore_ascii_case("DSC-RX1RM3")) {
+        if img.cpp == 3
+            && let Some(full_wb) = balanced_with
+        {
+            finish_sony_ycbcr_wb(bytes, img, full_wb);
+        }
+        if img.color.baseline_exposure == 0.0 {
+            // Matches Adobe DNG Converter's BaselineExposure (+0.35 EV) so DCP BaselineExposureOffset (-0.35)
+            // yields identical brightness between .ARW and .dng.
+            img.color.baseline_exposure = 0.35;
+        }
     }
     // a CRW's rotation is its ImageInfo record's, not an Exif tag's
     if img.format == RawFormat::Crw {
@@ -62,6 +85,39 @@ fn finish(img: &mut RawImage) {
     if matches!(img.format, RawFormat::Nef | RawFormat::Nrw) && img.color.kelvin_presets.is_none() {
         img.color.kelvin_presets = img.metadata.model.as_deref().and_then(|model| crate::kelvin_builtin::find(img.metadata.make.as_deref(), model));
     }
+}
+
+fn finish_sony_ycbcr_wb(bytes: &[u8], img: &mut RawImage, full_wb: [f32; 3]) {
+    if !full_wb.iter().all(|x| x.is_finite() && *x > 0.0) {
+        return;
+    }
+    let [r, g, b] = full_wb.map(f64::from);
+    let Some(wb) = unapplied_ycbcr_wb(bytes) else {
+        // Without the unapplied gains the samples count as fully balanced: the full gains go in AnalogBalance, so
+        // the unit multipliers do not stand for a white of their own.
+        img.color.analog_balance = Some([r / g, 1.0, b / g]);
+        return;
+    };
+    img.color.analog_balance = Some([r / g / wb[0], 1.0, b / g / wb[2]]);
+    img.wb_multipliers = Some(wb.map(|x| x as f32));
+}
+
+/// The gains tag `0x7039` of the raw image directory states as `[r / g, 1, b / g]`, when it holds three usable values.
+fn unapplied_ycbcr_wb(bytes: &[u8]) -> Option<[f64; 3]> {
+    let tiff = Tiff::parse(bytes).ok()?;
+    // Use the same image directory as craft-raw's ARW decoder.
+    let raw = tiff
+        .all_ifds()
+        .into_iter()
+        .filter(|i| i.u16(t::PHOTOMETRIC) == Some(t::photometric::CFA) || i.contains(SONY_TONE_CURVE))
+        .max_by_key(|i| i.u64(t::IMAGE_WIDTH).unwrap_or(0).saturating_mul(i.u64(t::IMAGE_LENGTH).unwrap_or(0)));
+    let v = raw?.f64s(SONY_YCBCR_WB)?;
+    let &[r, g, b] = v.as_slice() else { return None };
+    if !(r.is_finite() && g.is_finite() && b.is_finite() && r > 0.0 && g > 0.0 && b > 0.0) {
+        return None;
+    }
+    let wb = [r / g, 1.0, b / g];
+    ((0.1..=16.0).contains(&wb[0]) && (0.1..=16.0).contains(&wb[2])).then_some(wb)
 }
 
 /// The file's Exif as [`Metadata`], with `size` (the developed size) as its width and height. A CRW has no Exif:
@@ -132,15 +188,44 @@ pub(crate) fn color(c: craft_raw::ColorData) -> ColorData {
         baseline_sharpness: c.baseline_sharpness,
         profile: c.profile,
         kelvin_presets: c.kelvin_presets.and_then(|k| kelvin_presets(&k)),
+        balanced_with: None,
     }
 }
 
-/// `craft-raw`'s presets as LightCraft's Kelvin scale. A file that records only its neutral multipliers for
-/// Illuminant A and D65 (Fujifilm RAF) comes with no points: the points between them are worked out here.
+/// Whether the format, samples per pixel, Exif model and unit white balance identify a supported
+/// downsized lossless Sony ARW with white balance already applied to its RGB samples.
+pub fn is_supported_downsized_sony_arw(format: RawFormat, cpp: usize, model: Option<&str>, wb: Option<[f32; 3]>) -> bool {
+    format == RawFormat::Arw && cpp == 3 && matches!(model, Some("ILCE-7M4" | "ILCE-7RM5" | "ILCE-7CM2")) && wb == Some([1.0; 3])
+}
+
+/// Only a complete TIFF directory scan can establish that a legacy DNG omitted AnalogBalance.
+/// A present tag with invalid gains also decodes to `None` and must not select the legacy conversion.
+pub fn dng_lacks_analog_balance(bytes: &[u8]) -> bool {
+    let Ok((tiff, true)) = Tiff::parse_with_status(bytes, &Default::default()) else { return false };
+    !tiff.all_ifds().iter().any(|ifd| ifd.contains(t::ANALOG_BALANCE))
+}
+
+/// Account for the gains baked into a downsized lossless ARW's linear RGB samples (#4078).
+fn image_color(mut c: craft_raw::ColorData, format: RawFormat, cpp: usize, model: Option<&str>, wb: Option<[f32; 3]>) -> ColorData {
+    if is_supported_downsized_sony_arw(format, cpp, model, wb)
+        && c.analog_balance.is_none()
+        && let Some([r, g, b]) = c.balanced_with.filter(|m| m.iter().all(|v| v.is_finite() && *v > 0.0)).map(|m| m.map(f64::from))
+    {
+        // The matrices must describe the same camera RGB space as the pixels. Unit gains still apply at As Shot.
+        c.analog_balance = Some([r / g, 1.0, b / g]);
+    }
+    color(c)
+}
+
+/// `craft-raw`'s presets as LightCraft's Kelvin scale. A file that records only its neutral multipliers for two
+/// lights comes with no points: the points between them are worked out here. The lights are Illuminant A and D65
+/// (Fujifilm RAF) unless the file names others (Panasonic and Leica RW2/RWL: 3200 K studio tungsten and D55).
 fn kelvin_presets(k: &craft_raw::kelvin::KelvinPresets) -> Option<crate::kelvin_presets::KelvinPresets> {
-    match k.neutral_pair() {
-        Some([a, d65]) => crate::kelvin_presets::KelvinPresets::from_neutral_pair(a, d65),
-        None => crate::kelvin_presets::KelvinPresets::new(k.points().iter().copied()),
+    use crate::kelvin_presets::KelvinPresets;
+    match (k.neutral_pair(), k.neutral_lights()) {
+        (Some([warm, cool]), Some(lights)) => KelvinPresets::from_neutral_lights(lights.map(|[x, y]| Xy::new(x, y)), [warm, cool]),
+        (Some([a, d65]), None) => KelvinPresets::from_neutral_pair(a, d65),
+        (None, _) => KelvinPresets::new(k.points().iter().copied()),
     }
 }
 
@@ -158,7 +243,7 @@ fn image(r: craft_raw::RawImage, metadata: Metadata) -> RawImage {
         active_area: r.active_area,
         crop: r.crop,
         orientation: orientation(r.orientation),
-        color: color(r.color),
+        color: image_color(r.color, r.format, r.cpp, metadata.model.as_deref(), r.wb_multipliers),
         wb_multipliers: r.wb_multipliers,
         linearized: r.linearized,
         pixel_aspect: r.pixel_aspect,
@@ -183,7 +268,7 @@ fn header_image(i: craft_raw::RawInfo, metadata: Metadata) -> RawImage {
         active_area: i.active_area,
         crop: i.crop,
         orientation: orientation(i.orientation),
-        color: color(i.color),
+        color: image_color(i.color, i.format, i.cpp, metadata.model.as_deref(), i.wb_multipliers),
         wb_multipliers: i.wb_multipliers,
         linearized: false,
         pixel_aspect: i.pixel_aspect,
@@ -236,12 +321,53 @@ mod tests {
     const D65: [f32; 3] = [1.9437087, 1.0, 1.6357616];
 
     #[test]
+    fn downsized_sony_arws_read_their_baked_balance_at_as_shot() {
+        use lightcraft_color::cct::xy_to_temp_tint;
+
+        for model in ["ILCE-7M4", "ILCE-7RM5", "ILCE-7CM2"] {
+            let camera = crate::spectral::find(Some("SONY"), model).unwrap();
+            let recorded = craft_raw::ColorData { balanced_with: Some([4.5, 2.0, 3.25]), ..Default::default() };
+            let unit = Some([1.0; 3]);
+            let color = image_color(recorded, RawFormat::Arw, 3, Some(model), unit);
+            let white = crate::spectral::as_shot_white_through(camera, &color, unit).unwrap();
+            let full_white = crate::spectral::as_shot_white_through(camera, &ColorData::default(), Some([2.25, 1.0, 1.625])).unwrap();
+            let (kelvin, tint) = xy_to_temp_tint(white);
+            let (full_kelvin, full_tint) = xy_to_temp_tint(full_white);
+            assert!(
+                (kelvin - full_kelvin).abs() < 0.01 && (tint - full_tint).abs() < 0.01,
+                "{model}: {kelvin} K / {tint}, expected {full_kelvin} K / {full_tint}"
+            );
+        }
+    }
+
+    #[test]
     fn a_neutral_pair_keeps_its_kelvin_scale() {
         let pair = craft_raw::kelvin::KelvinPresets::from_neutral_pair(A, D65);
         assert!(pair.as_ref().is_some_and(|k| k.points().is_empty()), "craft-raw keeps a pair without points");
         let c = color(craft_raw::ColorData { kelvin_presets: pair, ..Default::default() });
         assert_eq!(c.kelvin_presets, crate::kelvin_presets::KelvinPresets::from_neutral_pair(A, D65));
         assert!(c.kelvin_presets.is_some());
+    }
+
+    /// A Panasonic/Leica RW2 records its whites for the 3200 K studio tungsten lamp and D55, not A and D65: those
+    /// lights reach LightCraft's scale, so each white reads at its own light's temperature.
+    #[test]
+    fn a_two_light_rw2_pair_keeps_its_lights() {
+        const TUNGSTEN_3200: [f64; 2] = [0.423_181_806_762_695_35, 0.399_077_685_165_656_9];
+        const D55: [f64; 2] = [0.33242, 0.34743];
+        let (warm, cool) = ([1.30, 1.0, 2.60], [2.05, 1.0, 1.55]);
+        let presets = craft_raw::kelvin::KelvinPresets::from_neutral_lights([TUNGSTEN_3200, D55], warm, cool);
+        assert_eq!(presets.as_ref().and_then(|k| k.neutral_lights()), Some([TUNGSTEN_3200, D55]));
+        let c = color(craft_raw::ColorData { kelvin_presets: presets, ..Default::default() });
+        let lights = [Xy::new(TUNGSTEN_3200[0], TUNGSTEN_3200[1]), Xy::new(D55[0], D55[1])];
+        let k = c.kelvin_presets.expect("a two-light pair gives a Kelvin scale");
+        assert_eq!(Some(&k), crate::kelvin_presets::KelvinPresets::from_neutral_lights(lights, [warm, cool]).as_ref());
+        assert_ne!(Some(&k), crate::kelvin_presets::KelvinPresets::from_neutral_pair(warm, cool).as_ref());
+        for (m, light) in [(warm, lights[0]), (cool, lights[1])] {
+            let want = lightcraft_color::cct::xy_to_temp_tint(light).0;
+            let (got, _) = k.temp_tint(m).expect("a recorded white reads back");
+            assert!((got - want).abs() < 1.0, "{m:?} reads {got} K, its light is {want} K");
+        }
     }
 
     #[test]
@@ -293,5 +419,88 @@ mod tests {
         assert_eq!(iso(&rw2(None, None)), Some(160));
         assert_eq!(iso(&rw2(None, Some(320))), Some(320));
         assert_eq!(iso(&rw2(Some(400), Some(320))), Some(400));
+    }
+}
+
+#[cfg(test)]
+mod sony_ycbcr_tests {
+    use super::*;
+
+    fn synthetic_sony_ycbcr_tiff(model: &str, with_7039: bool) -> Vec<u8> {
+        use craft_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value};
+        let mut sub = IfdBuilder::new();
+        sub.set(t::IMAGE_WIDTH, Value::Short(vec![4]));
+        sub.set(t::IMAGE_LENGTH, Value::Short(vec![4]));
+        sub.set(SONY_TONE_CURVE, Value::Short(vec![0; 4]));
+        if with_7039 {
+            sub.set(SONY_YCBCR_WB, Value::Rational(vec![(17_126_185, 10_000_000), (1, 1), (4_980_195, 10_000_000)]));
+        }
+        let mut ifd0 = IfdBuilder::new();
+        ifd0.set(t::MAKE, Value::Ascii("SONY".into()));
+        ifd0.set(t::MODEL, Value::Ascii(model.into()));
+        let mut preview = IfdBuilder::new();
+        preview.set(t::IMAGE_WIDTH, Value::Short(vec![8]));
+        preview.set(t::IMAGE_LENGTH, Value::Short(vec![8]));
+        preview.set(SONY_YCBCR_WB, Value::Short(vec![3, 1, 2]));
+        ifd0.add_sub_ifd(preview);
+        ifd0.add_sub_ifd(sub);
+        TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).unwrap()
+    }
+
+    #[test]
+    fn sony_ycbcr_reads_unapplied_wb_and_analog_balance() {
+        let rx1rm3 = "DSC-RX1RM3";
+        let full_wb = Some([2.2929688, 1.0, 1.8417969]);
+        let tiff = synthetic_sony_ycbcr_tiff(rx1rm3, true);
+        let raw = RawImage {
+            format: RawFormat::Arw,
+            width: 4,
+            height: 4,
+            cpp: 3,
+            data: crate::RawData::U16(Vec::new()),
+            cfa: None,
+            bits: 14,
+            black: Default::default(),
+            white: vec![16895.0],
+            active_area: Rect { x: 0, y: 0, width: 4, height: 4 },
+            crop: Rect { x: 0, y: 0, width: 4, height: 4 },
+            orientation: Orientation::Normal,
+            color: color(craft_raw::ColorData { balanced_with: full_wb, ..Default::default() }),
+            wb_multipliers: Some([1.0, 1.0, 1.0]),
+            linearized: false,
+            pixel_aspect: 1.0,
+            opcodes: Default::default(),
+            metadata: Metadata { model: Some(rx1rm3.into()), ..Default::default() },
+            lens_metadata: Default::default(),
+        };
+        let mut img = raw.clone();
+        finish(&tiff, &mut img, full_wb);
+        let wb = img.wb_multipliers.unwrap();
+        assert!((wb[0] - 1.7126).abs() < 1e-3 && (wb[2] - 0.4980).abs() < 1e-3, "{wb:?}");
+        let ab = img.color.analog_balance.unwrap();
+        assert!((ab[0] - 1.3389).abs() < 1e-3 && (ab[2] - 3.6982).abs() < 1e-3, "{ab:?}");
+        assert_eq!(img.color.balanced_with, None);
+
+        // no usable 0x7039: the samples count as fully balanced, so the full gains are the analog balance
+        let mut img = raw.clone();
+        finish(&synthetic_sony_ycbcr_tiff(rx1rm3, false), &mut img, full_wb);
+        assert_eq!(img.wb_multipliers, raw.wb_multipliers);
+        let ab = img.color.analog_balance.unwrap();
+        assert!((ab[0] - 2.2929688).abs() < 1e-6 && ab[1] == 1.0 && (ab[2] - 1.8417969).abs() < 1e-6, "{ab:?}");
+        assert_eq!(img.color.balanced_with, None);
+
+        for (model, cpp, with_7039, source_balance) in [("ILCE-7RM5", 3, true, full_wb), (rx1rm3, 1, true, full_wb), (rx1rm3, 3, true, None)] {
+            let tiff = synthetic_sony_ycbcr_tiff(model, with_7039);
+            let mut img = raw.clone();
+            img.metadata.model = Some(model.into());
+            img.cpp = cpp;
+            let tags = craft_raw::ColorData { balanced_with: source_balance, ..Default::default() };
+            img.color = image_color(tags, img.format, cpp, Some(model), img.wb_multipliers);
+            let baked = img.color.analog_balance;
+            finish(&tiff, &mut img, source_balance);
+            assert_eq!(img.wb_multipliers, raw.wb_multipliers, "{model}, {cpp}, {with_7039}");
+            assert_eq!(img.color.analog_balance, baked);
+            assert_eq!(img.color.balanced_with, None);
+        }
     }
 }

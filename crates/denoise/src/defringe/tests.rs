@@ -262,3 +262,148 @@ fn a_change_toward_the_surroundings_is_no_more_colourful_than_the_neighbourhood(
     let n = pulled(a, [0.01, 0.01], 0.05);
     assert!((n[0] - 0.03).abs() < 1e-6 && (n[1] - 0.03).abs() < 1e-6, "{n:?}");
 }
+
+/// A runner whose `(Δa, Δb, gate)` output depends on all five input planes, so any indexing or
+/// conversion mismatch in `tile_input` shows up in the output pixels (#5215).
+struct InputSensitiveRunner;
+
+impl TileRunner for InputSensitiveRunner {
+    fn run(&self, input: &[f32]) -> Result<Vec<f32>, Error> {
+        const S: usize = TILE / 2;
+        let mut out = vec![0f32; 3 * TILE * TILE];
+        for y in 0..TILE {
+            for x in 0..TILE {
+                let (sub, at) = ((y % 2) * 2 + x % 2, (y / 2) * S + x / 2);
+                let plane = |c: usize| input[(c * 4 + sub) * S * S + at];
+                let (l, a, b, log_y, clip) = (plane(0), plane(1), plane(2), plane(3), plane(4));
+                let o = y * TILE + x;
+                out[o] = -4.0 * a + 0.1 * l;
+                out[TILE * TILE + o] = -4.0 * b + 0.1 * log_y;
+                out[2 * TILE * TILE + o] = 6.0 + 2.0 * clip;
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The per-tile edge check before OkLab was precomputed once (#5215).
+fn per_call_has_edge(rgb: &[[f32; 3]], pw: usize, ph: usize, ty: usize, tx: usize) -> bool {
+    let (y0, x0) = (ty.saturating_sub(3), tx.saturating_sub(3));
+    let (y1, x1) = ((ty + TILE + 3).min(ph), (tx + TILE + 3).min(pw));
+    let (ww, hh) = (x1 - x0, y1 - y0);
+    let l: Vec<f32> = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (y, x))).map(|(y, x)| oklab(rgb[y * pw + x])[0]).collect();
+    let (hi, lo) = (max_filter(&l, ww, hh, 3), min_filter(&l, ww, hh, 3));
+    (ty - y0..ty - y0 + TILE).any(|y| (tx - x0..tx - x0 + TILE).any(|x| hi[y * ww + x] - lo[y * ww + x] >= EDGE))
+}
+
+/// The per-tile input packing before OkLab was precomputed once (#5215).
+fn per_call_tile_input(rgb: &[[f32; 3]], clip: &[bool], pw: usize, ty: usize, tx: usize) -> Vec<f32> {
+    const S: usize = TILE / 2;
+    let mut input = vec![0f32; IN_CHANNELS * S * S];
+    for y in 0..TILE {
+        for x in 0..TILE {
+            let i = (ty + y) * pw + tx + x;
+            let p = rgb[i];
+            let lab = oklab(p);
+            let planes = [lab[0], lab[1], lab[2], log_luminance(p), f32::from(u8::from(clip[i]))];
+            let (sub, at) = ((y % 2) * 2 + x % 2, (y / 2) * S + x / 2);
+            for (c, v) in planes.into_iter().enumerate() {
+                input[(c * 4 + sub) * S * S + at] = v;
+            }
+        }
+    }
+    input
+}
+
+/// Reference defringe path that converts pixels to OkLab on demand in `has_edge`, `tile_input` and `band` (#5215).
+fn correct_per_call_oklab(runner: &impl TileRunner, rgb: &[[f32; 3]], clip: &[bool], w: usize, h: usize) -> Vec<(u32, [f32; 3])> {
+    let (pw, ph) = (w.max(TILE), h.max(TILE));
+    let mut prgb = Vec::with_capacity(pw * ph);
+    let mut pclip = Vec::with_capacity(pw * ph);
+    for y in 0..ph {
+        for x in 0..pw {
+            prgb.push(rgb[y.min(h - 1) * w + x.min(w - 1)]);
+            pclip.push(x < w && y < h && clip[y * w + x]);
+        }
+    }
+    let tiles: Vec<(usize, usize)> = grid(ph)
+        .into_iter()
+        .flat_map(|y| grid(pw).into_iter().map(move |x| (y, x)))
+        .filter(|&(y, x)| per_call_has_edge(&prgb, pw, ph, y, x))
+        .collect();
+    let ramp = ramp();
+    let mut changed = Vec::new();
+    for r0 in (0..h).step_by(BAND) {
+        let r1 = (r0 + BAND).min(h);
+        let e0 = r0.saturating_sub(HALO);
+        let e1 = (r1 + HALO).min(h);
+        let rows = e1 - e0;
+        let mut acc = vec![[0f32; 3]; rows * w];
+        let mut wsum = vec![0f32; rows * w];
+        for &(ty, tx) in &tiles {
+            if ty + TILE <= e0 || ty >= e1 {
+                continue;
+            }
+            let out = runner.run(&per_call_tile_input(&prgb, &pclip, pw, ty, tx)).unwrap();
+            for yy in ty.max(e0)..(ty + TILE).min(e1) {
+                let wy = ramp[yy - ty];
+                for xx in tx..(tx + TILE).min(w) {
+                    let wt = wy * ramp[xx - tx];
+                    let o = (yy - ty) * TILE + (xx - tx);
+                    let i = (yy - e0) * w + xx;
+                    for (c, a) in acc[i].iter_mut().enumerate() {
+                        *a += out[c * TILE * TILE + o] * wt;
+                    }
+                    wsum[i] += wt;
+                }
+            }
+        }
+        let raw: Vec<[f32; 3]> = acc.iter().zip(&wsum).map(|(a, &s)| if s > 0.0 { a.map(|v| v / s.max(1e-6)) } else { [0.0, 0.0, -20.0] }).collect();
+        let (l0, l1) = (e0.saturating_sub(3), (e1 + 3).min(h));
+        let mut band_lab = vec![[f32::NAN; 3]; w * h];
+        for i in l0 * w..l1 * w {
+            band_lab[i] = oklab(rgb[i]);
+        }
+        band(&band_lab, w, h, (r0, r1, e0, e1), &raw, &mut changed);
+    }
+    changed
+}
+
+/// Synthetic picture with clipped highlights, purple/blue colour fringes crossing tile overlap and band
+/// boundaries, flat grey areas, and negative channels so OkLab clamping is exercised (#5215).
+fn synthetic_colour_edges(w: usize, h: usize) -> (Vec<[f32; 3]>, Vec<bool>) {
+    let mut rgb = Vec::with_capacity(w * h);
+    let mut clip = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            let p = if x < 80 || ((220..245).contains(&x) && (750..785).contains(&y)) {
+                [1.1, 1.05, 1.0]
+            } else if (80..82).contains(&x) || (x == 245 && (748..788).contains(&y)) {
+                [0.45, 0.08, 0.6]
+            } else if (82..84).contains(&x) && y % 5 == 0 {
+                [-0.05, 0.12, 0.55]
+            } else {
+                [0.18, 0.18, 0.18]
+            };
+            clip.push(p[0] >= 1.0);
+            rgb.push(p);
+        }
+    }
+    (rgb, clip)
+}
+
+#[test]
+fn precomputed_oklab_matches_per_call_conversion() {
+    // Cover both a multi-tile/multi-band size (not a multiple of TILE or BAND) and a padded small size (#5215).
+    for (w, h) in [(293, BAND + 37), (157, 53)] {
+        let (rgb, clip) = synthetic_colour_edges(w, h);
+        let expected = correct_per_call_oklab(&InputSensitiveRunner, &rgb, &clip, w, h);
+        let actual = Model::correct_with_runner(&InputSensitiveRunner, &rgb, &clip, w, h, &|_, _| {}, &AtomicBool::new(false)).unwrap();
+        assert!(!actual.is_empty(), "{w}×{h}: expected colour edges to trigger corrections");
+        assert_eq!(actual.len(), expected.len(), "{w}×{h}: changed pixel count mismatch");
+        for (a, e) in actual.iter().zip(&expected) {
+            assert_eq!(a.0, e.0, "{w}×{h}: pixel index mismatch");
+            assert_eq!(a.1.map(f32::to_bits), e.1.map(f32::to_bits), "{w}×{h} pixel {}: {a:?} vs {e:?}", a.0);
+        }
+    }
+}

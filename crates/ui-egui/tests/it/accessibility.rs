@@ -23,6 +23,10 @@ fn harness(view: ViewMode, right: RightPanel) -> Harness<'static, LightcraftApp>
     if right == RightPanel::Remove {
         app.ui.tool = "remove".into();
     }
+    // Crop with its Manual Adjustments fold open, so Tab has every row to walk, the offsets last
+    if right == RightPanel::Crop {
+        app.ui.crop_manual_open = true;
+    }
     // the framework runtime routes keys and AccessKit actions; it installs before the first pass, as the app's host does
     let mut builder = Harness::builder()
         .with_size(vec2(1500.0, 950.0))
@@ -496,7 +500,7 @@ fn tool_strip_and_toolbar_buttons_are_named_by_label_with_the_shortcut_as_descri
     for (name, help) in [
         ("Presets", "Shift+P"),
         ("Edit", "E"),
-        ("Crop & Rotate", "C"),
+        ("Crop & Geometry", "C"),
         ("Masking", "M"),
         ("Versions", "Shift+V"),
         ("History & Activity", "Y"),

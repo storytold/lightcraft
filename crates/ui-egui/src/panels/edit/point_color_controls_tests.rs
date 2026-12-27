@@ -212,7 +212,7 @@ fn point_controls_both_sizing_modes_publish_no_targets_or_actions_even_with_focu
     let mut reg = (Vec::new(), Vec::new());
     for _ in 0..4 {
         reg = frame(&ctx, Vec::new(), |ui| {
-            clicked |= point_color_swatches(ui, &[Color32::RED], 0).is_some();
+            clicked |= point_color_swatches(ui, "pointColor", &[Color32::RED], 0).is_some();
             point_color_visualize(ui, &mut visualize);
         });
     }
@@ -223,7 +223,7 @@ fn point_controls_both_sizing_modes_publish_no_targets_or_actions_even_with_focu
                 frame(&ctx, vec![key(pressed, Key::Space)], |ui| {
                     take_registries(&ctx);
                     let mut body = |ui: &mut egui::Ui| {
-                        clicked |= point_color_swatches(ui, &[Color32::RED], 0).is_some();
+                        clicked |= point_color_swatches(ui, "pointColor", &[Color32::RED], 0).is_some();
                         point_color_visualize(ui, &mut visualize);
                     };
                     if native {
@@ -248,7 +248,7 @@ fn point_controls_disabled_components_ignore_pointer_and_keys() {
     let (mut visualize, mut clicked) = (false, false);
     let mut draw = |ui: &mut egui::Ui| {
         ui.add_enabled_ui(false, |ui| {
-            clicked |= point_color_swatches(ui, &[Color32::RED], 0).is_some();
+            clicked |= point_color_swatches(ui, "pointColor", &[Color32::RED], 0).is_some();
             point_color_visualize(ui, &mut visualize);
         });
     };
@@ -395,7 +395,9 @@ fn point_color_select_equal_swatch_preview_delete_target_and_undo_on_one_panel()
     assert!(app.ui.point_color_visualize);
     assert_eq!(app.session.journal.len(), initial_journal.len() + 1);
     assert_eq!(app.session.journal.last(), Some(&("pointColor.delete".into(), json!({"index":1}))));
-    assert_eq!(app.session.catalog.photo(active).unwrap().history.len(), history + 1);
+    // the fixture's photo has no History, so this first edit adds its step over an Import step
+    assert_eq!(history, 0);
+    assert_eq!(app.session.catalog.photo(active).unwrap().history.len(), 2);
     assert_eq!(app.session.undo.len(), before.1 + 1);
     app.run("edit.undo", json!({})).unwrap();
     let recovered = settle(&ctx, &mut app);

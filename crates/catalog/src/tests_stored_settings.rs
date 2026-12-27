@@ -1,7 +1,7 @@
 //! The stored form of develop settings ([`crate::stored`]), on its own: settings are stored as
 //! their difference from the defaults and read back exactly. Nothing writes this form into a
-//! library yet (catalog format 10 does); the tests name the `serialize_with` functions the way
-//! the ops and photos will.
+//! library yet (the next change does); the tests name the `serialize_with` functions the way the
+//! ops and photos will.
 
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::tests_stored::{base, edited, rich};
 use crate::{HistoryStep, Version, stored};
 
-/// What a record holds of develop settings, stored the way the format 10 records will.
+/// What a record holds of develop settings, stored the way the records will be.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 struct Record {
     #[serde(serialize_with = "stored::settings", deserialize_with = "stored::read_settings")]
@@ -26,7 +26,7 @@ struct Record {
 }
 
 fn record_of(develop: Arc<DevelopSettings>) -> Record {
-    let history = vec![HistoryStep { label: "x".into(), settings: develop.clone() }];
+    let history = vec![HistoryStep { label: "x".into(), settings: develop.clone(), start: false }];
     let versions = vec![Version { name: "V".into(), created: "2026-10-10".into(), settings: develop.clone(), auto: false }];
     let step = history[0].clone();
     Record { develop, step, history, versions }
@@ -73,6 +73,21 @@ fn develop_settings_are_stored_as_their_difference_from_the_defaults() {
     assert_eq!(reopened(&r), r);
     // and untouched settings are `{}`
     assert_eq!(stored_json(&record_of(Arc::new(base())))["develop"], json!({}));
+}
+
+/// Given a history step that holds the settings from before the first edit, when it is stored,
+/// then it is still marked as that (alone and in the history), and an ordinary step is not.
+#[test]
+fn a_start_step_stays_a_start_step() {
+    let mut r = record_of(edited(|s| s.light.exposure = 0.3));
+    let v = stored_json(&r);
+    assert!(v["step"].get("start").is_none() && v["history"][0].get("start").is_none(), "{v}");
+    r.step.start = true;
+    r.history[0].start = true;
+    let v = stored_json(&r);
+    assert_eq!(v["step"]["start"], json!(true));
+    assert_eq!(v["history"][0]["start"], json!(true));
+    assert_eq!(reopened(&r), r);
 }
 
 /// The rendering process is stored whenever it is not the first: a record without one is on the
@@ -196,7 +211,7 @@ fn a_negative_zero_survives() {
 }
 
 /// While a library's header doesn't state every setting this build has, settings are stored
-/// whole (as formats up to 9 did), and only on the thread that asked.
+/// whole (as records are now), and only on the thread that asked.
 #[test]
 fn settings_are_stored_whole_while_asked_to() {
     let r = record_of(edited(|s| s.light.exposure = 0.3));

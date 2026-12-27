@@ -46,7 +46,7 @@ fn model(empty: bool) -> LightcraftApp {
             1 => vec!["Target".into(), "Places|Harbour|Night".into(), "Keep-1".into()],
             _ => vec!["Places|Harbour".into(), "Keep-2".into()],
         };
-        p.history = vec![HistoryStep { label: format!("Old {index}"), settings: p.develop.clone() }];
+        p.history = vec![HistoryStep { label: format!("Old {index}"), settings: p.develop.clone(), start: false }];
         p.versions = vec![Version { name: format!("Saved {index}"), created: CLOCK.into(), settings: p.develop.clone(), auto: false }];
         session.commit("Fixture", Op::AddPhoto { photo: Box::new(p) }).unwrap();
     }

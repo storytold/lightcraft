@@ -2,16 +2,56 @@ use super::load::WbScaleOf;
 use super::preview::embedded_preview_size;
 use super::{MediaKind, Meta, Orientation, ProbeInfo};
 
+/// How a damaged file's preview-only reason starts: what [`lightcraft_raw::RawError::Corrupt`] displays, and what
+/// [`preview_reason`] puts before a truncated TIFF structure.
+const DAMAGED_PREFIX: &str = "corrupt raw data: ";
+
+/// Whether `reason` (a `Photo::preview_only`) says the file's raw data is damaged, rather than a variant we can't
+/// decode. CR3 reasons start with "CR3 " and so are deliberately not counted: that decoder is verified on few
+/// bodies, and the error may be ours.
+pub fn preview_only_damaged(reason: &str) -> bool {
+    reason.starts_with(DAMAGED_PREFIX)
+}
+
+/// What a damaged file's reason says is wrong, without the internal [`DAMAGED_PREFIX`]; `reason` itself when it
+/// isn't a damaged one (see [`preview_only_damaged`]).
+pub fn preview_only_damage(reason: &str) -> &str {
+    reason.strip_prefix(DAMAGED_PREFIX).unwrap_or(reason)
+}
+
+/// The import or load error for a recognised raw that can be neither decoded nor shown from an embedded preview.
+pub(super) fn no_preview_error(why: &str) -> String {
+    if preview_only_damaged(why) {
+        format!("damaged or incomplete raw ({}) without an embedded preview", preview_only_damage(why))
+    } else {
+        format!("unsupported raw ({why}) without an embedded preview")
+    }
+}
+
 pub(super) fn meta_of(m: &lightcraft_meta::Metadata) -> (Meta, Option<String>) {
     let exposure_time = m.exposure_time.filter(|t| t.is_finite() && *t > 0.0);
     let shutter = exposure_time.and_then(lightcraft_meta::format_exposure_time).unwrap_or_default();
-    let camera = [m.make.clone().unwrap_or_default(), m.model.clone().unwrap_or_default()].join(" ").trim().to_string();
+    let mut camera = [m.make.clone().unwrap_or_default(), m.model.clone().unwrap_or_default()].join(" ").trim().to_string();
+    let mut make = m.make.clone().unwrap_or_default();
+    let mut lens_make = m.lens_make.clone().unwrap_or_default();
+    // (a camera that writes no lens name, like Nikon's DSLRs, still says what range the lens covers)
+    let mut lens = m.lens_model.clone().or_else(|| m.lens_spec.and_then(lightcraft_meta::lens_spec_name)).unwrap_or_default();
+    // A file whose Model and LensModel hold the film camera and lens keeps the device they replaced in `lc:scan*`
+    // (an empty one says the device had none): that is the photo's camera and lens, as the sidecar merge takes it.
+    let film = &m.film;
+    if film.scan_camera.is_some() || film.scan_make.is_some() {
+        camera = film.scan_camera.clone().unwrap_or_default();
+        make = film.scan_make.clone().unwrap_or_default();
+    }
+    if film.scan_lens.is_some() || film.scan_lens_make.is_some() {
+        lens = film.scan_lens.clone().unwrap_or_default();
+        lens_make = film.scan_lens_make.clone().unwrap_or_default();
+    }
     let meta = Meta {
         camera,
-        make: m.make.clone().unwrap_or_default(),
-        lens_make: m.lens_make.clone().unwrap_or_default(),
-        // (a camera that writes no lens name, like Nikon's DSLRs, still says what range the lens covers)
-        lens: m.lens_model.clone().or_else(|| m.lens_spec.and_then(lightcraft_meta::lens_spec_name)).unwrap_or_default(),
+        make,
+        lens_make,
+        lens,
         focal_mm: m.focal_length.map(|f| f as f32),
         aperture: m.f_number.map(|f| f as f32),
         shutter,
@@ -24,6 +64,10 @@ pub(super) fn meta_of(m: &lightcraft_meta::Metadata) -> (Meta, Option<String>) {
         city: m.city.clone().unwrap_or_default(),
         state: m.state.clone().unwrap_or_default(),
         country: m.country.clone().unwrap_or_default(),
+        // shortcut: craft-metadata reads no `Iptc4xmpCore:CountryCode` until storytold/craft-libs#10190
+        // (`Metadata::country_code`) is pinned; the rev bump reads it here, maps it in `to_craft`
+        // (crates/meta/src/convert.rs; that struct literal breaks on the bump) and flips `Meta::COUNTRY_CODE_IN_FILES`
+        country_code: String::new(),
         alt_text: m.alt_text.clone().unwrap_or_default(),
         extended_description: m.extended_description.clone().unwrap_or_default(),
         gps: m.gps.as_ref().map(|g| (g.latitude, g.longitude)),
@@ -34,10 +78,18 @@ pub(super) fn meta_of(m: &lightcraft_meta::Metadata) -> (Meta, Option<String>) {
         usage_terms: m.usage_terms.clone().unwrap_or_default(),
         copyright_url: m.copyright_url.clone().unwrap_or_default(),
         creator: m.artist.clone().unwrap_or_default(),
+        // what was shot on film is not in a file's Exif: the photographer records it
+        film_stock: String::new(),
+        film_camera: String::new(),
+        film_lens: String::new(),
         // paths from `lr:hierarchicalSubject`, names from `dc:subject` that aren't their levels
         keywords: lightcraft_catalog::keywords::from_file(&m.keywords, &m.hierarchical_keywords),
         regions: m.regions.clone(),
         focus: m.focus.clone(),
+        // The probe already parsed the MakerNote; Info must not reopen the file.
+        fuji_recipe: m.fuji_recipe.clone(),
+        fuji_recipe_known: true,
+        fuji_recipe_recheck: false,
     };
     (meta, m.capture_time.as_ref().map(|d| d.to_iso()))
 }
@@ -106,7 +158,7 @@ pub fn embedded_lens(raw: &lightcraft_raw::RawInfo) -> Option<lightcraft_develop
             }
             Opcode::FixVignetteRadial { k, center } if lens.vignette.is_none() => {
                 let (center, radius) = centre(*center);
-                lens.vignette = Some(EmbeddedVignette { k: *k, center, radius });
+                lens.vignette = Some(EmbeddedVignette { k: (*k).into(), center, radius });
             }
             _ => {}
         }
@@ -137,6 +189,12 @@ fn xmp_has_rating(x: &str) -> bool {
     lightcraft_meta::parse_xmp(x).ok().and_then(|d| d.metadata.rating).is_some()
 }
 
+/// The XMP packet import takes from a whole file's bytes, also what Read Metadata from File takes when the photo has no
+/// sidecar: the embedded packet, else one written from the file's Exif when that states a rating.
+pub(crate) fn embedded_packet(bytes: &[u8]) -> Option<String> {
+    embedded_or_exif_xmp(bytes, &lightcraft_meta::extract(bytes))
+}
+
 fn embedded_or_exif_xmp(bytes: &[u8], m: &lightcraft_meta::Metadata) -> Option<String> {
     match lightcraft_meta::embedded(bytes).xmp {
         Some(x) if !xmp_has_rating(&x) && m.rating.is_some() => {
@@ -163,20 +221,28 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
     let m = lightcraft_meta::extract(bytes);
     let (meta, captured) = meta_of(&m);
     let xmp = embedded_or_exif_xmp(bytes, &m);
-    if lightcraft_raw::probe(bytes).is_some() {
+    if let Some(detected) = lightcraft_raw::probe(bytes) {
+        // ORF decoder and legacy-preview identities must follow the container even after a rename.
+        let extension = ext_upper(name);
+        let format = if detected == lightcraft_raw::RawFormat::Orf || extension == "ORF" || extension.is_empty() {
+            format!("{detected:?}").to_ascii_uppercase()
+        } else {
+            extension
+        };
         let raw = match lightcraft_raw::probe_info(bytes).map_err(|e| preview_reason(bytes, e)) {
             Ok(r) => r,
             Err(Ok(why)) => {
                 // a raw variant we can't decode yet: describe it from its embedded preview
-                let (w, h) = embedded_preview_size(bytes).ok_or(format!("unsupported raw ({why}) without an embedded preview"))?;
+                let (w, h) = embedded_preview_size(bytes).ok_or_else(|| no_preview_error(&why))?;
                 return Ok(ProbeInfo {
                     width: w,
                     height: h,
-                    format: ext_upper(name),
+                    format,
                     kind: MediaKind::Raw,
                     file_size: bytes.len() as u64,
                     captured,
                     meta,
+                    focal_length_35mm: m.focal_length_35mm,
                     as_shot_wb: None,
                     content_hash,
                     xmp,
@@ -200,26 +266,30 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         if raw.orientation.swaps_axes() {
             std::mem::swap(&mut w, &mut h);
         }
+        let generated_dng = detected == lightcraft_raw::RawFormat::Dng && m.software.as_deref().is_some_and(|s| s.trim().starts_with("LightCraft"));
         let scale = WbScaleOf::new(raw.format, &raw.color, raw.wb_multipliers, &raw.metadata);
         let as_shot_wb = Some(scale.as_shot(lightcraft_raw::color::as_shot_white_xy_of(&raw)));
         let embedded_lens = crate::lens_profiles::for_raw(&raw, || m.clone());
         return Ok(ProbeInfo {
             embedded_lens,
             proraw_local_tone: proraw_local_tone(&raw),
+            camera_detail: xmp.as_deref().and_then(crate::camera_detail::from_xmp),
             width: w,
             height: h,
-            format: ext_upper(name),
+            format,
             kind: MediaKind::Raw,
             file_size: bytes.len() as u64,
             captured,
             file_modified: None,
             meta,
+            focal_length_35mm: m.focal_length_35mm,
             as_shot_wb,
             content_hash,
             xmp,
             orientation: Some(raw.orientation),
             stated_orientation: Some(raw.orientation),
             preview_only: None,
+            generated_dng,
         });
     }
     let fmt = lightcraft_codecs::sniff(bytes).ok_or("unrecognized file format")?;
@@ -254,7 +324,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
     }
     let format = match ext_upper(name).as_str() {
         "JPG" | "JPEG" => "JPEG".to_string(),
-        "" => format!("{fmt:?}").to_uppercase(),
+        "" | "ORF" | "CR3" => format!("{fmt:?}").to_uppercase(),
         e => e.to_string(),
     };
     Ok(ProbeInfo {
@@ -266,15 +336,106 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         captured,
         file_modified: None,
         meta,
+        focal_length_35mm: m.focal_length_35mm,
         as_shot_wb: None,
         content_hash,
         embedded_lens: None,
         proraw_local_tone: false,
+        camera_detail: None,
         xmp,
         orientation: m.orientation,
         stated_orientation: lightcraft_meta::exif_orientation(bytes),
         preview_only: None,
+        generated_dng: false,
     })
+}
+
+/// Why a raw shows its embedded preview, as far as a sample file of it could help a later version decode
+/// it (`Photo::preview_only` holds the reason [`preview_reason`] wrote; see [`preview_only_cause`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewOnlyCause {
+    /// A raw variant the decoder doesn't handle yet: a sample of it helps.
+    Variant,
+    /// A codec LightCraft has no licence to decode: a sample doesn't help.
+    Licensed,
+    /// The file's raw data is damaged ([`preview_only_damaged`]): a sample of it doesn't help.
+    Damaged,
+    /// The decoder failed on what is most likely damage it doesn't call so (an invalid structure, a CR3 file's
+    /// corrupt data) or on a size limit, as [`preview_reason`] decided: explained as a variant, but a sample of it
+    /// doesn't help.
+    Unreadable,
+}
+
+/// Where a sample of a raw variant LightCraft can't decode yet can be submitted.
+pub const RAW_SAMPLE_URL: &str = "https://raw.pixls.us/";
+
+/// What to know before submitting a sample at [`RAW_SAMPLE_URL`]: the English text the app's preview-only notice
+/// translates and automation results give.
+pub const RAW_SAMPLE_GUIDANCE: &str = "To help a later version decode raws from this camera, you can submit a sample file at raw.pixls.us. The site publishes every file, with its metadata, under CC0 for anyone to use, so only send your own test shots that you don't mind sharing.";
+
+/// How the decoder's reason starts for each codec it refuses for licensing, not for want of a sample (no
+/// structured flag records this).
+const LICENSED_CODECS: &[&str] = &["Nikon High Efficiency NEF ("];
+
+/// How [`preview_reason`] starts the reason of a raw whose decoder hit a size limit.
+const LIMIT_PREFIX: &str = "limit exceeded: ";
+
+/// How [`preview_reason`] starts the reason of a raw whose structure is invalid.
+const INVALID_PREFIX: &str = "invalid TIFF structure: ";
+
+/// How the reason of a raw that is most likely damaged or over a size limit starts, after a CR3 reason's "CR3 ":
+/// what [`preview_reason`] writes for those error kinds, then what earlier versions wrote for them.
+const UNREADABLE_PREFIXES: &[&str] = &[
+    DAMAGED_PREFIX,
+    LIMIT_PREFIX,
+    INVALID_PREFIX,
+    "data truncated at offset ",
+    "resource limit exceeded: ",
+    "missing required tag ",
+    "not a TIFF stream",
+    "not a recognised raw file",
+];
+
+/// Why a raw with this `Photo::preview_only` reason shows its embedded preview.
+pub fn preview_only_cause(reason: &str) -> PreviewOnlyCause {
+    if LICENSED_CODECS.iter().any(|c| reason.starts_with(c)) {
+        PreviewOnlyCause::Licensed
+    } else if preview_only_damaged(reason) {
+        PreviewOnlyCause::Damaged
+    } else if UNREADABLE_PREFIXES.iter().any(|p| reason.strip_prefix("CR3 ").unwrap_or(reason).starts_with(p)) {
+        PreviewOnlyCause::Unreadable
+    } else {
+        PreviewOnlyCause::Variant
+    }
+}
+
+/// Whether submitting a sample of a preview-only raw ([`RAW_SAMPLE_URL`]) could help a later version decode it:
+/// an unsupported variant. Never a damaged or unreadable file, nor a codec refused for licensing. Whether its
+/// original is there to send is a separate question ([`raw_sample_original_found`]).
+pub fn raw_sample_wanted(reason: &str) -> bool {
+    match preview_only_cause(reason) {
+        PreviewOnlyCause::Variant => true,
+        PreviewOnlyCause::Licensed | PreviewOnlyCause::Damaged | PreviewOnlyCause::Unreadable => false,
+    }
+}
+
+/// Is the original at `source` known to be there, asked without blocking ([`Availability::known`])? `None` while
+/// nobody knows: the first check of a sleeping share, or a session that checks no file where nothing may wait (a
+/// headless or CLI session during a query). A demo photo is always there.
+///
+/// [`Availability::known`]: crate::availability::Availability::known
+pub fn raw_sample_original_found(source: &lightcraft_catalog::Source, availability: &crate::availability::Availability) -> Option<bool> {
+    match source {
+        lightcraft_catalog::Source::File { path } => availability.known(path),
+        lightcraft_catalog::Source::Demo { .. } => Some(true),
+    }
+}
+
+/// Whether the preview-only notice offers submitting a sample of the raw at `source`, which shows its embedded
+/// preview for `reason`: [`raw_sample_wanted`], and its original found ([`raw_sample_original_found`] is
+/// `Some(true)`). Eligibility comes first, so an ineligible file is never asked about.
+pub fn raw_sample_offered(reason: &str, source: &lightcraft_catalog::Source, availability: &crate::availability::Availability) -> bool {
+    raw_sample_wanted(reason) && raw_sample_original_found(source, availability) == Some(true)
 }
 
 /// Why a raw that failed to decode should show its embedded preview instead (`Ok`), or the error
@@ -282,12 +443,22 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
 /// decoder is verified on few bodies, and every CR3 opened from its embedded JPEG before it existed.
 /// So does any other failure of a recognised raw (damaged or oversized raw data, unreadable TIFF
 /// structure): its preview may still be intact. Only a file that is not a raw reports an error.
+///
+/// Each error kind is classified here, while it is still typed: only an unsupported variant keeps the decoder's own
+/// words, which [`preview_only_cause`] reads as one a sample helps; anything else is most likely damage or a size
+/// limit, and its reason starts with one of [`UNREADABLE_PREFIXES`].
 pub(super) fn preview_reason(bytes: &[u8], e: lightcraft_raw::RawError) -> Result<String, String> {
-    use lightcraft_raw::RawError;
-    match e {
-        RawError::Unsupported(why) => Ok(why),
-        e if lightcraft_raw::probe(bytes) == Some(lightcraft_raw::RawFormat::Cr3) => Ok(format!("CR3 {e}")),
-        RawError::NotRaw => Err(RawError::NotRaw.to_string()),
-        e => Ok(e.to_string()),
-    }
+    use lightcraft_raw::{RawError, TiffError};
+    let cr3 = lightcraft_raw::probe(bytes) == Some(lightcraft_raw::RawFormat::Cr3);
+    let reason = match e {
+        RawError::Unsupported(why) => return Ok(why),
+        RawError::NotRaw if !cr3 => return Err(RawError::NotRaw.to_string()),
+        // a file that probes as CR3 but that its decoder doesn't take for a raw contradicts itself
+        e @ (RawError::NotRaw | RawError::Tiff(TiffError::Truncated(_))) => format!("{DAMAGED_PREFIX}{e}"),
+        RawError::Corrupt(why) => format!("{DAMAGED_PREFIX}{why}"),
+        RawError::Limit(what) | RawError::Tiff(TiffError::Limit(what)) => format!("{LIMIT_PREFIX}{what}"),
+        RawError::Tiff(TiffError::Invalid(why)) => format!("{INVALID_PREFIX}{why}"),
+        RawError::Tiff(e @ (TiffError::MissingTag(_) | TiffError::NotTiff)) => format!("{INVALID_PREFIX}{e}"),
+    };
+    Ok(if cr3 { format!("CR3 {reason}") } else { reason })
 }
