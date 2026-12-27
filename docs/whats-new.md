@@ -13,6 +13,8 @@
 - Edit In and Open Original look for the editor once, however many photos they open, without holding up the window.
   If the computer doesn't answer within 3 seconds, LightCraft says so instead of waiting. Open Original's message
   says how many originals were skipped, and why.
+- Agents: `photo.editExternal` makes copies of the photos named in `ids` even with nothing selected, and takes
+  `select: false` to make them without changing the selection.
 
 ### Move Files to Trash in the app
 - On macOS and other Unix systems, choose **Photo ▸ Move Files to Trash…** or use a photo's grid menu. The app asks

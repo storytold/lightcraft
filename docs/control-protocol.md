@@ -60,7 +60,8 @@ copied or opened until the editor is found, and the photos are those selected (o
 for, whatever is selected by then (with none, Edit In is refused at once; one that left the library meanwhile is left
 out, and with none left it is refused as with none; Open Original lists one named by `ids` in `skipped` as "no such
 photo"). Edit In's copies become the selection only when the selection and active photo are still those it was
-asked from; otherwise what the user selected meanwhile stays selected; a
+asked from; otherwise what the user selected meanwhile stays selected, and the photo they are on doesn't become the
+previous photo (the copies are then made with `photo.editExternal`'s `select: false`, which any caller can pass); a
 lookup that ends after another library was opened opens nothing and is answered with an error: a start that ended at once with an
 error is in Edit In's `failed`, and takes Open Original's files out of `opened` (an error when none is left); an
 original only the sandbox has is in Open Original's `skipped` with the reason. The window's own call answers

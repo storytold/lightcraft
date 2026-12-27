@@ -310,21 +310,21 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
             let pending = json!({"app": editor});
             look_up_then(app, lookup, pending, move |app, ctx, found| {
                 let mut params = params;
-                let present = app.session.selection.clone();
-                let r = found
+                // the copies take the selection they were asked from; one the user chose meanwhile stays theirs (a
+                // rating or Delete pressed now goes where they meant it), and the command never moves them off it
+                if app.session.selection != asked
+                    && let Some(o) = params.as_object_mut()
+                {
+                    o.insert("select".into(), json!(false));
+                }
+                found
                     .and_then(|found| {
                         if pinned {
                             still_there(app, &mut params)?;
                         }
                         edit_in_with(app, ctx, &editor, &params, found)
                     })
-                    .inspect_err(|e| edit_in_refused(app, ctx, e));
-                // the copies take the selection they were asked from; one the user chose meanwhile stays
-                // theirs (a rating or Delete pressed now goes where they meant it)
-                if present != asked {
-                    app.session.selection = present;
-                }
-                r
+                    .inspect_err(|e| edit_in_refused(app, ctx, e))
             })
         }
     }

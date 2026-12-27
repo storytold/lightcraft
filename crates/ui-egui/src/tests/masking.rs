@@ -2557,6 +2557,70 @@ fn meanwhile_case(edit: bool, named: bool, meanwhile: Meanwhile) {
     h.settle(SETTLE);
 }
 
+/// An Edit In of x that waited for its editor while the user went to y (#4609) doesn't move them off y once the copy is
+/// made: y stays the active photo without becoming the previous one or getting an automatic version, and Paste Settings
+/// from Previous still pastes x's settings, from the photo they left.
+#[test]
+fn an_editor_lookup_leaves_the_previous_photo_alone() {
+    use lightcraft_catalog::PhotoId;
+    let dir = std::env::temp_dir().join(format!("lc-ui-lookup-previous-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let opened: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Arc::new(std::sync::Mutex::new(release_rx));
+    let o = opened.clone();
+    let services = Services {
+        png: None,
+        check_editor: Some(Box::new(move |_: &str| {
+            let (o, release) = (o.clone(), release_rx.clone());
+            Ok(crate::EditorCheck::Lookup(Box::new(move || {
+                let _ = release.lock().unwrap().recv();
+                Ok(Some(Box::new(RecordingEditor(o)) as Box<dyn crate::FoundEditor>))
+            })))
+        })),
+        ..Default::default()
+    };
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    let paths: Vec<String> = ["x.png", "y.png", "z.png"]
+        .iter()
+        .zip(1u8..)
+        .map(|(name, seed)| {
+            let path = dir.join(name);
+            write_test_png(&path, seed);
+            path.to_string_lossy().into_owned()
+        })
+        .collect();
+    let r = session.execute("library.import", &json!({"paths": paths})).unwrap();
+    let ids: Vec<u64> = r["imported"].as_array().unwrap().iter().filter_map(serde_json::Value::as_u64).collect();
+    let (x, y, z) = (ids[0], ids[1], ids[2]);
+    let mut h = Headless::new(LightcraftApp::new(session, services), [1200.0, 800.0], 1.0);
+    h.app.ui.settings.external_editor = "/opt/studio/retoucher".into();
+    exec(&mut h, "library.select", json!({"ids": [y]}));
+    exec(&mut h, "develop.set", json!({"control": "light.exposure", "value": 1.0}));
+    exec(&mut h, "library.select", json!({"ids": [x]}));
+    exec(&mut h, "develop.set", json!({"control": "light.exposure", "value": -1.0}));
+    let rx = h.send("engine.execute", json!({"command": "photo.editInExternal", "params": {}})).unwrap();
+    assert!(h.step_until(T, |h| h.app.session.activity.list().iter().any(|row| row.kind == "editorLookup")), "looked for");
+    exec(&mut h, "library.select", json!({"ids": [y]}));
+    // (an edit since y's last version: leaving y now would version it)
+    exec(&mut h, "develop.set", json!({"control": "light.exposure", "value": 0.5}));
+    let versions = |h: &Headless| h.app.session.catalog.photo(PhotoId(y)).unwrap().versions.len();
+    let (users, previous, kept) = (h.app.session.selection.clone(), h.app.session.previous_active, versions(&h));
+    assert_eq!(previous, Some(PhotoId(x)), "the user left x");
+    release_tx.send(()).unwrap();
+    let r = answer(&mut h, &rx).expect("answered");
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["copies"][0]["original"].as_u64(), Some(x), "x was copied: {r}");
+    assert_eq!(h.app.session.selection, users, "y stays selected");
+    assert_eq!(h.app.session.previous_active, previous, "the previous photo is still x");
+    assert_eq!(versions(&h), kept, "no automatic version of y, which nobody left");
+    let pasted = exec(&mut h, "develop.pastePrevious", json!({"ids": [z]}));
+    assert_eq!(pasted["from"].as_u64(), Some(x), "{pasted}");
+    let _ = std::fs::remove_dir_all(&dir);
+    h.settle(SETTLE);
+}
+
 /// What the user does in [`meanwhile_case`], with x, y and z (`ids`).
 fn do_meanwhile(h: &mut Headless, ids: &[u64], meanwhile: Meanwhile) {
     match meanwhile {

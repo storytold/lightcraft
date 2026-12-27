@@ -2750,6 +2750,47 @@ fn an_edit_copy_of_named_photos_needs_no_selection() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `select: false` makes an edit copy without moving the person off the photo they are on (#4609: an Edit In that waited
+/// for its editor while they chose another photo): the selection, the previous photo and their photo's versions stay as
+/// they were. Without it the copies are selected, as before; a `select` that isn't true or false makes no copy.
+#[test]
+fn an_edit_copy_can_leave_the_selection_alone() {
+    let dir = temp_dir("extedit-select");
+    let (x, y) = (dir.join("x.png"), dir.join("y.png"));
+    write_png(&x, 3);
+    write_png(&y, 7);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [x.to_string_lossy(), y.to_string_lossy()]})).unwrap();
+    let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
+    let (x, y) = (ids[0], ids[1]);
+    s.execute("library.select", &json!({"ids": [y]})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+    s.execute("library.select", &json!({"ids": [x]})).unwrap();
+    s.execute("library.select", &json!({"ids": [y]})).unwrap();
+    // (an edit since its last version: leaving y now would version it)
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
+    let selection = s.selection.clone();
+    let previous = s.previous_active;
+    let versions = |s: &Session| s.catalog.photo(PhotoId(y)).unwrap().versions.len();
+    let kept = versions(&s);
+    let count = s.catalog.len();
+    let e = s.execute("photo.editExternal", &json!({"ids": [x], "select": "no"})).unwrap_err().to_string();
+    assert!(e.contains("select"), "{e}");
+    assert_eq!(s.catalog.len(), count, "a refused call makes no copy");
+    let r = s.execute("photo.editExternal", &json!({"ids": [x], "select": false})).expect("copied");
+    assert_eq!(s.catalog.len(), count + 1, "{r}");
+    assert_eq!(s.selection, selection, "the selection stays");
+    assert_eq!(s.previous_active, previous, "the previous photo stays");
+    assert_eq!(versions(&s), kept, "no automatic version of a photo nobody left");
+    // as before: the copies become the selection, and the photo left is the previous one
+    let r = s.execute("photo.editExternal", &json!({"ids": [x]})).expect("copied");
+    let copy = r["id"].as_u64().map(PhotoId);
+    assert!(copy.is_some() && s.selection.active == copy, "{r}");
+    assert_eq!(s.previous_active, Some(PhotoId(y)));
+    assert!(versions(&s) > kept, "leaving the edited photo versions it");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Edit In on a destination that supplies no file ID (some Windows volumes), with hard links or without: the copy is
 /// still written (it used to be, as a temp file renamed into place), and a second one gets another name rather than
 /// replacing the first.

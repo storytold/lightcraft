@@ -575,6 +575,14 @@ fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
         16 => 16,
         d => return Err(bad(C, format!("bitDepth {d}: use 8 or 16"))),
     };
+    // `select: false` leaves the selection as it is: a caller that no longer has the selection it asked from (an
+    // Edit In that waited for its editor while the user chose other photos) must not move the person off a photo
+    // they are on, which would make it the previous photo and give it an automatic version (#4609)
+    let select = match p.get("select") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(v) => return Err(bad(C, format!("select {v}: use true or false"))),
+    };
     let opts = crate::export::ExportOptions {
         format,
         bit_depth: Some(bit_depth),
@@ -583,6 +591,9 @@ fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
         conflict: crate::export::Conflict::Unique,
         ..Default::default()
     };
+    // the selection this command ends with is its own decision: the steps of each copy (its stacking selects it) don't
+    // leave theirs behind
+    let kept = s.selection.clone();
     let mut copies = Vec::new();
     // the first failure ends it (a full disk should not render 50 times). The copies made before it are in the library,
     // so they are the result, with the photos that got none (#6116)
@@ -600,7 +611,7 @@ fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
     }
     not_made.extend(ids.map(|id| json!({"id": id.0})));
     let new: Vec<lightcraft_catalog::PhotoId> = copies.iter().filter_map(|c| c["id"].as_u64()).map(lightcraft_catalog::PhotoId).collect();
-    s.selection = crate::Selection { active: new.first().copied(), ids: new };
+    s.selection = if select { crate::Selection { active: new.first().copied(), ids: new } } else { kept };
     let first = copies.first().cloned().unwrap_or(Value::Null);
     let mut result = stacked_result(
         json!({"path": first["path"], "id": first["id"], "original": first["original"], "copies": copies}),
@@ -1235,7 +1246,7 @@ pub fn edit_specs() -> Vec<CommandSpec> {
                 "Edit Copy for External Editor",
                 [],
                 None,
-                "{ids?, colorSpace?: adobeRgb (default) | proPhoto | displayP3 | srgb, format?: tiff (default) | psd, bitDepth?: 16 (default) | 8, dir?} — render each selected photo (or `ids`, at most 50) with its edits as `<name>-Edit.tif` (or `.psd`, flat, which PhotoCraft saves back to in place) next to it, add each stacked on its original and select the copies → {path, id, original (the first copy), stacked, warning?, copies: [{path, id, original, stacked, warning?}], notMade?: [{id, error?}], notSaved?}; `stacked` is false, with a `warning`, when a copy was added but could not be stacked with its original (the top-level `stacked` is true only when every copy is stacked); the first photo that fails ends it: with no copy made that is the error, otherwise the result is of the copies made, and `notMade` names in order the photo that failed (with its `error`) and those not tried after it; `notSaved` is the error when the catalog could not be saved (the copies stay in the library and the save is retried) (the app then opens the copies in the external editor)",
+                "{ids?, colorSpace?: adobeRgb (default) | proPhoto | displayP3 | srgb, format?: tiff (default) | psd, bitDepth?: 16 (default) | 8, dir?, select?: true (default) | false} — render each selected photo (or `ids`, at most 50) with its edits as `<name>-Edit.tif` (or `.psd`, flat, which PhotoCraft saves back to in place) next to it, add each stacked on its original and select the copies (`select: false` leaves the selection as it is) → {path, id, original (the first copy), stacked, warning?, copies: [{path, id, original, stacked, warning?}], notMade?: [{id, error?}], notSaved?}; `stacked` is false, with a `warning`, when a copy was added but could not be stacked with its original (the top-level `stacked` is true only when every copy is stacked); the first photo that fails ends it: with no copy made that is the error, otherwise the result is of the copies made, and `notMade` names in order the photo that failed (with its `error`) and those not tried after it; `notSaved` is the error when the catalog could not be saved (the copies stay in the library and the save is retried) (the app then opens the copies in the external editor)",
                 has_active,
                 edit_external
             )
