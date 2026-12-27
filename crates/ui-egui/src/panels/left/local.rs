@@ -1476,6 +1476,7 @@ struct Walks {
     /// folder in hand answers).
     workers: Arc<std::sync::atomic::AtomicUsize>,
     /// How a walk lists a folder (tests stand in a listing that hangs).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     list: fn(&str) -> Listing,
 }
 
