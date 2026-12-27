@@ -329,6 +329,24 @@ impl DiskCache {
         true
     }
 
+    /// Delete what is kept under `key` (nothing while the gate keeps the folder closed).
+    pub fn remove(&self, key: Hash128) {
+        let p = self.path(key);
+        // (a shard that is a symlink or junction leads outside the cache)
+        if !self.writable() || !p.parent().is_some_and(is_real_dir) {
+            return;
+        }
+        let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in [p, self.named(key, OLD_EXT)] {
+            let len = std::fs::symlink_metadata(&entry).map_or(0, |m| m.len());
+            if std::fs::remove_file(&entry).is_ok()
+                && let Some(used) = total.as_mut()
+            {
+                *used = used.saturating_sub(len);
+            }
+        }
+    }
+
     /// All cache files (only names of the cache's own shape, see [`is_cache_file`]):
     /// (path, size, modified).
     fn scan(&self) -> Vec<(PathBuf, u64, std::time::SystemTime)> {

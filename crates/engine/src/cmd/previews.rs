@@ -541,7 +541,6 @@ fn wait_in_line(s: &Session, c: &str, p: &Value, what: &str, busy: bool, request
 fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, force: bool) -> Option<bool> {
     let mut decoded: Option<crate::media::DecodedSource> = None;
     let mut ok = true;
-    let mut wrong_size = None;
     for mut j in jobs {
         // between a photo's own previews too (a cancelled 1:1 view skips its grid thumbnail)
         if build.is_some_and(|b| b.cancel.load(Ordering::Relaxed)) {
@@ -569,6 +568,7 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, for
         let rewrite = if force { j.cache.take().map(|c| (c, j.cache_generation)) } else { None };
         let reads_file = matches!(j.source, crate::media::SourceRef::File { .. });
         let header = j.info.clone();
+        let original_view = j.original_keys.view;
         let held_fits = match &j.source {
             crate::media::SourceRef::Loaded(from) | crate::media::SourceRef::Fit { from, .. } => from.fits_photo(&header),
             _ => true,
@@ -586,12 +586,18 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, for
             log::warn!("building previews: the grid thumbnail could not be kept");
             ok = false;
         }
-        // (the view of a photo whose stored size is wrong isn't kept, as for the loupe; that is no failure, but the
-        // build says so)
+        // (the view of a photo whose stored size is wrong isn't kept, as for the loupe, nor is one from before, which
+        // shows the file that was there then; that is no failure, but the build says so)
         let fits = held_fits && r.loaded.as_ref().is_none_or(|l| l.fits_photo(&header));
-        if let Some((_, _, photo, _)) = keep.as_ref().filter(|_| !fits) {
+        if let Some(((cache, key), generation, photo, _)) = keep.as_ref().filter(|_| !fits) {
             log::warn!("building previews: the view of photo {} is not kept: its stored size doesn't match its file (Reload from Disk)", photo.0);
-            wrong_size = Some(photo.0);
+            original_view.into_iter().chain([*key]).for_each(|key| cache.remove_at(*generation, key));
+            if let Some(build) = build {
+                let mut listed = build.wrong_size.lock().unwrap_or_else(PoisonError::into_inner);
+                if !listed.contains(&photo.0) {
+                    listed.push(photo.0);
+                }
+            }
         }
         let keep = keep.filter(|_| fits);
         if let (Some(((cache, key), generation, photo, requested)), Ok(img)) = (keep, r.rendered.as_ref()) {
@@ -618,9 +624,6 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, for
         if decoded.is_none() {
             decoded = r.loaded;
         }
-    }
-    if let (Some(build), Some(id)) = (build, wrong_size) {
-        build.wrong_size.lock().unwrap_or_else(PoisonError::into_inner).push(id);
     }
     Some(ok)
 }

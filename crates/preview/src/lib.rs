@@ -184,6 +184,18 @@ impl PreviewCache {
         written
     }
 
+    /// Drop the image kept under `key`, in memory and on disk: a job of `generation` found that it is another file's.
+    pub fn remove_at(&self, generation: u64, key: Hash128) {
+        let current = self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *current != Some(generation) {
+            return;
+        }
+        self.mem.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        if let Some(d) = &self.disk {
+            d.remove(key);
+        }
+    }
+
     /// Like [`Self::put`], but the disk write (a JPEG encode) happens on a background thread, so
     /// the caller (a render about to hand its result to the screen) isn't held up.
     pub fn put_deferred(self: &Arc<Self>, key: Hash128, img: Arc<Rgba8>) {

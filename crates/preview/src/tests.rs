@@ -26,6 +26,23 @@ fn cleared_generation_cannot_read_or_repopulate_memory_or_disk() {
     cache.clear();
 }
 
+/// A removed image is gone from memory and disk, for a job of the cache's own generation only.
+#[test]
+fn a_removed_image_is_gone_from_memory_and_disk() {
+    let dir = std::env::temp_dir().join(format!("lc-thumbnail-removed-{}-{}", std::process::id(), next_tick()));
+    let cache = PreviewCache::with_disk(1 << 20, &dir, 1 << 20);
+    let (removed, other) = (hash_bytes(b"removed"), hash_bytes(b"other"));
+    cache.put(removed, Arc::new(gradient(8, 8, 0)));
+    cache.put(other, Arc::new(gradient(8, 8, 0)));
+    let size = cache.disk().unwrap().size();
+    cache.remove_at(cache.generation() + 1, removed);
+    assert!(cache.get(removed).is_some());
+    cache.remove_at(cache.generation(), removed);
+    assert!(cache.get(removed).is_none() && cache.get(other).is_some());
+    assert!(cache.disk().unwrap().size() < size);
+    cache.clear();
+}
+
 #[test]
 fn retired_cache_keeps_its_files_but_refuses_every_read_and_write() {
     let dir = temp_dir("retire");

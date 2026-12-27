@@ -74,6 +74,33 @@ fn cropping_a_photo_whose_file_has_another_shape_warns_until_it_is_reloaded() {
     assert!((shown.width as f64 / shown.height as f64 - 1.5).abs() < 0.03, "{} × {}", shown.width, shown.height);
 }
 
+/// Once a render finds another picture in the photo's file, the view kept of the earlier one isn't shown any more. A
+/// build that is given the photo twice lists it once.
+#[test]
+fn the_view_of_the_earlier_file_is_dropped() {
+    let dir = TestDir::new("crop-earlier-view");
+    for build in [false, true] {
+        let file = dir.join(if build { "built.png" } else { "loupe.png" });
+        std::fs::write(&file, png(1200, 1800)).unwrap();
+        let mut s = Session::new().with_fs();
+        let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+        let id = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+        let small = s.loupe_job(id, 400, 400, true).unwrap();
+        let (cache, key) = small.view_cache.clone().unwrap();
+        assert!(small.run().rendered.is_ok() && cache.get(key).is_some(), "build: {build}");
+
+        std::fs::write(&file, png(1800, 1200)).unwrap();
+        s.media.forget(id);
+        if build {
+            let params = json!({"size": "standard", "edge": 1200, "ids": [id.0, id.0], "wait": true, "force": true});
+            assert_eq!(s.execute("library.buildPreviews", &params).unwrap()["wrongSize"], json!([id.0]));
+        } else {
+            assert!(s.loupe_job(id, 1200, 1200, true).unwrap().run().rendered.is_ok());
+        }
+        assert!(cache.get(key).is_none(), "build: {build}");
+    }
+}
+
 /// A picture only a little off the stored shape is told by its own size: a thumbnail made after the preview, too small
 /// to show the difference, doesn't take the warning back, and one made first already gives it.
 #[test]

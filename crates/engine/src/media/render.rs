@@ -764,9 +764,11 @@ impl RenderJob {
                 } else {
                     Ok(())
                 };
-                if let Some((cache, key)) = &self.view_cache
+                if !right_shape {
+                    // a view kept before shows the file that was there then
+                    self.view_reads().for_each(|(cache, key)| cache.remove_at(self.cache_generation, key));
+                } else if let Some((cache, key)) = &self.view_cache
                     && can_keep
-                    && right_shape
                     && self.request.quality == Quality::Full
                     && (display.is_none() || srgb.is_some())
                 {
