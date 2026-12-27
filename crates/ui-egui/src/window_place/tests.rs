@@ -757,8 +757,12 @@ fn a_first_window_the_system_sized_is_left_as_it_is() {
     assert!(s.done());
     // nor is one larger than the room or the default shrunk to it, when the screen is known only once the window shows
     // (Wayland)
-    let configured =
-        [([1366.0, 768.0], [1366.0, 694.0]), ([1920.0, 1080.0], [1920.0, 960.0]), ([1920.0, 1080.0], [1920.0, 1050.0]), ([1920.0, 1080.0], [1700.0, 1000.0])];
+    let configured = [
+        ([1366.0, 768.0], [1366.0, 694.0]),
+        ([1920.0, 1080.0], [1920.0, 960.0]),
+        ([1920.0, 1080.0], [1920.0, 1050.0]),
+        ([1920.0, 1080.0], [1700.0, 1000.0]),
+    ];
     for (screen, given) in configured {
         let mut s = StartPlace::new(false).remembered(None);
         let hidden = Seen { size: Some(given), ..Default::default() };
