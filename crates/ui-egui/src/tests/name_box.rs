@@ -181,17 +181,18 @@ fn the_list_is_walked_with_the_arrows_and_a_name_in_it_is_clicked() {
     assert!(h.app.ui.name_edit.is_none());
 }
 
+/// What the polite live regions say: the name the arrows are on (needs the accessibility tree switched on).
+fn said(h: &Headless) -> Vec<String> {
+    let tree = h.view.accesskit.as_ref().expect("accessibility tree");
+    tree.nodes.iter().filter(|(_, n)| n.live() == Some(egui::accesskit::Live::Polite)).filter_map(|(_, n)| n.value().map(str::to_string)).collect()
+}
+
 #[test]
 fn the_name_the_arrows_are_on_is_announced_and_the_focus_stays_in_the_field() {
-    use egui::accesskit::Live;
     let (mut h, _) = loupe([None, None, None]);
     h.view.ctx.enable_accesskit();
     open(&mut h, 0);
     type_text(&mut h, "a");
-    let said = |h: &Headless| -> Vec<String> {
-        let tree = h.view.accesskit.as_ref().expect("accessibility tree");
-        tree.nodes.iter().filter(|(_, n)| n.live() == Some(Live::Polite)).filter_map(|(_, n)| n.value().map(str::to_string)).collect()
-    };
     let focus = h.view.accesskit.as_ref().expect("accessibility tree").focus;
     assert!(!said(&h).iter().any(|s| s.contains("Ann")), "nothing is chosen yet: {:?}", said(&h));
     key(&mut h, "down");
@@ -201,6 +202,34 @@ fn the_name_the_arrows_are_on_is_announced_and_the_focus_stays_in_the_field() {
     let second = said(&h);
     assert!(second.iter().any(|s| s.starts_with("Joanna Ann")) && !second.iter().any(|s| s.starts_with("Ann Lee")), "{second:?}");
     assert_eq!(h.view.accesskit.as_ref().expect("accessibility tree").focus, focus, "the keyboard stays in the text field");
+}
+
+#[test]
+fn keys_used_in_the_fields_edit_menu_leave_the_draft_open() {
+    let menu_open = |h: &Headless| h.app.widgets.iter().any(|(w, _)| w == "field:faceName:copy");
+    for keys in [&["down", "enter"][..], &["up", "enter"], &["down", "escape"], &["tab"]] {
+        let (mut h, id) = loupe([None, None, None]);
+        h.view.ctx.enable_accesskit();
+        open(&mut h, 0);
+        type_text(&mut h, "a");
+        ok(&mut h, "ui.clickWidget", json!({"id": "field:faceName", "button": "right"}));
+        step(&mut h);
+        assert!(menu_open(&h), "the field's Cut / Copy / Paste menu");
+        for k in keys {
+            key(&mut h, k);
+            assert_eq!(h.app.ui.name_edit.as_ref().map(|e| e.index), Some(0), "{keys:?}: {k} leaves the box open on its face");
+            assert_eq!(names(&h, id), [None, None, None], "{keys:?}: {k} saves nothing");
+            assert!(!said(&h).iter().any(|s| s.contains("Ann")), "{keys:?}: {k} chooses no listed name: {:?}", said(&h));
+        }
+        if keys.contains(&"escape") {
+            step(&mut h);
+            assert!(!menu_open(&h), "Esc closed the menu, and only that");
+            // the keys are the box's again
+            key(&mut h, "down");
+            key(&mut h, "enter");
+            assert_eq!(names(&h, id), [n("Ann Lee"), None, None]);
+        }
+    }
 }
 
 #[test]

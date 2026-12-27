@@ -88,6 +88,8 @@ pub struct NameBoxState {
     /// The egui pass the box was opened in: the box is not yet drawn for real in it (the press that opened it may still
     /// take the focus away from the field).
     opened: u64,
+    /// The last frame a menu over the box had the keys in (the field's own Cut / Copy / Paste menu).
+    menu_frame: Option<u64>,
 }
 
 impl NameBoxState {
@@ -95,7 +97,7 @@ impl NameBoxState {
     /// (`ctx.cumulative_pass_nr()`).
     pub fn open(text: impl Into<String>, pass: u64) -> Self {
         let text = text.into();
-        NameBoxState { typed: text.clone(), text, edited: false, picked: None, age: 0, drawn: pass, opened: pass, first_frame: None }
+        NameBoxState { typed: text.clone(), text, drawn: pass, opened: pass, ..Default::default() }
     }
 
     /// The box again, on a name that could not be saved: what was typed is still there and still counts as typed.
@@ -173,7 +175,15 @@ pub fn show(ctx: &egui::Context, at: Pos2, state: &mut NameBoxState, spec: &Name
     // moved here, the Enter that named the last face), in every pass of that frame.
     let frame = ctx.cumulative_frame_nr();
     let fresh = *state.first_frame.get_or_insert(frame) == frame;
-    let keys = if fresh { Keys::default() } else { Keys::read(ctx) };
+    // While the field's own context menu is open the keys are the menu's: they walk it, pick from it and close it, and
+    // the edit goes on under it. The key that closes it is still in the input of a later pass of that frame, so the
+    // menu keeps the whole frame.
+    if egui::Popup::is_any_open(ctx) || craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Keys) {
+        state.menu_frame = Some(frame);
+    }
+    let menu = state.menu_frame == Some(frame);
+    let deaf = fresh || menu;
+    let keys = if deaf { Keys::default() } else { Keys::read(ctx) };
     let (down, up) = (keys.down, keys.up);
     // (the arrows walk the list and do not move the caret)
     ctx.input_mut(|i| {
@@ -259,9 +269,9 @@ pub fn show(ctx: &egui::Context, at: Pos2, state: &mut NameBoxState, spec: &Name
     if opening {
         return Outcome::Open;
     }
-    let (ending, left_by_tab) = if fresh { (None, None) } else { ended };
+    let (ending, left_by_tab) = if deaf { (None, None) } else { ended };
     // (Esc with nothing typed ends no edit: the framework only says that it took an Escape)
-    let escape = keys.escape || ending == Some(Ending::Escape) || (!fresh && craft::ui::runtime::keys::escape_mods(ctx).is_some());
+    let escape = keys.escape || ending == Some(Ending::Escape) || (!deaf && craft::ui::runtime::keys::escape_mods(ctx).is_some());
     let enter = keys.enter || ending == Some(Ending::Return);
     let tab = keys.tab.or(left_by_tab.map(|forward| !forward));
     if escape {
@@ -276,7 +286,6 @@ pub fn show(ctx: &egui::Context, at: Pos2, state: &mut NameBoxState, spec: &Name
     }
     // a press anywhere else closes it (not the press that opened it, which is the frame before)
     // (a press on the field's own context menu, which is its own area, is not a press outside)
-    let menu = egui::Popup::is_any_open(ctx) || craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Keys);
     let outside = !menu && ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !shown.response.rect.contains(p)));
     match (outside, state.touched()) {
         (true, true) => Outcome::Save(chosen(state, spec)),
