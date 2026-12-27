@@ -355,10 +355,11 @@ by its own box.
 In **People**, a click on a person opens their page: **only cropped faces**, never whole photos. First the faces named
 with their name (a click opens that photo), then **More**: the unnamed faces that look like them, most alike first. Click one
 to confirm it (that names the face, as one undo step, and it moves up into their faces), or × to say it is not them.
-The `↑` control at the top left of a suggested face confirms that face and every currently shown suggestion
-with an equal or higher similarity score. Its tooltip names the person and shows the number of faces before you act.
+The `↑` control at the top left of a suggested face confirms that face and every suggestion shown before it, with any of
+equal similarity. A face that looks more like a rejected one is shown after the others, so `↑` on a face above it leaves
+it out, also when its score is higher. The tooltip names the person and shows the number of faces before you act.
 Hover a suggestion or focus it with the keyboard and press `A` for the same action. The batch is one undo step;
-suggestions below that score and previously confirmed faces stay as they were. Nothing is named
+suggestions further down and previously confirmed faces stay as they were. Nothing is named
 without this explicit action.
 **Show photos** puts their photos in the grid; **‹ People** or Escape goes back. "More" only holds faces the scan has
 already embedded, so it fills in as the scan goes; it shows faces scoring above four fifths of the model's suggestion bar,

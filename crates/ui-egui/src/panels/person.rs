@@ -27,6 +27,8 @@ pub struct Face {
     pub index: usize,
     pub rect: lightcraft_geom::Rect,
     pub score: f32,
+    /// More like a face said not to be the person than like the person: shown after the others, whatever its score.
+    pub like_rejected: bool,
 }
 
 /// What `faces.person` said about one person.
@@ -53,6 +55,7 @@ fn face_of(v: &Value) -> Option<Face> {
         // shown by the detector's box when the scan has one: every face equally close
         rect: rect(&v["view"]).or_else(|| rect(&v["rect"]))?,
         score: v["score"].as_f64().unwrap_or(0.0) as f32,
+        like_rejected: v["likeRejected"] == true,
     })
 }
 
@@ -115,14 +118,16 @@ enum Hit {
     Reject,
 }
 
-/// The current, session-visible candidates at or above the selected score. The score, not the tile position, is the
-/// boundary: a later tile with an equal score belongs to the batch too.
-fn at_or_above(more: &[&Face], score: f32) -> Vec<(u64, usize)> {
-    more.iter().filter(|f| f.score >= score).map(|f| (f.photo, f.index)).collect()
+/// The faces **Confirm all above** takes from `target`: itself and every face that More's order puts before it or level
+/// with it. That order is the engine's: the faces like a rejected one come after all others, each part best score first.
+/// A later tile with an equal score is level, so it belongs to the batch too.
+fn at_or_above<'a>(more: &[&'a Face], target: &Face) -> Vec<&'a Face> {
+    let above = |f: &Face| if f.like_rejected == target.like_rejected { f.score >= target.score } else { target.like_rejected };
+    more.iter().copied().filter(|f| above(f)).collect()
 }
 
-fn confirm_above(app: &mut LightcraftApp, ctx: &egui::Context, name: &str, more: &[&Face], score: f32) {
-    let faces: Vec<Value> = at_or_above(more, score).into_iter().map(|(photo, index)| json!({"photo": photo, "index": index})).collect();
+fn confirm_above(app: &mut LightcraftApp, ctx: &egui::Context, name: &str, more: &[&Face], target: &Face) {
+    let faces: Vec<Value> = at_or_above(more, target).into_iter().map(|f| json!({"photo": f.photo, "index": f.index})).collect();
     if !faces.is_empty()
         && let Err(error) = app.run("faces.nameFaces", json!({"faces": faces, "name": name}))
     {
@@ -164,7 +169,7 @@ pub(crate) fn handle_bulk_key(app: &mut LightcraftApp, ctx: &egui::Context) -> b
         });
     let Some(target) = target else { return false };
     let more: Vec<&Face> = page.more.iter().collect();
-    confirm_above(app, ctx, &name, &more, target.score);
+    confirm_above(app, ctx, &name, &more, target);
     true
 }
 
@@ -327,7 +332,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
                 let Some(f) = more.get(row * cols + col) else { break };
                 shown += 1;
                 let min = area.min + vec2(PAD + col as f32 * (edge + super::people::TILE_GAP), grid_top + row as f32 * row_h);
-                let above_count = more.iter().filter(|candidate| candidate.score >= f.score).count();
+                let above_count = at_or_above(&more, f).len();
                 match tile(app, ui, &TileSpec { r: Rect::from_min_size(min, vec2(edge, edge)), f, ppp, more: true, name: &shown_name, above_count }) {
                     Hit::Confirm => hit = Some((Hit::Confirm, (*f).clone())),
                     Hit::ConfirmAbove => hit = Some((Hit::ConfirmAbove, (*f).clone())),
@@ -352,7 +357,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
             Hit::Confirm => {
                 let _ = app.run("faces.setName", json!({"id": f.photo, "index": f.index, "name": shown_name}));
             }
-            Hit::ConfirmAbove => confirm_above(app, ui.ctx(), &shown_name, &more, f.score),
+            Hit::ConfirmAbove => confirm_above(app, ui.ctx(), &shown_name, &more, &f),
             Hit::Reject => {
                 if let Err(error) = app.run("faces.reject", json!({"faces": [{"photo": f.photo, "index": f.index}], "name": shown_name})) {
                     app.toast(ui.ctx(), error);
@@ -374,7 +379,7 @@ struct TileSpec<'a> {
     more: bool,
     /// the person's name
     name: &'a str,
-    /// how many shown faces look at least as much like the person (for a "More" tile)
+    /// how many faces **Confirm all above** takes from here (for a "More" tile)
     above_count: usize,
 }
 
@@ -412,7 +417,7 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
     let above_rect = Rect::from_min_size(pos2(r.left() + 4.0, r.top() + 4.0), vec2(24.0, 20.0));
     let above_resp = more.then(|| {
         let tip =
-            format!("All above: confirm {above_count} faces as {name} (this face and every shown face with equal or higher similarity). Press A.");
+            format!("All above: confirm {above_count} faces as {name} (this face, every face shown before it and any of equal similarity). Press A.");
         super::detail::host::target(
             ui,
             ("more-face-above", f.photo, f.index),
@@ -439,7 +444,7 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
     }
     let mut hit = Hit::Nothing;
     if more && hovered {
-        // a check at the bottom right says a click confirms; × says it is not them and ↑ names all above this score
+        // a check at the bottom right says a click confirms; × says it is not them and ↑ names all above this one
         let badge = Rect::from_min_size(pos2(r.right() - 28.0, r.bottom() - 28.0), vec2(24.0, 24.0));
         p.circle_filled(badge.center(), 12.0, Color32::from_rgba_unmultiplied(30, 30, 30, 220));
         let c = badge.center();
@@ -481,14 +486,29 @@ mod tests {
 
     #[test]
     fn all_above_uses_score_including_later_ties_and_only_visible_faces() {
-        let face = |photo, score| Face { photo, index: 0, rect: lightcraft_geom::Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }, score };
+        let face =
+            |photo, score| Face { photo, index: 0, rect: lightcraft_geom::Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }, score, like_rejected: false };
         // The tie is deliberately after a lower-score tile: an index slice would miss it.
         let candidates = [face(1, 0.95), face(2, 0.80), face(3, 0.70), face(4, 0.80), face(5, 0.60)];
         let rejected = (2_u64, 0_usize);
         let shown: Vec<&Face> = candidates.iter().filter(|f| (f.photo, f.index) != rejected).collect();
-        assert_eq!(at_or_above(&shown, 0.80), vec![(1, 0), (4, 0)], "a face not shown is excluded and the late tie included");
-        assert_eq!(at_or_above(&shown, 0.95), vec![(1, 0)], "the highest choice names only itself");
-        assert_eq!(at_or_above(&shown, 0.60), vec![(1, 0), (3, 0), (4, 0), (5, 0)], "the lowest choice names the full displayed range");
+        let batch = |score| at_or_above(&shown, &face(0, score)).iter().map(|f| (f.photo, f.index)).collect::<Vec<_>>();
+        assert_eq!(batch(0.80), vec![(1, 0), (4, 0)], "a face not shown is excluded and the late tie included");
+        assert_eq!(batch(0.95), vec![(1, 0)], "the highest choice names only itself");
+        assert_eq!(batch(0.60), vec![(1, 0), (3, 0), (4, 0), (5, 0)], "the lowest choice names the full displayed range");
+    }
+
+    #[test]
+    fn all_above_follows_the_order_shown_and_not_the_score_across_faces_like_a_rejected_one() {
+        let v = json!({"more": [
+            {"photo": 1, "index": 0, "score": 0.80, "rect": {"x0": 0.0, "y0": 0.0, "x1": 1.0, "y1": 1.0}, "likeRejected": false},
+            {"photo": 2, "index": 0, "score": 0.95, "rect": {"x0": 0.0, "y0": 0.0, "x1": 1.0, "y1": 1.0}, "likeRejected": true},
+            {"photo": 3, "index": 0, "score": 0.70, "rect": {"x0": 0.0, "y0": 0.0, "x1": 1.0, "y1": 1.0}, "likeRejected": true},
+        ]});
+        let page = parse(&v);
+        let shown: Vec<&Face> = page.more.iter().collect();
+        let batches: Vec<Vec<u64>> = shown.iter().map(|target| at_or_above(&shown, target).iter().map(|f| f.photo).collect()).collect();
+        assert_eq!(batches, [vec![1], vec![1, 2], vec![1, 2, 3]], "each tile takes itself and the ones shown before it");
     }
 
     #[test]

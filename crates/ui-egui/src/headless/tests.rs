@@ -1144,11 +1144,11 @@ fn person_more_confirms_all_above_with_one_undo_step() {
     let page = crate::panels::person::PersonPage {
         name: "Jane Doe".into(),
         total: 1,
-        confirmed: vec![crate::panels::person::Face { photo: ids[0].0, index: 0, rect: region(None).rect, score: 0.0 }].into(),
+        confirmed: vec![crate::panels::person::Face { photo: ids[0].0, index: 0, rect: region(None).rect, score: 0.0, like_rejected: false }].into(),
         more: ids[1..6]
             .iter()
             .zip([0.95, 0.80, 0.80, 0.80, 0.60])
-            .map(|(id, score)| crate::panels::person::Face { photo: id.0, index: 0, rect: region(None).rect, score })
+            .map(|(id, score)| crate::panels::person::Face { photo: id.0, index: 0, rect: region(None).rect, score, like_rejected: false })
             // a face said not to be her is never in More (the engine leaves it out)
             .filter(|f| f.photo != ids[4].0)
             .collect(),
@@ -6848,6 +6848,73 @@ fn desktop_host_asks_the_os_fallback_for_bengali() {
     assert!(asked.asked("Beng"), "desktop host asked the OS fallback for a Bengali face");
 }
 
+/// A face like a rejected one is shown after a face with a lower score. ↑ and A stop at the tile they are used on in that
+/// order, and its tooltip counts the same faces: from the lower-scoring tile the one after it is left alone, and from the
+/// last tile both are named.
+#[test]
+fn person_more_all_above_leaves_out_a_higher_scoring_face_shown_below() {
+    use lightcraft_catalog::Op;
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let ids: Vec<_> = h.app.session.catalog.photos().map(|p| p.id).take(3).collect();
+    let region = |name: Option<&str>| lightcraft_meta::Region {
+        rect: lightcraft_geom::Rect { x0: 0.25, y0: 0.2, x1: 0.55, y1: 0.6 },
+        kind: lightcraft_meta::RegionKind::Face,
+        name: name.map(str::to_string),
+        description: None,
+        rejected: Vec::new(),
+    };
+    for (id, name) in ids.iter().zip([Some("Jane Doe"), None, None]) {
+        let mut meta = h.app.session.catalog.photo(*id).unwrap().meta.clone();
+        meta.regions = vec![region(name)];
+        h.app.session.commit("setup", Op::SetMeta { id: *id, meta: Box::new(meta) }).unwrap();
+    }
+    h.request("engine.execute", json!({"command": "view.person", "params": {"name": "Jane Doe"}}), t);
+    h.settle(SETTLE);
+    // the engine's answer: the clean 0.80 first, then the 0.95 that is more like a rejected face
+    let rect = json!({"x0": 0.25, "y0": 0.2, "x1": 0.55, "y1": 0.6});
+    let more = |id: u64, score: f64, like: bool| json!({"photo": id, "index": 0, "rect": rect, "score": score, "likeRejected": like});
+    let page = crate::panels::person::parse(&json!({
+        "name": "Jane Doe", "total": 1, "ready": true, "complete": true,
+        "confirmed": [{"photo": ids[0].0, "index": 0, "rect": rect}],
+        "more": [more(ids[1].0, 0.80, false), more(ids[2].0, 0.95, true)],
+    }));
+    let set_page = |h: &mut Headless| {
+        h.app.caches.person_page =
+            Some(("Jane Doe".into(), h.app.session.catalog.revision, h.app.session.face_index_generation(), 0.0, Arc::new(page.clone())));
+        h.step();
+    };
+    let named =
+        |h: &Headless| -> Vec<bool> { ids[1..].iter().map(|id| h.app.session.catalog.photo(*id).unwrap().meta.regions[0].name.is_some()).collect() };
+    let undo = |h: &mut Headless| {
+        h.request("engine.execute", json!({"command": "edit.undo"}), t);
+        h.step();
+        assert_eq!(named(h), [false, false]);
+    };
+    for (tile, expected) in [(1, [true, false]), (2, [true, true])] {
+        set_page(&mut h);
+        let r = h.request("ui.clickWidget", json!({"id": format!("more-face-above:{}:0", ids[tile].0)}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        assert_eq!(named(&h), expected, "↑ on tile {tile}");
+        undo(&mut h);
+        h.request("ui.move", json!({"x": 1, "y": 1}), t);
+        set_page(&mut h);
+        h.view.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("more-face", ids[tile].0, 0_usize))));
+        h.request("ui.key", json!({"key": "a"}), t);
+        h.step();
+        assert_eq!(named(&h), expected, "A on tile {tile}");
+        undo(&mut h);
+    }
+    // a click on the tile itself names it alone
+    h.request("ui.move", json!({"x": 1, "y": 1}), t);
+    set_page(&mut h);
+    let r = h.request("ui.clickWidget", json!({"id": format!("more-face:{}:0", ids[2].0)}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert_eq!(named(&h), [false, true]);
+}
+
 /// The × on a More face says the face is not them (#3249): one undo step, kept on the face in the catalog, and the page's
 /// Bring Back Rejected Faces offers it to them again.
 #[test]
@@ -6873,8 +6940,8 @@ fn person_more_cross_rejects_the_face_and_bring_back_offers_it_again() {
     let page = crate::panels::person::PersonPage {
         name: "Jane Doe".into(),
         total: 1,
-        confirmed: vec![crate::panels::person::Face { photo: ids[0].0, index: 0, rect: region(None).rect, score: 0.0 }].into(),
-        more: vec![crate::panels::person::Face { photo: ids[1].0, index: 0, rect: region(None).rect, score: 0.9 }],
+        confirmed: vec![crate::panels::person::Face { photo: ids[0].0, index: 0, rect: region(None).rect, score: 0.0, like_rejected: false }].into(),
+        more: vec![crate::panels::person::Face { photo: ids[1].0, index: 0, rect: region(None).rect, score: 0.9, like_rejected: false }],
         ready: true,
         ..Default::default()
     };

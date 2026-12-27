@@ -8,7 +8,8 @@
   Another person can still be suggested for it.
 - In Unnamed faces, **Not …** in the bar above the faces does the same for every selected face and the name suggested
   for it; in the loupe, the name box of an unnamed face offers **Not …** for its suggestion. Each is one undo step.
-- In a person's More, faces that look more like one you rejected than like them come after the others.
+- In a person's More, faces that look more like one you rejected than like them come after the others, and
+  ↑ (confirm all above) follows that order.
 - **Bring Back Rejected Faces (N)** on a person's page offers all of those faces to them again. Naming a face that name
   after all, renaming the person and combining two people keep it right.
 - The names stay in the library's catalog and are never written to the photos' files.
