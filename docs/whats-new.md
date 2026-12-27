@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Expanding a folder in Local opens all of it
+- Alt-clicking a Local folder's triangle, or ⌘→ (Ctrl+Right), opens every folder below it down to eight levels, however
+  many there are (issue #6269). It used to stop silently after 256 folders, shared between places, and could close
+  folders again. A few background workers list the branch level by level, so a large branch, a network drive or a
+  whole home folder opens without holding up the window, and a folder that doesn't answer holds up only itself.
+  Collapsing the branch stops the work.
+- Folders are read again only while they are on screen, instead of every open folder every two seconds. A folder
+  added outside LightCraft below a row that is off screen appears when you scroll to it.
+
 ### Import from cameras that don't show up as a drive (Windows)
 - Cameras and phones that connect over USB without appearing as a drive (they talk PTP or MTP: a Fujifilm X100T,
   a Leica M11, most phones) are listed in File ▸ Import from Device next to memory cards (issue #1005). Choosing

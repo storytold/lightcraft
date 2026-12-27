@@ -437,11 +437,9 @@ fn collapsed_descendant(target: &FocusedFolder, focused: &FocusedFolder) -> bool
 /// For Local folders, `place` selects which top-level place occurrence to change when a folder
 /// appears under overlapping places (for example, `Pictures` at top level vs. inside `Home`); when
 /// omitted, the most specific containing place is used. The chosen `place` is returned in the result.
-/// A Local expansion opens at most `descendantLimit` ([`local::MAX_LOCAL_EXPAND_DIRS`]) folders below the
-/// expanded one, each expansion with a budget of its own. A folder the person collapsed before the expansion reached it
-/// uses none of that budget; one the expansion already opened keeps its slot when the person collapses it later. Listings
-/// load in the background, so the reply cannot yet say whether the cap was reached: a toast says so when it is, and
-/// `ui.inspect` lists the expansion under `localExpansion.capped`.
+/// A Local expansion opens every folder below the expanded one, down to the deepest level Local shows; the listings
+/// load in the background after the reply, and `ui.inspect` → `localExpansion.pending` says when they have settled.
+/// `descendantLimit` is `null`: no expansion stops at a number of folders (it was 256 before).
 pub(crate) fn folder_branch_command(
     app: &mut LightcraftApp,
     ctx: &egui::Context,
@@ -532,7 +530,7 @@ pub(crate) fn folder_branch_command(
             ctx.request_repaint();
             let mut result = json!({"kind": "local", "place": place, "path": path, "open": open});
             if open {
-                result["descendantLimit"] = json!(local::MAX_LOCAL_EXPAND_DIRS);
+                result["descendantLimit"] = serde_json::Value::Null;
                 if named.is_some() && (!reachable || !library_visible(app) || !section_open(app, SidebarSection::Local)) {
                     result["deferred"] = json!(true);
                 }

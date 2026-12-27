@@ -16,9 +16,9 @@ const T: Duration = Duration::from_secs(20);
 
 /// Appends fail while `fail` is set.
 #[derive(Clone, Default)]
-pub(crate) struct Flaky {
+pub(super) struct Flaky {
     files: MemStore,
-    pub(crate) fail: Arc<AtomicBool>,
+    pub(super) fail: Arc<AtomicBool>,
 }
 
 impl Store for Flaky {

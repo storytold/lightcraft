@@ -400,11 +400,10 @@ pub struct UiState {
     /// a later save succeeds).
     #[serde(skip)]
     pub unsaved_seen: bool,
-    /// What a save that lands, or a save that first fails, does to the toast while it still shows the same text.
-    /// Changed only with the toast's text, by `LightcraftApp::set_toast_text` (and Edit In's
-    /// `LightcraftApp::toast_error_until_saved`).
+    /// A toast that tells of the failing save and of something else, and what of it still holds once the library is
+    /// saved: that replaces it then, in place of "Library saved".
     #[serde(skip)]
-    pub toast_once_saved: Option<ToastOnceSaved>,
+    pub toast_once_saved: Option<(String, String)>,
     /// Help ▸ Debug ▸ Frame Rate (`view.frameRate`): the frame-rate display
     /// (`crate::frame_rate`). A debugging aid, never saved; `LIGHTCRAFT_FPS=1` starts with it on.
     #[serde(skip)]
@@ -1786,19 +1785,4 @@ mod scope_stack_tests {
         let s: ScopeStack = serde_json::from_str(r#"{"on":["vectorscope"]}"#).unwrap();
         assert_eq!(s.front(), Some(Scope::Vectorscope), "some scope is in front when any is on");
     }
-}
-
-/// What of a toast stays when the library is saved after a failed save, or when a save first fails
-/// (`UiState::toast_once_saved`). It holds only while the toast still shows `shown`: any other text means a toast
-/// that replaced it, and the entry then does nothing.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ToastOnceSaved {
-    /// The toast text this entry describes.
-    pub shown: String,
-    /// What of `shown` other than its notices still holds once saved (Edit In's copy that was not made or stacked),
-    /// in place of "Library saved"; empty: "Library saved".
-    pub rest: String,
-    /// The notices told into the toast (a Local folder that could not be listed, an expansion stopped at its cap):
-    /// they say what to do next, so a first failed-save warning joins them and a save that lands keeps them.
-    pub notices: String,
 }

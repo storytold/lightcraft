@@ -168,7 +168,7 @@ mod titlebar;
 mod toast_live;
 mod tool_overlay;
 mod trash_files;
-pub(crate) mod unsaved;
+mod unsaved;
 mod vectorscope;
 mod view_cost;
 mod waveform;
