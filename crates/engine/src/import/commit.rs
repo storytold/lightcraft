@@ -367,7 +367,7 @@ pub(crate) fn start_from_file(
     p.captured = captured;
     *kept = apply_import_defaults_with(s, look, p, camera_detail.as_ref());
     auto.after_defaults(s, look, p);
-    let sc = sidecar.map(|sc| sc.resolve_label(&s.catalog)).filter(|sc| *sc != crate::sidecar::SidecarData::default())?;
+    let sc = sidecar.map(|sc| sc.resolve_label(&s.catalog)).filter(|sc| !sc.says_nothing())?;
     // the photo is upright as the file's own orientation turns it, when the file states one
     // (after the check above: an orientation alone isn't a sidecar that said something)
     // (regions read as drawn on the photo as stored turn only by an orientation the photo is shown by)
@@ -778,7 +778,7 @@ fn restore_duplicate(
             }
         }
     }
-    ops.push(Op::SetDeleted { id: photo.id, deleted: false });
+    ops.push(Op::SetDeleted { id: photo.id, deleted: false, deleted_at: None });
     Ok(())
 }
 
@@ -880,7 +880,7 @@ fn restore_regenerated(
         ops.push(crate::cmd::missing::relink_op(sibling.id, &ready.stored));
         repair_dng_facts(sibling, &ready.info, input, ops);
     }
-    ops.push(Op::SetDeleted { id, deleted: false });
+    ops.push(Op::SetDeleted { id, deleted: false, deleted_at: None });
     Some(id)
 }
 
@@ -1150,6 +1150,7 @@ pub fn commit_batch(
             PreparedItem::Kept(k) => report.kept.push(k),
             PreparedItem::Ready(r) => {
                 let ReadyFile { path, stored, info, input_hash, sidecar, placed: pl, backup, auto_read, scan, not_converted, .. } = *r;
+                s.note_orientation(&info);
                 let not_converted = not_converted.map(|reason| Kept { path: stored.clone(), reason });
                 let backed_up = note_backup(&mut report, &path, &stored, backup);
                 placed.extend(pl.map(|p| (p, backed_up)));
@@ -1691,7 +1692,7 @@ mod tests {
         let opts = ImportOptions::default();
         let report = crate::import::import_with(&mut s, std::slice::from_ref(&original), &opts).unwrap();
         let id = PhotoId(report.imported[0]);
-        s.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
+        s.catalog.apply(Op::SetDeleted { id, deleted: true, deleted_at: None }).unwrap();
         let hash = s.catalog.photo(id).unwrap().content_hash.clone().unwrap();
         std::fs::write(&original, b"a different file now occupies this path").unwrap();
 
@@ -1748,7 +1749,7 @@ mod tests {
         photo.deleted = true;
         s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
         let cleanup = RedundantCopy { path: copy.clone(), output: Some(output), hash: Some(hash.clone()), owner: id, owner_hash: Some(hash) };
-        s.commit("Restore", Op::SetDeleted { id, deleted: false }).unwrap();
+        s.commit("Restore", Op::SetDeleted { id, deleted: false, deleted_at: None }).unwrap();
         let job = ImportCleanup { copies: vec![cleanup], ..Default::default() }.job(&mut s).unwrap();
         std::fs::write(path, b"replaced since restore").unwrap();
         let failures = std::thread::spawn(job).join().unwrap();

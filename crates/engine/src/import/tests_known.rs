@@ -107,7 +107,7 @@ fn an_import_looks_the_library_up_when_it_prepares_files() {
     assert!(matches!(out.items.as_slice(), [PreparedItem::Duplicate { reason: "path", existing: Some(_), .. }]), "found by its path");
     // what the options said when the import was set up decides, whatever is made of them after
     let id = s.catalog.photos().next().unwrap().id;
-    s.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
+    s.catalog.apply(Op::SetDeleted { id, deleted: true, deleted_at: None }).unwrap();
     let mut job = ImportJob::new(&mut s, ImportOptions { mode: ImportMode::Add, on_deleted: OnDeleted::Fresh, ..ImportOptions::default() }).unwrap();
     job.opts.on_deleted = OnDeleted::Skip;
     job.prepare_files(Vec::new(), &std::sync::atomic::AtomicBool::new(false));
@@ -123,7 +123,7 @@ fn a_trashed_photo_is_not_looked_up_when_imports_replace_it() {
     s.catalog = library(2);
     // (a photo whose content is its own: nobody else in this library has it)
     let id = s.catalog.photos().find(|p| p.file_name == "b.jpg").unwrap().id;
-    s.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
+    s.catalog.apply(Op::SetDeleted { id, deleted: true, deleted_at: None }).unwrap();
     for (on_deleted, expected) in [(OnDeleted::Fresh, 5), (OnDeleted::Skip, 6)] {
         let mut job = ImportJob::new(&mut s, ImportOptions { mode: ImportMode::Add, on_deleted, ..ImportOptions::default() }).unwrap();
         job.prepare_files(Vec::new(), &std::sync::atomic::AtomicBool::new(false));
