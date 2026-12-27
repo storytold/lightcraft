@@ -713,6 +713,24 @@ fn recipe_section(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
 /// the scan hit (issue #3342), so "Unreadable" says why. The error comes first, without the path a
 /// scan error starts with: a tooltip doesn't scroll, so what a deep path pushes past the window's
 /// edge is lost.
+/// What a duplicate by content matches, for its tooltip: an earlier file of this import, or a photo
+/// of the library, live or in Recently Deleted.
+pub(super) fn match_line(catalog: &lightcraft_catalog::Catalog, c: &super::ImportCandidate) -> Option<String> {
+    match (c.duplicate.as_deref(), &c.earlier, c.existing) {
+        (Some("content"), Some(earlier), _) => Some(crate::i18n::tr_format!("Same file as {path} earlier in this import", path = earlier)),
+        (Some("content"), None, Some(id)) => match catalog.photo(lightcraft_catalog::PhotoId(id)).map(|p| (&p.source, p.deleted)) {
+            Some((lightcraft_catalog::Source::File { path }, true)) => {
+                Some(crate::i18n::tr_format!("Same content as {path} in Recently Deleted", path = path))
+            }
+            Some((lightcraft_catalog::Source::File { path }, false)) => {
+                Some(crate::i18n::tr_format!("Same content as {path} in the library", path = path))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub(super) fn candidate_tip(c: &super::ImportCandidate) -> String {
     let reason = |e: &'_ str| e.strip_prefix(c.path.as_str()).and_then(|r| r.strip_prefix(':')).map(str::to_owned).unwrap_or_else(|| e.to_owned());
     let error = c.error.as_deref().map(reason);
@@ -740,16 +758,7 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
     let ok = d.importable(i);
     let img = Rect::from_min_size(rect.min, vec2(rect.width(), rect.width()));
     let tip = candidate_tip(&c);
-    // A duplicate by content says what it matches.
-    let matches = match (c.duplicate.as_deref(), &c.earlier, c.existing) {
-        (Some("content"), Some(earlier), _) => Some(crate::i18n::tr_format!("Same file as {path} earlier in this import", path = earlier)),
-        (Some("content"), None, Some(id)) => match app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).map(|p| &p.source) {
-            Some(lightcraft_catalog::Source::File { path }) => Some(crate::i18n::tr_format!("Same content as {path} in the library", path = path)),
-            _ => None,
-        },
-        _ => None,
-    };
-    let tip = match matches {
+    let tip = match match_line(&app.session.catalog, &c) {
         Some(m) => format!("{m}\n{tip}"),
         None => tip,
     };

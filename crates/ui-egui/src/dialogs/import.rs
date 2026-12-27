@@ -249,14 +249,19 @@ impl ImportDialog {
             && !(self.is_trashed(i) && self.on_deleted.is_empty())
             && self.candidates.get(i).is_some_and(|c| c.duplicate.is_none() || self.is_trashed(i) || self.is_copy_twin(i))
     }
+    /// Candidate `i`, once ticked, imports although another photo has its content (`importAnyway`): a
+    /// duplicate by content that is neither in Recently Deleted (that follows the choice for those files)
+    /// nor the copy that stands in for a browsed photo. Only ever ticked by hand.
+    pub fn is_import_anyway(&self, i: usize) -> bool {
+        self.candidates.get(i).is_some_and(|c| c.duplicate.as_deref() == Some("content")) && !self.is_trashed(i) && !self.is_copy_twin(i)
+    }
     /// The checked files that import although another photo has their content (`importAnyway`).
     pub fn import_anyway_paths(&self) -> Vec<String> {
-        let anyway = |i: usize, c: &ImportCandidate| c.duplicate.as_deref() == Some("content") && !self.is_trashed(i) && !self.is_copy_twin(i);
         self.candidates
             .iter()
             .zip(&self.checked)
             .enumerate()
-            .filter(|(i, (c, on))| **on && self.importable(*i) && anyway(*i, c))
+            .filter(|(i, (_, on))| **on && self.importable(*i) && self.is_import_anyway(*i))
             .map(|(_, (c, _))| c.path.clone())
             .collect()
     }
@@ -313,7 +318,7 @@ impl ImportDialog {
         for k in from.min(i)..=from.max(i) {
             // (a range doesn't sweep in the content duplicates it passes over)
             if self.importable(k)
-                && (k == i || !on || self.checked_by_default(k))
+                && (k == i || !on || !self.is_import_anyway(k))
                 && let Some(c) = self.checked.get_mut(k)
             {
                 *c = on;
@@ -678,6 +683,49 @@ mod tests {
         d.candidates[3].duplicate = Some("path".into());
         d.click(3, false);
         assert!(!d.checked[3]);
+    }
+
+    /// A Shift-click range ticks every file a click would tick except a duplicate by content that would be
+    /// imported anyway: a file in Recently Deleted under "Leave them" and the copy that stands in for a
+    /// browsed photo are ticked, as before content duplicates could be ticked at all.
+    #[test]
+    fn a_range_passes_over_only_the_files_that_would_be_imported_anyway() {
+        let mut d = dialog();
+        d.candidates[1].duplicate = Some("content".into());
+        d.set_trashed(vec![false, true, false, false, false, false]);
+        d.set_on_deleted("");
+        d.copy = true;
+        d.candidates[2] = ImportCandidate { duplicate: Some("content".into()), browsed_twin: Some("b.jpg".into()), ..d.candidates[2].clone() };
+        assert!(d.is_copy_twin(2) && d.is_trashed(1) && !d.is_import_anyway(1) && !d.is_import_anyway(2) && d.is_import_anyway(3));
+        d.checked.iter_mut().for_each(|c| *c = false);
+        d.click(0, false);
+        d.click(5, true);
+        assert_eq!(d.checked, [true, true, true, false, true, true], "only the content duplicate is passed over");
+        assert!(d.import_anyway_paths().is_empty());
+        // unticking a range clears them all, the ones ticked by hand too
+        d.click(3, false);
+        d.click(0, false);
+        d.click(5, true);
+        assert_eq!(d.checked, [false; 6]);
+    }
+
+    /// A duplicate's tooltip says where its match is: in the library, or in Recently Deleted (the scan names
+    /// a trashed photo only when no live one has the content).
+    #[test]
+    fn a_match_in_recently_deleted_is_named_as_such() {
+        use lightcraft_catalog::{Catalog, Op, Photo, PhotoId, Source};
+        let mut cat = Catalog::default();
+        for (id, deleted) in [(1, false), (2, true)] {
+            let mut p =
+                Photo::new(PhotoId(id), Source::File { path: format!("/lib/p{id}.jpg") }, &format!("p{id}.jpg"), "JPEG", 6, 4, "2026-01-01T00:00:00");
+            p.deleted = deleted;
+            cat.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        }
+        let dup = |id: u64| ImportCandidate { path: "a.jpg".into(), duplicate: Some("content".into()), existing: Some(id), ..Default::default() };
+        let live = body::match_line(&cat, &dup(1)).unwrap();
+        let trashed = body::match_line(&cat, &dup(2)).unwrap();
+        assert!(live.contains("/lib/p1.jpg") && live.contains("in the library") && !live.contains("Recently Deleted"), "{live}");
+        assert!(trashed.contains("/lib/p2.jpg") && trashed.contains("Recently Deleted") && !trashed.contains("in the library"), "{trashed}");
     }
 
     /// A badge too wide to fit beside the checkbox goes under it instead of covering it (issue #1285).

@@ -245,7 +245,7 @@ fn photos_by_base_hash(cat: &lightcraft_catalog::Catalog, wanted: bool) -> HashM
     if !wanted {
         return by_base;
     }
-    for p in cat.photos().filter(|p| !p.local || p.deleted) {
+    for p in cat.photos().filter(|p| super::scan::in_library_by_content(p)) {
         if let Some(h) = &p.content_hash {
             by_base.entry(crate::sync::base_hash(h).to_string()).or_default().push(p.id);
         }
@@ -364,7 +364,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     let mut report = ImportReport { scanned: prepared.scanned, skipped: prepared.skipped, ..Default::default() };
     let mut default_denoiser = None;
     let anyway = prepared.anyway;
-    let in_use = prepared.in_use;
+    let mut in_use = prepared.in_use;
     let mut ops = Vec::new();
     // Move: placed at the destination, sources untouched until the records are committed
     // (with its backup: where it was made, or why it wasn't, so the source stays)
@@ -407,7 +407,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                         // the library's photos by base digest, built once per batch, ranked as the review ranks them
                         let index = existing_by_hash.get_or_insert_with(|| {
                             let (mut index, mut ranks) = (HashMap::new(), super::scan::ContentRanks::default());
-                            for p in s.catalog.photos().filter(|p| !p.local) {
+                            for p in s.catalog.photos().filter(|p| super::scan::in_library_by_content(p)) {
                                 if let Some(stored) = p.content_hash.as_deref() {
                                     ranks.index(&mut index, stored, p.deleted, p.id);
                                 }
@@ -581,6 +581,22 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     // A failed catalog commit must not mark the source as complete.
     s.complete_watched_copies(finished);
     if !placed.is_empty() {
+        // (a record this commit purged, a trashed photo the import replaced, no longer uses its file:
+        // only the records the committed library still has keep a source)
+        if !in_use.is_empty() {
+            let kept: HashSet<&str> = s
+                .catalog
+                .photos()
+                .filter_map(|p| match &p.source {
+                    Source::File { path } => Some(path.as_str()),
+                    _ => None,
+                })
+                .collect();
+            in_use.retain(|_, records| {
+                records.retain(|r| kept.contains(r.as_str()));
+                !records.is_empty()
+            });
+        }
         finish_moves(s, placed, &in_use, log0, &mut report);
     }
     Ok(report)
@@ -708,7 +724,7 @@ fn note_no_backup_in_place(s: &Session, opts: &ImportOptions, id: PhotoId, repor
 fn finish_moves(
     s: &mut Session,
     placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)>,
-    in_use: &HashMap<PathBuf, String>,
+    in_use: &HashMap<PathBuf, Vec<String>>,
     log0: usize,
     report: &mut ImportReport,
 ) {
@@ -726,7 +742,7 @@ fn finish_moves(
         let from = p.src.to_string_lossy().to_string();
         // (another record names the source another way, `a/./b.jpg` or through a link: it is that photo's file;
         // worked out when the batch was prepared, [`super::job::ImportJob::note_sources_in_use`])
-        if let Some(other) = in_use.get(&p.src) {
+        if let Some(other) = in_use.get(&p.src).and_then(|records| records.first()) {
             let reason = format!("it is also the file of {other} in the library: the original stays; the photo uses the copy at {}", p.dst.display());
             report.kept.push(Kept { path: from, reason });
             continue;

@@ -7837,6 +7837,69 @@ fn a_move_keeps_a_source_a_library_photo_uses_under_another_spelling() {
     let _ = std::fs::remove_dir_all(&dest);
 }
 
+/// A Move set to "Import as new" over a photo in Recently Deleted whose file is the source purges that
+/// record, so nothing uses the source any more and it is removed. When the record stays (the file
+/// changed since, so the import doesn't replace it) the source stays with it.
+#[test]
+fn a_move_as_new_removes_the_source_of_the_trashed_photo_it_replaces() {
+    for changed in [false, true] {
+        let src = temp_dir(&format!("move-fresh-trashed-{changed}"));
+        let dest = temp_dir(&format!("move-fresh-trashed-dest-{changed}"));
+        let a = src.join("a.png");
+        write_png(&a, 1);
+        let mut s = Session::new().with_fs();
+        let r = s.execute("library.import", &json!({"paths": [a.to_string_lossy()]})).unwrap();
+        let old = PhotoId(r["imported"][0].as_u64().unwrap());
+        s.execute("photo.delete", &json!({"ids": [old.0]})).unwrap();
+        if changed {
+            write_png(&a, 9);
+        }
+        let args =
+            json!({"paths": [a.to_string_lossy()], "mode": "move", "destination": dest.to_string_lossy(), "organize": "flat", "onDeleted": "fresh"});
+        let r = s.execute("library.import", &args).unwrap();
+        assert_eq!(ids(&r, "imported"), 1, "{changed}: {r}");
+        let moved = r.get("moved").map_or(0, |m| m.as_array().map_or(0, Vec::len));
+        let kept = r.get("kept").and_then(Value::as_array).cloned().unwrap_or_default();
+        if changed {
+            assert!(s.catalog.photo(old).is_some_and(|p| p.deleted), "the trashed photo is not replaced: {r}");
+            assert!(a.is_file() && moved == 0, "so its file stays: {r}");
+            assert!(
+                kept.iter()
+                    .any(|k| k["path"] == a.to_string_lossy().as_ref() && k["reason"].as_str().is_some_and(|w| w.contains("also the file of"))),
+                "{r}"
+            );
+        } else {
+            assert!(s.catalog.photo(old).is_none(), "the trashed photo is replaced: {r}");
+            assert!(!a.exists() && moved == 1 && kept.is_empty(), "nothing uses the source any more: {r}");
+        }
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+}
+
+/// A browsed (Local) photo moved to Recently Deleted is not in the library: as for every other duplicate
+/// lookup, a file named to import anyway whose only same-content record is that one is no copy of it.
+#[test]
+fn a_trashed_browsed_photo_makes_no_file_a_copy() {
+    let src = temp_dir("anyway-trashed-browsed");
+    let (a, b) = (src.join("a.png").to_string_lossy().into_owned(), src.join("b.png").to_string_lossy().into_owned());
+    write_png(Path::new(&a), 1);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [a], "local": true})).unwrap();
+    let browsed = s.catalog.photos().find(|p| p.local).unwrap().id;
+    s.execute("photo.delete", &json!({"ids": [browsed.0]})).unwrap();
+    assert!(s.catalog.photo(browsed).is_some_and(|p| p.local && p.deleted));
+    std::fs::copy(&a, &b).unwrap();
+    let found = crate::import::scan(&mut s, std::slice::from_ref(&b));
+    assert_eq!(found[0].duplicate, None, "the review offers it as a new file: {found:?}");
+    let r = s.execute("library.import", &json!({"paths": [b], "importAnyway": [b]})).unwrap();
+    assert_eq!(ids(&r, "imported"), 1, "{r}");
+    assert_eq!(r.get("importedAnyway"), None, "{r}");
+    let new = s.catalog.photos().find(|p| p.id != browsed).unwrap();
+    assert!(new.content_hash.as_deref().is_some_and(|h| !h.contains(":dup")), "{:?}", new.content_hash);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// A copy imported anyway stands for its content once its original is in Recently Deleted: the
 /// review and the import name the live copy, and importing the content again revives nothing.
 #[test]

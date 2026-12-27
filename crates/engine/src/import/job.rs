@@ -65,7 +65,7 @@ pub struct ImportJob {
     /// [`ImportJob::note_sources_in_use`] first needs them as `record_keys`.
     move_records: Vec<String>,
     /// Those files by [`crate::import_move::compare_key`] (made once, for the first batch with a source to remove).
-    record_keys: Option<HashMap<PathBuf, String>>,
+    record_keys: Option<HashMap<PathBuf, Vec<String>>>,
     /// The folders those keys and the sources' were worked out from, each looked at once.
     file_keys: crate::import_move::FileKeys,
     pub(super) probe: Option<crate::media::FileProbe>,
@@ -107,8 +107,9 @@ pub struct Prepared {
     pub(super) anyway: std::collections::HashSet<String>,
     pub(super) items: Vec<PreparedItem>,
     /// A Move's sources that are also a library record's file under another spelling of its path
-    /// (`a/./b.jpg`, a link to it or a linked folder) → that record's path: the commit never removes them.
-    pub(crate) in_use: HashMap<PathBuf, String>,
+    /// (`a/./b.jpg`, a link to it or a linked folder) → the paths of the records that have it: the commit
+    /// never removes them while one of those records is still in the library.
+    pub(crate) in_use: HashMap<PathBuf, Vec<String>>,
 }
 
 #[derive(Debug)]
@@ -462,7 +463,7 @@ impl ImportJob {
                 }
             }
             // (a copy that was only browsed in Local isn't in the library)
-            if !p.local
+            if super::scan::in_library_by_content(p)
                 && let Some(h) = &p.content_hash
             {
                 ranks.index(&mut self.by_hash, h, p.deleted, Some(p.id));
@@ -529,10 +530,10 @@ impl ImportJob {
         }
         let keys = &mut self.file_keys;
         let records = self.record_keys.get_or_insert_with(|| {
-            let mut by_key = HashMap::new();
+            let mut by_key: HashMap<PathBuf, Vec<String>> = HashMap::new();
             for path in std::mem::take(&mut self.move_records) {
                 if let Some(key) = keys.key(Path::new(&path)) {
-                    by_key.entry(key).or_insert(path);
+                    by_key.entry(key).or_default().push(path);
                 }
             }
             by_key

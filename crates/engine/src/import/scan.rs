@@ -50,6 +50,13 @@ pub(super) fn library_files(library: &lightcraft_catalog::Catalog, files: &[Stri
     by_path
 }
 
+/// Whether photo `p` stands for its content in the duplicate lookups (review, job, commit): a library
+/// photo, live or in Recently Deleted. A photo that was only browsed in Local isn't in the library, nor
+/// is it once it is moved to Recently Deleted.
+pub(super) fn in_library_by_content(p: &lightcraft_catalog::Photo) -> bool {
+    !p.local
+}
+
 /// Which photo of the library has each of the contents `hashes` (where several have it, the one
 /// [`ContentRanks`] puts first; a copy that was only browsed in Local isn't in the library). One pass over the library, and an entry only for a content that was asked about.
 pub(super) fn library_hashes<'a>(library: &lightcraft_catalog::Catalog, hashes: impl Iterator<Item = &'a str>) -> HashMap<String, PhotoId> {
@@ -60,7 +67,7 @@ pub(super) fn library_hashes<'a>(library: &lightcraft_catalog::Catalog, hashes: 
     }
     let mut ranks = ContentRanks::default();
     for p in library.photos() {
-        if !p.local
+        if in_library_by_content(p)
             && let Some(h) = &p.content_hash
             && wanted.contains(crate::sync::base_hash(h))
         {
