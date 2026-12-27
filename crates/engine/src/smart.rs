@@ -792,7 +792,9 @@ const PROBE_NAMES: u32 = 16;
 
 /// Suffix of a preview renamed aside by [`migrate`] while it proves that the destination is a second
 /// copy. [`stats`] counts such a file with the folder's previews (so a change of folder asks what to
-/// do with it); [`migrate`] renames it back, or moves or deletes it with the others.
+/// do with it); [`migrate`] renames it back, or moves or deletes it with the others. Only a change of
+/// folder looks for such files: in the folder still in use after a crash, the preview is missing under
+/// its name (and is rebuilt like any missing one) until the folder is changed.
 const ASIDE: &str = ".aside";
 
 /// `name` without every [`ASIDE`] at its end, and whether there was one. A preview set aside while it
@@ -1080,7 +1082,8 @@ fn recover(aside: &Path, name: &Path, aside_complete: bool) -> std::io::Result<(
 /// extra step. A path that can't be checked, a rename that fails, or an earlier preview set aside under
 /// the same name keeps `src` and is reported. `src` is a smart preview of ours ([`held`], checked by
 /// [`migrate`]), so recovery finds it if a crash leaves it renamed aside. A put-back that fails is
-/// reported with the error before it and names where the preview is.
+/// reported with the error before it and names where the preview is. A crash between the rename aside
+/// and the put-back leaves the preview at its aside name until the folder is changed ([`ASIDE`]).
 fn remove_if_second_copy(src: &Path, others: &[&Path]) -> std::io::Result<bool> {
     let mut present = Vec::new();
     for o in others {
