@@ -2021,6 +2021,24 @@ fn an_undated_deletion_of_a_deleted_photo_keeps_its_date() {
     assert_eq!(c.photo(id).unwrap().deleted_at, None);
 }
 
+/// A dated deletion of a photo that is deleted with no date is undone to that state, and redone to the date.
+#[test]
+fn dating_an_undated_deleted_photo_is_undone_to_no_date() {
+    let mut c = Catalog::new();
+    let id = photo(&mut c, "a.jpg", "2026-01-01T00:00:00");
+    c.apply(Op::SetDeleted { id, deleted: true, deleted_at: None }).unwrap();
+    let state = |c: &Catalog| (c.photo(id).unwrap().deleted, c.photo(id).unwrap().deleted_at.clone());
+    let dated = Some("2026-03-01T10:00:00".to_string());
+    let undo = c.apply(Op::SetDeleted { id, deleted: true, deleted_at: dated.clone() }).unwrap();
+    assert_eq!(state(&c), (true, dated.clone()));
+    let redo = c.apply(undo).unwrap();
+    assert_eq!(state(&c), (true, None));
+    let undo = c.apply(redo).unwrap();
+    assert_eq!(state(&c), (true, dated));
+    c.apply(undo).unwrap();
+    assert_eq!(state(&c), (true, None));
+}
+
 #[test]
 fn delete_date_order_puts_the_latest_deletion_first_and_undated_ones_last() {
     let mut c = Catalog::new();

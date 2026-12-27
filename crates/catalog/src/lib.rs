@@ -1200,7 +1200,17 @@ impl Catalog {
                 // an undated delete of a photo that is already deleted (an older build's record) keeps its date
                 let new_at = if deleted && p.deleted && deleted_at.is_none() { p.deleted_at.clone() } else { deleted_at.filter(|_| deleted) };
                 let was_at = std::mem::replace(&mut p.deleted_at, new_at);
-                Op::SetDeleted { id, deleted: std::mem::replace(&mut p.deleted, deleted), deleted_at: was_at }
+                let dated = p.deleted_at.is_some();
+                let was_deleted = std::mem::replace(&mut p.deleted, deleted);
+                if was_deleted && was_at.is_none() && dated {
+                    // a deleted photo with no date that was just dated: a single undated delete would keep the new
+                    // date, so the inverse restores it first and then deletes it again without one
+                    Op::Batch {
+                        ops: vec![Op::SetDeleted { id, deleted: false, deleted_at: None }, Op::SetDeleted { id, deleted: true, deleted_at: None }],
+                    }
+                } else {
+                    Op::SetDeleted { id, deleted: was_deleted, deleted_at: was_at }
+                }
             }
             Op::SetLocal { id, local } => {
                 let p = self.photo_mut(id)?;
