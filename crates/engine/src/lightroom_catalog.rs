@@ -1057,13 +1057,10 @@ fn mapped_settings(
     let Some(crate::sidecar::DevelopPatch::Partial(mut partial)) = sc.develop else {
         return Err("catalog develop settings unavailable".into());
     };
-    // the crop is in the photo's turned frame like the masks, whether the row is edited or untouched
-    let turned = in_photo_frame(orientation, user);
-    if let Some(frame) = sc.frame {
-        // (a frame without a size keeps only a crop that isn't straightened, whose aspect doesn't matter)
-        crate::crs::crop_in_frame(&mut partial, turned, frame.aspect().unwrap_or(1.0));
-    }
-    catalog_masks(&mut partial, turned);
+    // the crop is in the photo's turned frame like the masks and spots, whether the row is edited or untouched
+    // (a frame without a size keeps only a crop that isn't straightened, whose aspect doesn't matter)
+    let crop = sc.frame.map(|frame| StoredCrop::Here(frame.aspect().unwrap_or(1.0))).unwrap_or(StoredCrop::Elsewhere);
+    stored_geometry_in_frame(&mut partial, in_photo_frame(orientation, user), crop);
     // (Upright's analysis record is one note, below, not a field each)
     unknown.retain(|name| !name.starts_with("Upright"));
     // Lightroom's saved Upright isn't kept from catalogs yet: how a catalog encodes it, and whether
@@ -1237,11 +1234,10 @@ fn catalog_notes(warnings: &[crate::import::ImportWarning]) -> Vec<String> {
 
 /// The catalog's orientation (the stored image to the photo as Lightroom shows it), then the
 /// photo's own Rotate Left / Right and Flip in LightCraft (`user`), which an update of a photo
-/// already in the library keeps: the frame LightCraft draws the crop and masks in.
+/// already in the library keeps: the frame LightCraft draws the crop, masks and spots in.
+/// The same composition as the frame `sidecar::merge_into` turns a packet's crop by, so the crop and the rest agree.
 fn in_photo_frame(catalog: Orientation, user: Orientation) -> Orientation {
-    let (flip, turns) = user.to_parts();
-    let o = if flip { catalog.flipped_h() } else { catalog };
-    (0..turns).fold(o, |o, _| o.rotated(true))
+    catalog.then(user)
 }
 
 /// Rename a catalog Lua component's `Inverted` to XMP's `MaskInverted` (see [`mapped_settings`]);
@@ -1306,6 +1302,58 @@ fn alias_legacy_brush(v: &mut lightcraft_meta::XmpValue) {
     }
 }
 
+/// Where [`stored_geometry_in_frame`] leaves a catalog crop.
+#[derive(Clone, Copy)]
+enum StoredCrop {
+    /// Turned here, with the stored image's width / height (a straightened crop needs it).
+    Here(f64),
+    /// Turned by [`crate::sidecar::merge_into`] through the packet's stored frame (the cached XMP), or held for a
+    /// frame that isn't known ([`crate::sidecar::SidecarData::prepare_frame`]): not touched here.
+    Elsewhere,
+}
+
+/// Everything a catalog's settings place on the stored image (before orientation), in LightCraft's frame `orientation`
+/// ([`in_photo_frame`]): the crop (see [`StoredCrop`]), the masks ([`catalog_masks`]) and the heal and clone spots
+/// ([`catalog_spots`]). The develop text and the cached XMP both go through here, so neither can turn a field the
+/// other leaves as written. No other field the mapping gives holds a place on the picture: the test
+/// `every_develop_field_is_placed_or_has_no_place` lists them all.
+fn stored_geometry_in_frame(partial: &mut Value, orientation: Orientation, crop: StoredCrop) {
+    match crop {
+        StoredCrop::Here(stored_aspect) => crate::crs::crop_in_frame(partial, orientation, stored_aspect),
+        StoredCrop::Elsewhere => {}
+    }
+    catalog_masks(partial, orientation);
+    catalog_spots(partial, orientation);
+}
+
+/// Lightroom's heal and clone spots in LightCraft's frame. Their points are on the stored image like the masks', so
+/// they go through the orientation; the source offset is a difference of two such points, so it takes only the
+/// orientation's linear part (a quarter turn swaps it, a mirror negates one side). The size is a fraction of the long
+/// edge, the same in every orientation.
+fn catalog_spots(partial: &mut Value, orientation: Orientation) {
+    if orientation == Orientation::Normal {
+        return;
+    }
+    let map = |p: &mut Value, offset: bool| {
+        let Some(p) = p.as_object_mut() else { return };
+        let (Some(x), Some(y)) = (p.get("x").and_then(Value::as_f64), p.get("y").and_then(Value::as_f64)) else { return };
+        let (mut u, mut v) = orientation.map(x, y, 1.0, 1.0);
+        if offset {
+            let (u0, v0) = orientation.map(0.0, 0.0, 1.0, 1.0);
+            (u, v) = (u - u0, v - v0);
+        }
+        p.insert("x".into(), json!(u));
+        p.insert("y".into(), json!(v));
+    };
+    let Some(spots) = partial.get_mut("spots").and_then(Value::as_array_mut) else { return };
+    for spot in spots.iter_mut().filter_map(Value::as_object_mut) {
+        spot.get_mut("points").and_then(Value::as_array_mut).into_iter().flatten().for_each(|p| map(p, false));
+        if let Some(offset) = spot.get_mut("source_offset") {
+            map(offset, true);
+        }
+    }
+}
+
 /// Lightroom's masks in LightCraft's frame. Like the crop's corners, their positions are on the
 /// stored image (before orientation), normalized to its size; LightCraft's are on the oriented
 /// image. So the points go through the orientation, a radial's radii (in long-edge units, from the
@@ -1348,16 +1396,17 @@ fn catalog_masks(partial: &mut Value, orientation: Orientation) {
     }
 }
 
-/// The catalog's XMP masks use the same stored image as the develop row's masks in [`catalog_masks`].
+/// The catalog's XMP geometry uses the same stored image as the develop row's ([`stored_geometry_in_frame`]); its crop
+/// is left to `sidecar::merge_into`, which turns it through the packet's stored frame.
 /// The packet's radials come fitted to the sidecar default aspect and `sidecar::merge_into` re-fits them to the
 /// photo's size, so they are fitted to the stored image to be turned (a quarter turn swaps the
 /// radii) and handed back in the default aspect, for that re-fit to undo.
-fn catalog_xmp_masks(partial: &mut Value, orientation: Orientation, stored_aspect: f64, photo: &Photo) {
+fn catalog_xmp_geometry(partial: &mut Value, orientation: Orientation, stored_aspect: f64, photo: &Photo) {
     use crate::crs_masks::{DEFAULT_ASPECT, refit_radials};
     let merged = if photo.width > 0 && photo.height > 0 { photo.width as f64 / photo.height as f64 } else { DEFAULT_ASPECT };
     let fit = if stored_aspect.is_finite() && stored_aspect > 0.0 { stored_aspect } else { merged };
     refit_radials(partial, DEFAULT_ASPECT, fit);
-    catalog_masks(partial, orientation);
+    stored_geometry_in_frame(partial, orientation, StoredCrop::Elsewhere);
     refit_radials(partial, merged, DEFAULT_ASPECT);
 }
 
@@ -1717,7 +1766,9 @@ fn merge_catalog_xmp(
     }
     if let Some(crate::sidecar::DevelopPatch::Partial(partial)) = &mut sc.develop {
         strip_xmp_sentinels(partial);
-        catalog_xmp_masks(partial, in_photo_frame(orientation, p.develop.orientation), stored_aspect, p);
+        // the packet's masks and spots are on the stored image like the develop text's; its crop is turned by the
+        // same frame in merge_into (`crop_frame`, below)
+        catalog_xmp_geometry(partial, in_photo_frame(orientation, p.develop.orientation), stored_aspect, p);
     }
     // Catalog XMP crops use the same stored frame as the develop row, even when that row is missing,
     // invalid or contains no crop fields. Catalog Upright encoding remains unverified: keep its

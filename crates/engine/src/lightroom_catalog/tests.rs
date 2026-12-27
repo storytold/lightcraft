@@ -2189,6 +2189,218 @@ fn straightened_catalog_crops_follow_the_photos_own_rotation() {
     }
 }
 
+/// The catalog's cached XMP places its crop on the stored image as the develop text does, so a crop only the packet
+/// gives (no text, or text whose crop is unusable) lands in the photo's frame as the same crop in the text: for every
+/// catalog orientation, straightened or not, with the photo's own rotation kept on update, and with no size known.
+#[test]
+fn cached_xmp_crops_land_where_the_develop_texts_do() {
+    let packet = |angle: f64| {
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="+0.5" crs:HasCrop="True" crs:CropLeft="0.1" crs:CropTop="0.2" crs:CropRight="0.6" crs:CropBottom="0.9" crs:CropAngle="{angle}"/></rdf:RDF></x:xmpmeta>"#
+        )
+    };
+    let text =
+        |angle: f64| format!("s = {{ Exposure2012 = 0.5, CropLeft = 0.1, CropTop = 0.2, CropRight = 0.6, CropBottom = 0.9, CropAngle = {angle} }}");
+    // (settings, xmp) → the crop the photo ends with
+    let import = |code: &str, sized: bool, user: Orientation, settings: String, xmp: String| {
+        let mut data = sample();
+        data.photos.truncate(1);
+        data.photos[0].image.remove("masterImage");
+        data.photos[0].image.insert("orientation".into(), json!(code));
+        if sized {
+            data.photos[0].image.insert("fileWidth".into(), json!(30));
+            data.photos[0].image.insert("fileHeight".into(), json!(20));
+        } else {
+            data.photos[0].image.remove("fileWidth");
+            data.photos[0].image.remove("fileHeight");
+        }
+        (data.photos[0].settings, data.photos[0].xmp) = (settings, xmp);
+        let mut s = crate::Session::new();
+        apply(&mut s, data.clone(), false).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        if user != Orientation::Normal {
+            s.set_develop(id, lightcraft_develop::DevelopSettings { orientation: user, ..Default::default() }, "Rotate").unwrap();
+            apply(&mut s, data, true).unwrap();
+        }
+        let p = s.catalog.photo(id).unwrap();
+        assert_eq!(p.develop.orientation, user, "{code}: the photo keeps its own rotation");
+        p.develop.crop.geometry
+    };
+    let near = |a: CropGeometry, b: CropGeometry| {
+        [(a.angle, b.angle), (a.rect.x0, b.rect.x0), (a.rect.y0, b.rect.y0), (a.rect.x1, b.rect.x1), (a.rect.y1, b.rect.y1)]
+            .iter()
+            .all(|&(a, b)| (a - b).abs() < 1e-9)
+    };
+    let mut turned = 0;
+    for code in ["AB", "BC", "CD", "DA", "BA", "CB", "DC", "AD"] {
+        assert!(lightroom_orientation(code).is_some(), "{code}");
+        for angle in [0.0, 4.0] {
+            for sized in [true, false] {
+                for user in [Orientation::Normal, Orientation::Rotate90, Orientation::FlipH] {
+                    let want = import(code, sized, user, text(angle), String::new());
+                    let unusable = "s = { Exposure2012 = 0.5, CropLeft = 'invalid', CropRight = 0.875 }".to_string();
+                    for (case, settings) in [("packet alone", String::new()), ("packet under an unusable text crop", unusable)] {
+                        let got = import(code, sized, user, settings, packet(angle));
+                        assert!(near(got, want), "{code}, angle {angle}, sized {sized}, {user:?}, {case}: {got:?} for {want:?}");
+                    }
+                    turned += usize::from(!near(want, CropGeometry { rect: Rect::new(0.1, 0.2, 0.6, 0.9), angle }));
+                }
+            }
+        }
+    }
+    assert!(turned > 0, "the cases include crops the frame turns");
+}
+
+/// A catalog photo's heal and clone spots are on the stored image like its crop (issue #6950): a spot the cached XMP
+/// places at one corner of its crop, with its source at the opposite corner, lands on that corner of the crop the photo
+/// ends with, and its source on the opposite one, for every catalog orientation, straightened or not, with the
+/// photo's own Rotate and Flip kept on update. Its size is a fraction of the long edge and doesn't change.
+#[test]
+fn catalog_spots_land_where_the_crops_corners_do() {
+    let packet = |angle: f64| {
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="+0.5" crs:HasCrop="True" crs:CropLeft="0.1" crs:CropTop="0.2" crs:CropRight="0.6" crs:CropBottom="0.9" crs:CropAngle="{angle}">
+ <crs:RetouchAreas><rdf:Seq>
+  <rdf:li><rdf:Description crs:SpotType="clone" crs:SourceState="sourceSetExplicitly" crs:SourceX="0.6" crs:OffsetY="0.9" crs:Opacity="1" crs:Feather="0">
+   <crs:Masks><rdf:Seq><rdf:li crs:What="Mask/Ellipse" crs:X="0.1" crs:Y="0.2" crs:SizeX="0.01" crs:SizeY="0.015"/></rdf:Seq></crs:Masks>
+  </rdf:Description></rdf:li>
+ </rdf:Seq></crs:RetouchAreas>
+</rdf:Description></rdf:RDF></x:xmpmeta>"#
+        )
+    };
+    // (catalog orientation, straighten angle, the photo's own orientation) → (crop, spot)
+    let import = |code: &str, angle: f64, user: Orientation| {
+        let mut data = sample();
+        data.photos.truncate(1);
+        data.photos[0].image.remove("masterImage");
+        data.photos[0].image.insert("orientation".into(), json!(code));
+        data.photos[0].image.insert("fileWidth".into(), json!(30));
+        data.photos[0].image.insert("fileHeight".into(), json!(20));
+        (data.photos[0].settings, data.photos[0].xmp) = (String::new(), packet(angle));
+        let mut s = crate::Session::new();
+        apply(&mut s, data.clone(), false).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        if user != Orientation::Normal {
+            s.set_develop(id, lightcraft_develop::DevelopSettings { orientation: user, ..Default::default() }, "Rotate").unwrap();
+            apply(&mut s, data, true).unwrap();
+        }
+        let p = s.catalog.photo(id).unwrap();
+        assert_eq!(p.develop.orientation, user, "{code}: the photo keeps its own rotation");
+        assert_eq!(p.develop.spots.len(), 1, "{code}, {user:?}: {:?}", p.develop.spots);
+        (p.develop.crop.geometry, p.develop.spots[0].clone())
+    };
+    let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9;
+    let (_, upright) = import("AB", 0.0, Orientation::Normal);
+    let mut turned = 0;
+    for code in ["AB", "BC", "CD", "DA", "BA", "CB", "DC", "AD"] {
+        for user in [Orientation::Normal, Orientation::Rotate90, Orientation::FlipH, Orientation::Transverse] {
+            let (crop, spot) = import(code, 0.0, user);
+            let r = crop.rect;
+            let at = (spot.points[0].x, spot.points[0].y);
+            let offset = spot.source_offset.expect("an explicit source");
+            let source = (at.0 + offset.x, at.1 + offset.y);
+            let corners = [(r.x0, r.y0), (r.x1, r.y0), (r.x0, r.y1), (r.x1, r.y1)];
+            assert!(corners.iter().any(|&c| near(c, at)), "{code}, {user:?}: the spot {at:?} is on no corner of {r:?}");
+            assert!(near(source, (r.x0 + r.x1 - at.0, r.y0 + r.y1 - at.1)), "{code}, {user:?}: the source {source:?} for the spot {at:?} in {r:?}");
+            assert_eq!(spot.size, upright.size, "{code}, {user:?}: the size is the long edge's, in every orientation");
+            turned += usize::from(!near(at, (0.1, 0.2)));
+            // straightening turns the crop's frame, not the picture: the spot stays where it was
+            let (_, straightened) = import(code, 4.0, user);
+            assert_eq!(straightened, spot, "{code}, {user:?}: a straightened crop moves no spot");
+        }
+    }
+    assert!(turned > 0, "the cases include spots the frame turns");
+}
+
+/// Every develop setting either holds no place on the picture, or is one [`stored_geometry_in_frame`] (or merge_into,
+/// for the cached XMP's crop) turns from the stored image into the photo's frame. The destructuring names each field,
+/// so a new one doesn't compile until it is placed here; and every path the catalog mapping writes is in a group
+/// listed below.
+#[test]
+fn every_develop_field_is_placed_or_has_no_place() {
+    let lightcraft_develop::DevelopSettings {
+        // turned: the crop ([`StoredCrop`]), the masks ([`catalog_masks`]: linear start / end, radial centre, radii and
+        // angle, brush strokes; the mapping gives no other component kind with a place) and the spots
+        // ([`catalog_spots`]: points and source offset)
+        crop: _,
+        masks: _,
+        spots: _,
+        // the frame itself: the photo's own Rotate and Flip, which the turn ends in ([`in_photo_frame`])
+        orientation: _,
+        // carried as written, as every reader of the format does (sidecars too): the Transform sliders' directions.
+        // Upright's saved correction isn't kept from catalogs and its guides are reported
+        // (`catalog_upright_falls_back_to_solving_and_is_reported`)
+        geometry: _,
+        // with a place, but the mapping writes none: red eye and lens blur have no field read
+        red_eye: _,
+        lens_blur: _,
+        // no place on the picture: tone, colour, detail, effects (the post-crop vignette follows the crop), optics
+        // (lens profile and manual corrections are about the lens's centre, which is the stored image's centre in every
+        // orientation)
+        version: _,
+        process: _,
+        negative: _,
+        infrared: _,
+        profile: _,
+        treatment: _,
+        wb: _,
+        light: _,
+        hdr: _,
+        curve: _,
+        color: _,
+        mixer: _,
+        point_colors: _,
+        bw_mix: _,
+        grading: _,
+        effects: _,
+        vignette: _,
+        grain: _,
+        detail: _,
+        optics: _,
+        enhance: _,
+        calibration: _,
+        channel_mixer: _,
+        disabled_sections: _,
+    } = lightcraft_develop::DevelopSettings::default();
+    let placed = ["crop", "masks", "spots"];
+    let as_written = ["geometry"];
+    let no_place = [
+        "process",
+        "negative",
+        "profile",
+        "treatment",
+        "wb",
+        "light",
+        "hdr",
+        "curve",
+        "color",
+        "mixer",
+        "point_colors",
+        "bw_mix",
+        "grading",
+        "effects",
+        "vignette",
+        "grain",
+        "detail",
+        "optics",
+        "enhance",
+        "calibration",
+        "channel_mixer",
+    ];
+    for path in crate::crs::mapped_paths().iter().map(String::as_str).chain(text_paths()) {
+        let group = path.split('.').next().unwrap_or(path);
+        assert!([&placed[..], &as_written, &no_place].iter().any(|l| l.contains(&group)), "{path}: does it hold a place on the picture?");
+    }
+    // the only mapped geometry fields are the Upright mode, its (never kept) correction and the Transform sliders
+    let geometry: Vec<&str> = crate::crs::mapped_paths().iter().filter_map(|p| p.strip_prefix("geometry.")).collect();
+    assert!(
+        geometry
+            .iter()
+            .all(|f| ["upright", "upright_transform", "vertical", "horizontal", "rotate", "aspect", "scale", "offset_x", "offset_y"].contains(f)),
+        "{geometry:?}"
+    );
+}
+
 #[test]
 fn deferred_auto_tone_sentinels_never_become_real_slider_values() {
     let mut data = sample();
