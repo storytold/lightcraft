@@ -438,6 +438,8 @@ struct ViewFile {
     // No filter: a library opens unfiltered. A date, keyword or person left over from the last session
     // would silently hide photos, with only a small badge to say so.
     sort: lightcraft_catalog::Sort,
+    /// `None` in a view saved before Recently Deleted had its own.
+    deleted_sort: Option<lightcraft_catalog::Sort>,
     selection: Selection,
 }
 
@@ -1382,6 +1384,8 @@ impl Session {
             self.profile_recent = f.profile_recent.into_iter().filter(known).take(crate::presets::RECENT_PROFILES).collect();
         }
         // view state
+        // (a library with no saved view must not take over the last one's order here)
+        self.deleted_sort = crate::view::recently_deleted_sort();
         if let Some(v) = settings.read::<ViewFile>(files.as_mut(), "view.json") {
             self.source = v.source;
             self.browse = v.browse;
@@ -1396,6 +1400,7 @@ impl Session {
                 }
             }
             self.sort = v.sort;
+            self.deleted_sort = v.deleted_sort.unwrap_or(self.deleted_sort);
             self.selection = v.selection;
             // each photo once: the file is plain JSON, and a selection never repeats one
             let mut seen = std::collections::HashSet::new();
@@ -1890,6 +1895,7 @@ impl Session {
             // only while it is shown: a leftover would be a stale choice nobody made
             library_folder: self.library_folder.clone().filter(|_| self.source == LibrarySource::LibraryFolder),
             sort: self.sort,
+            deleted_sort: Some(self.deleted_sort),
             selection: self.selection.clone(),
         };
         serde_json::to_vec_pretty(&view).unwrap_or_default()

@@ -8,6 +8,20 @@
   as on a file that could not be read, still builds one). On a test list of 20,000 files a frame took about a
   third of the time it did before (#5354); other lists will differ.
 
+### Recently Deleted remembers when each photo was deleted
+- LightCraft now keeps the date and time a photo moved to Recently Deleted, and Recently Deleted lists the latest
+  first. Hover a thumbnail there or open the Info panel to read it; screen readers hear it with the file name.
+- Sort by Date Deleted is in the Sort menus there (`library.sort` key `deleteDate`). The sort key and direction you
+  choose in Recently Deleted are kept apart from your library's; the date grouping is one choice for both.
+- Photos deleted before this version have no date, and none is made up for them: they say so and count as the
+  oldest, so they come last when the newest is first. Restoring a photo clears its date; deleting it again gives it a
+  new one, and Undo keeps the old. A duplicate made of a photo there is dated when it is made.
+- This changes the library's format (36). Older versions of LightCraft can't open an upgraded library. The desktop
+  app keeps the files from before beside the library, as for any upgrade; the browser version keeps no such copy
+  (#2690).
+- In the browser version, the dates LightCraft records (when a photo was imported, edited or deleted) are now your
+  computer's local time. Before, every one of them was the same fixed date; dates already recorded stay as they are.
+
 ### Point Color has a field you can drag
 - Under the sample swatches, a small field now sets a Point Color sample's Hue and Saturation together: drag right
   or left for hue, up or down for saturation. The cross in the middle is the sampled colour and the ring is the
@@ -20,6 +34,8 @@
 - Tab to a wheel in Color Grading, then Left/Right turn its hue by a degree and Up/Down change its saturation by one.
   Hold Shift for steps of five. Undo takes back the change. In 3-Way the wheel shows its hue and saturation while it has
   the keyboard focus, and screen readers hear them (issue #6525).
+- Shortcuts that hold Cmd/Ctrl with an arrow, such as Cmd/Ctrl+Up and Cmd/Ctrl+Down for the flag, work while a wheel has
+  the keyboard focus (issue #7094).
 
 ### Find Film Defects
 - On a converted film negative, the Remove panel's **Find Film Defects** looks for dust, hairs and scratches on the
