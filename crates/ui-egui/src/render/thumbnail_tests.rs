@@ -2342,7 +2342,7 @@ fn the_look_ahead_prepares_only_what_the_preparation_settings_allow() {
     app.session.sort.key = lightcraft_catalog::SortKey::FileName;
     app.session.sort.ascending = true;
     // (asked for: queued, running or made)
-    let ahead = |r: &Renderer| r.quick_tried.keys().filter(|s| matches!(s, Slot::QuickAhead(_))).count();
+    let ahead = |r: &Renderer| r.ahead_tried().len();
     look_ahead(&mut app, PhotoId(1), 64, true, Prepare::of(5, Scope::All));
     assert_eq!(ahead(&app.renderer), 3, "photos 2 to 4 are made ahead");
     // the photo on screen only: nothing ahead, and what was queued goes
@@ -2355,7 +2355,7 @@ fn the_look_ahead_prepares_only_what_the_preparation_settings_allow() {
     app.session.execute("photo.rate", &serde_json::json!({"rating": 2})).unwrap();
     look_ahead(&mut app, PhotoId(1), 64, true, Prepare::of(5, Scope::Marked));
     let k3 = quick(&mut app, 3, 64).key;
-    let queued: Vec<u64> = app.renderer.quick_tried.iter().filter(|(s, _)| matches!(s, Slot::QuickAhead(_))).map(|(_, k)| *k).collect();
+    let queued: Vec<u64> = app.renderer.ahead_tried().into_iter().map(|(_, k)| k).collect();
     assert_eq!(queued, vec![k3], "only the rated photo is made ahead");
 }
 
@@ -2373,7 +2373,7 @@ fn look_ahead_backs_off_and_recovers_around_the_same_photo() {
     let foreground_key = foreground.key;
     app.renderer.request_quick(Slot::Preview, foreground, 110);
     update_look_ahead(&mut app, id, 64, true, prepare, 384 << 20);
-    let wanted = |r: &Renderer| r.quick_tried.iter().filter(|(s, _)| matches!(s, Slot::QuickAhead(_))).map(|(_, k)| *k).collect::<HashSet<_>>();
+    let wanted = |r: &Renderer| r.ahead_tried().into_iter().map(|(_, k)| k).collect::<HashSet<_>>();
     let healthy = wanted(&app.renderer);
     assert_eq!(healthy.len(), usize::from(AHEAD_SLOTS), "five forward and one behind");
     assert!(healthy.contains(&quick(&mut app, 1, 64).key));
@@ -2422,7 +2422,7 @@ fn shrinking_look_ahead_drops_only_neighbour_owned_requests() {
     for id in [neighbour, PhotoId(3)] {
         let existing = app.renderer.existing_thumbnails(id);
         crate::panels::grid::request_thumb(&mut app, id, 256, 88);
-        app.renderer.remember_ahead_thumbnails(id, existing, 0);
+        app.renderer.remember_ahead_thumbnails(id, existing, 0, None);
         assert!(app.renderer.is_pending(Slot::ThumbQuick(id)));
     }
     app.renderer.thumb_asked(neighbour);
@@ -2462,7 +2462,7 @@ fn the_look_ahead_leaves_a_views_thumbnail_request_in_flight() {
 fn the_look_ahead_asks_again_after_a_renderer_reset() {
     use crate::panels::detail::look_ahead;
     let (mut app, _ctx) = raw_loupe(4);
-    let ahead = |r: &Renderer| r.quick_tried.keys().filter(|s| matches!(s, Slot::QuickAhead(_))).count();
+    let ahead = |r: &Renderer| r.ahead_tried().len();
     look_ahead(&mut app, PhotoId(1), 64, true, ALL);
     let asked = ahead(&app.renderer);
     assert!(asked > 0);
@@ -2481,7 +2481,7 @@ fn a_kept_ahead_job_moves_to_its_new_place_in_the_order() {
     let (k2, k3) = (jobs[0].key, jobs[1].key);
     app.renderer.look_ahead_uncosted(jobs, 96);
     let priority_of = |r: &Renderer, key: u64| {
-        let slot = r.quick_tried.iter().find(|(s, k)| matches!(s, Slot::QuickAhead(_)) && **k == key).map(|(s, _)| *s).unwrap();
+        let slot = r.ahead_tried().into_iter().find(|&(_, k)| k == key).map(|(s, _)| s).unwrap();
         r.pending[&slot].1
     };
     assert_eq!((priority_of(&app.renderer, k2), priority_of(&app.renderer, k3)), (96, 95));
@@ -2599,7 +2599,7 @@ fn a_dropped_running_stand_in_still_counts_against_the_look_ahead_room() {
     drop(held);
     wait(&mut app, &|r| r.ahead_orphaned() == 0, "the stand-in never finished");
     update_look_ahead(&mut app, PhotoId(3), 64, true, prepare, room);
-    assert!(app.renderer.quick_tried.keys().any(|s| matches!(s, Slot::QuickAhead(_))), "photo 4's stand-in is asked for once there is room");
+    assert!(!app.renderer.ahead_tried().is_empty(), "photo 4's stand-in is asked for once there is room");
 }
 
 /// A look-ahead thumbnail made without the render to fall back to, whose camera preview can't be
@@ -2732,7 +2732,7 @@ fn obsolete_running_work_is_counted_before_replacements_are_asked_for() {
     }
     // its room is free again: the stand-in is asked for
     update_look_ahead(&mut app, PhotoId(1), 64, true, Prepare::of(1, lightcraft_engine::prep::Scope::All), 4 << 20);
-    assert!(app.renderer.quick_tried.keys().any(|s| matches!(s, Slot::QuickAhead(_))));
+    assert!(!app.renderer.ahead_tried().is_empty());
 }
 
 /// A stand-in kept after the loupe got smaller still holds what its larger size asked for.
@@ -2767,7 +2767,7 @@ fn a_replaced_running_thumbnail_worker_stays_counted() {
     let id = PhotoId(2);
     let existing = app.renderer.existing_thumbnails(id);
     crate::panels::grid::request_thumb_with(&mut app, id, 256, 88, true);
-    app.renderer.remember_ahead_thumbnails(id, existing, 1000);
+    app.renderer.remember_ahead_thumbnails(id, existing, 1000, None);
     let t0 = std::time::Instant::now();
     while previews.load(Ordering::SeqCst) == 0 {
         assert!(t0.elapsed() < std::time::Duration::from_secs(20), "the thumbnail never started");
@@ -2777,7 +2777,7 @@ fn a_replaced_running_thumbnail_worker_stays_counted() {
     // asked for again at another size (an edit moved its key): the new request replaces the one that runs
     let existing = app.renderer.existing_thumbnails(id);
     crate::panels::grid::request_thumb_with(&mut app, id, 1024, 200, true);
-    app.renderer.remember_ahead_thumbnails(id, existing, 400);
+    app.renderer.remember_ahead_thumbnails(id, existing, 400, None);
     assert_eq!(app.renderer.ahead_orphaned(), 1000, "the running worker's memory is counted");
     drop(held);
 }
@@ -2792,7 +2792,7 @@ fn a_running_look_ahead_thumbnail_a_view_replaces_stays_counted() {
     let id = PhotoId(2);
     let existing = app.renderer.existing_thumbnails(id);
     crate::panels::grid::request_thumb_with(&mut app, id, 256, 88, true);
-    app.renderer.remember_ahead_thumbnails(id, existing, 1000);
+    app.renderer.remember_ahead_thumbnails(id, existing, 1000, None);
     let t0 = std::time::Instant::now();
     while previews.load(Ordering::SeqCst) == 0 {
         assert!(t0.elapsed() < std::time::Duration::from_secs(20), "the thumbnail never started");
@@ -2819,7 +2819,7 @@ fn a_queued_look_ahead_thumbnail_a_view_replaces_holds_nothing() {
     let id = PhotoId(2);
     let existing = app.renderer.existing_thumbnails(id);
     crate::panels::grid::request_thumb_with(&mut app, id, 256, 88, true);
-    app.renderer.remember_ahead_thumbnails(id, existing, 1000);
+    app.renderer.remember_ahead_thumbnails(id, existing, 1000, None);
     assert!(app.renderer.pool.is_queued(Slot::ThumbQuick(id)));
     crate::panels::grid::request_thumb(&mut app, id, 1024, 200);
     assert_eq!(app.renderer.ahead_orphaned(), 0);
@@ -2871,7 +2871,7 @@ fn dropped_running_decodes_and_thumbnails_keep_counting_until_they_finish() {
     app.renderer.note_ahead_cost(Slot::Prefetch(0), 1000);
     let existing = app.renderer.existing_thumbnails(PhotoId(3));
     crate::panels::grid::request_thumb(&mut app, PhotoId(3), 256, 88);
-    app.renderer.remember_ahead_thumbnails(PhotoId(3), existing, 500);
+    app.renderer.remember_ahead_thumbnails(PhotoId(3), existing, 500, None);
     wait(&mut app, &|_| decoding.load(Ordering::SeqCst) > 0 && reading.load(Ordering::SeqCst) > 0, "the jobs never started");
     assert_eq!(app.renderer.ahead_orphaned(), 0, "wanted work is the plan's to count");
     // the plan drops both while they run
@@ -3080,7 +3080,7 @@ fn a_thumbnail_replacing_its_stand_in_is_not_counted_again() {
 #[test]
 fn the_look_ahead_asks_again_when_only_the_crop_changes() {
     let (mut app, _ctx) = raw_loupe(3);
-    let ahead_keys = |r: &Renderer| r.quick_tried.iter().filter(|(s, _)| matches!(s, Slot::QuickAhead(_))).map(|(_, k)| *k).collect::<Vec<u64>>();
+    let ahead_keys = |r: &Renderer| r.ahead_tried().into_iter().map(|(_, k)| k).collect::<Vec<u64>>();
     crate::panels::detail::look_ahead(&mut app, PhotoId(1), 64, true, ALL);
     let cropped = app.session.quick_view_job(PhotoId(2), 64, true).unwrap().key;
     assert!(ahead_keys(&app.renderer).contains(&cropped));
@@ -3095,7 +3095,7 @@ fn the_look_ahead_asks_again_when_only_the_crop_changes() {
 #[test]
 fn the_look_ahead_follows_a_new_order_around_the_same_photo() {
     let (mut app, _ctx) = raw_loupe(5);
-    let ahead_keys = |r: &Renderer| r.quick_tried.iter().filter(|(s, _)| matches!(s, Slot::QuickAhead(_))).map(|(_, k)| *k).collect::<Vec<u64>>();
+    let ahead_keys = |r: &Renderer| r.ahead_tried().into_iter().map(|(_, k)| k).collect::<Vec<u64>>();
     app.session.sort.key = lightcraft_catalog::SortKey::FileName;
     app.session.sort.ascending = true;
     crate::panels::detail::look_ahead(&mut app, PhotoId(3), 64, true, ALL);
@@ -3810,7 +3810,7 @@ fn the_grid_asks_again_only_when_its_photos_profile_content_changes() {
 
 /// Leaving Detail drops the loupe's stand-ins still queued (they would run before the grid's
 /// thumbnails) and lets them be asked for again on return, but keeps what other views queued:
-/// the second window's view and the grid's thumbnails (CodeRabbit on #7034).
+/// the second window's view and the grid's thumbnails (review of #7034).
 #[test]
 fn leaving_detail_drops_the_loupes_queued_stand_ins_and_asks_again_on_return() {
     let (mut app, _ctx) = raw_loupe(2);
@@ -3837,7 +3837,7 @@ fn leaving_detail_drops_the_loupes_queued_stand_ins_and_asks_again_on_return() {
 }
 
 /// A stand-in the loupe already has stays when Detail is left, so going back shows it at once with
-/// nothing asked for again (CodeRabbit on #7034).
+/// nothing asked for again (review of #7034).
 #[test]
 fn leaving_detail_keeps_the_loupes_finished_stand_in() {
     let (mut app, ctx) = raw_loupe(2);
@@ -3856,12 +3856,12 @@ fn leaving_detail_keeps_the_loupes_finished_stand_in() {
 
 // Given a look-ahead plan that did not settle (its passes queued stand-ins and thumbnails, then left
 // no plan behind), when another view is shown, then that work still leaves the queue; and a plan
-// that did settle is made again on return, so what was dropped is asked for again (AutoCraft on #7034)
+// that did settle is met again on return, so what was dropped is asked for again (review of #7034)
 #[test]
 fn leaving_the_loupe_after_a_plan_that_did_not_settle_drops_its_queued_look_ahead() {
     let (mut app, _ctx) = raw_loupe(9);
     let stand_ins = |r: &Renderer| r.pending.keys().filter(|s| matches!(s, Slot::QuickAhead(_))).count();
-    let thumbnails = |r: &Renderer| r.ahead_thumbnails.keys().filter(|s| r.pending.contains_key(s)).count();
+    let thumbnails = |r: &Renderer| r.ahead_thumbnail_slots().iter().filter(|s| r.pending.contains_key(s)).count();
     app.ui.view = crate::state::ViewMode::Detail;
     crate::panels::detail::update_look_ahead(&mut app, PhotoId(2), 64, true, ALL, 384 << 20);
     app.look_ahead.unsettle();
@@ -3882,8 +3882,9 @@ fn leaving_the_loupe_after_a_plan_that_did_not_settle_drops_its_queued_look_ahea
     assert_eq!(stand_ins(&app.renderer), asked, "back in Detail, the dropped stand-ins are asked for again");
 }
 
-// Given a neighbour whose stand-in failed, when Detail is left and shown again, then it is not tried
-// again (only queued or running work loses its mark), until its file changes: then it is (AutoCraft on #7034)
+// Given a neighbour whose stand-in failed and whose camera preview couldn't be read, when Detail is left
+// and shown again, then no look-ahead work at all is asked for it (only queued or running work leaves the
+// record), until its file changes: then it is (review of #7034)
 #[test]
 fn a_neighbour_stand_in_that_failed_is_not_made_again_on_return() {
     let (mut app, ctx) = raw_loupe(4);
@@ -3891,7 +3892,7 @@ fn a_neighbour_stand_in_that_failed_is_not_made_again_on_return() {
     app.session.media.preview_loader = Some(Arc::new(|path: &str, _| {
         (path != "r3.cr3").then(|| lightcraft_raster::Rgba8 { width: 4, height: 4, data: vec![[200, 100, 50, 255]; 16] })
     }));
-    let tried = |r: &Renderer, key: u64| r.quick_tried.iter().find(|(s, k)| matches!(s, Slot::QuickAhead(_)) && **k == key).map(|(s, _)| *s);
+    let tried = |r: &Renderer, key: u64| r.ahead_tried().into_iter().find(|&(_, k)| k == key).map(|(s, _)| s);
     let look = |app: &mut crate::LightcraftApp| crate::panels::detail::update_look_ahead(app, PhotoId(2), 64, true, ALL, 384 << 20);
     app.ui.view = crate::state::ViewMode::Detail;
     look(&mut app);
@@ -3908,8 +3909,8 @@ fn a_neighbour_stand_in_that_failed_is_not_made_again_on_return() {
         app.ui.view = crate::state::ViewMode::Detail;
         look(&mut app);
         assert_eq!(tried(&app.renderer, k3), Some(slot), "the failed attempt keeps its place");
-        let asked: Vec<Slot> = app.renderer.pending.keys().copied().filter(|s| matches!(s, Slot::QuickAhead(_))).collect();
-        assert!(asked.is_empty(), "no stand-in is asked for again on return: {asked:?}");
+        let asked = ahead_asked(&app);
+        assert!(asked.is_empty(), "no look-ahead work is asked for again on return: {asked:?}");
     }
     // the file changed (Reload): its stand-in is another one, asked for
     let op = Op::SetContent {
@@ -3931,4 +3932,160 @@ fn a_neighbour_stand_in_that_failed_is_not_made_again_on_return() {
     assert!(tried(&app.renderer, k3).is_none(), "the old attempt is let go");
     let slot = tried(&app.renderer, changed).expect("the changed file's stand-in is asked for");
     assert!(app.renderer.is_pending(slot));
+    assert!(ahead_asked(&app).contains(&("thumbnail", 3)), "and so is its thumbnail, under its new key");
+}
+
+/// The look-ahead's jobs queued or running: what (a stand-in, a decode, a thumbnail) and for which photo.
+fn ahead_asked(app: &crate::LightcraftApp) -> std::collections::BTreeSet<(&'static str, u64)> {
+    let r = &app.renderer;
+    r.pending
+        .keys()
+        .filter_map(|&s| match s {
+            Slot::QuickAhead(_) => r.ahead.at(s).map(|a| ("stand-in", a.photo.0)),
+            Slot::Prefetch(_) => r.ahead.at(s).map(|a| ("decode", a.photo.0)),
+            Slot::Thumb(id) | Slot::ThumbQuick(id) => Some(("thumbnail", id.0)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Run every queued job and collect its result.
+fn run_all(app: &mut crate::LightcraftApp, ctx: &egui::Context) {
+    while app.renderer.pool.run_inline(1) > 0 {
+        app.renderer.poll(ctx, &mut app.session);
+    }
+    app.renderer.poll(ctx, &mut app.session);
+}
+
+/// Room for the look-ahead to prepare every photo it may.
+const ROOMY: u64 = 64 << 30;
+
+/// Another view is shown (Detail is left), then Detail again on photo `id`.
+fn leave_and_return(app: &mut crate::LightcraftApp, id: u64) {
+    app.ui.view = crate::state::ViewMode::PhotoGrid;
+    crate::panels::compare::prepare(app);
+    app.ui.view = crate::state::ViewMode::Detail;
+    crate::panels::detail::update_look_ahead(app, PhotoId(id), 64, true, ALL, ROOMY);
+}
+
+// Each outcome of a look-ahead attempt (queued, done, failed, camera preview unreadable) against each
+// way the plan is met again (leave and return, a step, a reload, an edit, a library switch): exactly
+// what did not finish, whose key changed, or that is new to the plan is asked for (review of #7034)
+#[test]
+fn the_look_ahead_asks_again_only_for_what_did_not_finish_or_changed() {
+    use std::collections::BTreeSet;
+    let (mut app, ctx) = raw_loupe(9);
+    // (photo 3's camera preview can't be read, and its file isn't there to render)
+    app.session.media.preview_loader = Some(Arc::new(|path: &str, _| {
+        (path != "r3.cr3").then(|| lightcraft_raster::Rgba8 { width: 4, height: 4, data: vec![[200, 100, 50, 255]; 16] })
+    }));
+    app.session.sort.key = lightcraft_catalog::SortKey::FileName;
+    app.session.sort.ascending = true;
+    let look = |app: &mut crate::LightcraftApp, id: u64| crate::panels::detail::update_look_ahead(app, PhotoId(id), 64, true, ALL, ROOMY);
+    let photos = |asked: &BTreeSet<(&'static str, u64)>| asked.iter().map(|&(_, p)| p).collect::<BTreeSet<u64>>();
+    let none = BTreeSet::new();
+    app.ui.view = crate::state::ViewMode::Detail;
+    // queued: the return asks for exactly what leaving dropped
+    look(&mut app, 1);
+    let first = ahead_asked(&app);
+    assert!(first.contains(&("stand-in", 3)) && first.contains(&("thumbnail", 3)), "photo 3 is prepared ahead: {first:?}");
+    assert_eq!(photos(&first), (2..=6).collect(), "the five photos ahead");
+    app.ui.view = crate::state::ViewMode::PhotoGrid;
+    crate::panels::compare::prepare(&mut app);
+    assert_eq!(ahead_asked(&app), none, "leaving drops every queued job");
+    assert_eq!(app.renderer.pool.queued(), 0);
+    app.ui.view = crate::state::ViewMode::Detail;
+    look(&mut app, 1);
+    assert_eq!(ahead_asked(&app), first, "the return asks for exactly those again");
+    // done (photos 2, 4, 5, 6), failed (photo 3's stand-in), unreadable (photo 3's thumbnail)
+    run_all(&mut app, &ctx);
+    look(&mut app, 1);
+    assert_eq!(ahead_asked(&app), none, "nothing is left to ask for in Detail");
+    for round in 0..2 {
+        leave_and_return(&mut app, 1);
+        assert_eq!(ahead_asked(&app), none, "round {round}: a return asks for nothing that finished");
+    }
+    // a step: only the photos new to the plan (7 ahead, 1 behind) are asked for, not photo 3, still in it
+    look(&mut app, 2);
+    let step = ahead_asked(&app);
+    assert_eq!(photos(&step), [1, 7].into(), "{step:?}");
+    leave_and_return(&mut app, 2);
+    assert_eq!(ahead_asked(&app), step, "left while those were queued: the return asks for them again, and not for photo 3");
+    run_all(&mut app, &ctx);
+    leave_and_return(&mut app, 2);
+    assert_eq!(ahead_asked(&app), none);
+    // a reload (the file changed): photo 3's key changes, so it alone is asked for again
+    let op = Op::SetContent {
+        id: PhotoId(3),
+        width: 6000,
+        height: 4000,
+        file_size: 7,
+        content_hash: Some("changed".into()),
+        preview_only: None,
+        preview_checked: String::new(),
+    };
+    app.session.catalog.apply(op).unwrap();
+    look(&mut app, 2);
+    let reload = ahead_asked(&app);
+    assert_eq!(reload, [("stand-in", 3), ("thumbnail", 3)].into(), "the reloaded photo, and nothing else");
+    run_all(&mut app, &ctx);
+    leave_and_return(&mut app, 2);
+    assert_eq!(ahead_asked(&app), none, "its new attempts finished (and failed): not asked again");
+    // an edit: photo 3's key changes again; what it can be asked for now is asked, nothing else
+    let mut edit = (*app.session.catalog.photo(PhotoId(3)).unwrap().develop).clone();
+    edit.light.exposure += 1.0;
+    app.session.catalog.apply(Op::SetDevelop { id: PhotoId(3), settings: Arc::new(edit), label: "edit".into(), edited: None }).unwrap();
+    look(&mut app, 2);
+    let edited = ahead_asked(&app);
+    assert_eq!(photos(&edited), [3].into(), "the edited photo, and nothing else: {edited:?}");
+    // a library switch (the renderer starts over): everything the plan wants is asked for again
+    app.renderer.forget_all();
+    look(&mut app, 2);
+    let again = ahead_asked(&app);
+    assert_eq!(photos(&again), [1, 3, 4, 5, 6, 7].into(), "{again:?}");
+}
+
+// Given a neighbour's stand-in running when Detail is left, then its memory stays counted until its
+// worker ends and nothing replaces it over that memory; its result, which arrives outside Detail, is
+// thrown away, and the look-ahead asks for it again (review of #7034)
+#[test]
+fn a_stand_in_running_when_detail_is_left_keeps_its_memory_counted_until_it_ends() {
+    use crate::panels::detail::{Prepare, update_look_ahead};
+    use std::sync::atomic::Ordering;
+    let Gated { mut app, ctx, gate, previews, .. } = gated_loupe();
+    let one = {
+        let photo = app.session.catalog.photo(PhotoId(2)).unwrap();
+        let embedded = app.session.embedded_thumb_is_final(photo);
+        lightcraft_engine::prep::NeighbourCost::of(photo, embedded, Some(64)).quick(!embedded)
+    };
+    let prepare = Prepare::of(1, lightcraft_engine::prep::Scope::All);
+    let wait = |app: &mut crate::LightcraftApp, done: &dyn Fn(&crate::LightcraftApp) -> bool, what: &str| {
+        let t0 = std::time::Instant::now();
+        while !done(app) {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(20), "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.renderer.poll(&ctx, &mut app.session);
+        }
+    };
+    let held = gate.lock().unwrap();
+    app.ui.view = crate::state::ViewMode::Detail;
+    update_look_ahead(&mut app, PhotoId(1), 64, true, prepare, 384 << 20);
+    assert!(ahead_asked(&app).contains(&("stand-in", 2)), "photo 2's stand-in is made ahead");
+    let running =
+        |a: &crate::LightcraftApp| a.renderer.ahead_tried().into_iter().find(|&(s, _)| a.renderer.is_pending(s) && !a.renderer.is_queued(s));
+    wait(&mut app, &|a| previews.load(Ordering::SeqCst) >= 1 && running(a).is_some(), "the stand-in never started");
+    let (slot, _) = running(&app).expect("photo 2's stand-in is running");
+    app.ui.view = crate::state::ViewMode::PhotoGrid;
+    crate::panels::compare::prepare(&mut app);
+    assert!(!ahead_asked(&app).contains(&("stand-in", 2)), "the running stand-in is no longer the look-ahead's");
+    assert!(app.renderer.ahead_orphaned() >= one, "its memory stays counted while it runs");
+    app.ui.view = crate::state::ViewMode::Detail;
+    update_look_ahead(&mut app, PhotoId(1), 64, true, prepare, one + one / 2);
+    assert!(!ahead_asked(&app).contains(&("stand-in", 2)), "no second stand-in over the memory still held");
+    drop(held);
+    wait(&mut app, &|a| a.renderer.ahead_orphaned() == 0, "the stand-in never finished");
+    assert!(!app.renderer.textures.contains_key(&slot), "its result, no longer wanted, is thrown away");
+    update_look_ahead(&mut app, PhotoId(1), 64, true, prepare, one + one / 2);
+    let again = ahead_asked(&app).contains(&("stand-in", 2)) || app.renderer.textures.keys().any(|s| matches!(s, Slot::QuickAhead(_)));
+    assert!(again, "then it is asked for again");
 }
