@@ -7,9 +7,9 @@
 //! - **determinism**: replaying the log reproduces the state exactly (property-tested).
 //!
 //! **Catalog format version** ([`journal::VERSION`], see [`journal`] → *Format versions*): adding
-//! an [`Op`] variant or a serialized field means bumping it. Newer builds read every older format
-//! (and upgrade it on open); older builds refuse a newer library with [`CatalogError::Newer`]
-//! instead of reading part of it.
+//! an [`Op`] variant or a serialized field means adding a row to [`journal::FORMATS`]. Newer
+//! builds read every older format (and upgrade it on open); older builds refuse a newer library
+//! with [`CatalogError::Newer`] instead of reading part of it.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -28,6 +28,7 @@ pub mod lock;
 mod log_writer;
 pub mod model;
 pub mod opened_folder;
+mod photo_map;
 pub mod query;
 pub mod reads;
 pub mod rules;
@@ -35,6 +36,7 @@ pub mod safe_file;
 pub mod shared;
 pub mod stacks;
 pub mod store;
+mod stored;
 pub mod tally;
 
 use std::collections::BTreeMap;
@@ -129,6 +131,7 @@ pub enum Op {
     },
     SetDevelop {
         id: PhotoId,
+        #[serde(deserialize_with = "stored::read_settings")]
         settings: Arc<DevelopSettings>,
         label: String,
         edited: Option<String>,
@@ -143,9 +146,14 @@ pub enum Op {
         id: PhotoId,
         code: String,
     },
+    /// Move to Recently Deleted (`true`, see [`Catalog::delete_op`]) or out of it.
     SetDeleted {
         id: PhotoId,
         deleted: bool,
+        /// [`Photo::deleted_at`]; dropped when `deleted` is `false`. Without one, a photo that is already
+        /// deleted keeps the date it has (an older build sends no date).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deleted_at: Option<String>,
     },
     /// Browsed-only (`true`) or part of the library.
     SetLocal {
@@ -338,7 +346,8 @@ pub enum Op {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Catalog {
-    photos: BTreeMap<PhotoId, Arc<Photo>>,
+    /// Shared by copies of the catalog until either changes ([`photo_map`]).
+    photos: photo_map::PhotoMap,
     albums: BTreeMap<AlbumId, Album>,
     next_photo: u64,
     next_album: u64,
@@ -428,6 +437,10 @@ impl Aspects {
     /// Whether any of `other` is among these.
     pub const fn any_of(self, other: Aspects) -> bool {
         self.0 & other.0 != 0
+    }
+
+    fn bits(self) -> impl Iterator<Item = usize> {
+        (0..u16::BITS as usize).filter(move |&bit| self.0 & (1 << bit) != 0)
     }
 }
 
@@ -545,6 +558,11 @@ struct Changes {
     keyword_list: u64,
     /// Changes up to this revision are no longer all in `touched`.
     floor: u64,
+    /// Last revision dropped for each aspect. A long run of ratings can evict every note
+    /// without losing any information about which files moved.
+    dropped: [u64; u16::BITS as usize],
+    /// No aspect is known before the library was loaded.
+    loaded: u64,
     /// The revision the last op recorded here made. When the catalog's revision is another, it was set from
     /// outside (a library just loaded takes a range of its own, so that nothing kept from another library is
     /// taken for this one's): nothing is known of how the catalog got to where it is.
@@ -606,9 +624,7 @@ impl Catalog {
     /// The photos after `after` (all of them for `None`), in id order: what a walk over the library in steps
     /// picks up where it stopped, without a pass over the ones it has been through.
     pub fn photos_after(&self, after: Option<PhotoId>) -> impl Iterator<Item = &Arc<Photo>> {
-        use std::ops::Bound::{Excluded, Unbounded};
-        let start = after.map_or(Unbounded, Excluded);
-        self.photos.range((start, Unbounded)).map(|(_, p)| p)
+        self.photos.after(after)
     }
     pub fn len(&self) -> usize {
         self.photos.len()
@@ -899,8 +915,11 @@ impl Catalog {
         // (the revision the op will make: `apply` counts up once it is done)
         self.changes.touched.push_back((self.revision.saturating_add(1), id, self.changes.now));
         while self.changes.touched.len() > MAX_TOUCHED {
-            if let Some((revision, _, _)) = self.changes.touched.pop_front() {
+            if let Some((revision, _, aspects)) = self.changes.touched.pop_front() {
                 self.changes.floor = revision;
+                for bit in aspects.bits() {
+                    self.changes.dropped[bit] = revision;
+                }
             }
         }
     }
@@ -918,12 +937,16 @@ impl Catalog {
 
     /// Whether every change since the catalog was at `revision` is remembered photo by photo.
     fn remembers(&self, revision: u64) -> bool {
-        self.remembers_photos(revision) && self.changes.broad <= revision
+        self.remembers_photos(revision, Aspects::ALL) && self.changes.broad <= revision
     }
 
-    /// Whether every change to a photo since the catalog was at `revision` is remembered.
-    fn remembers_photos(&self, revision: u64) -> bool {
-        self.changes.seen == self.revision && revision <= self.revision && revision >= self.changes.floor
+    /// Whether every change the caller reads is still in the log. ALL also includes touches
+    /// marked NONE, so it needs the full history.
+    fn remembers_photos(&self, revision: u64, reads: Aspects) -> bool {
+        if self.changes.seen != self.revision || revision > self.revision || revision < self.changes.loaded {
+            return false;
+        }
+        revision >= self.changes.floor || (reads != Aspects::ALL && reads.bits().all(|bit| self.changes.dropped[bit] <= revision))
     }
 
     /// The photos changed, added or removed since the catalog was at `revision`, each once. `None` when that is not
@@ -942,7 +965,7 @@ impl Catalog {
     pub fn photos_changed_since(&self, revision: u64, reads: Aspects) -> Option<Vec<PhotoId>> {
         // (every op that changes a photo says which, in `photo_mut` or as it adds or removes it:
         // the ops `apply_inner` marks broad change no photo)
-        self.remembers_photos(revision).then(|| self.touched_after(revision, reads))
+        self.remembers_photos(revision, reads).then(|| self.touched_after(revision, reads))
     }
 
     fn touched_after(&self, revision: u64, reads: Aspects) -> Vec<PhotoId> {
@@ -968,7 +991,7 @@ impl Catalog {
     pub fn apply(&mut self, op: Op) -> Result<Op> {
         if self.changes.seen != self.revision {
             // the revision was set from outside: what is remembered is of another past
-            self.changes = Changes { floor: self.revision, seen: self.revision, ..Default::default() };
+            self.changes = Changes { loaded: self.revision, seen: self.revision, ..Default::default() };
         }
         let broad = self.changes.broad;
         let keyword_list = self.changes.keyword_list;
@@ -1187,9 +1210,23 @@ impl Catalog {
                 self.index.text_changed(id, self.photos.get(&id).map(|p| &**p));
                 Op::SetCountryCode { id, code: old }
             }
-            Op::SetDeleted { id, deleted } => {
+            Op::SetDeleted { id, deleted, deleted_at } => {
                 let p = self.photo_mut(id)?;
-                Op::SetDeleted { id, deleted: std::mem::replace(&mut p.deleted, deleted) }
+                // the inverse puts the old date back, so undo and redo keep the date of each deletion
+                // an undated delete of a photo that is already deleted (an older build's record) keeps its date
+                let new_at = if deleted && p.deleted && deleted_at.is_none() { p.deleted_at.clone() } else { deleted_at.filter(|_| deleted) };
+                let was_at = std::mem::replace(&mut p.deleted_at, new_at);
+                let dated = p.deleted_at.is_some();
+                let was_deleted = std::mem::replace(&mut p.deleted, deleted);
+                if was_deleted && was_at.is_none() && dated {
+                    // a deleted photo with no date that was just dated: a single undated delete would keep the new
+                    // date, so the inverse restores it first and then deletes it again without one
+                    Op::Batch {
+                        ops: vec![Op::SetDeleted { id, deleted: false, deleted_at: None }, Op::SetDeleted { id, deleted: true, deleted_at: None }],
+                    }
+                } else {
+                    Op::SetDeleted { id, deleted: was_deleted, deleted_at: was_at }
+                }
             }
             Op::SetLocal { id, local } => {
                 let p = self.photo_mut(id)?;
@@ -1552,6 +1589,16 @@ impl Catalog {
         })
     }
 
+    /// The op that moves `id` to Recently Deleted at `now`. A photo already there keeps the date it
+    /// has, or none.
+    pub fn delete_op(&self, id: PhotoId, now: &str) -> Op {
+        let deleted_at = match self.photos.get(&id) {
+            Some(p) if p.deleted => p.deleted_at.clone(),
+            _ => Some(now.to_string()),
+        };
+        Op::SetDeleted { id, deleted: true, deleted_at }
+    }
+
     /// Ops that remove a photo permanently including album and stack memberships (one undoable
     /// batch).
     pub fn delete_permanently_ops(&self, id: PhotoId) -> Op {
@@ -1725,11 +1772,8 @@ impl Catalog {
             valid.extend(walked);
         }
         let past = |last: Option<u64>| last.map_or(1, |v| v.saturating_add(1));
-        let (photo, album, stack) = (
-            past(self.photos.keys().last().map(|k| k.0)),
-            past(self.albums.keys().last().map(|k| k.0)),
-            past(self.stacks.keys().last().map(|k| k.0)),
-        );
+        let (photo, album, stack) =
+            (past(self.photos.last_id().map(|k| k.0)), past(self.albums.keys().last().map(|k| k.0)), past(self.stacks.keys().last().map(|k| k.0)));
         if self.next_photo < photo || self.next_album < album || self.next_stack < stack {
             changed.push("id counters behind the ids in use: moved past them".into());
             self.next_photo = self.next_photo.max(photo);
@@ -1988,6 +2032,8 @@ mod tests_scale;
 mod tests_search_text;
 #[cfg(test)]
 mod tests_shared;
+#[cfg(test)]
+mod tests_stored;
 #[cfg(test)]
 mod tests_tally;
 #[cfg(test)]

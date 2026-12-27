@@ -413,10 +413,10 @@ fn the_first_showing_fits_the_photos_and_counts_those_without_gps() {
     e.app.run("map.fit", json!({})).unwrap();
 }
 
-/// Grouping the pins walks every point of the list, so a still map does it only to draw, wherever the pointer
-/// goes: hit testing before the frame's navigation groups them again only for an event that needs it (#6229).
+/// Grouping the pins walks every point of the list, so a still map doesn't do it again, wherever the pointer
+/// goes: drawing and hit testing reuse the last grouping (#6229, #6751).
 #[test]
-fn the_pointer_over_a_still_map_groups_the_pins_once_a_frame() {
+fn the_pointer_over_a_still_map_does_not_group_the_pins_again() {
     let (mut h, ids) = demo();
     view(&mut h, 48.857, 2.32, 14.0);
     let s = state(&mut h);
@@ -427,8 +427,42 @@ fn the_pointer_over_a_still_map_groups_the_pins_once_a_frame() {
     glide(&mut h, empty, pin);
     glide(&mut h, pin, empty);
     let (grouped, drawn) = (grouped() - grouped_before, drawn(&h) - drawn_before);
-    assert!(grouped > 0, "the pins were drawn");
-    assert!(grouped <= drawn, "{grouped} groupings in {drawn} passes");
+    assert!(drawn > 0, "the map was drawn");
+    assert_eq!(grouped, 0, "{grouped} groupings in {drawn} passes");
+}
+
+/// A still map reuses its last grouping of the pins (#6751), and groups them again when what they depend on
+/// changes; checked here for the view, a photo's position and Hide Pins.
+#[test]
+fn a_still_map_reuses_its_grouping_until_the_view_or_the_points_change() {
+    let (mut h, ids) = demo();
+    view(&mut h, 48.857, 2.32, 14.0);
+    let pin = xy(&pin_of(&state(&mut h), ids[0]));
+    let grouped = || crate::panels::map::CLUSTER_PASSES.with(std::cell::Cell::get);
+    let before = grouped();
+    // a new selection leaves the view and the points as they were
+    h.app.run("library.select", json!({"ids": [ids[1]]})).unwrap();
+    frames(&mut h, 3);
+    assert_eq!(grouped(), before, "a still map isn't grouped again");
+    assert!(!pins(&state(&mut h)).is_empty(), "its pins are still drawn");
+    // a photo moved while the map is still: its pin is drawn where it went
+    h.app.run("photo.setGps", json!({"ids": [ids[0]], "lat": 48.8600, "lon": 2.3200})).unwrap();
+    frames(&mut h, 3);
+    let moved = xy(&pin_of(&state(&mut h), ids[0]));
+    assert!(moved.distance(pin) > 10.0, "the moved photo's pin follows it: {pin:?} → {moved:?}");
+    // a pan groups the view again
+    let still = grouped();
+    view(&mut h, 48.857, 2.35, 14.0);
+    assert!(grouped() > still, "a new view is grouped again");
+    let panned = xy(&pin_of(&state(&mut h), ids[0]));
+    assert!(panned.x < moved.x, "the pins moved with the view: {moved:?} → {panned:?}");
+    // Hide Pins: none drawn, and back again
+    h.app.run("map.showPins", json!({"on": false})).unwrap();
+    frames(&mut h, 3);
+    assert!(pins(&state(&mut h)).is_empty(), "no pins while hidden");
+    h.app.run("map.showPins", json!({"on": true})).unwrap();
+    frames(&mut h, 3);
+    assert_eq!(xy(&pin_of(&state(&mut h), ids[0])), panned, "the pins come back where they were");
 }
 
 /// A double-click zooms the map in when no pin is under it; a cluster's goes further in, and a single pin's

@@ -91,9 +91,7 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         recipe_card(app, ui, &p, &body);
         ui.add_space(space.gap.item);
         if let Some(why) = &p.preview_only {
-            if crate::widgets::preview_only_notice(ui, "info", why) {
-                crate::panels::edit::reload_preview_only(app, ui.ctx(), id);
-            }
+            crate::panels::edit::preview_only_panel_notice(app, ui, "info", id, why);
             ui.add_space(space.gap.stack);
         }
         if let Some(name) = &p.copy_name {
@@ -402,7 +400,11 @@ fn camera_card(ui: &mut egui::Ui, p: &lightcraft_catalog::Photo, body: &egui::Fo
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = gap.row;
         ui.spacing_mut().interact_size.y = ui.ctx().fonts_mut(|f| f.row_height(body));
+        // for a photo in Recently Deleted; first, to be seen without scrolling before emptying
+        let deleted =
+            p.deleted.then(|| p.deleted_at.as_deref().map_or_else(|| crate::i18n::tr("Not recorded").to_string(), crate::i18n::display_time));
         let rows = [
+            ("Date Deleted", deleted),
             ("Camera", m.camera_name()),
             ("Lens", (!m.lens.is_empty()).then(|| m.lens.clone())),
             ("Dimensions", Some(format!("{} × {}", p.width, p.height))),

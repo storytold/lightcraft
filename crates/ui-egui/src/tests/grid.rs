@@ -452,7 +452,7 @@ fn a_grid_followed_through_edits_shows_what_a_grid_made_afresh_shows() {
                     h.app.session.commit("Import", Op::Batch { ops }).unwrap();
                 }
                 1 => {
-                    let _ = h.app.session.commit("Delete", Op::SetDeleted { id: PhotoId(id), deleted: true });
+                    let _ = h.app.session.commit("Delete", Op::SetDeleted { id: PhotoId(id), deleted: true, deleted_at: None });
                 }
                 2 => {
                     let _ = h
