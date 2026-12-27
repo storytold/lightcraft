@@ -102,7 +102,6 @@ pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Ve
     let dir = profiles_dir(s);
     // (a folder that can't be made fails each file's copy, reported with them, as for `.cube` and XMP profiles)
     let dir_error = super::lut_profiles::ready_profiles_dir(dir.as_deref());
-    let held = s.held_copy_names();
     let (mut imported, mut failed) = (Vec::new(), Vec::new());
     let mut taken: std::collections::HashSet<String> = s.dcp_profiles.iter().map(|x| x.id.clone()).collect();
     let mut next = std::collections::HashMap::new();
@@ -158,9 +157,8 @@ pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Ve
                 // a copy that fails (disk full, no access, no folder) fails this file only: the profiles
                 // copied before it stay imported, and nothing half-written is left behind. A file already under
                 // the name stays as it is ([`super::lut_profiles::write_profile_copy`])
-                let written = super::lut_profiles::write_profile_copy(d, &copy, "dcp", &bytes, dir_error.as_deref(), &held);
-                match written {
-                    Ok(to) => to.to_string_lossy().to_string(),
+                match super::lut_profiles::write_profile_copy(d, &copy, "dcp", &bytes, dir_error.as_deref()) {
+                    Ok(to) => to.path.to_string_lossy().to_string(),
                     Err(e) => {
                         taken.remove(&id);
                         failed.push(json!([shown, e]));

@@ -544,9 +544,12 @@ mask effects the zip gave, even when the rest of it could be read (`profile.impo
 can't be unpacked once, under the zip's name). A file whose copy in `Profiles/` can't be written (disk full, no
 access, or the folder itself can't be made) is listed in `failed` under its file name, for `.cube`, XMP and `.dcp`
 files alike; the rest of the batch is imported and saved. When the library's preferences can't be saved, the whole
-batch is still imported and the result adds the save's error as `notSaved` beside its rows. Every copy is a complete new file, under a name nothing in the Profiles folder has
-(`<slug>.xmp`, else `<slug>_2.xmp`, …, and so for `.cube` and `.dcp`): a file already there is never replaced, as the saved preferences may name it,
-nor one that another session of the library puts under the name first (the copy then takes the next name). A preset
+batch is still imported and the result adds the save's error as `notSaved` beside its rows. Every copy is a complete new file named
+after its content: `<slug>-<hash>.xmp` (and so for `.cube` and `.dcp`), the hash being the first 16 hex digits of the
+SHA-256 of the bytes written. Any preferences that name a copy, readable or not, saved by this session or another,
+find it missing or holding the very bytes they were saved with. A file already under the name with the same bytes is
+the copy; one with other bytes is never replaced, and that file's import fails, naming it. Copies of libraries made by
+earlier versions (`<slug>.xmp`, `<slug>_2.xmp`, …) keep their names. A preset
 names its profile by name, group and UUID: when the library opens, that reference is resolved again against the
 profiles the preferences hold, so a preset saved while the preferences couldn't be applies no profile the library
 lacks, and takes it again once it is imported. Every imported profile's id (`.cube`, XMP

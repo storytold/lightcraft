@@ -307,9 +307,8 @@ fn a_camera_profile_imported_while_the_prefs_are_unread_never_overwrites_a_saved
 }
 
 /// Issue #5769: a camera profile deleted while the preferences can't be written is still in the saved ones, which name
-/// its copy. Imported again in another version, it gets the same id; its copy takes a name of its own, so the library
+/// its copy. Imported again in another version, it gets the same id; its copy is named after its bytes, so the library
 /// opened again never reads the new bytes under the saved entry (before, the deleted copy's name was free, and it did).
-/// The names come from the preferences as read when the library opened.
 #[test]
 fn a_camera_profile_deleted_while_the_prefs_cant_be_saved_keeps_its_copys_name() {
     let dir = temp_dir("deleted-unsaved");
@@ -702,13 +701,11 @@ fn a_profile_that_cannot_be_copied_fails_on_its_own() {
     }
     let mut s = Session::new().with_fs();
     s.open_library(&lib, false).unwrap();
-    // folders at every name B's copy may take (an entry under one is never replaced): writing it fails
+    // a folder at the name of B's copy (an entry under it is never replaced): writing it fails
     let profiles = lib.join("Profiles");
     let stem = crate::presets::slug("LightCraft Test Camera-B");
-    for f in crate::cmd::lut_profiles::copy_names(&profiles, &stem, "dcp") {
-        std::fs::create_dir_all(f).unwrap();
-    }
-    let blocked = profiles.join(format!("{stem}.dcp"));
+    let blocked = crate::cmd::lut_profiles::copy_name(&profiles, &stem, "dcp", &std::fs::read(files.join("B.dcp")).unwrap());
+    std::fs::create_dir_all(&blocked).unwrap();
     let r = s.execute("profile.import", &json!({"paths": [files.to_string_lossy()]})).unwrap();
     let imported: Vec<&str> = r["imported"].as_array().unwrap().iter().filter_map(|p| p["name"].as_str()).collect();
     assert_eq!(imported, ["A"], "{r}");

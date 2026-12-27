@@ -11,12 +11,12 @@
   those settings is saved: if the save fails and the app is closed, the profile reopens as it was, with its own
   colour table. The old copy is removed by the next save of the preferences that succeeds while the library stays
   open, unless another profile still uses it; a copy no save ever named goes as soon as a newer version replaces it.
-- An import never writes over a file already in the library's Profiles folder: when the preferences couldn't be read
-  as the library opened, a changed profile, LUT or camera profile imported then gets a copy of its own, and the copy
-  the saved preferences name keeps its contents for when they can be read again. Nor is a copy another session of
-  the same library writes at the same moment replaced: each takes a name of its own. Nor does a new copy take the
-  name the saved preferences give a copy that is missing (deleted, or removed by hand), so a library opened again
-  never reads one version's colour table with another version's settings.
+- A profile's copy in the library's Profiles folder is now named after its content, so a name never comes to hold
+  another version: a library opened again never reads one version's colour table or camera profile with another
+  version's settings, also when its copy was missing, when its preferences couldn't be read, or when another session
+  of the same library saved them. Importing the same version again writes nothing new, and brings back a missing
+  copy under the name the preferences give it. An import never writes over a file already in the Profiles folder.
+  Copies made by earlier versions keep their names.
 - A preset imported beside a profile whose save failed no longer applies a profile the library doesn't have after it
   is opened again: the preset waits for the profile to be imported.
 

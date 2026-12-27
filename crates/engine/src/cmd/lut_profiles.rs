@@ -404,91 +404,86 @@ pub(crate) fn ready_profiles_dir(dir: Option<&Path>) -> Option<String> {
     std::fs::create_dir_all(d).err().map(|e| format!("{}: {e}", d.display()))
 }
 
-/// Write `bytes` as a new copy of the profile whose copy stem ([`copy_stem`]) is `stem` in the Profiles folder `dir`,
-/// under `<stem>.<ext>`, else `<stem>_2.<ext>`, … (no slug holds a `_`, so each is still this id's alone): the first
-/// name nothing in the folder has and no prefs hold (`held`, [`Session::held_copy_names`]): a name the saved prefs
-/// give a copy that is missing now is still theirs, as the reopened library would read the new copy with the old
-/// entry's settings. A file already there is never replaced: the prefs on disk may name it, also prefs
-/// the library couldn't read when it opened (the session then knows none of their profiles, and mints an id one of
-/// them had). Nor is one that appears under the free name before the copy is published (another session of a library
-/// opened without its lock, which picked the same name): the copy is published without replacing anything
+/// Hex digits of a copy's content hash in its name ([`copy_name`]): 64 bits. Names only meet within the copies of one
+/// profile id (the stem is the id's), so two names clash only when two versions of one profile agree in the first 64
+/// bits of their SHA-256; and even then the later one is refused, never mixed up ([`write_profile_copy`]).
+const COPY_HASH_HEX: usize = 16;
+
+/// The name of the copy of `bytes` for the profile whose copy stem ([`copy_stem`]) is `stem`: `<stem>-<hash>.<ext>`,
+/// the hash being the first [`COPY_HASH_HEX`] lower-case hex digits of the bytes' SHA-256. The name says what the copy
+/// holds, so it never comes to hold anything else: whatever prefs name it (saved by this session, by another process,
+/// ones that couldn't be read, a copy put back by hand) either find it missing or find exactly the bytes they were saved
+/// with (issue #5769). Lower-case ASCII, `-` and `_`, at most [`MAX_COPY_STEM`] + 21 bytes: valid on every file system,
+/// whatever its case rule. (Earlier versions named copies `<stem>.<ext>` or `<stem>_<n>.<ext>`; libraries keep those as
+/// they are, and no name of this form is one of them.)
+pub(crate) fn copy_name(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> PathBuf {
+    let hash = lightcraft_denoise_core::hash::sha256_hex(bytes);
+    dir.join(format!("{stem}-{}.{ext}", hash.get(..COPY_HASH_HEX).unwrap_or(&hash)))
+}
+
+/// A copy [`write_profile_copy`] gives a profile.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ProfileCopy {
+    pub path: PathBuf,
+    /// This call put the file there. When it didn't, the file was there already with the same bytes, and other prefs
+    /// may name it ([`Session::remove_copies_after_prefs_save`]).
+    pub created: bool,
+}
+
+/// The library's copy of `bytes` for the profile whose copy stem ([`copy_stem`]) is `stem`, in the Profiles folder `dir`,
+/// at its content name ([`copy_name`]). A file there with the same bytes is that copy, and is left as it is; one with
+/// other bytes (edited or damaged by hand, or a 64-bit clash) is never replaced either: this file's copy fails, and the
+/// error says which file is in the way. A missing copy is written at the name, published without replacing anything
 /// ([`lightcraft_catalog::safe_file::write_new_group_durable`]: a hard link, or on a volume without them an exclusive
-/// create, also where files have no ids), and takes the next name. Nothing half-written is left, and a link planted
-/// under the name is never written through. `dir_error`: the folder couldn't be made ([`ready_profiles_dir`]). The
-/// error is the file's `failed` row; the batch goes on. The one writer of `.cube`, XMP and `.dcp` copies.
+/// create), so a file another writer puts there meanwhile is never replaced: it is compared as above. Nothing
+/// half-written is left, and a link planted under the name is never written through. `dir_error`: the folder couldn't
+/// be made ([`ready_profiles_dir`]). The error is the file's `failed` row; the batch goes on. The one writer of
+/// `.cube`, XMP and `.dcp` copies.
 pub(crate) fn write_profile_copy(
     dir: &Path,
     stem: &str,
     ext: &str,
     bytes: &[u8],
     dir_error: Option<&str>,
-    held: &HeldNames,
-) -> std::result::Result<PathBuf, String> {
+) -> std::result::Result<ProfileCopy, String> {
     if let Some(e) = dir_error {
         return Err(e.to_string());
     }
-    for f in copy_names(dir, stem, ext).filter(|f| !held.holds(f)) {
-        match std::fs::symlink_metadata(&f) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                #[cfg(test)]
-                if let Some(hook) = BEFORE_PUBLISH.with(std::cell::Cell::take) {
-                    hook(&f);
-                }
-                match lightcraft_catalog::safe_file::write_new_group_durable(&[(&f, bytes)]) {
-                    Ok(()) => return Ok(f),
-                    // taken since it was looked at: the next name
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(e) => return Err(format!("{}: {e}", f.display())),
-                }
+    let f = copy_name(dir, stem, ext, bytes);
+    match std::fs::symlink_metadata(&f) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(test)]
+            if let Some(hook) = BEFORE_PUBLISH.with(std::cell::Cell::take) {
+                hook(&f);
             }
-            Err(e) => return Err(format!("{}: {e}", f.display())),
-            Ok(_) => {}
+            match lightcraft_catalog::safe_file::write_new_group_durable(&[(&f, bytes)]) {
+                Ok(()) => return Ok(ProfileCopy { path: f, created: true }),
+                // put there since it was looked at: compared below
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("{}: {e}", f.display())),
+            }
         }
+        Err(e) => return Err(format!("{}: {e}", f.display())),
+        Ok(_) => {}
     }
-    Err(format!("no free file name is left for a copy named {stem}.{ext} in {}", dir.display()))
-}
-
-/// The file names of profile copies some prefs of the library name ([`Session::held_copy_names`]), whether the files
-/// are there or not: [`write_profile_copy`] never gives a new copy one of them. Only the name counts, in any case (a
-/// copy may be named in another spelling, or under a Windows path, whose `\` isn't a separator on macOS or Linux).
-#[derive(Debug, Default)]
-pub(crate) struct HeldNames(std::collections::HashSet<String>);
-
-impl HeldNames {
-    /// The names of the copies `files` (saved paths, as prefs hold them).
-    pub(crate) fn of<'a>(files: impl IntoIterator<Item = &'a str>) -> Self {
-        HeldNames(files.into_iter().filter_map(Self::key).collect())
-    }
-
-    fn key(file: &str) -> Option<String> {
-        file.rsplit(['/', '\\']).next().filter(|n| !n.is_empty()).map(str::to_lowercase)
-    }
-
-    /// Whether some prefs name a copy called as `f` is.
-    pub(crate) fn holds(&self, f: &Path) -> bool {
-        Self::key(&f.to_string_lossy()).is_some_and(|k| self.0.contains(&k))
+    match lightcraft_catalog::safe_file::read_regular(&f, (bytes.len() as u64).saturating_add(1)) {
+        Ok(there) if there == bytes => Ok(ProfileCopy { path: f, created: false }),
+        Ok(_) => Err(format!("{}: another file already has the name of this profile's copy; it is left as it is", f.display())),
+        Err(e) => Err(format!("{}: {e}; the file under the name of this profile's copy is left as it is", f.display())),
     }
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Runs once, on this thread, between [`write_profile_copy`]'s look at a free name and the copy's publication.
+    /// Runs once, on this thread, between [`write_profile_copy`]'s look at a missing copy and its publication.
     static BEFORE_PUBLISH: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
 }
 
-/// For tests: `hook` runs with the name the next [`write_profile_copy`] on this thread found free, just before the copy
-/// is published there (another writer taking the name meanwhile).
+/// For tests: `hook` runs with the name of the copy the next [`write_profile_copy`] on this thread found missing, just
+/// before the copy is published there (another writer putting a file there meanwhile).
 #[cfg(test)]
 pub(crate) fn before_publish(hook: fn(&Path)) {
     BEFORE_PUBLISH.with(|c| c.set(Some(hook)));
-}
-
-/// Most names [`write_profile_copy`] tries for one profile's copy.
-const MAX_COPY_NAMES: u32 = 1000;
-
-/// The names [`write_profile_copy`] tries, in order, for the copy whose stem is `stem`.
-pub(crate) fn copy_names<'a>(dir: &'a Path, stem: &'a str, ext: &'a str) -> impl Iterator<Item = PathBuf> + 'a {
-    std::iter::once(dir.join(format!("{stem}.{ext}"))).chain((2..=MAX_COPY_NAMES).map(move |n| dir.join(format!("{stem}_{n}.{ext}"))))
 }
 
 /// Whether Windows takes file name `stem` for a device, whatever follows its first `.`: `con`, `prn`,
@@ -692,7 +687,6 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let dir = profiles_dir(s);
     // (a folder that can't be made fails each file's copy, reported with them)
     let dir_error = ready_profiles_dir(dir.as_deref());
-    let held = s.held_copy_names();
     let (files, mut failed, failed_zips) = cube_files(&paths);
     let mut imported: Vec<Value> = Vec::new();
     // the ids taken and the next suffix per slug: a bundle of same-titled LUTs doesn't probe the
@@ -731,8 +725,8 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
                     continue;
                 };
                 // a copy that can't be written (disk full, no access, no folder) fails this file only
-                match write_profile_copy(d, &stem, "cube", text.as_bytes(), dir_error.as_deref(), &held) {
-                    Ok(f) => f.to_string_lossy().to_string(),
+                match write_profile_copy(d, &stem, "cube", text.as_bytes(), dir_error.as_deref()) {
+                    Ok(f) => f.path.to_string_lossy().to_string(),
                     Err(e) => {
                         taken.remove(&id);
                         failed.push(json!([name, e]));
@@ -1302,34 +1296,50 @@ mod tests {
         }
     }
 
-    /// A file another writer puts under the name a copy found free, before the copy is published there (two sessions
-    /// of a library opened without its lock picked the same name), keeps its bytes: the copy takes the next free name.
-    /// A name some prefs hold is never a new copy's, whether its file is there or not, for every kind of copy; the
-    /// name counts in any case and under a Windows path, and nothing else is held.
+    /// A copy's name is its profile's stem and a hash of the very bytes written, for every kind of copy: the same bytes
+    /// always come back to the same name, written once (the file there is the copy), and other bytes never take it.
+    /// The name is valid on every file system: lower-case ASCII and bounded in length.
     #[test]
-    fn a_copy_never_takes_a_name_prefs_hold() {
-        let root = std::env::temp_dir().join(format!("lc-lutprofiles-held-{}", std::process::id()));
+    fn a_copy_is_named_after_its_bytes() {
+        let root = std::env::temp_dir().join(format!("lc-lutprofiles-named-{}", std::process::id()));
         for ext in ["xmp", "cube", "dcp"] {
             let dir = root.join(ext);
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            let first = dir.join(format!("pack.{ext}")).to_string_lossy().to_string();
-            let windows = format!("C:\\Lib\\Profiles\\PACK_2.{}", ext.to_uppercase());
-            let held = super::HeldNames::of([first.as_str(), windows.as_str()]);
-            let f = super::write_profile_copy(&dir, "pack", ext, b"new", None, &held).unwrap();
-            assert_eq!(f, dir.join(format!("pack_3.{ext}")), ".{ext}: the first name no prefs hold");
-            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, ".{ext}: no other file written");
-            let free = super::write_profile_copy(&dir, "other", ext, b"new", None, &held).unwrap();
-            assert_eq!(free, dir.join(format!("other.{ext}")), ".{ext}: other names stay free");
+            let v1 = super::write_profile_copy(&dir, "pack", ext, b"v1", None).unwrap();
+            assert!(v1.created, ".{ext}");
+            let again = super::write_profile_copy(&dir, "pack", ext, b"v1", None).unwrap();
+            assert_eq!((&again.path, again.created), (&v1.path, false), ".{ext}: the same bytes are the copy there");
+            let v2 = super::write_profile_copy(&dir, "pack", ext, b"v2", None).unwrap();
+            assert_ne!(v2.path, v1.path, ".{ext}: other bytes have another name");
+            assert_eq!((std::fs::read(&v1.path).unwrap(), std::fs::read(&v2.path).unwrap()), (b"v1".to_vec(), b"v2".to_vec()), ".{ext}");
+            let other = super::write_profile_copy(&dir, "other", ext, b"v1", None).unwrap();
+            assert_ne!(other.path, v1.path, ".{ext}: another profile's copy of the same bytes is its own");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, ".{ext}: no other file written");
+            // (each name is the profile's stem, then the hash: one profile's names are never another's)
+            for f in [&v1.path, &v2.path] {
+                let name = f.file_name().unwrap().to_str().unwrap();
+                assert!(name.starts_with("pack-") && name.ends_with(&format!(".{ext}")), "{name}");
+                assert!(name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.'), "{name}");
+            }
         }
+        // the longest stem a copy may have still names a file every file system takes
+        let long = "a".repeat(super::MAX_COPY_STEM);
+        let name = super::copy_name(&root, &long, "cube", b"v1");
+        assert!(name.file_name().unwrap().len() < 255, "{name:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// For every kind of copy, on a volume with hard links, one without them, and one without file ids.
+    /// A file under a copy's name with other bytes is never replaced, also when another writer puts it there between
+    /// the look and the copy's publication: the copy fails, saying which file is in the way. One with the same bytes is
+    /// the copy. For every kind of copy, on a volume with hard links, one without them, and one without file ids.
     #[test]
-    fn a_copy_never_replaces_a_file_that_took_its_name_meanwhile() {
+    fn a_copy_never_replaces_a_file_under_its_name() {
         fn theirs(f: &std::path::Path) {
             std::fs::write(f, "theirs").unwrap();
+        }
+        fn same(f: &std::path::Path) {
+            std::fs::write(f, "ours").unwrap();
         }
         let root = std::env::temp_dir().join(format!("lc-lutprofiles-race-{}", std::process::id()));
         for (mode, volume) in ["hard links", "no hard links", "no file ids"].into_iter().enumerate() {
@@ -1339,13 +1349,19 @@ mod tests {
                 let dir = root.join(format!("{mode}-{ext}"));
                 let _ = std::fs::remove_dir_all(&dir);
                 std::fs::create_dir_all(&dir).unwrap();
+                let name = super::copy_name(&dir, "pack", ext, b"ours");
                 super::before_publish(theirs);
-                let ours = super::write_profile_copy(&dir, "pack", ext, b"ours", None, &super::HeldNames::default()).unwrap();
-                let taken = dir.join(format!("pack.{ext}"));
-                assert_eq!(std::fs::read_to_string(&taken).unwrap(), "theirs", "{volume}, .{ext}: the other writer's file stays");
-                assert_ne!(ours, taken, "{volume}, .{ext}");
-                assert_eq!(std::fs::read_to_string(&ours).unwrap(), "ours", "{volume}, .{ext}: the copy has a name of its own");
-                assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "{volume}, .{ext}: no temp file left");
+                let e = super::write_profile_copy(&dir, "pack", ext, b"ours", None).unwrap_err();
+                assert!(e.contains(&name.display().to_string()), "{volume}, .{ext}: {e}");
+                assert_eq!(std::fs::read_to_string(&name).unwrap(), "theirs", "{volume}, .{ext}: the other writer's file stays");
+                // (and when it was there before the look)
+                assert!(super::write_profile_copy(&dir, "pack", ext, b"ours", None).is_err(), "{volume}, .{ext}");
+                assert_eq!(std::fs::read_to_string(&name).unwrap(), "theirs", "{volume}, .{ext}");
+                assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "{volume}, .{ext}: no temp file left");
+                std::fs::remove_file(&name).unwrap();
+                super::before_publish(same);
+                let ours = super::write_profile_copy(&dir, "pack", ext, b"ours", None).unwrap();
+                assert_eq!((ours.path, ours.created), (name, false), "{volume}, .{ext}: the same bytes are the copy");
             }
         }
         let _ = std::fs::remove_dir_all(&root);
