@@ -577,7 +577,7 @@ impl Preset {
             return (current.clone(), fallbacks);
         }
         let amount = amount.max(0.0);
-        let Some(masks) = self.settings.get("masks").and_then(Value::as_array).filter(|m| !m.is_empty()) else {
+        let Some(masks) = self.settings.get("masks").and_then(Value::as_array) else {
             let (out, merge_failed) = compose_named(current, original, &self.settings, amount);
             fallbacks.merge_failed = merge_failed;
             return (out, fallbacks);
@@ -1010,6 +1010,37 @@ mod tests {
             let want = (y0 + (0.2 - y0) * t).clamp(0.0, 1.0);
             assert!((y - want).abs() < 1e-9, "{t}: curve y(0.3) {y}, want {want}");
         }
+    }
+
+    #[test]
+    fn empty_masks_group_preserves_target_masks() {
+        let mut source = DevelopSettings::default();
+        source.light.exposure = 1.0;
+        let p = Preset::from_settings("p", "P", "User", &source, &[SettingsGroup::Light, SettingsGroup::Masks]);
+        assert_eq!(p.settings.get("masks"), Some(&json!([])));
+
+        let mut photo = DevelopSettings {
+            masks: vec![
+                crate::Mask { id: 9, name: "Foreground".into(), ..Default::default() },
+                crate::Mask { id: 3, name: "Background".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        photo.masks[0].adjust.exposure = 0.5;
+        photo.masks[1].adjust.exposure = -0.5;
+
+        photo.light.exposure = 2.0;
+        let mut original = DevelopSettings::default();
+        original.light.exposure = -0.5;
+        let (half, report) = p.apply_on_reporting(&photo, &original, 0.5);
+        assert_eq!(half.light.exposure, 0.25);
+        assert_eq!(half.masks, photo.masks);
+        assert!(!report.merge_failed);
+        assert_eq!(report.masks_skipped, 0);
+
+        let out = p.apply(&photo, 1.0);
+        assert_eq!(out.light.exposure, 1.0);
+        assert_eq!(out.masks, photo.masks);
     }
 
     /// A preset changes only the settings it names: a setting in a group it styles but does not
