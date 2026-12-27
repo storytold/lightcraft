@@ -82,6 +82,15 @@ pub fn complete_inventory(bytes: &[u8]) -> Result<MetadataInventory, InventoryEr
     craft_metadata::inventory(bytes)
 }
 
+/// Inventory a TIFF supplied as an Exif block by a container reader.
+fn exif_inventory(tiff: &[u8]) -> Result<MetadataInventory, InventoryError> {
+    // The shared dispatcher checks for CR3 before TIFF, and their header checks can overlap.
+    if craft_tiff::Tiff::sniff(tiff).is_none() || craft_metadata::cr3::is_cr3(tiff) {
+        return Err(InventoryError::Unreadable("expected a TIFF header in Exif metadata".into()));
+    }
+    craft_metadata::inventory(tiff)
+}
+
 /// Any GPS tag counts, not only a complete coordinate pair: the projected [`Metadata`] keeps GPS
 /// only when latitude and longitude both read, yet a lone latitude is still a location. A GPS IFD
 /// pointer whose directory can't be read counts too, and so does any directory the reader couldn't
@@ -99,9 +108,9 @@ pub fn exif_has_location(tiff: &[u8]) -> bool {
     gps || try_read_exif(tiff).map_or(true, |m| has_location(&m))
 }
 
-/// Whether a complete metadata inventory carries GPS or place metadata in any Exif block or XMP
-/// packet. XMP parse errors and truncated property inventories are reported as errors instead of
-/// being read as location-free.
+/// Whether a complete metadata inventory carries GPS or place metadata in Exif, XMP, or IPTC.
+/// XMP parse errors and truncated property inventories are reported as errors instead of being
+/// read as location-free.
 pub fn inventory_has_location(inventory: &MetadataInventory) -> Result<bool, String> {
     const MISSING_EXTENSION: &str = "the XMP announces Extended XMP that the file doesn't hold in full under the same GUID";
     let extended: Vec<&str> = inventory
@@ -129,7 +138,7 @@ pub fn inventory_has_location(inventory: &MetadataInventory) -> Result<bool, Str
                 return Err(MISSING_EXTENSION.into());
             }
         }
-        if packet.has_location_metadata() {
+        if xmp::inventory_has_location(&packet) {
             return Ok(true);
         }
     }
@@ -138,8 +147,9 @@ pub fn inventory_has_location(inventory: &MetadataInventory) -> Result<bool, Str
     }
     if let Some(embedded) = inventory.embedded.exif.as_deref()
         && !inventory.exif.iter().any(|block| block.as_slice() == embedded)
+        && exif_has_location(embedded)
     {
-        return Ok(exif_has_location(embedded));
+        return Ok(true);
     }
     for iptc in &inventory.iptc {
         if craft_metadata::iptc_has_location(iptc).map_err(|error| format!("malformed IPTC-IIM: {error}"))? {

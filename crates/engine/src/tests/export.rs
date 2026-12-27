@@ -2123,13 +2123,18 @@ fn psd_with_exif_resource(id: u16, metadata: &lightcraft_meta::Metadata) -> Vec<
     psd
 }
 
+fn iptc_city_dataset(city: &str) -> Vec<u8> {
+    let code = u16::try_from(city.len()).unwrap().to_be_bytes();
+    let mut iim = vec![0x1c, 2, 90, code[0], code[1]];
+    iim.extend_from_slice(city.as_bytes());
+    iim
+}
+
 fn jpeg_with_iptc_city(city: &str) -> Vec<u8> {
     let pixels = [96u8; 12];
     let image = lightcraft_codecs::EncodeImage::new(2, 2, 3, lightcraft_codecs::Samples::U8(&pixels));
     let jpeg = lightcraft_codecs::encode_jpeg(&image, 90, lightcraft_codecs::ChromaSubsampling::S444, &Default::default()).unwrap();
-    let code = u16::try_from(city.len()).unwrap().to_be_bytes();
-    let mut iim = vec![0x1c, 2, 90, code[0], code[1]];
-    iim.extend_from_slice(city.as_bytes());
+    let iim = iptc_city_dataset(city);
     let mut photoshop = b"Photoshop 3.0\0".to_vec();
     photoshop.extend_from_slice(b"8BIM\x04\x04\x00\x00");
     photoshop.extend_from_slice(&u32::try_from(iim.len()).unwrap().to_be_bytes());
@@ -2191,12 +2196,14 @@ fn raf_with_embedded_jpeg(jpeg: &[u8]) -> Vec<u8> {
     raf
 }
 
+fn cr3_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    [u32::try_from(body.len() + 8).unwrap().to_be_bytes().as_slice(), kind, body].concat()
+}
+
 fn cr3_with_xmp(packet: &str) -> Vec<u8> {
-    let bx = |kind: &[u8], body: &[u8]| [&((body.len() + 8) as u32).to_be_bytes()[..], kind, body].concat();
-    let mut cr3 = bx(b"ftyp", b"crx \0\0\0\0crx ");
-    let xmp_uuid: [u8; 16] = [0xbe, 0x7a, 0xcf, 0xcb, 0x97, 0xa9, 0x42, 0xe8, 0x9c, 0x71, 0x99, 0x94, 0x91, 0xe3, 0xaf, 0xac];
-    let body = [&xmp_uuid[..], packet.as_bytes()].concat();
-    cr3.extend(bx(b"uuid", &body));
+    let mut cr3 = cr3_box(b"ftyp", b"crx \0\0\0\0crx ");
+    let body = [lightcraft_meta::cr3::XMP_UUID.as_slice(), packet.as_bytes()].concat();
+    cr3.extend(cr3_box(b"uuid", &body));
     cr3
 }
 
@@ -2372,6 +2379,107 @@ fn remove_location_checks_raf_and_cr3_metadata() {
             assert!(error.contains("can't verify location metadata") || error.contains("can't remove the location"), "{name}: {error}");
             let expected = expected.unwrap();
             assert!(error.contains(expected), "{name}: {error}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn remove_location_checks_cr3_merged_exif_and_preview_iptc() {
+    use craft_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value, tags};
+
+    let dir = temp_dir("export-noloc-cr3-exif-iptc");
+    let cmt1 = lightcraft_meta::write_exif(&lightcraft_meta::Metadata { make: Some("Canon".into()), ..Default::default() });
+    // A version-only CMT4 makes the merged Exif distinct even when the preview is the sole source of location.
+    let gps_version = IfdBuilder::new().with(tags::GPS_VERSION_ID, Value::Byte(vec![2, 3, 0, 0]));
+    let gps_position = gps_version
+        .clone()
+        .with(tags::GPS_LATITUDE_REF, Value::Ascii("N".into()))
+        .with(tags::GPS_LATITUDE, Value::Rational(vec![(45, 1), (0, 1), (0, 1)]))
+        .with(tags::GPS_LONGITUDE_REF, Value::Ascii("E".into()))
+        .with(tags::GPS_LONGITUDE, Value::Rational(vec![(7, 1), (0, 1), (0, 1)]));
+    let canon_uuid = [0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48];
+    let mut session = Session::new().with_fs();
+    let keep = ExportOptions { remove_location: false, ..original_remove_options() };
+    for (name, gps, has_gps, city) in [
+        ("MergedGps.cr3", &gps_position, true, None),
+        ("PreviewCity.cr3", &gps_version, false, Some("Rome")),
+        ("Clean.cr3", &gps_version, false, None),
+    ] {
+        let cmt4 = TiffWriter::new(ByteOrder::Little, false).write(std::slice::from_ref(gps)).unwrap();
+        let canon = [canon_uuid.as_slice(), &cr3_box(b"CMT1", &cmt1), &cr3_box(b"CMT4", &cmt4)].concat();
+        let mut bytes = cr3_box(b"ftyp", b"crx \0\0\0\0crx ");
+        bytes.extend(cr3_box(b"moov", &cr3_box(b"uuid", &canon)));
+        if let Some(city) = city {
+            let jpeg = jpeg_with_iptc_city(city);
+            let mut preview = vec![0; 16];
+            preview[6..8].copy_from_slice(&2u16.to_be_bytes());
+            preview[8..10].copy_from_slice(&2u16.to_be_bytes());
+            preview[12..16].copy_from_slice(&u32::try_from(jpeg.len()).unwrap().to_be_bytes());
+            preview.extend(jpeg);
+            bytes.extend(cr3_box(b"PRVW", &preview));
+        }
+
+        let inventory = lightcraft_meta::complete_inventory(&bytes).unwrap();
+        let merged = inventory.embedded.exif.as_ref().unwrap();
+        assert!(!inventory.exif.contains(merged), "{name}: merged Exif must be distinct");
+        assert!(inventory.exif.iter().all(|block| !lightcraft_meta::exif_has_location(block)), "{name}: the individual CMT blocks have no location");
+        assert_eq!(lightcraft_meta::try_read_exif(merged).unwrap().gps.is_some(), has_gps, "{name}");
+        assert_eq!(lightcraft_meta::exif_has_location(merged), has_gps, "{name}");
+        let expected_iptc: Vec<_> = city.map(iptc_city_dataset).into_iter().collect();
+        assert_eq!(inventory.iptc, expected_iptc, "{name}: the inventory must read the preview city dataset");
+
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let id = add_original_photo(&mut session, &path, name, "CR3");
+        assert_eq!(export_photo(&mut session, id, &keep, 1).unwrap().bytes, bytes, "{name}");
+        let result = export_photo(&mut session, id, &original_remove_options(), 1);
+        if has_gps || city.is_some() {
+            let error = result.err().expect("embedded location must refuse Original export");
+            assert!(error.contains("can't remove the location"), "{name}: {error}");
+        } else {
+            assert_eq!(result.unwrap().bytes, bytes, "{name}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn remove_location_checks_jpeg_lightcraft_location_by_namespace() {
+    let dir = temp_dir("export-noloc-jpeg-lc-location");
+    let ordinary = lightcraft_meta::write_xmp_lc(&Default::default(), &[("location", "Old Town")]);
+    let aliased = ordinary.replace("xmlns:lc=", "xmlns:place=").replace("lc:location", "place:location");
+    let foreign = ordinary.replace(lightcraft_meta::LC_NS, "urn:example:foreign");
+    let blank = lightcraft_meta::write_xmp_lc(&Default::default(), &[("location", "  ")]);
+    let cases = [
+        ("Ordinary.jpg", ordinary, Some("Old Town")),
+        ("Aliased.jpg", aliased, Some("Old Town")),
+        ("Foreign.jpg", foreign, None),
+        ("Blank.jpg", blank, Some("")),
+    ];
+
+    let mut session = Session::new().with_fs();
+    let keep = ExportOptions { remove_location: false, ..original_remove_options() };
+    for (name, packet, location) in cases {
+        let bytes = jpeg_with_packet(&packet);
+        let inventory = lightcraft_meta::complete_inventory(&bytes).unwrap();
+        let embedded = &inventory.xmp[0].packet;
+        assert_eq!(embedded, &packet, "{name}");
+        let xmp = lightcraft_meta::parse_xmp(embedded).unwrap();
+        assert!(xmp.metadata.sublocation.is_none(), "{name}: the standard place field is absent");
+        assert_eq!(xmp.values.get("lc:location").and_then(lightcraft_meta::XmpValue::text), location, "{name}");
+
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        session.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+        let id = session.catalog.photos().find(|photo| photo.file_name == name).unwrap().id;
+        assert_eq!(export_photo(&mut session, id, &keep, 1).unwrap().bytes, bytes, "{name}");
+        let result = export_photo(&mut session, id, &original_remove_options(), 1);
+        if location.is_some_and(|location| !location.is_empty()) {
+            let error = result.err().expect("LightCraft location must refuse Original export");
+            assert!(error.contains("can't remove the location"), "{name}: {error}");
+        } else {
+            assert_eq!(result.unwrap().bytes, bytes, "{name}");
         }
     }
     let _ = std::fs::remove_dir_all(&dir);

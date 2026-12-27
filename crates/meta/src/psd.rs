@@ -25,47 +25,38 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<Embedded> {
     Some(Embedded { exif: exif.map(crate::strip_exif_header).map(<[u8]>::to_vec), xmp: xmp.map(str::to_owned), ..Default::default() })
 }
 
-fn validate_exif(exif: &[u8]) -> Result<(), InventoryError> {
-    let (_, complete) = craft_tiff::Tiff::parse_with_status(exif, &craft_tiff::ParseOptions::default())
-        .map_err(|error| InventoryError::Unreadable(format!("malformed PSD/PSB EXIF: {error}")))?;
-    if !complete {
-        return Err(InventoryError::Unreadable("malformed PSD/PSB: incomplete EXIF structure".into()));
-    }
-    crate::try_read_exif(exif).map_err(|_| InventoryError::Unreadable("malformed PSD/PSB: invalid EXIF structure".into()))?;
-    Ok(())
-}
-
 /// Complete metadata inventory of a PSD/PSB head: a malformed head, resource list, duplicate
 /// EXIF/XMP resource, or invalid XMP UTF-8 is refused instead of treated as absent. Both EXIF
-/// data resources (1058 and 1059) and IPTC-NAA (1028) are included in the inventory.
+/// data resources (1058 and 1059), their TIFF XMP and IPTC tags, and the IPTC-NAA resource (1028)
+/// are included in the inventory.
 pub(crate) fn inventory(bytes: &[u8]) -> Result<MetadataInventory, InventoryError> {
     let head = craft_psd::Head::from_bytes(bytes).map_err(|error| InventoryError::Unreadable(format!("malformed PSD/PSB: {error}")))?;
     let Some((exif, xmp)) = craft_psd::resources::unique_exif_xmp(&head.resources) else {
         return Err(InventoryError::Unreadable("malformed PSD/PSB: duplicate or invalid EXIF/XMP resource".into()));
     };
-    let mut exif_blocks = Vec::new();
-    if let Some(exif) = exif {
-        exif_blocks.push(crate::strip_exif_header(exif).to_vec());
-    }
-    let mut exif_data_2_seen = false;
-    for resource in head.resources.iter().filter(|resource| resource.id == EXIF_DATA_2) {
-        if exif_data_2_seen {
-            return Err(InventoryError::Unreadable("malformed PSD/PSB: duplicate EXIF data 2 resource".into()));
-        }
-        exif_data_2_seen = true;
-        exif_blocks.push(crate::strip_exif_header(&resource.data).to_vec());
-    }
-    for exif in &exif_blocks {
-        validate_exif(exif)?;
+    let mut exif_data_2 = head.resources.iter().filter(|resource| resource.id == EXIF_DATA_2);
+    let secondary_exif = exif_data_2.next().map(|resource| resource.data.as_slice());
+    if exif_data_2.next().is_some() {
+        return Err(InventoryError::Unreadable("malformed PSD/PSB: duplicate EXIF data 2 resource".into()));
     }
     let xmp = xmp.map(str::to_owned);
     if let Some(packet) = xmp.as_deref() {
         craft_metadata::parse_xmp(packet).map_err(|error| InventoryError::Unreadable(format!("malformed PSD/PSB XMP: {error}")))?;
     }
     let iptc: Vec<Vec<u8>> = head.resources.iter().filter(|resource| resource.id == IPTC_NAA).map(|resource| resource.data.clone()).collect();
-    let embedded = Embedded { exif: exif_blocks.first().cloned(), xmp: xmp.clone(), iptc: iptc.first().cloned(), ..Default::default() };
+    let embedded = Embedded { xmp: xmp.clone(), iptc: iptc.first().cloned(), ..Default::default() };
     let xmp = xmp.into_iter().map(|packet| InventoryXmp { packet, kind: XmpKind::Standard }).collect();
-    Ok(MetadataInventory::from_parts(embedded, xmp, exif_blocks, iptc))
+    let mut out = MetadataInventory::from_parts(embedded, xmp, Vec::new(), iptc);
+    for tiff in exif.into_iter().chain(secondary_exif).map(crate::strip_exif_header) {
+        let tagged = crate::exif_inventory(tiff).map_err(|error| InventoryError::Unreadable(format!("malformed PSD/PSB EXIF: {error}")))?;
+        out.embedded.exif = out.embedded.exif.or(tagged.embedded.exif);
+        out.embedded.xmp = out.embedded.xmp.or(tagged.embedded.xmp);
+        out.embedded.iptc = out.embedded.iptc.or(tagged.embedded.iptc);
+        out.exif.extend(tagged.exif);
+        out.xmp.extend(tagged.xmp);
+        out.iptc.extend(tagged.iptc);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -281,6 +272,48 @@ mod tests {
         let malformed = image(1, &[], &resource(1028, b"", b"not iptc"));
         let inventory = crate::complete_inventory(&malformed).unwrap();
         assert!(crate::inventory_has_location(&inventory).is_err(), "malformed IPTC-IIM must be refused");
+    }
+
+    #[test]
+    fn complete_inventory_reads_location_in_secondary_exif_tiff_tags() {
+        use craft_tiff::{IfdBuilder, TiffWriter, Value, tags};
+
+        let primary = crate::write_exif(&Metadata { model: Some("Primary".into()), ..Default::default() });
+        let standalone = crate::write_xmp(&Metadata { title: Some("Standalone".into()), ..Default::default() }, None);
+        let shown =
+            r#"<iptc:LocationShown><rdf:Bag><rdf:li rdf:parseType="Resource"><iptc:City>Paris</iptc:City></rdf:li></rdf:Bag></iptc:LocationShown>"#;
+        let plain = r#"<dc:format>image/vnd.adobe.photoshop</dc:format>"#;
+        for (property, dataset, located) in [(shown, 5, true), (plain, 90, true), (plain, 5, false)] {
+            let packet = format!(
+                r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:iptc="http://iptc.org/std/Iptc4xmpExt/2008-02-29/" xmlns:dc="http://purl.org/dc/elements/1.1/">{property}</rdf:Description></rdf:RDF>"#
+            );
+            let iim = [0x1c, 2, dataset, 0, 4, b'R', b'o', b'm', b'e'];
+            let mut ifd = IfdBuilder::new();
+            ifd.set(tags::XMP, Value::Byte(packet.as_bytes().to_vec()));
+            ifd.set(tags::IPTC_NAA, Value::Undefined(iim.to_vec()));
+            let secondary = TiffWriter::default().write(&[ifd]).unwrap();
+            let resources = [resource(1058, b"", &primary), resource(1059, b"", &secondary), resource(1060, b"", standalone.as_bytes())];
+            let file = image(1, &[], &resources.concat());
+
+            let inventory = crate::complete_inventory(&file).unwrap();
+            assert_eq!(inventory.exif, [primary.clone(), secondary]);
+            assert_eq!(inventory.embedded.xmp.as_deref(), Some(standalone.as_str()));
+            let packets: Vec<_> = inventory.xmp.iter().map(|xmp| xmp.packet.as_str()).collect();
+            assert_eq!(packets, [standalone.as_str(), packet.as_str()]);
+            assert_eq!(inventory.iptc, [iim.to_vec()]);
+            assert_eq!(crate::inventory_has_location(&inventory).unwrap(), located);
+        }
+    }
+
+    #[test]
+    fn complete_inventory_requires_a_complete_tiff_in_exif_resources() {
+        let truncated_tiff = b"II*\0\x08\0\0\0";
+        let jpeg_markers = b"\xff\xd8\xff\xd9";
+        assert!(craft_metadata::inventory(jpeg_markers).is_ok());
+        for block in [truncated_tiff.as_slice(), jpeg_markers.as_slice()] {
+            let file = image(1, &[], &resource(1059, b"", block));
+            assert!(crate::complete_inventory(&file).is_err());
+        }
     }
 
     #[test]
