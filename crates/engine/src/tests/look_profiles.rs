@@ -1173,8 +1173,9 @@ fn profile_files(lib: &Path) -> Vec<String> {
 /// machine's (the library was moved, or made on Windows), and the copy is missing. While saves fail, a newer version
 /// is imported, then the saved one again (which brings back the very name the saved entry resolves to), then a newer
 /// one again. The copy the saved preferences name stays: the library opened again has the saved settings with their
-/// colour table, and the copies no profile names went at that open. Before, the restored copy counted as one no save
-/// had named, because only the exact spelling of the saved path counted, and the third import removed it.
+/// colour table, and the copies no profile names went at that open. Put back by hand while the library is open, the
+/// copy also stays through a save. Before, the restored copy counted as one no save had named, because only the exact
+/// spelling of the saved path counted, and the third import removed it.
 #[test]
 fn a_restored_copy_named_in_another_form_stays_while_saves_fail() {
     for form in ["moved", "windows"] {
@@ -1222,8 +1223,19 @@ fn a_restored_copy_named_in_another_form_stays_while_saves_fail() {
         assert_eq!(p.file, saved.file, "{form}: the saved entry reads its copy here");
         assert_eq!(p.look.unwrap().settings, saved.look.clone().unwrap().settings, "{form}: with the saved settings");
         assert!(s.media.imported_profiles.table(&saved.id).is_some(), "{form}: and the colour table saved with them");
-        assert_eq!(profile_files(&lib), [name], "{form}: the copies no profile names went at the open");
+        assert_eq!(profile_files(&lib), [name.clone()], "{form}: the copies no profile names went at the open");
         drop(s);
+        // the copy missing at an open again (the saved path keeps its form), then put back by hand while the library is
+        // open, and a save lands: it is the file the saved entry names, so it stays
+        let bytes = std::fs::read(&saved.file).unwrap();
+        std::fs::remove_file(&saved.file).unwrap();
+        let mut s = open();
+        assert_eq!(the_profile(&s).file, elsewhere, "{form}");
+        std::fs::write(&saved.file, &bytes).unwrap();
+        s.save_prefs().unwrap();
+        assert_eq!(profile_files(&lib), [name], "{form}: a save keeps the copy the saved entry names in its own form");
+        drop(s);
+        assert!(open().media.imported_profiles.table(&saved.id).is_some(), "{form}: and the library opens whole");
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&lib);
     }
