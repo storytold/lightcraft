@@ -376,3 +376,32 @@ fn local_records_of_library_photos_files_are_forgotten() {
     assert!(new.join("a.png").exists(), "no file is touched");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A Local record from before browse baselines doesn't show that its capture time was corrected, so
+/// opening the library, which is no undo step, keeps it beside the library photo of the same file.
+#[test]
+fn a_doubled_local_record_without_a_baseline_keeps_its_corrected_capture_time() {
+    use lightcraft_catalog::Op;
+    let root = temp_dir("doubled-legacy");
+    let (pics, lib) = (root.join("pics"), root.join("lib"));
+    png(&pics.join("a.png"), 1);
+    let clock = Arc::new(Mutex::new("2026-08-01T10:00:00".to_string()));
+    let mut s = open(&lib, &clock);
+    s.execute("library.import", &json!({"paths": [pics.to_string_lossy()]})).unwrap();
+    let mut legacy = (**s.catalog.photos().find(|p| p.in_library()).unwrap()).clone();
+    legacy.id = s.catalog.alloc_photo_id();
+    legacy.local = true;
+    legacy.local_baseline = None;
+    let id = legacy.id;
+    s.commit("setup", Op::AddPhoto { photo: Box::new(legacy) }).unwrap();
+    s.selection = Selection::single(id);
+    s.execute("photo.setCaptureTime", &json!({"time": "2020-01-02T03:04:05"})).unwrap();
+    assert!(s.catalog.photo(id).unwrap().untouched_local(), "the correction doesn't show on the record");
+    look_elsewhere(&mut s);
+    s.close_library().unwrap();
+    drop(s);
+    let s = open(&lib, &clock);
+    let kept = s.catalog.photo(id).and_then(|p| p.captured.clone());
+    assert_eq!(kept.as_deref(), Some("2020-01-02T03:04:05"), "the correction is still there");
+    let _ = std::fs::remove_dir_all(&root);
+}
