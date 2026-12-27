@@ -435,11 +435,13 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
         library_hashes(input.library.photos().filter(|p| !p.local), probed_hashes).into_iter().map(|(h, id)| (h, Some(id.0))).collect();
     // A library photo whose file no longer holds the content it stored is no copy of anything by it, as the import
     // decides it ([`super::holder`]): looked at here, on the scan's thread (a photo in Recently Deleted is offered for
-    // Restore, which checks its file itself)
+    // Restore, which checks its file itself). A file read for it is a step of the progress; ✕ stops the reading, and a
+    // content not reached counts as the library's.
     let counts = |q: &Photo| !q.local && !q.deleted;
+    let reading = super::Reading::on_worker(&progress.cancel, &progress.total, &progress.done);
     seen_hash.retain(|h, id| {
         let Some(first) = id.map(PhotoId).filter(|first| input.library.photo(*first).is_some_and(|p| counts(p))) else { return true };
-        let found = super::holder(&input.library, first, h, &input.memo, counts);
+        let found = super::holder(&input.library, first, h, &input.memo, &reading, counts);
         *id = found.id.map(|i| i.0);
         id.is_some()
     });

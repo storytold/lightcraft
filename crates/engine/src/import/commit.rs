@@ -915,7 +915,8 @@ fn holder_now(s: &Session, opts: &ImportOptions, id: PhotoId, hash: &str, report
     if !s.catalog.photo(id).is_some_and(|p| counts(p)) {
         return Some(id);
     }
-    let found = super::holder(&s.catalog, id, hash, &s.content_memo, counts);
+    // (no file is read here, on the window's thread: a file not known unchanged counts, as preparation's unread ones do)
+    let found = super::holder(&s.catalog, id, hash, &s.content_memo, &super::Reading::NONE, counts);
     for c in found.changed {
         if !report.changed.contains(&c.0) {
             report.changed.push(c.0);

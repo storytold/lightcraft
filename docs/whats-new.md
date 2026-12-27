@@ -3,11 +3,13 @@
 ## Unreleased
 
 ### Import no longer skips a file whose twin in the library was saved over
-- A photo counts as already imported only while its file in the library still holds the same bytes. If you saved over
-  a library photo in another editor (or deleted its file), importing a file with its old bytes, from a backup, a card
-  or a watched folder, adds that file instead of skipping it as a duplicate; the import preview offers it too. The
-  changed photo is left as it was (Reload from Disk or Synchronize Folder brings it up to date). A library file that
-  is unchanged since LightCraft last read it is not read again, and one on a volume that is offline still counts.
+- A photo counts as already imported unless its file in the library now holds other bytes. If you saved over a
+  library photo in another editor, importing a file with its old bytes, from a backup, a card or a watched folder,
+  adds that file instead of skipping it as a duplicate; the import preview offers it too. The changed photo is left
+  as it was (Reload from Disk or Synchronize Folder brings it up to date). A photo whose file is missing (renamed,
+  moved, deleted or offline) still counts, so Find Missing can relink it.
+- A library file not modified since its photo was imported is not read to tell, so importing a card imported before
+  reads none of the library's files. A changed one is read once per session, in the background, and ✕ stops it.
 - Edit In again after your editor saved over the last edit copy adds the new render and reloads that copy from disk,
   however many photos once held the same content.
 

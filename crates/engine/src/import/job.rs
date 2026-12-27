@@ -45,6 +45,8 @@ pub struct ImportJob {
     looked_up: Option<lightcraft_catalog::Catalog>,
     /// What library files held when they were last read ([`crate::Session::content_memo`]).
     memo: super::ContentMemo,
+    /// The contents [`ImportJob::check_holders`] has asked about.
+    holders_asked: std::collections::HashSet<String>,
     /// The library's files and the ones earlier batches brought in, by stem: what each batch's
     /// files are ranked against for the shared stem sidecars ([`crate::sidecar::ImportStems::against`]).
     /// Made with the first files, from the library as it was then.
@@ -1173,6 +1175,7 @@ impl ImportJob {
             library: Some((s.catalog.clone(), fresh)),
             looked_up: None,
             memo: s.content_memo.clone(),
+            holders_asked: Default::default(),
             stem_rivals: None,
             by_path: HashMap::new(),
             local_files: HashMap::new(),
@@ -1324,6 +1327,9 @@ impl ImportJob {
             files.iter().filter(|f| is_browsed(f)).map(|f| (f.as_str(), self.local_files.get(f.as_str()).map_or(0, |(size, _)| *size))).collect();
         let mut looked_at = browsed_files_changed(&browsed, cancel).into_iter();
         let verdicts: Vec<Option<BrowsedFile>> = files.iter().map(|f| is_browsed(f).then(|| looked_at.next()).flatten()).collect();
+        // (a browsed file is promoted unless the library has its content: asked as for any other file)
+        let browsed_contents: Vec<String> = browsed.iter().filter_map(|(f, _)| self.by_path.get(*f)?.2.clone()).collect();
+        self.check_holders(browsed_contents.iter(), out, cancel);
         let mut todo = Vec::new();
         let mut changed = HashMap::new();
         let adding = self.opts.mode == ImportMode::Add && !local;
@@ -1400,25 +1406,28 @@ impl ImportJob {
         PreparedItem::Promote(id, None)
     }
 
-    /// Point each content of `probed` the library has at the photo whose file still holds it ([`super::holder`]), or
-    /// forget it when none does, so the file is imported; the photos found changed go to `out.changed`. A photo in
-    /// Recently Deleted is looked at only when the import leaves it there (Restore has its own check of the file).
-    /// A Cancel stops the looking: the contents not reached count as the library's, as they always did.
-    fn check_holders(&mut self, probed: &[Result<ProbeInfo, String>], out: &mut Prepared, cancel: &std::sync::atomic::AtomicBool) {
+    /// Point each content in `hashes` the library has at the photo whose file still holds it ([`super::holder`]), or
+    /// forget it when none does, so the file is imported; the photos found changed go to `out.changed`. Every content
+    /// [`ImportJob::by_hash`] is asked for is first passed here: the browsed files' before they are promoted
+    /// ([`ImportJob::sort_by_library`]), the probed files' before anything is matched by them. A photo in Recently
+    /// Deleted is looked at only when the import leaves it there (Restore has its own check of the file). The reads are
+    /// counted with the files read; a Cancel stops them: the contents not reached count as the library's, as they
+    /// always did.
+    fn check_holders<'h>(&mut self, hashes: impl Iterator<Item = &'h String>, out: &mut Prepared, cancel: &std::sync::atomic::AtomicBool) {
         // (browsing looks no duplicate up)
         let Some(library) = self.looked_up.as_ref().filter(|_| !self.opts.local) else { return };
         let skip = self.opts.on_deleted == OnDeleted::Skip;
         let counts = |q: &Photo| !q.local && (!q.deleted || skip);
-        let mut asked = std::collections::HashSet::new();
-        for h in probed.iter().filter_map(|p| p.as_ref().ok()?.content_hash.as_ref()) {
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                break;
-            }
-            let Some(Some(first)) = self.by_hash.get(h).copied() else { continue };
-            if !asked.insert(h) || !library.photo(first).is_some_and(|p| counts(p)) {
+        let reading = super::Reading::on_worker(cancel, &self.read_total, &self.read_done);
+        for h in hashes {
+            if !self.holders_asked.insert(h.clone()) {
                 continue;
             }
-            let found = super::holder(library, first, h, &self.memo, counts);
+            let Some(Some(first)) = self.by_hash.get(h).copied() else { continue };
+            if !library.photo(first).is_some_and(|p| counts(p)) {
+                continue;
+            }
+            let found = super::holder(library, first, h, &self.memo, &reading, counts);
             for id in found.changed {
                 if !out.changed.contains(&id) {
                     out.changed.push(id);
@@ -1558,7 +1567,7 @@ impl ImportJob {
         crate::memory::release();
         // A library photo whose file no longer holds the content it stored is no copy of anything by that content: looked
         // at here, on the thread that prepares the files, before anything is skipped as its duplicate
-        self.check_holders(&probed, &mut out, cancel);
+        self.check_holders(probed.iter().filter_map(|p| p.as_ref().ok()?.content_hash.as_ref()), &mut out, cancel);
         // Who owns the shared stem sidecar (`IMG_0001.xmp`) among the library's files and the ones
         // arriving with this import: a JPEG or a TIFF arriving beside its raw reads its own sidecar
         // and never the raw's packet (issue #1905), in this batch or a later one.
@@ -2011,9 +2020,10 @@ impl ImportJob {
                 for h in r.info.content_hash.iter().chain(&r.input_hash) {
                     self.by_hash.entry(h.clone()).or_insert(None);
                 }
-                // what the file the photo will stand for holds, as it was just read: a later import of the same bytes asks
-                // the disk only for its stamp
-                if let Some(h) = &r.info.content_hash {
+                // what a copy this import wrote holds, as it was verified: a later import of the same bytes asks the disk
+                // only for its stamp (a file added in place is not noted: it may have changed since it was read, and its
+                // time tells whether it did)
+                if let Some(h) = r.info.content_hash.as_ref().filter(|_| r.copy.is_some()) {
                     self.memo.note(&r.stored, h);
                 }
             }

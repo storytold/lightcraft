@@ -286,8 +286,8 @@ pub struct ImportReport {
     pub kept: Vec<Kept>,
     /// (path, error)
     pub failed: Vec<(String, String)>,
-    /// Library photos whose files hold other bytes now than the content the library stored for them (an editor saved
-    /// over them; or gone from their folder): a file with their old bytes was not taken for their duplicate. Their
+    /// Library photos whose files were read and hold other bytes now than the content the library stored for them (an
+    /// editor saved over them): a file with their old bytes was not taken for their duplicate. Their
     /// records are left as they were (Reload from Disk or Synchronize Folder brings them up to date).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub changed: Vec<u64>,

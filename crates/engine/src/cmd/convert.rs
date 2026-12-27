@@ -726,9 +726,11 @@ fn edit_copy_inner(
     // saved over the last edit copy, the render is no copy of it, so import adds it and names that photo among
     // `changed` ([`crate::import::holder`]).
     let name = opts.file_name_for(&ph, 1);
-    // An edit copy in Recently Deleted whose file is gone holds no file import could match, but an unchanged render is
-    // that copy again: it is restored and relinked to the render (#3617), as Restore follows a photo's content
-    if let Some(copy) = trashed_copy_for(s, &out, &name, &dir) {
+    // An edit copy whose file is gone has no file that could prove it ([`prove_match`]), and import still takes the
+    // render for its duplicate (a missing file counts, so Find Missing can relink it), but an unchanged render is that
+    // copy again: it is relinked to the render (#3628), and restored when it is in Recently Deleted (#3617), as Restore
+    // follows a photo's content
+    if let Some(copy) = gone_copy_for(s, &out, &name, &dir) {
         let (copy, path, restored, stacked) = reused_copy(s, copy, id, &out)?;
         let mut copy = stacked_result(json!({"path": path, "id": copy, "original": id.0}), stacked);
         if restored {
@@ -829,9 +831,9 @@ fn left_changed(s: &Session, warnings: &mut Vec<Value>, to_reload: &[(lightcraft
 /// Deleted), if it is one. `name` is the render's file name and `dir` its folder.
 ///
 /// Import matched it by content only while its file holds the content the library stored for it, or can't be looked
-/// at ([`crate::import::holder`]), so its file is asked again here, through the same memory (its stamp alone, unless it
-/// changed since): a copy is reused only while its file holds exactly the render. A file that can't be read proves
-/// nothing. (A trashed copy whose file is gone is no match of import's: [`trashed_copy_for`] finds it before.)
+/// at ([`crate::import::holder`]), so its file is asked again here, as the import found it (its stamp and what the
+/// import read of it; nothing is read again here): a copy is reused only while its file holds exactly the render. A
+/// file that can't be looked at proves nothing.
 ///
 /// Only the name proves which photo a copy was made from: in `dir` and named as Edit In names this photo's copy now
 /// (`<name>-Edit…`). Nothing else does. Same bytes don't; neither does a stack with the original (anyone can stack an
@@ -864,18 +866,18 @@ fn prove_match(s: &Session, r: &Value, out: &str, name: &str, dir: &str) -> Opti
     if is_render && crate::cmd::missing::file_hash(out).as_deref() != Some(stored) {
         return None;
     }
-    let copy = is_render || s.content_memo.holds(path, stored) == crate::import::Holds::Yes;
+    let copy = is_render || s.content_memo.holds(path, stored, &ph.imported, &crate::import::Reading::NONE) == crate::import::Holds::Yes;
     // only a copy this command could have made: next to the original and named `<name>-Edit…` (see above)
     let named = if is_render { out } else { path.as_str() };
     (copy && is_edit_copy_name(name, dir, named)).then_some(owner.id)
 }
 
-/// The edit copy of this photo in Recently Deleted that the render `out` brings back ([`edit_copy`]): its file is gone,
-/// it is the one record of that file and no virtual copy (restoring and relinking one record while another still points
-/// at the old path would leave a master and its virtual copies on different files), it is named and placed as this
-/// photo's edit copy ([`is_edit_copy_name`]), and the content hash it stored is the render's. The newest such copy; the
-/// render is read only when there is one to compare.
-fn trashed_copy_for(s: &Session, out: &str, name: &str, dir: &str) -> Option<lightcraft_catalog::PhotoId> {
+/// The edit copy of this photo, in the library or in Recently Deleted, that the render `out` stands in for
+/// ([`edit_copy`]): its file is gone, it is the one record of that file and no virtual copy (relinking one record while
+/// another still points at the old path would leave a master and its virtual copies on different files), it is named
+/// and placed as this photo's edit copy ([`is_edit_copy_name`]), and the content hash it stored is the render's. The
+/// newest such copy; the render is read only when there is one to compare.
+fn gone_copy_for(s: &Session, out: &str, name: &str, dir: &str) -> Option<lightcraft_catalog::PhotoId> {
     // (relinked only onto a path no other record holds, as import does)
     if s.catalog.photos().any(|p| matches!(&p.source, Source::File { path } if path == out)) {
         return None;
@@ -883,7 +885,7 @@ fn trashed_copy_for(s: &Session, out: &str, name: &str, dir: &str) -> Option<lig
     let mut candidates: Vec<&Photo> = s
         .catalog
         .photos()
-        .filter(|p| p.deleted && p.copy_of.is_none())
+        .filter(|p| !p.local && p.copy_of.is_none())
         .filter(|p| match &p.source {
             Source::File { path } => {
                 is_edit_copy_name(name, dir, path)
@@ -915,8 +917,9 @@ fn file_owner<'a>(s: &'a Session, ph: &'a lightcraft_catalog::Photo) -> Option<&
     s.catalog.photos().filter(|p| p.copy_of == Some(master) && p.source == ph.source && !p.deleted).min_by_key(|p| p.id.0).map(|p| &**p)
 }
 
-/// Reuse `copy`, an edit copy of `original` that [`prove_match`] proved holds the render `out` → (its id, its path): it
-/// is restored from Recently Deleted (and relinked to `out` when its own file is gone), ends on top of the original's
+/// Reuse `copy`, an edit copy of `original` that [`prove_match`] proved holds the render `out`, or one whose file is gone
+/// that [`gone_copy_for`] found → (its id, its path): it is restored from Recently Deleted, relinked to `out` when its
+/// own file is gone, ends on top of the original's
 /// stack, and the render, an orphan nobody would ever see (#3617), is removed unless the copy now uses it. Whether it
 /// was restored, and whether it is stacked with the original, come back too.
 fn reused_copy(
@@ -934,14 +937,18 @@ fn reused_copy(
         return Err(bad(C, "the edit copy was not added: the photo it matched has no file"));
     };
     let mut path = path;
+    // as import brings back a trashed photo whose file it is given
+    let mut ops = Vec::new();
     if deleted {
-        // as import brings back a trashed photo whose file it is given
-        let mut ops = vec![Op::SetDeleted { id: copy, deleted: false, deleted_at: None }];
-        if path != out && !Path::new(&path).exists() {
-            ops.push(crate::cmd::missing::relink_op(copy, out));
-            path = out.to_string();
-        }
-        if let Err(e) = s.commit("Restore Edit Copy", Op::Batch { ops }) {
+        ops.push(Op::SetDeleted { id: copy, deleted: false, deleted_at: None });
+    }
+    if path != out && !Path::new(&path).exists() {
+        ops.push(crate::cmd::missing::relink_op(copy, out));
+        path = out.to_string();
+    }
+    if !ops.is_empty() {
+        let label = if deleted { "Restore Edit Copy" } else { "Relink Edit Copy" };
+        if let Err(e) = s.commit(label, Op::Batch { ops }) {
             // (no record holds the render: it would stay beside the original as an orphan)
             let _ = std::fs::remove_file(out);
             return Err(bad(C, e.to_string()));
@@ -1023,6 +1030,14 @@ fn not_added_reason(s: &Session, r: &Value) -> String {
     let Some((ph, Source::File { path })) = existing.map(|p| (p, &p.source)) else {
         return "the edit copy was not added: the library already has a photo with the same content".into();
     };
+    // (a match whose file is missing or can't be read counts for import, and proves nothing here: [`gone_copy_for`] takes
+    // only a copy that is its file's one record)
+    if !Path::new(path).is_file() {
+        let place = if ph.deleted { "Recently Deleted has" } else { "the library already has" };
+        return format!(
+            "the edit copy was not added: {place} a photo with the same content whose file is missing or can't be read ({path}): it was left as it was"
+        );
+    }
     match file_owner(s, ph).map(|o| o.deleted) {
         Some(true) => format!(
             "the edit copy was not added: Recently Deleted has a photo with the same content ({path}), which is not an edit copy of this photo: it was left there"

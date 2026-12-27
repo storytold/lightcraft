@@ -42,6 +42,18 @@ fn write_png_sized(path: &Path, seed: u8, w: usize, h: usize) {
     std::fs::File::options().write(true).open(path).unwrap().set_modified(t).unwrap();
 }
 
+/// An editor saving over `path`: other bytes, written now (the file's time says it changed after any import).
+fn save_over(path: &Path, seed: u8) {
+    write_png(path, seed);
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(std::time::SystemTime::now()).unwrap();
+}
+
+/// Set `path`'s modification time to `secs` before the moment the session's clock reads `taken`.
+fn modified_before(path: &Path, taken: &str, secs: u64) {
+    let at = crate::import::local_instant(taken).and_then(|s| u64::try_from(s).ok()).unwrap().saturating_sub(secs);
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(at)).unwrap();
+}
+
 fn exif_clock_block(original: Option<&str>, digitized: Option<&str>) -> Vec<u8> {
     use craft_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value};
 
@@ -9986,7 +9998,7 @@ fn a_file_holding_the_old_bytes_of_a_photo_saved_over_since_is_imported() {
     assert_eq!(r["duplicates"][0]["existing"], json!(had.0), "{r}");
     assert!(r.get("changed").is_none(), "{r}");
     // saved over in another editor
-    write_png(&scan, 4);
+    save_over(&scan, 4);
     let preview = s.execute("library.importPreview", &json!({"paths": [backup]})).unwrap();
     assert_eq!(preview["duplicates"], 0, "the preview offers it: {preview}");
     assert_eq!(preview["candidates"][0]["duplicate"], Value::Null, "{preview}");
@@ -10011,7 +10023,7 @@ fn a_file_holding_the_old_bytes_of_a_photo_saved_over_since_is_imported() {
     let had = s.active().unwrap();
     std::fs::create_dir_all(&watch).unwrap();
     std::fs::copy(&scan, watch.join("arrival.png")).unwrap();
-    write_png(&scan, 4);
+    save_over(&scan, 4);
     s.execute("library.autoImport", &json!({"folder": watch, "copy": false})).unwrap();
     s.execute("library.autoImportScan", &json!({})).unwrap();
     let r = s.execute("library.autoImportScan", &json!({})).unwrap();
@@ -10044,7 +10056,7 @@ fn import_reads_a_library_file_only_when_its_stamp_changed() {
     assert_eq!(s.content_memo.reads(), reads, "a card imported before reads none of the library's files");
     // one of the library's copies saved over: read once, then known
     let copy = s.catalog.photos().find(|p| p.file_name == "IMG_1.png").map(|p| p.library_file().unwrap().to_string()).unwrap();
-    write_png(Path::new(&copy), 99);
+    save_over(Path::new(&copy), 99);
     let r = s.execute("library.import", &json!({"paths": [card], "mode": "copy"})).unwrap();
     assert_eq!((ids(&r, "imported"), ids(&r, "duplicates")), (1, 2), "{r}");
     assert_eq!(s.content_memo.reads(), reads + 1, "only the changed file is read");
@@ -10055,31 +10067,174 @@ fn import_reads_a_library_file_only_when_its_stamp_changed() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// #5593: a library photo whose file can't be looked at proves nothing either way: with its folder gone too (an
-/// offline volume), a file of its content is still its duplicate, as before. A file gone from a folder that is there
-/// holds nothing: the incoming file, the only one left with those bytes, is imported (the photo is reported changed).
+/// #5593 (review of d6, finding 1): only a file that was read and holds other bytes stops a match. A library photo whose
+/// file is gone or can't be looked at counts, as before: renamed in its folder, moved to a sibling folder, deleted on
+/// purpose, on a mount point left as an empty folder, or with its whole volume offline. A file of its content is its
+/// duplicate (no second record without the photo's edits), and Find Missing still relinks a renamed or moved file to
+/// the photo, its rating kept.
 #[test]
-fn an_offline_original_still_counts_and_a_deleted_one_does_not() {
-    for offline in [true, false] {
-        let dir = temp_dir(&format!("stale-offline-{offline}"));
-        let (orig, other) = (dir.join("volume/a.png"), dir.join("card/a.png"));
+fn a_file_gone_from_the_library_still_counts_and_find_missing_relinks_it() {
+    for case in ["renamed", "sibling", "deleted", "unmounted", "offline"] {
+        let dir = temp_dir(&format!("stale-gone-{case}"));
+        let (orig, card) = (dir.join("volume/a/IMG_1.png"), dir.join("card/IMG_1.png"));
         write_png(&orig, 5);
-        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
-        std::fs::copy(&orig, &other).unwrap();
+        std::fs::create_dir_all(card.parent().unwrap()).unwrap();
+        std::fs::copy(&orig, &card).unwrap();
         let mut s = Session::new().with_fs();
         s.execute("library.import", &json!({"paths": [orig]})).unwrap();
         let had = s.active().unwrap();
-        if offline {
-            std::fs::remove_dir_all(dir.join("volume")).unwrap();
-        } else {
-            std::fs::remove_file(&orig).unwrap();
+        s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+        let (incoming, relinked) = match case {
+            "renamed" => {
+                let to = dir.join("volume/a/Beach_1.png");
+                std::fs::rename(&orig, &to).unwrap();
+                (dir.join("volume/a"), Some(to))
+            }
+            "sibling" => {
+                let to = dir.join("volume/b/IMG_1.png");
+                std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+                std::fs::rename(&orig, &to).unwrap();
+                (dir.join("volume/b"), Some(to))
+            }
+            "deleted" | "unmounted" => {
+                std::fs::remove_file(&orig).unwrap();
+                (card.clone(), None)
+            }
+            _ => {
+                std::fs::remove_dir_all(dir.join("volume")).unwrap();
+                (card.clone(), None)
+            }
+        };
+        let r = s.execute("library.import", &json!({"paths": [incoming]})).unwrap();
+        assert_eq!(ids(&r, "imported"), 0, "{case}: {r}");
+        assert_eq!(r["duplicates"][0]["existing"], json!(had.0), "{case}: {r}");
+        assert!(r.get("changed").is_none(), "{case}: {r}");
+        assert_eq!(s.catalog.len(), 1, "{case}");
+        if let Some(to) = relinked {
+            let folder = to.parent().unwrap().to_string_lossy().to_string();
+            let found = s.execute("library.findMissing", &json!({"folder": folder})).unwrap();
+            assert_eq!(found["found"].as_array().map(Vec::len), Some(1), "{case}: {found}");
+            let photo = s.catalog.photo(had).unwrap();
+            assert_eq!(photo.library_file(), Some(to.to_string_lossy().as_ref()), "{case}");
+            assert_eq!(photo.rating, 4, "{case}: the edits stay with the photo");
         }
-        let r = s.execute("library.import", &json!({"paths": [other]})).unwrap();
-        if offline {
-            assert_eq!(r["duplicates"][0]["existing"], json!(had.0), "offline: {r}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// #5593 (review of d6, finding 3): a library file whose time is earlier than the moment the library took its content
+/// (the photo's import) holds that content: one stat tells, so after a restart neither the preview of a card imported
+/// before nor its import reads any of the library's files. A file changed later is read, once: one saved over, and one
+/// whose time falls within the two seconds a file time can be rounded by.
+#[test]
+fn a_card_imported_before_reads_no_library_file_after_a_restart() {
+    let root = temp_dir("stale-restart");
+    let (lib, card) = (root.join("Library"), root.join("card"));
+    let now = crate::import::system_clock();
+    for n in 0..4u8 {
+        let f = card.join(format!("IMG_{n}.png"));
+        write_png(&f, 20 + n);
+        modified_before(&f, &now, 3600);
+    }
+    let open = || {
+        let mut s = Session::new().with_fs();
+        s.clock = Box::new(crate::import::system_clock);
+        s.open_library(&lib, false).unwrap();
+        s
+    };
+    let mut s = open();
+    let first = s.execute("library.import", &json!({"paths": [card], "mode": "copy"})).unwrap();
+    assert_eq!(ids(&first, "imported"), 4, "{first}");
+    s.close_library().unwrap();
+    drop(s);
+    // restarted: nothing remembered
+    let mut s = open();
+    let preview = s.execute("library.importPreview", &json!({"paths": [card]})).unwrap();
+    assert_eq!(preview["duplicates"], 4, "{preview}");
+    let again = s.execute("library.import", &json!({"paths": [card], "mode": "copy"})).unwrap();
+    assert_eq!((ids(&again, "imported"), ids(&again, "duplicates")), (0, 4), "{again}");
+    assert_eq!(s.content_memo.reads(), 0, "no library file is read");
+    assert!(s.content_memo.stats() >= 4, "each is looked at by its time");
+    // one library copy saved over, another's time just inside the margin: both read, once
+    let file_of =
+        |s: &Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).and_then(|p| p.library_file().map(str::to_string)).unwrap();
+    let (saved, close) = (file_of(&s, "IMG_1.png"), file_of(&s, "IMG_2.png"));
+    let imported = s.catalog.photos().find(|p| p.file_name == "IMG_2.png").unwrap().imported.clone();
+    save_over(Path::new(&saved), 99);
+    write_png(Path::new(&close), 98);
+    modified_before(Path::new(&close), &imported, 1);
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = open();
+    let r = s.execute("library.import", &json!({"paths": [card], "mode": "copy"})).unwrap();
+    assert_eq!((ids(&r, "imported"), ids(&r, "duplicates")), (2, 2), "{r}");
+    assert_eq!(s.content_memo.reads(), 2, "only the two files changed since are read");
+    let r = s.execute("library.import", &json!({"paths": [card], "mode": "copy"})).unwrap();
+    assert_eq!(ids(&r, "imported"), 0, "{r}");
+    assert_eq!(s.content_memo.reads(), 2, "and not again in the session");
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// #5593 (review of d6, finding 2): a browsed (Local) file is promoted unless the library has its content, by the same
+/// rule as any other file: the twin saved over since, the preview offers it and the import adds it.
+#[test]
+fn a_browsed_file_whose_twin_was_saved_over_is_promoted() {
+    let dir = temp_dir("stale-browsed");
+    let (scan, browsed) = (dir.join("a/scan.png"), dir.join("b/scan.png"));
+    write_png(&scan, 3);
+    std::fs::create_dir_all(browsed.parent().unwrap()).unwrap();
+    std::fs::copy(&scan, &browsed).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [scan]})).unwrap();
+    let had = s.active().unwrap();
+    save_over(&scan, 4);
+    s.execute("library.import", &json!({"paths": [browsed], "local": true})).unwrap();
+    let preview = s.execute("library.importPreview", &json!({"paths": [browsed]})).unwrap();
+    assert_eq!(preview["candidates"][0]["duplicate"], Value::Null, "the preview offers it: {preview}");
+    let r = s.execute("library.import", &json!({"paths": [browsed]})).unwrap();
+    assert!(r["duplicates"].as_array().is_none_or(Vec::is_empty), "{r}");
+    assert_eq!(r["changed"], json!([had.0]), "{r}");
+    assert_eq!(s.catalog.photos().filter(|p| !p.local).count(), 2, "{r}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #5593 (review of d6, finding 3): the preview's reads of library files are steps of its progress, and its ✕ stops
+/// them: a content whose library file was not read counts as the library's.
+#[test]
+fn the_preview_counts_its_reads_and_stops_them_at_cancel() {
+    for cancel in [false, true] {
+        let dir = temp_dir(&format!("stale-preview-cancel-{cancel}"));
+        let (scan, backup) = (dir.join("scan.png"), dir.join("backup/scan.png"));
+        write_png(&scan, 3);
+        std::fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        std::fs::copy(&scan, &backup).unwrap();
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [scan]})).unwrap();
+        save_over(&scan, 4);
+        let progress = crate::import::ScanProgress::default();
+        if cancel {
+            // ✕ once the files are probed, before the library's are looked at
+            let (probe, stop) = (s.media.file_probe.clone().unwrap(), progress.cancel.clone());
+            s.media.file_probe = Some(std::sync::Arc::new(move |p: &str| {
+                let r = probe(p);
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                r
+            }));
+        }
+        let reads = s.content_memo.reads();
+        let (input, paths) = crate::import::ScanInput::new(&mut s, &[backup.to_string_lossy().to_string()]);
+        let out = crate::import::scan_with(input, &paths, &progress);
+        let c = &out.candidates[0];
+        let (total, done) = (progress.total.load(std::sync::atomic::Ordering::Relaxed), progress.done.load(std::sync::atomic::Ordering::Relaxed));
+        if cancel {
+            assert_eq!(s.content_memo.reads(), reads, "nothing is read after ✕");
+            assert!(c.duplicate.is_some(), "not reached: the library's: {c:?}");
+            assert_eq!(total, 1, "only the probe is a step");
         } else {
-            assert_eq!(ids(&r, "imported"), 1, "deleted: {r}");
-            assert_eq!(r["changed"], json!([had.0]), "{r}");
+            assert_eq!(s.content_memo.reads(), reads + 1);
+            assert!(c.duplicate.is_none(), "{c:?}");
+            assert_eq!((total, done), (2, 2), "the probe and the read are steps");
         }
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -10104,7 +10259,7 @@ fn import_looks_at_every_photo_holding_a_content() {
             let r = s.execute("library.import", &json!({"paths": [path]})).unwrap();
             let id = r["imported"][0].as_u64().unwrap_or_else(|| panic!("photo {n} is a photo of its own: {r}"));
             photos.push((PhotoId(id), path.clone()));
-            write_png(&path, 100 + n as u8);
+            save_over(&path, 100 + n as u8);
         }
         // a virtual copy of the newest
         let vc = s.execute("photo.virtualCopy", &json!({"ids": [photos[11].0.0]})).unwrap();

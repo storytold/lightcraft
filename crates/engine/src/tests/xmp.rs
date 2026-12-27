@@ -3205,29 +3205,23 @@ fn external_edit_never_reloads_a_trashed_copy_changed_into_a_readable_file() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Review of #5593 (r8): the trashed copy's path still exists but is no file (here a folder stands where its file was).
-/// It holds no photo, so import takes nothing for its duplicate: Edit In leaves the trashed record in Recently Deleted as
-/// it was, warns about it (a trashed photo changed on disk) and adds the render. Before, the read error counted as "same
-/// bytes", so the record was restored, then rejected by the reuse check, and Edit In failed with the photo out of
-/// Recently Deleted.
+/// Review of #5593 (r8, d6): the trashed copy's path still exists but is no file (here a folder stands where its file
+/// was). A file that can't be read proves nothing either way, so import still takes the render for that photo's
+/// duplicate, as it does for any import, and Edit In can't prove the copy holds the render: it adds nothing, leaves the
+/// trashed record in Recently Deleted as it was and no render on disk, and says the file can't be read. Before r8, the
+/// record was restored, then rejected by the reuse check, and Edit In failed with the photo out of Recently Deleted.
 #[test]
 fn external_edit_leaves_a_trashed_copy_it_cannot_read_deleted() {
     let (mut s, orig, first_id, first_path, dir) = trashed_edit_copy("extedit-trashed-unreadable");
     std::fs::remove_file(&first_path).unwrap();
     std::fs::create_dir(&first_path).unwrap();
     let before = serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap();
-    let undo_before = s.undo.len();
-    let again = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).expect("Edit In adds the render");
-    assert_eq!(s.undo.len(), undo_before + 1, "one undo step");
-    assert_ne!(again["id"], json!(first_id.0), "{again}");
-    let path = again["path"].as_str().unwrap();
-    assert!(std::path::Path::new(path).is_file(), "{again}");
+    let (undo_before, photos, files) = (s.undo.len(), s.catalog.len(), std::fs::read_dir(&dir).unwrap().count());
+    let e = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).expect_err("nothing proves what the copy holds");
+    assert!(e.to_string().contains(&first_path) && e.to_string().contains("can't be read"), "{e}");
+    assert_eq!((s.undo.len(), s.catalog.len()), (undo_before, photos), "nothing changed");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), files, "no render is left on disk");
     assert_eq!(serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap(), before, "left deleted, as it was");
-    let warnings = again["warnings"].as_array().unwrap_or_else(|| panic!("a warning: {again}"));
-    assert_eq!(warnings.len(), 1, "{again}");
-    assert_eq!(warnings[0]["id"], json!(first_id.0));
-    assert_eq!(warnings[0]["path"], json!(first_path));
-    assert_eq!(warnings[0]["reason"], json!("trashed"), "{again}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -4538,8 +4532,9 @@ fn film_fields_round_trip_through_the_sidecar() {
 /// had trashed it. The edit copy is the photo whose file it is: its master while the master holds the file, else
 /// (master removed for good) the oldest of its virtual copies in the library. Only that photo is reused; a master in
 /// Recently Deleted comes back as any trashed edit copy does, and the result says so (`restored`); a virtual copy in
-/// Recently Deleted stays there. A file that is gone is followed to the render only when the trashed edit copy is its
-/// one record: while any other photo points at it the family stays as it is and the render is added as its own photo.
+/// Recently Deleted stays there. A file that is gone is followed to the render only when the edit copy is its one record
+/// (relinked, and restored when trashed): while any other photo points at it the family stays as it is, and as import
+/// still counts a missing file, Edit In adds nothing and says the file is missing.
 /// Every case runs (a failing one is reported and the rest go on), and each is undone to the records it started from.
 #[test]
 fn external_edit_again_reuses_the_master_never_its_virtual_copy() {
@@ -4549,13 +4544,13 @@ fn external_edit_again_reuses_the_master_never_its_virtual_copy() {
         Trashed,
         Removed,
     }
-    // the photo handed back: the master or virtual copy `i` (and whether it was restored), a new photo, or an error
+    // the photo handed back: the master or virtual copy `i` (and whether it was restored), or an error
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Expect {
         Master { restored: bool },
         Copy(usize),
-        New,
         Refused,
+        Missing,
     }
     // (how many virtual copies, a virtual copy of the first one too, which of them are trashed, the master, whether the
     // edit TIFF's file is gone, and what Edit In again does)
@@ -4573,14 +4568,14 @@ fn external_edit_again_reuses_the_master_never_its_virtual_copy() {
         (2, false, &[], Master::Removed, false, Expect::Copy(0)),
         (2, false, &[0], Master::Removed, false, Expect::Copy(1)),
         (2, false, &[0, 1], Master::Removed, false, Expect::Refused),
-        // the edit TIFF is gone: relinked only when the trashed edit copy is its one record
-        (0, false, &[], Master::Kept, true, Expect::New),
-        (1, false, &[], Master::Kept, true, Expect::New),
+        // the edit TIFF is gone: relinked only when the edit copy is its one record
+        (0, false, &[], Master::Kept, true, Expect::Master { restored: false }),
+        (1, false, &[], Master::Kept, true, Expect::Missing),
         (0, false, &[], Master::Trashed, true, Expect::Master { restored: true }),
-        (1, false, &[], Master::Trashed, true, Expect::New),
-        (1, false, &[0], Master::Trashed, true, Expect::New),
-        (2, false, &[], Master::Removed, true, Expect::New),
-        (1, false, &[0], Master::Removed, true, Expect::New),
+        (1, false, &[], Master::Trashed, true, Expect::Missing),
+        (1, false, &[0], Master::Trashed, true, Expect::Missing),
+        (2, false, &[], Master::Removed, true, Expect::Missing),
+        (1, false, &[0], Master::Removed, true, Expect::Missing),
     ];
     let mut failed = Vec::new();
     for &(n, nested, trashed, master, gone, expect) in cases {
@@ -4636,12 +4631,11 @@ fn external_edit_again_reuses_the_master_never_its_virtual_copy() {
                     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), files, "{case}: no render is left on disk");
                     None
                 }
-                Expect::New => {
-                    let again = again.unwrap_or_else(|e| panic!("{case}: {e}"));
-                    let id = PhotoId(again["id"].as_u64().unwrap());
-                    assert!(!family.contains(&id), "{case}: the render is a photo of its own: {again}");
-                    assert_ne!(again["path"], json!(tiff_path), "{case}: {again}");
-                    assert!(again["copies"][0].get("restored").is_none(), "{case}: nothing restored: {again}");
+                Expect::Missing => {
+                    let e = again.expect_err(&format!("{case}: the matched photo's file is missing"));
+                    assert!(e.to_string().contains("missing") && e.to_string().contains(&tiff_path), "{case}: {e}");
+                    assert_eq!(s.undo.len(), undo_before, "{case}: nothing changed");
+                    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), files, "{case}: no render is left on disk");
                     None
                 }
                 Expect::Master { .. } | Expect::Copy(_) => {

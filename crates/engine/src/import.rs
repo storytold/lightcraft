@@ -68,7 +68,7 @@ pub use files::{
 };
 pub(crate) use files::{expand_noting, probe_all, probe_paths, probe_with};
 pub use held::ContentMemo;
-pub(crate) use held::{Holds, holder};
+pub(crate) use held::{Holds, Reading, holder};
 #[cfg(test)]
 use job::PreparedItem;
 pub(crate) use job::{CopyOutput, RestoreCheck, RestoreStamp, check_dng_redo, copy_path_stamp, restore_stamp};
