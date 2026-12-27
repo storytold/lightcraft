@@ -233,6 +233,11 @@
   library again. On desktop, LightCraft backs up the old catalog files in the library folder before upgrading.
   See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
 
+### Changing only the letter case of a file name in a folder that can't be listed (Windows)
+- In a folder whose files you may change but not list, renaming `img.jpg` to `IMG.jpg` gave `IMG-1.jpg`. It gives
+  `IMG.jpg` now, unless the file has more than one name on disk (hard links) or its drive gives no full 128-bit file
+  id: then LightCraft can't tell and still numbers the name (issue #6854).
+
 ### Saving metadata keeps the title of a sidecar LightCraft never read
 - With automatic XMP writing on, the first change to a photo whose sidecar was never read (a Lightroom catalog
   imported while the drive was away, a sidecar another app added after the import, or the sidecar of another file the
