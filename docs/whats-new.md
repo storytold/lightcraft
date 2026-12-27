@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Folders of albums show their photos
+- Clicking a folder in the sidebar's Albums section shows the photos of every album and smart album inside it,
+  folders inside it included, each photo once. The grid is titled with the folder's name and follows the sort and
+  the filter bar. The triangle beside the folder opens and closes it; a click on the row no longer does.
+- A folder's view can be saved as a smart album that follows the folder. It can't be made in, or moved into, the
+  folder it shows (it would include itself): that folder is no place to drop it, isn't offered under Move to, and
+  commands say why.
+- Agents show a folder with `library.source {"kind": "album", "id": <folder id>}`; `albums.list` reports a folder's
+  `count`.
+
 ### Catalog heal and clone spots follow the photo's orientation
 - A catalog import now turns the heal and clone spots it reads from the catalog's cached XMP into the photo's frame,
   as it already did for the crop and the masks. This covers photos taken in portrait or turned in the catalog, and
@@ -318,6 +328,11 @@
 - With tasks running and changes that can't be saved, LightCraft asks twice before it quits. **Quit Anyway** at the first
   question and **Cancel** at the second dropped the photos that still waited to be imported, for example ones opened from
   Finder, without a word. They are imported now (issue #6948).
+
+### Opening a library after an update leaves online-only originals in the cloud
+- An update that changes how raws are decoded or how camera looks are fitted renews the Smart Previews made before it
+  when the library opens. That downloaded originals a cloud folder keeps online only. Now their older Smart Previews
+  stay, and **Build Smart Previews** renews them when you ask for it (issue #7148).
 
 ## 0.24.0 (2026-12-24)
 
