@@ -45,8 +45,8 @@ pub(crate) const MIN_CONFIDENCE: f32 = 0.55;
 
 const WIDTH_35: f32 = 35.0;
 const WIDTH_120: f32 = 61.5;
-const BAND_35: f32 = 24.0;
-const BAND_120: f32 = 56.0;
+pub(crate) const BAND_35: f32 = 24.0;
+pub(crate) const BAND_120: f32 = 56.0;
 const HOLE_PITCH: f32 = 4.75;
 /// Distance of a hole row's centre from the film's edge.
 const HOLE_ROW: f32 = 3.0;
@@ -57,7 +57,7 @@ pub(crate) const GRID: f32 = 480.0;
 
 impl Format {
     /// Frame length in mm.
-    fn length(self) -> f32 {
+    pub(crate) fn length(self) -> f32 {
         match self {
             Format::Mm35 => 36.0,
             Format::Half => 18.0,

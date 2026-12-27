@@ -16,6 +16,7 @@
 //! module reads their spacing.
 
 use crate::frame::{Cells, Format, largest_group, quantile, reduce};
+use crate::strip::{BAND_35, BAND_120, MIN_CONFIDENCE};
 
 /// Cells on the long side of the grid.
 const GRID: f32 = 960.0;
@@ -27,7 +28,11 @@ const EXPOSED: f32 = 0.18;
 const CLEAR: f32 = 0.10;
 /// Density over the base under which a band between frames counts as bare, across uneven light.
 const GAP: f32 = 0.25;
-const MIN_CONFIDENCE: f32 = 0.3;
+/// The least score accepted. It is reported as [`MIN_CONFIDENCE`], the strip reader's floor, and a
+/// full score as 1.
+const ACCEPT: f32 = 0.3;
+/// A line across the film is bare when at least this share of it is not exposed.
+const BARE: f32 = 0.95;
 
 /// A frame read from the border; `rect` is normalized in the straightened frame.
 #[derive(Clone, Copy, Debug)]
@@ -189,10 +194,11 @@ fn window_angle(mask: &[bool], w: usize, h: usize, win: Window, holder: [bool; 4
 // ---- film base ---------------------------------------------------------------------------------
 
 /// The film base: the brightest flat band, running along a side just inside the window, that more
-/// than a line or two agree on. Bare light beside the film is passed over when film shows too.
+/// than a line or two agree on. Bare light beside the film, as bright as the scan gets and along one
+/// side only, is passed over when a band shows along two others.
 fn film_base(img: &Img, win: Window) -> Option<[f32; 3]> {
     let light = quantile(&img.luma.iter().copied().filter(|l| l.is_finite()).collect::<Vec<_>>(), 0.999);
-    let mut rows: Vec<(f32, [f32; 3])> = Vec::new();
+    let mut rows: Vec<(f32, [f32; 3], usize)> = Vec::new();
     for s in 0..4 {
         for t in 1..(win.depth(s) * 12 / 100) {
             let cells: Vec<usize> = win.lines(s, 0.1).map(|i| win.at(s, i, t, img.w)).collect();
@@ -211,15 +217,19 @@ fn film_base(img: &Img, win: Window) -> Option<[f32; 3]> {
                 }
             }
             if n > 0.0 {
-                rows.push((v, acc.map(|a| a / n)));
+                rows.push((v, acc.map(|a| a / n), s));
             }
         }
     }
     rows.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let supported = |v: f32| rows.iter().filter(|r| (r.0 - v).abs() <= 0.08 * v).count() >= 3;
+    let near = |v: f32| rows.iter().filter(move |r| (r.0 - v).abs() <= 0.08 * v);
+    let supported = |v: f32| near(v).count() >= 3;
+    let sides = |v: f32| (0..4).filter(|&s| near(v).filter(|r| r.2 == s).count() >= 3).count();
     let best = rows.iter().find(|r| supported(r.0))?;
     if best.0 > 0.9 * light
-        && let Some(film) = rows.iter().find(|r| r.0 > 0.2 * light && r.0 < 0.5 * light && supported(r.0))
+        && sides(best.0) < 2
+        && let Some(film) =
+            rows.iter().find(|r| r.0 > 0.2 * light && supported(r.0) && (r.0 < 0.5 * light || (r.0 < 0.92 * best.0 && sides(r.0) >= 2)))
     {
         return Some(film.1);
     }
@@ -288,6 +298,12 @@ fn hole_pitch(bright: &[bool]) -> Option<f32> {
     (even && width > 0.25 * pitch && width < 0.75 * pitch).then_some(pitch)
 }
 
+/// The luma from which a cell beside film of `base_luma` is bare `light` seen through a hole: well
+/// over the base, or half way (in density) to the light when the film is nearly as clear as that.
+fn hole_from(base_luma: f32, light: f32) -> f32 {
+    if light > 1.08 * base_luma { (1.4 * base_luma).min((base_luma * light).sqrt()) } else { 1.4 * base_luma }
+}
+
 fn holes(img: &Img, win: Window, s: usize, bright_from: f32) -> Option<Holes> {
     let mut found: Vec<(usize, f32)> = Vec::new();
     for t in 0..win.depth(s) / 4 {
@@ -332,12 +348,9 @@ fn edges(dens: &[f32], w: usize, win: Window, s: usize, holes: Option<Holes>) ->
         }
     }
     let n = lines.len().max(1) as f32;
-    let share = |t: usize, test: &dyn Fn(f32) -> bool| d.chunks(deep.max(1)).filter(|c| c.get(t).is_some_and(|&v| test(v))).count() as f32 / n;
-    let exposed: Vec<f32> = (0..deep).map(|t| share(t, &|v| v > EXPOSED)).collect();
-    let clear: Vec<f32> = (0..deep).map(|t| share(t, &|v| v < CLEAR)).collect();
     let mean = |c: &[f32], a: usize, b: usize| {
         let (sum, m) = c.get(a..b).unwrap_or(&[]).iter().filter(|v| v.is_finite()).fold((0.0f32, 0.0f32), |(s, m), &v| (s + v, m + 1.0));
-        (m > 0.0).then(|| sum / m)
+        (m > 0.0).then_some(sum / m)
     };
     // the density step inward across depth `t` of every line
     let jumps: Vec<f32> = d
@@ -346,8 +359,16 @@ fn edges(dens: &[f32], w: usize, win: Window, s: usize, holes: Option<Holes>) ->
         .map(|v| v.unwrap_or(f32::NAN))
         .collect();
     let (slope, steps) = straightest(&jumps, max);
-    let departed: Vec<bool> =
-        (0..max).map(|t| d.chunks(deep.max(1)).filter(|c| c.get(t).is_some_and(|&v| v > EXPOSED)).count() as f32 > 0.6 * n).collect();
+    // the shares of the lines at a depth, read along the same lean as the steps
+    let mid = lines.len() as f32 / 2.0;
+    let shift: Vec<isize> = (0..lines.len()).map(|i| (slope.unwrap_or(0.0) * (i as f32 - mid)).round() as isize).collect();
+    let share = |t: usize, test: &dyn Fn(f32) -> bool| {
+        let at = |(c, off): (&[f32], &isize)| usize::try_from(t as isize + off).ok().and_then(|u| c.get(u)).copied();
+        d.chunks(deep.max(1)).zip(&shift).filter(|&l| at(l).is_some_and(test)).count() as f32 / n
+    };
+    let exposed: Vec<f32> = (0..deep).map(|t| share(t, &|v| v > EXPOSED)).collect();
+    let clear: Vec<f32> = (0..deep).map(|t| share(t, &|v| v < CLEAR)).collect();
+    let departed: Vec<bool> = exposed.iter().take(max).map(|&e| e > 0.6).collect();
 
     let mut at: Vec<(usize, f32, bool)> = vec![(0, 0.15, false)];
     for t in 1..max {
@@ -372,10 +393,21 @@ fn edges(dens: &[f32], w: usize, win: Window, s: usize, holes: Option<Holes>) ->
     at.iter()
         .filter(|c| c.0 >= from || (c.0 == 0 && holes.is_none()))
         .map(|&(t, evidence, seen)| {
-            // what lies outside must be rebate (the blurred cells at both ends aside)
-            // (a sliver of the next frame at the window's very edge says nothing)
-            let outside = exposed.get(from + (dim / 70).max(2)..t.saturating_sub(1)).unwrap_or(&[]);
-            let dirty = if outside.is_empty() { 0.0 } else { outside.iter().sum::<f32>() / outside.len() as f32 };
+            // what lies outside must be rebate, read outward from the candidate (the blurred cells
+            // at both ends aside) up to a bare band right across: beyond that is another frame's
+            // (the rebate beside a picture is often a little dense: the penumbra of its edge)
+            let soft = (dim / 70).max(2);
+            let outside = exposed.get(from + soft..t.saturating_sub(soft)).unwrap_or(&[]);
+            let (mut sum, mut read, mut bare) = (0.0f32, 0usize, 0usize);
+            for &e in outside.iter().rev() {
+                sum += e;
+                read += 1;
+                bare = if e <= 1.0 - BARE { bare + 1 } else { 0 };
+                if bare >= (dim / 100).max(3) {
+                    break;
+                }
+            }
+            let dirty = sum / read.max(1) as f32;
             let dirt = 2.5 * dirty * ((t.saturating_sub(from)) as f32 / grip).min(1.0);
             // and no rebate is left just inside
             let inside = clear.get(t + 2..t + 2 + k).unwrap_or(&[]);
@@ -438,28 +470,19 @@ fn straightest(jumps: &[f32], max: usize) -> (Option<f32>, Vec<(f32, f32)>) {
 
 // ---- the four edges together -------------------------------------------------------------------
 
-/// Long side over short side of the frames film cameras make.
-const SHAPES: [f32; 7] = [1.0, 69.0 / 56.0, 4.0 / 3.0, 56.0 / 41.5, 76.0 / 56.0, 1.5, 65.0 / 24.0];
-
-fn shape_miss(width: f32, height: f32, hint: Option<Format>) -> f32 {
-    let r = (width.max(height) / width.min(height).max(1.0)).max(1.0);
-    let miss = |s: f32| (r / s).ln().abs();
-    match hint {
-        Some(f) => miss(shape(f)),
-        None => SHAPES.iter().map(|&s| miss(s)).fold(f32::INFINITY, f32::min),
-    }
+/// Long side over short side of a format's frame.
+fn shape(f: Format) -> f32 {
+    let r = f.length() / if f.is_120() { BAND_120 } else { BAND_35 };
+    r.max(1.0 / r)
 }
 
-fn shape(f: Format) -> f32 {
-    match f {
-        Format::Mm35 => 1.5,
-        Format::Half => 4.0 / 3.0,
-        Format::Pano => 65.0 / 24.0,
-        Format::F645 => 56.0 / 41.5,
-        Format::F66 => 1.0,
-        Format::F67 => 69.0 / 56.0,
-        Format::F68 => 76.0 / 56.0,
-        Format::F69 => 84.0 / 56.0,
+/// How far (as a log ratio) a rectangle is from the shape of `hint`, or of the nearest format.
+fn shape_miss(width: f32, height: f32, hint: Option<Format>) -> f32 {
+    let r = (width.max(height) / width.min(height).max(1.0)).max(1.0);
+    let miss = |f: Format| (r / shape(f)).ln().abs();
+    match hint {
+        Some(f) => miss(f),
+        None => Format::ALL.iter().map(|&(f, _)| miss(f)).fold(f32::INFINITY, f32::min),
     }
 }
 
@@ -503,7 +526,7 @@ fn choose(win: Window, sides: &[Vec<Edge>], hint: Option<Format>) -> Option<([Ed
 
 /// Film exposed right across its width, holes included: both film edges show, and between the holes
 /// is picture, not rebate. The frame is then the film window.
-fn over_holes(img: &Img, dens: &[f32], win: Window, holder: [bool; 4], rows: &[Option<Holes>], base_luma: f32) -> Option<[usize; 4]> {
+fn over_holes(img: &Img, dens: &[f32], win: Window, holder: [bool; 4], rows: &[Option<Holes>], bright_from: f32) -> Option<[usize; 4]> {
     let exposed = |s: usize| {
         let Some(h) = rows.get(s).copied().flatten() else { return false };
         let (mut total, mut dense) = (0usize, 0usize);
@@ -511,7 +534,7 @@ fn over_holes(img: &Img, dens: &[f32], win: Window, holder: [bool; 4], rows: &[O
             for t in 2..h.inner {
                 let c = win.at(s, i, t, img.w);
                 if let (Some(&l), Some(&d)) = (img.luma.get(c), dens.get(c))
-                    && l <= 1.4 * base_luma
+                    && l <= bright_from
                 {
                     total += 1;
                     dense += usize::from(d > EXPOSED);
@@ -553,7 +576,7 @@ fn slide(img: &Img, light: f32) -> Option<([usize; 4], Vec<Option<Holes>>)> {
     let flat = near == TOP;
     let (lo, hi) = if flat { (y0 + first.inner, y1.saturating_sub(second.inner)) } else { (x0 + first.inner, x1.saturating_sub(second.inner)) };
     let mm = (first.pitch + second.pitch) / 2.0 / 4.75;
-    let (mid, half) = ((lo + hi) as f32 / 2.0, (12.0 * mm).min(hi.saturating_sub(lo) as f32 / 2.0));
+    let (mid, half) = ((lo + hi) as f32 / 2.0, (BAND_35 / 2.0 * mm).min(hi.saturating_sub(lo) as f32 / 2.0));
     let (lo, hi) = ((mid - half) as usize, (mid + half) as usize);
     // along the strip: the first and last lines across it with light in them
     let level = (1.5 * dark).max(0.01 * light);
@@ -566,7 +589,7 @@ fn slide(img: &Img, light: f32) -> Option<([usize; 4], Vec<Option<Holes>>)> {
     let mut start = (a..b).find(|&u| lit(u))?;
     let mut end = (a..b).rev().find(|&u| lit(u))? + 1;
     // a picture that fades to black: the frame's own length about the middle of the holes in view
-    let length = 36.0 * mm;
+    let length = Format::Mm35.length() * mm;
     if ((end.saturating_sub(start)) as f32 - length).abs() > 0.08 * length {
         let holed = |u: usize| {
             [(near, first), (far, second)]
@@ -631,7 +654,7 @@ struct Reading {
     lean: f32,
 }
 
-fn read(img: &Img, mask: &[bool], given_base: Option<[f32; 3]>, hint: Option<Format>) -> Option<Reading> {
+fn read(img: &Img, mask: &[bool], light: f32, given_base: Option<[f32; 3]>, hint: Option<Format>) -> Option<Reading> {
     let (w, h) = (img.w, mask.len() / img.w.max(1));
     let (win, holder) = film_window(mask, w, h)?;
     let base = match given_base {
@@ -643,13 +666,13 @@ fn read(img: &Img, mask: &[bool], given_base: Option<[f32; 3]>, hint: Option<For
     if !(base_luma > 0.0 && base_luma.is_finite()) {
         return None;
     }
-    let rows: Vec<Option<Holes>> = (0..4).map(|s| holes(img, win, s, 1.4 * base_luma)).collect();
+    let rows: Vec<Option<Holes>> = (0..4).map(|s| holes(img, win, s, hole_from(base_luma, light))).collect();
     // a scan of a print or a flatbed has neither holder nor holes: not this detector's case
     if rows.iter().all(Option::is_none) && !holder.iter().any(|&h| h) {
         return None;
     }
     let dens = density(img, base);
-    if let Some(rect) = over_holes(img, &dens, win, holder, &rows, base_luma) {
+    if let Some(rect) = over_holes(img, &dens, win, holder, &rows, hole_from(base_luma, light)) {
         return Some(Reading { rect, rows, confidence: 0.4, lean: 0.0 });
     }
     let sides: Vec<Vec<Edge>> = (0..4).map(|s| edges(&dens, w, win, s, rows.get(s).copied().flatten())).collect();
@@ -667,7 +690,7 @@ fn read(img: &Img, mask: &[bool], given_base: Option<[f32; 3]>, hint: Option<For
     let seen = best.iter().filter(|e| e.seen).count();
     let mean = best.iter().map(|e| e.score.clamp(-1.0, 1.0)).sum::<f32>() / 4.0;
     let confidence = (0.35 + 0.1 * seen as f32 + 0.4 * mean - miss).clamp(0.0, 1.0);
-    if seen == 0 || confidence < MIN_CONFIDENCE || (hint.is_some() && miss > 0.08) {
+    if seen == 0 || confidence < ACCEPT || (hint.is_some() && miss > 0.08) {
         return None;
     }
     // a side's slope runs inward, so the far sides count it backwards
@@ -695,12 +718,14 @@ pub(crate) fn locate(pixels: &[[f32; 3]], w: usize, h: usize, given_base: Option
     }
     let lit = |luma: &[f32]| largest_group(&luma.iter().map(|&l| l > FILM * light).collect::<Vec<_>>(), w, h);
     let mask = lit(&cells.luma);
+    // (a few holes are under a hundredth of the scan)
+    let bright = quantile(&cells.luma, 0.999);
     let (win, holder) = film_window(&mask, w, h)?;
     let mut angle = window_angle(&mask, w, h, win, holder).unwrap_or(0.0);
     let at = |angle: f32| {
         let img = Img::turned(&cells, angle);
         let mask = lit(&img.luma);
-        read(&img, &mask, given_base, hint)
+        read(&img, &mask, bright, given_base, hint)
     };
     let mut reading = at(angle)?;
     // the film can sit askew in the holder: the picture's own edges have the last word
@@ -723,6 +748,7 @@ fn finish(angle: f32, reading: Reading, (w, h): (usize, usize), hint: Option<For
     let format = read_format(&rows, x1.saturating_sub(x0) as f32, y1.saturating_sub(y0) as f32);
     let (wf, hf) = (w as f32, h as f32);
     let rect = [x0 as f32 / wf, y0 as f32 / hf, x1 as f32 / wf, y1 as f32 / hf];
+    let confidence = MIN_CONFIDENCE + (confidence - ACCEPT).max(0.0) / (1.0 - ACCEPT) * (1.0 - MIN_CONFIDENCE);
     Some(Found { angle, rect, format: hint.or(format), confidence })
 }
 
@@ -738,7 +764,7 @@ fn read_format(rows: &[Option<Holes>], width: f32, height: f32) -> Option<Format
         return None;
     };
     let r = along / across.max(1.0);
-    [(Format::Mm35, 1.5), (Format::Half, 0.75), (Format::Pano, 65.0 / 24.0)].into_iter().find(|(_, s)| (r / s).ln().abs() < 0.08).map(|f| f.0)
+    [Format::Mm35, Format::Half, Format::Pano].into_iter().find(|f| (r / (f.length() / BAND_35)).ln().abs() < 0.08)
 }
 
 /// Whether at least 5 % of the frame is exposed.
@@ -847,6 +873,38 @@ mod tests {
             }
         });
         assert_finds(&scan, FRAME);
+    }
+
+    /// The next frame starts inside the window, past the gap.
+    #[test]
+    fn a_sliver_of_the_next_frame_does_not_take_the_frame_to_the_window_edge() {
+        let frame = [FRAME[0], FRAME[1], 0.82, FRAME[3]];
+        let scan = render(|_, u, v| {
+            if inside(frame, u, v) || inside([0.86, FRAME[1], WINDOW[2], FRAME[3]], u, v) {
+                picture(u, v)
+            } else if inside(WINDOW, u, v) {
+                BASE
+            } else {
+                [0.002; 3]
+            }
+        });
+        assert_finds(&scan, frame);
+    }
+
+    /// Clear film: the holes are clipped and less than 1.4 times as bright as the film.
+    #[test]
+    fn holes_barely_brighter_than_the_film_are_seen() {
+        let frame = [0.015, 0.02, 0.985, 0.87];
+        let scan = render(|x, u, v| {
+            if inside(frame, u, v) {
+                picture(u, v)
+            } else if v >= 0.93 && x % 41 < 22 {
+                [1.0; 3]
+            } else {
+                [0.8; 3]
+            }
+        });
+        assert_finds(&scan, frame);
     }
 
     /// A slide's film is as dark as the holder: only the picture and the holes are lit.
