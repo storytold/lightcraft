@@ -15,7 +15,7 @@ fn temp_dir(tag: &str) -> PathBuf {
     d
 }
 
-fn png(p: &Path, seed: u8) {
+pub(super) fn png(p: &Path, seed: u8) {
     let img = lightcraft_raster::Rgba8::from_fn(16, 12, |x, y| [(x * 9) as u8, (y * 11) as u8, seed, 255]);
     let b =
         crate::export::encode_image(&img, &crate::export::ExportOptions { format: crate::export::ExportFormat::Png, ..Default::default() }).unwrap();
@@ -385,6 +385,7 @@ fn the_browse_that_added_a_record_does_not_keep_it_and_undo_goes_on() {
     assert_eq!(browse(&mut s, &a)["forgotten"], 1);
     assert_eq!(local_paths(&s), ["a2.png", "a3.png"]);
     assert_eq!(s.selection, Selection::single(id(&s, "a2.png")));
+    assert_eq!(s.previous_active, None, "the photo before is gone, not a number that names nothing");
 
     // the steps left are undone and redone in turn
     let both = s.catalog.to_snapshot();

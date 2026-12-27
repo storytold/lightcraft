@@ -92,13 +92,24 @@ impl Session {
 /// Having been looked at keeps nothing: not the selection (a neighbour is selected instead), not
 /// having been the photo before, not the undo step of the browse that added the record (the
 /// record is taken out of it). Nor does being on a disk that is away: Local shows what is there,
-/// and browsing again brings the photos back. Returns how many went.
+/// and browsing again brings the photos back. Nothing goes while files are on their way to the Trash or
+/// back from it: they are not where their records say yet. Returns how many went.
 fn forget_gone(s: &mut Session, dir: &str, subfolders: bool, files: &[String], keep: &[PhotoId]) -> usize {
+    if s.trash_busy() {
+        return 0;
+    }
     let listed: HashSet<&str> = files.iter().map(String::as_str).collect();
     let mut held = edited(s);
     held.extend(keep);
     for e in s.undo.iter().chain(s.redo.iter()) {
-        changed_by(&e.op, &mut held);
+        if e.moves_files() {
+            // its photos and its files go together: it could not be undone or redone without one of them
+            e.op.photo_ids(&mut |id| {
+                held.insert(id);
+            });
+        } else {
+            changed_by(&e.op, &mut held);
+        }
     }
     let smart = s.media.smart_dir.clone();
     let gone: Vec<PhotoId> = s
@@ -139,9 +150,8 @@ fn forget_gone(s: &mut Session, dir: &str, subfolders: bool, files: &[String], k
         return 0;
     }
     for steps in [&mut s.undo, &mut s.redo] {
-        steps.retain_mut(|e| {
-            !drop_removals(&mut e.op, &forgotten) || e.folder.is_some() || !e.retry_inverse.is_empty() || !e.retry_sidecars.is_empty()
-        });
+        // (a step that moves files too is never emptied: its photos are held)
+        steps.retain_mut(|e| !drop_removals(&mut e.op, &forgotten));
     }
     for id in &forgotten {
         s.media.forget(*id);

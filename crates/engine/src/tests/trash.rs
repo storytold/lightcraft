@@ -3548,3 +3548,49 @@ fn unlinking_one_hard_link_does_not_approve_a_replacement_for_another() {
     assert_eq!(result["changedOriginals"], json!([ids[1]]), "{result}");
     assert!(!exists(&first) && exists(&second) && has(&s, ids[1]));
 }
+
+/// A browse while files are on their way back from the Trash, or once they are back, leaves the photos and the
+/// history of a Local photo's trash step alone; a file that goes later is forgotten when no step needs it.
+#[test]
+fn a_browse_forgets_no_local_photo_whose_files_an_undo_or_redo_moves() {
+    let dir = Scratch::new("browse-while-returning");
+    let (a, b, folder) = (dir.at("shoot/a.png"), dir.at("shoot/b.png"), dir.at("shoot"));
+    super::forget_local::png(Path::new(&a), 1);
+    super::forget_local::png(Path::new(&b), 2);
+    let mut s = Session::new().with_fs();
+    s.trash = bin(&dir);
+    s.execute("library.browse", &json!({"path": folder})).unwrap();
+    let ids: Vec<PhotoId> = s.catalog.photos().filter(|p| p.local).map(|p| p.id).collect();
+    assert_eq!(ids.len(), 2);
+    local_trash_report(&mut s, &ids);
+    assert!(!exists(&a) && !exists(&b) && ids.iter().all(|id| !has(&s, id.0)));
+
+    // undone: the photos are back at once, their files are not
+    let (undone, files) = s.execute_trash_history_apart("edit.undo", &json!({}));
+    undone.unwrap();
+    let files = files.expect("the file work is handed over");
+    assert!(!exists(&a) && !exists(&b));
+    s.execute("library.browse", &json!({"path": folder})).unwrap();
+    assert!(ids.iter().all(|id| has(&s, id.0)), "their files are on the way");
+    // a new step discards the redo step that names them: they are still on the way
+    s.redo.clear();
+    s.execute("library.browse", &json!({"path": folder})).unwrap();
+    assert!(ids.iter().all(|id| has(&s, id.0)), "whatever the history says");
+    files.run().finish(&mut s);
+    assert!(exists(&a) && exists(&b));
+
+    // back in place, with a step to redo: one that another app takes away stays with that step
+    local_trash_report(&mut s, &ids);
+    s.undo_step().unwrap();
+    std::fs::remove_file(&a).unwrap();
+    s.execute("library.browse", &json!({"path": folder})).unwrap();
+    assert!(ids.iter().all(|id| has(&s, id.0)), "the redo step moves their files");
+    s.redo_step().unwrap();
+    assert!(!exists(&b) && ids.iter().all(|id| !has(&s, id.0)));
+    s.undo_step().unwrap();
+    assert!(exists(&b) && ids.iter().all(|id| has(&s, id.0)));
+    // without that step nothing needs the record any more
+    s.redo.clear();
+    s.execute("library.browse", &json!({"path": folder})).unwrap();
+    assert_eq!(ids.iter().filter(|id| has(&s, id.0)).count(), 1);
+}

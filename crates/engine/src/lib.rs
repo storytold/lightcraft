@@ -367,6 +367,14 @@ pub struct UndoEntry {
     pub(crate) leave_sidecars: bool,
 }
 
+impl UndoEntry {
+    /// Whether the step has work to do on disk beside its `op`: files to put back from the Trash or take there, a
+    /// folder to rename, or what an attempt that failed left to repair.
+    pub(crate) fn moves_files(&self) -> bool {
+        self.trash.is_some() || self.folder.is_some() || !self.retry_inverse.is_empty() || !self.retry_sidecars.is_empty()
+    }
+}
+
 /// An undo or redo step's label, with what could not be done about its files.
 fn noted(label: String, note: Option<String>) -> String {
     match note {
@@ -1499,7 +1507,8 @@ impl Session {
             });
         }
         if self.depth == 0 && was_active.is_some() && self.active() != was_active {
-            self.previous_active = was_active;
+            // (a browse forgets the record of a file that is gone: there is no photo to go back to then)
+            self.previous_active = was_active.filter(|id| self.catalog.photo(*id).is_some());
             if let Some(left) = was_active {
                 self.auto_version(left);
             }
