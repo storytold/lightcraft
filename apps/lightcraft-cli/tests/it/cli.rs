@@ -501,6 +501,14 @@ fn render_export_options() {
     assert_eq!(std::fs::read(&out).unwrap(), std::fs::read(&input).unwrap());
     let xmp = std::fs::read_to_string(out.with_extension("xmp")).unwrap();
     assert!(xmp.contains("exposure"), "{xmp}");
+    // an option render can't use is refused, not left out of the file
+    let out = tmp("o-refused.jpg");
+    let _ = std::fs::remove_file(&out);
+    for option in ["preset=Web", "conflict=skip"] {
+        let o = Command::new(binary()).args(["render", input.to_str().unwrap(), "-o", out.to_str().unwrap(), "--opt", option]).output().unwrap();
+        assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("app.export"), "{option}");
+        assert!(!out.exists(), "{option}");
+    }
     // unknown extension fails with a hint
     let o = Command::new(binary()).args(["render", input.to_str().unwrap(), "-o", tmp("x.bmp").to_str().unwrap()]).output().unwrap();
     assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("unknown extension"));

@@ -27,7 +27,8 @@ use std::time::Duration;
 /// Checks whether a path exists (injectable: tests use a slow one).
 pub type ExistsProbe = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// Called (from the worker) when an answer changed, e.g. to repaint the UI (a sweep's first look
-/// at a file that is there changes no answer anyone sees, so it wakes nobody).
+/// at a file that is there and that nobody visible asked about changes no answer anyone sees, so
+/// it wakes nobody).
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 /// Whether file work that a sweep should not compete with is going on.
@@ -239,12 +240,27 @@ impl Availability {
             if was_gone {
                 st.note_gone_change(path.to_string());
             }
+            // (unknown until now is a change to whoever visible waits for it: its check, made
+            // obsolete here or finding nothing new, won't wake)
+            let asked = st.queued.get(path) == Some(&true);
             let before = st.known.insert(path.to_string(), (true, std::time::Instant::now()));
-            was_gone || before.is_some_and(|(there, _)| !there)
+            was_gone || before.map_or(asked, |(there, _)| !there)
         };
         if changed {
             wake();
         }
+    }
+
+    /// Is `path` known to exist, asked where nothing may wait on a file system (a frame, a query)?
+    /// Background mode: as [`Availability::exists`], the cached answer (`None` while unknown; an
+    /// unknown or stale one is queued for the worker). Synchronous mode checks nothing and has no
+    /// cache: `None`, except in the browser build, which has no file system to wait on and whose
+    /// originals are always there.
+    pub fn known(&self, path: &str) -> Option<bool> {
+        if self.background.is_some() {
+            return self.exists(path);
+        }
+        cfg!(target_arch = "wasm32").then_some(true)
     }
 
     /// Known to be missing (unknown counts as present).
@@ -279,7 +295,8 @@ impl Availability {
     /// Check `paths` too, in the background and after whatever is asked meanwhile, skipping those
     /// checked less than [`RECHECK`] ago. One sweep at a time: `false` (and nothing queued) while
     /// one is under way, in synchronous mode, or when no thread could be started for it. A sweep's
-    /// answers wake only when a file is found gone or back.
+    /// answers wake only when a file is found gone or back, or when they change the answer for a
+    /// file someone visible is waiting for.
     pub fn sweep(&self, paths: Vec<String>) -> bool {
         self.sweep_checked(None, paths)
     }
@@ -449,7 +466,7 @@ impl Availability {
                     }
                 };
                 let ok = probe(&path);
-                let gone_changed = {
+                let notify = {
                     let mut st = lock(&state);
                     let invalidated = st.sweep_probe.take().is_some_and(|p| p.invalidated);
                     // the answer of a sweep dropped meanwhile must not pass for a check by the next
@@ -464,9 +481,13 @@ impl Availability {
                         }
                         continue;
                     }
-                    st.record(path, ok).1
+                    // asked for while this check ran: the ask worker's answer would then differ from
+                    // nothing, so the wake for it is due here
+                    let asked = st.queued.get(&path) == Some(&true);
+                    let (changed, gone_changed) = st.record(path, ok);
+                    gone_changed || (asked && changed)
                 };
-                if gone_changed {
+                if notify {
                     wake();
                 }
             }
@@ -764,6 +785,49 @@ mod tests {
         hold.store(false, Ordering::SeqCst);
         wait_until("the sweep", || a.idle());
         assert!(a.exists("slow") == Some(true) && !a.is_gone("slow"), "the older answer came in last");
+    }
+
+    /// Whoever asked about a file while something else was checking it is woken by whichever
+    /// answer comes first: its own check then finds nothing changed.
+    #[test]
+    fn an_answer_that_beats_the_asked_check_wakes_whoever_asked() {
+        for restored in [false, true] {
+            let (started, starts) = std::sync::mpsc::channel();
+            let (release_first, first) = std::sync::mpsc::channel::<()>();
+            let (release_second, second) = std::sync::mpsc::channel::<()>();
+            let gates = Mutex::new(VecDeque::from([first, second]));
+            let mut a = Availability::default();
+            a.set_probe(Arc::new(move |_| {
+                let gate = held(&gates).pop_front();
+                started.send(()).unwrap();
+                if let Some(gate) = gate {
+                    gate.recv_timeout(Duration::from_secs(60)).unwrap();
+                }
+                true
+            }));
+            let woke = Arc::new(AtomicUsize::new(0));
+            let w = woke.clone();
+            a.run_in_background(Arc::new(move || {
+                w.fetch_add(1, Ordering::SeqCst);
+            }));
+            if !restored {
+                assert!(a.sweep(vec!["photo".into()]));
+                starts.recv_timeout(Duration::from_secs(20)).unwrap();
+            }
+            assert_eq!(a.exists("photo"), None);
+            starts.recv_timeout(Duration::from_secs(20)).unwrap();
+            if restored {
+                a.found("photo");
+            } else {
+                release_first.send(()).unwrap();
+            }
+            wait_until("the wake, with the asked check still under way", || woke.load(Ordering::SeqCst) == 1);
+            assert_eq!(a.exists("photo"), Some(true));
+            release_first.send(()).ok();
+            release_second.send(()).ok();
+            wait_until("the checks", || a.idle());
+            assert_eq!(woke.load(Ordering::SeqCst), 1, "one change, one wake");
+        }
     }
 
     #[test]

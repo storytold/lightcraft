@@ -291,7 +291,30 @@ fn key_lock() -> &'static Mutex<Option<KeyState>> {
 /// after. The profiles folder is scanned at most once per [`RESCAN_EVERY`], so a grid of thumbnails
 /// does not rescan it per photo. A lens reload changes only the lens part of the key.
 pub fn cache_key() -> u64 {
-    cache_key_with_lens(cache_key_at(dir().as_deref(), Instant::now()), crate::lens_profiles::cache_key())
+    cache_key_with_lens(profiles_key(), crate::lens_profiles::cache_key())
+}
+
+/// The camera profiles' part of [`cache_key`]: the raws decoded in memory were developed with them too.
+pub(crate) fn profiles_key() -> u64 {
+    cache_key_at(dir().as_deref(), Instant::now())
+}
+
+/// What `make` makes, all of it by the same camera profiles: a render job picks a decoded source and then works out the
+/// keys its picture is kept under, and the profiles could change in between. It is then made again, once. With the
+/// [`profiles_key`] of those profiles: `None` when they changed during the second making too.
+pub(crate) fn steady<T>(make: impl FnMut() -> T) -> (T, Option<u64>) {
+    steady_by(profiles_key, make)
+}
+
+fn steady_by<T>(mut key: impl FnMut() -> u64, mut make: impl FnMut() -> T) -> (T, Option<u64>) {
+    let before = key();
+    let made = make();
+    let after = key();
+    if after == before {
+        return (made, Some(after));
+    }
+    let made = make();
+    (made, Some(after).filter(|after| key() == *after))
 }
 
 /// [`cache_key`] for `directory` as of `now`.
@@ -465,6 +488,177 @@ mod tests {
     }
 
     #[test]
+    fn what_the_profiles_change_under_is_made_again() {
+        let key = std::cell::Cell::new(1);
+        let made_while_it_becomes = |to: &dyn Fn(u64) -> u64| {
+            steady_by(
+                || key.get(),
+                || {
+                    let source = key.get();
+                    key.set(to(source));
+                    (source, key.get())
+                },
+            )
+        };
+        let ((source, kept_under), profiles) = made_while_it_becomes(&|_| 2);
+        assert_eq!((source, profiles), (kept_under, Some(source)), "all by the same profiles");
+        let ((source, kept_under), profiles) = made_while_it_becomes(&|now| now + 1);
+        assert!(source != kept_under && profiles.is_none(), "changed both times: it stands for no profiles");
+    }
+
+    /// `sources_with` and `wb_source_now` make a read again when a new profile was saved while it ran, and fail when the
+    /// second is caught as well. `caught`: how many of the next reads are; `reads`: how many there were.
+    fn a_read_caught_by_a_profile_is_made_again(
+        session: &mut crate::Session,
+        raw: lightcraft_catalog::PhotoId,
+        caught: &std::sync::atomic::AtomicUsize,
+        reads: &std::sync::atomic::AtomicUsize,
+    ) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let level = crate::media::SourceLevel::Preview;
+        let last_read = || 4999.0 + reads.load(SeqCst) as f64;
+        let stale = last_read() + 1.0;
+        let as_shot = |s: &crate::Session| s.catalog.photo(raw).unwrap().as_shot_wb.map(|wb| wb.0);
+        caught.store(1, SeqCst);
+        let read = session.sources_with(&[(raw, None)], level).remove(0).1;
+        assert_eq!(read.unwrap().1.as_shot_temp, last_read(), "facts of the second read");
+        assert_ne!(last_read(), stale);
+        assert_ne!(as_shot(session), Some(stale), "the catalog learnt nothing from the first");
+        assert!(session.media.get(raw, level).is_some(), "the second read is kept");
+        session.media.forget(raw);
+        caught.store(2, SeqCst);
+        assert!(session.sources_with(&[(raw, None)], level).remove(0).1.is_err(), "the second read was caught too");
+        assert!(session.media.get(raw, level).is_none());
+        assert_ne!(as_shot(session), Some(last_read()), "nor is its white balance the catalog's");
+        // the White Balance Selector's read, the same
+        caught.store(1, SeqCst);
+        let (_, facts) = session.wb_source_now(raw, true).unwrap();
+        assert_eq!(facts.as_shot_temp, last_read(), "facts of the second read");
+        session.media.forget(raw);
+        caught.store(2, SeqCst);
+        assert!(session.wb_source_now(raw, true).is_err(), "the second read was caught too");
+        assert!(session.media.get(raw, level).is_none());
+        // a raw in memory, caught by a profile saved while another photo of the batch is decoded: read from its file
+        // again (once), not served from the decode in memory
+        let other = {
+            let mut photo = (**session.catalog.photo(raw).unwrap()).clone();
+            photo.id = lightcraft_catalog::PhotoId(session.catalog.photos().map(|p| p.id.0).max().unwrap_or(0) + 1);
+            let id = photo.id;
+            session.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+            id
+        };
+        caught.store(0, SeqCst);
+        assert!(session.sources_with(&[(raw, None)], level).remove(0).1.is_ok());
+        assert!(session.media.get(raw, level).is_some(), "in memory");
+        let before = reads.load(SeqCst);
+        caught.store(1, SeqCst);
+        let batch = session.sources_with(&[(raw, None), (other, None)], level);
+        assert!(batch.iter().all(|(_, r)| r.is_ok()), "the profiles changed once");
+        let from_file = batch[0].1.as_ref().unwrap().1.as_shot_temp;
+        assert!(from_file >= 5000.0 + before as f64, "the raw in memory was read again, not served as it was");
+        session.media.forget(raw);
+        session.media.forget(other);
+    }
+
+    /// Through the loads themselves: a new profile is saved while they read the file.
+    fn a_profile_saved_during_a_read_is_not_mixed_in(
+        session: &mut crate::Session,
+        raw: lightcraft_catalog::PhotoId,
+        profile: CameraProfile,
+        directory: PathBuf,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let level = crate::media::SourceLevel::Preview;
+        let saves = std::sync::Arc::new(AtomicUsize::new(0));
+        let save_newer = move || {
+            let mut newer = profile.clone();
+            newer.samples += 1 + saves.fetch_add(1, SeqCst);
+            save(&newer, &directory).map(|_| ()).map_err(|e| e.to_string())
+        };
+        // how many of the next reads are caught by a new profile, and how many there were
+        let [caught, reads] = [(); 2].map(|_| std::sync::Arc::new(AtomicUsize::new(0)));
+        let (catch, read, save_too) = (caught.clone(), reads.clone(), save_newer.clone());
+        session.media.file_loader = Some(std::sync::Arc::new(move |_, _, _| {
+            if catch.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
+                save_too()?;
+            }
+            let as_shot_temp = 5000.0 + read.fetch_add(1, SeqCst) as f64;
+            let info = lightcraft_pipeline::SourceInfo { raw: true, as_shot_temp, ..Default::default() };
+            Ok((lightcraft_raster::Rgb32f::new(8, 8), info))
+        }));
+        a_read_caught_by_a_profile_is_made_again(session, raw, &caught, &reads);
+        let last_read = || 4999.0 + reads.load(SeqCst) as f64;
+        let as_shot = |s: &crate::Session| s.catalog.photo(raw).unwrap().as_shot_wb.map(|wb| wb.0);
+        // a worker's read, learnt from only after a newer profile came
+        for newer_since in [true, false] {
+            let read = session.frame_reads(&[(raw, None)], level).remove(0);
+            let learned = read.learned(&read.load().unwrap());
+            if newer_since {
+                save_newer().unwrap();
+            }
+            session.learn_from_reads(&learned.into_iter().collect::<Vec<_>>());
+            assert_eq!(as_shot(session) == Some(last_read()), !newer_since);
+        }
+        caught.store(1, SeqCst);
+        assert!(session.source_now(raw, level).is_ok());
+        assert!(session.media.get(raw, level).is_some(), "read once more, with the profile there is now");
+        assert_eq!(session.source_info(raw).as_shot_temp, last_read(), "and its facts are of that read");
+
+        save_newer().unwrap();
+        caught.store(2, SeqCst);
+        assert!(session.source_now(raw, level).is_err(), "the second read was caught too");
+        assert_ne!(session.source_info(raw).as_shot_temp, last_read(), "nothing is taken from it");
+
+        // Auto White Balance works from the facts of the read it makes (nothing to measure here: as shot)
+        session.execute("library.select", &serde_json::json!({"ids": [raw.0]})).unwrap();
+        let auto = session.execute("develop.wb", &serde_json::json!({"mode": "auto"})).unwrap();
+        assert_eq!(auto["temp"], last_read());
+
+        // a profile saved before a job reads the file, and after it was made: the read is as good as any, but its picture
+        // is not kept under the job's keys, which stand for the profile before
+        for newer_since in [true, false] {
+            let mut slots = Vec::new();
+            for thumbnail in [false, true] {
+                save_newer().unwrap();
+                let job = if thumbnail { session.thumb_job(raw, 256) } else { session.loupe_job(raw, 64, 64, true) }.unwrap();
+                slots.extend(job.cache.clone().into_iter().chain(job.view_cache.clone()).map(|slot| (job.cache_generation, slot)));
+                if newer_since {
+                    save_newer().unwrap();
+                }
+                let done = job.run();
+                assert!(done.rendered.is_ok() && done.loaded.is_some());
+                session.accept(&done);
+                assert!(session.media.get(raw, done.level).is_some());
+            }
+            assert_eq!(slots.len(), 2, "a thumbnail and a view");
+            for (generation, (cache, key)) in slots {
+                assert_eq!(cache.get_at(generation, key).is_none(), newer_since);
+            }
+            // Build Previews writes its pictures itself: such a photo is not built
+            for force in [false, true] {
+                save_newer().unwrap();
+                let jobs = crate::cmd::previews::jobs_for(session, raw, Some(64));
+                if newer_since {
+                    save_newer().unwrap();
+                }
+                assert_eq!(crate::cmd::previews::run_photo(jobs, force), !newer_since, "force: {force}");
+            }
+        }
+
+        // what a worker read teaches the catalog, unless the profiles changed since; a smart preview has none
+        for (from_proxy, newer_since) in [(false, false), (false, true), (true, true)] {
+            let read = session.frame_reads(&[(raw, None)], level).remove(0);
+            let mut source = read.load().unwrap();
+            source.from_proxy = from_proxy;
+            let learned = read.learned(&source).unwrap();
+            if newer_since {
+                save_newer().unwrap();
+            }
+            assert_eq!(learned.still_hold(), from_proxy || !newer_since);
+        }
+    }
+
+    #[test]
     fn public_cache_key_includes_the_configured_lens_database() {
         const CHILD: &str = "LIGHTCRAFT_TEST_CAMERA_CACHE_KEY_CHILD";
         if std::env::var_os(CHILD).is_none() {
@@ -523,13 +717,49 @@ mod tests {
         assert_eq!(cache_key(), first, "restored semantic data restores the camera key");
         assert!(session.loupe_job(id, 64, 64, true).unwrap().cached_view().is_some(), "restoring the snapshot restores its view identity");
 
-        // A saved profile applies at once: the lookup returns it and the camera key changes.
+        // A saved profile applies at once: the lookup returns it, the camera key changes and so does what a raw is decoded
+        // as, and one decoded before is not used again (issue #6670). The JPEG's decode is all there is of it: its drive
+        // is not connected.
+        use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+        let [raw, jpeg] = [("a.nef", "NEF", MediaKind::Raw), ("b.jpg", "JPEG", MediaKind::Image)].map(|(name, format, kind)| {
+            let id = PhotoId(session.catalog.photos().map(|p| p.id.0).max().unwrap_or(0) + 1);
+            let path = directory.join("not connected").join(name).to_string_lossy().into_owned();
+            // (the raw's white balance is in Kelvin: the catalog learns it from a decode)
+            let source_relative_wb = (kind == MediaKind::Raw).then_some(false);
+            let photo = Photo { kind, source_relative_wb, ..Photo::new(id, Source::File { path }, name, format, 64, 64, "") };
+            session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+            id
+        });
+        let level = crate::media::SourceLevel::Preview;
+        let decoded = |raw: bool| {
+            let info = lightcraft_pipeline::SourceInfo { raw, as_shot_temp: 4321.0, ..Default::default() };
+            crate::media::DecodedSource::new(std::sync::Arc::new(lightcraft_raster::Rgb32f::new(8, 8)), Some(info))
+        };
+        let old = decoded(true);
+        session.media.insert_source(raw, level, old.clone());
+        session.media.insert_source(jpeg, level, decoded(false));
+        let decoded_as = session.wb_source_key(raw);
+        let on_screen = |s: &mut crate::Session| [raw, jpeg].map(|id| s.loupe_job(id, 64, 64, true).unwrap().key);
+        let shown = on_screen(&mut session);
+        assert_eq!(on_screen(&mut session), shown);
+        assert!(session.media.get(raw, level).is_some());
+        assert_eq!(session.source_info(raw).as_shot_temp, 4321.0);
         let mut replacement = profile.clone();
         replacement.samples *= 100;
         save(&replacement, &directory).unwrap();
+        assert_ne!(session.source_info(raw).as_shot_temp, 4321.0, "what the old decode said no longer counts");
+        assert!(session.media.get(raw, level).is_none(), "the old decode is not used");
+        session.media.insert_source(raw, level, old);
+        assert!(session.media.get(raw, level).is_none(), "nor kept when it ends only now");
+        assert!(session.wb_source_key(raw) != decoded_as);
+        assert!(session.source_now(jpeg, level).is_ok(), "a JPEG has no camera profile: Auto Tone still has its pixels");
+        let now = on_screen(&mut session);
+        assert_ne!(now[0], shown[0], "an open raw is drawn again without an edit");
+        assert_eq!(now[1], shown[1], "an open JPEG is not");
         assert_ne!(cache_key_for(Some(&directory)), profile_key, "the saved profile changes the camera profile fingerprint");
         assert_eq!(get(&profile.model).as_deref(), Some(&replacement), "a saved profile replaces the loaded one");
         assert_ne!(cache_key(), first, "a saved profile changes the camera render key");
+        a_profile_saved_during_a_read_is_not_mixed_in(&mut session, raw, replacement, directory);
     }
 
     #[test]

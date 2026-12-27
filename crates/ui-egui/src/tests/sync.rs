@@ -5,8 +5,9 @@
 //! * Right-click a folder in the sidebar's Folders section ▸ Synchronize Folder…: a dialog opens
 //!   at once and scans the folder without holding up the app, then says how many photos are new,
 //!   missing, or have metadata updates.
-//! * Right-click a folder in the sidebar's Local section: Synchronize Folder… is there when the
-//!   folder holds library photos (or has a folder with some inside), and not when it holds none.
+//! * Right-click a folder in the sidebar's Local section: Synchronize Folder… works when the
+//!   folder holds library photos (or has a folder with some inside), and is grayed out when it
+//!   holds none.
 //! * Synchronize with the defaults imports the new photos and leaves missing ones alone.
 //! * Ticking "Remove missing photos" also moves those to Recently Deleted.
 //! * Cancel leaves the library as it was.
@@ -911,8 +912,8 @@ fn a_folder_browsed_while_it_is_synchronized_joins_the_view_afterwards() {
     assert_eq!(h.app.session.undo.len(), undo + 2, "what was done meanwhile is not merged into the browse's step");
 }
 
-/// Right-click the Local row of `folder`; whether Synchronize Folder… is in its menu.
-fn local_menu_offers_synchronize(h: &mut Headless, folder: &str) -> bool {
+/// Right-click the Local row of `folder`, opening its menu.
+fn open_local_menu(h: &mut Headless, folder: &str) {
     let row = format!("source:local:{folder}");
     assert!(h.step_until(T, |h| h.app.widgets.iter().any(|(w, _)| *w == row)), "no row {row}");
     let rect = h.app.widgets.iter().find(|(w, _)| *w == row).map(|(_, r)| *r).unwrap();
@@ -921,7 +922,16 @@ fn local_menu_offers_synchronize(h: &mut Headless, folder: &str) -> bool {
     assert_eq!(r["ok"], true, "{r}");
     h.step();
     h.step();
-    h.app.widgets.iter().any(|(w, _)| *w == "folderSynchronize")
+}
+
+/// Right-click the Local row of `folder` and click its Synchronize Folder… row (it is always
+/// listed); whether its dialog opened.
+fn local_menu_synchronizes(h: &mut Headless, folder: &str) -> bool {
+    open_local_menu(h, folder);
+    let r = h.request("ui.clickWidget", json!({"id": "folderSynchronize"}), T);
+    assert_eq!(r["ok"], true, "the row is listed: {r}");
+    h.step();
+    matches!(h.app.ui.dialog, Some(Dialog::SynchronizeFolder { .. }))
 }
 
 #[test]
@@ -936,17 +946,13 @@ fn a_local_folder_with_library_photos_offers_synchronize() {
         assert_eq!(r["ok"], true, "{r}");
     }
     h.step();
-    assert!(!local_menu_offers_synchronize(&mut h, &native("empty")), "no library photos in it: nothing to synchronize");
+    assert!(!local_menu_synchronizes(&mut h, &native("empty")), "no library photos in it: grayed out, nothing to synchronize");
     // close that menu, then open the other folder's
     let r = h.request("ui.key", json!({"key": "Escape"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
     h.step();
-    assert!(local_menu_offers_synchronize(&mut h, &native("trip")), "the folder holds library photos");
-    let r = h.request("ui.clickWidget", json!({"id": "folderSynchronize"}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    h.step();
-    assert!(matches!(h.app.ui.dialog, Some(Dialog::SynchronizeFolder { .. })), "the dialog opens at once");
+    assert!(local_menu_synchronizes(&mut h, &native("trip")), "the folder holds library photos: the dialog opens at once");
     assert!(h.step_until(T, |h| matches!(&h.app.ui.dialog, Some(Dialog::SynchronizeFolder { counts: Some(_), .. }))));
 }
 
@@ -965,7 +971,7 @@ fn a_local_folders_menu_finds_the_missing_photos_moved_into_it() {
     let r = h.request("engine.execute", json!({"command": "local.addRoot", "params": {"path": moved}}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
-    local_menu_offers_synchronize(&mut h, &moved);
+    open_local_menu(&mut h, &moved);
     let r = h.request("ui.clickWidget", json!({"id": "folderFindMissingHere"}), T);
     assert_eq!(r["ok"], true, "the folder's menu offers it: {r}");
     assert!(h.step_until(T, |h| h.app.ui.last_find_missing.is_some()), "the search finished");

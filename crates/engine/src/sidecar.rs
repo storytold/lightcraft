@@ -499,7 +499,7 @@ pub(crate) fn content_changed(p: &Photo, info: &crate::media::ProbeInfo) -> bool
         && (info.content_hash.as_deref() != crate::cmd::missing::stored_hash(p) || (info.width, info.height) != (p.width, p.height))
 }
 
-/// Photo `p` (`id`) with the reload ops in `ops` ([`crate::cmd::convert::reload_ops`]) applied:
+/// Photo `p` (`id`) with the reload ops in `ops` ([`crate::cmd::convert::reload_ops_held`]) applied:
 /// what its file says now. Ops for other photos (the original or other virtual copies) are skipped.
 fn reloaded(p: &Photo, id: PhotoId, ops: &[Op]) -> Photo {
     let mut q = p.clone();
@@ -655,7 +655,7 @@ fn merge_develop(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profil
         None => return Merged::default(),
     };
     // a profile made for another camera than the photo's stays off it
-    let kept_own_profile = crate::presets::fit_profile(luts, crate::presets::photo_camera(&p.meta), &p.develop.profile, &mut develop);
+    let kept_own_profile = crate::presets::fit_profile(luts, &*p, &p.develop.profile, &mut develop);
     if develop == *p.develop {
         return Merged { develop: false, kept_own_profile };
     }
@@ -795,13 +795,23 @@ impl SidecarData {
     /// Whether the develop settings it carries state a white balance of their own: complete settings, or a partial that
     /// names numbers or a mode other than Auto. These are this photo's, whatever a preset brought before. A partial
     /// that names Auto alone (what a `crs:` Auto becomes) carries no numbers: Auto is then to be worked out.
-    pub(crate) fn names_wb(&self) -> bool {
+    fn names_wb(&self) -> bool {
         match &self.develop {
             Some(DevelopPatch::Full(_)) => true,
             Some(DevelopPatch::Partial(v)) => v
                 .get("wb")
                 .and_then(Value::as_object)
                 .is_some_and(|w| ["temp", "tint", "scale"].iter().any(|k| w.contains_key(*k)) || w.get("mode").is_some_and(|m| m != "auto")),
+            None => false,
+        }
+    }
+
+    /// Whether the develop settings it carries state both white balance numbers: nothing is left of what a preset
+    /// brought before.
+    pub(crate) fn states_wb_numbers(&self) -> bool {
+        match &self.develop {
+            Some(DevelopPatch::Full(_)) => true,
+            Some(DevelopPatch::Partial(v)) => ["temp", "tint"].iter().all(|k| v.get("wb").is_some_and(|w| w.get(k).is_some())),
             None => false,
         }
     }
@@ -2258,8 +2268,9 @@ impl Session {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let mut content = Vec::new();
         if let Some(info) = info.filter(|info| content_changed(p, info)) {
-            let targets = self.catalog.photos().map(|p| p.id);
-            crate::cmd::convert::reload_ops(&self.catalog, id, info, &mut content, &mut Vec::new(), targets, |target| target == id);
+            let targets = self.catalog.photos().map(|p| (p.id, false));
+            let member = |target| if target == id { crate::cmd::convert::Member::Chosen } else { crate::cmd::convert::Member::Follows };
+            crate::cmd::convert::reload_ops_held(&self.catalog, id, info, &mut content, &mut Vec::new(), targets, member);
         }
         // the sidecar goes on top of what the reload just read, not on the catalog's copy from
         // before it: its ops come last and would put the old camera fields, capture time and
