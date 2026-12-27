@@ -22,6 +22,10 @@ const T: Duration = Duration::from_secs(120);
 struct Card {
     h: Headless,
     reads: Arc<Mutex<Vec<usize>>>,
+    /// The size each read was asked for.
+    edges: Arc<Mutex<Vec<usize>>>,
+    /// The files read as background work.
+    background: Arc<Mutex<BTreeSet<usize>>>,
     /// Locked for writing, it holds every read back.
     gate: Arc<RwLock<()>>,
     candidates: Vec<ImportCandidate>,
@@ -31,23 +35,30 @@ impl Card {
     /// `files` files of `kind`, not listed yet; `workers` load them.
     fn new(kind: MediaKind, files: usize, scale: f32, workers: usize) -> Self {
         let reads: Arc<Mutex<Vec<usize>>> = Arc::default();
+        let edges: Arc<Mutex<Vec<usize>>> = Arc::default();
+        let background: Arc<Mutex<BTreeSet<usize>>> = Arc::default();
         let gate: Arc<RwLock<()>> = Arc::default();
         let read = {
-            let (reads, gate) = (reads.clone(), gate.clone());
-            Arc::new(move |path: &str| {
-                reads.lock().unwrap().push(path.parse().unwrap());
+            let (reads, edges, background, gate) = (reads.clone(), edges.clone(), background.clone(), gate.clone());
+            Arc::new(move |path: &str, edge: usize| {
+                let file = path.parse().unwrap();
+                if lightcraft_engine::memory::is_background() {
+                    background.lock().unwrap().insert(file);
+                }
+                reads.lock().unwrap().push(file);
+                edges.lock().unwrap().push(edge);
                 drop(gate.read());
             })
         };
         let mut session = Session::new();
         let file_read = read.clone();
         session.media.file_loader = Some(Arc::new(move |path, edge, _| {
-            file_read(path);
+            file_read(path, edge);
             let (width, height) = (edge.min(1600), edge.min(1600) * 3 / 4);
             Ok((lightcraft_raster::Rgb32f { width, height, data: vec![[0.1, 0.2, 0.3]; width * height] }, Default::default()))
         }));
         session.media.preview_loader = Some(Arc::new(move |path, edge| {
-            read(path);
+            read(path, edge);
             let (width, height) = (edge.min(1600), edge.min(1600) * 3 / 4);
             Some(lightcraft_raster::Rgba8 { width, height, data: vec![[30, 60, 90, 255]; width * height] })
         }));
@@ -66,7 +77,7 @@ impl Card {
         app.renderer = Renderer::with_worker_threads(workers);
         // (not the process-wide memory budget's share: other tests lower that)
         app.renderer.import_kept_override = Some(192 << 20);
-        Self { h: Headless::new(app, [1300.0, 1000.0], scale), reads, gate, candidates }
+        Self { h: Headless::new(app, [1300.0, 1000.0], scale), reads, edges, background, gate, candidates }
     }
 
     fn open(&mut self) {
@@ -109,8 +120,9 @@ impl Card {
     }
 }
 
-/// Larger thumbnails are made from what was read for the small ones, and have the pixels their tiles show; the small
-/// ones are smaller copies.
+/// Larger thumbnails of a raw are made from what was read for the small ones, and have the pixels their tiles show; the
+/// small ones are smaller copies. Another file is read for a small tile at the size that needs, and once more for all
+/// larger ones.
 #[test]
 fn import_thumbnail_sizes_do_not_read_the_files_again() {
     for (kind, scale) in [(MediaKind::Raw, 1.0), (MediaKind::Raw, 2.0), (MediaKind::Image, 1.0), (MediaKind::Image, 2.0)] {
@@ -118,12 +130,17 @@ fn import_thumbnail_sizes_do_not_read_the_files_again() {
         card.open();
         card.settle();
         let small = card.picture(0);
+        let first = card.edges.lock().unwrap().iter().copied().max();
+        let most = if kind == MediaKind::Raw { 1 } else { 2 };
         for size in [200.0, 320.0, 80.0, 320.0] {
             card.size(size);
             // (smaller tiles bring files into view that weren't read yet)
             let reads = card.reads();
-            let files: BTreeSet<usize> = reads.iter().copied().collect();
-            assert_eq!(files.len(), reads.len(), "{kind:?} at {scale}: a file was read again for {size} points: {reads:?}");
+            let again = reads.iter().find(|file| reads.iter().filter(|read| read == file).count() > most);
+            assert_eq!(again, None, "{kind:?} at {scale}: read more than {most} times, now for {size} points: {reads:?}");
+        }
+        if (kind, scale) == (MediaKind::Image, 2.0) {
+            assert!(first < card.edges.lock().unwrap().iter().copied().max(), "the first read is no larger than its tile needs");
         }
         let large = card.picture(0);
         assert!(large > small && large as f32 >= (320.0 - 8.0) * scale, "{kind:?} at {scale}: {small}, then {large}");
@@ -133,18 +150,21 @@ fn import_thumbnail_sizes_do_not_read_the_files_again() {
 /// What was read belongs to its review: another card can have files of the same names and sizes.
 #[test]
 fn import_thumbnails_of_a_new_review_are_read_from_its_files() {
-    let mut card = Card::new(MediaKind::Raw, 4, 1.0, 1);
-    card.open();
-    card.settle();
-    let first = card.reads();
-    card.request("ui.dialog.cancel", json!({}));
-    card.settle();
-    card.open();
-    card.settle();
-    assert_eq!(card.reads().len(), 2 * first.len());
+    for close in [("ui.dialog.cancel", json!({})), ("engine.execute", json!({"command": "view.back"}))] {
+        let mut card = Card::new(MediaKind::Raw, 4, 1.0, 1);
+        card.open();
+        card.settle();
+        let first = card.reads();
+        card.request(close.0, close.1.clone());
+        card.settle();
+        assert!(card.h.app.ui.dialog.is_none());
+        card.open();
+        card.settle();
+        assert_eq!(card.reads().len(), 2 * first.len(), "closed with {close:?}");
+    }
 }
 
-/// The rows in view load from the top, then the rows below, though the worker was busy when the view moved there; the
+/// The rows in view load from the top, then those near them, though the worker was busy when the view moved there; the
 /// rows passed on the way are dropped, and those far below are not read.
 #[test]
 fn import_thumbnails_in_view_load_before_the_rows_ahead() {
@@ -166,11 +186,10 @@ fn import_thumbnails_in_view_load_before_the_rows_ahead() {
     card.settle();
     let after = card.reads().split_off(started);
     assert!(drawn.iter().all(|i| after.contains(i)), "every tile drawn is loaded: {after:?} for {drawn:?}");
-    // (the row above the view is drawn too, and comes last)
-    let (above, down): (Vec<usize>, Vec<usize>) = after.iter().partition(|i| **i < after[0]);
-    assert!(above.len() * 2 < drawn.len(), "the top of the view comes first: {after:?} for {drawn:?}");
-    assert!(down.is_sorted() && after.ends_with(&above), "from the top of the view down, then above it: {after:?}");
-    assert!(down.last() > Some(&last), "rows below the view are loaded ahead: {after:?} for {drawn:?}");
+    // (the row above the view is drawn too, and comes after it)
+    let in_view = after.iter().position(|i| *i < after[0]).unwrap();
+    assert!(after[..in_view].is_sorted() && in_view * 2 > drawn.len(), "the view first, from its top: {after:?} for {drawn:?}");
+    assert!(after.iter().max() > Some(&last), "rows below the view are loaded ahead: {after:?} for {drawn:?}");
     assert!(after.iter().all(|i| (first..last + 3 * drawn.len()).contains(i)), "only near the view: {after:?} for {drawn:?}");
 }
 
@@ -196,4 +215,50 @@ fn import_thumbnails_ahead_follow_the_scrolling_and_the_room_kept() {
         assert_eq!(after.iter().any(|i| Some(i) < drawn.first()), room, "{after:?} around {drawn:?}");
         assert!(after.iter().all(|i| Some(i) <= drawn.last()), "nothing below while going up: {after:?} around {drawn:?}");
     }
+}
+
+/// Rows ahead leave workers free for what comes into view, however slowly they are read.
+#[test]
+fn import_thumbnails_ahead_never_take_every_worker() {
+    let workers = 4;
+    let mut card = Card::new(MediaKind::Raw, 1000, 1.0, workers);
+    card.h.app.renderer.import_kept_override = Some(0);
+    card.open();
+    card.settle();
+    let shown = card.reads().len();
+    let gate = card.gate.clone();
+    let closed = gate.write().unwrap();
+    card.h.app.renderer.import_kept_override = Some(192 << 20);
+    for _ in 0..50 {
+        card.h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let ahead = card.reads().len() - shown;
+    assert!(ahead > 0 && ahead < workers, "{ahead} of {workers} workers");
+    drop(closed);
+    card.settle();
+}
+
+/// A file is read as background work when its tile is out of view as the read starts, wherever it was when it was
+/// asked for.
+#[test]
+fn import_thumbnails_are_background_work_by_where_the_tile_is_now() {
+    let mut card = Card::new(MediaKind::Raw, 1000, 1.0, 1);
+    let gate = card.gate.clone();
+    let closed = gate.write().unwrap();
+    card.open();
+    for _ in 0..20 {
+        card.h.step();
+    }
+    let top = card.drawn();
+    card.request("ui.hoverWidget", json!({"id": "import:0"}));
+    // (the first row ahead is asked for already; the view moves to it)
+    card.scroll(-400.0);
+    let drawn = card.drawn();
+    drop(closed);
+    card.settle();
+    let background = card.background.lock().unwrap().clone();
+    let asked_ahead = top.last().unwrap() + 1;
+    assert!(drawn.contains(&asked_ahead) && !background.contains(&asked_ahead), "{asked_ahead} of {drawn:?}: {background:?}");
+    assert!(background.iter().any(|i| i > drawn.last().unwrap()), "the rows ahead are background work: {background:?}");
 }

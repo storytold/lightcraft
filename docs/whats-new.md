@@ -355,8 +355,8 @@
 - The review before an import loads the thumbnails in view first, from the top, and then those of the next rows in the
   direction you scroll, up to two screens of them, so they are mostly there when you get to them.
 - Changing the thumbnail size makes the thumbnails near the view from what was already read, instead of reading the files
-  from the card again. Only a raw whose camera preview is too small for larger thumbnails is still read for them
-  (issue #3786).
+  from the card again. Only a raw whose camera preview is too small for larger thumbnails, and a photo that isn't a raw,
+  are read once more, when thumbnails first get larger (issue #3786).
 
 ## 0.24.0 (2026-12-24)
 

@@ -124,6 +124,11 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
         }
     }
 
+    /// The workers it runs with.
+    pub fn threads(&self) -> usize {
+        self.threads
+    }
+
     /// Workers for this machine: cores − 1, between 2 and 8.
     pub fn default_threads() -> usize {
         #[cfg(not(target_arch = "wasm32"))]

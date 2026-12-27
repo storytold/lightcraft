@@ -2,7 +2,7 @@ use craft::theme::TypeRole;
 use craft::ui::contract::{Props as _, Show as _};
 use serde_json::json;
 
-use crate::render::{IMPORT_AHEAD_PRIORITY, IMPORT_PRIORITY};
+use crate::render::IMPORT_PRIORITY;
 
 use super::controls::{self, button, choice, register};
 use super::tags::{import_unknown_tags_warning, tag_field_width, tag_help_with, tag_toggle};
@@ -181,7 +181,9 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
 
 /// Load the thumbnails near the view, in the order they are looked at: the rows in view from the top, then up to two
 /// screens of the rows the scrolling comes to next, nearest first. `near` has the tiles drawn (the rows in view and
-/// one beside them), `viewport` the part of the grid in view. Work for tiles farther away is dropped.
+/// one beside them), `viewport` the part of the grid in view. Work for tiles farther away is dropped. Only a few of the rows
+/// ahead are asked for at a time ([`Renderer::import_ahead`](crate::render::Renderer::import_ahead)); the frame that
+/// shows one asks for the next.
 fn load_near(
     app: &mut LightcraftApp,
     ui: &egui::Ui,
@@ -212,7 +214,7 @@ fn load_near(
         if near.insert(i)
             && let Some(c) = d.candidates.get(i as usize)
         {
-            app.renderer.import_preview(&mut app.session, c, i, edge, largest, IMPORT_AHEAD_PRIORITY);
+            app.renderer.import_ahead(&mut app.session, c, i, edge, largest);
         }
     }
     app.renderer.retain_imports(&near);
