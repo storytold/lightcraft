@@ -375,6 +375,7 @@ fn start_run(app: &mut LightcraftApp, name: &str, changes: FolderChanges, choice
         crashed,
         rx,
         commit: Some(commit),
+        waiting: Default::default(),
         stopping: false,
         not_saved: Vec::new(),
         guard,
@@ -545,6 +546,9 @@ pub struct SyncRun {
     /// Steps that went into the catalog but could not be saved (a full disk…), and why.
     not_saved: Vec<String>,
     commit: Option<SyncCommit>,
+    /// Steps a worker's claim held back (a worker removing files the library no longer needs holds it for a moment),
+    /// in order, with the steps that came after them: they go first on a later frame, never waited for here.
+    pub(crate) waiting: std::collections::VecDeque<SyncStep>,
     /// Cancel was pressed: nothing new is started; what was readied is still committed. Whether
     /// that left work undone is decided when the worker ends (a Cancel after the last piece was
     /// handed over stops nothing).
@@ -594,6 +598,7 @@ pub(crate) fn stall_run(app: &mut LightcraftApp, name: &str) -> Box<dyn std::any
         crashed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         rx,
         commit: None,
+        waiting: Default::default(),
         stopping: false,
         not_saved: Vec::new(),
         guard,
@@ -622,6 +627,7 @@ pub(crate) fn ending_run(app: &mut LightcraftApp, name: &str, (done, total): (us
         crashed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         rx,
         commit: Some(commit),
+        waiting: Default::default(),
         stopping: false,
         not_saved: Vec::new(),
         guard,
@@ -668,10 +674,11 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
     if trashing && !closed {
         return;
     }
-    let mut steps = Vec::new();
+    // (those held back first, in order)
+    let mut steps = std::mem::take(&mut run.waiting);
     let finished = loop {
         match run.rx.try_recv() {
-            Ok(step) => steps.push(step),
+            Ok(step) => steps.push_back(step),
             Err(std::sync::mpsc::TryRecvError::Empty) => break false,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => break true,
         }
@@ -679,13 +686,18 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
     let Some(mut commit) = run.commit.take() else { return };
     let committed = !steps.is_empty();
     let mut not_saved = Vec::new();
-    for step in steps {
+    while let Some(step) = steps.pop_front() {
+        let mut back = None;
         // (a step that went in but couldn't be saved — a full disk — is said at the end)
         if let Err(e) = app.session.execute_fn("folder.synchronize", |s| {
-            commit.apply(s, step);
+            back = commit.apply(s, step);
             Ok(Value::Null)
         }) {
             not_saved.push(e.to_string());
+        }
+        if let Some(back) = back {
+            steps.push_front(back);
+            break;
         }
     }
     // a sidecar can take a mask away, whose id the next new mask gets: whether O hid its overlay goes with it, as
@@ -695,7 +707,8 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     let Some(run) = app.sync_run.as_mut() else { return };
     run.not_saved.extend(not_saved);
-    if !finished && !closed {
+    run.waiting = steps;
+    if (!finished || !run.waiting.is_empty()) && !closed {
         run.commit = Some(commit);
         return;
     }

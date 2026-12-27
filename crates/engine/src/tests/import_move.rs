@@ -1910,3 +1910,47 @@ fn closing_the_library_while_the_claim_is_held_retires_it() {
     assert_eq!(files_under(&base.join("card")), ["a.png", "b.png"]);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Hold the library's claim on another thread until the returned sender says so, or `limit` passes, as a worker
+/// removing a file does; returns once it is held.
+fn claim_held_until(s: &Session, limit: std::time::Duration) -> (std::thread::JoinHandle<()>, std::sync::mpsc::Sender<()>) {
+    let claim = s.cleanup_claim();
+    let (taken, held) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let worker = std::thread::spawn(move || {
+        let _held = claim.lock().unwrap();
+        taken.send(()).unwrap();
+        let _ = released.recv_timeout(limit);
+    });
+    held.recv().unwrap();
+    (worker, release)
+}
+
+/// On the window's thread (browsing a folder, the control channel's import) an import never waits for a worker's
+/// claim: while a worker holds it, it answers "try again" at once and takes back what the Move placed, even though the
+/// claim is let go well within the wait a headless import allows; with the claim free it takes it once, without
+/// waiting, for its commit and its own removals.
+#[test]
+fn an_import_on_the_windows_thread_does_not_wait_for_a_workers_claim() {
+    let base = temp_dir("window-no-wait");
+    let card = base.join("card");
+    write_png(&card.join("a.png"), 31);
+    write_png(&card.join("b.png"), 32);
+    let mut s = session();
+    s.never_wait_for_claim = true;
+    let (job, prepared) = prepare_move_batch(&mut s, &card, &base, false);
+    let (worker, release) = claim_held_until(&s, std::time::Duration::from_millis(800));
+    let r = crate::import::commit_prepared(&mut s, &job.opts, job.now(), prepared);
+    let _ = release.send(());
+    worker.join().unwrap();
+    let e = r.expect_err("refused while the worker holds the claim");
+    assert!(e.to_string().contains("Try again"), "{e}");
+    assert_eq!(s.catalog.photos().count(), 0, "nothing was catalogued");
+    assert_eq!(files_under(&card), ["a.png", "b.png"], "the originals stay");
+    assert!(files_under(&base.join("out")).is_empty(), "the copies were taken back");
+    let (job, prepared) = prepare_move_batch(&mut s, &card, &base, false);
+    let r = crate::import::commit_prepared(&mut s, &job.opts, job.now(), prepared).expect("the claim is free");
+    assert_eq!((r.imported.len(), r.moved.len()), (2, 2), "{:?}", r.kept);
+    assert!(files_under(&card).is_empty(), "its own originals went, under the claim it took");
+    let _ = std::fs::remove_dir_all(&base);
+}

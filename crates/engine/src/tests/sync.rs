@@ -1268,3 +1268,31 @@ fn a_photo_that_joins_the_folder_while_it_is_synchronized_keeps_its_edits() {
     assert_eq!(s.catalog.photo(c).unwrap().rating, 2, "{r:?}");
     assert_eq!((r.read, r.failed.len()), (0, 1), "and the report says so: {r:?}");
 }
+
+/// On the window's thread a batch of new files that a worker's claim holds back (a worker removing files the library
+/// no longer needs holds it for a moment) comes back untouched instead of being waited for, and goes in when it is
+/// applied again.
+#[test]
+fn a_batch_held_back_by_a_workers_claim_comes_back_and_goes_in_later() {
+    let dir = Scratch::new("claim-held");
+    let mut s = library(&dir);
+    s.never_wait_for_claim = true;
+    let photos = s.catalog.photos().count();
+    write_png(&dir.path("trip/c.png"), 3);
+    let (steps, mut commit) = readied(&mut s, &dir, Default::default());
+    let claim = s.cleanup_claim();
+    let held = claim.lock().unwrap();
+    let mut back = Vec::new();
+    for step in steps {
+        back.extend(commit.apply(&mut s, step));
+    }
+    assert!(matches!(back.as_slice(), [crate::sync::SyncStep::Import(_)]), "the batch comes back");
+    assert_eq!(s.catalog.photos().count(), photos, "nothing was added meanwhile");
+    drop(held);
+    for step in back {
+        assert!(commit.apply(&mut s, step).is_none(), "it goes in once the claim is free");
+    }
+    let report = commit.finish(&mut s);
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert!(report.imported == 1 && s.catalog.photos().count() > photos, "the new file is in");
+}

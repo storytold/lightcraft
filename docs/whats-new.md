@@ -10,12 +10,14 @@
 - An original is still removed only after its copy, and its backup when there is one, read back the same, and only
   while its photo is in the open library with that copy. Undo of the import, removing or relinking the photo, or
   relinking or adding another photo with the original before then keeps the original, even through a linked folder,
-  another mount or a name in another case; so does closing the library or opening another. The original, its copy
-  and its backup are looked at again right before the original goes: if any of them was replaced, changed or removed
-  since it was compared, the original stays.
+  another mount or a name in another case; so does closing the library or opening another (an original whose
+  removal is already under way at that moment still goes). The original, its copy and its backup are looked at
+  again right before the original goes: if any of them was replaced, changed or removed since it was compared, the
+  original stays.
 - While an original is being removed, a change that might need it (opening another library, relinking or renaming
-  any photo, restoring a photo whose file has the same name) asks you to try again in a moment. Imports never fail
-  for it: their photos wait their turn and go in a moment later.
+  any photo, restoring a photo whose file has the same name, browsing a folder that adds photos) asks you to try
+  again in a moment; the window never waits for it. Imports and Synchronize Folder never fail for it: their photos
+  wait their turn and go in a moment later.
 
 ### The filmstrip keeps the active photo in view when it gets narrower
 - When a side panel opened or the window shrank, the active photo near the right end of the filmstrip could be

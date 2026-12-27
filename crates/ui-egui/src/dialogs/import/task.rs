@@ -158,8 +158,19 @@ fn stopped(stop: &std::sync::atomic::AtomicBool, cancel: Option<&std::sync::atom
     stop.load(Ordering::Relaxed) || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
 }
 
-/// A batch back from the Move worker; `Err(n)`: its `n` originals were left in place, unchecked.
-type MovesBack = Result<lightcraft_engine::import::MovesDone, usize>;
+/// A batch back from the Move worker: what it did, and how many of its originals were left in place unchecked (the
+/// worker did not start, stopped or panicked before them).
+type MovesBack = (lightcraft_engine::import::MovesDone, usize);
+
+/// Run a batch's removals, catching a panic that escapes them: what was removed until then still counts as removed,
+/// and the originals not reached stay, unchecked.
+fn run_moves(n: usize, run: impl FnOnce(&mut lightcraft_engine::import::MovesDone)) -> MovesBack {
+    let mut done = lightcraft_engine::import::MovesDone::default();
+    // (logged where it is caught)
+    let _ = lightcraft_engine::guard::catch("import move", || run(&mut done));
+    let unchecked = n.saturating_sub(done.checked);
+    (done, unchecked)
+}
 
 /// Move: the originals of committed batches are compared with their copies and removed on a worker,
 /// one batch after another: the UI thread reads none of them (issue #5353). Dropped (the import
@@ -180,7 +191,7 @@ struct Moves {
 #[derive(Debug)]
 struct MoveWorker {
     send: std::sync::mpsc::Sender<lightcraft_engine::import::MoveFiles>,
-    done: std::sync::mpsc::Receiver<Option<lightcraft_engine::import::MovesDone>>,
+    done: std::sync::mpsc::Receiver<MovesBack>,
 }
 
 impl Drop for Moves {
@@ -207,7 +218,7 @@ impl Moves {
         {
             let _ = (n, ctx);
             let (stop, cancel) = (self.stop.clone(), self.cancel.clone());
-            done.push(Ok(files.run(&move || stopped(&stop, cancel.as_deref()))));
+            done.push(run_moves(n, |done| files.run_into(&move || stopped(&stop, cancel.as_deref()), false, done)));
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -217,7 +228,8 @@ impl Moves {
                 let (stop, cancel, ctx) = (self.stop.clone(), self.cancel.clone(), ctx.clone());
                 let work = move || {
                     for files in jobs {
-                        let r = lightcraft_engine::guard::catch("import move", || files.run(&|| stopped(&stop, cancel.as_deref()))).ok();
+                        let n = files.len();
+                        let r = run_moves(n, |done| files.run_into(&|| stopped(&stop, cancel.as_deref()), false, done));
                         if report.send(r).is_err() {
                             break;
                         }
@@ -233,7 +245,7 @@ impl Moves {
                 Some(w) if w.send.send(files).is_ok() => self.pending.push_back(n),
                 _ => {
                     log::warn!("import: {n} moved originals were left in place: the worker is not running");
-                    done.push(Err(n));
+                    done.push((Default::default(), n));
                 }
             }
         }
@@ -247,13 +259,13 @@ impl Moves {
                 match w.done.try_recv() {
                     Ok(r) => {
                         self.pending.pop_front();
-                        done.push(r.ok_or(n));
+                        done.push(r);
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => return false,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         log::warn!("import: the worker removing moved originals stopped; {n} of them were left in place");
                         self.pending.pop_front();
-                        done.push(Err(n));
+                        done.push((Default::default(), n));
                     }
                 }
             }
@@ -684,16 +696,11 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
 
 /// Count and log what the Move worker did.
 fn moves_back(task: &mut ImportTask, back: Vec<MovesBack>) {
-    for r in back {
-        match r {
-            Ok(done) => {
-                task.moved += done.moved.len();
-                task.kept += done.kept.len();
-                for k in done.kept {
-                    log::warn!("import: kept {}: {}", k.path, k.reason);
-                }
-            }
-            Err(n) => task.kept += n,
+    for (done, unchecked) in back {
+        task.moved += done.moved.len();
+        task.kept += done.kept.len() + unchecked;
+        for k in done.kept {
+            log::warn!("import: kept {}: {}", k.path, k.reason);
         }
     }
 }
@@ -1305,14 +1312,26 @@ mod move_cancel_tests {
 
     /// A Move import of `card` into `out`, started as the window starts one (a worker readies its batches).
     fn start_move(app: &mut LightcraftApp, ctx: &egui::Context, card: &Path, out: &Path) {
+        start_move_with(app, ctx, card, out, |_| {});
+    }
+
+    /// [`start_move`] with its options changed by `with`.
+    fn start_move_with(
+        app: &mut LightcraftApp,
+        ctx: &egui::Context,
+        card: &Path,
+        out: &Path,
+        with: impl FnOnce(&mut lightcraft_engine::import::ImportOptions),
+    ) {
         use lightcraft_engine::import::{ImportJob, ImportMode, ImportOptions, Organize};
         let queue = vec![card.to_string_lossy().to_string()];
-        let opts = ImportOptions {
+        let mut opts = ImportOptions {
             mode: ImportMode::Move,
             destination: Some(out.to_string_lossy().to_string()),
             organize: Organize::Flat,
             ..Default::default()
         };
+        with(&mut opts);
         let job = ImportJob::new(&mut app.session, opts).unwrap();
         let mut task = ImportTask::new(queue.clone(), json!({"mode": "move"}), 0, false);
         let run = ImportRun::start(job, queue, None, None, ctx).unwrap();
@@ -1435,7 +1454,8 @@ mod move_cancel_tests {
         let mut back = Vec::new();
         moves.send(files, Some(&cancel), &egui::Context::default(), &mut back);
         until(|| moves.poll(&mut back), "the worker reports back");
-        let done: Vec<_> = back.into_iter().map(|r| r.expect("the worker ran")).collect();
+        assert!(back.iter().all(|(_, unchecked)| *unchecked == 0), "the worker ran");
+        let done: Vec<_> = back.into_iter().map(|(done, _)| done).collect();
         assert_eq!(done.iter().map(|d| d.moved.len()).sum::<usize>(), 0);
         assert_eq!(done.iter().map(|d| d.kept.len()).sum::<usize>(), 2);
         assert!(card.join("a.png").is_file() && card.join("b.png").is_file(), "the originals stay");
@@ -1470,6 +1490,88 @@ mod move_cancel_tests {
         assert!(app.import.is_none(), "the import ended");
         let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
         assert!(toast.contains("Import cancelled"), "{toast}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Three batches held back by a worker's claim, the last holding the same picture as a file in the first: once the
+    /// claim is free they go in in the order they were readied, so the later file finds the earlier one's photo (with
+    /// DNG conversion on, a duplicate whose photo is not in yet fails: "the matching conversion was not imported").
+    #[test]
+    fn batches_held_back_go_in_in_the_order_they_were_readied() {
+        let dir = scratch("in-order");
+        let card = dir.join("card");
+        let size = lightcraft_engine::import::batch_size();
+        for i in 0..2 * size {
+            write_png(&card.join(format!("a{i:03}.png")), u8::try_from(i).unwrap());
+        }
+        // (named to come last: the third batch, alone)
+        write_png(&card.join("z.png"), 0);
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::new().with_fs(), crate::Services { png: None, ..Default::default() });
+        let ctx = egui::Context::default();
+        let claim = app.session.cleanup_claim();
+        let held = claim.lock().unwrap();
+        start_move_with(&mut app, &ctx, &card, &dir.join("out"), |opts| opts.convert_dng = true);
+        // every batch readied before a tick takes them
+        let total = app.import.as_ref().and_then(|t| t.run.as_ref()).map(|run| Arc::clone(&run.total)).unwrap();
+        until(|| Arc::strong_count(&total) == 2, "the import's worker readies every batch");
+        tick(&mut app, &ctx);
+        let waiting = app.import.as_ref().map(|t| t.waiting.0.len()).unwrap_or_default();
+        assert_eq!(waiting, 3, "all three wait");
+        drop(held);
+        until(
+            || {
+                tick(&mut app, &ctx);
+                app.import.is_none()
+            },
+            "the import ends",
+        );
+        let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(!toast.contains("fail") && !toast.contains("not readable"), "nothing failed: {toast}");
+        let names: Vec<String> = app.session.catalog.photos().map(|p| p.file_name.clone()).collect();
+        assert_eq!(names.len(), 2 * size, "one photo per picture: {names:?}");
+        assert!(names.iter().any(|n| n == "a000.png") && !names.iter().any(|n| n == "z.png"), "the earlier file is the photo: {names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A panic that escapes the Move worker's run: the originals it removed before count as moved, the rest as kept.
+    #[test]
+    fn a_panic_in_the_move_worker_counts_what_it_removed() {
+        let (done, unchecked) = run_moves(3, |done| {
+            done.moved.push(lightcraft_engine::import::Moved { from: "a".into(), to: "b".into(), sidecars: vec![] });
+            done.checked += 1;
+            panic!("after the first original");
+        });
+        assert_eq!((done.moved.len(), unchecked), (1, 2));
+        let mut task = ImportTask::new(vec![], json!({}), 0, false);
+        moves_back(&mut task, vec![(done, unchecked)]);
+        assert_eq!((task.moved, task.kept), (1, 2));
+    }
+
+    /// An import run on the window's thread (the control channel's `library.import`) while a worker holds the
+    /// library's claim: it says "try again" at once instead of waiting there (the claim is let go well within the wait a
+    /// headless import allows).
+    #[test]
+    fn an_import_on_the_windows_thread_does_not_wait_for_a_workers_claim() {
+        let dir = scratch("browse");
+        write_png(&dir.join("pics").join("a.png"), 5);
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::new().with_fs(), crate::Services { png: None, ..Default::default() });
+        let claim = app.session.cleanup_claim();
+        let (taken, held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let _held = claim.lock().unwrap();
+            taken.send(()).unwrap();
+            let _ = released.recv_timeout(std::time::Duration::from_millis(800));
+        });
+        held.recv().unwrap();
+        let r = app.run("library.import", json!({"paths": [dir.join("pics")]}));
+        let _ = release.send(());
+        worker.join().unwrap();
+        let e = r.expect_err("refused while a worker holds the claim");
+        assert!(e.contains("Try again"), "{e}");
+        assert_eq!(app.session.catalog.photos().count(), 0);
+        app.run("library.import", json!({"paths": [dir.join("pics")]})).expect("the claim is free");
+        assert_eq!(app.session.catalog.photos().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

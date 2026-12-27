@@ -947,6 +947,11 @@ pub struct Session {
     /// Set while this thread holds `cleanup_identity` itself (an import batch's commit, [`import::try_commit_batch`]):
     /// the catalog changes made then take no claim of their own.
     cleanup_claim_held: bool,
+    /// Set by the app: commands run on the thread that draws the window, which never waits for the claim a worker
+    /// removing files holds. There an import ([`import::commit_prepared`]: browsing a folder, the control channel's
+    /// import) takes the claim once, without waiting, for its commit and its own removals, and answers "try again"
+    /// at once while a worker holds it; headless callers wait a moment ([`import::commit_batch`]).
+    pub never_wait_for_claim: bool,
     cleanup_changes: Vec<std::sync::mpsc::Sender<(PhotoId, Option<String>)>>,
     /// A Move's originals waiting for removal ([`import::MoveFiles`]): the photos that left the
     /// library or their file (undo, removal, relink), with the file each now has, sent under the
@@ -1175,6 +1180,7 @@ impl Session {
             import_probes: Default::default(),
             cleanup_identity: Arc::default(),
             cleanup_claim_held: false,
+            never_wait_for_claim: false,
             cleanup_changes: Vec::new(),
             move_changes: Vec::new(),
             move_waiting: Default::default(),
@@ -3893,7 +3899,8 @@ pub(crate) fn orientation_change(from: lightcraft_geom::Orientation, to: lightcr
 /// The claim that serializes the library's changes with the workers removing files for its photos (a Move's
 /// originals, an import's duplicate copies): a worker holds it from its last look at the library's changes through the
 /// removal. It guards no data (one a caught panic poisoned still serializes); `retired` is set, without waiting for it,
-/// once the library is closed or another one opened, and a worker that then takes it removes nothing more.
+/// once the library is closed or another one opened, and a worker that then takes it removes nothing more. A worker
+/// that already holds it then and has made its checks still removes that one file (closing does not wait for it).
 #[derive(Debug, Default)]
 #[doc(hidden)]
 pub struct CleanupClaim {

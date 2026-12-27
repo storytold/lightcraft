@@ -839,7 +839,11 @@ pub fn synchronize(s: &mut Session, changes: FolderChanges, choice: SyncChoice) 
         true
     });
     for step in steps {
-        commit.apply(s, step);
+        // (run on the window's thread, a batch a worker's claim holds back has nowhere to wait: it says "try again")
+        if let Some(SyncStep::Import(back)) = commit.apply(s, step) {
+            back.rollback();
+            commit.report.failed.push((String::new(), crate::import::claim_busy().to_string()));
+        }
     }
     Ok(commit.finish(s))
 }
@@ -1058,33 +1062,49 @@ fn edited_since(s: &Session, id: PhotoId, path: &str, asked: &PhotosAsked, faile
 impl SyncCommit {
     /// Put a step into the catalog (no file is touched). A part that fails is reported in the
     /// end, and the rest is still done.
-    pub fn apply(&mut self, s: &mut Session, step: SyncStep) {
+    ///
+    /// On the window's thread ([`Session::never_wait_for_claim`]) a batch of new files comes back untouched while a
+    /// worker removing files holds the library's claim, instead of waiting for it: apply it again on a later frame,
+    /// before any later step.
+    pub fn apply(&mut self, s: &mut Session, step: SyncStep) -> Option<SyncStep> {
         if !Arc::ptr_eq(&self.library, &s.library_identity) {
             self.report.failed.push((String::new(), "another library was opened: the rest of the synchronize was dropped".into()));
             self.report.library_changed = true;
-            return;
+            return None;
         }
         let commits = s.commits();
         if self.after_last.is_some_and(|last| last != (commits, s.undo.len())) {
             self.interleaved = true;
         }
-        self.apply_step(s, step);
+        let back = self.apply_step(s, step);
         if s.commits() != commits {
             self.own += usize::try_from(s.commits().wrapping_sub(commits)).unwrap_or(0);
             self.after_last = Some((s.commits(), s.undo.len()));
         }
+        back
     }
 
-    fn apply_step(&mut self, s: &mut Session, step: SyncStep) {
+    fn apply_step(&mut self, s: &mut Session, step: SyncStep) -> Option<SyncStep> {
         let report = &mut self.report;
         match step {
-            SyncStep::Import(prepared) => match crate::import::commit_prepared(s, &self.opts, &self.now, prepared) {
-                Ok(r) => {
-                    report.imported += r.imported.len();
-                    report.failed.extend(r.failed);
+            SyncStep::Import(prepared) => {
+                let committed = if s.never_wait_for_claim {
+                    match crate::import::try_commit_prepared(s, &self.opts, &self.now, prepared) {
+                        Ok(crate::import::PreparedCommit::Busy(back)) => return Some(SyncStep::Import(back)),
+                        Ok(crate::import::PreparedCommit::Committed(r)) => Ok(r),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    crate::import::commit_prepared(s, &self.opts, &self.now, prepared)
+                };
+                match committed {
+                    Ok(r) => {
+                        report.imported += r.imported.len();
+                        report.failed.extend(r.failed);
+                    }
+                    Err(e) => report.failed.push((String::new(), e.to_string())),
                 }
-                Err(e) => report.failed.push((String::new(), e.to_string())),
-            },
+            }
             SyncStep::Relink(moved) => {
                 let ops: Vec<Op> = moved
                     .iter()
@@ -1145,6 +1165,7 @@ impl SyncCommit {
                 }
             }
         }
+        None
     }
 
     /// What was done, as one undo step ("Synchronize Folder").

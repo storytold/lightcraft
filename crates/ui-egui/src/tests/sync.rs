@@ -253,6 +253,30 @@ fn synchronizing_with_the_defaults_imports_the_new_photos_only() {
     assert_eq!(in_library(&h), vec!["a.png", "b.png", "c.png"], "c came in; the missing b stays");
 }
 
+/// A worker removing files the library no longer needs holds the library's claim when the synchronize's new photos are
+/// ready: they wait for a later frame (the window never waits for the claim), the run is not over meanwhile, and they
+/// go in once it is free.
+#[test]
+fn new_photos_held_back_by_a_workers_claim_go_in_on_a_later_frame() {
+    let dir = Scratch::new("claim-held");
+    let mut h = changed_folder(&dir);
+    open_and_scan(&mut h, &dir.path("trip"));
+    let claim = h.app.session.cleanup_claim();
+    let held = claim.lock().unwrap();
+    let dlg = h.app.ui.dialog.take().expect("the dialog is open");
+    let r = crate::panels::dialogs::confirm_dialog(&mut h.app, &dlg);
+    assert!(r.is_ok(), "{r:?}");
+    assert!(h.step_until(T, |h| h.app.sync_run.as_ref().is_some_and(|run| !run.waiting.is_empty())), "the new photos wait");
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.app.sync_run.is_some(), "the run is not over while they wait");
+    assert_eq!(in_library(&h), vec!["a.png", "b.png"]);
+    drop(held);
+    assert!(h.step_until(T, |h| h.app.sync_run.is_none()), "the work finishes");
+    assert_eq!(in_library(&h), vec!["a.png", "b.png", "c.png"], "c came in");
+}
+
 #[test]
 fn ticking_remove_missing_also_removes_the_missing_photos() {
     let dir = Scratch::new("remove");

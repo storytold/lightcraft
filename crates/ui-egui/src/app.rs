@@ -166,6 +166,8 @@ impl LightcraftApp {
     pub fn new(mut session: Session, services: Services) -> Self {
         // AI mask requests run on the model's worker; frames apply their results (never wait)
         session.segmenter.background = true;
+        // nothing run on the window's thread waits for a worker removing files: an import there says "try again"
+        session.never_wait_for_claim = true;
         Self {
             session,
             ui: UiState::default(),

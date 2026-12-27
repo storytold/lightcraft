@@ -37,6 +37,7 @@ use crate::media::ProbeInfo;
 
 mod auto_read;
 mod commit;
+pub(crate) use commit::claim_busy;
 mod defaults;
 mod files;
 mod job;
@@ -57,8 +58,8 @@ pub(crate) use commit::start_from_file;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use commit::workers;
 pub use commit::{
-    BatchCommit, ImportCleanup, MoveFiles, MovesDone, batch_size, civil, commit_batch, commit_prepared, local_civil, local_instant, system_clock,
-    try_commit_batch,
+    BatchCommit, ImportCleanup, MoveFiles, MovesDone, PreparedCommit, batch_size, civil, commit_batch, commit_prepared, local_civil, local_instant,
+    system_clock, try_commit_batch, try_commit_prepared,
 };
 pub(crate) use defaults::LookDefaults;
 pub use defaults::{CameraDefault, ImportDefaults, apply_import_defaults, apply_import_look, has_import_look, import_defaults};

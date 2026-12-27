@@ -411,6 +411,12 @@ impl ImportCleanup {
 
     /// Snapshot the catalog decision without touching the file system.
     pub fn job(self, s: &mut Session) -> Option<impl FnOnce() -> Vec<(String, String)> + Send + use<>> {
+        self.job_with(s, false)
+    }
+
+    /// [`ImportCleanup::job`]; `claim_held`: it runs at once, on a thread that already holds the library's claim (the
+    /// window's [`commit_prepared`]), and takes none of its own.
+    fn job_with(self, s: &mut Session, claim_held: bool) -> Option<impl FnOnce() -> Vec<(String, String)> + Send + use<>> {
         if self.copies.is_empty() {
             return None;
         }
@@ -462,7 +468,7 @@ impl ImportCleanup {
                     continue;
                 }
                 let check = self.checks.get(&copy.owner);
-                let result = copy.remove(owner, check, &current, |id| {
+                let result = copy.remove(owner, check, &current, claim_held, |id| {
                     // Drain while holding the final removal guard. Changes to other photos
                     // matter only when they introduced a path to one of these outputs.
                     for (photo, path) in changes.try_iter() {
@@ -491,6 +497,7 @@ impl RedundantCopy {
         owner: Option<(String, String)>,
         check: Option<&RestoreCheck>,
         current: &std::sync::Weak<crate::CleanupClaim>,
+        claim_held: bool,
         still_unused: impl FnOnce(PhotoId) -> Result<bool, String>,
     ) -> Result<(), String> {
         let Some((path, hash)) = owner else {
@@ -505,7 +512,7 @@ impl RedundantCopy {
         }
         let token = current.upgrade().ok_or("the library closed; the duplicate output was kept")?;
         // (the claim guards no data: one a caught panic poisoned still serializes)
-        let _claim = token.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _claim = (!claim_held).then(|| token.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         if token.retired() {
             return Err("the library was closed or another one opened; the duplicate output was kept".into());
         }
@@ -984,18 +991,73 @@ pub(super) fn reassign_twins(prepared: &mut Prepared, skipped: &std::collections
 /// The catalog half of an import: add the photos [`ImportJob::prepare`] readied (one undoable op;
 /// a Move's sources are removed once it is saved). On a failed commit a Move's placed files are
 /// taken back.
+///
+/// On the window's thread ([`Session::never_wait_for_claim`]) it never waits for a worker removing files: it takes the
+/// library's claim once, without waiting, and holds it through the commit and its own removals; while a worker holds
+/// it, it takes back what a Move placed and answers "try again" at once (see [`try_commit_prepared`]).
 pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepared: Prepared) -> crate::Result<ImportReport> {
+    if s.never_wait_for_claim && !s.cleanup_claim_held {
+        return match try_commit_prepared(s, opts, now, prepared)? {
+            PreparedCommit::Committed(report) => Ok(report),
+            PreparedCommit::Busy(back) => {
+                // nothing was catalogued: take the moves back (their sources were never touched)
+                back.rollback();
+                Err(claim_busy())
+            }
+        };
+    }
     let mut cleanup = ImportCleanup::default();
-    let mut report = commit_batch(s, opts, now, prepared, &mut cleanup)?;
+    let report = commit_batch(s, opts, now, prepared, &mut cleanup)?;
+    Ok(finish_prepared(s, report, cleanup, false))
+}
+
+/// What [`try_commit_prepared`] did with a batch.
+#[derive(Debug)]
+pub enum PreparedCommit {
+    Committed(ImportReport),
+    /// A worker removing files holds the library's claim: nothing was done, and nothing taken back.
+    Busy(Prepared),
+}
+
+/// [`commit_prepared`] for a thread that must not wait: it takes the library's claim without waiting and holds it
+/// through the commit, a Move's removals and the duplicate removal, so none of them waits either. While a worker holds
+/// the claim the batch comes back untouched ([`PreparedCommit::Busy`]); folder sync commits it on a later frame.
+pub fn try_commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepared: Prepared) -> crate::Result<PreparedCommit> {
+    if s.cleanup_claim_held {
+        let mut cleanup = ImportCleanup::default();
+        let report = commit_batch_held(s, opts, now, prepared, &mut cleanup)?;
+        return Ok(PreparedCommit::Committed(finish_prepared(s, report, cleanup, true)));
+    }
+    let claim = std::sync::Arc::clone(&s.cleanup_identity);
+    // (it guards no data: one a caught panic poisoned still serializes)
+    let _held = match claim.try_lock() {
+        Ok(held) => held,
+        Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Ok(PreparedCommit::Busy(prepared)),
+    };
+    let holding = HoldingClaim::new(s);
+    let mut cleanup = ImportCleanup::default();
+    let report = commit_batch_held(holding.0, opts, now, prepared, &mut cleanup)?;
+    Ok(PreparedCommit::Committed(finish_prepared(holding.0, report, cleanup, true)))
+}
+
+/// A batch's own removals once it is in: a Move's originals, then its redundant duplicate copies.
+fn finish_prepared(s: &mut Session, mut report: ImportReport, mut cleanup: ImportCleanup, claim_held: bool) -> ImportReport {
     if let Some(moves) = cleanup.take_moves() {
-        let done = moves.run(&|| false);
+        let mut done = MovesDone::default();
+        moves.run_into(&|| false, claim_held, &mut done);
         report.moved.extend(done.moved);
         report.kept.extend(done.kept);
     }
-    if let Some(job) = cleanup.job(s) {
+    if let Some(job) = cleanup.job_with(s, claim_held) {
         report.failed.extend(job());
     }
-    Ok(report)
+    report
+}
+
+/// The answer to an import, or a change it makes, refused while a worker holds the library's claim.
+pub(crate) fn claim_busy() -> crate::EngineError {
+    crate::EngineError::Other("An import is removing files it no longer needs. Try again in a moment.".into())
 }
 
 /// What [`try_commit_batch`] did with a batch.
@@ -1040,7 +1102,7 @@ pub fn commit_batch(
         // nothing was catalogued: take the moves back (their sources were never touched)
         back.rollback();
     }
-    Err(crate::EngineError::Other("An import is removing files it no longer needs. Try again in a moment.".into()))
+    Err(claim_busy())
 }
 
 /// Add a readied batch to the catalog, as [`commit_batch`] does, holding the library's claim throughout, so its own
@@ -1590,7 +1652,8 @@ const MOVE_RESOLVE_ROUNDS: usize = 64;
 #[derive(Debug)]
 pub struct MoveFiles {
     placed: Vec<MovePlaced>,
-    /// The session's claim: gone once the library is closed; marked retired once another is opened.
+    /// The session's claim: marked retired once the library is closed or another is opened (and gone once nothing
+    /// else holds it).
     library: std::sync::Weak<crate::CleanupClaim>,
     /// The photos that left the library or their file since the commit, with the file each has now.
     changes: std::sync::mpsc::Receiver<(PhotoId, Option<String>)>,
@@ -1601,6 +1664,9 @@ pub struct MoveFiles {
 pub struct MovesDone {
     pub moved: Vec<Moved>,
     pub kept: Vec<Kept>,
+    /// How many of its originals the run is through with (removed or kept), whatever the sidecars did: after a panic
+    /// that escaped it, the rest were left in place unchecked.
+    pub checked: usize,
 }
 
 impl MoveFiles {
@@ -1617,8 +1683,16 @@ impl MoveFiles {
     /// still in the library that imported it, with the same file. Once `stopped` says so no further original is
     /// removed: the rest stay and are listed as kept.
     pub fn run(self, stopped: &dyn Fn() -> bool) -> MovesDone {
-        let MoveFiles { placed, library, changes } = self;
         let mut done = MovesDone::default();
+        self.run_into(stopped, false, &mut done);
+        done
+    }
+
+    /// [`MoveFiles::run`], recording into `done` as it goes, so a caller that catches a panic still knows what was
+    /// removed. `claim_held`: this thread holds the library's claim throughout (the window's [`commit_prepared`]) and
+    /// takes none of its own, so it never waits for one.
+    pub fn run_into(self, stopped: &dyn Fn() -> bool, claim_held: bool, done: &mut MovesDone) {
+        let MoveFiles { placed, library, changes } = self;
         let mut changed = std::collections::HashSet::new();
         // the files photos were given (relinked, renamed, added, restored) since the commit
         let mut reported: Vec<Reported> = Vec::new();
@@ -1661,7 +1735,7 @@ impl MoveFiles {
                 let mut rounds = 0;
                 let held = loop {
                     // (it guards no data: one a caught panic poisoned still serializes)
-                    let held = claim.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let held = (!claim_held).then(|| claim.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
                     if claim.retired() {
                         return Err(stays("the library was closed, or another library was opened"));
                     }
@@ -1711,6 +1785,7 @@ impl MoveFiles {
                     done.kept.push(Kept { path: from, reason });
                 }
             }
+            done.checked += 1;
         }
         // (a removed photo's sidecars follow it even after a stop: they are compared the same way)
         for (p, backup) in &gone {
@@ -1719,7 +1794,6 @@ impl MoveFiles {
                 Err(why) => done.kept.extend(p.sidecars.iter().map(|sc| Kept { path: sc.src.to_string_lossy().to_string(), reason: why.clone() })),
             }
         }
-        done
     }
 }
 
@@ -2028,6 +2102,34 @@ mod tests {
         assert!(work().is_empty());
         assert_eq!(std::fs::read(dir.join("referenced.dng")).unwrap(), bytes);
         assert!(!dir.join("unused.dng").exists());
+    }
+
+    /// Duplicate cleanup that takes the claim after the library was closed (the claim retired while it still held on
+    /// to it): the redundant copy stays, as the library that knew it is gone.
+    #[test]
+    fn a_redundant_copy_stays_once_the_library_was_closed() {
+        let dir = crate::tests::TestDir::new("cleanup-after-close");
+        let mut s = Session::new().with_fs();
+        s.open_library(dir.join("library"), false).unwrap();
+        let bytes = b"same pixels";
+        let hash = lightcraft_preview::hash_bytes(bytes).to_string();
+        let retained = dir.join("retained.dng");
+        std::fs::write(&retained, bytes).unwrap();
+        let owner = s.catalog.alloc_photo_id();
+        let mut p = Photo::new(owner, Source::File { path: retained.to_string_lossy().into() }, "retained.dng", "DNG", 1, 1, "");
+        p.content_hash = Some(hash.clone());
+        s.commit("Import", Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        let path = dir.join("unused.dng").to_string_lossy().into_owned();
+        std::fs::write(&path, bytes).unwrap();
+        let output = CopyOutput::new(std::fs::File::open(&path).unwrap(), None, &path);
+        let copy = RedundantCopy { path: path.clone(), output: Some(output), hash: Some(hash.clone()), owner, owner_hash: Some(hash) };
+        let claim = s.cleanup_claim();
+        let work = ImportCleanup { copies: vec![copy], ..Default::default() }.job(&mut s).unwrap();
+        s.close_library().unwrap();
+        let failed = work();
+        drop(claim);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "the copy stays: {failed:?}");
+        assert!(failed.iter().any(|(_, why)| why.contains("closed")), "{failed:?}");
     }
 
     #[test]
