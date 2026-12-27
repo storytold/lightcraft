@@ -853,6 +853,7 @@ fn a_persons_faces_can_be_those_of_the_photos_the_view_shows() {
                 break;
             }
         }
+        assert_eq!(r["complete"], true, "{r}");
         assert_eq!(listed(&r, "more"), vec![want], "{r}");
     }
 
