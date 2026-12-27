@@ -1109,19 +1109,31 @@ impl LightcraftApp {
                     n = n,
                     e = e
                 );
-                // no recovery entry: once saved this reads only "Library saved", told as briefly as any confirmation
-                self.ui.toast = Some((text, t + 6.0, None));
+                // notices still on screen (a Local folder that could not be listed, a capped expansion) stay after the
+                // warning; any other toast is replaced, as before. Without notices there is no entry: once saved this
+                // reads only "Library saved", told as briefly as any confirmation
+                match self.toast_kept().map(|(kept, until)| (kept.notices.clone(), until)) {
+                    Some((notices, until)) if !notices.is_empty() => {
+                        let shown = join_notice(&text, &notices);
+                        self.set_toast_text(shown, until.max(t + 6.0), None, false, Some(&notices));
+                    }
+                    _ => self.set_toast_text(text, t + 6.0, None, false, None),
+                }
             }
             (None, true) => {
                 self.ui.unsaved_seen = false;
                 let now = self.tick_now();
-                // a toast still up that tells of more than the save keeps the rest, at least as long as a new toast
-                match (self.ui.toast.as_mut(), self.ui.toast_once_saved.take()) {
-                    (Some((text, until, _)), Some((shown, rest))) if *text == shown && *until > now => {
-                        *text = rest;
-                        *until = until.max(now + TOAST_SECONDS);
+                // a toast still up that tells of more than the save keeps the rest, at least as long as a new toast; its
+                // notices stay with it, so a save that fails again joins them as well
+                match self.toast_kept().map(|(kept, until)| (kept.clone(), until)) {
+                    Some((kept, until)) => {
+                        let rest = if kept.rest.is_empty() { crate::i18n::tr("Library saved") } else { kept.rest.as_str() };
+                        let text = if kept.notices.is_empty() { rest.to_owned() } else { join_notice(rest, &kept.notices) };
+                        let label = self.ui.toast.as_ref().and_then(|t| t.2);
+                        let notices = (!kept.notices.is_empty()).then_some(kept.notices.as_str());
+                        self.set_toast_text(text, until.max(now + TOAST_SECONDS), label, false, notices);
                     }
-                    _ => self.toast(ctx, crate::i18n::tr("Library saved")),
+                    None => self.toast(ctx, crate::i18n::tr("Library saved")),
                 }
             }
             (Some(_), true) => ctx.request_repaint_after(std::time::Duration::from_secs(2)), // retry
@@ -1129,24 +1141,50 @@ impl LightcraftApp {
         }
     }
 
-    /// The one rule for what a save that lands does to a toast that tells of the failed save: while the toast still
-    /// shows `shown`, it becomes `rest`, for at least as long as a new toast; any other toast, and one with nothing
-    /// to keep (`rest` is `None`), is replaced by "Library saved" for the usual confirmation time. Edit In's toast sets
-    /// it here, and a notice joining it or the save warning keeps it ([`Self::keep_notice_after_save`]).
-    pub(crate) fn keep_after_save(&mut self, shown: String, rest: Option<String>) {
-        self.ui.toast_once_saved = rest.map(|rest| (shown, rest));
+    /// The entry for the toast on screen, with the toast's deadline, while that toast still shows the text the entry
+    /// describes and has not expired. An entry left by a toast that something replaced does nothing.
+    fn toast_kept(&self) -> Option<(&crate::state::ToastOnceSaved, f64)> {
+        let now = self.tick_now();
+        match (self.ui.toast.as_ref(), self.ui.toast_once_saved.as_ref()) {
+            (Some((text, until, _)), Some(kept)) if *text == kept.shown && *until > now => Some((kept, *until)),
+            _ => None,
+        }
     }
 
-    /// The toast went from `before` (`None`: nothing on screen) to `after` by telling `notice`. A save that lands later
-    /// leaves the notice on screen: after the part of `before` it keeps, or else after "Library saved", so an expired
-    /// or replaced save warning never takes a notice shown while saving still fails.
-    pub(crate) fn keep_notice_after_save(&mut self, before: Option<&str>, after: &str, notice: &str) {
-        let rest = match self.ui.toast_once_saved.take() {
-            Some((shown, rest)) if before == Some(shown.as_str()) => join_notice(&rest, notice),
-            _ if self.ui.unsaved_seen => join_notice(crate::i18n::tr("Library saved"), notice),
-            _ => return,
-        };
-        self.keep_after_save(after.to_owned(), Some(rest));
+    /// The one place the toast's text changes together with what of it a save keeps (`ui.toast_once_saved`).
+    /// `joins`: `text` is the toast on screen with more after it, so what a save keeps of that one carries over;
+    /// otherwise the toast is replaced and nothing of the old one does. `notice`: a sentence in `text` that says what to
+    /// do next; a first failed-save warning joins it, and a save that lands keeps it after "Library saved" (or after
+    /// what Edit In's toast keeps). Writers that replace the toast with a toast of their own may set it directly: the
+    /// entry names the text it describes, so it does nothing once that text is gone.
+    pub(crate) fn set_toast_text(
+        &mut self,
+        text: String,
+        until: f64,
+        label: Option<lightcraft_catalog::ColorLabel>,
+        joins: bool,
+        notice: Option<&str>,
+    ) {
+        let carried = if joins { self.toast_kept().map(|(kept, _)| kept.clone()) } else { None };
+        let mut kept = carried.unwrap_or_default();
+        if let Some(notice) = notice {
+            kept.notices = if kept.notices.is_empty() { notice.to_owned() } else { join_notice(&kept.notices, notice) };
+        }
+        self.ui.toast_once_saved = (!kept.rest.is_empty() || !kept.notices.is_empty()).then(|| {
+            kept.shown.clone_from(&text);
+            kept
+        });
+        self.ui.toast = Some((text, until, label));
+    }
+
+    /// Edit In's error toast `shown`, which tells of a failed save: a save that lands leaves `rest`, what saving does
+    /// not put right, or with `rest` `None` reads "Library saved" for the usual confirmation time.
+    pub(crate) fn toast_error_until_saved(&mut self, shown: String, rest: Option<String>) {
+        let until = self.tick_now() + ERROR_TOAST_SECONDS;
+        self.set_toast_text(shown.clone(), until, None, false, None);
+        if let Some(rest) = rest {
+            self.ui.toast_once_saved = Some(crate::state::ToastOnceSaved { shown, rest, notices: String::new() });
+        }
     }
 
     /// A host is already exiting and can no longer settle Trash work on later frames.
@@ -1169,18 +1207,19 @@ impl LightcraftApp {
     /// after it: one different from `before` was set by that same work (an error, the once-a-session advice on basic
     /// detection), and an unchanged one that has not expired is an earlier refusal (a refused paste to submit again)
     /// that the add did not replace. Only an expired one is replaced.
-    fn mask_limit_notice(&mut self, before: Option<&(String, f64, Option<lightcraft_catalog::ColorLabel>)>) {
+    pub(crate) fn mask_limit_notice(&mut self, before: Option<&(String, f64, Option<lightcraft_catalog::ColorLabel>)>) {
         if let Some(max) = self.session.active().and_then(|id| self.session.max_masks(id)) {
             let now_secs = self.tick_now();
             let until = now_secs + LEGACY_SKY_NOTICE_SECONDS;
             let text = crate::panels::masking::mask_limit_text(max);
-            self.ui.toast = match self.ui.toast.take() {
+            // (joined through the one place that changes a toast's text, so a save that lands still knows the toast)
+            match self.ui.toast.clone() {
                 Some(now) if before != Some(&now) || now.1 >= now_secs => {
                     let joined = if now.0.contains(&text) { now.0 } else { format!("{} {text}", now.0) };
-                    Some((joined, now.1.max(until), now.2))
+                    self.set_toast_text(joined, now.1.max(until), now.2, true, None);
                 }
-                _ => Some((text, until, None)),
-            };
+                _ => self.set_toast_text(text, until, None, false, None),
+            }
         }
     }
 
