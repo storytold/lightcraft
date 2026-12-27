@@ -113,7 +113,7 @@ fn log_still_on(still_on: &[&str]) {
 pub fn still_on_notice(still_on: &[&str]) -> Option<String> {
     use lightcraft_ui_egui::i18n::tr;
     let rows: Vec<String> =
-        OFF.iter().filter(|(key, _)| still_on.contains(key)).map(|(_, (menu, row))| format!("{} ▸ {}", tr(menu), tr(row))).collect();
+        OFF.iter().filter(|(key, _)| still_on.contains(key)).map(|(_, (menu, row))| format!("{} → {}", tr(menu), tr(row))).collect();
     if rows.is_empty() {
         return None;
     }
@@ -133,7 +133,7 @@ mod tests {
     #[test]
     fn a_row_the_write_could_not_switch_off_is_named_in_a_notice() {
         let notice = still_on_notice(&["NSFullScreenMenuItemEverywhere"]).expect("a notice");
-        assert!(notice.contains("View ▸ Enter Full Screen"), "{notice}");
+        assert!(notice.contains("View → Enter Full Screen"), "{notice}");
         assert!(!notice.contains("Send Feedback"), "the feedback row was switched off: {notice}");
     }
 

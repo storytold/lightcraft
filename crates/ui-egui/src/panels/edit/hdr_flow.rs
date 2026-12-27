@@ -3,7 +3,7 @@
 
 use lightcraft_raster::HdrBins;
 
-use super::{Color32, Histogram, Mesh, PhotoId, Pos2, Rect, Stroke, Vertex, hex, pos2, vec2};
+use super::{Color32, Histogram, Mesh, PhotoId, Pos2, Rect, Stroke, Tokens, Vertex, pos2, vec2};
 
 /// How long the histogram and the HDR settings take to flow between their SDR and HDR layouts.
 const FLOW_SECS: f32 = 0.45;
@@ -76,17 +76,18 @@ impl LayoutFlow {
     /// The curve, one through both layouts: the SDR section's heights morph from the SDR histogram's
     /// to the HDR histogram's SDR bins as it narrows to SDR white, and the HDR bins fill the rest.
     /// `shown` decides greyscale, whose three channels coincide: one neutral line is drawn.
-    pub fn paint_curve(&self, p: &egui::Painter, plot: Rect, shown: &Histogram) {
+    pub fn paint_curve(&self, p: &egui::Painter, t: &Tokens, plot: Rect, shown: &Histogram) {
         let sdr = self.sdr.as_ref().map(histogram_heights);
         let hdr = self.hdr.as_ref().filter(|_| self.bins.is_some()).map(histogram_heights);
         let pts = morph_curve(sdr.as_ref(), hdr.as_ref(), self.from(), self.morph);
         let to = |x: f32, v: f32| pos2(plot.left() + plot.width() * x, plot.bottom() - plot.height() * v);
         // luminance fill
+        let fill = t.plot_fill.gamma_multiply(0.35);
         let mut mesh = Mesh::default();
         for (i, (x, hs)) in pts.iter().enumerate() {
             let top = to(*x, hs[0]);
-            mesh.vertices.push(Vertex { pos: top, uv: Pos2::ZERO, color: Color32::from_gray(120).gamma_multiply(0.35) });
-            mesh.vertices.push(Vertex { pos: pos2(top.x, plot.bottom()), uv: Pos2::ZERO, color: Color32::from_gray(120).gamma_multiply(0.35) });
+            mesh.vertices.push(Vertex { pos: top, uv: Pos2::ZERO, color: fill });
+            mesh.vertices.push(Vertex { pos: pos2(top.x, plot.bottom()), uv: Pos2::ZERO, color: fill });
             if i > 0 {
                 let k = (i as u32) * 2;
                 mesh.indices.extend([k - 2, k - 1, k, k - 1, k + 1, k]);
@@ -95,9 +96,9 @@ impl LayoutFlow {
         p.add(mesh);
         let line = |j: usize, c: Color32| egui::Shape::line(pts.iter().map(|(x, hs)| to(*x, hs[j])).collect(), Stroke::new(1.5, c));
         if is_greyscale(shown) {
-            p.add(line(2, Color32::from_gray(200)));
+            p.add(line(2, t.plot_line));
         } else {
-            for (j, c) in [(1, hex("#df3939")), (2, hex("#44b072")), (3, hex("#3b6fe0"))] {
+            for (j, c) in [(1, t.plot_red), (2, t.plot_green), (3, t.plot_blue)] {
                 p.add(line(j, c));
             }
         }

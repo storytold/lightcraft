@@ -1,12 +1,12 @@
 //! Imported creative profiles' content, resolved once per render job (issue #1001).
 //!
-//! An imported profile can render through a `.cube` LUT ([`crate::lut`]) or through develop
-//! settings of its own ([`crate::profiles::Look`]). Profile ids are only unique within one library
+//! An imported profile can render through a `.cube` LUT ([`crate::lut`]), or through develop
+//! settings of its own ([`crate::profiles::Look`]) and a colour table ([`crate::color_table`]). Profile ids are only unique within one library
 //! (the same id can name a `.cube` profile in one library and a look in another, or a profile whose
 //! content changed when it was imported again), and a process can hold several sessions. So there
 //! is no process-wide registry: each session keeps its own catalogue ([`ImportedProfiles`]), and a
 //! render job takes a snapshot of it when the job is built ([`crate::SourceInfo::profiles`]). The
-//! render reads the profile's LUT and look from that snapshot, and the job's cache keys take the
+//! render reads the profile's LUT, look and table from that snapshot, and the job's cache keys take the
 //! profile's [`ImportedProfile::fingerprint`] from the same snapshot: a library opened, a profile
 //! imported again or another session using the same id after the job was built changes neither
 //! the job's pixels nor its keys.
@@ -31,6 +31,8 @@ pub struct Registration {
     pub lut: Option<Lut3d>,
     /// Its own develop settings.
     pub look: Option<Look>,
+    /// Its colour table.
+    pub table: Option<crate::color_table::ColorTable>,
     /// The camera the profile is made for (`crs:CameraModelRestriction`; `None`: any camera).
     /// A render of a photo from another camera resolves it to nothing ([`ImportedProfiles::for_camera`]).
     pub camera: Option<String>,
@@ -41,13 +43,14 @@ pub struct Registration {
 }
 
 impl Registration {
-    /// The fingerprint of this content (`0`: nothing to render with).
-    pub fn fingerprint(&self) -> u64 {
-        if self.lut.is_none() && self.look.is_none() {
+    /// The fingerprint of this content (`0`: nothing to render with): a 128-bit digest, as strong as the colour
+    /// table's own ([`crate::color_table::ColorTable::fingerprint`]).
+    pub fn fingerprint(&self) -> u128 {
+        if self.lut.is_none() && self.look.is_none() && self.table.is_none() {
             return 0;
         }
-        let mut h = Fnv::new();
-        h.str("imported-profile-v1");
+        let mut h = Digest::new();
+        h.str("imported-profile-v2");
         match &self.lut {
             Some(l) => {
                 h.str("lut").u64(l.size as u64);
@@ -65,6 +68,7 @@ impl Registration {
             }
         }
         h.u64(self.look.as_ref().map_or(0, Look::fingerprint));
+        h.u128(self.table.as_ref().map_or(0, crate::color_table::ColorTable::fingerprint));
         if self.sdr_only {
             h.str("sdr-only");
         }
@@ -88,27 +92,107 @@ pub struct ImportedProfile {
     pub lut: Option<Arc<Lut3d>>,
     /// Its own develop settings.
     pub look: Option<Arc<Look>>,
+    /// Its colour table.
+    pub table: Option<Arc<crate::color_table::ColorTable>>,
     /// [`Registration::camera`].
     pub camera: Option<String>,
     /// [`Registration::sdr_only`].
     pub sdr_only: bool,
     /// [`Registration::fingerprint`] of this content (never 0).
-    pub fingerprint: u64,
+    pub fingerprint: u128,
+}
+
+/// Everything one imported profile renders with, as plain data ([`ImportedProfile::content`]): what a render job's
+/// snapshot of its profile becomes to cross to a render worker (a separate instance with no session), where
+/// [`ProfileContent::registration`] gives the same content, and the same [`Registration::fingerprint`], back.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ProfileContent {
+    lut: Option<LutParts>,
+    look: Option<crate::profiles::LookParts>,
+    table: Option<crate::color_table::TableParts>,
+    camera: Option<String>,
+    sdr_only: bool,
+}
+
+/// A `.cube` table as plain data.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct LutParts {
+    size: usize,
+    data: Vec<[f32; 3]>,
+    domain_min: [f32; 3],
+    domain_max: [f32; 3],
+    title: Option<String>,
+}
+
+impl ProfileContent {
+    /// The content back as a registration (its colour table's text is read again).
+    pub fn registration(self) -> Result<Registration, String> {
+        let lut = self.lut.map(|l| Lut3d { size: l.size, data: l.data, domain_min: l.domain_min, domain_max: l.domain_max, title: l.title });
+        if let Some(l) = &lut
+            && l.data.len() != l.size.saturating_mul(l.size).saturating_mul(l.size)
+        {
+            return Err(format!("a LUT of size {} with {} entries", l.size, l.data.len()));
+        }
+        let table = self.table.map(crate::color_table::ColorTable::from_parts_checked).transpose()?;
+        Ok(Registration { lut, look: self.look.map(Look::from_parts), table, camera: self.camera, sdr_only: self.sdr_only })
+    }
 }
 
 impl ImportedProfile {
-    /// Whether it changes a render at profile Amount `amount` (0–200 %): its `.cube` table at an Amount above 0, or
-    /// its look where the Amount applies it ([`Look::applies_at`]). At 0 % a profile with an Amount is not in the
-    /// render at all, so nothing of it (its being made for SDR only included) may change the photo.
-    pub fn applies_at(&self, amount: f64) -> bool {
-        (self.lut.is_some() && (amount / 100.0).clamp(0.0, 2.0) > 0.0) || self.look.as_ref().is_some_and(|l| l.applies_at(amount))
+    /// Its content as plain data ([`ProfileContent`]).
+    pub fn content(&self) -> ProfileContent {
+        ProfileContent {
+            lut: self.lut.as_deref().map(|l| LutParts {
+                size: l.size,
+                data: l.data.clone(),
+                domain_min: l.domain_min,
+                domain_max: l.domain_max,
+                title: l.title.clone(),
+            }),
+            look: self.look.as_deref().map(Look::parts),
+            table: self.table.as_deref().map(crate::color_table::ColorTable::parts),
+            camera: self.camera.clone(),
+            sdr_only: self.sdr_only,
+        }
     }
 
-    /// Whether the profile is in the render of `effective` (the settings [`crate::profiles::effective`] gave, its look
-    /// applied) at Amount `amount`: its LUT at an Amount above 0, or a look that changed them
-    /// ([`crate::profiles::Look::applied_to`]: a look the photo's own point curve blocks whole applied nothing).
-    pub fn applied_to(&self, effective: &lightcraft_develop::DevelopSettings, amount: f64) -> bool {
-        (self.lut.is_some() && (amount / 100.0).clamp(0.0, 2.0) > 0.0) || self.look.as_ref().is_some_and(|l| l.applied_to(effective, amount))
+    /// Whether it changes a render at profile Amount `amount` (0–200 %): its `.cube` table at an Amount above 0, its
+    /// look at the strength it applies at ([`Self::look_strength`]), or its colour table at the fraction of it the table
+    /// applies at ([`crate::color_table::ColorTable::amount_fraction`]). Where none of them applies, nothing of the
+    /// profile (its being made for SDR only included) may change the photo. At 0 % that is a profile with an Amount,
+    /// unless its colour table's Amount range starts above 0: such a table (and the look with it) applies at the
+    /// range's lower bound, at 0 % as at any Amount below it.
+    pub fn applies_at(&self, amount: f64) -> bool {
+        (self.lut.is_some() && (amount / 100.0).clamp(0.0, 2.0) > 0.0)
+            || self.look_strength(amount) > 0.0
+            || self.table.as_ref().is_some_and(|t| t.amount_fraction(amount) > 0.0)
+    }
+
+    /// The strength (0–2) its look applies at, at profile Amount `amount` (0–200 %): `0` when it has no look, or one
+    /// that changes nothing. A look without an Amount applies fully; one with an Amount applies at it, within its colour
+    /// table's Amount range when it has one ([`crate::color_table::ColorTable::amount_fraction`]). The one calculation
+    /// both what a render applies ([`crate::profiles::effective`]) and whether the profile changes it
+    /// ([`Self::applies_at`]) use, so the two never disagree.
+    pub fn look_strength(&self, amount: f64) -> f64 {
+        let Some(look) = self.look.as_ref().filter(|l| !l.is_empty()) else { return 0.0 };
+        let k = match &self.table {
+            // a profile with a colour table applies its look within the table's Amount range
+            Some(t) if look.supports_amount() => t.amount_fraction(amount),
+            _ if look.supports_amount() => (amount / 100.0).clamp(0.0, 2.0),
+            _ => 1.0,
+        };
+        if k.is_nan() || k <= 0.0 { 0.0 } else { k }
+    }
+
+    /// Whether the profile is in a render at Amount `amount` whose resolution reported `look_applied`
+    /// ([`crate::profiles::resolve`], [`crate::Plan::profile_look_applied`]): its LUT at an Amount above 0, its colour
+    /// table where its Amount applies it, or a look that changed the settings at the strength the render applied it at
+    /// ([`Self::look_strength`]; [`crate::profiles::Look::applied_to`]: a look the photo's own point curve blocks whole
+    /// applied nothing).
+    pub fn applied_to(&self, look_applied: bool, amount: f64) -> bool {
+        (self.lut.is_some() && (amount / 100.0).clamp(0.0, 2.0) > 0.0)
+            || self.table.as_ref().is_some_and(|t| t.amount_fraction(amount) > 0.0)
+            || self.look.as_ref().is_some_and(|l| l.applied_to(look_applied, self.look_strength(amount)))
     }
 
     /// Whether a photo from camera `camera` (its maker and model, as the catalog has them) may use it.
@@ -218,9 +302,14 @@ impl ImportedProfiles {
         self.get(id).and_then(|p| p.look.clone())
     }
 
+    /// Profile `id`'s colour table.
+    pub fn table(&self, id: &str) -> Option<Arc<crate::color_table::ColorTable>> {
+        self.get(id).and_then(|p| p.table.clone())
+    }
+
     /// The fingerprint of what profile `id` renders with (`0`: not an imported profile, or one
     /// with nothing to render with).
-    pub fn fingerprint(&self, id: &str) -> u64 {
+    pub fn fingerprint(&self, id: &str) -> u128 {
         self.get(id).map_or(0, |p| p.fingerprint)
     }
 
@@ -234,9 +323,22 @@ impl ImportedProfiles {
             return;
         }
         let camera = reg.camera.filter(|c| !c.trim().is_empty());
-        let p = ImportedProfile { lut: reg.lut.map(Arc::new), look: reg.look.map(Arc::new), camera, sdr_only: reg.sdr_only, fingerprint };
+        let p = ImportedProfile {
+            lut: reg.lut.map(Arc::new),
+            look: reg.look.map(Arc::new),
+            table: reg.table.map(Arc::new),
+            camera,
+            sdr_only: reg.sdr_only,
+            fingerprint,
+        };
         self.restricted += usize::from(p.camera.is_some());
         Arc::make_mut(&mut self.map).insert(id.to_string(), Arc::new(p));
+    }
+
+    /// A catalogue of just profile `id` with `p`'s content: a render worker's snapshot for one job.
+    pub fn only(id: &str, p: Arc<ImportedProfile>) -> ImportedProfiles {
+        let restricted = usize::from(p.camera.is_some());
+        ImportedProfiles { map: Arc::new(HashMap::from([(id.to_string(), p)])), restricted }
     }
 
     /// Profile `id` renders with nothing of its own any more (deleted).
@@ -276,7 +378,7 @@ impl ImportedProfiles {
 
     /// [`Self::fingerprint`] of profile `id` for a photo from camera `camera` (`0` when it is made
     /// for another camera): what [`Self::for_camera`]'s snapshot gives.
-    pub fn fingerprint_for<'a>(&self, id: &str, camera: impl Into<PhotoCamera<'a>>) -> u64 {
+    pub fn fingerprint_for<'a>(&self, id: &str, camera: impl Into<PhotoCamera<'a>>) -> u128 {
         let camera = camera.into();
         self.get(id).filter(|p| p.fits_camera(camera)).map_or(0, |p| p.fingerprint)
     }
@@ -288,6 +390,49 @@ impl ImportedProfiles {
 
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
+    }
+}
+
+/// A 128-bit digest (SHA-256, cut to its first 16 bytes): stable across runs and builds, and out of reach of
+/// content crafted to collide with other content (the fingerprints key caches kept on disk).
+pub(crate) struct Digest(sha2::Sha256);
+
+impl Digest {
+    pub(crate) fn new() -> Digest {
+        use sha2::Digest as _;
+        Digest(sha2::Sha256::new())
+    }
+
+    pub(crate) fn bytes(&mut self, b: &[u8]) -> &mut Digest {
+        use sha2::Digest as _;
+        self.0.update(b);
+        self
+    }
+
+    pub(crate) fn u64(&mut self, v: u64) -> &mut Digest {
+        self.bytes(&v.to_le_bytes())
+    }
+
+    pub(crate) fn u128(&mut self, v: u128) -> &mut Digest {
+        self.bytes(&v.to_le_bytes())
+    }
+
+    pub(crate) fn f64(&mut self, v: f64) -> &mut Digest {
+        self.u64(v.to_bits())
+    }
+
+    pub(crate) fn str(&mut self, s: &str) -> &mut Digest {
+        self.u64(s.len() as u64).bytes(s.as_bytes())
+    }
+
+    pub(crate) fn finish(&self) -> u128 {
+        use sha2::Digest as _;
+        let d = self.0.clone().finalize();
+        let mut b = [0u8; 16];
+        for (o, i) in b.iter_mut().zip(d.iter()) {
+            *o = *i;
+        }
+        u128::from_le_bytes(b)
     }
 }
 
@@ -410,6 +555,29 @@ mod tests {
         assert!(camera_matches("Testmaker Synthetic S1", "Synthetic S1"), "a restriction naming the maker, a catalog without it");
     }
 
+    /// A look that loses its colour table (or whose table changes) under the same id has none
+    /// left, and its fingerprint follows.
+    #[test]
+    fn a_look_without_its_table_has_none() {
+        let id = "lut:test-imported-table";
+        let grey = crate::color_table::decode::encode::table(5, |c| [(c[0] + c[1] + c[2]) / 3.0; 3], (0, 1, 0, 0.0, 2.0));
+        let swap = crate::color_table::decode::encode::table(5, |c| [c[1], c[0], c[2]], (0, 1, 0, 0.0, 2.0));
+        let table = |t: &str| crate::color_table::decode(t).ok();
+        let mut c = ImportedProfiles::default();
+        c.set(id, Registration { look: Some(look(10.0)), table: table(&grey), ..Default::default() });
+        assert!(c.table(id).is_some());
+        let with_grey = c.fingerprint(id);
+        c.set(id, Registration { look: Some(look(10.0)), table: table(&grey), ..Default::default() });
+        assert_eq!(c.fingerprint(id), with_grey);
+        c.set(id, Registration { look: Some(look(10.0)), table: table(&swap), ..Default::default() });
+        assert_ne!(c.fingerprint(id), with_grey, "another table");
+        c.set(id, Registration { look: Some(look(10.0)), ..Default::default() });
+        assert!(c.table(id).is_none(), "no table left behind");
+        assert_ne!(c.fingerprint(id), with_grey);
+        c.set(id, Registration { lut: Some(lut(0.3)), ..Default::default() });
+        assert!(c.table(id).is_none() && c.look(id).is_none());
+    }
+
     /// A catalogue keeps count of its camera-restricted profiles through every change, so a photo's
     /// snapshot of one with none is the catalogue itself (no scan of its profiles per render job),
     /// and one with some still leaves them out for other cameras.
@@ -460,6 +628,41 @@ mod tests {
         let mut d = ImportedProfiles::default();
         d.set(id, reg(Some("  ")));
         assert_eq!(d, c, "a blank restriction is none");
+    }
+
+    /// Whether a profile changes a render and what the render applies of its look come from one calculation: a look
+    /// whose colour table's Amount range is 0–0 applies nothing at any Amount, so the profile doesn't change the render
+    /// (and being made for SDR only keeps no headroom of the photo's vignette). Before, the check used the raw Amount
+    /// and said it applied.
+    #[test]
+    fn a_look_its_tables_range_applies_nothing_of_doesnt_change_the_render() {
+        let text = crate::color_table::decode::encode::table(5, |c| c, (0, 1, 0, 0.0, 2.0));
+        let mut table = crate::color_table::decode(&text).unwrap();
+        table.amount = [0.0, 0.0];
+        let id = "lut:test-look-range-none";
+        let mut c = ImportedProfiles::default();
+        c.set(id, Registration { look: Some(look(30.0)), table: Some(table), sdr_only: true, ..Default::default() });
+        let p = c.get(id).unwrap().clone();
+        let mut s = lightcraft_develop::DevelopSettings::default();
+        s.profile.id = id.into();
+        let info = crate::SourceInfo { profiles: c, ..Default::default() };
+        for amount in [0.0, 50.0, 100.0, 200.0] {
+            s.profile.amount = amount;
+            assert_eq!(p.look_strength(amount), 0.0, "{amount}");
+            assert!(!p.applies_at(amount), "nothing of it applies at {amount}");
+            assert_eq!(*crate::profiles::effective(&s, &info), s, "the render applies nothing at {amount}");
+        }
+        // with a range that applies it, both agree again
+        let mut table = crate::color_table::decode(&text).unwrap();
+        table.amount = [0.5, 1.5];
+        let mut c = ImportedProfiles::default();
+        c.set(id, Registration { look: Some(look(30.0)), table: Some(table), sdr_only: true, ..Default::default() });
+        let p = c.get(id).unwrap().clone();
+        let info = crate::SourceInfo { profiles: c, ..Default::default() };
+        s.profile.amount = 0.0;
+        assert_eq!(p.look_strength(0.0), 0.5);
+        assert!(p.applies_at(0.0));
+        assert_ne!(*crate::profiles::effective(&s, &info), s, "the range's lower bound applies at 0 %");
     }
 
     /// A restriction without the maker is the photo's model exactly, never the end of it: "S1" is not the "Testmaker

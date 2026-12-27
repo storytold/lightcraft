@@ -116,8 +116,18 @@ fn scenes() -> Vec<(&'static str, Scene)> {
     all.push((
         "view-person",
         Box::new(|h| {
-            let name = h.app.session.catalog.people().into_iter().next().map(|p| p.name).ok_or("the demo library names no person")?;
-            exec(h, "view.person", json!({"name": name}))
+            // The demo photos have no named face regions.
+            let session = &mut h.app.session;
+            let id = session.visible_cloned().first().copied().ok_or("no demo photo")?;
+            let mut meta = session.catalog.photo(id).ok_or("missing demo photo")?.meta.clone();
+            meta.regions.push(lightcraft_meta::Region {
+                rect: lightcraft_geom::Rect { x0: 0.1, y0: 0.2, x1: 0.35, y1: 0.6 },
+                kind: lightcraft_meta::RegionKind::Face,
+                name: Some("Anna".into()),
+                description: None,
+            });
+            session.commit("Demo face", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).map_err(|e| e.to_string())?;
+            exec(h, "view.person", json!({"name": "Anna"}))
         }),
     ));
 
@@ -247,8 +257,26 @@ fn scenes() -> Vec<(&'static str, Scene)> {
     all.push(command("dlg-print", "dialog.print", json!({})));
     all.push(command("dlg-merge-hdr", "dialog.mergeHdr", json!({})));
     all.push(command("dlg-merge-panorama", "dialog.mergePanorama", json!({})));
-    all.push(command("dlg-face-model", "dialog.faceModel", json!({})));
-    all.push(command("dlg-save-mask-effect", "dialog.saveMaskEffect", json!({})));
+    all.push((
+        "dlg-face-model",
+        Box::new(|h| {
+            // No native file picker runs in the screenshot harness.
+            let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let path = dir.path().join("Example.onnx");
+            std::fs::write(&path, lightcraft_faces::synthetic::tiny_embedder_model(512)).map_err(|e| e.to_string())?;
+            command_dialog(h, "dialog.faceModel", json!({"path": path.to_string_lossy()}))
+        }),
+    ));
+    all.push((
+        "dlg-save-mask-effect",
+        Box::new(|h| {
+            select(h, 1)?;
+            exec(h, "mask.add", json!({"kind": "linear"}))?;
+            exec(h, "dialog.saveMaskEffect", json!({}))?;
+            steps(h, 4);
+            h.app.ui.dialog.is_some().then_some(()).ok_or_else(|| "no mask effect dialog".to_string())
+        }),
+    ));
     all.push(command("dlg-manage-mask-effects", "dialog.manageMaskEffects", json!({})));
     all.push(command("dlg-shortcuts", "app.shortcuts", json!({})));
     all.push(command("dlg-view-options", "view.viewOptions", json!({})));
@@ -269,7 +297,7 @@ fn scenes() -> Vec<(&'static str, Scene)> {
     ));
     all.push(open_dialog(
         "dlg-move-photos",
-        json!({"kind": "movePhotos", "ids": [1, 2], "folder": "/pics/trip", "name": "trip", "dont_ask": false, "library": 0}),
+        json!({"kind": "movePhotos", "ids": [1, 2], "files": 2, "folder": "/pics/trip", "name": "trip", "dont_ask": false, "library": 0}),
     ));
     all.push(open_dialog(
         "dlg-synchronize-folder",
@@ -312,7 +340,7 @@ fn scenes() -> Vec<(&'static str, Scene)> {
     all.push(open_dialog(
         "dlg-lightroom-destination",
         json!({"kind": "lightroomDestination", "catalog": "/Lightroom/Catalog.lrcat", "library": "Photos", "photos": 120, "new_library": false,
-               "name": "Catalog", "location": "/home/me", "dont_ask": false, "generation": 0}),
+               "name": "Catalog", "location": "/home/me", "dont_ask": false, "generation": 0, "then": []}),
     ));
     all.push(open_dialog(
         "dlg-lightroom-result",

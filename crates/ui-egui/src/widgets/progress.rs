@@ -13,6 +13,7 @@
 //! sweep, one slow turning arc), and with Settings ▸ Interface ▸ Reduce motion on ([`crate::motion`])
 //! it stands still: the sweeping segment stays at the bar's left end and the arc becomes a dot.
 
+use craft::theme::TypeRole;
 use std::f32::consts::TAU;
 
 use egui::{Color32, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, pos2, vec2};
@@ -152,13 +153,13 @@ impl Progress {
         }
         if let Some(l) = label {
             // the text reads on the track in the theme's colour, and in white where the fill is
-            let font = t.font(11.5);
+            let font = Tokens::role(ui, TypeRole::Label);
             let on_track = p.layout_no_wrap(l.to_string(), font.clone(), t.text);
-            let on_fill = p.layout_no_wrap(l.to_string(), font, Color32::WHITE);
+            let on_fill = p.layout_no_wrap(l.to_string(), font, t.on_accent);
             let at = pos2(rect.center().x - on_track.size().x / 2.0, rect.center().y - on_track.size().y / 2.0);
             let clipped = ui.painter_at(rect);
             clipped.galley(at, on_track, t.text);
-            clipped.with_clip_rect(rect.intersect(fill)).galley(at, on_fill, Color32::WHITE);
+            clipped.with_clip_rect(rect.intersect(fill)).galley(at, on_fill, t.on_accent);
         }
         resp
     }

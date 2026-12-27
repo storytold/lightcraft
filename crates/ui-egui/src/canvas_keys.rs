@@ -129,7 +129,7 @@ pub fn show(ui: &mut Ui, key: &str, name: &str, value: String, at: Pos2) {
     });
     // a ring shows where the focus is
     ui.painter().circle_stroke(at, 9.0, egui::Stroke::new(2.0, ui.visuals().selection.stroke.color));
-    ui.painter().circle_stroke(at, 11.0, egui::Stroke::new(1.0, egui::Color32::BLACK));
+    ui.painter().circle_stroke(at, 11.0, egui::Stroke::new(1.0, crate::theme::Tokens::get(ui.ctx()).photo_shade));
 }
 
 /// What the keys did to the stand-in registered as `key`: nothing unless it has the focus. The arrows,

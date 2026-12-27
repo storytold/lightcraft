@@ -56,6 +56,22 @@ fn app_in(dir: &std::path::Path) -> LightcraftApp {
 }
 
 #[test]
+fn a_damaged_catalog_does_not_discard_preview_work_in_the_open_library() {
+    let dir = temp("switch-damaged");
+    let mut app = app_in(&dir);
+    let other = dir.join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("catalog.snap"), b"{").unwrap();
+    assert!(app.session.check_library(&other).is_ok(), "the damage only shows up at open");
+    let build = lightcraft_engine::activity::Request { command: "library.buildPreviews".into(), params: json!({"edge": 4096}) };
+    let (id, _) = app.session.activity.enqueue("previews", "Building previews", build).unwrap();
+    app.run("app.openLibrary", json!({"path": other})).unwrap_err();
+    assert!(app.session.activity.waiting().iter().any(|task| task.id == id));
+    drop(app);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn switching_libraries_dismisses_the_previous_lightroom_result() {
     let dir = temp("switch-lightroom-result");
     let mut app = app_in(&dir);
@@ -109,6 +125,33 @@ fn recent_submenu(app: &LightcraftApp) -> Vec<crate::menubar::MenuNode> {
         Some(MenuNode::Submenu { children, .. }) => children.clone(),
         _ => panic!("no Open Recent Library submenu in {file:?}"),
     }
+}
+
+/// Issue #4000: Open Recent Library names each library, and only libraries that share a name get
+/// the folders that tell them apart, written as a path like the grid's folder titles. Remove from
+/// List names them the same way.
+#[test]
+fn open_recent_library_names_same_named_libraries_by_their_folders() {
+    use crate::menubar::MenuNode;
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), Services::default());
+    app.ui.settings.recent_libraries = vec!["/clients/2025/work".into(), "/photos/travel".into(), "/clients/2026/work".into()];
+    let items = recent_submenu(&app);
+    let labels = |nodes: &[MenuNode], id: &str| -> Vec<String> {
+        nodes
+            .iter()
+            .filter_map(|n| match n {
+                MenuNode::Item { id: i, label, .. } if i == id => Some(label.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let expected = ["2025/work", "travel", "2026/work"];
+    assert_eq!(labels(&items, "app.openLibrary"), expected);
+    let Some(MenuNode::Submenu { children, .. }) = items.iter().find(|n| matches!(n, MenuNode::Submenu { label, .. } if label == "Remove from List"))
+    else {
+        panic!("no Remove from List in {items:?}")
+    };
+    assert_eq!(labels(children, "app.recentLibraries"), expected);
 }
 
 /// Issue #902: File ▸ New Library… creates a named library and opens it; it shows in the window
@@ -308,7 +351,7 @@ fn open_recent_library_says_it_is_opening_before_it_opens() {
     let submenu = find(&h, "menu-level:2")[0];
     // the submenu lists the recent libraries in order (the open one too)
     let nth = h.app.ui.settings.recent_libraries.iter().position(|r| std::path::Path::new(r) == second).expect("second is recent");
-    let mut items: Vec<_> = find(&h, "menuitem:app.openLibrary").into_iter().filter(|r| submenu.contains_rect(*r)).collect();
+    let mut items: Vec<_> = find(&h, "menuitem:app.openLibrary").into_iter().filter(|r| submenu.intersects(*r)).collect();
     items.sort_by(|a, b| a.top().total_cmp(&b.top()));
     let item = items[nth];
     let at = item.center();
@@ -472,11 +515,16 @@ fn shortcuts_wait_while_a_library_is_opening() {
     let mut frames = 0;
     while first_open(&h) {
         assert!(h.app.opening_library.is_some(), "the open is still waiting");
-        press(&mut h, egui::Key::Num5);
+        // (Tab and Right ahead of the rating key: a batch cut at the Tab must not keep the key for after the wait)
+        for key in [egui::Key::Tab, egui::Key::ArrowRight, egui::Key::Num5] {
+            press(&mut h, key);
+        }
         h.step();
         frames += 1;
         assert!(frames < 10, "the library never opened");
     }
+    h.step();
+    h.step();
     // the last of those keys came in the frame that opened the new library
     assert!(!first_open(&h), "the new library is open: {:?}", h.app.ui.toast.as_ref().map(|t| &t.0));
     assert!(h.app.opening_library.is_none());

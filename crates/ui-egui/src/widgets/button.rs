@@ -143,15 +143,16 @@ pub fn contrast(a: Color32, b: Color32) -> f32 {
 
 /// `c` toward black by `amount` (0 to 1).
 fn darker(c: Color32, amount: f32) -> Color32 {
+    // literal black: the end of a darkening, not a colour that is drawn
     crate::widgets::lerp(c, Color32::BLACK, amount)
 }
 
-/// `fill`, darkened as little as needed for white to read on it at 4.5:1 (a light theme's or a
-/// bright red's fill would otherwise be too pale for white text).
-fn fill_for_white(fill: Color32) -> Color32 {
+/// `fill`, darkened as little as needed for `ink` to read on it at 4.5:1 (a light theme's or a bright red's
+/// fill would otherwise be too pale for white text).
+fn fill_for_white(fill: Color32, ink: Color32) -> Color32 {
     let mut f = fill;
     for _ in 0..20 {
-        if contrast(Color32::WHITE, f) >= 4.5 {
+        if contrast(ink, f) >= 4.5 {
             break;
         }
         f = darker(f, 0.06);
@@ -165,6 +166,7 @@ struct Palette {
     accent: Color32,
     focus: Color32,
     reject: Color32,
+    on_accent: Color32,
     button: Color32,
     hover: Color32,
     pressed: Color32,
@@ -173,7 +175,16 @@ struct Palette {
 
 impl From<&Tokens> for Palette {
     fn from(t: &Tokens) -> Self {
-        Self { accent: t.accent, focus: t.focus, reject: t.reject, button: t.button, hover: t.hover, pressed: t.pressed, text: t.text }
+        Self {
+            accent: t.accent,
+            focus: t.focus,
+            reject: t.reject,
+            on_accent: t.on_accent,
+            button: t.button,
+            hover: t.hover,
+            pressed: t.pressed,
+            text: t.text,
+        }
     }
 }
 
@@ -184,14 +195,14 @@ pub fn look(t: &Tokens, kind: Kind, state: State) -> Look {
 
 fn look_in(p: &Palette, kind: Kind, state: State) -> Look {
     let filled = |base: Color32| {
-        let base = fill_for_white(base);
+        let base = fill_for_white(base, p.on_accent);
         // hover and press go darker: white on them only reads better
         let fill = match state {
             State::Idle | State::Disabled => base,
             State::Hovered => darker(base, 0.12),
             State::Pressed => darker(base, 0.22),
         };
-        Look { fill: Some(fill), border: None, content: Color32::WHITE }
+        Look { fill: Some(fill), border: None, content: p.on_accent }
     };
     let look = match kind {
         Kind::Primary => filled(p.accent),

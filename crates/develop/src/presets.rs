@@ -184,6 +184,13 @@ pub fn extract_groups(s: &DevelopSettings, groups: &[SettingsGroup]) -> Value {
             {
                 out.insert((*k).to_string(), v.clone());
             }
+            // (default HDR is left out of the JSON: stated here, so a copy from a photo without HDR switches it off)
+            if *k == "hdr"
+                && full.get(*k).is_none()
+                && let Ok(hdr) = serde_json::to_value(s.hdr)
+            {
+                out.insert((*k).to_string(), hdr);
+            }
         }
     }
     let (conversion, measurement) = (groups.contains(&SettingsGroup::ConvertNegative), groups.contains(&SettingsGroup::NegativeMeasurement));
@@ -216,10 +223,16 @@ pub fn drop_unstated_negative(settings: &mut Value, s: &DevelopSettings) {
 
 /// [`extract_groups`] for a preset made from a photo: without the negative conversion when the photo's is switched off
 /// and without the measurement when it has none, so applying the preset to a negative leaves what the photo does not
-/// state alone. Copy / paste and sync still state the whole conversion.
+/// state alone. Copy / paste and sync still state the whole conversion. Default HDR is left out too, as it always
+/// was: a preset made from a photo without HDR leaves an HDR photo's HDR on.
 pub fn preset_settings(s: &DevelopSettings, groups: &[SettingsGroup]) -> Value {
     let mut out = extract_groups(s, groups);
     drop_unstated_negative(&mut out, s);
+    if s.hdr.is_default()
+        && let Some(o) = out.as_object_mut()
+    {
+        o.remove("hdr");
+    }
     out
 }
 
@@ -655,6 +668,25 @@ mod tests {
         }
         // a plain Copy (the default groups) still takes it along
         assert!(SettingsGroup::default_copy().contains(&SettingsGroup::ChannelMixer));
+    }
+
+    /// Copying the Light group from a photo without HDR switches HDR off where it is pasted, though default HDR isn't
+    /// otherwise written. Other groups leave it alone, and so does a preset made from that photo.
+    #[test]
+    fn light_group_from_a_photo_without_hdr_switches_hdr_off() {
+        let plain = DevelopSettings::default();
+        let mut hdr = DevelopSettings::default();
+        hdr.hdr.enabled = true;
+        hdr.hdr.sdr_contrast = 40.0;
+        let copied = extract_groups(&plain, &[SettingsGroup::Light]);
+        assert_eq!(apply_partial(&hdr, &copied, 1.0).hdr, plain.hdr);
+        let other = extract_groups(&plain, &[SettingsGroup::Color]);
+        assert_eq!(apply_partial(&hdr, &other, 1.0).hdr, hdr.hdr);
+        // presets are as before: one from a photo without HDR doesn't name it, one from an HDR photo does
+        let preset = Preset::from_settings("p", "P", "User", &plain, &[SettingsGroup::Light]);
+        assert!(preset.settings.get("hdr").is_none());
+        assert_eq!(preset.apply(&hdr, 1.0).hdr, hdr.hdr);
+        assert_eq!(Preset::from_settings("q", "Q", "User", &hdr, &[SettingsGroup::Light]).apply(&plain, 1.0).hdr, hdr.hdr);
     }
 
     #[test]

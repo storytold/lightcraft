@@ -24,7 +24,7 @@
 //! user-editable field is still empty / default: no rating, flag or label; develop settings equal
 //! to the import defaults (Remove Hot Pixels on or off, #4255) with no history, versions or edit
 //! time; no title, caption, alt text, description, keywords, creator, copyright, rights, location
-//! or GPS; no culling scores. When in doubt a record is kept.
+//! or GPS; no culling scores; no lens profile chosen by hand. When in doubt a record is kept.
 //!
 //! Browsing the folder again catalogues its files afresh (new records, new fingerprints).
 
@@ -134,6 +134,7 @@ impl Photo {
             && self.versions.is_empty()
             && develop_as_imported()
             && self.analysis.is_none()
+            && self.embedded_lens.as_ref().is_none_or(|l| l.source != lightcraft_develop::LensSource::Chosen)
             && m.title.is_empty()
             && m.caption.is_empty()
             && m.alt_text.is_empty()
@@ -151,6 +152,7 @@ impl Photo {
             && m.city.is_empty()
             && m.state.is_empty()
             && m.country.is_empty()
+            && m.country_code.is_empty()
             && m.gps.is_none()
     }
 }
@@ -331,6 +333,13 @@ fn untouched_of(photos: &[&Photo]) -> HashSet<PhotoId> {
 }
 
 impl Op {
+    /// The op that gives `photo` the metadata `meta`: [`Op::SetCountryCode`] when nothing but the code would change.
+    pub fn set_meta(photo: &crate::Photo, meta: crate::Meta) -> Self {
+        let mut coded = photo.meta.clone();
+        coded.country_code.clone_from(&meta.country_code);
+        if coded == meta { Op::SetCountryCode { id: photo.id, code: meta.country_code } } else { Op::SetMeta { id: photo.id, meta: Box::new(meta) } }
+    }
+
     /// Every photo the op refers to.
     pub fn photo_ids(&self, out: &mut impl FnMut(PhotoId)) {
         match self {
@@ -341,6 +350,7 @@ impl Op {
             | Op::SetLabel { id, .. }
             | Op::SetDevelop { id, .. }
             | Op::SetMeta { id, .. }
+            | Op::SetCountryCode { id, .. }
             | Op::SetDeleted { id, .. }
             | Op::SetLocal { id, .. }
             | Op::SetVersions { id, .. }
@@ -353,6 +363,7 @@ impl Op {
             | Op::Relink { id, .. }
             | Op::SetContent { id, .. }
             | Op::SetEmbeddedLens { id, .. }
+            | Op::SetDngOrigin { id, .. }
             | Op::SetLensChecked { id, .. }
             | Op::SetSidecarReadProfile { id, .. }
             | Op::SetAsShotWb { id, .. }
@@ -361,7 +372,9 @@ impl Op {
                 album.photos.iter().for_each(|p| out(*p));
                 album.cover.into_iter().for_each(&mut *out);
             }
-            Op::SetAlbumPhotos { photos, .. } | Op::SetStack { photos, .. } => photos.iter().for_each(|p| out(*p)),
+            Op::SetAlbumPhotos { photos, .. } | Op::SetAlbumPhotoOrder { order: photos, .. } | Op::SetStack { photos, .. } => {
+                photos.iter().for_each(|p| out(*p))
+            }
             Op::SetAlbumCover { cover, .. } => cover.iter().for_each(|p| out(*p)),
             Op::AddStack { stack } => stack.photos.iter().for_each(|p| out(*p)),
             Op::Batch { ops } => ops.iter().for_each(|o| o.photo_ids(out)),

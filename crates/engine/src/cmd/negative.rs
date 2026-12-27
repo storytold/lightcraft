@@ -9,7 +9,7 @@ use lightcraft_pipeline::negative::film::{Format, Look, Method, Preset, Tone, Wb
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, cmd, f64_req, has_active, has_selection, str_param};
-use crate::media::{FailedScan, FlatScan, NegativeFrame, SourceLevel};
+use crate::media::{FailedScan, FlatScan, LearnedFacts, NegativeFrame, SourceLevel};
 use crate::{PhotoId, Result, Session};
 
 /// The photo's conversion as the panel and the control channel see it.
@@ -54,7 +54,7 @@ fn balance(p: &Value, c: &str) -> Result<Option<bool>> {
 
 /// The scan the measurement and the pickers read: the preview-size source, so a picked colour and
 /// the measurement it sits next to come from the same pixels.
-const SCAN: SourceLevel = SourceLevel::Preview;
+pub(crate) const SCAN: SourceLevel = SourceLevel::Preview;
 
 /// Measures photo `id` inside its crop, straightened as the render shows it, `border` in from each
 /// edge. `neutral` is the stored choice of how the measurement balances colour.
@@ -366,7 +366,7 @@ pub(crate) struct Unmeasured {
 }
 
 /// What measuring a frame found: its measurement, or why it has none.
-type Found = std::result::Result<lightcraft_develop::NegativeMeasurement, Unmeasured>;
+pub(crate) type Found = std::result::Result<lightcraft_develop::NegativeMeasurement, Unmeasured>;
 
 /// The reason an error gives, without the command it came from.
 fn reason(e: crate::EngineError) -> String {
@@ -379,6 +379,15 @@ fn reason(e: crate::EngineError) -> String {
 /// How many scans are held decoded at once while a selection is read: a core's worth, as the Auto white balance reads.
 fn read_batch() -> usize {
     rayon::current_num_threads().clamp(1, 16)
+}
+
+/// Measures the scan `src` of a photo with settings `d`, inside its crop and orientation, with its measurement border and
+/// balance choice: what switching the conversion on measures.
+pub(crate) fn measure_read(src: &std::sync::Arc<lightcraft_raster::Rgb32f>, d: &DevelopSettings, c: &str) -> Found {
+    match try_measure_scan(src, d, d.negative.measure_border, d.negative.measure_neutral, c) {
+        Ok(found) => found.map_err(|why| Unmeasured { why, flat: Some(FailedScan::of(src)) }),
+        Err(e) => Err(Unmeasured { why: reason(e), flat: None }),
+    }
 }
 
 /// Measures each photo of `asked` on its own scan, with its own settings (crop, orientation, border and balance
@@ -396,10 +405,7 @@ pub(crate) fn measure_each(s: &mut Session, asked: &[(crate::PhotoId, std::sync:
             .zip(chunk.par_iter())
             .map(|((_, read), (_, d))| {
                 let (src, _) = read.map_err(|why| Unmeasured { why, flat: None })?;
-                match try_measure_scan(&src, d, d.negative.measure_border, d.negative.measure_neutral, c) {
-                    Ok(found) => found.map_err(|why| Unmeasured { why, flat: Some(FailedScan::of(&src)) }),
-                    Err(e) => Err(Unmeasured { why: reason(e), flat: None }),
-                }
+                measure_read(&src, d, c)
             })
             .collect();
         out.extend(chunk.iter().map(|(id, _)| *id).zip(found));
@@ -627,7 +633,8 @@ impl Unchanged {
 
 /// Reads the frames of `reads` a few at a time, `each(index, scan)` on every frame that loaded (the frames of a batch in
 /// parallel) and `sink(index, what each made, or why the frame has none)` on the calling thread in order. `progress(done,
-/// total)` follows each frame, in order of `done`. Stops between frames when `cancel` is set (`None`); else the photos' facts the decoders
+/// total)` follows each frame, a frame that failed to load too, from the calling thread, so the counts arrive in order
+/// (a batch's frames are counted when the batch ends). Stops between frames when `cancel` is set (`None`); else the photos' facts the decoders
 /// read, for [`Session::learn_from_reads`].
 fn read_batches<T: Send>(
     reads: &[crate::media::FrameRead],
@@ -635,13 +642,11 @@ fn read_batches<T: Send>(
     progress: &(dyn Fn(u64, u64) + Sync),
     each: impl Fn(usize, &std::sync::Arc<lightcraft_raster::Rgb32f>) -> T + Sync,
     mut sink: impl FnMut(usize, std::result::Result<T, String>),
-) -> Option<Vec<(crate::PhotoId, lightcraft_pipeline::SourceInfo)>> {
+) -> Option<Vec<LearnedFacts>> {
     use rayon::prelude::*;
     use std::sync::atomic::Ordering;
     let stopped = || cancel.load(Ordering::Relaxed);
-    // counted and reported under one lock: frames finish on several threads, and counting first then reporting
-    // outside it lets a later count reach `progress` before an earlier one
-    let (total, done) = (reads.len() as u64, std::sync::Mutex::new(0u64));
+    let total = reads.len() as u64;
     progress(0, total);
     let mut learned = Vec::new();
     for (n, chunk) in reads.chunks(read_batch()).enumerate() {
@@ -649,7 +654,7 @@ fn read_batches<T: Send>(
             return None;
         }
         let first = n * read_batch();
-        let loaded: Vec<std::result::Result<(T, Option<lightcraft_pipeline::SourceInfo>), String>> = chunk
+        let loaded: Vec<std::result::Result<(T, Option<LearnedFacts>), String>> = chunk
             .par_iter()
             .enumerate()
             .map(|(i, read)| {
@@ -658,25 +663,21 @@ fn read_batches<T: Send>(
                 }
                 let source = read.load()?;
                 let made = each(first + i, &source.image);
-                {
-                    let mut done = done.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    *done += 1;
-                    progress(*done, total);
-                }
-                Ok((made, source.info.clone().filter(|_| read.learns)))
+                Ok((made, read.learned(&source)))
             })
             .collect();
         if stopped() {
             return None;
         }
-        for (i, (read, got)) in chunk.iter().zip(loaded).enumerate() {
+        for (i, got) in loaded.into_iter().enumerate() {
             sink(
                 first + i,
-                got.map(|(made, info)| {
-                    learned.extend(info.map(|info| (read.id, info)));
+                got.map(|(made, facts)| {
+                    learned.extend(facts);
                     made
                 }),
             );
+            progress((first + i + 1) as u64, total);
         }
     }
     Some(learned)
@@ -710,7 +711,7 @@ pub struct ConvertRun {
     plan: ConvertPlan,
     /// One result per read. An unchanged flat scan has no new result.
     found: Vec<Option<Found>>,
-    learned: Vec<(crate::PhotoId, lightcraft_pipeline::SourceInfo)>,
+    learned: Vec<LearnedFacts>,
 }
 
 impl ConvertPlan {
@@ -896,7 +897,7 @@ pub struct RollRun {
     used: Vec<crate::PhotoId>,
     skipped: Vec<(crate::PhotoId, String)>,
     measured: Result<lightcraft_develop::NegativeMeasurement>,
-    learned: Vec<(crate::PhotoId, lightcraft_pipeline::SourceInfo)>,
+    learned: Vec<LearnedFacts>,
 }
 
 impl RollPlan {

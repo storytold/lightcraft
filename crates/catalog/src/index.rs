@@ -85,8 +85,7 @@ impl std::fmt::Debug for Indexes {
 }
 
 impl Indexes {
-    /// An op is about to add or remove an album or change its rules (the undo of any of them is
-    /// one of those too): the albums on a loop are worked out again when asked.
+    /// An album was added, removed, moved or had its rules changed: work out the albums on a loop again when asked.
     pub(crate) fn forget_loops(&mut self) {
         self.looping.take();
     }
@@ -509,7 +508,7 @@ pub(crate) fn content_key(p: &Photo) -> Option<&str> {
 
 impl Catalog {
     /// The smart albums that lead back to themselves through the albums they test, worked out once
-    /// (by [`crate::AlbumGraph`]) and kept until an album is added, removed or has its rules changed.
+    /// (by [`crate::AlbumGraph`]) and kept until an album is added, removed, moved or has its rules changed.
     pub(crate) fn looping(&self) -> &BTreeSet<AlbumId> {
         self.index.looping.get_or_init(|| crate::AlbumGraph::of(self.albums.values()).on_a_loop())
     }

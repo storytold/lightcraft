@@ -202,3 +202,19 @@ fn auto_sync_to_auto_names_the_photos_it_could_not_read() {
     assert_eq!(r["autoWbKept"], json!([gone.0]), "{r}");
     assert_eq!(s.develop_of(b).unwrap().wb.mode, WbMode::Auto, "the readable photo follows");
 }
+
+/// `develop.wb` stores the numbers it returns, an explicit override of Auto's too; without one it stores the photo's
+/// own Auto.
+#[test]
+fn develop_wb_on_auto_stores_what_it_returns() {
+    let (mut s, [a, _, _]) = three_raws();
+    s.execute("develop.autoSync", &json!({"on": false})).unwrap();
+    let r = s.execute("develop.wb", &json!({"mode": "auto", "temp": 3000.0, "tint": 40.0})).unwrap();
+    let d = s.develop_of(a).unwrap();
+    assert_eq!((d.wb.mode, d.wb.temp, d.wb.tint), (WbMode::Auto, 3000.0, 40.0), "{r}");
+    let r = s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    let d = s.develop_of(a).unwrap();
+    assert_eq!(d.wb.mode, WbMode::Auto);
+    assert!((d.wb.temp - r["temp"].as_f64().unwrap()).abs() < 1e-6 && (d.wb.tint - r["tint"].as_f64().unwrap()).abs() < 1e-6, "{r}");
+    assert_ne!((d.wb.temp, d.wb.tint), (3000.0, 40.0), "the photo's own Auto");
+}

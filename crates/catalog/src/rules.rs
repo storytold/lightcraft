@@ -971,7 +971,10 @@ pub(crate) fn rule_text(p: &Photo) -> String {
     let mut fields = vec![p.file_name.as_str(), &m.title, &m.caption, &m.camera, &m.lens];
     // (left out when empty, so a photo without film notes has the same text as before the film fields)
     fields.extend([&m.film_stock, &m.film_camera, &m.film_lens].into_iter().map(String::as_str).filter(|f| !f.is_empty()));
-    fields.extend([&m.location, &m.city, &m.state, &m.country, &m.alt_text, &p.format, &keywords, &people, p.copy_name.as_deref().unwrap_or("")]);
+    fields.extend([&m.location, &m.city, &m.state, &m.country].map(String::as_str));
+    // (left out when empty, like the film fields)
+    fields.extend(Some(m.country_code.as_str()).filter(|c| !c.is_empty()));
+    fields.extend([&m.alt_text, &p.format, &keywords, &people, p.copy_name.as_deref().unwrap_or("")]);
     let all = fields.join(" ");
     let all = all.trim();
     if all.is_ascii() { all.to_ascii_lowercase() } else { all.to_lowercase() }
@@ -1331,7 +1334,9 @@ impl Rule {
                 let l = p.label.map_or("none", label_colour);
                 // custom label names count too
                 let named = p.label.is_some_and(|l| cat.custom_label_name(l).map_or(label_colour(l) == want, |n| n.to_lowercase() == want));
-                (l == want || named) == (op == "is")
+                // and any name the check accepts (Lightroom's `Rot`), resolved the same way
+                let resolved = p.label.is_some() && value.as_str().and_then(|s| cat.label_from_name(s)) == p.label;
+                (l == want || named || resolved) == (op == "is")
             }
             "kind" => (kind_name(p.kind) == want) == (op == "is"),
             "edited" => yes(p.is_edited()),

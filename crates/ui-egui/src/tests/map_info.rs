@@ -149,6 +149,18 @@ fn a_click_opens_the_map_view_there_from_the_same_tiles() {
     assert_eq!(unique.len(), urls.len(), "a tile the small map loaded isn't fetched again: {urls:?}");
 }
 
+/// Full screen shows the photo alone, so the map it covers asks for nothing (#6632).
+#[test]
+fn nothing_is_wanted_for_it_in_full_screen() {
+    let (mut h, _) = demo("info-full", fake());
+    settle_tiles(&mut h);
+    assert!(h.app.session.map.service().unwrap().stats().wanted > 0);
+    h.app.run("view.fullScreenPreview", json!({})).unwrap();
+    frames(&mut h, 4);
+    assert!(h.app.ui.fullscreen);
+    assert_eq!(h.app.session.map.service().unwrap().stats().wanted, 0, "no map on screen: nothing wanted");
+}
+
 /// Off screen (the Info panel closed, or the map below its fold) the small map asks for nothing, so
 /// nothing is fetched for it.
 #[test]

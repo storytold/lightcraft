@@ -19,6 +19,7 @@ use crate::panels::settings::{check, heading, hint};
 use crate::progress::BACKGROUND_REFRESH;
 use crate::theme::Tokens;
 use crate::widgets::register;
+use craft::theme::TypeRole;
 
 fn measuring(ui: &egui::Ui) -> bool {
     ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())
@@ -205,15 +206,17 @@ pub fn setup_banner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let step = setup(app, ui.ctx());
     let Some((message, button)) = step.prompt() else { return };
     let t = Tokens::get(ui.ctx());
-    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(crate::i18n::tr(message)).font(t.font(12.5)).color(t.text_dim));
-            let r = quiet_face_button(ui, "faces:setup", button);
-            if r.clicked() {
-                take_step(app, ui.ctx(), step);
-            }
+    egui::Frame::NONE
+        .inner_margin(egui::Margin::symmetric(craft::theme::Space::S12.px() as i8, craft::ui::runtime::env::Env::of(ui).tokens.space.gap.stack as i8))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(crate::i18n::tr(message)).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
+                let r = quiet_face_button(ui, "faces:setup", button);
+                if r.clicked() {
+                    take_step(app, ui.ctx(), step);
+                }
+            });
         });
-    });
 }
 
 /// Where the face models run (the GPU only once a check shows it gives the CPU's results faster), and the switch that
@@ -292,10 +295,11 @@ fn open_page(app: &mut LightcraftApp, url: &str) {
 
 /// The Settings ▸ Faces tab.
 pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let list = models(app, ui.ctx());
     heading(ui, t, "Face recognition");
     if list["dir"].is_null() {
-        hint(ui, t, "This build has nowhere to keep face models, so the model list is not available. (The desktop app has.)");
+        hint(ui, t, "This version can't store face models, so the model list is not available. Use the desktop app for that.");
         return;
     }
     let mut on = list["enabled"].as_bool().unwrap_or(false);
@@ -347,7 +351,7 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     for m in all.iter().filter(|m| m["role"] == "embedder") {
         model_row(app, ui, t, m, downloads.iter().find(|d| d["id"] == m["id"]), runtime);
     }
-    ui.add_space(6.0);
+    ui.add_space(gap.stack);
     ui.horizontal(|ui| {
         let can = app.services.pick_model_file.is_some();
         let r = face_button(ui, "faces:addModel", "Add a model file…", can);
@@ -358,10 +362,10 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     });
     // what is wrong with the user's own catalog (catalog.json in the models folder), if anything
     for e in list["catalog"]["errors"].as_array().into_iter().flatten().filter_map(Value::as_str).take(3) {
-        ui.add(egui::Label::new(RichText::new(format!("catalog.json: {e}")).font(t.font(11.5)).color(t.caution)).wrap());
+        ui.add(egui::Label::new(RichText::new(format!("catalog.json: {e}")).font(Tokens::role(ui, TypeRole::Label)).color(t.caution)).wrap());
     }
     if let Some(d) = all.iter().find(|m| m["role"] == "detector") {
-        ui.add_space(4.0);
+        ui.add_space(gap.row);
         hint(ui, t, &format!("Faces are found by {} ({}, included).", d["name"].as_str().unwrap_or("the detector"), mb(d["sizeBytes"].as_u64())));
     }
 }
@@ -384,7 +388,7 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
     let dl_state = if installed { None } else { dl.and_then(|d| d["state"].as_str()) };
     // a build that cannot run recognition models has no use for a download
     let host = if can_run { m["downloadHost"].as_str().unwrap_or("").to_string() } else { String::new() };
-    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 3)).show(ui, |ui| {
+    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, craft::ui::runtime::env::Env::of(ui).tokens.space.gap.tight as i8)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
@@ -399,7 +403,7 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                         ui.label(RichText::new(crate::i18n::tr("installed")).color(t.text_dim));
                     }
                 });
-                ui.label(RichText::new(licence_line(m)).font(t.font(11.5)).color(if m["licence"]["commercial"] == "yes" {
+                ui.label(RichText::new(licence_line(m)).font(Tokens::role(ui, TypeRole::Label)).color(if m["licence"]["commercial"] == "yes" {
                     t.text_dim
                 } else {
                     t.caution
@@ -415,7 +419,7 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                     None => (speed.map(str::to_string), true),
                 };
                 if let Some(line) = line {
-                    ui.label(RichText::new(line).font(t.font(11.5)).color(if ok { t.text_dim } else { t.caution }));
+                    ui.label(RichText::new(line).font(Tokens::role(ui, TypeRole::Label)).color(if ok { t.text_dim } else { t.caution }));
                 }
                 match (dl_state, dl) {
                     (Some("running"), Some(d)) => {
@@ -434,12 +438,16 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                     (Some("done"), _) => {
                         ui.horizontal(|ui| {
                             crate::progress::spinner(ui, 12.0);
-                            ui.label(RichText::new(crate::i18n::tr("Downloaded and checked. Installing…")).font(t.font(11.5)).color(t.text_dim));
+                            ui.label(
+                                RichText::new(crate::i18n::tr("Downloaded and checked. Installing…"))
+                                    .font(Tokens::role(ui, TypeRole::Label))
+                                    .color(t.text_dim),
+                            );
                         });
                     }
                     (Some("failed"), Some(d)) => {
                         let why = crate::panels::denoise::download_failure(d);
-                        ui.add(egui::Label::new(RichText::new(why).font(t.font(11.5)).color(t.caution)).wrap());
+                        ui.add(egui::Label::new(RichText::new(why).font(Tokens::role(ui, TypeRole::Label)).color(t.caution)).wrap());
                     }
                     _ => {}
                 }
@@ -501,10 +509,11 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
 /// The body of the "Add Face Model" dialog: what the file is, its terms, and the accept box.
 /// `info` is the engine's `faces.models.inspect` answer.
 pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info: &Value, accepted: &mut bool) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let kind = info["kind"].as_str().unwrap_or("unsupported");
     let file = info["fileName"].as_str().unwrap_or("");
     if kind == "unsupported" {
-        ui.label(RichText::new(crate::i18n::tr("This file cannot be used yet")).font(t.semibold(13.5)).color(t.caution));
+        ui.label(RichText::new(crate::i18n::tr("This file cannot be used yet")).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.caution));
         ui.add(
             egui::Label::new(
                 RichText::new(sentence(info["reason"].as_str().unwrap_or("It is not a face recognition model LightCraft understands")))
@@ -517,7 +526,7 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
     }
     let m = &info["model"];
     ui.horizontal(|ui| {
-        ui.label(RichText::new(m["name"].as_str().unwrap_or(file)).font(t.semibold(14.0)).color(t.text));
+        ui.label(RichText::new(m["name"].as_str().unwrap_or(file)).font(Tokens::role(ui, TypeRole::Title)).color(t.text));
         ui.label(RichText::new(mb(info["sizeBytes"].as_u64())).color(t.text_dim));
     });
     if info["alreadyInstalled"] == true {
@@ -527,19 +536,18 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
     let detector = m["role"] == "detector";
     if download {
         let host = info["host"].as_str().unwrap_or("its own repository");
-        ui.add(
-            egui::Label::new(
-                RichText::new(format!(
-                    "Downloads from {host}. Once it has arrived and checked out, LightCraft installs it{}.",
-                    if detector { "" } else { ", starts using it and turns face recognition on" }
-                ))
-                .color(t.text_label),
+        let text = if detector {
+            crate::i18n::tr_format!("Downloads from {host}. LightCraft then verifies and installs the model.", host = host)
+        } else {
+            crate::i18n::tr_format!(
+                "Downloads from {host}. LightCraft then verifies and installs the model, starts using it and turns face recognition on.",
+                host = host
             )
-            .wrap(),
-        );
+        };
+        ui.add(egui::Label::new(RichText::new(text).color(t.text_label)).wrap());
     }
     let commercial = m["licence"]["commercial"].as_str().unwrap_or("unknown");
-    ui.label(RichText::new(licence_line(m)).font(t.semibold(12.5)).color(if commercial == "yes" { t.text } else { t.caution }));
+    ui.label(RichText::new(licence_line(m)).font(Tokens::role(ui, TypeRole::BodyStrong)).color(if commercial == "yes" { t.text } else { t.caution }));
     let notice = m["licence"]["notice"].as_str().unwrap_or("");
     if !notice.is_empty() {
         ui.add(egui::Label::new(RichText::new(notice).color(t.text_label)).wrap());
@@ -551,10 +559,10 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
         );
     }
     if kind == "draft" {
-        ui.add_space(2.0);
+        ui.add_space(gap.tight);
         ui.label(RichText::new(crate::i18n::tr("LightCraft does not know this model, so it assumed:")).color(t.text_label));
         for a in info["assumptions"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-            ui.add(egui::Label::new(RichText::new(format!("•  {a}")).font(t.font(12.0)).color(t.text_dim)).wrap());
+            ui.add(egui::Label::new(RichText::new(format!("•  {a}")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim)).wrap());
         }
     }
     if let Some(url) = m["source"].as_str().or(m["licence"]["url"].as_str())
@@ -562,14 +570,14 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
     {
         open_page(app, url);
     }
-    ui.add_space(4.0);
+    ui.add_space(gap.row);
     check(ui, "faceModel.accept", accepted, "I have read these terms and accept them for my own use");
     let closing = if download {
         "Nothing is fetched until you accept. The model is kept on this computer only; LightCraft never uploads or shares it."
     } else {
         "The model is kept on this computer only. LightCraft never uploads or shares it."
     };
-    ui.label(RichText::new(closing).font(t.font(11.5)).color(t.text_dim));
+    ui.label(RichText::new(closing).font(Tokens::role(ui, TypeRole::Label)).color(t.text_dim));
 }
 
 /// Pressing Download: the model's terms first, in the same dialog as a model file. Accepting them starts the download;
@@ -656,10 +664,13 @@ pub fn hints_for(app: &mut LightcraftApp, photo: u64) -> Option<std::sync::Arc<H
     if !app.caches.faces_active {
         return None;
     }
-    let (rev, indexed) = (app.session.catalog.revision, app.caches.faces_indexed);
-    if let Some((p, r, i, h)) = &app.caches.face_hints
-        && (*p, *r, *i) == (photo, rev, indexed)
+    let (rev, generation, epoch) = (app.session.catalog.revision, app.session.face_index_generation(), app.caches.faces_epoch);
+    // A model change or a replacement embedding can leave the number of indexed faces unchanged.
+    if let Some((p, r, i, e, h)) = &mut app.caches.face_hints
+        && (*p, *i, *e) == (photo, generation, epoch)
+        && crate::still_right(&app.session.catalog, *r, crate::READS_NO_DEVELOP)
     {
+        *r = rev;
         return Some(h.clone());
     }
     let answer = app.session.execute("faces.suggest", &json!({"ids": [photo], "budgetMs": 0})).ok()?;
@@ -673,7 +684,7 @@ pub fn hints_for(app: &mut LightcraftApp, photo: u64) -> Option<std::sync::Arc<H
         );
     }
     let hints = std::sync::Arc::new(hints);
-    app.caches.face_hints = Some((photo, rev, indexed, hints.clone()));
+    app.caches.face_hints = Some((photo, rev, generation, epoch, hints.clone()));
     Some(hints)
 }
 
@@ -729,7 +740,7 @@ pub fn name_editor(
             let typed = edit.text.trim().to_lowercase();
             let mut offered: Vec<(String, Option<f32>)> = candidates.iter().take(3).map(|(n, s)| (n.clone(), Some(*s))).collect();
             if !typed.is_empty() {
-                for p in people.iter().filter(|p| p.to_lowercase().starts_with(&typed)) {
+                for p in crate::panels::people::names_matching(people, &typed) {
                     if offered.len() >= 7 {
                         break;
                     }
@@ -757,7 +768,7 @@ pub fn name_editor(
                     outcome = Editor::Setup;
                 }
             }
-            ui.label(RichText::new(crate::i18n::tr("Enter to confirm, Esc to cancel")).font(t.font(11.0)).color(t.text_dim));
+            ui.label(RichText::new(crate::i18n::tr("Enter to confirm, Esc to cancel")).font(Tokens::role(ui, TypeRole::Caption)).color(t.text_dim));
         });
     });
     // A press on the box's own buttons (the offer to set recognition up, a suggestion) takes the keyboard from the field
@@ -826,9 +837,17 @@ pub fn pump_background(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
     app.caches.faces_pace = pace;
     app.caches.faces_in_front = in_front;
     let Ok(v) = app.session.execute("faces.pump", &json!({"pace": pace, "refillMs": BACKGROUND_REFRESH.as_millis()})) else { return };
+    let was_active = app.caches.faces_active;
+    let was_pending = app.caches.faces_pending > 0;
     app.caches.faces_active = v["active"] == true;
     app.caches.faces_indexed = v["indexedFaces"].as_u64().unwrap_or(0);
     app.caches.faces_pending = v["pendingPhotos"].as_u64().unwrap_or(0);
+    app.caches.faces_orders_done = v["ordersDone"].as_u64().unwrap_or(0);
+    app.caches.faces_ordering = v["ordering"] == true;
+    // the inactive answer has no count; the engine's stays where it was, so keep ours (0 would read as an edit)
+    if let Some(n) = v["scanRevisions"].as_u64() {
+        app.caches.faces_scan_revisions = n;
+    }
     let save_error = v["saveError"].as_str().map(str::to_string);
     if save_error != app.caches.faces_save_error {
         if let Some(msg) = &save_error {
@@ -839,10 +858,14 @@ pub fn pump_background(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
     // the progress bar's whole: the most photos that were left at once since the scan last finished (the engine keeps
     // it, so Settings and the activity stack agree)
     app.caches.faces_peak = v["peak"].as_u64().unwrap_or(0);
+    // Repaint when the scan ends or fails so background preparation can plan its deferred view.
+    if (was_pending && app.caches.faces_pending == 0) || (was_active && !app.caches.faces_active) {
+        ctx.request_repaint();
+    }
     // Take results sooner when something else is already drawing frames, including
     // while the last batch is still running.
     app.caches.faces_next_pump = now
-        + if app.caches.faces_pending > 0 {
+        + if app.caches.faces_pending > 0 || app.caches.faces_ordering {
             0.05
         } else if app.caches.faces_active {
             1.0
@@ -854,7 +877,7 @@ pub fn pump_background(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
 
 fn schedule_scan(app: &LightcraftApp, ctx: &egui::Context) {
     if app.caches.faces_active {
-        let delay = if app.caches.faces_pending > 0 { BACKGROUND_REFRESH } else { std::time::Duration::from_secs(5) };
+        let delay = if app.caches.faces_pending > 0 || app.caches.faces_ordering { BACKGROUND_REFRESH } else { std::time::Duration::from_secs(5) };
         ctx.request_repaint_after(delay);
     }
 }
@@ -921,6 +944,18 @@ mod faces_port110_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn face_hints_expire_when_the_model_changes_at_the_same_indexed_count() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), Default::default());
+        let hints = std::sync::Arc::new(Hints::default());
+        app.caches.faces_active = true;
+        app.caches.face_hints = Some((1, app.session.catalog.revision, app.session.face_index_generation(), app.caches.faces_epoch, hints.clone()));
+        assert!(std::sync::Arc::ptr_eq(&hints_for(&mut app, 1).unwrap(), &hints));
+
+        app.caches.faces_epoch += 1;
+        assert!(hints_for(&mut app, 1).is_none_or(|fresh| !std::sync::Arc::ptr_eq(&fresh, &hints)));
+    }
 
     #[test]
     fn the_scan_works_hard_only_when_nobody_is_in_the_way() {

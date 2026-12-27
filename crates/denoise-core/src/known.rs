@@ -19,12 +19,10 @@ pub struct Known {
     pub entry: Option<&'static str>,
 }
 
-/// RawNIND's UtNet2 for Bayer sensors, as published for darktable (`rawdenoise-nind.dtmodel`, a zip with a Bayer and a
-/// linear model). The file is darktable-ai's ONNX conversion of the author's checkpoint, not the checkpoint itself.
-/// The author dual-licenses the weights under GPL-3.0 and CC BY 4.0 (rawnind_jddc README, issue #1760); we offer them
-/// under CC BY 4.0, which asks for credit, a link to the licence and a note of any changes (the notice says so). The
-/// terms of the conversion itself are the converter's and the author's to confirm. The training pictures are CC BY 4.0
-/// and CC0.
+// Keep the darktable export's identity for existing installations and local imports.
+#[cfg(feature = "rawnind-model")]
+const DARKTABLE_ARCHIVE_SHA256: &str = "d71b5f1e727c85a359e6f74dca9e2016c9d8fc3e2f7ac3e9b347d80ceca969af";
+
 #[cfg(any(feature = "rawnind-model", test))]
 fn rawnind_bayer() -> Known {
     let manifest = DenoiserManifest {
@@ -37,10 +35,9 @@ fn rawnind_bayer() -> Known {
             url: Some("https://creativecommons.org/licenses/by/4.0/".into()),
             notice: "RawNIND by Benoit Brummer. Its author licenses these weights under your choice of Creative Commons \
                      Attribution 4.0 (CC BY 4.0) or the GNU General Public License v3; LightCraft uses them under CC BY 4.0. \
-                     The file LightCraft downloads is not the author's own checkpoint: it is a converted copy (an ONNX \
-                     conversion made by the darktable-ai project and packed in its release archive). \
-                     You may use the weights for any purpose, commercial work included. The model is downloaded to your computer at \
-                     your request and used by it only. If you pass the model file on, credit the author (RawNIND by Benoit \
+                     This file is an ONNX conversion of the author's checkpoint \
+                     made by the darktable-ai project and packed in its release archive. \
+                     You may use the weights for any purpose, commercial work included. If you pass the model file on, credit the author (RawNIND by Benoit \
                      Brummer), name the licence with a link to it (creativecommons.org/licenses/by/4.0) and say whether \
                      you changed the file."
                 .into(),
@@ -59,21 +56,73 @@ fn rawnind_bayer() -> Known {
         overlap: 64,
         gain: Gain::MatchMean { nominal: 1.0e6, max_deviation: 0.05 },
     };
+    Known { manifest, download: None, entry: Some("model_bayer.onnx") }
+}
+
+#[cfg(any(feature = "rawnind-model", test))]
+fn rawnind_bayer_rawmakase() -> Known {
+    const REPOSITORY: &str = "https://huggingface.co/pch/rawmakase-models";
+    const REVISION: &str = "ce76dbfa066e6eafb1162048613534ae204346b3";
+    const SHA256: &str = "5111f19a66a9377002e2ff4ca87de8e3303085b33e6dc11746e42ce811bf6cc1";
+    const SIZE: u64 = 31_057_086;
+    let manifest = DenoiserManifest {
+        id: "rawnind-bayer-rawmakase".into(),
+        name: "RawNIND UtNet2 (Bayer, checkpoint 4350000)".into(),
+        version: "4350000-ce76dbf".into(),
+        licence: Licence {
+            name: "CC-BY-4.0".into(),
+            commercial: Commercial::Yes,
+            url: Some("https://creativecommons.org/licenses/by/4.0/".into()),
+            notice: "RawNIND UtNet2 by Benoit Brummer (UCLouvain), licensed under CC BY 4.0 \
+                     (https://creativecommons.org/licenses/by/4.0/). RAWmakase converted checkpoint 4350000 from PyTorch to ONNX \
+                     with unchanged weights. If you redistribute the file, give credit, link the licence and indicate any changes. \
+                     Provided as is, without warranties. The model page links to the full attribution notice."
+                .into(),
+        },
+        source: Some(format!("{REPOSITORY}/blob/{REVISION}/rawnind-utnet2-bayer/MODEL_CARD.md")),
+        sha256: Some(SHA256.into()),
+        size_bytes: Some(SIZE),
+        provenance: "RawNIND dataset (https://doi.org/10.14428/DVN/DEQCIM). Bayer UtNet2 by Benoit Brummer; \
+                     research by Benoit Brummer and Christophe De Vleeschouwer (EUVIP 2026, https://arxiv.org/abs/2501.08924)."
+            .into(),
+        domain: Domain::BayerToRgb,
+        tile: 512,
+        overlap: 64,
+        gain: Gain::MatchMean { nominal: 1.0e6, max_deviation: 0.05 },
+    };
     let download = Download {
         id: manifest.id.clone(),
-        url: "https://github.com/darktable-org/darktable-ai/releases/download/release-5.6.0/rawdenoise-nind.dtmodel".into(),
-        file_name: "rawdenoise-nind.dtmodel".into(),
-        size_bytes: 57_700_134,
-        sha256: "d71b5f1e727c85a359e6f74dca9e2016c9d8fc3e2f7ac3e9b347d80ceca969af".into(),
+        url: format!("{REPOSITORY}/resolve/{REVISION}/rawnind-utnet2-bayer/model_bayer.onnx"),
+        file_name: "model_bayer.onnx".into(),
+        size_bytes: SIZE,
+        sha256: SHA256.into(),
     };
-    Known { manifest, download: Some(download), entry: Some("model_bayer.onnx") }
+    Known { manifest, download: Some(download), entry: None }
+}
+
+/// Only files of a catalogued size need hashing to identify a known model.
+pub fn matches_known_file_size(bytes: u64) -> bool {
+    (cfg!(feature = "rawnind-model") && bytes == 57_700_134) || all().into_iter().any(|k| k.manifest.size_bytes == Some(bytes))
+}
+
+/// Identify an archive supported by the local file installer.
+pub fn by_archive_sha256(sha256: &str) -> Option<Known> {
+    #[cfg(feature = "rawnind-model")]
+    {
+        (sha256 == DARKTABLE_ARCHIVE_SHA256).then(rawnind_bayer)
+    }
+    #[cfg(not(feature = "rawnind-model"))]
+    {
+        let _ = sha256;
+        None
+    }
 }
 
 /// Every model LightCraft knows.
 pub fn all() -> Vec<Known> {
     #[cfg(feature = "rawnind-model")]
     {
-        vec![rawnind_bayer()]
+        vec![rawnind_bayer_rawmakase(), rawnind_bayer()]
     }
     #[cfg(not(feature = "rawnind-model"))]
     {
@@ -91,16 +140,46 @@ pub fn by_sha256(sha256: &str) -> Option<DenoiserManifest> {
     all().into_iter().map(|k| k.manifest).find(|m| m.sha256.as_deref() == Some(sha256))
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Download {
+    pub id: String,
+    pub url: String,
+    /// The name the file is kept under while it waits for the user to accept its terms.
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+pub fn host(url: &str) -> &str {
+    url.strip_prefix("https://").and_then(|r| r.split('/').next()).unwrap_or("")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::manifest::validate;
+
+    #[cfg(feature = "rawnind-model")]
+    #[test]
+    fn the_bayer_offer_keeps_the_legacy_file_import_identity() {
+        let legacy = by_archive_sha256(DARKTABLE_ARCHIVE_SHA256).unwrap();
+        let old_onnx = by_sha256(legacy.manifest.sha256.as_deref().unwrap()).unwrap();
+        let mut offers = all().into_iter().filter(|model| model.download.is_some());
+        let offer = offers.next().unwrap();
+        assert!(offers.next().is_none());
+        assert_eq!(old_onnx, legacy.manifest);
+        assert!(find(&old_onnx.id).unwrap().download.is_none());
+        assert_ne!(offer.manifest.id, old_onnx.id);
+        let downloaded = by_sha256(&offer.download.unwrap().sha256).unwrap();
+        assert_eq!(downloaded, offer.manifest);
+    }
 
     #[test]
     fn known_models_are_valid_unique_and_downloaded_over_https() {
         let all = all();
         assert_eq!(all.is_empty(), !cfg!(feature = "rawnind-model"));
         validate(&rawnind_bayer().manifest).unwrap();
+        validate(&rawnind_bayer_rawmakase().manifest).unwrap();
         for (i, k) in all.iter().enumerate() {
             validate(&k.manifest).unwrap();
             assert!(all.iter().skip(i + 1).all(|o| o.manifest.id != k.manifest.id), "unique ids");
@@ -120,7 +199,7 @@ mod tests {
         assert!(find("nothing").is_none());
         // CC BY 4.0 is the option we use: it allows any use and asks for credit, a licence link and a note of changes,
         // which the terms give (#1760)
-        let rawnind = rawnind_bayer().manifest;
+        let rawnind = rawnind_bayer_rawmakase().manifest;
         assert!(rawnind.licence.name.starts_with("CC-BY-4.0") && rawnind.licence.commercial == Commercial::Yes);
         assert!(rawnind.licence.notice.contains("Benoit Brummer") && rawnind.provenance.contains("Benoit Brummer"));
         assert_eq!(
@@ -128,18 +207,4 @@ mod tests {
             if cfg!(feature = "rawnind-model") { Some("rawnind-bayer".into()) } else { None }
         );
     }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Download {
-    pub id: String,
-    pub url: String,
-    /// The name the file is kept under while it waits for the user to accept its terms.
-    pub file_name: String,
-    pub size_bytes: u64,
-    pub sha256: String,
-}
-
-pub fn host(url: &str) -> &str {
-    url.strip_prefix("https://").and_then(|r| r.split('/').next()).unwrap_or("")
 }

@@ -315,6 +315,85 @@ fn deleting_the_pinned_reference_stops_drawing_it_and_reentry_uses_a_live_photo(
     assert!(h.app.renderer.textures.get(&crate::render::Slot::Compare(0)).is_some_and(|t| t.photo == reference));
 }
 
+/// Dragging a zoomed pane keeps the windows both panes have, instead of asking for one at each region
+/// boundary, and the drag's end asks for the frame that brings the sharp windows of the new place.
+#[test]
+fn dragging_a_zoomed_pane_keeps_its_windows_until_motion_settles() {
+    use crate::region::{HOLD_SECS, SNAP};
+    use crate::render::Slot;
+    use std::sync::{Arc, Mutex};
+
+    let library = SyntheticLibrary::with_dimensions("compare-drag-hold", 2, [3600, 2400]);
+    let mut h = Headless::new(library.app(), [1400.0, 900.0], 1.0);
+    let vis: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [vis[0], vis[1]], "active": vis[0]}}), T);
+    let r = h.request("engine.execute", json!({"command": "view.compare"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.app.ui.zoom = Zoom::Percent(100.0);
+    let sharp = |h: &Headless, pane: u8| {
+        h.app.compare_windows[pane as usize]
+            .is_some_and(|w| h.app.renderer.textures.get(&Slot::CompareRegion(pane)).is_some_and(|tex| tex.key == w.key))
+    };
+    // background work is over too, so its own repaints don't stand in for the hold's below
+    assert!(h.settle(SETTLE) && sharp(&h, 0) && sharp(&h, 1), "both panes show a window");
+    let first = [0, 1].map(|i: usize| h.app.compare_windows[i].unwrap());
+    let kept = |h: &Headless| (0..2u8).all(|i| h.app.renderer.wanted(Slot::CompareRegion(i)) == Some(first[i as usize].key));
+
+    let start_left = h.app.image_rect.unwrap().left();
+    let start = h.app.image_rect.unwrap().center();
+    let mut at = start;
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.events.push(egui::Event::PointerMoved(at));
+    h.step();
+    h.events.push(button(at, true));
+    h.step();
+    for _ in 0..6 {
+        at.x -= 100.0;
+        h.time += HOLD_SECS / 4.0;
+        h.events.push(egui::Event::PointerMoved(at));
+        // the second frame draws the pan the first one set
+        h.step();
+        h.step();
+        assert!(kept(&h), "a moving drag requested an intermediate window");
+    }
+    assert!(start_left - h.app.image_rect.unwrap().left() > (2 * SNAP) as f32, "the drag must cross region grid boundaries");
+    h.events.push(button(at, false));
+    h.step();
+
+    // no more input: each held frame has to ask for the next one, or the window sleeps on the old place
+    let delays = Arc::new(Mutex::new(Vec::new()));
+    let seen = delays.clone();
+    h.view.ctx.set_repaint_observer(move |info| seen.lock().unwrap().push(info.delay));
+    let hold = Duration::from_secs_f64(HOLD_SECS);
+    assert!(h.app.compare_hold_until > h.time, "still held after the release");
+    while h.app.compare_hold_until > h.time {
+        delays.lock().unwrap().clear();
+        h.step();
+        assert!(kept(&h));
+        assert!(delays.lock().unwrap().iter().any(|d| *d <= hold), "a held frame asked for no other");
+    }
+    assert!(
+        h.step_until(SETTLE, |h| (0..2u8).all(|i| sharp(h, i) && h.app.compare_windows[i as usize].unwrap().window.x > first[i as usize].window.x)),
+        "the sharp windows did not follow the settled drag"
+    );
+
+    // Past the photo's right edge the view stops at it: a drag further out moves nothing, so it holds nothing.
+    h.app.ui.pan = (1.0, 0.5);
+    assert!(h.settle(SETTLE));
+    let left = h.app.image_rect.unwrap().left();
+    at = start;
+    h.events.push(egui::Event::PointerMoved(at));
+    h.step();
+    h.events.push(button(at, true));
+    h.step();
+    at.x -= 100.0;
+    h.events.push(egui::Event::PointerMoved(at));
+    h.step();
+    assert_ne!(h.app.ui.pan.0, 1.0, "the drag reached the pane");
+    assert_eq!(h.app.image_rect.unwrap().left(), left, "the photo is at its edge");
+    assert!(h.app.compare_hold_until <= h.time, "a drag that moves nothing set the hold");
+}
+
 /// The zoom window is checked against the reference frame the request was made for: a window is a
 /// part of the frame, so its bounds are the window's pixels laid over that frame, not over whatever
 /// rect the whole-frame texture happens to be fitted into. In the candidate pane that frame is the

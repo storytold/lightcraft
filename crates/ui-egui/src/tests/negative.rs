@@ -651,7 +651,7 @@ fn the_roll_button_toasts_its_error_and_the_skipped_count_is_neutral() {
     click_unsettled(&mut h, "button:negative-roll");
     finish_job(&mut h.app, crate::negative_task::ROLL_LABEL);
     let toast = toast_text(&h);
-    assert!(!toast.is_empty() && !toast.contains("as a roll"), "the error is shown: {toast:?}");
+    assert!(toast.contains("no frame has pixels to measure") && !toast.contains("as a roll"), "the error is shown: {toast:?}");
 }
 
 // The conversion of a selection and the roll measurement read their frames on a worker thread.
@@ -716,6 +716,28 @@ fn converting_a_selection_runs_in_the_background_and_commits_once() {
     assert!(ids.iter().all(|id| app_negative_of(&app, *id).enabled && app_negative_of(&app, *id).measured.is_some()));
     app.run("edit.undo", json!({})).unwrap();
     assert!(ids.iter().all(|id| !app_negative_of(&app, *id).enabled), "one undo takes all of them back");
+}
+
+/// Several named photos are read in the background also when no photo is active, and the menu entry says the
+/// conversion is pending, not done.
+#[test]
+fn converting_named_photos_with_no_active_photo_runs_in_the_background() {
+    use crate::negative_task::CONVERT_LABEL;
+    let mut app = bare();
+    let ids = small_frames(&mut app, 3);
+    app.session.selection = lightcraft_engine::Selection { ids: Vec::new(), active: None };
+    assert!(app.session.active().is_none());
+    let reply = app.run("develop.negative", json!({"photos": ids})).unwrap();
+    assert_eq!(reply["pending"], true, "{reply}");
+    assert!(ids.iter().all(|id| !app_negative_of(&app, *id).enabled), "nothing is converted in place");
+    finish_job(&mut app, CONVERT_LABEL);
+    assert!(ids.iter().all(|id| app_negative_of(&app, *id).enabled));
+    // the menu entry over a selection answers pending too, not `converted: true`
+    app.run("edit.undo", json!({})).unwrap();
+    app.run("library.select", json!({"ids": ids, "active": ids[0]})).unwrap();
+    let reply = app.run("photo.convertNegative", json!({})).unwrap();
+    assert_eq!((reply["converted"].clone(), reply["pending"].clone()), (json!(false), json!(true)), "{reply}");
+    finish_job(&mut app, CONVERT_LABEL);
 }
 
 /// The roll measurement does the same, and says how many frames it measured when it ends.

@@ -733,7 +733,8 @@ fn the_angle_field_reads_angles_as_people_type_them() {
     }
 }
 
-/// The Angle field writes an angle as the readout does: a sign on a turned angle.
+/// The Straighten value (the Crop panel's one angle control: the separate Angle field is gone) writes an angle as the
+/// readout does: a sign on a turned angle, two decimals.
 #[test]
 fn the_angle_field_writes_the_angle_like_the_readout() {
     let mut h = crop_tool();
@@ -741,9 +742,10 @@ fn the_angle_field_writes_the_angle_like_the_readout() {
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     let texts = h.painted_text();
-    // the field's number follows its label (its "°" is painted on its own)
-    let field = texts.iter().position(|t| t == "Angle").and_then(|i| texts.get(i + 1));
-    assert_eq!(field.map(String::as_str), Some("+2.50"), "{texts:?}");
+    // the value's number is painted on its own (so is its "°"), beside the "Straighten" caption
+    assert!(texts.iter().any(|t| t == "Straighten"), "{texts:?}");
+    assert_eq!(texts.iter().filter(|t| *t == "+2.50").count(), 1, "the angle shows once in the panel: {texts:?}");
+    assert!(!texts.iter().any(|t| t == "Angle"), "no separate Angle field: {texts:?}");
 }
 
 /// Issue #731: the dimming outside a rotated crop box stays outside it. In the Photoshop style the

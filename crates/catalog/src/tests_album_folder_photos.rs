@@ -112,7 +112,7 @@ fn a_folder_leaves_out_deleted_photos() {
     let [a, b] = ["a.jpg", "b.jpg"].map(|n| photo(&mut c, n));
     let trips = folder(&mut c, "Trips", None);
     album(&mut c, "Rome", Some(trips), &[a, b]);
-    c.apply(Op::SetDeleted { id: b, deleted: true }).unwrap();
+    c.apply(Op::SetDeleted { id: b, deleted: true, deleted_at: None }).unwrap();
     assert_eq!(shown(&c, trips), [a]);
     assert_eq!(c.album_photos(trips), [a]);
     assert_eq!(c.album_count(trips), 1);
@@ -173,10 +173,17 @@ fn a_smart_album_testing_its_own_folder_is_a_loop_that_ends() {
     assert!(c.album_reaches(by_filter, by_filter) && loops(&c, by_filter), "it is inside the folder it is limited to");
     assert!(!c.album_reaches(outside, outside) && c.album_reaches(outside, by_filter));
     assert!(!loops(&c, outside), "limited to a folder it isn't in: no loop");
-    // both answer; the one outside shows the folder's photos
+    assert_eq!(c.album_loops_through(by_filter), Some(trips));
+    // The folder and the view outside the loop still show the plain album's photos.
     assert_eq!(shown(&c, outside), [a]);
     assert_eq!(shown(&c, trips), [a]);
-    assert_eq!(shown(&c, by_filter), [a], "what the folder holds without it");
+    assert!(shown(&c, by_filter).is_empty(), "an album on a loop holds no photos");
+    assert_eq!(c.album_count(by_filter), 0);
+    // Moving it out of the folder repairs the saved loop and refreshes its membership.
+    c.apply_new(Op::MoveAlbum { id: by_filter, parent: None }).unwrap();
+    assert!(!c.album_on_a_loop(by_filter));
+    assert_eq!(shown(&c, by_filter), [a]);
+    assert!(c.apply_new(Op::MoveAlbum { id: by_filter, parent: Some(europe) }).is_err());
     // the same through an Album rule
     let rule: Filter = serde_json::from_value(serde_json::json!({"ruleSet": {"rules": [{"field": "album", "op": "is", "value": trips.0}]}})).unwrap();
     let by_rule = smart(&mut c, "Rule", Some(trips), rule.clone());
@@ -351,7 +358,7 @@ fn a_folder_with_rules_is_still_a_folder() {
 /// A smart album limited to a folder, and a smart album inside that folder that tests it: a loop through the folder
 /// (a library file saved anyway). The whole count must give each of them the count it gets alone.
 #[test]
-fn a_loop_through_a_folder_is_counted_by_its_rules() {
+fn smart_albums_on_a_loop_through_a_folder_count_as_empty() {
     let mut c = Catalog::new();
     let [a, b, _d, _e] = ["a.jpg", "b.jpg", "d.jpg", "e.jpg"].map(|n| photo(&mut c, n));
     let f = folder(&mut c, "F", None);
@@ -366,8 +373,11 @@ fn a_loop_through_a_folder_is_counted_by_its_rules() {
     c.apply(Op::AddAlbum { album: Album { parent: Some(f), smart: Some(Box::new(rules)), ..Album::new(inner, "Inside") } }).unwrap();
     let together = crate::tally::AlbumTally::of(&c);
     for id in [view, inner] {
-        assert_eq!(together.counts().get(&id).copied(), Some(c.album_count(id)), "album {id:?}");
+        assert!(c.album_on_a_loop(id), "album {id:?}");
+        assert_eq!(c.album_count(id), 0, "album {id:?}");
+        assert_eq!(together.counts().get(&id).copied(), Some(0), "album {id:?}");
     }
+    assert_eq!(shown(&c, f), [a, b]);
 }
 
 /// A library file that puts an album inside a plain album: the sidebar lists nothing under an

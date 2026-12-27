@@ -342,6 +342,22 @@ fn late_video_cancellation_preserves_the_destination() {
 }
 
 #[test]
+fn a_photo_left_out_before_rendering_counts_as_skipped() {
+    let dir = Scratch::new("prep");
+    let (mut s, mut ids) = session(1);
+    ids.push(999_999);
+    for (format, path) in [("pdf", "s.pdf"), ("jpeg", "seq"), ("video", "s.mp4")] {
+        let r = export(&mut s, json!({"format": format, "path": dir.path(path), "size": 64, "fps": 24, "ids": ids}));
+        assert_eq!((r["slides"].as_u64(), r["skipped"].as_u64()), (Some(1), Some(1)), "{format}: {r}");
+        assert!(r["warnings"][0].as_str().unwrap().contains("999999"), "{format}: {r}");
+    }
+    // only the unknown photo: still an error, and nothing written
+    let e = s.execute("slideshow.export", &json!({"format": "pdf", "path": dir.path("none.pdf"), "ids": [999_999], "wait": true})).unwrap_err();
+    assert!(e.to_string().contains("none of the photos"), "{e}");
+    assert!(dir.files("").iter().all(|f| f != "none.pdf" && !f.ends_with(".part")));
+}
+
+#[test]
 fn a_photo_that_cannot_render_is_skipped_with_a_warning() {
     let dir = Scratch::new("skip");
     let (mut s, mut ids) = session(2);

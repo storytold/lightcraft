@@ -119,7 +119,7 @@ impl Fixture {
                         let original = p.width as f64 / p.height as f64;
                         ui.horizontal(|ui| {
                             ui.label(crate::i18n::tr("Aspect Ratio"));
-                            aspect_picker(app, ui, owner, Some(original));
+                            aspect_picker(app, ui, owner, Some(original), 160.0);
                         });
                     }
                 };
@@ -391,6 +391,26 @@ fn crop_aspect_pointer_presets_free_original_and_custom_change_only_the_same_pho
         f.idle_is_inert();
     }
 }
+#[test]
+fn crop_aspect_lock_and_reset_remain_keyboard_reachable_and_reset_leaves_exposure_alone() {
+    let mut f = Fixture::new(Presentation::CropPanel);
+    let menu = f.rect(OPEN);
+    let lock = f.rect("button:cropLock");
+    assert!(menu.y_range().contains(lock.center().y) && menu.right() <= lock.left());
+    let before = f.app.session.develop_of(f.ids[0]).unwrap();
+    let locked = f.app.crop_tool_aspect().is_some();
+    f.tab_to("button:cropLock");
+    f.key(Key::Space);
+    assert_ne!(f.app.crop_tool_aspect().is_some(), locked);
+    f.preset("1x1");
+    assert!(f.aspect().is_some());
+    f.tab_to("button:cropReset");
+    f.key(Key::Enter);
+    let after = f.app.session.develop_of(f.ids[0]).unwrap();
+    assert_eq!(after.crop, lightcraft_develop::Crop::default());
+    assert_eq!(after.light.exposure, before.light.exposure);
+}
+
 #[test]
 fn crop_aspect_all_named_presets_keep_their_exact_command_values() {
     let mut f = Fixture::new(Presentation::AspectLeaf);
