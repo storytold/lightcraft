@@ -242,6 +242,10 @@ fn continuing_hand(old: Option<Scroll>, events: &[egui::Event], now: f64) -> boo
     (source == MouseWheelSource::Trackpad || now - time <= 0.150)
         && events
             .iter()
+            // End, Cancel and momentum following the last Move end contact
+            // without changing who owned that movement.
+            .rev()
+            .skip_while(|e| !crate::space_hand::fresh_scroll(e))
             .filter(|e| matches!(e, MouseWheel { .. }))
             .all(|e| matches!(e, MouseWheel { unit: MouseWheelUnit::Point, phase: TouchPhase::Move, source: current, .. } if *current == source))
 }

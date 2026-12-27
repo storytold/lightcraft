@@ -42,18 +42,24 @@ fn released_notches() -> egui::Id {
 // after Space-up out of the hand's delta, even when they would cancel it exactly.
 fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
     ctx.data_mut(|d| d.remove::<(f32, f32)>(released_notches()));
-    if app.space_hand.is_none() || !brush_in_use(app, app.ui.right) || app.ui.fullscreen || app.mask_effects_hidden() {
+    if !brush_in_use(app, app.ui.right) || app.ui.fullscreen || app.mask_effects_hidden() || !crate::space_hand::tool_owns_pointer(app) {
         return;
     }
     let Some(up) = raw.events.iter().position(crate::space_hand::space_up) else { return };
-    if !raw.events[..up].iter().any(|e| {
-        crate::space_hand::fresh_scroll(e) && matches!(e, egui::Event::MouseWheel { delta, .. } if delta.is_finite() && *delta != egui::Vec2::ZERO)
-    }) || !ctx.read_response(crate::space_hand::hand_id()).is_some_and(|r| crate::panels::wheel_hovered(ctx, &r))
+    // This hook runs before shortcuts. On the first press the loupe still owns
+    // hover, and on the frame after release the hand may still be drawn.
+    if app.space_hand.is_none() && !raw.events[..up].iter().any(space_press) {
+        return;
+    }
+    if ![crate::space_hand::hand_id(), egui::Id::unique("loupe")]
+        .into_iter()
+        .filter_map(|id| ctx.read_response(id))
+        .any(|r| crate::panels::wheel_hovered(ctx, &r))
     {
         return;
     }
     let mut change = (0.0, 0.0);
-    let mut space_held = true;
+    let mut space_held = ctx.input(|i| i.key_down(egui::Key::Space));
     raw.events.retain(|e| {
         if let egui::Event::Key { key: egui::Key::Space, pressed, .. } = e {
             space_held = *pressed;
@@ -74,13 +80,15 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
     }
 }
 
+fn space_press(e: &egui::Event) -> bool {
+    matches!(e, egui::Event::Key { key: egui::Key::Space, pressed: true, repeat: false, .. })
+}
+
 /// The brush has spent the notch already. Clear egui's pending wheel smoothing before
 /// it adds the first hand notch, even if Space and that notch arrive together.
 pub(crate) fn prepare_brush_wheel(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
     split_notches(app, ctx, raw);
-    if raw.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Space, pressed: true, repeat: false, .. }))
-        && ctx.data(|d| d.get_temp::<bool>(brush_wheel_id()).unwrap_or(false))
-    {
+    if raw.events.iter().any(space_press) && ctx.data(|d| d.get_temp::<bool>(brush_wheel_id()).unwrap_or(false)) {
         raw.events.insert(
             0,
             egui::Event::MouseWheel {
@@ -119,7 +127,8 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
         })
         .map(|(index, ..)| index);
     let released = ui.data_mut(|d| d.remove_temp::<(f32, f32)>(released_notches())).filter(|_| crate::panels::wheel_hovered(ui.ctx(), resp));
-    let in_use = (released.is_some() || (from_tool && app.space_hand.is_none())) && brush_in_use(app, right);
+    let direct = from_tool && app.space_hand.is_none();
+    let in_use = (released.is_some() || direct) && brush_in_use(app, right);
     // one wheel gesture on a spot is one undo step: it ends after a pause, off that spot, or when the tool goes
     if let Some((spot, last)) = ui.data(|d| d.get_temp::<(usize, f64)>(egui::Id::unique(WHEEL_EDIT))) {
         let pressed = ui.input(|i| i.pointer.any_down());
@@ -138,15 +147,19 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
     }
     let line = ui.ctx().options(|o| o.input_options.line_scroll_speed).max(1.0);
     let ours = |e: &egui::Event| brush_delta(e, line);
-    let (size, feather) = released.unwrap_or_else(|| {
+    // If a different shortcut took Space, the brush owns the unsplit input too.
+    let split = released.unwrap_or_default();
+    let (size, feather) = if direct {
         ui.input(|i| {
             // A previous gesture's momentum may precede the new brush swipe in the same frame.
             let start = i.events.iter().position(crate::space_hand::fresh_scroll).unwrap_or(0);
-            i.events[start..].iter().filter_map(ours).fold((0.0f32, 0.0f32), |a, b| (a.0 + b.0, a.1 + b.1))
+            i.events[start..].iter().filter_map(ours).fold(split, |a, b| (a.0 + b.0, a.1 + b.1))
         })
-    });
+    } else {
+        split
+    };
     if size != 0.0 || feather != 0.0 {
-        if released.is_none() {
+        if direct {
             ui.input_mut(|i| i.events.retain(|e| ours(e).is_none()));
             ui.data_mut(|d| d.insert_temp(id, true));
         }
@@ -181,7 +194,7 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
         }
     }
     // egui glides a wheel's scroll over the next frames: none of it may pan or zoom the photo
-    if released.is_none() && ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false) {
+    if direct && ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false) {
         if ui.input(|i| i.smooth_scroll_delta == egui::Vec2::ZERO) {
             ui.data_mut(|d| d.remove_temp::<bool>(id));
         }

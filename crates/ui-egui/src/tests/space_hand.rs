@@ -815,6 +815,90 @@ fn opposite_notches_across_space_up_zoom_and_resize_independently() {
 }
 
 #[test]
+fn the_first_space_press_and_release_can_share_a_frame_with_both_notches() {
+    use egui::{MouseWheelSource::Wheel, TouchPhase::Move};
+    let run = |together| {
+        let mut h = over_brush();
+        let size = h.app.ui.remove_size;
+        h.events.push(space_key(true));
+        if !together {
+            h.step();
+        }
+        h.events.extend([scroll(1.0, Move, Wheel), space_key(false), scroll(-1.0, Move, Wheel)]);
+        h.step();
+        assert!((h.app.ui.remove_size - size / 1.1).abs() < f32::EPSILON);
+        let first = h.app.ui.zoom;
+        assert!(matches!(first, Zoom::Percent(z) if z > 200.0));
+        for _ in 0..24 {
+            h.step();
+        }
+        assert!(h.app.space_hand.is_none());
+        (first, h.app.ui.zoom)
+    };
+    assert_eq!(run(true), run(false));
+}
+
+#[test]
+fn remapping_space_keeps_both_notches_with_the_brush() {
+    use egui::{MouseWheelSource::Wheel, TouchPhase::Move};
+    let mut h = over_brush();
+    crate::shortcuts::assign(&mut h.app.ui.settings.keymap, "edit.undo", Some("Space")).unwrap();
+    let size = h.app.ui.remove_size;
+    h.events.extend([space_key(true), scroll(1.0, Move, Wheel), space_key(false), scroll(-1.0, Move, Wheel)]);
+    h.step();
+    assert!(h.app.space_hand.is_none());
+    assert_eq!(h.app.ui.remove_size, size, "the two brush notches should cancel");
+}
+
+#[test]
+fn a_retained_hand_does_not_take_a_notch_before_the_next_press() {
+    use egui::{MouseWheelSource::Wheel, TouchPhase::Move};
+    let mut h = over_brush();
+    let size = h.app.ui.remove_size;
+    space(&mut h, "down");
+    h.events.extend([scroll(1.0, Move, Wheel), space_key(false)]);
+    h.step();
+    let zoom = h.app.ui.zoom;
+    h.events.extend([scroll(-1.0, Move, Wheel), space_key(true), scroll(1.0, Move, Wheel), space_key(false)]);
+    h.step();
+    assert!((h.app.ui.remove_size - size / 1.1).abs() < f32::EPSILON);
+    assert!(matches!((zoom, h.app.ui.zoom), (Zoom::Percent(a), Zoom::Percent(b)) if b > a));
+}
+
+#[test]
+fn a_final_hand_move_before_release_and_finger_lift_cannot_edit_the_brush() {
+    use egui::{
+        MouseWheelSource::Trackpad,
+        TouchPhase::{Cancel, End, Move, Start},
+    };
+    for finish in [End, Cancel] {
+        let mut h = trackpad_zoom("panel.remove");
+        let (size, undo) = (h.app.ui.remove_size, h.app.session.undo.len());
+        h.events.extend([scroll(14.0, Move, Trackpad), space_key(false), scroll(0.0, finish, Trackpad)]);
+        h.step();
+        assert_eq!(h.app.ui.remove_size, size);
+        assert!(h.app.session.interaction.is_none());
+        assert_eq!(h.app.session.undo.len(), undo);
+        h.events.extend([scroll(0.0, Start, Trackpad), scroll(14.0, Move, Trackpad)]);
+        h.step();
+        assert!(h.app.ui.remove_size > size, "a new swipe belongs to the brush");
+    }
+}
+
+#[test]
+fn labelled_hand_momentum_after_a_fresh_notch_does_not_add_to_the_brush_edit() {
+    use egui::{
+        MouseWheelSource::{Momentum, Wheel},
+        TouchPhase::Move,
+    };
+    let mut h = trackpad_zoom("panel.remove");
+    let size = h.app.ui.remove_size;
+    h.events.extend([space_key(false), scroll(-1.0, Move, Wheel), scroll(24.0, Move, Momentum)]);
+    h.step();
+    assert!((h.app.ui.remove_size - size / 1.1).abs() < f32::EPSILON);
+}
+
+#[test]
 fn pressing_space_again_in_one_frame_returns_the_wheel_to_the_hand() {
     use egui::{MouseWheelSource::Wheel, TouchPhase::Move};
     let run = |repress: bool, spot: bool, between: bool| {
