@@ -1812,15 +1812,18 @@ pub fn specs() -> Vec<CommandSpec> {
                 |s, p| super::paste::PastePlan::new(s, "develop.pastePrevious", p)?.run_here(s)
             )
         },
-        cmd!(
-            "develop.paste",
-            "Paste Edit Settings",
-            ["Edit"],
-            Some("Cmd+V"),
-            "{ids?, groups?: [settingsGroup] (paste only these of the copied groups)} → {changed, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (a Convert Negative pasted without Negative Measurement measures a target that has none on its own scan; one that can't be measured is listed; the app reads those scans in the background and answers {pending: true, frames} unless `wait: true`); copied Object/Describe masks are recomputed on each destination (SAM 3 required); successive app pastes queue captured targets/settings and return {pending, changed: 0, targets, queued, task}",
-            has_clipboard,
-            |s, p| super::paste::PastePlan::new(s, "develop.paste", p)?.run_here(s)
-        ),
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "develop.paste",
+                "Paste Edit Settings",
+                ["Edit"],
+                Some("Cmd+V"),
+                "{ids?, groups?: [settingsGroup] (paste only these of the copied groups)} → {changed, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (a Convert Negative pasted without Negative Measurement measures a target that has none on its own scan; one that can't be measured is listed; the app reads those scans in the background and answers {pending: true, frames} unless `wait: true`); copied Object/Describe masks are recomputed on each destination (SAM 3 required); successive app pastes queue captured targets/settings and return {pending, changed: 0, targets, queued, task}",
+                has_clipboard,
+                |s, p| super::paste::PastePlan::new(s, "develop.paste", p)?.run_here(s)
+            )
+        },
         CommandSpec {
             explicit_targets: true,
             ..cmd!(

@@ -71,7 +71,10 @@ impl What {
         let what = |ids, source, partial, label, ai, from, upright| What { command: spec.id, ids, source, partial, label, ai, from, upright };
         match command {
             "develop.paste" => {
-                let mut clip = s.clipboard.clone().unwrap_or_default();
+                // (checked here too: a call that names its photos skips the command's own check)
+                let Some(mut clip) = s.clipboard.clone() else {
+                    return Err(EngineError::Disabled(command.to_string(), "no settings copied".into()));
+                };
                 if let Some(only) = groups_param(p, command)? {
                     // the clipboard holds whole groups: rebuild it with just the chosen (copied) ones
                     let only: Vec<_> = only.into_iter().filter(|g| s.copy_groups.contains(g)).collect();

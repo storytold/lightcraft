@@ -1019,6 +1019,24 @@ fn a_replay_of_a_background_paste_and_an_edit_while_it_reads_undoes_what_was_und
     }
 }
 
+/// A paste is written onto the photos it was asked for when nothing is selected any more by the time its scans are
+/// read. Without anything copied, a paste that names its photos is still refused.
+#[test]
+fn a_background_paste_is_written_when_the_selection_is_cleared_while_it_reads() {
+    use crate::negative_task::PASTE_LABEL;
+    for command in PASTES {
+        let (mut app, ids, params) = paste_ready(command);
+        app.run(command, params).unwrap();
+        app.run("library.select", json!({"ids": []})).unwrap();
+        finish_job(&mut app, PASTE_LABEL);
+        assert!(ids[1..].iter().all(|id| app_negative_of(&app, *id).measured.is_some()), "{command}: {}", app_toast(&app));
+    }
+    let (mut app, ids, _) = paste_ready("develop.paste");
+    app.session.clipboard = None;
+    let why = app.run("develop.paste", json!({"ids": [ids[1]]})).unwrap_err();
+    assert!(why.contains("no settings copied"), "{why}");
+}
+
 /// Two pastes that finish in the other order than they started are journaled in the order they were written, which is
 /// the order of the undo steps: a replay followed by Undo takes back the same one as Undo did live.
 #[test]
