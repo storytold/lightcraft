@@ -2683,11 +2683,11 @@ fn arw_with_lens_data_imports_with_profile_corrections_on() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The Sony α7CR's exposure offset came after V18's curve, so it has a process of its own (V44): a photo saved on an
+/// The Sony α7CR's exposure offset came after V18's curve, so it has a process of its own (V46): a photo saved on an
 /// earlier one, edited or not, keeps its pixels when it is opened again, from the file or from the facts stored with a
 /// smart preview, and updating it applies the offset. A DNG states its own exposure and gets none.
 #[test]
-fn the_a7cr_offset_waits_for_process_v44() {
+fn the_a7cr_offset_waits_for_process_v46() {
     use lightcraft_develop::{DevelopSettings, ProcessVersion};
     use lightcraft_pipeline::{RenderRequest, SourceInfo};
     use lightcraft_raw::dcp::DcpProfile;
@@ -2706,18 +2706,18 @@ fn the_a7cr_offset_waits_for_process_v44() {
     let raw = lightcraft_raw::decode(&arw).unwrap();
     assert_eq!(raw.format, lightcraft_raw::RawFormat::Arw);
     let (src, info) = super::load_bytes_with(&arw, 96, Some(&dcp(&raw))).unwrap();
-    assert_eq!((info.default_tone, info.default_tone_v44), (Some(0.0), 0.35));
+    assert_eq!((info.default_tone, info.default_tone_later), (Some(0.0), 0.35));
     let (stored_src, _, stored) = crate::smart::decode(&crate::smart::encode(&src, Some(&info)).unwrap()).unwrap();
     let stored = stored.unwrap();
-    assert_eq!((stored.default_tone, stored.default_tone_v44), (Some(0.0), 0.35));
+    assert_eq!((stored.default_tone, stored.default_tone_later), (Some(0.0), 0.35));
     for (what, src, info) in [("file", &src, &info), ("stored facts", &stored_src, &stored)] {
-        let before = SourceInfo { default_tone_v44: 0.0, ..info.clone() };
+        let before = SourceInfo { default_tone_later: 0.0, ..info.clone() };
         for exposure in [0.0, 0.5] {
-            // 42 and 43 name no process and render as V41
-            for process in [18, 37, 41, 43] {
+            // 42 to 45 name no process and render as V41
+            for process in [18, 37, 41, 45] {
                 assert!(render(src, info, exposure, process) == render(src, &before, exposure, process), "{what}, {exposure} EV, process {process}");
             }
-            let (old, new) = (render(src, info, exposure, 41), render(src, info, exposure, 44));
+            let (old, new) = (render(src, info, exposure, 41), render(src, info, exposure, 46));
             let mid = old.len() / 2;
             assert!((8..200).contains(&old[mid][1]) && new[mid][1] > old[mid][1], "{what}, {exposure} EV: {:?} to {:?}", old[mid], new[mid]);
         }
@@ -2727,7 +2727,7 @@ fn the_a7cr_offset_waits_for_process_v44() {
     let dng = crate::tests_xmp::synthetic_dng_with(None, metadata);
     let raw = lightcraft_raw::decode(&dng).unwrap();
     let info = super::load_bytes_with(&dng, 96, Some(&dcp(&raw))).unwrap().1;
-    assert_eq!((info.default_tone, info.default_tone_v44), (Some(0.0), 0.0));
+    assert_eq!((info.default_tone, info.default_tone_later), (Some(0.0), 0.0));
 }
 
 /// RW2 and DNG keep their default: the correction is on when the file carries one (RW2 distortion, a DNG's

@@ -132,10 +132,10 @@
   exported metadata. Copies already in the library are unchanged: remove the keywords there if a copy has them.
 - If the catalog's keywords or captions could not be read at all, a new copy still takes them from its original.
 
-### Sony α7CR: brightness with Adobe Standard close to Lightroom's (process 44)
+### Sony α7CR: brightness with Adobe Standard close to Lightroom's (process 46)
 - Unedited Sony α7CR (ILCE-7CR) raws developed with an imported camera profile that has no tone curve of its own, such
   as Adobe Standard, now start about as bright as in Lightroom. They started about a third of a stop too dark (#523).
-  This is rendering process 44: photos already in your library keep their look until you choose Photo ▸ Update to
+  This is rendering process 46: photos already in your library keep their look until you choose Photo ▸ Update to
   Current Process. DNG files are unchanged. See [The default base curve](default-tone.md).
 
 ### Vibrance on raw photos acts much as in Lightroom (process 41)

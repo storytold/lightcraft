@@ -332,8 +332,8 @@ fn load_bytes_now(
             .then(|| lightcraft_pipeline::default_tone::camera_ev(make, model));
         // A DNG states its exposure itself (`BaselineExposure`, already in the pixels), so an offset measured on the
         // camera's own files could count twice there.
-        let default_tone_v44 = if default_tone.is_some() && raw.format != lightcraft_raw::RawFormat::Dng {
-            lightcraft_pipeline::default_tone::camera_ev_v44(make, model)
+        let default_tone_later = if default_tone.is_some() && raw.format != lightcraft_raw::RawFormat::Dng {
+            lightcraft_pipeline::default_tone::camera_ev_later(make, model)
         } else {
             0.0
         };
@@ -353,7 +353,7 @@ fn load_bytes_now(
                 camera_rgb,
                 camera_tone_rgb,
                 default_tone,
-                default_tone_v44,
+                default_tone_later,
                 mattes,
                 local_tone,
                 proraw,

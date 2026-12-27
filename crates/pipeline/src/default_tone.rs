@@ -8,7 +8,7 @@
 //! in stops, applied hue preserving on linear ProPhoto channels ([`rgb_tone`]). The curve is fitted to a chart
 //! without a baseline exposure, and raws of other formats need an exposure offset per camera: [`camera_ev`] holds
 //! the offsets measured on photos, and other cameras get none. Offsets measured since then apply from a later process
-//! ([`camera_ev_v44`]), so photos already edited keep their look.
+//! ([`camera_ev_later`]), so photos already edited keep their look.
 
 use crate::SourceInfo;
 use crate::default_tone_model as m;
@@ -29,13 +29,13 @@ pub fn camera_ev(make: &str, model: &str) -> f32 {
     offset(&CAMERA_EV, make, model)
 }
 
-/// Exposure offsets measured after V18's, which apply from process V44 ([`SourceInfo::default_tone_v44`]).
-const CAMERA_EV_V44: [(&str, &str, f32); 1] = [("Sony", "ILCE-7CR", 0.35)];
+/// Exposure offsets measured after V18's, which apply from process V46 ([`SourceInfo::default_tone_later`]).
+const CAMERA_EV_LATER: [(&str, &str, f32); 1] = [("Sony", "ILCE-7CR", 0.35)];
 
-/// The exposure offset in stops that a camera's raws get from process V44 on, on top of [`camera_ev`]. It was measured
+/// The exposure offset in stops that a camera's raws get from process V46 on, on top of [`camera_ev`]. It was measured
 /// on the camera's own raw format. A DNG states its exposure itself (`BaselineExposure`), so the loader gives it none.
-pub fn camera_ev_v44(make: &str, model: &str) -> f32 {
-    offset(&CAMERA_EV_V44, make, model)
+pub fn camera_ev_later(make: &str, model: &str) -> f32 {
+    offset(&CAMERA_EV_LATER, make, model)
 }
 
 /// The offset of a camera in `table`, 0 for a camera not in it.
@@ -52,7 +52,7 @@ pub fn for_source(s: &DevelopSettings, info: &SourceInfo) -> Option<CameraTone> 
 pub fn source_ev(s: &DevelopSettings, info: &SourceInfo) -> Option<f32> {
     let process = s.process.process();
     let ev = info.default_tone.filter(|_| process >= Process::V18 && info.raw)?;
-    Some(if process >= Process::V44 { ev + info.default_tone_v44 } else { ev })
+    Some(if process >= Process::V46 { ev + info.default_tone_later } else { ev })
 }
 
 /// The fitted curve with the scene shifted by `ev` stops: 32 knots, evenly spaced in stops over the fitted range.
@@ -172,25 +172,25 @@ mod tests {
     }
 
     /// An offset measured after V18 leaves every earlier process as it was, saved numbers without a process of their
-    /// own (42 and 43) included, and shifts the curve from V44.
+    /// own (42 to 45) included, and shifts the curve from V46.
     #[test]
-    fn a_later_offset_applies_from_v44_only() {
-        let ev = camera_ev_v44("SONY ", "ilce-7cr");
+    fn a_later_offset_applies_from_v46_only() {
+        let ev = camera_ev_later("SONY ", "ilce-7cr");
         assert!(ev > 0.0);
         assert_eq!(camera_ev("Sony", "ILCE-7CR"), 0.0, "V18 to V41 have none");
-        assert_eq!(camera_ev_v44("Panasonic", "DC-S9"), 0.0);
-        let info = SourceInfo { default_tone_v44: ev, ..raw(Some(0.0)) };
+        assert_eq!(camera_ev_later("Panasonic", "DC-S9"), 0.0);
+        let info = SourceInfo { default_tone_later: ev, ..raw(Some(0.0)) };
         let mid = |v: u32, info: &SourceInfo| {
             let s = DevelopSettings { process: lightcraft_develop::ProcessVersion(v), ..Default::default() };
             for_source(&s, info).map(|c| c.apply(0.1))
         };
-        for v in 1..44 {
+        for v in 1..46 {
             assert_eq!(mid(v, &info), mid(v, &raw(Some(0.0))), "process {v}");
         }
-        assert_eq!(mid(44, &info), curve(ev).map(|c| c.apply(0.1)));
-        assert!(mid(44, &info) > mid(41, &info));
+        assert_eq!(mid(46, &info), curve(ev).map(|c| c.apply(0.1)));
+        assert!(mid(46, &info) > mid(41, &info));
         // it is only a shift of the default curve: a raw on another tone gets nothing from it
-        assert!(mid(44, &SourceInfo { default_tone: None, ..info }).is_none());
+        assert!(mid(46, &SourceInfo { default_tone: None, ..info }).is_none());
     }
 
     #[test]
