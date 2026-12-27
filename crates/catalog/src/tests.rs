@@ -1075,7 +1075,7 @@ fn summaries_name_merged_album_and_recently_added() {
 
 /// A chain of smart albums each testing the one before twice ("all of: album is X(k-1), album is
 /// X(k-1)") costs a pass per album, not 2^depth: each album's answer for a photo is worked out once
-/// per question. 25 albums deep stays instant.
+/// per question, at most once per album and photo however deep the chain goes.
 #[test]
 fn chains_of_smart_albums_stay_linear() {
     let mut c = Catalog::new();
@@ -1090,9 +1090,13 @@ fn chains_of_smart_albums_stay_linear() {
     for i in 0..20 {
         photo(&mut c, &format!("p{i}.jpg"), "2026-09-01T10:00:00");
     }
-    let start = std::time::Instant::now();
-    assert_eq!(c.album_count(AlbumId(26)), 20);
-    assert!(start.elapsed() < std::time::Duration::from_secs(2), "took {:?}", start.elapsed());
+    // halfway first: without the memo that already costs 2^12 passes (a second), not the minutes of 2^25
+    for (albums, top) in [(13, AlbumId(13)), (26, AlbumId(26))] {
+        crate::rules::EVALUATED.with(|n| n.set(0));
+        assert_eq!(c.album_count(top), 20);
+        let worked = crate::rules::EVALUATED.with(std::cell::Cell::get);
+        assert!(worked <= albums * 20, "{worked} evaluations for {albums} albums of 20 photos");
+    }
 }
 
 /// A smart album's own album filter (not only its rules) counts in loops: A filtered to "in A" is
@@ -1566,6 +1570,43 @@ fn photos_changed_since_names_the_photos_whose_read_aspects_changed() {
     c.apply(Op::SetRating { id: a, rating: 1 }).unwrap();
     assert_eq!(c.photos_changed_since(loaded, files), Some(vec![]));
     assert_eq!(c.photos_changed_since(old, files), None);
+}
+
+#[test]
+fn losing_a_touch_only_loses_the_answers_that_need_it() {
+    let mut c = Catalog::default();
+    let a = photo(&mut c, "a.jpg", "2026-01-01T10:00:00");
+    let b = photo(&mut c, "b.jpg", "2026-01-01T10:00:00");
+    let files = Aspects::PRESENCE.with(Aspects::FILE);
+    let ratings = || (0..MAX_TOUCHED).map(|i| Op::SetRating { id: a, rating: (i % 5) as u8 });
+    let start = c.revision;
+    c.apply(Op::Batch { ops: ratings().collect() }).unwrap();
+    assert_eq!(c.touched_since(start), Some(vec![a]), "the whole batch still fits");
+    c.apply(Op::SetFlag { id: b, flag: Flag::Pick }).unwrap();
+    assert_eq!(c.photos_changed_since(start, files), Some(vec![]));
+    assert_eq!(c.photos_changed_since(start, Aspects::FLAG), Some(vec![b]));
+    assert_eq!(c.photos_changed_since(start, Aspects::RATING), None);
+    assert_eq!(c.touched_since(start), None);
+    assert_eq!(c.aspects_since(start), None);
+
+    // A batch has one revision even when only part of it fits in the log.
+    let before = c.revision;
+    let mut ops: Vec<_> = ratings().collect();
+    ops.push(Op::RemovePhoto { id: b });
+    let undo = c.apply(Op::Batch { ops }).unwrap();
+    assert_eq!(c.photos_changed_since(before, files), Some(vec![b]), "the removal is still known");
+    assert_eq!(c.photos_changed_since(before, Aspects::RATING), None, "an edit from the same batch was dropped");
+    let after = c.revision;
+    c.apply(undo).unwrap();
+    assert_eq!(c.photos_changed_since(before, files), None, "the removal was evicted");
+    assert_eq!(c.photos_changed_since(after, files), None, "the undo added the photo back before the ratings, losing that note too");
+    let restored = c.revision;
+    let mut failed: Vec<_> = ratings().collect();
+    failed.push(Op::SetRating { id: PhotoId(9_999), rating: 1 });
+    assert!(c.apply(Op::Batch { ops: failed }).is_err());
+    assert_eq!(c.revision, restored);
+    assert_eq!(c.photos_changed_since(restored, files), Some(vec![]), "the failed edit changed no file");
+    assert_eq!(c.photos_changed_since(after, files), None, "the rollback did not restore the lost note");
 }
 
 /// What the catalog remembers of its latest ops: which photos each changed and what of them, as long as that can be

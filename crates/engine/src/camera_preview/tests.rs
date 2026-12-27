@@ -759,114 +759,10 @@ fn rejected_profile_preserves_a_usable_per_photo_fit() {
     assert_eq!(look.tone, per_photo.tone);
 }
 
+/// The hue/saturation fit needs samples (`HueSat`'s own tests are in `lightcraft_pipeline::hue_sat`).
 #[test]
-fn hue_sat_passes_black_and_non_finite_pixels_through() {
-    let table = HsvTable { hue_divisions: 4, sat_divisions: 2, val_divisions: 1, data: vec![[10.0, 1.5, 1.0]; 8], srgb_value: false };
-    let hue_sat = HueSat::new(&table).unwrap();
-    assert_eq!(hue_sat.apply([0.0; 3]), [0.0; 3]);
-    let nan = hue_sat.apply([f32::NAN, 0.2, 0.1]);
-    assert!(nan[0].is_nan() && nan[1] == 0.2 && nan[2] == 0.1);
+fn hue_sat_fit_needs_samples() {
     assert!(fit_hue_sat(&[], &Mat3::IDENTITY).is_none(), "too few samples");
-}
-
-#[test]
-fn hue_sat_never_turns_near_black_noise_white() {
-    // a saturating table, as fitted to high-ISO Sony files; near-black noise with mixed-sign channels
-    let table = HsvTable { hue_divisions: 4, sat_divisions: 2, val_divisions: 1, data: vec![[10.0, 1.5, 1.0]; 8], srgb_value: false };
-    let hue_sat = HueSat::new(&table).unwrap();
-    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-    let mut next = || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        (seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0
-    };
-    let mut worst = 0.0f32;
-    for _ in 0..200_000 {
-        let rgb = [0.002 + 0.004 * next(), 0.002 + 0.004 * next(), 0.002 + 0.004 * next()];
-        if luminance_2020(rgb) <= 0.0 {
-            continue;
-        }
-        let out = hue_sat.apply(rgb);
-        let scale = rgb.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-        worst = worst.max(out.iter().fold(0.0f32, |m, v| m.max(v.abs())) / scale);
-    }
-    assert!(worst < 20.0, "a near-black pixel came out {worst}× its largest channel");
-}
-
-/// `apply_lanes` gives `apply`'s bits for any colour: random, near-black noise (the restore's blend), grey,
-/// negative, tiny, above 1, huge, NaN and infinite components; on a fitted look's shape and a saturating table.
-#[test]
-fn hue_sat_lanes_match_one_by_one_bit_for_bit() {
-    let mut seed = 0x2545_f491_4f6c_dd1du64;
-    let mut next = move || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        seed
-    };
-    let unit = |r: u64, i: usize| ((r >> (16 * i)) & 0xffff) as f32 / 65535.0;
-    let fitted = (0..72 * 5 * 5)
-        .map(|_| {
-            let r = next();
-            [unit(r, 0) * 60.0 - 30.0, 0.5 + unit(r, 1), 1.0]
-        })
-        .collect();
-    let fitted = HsvTable { hue_divisions: 72, sat_divisions: 5, val_divisions: 5, data: fitted, srgb_value: true };
-    let saturating = HsvTable { hue_divisions: 4, sat_divisions: 2, val_divisions: 1, data: vec![[10.0, 1.5, 1.0]; 8], srgb_value: false };
-    let special = [0.0, -0.0, 1e-30, -1e-6, 0.002, 0.5, 1.0, 3.0, 1e30, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
-    let mut colours = Vec::new();
-    for a in special {
-        for b in special {
-            colours.extend(special.map(|c| [a, b, c]));
-        }
-    }
-    for _ in 0..60_000 {
-        let r = next();
-        let (offset, scale) = [(0.15, 1.3), (0.15e-3, 1.3e-3), (0.6, 5.0), (-0.002, 0.008)][(r >> 62) as usize];
-        colours.push(std::array::from_fn(|i| unit(r, i) * scale - offset));
-    }
-    for table in [fitted, saturating] {
-        let hue_sat = HueSat::new(&table).unwrap();
-        for chunk in colours.chunks(16) {
-            let rgb: [[f32; 16]; 3] = std::array::from_fn(|c| std::array::from_fn(|l| chunk.get(l).map_or(0.0, |p| p[c])));
-            let out = hue_sat.apply_lanes(rgb);
-            for (l, p) in chunk.iter().enumerate() {
-                let (got, want) = ([out[0][l], out[1][l], out[2][l]], hue_sat.apply(*p));
-                assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "{p:?}: {got:?} vs {want:?}");
-            }
-        }
-    }
-}
-
-#[test]
-fn hue_sat_restore_weight_blends_smoothly_between_the_thresholds() {
-    assert_eq!(restore_weight(0.0), 0.0);
-    assert_eq!(restore_weight(NO_LUMINANCE_KEPT), 0.0);
-    assert_eq!(restore_weight(MIN_LUMINANCE_KEPT), 1.0);
-    assert_eq!(restore_weight(1.0), 1.0);
-    assert_eq!(restore_weight(f32::NAN), 0.0);
-    // monotonic and without a step: neighbouring shares 0.001 apart differ by little
-    let mut last = 0.0f32;
-    for i in 0..=400 {
-        let w = restore_weight(i as f32 * 0.001);
-        assert!(w >= last && w - last < 0.02, "step at {}: {last} → {w}", i as f32 * 0.001);
-        last = w;
-    }
-}
-
-#[test]
-fn hue_sat_keeps_colours_the_table_leaves_bright_exactly_as_before() {
-    // the blend only touches colours whose luminance the table cut below MIN_LUMINANCE_KEPT
-    let table = HsvTable { hue_divisions: 4, sat_divisions: 2, val_divisions: 1, data: vec![[10.0, 1.5, 1.0]; 8], srgb_value: false };
-    let hue_sat = HueSat::new(&table).unwrap();
-    let mul = |m: &[[f32; 3]; 3], v: [f32; 3]| -> [f32; 3] { std::array::from_fn(|i| m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2]) };
-    for rgb in [[0.4, 0.2, 0.1], [0.05, 0.3, 0.2], [0.18, 0.18, 0.18], [0.6, 0.1, 0.5]] {
-        let out = mul(&hue_sat.from, table.apply(mul(&hue_sat.to, rgb)));
-        let (before, after) = (luminance_2020(rgb), luminance_2020(out));
-        assert!(after >= MIN_LUMINANCE_KEPT * before);
-        assert_eq!(hue_sat.apply(rgb), out.map(|v| v * before / after));
-    }
 }
 
 fn raw_of(format: RawFormat, make: &str, model: &str, color: lightcraft_raw::ColorData) -> RawImage {
@@ -3407,6 +3303,37 @@ fn a_white_reflection_stays_neutral_in_a_warm_scene() {
 }
 
 #[test]
+fn a_white_reflection_does_not_change_the_tone_kept_by_a_curveless_dcp() {
+    let (sensor, reference, clipped) = warm_scene(24, 0.40);
+    let midtones = without_clipped(&sensor, &clipped).unwrap();
+    let ordinary = fit_pairs(&midtones, &reference).unwrap();
+    let context = FitContext::new(&sensor, &reference, &clipped, None, false, FitPolicy::DcpTone);
+    let kept = fit_look_with(&sensor, &reference, &clipped, None, &context, None).unwrap();
+    assert_eq!(kept.tone, ordinary.tone);
+    assert_ne!(kept.tone, fit_look(&sensor, &reference, &clipped, None).unwrap().tone);
+}
+
+#[test]
+fn a_white_reflection_is_ranked_after_tone_and_chroma() {
+    let highlights = FitContext { pairs: vec![([1.0; 3], [0.9; 3])], ..Default::default() };
+    let error = |red, brightness, cap| {
+        let tone = CameraTone::new(std::array::from_fn(|i| {
+            let x = (i + 1) as f32 / 32.0;
+            [x, x * brightness]
+        }))
+        .unwrap()
+        .with_chroma([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, cap, cap])
+        .unwrap();
+        super::pairs::reflection_error([red, 1.0, 1.0], &tone, &highlights).unwrap()
+    };
+    // A smaller matrix tint can still look worse. Lowering the first curve moves
+    // white below its chroma taper and reverses the order again.
+    let retry = error(1.03, 0.9, 1.0);
+    assert!(error(1.08, 0.9, 0.2) < retry);
+    assert!(error(1.08, 0.6, 0.2) > retry);
+}
+
+#[test]
 fn a_white_reflection_limits_colour_spikes_only_in_neutral_highlights() {
     let (mut sensor, mut reference, mut clipped) = warm_scene(24, 0.40);
     sensor.data[0] = [1.32, 1.0, 1.45];
@@ -3458,6 +3385,8 @@ fn a_white_reflection_can_rescue_a_refused_grey_anchor() {
     let plain = fit_matrix(&pairs, FitPolicy::Pooled).unwrap();
     assert!(neutral_tint(&plain) > 2.0);
     assert!(fit_matrix(&pairs, FitPolicy::StandardPhoto).is_none());
+    let dcp = FitContext::new(&sensor, &reference, &clipped, None, false, FitPolicy::DcpTone);
+    assert!(search_ordered(&sensor, &reference, None, TONE_FITS, &dcp).is_none());
     let look = fit_pairs(&sensor, &reference).expect("a full look supported by the white reflection");
     assert!(plausible_matrix(&look.matrix));
     assert!(neutral_tint(&look.matrix) < 1.05);

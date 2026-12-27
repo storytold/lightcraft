@@ -18,9 +18,9 @@ pub use settings::{
     STANDARD_PREVIEW_EDGE, StartupView, WINDOW_FRAME_CEILING,
 };
 pub use view::{
-    BRIEF_INFO_SECS, BeforeAfter, BriefInfo, CLICK_ZOOMS, CropOverlay, FILM_HEIGHT_MAX, FILM_HEIGHT_MIN, FILM_HEIGHT_STEP, FOCUS_KEYWORDS_PASSES,
-    InfoOverlay, KeywordingView, LEFT_WIDTH, LayoutImage, LightsOut, LoupeInfo, LoupeInfoField, MAX_ZOOM, MIN_PHOTO_WIDTH, PanelWidth, RIGHT_WIDTH,
-    RightPanel, SecondView, THUMB_SIZE_MAX, THUMB_SIZE_MIN, THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom, film_height,
+    BRIEF_INFO_SECS, BeforeAfter, BriefInfo, CLICK_ZOOMS, ClickZoom, CropOverlay, FILM_HEIGHT_MAX, FILM_HEIGHT_MIN, FILM_HEIGHT_STEP,
+    FOCUS_KEYWORDS_PASSES, InfoOverlay, KeywordingView, LEFT_WIDTH, LayoutImage, LightsOut, LoupeInfo, LoupeInfoField, MAX_ZOOM, MIN_PHOTO_WIDTH,
+    PanelWidth, RIGHT_WIDTH, RightPanel, SecondView, THUMB_SIZE_MAX, THUMB_SIZE_MIN, THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom, film_height,
 };
 
 /// Distribution shown in the Edit panel's histogram.
@@ -475,9 +475,10 @@ pub struct UiState {
     pub zoom: Zoom,
     /// Pan offset of the loupe when zoomed (image-normalized centre).
     pub pan: (f32, f32),
-    /// Zoom applied by a click on the image (and Z / Space), in percent (100 = 1:1, 200 = 2:1);
-    /// one of [`CLICK_ZOOMS`].
+    /// Keep the fixed percentage numeric so older hosts can still read the entire settings file.
     pub click_zoom: u32,
+    /// Use the session's last manual zoom instead of the fixed percentage.
+    pub click_zoom_last_used: bool,
     /// Animate the loupe rect toward its target (set by a click-zoom).
     #[serde(skip)]
     pub zoom_anim: bool,
@@ -661,17 +662,16 @@ pub struct UiState {
     /// library's empty queue says nothing about whether those writes succeeded.
     #[serde(skip)]
     pub sidecars_waiting_in: Option<u64>,
-    /// The cards and cameras already seen (volume roots) while Settings → Import → "Show the
+    /// The cards and cameras already seen (volume roots, camera ids) while Settings → Import → "Show the
     /// import review when a camera or card is connected" is on; `None` = not looked yet.
     #[serde(skip)]
     pub known_cards: Option<Vec<String>>,
     /// The develop control whose slider is being dragged (geometry sliders show a grid).
     #[serde(skip)]
     pub dragging_control: Option<String>,
-    /// The engine interaction the dragged control's slider began (`panels::edit::apply_slider_out`), so its
-    /// cancel reaches that interaction and not one another client began in its place.
+    /// The shared slider's control and engine interaction. Other controls can show a drag without owning this.
     #[serde(skip)]
-    pub dragging_interaction: Option<InteractionOwner>,
+    pub dragging_interaction: Option<SliderInteraction>,
     /// Alt (Option on macOS) is held this frame: a dragged Edit slider shows its temporary
     /// preview ([`lightcraft_pipeline::Overlay::for_control`]).
     #[serde(skip)]
@@ -790,6 +790,14 @@ pub struct UiState {
     /// Remove tool: Visualize Spots (high-pass black/white view) and its threshold 0..100.
     pub visualize_spots: bool,
     pub spots_threshold: f32,
+    /// Remove tool: Find Film Defects, its sensitivity 0..100 and whether it searches only the crop. `None`: the user has
+    /// not moved the slider, so it shows (and the command uses) the default for what is searched.
+    pub film_defect_sensitivity: Option<f32>,
+    pub film_defect_crop: bool,
+    /// The button that started the search had the keyboard focus: it takes it back when the search ends, while the panel
+    /// stays on this photo. With the last frame that drew the button. Not saved: it means something only in this session.
+    #[serde(skip)]
+    pub film_defects_refocus: Option<(lightcraft_catalog::PhotoId, u64)>,
     /// The library filter bar above the grid.
     pub filter_bar: bool,
     /// The optional capture-date chart. Auto drills down as the date filter narrows.
@@ -956,6 +964,17 @@ pub struct UiState {
 pub const TOGGLE_HISTORY: usize = 16;
 
 impl UiState {
+    /// Older clients select a fixed ratio by sending `ui.set` only the numeric percentage.
+    pub(crate) fn settle_click_zoom(&mut self, asked_for: &serde_json::Value) {
+        if asked_for.get("clickZoom").is_some() && asked_for.get("clickZoomLastUsed").is_none() {
+            self.click_zoom_last_used = false;
+        }
+    }
+
+    pub(crate) fn click_zoom_mode(&self) -> ClickZoom {
+        if self.click_zoom_last_used { ClickZoom::LastUsed } else { ClickZoom::Fixed(self.click_zoom) }
+    }
+
     pub(crate) fn lens_lookup_queue(&mut self, library: u64) -> &mut Vec<lightcraft_catalog::PhotoId> {
         if self.lens_lookup_library != Some(library) {
             self.lens_lookup_ids.clear();
@@ -1134,6 +1153,7 @@ impl Default for UiState {
             zoom: Zoom::Fit,
             pan: (0.5, 0.5),
             click_zoom: 100,
+            click_zoom_last_used: false,
             zoom_anim: false,
             before_after: BeforeAfter::Off,
             thumb_size: 220.0,
@@ -1251,6 +1271,9 @@ impl Default for UiState {
             eye_pet: false,
             visualize_spots: false,
             spots_threshold: 50.0,
+            film_defect_sensitivity: None,
+            film_defect_crop: false,
+            film_defects_refocus: None,
             auto_advance: false,
             fullscreen: false,
             lights_out: LightsOut::On,
@@ -1621,6 +1644,21 @@ impl InteractionOwner {
     /// gesture that began it has nothing left to cancel.
     pub fn is_live(&self, session: &lightcraft_engine::Session) -> bool {
         session.interaction.as_ref().is_some_and(|interaction| self.owns(interaction))
+    }
+}
+
+/// A shared slider owns both its control and the specific engine interaction it began.
+#[derive(Clone, Debug)]
+pub struct SliderInteraction {
+    pub(crate) control: &'static str,
+    pub(crate) owner: InteractionOwner,
+}
+
+impl SliderInteraction {
+    pub(crate) fn same_drag(&self, other: &Self) -> bool {
+        self.control == other.control
+            && self.owner.serial == other.owner.serial
+            && std::sync::Arc::ptr_eq(&self.owner.original, &other.owner.original)
     }
 }
 

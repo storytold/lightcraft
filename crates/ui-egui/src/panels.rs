@@ -38,6 +38,7 @@ pub mod slideshow;
 pub mod spot_outline;
 pub mod strip;
 pub mod topbar;
+pub mod trash_files;
 pub mod unnamed;
 
 use craft::theme::TypeRole;

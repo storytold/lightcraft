@@ -39,7 +39,8 @@ pub fn bindable() -> &'static [Bindable] {
         }
         let ui_keys: Vec<(Modifiers, Key)> = v.iter().filter_map(|b| b.default.and_then(parse)).collect();
         for c in lightcraft_engine::command_specs() {
-            if v.iter().any(|b| b.id == c.id) {
+            // (files go to the Trash only after the question: its dialog is what a key can open)
+            if v.iter().any(|b| b.id == c.id) || c.id == "photo.trashFiles" {
                 continue;
             }
             let default = c.shortcut.filter(|sc| parse(sc).is_some_and(|k| !ui_keys.contains(&k)));
@@ -51,6 +52,15 @@ pub fn bindable() -> &'static [Bindable] {
 
 pub fn find_bindable(id: &str) -> Option<&'static Bindable> {
     bindable().iter().find(|b| b.id == id)
+}
+
+/// Former display labels that still find a renamed command in Keyboard Shortcuts. These are
+/// search-only compatibility aliases: rows and menus always show `Bindable::label`.
+pub fn search_aliases(id: &str) -> &'static [&'static str] {
+    match id {
+        "file.importImmich" => &["Import from Immich…"],
+        _ => &[],
+    }
 }
 
 /// The shortcut `id` has now: the user's choice (`""` = none), else the declared one. An entry
@@ -1402,7 +1412,7 @@ fn fire_command(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fi
     };
     // The engine appends recovery details to the result, leaving the history label unchanged.
     if let (Some(message), Some(entry)) = (label.as_str(), reversed)
-        && message != entry.label
+        && message != crate::undo_label_text(&entry.label)
     {
         app.toast_error(ctx, message);
     } else {
@@ -1540,6 +1550,14 @@ fn delete_key(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
             }
             R::Crop => delete_selected_guide(app),
             _ => {}
+        }
+        return true;
+    }
+    if crate::panels::trash_files::local_delete(app) {
+        if !app.session.selected().is_empty()
+            && let Err(e) = crate::menubar::run_item(app, "photo.delete", json!({}))
+        {
+            app.toast_error(ctx, e);
         }
         return true;
     }

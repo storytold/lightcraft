@@ -55,6 +55,7 @@ pub use craft_raw::{
     bounded_preview, embedded_preview, embedded_preview_color_space, embedded_preview_covering, embedded_preview_dynamic_range_optimized,
     embedded_preview_from_range, ljpeg, probe, semantic_masks, stretched_height,
 };
+pub use craft_tiff::TiffError;
 pub use demosaic::{Method, demosaic};
 pub use dngwrite::{DngCompression, DngWriteOptions, write_dng, write_dng_with_size, write_rendered_dng};
 pub use hotpixel::HOT_PIXEL_MAX_SHARE;
@@ -228,6 +229,7 @@ pub struct ColorData {
     pub kelvin_presets: Option<kelvin_presets::KelvinPresets>,
     /// Optional recorded as-shot multipliers for already balanced samples in the application data model. The RAW
     /// converter represents supported Sony downsized lossless ARWs using [`Self::analog_balance`].
+    /// For the RX1RM3, only the gains already applied to the samples belong there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balanced_with: Option<[f32; 3]>,
 }

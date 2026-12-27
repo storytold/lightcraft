@@ -1,12 +1,13 @@
 use std::cell::OnceCell;
 
-use super::hue_sat::{HueSat, fit_chroma, fit_chroma_excluding, fit_hue_sat, hue_saturation};
+use super::hue_sat::{fit_chroma, fit_chroma_excluding, fit_hue_sat, hue_saturation};
 use super::proxy::DARK_FLOOR;
 #[cfg(test)]
 use super::tone::highlights;
 use super::tone::{FitContext, ToneFit, highlights_hold, keeps, keeps_highlights};
 use super::{CameraLook, CameraTone, HsvTable, Mat3, REC2020, Rgb32f, ToneMap, luminance_2020};
 use lightcraft_codecs::NamedSpace;
+use lightcraft_pipeline::hue_sat::HueSat;
 
 /// Fewest independent less-saturated midtones used to select a filtered fit.
 const MIN_TONE_HOLDOUTS: usize = 32;
@@ -388,11 +389,17 @@ fn sane_matrix(m: &Mat3) -> bool {
 pub(super) enum FitPolicy {
     #[default]
     StandardPhoto,
+    /// A curve-less imported profile keeps the ordinary fit's tone through process V17.
+    DcpTone,
     InfraredPhoto,
     Pooled,
 }
 
 impl FitPolicy {
+    fn anchors_grey(self) -> bool {
+        matches!(self, Self::StandardPhoto | Self::DcpTone)
+    }
+
     fn allows_channel_weights(self, matrix: &Mat3) -> bool {
         self == Self::InfraredPhoto || plausible_matrix(matrix)
     }
@@ -471,7 +478,7 @@ impl MatrixFits {
             );
         }
         let tint = neutral_tint(&matrix);
-        if policy != FitPolicy::StandardPhoto || tint <= MAX_NEUTRAL_TINT {
+        if !policy.anchors_grey() || tint <= MAX_NEUTRAL_TINT {
             return accepted.then_some(matrix);
         }
         let anchored = ANCHOR_SHARES.iter().find_map(|&share| self.anchored(self.trace * 1e-4, share * self.trace / 3.0).map(|m| (m, share)));
@@ -503,7 +510,7 @@ impl MatrixFits {
 pub(super) fn improves_chromaticity(pairs: &[Pair], regularized: &Mat3, least_squares: &Mat3, policy: FitPolicy) -> bool {
     if !sane_matrix(least_squares)
         || !policy.allows_channel_weights(least_squares)
-        || (policy == FitPolicy::StandardPhoto && neutral_tint(least_squares) > MAX_NEUTRAL_TINT)
+        || (policy.anchors_grey() && neutral_tint(least_squares) > MAX_NEUTRAL_TINT)
     {
         return false;
     }
@@ -730,9 +737,9 @@ fn fit_pairs_on(
     if check_white {
         let white = rendered_white(&look);
         if channel_ratio(white) > 1.05
-            && let Some(old) = reflection_error(white, highlights)
+            && let Some(old) = reflection_error(white, &look.tone, highlights)
             && let Some((retry, new_error)) = matrices.reflection_matrix().and_then(|m| per_photo(m, true))
-            && let Some(new) = reflection_error(rendered_white(&retry), highlights)
+            && let Some(new) = reflection_error(rendered_white(&retry), &retry.tone, highlights)
             && new < old
             && new_error + new < error + old
         {
@@ -780,7 +787,11 @@ fn reflection_chroma(tone: CameraTone, highlights: &FitContext) -> CameraTone {
 /// A clipped sensor proxy can no longer tell us the colour of the light. Compare
 /// balanced white at the luminance of each near-white, unclipped JPEG highlight.
 /// Their mean squared distance counts as one extra pixel alongside the holdouts.
-fn reflection_error(white: [f64; 3], highlights: &FitContext) -> Option<f64> {
+pub(super) fn reflection_error(white: [f64; 3], tone: &CameraTone, highlights: &FitContext) -> Option<f64> {
+    // Each look's tone sets the display luminance at which its chroma curve applies.
+    // Match luminance to the JPEG only after that step.
+    let used = if highlights.dro { super::look_fit::dro_off(tone) } else { *tone };
+    let white = displayed(white, &ToneMap::camera(&super::colour::smoothed_tone(&used), 0.0, 0.0, 0.0));
     let light = luma(white);
     if light <= 0.0 {
         return None;
