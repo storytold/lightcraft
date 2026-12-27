@@ -1747,3 +1747,33 @@ fn a_sidecar_repair_checks_only_its_own_photos_packets_after_a_batch_gets_stuck(
     assert_eq!(fs.packet_version(Path::new("/p/y.jpg.xmp")).unwrap(), PacketVersion::of(b"B edits"));
     assert_eq!(fs.packet_version(Path::new("/p/x.xmp")).unwrap(), PacketVersion::of(b"A edited later"));
 }
+
+/// A sidecar a failed move left elsewhere comes home before Move to Folder looks for sidecars in
+/// the way, so it is not left behind by the move that brings it back.
+#[test]
+fn a_move_to_a_folder_repairs_retained_sidecars_before_it_looks_for_clashes() {
+    let root = crate::tests_xmp::temp_dir("move-sidecar-repair");
+    let (from, out) = (root.join("in"), root.join("out"));
+    std::fs::create_dir_all(&from).unwrap();
+    std::fs::create_dir_all(&out).unwrap();
+    let photo = from.join("a.jpg");
+    std::fs::write(&photo, b"Photo bytes").unwrap();
+    let (retained, sidecar) = (from.join("kept.xmp"), from.join("a.xmp"));
+    std::fs::write(&retained, b"Retained edits").unwrap();
+    std::fs::write(out.join("a.xmp"), b"Other edits").unwrap();
+    let mut s = Session::new();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, &photo.to_string_lossy())) }).unwrap();
+    s.pending_sidecar_repairs.push(SidecarMove {
+        from: retained.clone(),
+        to: sidecar.clone(),
+        copied: false,
+        owned_stem: false,
+        companions: vec![RetainedPacket { path: retained.clone(), version: Some(RealFs.packet_version(&retained).unwrap()) }],
+    });
+    let e = s.execute("photo.moveToFolder", &serde_json::json!({"ids": [1], "folder": out})).unwrap_err().to_string();
+    assert!(e.contains("nothing was moved"), "{e}");
+    assert!(photo.is_file() && !out.join("a.jpg").exists());
+    assert_eq!(std::fs::read(&sidecar).unwrap(), b"Retained edits");
+    assert_eq!(std::fs::read(out.join("a.xmp")).unwrap(), b"Other edits");
+    let _ = std::fs::remove_dir_all(&root);
+}

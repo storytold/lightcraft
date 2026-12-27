@@ -11,8 +11,8 @@
   name a photo's sidecar needs there. Before, the photo moved and left its sidecar behind.
 - Moving photos, library ones too, is also refused when the library still lists a photo at the new place whose file is
   missing, or lists a moving file a second time under another path (through a link, or in other letter case): that
-  covers one in Recently Deleted or with edits. A Local photo you never changed is dropped from the list instead, and
-  Undo brings it back.
+  covers one in Recently Deleted or with edits. A Local photo you never changed, and don't have selected or open in an
+  edit, is dropped from the list instead, and Undo brings it back.
 - A shared XMP sidecar now moves or is renamed with the photo left when the other photo's file has been deleted.
 - Moving or renaming a photo while its import or folder read is still running is now an Undo step of its own. Before,
   it was folded into adding the photos, and Undo then Redo could leave the file behind.

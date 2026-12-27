@@ -145,7 +145,7 @@ impl MoveFs for RealFs {
 
     fn respell_unchecked(&self, a: &Path, b: &Path) -> std::io::Result<()> {
         // A hard link or a symlink to the same inode is a distinct entry.
-        if !is_respelling(self, a, b) || (!one_entry(a, b) && both_listed(self, a, b)) {
+        if !one_entry_respelled(self, a, b) {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, b.display().to_string()));
         }
         std::fs::rename(a, b)
@@ -674,9 +674,14 @@ fn one_entry(_a: &Path, _b: &Path) -> bool {
     false
 }
 
+/// `a` and `b` are one directory entry spelled in two letter cases, not two links to one file.
+pub(super) fn one_entry_respelled(fs: &dyn MoveFs, a: &Path, b: &Path) -> bool {
+    is_respelling(fs, a, b) && (one_entry(a, b) || !both_listed(fs, a, b))
+}
+
 /// The folder lists entries spelled exactly like `a` and like `b`: two entries, not one respelled.
 /// The folder is read once. When it can't be listed: `true`, so nothing is respelled blindly.
-fn both_listed(fs: &dyn MoveFs, a: &Path, b: &Path) -> bool {
+pub(crate) fn both_listed(fs: &dyn MoveFs, a: &Path, b: &Path) -> bool {
     let (Some(dir), Some(name_a), Some(name_b)) = (a.parent(), a.file_name(), b.file_name()) else { return true };
     if b.parent() != Some(dir) {
         return fs.listed(a) && fs.listed(b);

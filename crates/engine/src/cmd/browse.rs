@@ -177,15 +177,20 @@ fn in_use(s: &mut Session) -> std::collections::HashSet<PhotoId> {
     keep
 }
 
-/// Photos the session holds whatever is shown: selected, being edited, or referred to by an undo
-/// / redo step.
+/// Photos being worked on: selected, being edited, or with Before settings chosen.
+fn worked_on(s: &Session) -> std::collections::HashSet<PhotoId> {
+    let mut used: std::collections::HashSet<PhotoId> = s.selection.ids.iter().copied().collect();
+    used.extend(s.selection.active);
+    used.extend(s.interaction.as_ref().map(|i| i.photo));
+    used.extend(s.before.keys().copied());
+    used
+}
+
+/// Photos the session holds whatever is shown: [`worked_on`], the one active before this one, or
+/// referred to by an undo / redo step.
 fn held(s: &Session) -> std::collections::HashSet<PhotoId> {
-    let mut keep: std::collections::HashSet<PhotoId> = std::collections::HashSet::new();
-    keep.extend(s.selection.ids.iter().copied());
-    keep.extend(s.selection.active);
+    let mut keep = worked_on(s);
     keep.extend(s.previous_active);
-    keep.extend(s.interaction.as_ref().map(|i| i.photo));
-    keep.extend(s.before.keys().copied());
     for e in s.undo.iter().chain(s.redo.iter()) {
         e.op.photo_ids(&mut |id| {
             keep.insert(id);
@@ -321,7 +326,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move to Folder",
             [],
             None,
-            "{folder, ids?} — move the photos' files (default: the selection) with their XMP sidecars into `folder` on disk and relink them; virtual copies follow their master; across volumes the file is copied, verified and only then removed; never overwrites (a name taken in `folder`, by a file or by a sidecar with other contents, refuses the whole move); library and Local moves alike are also refused when a record (missing, in Recently Deleted, edited…) is where a file would arrive with its file missing, or is of a moving file under another path (a link, other letter case) — an untouched Local one is dropped instead, in the same undo step; Local photos move too and stay Local; missing/offline photos are refused; one undo step (undo moves them back) → {moved, folder}",
+            "{folder, ids?} — move the photos' files (default: the selection) with their XMP sidecars into `folder` on disk and relink them; virtual copies follow their master; across volumes the file is copied, verified and only then removed; never overwrites (a name taken in `folder`, by a file or by a sidecar with other contents, refuses the whole move); library and Local moves alike are also refused when a record (missing, in Recently Deleted, edited…) is where a file would arrive with its file missing, or is of a moving file under another path (a link, other letter case) — an untouched Local one that is not selected or being edited is dropped instead, in the same undo step; Local photos move too and stay Local; missing/offline photos are refused; one undo step (undo moves them back) → {moved, folder}",
             always,
             move_to_folder
         ),
@@ -510,57 +515,103 @@ fn goes_with(from: &Path, other: &Path) -> bool {
         return false;
     }
     let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
-    if name(from) == name(other) && from.parent().zip(other.parent()).is_some_and(|(a, b)| same_file(a, b)) {
+    // (names that differ in case can be two hard links of their own, where the disk tells case apart)
+    if name(from) == name(other)
+        && from.parent().zip(other.parent()).is_some_and(|(a, b)| same_file(a, b))
+        && (from.file_name() == other.file_name() || !has_multiple_links(from) || !crate::rename::both_listed(&crate::rename::RealFs, from, other))
+    {
         return true;
     }
     let link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
     !link(from) && if link(other) { std::fs::canonicalize(other).ok() == std::fs::canonicalize(from).ok() } else { !has_multiple_links(from) }
 }
 
+/// Whether the folder `dir` finds a file under another letter case than its own, asked of an entry
+/// in it, or else of the folder's own name; nothing is written. `true` when there is no letter to
+/// ask with, so no record is let take an arriving file unnoticed.
+fn ignores_case(dir: &Path) -> bool {
+    let other_case = |name: &str| [name.to_uppercase(), name.to_lowercase()].into_iter().find(|n| n != name);
+    let finds = |entry: &Path, name: String| lightcraft_catalog::safe_file::same_file(entry, &entry.with_file_name(name));
+    let mut entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    if let Some((entry, name)) = entries.find_map(|e| Some((e.path(), other_case(e.file_name().to_str()?)?))) {
+        return finds(&entry, name);
+    }
+    dir.file_name().and_then(|n| n.to_str()).and_then(other_case).is_none_or(|name| finds(dir, name))
+}
+
+/// The files a move takes into `dir`, as the records they would leave wrong are looked for.
+struct Moving<'a> {
+    dir: &'a Path,
+    paths: HashSet<&'a str>,
+    /// The arriving names in lower case (no two arrive under one), each with its file's path now.
+    names: HashMap<String, (&'a str, PhotoId)>,
+    sizes: HashSet<u64>,
+    files: HashMap<crate::relocate::FileId, Vec<(&'a str, PhotoId)>>,
+    folds: std::cell::OnceCell<bool>,
+}
+
+impl<'a> Moving<'a> {
+    fn new(plans: &'a [crate::rename::RenamePlan], dir: &'a Path) -> Moving<'a> {
+        let mut m =
+            Moving { dir, paths: HashSet::new(), names: HashMap::new(), sizes: HashSet::new(), files: HashMap::new(), folds: Default::default() };
+        for plan in plans {
+            let Some(from) = plan.from_path.as_deref() else { continue };
+            let of = (from, PhotoId(plan.id));
+            m.paths.insert(from);
+            m.names.insert(lower_name(Path::new(from)), of);
+            let Ok(meta) = std::fs::metadata(from) else { continue };
+            m.sizes.insert(meta.len());
+            if let Some(id) = crate::relocate::file_id(Path::new(from), Some(&meta)) {
+                m.files.entry(id).or_default().push(of);
+            }
+        }
+        m
+    }
+
+    /// The moving file that the record of the file at `at`, `size` bytes long, would be wrong about
+    /// once it has moved, and whether the record is a second one of that file (else it is of a
+    /// missing file, where the moving one arrives). Only a record sharing a moving file's name, or
+    /// (a link to it) its size, is looked up on disk.
+    fn clash(&self, at: &Path, size: u64) -> Option<((&'a str, PhotoId), bool)> {
+        let named = self.names.get(&lower_name(at));
+        if named.is_none() && !self.sizes.contains(&size) {
+            return None;
+        }
+        if at.exists() {
+            let same = self.files.get(&crate::relocate::file_id(at, None)?)?;
+            return same.iter().find(|(from, _)| goes_with(Path::new(from), at)).map(|of| (*of, true));
+        }
+        let of = named?;
+        let here = at.parent().is_some_and(|d| d == self.dir || lightcraft_catalog::safe_file::same_file(d, self.dir));
+        // another letter case is another file, unless the disk takes the two for one
+        let takes = here && (Path::new(of.0).file_name() == at.file_name() || *self.folds.get_or_init(|| ignores_case(self.dir)));
+        takes.then_some((*of, false))
+    }
+}
+
+fn lower_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
 /// The records moving `plans` into `dir` would leave wrong: a missing file's record where a file
 /// arrives would take it for its own, and another record of a moving file, under another path
-/// ([`goes_with`]), would be left without it. An untouched Local one gives way (the ops returned
-/// remove it, in the move's own undo step); any other refuses the move.
-fn make_way(s: &Session, plans: &[crate::rename::RenamePlan], dir: &Path) -> std::result::Result<Vec<Op>, String> {
-    let lower = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let moving: HashSet<&str> = plans.iter().filter_map(|p| p.from_path.as_deref()).collect();
-    // only records sharing a moving file's name, or (a link to it) its size, are looked up on disk
-    let mut names: HashSet<String> = HashSet::new();
-    let mut sizes: HashSet<u64> = HashSet::new();
-    let mut files: HashMap<_, Vec<(&str, PhotoId)>> = HashMap::new();
-    for plan in plans {
-        let Some(from) = plan.from_path.as_deref() else { continue };
-        names.insert(lower(Path::new(from)));
-        let Ok(m) = std::fs::metadata(from) else { continue };
-        sizes.insert(m.len());
-        if let Some(id) = crate::relocate::file_id(Path::new(from), Some(&m)) {
-            files.entry(id).or_default().push((from, PhotoId(plan.id)));
-        }
-    }
-    let dir_name = dir.to_string_lossy().to_lowercase();
-    // (the record, its path, and the moving file it is another record of)
-    let mut in_the_way: Vec<(&lightcraft_catalog::Photo, &str, Option<(&str, PhotoId)>)> = Vec::new();
-    for p in s.catalog.photos() {
-        let Source::File { path } = &p.source else { continue };
-        if moving.contains(path.as_str()) {
-            continue;
-        }
-        let at = Path::new(path);
-        let named = names.contains(&lower(at));
-        if !named && !sizes.contains(&p.file_size) {
-            continue;
-        }
-        if !at.exists() {
-            let arrives_here = |d: &Path| d.to_string_lossy().to_lowercase() == dir_name || lightcraft_catalog::safe_file::same_file(d, dir);
-            if named && at.parent().is_some_and(arrives_here) {
-                in_the_way.push((p, path, None));
+/// ([`goes_with`]), would be left without it. An untouched Local one that the session is not working
+/// on gives way (returned: its removal, for the move's own undo step, and the moving file it makes
+/// way for); any other refuses the move.
+fn make_way(s: &Session, plans: &[crate::rename::RenamePlan], dir: &Path) -> std::result::Result<Vec<(Op, String)>, String> {
+    let moving = Moving::new(plans, dir);
+    // (the record, its path, the moving file, and whether it is a second record of that file)
+    let in_the_way: Vec<(&lightcraft_catalog::Photo, &str, (&str, PhotoId), bool)> = s
+        .catalog
+        .photos()
+        .filter_map(|p| match &p.source {
+            Source::File { path } if !moving.paths.contains(path.as_str()) => {
+                moving.clash(Path::new(path), p.file_size).map(|(of, second)| (&**p, path.as_str(), of, second))
             }
-        } else if let Some(same) = crate::relocate::file_id(at, None).and_then(|id| files.get(&id))
-            && let Some(of) = same.iter().find(|(from, _)| goes_with(Path::new(from), at))
-        {
-            in_the_way.push((p, path, Some(*of)));
-        }
-    }
+            _ => None,
+        })
+        .collect();
+    let used = worked_on(s);
     let local: Vec<PhotoId> = in_the_way
         .iter()
         .filter(|(p, ..)| p.local && !p.deleted)
@@ -568,20 +619,27 @@ fn make_way(s: &Session, plans: &[crate::rename::RenamePlan], dir: &Path) -> std
         .filter(|(p, ..)| !s.media.smart_dir.as_ref().is_some_and(|d| crate::smart::file_path(d, p).exists()))
         .map(|(p, ..)| p.id)
         .collect();
-    let gone: HashSet<PhotoId> = s.catalog.forgettable_local(&local).into_iter().collect();
-    if let Some((p, path, of)) = in_the_way.iter().find(|(p, ..)| !gone.contains(&p.id)) {
-        return Err(match of {
-            None => format!(
+    let gone: HashSet<PhotoId> = s.catalog.forgettable_local(&local).into_iter().filter(|id| !used.contains(id)).collect();
+    if let Some((p, path, (from, id), second)) = in_the_way.iter().find(|(p, ..)| !gone.contains(&p.id)) {
+        if !second {
+            return Err(format!(
                 "{path} is still recorded for a photo whose file is missing: nothing was moved. Find or remove that photo first, or choose another folder"
-            ),
-            Some((from, id)) => {
-                let library = !p.local && !p.deleted && s.catalog.photo(*id).is_some_and(|m| m.local);
-                let instead = if library { ". Move the photo in My Photos instead" } else { "" };
-                format!("{from} is also recorded as {path}, which would be left without its file: nothing was moved{instead}")
-            }
-        });
+            ));
+        }
+        let instead = if !p.local && !p.deleted && s.catalog.photo(*id).is_some_and(|m| m.local) {
+            ". Move the photo in My Photos instead"
+        } else if used.contains(&p.id) && local.contains(&p.id) {
+            ". It is selected or being edited: select another photo first"
+        } else {
+            ""
+        };
+        return Err(format!("{from} is also recorded as {path}, which would be left without its file: nothing was moved{instead}"));
     }
-    Ok(gone.into_iter().map(|id| Op::RemovePhoto { id }).collect())
+    Ok(in_the_way
+        .iter()
+        .filter(|(p, ..)| gone.contains(&p.id))
+        .map(|(p, _, (from, _), _)| (Op::RemovePhoto { id: p.id }, from.to_string()))
+        .collect())
 }
 
 /// `photo.moveToFolder`: move the photos' files (with their sidecars) into `folder` and relink
@@ -645,6 +703,8 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let cleared = make_way(s, &plans, dir).map_err(|e| bad(C, e))?;
     let moves: Vec<(String, String)> = plans.iter().filter_map(|p| p.from_path.clone().zip(p.to_path.clone())).collect();
+    // (a sidecar a failed move left elsewhere goes home first, so the check below sees it)
+    s.repair_sidecars_with(&crate::rename::RealFs)?;
     let (shares, _) = s.stem_shares(&crate::rename::RealFs, &moves);
     if let Some((sidecar, taken)) = crate::rename::blocked_sidecar(&crate::rename::RealFs, &moves, &shares) {
         return Err(bad(

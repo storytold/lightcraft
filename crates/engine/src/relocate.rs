@@ -110,9 +110,9 @@ enum Seen {
 
 /// What a file is on disk, however its path is spelled.
 #[cfg(unix)]
-type FileId = (u64, u64);
+pub(crate) type FileId = (u64, u64);
 #[cfg(not(unix))]
-type FileId = PathBuf;
+pub(crate) type FileId = PathBuf;
 
 /// What the file or folder at `path` is on disk (links followed), if it is there.
 pub(crate) fn file_id(path: &Path, meta: Option<&std::fs::Metadata>) -> Option<FileId> {

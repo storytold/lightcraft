@@ -66,6 +66,10 @@ fn the(s: &Session, path: &str) -> PhotoId {
     ids[0]
 }
 
+fn select(s: &mut Session, id: PhotoId) {
+    s.execute("library.select", &json!({"ids": [id.0], "active": id.0})).unwrap();
+}
+
 fn move_to(s: &mut Session, ids: &[PhotoId], folder: &str) -> crate::Result<serde_json::Value> {
     s.execute("photo.moveToFolder", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "folder": folder}))
 }
@@ -228,6 +232,12 @@ fn keeps_the_library_record(tag: &str, alias: &str) {
     let e = move_to(&mut s, &[local], &dir.path("out")).unwrap_err().to_string();
     assert!(e.contains("nothing was moved") && e.contains("My Photos"), "{e}");
     assert!(dir.has("in/a.png") && !dir.has("out/a.png"));
+    // the Local record is not taken from under the person while it is selected
+    select(&mut s, local);
+    let e = move_to(&mut s, &[library], &dir.path("out")).unwrap_err().to_string();
+    assert!(e.contains("selected") && s.catalog.photo(local).is_some(), "{e}");
+    assert!(dir.has("in/a.png") && !dir.has("out/a.png"));
+    select(&mut s, library);
     // from My Photos the untouched Local record gives way, in the same step
     move_to(&mut s, &[library], &dir.path("out")).unwrap();
     assert_eq!(the(&s, &dir.path("out/a.png")), library);
@@ -382,4 +392,115 @@ fn a_move_of_a_photo_the_merged_steps_did_not_add_is_still_merged() {
     assert!(dir.has("in/a.png") && !dir.has("out/a.png"));
     s.execute("edit.redo", &json!({})).unwrap();
     assert!(dir.has("out/a.png") && !dir.has("in/a.png"));
+}
+
+#[test]
+fn another_case_of_a_name_or_folder_counts_only_where_the_disk_ignores_it() {
+    let dir = Scratch::new("case-stale");
+    // (before the folder is made: only a disk that ignores letter case has it already)
+    let ignores = dir.has("OUT");
+    std::fs::create_dir_all(dir.0.join("OUT")).unwrap();
+    png(&dir.path("in/a.png"), 1);
+    png(&dir.path("in/img.png"), 2);
+    let mut s = Session::new().with_fs();
+    browse(&mut s, &dir.path("in"));
+    // a library photo whose file is gone, in a folder or under a name that differs in case alone
+    for (record, moving, to, seed) in [("OUT/a.png", "in/a.png", "out/a.png", 3), ("out/IMG.png", "in/img.png", "out/img.png", 4)] {
+        png(&dir.path(record), seed);
+        s.execute("library.import", &json!({"paths": [dir.path(record)]})).unwrap();
+        let gone = the(&s, &dir.path(record));
+        std::fs::remove_file(dir.path(record)).unwrap();
+        let photo = the(&s, &dir.path(moving));
+        let moved = move_to(&mut s, &[photo], &dir.path("out"));
+        if ignores {
+            let e = moved.unwrap_err().to_string();
+            assert!(e.contains("missing") && dir.has(moving), "{record}: {e}");
+        } else {
+            moved.unwrap();
+            assert_eq!(the(&s, &dir.path(to)), photo, "{record}: another file's record does not stand in the way");
+            assert_eq!(the(&s, &dir.path(record)), gone, "{record}: and is left alone");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hard_link_whose_name_differs_only_in_case_stays() {
+    let dir = Scratch::new("case-link");
+    png(&dir.path("in/a.png"), 1);
+    if dir.has("in/A.png") {
+        lightcraft_testkit::skip!(System, "this volume ignores letter case: a.png and A.png are one entry");
+        return;
+    }
+    std::fs::hard_link(dir.0.join("in/a.png"), dir.0.join("in/A.png")).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [dir.path("in/A.png")]})).unwrap();
+    let library = the(&s, &dir.path("in/A.png"));
+    browse(&mut s, &dir.path("in"));
+    let a = the(&s, &dir.path("in/a.png"));
+    move_to(&mut s, &[a], &dir.path("out")).unwrap();
+    assert!(dir.has("out/a.png") && dir.has("in/A.png"));
+    assert_eq!(the(&s, &dir.path("in/A.png")), library);
+}
+
+#[test]
+fn a_local_record_about_to_give_way_does_not_keep_the_sidecar() {
+    let dir = Scratch::new("case-sidecar");
+    png(&dir.path("in/a.png"), 1);
+    if !dir.has("IN") {
+        lightcraft_testkit::skip!(System, "this volume tells letter case apart: IN is not another spelling of in");
+        return;
+    }
+    let mut s = Session::new().with_fs();
+    browse(&mut s, &dir.path("IN"));
+    let local = the(&s, &dir.path("IN/a.png"));
+    // the library record of the same file, numbered after the Local one, which ranks first by that
+    let mut photo = lightcraft_catalog::Photo::clone(s.catalog.photo(local).unwrap());
+    photo.id = PhotoId(local.0 + 100);
+    photo.local = false;
+    photo.source = Source::File { path: dir.path("in/a.png") };
+    let library = photo.id;
+    s.commit("Add", lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    std::fs::write(dir.path("in/a.xmp"), "<a/>").unwrap();
+    select(&mut s, library);
+    move_to(&mut s, &[library], &dir.path("out")).unwrap();
+    assert!(dir.has("out/a.xmp") && !dir.has("in/a.xmp"), "the sidecar travels with its photo");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(dir.has("in/a.xmp") && !dir.has("out/a.xmp"));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(dir.has("out/a.xmp") && !dir.has("in/a.xmp"), "and again on redo");
+}
+
+/// A move that fails, and can't be taken back either, records the removals made for the files that
+/// stayed moved, and only those.
+#[test]
+fn a_move_stuck_partway_still_removes_the_record_it_made_way_for() {
+    use crate::rename::{RenamePlan, tests::FakeFs};
+    let fs = FakeFs::new(false, &[("/p/a.jpg", "A"), ("/p/b.jpg", "B")]);
+    let mut s = Session::new();
+    for (id, path) in [(1, "/p/a.jpg"), (2, "/p/b.jpg"), (3, "/q/a.jpg"), (4, "/q/b.jpg")] {
+        let name = Path::new(path).file_name().unwrap().to_string_lossy();
+        let photo = lightcraft_catalog::Photo::new(PhotoId(id), Source::File { path: path.into() }, &name, "JPEG", 16, 16, "");
+        s.commit("Add", lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    let plan = |id: u64, file: &str| RenamePlan {
+        id,
+        from: file.into(),
+        to: file.into(),
+        from_path: Some(format!("/p/{file}")),
+        to_path: Some(format!("/q/{file}")),
+    };
+    let removal = |id: u64, file: &str| (lightcraft_catalog::Op::RemovePhoto { id: PhotoId(id) }, format!("/p/{file}"));
+    // the first file moves, the second fails, and the first can't be moved back
+    *fs.fail_renames.borrow_mut() = vec![1, 2];
+    let plans = [plan(1, "a.jpg"), plan(2, "b.jpg")];
+    let first = vec![removal(3, "a.jpg"), removal(4, "b.jpg")];
+    let r = s.execute_fn("photo.moveToFolder", |s| {
+        s.apply_file_plans_after(&fs, &plans, first.clone(), &|n| format!("Move {n}"))?;
+        Ok(serde_json::Value::Null)
+    });
+    assert!(r.is_err());
+    assert!(s.catalog.photo(PhotoId(3)).is_none(), "made way for the file that stayed moved");
+    assert!(s.catalog.photo(PhotoId(4)).is_some(), "its file never moved");
+    assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().source, Source::File { path: "/q/a.jpg".into() });
 }

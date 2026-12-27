@@ -2526,7 +2526,7 @@ impl Session {
             if e.stuck.is_empty() {
                 undo_folder();
             }
-            let (message, mut inverses) = self.follow_stuck(op, e, false);
+            let (message, mut inverses) = self.follow_stuck(op, e, false, Vec::new());
             // A later successful retry observes the corrected paths. Retain their old paths
             // now, so the opposite history direction still restores the entire original step.
             inverses.append(&mut entry.retry_inverse);

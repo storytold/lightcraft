@@ -1,4 +1,4 @@
-use super::fs::{MoveFs, RealFs, folded_path};
+use super::fs::{MoveFs, RealFs, folded_path, one_entry_respelled};
 use super::moves::{
     BatchMoveError, StemShare, StemShares, has_stem_packet, move_all_guarded, move_all_shared, other_file_of_stem, rest_after_move_back,
     set_file_ops_to, share_key,
@@ -191,12 +191,13 @@ impl Session {
     }
 
     /// [`Session::apply_file_plans`] with the catalog changes `first` in the same undo step, ahead
-    /// of the photos' new paths.
+    /// of the photos' new paths. Each comes with the path now of the moving file it is made for, so
+    /// a move that fails partway records those of the files that stayed moved.
     pub(crate) fn apply_file_plans_after(
         &mut self,
         fs: &dyn MoveFs,
         plans: &[RenamePlan],
-        first: Vec<Op>,
+        first: Vec<(Op, String)>,
         label: &dyn Fn(usize) -> String,
     ) -> Result<usize> {
         // Never move a path from an obsolete preview. It may already belong to another photo.
@@ -214,7 +215,7 @@ impl Session {
         // its sidecars before treating that empty move list as a successful retry.
         self.repair_sidecars_with(fs)?;
         let ahead = first.len();
-        let mut ops = first;
+        let mut ops: Vec<Op> = first.iter().map(|(op, _)| op.clone()).collect();
         // The catalog consumes the batch. Keep only ids and borrowed targets
         // for compensation, including any copies that share a physical move.
         let mut targets = Vec::new();
@@ -249,7 +250,9 @@ impl Session {
         let (shares, displaces) = self.stem_shares(fs, &moves);
         let steps = self.commits();
         if let Err(e) = move_all_guarded(fs, &moves, &shares, &displaces) {
-            let message = self.follow_stuck(&op, e, true).0;
+            let stayed = first.iter().filter(|(_, from)| e.stuck.iter().any(|(moved, _)| moved == from));
+            let also = stayed.map(|(op, _)| op.clone()).collect();
+            let message = self.follow_stuck(&op, e, true, also).0;
             self.keep_stem_shares(steps, shares);
             return Err(EngineError::Other(message));
         }
@@ -391,14 +394,15 @@ impl Session {
     /// their new paths (an undoable "partly" rename when `undoable`, otherwise a plain logged
     /// change), so the library matches the disk. Returns the message and, for a history retry,
     /// the correction's inverse file ops (so a retry doesn't lose the original paths).
-    pub(crate) fn follow_stuck(&mut self, op: &Op, e: BatchMoveError, undoable: bool) -> (String, Vec<Op>) {
+    /// `also` are catalog changes of `op` to record with them.
+    pub(crate) fn follow_stuck(&mut self, op: &Op, e: BatchMoveError, undoable: bool, also: Vec<Op>) -> (String, Vec<Op>) {
         let mut msg = e.message;
         let pending_sidecars = e.pending_sidecars;
         if e.stuck.is_empty() && (!undoable || pending_sidecars.is_empty()) {
             return (msg, Vec::new());
         }
         let to: HashSet<&str> = e.stuck.iter().map(|m| m.1.as_str()).collect();
-        let mut keep = Vec::new();
+        let mut keep = also;
         set_file_ops_to(op, &to, &mut keep);
         for op in &mut keep {
             super::moves::repair_inverse_names(op);
@@ -440,7 +444,11 @@ impl Session {
             .filter(|p| p.copy_of.is_none() && matches!(&p.source, Source::File { path } if from.contains(path.as_str())))
             .collect();
         let ids: Vec<PhotoId> = moving.iter().map(|p| p.id).collect();
-        let owners = crate::sidecar::StemOwners::among_present(&self.catalog, &ids, |path| from.contains(path) || fs.exists(Path::new(path)));
+        // another spelling of a moving file is that file, not one more of its stem
+        let spelled: HashMap<String, &str> = from.iter().map(|f| (folded_path(f), *f)).collect();
+        let another = |path: &str| spelled.get(&folded_path(path)).is_some_and(|f| one_entry_respelled(fs, Path::new(f), Path::new(path)));
+        let present = |path: &str| from.contains(path) || (fs.exists(Path::new(path)) && !another(path));
+        let owners = crate::sidecar::StemOwners::among_present(&self.catalog, &ids, present);
         let mut by_path: HashMap<&str, StemShare> = HashMap::new();
         let mut kinds: HashMap<&str, lightcraft_catalog::MediaKind> = HashMap::new();
         for p in moving {
