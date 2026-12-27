@@ -131,6 +131,11 @@ fn check(node: &Node, g: &Graph) -> Result<()> {
     shape::check(node, g)
 }
 
+/// Run `f`, turning a panic into an error.
+fn guarded<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| shape_err("the run stopped unexpectedly"))
+}
+
 impl Net {
     pub fn new(graph: Graph) -> Result<Net> {
         shape::check_graph(&graph)?;
@@ -234,6 +239,22 @@ impl Net {
             return Ok(out);
         }
         inputs.into_iter().map(|input| self.run_one(input)).collect()
+    }
+
+    /// [`Self::run_batch`] with a result for each of `inputs`, in their order: when they cannot run together, each runs
+    /// by itself, so one that fails (or panics) leaves the others theirs.
+    pub fn run_each(&self, inputs: Vec<Tensor>) -> Vec<Result<Vec<(String, Tensor)>>> {
+        let together = guarded(|| {
+            for input in &inputs {
+                shape::tensor(&input.shape, input.data.len(), &input.data)?;
+            }
+            self.run_on_device(&inputs)
+        });
+        match together {
+            // (one for each input: a device that gives another number is dropped)
+            Ok(Some(outs)) => outs.into_iter().map(Ok).collect(),
+            _ => inputs.into_iter().map(|input| guarded(|| self.run(input))).collect(),
+        }
     }
 
     /// The whole batch on the attached accelerator, or `None` to run it on the CPU path. A failing or misbehaving

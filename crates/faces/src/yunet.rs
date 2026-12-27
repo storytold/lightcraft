@@ -154,20 +154,12 @@ impl Detector {
     }
 
     /// The second half of [`Self::detect`] for several prepared photos at once: one run of the network for all of them
-    /// where it [`Self::batches`], and each photo's faces (or what went wrong with it) in the order given. A run that
-    /// fails fails every photo in it.
+    /// where it [`Self::batches`], and each photo's faces (or what went wrong with it) in the order given. When the run
+    /// for all of them fails, each photo runs by itself, so only the ones that fail on their own have no faces.
     pub fn detect_prepared(&self, photos: Vec<Prepared>, opts: &Options) -> Vec<Result<Vec<Face>, DetectError>> {
         let (inputs, sizes): (Vec<Tensor>, Vec<(f32, usize, usize)>) = photos.into_iter().map(|p| (p.input, (p.scale, p.width, p.height))).unzip();
-        match self.net.run_batch(inputs) {
-            Ok(outputs) if outputs.len() == sizes.len() => {
-                outputs.iter().zip(sizes).map(|(out, (scale, width, height))| self.faces(out, scale, width, height, opts)).collect()
-            }
-            Ok(_) => sizes.iter().map(|_| Err(DetectError::Model("the run gave the wrong number of results".into()))).collect(),
-            Err(e) => {
-                let why = e.to_string();
-                sizes.iter().map(|_| Err(DetectError::Model(why.clone()))).collect()
-            }
-        }
+        let runs = self.net.run_each(inputs);
+        runs.into_iter().zip(sizes).map(|(out, (scale, width, height))| self.faces(&out?, scale, width, height, opts)).collect()
     }
 
     /// The faces in the network's `outputs` for a `width` × `height` photo that was scaled by `scale` into its input.
@@ -361,6 +353,28 @@ mod tests {
         assert!(d.detect(&[0; 3], MAX_SIDE + 1, 1, &o).is_err());
         let nan = Options { score: f32::NAN, nms_iou: f32::INFINITY, max_faces: usize::MAX };
         assert!(d.detect(&vec![0u8; 12 * 12 * 3], 12, 12, &nan).is_ok(), "non-finite options fall back to defaults");
+    }
+
+    #[test]
+    fn a_photo_that_fails_in_a_batch_leaves_the_others_their_own_faces() {
+        // a network that sees one face at a fixed place of its input: photos of different shapes have it at different places
+        let mut g = graph::load(&crate::synthetic::tiny_detector_model()).unwrap();
+        for name in ["weight_cls_8", "weight_obj_8"] {
+            let Some(graph::Data::F32(scores)) = g.weights.get_mut(name).map(|w| &mut w.data) else { panic!("no {name}") };
+            scores[9] = 1.0;
+        }
+        let d = Detector { net: Net::new(g).unwrap(), side: 64 };
+        let o = Options::default();
+        let shapes = [(64, 64), (64, 32), (32, 64)];
+        let alone: Vec<Vec<Face>> = shapes.iter().map(|&(w, h)| d.detect(&vec![90; w * h * 3], w, h, &o).unwrap()).collect();
+        assert!(alone.iter().all(|f| f.len() == 1) && alone[0] != alone[1] && alone[1] != alone[2], "{alone:?}");
+        let mut photos: Vec<Prepared> = shapes.iter().map(|&(w, h)| d.prepare(&vec![90; w * h * 3], w, h).unwrap()).collect();
+        photos[1].input.data[0] = f32::NAN;
+        let got = d.detect_prepared(photos, &o);
+        assert_eq!(got.len(), shapes.len());
+        assert_eq!(got[0].as_ref().unwrap(), &alone[0]);
+        assert!(got[1].is_err(), "the network refuses this photo");
+        assert_eq!(got[2].as_ref().unwrap(), &alone[2]);
     }
 
     #[test]
