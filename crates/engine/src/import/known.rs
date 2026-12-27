@@ -53,11 +53,14 @@ impl FileIdentity {
     /// The volume gave no identity, only the resolved path: it can't tell another name or mount of a file from another
     /// file. (A volume that gives ids gives them for every file, so such a file is never one with an id.)
     fn names_only(&self) -> bool {
-        #[cfg(not(unix))]
-        if let Self::Resolved(_) = self {
-            return true;
+        match self {
+            #[cfg(unix)]
+            Self::Inode(..) => false,
+            #[cfg(windows)]
+            Self::FileId(..) => false,
+            #[cfg(not(unix))]
+            Self::Resolved(_) => true,
         }
-        false
     }
 }
 
