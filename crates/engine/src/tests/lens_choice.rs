@@ -150,6 +150,24 @@ fn chosen_lens() -> EmbeddedLens {
     }
 }
 
+/// Issue #3434: a profile chosen by hand on a record an earlier version wrote, before choosing one added a History step,
+/// is a person's edit, with or without an edit time. A record that says nobody here made its settings carries the lens
+/// as a fact of its bytes (a new record of an original whose bytes match a photo with a chosen profile copies it), so
+/// it stays nobody's.
+#[test]
+fn a_lens_chosen_by_an_earlier_version_is_a_persons_but_a_copied_one_isnt() {
+    use lightcraft_catalog::SettingsBy;
+    for edited in [None, Some("2026-10-02T00:00:00".to_string())] {
+        let mut p = raw(1, "Testcam 18-55mm f/3.5-5.6");
+        p.embedded_lens = Some(Box::new(chosen_lens()));
+        p.edited = edited.clone();
+        assert!(p.history.is_empty());
+        assert_eq!(p.settings_by(), SettingsBy::Person, "an earlier version's choice, edit time {edited:?}");
+        p.settings_by_no_one = true;
+        assert_eq!(p.settings_by(), SettingsBy::NoOne, "copied with the bytes, edit time {edited:?}");
+    }
+}
+
 /// Reload from Disk and a database lookup read the file again; a chosen profile stays, whatever the file says.
 #[test]
 fn a_chosen_profile_is_kept_when_the_file_is_read_again() {
