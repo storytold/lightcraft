@@ -220,3 +220,28 @@ fn who_waits_gets_the_review_with_the_album_chosen() {
     assert_eq!((opts.selected_paths().len(), opts.album), (6, album));
     assert_eq!(h.app.session.catalog.len(), 0, "nothing is imported before the review is confirmed");
 }
+
+/// A camera's staging folder chosen by hand: nothing there can be added in place, so no Import is offered before the
+/// review.
+#[test]
+fn a_camera_staging_folder_waits_for_the_review() {
+    let dir = lightcraft_engine::camera_import::staging_dir(&format!("early-test-{}", std::process::id())).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("IMG_000.jpg"), "photo").unwrap();
+    let folder = Folder { dir, drive: Arc::default() };
+    // (the read is held, so the scan is still going when the dialog is looked at)
+    let mut s = lightcraft_engine::Session::new();
+    let drive = folder.drive.clone();
+    s.media.file_probe = Some(Arc::new(move |p: &str| {
+        drive.read(p);
+        Ok(lightcraft_engine::media::ProbeInfo { width: 60, height: 40, format: "JPEG".into(), ..Default::default() })
+    }));
+    let mut h = Headless::new(LightcraftApp::new(s, Services { png: None, ..Default::default() }), [1200.0, 800.0], 1.0);
+    let r = h.request("engine.execute", json!({"command": "file.addFolder", "params": {"path": folder.dir.to_string_lossy()}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    assert!(h.app.scan.is_some() && h.app.ui.dialog.is_none(), "{:?}", h.app.ui.dialog);
+    folder.drive.allow(usize::MAX);
+    assert!(h.step_until(T, |h| matches!(h.app.ui.dialog, Some(Dialog::Import { .. }))), "its review opens");
+}

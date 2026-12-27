@@ -230,7 +230,9 @@ pub fn open_staged(app: &mut LightcraftApp, files: Vec<String>, source: String, 
 /// open already stays; the scan then has only its row in the activity stack.
 pub fn open_folder(app: &mut LightcraftApp, path: String) -> Result<Value, String> {
     let r = open(app, vec![path.clone()])?;
+    // (a camera's staged photos can't be added in place: they wait for the review, which starts on Move)
     if app.ui.dialog.is_none()
+        && !lightcraft_engine::camera_import::holds_staged(std::path::Path::new(&path))
         && let Some(t) = &mut app.scan
     {
         t.dialog = true;
