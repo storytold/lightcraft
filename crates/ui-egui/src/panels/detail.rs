@@ -496,6 +496,13 @@ fn leave_press_behind(app: &mut LightcraftApp, ui: &egui::Ui, resp: &mut egui::R
     let fresh = pressed && down <= 1;
     // the photo as the frame began: a keyboard step in this same frame has run since the button went down
     let pressed_on = app.frame_photo.unwrap_or(here);
+    // a stroke whose tool was put away before the release never saw it: once its press has ended, or another begins,
+    // it is over
+    let ended = !held && app.press_photo.is_some();
+    if (ended || (fresh && !released)) && matches!(app.gesture, Some(Gesture::Spot { .. } | Gesture::Eye { .. } | Gesture::Brush { .. })) {
+        app.gesture = None;
+        app.brush_live = None;
+    }
     // a release in the same frame as a new press ends the older one, which is judged first
     if fresh && (!released || app.press_photo.is_none()) {
         app.press_photo = Some(pressed_on);

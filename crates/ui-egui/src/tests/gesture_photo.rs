@@ -182,3 +182,51 @@ fn a_press_in_the_same_frame_as_a_keyboard_photo_step_belongs_to_the_photo_it_wa
     frame(&mut h, vec![button(b, egui::PointerButton::Primary, false)]);
     assert_eq!(spot_count(&h), 0);
 }
+
+/// A stroke whose tool was put away before the release never sees it: it must not wait for the next press.
+#[test]
+fn a_stroke_released_in_another_panel_adds_nothing_to_the_next_one() {
+    // the next press comes after idle frames, or in the very next one
+    for idle in [2, 0] {
+        let mut h = loupe("panel.remove");
+        pointer(&mut h, "down", 0.3, 0.3);
+        pointer(&mut h, "drag", 0.35, 0.35);
+        pointer(&mut h, "drag", 0.4, 0.4);
+        exec(&mut h, "panel.edit", json!({}));
+        h.step();
+        let left = egui::PointerButton::Primary;
+        let (old, new) = (on_photo(&h, 0.4), on_photo(&h, 0.7));
+        frame(&mut h, vec![button(old, left, false)]);
+        for _ in 0..idle {
+            h.step();
+        }
+        // (both without a frame of their own: the press is the next thing the photo sees)
+        h.app.run("library.next", json!({})).unwrap();
+        h.app.run("panel.remove", json!({})).unwrap();
+        frame(&mut h, vec![egui::Event::PointerMoved(new), button(new, left, true)]);
+        frame(&mut h, vec![button(new, left, false)]);
+        h.step();
+        let spots: Vec<_> = h.app.session.catalog.photos().flat_map(|p| p.develop.spots.clone()).collect();
+        assert_eq!(spots.len(), 1, "idle {idle}: the click adds its own spot");
+        assert_eq!(spots[0].points.len(), 1, "idle {idle}: and nothing of the old stroke: {:?}", spots[0].points);
+    }
+}
+
+/// As above, for a mask's brush: what was painted before its panel closed is not painted by the next press.
+#[test]
+fn a_mask_brush_stroke_released_in_another_panel_is_not_carried_on() {
+    let mut h = loupe("panel.masking");
+    exec(&mut h, "tool.brush", json!({}));
+    h.step();
+    let left = egui::PointerButton::Primary;
+    pointer(&mut h, "down", 0.3, 0.3);
+    pointer(&mut h, "drag", 0.35, 0.35);
+    pointer(&mut h, "drag", 0.4, 0.4);
+    assert!(matches!(h.app.gesture, Some(crate::panels::detail::Gesture::Brush { .. })), "painting");
+    exec(&mut h, "panel.edit", json!({}));
+    h.step();
+    let old = on_photo(&h, 0.4);
+    frame(&mut h, vec![button(old, left, false)]);
+    h.step();
+    assert!(h.app.gesture.is_none(), "the stroke is over: {:?}", h.app.gesture);
+}
