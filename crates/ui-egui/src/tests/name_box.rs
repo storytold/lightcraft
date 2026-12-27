@@ -446,13 +446,17 @@ fn a_name_chosen_with_the_arrows_stays_chosen_when_the_list_changes_order() {
 #[test]
 fn tab_on_a_photos_only_face_saves_and_closes_the_box() {
     let (mut h, id) = loupe([Some("Zed"), None, None]);
-    set_regions(&mut h, id, vec![region(0.1, Some("Zed"))]);
-    step(&mut h);
-    open(&mut h, 0);
-    type_text(&mut h, "Bea");
-    key(&mut h, "tab");
-    assert_eq!(names(&h, id), [n("Bea")]);
-    assert!(h.app.ui.name_edit.is_none(), "there is no other face to move to");
+    for (shift, name) in [(false, "Bea"), (true, "Cy")] {
+        set_regions(&mut h, id, vec![region(0.1, Some("Zed"))]);
+        step(&mut h);
+        open(&mut h, 0);
+        type_text(&mut h, name);
+        ok(&mut h, "ui.key", json!({"key": "tab", "shift": shift}));
+        assert_eq!(names(&h, id), [n(name)]);
+        assert!(h.app.ui.name_edit.is_none(), "there is no other face to move to");
+        key(&mut h, "enter");
+        assert_eq!(names(&h, id), [n(name)], "an Enter after it does not bring the old name back");
+    }
 }
 
 #[test]
@@ -498,8 +502,8 @@ fn a_screenshot_drawn_off_screen_leaves_the_open_box_alone() {
     let (mut h, _) = loupe([None, None, None]);
     open(&mut h, 0);
     type_text(&mut h, "Cy");
-    let r = h.request("ui.screenshot", json!({"headless": true}), T);
-    assert_eq!(r["ok"], true, "{r}");
+    let main = h.view.ctx.clone();
+    h.app.headless_screenshot(&main, false);
     step(&mut h);
     assert_eq!(shown(&h), "Cy", "the box is still open on what was typed");
 }
