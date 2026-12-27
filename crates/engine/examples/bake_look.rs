@@ -5,15 +5,16 @@
 //!
 //! A look is the whole rendering from white-balanced camera RGB: each grid node (CIELAB through the forward matrix)
 //! is rendered the way the finishing stage renders a starting look (matrix, hue/saturation table, tone map on
-//! luminance, chroma curve, highlights desaturated to white) and stored as Adobe RGB. A look takes camera RGB with
-//! only the dynamic range gain, so the tone curve is placed for raw exposure bias `BIAS` (the curves are pooled on
-//! the bias-corrected scale): -1.72 for an X-T5 at DR100 from ISO 250.
+//! luminance, chroma curve, highlights desaturated to white) and stored as Adobe RGB. The tone curve is placed for
+//! raw exposure bias `BIAS` (-1.72 at DR100 from ISO 250 on the X-T5). When rendering, LightCraft scales each raw
+//! to that reference exposure.
 //!
 //! usage: cargo run --release -p lightcraft-engine --example bake_look -- OUT.json MODEL GROUP BIAS ID=NAME=PROFILE.json…
 //! Prints, per look, how far the baked grid is from rendering the profile directly (CIE76 dE over camera colours).
 use lightcraft_color::{ADOBE_RGB, D50, D65, Mat3, REC2020, bradford, luminance_2020};
+use lightcraft_engine::camera_looks::{pack_nodes, profile_id};
 use lightcraft_pipeline::hue_sat::HueSat;
-use lightcraft_pipeline::looks::{Axis, Look};
+use lightcraft_pipeline::looks::{Axis, Look, LookLabel};
 use lightcraft_pipeline::tone::{CameraTone, ToneMap};
 use lightcraft_raw::profile::HsvTable;
 
@@ -88,7 +89,11 @@ fn main() -> Result<(), String> {
     let [out, model, group, bias, entries @ ..] = args.as_slice() else {
         return Err("usage: bake_look OUT.json MODEL GROUP BIAS ID=NAME=PROFILE.json…".into());
     };
-    let bias: f32 = bias.parse().map_err(|_| "BIAS is a number of EV")?;
+    let bias: f64 = bias.parse().map_err(|_| "BIAS is a number of EV")?;
+    if !bias.is_finite() || bias.abs() > 16.0 {
+        return Err("BIAS must be within ±16 EV".into());
+    }
+    let scale = bias.exp2() as f32;
     let to_adobe = REC2020.to_space(&ADOBE_RGB).to_f32();
     let mut profiles = Vec::new();
     for entry in entries {
@@ -108,7 +113,6 @@ fn main() -> Result<(), String> {
     let mut looks = Vec::new();
     for (id, name, path, p) in &profiles {
         // the curve takes the raw with its bias undone; a look's camera RGB keeps it
-        let scale = bias.exp2();
         let curve = CameraTone::new(p.tone.knots().map(|[x, y]| [x * scale, y]))
             .and_then(|t| t.with_chroma(*p.tone.chroma()))
             .ok_or(format!("{path}: the curve doesn't scale by {scale}"))?;
@@ -125,22 +129,21 @@ fn main() -> Result<(), String> {
         };
         let (nl, nab) = (LIGHTNESS.2, AB.2);
         let mut nodes = Vec::with_capacity(nl * nab * nab);
-        let mut hex = String::with_capacity(nl * nab * nab * 12);
+        let mut codes = Vec::with_capacity(nl * nab * nab * 3);
         for l in 0..nl {
             for a in 0..nab {
                 for b in 0..nab {
                     let v = node(l, a, b);
                     let q = v.map(|c| ((f64::from(c) - NODE_OFFSET) / NODE_STEP).round().clamp(0.0, 65535.0) as u16);
-                    for c in q {
-                        hex.push_str(&format!("{c:04x}"));
-                    }
+                    codes.extend(q);
                     nodes.push(q.map(|c| (f64::from(c) * NODE_STEP + NODE_OFFSET) as f32));
                 }
             }
         }
         // how much the grid loses against rendering the profile itself, over camera colours of photos
         let axis = |(lo, hi, n): (f64, f64, usize)| Axis { min: lo as f32, max: hi as f32, n };
-        let look = Look::new(&format!("look:{id}"), model, name, group, "", forward.0, WHITE, axis(LIGHTNESS), axis(AB), nodes)?;
+        let label = LookLabel { id: &profile_id(model, id), model, name, group, description: "" };
+        let look = Look::new(label, forward.0, WHITE, axis(LIGHTNESS), axis(AB), nodes)?;
         let mut des = Vec::new();
         let mut seed = 0x2545_f491u32;
         let mut rnd = || {
@@ -162,11 +165,11 @@ fn main() -> Result<(), String> {
             "id": id,
             "name": name,
             "description": format!("Fitted to the {model}'s own {name} conversions. Not made or endorsed by Fujifilm."),
-            "nodes": hex,
+            "packed": pack_nodes(&codes, nl, nab)?,
         }));
     }
     let file = serde_json::json!({
-        "version": 1,
+        "version": 2,
         "model": model,
         "group": group,
         "input": {

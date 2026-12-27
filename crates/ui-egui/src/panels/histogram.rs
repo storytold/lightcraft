@@ -127,6 +127,10 @@ pub fn clipping_rects_in(plot: Rect, scroll_bar_width: f32, scroll_bar_outer_mar
 /// the drag moves that control, a double-click resets it. Returns what the highlight and the readout
 /// should show, `None` when the pointer is nowhere near a zone.
 ///
+/// Call it only on a pass that draws for real: it writes develop commands and closes the interaction, so a
+/// measuring run (a sizing pass, the SDK's measure) must not take the pointer's release (`histogram` gates it on
+/// `crate::panels::detail::host::live`).
+///
 /// `plot` is the plot's rect: the strip under it (the readout and the EXIF line) is not a zone, and
 /// neither are the clipping buttons in the plot's top corners, which take their own presses.
 pub fn interact(app: &mut LightcraftApp, ui: &egui::Ui, resp: &Response, plot: Rect, id: PhotoId) -> Option<Active> {
@@ -138,7 +142,7 @@ pub fn interact(app: &mut LightcraftApp, ui: &egui::Ui, resp: &Response, plot: R
     // origin, so a drag is judged by where it started
     let hovered = resp.hover_pos().and_then(zone_of);
     let pressed = ui.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos()).and_then(zone_of);
-    let was_dragging = matches!(app.gesture, Some(Gesture::HistogramDrag { .. }));
+    let was_dragging = owns_drag(app);
     // a drag cut short — the release went elsewhere, the panel closed — leaves the interaction open:
     // with no button held the gesture is over, as the crop tool's gestures decide too
     if was_dragging && !resp.drag_stopped() && !ui.input(|i| i.pointer.any_down()) {
@@ -150,12 +154,13 @@ pub fn interact(app: &mut LightcraftApp, ui: &egui::Ui, resp: &Response, plot: R
         && let Some(zone) = pressed
         && let Some(spec) = zone.spec()
         && app.run("develop.beginInteraction", json!({"label": spec.label})).is_ok()
+        && let Some(owner) = interaction(app)
     {
         app.ui.dragging_control = Some(spec.id.to_string());
-        app.gesture = Some(Gesture::HistogramDrag { control: zone.control, value: value_of(app, id, spec) });
+        app.gesture = Some(Gesture::HistogramDrag { control: zone.control, value: value_of(app, id, spec), owner });
     }
     // 2. the drag moves the locked zone's control, wherever the pointer has gone since
-    if let Some(Gesture::HistogramDrag { control, value }) = app.gesture.clone()
+    if let Some(Gesture::HistogramDrag { control, value, owner }) = app.gesture.clone()
         && let Some(spec) = controls::find(control)
     {
         if resp.dragged() || resp.drag_stopped() {
@@ -172,7 +177,7 @@ pub fn interact(app: &mut LightcraftApp, ui: &egui::Ui, resp: &Response, plot: R
                 resp.drag_delta().x
             };
             let next = dragged(spec, value, dx, width, ui.input(|i| i.modifiers.shift));
-            app.gesture = Some(Gesture::HistogramDrag { control, value: next });
+            app.gesture = Some(Gesture::HistogramDrag { control, value: next, owner });
             let v = quantized(spec, next);
             if value_of(app, id, spec) != v {
                 let _ = app.run("develop.set", json!({"control": control, "value": v}));
@@ -206,11 +211,39 @@ pub fn interact(app: &mut LightcraftApp, ui: &egui::Ui, resp: &Response, plot: R
     Some(Active { zone, value: value_of(app, id, spec), dragging })
 }
 
-/// End the histogram drag: the interaction commits the whole drag as one undo step.
-fn finish(app: &mut LightcraftApp) {
+fn interaction(app: &LightcraftApp) -> Option<(u64, u64)> {
+    Some((app.session.library_generation(), app.session.interaction_serial()?))
+}
+
+/// Another client may already have started a replacement interaction.
+fn owns_drag(app: &mut LightcraftApp) -> bool {
+    let Some(Gesture::HistogramDrag { owner, .. }) = app.gesture else { return false };
+    if interaction(app) == Some(owner) {
+        return true;
+    }
+    clear_drag(app);
+    false
+}
+
+/// A hidden or replaced RGB plot will never see the pointer release. End
+/// its edit before changing the view so a failed toggle is safe to retry.
+pub(crate) fn prepare_change(app: &mut LightcraftApp, show: bool, mode: crate::state::HistogramMode) -> Result<(), String> {
+    if owns_drag(app) && (!show || mode == crate::state::HistogramMode::Lab) {
+        clear_drag(app);
+        app.try_end_drag()?;
+    }
+    Ok(())
+}
+
+fn clear_drag(app: &mut LightcraftApp) {
     app.gesture = None;
     app.ui.dragging_control = None;
-    let _ = app.run("develop.endInteraction", json!({}));
+}
+
+/// End the histogram drag: the interaction commits the whole drag as one undo step.
+fn finish(app: &mut LightcraftApp) {
+    clear_drag(app);
+    app.end_drag();
 }
 
 /// A control's value on the photo, or its default when the photo has no settings yet.

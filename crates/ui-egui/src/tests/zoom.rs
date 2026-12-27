@@ -80,7 +80,10 @@ fn a_pending_crop_or_rotation_does_not_reuse_the_old_textures_aspect() {
             histogram: None,
             ms: 0.0,
             quick: None,
+            full_res: false,
+            first_pixel: None,
             pixels: None,
+            slide_photo: None,
         },
     );
     edit(&mut h, |d| d.crop.geometry.rect = lightcraft_geom::Rect::new(0.25, 0.2, 0.75, 0.2 + 1.0 / 3.0));

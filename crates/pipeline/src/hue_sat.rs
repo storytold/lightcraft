@@ -3,7 +3,7 @@
 //! measured looks ([`crate::looks`]) undo it again at render time to recover the camera's colour.
 
 use lightcraft_color::{D50, D65, Mat3, PROPHOTO, REC2020, bradford, luminance_2020};
-use lightcraft_raw::profile::HsvTable;
+use lightcraft_raw::profile::{HsvTable, HsvTableApply};
 
 /// Linear Rec.2020 D65 → linear ProPhoto RGB D50, the space DNG hue/saturation tables work in.
 pub fn to_prophoto() -> Mat3 {

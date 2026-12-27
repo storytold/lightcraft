@@ -9,7 +9,8 @@
 # app renders the photo (the look's input is the same for every look of a model, so one probe serves them all).
 # LIST names, per look, the raws to fit and the folder of the camera's conversions in that look: a line
 # "#look ID" starts a block, then "STEM<TAB>JPEG_DIR" lines (JPEG_DIR/<stem>.jpg). LOOKS is the look file to start
-# from: its forward matrix and grid are kept, and its nodes are the prior where the photos have no colour.
+# from, in the version 2 packed format: its forward matrix and grid are kept, and its nodes are the prior where
+# the photos have no colour. The output uses the same packed format.
 #
 # Method: both images are shrunk to EDGE px (box filter; the probe in CIELAB, which it is linear in), pixels on edges
 # and near the border are left out (the camera's and LightCraft's lens corrections and resampling differ there), and
@@ -19,7 +20,12 @@
 # --val LIST reports the mean CIE76 dE of the prior and the fit on other raws. No camera maker's data is used.
 #
 # usage: fit_look.py PROBE_DIR LIST LOOKS.json OUT.json [--smooth S (0.3)] [--prior P (0.001)] [--edge E (300)] [--val LIST]
-import json, os, sys
+import base64
+import json
+import os
+import sys
+import zlib
+
 import numpy as np
 import scipy.sparse as sp
 import scipy.sparse.linalg as spl
@@ -108,14 +114,37 @@ def second_diff(lax, abx):
     return sp.csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(k, nl * nab * nab))
 
 
-def decode(hexs, off, step):
-    v = np.frombuffer(bytes.fromhex(hexs), dtype=">u2").astype(np.float64)
-    return (v * step + off).reshape(-1, 3)
+def unpack_codes(packed, grid_shape):
+    """Read the channel-major 16-bit differences documented in camera_looks::packed_codes."""
+    data = zlib.decompress(base64.b64decode(packed, validate=True))
+    high, low = np.frombuffer(data, dtype=np.uint8).astype(np.uint16).reshape(2, -1)
+    zigzag = (high << 8) | low
+    grid = ((zigzag >> 1) ^ -(zigzag & 1)).reshape(3, *grid_shape)
+    # All differences and sums wrap at 16 bits.
+    for axis in (3, 2, 1):
+        grid = np.cumsum(grid, axis=axis, dtype=np.uint16)
+    return grid.reshape(3, -1).T
 
 
-def encode(nodes, off, step):
-    q = np.clip(np.round((nodes - off) / step), 0, 65535).astype(">u2")
-    return q.tobytes().hex()
+def pack_codes(codes, grid_shape):
+    """Pack interleaved RGB node codes using LightCraft's version 2 layout."""
+    grid = codes.T.reshape(3, *grid_shape)
+    for axis in (3, 2, 1):
+        grid = np.diff(grid, axis=axis, prepend=np.uint16(0))
+    signed = grid.view(np.int16)
+    zigzag = ((signed << 1) ^ (signed >> 15)).view(np.uint16)
+    high = (zigzag >> 8).astype(np.uint8).tobytes()
+    low = zigzag.astype(np.uint8).tobytes()
+    return base64.b64encode(zlib.compress(high + low, level=9)).decode("ascii")
+
+
+def decode(packed, grid_shape, off, step):
+    return unpack_codes(packed, grid_shape).astype(np.float64) * step + off
+
+
+def encode(nodes, grid_shape, off, step):
+    codes = np.clip(np.round((nodes - off) / step), 0, 65535).astype(np.uint16)
+    return pack_codes(codes, grid_shape)
 
 
 def lab_of_enc(enc):
@@ -132,7 +161,10 @@ def main():
     probe_dir, listing, looks_json, out = a
     smooth, prior, edge = float(opt["--smooth"]), float(opt["--prior"]), int(opt["--edge"])
     f = json.load(open(looks_json, encoding="utf-8"))
+    if f["version"] != 2:
+        sys.exit("expected a version 2 camera look file")
     lax, abx = tuple(f["input"]["lightness"]), tuple(f["input"]["ab"])
+    grid_shape = (lax[2], abx[2], abx[2])
     off, step = f["node_offset"], f["node_step"]
     blocks, cur = {}, None
     for line in open(listing, encoding="utf-8"):
@@ -158,7 +190,7 @@ def main():
         lid = look["id"]
         if lid not in blocks:
             continue
-        x0 = decode(look["nodes"], off, step)
+        x0 = decode(look["packed"], grid_shape, off, step)
         ins, tgs = [], []
         for stem, jdir in blocks[lid]:
             r = pairs(probe_dir, stem, jdir, edge, lax, abx)
@@ -190,8 +222,10 @@ def main():
                 Wv, yv = weights(np.concatenate(vi), lax, abx), np.concatenate(vt)
                 msg += f", val dE {np.mean(np.linalg.norm(lab_of_enc(Wv @ x0) - lab_of_enc(yv), axis=-1)):.2f} -> {np.mean(np.linalg.norm(lab_of_enc(Wv @ x) - lab_of_enc(yv), axis=-1)):.2f}"
         print(msg, flush=True)
-        look["nodes"] = encode(x, off, step)
-    json.dump(f, open(out, "w", encoding="utf-8"))
+        look["packed"] = encode(x, grid_shape, off, step)
+    with open(out, "w", encoding="utf-8") as output:
+        json.dump(f, output, ensure_ascii=False, indent=2)
+        output.write("\n")
     # the file is written so the fitted looks aren't lost, but it still holds starting nodes for these
     if unfitted:
         sys.exit(f"not fitted, left at their starting nodes: {', '.join(unfitted)}")

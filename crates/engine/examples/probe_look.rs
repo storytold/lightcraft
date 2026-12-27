@@ -11,7 +11,7 @@
 use lightcraft_engine::Session;
 use lightcraft_engine::catalog::PhotoId;
 use lightcraft_engine::export::{ExportOptions, export_photo};
-use lightcraft_pipeline::looks::{self, Axis, Look};
+use lightcraft_pipeline::looks::{self, Axis, Look, LookLabel};
 use serde_json::json;
 
 const LIGHTNESS: Axis = Axis { min: 0.0, max: 100.0, n: 17 };
@@ -39,7 +39,8 @@ fn main() -> Result<(), String> {
     let v: serde_json::Value = serde_json::from_str(file).map_err(|e| e.to_string())?;
     let forward: [[f64; 3]; 3] = serde_json::from_value(v["input"]["forward_matrix"].clone()).map_err(|e| e.to_string())?;
     let white: [f64; 3] = serde_json::from_value(v["input"]["white"].clone()).map_err(|e| e.to_string())?;
-    let probe = Look::new(id, &real.model, &real.name, &real.group, "probe", forward, white, LIGHTNESS, AB, nodes)?;
+    let label = LookLabel { id, model: &real.model, name: &real.name, group: &real.group, description: "probe" };
+    let probe = Look::new(label, forward, white, LIGHTNESS, AB, nodes)?;
     looks::register(probe);
     std::fs::create_dir_all(out).map_err(|e| format!("{out}: {e}"))?;
     let o =
@@ -60,7 +61,8 @@ fn main() -> Result<(), String> {
         let r = s.execute("library.import", &json!({"paths": [path]})).map_err(|e| e.to_string())?;
         let pid = r["imported"][0].as_u64().ok_or(format!("{raf}: not imported"))?;
         s.execute("library.select", &json!({"ids": [pid], "active": pid})).map_err(|e| e.to_string())?;
-        s.execute("develop.merge", &json!({"settings": {"profile": {"id": id, "amount": 100}}})).map_err(|e| e.to_string())?;
+        // Export runs the normal RAW loader, including its look exposure correction.
+        s.execute("develop.profile", &json!({"id": id, "amount": 100})).map_err(|e| e.to_string())?;
         let e = export_photo(&mut s, PhotoId(pid), &o, 1)?;
         let stem = stem_of(raf);
         let dst = std::path::Path::new(out).join(format!("{stem}.tif"));

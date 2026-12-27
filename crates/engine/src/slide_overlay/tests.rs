@@ -221,6 +221,7 @@ fn hostile_settings_are_refused_or_clamped_and_never_panic() {
         json!({"removeText": 0}),
         json!({"removeText": -1}),
         json!({"watermark": {"size": 9}}),
+        json!({"watermark": {"text": "{caption}", "photoTags": true}}),
         json!({"watermark": 5}),
         json!({"showWatermark": "yes"}),
         json!({"glitter": true}),

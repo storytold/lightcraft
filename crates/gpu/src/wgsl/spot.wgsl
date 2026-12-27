@@ -1,6 +1,8 @@
-// Spot removal (`lightcraft_pipeline::spots::apply`), one spot at a time, on the image in place.
+// Spot removal (`lightcraft_pipeline::spots::apply`), one spot at a time, written to the image in
+// place. Every spot reads its source, its target tone and its automatic source from `orig`, a copy
+// of the image as it was before any spot; only the blend reads the image itself.
 // Bindings: img (rgb, read-write), pts (f32 data: see each kernel), al / sp / df / wt (work buffers
-// over the spot's box: alpha, source patch, masked difference, weights).
+// over the spot's box: alpha, source patch, masked difference, weights), orig (rgb, read-only).
 //
 // Parameters of spot_prep / spot_apply: W, H, BX, BY, BW, BH, NPTS, R, INNER, OPACITY, OFFX, OFFY,
 // HEAL. `pts`: the stroke's points (x, y; output pixels).
@@ -16,7 +18,7 @@ fn px_at(x: i32, y: i32) -> vec3<f32> {
     let w = i32(pu(0u));
     let h = i32(pu(1u));
     let i = u32(clamp(y, 0, h - 1) * w + clamp(x, 0, w - 1));
-    return vec3<f32>(img[3u * i], img[3u * i + 1u], img[3u * i + 2u]);
+    return vec3<f32>(orig[3u * i], orig[3u * i + 1u], orig[3u * i + 2u]);
 }
 
 // `Rgb32f::sample_bilinear` (pixel centres at +0.5).
@@ -72,7 +74,7 @@ fn spot_prep(@builtin(global_invocation_id) gid: vec3<u32>) {
     sp[3u * i + 1u] = s.y;
     sp[3u * i + 2u] = s.z;
     let gi = gy * pu(0u) + gx;
-    let t = vec3<f32>(img[3u * gi], img[3u * gi + 1u], img[3u * gi + 2u]);
+    let t = vec3<f32>(orig[3u * gi], orig[3u * gi + 1u], orig[3u * gi + 2u]);
     let outside = select(0.0, 1.0, alpha < 0.02);
     let m = (t - s) * outside;
     df[3u * i] = m.x;

@@ -8,14 +8,15 @@
 
 use lightcraft_raw::{RawData, decode, probe_info};
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const RECORDS: &str = include_str!("../../../../docs/raw/coverage-sweep.tsv");
 
 #[test]
 fn coverage_sweep_sensor_decodes_are_pinned() {
-    let corpus =
-        std::env::var_os("LIGHTCRAFT_CORPUS").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"));
+    let corpus = std::env::var_os("LIGHTCRAFT_CORPUS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"));
     let mut checked = 0;
     for line in RECORDS.lines().filter(|line| !line.starts_with('#')).skip(1) {
         let columns: Vec<_> = line.split('\t').collect();
@@ -30,7 +31,7 @@ fn coverage_sweep_sensor_decodes_are_pinned() {
             }
             Err(error) => panic!("{}: {error}", path.display()),
         };
-        assert_eq!(format!("{:x}", Sha256::digest(&bytes)), columns[5], "{name}: file SHA-256");
+        assert_eq!(Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect::<String>(), columns[5], "{name}: file SHA-256");
         let raw = decode(&bytes).unwrap_or_else(|error| panic!("{name}: {error}"));
         raw.validate().unwrap();
         assert_eq!(raw.info(), probe_info(&bytes).unwrap(), "{name}: probe and decode disagree");

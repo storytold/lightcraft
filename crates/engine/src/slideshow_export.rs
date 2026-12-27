@@ -267,8 +267,10 @@ pub struct Prepared {
     pub height: usize,
     fade_color: Option<[u8; 3]>,
     guard: OriginalGuard,
-    /// Problems found while preparing (photos not in the library).
+    /// Problems found while preparing (photos not in the library, or that can't be exported).
     pub warnings: Vec<String>,
+    /// Photos left out while preparing; the result's `skipped` starts from it.
+    skipped: usize,
 }
 
 /// The size of a slide whose long side is `long` at `ratio` (width / height).
@@ -304,6 +306,7 @@ pub fn prepare(s: &mut Session, p: &Value) -> Result<Prepared, String> {
     let clamp = |d: f64| if d.is_finite() { d.clamp(SLIDE_MIN, SLIDE_MAX) } else { play.slide_duration };
     let layout = s.slide_layout.clone().sanitized();
     let mut warnings = Vec::new();
+    let mut skipped = 0;
     let mut slides = Vec::with_capacity(ids.len() + 2);
     let title = |s: &Session, t: Title, d: f64| Slide {
         source: Source::Title { title: t, compose: s.title_compose(t, width, height) },
@@ -316,6 +319,7 @@ pub fn prepare(s: &mut Session, p: &Value) -> Result<Prepared, String> {
     for id in ids {
         let Some(photo) = s.catalog.photo(id).cloned() else {
             warnings.push(format!("photo {} is not in the library; skipped", id.0));
+            skipped += 1;
             continue;
         };
         let aspect = s.slide_photo_aspect(id).unwrap_or(1.5);
@@ -324,6 +328,7 @@ pub fn prepare(s: &mut Session, p: &Value) -> Result<Prepared, String> {
             Ok(job) => job,
             Err(e) => {
                 warnings.push(format!("{}: {e}; skipped", photo.file_name));
+                skipped += 1;
                 continue;
             }
         };
@@ -358,7 +363,7 @@ pub fn prepare(s: &mut Session, p: &Value) -> Result<Prepared, String> {
         }
     }
     s.check_write_target(&request.path)?;
-    Ok(Prepared { request, slides, width, height, fade_color: play.fade_color, guard: s.original_guard(), warnings })
+    Ok(Prepared { request, slides, width, height, fade_color: play.fade_color, guard: s.original_guard(), warnings, skipped })
 }
 
 /// What an export wrote.
@@ -479,7 +484,7 @@ impl Prepared {
         let (w, h) = (self.width, self.height);
         let total = self.slides.len() as u64;
         let mut warnings = std::mem::take(&mut self.warnings);
-        let mut skipped = 0;
+        let mut skipped = self.skipped;
         let slides = std::mem::take(&mut self.slides);
         for (i, slide) in slides.into_iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
@@ -511,9 +516,13 @@ impl Prepared {
         if pages == 0 {
             return Err("no slide could be rendered".into());
         }
-        let bytes = pdf.len();
         let catalog = if self.request.settings.full_screen { " /PageMode /FullScreen" } else { "" };
-        pdf.finish(catalog)?.into_inner().map_err(|e| format!("PDF: {}", e.error()))?.sync_all().map_err(|e| format!("PDF: {e}"))?;
+        // close the file before the rename below; renaming an open file can fail on Windows
+        let bytes = {
+            let file = pdf.finish(catalog)?.into_inner().map_err(|e| format!("PDF: {}", e.error()))?;
+            file.sync_all().map_err(|e| format!("PDF: {e}"))?;
+            file.metadata().map_err(|e| format!("PDF: {e}"))?.len()
+        };
         part.commit(&self.guard)?;
         progress(total, total, "");
         let mut out = self.summary(Format::Pdf, pages, skipped, warnings);
@@ -535,7 +544,7 @@ impl Prepared {
         let (w, h) = (self.width, self.height);
         let total = self.slides.len() as u64;
         let mut warnings = std::mem::take(&mut self.warnings);
-        let mut skipped = 0;
+        let mut skipped = self.skipped;
         let mut parts = Vec::new();
         let mut bytes = 0usize;
         let slides = std::mem::take(&mut self.slides);
@@ -592,7 +601,7 @@ impl Prepared {
         let mut mux = VideoWriter::new(BufWriter::new(file), container, w as u32, h as u32, fps).map_err(|e| e.to_string())?;
         let total = self.total();
         let mut warnings = std::mem::take(&mut self.warnings);
-        let mut skipped = 0;
+        let mut skipped = self.skipped;
         let mut slides_done = 0;
         let mut samples = 0u64;
         let mut keys = 0u64;
