@@ -2,30 +2,35 @@
 //! resuming, checks, the pure-Rust HTTPS client) is the `lightcraft-fetch` crate; this module
 //! says what SAM 3 needs and where it may come from.
 //!
-//! The weights are never part of LightCraft (SAM License, see docs/ai-masks.md); where they are
-//! downloaded from is configured by [`DEFAULT_MIRRORS`] and the user's own list.
+//! The weights are never part of LightCraft (SAM License, see docs/ai-masks.md). Two downloads are known: the
+//! whole model ([`SAM3_FILES`]), from the user's own mirrors, and the text detector alone ([`DETECTOR_FILES`]), from
+//! a public repository.
 
 pub use lightcraft_fetch::*;
 
 use std::path::Path;
+
+const VOCAB: FileSpec = FileSpec {
+    name: "vocab.json",
+    size: Some(862_328),
+    sha256: Some("5047b556ce86ccaf6aa22b3ffccfc52d391ea4accdab9c2f2407da5b742d4363"),
+    max: 4 << 20,
+};
+
+const MERGES: FileSpec = FileSpec {
+    name: "merges.txt",
+    size: Some(524_619),
+    sha256: Some("9fd691f7c8039210e0fced15865466c65820d09b63988b0174bfe25de299051a"),
+    max: 4 << 20,
+};
 
 /// The `facebook/sam3` checkpoint files [`crate::Sam3::load`] needs.
 ///
 /// All three are pinned (exact size + SHA-256) to the official `facebook/sam3` checkpoint files,
 /// checked against a copy of them on 2026-10-13.
 pub const SAM3_FILES: &[FileSpec] = &[
-    FileSpec {
-        name: "vocab.json",
-        size: Some(862_328),
-        sha256: Some("5047b556ce86ccaf6aa22b3ffccfc52d391ea4accdab9c2f2407da5b742d4363"),
-        max: 4 << 20,
-    },
-    FileSpec {
-        name: "merges.txt",
-        size: Some(524_619),
-        sha256: Some("9fd691f7c8039210e0fced15865466c65820d09b63988b0174bfe25de299051a"),
-        max: 4 << 20,
-    },
+    VOCAB,
+    MERGES,
     FileSpec {
         name: crate::WEIGHTS_FILE,
         size: Some(SAM3_WEIGHTS_SIZE),
@@ -37,7 +42,26 @@ pub const SAM3_FILES: &[FileSpec] = &[
 /// Size of the official `model.safetensors` (3.44 GB).
 pub const SAM3_WEIGHTS_SIZE: u64 = 3_439_938_512;
 
-/// Where LightCraft downloads the model from, in order: each is a base URL, and file `f` is at
+/// SAM 3.1's text detector alone, as `unsloth/sam3.1` converts it from `facebook/sam3.1`: enough for descriptions, but
+/// it has no click decoder ([`crate::Sam3::has_clicks`]). The tokenizer files are the ones of `facebook/sam3`.
+pub const DETECTOR_FILES: &[FileSpec] = &[
+    VOCAB,
+    MERGES,
+    FileSpec {
+        name: crate::WEIGHTS_FILE,
+        size: Some(DETECTOR_WEIGHTS_SIZE),
+        sha256: Some("28cd71c60e3034fc05ab67aa6b960d5340087fc72e456f2989b50294dd6b4dc9"),
+        max: DETECTOR_WEIGHTS_SIZE,
+    },
+];
+
+/// Size of the text detector's `model.safetensors` (1.68 GB).
+pub const DETECTOR_WEIGHTS_SIZE: u64 = 1_680_935_372;
+
+/// Where [`DETECTOR_FILES`] are: a public Hugging Face repository (no account), pinned to one revision.
+pub const DETECTOR_MIRRORS: &[&str] = &["https://huggingface.co/unsloth/sam3.1/resolve/cd3538905f98152ba184d2791fc5aa5d06e2ae45"];
+
+/// Where LightCraft downloads the whole model from, in order: each is a base URL, and file `f` is at
 /// `<base>/<f>`.
 /// Hugging Face's `facebook/sam3` can't be a default: it is gated (each user must accept the
 /// SAM License there and download with their own token).

@@ -271,8 +271,8 @@ pub struct Prediction {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Sam3 {
-    /// Load from a directory holding `model.safetensors` (the `facebook/sam3` checkpoint in
-    /// Hugging Face format), `vocab.json` and `merges.txt`.
+    /// Load from a directory holding `model.safetensors` (the `facebook/sam3` checkpoint in Hugging Face format, or
+    /// the text detector alone as in `unsloth/sam3.1`: see [`Sam3::has_clicks`]), `vocab.json` and `merges.txt`.
     pub fn load(dir: &Path) -> Result<Self> {
         Self::load_on(dir, best_device())
     }
@@ -549,8 +549,18 @@ impl Sam3 {
         neck::Neck::new(Self::vb(&self.weights, &self.device).pp(prefix))?.forward(&enc.backbone, 3)
     }
 
-    /// Compute the click decoder's features for `enc` now (so the first click is fast).
+    /// Whether the checkpoint has the click decoder ([`Sam3::segment_clicks`]): one of the text detector alone
+    /// (`unsloth/sam3.1`) does not.
+    pub fn has_clicks(&self) -> bool {
+        self.weights.has_prefix("tracker_model.")
+    }
+
+    /// Compute the click decoder's features for `enc` now (so the first click is fast). Nothing to do for a checkpoint
+    /// without the click decoder: descriptions still work.
     pub fn prepare_clicks(&mut self, enc: &mut Encoded) -> Result<()> {
+        if !self.has_clicks() {
+            return Ok(());
+        }
         self.tracker()?;
         self.tracker_features(enc)
     }
@@ -559,6 +569,12 @@ impl Sam3 {
     pub fn segment_clicks(&mut self, enc: &mut Encoded, clicks: &[Click]) -> Result<Prediction> {
         if clicks.is_empty() {
             return Err(Error::Model("no clicks".into()));
+        }
+        if !self.has_clicks() {
+            return Err(Error::Model(
+                "the installed model only selects from a description; selecting the object at a point needs model.safetensors from facebook/sam3"
+                    .into(),
+            ));
         }
         // the prompt grows with every click: the editor takes at most this many (the engine's `MAX_CLICKS`)
         if clicks.len() > MAX_CLICKS {

@@ -24,6 +24,12 @@ struct Entry {
     end: u64,
 }
 
+/// What the names of the text detector's tensors start with (the vision backbone is among them).
+const DETECTOR_PREFIX: &str = "detector_model.";
+
+/// A tensor every detector has, as a checkpoint of the detector alone names it.
+const BARE_DETECTOR: &str = "vision_encoder.backbone.embeddings.patch_embeddings.projection.weight";
+
 /// An open safetensors file: its header, and the file to read tensor bytes from.
 pub struct Weights {
     file: Mutex<File>,
@@ -52,6 +58,7 @@ impl Weights {
             }
             let dtype = match v.get("dtype").and_then(|d| d.as_str()) {
                 Some("F32") => Ok(DType::F32),
+                Some("BF16") => Ok(DType::BF16),
                 other => Err(format!("{other:?}")),
             };
             let shape: Vec<usize> = v
@@ -75,6 +82,11 @@ impl Weights {
             }
             entries.insert(name, Entry { dtype, shape, start, end });
         }
+        // a detector saved on its own (transformers' `Sam3Model`, as `unsloth/sam3.1`) leaves out the prefix that
+        // the whole model's checkpoint gives its tensors
+        if entries.contains_key(BARE_DETECTOR) && !entries.keys().any(|k| k.starts_with(DETECTOR_PREFIX)) {
+            entries = entries.into_iter().map(|(name, e)| (format!("{DETECTOR_PREFIX}{name}"), e)).collect();
+        }
         Ok(Arc::new(Self { file: Mutex::new(file), entries, data_start: 8 + n }))
     }
 
@@ -92,12 +104,13 @@ impl Weights {
         self.entries.get(name).map(|e| e.shape.as_slice())
     }
 
-    /// Tensor `name` as stored, on the CPU.
+    /// Tensor `name` as f32, on the CPU.
     pub fn read(&self, name: &str) -> Result<Tensor> {
         let e = self.entries.get(name).ok_or_else(|| Error::Model(format!("missing tensor `{name}`")))?;
-        if let Err(dtype) = &e.dtype {
-            return Err(Error::Model(format!("{name}: unsupported dtype {dtype} (the SAM 3 checkpoint is F32)")));
-        }
+        let dtype = match &e.dtype {
+            Ok(dtype) => *dtype,
+            Err(dtype) => return Err(Error::Model(format!("{name}: unsupported dtype {dtype} (LightCraft reads F32 and BF16)"))),
+        };
         // checked against the file's length in `open`
         let len = usize::try_from(e.end.saturating_sub(e.start)).map_err(|_| Error::Model(format!("{name}: too large")))?;
         let mut bytes = vec![0u8; len];
@@ -106,7 +119,11 @@ impl Weights {
             f.seek(SeekFrom::Start(self.data_start + e.start)).map_err(|err| Error::Model(format!("{name}: {err}")))?;
             f.read_exact(&mut bytes).map_err(|err| Error::Model(format!("{name}: {err}")))?;
         }
-        let v: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+        let v: Vec<f32> = match dtype {
+            // a bf16 is the upper half of the f32 with the same value
+            DType::BF16 => bytes.as_chunks::<2>().0.iter().map(|c| f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16)).collect(),
+            _ => bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect(),
+        };
         Ok(Tensor::from_vec(v, e.shape.as_slice(), &Device::Cpu)?)
     }
 }
@@ -175,6 +192,37 @@ pub(crate) mod tests {
         assert!(err.contains("unsupported dtype") && err.contains("C64"), "{err}");
         assert_eq!(w.read("a").unwrap().dims(), &[2]);
         let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn bf16_tensors_read_as_the_same_values() {
+        let p = write("bf16", r#"{"a":{"dtype":"BF16","shape":[3],"data_offsets":[0,6]}}"#, 0);
+        let mut b = std::fs::read(&p).unwrap();
+        // 1.0, -2.0 and 0.15625
+        b.extend([0x3f80u16, 0xc000, 0x3e20].iter().flat_map(|v| v.to_le_bytes()));
+        std::fs::write(&p, b).unwrap();
+        let t = Weights::open(&p).unwrap().read("a").unwrap();
+        assert_eq!(t.to_vec1::<f32>().unwrap(), [1.0, -2.0, 0.15625]);
+        // two bytes a value: a header that counts four is refused
+        let wrong = write("bf16-size", r#"{"a":{"dtype":"BF16","shape":[3],"data_offsets":[0,12]}}"#, 12);
+        assert!(Weights::open(&wrong).is_err());
+        for f in [p, wrong] {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
+    #[test]
+    fn a_detector_saved_on_its_own_is_found_under_the_whole_models_names() {
+        let entry = r#"{"dtype":"F32","shape":[1],"data_offsets":[0,4]}"#;
+        let bare = write("bare", &format!(r#"{{"{BARE_DETECTOR}":{entry},"text_projection.bias":{entry}}}"#), 4);
+        let w = Weights::open(&bare).unwrap();
+        assert!(w.contains(&format!("{DETECTOR_PREFIX}{BARE_DETECTOR}")) && w.contains("detector_model.text_projection.bias"));
+        // the whole model's names stay as they are
+        let whole = write("whole", &format!(r#"{{"{DETECTOR_PREFIX}{BARE_DETECTOR}":{entry},"tracker_model.a":{entry}}}"#), 4);
+        assert!(Weights::open(&whole).unwrap().contains("tracker_model.a"));
+        for f in [bare, whole] {
+            let _ = std::fs::remove_file(f);
+        }
     }
 
     #[test]
