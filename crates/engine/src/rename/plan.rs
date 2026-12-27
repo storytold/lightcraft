@@ -187,6 +187,18 @@ impl Session {
     /// (all or nothing), then commit one undoable op, labelled `label(count)`, that points the
     /// photos (and their virtual copies) at the new paths. Undo moves the files back.
     pub(crate) fn apply_file_plans(&mut self, fs: &dyn MoveFs, plans: &[RenamePlan], label: &dyn Fn(usize) -> String) -> Result<usize> {
+        self.apply_file_plans_after(fs, plans, Vec::new(), label)
+    }
+
+    /// [`Session::apply_file_plans`] with the catalog changes `first` in the same undo step, ahead
+    /// of the photos' new paths.
+    pub(crate) fn apply_file_plans_after(
+        &mut self,
+        fs: &dyn MoveFs,
+        plans: &[RenamePlan],
+        first: Vec<Op>,
+        label: &dyn Fn(usize) -> String,
+    ) -> Result<usize> {
         // Never move a path from an obsolete preview. It may already belong to another photo.
         let mut sources = HashSet::new();
         for plan in plans {
@@ -201,7 +213,8 @@ impl Session {
         // A partly completed rename can already have the requested photo name. Repair
         // its sidecars before treating that empty move list as a successful retry.
         self.repair_sidecars_with(fs)?;
-        let mut ops = Vec::new();
+        let ahead = first.len();
+        let mut ops = first;
         // The catalog consumes the batch. Keep only ids and borrowed targets
         // for compensation, including any copies that share a physical move.
         let mut targets = Vec::new();
@@ -224,7 +237,7 @@ impl Session {
                 ops.push(Op::SetFile { id: p.id, file_name: plan.to.clone(), source });
             }
         }
-        let n = ops.len();
+        let n = ops.len() - ahead;
         let op = Op::Batch { ops };
         let moves: Vec<(String, String)> = plans
             .iter()
@@ -427,7 +440,7 @@ impl Session {
             .filter(|p| p.copy_of.is_none() && matches!(&p.source, Source::File { path } if from.contains(path.as_str())))
             .collect();
         let ids: Vec<PhotoId> = moving.iter().map(|p| p.id).collect();
-        let owners = crate::sidecar::StemOwners::among(&self.catalog, &ids);
+        let owners = crate::sidecar::StemOwners::among_present(&self.catalog, &ids, |path| from.contains(path) || fs.exists(Path::new(path)));
         let mut by_path: HashMap<&str, StemShare> = HashMap::new();
         let mut kinds: HashMap<&str, lightcraft_catalog::MediaKind> = HashMap::new();
         for p in moving {

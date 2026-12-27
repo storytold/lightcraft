@@ -3,6 +3,7 @@
 //! release asks first (unless the person said not to), then moves the files (one undo step).
 //! Photos that can't go there, or are there already, say so and stay where they are. A folder's
 //! menu does the same with Move Selected Photos Here, grayed out until photos are selected.
+//! Local's rows take the drop too, Local photos included, which stay out of My Photos.
 
 use std::path::{Path, PathBuf};
 
@@ -640,5 +641,101 @@ fn move_selected_photos_here_is_grayed_out_until_photos_are_selected() {
         matches!(&path, Some(lightcraft_catalog::Source::File { path }) if Path::new(path) == trip.join("garden.png")),
         "the library follows the file: {path:?}"
     );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Local rows of a temporary folder holding `trip` (two photos) and `home`, browsing `trip`:
+/// (the folder, `trip`, `home`, the app). The folder's own row starts closed.
+fn local(tag: &str) -> (PathBuf, PathBuf, PathBuf, Headless) {
+    let (root, _, _) = folders(tag);
+    // as browsing names it (on macOS the temporary folder is reached through a link)
+    let root = lightcraft_engine::import::browse_path(&root).unwrap();
+    let (trip, home) = (root.join("trip"), root.join("home"));
+    std::fs::copy(trip.join("beach.png"), trip.join("dunes.png")).unwrap();
+    std::fs::remove_file(home.join("garden.png")).unwrap();
+    let place = root.to_string_lossy().to_string();
+    let mut h = app_prepared(&[], |app| app.services.local_places = Some(vec![("Shoot".into(), place)]));
+    let r = h.request("ui.set", json!({"sidebar": ["local"]}), std::time::Duration::from_secs(10));
+    assert_eq!(r["ok"], true, "{r}");
+    h.app.run("library.browse", json!({"path": trip.to_string_lossy()})).unwrap();
+    // the folder is read off the UI thread: wait for its two photos, then for the grid to draw them
+    assert!(h.step_until(std::time::Duration::from_secs(10), |h| h.app.session.catalog.photos().count() >= 2), "browsed");
+    for _ in 0..6 {
+        h.step();
+    }
+    (root, trip, home, h)
+}
+
+fn local_row(h: &Headless, dir: &Path) -> Option<Rect> {
+    widget(h, &format!("source:local:{}", dir.to_string_lossy()))
+}
+
+#[test]
+fn local_photos_dropped_on_a_local_folder_move_there_and_stay_local() {
+    let (root, trip, home, mut h) = local("local-drop");
+    let (beach, dunes) = (id_of(&h, "beach.png"), id_of(&h, "dunes.png"));
+    assert!(h.step_until(std::time::Duration::from_secs(10), |h| local_row(h, &home).is_some()), "the tree opens down to the browsed folder");
+    h.app.run("library.select", json!({"ids": [beach, dunes], "active": beach})).unwrap();
+    h.step();
+    let from = widget(&h, &format!("thumb:{beach}")).unwrap().center();
+    press(&mut h, from);
+    // over the folder they are in: nothing to move
+    let here = local_row(&h, &trip).unwrap().center();
+    glide(&mut h, from, here);
+    assert!(hint(&h).is_some_and(|t| t.starts_with("Already in")), "{:?}", hint(&h));
+    let target = local_row(&h, &home).unwrap().center();
+    glide(&mut h, here, target);
+    assert!(hint(&h).is_some_and(|t| t.starts_with("Move 2 files to “") && t.ends_with("home”")), "{:?}", hint(&h));
+    release(&mut h, target);
+    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::MovePhotos { .. })), "{:?}", h.app.ui.dialog);
+    assert!(trip.join("beach.png").is_file(), "not before Move");
+    h.step();
+    click(&mut h, "button:dialogOk");
+    assert!(home.join("beach.png").is_file() && home.join("dunes.png").is_file() && !trip.join("beach.png").exists(), "{}", toast(&h));
+    assert!(h.app.session.catalog.photos().all(|p| p.local), "nothing was added to My Photos");
+    assert!(h.app.session.visible_cloned().is_empty() && h.app.session.selection.ids.is_empty(), "they left the folder on show");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(trip.join("beach.png").is_file() && trip.join("dunes.png").is_file() && !home.join("beach.png").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_closed_local_folder_held_under_the_pointer_opens() {
+    let (root, _, home, mut h) = local("local-spring");
+    let beach = id_of(&h, "beach.png");
+    assert!(h.step_until(std::time::Duration::from_secs(10), |h| local_row(h, &home).is_some()));
+    // closed by hand, it stays closed until something is held over it
+    click(&mut h, &format!("folderToggle:{}", root.to_string_lossy()));
+    assert!(local_row(&h, &home).is_none(), "closed");
+    let from = widget(&h, &format!("thumb:{beach}")).unwrap().center();
+    let row = local_row(&h, &root).unwrap().center();
+    press(&mut h, from);
+    glide(&mut h, from, row);
+    for _ in 0..60 {
+        h.step();
+    }
+    assert!(h.step_until(std::time::Duration::from_secs(10), |h| local_row(h, &home).is_some()), "held over, the folder opened");
+    release(&mut h, row);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_local_folder_with_no_folders_inside_does_not_open_under_the_pointer() {
+    let (root, _, home, mut h) = local("local-leaf");
+    let beach = id_of(&h, "beach.png");
+    assert!(h.step_until(std::time::Duration::from_secs(10), |h| local_row(h, &home).is_some()));
+    let from = widget(&h, &format!("thumb:{beach}")).unwrap().center();
+    let row = local_row(&h, &home).unwrap().center();
+    press(&mut h, from);
+    glide(&mut h, from, row);
+    for _ in 0..120 {
+        h.step();
+    }
+    glide(&mut h, row, from);
+    release(&mut h, from);
+    // a folder made inside it afterwards is not listed: the row was left closed
+    let inside = home.join("later");
+    std::fs::create_dir(&inside).unwrap();
+    assert!(!h.step_until(std::time::Duration::from_secs(4), |h| local_row(h, &inside).is_some()), "the leaf folder was opened");
     let _ = std::fs::remove_dir_all(&root);
 }

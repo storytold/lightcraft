@@ -61,6 +61,7 @@ mod mask_effects;
 mod mask_geometry;
 mod mask_limit;
 mod merge;
+mod move_local;
 mod move_to_share;
 mod negative;
 #[cfg(unix)]

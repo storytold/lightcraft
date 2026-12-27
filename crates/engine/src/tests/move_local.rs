@@ -1,0 +1,278 @@
+//! Moving Local (browsed, not added) photos to another folder on disk with `photo.moveToFolder`,
+//! which dropping them on a Local row runs:
+//!
+//! * The files and their sidecars move, the photos stay out of My Photos, and undo restores.
+//! * A sidecar is never overwritten nor left behind: a different one in the way refuses the move.
+//! * A record of a file deleted from the destination gives way; one with edits refuses the move.
+//! * Another record of a moving file (its folder spelled another way) is never left without it.
+//! * A move that fails partway puts back what it had moved.
+
+use std::path::{Path, PathBuf};
+
+use lightcraft_catalog::{PhotoId, Source};
+use serde_json::json;
+
+use crate::Session;
+
+/// A scratch folder with `in` and `out` inside, that goes away with the test, however it ends.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Scratch {
+        let dir = std::env::temp_dir().join(format!("lc-move-local-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("in")).unwrap();
+        std::fs::create_dir_all(dir.join("out")).unwrap();
+        // the folders as browsing names them (on macOS the temporary folder is reached through a link)
+        Scratch(crate::import::browse_path(&dir).unwrap())
+    }
+    fn path(&self, rel: &str) -> String {
+        self.0.join(rel).components().collect::<PathBuf>().to_string_lossy().to_string()
+    }
+    fn read(&self, rel: &str) -> String {
+        std::fs::read_to_string(self.0.join(rel)).unwrap()
+    }
+    fn has(&self, rel: &str) -> bool {
+        self.0.join(rel).exists()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn png(path: &str, seed: u8) {
+    let img = lightcraft_raster::Rgba8::from_fn(16, 12, |x, y| [(x * 9) as u8, (y * 11) as u8, seed, 255]);
+    let b =
+        crate::export::encode_image(&img, &crate::export::ExportOptions { format: crate::export::ExportFormat::Png, ..Default::default() }).unwrap();
+    std::fs::write(path, b).unwrap();
+}
+
+fn browse(s: &mut Session, dir: &str) {
+    s.execute("library.browse", &json!({"path": dir})).unwrap();
+}
+
+/// The records of the file at `path`.
+fn at(s: &Session, path: &str) -> Vec<PhotoId> {
+    s.catalog.photos().filter(|p| matches!(&p.source, Source::File { path: f } if Path::new(f) == Path::new(path))).map(|p| p.id).collect()
+}
+
+fn the(s: &Session, path: &str) -> PhotoId {
+    let ids = at(s, path);
+    assert_eq!(ids.len(), 1, "one record of {path}");
+    ids[0]
+}
+
+fn move_to(s: &mut Session, ids: &[PhotoId], folder: &str) -> crate::Result<serde_json::Value> {
+    s.execute("photo.moveToFolder", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "folder": folder}))
+}
+
+#[test]
+fn local_photos_move_with_their_sidecars_stay_local_and_come_back_on_undo() {
+    let dir = Scratch::new("undo");
+    png(&dir.path("in/a.png"), 1);
+    png(&dir.path("in/b.png"), 2);
+    let mut s = Session::new().with_fs();
+    browse(&mut s, &dir.path("in"));
+    std::fs::write(dir.path("in/a.xmp"), "<a/>").unwrap();
+    std::fs::write(dir.path("in/b.png.xmp"), "<b/>").unwrap();
+    let ids = [the(&s, &dir.path("in/a.png")), the(&s, &dir.path("in/b.png"))];
+    assert_eq!(move_to(&mut s, &ids, &dir.path("out")).unwrap()["moved"], 2);
+    for file in ["a.png", "a.xmp", "b.png", "b.png.xmp"] {
+        assert!(dir.has(&format!("out/{file}")) && !dir.has(&format!("in/{file}")), "{file} moved");
+    }
+    assert!(ids.iter().all(|id| s.catalog.photo(*id).unwrap().local), "not added to My Photos");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((dir.read("in/a.xmp"), dir.read("in/b.png.xmp")), ("<a/>".into(), "<b/>".into()));
+    assert!(dir.has("in/a.png") && dir.has("in/b.png") && !dir.has("out/a.png") && !dir.has("out/a.xmp"));
+    assert_eq!(the(&s, &dir.path("in/a.png")), ids[0]);
+    s.execute("edit.redo", &json!({})).unwrap();
+    // the destination shows them as the same photos, not new ones
+    browse(&mut s, &dir.path("out"));
+    assert_eq!(the(&s, &dir.path("out/a.png")), ids[0]);
+    assert!(s.visible().contains(&ids[1]));
+}
+
+#[test]
+fn a_sidecar_that_would_be_overwritten_or_left_behind_refuses_the_move() {
+    let dir = Scratch::new("sidecar");
+    png(&dir.path("in/a.png"), 1);
+    let mut s = Session::new().with_fs();
+    browse(&mut s, &dir.path("in"));
+    let a = the(&s, &dir.path("in/a.png"));
+    std::fs::write(dir.path("in/a.xmp"), "<mine/>").unwrap();
+    // another application's sidecar holds the name at the destination
+    std::fs::write(dir.path("out/a.xmp"), "<theirs/>").unwrap();
+    let e = move_to(&mut s, &[a], &dir.path("out")).unwrap_err().to_string();
+    assert!(e.contains("nothing was moved"), "{e}");
+    assert_eq!((dir.read("in/a.xmp"), dir.read("out/a.xmp")), ("<mine/>".into(), "<theirs/>".into()));
+    assert!(dir.has("in/a.png") && !dir.has("out/a.png"));
+    // the very same bytes are nothing to lose
+    std::fs::write(dir.path("out/a.xmp"), "<mine/>").unwrap();
+    move_to(&mut s, &[a], &dir.path("out")).unwrap();
+    assert!(dir.has("out/a.png"));
+
+    // two photos arriving, whose sidecars would share one name (a library that names sidecars after
+    // the whole file never renames another application's stem sidecar apart)
+    s.xmp.naming = crate::sidecar::SidecarNaming::Full;
+    for (folder, file, seed) in [("x", "c.png", 3), ("y", "c.jpg", 4)] {
+        std::fs::create_dir_all(dir.0.join(folder)).unwrap();
+        png(&dir.path(&format!("{folder}/{file}")), seed);
+        browse(&mut s, &dir.path(folder));
+        std::fs::write(dir.path(&format!("{folder}/c.xmp")), folder).unwrap();
+    }
+    let both = [the(&s, &dir.path("x/c.png")), the(&s, &dir.path("y/c.jpg"))];
+    let e = move_to(&mut s, &both, &dir.path("out")).unwrap_err().to_string();
+    assert!(e.contains("nothing was moved"), "{e}");
+    assert!(dir.has("x/c.png") && dir.has("y/c.jpg") && !dir.has("out/c.png") && !dir.has("out/c.xmp"));
+    assert_eq!((dir.read("x/c.xmp"), dir.read("y/c.xmp")), ("x".into(), "y".into()));
+}
+
+#[test]
+fn a_record_of_a_file_deleted_from_the_destination_gives_way_unless_it_was_edited() {
+    let dir = Scratch::new("stale");
+    for (file, seed) in [("out/a.png", 1), ("out/b.png", 2), ("in/a.png", 3), ("in/b.png", 4)] {
+        png(&dir.path(file), seed);
+    }
+    let mut s = Session::new().with_fs();
+    browse(&mut s, &dir.path("out"));
+    let (gone, edited) = (the(&s, &dir.path("out/a.png")), the(&s, &dir.path("out/b.png")));
+    s.execute("photo.rate", &json!({"ids": [edited.0], "rating": 4})).unwrap();
+    // deleted by another application, after LightCraft last looked
+    std::fs::remove_file(dir.path("out/a.png")).unwrap();
+    std::fs::remove_file(dir.path("out/b.png")).unwrap();
+    browse(&mut s, &dir.path("in"));
+    let (a, b) = (the(&s, &dir.path("in/a.png")), the(&s, &dir.path("in/b.png")));
+    move_to(&mut s, &[a], &dir.path("out")).unwrap();
+    assert_eq!(the(&s, &dir.path("out/a.png")), a, "one photo at the path, the one that moved");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((the(&s, &dir.path("in/a.png")), the(&s, &dir.path("out/a.png"))), (a, gone), "undo brings the record back");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(the(&s, &dir.path("out/a.png")), a);
+    let e = move_to(&mut s, &[b], &dir.path("out")).unwrap_err().to_string();
+    assert!(e.contains("missing") && e.contains("nothing was moved"), "{e}");
+    assert!(dir.has("in/b.png") && !dir.has("out/b.png"));
+    assert_eq!(s.catalog.photo(edited).unwrap().rating, 4, "its edits are kept");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_move_that_fails_partway_puts_the_local_photos_back() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Scratch::new("partway");
+    std::fs::create_dir_all(dir.0.join("locked")).unwrap();
+    png(&dir.path("in/a.png"), 1);
+    png(&dir.path("locked/b.png"), 2);
+    let mut s = Session::new().with_fs();
+    browse(&mut s, &dir.path("in"));
+    browse(&mut s, &dir.path("locked"));
+    std::fs::write(dir.path("in/a.xmp"), "<a/>").unwrap();
+    let ids = [the(&s, &dir.path("in/a.png")), the(&s, &dir.path("locked/b.png"))];
+    let steps = s.undo.len();
+    // the second file can't leave its folder
+    std::fs::set_permissions(dir.0.join("locked"), std::fs::Permissions::from_mode(0o555)).unwrap();
+    // running as root ignores permissions: nothing to check there
+    let root = std::fs::write(dir.0.join("locked/probe"), "x").is_ok();
+    let moved = move_to(&mut s, &ids, &dir.path("out"));
+    std::fs::set_permissions(dir.0.join("locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    if root {
+        return;
+    }
+    assert!(moved.is_err());
+    assert!(dir.has("in/a.png") && dir.has("locked/b.png"));
+    assert_eq!(dir.read("in/a.xmp"), "<a/>");
+    assert!(!dir.has("out/a.png") && !dir.has("out/a.xmp") && !dir.has("out/b.png"));
+    assert_eq!(the(&s, &dir.path("in/a.png")), ids[0]);
+    assert_eq!(s.undo.len(), steps, "no step for a move that did not happen");
+}
+
+#[test]
+fn a_file_deleted_outside_the_app_does_not_keep_the_sidecar_from_the_one_left() {
+    let dir = Scratch::new("orphan");
+    png(&dir.path("in/a.jpg"), 1);
+    png(&dir.path("in/a.png"), 2);
+    let mut s = Session::new().with_fs();
+    browse(&mut s, &dir.path("in"));
+    // the JPEG comes first by name, so the shared sidecar is its own while it is there
+    std::fs::write(dir.path("in/a.xmp"), "<a/>").unwrap();
+    let png_photo = the(&s, &dir.path("in/a.png"));
+    std::fs::remove_file(dir.path("in/a.jpg")).unwrap();
+    move_to(&mut s, &[png_photo], &dir.path("out")).unwrap();
+    assert!(dir.has("out/a.xmp") && !dir.has("in/a.xmp"), "not left behind");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(dir.read("in/a.xmp"), "<a/>");
+}
+
+/// The library record is never left without its file, whichever of the two records of it is
+/// moved: `in/a.png` is in the library, and the same folder is browsed as `alias`.
+#[cfg(unix)]
+fn keeps_the_library_record(tag: &str, alias: &str) {
+    let dir = Scratch::new(tag);
+    png(&dir.path("in/a.png"), 1);
+    std::os::unix::fs::symlink(dir.0.join("in"), dir.0.join("link")).unwrap();
+    // only a volume that ignores letter case has another spelling of `in`
+    if !dir.has(alias) {
+        return;
+    }
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [dir.path("in/a.png")]})).unwrap();
+    let library = the(&s, &dir.path("in/a.png"));
+    browse(&mut s, &dir.path(alias));
+    let local = the(&s, &dir.path(&format!("{alias}/a.png")));
+    assert!(local != library && s.catalog.photo(local).unwrap().local && !s.catalog.photo(library).unwrap().local);
+
+    let e = move_to(&mut s, &[local], &dir.path("out")).unwrap_err().to_string();
+    assert!(e.contains("nothing was moved") && e.contains("My Photos"), "{e}");
+    assert!(dir.has("in/a.png") && !dir.has("out/a.png"));
+    // from My Photos the untouched Local record gives way, in the same step
+    move_to(&mut s, &[library], &dir.path("out")).unwrap();
+    assert_eq!(the(&s, &dir.path("out/a.png")), library);
+    assert!(s.catalog.photo(local).is_none());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(dir.has("in/a.png") && s.catalog.photo(local).is_some());
+    assert_eq!(the(&s, &dir.path("in/a.png")), library);
+    // one with edits of its own is kept, and the move refused
+    s.execute("photo.rate", &json!({"ids": [local.0], "rating": 3})).unwrap();
+    let e = move_to(&mut s, &[library], &dir.path("out")).unwrap_err().to_string();
+    assert!(e.contains("nothing was moved"), "{e}");
+    assert!(dir.has("in/a.png") && !dir.has("out/a.png"));
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_a_file_browsed_through_a_linked_folder_keeps_its_library_photo() {
+    keeps_the_library_record("linked", "link");
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_a_file_browsed_in_other_letter_case_keeps_its_library_photo() {
+    keeps_the_library_record("case", "IN");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_to_a_moving_file_refuses_the_move_and_a_hard_link_of_it_does_not() {
+    let dir = Scratch::new("links");
+    for folder in ["linked", "hard"] {
+        std::fs::create_dir_all(dir.0.join(folder)).unwrap();
+    }
+    png(&dir.path("in/a.png"), 1);
+    png(&dir.path("in/b.png"), 2);
+    std::os::unix::fs::symlink(dir.0.join("in/a.png"), dir.0.join("linked/other.png")).unwrap();
+    std::fs::hard_link(dir.0.join("in/b.png"), dir.0.join("hard/b.png")).unwrap();
+    let mut s = Session::new().with_fs();
+    for file in ["linked/other.png", "hard/b.png"] {
+        s.execute("library.import", &json!({"paths": [dir.path(file)]})).unwrap();
+    }
+    browse(&mut s, &dir.path("in"));
+    let (a, b) = (the(&s, &dir.path("in/a.png")), the(&s, &dir.path("in/b.png")));
+    let e = move_to(&mut s, &[a], &dir.path("out")).unwrap_err().to_string();
+    assert!(e.contains("other.png") && e.contains("nothing was moved"), "{e}");
+    assert!(dir.has("in/a.png") && !dir.has("out/a.png"));
+    // a hard link is a file of its own: it stays where it is
+    move_to(&mut s, &[b], &dir.path("out")).unwrap();
+    assert!(dir.has("out/b.png") && dir.has("hard/b.png"));
+}
