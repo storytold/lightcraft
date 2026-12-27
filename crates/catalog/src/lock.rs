@@ -38,16 +38,17 @@
 //!   tells nothing: it is missing, unreadable or has no token, it is the note that lock wrote, or that
 //!   lock couldn't write its own and the note is the one that was already there (a stale note) or
 //!   what was there couldn't be read then. Any other note was written there after this process took
-//!   that lock, which no holder of that same file could do, so it names who has the library open, as
-//!   it would without a match. Only where the system can't tell a file's identity does the note's
-//!   token alone decide: a refusal whose note carries the token of one of this process's locks of
-//!   unknown identity is that lock's (a copy of that note in a copied folder could then still be
+//!   that lock, which no LightCraft holding that same file could do, so it names who has the library
+//!   open, as it would without a match. Only where the system can't tell a file's identity does the
+//!   note's token alone decide: a refusal whose note carries the token of one of this process's locks
+//!   of unknown identity is that lock's (a copy of that note in a copied folder could then still be
 //!   taken for it: on such systems nothing better is known).
 //!   Taking a lock and writing its note, and removing the note and releasing the lock, are each one
-//!   step, listed in [`HELD`] while under way; a step waits only for another one on a file of the
-//!   same identity, and a refused attempt reads the note and the list before it leaves the list. So
-//!   a refusal never sees one of this process's locks half taken or half released, nor without the
-//!   note it wrote, and a library on a share that doesn't answer holds up no other library.
+//!   step, listed in [`HELD`] while under way; a step waits only for another one on the same lock
+//!   file ([`Order`]: its identity, or where that is unknown its own path), and a refused attempt
+//!   reads the note and the list before it leaves the list. So a refusal never sees one of this
+//!   process's locks half taken or half released, nor without the note it wrote, and a library on a
+//!   share that doesn't answer holds up no other library, whether its identity is known or not.
 //!   Otherwise the note names who has the library open, unless it names this process, which then
 //!   doesn't hold it (or can't tell its file): who does is unknown.
 //! - File systems without lock support (some network shares): the library opens unlocked, with a
@@ -191,11 +192,11 @@ impl Held {
 /// Every lock this process holds, takes or releases now. Its mutex covers this list only, never disk
 /// work: a step that waits on a share that doesn't answer stops no other library's open or close. The
 /// order of the steps for one library is kept by its entry's [`State`]: a step on a file (taking or
-/// releasing its lock, with its owner note) starts only when no other step on a file of the same
-/// identity is under way ([`Step::begin`]), and its entry says which step it is. So a refusal, which
+/// releasing its lock, with its owner note) starts only when no other step on the same lock file
+/// ([`Order`]) is under way ([`Step::begin`]), and its entry says which step it is. So a refusal, which
 /// is told while its own attempt is still listed as being taken, never sees one of this process's
-/// locks half taken or half released, nor one without the note it wrote. Locks of unknown identity
-/// count as one file here: two paths to one file can't be told apart then. The list and the OS's
+/// locks half taken or half released, nor one without the note it wrote. The [`Order`] key is worked
+/// out before the mutex is taken. The list and the OS's
 /// locks agree except after an unlock that failed: the entry goes, but a copy of the handle that a
 /// spawning child still has keeps the OS lock until that copy is closed too.
 static HELD: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
@@ -210,7 +211,34 @@ fn held_locks() -> std::sync::MutexGuard<'static, Vec<Entry>> {
 #[derive(Debug)]
 struct Entry {
     lock: Held,
+    order: Order,
     state: State,
+}
+
+/// Which lock file a step is on, for the order of steps ([`Step::begin`]): its identity where the
+/// system tells it, else the lock file's own path, resolved (links followed) where it can be. An
+/// unknown identity is a normal case (Windows volumes and shares that give no file ID, a failed
+/// `fstat`, systems without file identity), so it must not be one key for every library: then a
+/// library on a share that doesn't answer would hold up every other such library's open and close.
+/// Two paths to one such folder that don't resolve to one path (two share names for one folder, or
+/// a path that can't be resolved) are not ordered against each other; the OS lock alone decides
+/// whether the lock is given, so that only changes which refusal message a racing open gets.
+#[derive(Clone, Debug, PartialEq)]
+enum Order {
+    File(FileId),
+    Path(PathBuf),
+}
+
+impl Order {
+    /// The order key of the lock file at `path`, with identity `id`. May touch the disk (resolving
+    /// `path`), so never called with [`HELD`]'s mutex held; never fails: a path that can't be
+    /// resolved is taken as given (made absolute where it can be).
+    fn of(id: Option<FileId>, path: &Path) -> Order {
+        match id {
+            Some(id) => Order::File(id),
+            None => Order::Path(std::fs::canonicalize(path).or_else(|_| std::path::absolute(path)).unwrap_or_else(|_| path.to_path_buf())),
+        }
+    }
 }
 
 /// Where a lock of this process stands.
@@ -233,20 +261,20 @@ struct Step {
 }
 
 impl Step {
-    /// Start a step for `lock` (new: taking it; listed already: releasing it) once no other step on a
-    /// file of the same identity is under way. A second opener of a library this process is taking or
+    /// Start a step for `lock` (new: taking it; listed already: releasing it) once no other step with
+    /// the same `order` key is under way. A second opener of a library this process is taking or
     /// releasing therefore waits for that step, on that library's disk only, and is then told as
     /// after it: refused as this process's while held, or given the lock once released.
-    fn begin(lock: Held) -> Step {
+    fn begin(lock: Held, order: Order) -> Step {
         let mut list = held_locks();
-        while list.iter().any(|e| e.state != State::Held && e.lock.token != lock.token && e.lock.file == lock.file) {
+        while list.iter().any(|e| e.state != State::Held && e.lock.token != lock.token && e.order == order) {
             #[cfg(test)]
             let _ = test_step(TestStep::Wait);
             list = STEP_ENDED.wait(list).unwrap_or_else(PoisonError::into_inner);
         }
         match list.iter_mut().find(|e| e.lock.token == lock.token) {
             Some(listed) => listed.state = State::Releasing,
-            None => list.push(Entry { lock: lock.clone(), state: State::Taking }),
+            None => list.push(Entry { lock: lock.clone(), order, state: State::Taking }),
         }
         Step { token: lock.token, kept: false }
     }
@@ -301,10 +329,12 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Tests only: how many of this process's locks (held, being taken or released) are on the file `id`.
+/// Tests only: how many of this process's locks (held, being taken or released) are on the lock file
+/// at `path` (by [`Order`], with this thread's identity hooks).
 #[cfg(test)]
-pub(crate) fn listed(id: Option<FileId>) -> usize {
-    held_locks().iter().filter(|e| e.lock.file == id).count()
+pub(crate) fn listed(path: &Path) -> usize {
+    let order = Order::of(File::open(path).ok().and_then(|f| file_id(&f)), path);
+    held_locks().iter().filter(|e| e.order == order).count()
 }
 
 #[cfg(test)]
@@ -316,7 +346,8 @@ fn test_step(step: TestStep) -> io::Result<()> {
 pub(crate) type FileId = (u64, u128);
 
 /// Which file `file` is: its device and inode number on Unix, its volume and full file ID on Windows
-/// ([`crate::safe_file::open_file_id`]) (`None`: unknown, elsewhere or when the system can't tell).
+/// ([`crate::safe_file::open_file_id`]) (`None`: unknown: Windows volumes and shares that give no file
+/// ID, a failed `fstat`, and systems without file identity).
 pub(crate) fn file_id(file: &File) -> Option<FileId> {
     #[cfg(test)]
     if UNKNOWN_IDENTITY.with(std::cell::Cell::get) {
@@ -438,10 +469,12 @@ impl LibraryLock {
             Err(e) => return Ok(unlocked(e)),
         };
         let id = file_id(&file);
+        // outside HELD's mutex: resolving the path may wait on this library's disk
+        let order = Order::of(id, &dir.join(LOCK));
         let owner = LockOwner::this_process(program);
         // the attempt is listed as being taken until its note is written, or until it is told as refused:
         // a refusal never reads the note of this process's lock before it's written (see HELD)
-        let step = Step::begin(Held { file: id, token: owner.token.clone(), program: program.to_string(), beside: Beside::Unknown });
+        let step = Step::begin(Held { file: id, token: owner.token.clone(), program: program.to_string(), beside: Beside::Unknown }, order);
         #[cfg(test)]
         let tried = test_step(TestStep::Lock).map_err(TryLockError::Error).and_then(|()| file.try_lock());
         #[cfg(not(test))]
@@ -576,8 +609,8 @@ impl Drop for LibraryLock {
         if self.held {
             // listed as being released until the note is gone and the lock released: a refusal sees the
             // lock held, listed and its note there, or none of them
-            let listed = held_locks().iter().find(|e| e.lock.token == self.token).map(|e| e.lock.clone());
-            let _step = listed.map(Step::begin);
+            let listed = held_locks().iter().find(|e| e.lock.token == self.token).map(|e| (e.lock.clone(), e.order.clone()));
+            let _step = listed.map(|(lock, order)| Step::begin(lock, order));
             self.remove_own_note();
             #[cfg(test)]
             let unlocked = test_step(TestStep::Unlock).and_then(|()| self.file.as_ref().map_or(Ok(()), File::unlock));
