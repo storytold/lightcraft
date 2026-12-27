@@ -80,10 +80,10 @@ fn a_waiting_write_does_not_bring_a_removed_image_back() {
     }
 }
 
-/// Nor does a read of its file, or a write made at once, that was in progress when it was removed.
+/// Nor does a read of its file, or a write (made at once or left for later), that was in progress when it was removed.
 #[test]
 fn a_read_or_write_under_way_does_not_bring_a_removed_image_back() {
-    for writing in [true, false] {
+    for way in ["write", "deferred write", "read"] {
         let dir = std::env::temp_dir().join(format!("lc-thumbnail-removed-under-way-{}-{}", std::process::id(), next_tick()));
         let key = hash_bytes(b"removed");
         assert!(PreviewCache::with_disk(1 << 20, &dir, 1 << 20).put_at(0, key, Arc::new(gradient(8, 8, 0))));
@@ -95,9 +95,16 @@ fn a_read_or_write_under_way_does_not_bring_a_removed_image_back() {
                 std::thread::spawn(move || cache.remove_at(0, key)).join().unwrap();
             });
         }));
-        let kept = if writing { cache.put_at(0, key, Arc::new(gradient(8, 8, 0))) } else { cache.get_at(0, key).is_some() };
-        assert!(!kept, "writing: {writing}");
-        assert!(cache.get_memory(key).is_none() && cache.stored_dims(key).is_none(), "writing: {writing}");
+        let kept = match way {
+            "write" => cache.put_at(0, key, Arc::new(gradient(8, 8, 0))),
+            "deferred write" => {
+                cache.put_deferred_at(0, key, Arc::new(gradient(8, 8, 0)));
+                cache.queued_bytes() > 0
+            }
+            _ => cache.get_at(0, key).is_some(),
+        };
+        assert!(!kept, "{way}");
+        assert!(cache.get_memory(key).is_none() && cache.stored_dims(key).is_none(), "{way}");
         // one that starts after the removal is kept
         assert!(cache.put_at(0, key, Arc::new(gradient(8, 8, 0))) && cache.get_memory(key).is_some());
         cache.clear();

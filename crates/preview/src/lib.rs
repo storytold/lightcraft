@@ -284,9 +284,9 @@ impl PreviewCache {
         let c = cost(&img);
         // (before memory has the image: a removal that clears it there stops the write too)
         let place = self.begin();
-        self.mem.lock().unwrap_or_else(|e| e.into_inner()).insert(key, img.clone(), c);
+        let kept = self.keep_since(place, key, img.clone());
         drop(current);
-        let Some(d) = &self.disk else {
+        let Some(d) = self.disk.as_ref().filter(|_| kept) else {
             self.end();
             return;
         };
