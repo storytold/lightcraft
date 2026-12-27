@@ -665,7 +665,7 @@ impl SidecarData {
     /// replaces the one in `self`.
     pub fn override_with(&mut self, other: SidecarData) {
         self.unread |= other.beside_file.is_some() && other.is_recorded();
-        self.beside_file = other.beside_file.or(self.beside_file);
+        self.beside_file = other.beside_file.or_else(|| self.beside_file.take());
         if other.rating.is_some() {
             self.rating = other.rating;
             if self.flag == Some(Flag::Reject) && other.flag.is_none() {
