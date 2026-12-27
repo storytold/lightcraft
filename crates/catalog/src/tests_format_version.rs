@@ -1233,7 +1233,7 @@ fn older_catalogs_already_carrying_mask_effects_require_an_upgrade() {
 }
 
 /// A develop edit for each field format 36 needs a snapshot for: an Invert between components, an erase whose
-/// coverage adds up and a piece of a ⇧-click line of it.
+/// coverage adds up and a piece of a ⇧-click line of erase strokes.
 fn mask_boundary_settings() -> [Arc<DevelopSettings>; 3] {
     use lightcraft_develop::{BrushStroke, MaskComponent, MaskOp, MaskShape};
     let brush = |stroke| MaskComponent {
@@ -1247,11 +1247,12 @@ fn mask_boundary_settings() -> [Arc<DevelopSettings>; 3] {
     [
         with(Mask { inverted_prefixes: [0].into(), ..Mask::default() }),
         with(Mask { components: vec![brush(BrushStroke { accumulate: true, ..BrushStroke::default() })], ..Mask::default() }),
-        with(Mask { components: vec![brush(BrushStroke { joins_previous: true, ..BrushStroke::default() })], ..Mask::default() }),
+        with(Mask { components: vec![brush(BrushStroke { erase: true, joins_previous: true, ..BrushStroke::default() })], ..Mask::default() }),
     ]
 }
 
-/// Format 36 also added `MaskComponent.from_stroke`, which needs no snapshot: it changes nothing that renders.
+/// Format 36 also added `MaskComponent.from_stroke`, which needs no snapshot: it changes nothing that renders; nor
+/// does a piece of a ⇧-click line of paint (`BrushStroke.joins_previous`), whose pieces combine by `max` either way.
 fn stroke_brush_settings() -> Arc<DevelopSettings> {
     use lightcraft_develop::{BrushStroke, MaskComponent, MaskOp, MaskShape};
     let sky = MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Sky };
@@ -1260,7 +1261,7 @@ fn stroke_brush_settings() -> Arc<DevelopSettings> {
         name: None,
         op: MaskOp::Add,
         invert: false,
-        shape: MaskShape::Brush { strokes: vec![BrushStroke::default()] },
+        shape: MaskShape::Brush { strokes: vec![BrushStroke::default(), BrushStroke { joins_previous: true, ..BrushStroke::default() }] },
     };
     Arc::new(DevelopSettings { masks: vec![Mask { components: vec![sky, brush], ..Mask::default() }], ..DevelopSettings::default() })
 }

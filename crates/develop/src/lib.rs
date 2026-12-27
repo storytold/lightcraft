@@ -405,17 +405,22 @@ impl DevelopSettings {
     /// Next free mask id: one past the highest, or, when that is `u32::MAX` (ids come from files,
     /// pastes and agents), the lowest one no mask uses.
     pub fn next_mask_id(&self) -> u32 {
-        match self.masks.iter().map(|m| m.id).max() {
-            None => 1,
-            // fewer masks than ids: one of the first `masks.len() + 1` is free
-            Some(max) => max
-                .checked_add(1)
-                .or_else(|| {
-                    let used: std::collections::HashSet<u32> = self.masks.iter().map(|m| m.id).collect();
-                    (1..=u32::MAX).find(|id| !used.contains(id))
-                })
-                .unwrap_or(0),
-        }
+        next_mask_id(&self.masks)
+    }
+}
+
+/// [`DevelopSettings::next_mask_id`] of a list of masks.
+pub fn next_mask_id(masks: &[Mask]) -> u32 {
+    match masks.iter().map(|m| m.id).max() {
+        None => 1,
+        // fewer masks than ids: one of the first `masks.len() + 1` is free
+        Some(max) => max
+            .checked_add(1)
+            .or_else(|| {
+                let used: std::collections::HashSet<u32> = masks.iter().map(|m| m.id).collect();
+                (1..=u32::MAX).find(|id| !used.contains(id))
+            })
+            .unwrap_or(0),
     }
 }
 

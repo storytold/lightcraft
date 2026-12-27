@@ -289,14 +289,27 @@ pub(super) fn with_mask_limit(s: &Session, id: crate::PhotoId, mut out: Value) -
     out
 }
 
+/// The masks a `mask.brushStroke` was placed on, kept so that the stroke being painted, sent again as it grows
+/// (`continue`), takes its last preview back whole and is placed anew: where a stroke goes (which brush, stored as
+/// paint or erase, a new brush or mask) follows what it means at the moment it is sent, and nothing of an earlier
+/// placement stays behind. Only while the masks are still as that stroke left them (`after`): once anything else
+/// changed them (undo, another edit, another photo), `continue` adds the stroke as a new one.
+pub(crate) struct LiveStroke {
+    photo: crate::PhotoId,
+    /// The masks before the stroke.
+    masks: Vec<Mask>,
+    /// The masks with the stroke placed.
+    after: Vec<Mask>,
+}
+
 /// Most pieces a tapered ⇧-click segment is cut into.
 const MAX_TAPER_STEPS: usize = 64;
 
 /// The strokes a ⇧-click adds: `to` drawn on from point `from`, the last point of stroke `last` (a straight segment
 /// to `to`'s first point, then the rest of `to`). When the brush's size, feather or flow changed since `last`, the
-/// segment is cut into pieces whose values step from `last`'s to `to`'s, so the line tapers; strokes combine by their
-/// maximum, so the pieces join without building up. Strokes whose coverage adds up ([`BrushStroke::accumulate`]) mark
-/// every piece after the first [`BrushStroke::joins_previous`], so the line still counts once where its pieces overlap.
+/// segment is cut into pieces whose values step from `last`'s to `to`'s, so the line tapers. Every piece after the
+/// first is [`BrushStroke::joins_previous`]: the line's pieces combine by their maximum and the line then combines
+/// with the brush once, by its rule, so it counts once where its pieces overlap, whatever the stroke does.
 fn connected_strokes(from: Point, last: &BrushStroke, to: BrushStroke) -> Vec<BrushStroke> {
     let Some(&first) = to.points.first() else { return vec![to] };
     let same = |a: f64, b: f64| (a - b).abs() <= 1e-9;
@@ -319,7 +332,6 @@ fn connected_strokes(from: Point, last: &BrushStroke, to: BrushStroke) -> Vec<Br
     let steps = (needed.ceil() as usize).clamp(1, MAX_TAPER_STEPS);
     let lerp = |a: f64, b: f64, t: f64| a + (b - a) * t;
     let at = |t: f64| Point::new(lerp(from.x, first.x, t), lerp(from.y, first.y, t));
-    let joins = to.accumulate;
     let mut out: Vec<BrushStroke> = (0..steps)
         .map(|i| {
             let (t0, t1) = (i as f64 / steps as f64, (i + 1) as f64 / steps as f64);
@@ -330,13 +342,13 @@ fn connected_strokes(from: Point, last: &BrushStroke, to: BrushStroke) -> Vec<Br
                 feather: lerp(last.feather, to.feather, t1),
                 flow: lerp(last.flow, to.flow, t1),
                 pressure: if pressured { vec![p(t0), p(t1)] } else { Vec::new() },
-                joins_previous: joins && i > 0,
+                joins_previous: i > 0,
                 ..to.clone()
             }
         })
         .collect();
     if to.points.len() > 1 {
-        out.push(BrushStroke { joins_previous: joins, ..to });
+        out.push(BrushStroke { joins_previous: true, ..to });
     }
     out
 }
@@ -456,7 +468,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Brush Stroke",
             [],
             None,
-            "{id?: maskId, points: [[x,y],…] normalized, size?: fraction of long edge (0.03), feather?, flow?, density?, erase?: bool, autoMask?: bool, pressure?: [p,…] pen pressure 0..1 per point (scales each dab's size and flow; omitted: full), connect?: bool — start from the last point of the mask's last stroke (⇧-click), size / feather / flow tapering from that stroke's to these, continue?: bool — the stroke being painted, sent again as it grows: it replaces the mask's last stroke, so its effect shows while painting, interaction?: number} → {activeMask, connected, appliedMasks, maxMasks} (as mask.add)",
+            "{id?: maskId, points: [[x,y],…] normalized, size?: fraction of long edge (0.03), feather?, flow?, density?, erase?: bool, autoMask?: bool, pressure?: [p,…] pen pressure 0..1 per point (scales each dab's size and flow; omitted: full), connect?: bool — start from the last point of the mask's last stroke (⇧-click), size / feather / flow tapering from that stroke's to these, continue?: bool — the stroke being painted, sent again as it grows: it replaces the stroke sent last (taken back whole, while the masks are as it left them; this one goes where erase and the selected mask now send it), so its effect shows while painting, interaction?: number} → {activeMask, connected, appliedMasks, maxMasks} (as mask.add)",
             has_active,
             |s, p| {
                 let pts: Vec<Point> = p
@@ -481,12 +493,24 @@ pub fn specs() -> Vec<CommandSpec> {
                     joins_previous: false,
                 };
                 let connect = bool_or(p, "connect", false);
-                let again = bool_or(p, "continue", false);
+                let photo = s.active().ok_or_else(|| bad("mask.brushStroke", "no active photo"))?;
+                // the stroke being painted, sent again as it grew: its last preview is taken back whole (the masks
+                // as they were before it), and the stroke goes where it goes now: a change of what routes it
+                // (⌥ for erase, the selected mask) moves it ([`LiveStroke`])
+                let given = optional_mask_id(p, "mask.brushStroke")?;
+                let current = s.develop_of(photo).map(|d| d.masks.clone()).unwrap_or_default();
+                let again = s.live_stroke.as_ref().filter(|l| bool_or(p, "continue", false) && l.photo == photo && l.after == current);
+                let restore = again.is_some();
+                let base = again.map_or(current, |l| l.masks.clone());
                 let mut connected = false;
-                let next = s.active().and_then(|id| s.develop_of(id)).map(|d| d.next_mask_id()).unwrap_or(1);
-                let want = optional_mask_id(p, "mask.brushStroke")?.or(s.active_mask);
                 let adjust = super::mask_effects::new_mask_adjust(s, "brush");
                 let mut out = masks_edit(s, "mask.brushStroke", "Brush", |masks, active| {
+                    // (the selected mask stays: one the last preview made is gone with it, and the stroke makes it anew)
+                    if restore {
+                        masks.clone_from(&base);
+                    }
+                    let next = lightcraft_develop::next_mask_id(masks);
+                    let want = given.or(*active);
                     let i = match want.and_then(|m| masks.iter().position(|x| x.id == m)) {
                         Some(i) => i,
                         None => {
@@ -519,19 +543,12 @@ pub fn specs() -> Vec<CommandSpec> {
                     // brush takes, so separate soft erases over one spot keep taking from it (`BrushStroke::accumulate`)
                     let means_erase = stroke.erase;
                     let stored = |erase: bool, stroke: BrushStroke| BrushStroke { erase, accumulate: means_erase && !erase, ..stroke };
-                    match (m.brush_for_stroke_mut(stroke.erase, again), anchor) {
+                    match (m.brush_for_stroke_mut(stroke.erase), anchor) {
                         (Some((strokes, erase)), Some((from, last))) => {
                             strokes.extend(connected_strokes(from, &last, stored(erase, stroke)));
                             connected = true;
                         }
-                        // the stroke being painted, sent again as it grew: it replaces itself
-                        (Some((strokes, erase)), None) => {
-                            let stroke = stored(erase, stroke);
-                            match strokes.last_mut() {
-                                Some(last) if again => *last = stroke,
-                                _ => strokes.push(stroke),
-                            }
-                        }
+                        (Some((strokes, erase)), None) => strokes.push(stored(erase, stroke)),
                         // no brush for the stroke past the latest inversion (or none at all): a new brush past it,
                         // its operation following the stroke (`Mask::new_stroke_brush`)
                         (None, anchor) => {
@@ -549,6 +566,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                     Ok(())
                 })?;
+                let after = s.develop_of(photo).map(|d| d.masks.clone()).unwrap_or_default();
+                s.live_stroke = Some(LiveStroke { photo, masks: base, after });
                 if let Some(o) = out.as_object_mut() {
                     o.insert("connected".into(), json!(connected));
                 }

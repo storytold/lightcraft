@@ -4616,6 +4616,60 @@ fn a_live_stroke_on_a_mask_with_settings_carries_the_brush_density() {
     assert_eq!(last(&h).map(|s| s.density), Some(held.density), "the release keeps the density shown while painting");
 }
 
+/// Review of #5582 (maintainer): ⌥ (Alt) pressed or let go during a live stroke on a shape mask, after its first
+/// preview, decides what the whole stroke does when it is let go: Erase takes from the shape (no Add brush of the
+/// earlier preview stays), Add paints (no Subtract brush stays), once or after several changes; one undo takes the
+/// gesture back.
+#[test]
+fn alt_changed_during_a_live_stroke_decides_the_whole_stroke() {
+    use lightcraft_develop::MaskOp;
+    let mut h = detail("panel.masking");
+    h.settle(SETTLE);
+    exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5], "rx": 0.2, "ry": 0.2}));
+    exec(&mut h, "mask.adjust", json!({"values": {"exposure": 1.0}}));
+    exec(&mut h, "tool.brush", json!({}));
+    h.app.ui.brush_auto_mask = false;
+    h.app.ui.brush_erase = false;
+    h.app.ui.mask_hover = None;
+    h.app.ui.mask_hover_prev = None;
+    let mid = h.app.session.active_mask.expect("the radial");
+    let brushes = |h: &Headless| -> Vec<(MaskOp, usize)> {
+        develop(h).masks.iter().find(|m| m.id == mid).map_or_else(Vec::new, |m| {
+            m.components.iter().filter_map(|c| if let MaskShape::Brush { strokes } = &c.shape { Some((c.op, strokes.len())) } else { None }).collect()
+        })
+    };
+    let hold = |h: &mut Headless, alt: bool| {
+        h.app.synthetic.push(egui::Event::ModifiersChanged(if alt { egui::Modifiers::ALT } else { egui::Modifiers::NONE }));
+        h.step();
+    };
+    let before = develop(&h).masks;
+    for modes in [&[false, true][..], &[true, false], &[false, true, false], &[true, false, true]] {
+        hold(&mut h, modes[0]);
+        pointer(&mut h, json!([{"kind": "down", "x": 0.45, "y": 0.5}, {"kind": "drag", "x": 0.47, "y": 0.5}, {"kind": "drag", "x": 0.49, "y": 0.5}]));
+        assert!(matches!(h.app.gesture, Some(crate::panels::detail::Gesture::Brush { live: Some(_), .. })), "{modes:?}: a live stroke");
+        let first = if modes[0] { MaskOp::Subtract } else { MaskOp::Add };
+        assert_eq!(brushes(&h), [(first, 1)], "{modes:?}: the first preview");
+        for (k, &alt) in modes.iter().enumerate().skip(1) {
+            hold(&mut h, alt);
+            pointer(&mut h, json!([{"kind": "drag", "x": 0.5 + 0.02 * k as f64, "y": 0.5}]));
+            for _ in 0..12 {
+                h.step();
+            }
+            let now = if alt { MaskOp::Subtract } else { MaskOp::Add };
+            assert_eq!(brushes(&h), [(now, 1)], "{modes:?}: the preview after ⌥ changed {k} time(s)");
+        }
+        pointer(&mut h, json!([{"kind": "up", "x": 0.6, "y": 0.5}]));
+        h.settle(SETTLE);
+        let last = if *modes.last().unwrap() { MaskOp::Subtract } else { MaskOp::Add };
+        assert_eq!(brushes(&h), [(last, 1)], "{modes:?}: the stroke let go");
+        assert!(h.app.session.interaction.is_none(), "{modes:?}");
+        exec(&mut h, "edit.undo", json!({}));
+        assert_eq!(develop(&h).masks, before, "{modes:?}: one undo takes the gesture back");
+    }
+    hold(&mut h, false);
+    h.settle(SETTLE);
+}
+
 /// A live stroke the photo refused (here: more pressure values than points) is not live: the release
 /// adds it as a new stroke instead of replacing the mask's previous one (CodeRabbit on #2920).
 #[test]

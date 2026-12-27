@@ -1607,15 +1607,44 @@ pub struct BrushStroke {
     /// Off (absent) everywhere else, so saved edits render as before. Ignored on an erase stroke.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub accumulate: bool,
-    /// An [`accumulate`](Self::accumulate) stroke that is a piece of the same tapered ⇧-click line as the stroke
-    /// before it: the line's pieces overlap, so their coverage is taken by `max` and only that adds to what the
-    /// brush had before the line, which counts once however many pieces cross a pixel. Off (absent) on the first
-    /// piece and everywhere else; ignored on a stroke that does not accumulate.
+    /// A piece of the same tapered ⇧-click line as the stroke before it (every piece after a line's first, whatever
+    /// the stroke is). The line's pieces overlap, so their coverage is taken by `max`, and the line then combines
+    /// with what the brush had before it once, by its own [`StrokeRule`], however many pieces cross a pixel. Off
+    /// (absent) on a line's first piece and everywhere else. It changes nothing for paint, which combines by `max`
+    /// piece by piece too ([`BrushStroke::continues_line`]); a piece of another rule than the stroke before it starts
+    /// a line of its own.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub joins_previous: bool,
 }
 
+/// How a brush stroke's coverage `a` combines with what its brush had before it, `o`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StrokeRule {
+    /// Paint: the larger of the two, `max(o, a)`.
+    Max,
+    /// An erase stroke: takes its coverage away, `o·(1 - a)`.
+    Erase,
+    /// Paint whose coverage adds up ([`BrushStroke::accumulate`]): `o + a - o·a`.
+    Add,
+}
+
 impl BrushStroke {
+    /// How the stroke combines with its brush.
+    pub fn rule(&self) -> StrokeRule {
+        match (self.erase, self.accumulate) {
+            (true, _) => StrokeRule::Erase,
+            (false, true) => StrokeRule::Add,
+            (false, false) => StrokeRule::Max,
+        }
+    }
+
+    /// Whether the stroke is a further piece of the ⇧-click line of the stroke before it in a way that renders
+    /// ([`BrushStroke::joins_previous`]): only where its rule is not `max`, under which a line's pieces combine one
+    /// by one as they would as a line.
+    pub fn continues_line(&self) -> bool {
+        self.joins_previous && self.rule() != StrokeRule::Max
+    }
+
     /// The pressure at point `i` (0..1; 1 without pressure data, a hostile value clamped, NaN as 1).
     pub fn pressure_at(&self, i: usize) -> f32 {
         let p = self.pressure.get(i).or(self.pressure.last()).copied().unwrap_or(1.0);
@@ -2011,19 +2040,11 @@ impl Mask {
     /// taking from it, as erase strokes in a brush do. Any other stroke gets a new brush, so
     /// painting after an erase never shrinks the selection and erasing after painting never grows
     /// it.
-    ///
-    /// `again`: the stroke being painted, sent again as it grows ("continue"): it goes back into the
-    /// brush it went into, stored the same way: the last brush at or after the visible group's start,
-    /// or else the last brush a stroke started.
-    pub fn brush_for_stroke_mut(&mut self, erase: bool, again: bool) -> Option<(&mut Vec<BrushStroke>, bool)> {
-        let k = if again {
-            self.visible_brush().or_else(|| self.components.iter().rposition(|c| c.from_stroke && matches!(c.shape, MaskShape::Brush { .. })))
-        } else {
-            self.visible_brush().filter(|&k| {
-                let Some(c) = self.components.get(k) else { return false };
-                !c.from_stroke || (k + 1 == self.components.len() && self.grows_visible(k) != erase)
-            })
-        }?;
+    pub fn brush_for_stroke_mut(&mut self, erase: bool) -> Option<(&mut Vec<BrushStroke>, bool)> {
+        let k = self.visible_brush().filter(|&k| {
+            let Some(c) = self.components.get(k) else { return false };
+            !c.from_stroke || (k + 1 == self.components.len() && self.grows_visible(k) != erase)
+        })?;
         // a stroke's own brush stores it as what it does there: paint when painting into the brush moves
         // the visible selection the stroke's way (always, for a brush that took it as a new stroke), else an
         // erase (a paint stroke on an inverted, empty mask, whose brush stays under that inversion)

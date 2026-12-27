@@ -1207,3 +1207,61 @@ fn alpha_cache_is_tied_to_the_mattes() {
     assert_eq!(c.take(Some(&a)).len(), 1);
     assert!(c.is_empty());
 }
+
+/// Strokes saved without the ⇧-click line mark (every saved erase and paint stroke) render exactly as before lines
+/// combined by their own rule: each stroke combines with the brush in turn, by its rule; and an erase line's pieces
+/// combine once (#5582).
+#[test]
+fn unmarked_strokes_combine_one_by_one_and_an_erase_line_once() {
+    let (w, h) = (48, 32);
+    let f = frame(w, h);
+    let stroke = |x: f64, size: f64, flow: f64, erase: bool, accumulate: bool| BrushStroke {
+        points: vec![Point::new(x, 0.5), Point::new(x + 0.15, 0.55)],
+        size,
+        feather: 70.0,
+        flow,
+        erase,
+        accumulate,
+        ..BrushStroke::default()
+    };
+    let strokes = vec![
+        stroke(0.1, 0.4, 100.0, false, false),
+        stroke(0.3, 0.12, 40.0, true, false),
+        stroke(0.35, 0.12, 50.0, true, false),
+        stroke(0.4, 0.15, 60.0, false, false),
+        stroke(0.45, 0.12, 40.0, false, true),
+        stroke(0.5, 0.12, 40.0, false, true),
+        stroke(0.55, 0.12, 30.0, true, false),
+    ];
+    let alone = |s: &BrushStroke| {
+        let mut p = Plane::new(w, h);
+        let paint = BrushStroke { erase: false, accumulate: false, joins_previous: false, ..s.clone() };
+        assert!(rasterize_brush(&[paint], &f, None, &mut p).is_some());
+        p.data
+    };
+    let mut want = vec![0f32; w * h];
+    for s in &strokes {
+        for (o, a) in want.iter_mut().zip(alone(s)) {
+            *o = match s.rule() {
+                StrokeRule::Max => o.max(a),
+                StrokeRule::Erase => *o * (1.0 - a),
+                StrokeRule::Add => *o + a - *o * a,
+            };
+        }
+    }
+    let mut got = Plane::new(w, h);
+    assert!(rasterize_brush(&strokes, &f, None, &mut got).is_some());
+    assert!(got.data.iter().zip(&want).all(|(g, w)| g.to_bits() == w.to_bits()), "unmarked strokes render as before");
+    // the two erases as pieces of one line: what their maximum takes, once
+    let mut line = strokes.clone();
+    line[2].joins_previous = true;
+    let mut got = Plane::new(w, h);
+    assert!(rasterize_brush(&line[..3], &f, None, &mut got).is_some());
+    let (paint, a, b) = (alone(&line[0]), alone(&line[1]), alone(&line[2]));
+    let overlap = (0..w * h).filter(|&i| a[i] > 0.05 && b[i] > 0.05 && paint[i] > 0.5).count();
+    assert!(overlap > 0, "the erases overlap on paint");
+    for i in 0..w * h {
+        let once = paint[i] * (1.0 - a[i].max(b[i]));
+        assert!((got.data[i] - once).abs() < 1e-6, "pixel {i}: {} against {once}", got.data[i]);
+    }
+}

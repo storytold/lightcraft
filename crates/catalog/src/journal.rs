@@ -620,15 +620,16 @@ fn has_mask_effects(op: &Op) -> bool {
     any_settings(op, settings_have_mask_effects)
 }
 
-/// A mask with an inversion boundary between its components (`Mask.inverted_prefixes`) or paint whose coverage adds
-/// up (`BrushStroke.accumulate`, and the pieces of one ⇧-click line of it, `BrushStroke.joins_previous`): a reader
-/// that drops them renders another selection. `MaskComponent.from_stroke` is not among them: it changes nothing that
-/// renders, only where this build puts later strokes, and an older build paints into such a brush as into any other.
+/// A mask with an inversion boundary between its components (`Mask.inverted_prefixes`), paint whose coverage adds
+/// up (`BrushStroke.accumulate`) or a ⇧-click line that combines with its brush once (`BrushStroke::continues_line`):
+/// a reader that drops them renders another selection (the pieces of a paint line render the same in such a reader).
+/// `MaskComponent.from_stroke` is not among them: it changes nothing that renders, only where this build puts later
+/// strokes, and an older build paints into such a brush as into any other.
 fn settings_have_mask_boundaries(s: &lightcraft_develop::DevelopSettings) -> bool {
     s.masks.iter().any(|m| {
         !m.inverted_prefixes.is_empty()
             || m.components.iter().any(|c| {
-                matches!(&c.shape, lightcraft_develop::MaskShape::Brush { strokes } if strokes.iter().any(|st| st.accumulate || st.joins_previous))
+                matches!(&c.shape, lightcraft_develop::MaskShape::Brush { strokes } if strokes.iter().any(|st| st.accumulate || st.continues_line()))
             })
     })
 }

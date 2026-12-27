@@ -326,8 +326,10 @@ painted: the inversion has become a boundary between the components. Such a brus
 made by you, takes only strokes that mean what it was started for, and only while it is the mask's last component:
 later paint strokes go into an Add one and later erase strokes into a Subtract one (stored there as paint marked
 `accumulate`, whose coverage adds up, so separate soft erases over one spot keep taking from it, as erase strokes in
-a brush do; the pieces a tapered ⇧-click line of such strokes is cut into are marked `joins_previous` and take once
-where they overlap). Any other stroke starts another brush, so painting after an erase never takes from the visible selection, and erasing
+a brush do). The pieces a tapered ⇧-click line is cut into are marked `joins_previous` after the first, in any brush,
+and the line takes or adds once where they overlap, as one stroke does. A stroke sent again with `continue` takes its
+last version back whole and goes where it now belongs, so an erase that began as paint (⌥ pressed mid-stroke) ends
+in the brush an erase goes into. Any other stroke starts another brush, so painting after an erase never takes from the visible selection, and erasing
 after painting never adds to it: painting over an erased spot selects it again. The same holds for every brush a
 stroke starts on a mask that already has components, inverted or not: on a radial, an erase starts a Subtract
 brush, a paint stroke after it an Add brush, and an erase after that another Subtract brush, so each stroke takes

@@ -8,7 +8,7 @@ mod lens_blur;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use lightcraft_develop::DevelopSettings;
+use lightcraft_develop::{DevelopSettings, StrokeRule};
 use lightcraft_geom::Orientation;
 use lightcraft_pipeline::finish::{FinishParams, FinishParamsInput, MASK_TERMS, mask_terms};
 use lightcraft_pipeline::geometry::SampleMode;
@@ -2211,12 +2211,29 @@ fn prepare(cx: &mut Cx<'_>, lin: &Buf, plan: &Plan<'_>, req: &RenderRequest, pla
 /// Most brush dabs the mask kernel evaluates per pixel (more: the CPU rasterizes the brush).
 const MAX_DABS: usize = 4096;
 
+/// A stroke rule as the mask kernel's brush header and the `combine` kernel's last parameter know it.
+fn rule_code(rule: StrokeRule) -> u32 {
+    match rule {
+        StrokeRule::Max => 0,
+        StrokeRule::Erase => 1,
+        StrokeRule::Add => 2,
+    }
+}
+
+/// The `combine` kernel operation that combines a coverage with a brush by `rule`.
+fn combine_op(rule: StrokeRule) -> u32 {
+    match rule {
+        StrokeRule::Max => 1,
+        StrokeRule::Erase => 2,
+        StrokeRule::Add => 4,
+    }
+}
+
 /// The brush kernel and its data: 12-word stroke headers followed by dab records. Each dab
 /// stores x, y and flow, followed by radius and hard core if any stroke has varying pressure.
-/// The header's sixth word says how an erase pass combines the stroke: 1 erases, 2 is paint that
-/// adds its coverage ([`lightcraft_pipeline::masks::BrushDabs::accumulate`]), 3 such paint that is a
-/// piece of the same ⇧-click line as the stroke before it (the line's pieces by maximum, added once:
-/// [`lightcraft_pipeline::masks::BrushDabs::joins`]), 0 takes the maximum.
+/// The header's sixth word says how an erase pass combines the stroke: its [`StrokeRule`] ([`rule_code`]), plus 4
+/// for a further piece of the ⇧-click line of the stroke before it (the line's pieces by maximum, combined once by
+/// the line's rule: [`lightcraft_pipeline::masks::BrushDabs::joins`]); 0 (the maximum) for every stroke otherwise.
 fn brush_aux(dabs: &[BrushDabs], erase: bool) -> (&'static str, Vec<f32>) {
     const STROKE_WORDS: usize = 12;
     let varying = dabs.iter().any(|d| d.pressure.windows(2).any(|p| p[0] != p[1]));
@@ -2236,13 +2253,7 @@ fn brush_aux(dabs: &[BrushDabs], erase: bool) -> (&'static str, Vec<f32>) {
                 aux.extend([r as f32, hard as f32]);
             }
         }
-        let combine = match (erase, d.erase, d.accumulate) {
-            (false, ..) => 0.0,
-            (true, true, _) => 1.0,
-            (true, false, true) if d.joins => 3.0,
-            (true, false, true) => 2.0,
-            (true, false, false) => 0.0,
-        };
+        let combine = if erase { (rule_code(d.rule) + if d.joins { 4 } else { 0 }) as f32 } else { 0.0 };
         let header = &mut aux[STROKE_WORDS * k..STROKE_WORDS * (k + 1)];
         header.copy_from_slice(&[
             off as f32,
@@ -2411,18 +2422,19 @@ fn masks(
                         // Auto Mask: stroke by stroke (each one refined before it's combined)
                         let brush = cx.zeroed(n);
                         let stroke = cx.gpu.buffer(n);
-                        // the open ⇧-click line of accumulating pieces: their coverage by max, added to the brush once
-                        // when the line ends (`BrushDabs::joins`, as `rasterize_brush` does). A piece no other joins
-                        // is added at once; a longer line gathers in one buffer, reused by every line (its first
-                        // piece overwrites it, `combine` op 0).
+                        // the open ⇧-click line of pieces whose rule is not max: their coverage by max, combined with
+                        // the brush once by the line's rule when the line ends (`BrushDabs::joins`, as
+                        // `rasterize_brush` does). A piece no other joins is combined at once; a longer line gathers
+                        // in one buffer, reused by every line (its first piece overwrites it, `combine` op 0).
+                        let joins = |d: &BrushDabs, rule: StrokeRule| d.joins && d.rule == rule;
                         let mut line: Option<Buf> = None;
-                        let mut open = false;
+                        let mut open: Option<StrokeRule> = None;
                         for (k, d) in dabs.iter().enumerate() {
-                            if open && !d.joins {
+                            if let Some(rule) = open.filter(|&rule| !joins(d, rule)) {
                                 if let Some(buf) = &line {
-                                    cx.run("combine", &[n as u32, 0, 0, 4], &[None, None, None, Some(buf), Some(&brush)], groups1(n));
+                                    cx.run("combine", &[n as u32, 0, 0, combine_op(rule)], &[None, None, None, Some(buf), Some(&brush)], groups1(n));
                                 }
-                                open = false;
+                                open = None;
                             }
                             let mut q = p.clone();
                             q[2] = 4;
@@ -2436,22 +2448,17 @@ fn masks(
                                 guided_cross(cx, &prep.log_l, &stroke, w, h, sigma, eps, Combine::Max)
                             });
                             let coverage = refined.as_ref().unwrap_or(&stroke);
-                            if d.accumulate {
-                                if !open && !dabs.get(k + 1).is_some_and(|next| next.joins) {
-                                    cx.run("combine", &[n as u32, 0, 0, 4], &[None, None, None, Some(coverage), Some(&brush)], groups1(n));
-                                    continue;
-                                }
+                            if d.rule != StrokeRule::Max && (open.is_some() || dabs.get(k + 1).is_some_and(|next| joins(next, d.rule))) {
                                 let buf = line.get_or_insert_with(|| cx.gpu.buffer(n));
-                                let op = if open { 1 } else { 0 };
+                                let op = if open.is_some() { 1 } else { 0 };
                                 cx.run("combine", &[n as u32, 0, 0, op], &[None, None, None, Some(coverage), Some(buf)], groups1(n));
-                                open = true;
+                                open = Some(d.rule);
                                 continue;
                             }
-                            let op = if d.erase { 2 } else { 1 };
-                            cx.run("combine", &[n as u32, 0, 0, op], &[None, None, None, Some(coverage), Some(&brush)], groups1(n));
+                            cx.run("combine", &[n as u32, 0, 0, combine_op(d.rule)], &[None, None, None, Some(coverage), Some(&brush)], groups1(n));
                         }
-                        if let Some(buf) = line.as_ref().filter(|_| open) {
-                            cx.run("combine", &[n as u32, 0, 0, 4], &[None, None, None, Some(buf), Some(&brush)], groups1(n));
+                        if let (Some(rule), Some(buf)) = (open, &line) {
+                            cx.run("combine", &[n as u32, 0, 0, combine_op(rule)], &[None, None, None, Some(buf), Some(&brush)], groups1(n));
                         }
                         if comp.invert {
                             cx.run("finalize", &[n as u32, 0, 0, 1, 1f32.to_bits()], &[None, None, None, Some(&stroke), Some(&brush)], groups1(n));

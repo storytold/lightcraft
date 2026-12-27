@@ -87,23 +87,28 @@ fn shape_impl(g: vec3<u32>, varying_pressure: bool) {
         }
         v = 1.0 - sstep(tol * 0.5, tol, best);
     } else if (kind == 4u) {
-        // stroke record: dab offset, dab count, r, hard, density, erase (1; 2: paint that adds its
-        // coverage, masks::BrushDabs::accumulate; 3: such paint that is a piece of the same ⇧-click line as
-        // the stroke before it, masks::BrushDabs::joins), bbox x0 y0 x1 y1, auto,
+        // stroke record: dab offset, dab count, r, hard, density, rule (0 max, 1 erase, 2 paint that adds
+        // its coverage: StrokeRule; plus 4 for a further piece of the ⇧-click line of the stroke before it,
+        // masks::BrushDabs::joins), bbox x0 y0 x1 y1, auto,
         // the edge feathered by stroke (process V16: build-up times the highest dab falloff)
         let px = f32(g.x) + 0.5;
         let py = f32(g.y) + 0.5;
         let lp = log_l[i];
         let chp = chroma_at(i);
         let stride = select(3u, 5u, varying_pressure);
-        // the open ⇧-click line of accumulating pieces: their coverage by max, added to v once when the line ends
+        // the open ⇧-click line of pieces whose rule is not max: their coverage by max, combined with v once,
+        // by the line's rule, when the line ends (a stroke of one piece is a line too)
         var line = 0.0;
+        var line_rule = 0u;
         for (var k = 0u; k < pu(10u); k++) {
             let o = 12u * k;
-            if (aux[o + 5u] < 2.5) {
+            let code = u32(aux[o + 5u]);
+            let rule = code & 3u;
+            if (code < 4u || rule != line_rule) {
                 // a stroke that is no further piece of the open line ends it
-                v = v + line - v * line;
+                v = by_rule(v, line, line_rule);
                 line = 0.0;
+                line_rule = rule;
             }
             let auto_mask = aux[o + 10u] != 0.0;
             let by_stroke = aux[o + 11u] != 0.0;
@@ -161,20 +166,30 @@ fn shape_impl(g: vec3<u32>, varying_pressure: bool) {
                 // masks::stroke_coverage
                 sa = min((1.0 - keep) * edge, aux[o + 4u]);
             }
-            if (aux[o + 5u] > 1.5) {
-                line = max(line, sa);
-            } else if (aux[o + 5u] != 0.0) {
-                v = v * (1.0 - sa);
-            } else {
+            if (rule == 0u) {
                 v = max(v, sa);
+            } else {
+                line = max(line, sa);
             }
         }
-        v = v + line - v * line;
+        v = by_rule(v, line, line_rule);
     }
     if (pu(3u) != 0u) {
         v = 1.0 - v;
     }
     c[i] = v;
+}
+
+// A brush's coverage v with a line's coverage a combined by the line's rule (StrokeRule: 1 erase, 2 add; the
+// line of max strokes holds nothing).
+fn by_rule(v: f32, a: f32, rule: u32) -> f32 {
+    if (rule == 1u) {
+        return v * (1.0 - a);
+    }
+    if (rule == 2u) {
+        return v + a - v * a;
+    }
+    return v;
 }
 
 // Combine `c` into mask plane P[2]: P[3] = 0 copy, 1 add (max), 2 subtract, 3 intersect, 4 add

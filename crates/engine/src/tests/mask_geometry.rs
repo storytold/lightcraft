@@ -1576,47 +1576,82 @@ fn separate_soft_erases_on_a_shape_mask_accumulate() {
     assert_eq!(active_dev(&s).masks[0].components.len(), comps, "and all of them share the one Subtract brush");
 }
 
-/// Review of #5582: a soft ⇧-click erase on a shape mask whose size, feather and flow changed since the last stroke is
-/// cut into overlapping pieces so it tapers; the pieces are one erase, so where they overlap it takes what one piece
-/// takes (their maximum), not each piece's share in turn. Before, two pieces of 0.4 there erased 0.64.
+/// Review of #5582: a soft ⇧-click erase whose size, feather and flow changed since the last stroke is cut into
+/// overlapping pieces so it tapers; the pieces are one erase, so where they overlap it takes what one piece takes
+/// (their maximum), not each piece's share in turn, in whatever brush the line goes: on a shape mask (an erase
+/// stored as adding paint in a Subtract brush) and in a brush the user made (erase strokes). Before, two pieces of
+/// 0.4 there erased 0.64.
 #[test]
 fn a_tapered_soft_erase_counts_once_where_its_pieces_overlap() {
-    use lightcraft_develop::BrushStroke;
+    let mut shape = big_radial(false);
+    let shape_line = tapered_line_counts_once(&mut shape, true, "a shape mask");
+    assert!(shape_line.iter().all(|p| p.accumulate && !p.erase), "stored as adding paint: {shape_line:?}");
+    let mut brush = Session::with_demo();
+    // a brush mask, painted over the whole photo
+    brush.execute("mask.brushStroke", &json!({"points": [[0.5, 0.5]], "size": 1.5, "feather": 0})).unwrap();
+    let brush_line = tapered_line_counts_once(&mut brush, true, "a user's brush");
+    assert!(brush_line.iter().all(|p| p.erase), "stored as erase strokes: {brush_line:?}");
+}
+
+/// A tapered ⇧-click paint line renders as its pieces did one by one: its pieces join by `max` either way, so the mark
+/// that they are one line changes nothing, and a library of an older format takes it (`continues_line`).
+#[test]
+fn a_tapered_paint_line_renders_as_its_pieces_did() {
+    let mut s = Session::with_demo();
+    let pieces = tapered_line_counts_once(&mut s, false, "paint");
+    assert!(pieces.iter().all(|p| !p.erase && !p.accumulate && !p.continues_line()), "{pieces:?}");
+}
+
+/// Draw a soft stroke, then a tapered ⇧-click line (an erase when `erase`) on the active mask, and check that the line
+/// combines with what its brush had once, by its rule, where its pieces overlap; returns the line's pieces.
+fn tapered_line_counts_once(s: &mut Session, erase: bool, what: &str) -> Vec<lightcraft_develop::BrushStroke> {
+    use lightcraft_develop::{BrushStroke, StrokeRule};
     use lightcraft_pipeline::{geometry::Frame, masks::evaluate_one};
     use lightcraft_raster::{Plane, Rgb32f};
     const N: usize = 40;
     let frame = Frame::new(N, N, &Default::default(), true);
     let alpha = |mask: &Mask| evaluate_one(mask, &frame, N, N, &Rgb32f::new(N, N), &Plane::new(N, N), 0.0, None).data;
-    let mut s = big_radial(false);
-    s.execute("mask.brushStroke", &json!({"points": [[0.3, 0.5]], "size": 0.04, "feather": 20, "flow": 30, "erase": true})).unwrap();
-    let before = active_dev(&s).masks.remove(0);
-    let line = json!({"points": [[0.7, 0.5]], "size": 0.12, "feather": 60, "flow": 50, "erase": true, "connect": true});
+    let last_brush = |m: &Mask| {
+        m.components.iter().rev().find_map(|c| match &c.shape {
+            MaskShape::Brush { strokes } => Some(strokes.clone()),
+            _ => None,
+        })
+    };
+    s.execute("mask.brushStroke", &json!({"points": [[0.3, 0.5]], "size": 0.04, "feather": 20, "flow": 30, "erase": erase})).unwrap();
+    let before = active_dev(s).masks.remove(0);
+    let had = last_brush(&before).map_or(0, |b| b.len());
+    let line = json!({"points": [[0.7, 0.5]], "size": 0.12, "feather": 60, "flow": 50, "erase": erase, "connect": true});
     let r = s.execute("mask.brushStroke", &line).unwrap();
-    assert_eq!(r["connected"], json!(true));
-    let after = active_dev(&s).masks.remove(0);
-    let MaskShape::Brush { strokes } = &after.components[1].shape else { panic!("{after:?}") };
-    let pieces = &strokes[1..];
-    assert!(pieces.len() > 4 && pieces.iter().all(|p| p.accumulate), "the line is cut into adding pieces: {}", pieces.len());
-    assert!(!pieces[0].joins_previous && pieces[1..].iter().all(|p| p.joins_previous), "{pieces:?}");
+    assert_eq!(r["connected"], json!(true), "{what}");
+    let after = active_dev(s).masks.remove(0);
+    let pieces = last_brush(&after).unwrap()[had..].to_vec();
+    assert!(pieces.len() > 4, "{what}: the line is cut into pieces: {}", pieces.len());
+    assert!(!pieces[0].joins_previous && pieces[1..].iter().all(|p| p.joins_previous), "{what}: {pieces:?}");
     // each piece's coverage alone, as plain paint, and their maximum per pixel
     let alone = |p: &BrushStroke| {
-        let shape = MaskShape::Brush { strokes: vec![BrushStroke { accumulate: false, joins_previous: false, ..p.clone() }] };
+        let shape = MaskShape::Brush { strokes: vec![BrushStroke { erase: false, accumulate: false, joins_previous: false, ..p.clone() }] };
         alpha(&Mask { components: vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape }], ..Mask::default() })
     };
     let covers: Vec<Vec<f32>> = pieces.iter().map(alone).collect();
     let most: Vec<f32> = (0..N * N).map(|i| covers.iter().map(|c| c[i]).fold(0.0, f32::max)).collect();
     let overlapped = (0..N * N).filter(|&i| covers.iter().filter(|c| c[i] > 0.05 && c[i] < 0.95).count() > 1).count();
-    assert!(overlapped > 0, "some pixels lie under two soft pieces");
+    assert!(overlapped > 0, "{what}: some pixels lie under two soft pieces");
     let (before, after) = (alpha(&before), alpha(&after));
+    let rule = pieces[0].rule();
     for i in 0..N * N {
-        let once = before[i] * (1.0 - most[i]);
-        assert!((after[i] - once).abs() < 1e-4, "pixel ({}, {}): the line erased {} → {}, once is {once}", i % N, i / N, before[i], after[i]);
+        let once = if erase { before[i] * (1.0 - most[i]) } else { before[i].max(most[i]) };
+        let (x, y) = (i % N, i / N);
+        assert!((after[i] - once).abs() < 1e-4, "{what} ({rule:?}), pixel ({x}, {y}): the line made {} → {}, once is {once}", before[i], after[i]);
     }
+    assert!(erase != (rule == StrokeRule::Max), "{what}: {rule:?}");
     // a later erase is a stroke of its own and still takes more
-    s.execute("mask.brushStroke", &json!({"points": [[0.5, 0.5]], "size": 0.12, "feather": 60, "flow": 50, "erase": true})).unwrap();
-    let later = alpha(&active_dev(&s).masks.remove(0));
-    let centre = (N / 2) * N + N / 2;
-    assert!(later[centre] < after[centre] - 0.05, "{} after {}", later[centre], after[centre]);
+    if erase {
+        s.execute("mask.brushStroke", &json!({"points": [[0.5, 0.5]], "size": 0.12, "feather": 60, "flow": 50, "erase": true})).unwrap();
+        let later = alpha(&active_dev(s).masks.remove(0));
+        let centre = (N / 2) * N + N / 2;
+        assert!(later[centre] < after[centre] - 0.05, "{what}: {} after {}", later[centre], after[centre]);
+    }
+    pieces
 }
 
 /// The coverage of an erase stored as paint in a stroke-started Subtract brush adds up (`BrushStroke::accumulate`),
@@ -1644,4 +1679,63 @@ fn accumulating_paint_adds_its_coverage_and_plain_paint_keeps_max() {
     assert!((two - (1.0 - (1.0 - one) * (1.0 - one))).abs() < 1e-4, "accumulating paint adds up: {two} from {one}");
     let back: BrushStroke = serde_json::from_value(serde_json::to_value(stroke(false)).unwrap()).unwrap();
     assert!(!back.accumulate && !serde_json::to_string(&stroke(false)).unwrap().contains("accumulate"), "absent unless set");
+}
+
+/// Review of #5582 (maintainer): ⌥ (Alt) pressed or let go while a stroke is painted live changes what it does after
+/// its first preview. Each preview takes the last one back whole and places the stroke where it now goes, so the
+/// gesture ends as the last stroke sent alone would (no brush or mask an earlier preview made stays), and one undo
+/// takes the whole gesture back. Before, the stroke stayed in the brush its first preview chose: an erase begun as
+/// paint went into the new Add brush and erased nothing of the shape.
+#[test]
+fn a_live_stroke_goes_where_its_mode_now_sends_it() {
+    let start = |shape: bool| {
+        if shape {
+            big_radial(false)
+        } else {
+            let mut s = Session::with_demo();
+            // a brush mask with paint on part of the photo
+            s.execute("mask.brushStroke", &json!({"points": [[0.5, 0.5]], "size": 0.3, "feather": 0})).unwrap();
+            s
+        }
+    };
+    let points = |n: usize| json!((0..n).map(|i| [0.4 + 0.05 * i as f64, 0.5]).collect::<Vec<_>>());
+    let stroke =
+        |n: usize, erase: bool, again: bool| json!({"points": points(n), "size": 0.1, "feather": 0, "flow": 60, "erase": erase, "continue": again});
+    // (paint → erase, erase → paint, and the mode changed twice and three times)
+    let gestures: [&[bool]; 5] = [&[false, true], &[true, false], &[false, true, false], &[true, false, true], &[false, false, true, true, false]];
+    for shape in [true, false] {
+        for modes in gestures {
+            let what = format!("{} {modes:?}", if shape { "shape mask" } else { "brush mask" });
+            let mut s = start(shape);
+            let before = active_dev(&s).masks;
+            s.execute("develop.beginInteraction", &json!({"label": "Brush"})).unwrap();
+            for (k, &erase) in modes.iter().enumerate() {
+                s.execute("mask.brushStroke", &stroke(k + 2, erase, k > 0)).unwrap();
+            }
+            s.execute("develop.endInteraction", &json!({})).unwrap();
+            let last = *modes.last().unwrap();
+            let mut alone = start(shape);
+            alone.execute("mask.brushStroke", &stroke(modes.len() + 1, last, false)).unwrap();
+            assert_eq!(active_dev(&s).masks, active_dev(&alone).masks, "{what}: the gesture ends as its last stroke alone");
+            assert_eq!(rendered(&s, 0), rendered(&alone, 0), "{what}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(active_dev(&s).masks, before, "{what}: one undo takes the gesture back");
+        }
+    }
+}
+
+/// A stroke sent again after something else changed the masks (here an undo of its first preview) no longer has a
+/// preview to take back: it is added as a stroke of its own, not lost and not put in place of another stroke.
+#[test]
+fn a_live_stroke_after_another_change_is_added_as_new() {
+    let mut s = Session::with_demo();
+    s.execute("mask.brushStroke", &json!({"points": [[0.5, 0.5]], "size": 0.3})).unwrap();
+    s.execute("mask.brushStroke", &json!({"points": [[0.2, 0.2], [0.25, 0.2]], "size": 0.1})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let kept = active_dev(&s).masks;
+    s.execute("mask.brushStroke", &json!({"points": [[0.2, 0.2], [0.3, 0.2]], "size": 0.1, "continue": true})).unwrap();
+    let MaskShape::Brush { strokes } = &active_dev(&s).masks[0].components[0].shape else { panic!() };
+    let MaskShape::Brush { strokes: had } = &kept[0].components[0].shape else { panic!() };
+    assert_eq!(strokes.len(), had.len() + 1, "{strokes:?}");
+    assert_eq!(strokes[..had.len()], had[..], "the earlier stroke stays");
 }

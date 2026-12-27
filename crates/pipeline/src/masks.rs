@@ -6,7 +6,7 @@
 //! AI shapes (Sky, Subject, Background, People) use the segmentation [`Mattes`] the source carries
 //! (DNG semantic masks, e.g. iPhone ProRAW's) when it has a matching one, else a heuristic.
 
-use lightcraft_develop::{BrushStroke, LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape, SegMask};
+use lightcraft_develop::{BrushStroke, LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape, SegMask, StrokeRule};
 use lightcraft_geom::{Orientation, Point};
 use lightcraft_raster::{Image, Plane, Rgb32f};
 use std::sync::{Arc, Weak};
@@ -934,12 +934,10 @@ pub struct BrushDabs {
     pub hard: f64,
     pub flow: f32,
     pub density: f32,
-    pub erase: bool,
-    /// Paint that adds its coverage to what is there (`o + a - o·a`) instead of combining by `max`
-    /// ([`BrushStroke::accumulate`]).
-    pub accumulate: bool,
-    /// Accumulating paint that is a piece of the same ⇧-click line as the stroke before it
-    /// ([`BrushStroke::joins_previous`]): the line's pieces combine by `max`, and the line adds its coverage once.
+    /// How the stroke combines with what the brush has ([`BrushStroke::rule`]).
+    pub rule: StrokeRule,
+    /// A further piece of the ⇧-click line of the stroke before it ([`BrushStroke::continues_line`]): the line's
+    /// pieces combine by `max`, and the line combines with the brush once, by its rule.
     pub joins: bool,
     /// Auto Mask: paint only pixels like the one under each dab, then snap to edges.
     pub auto: bool,
@@ -1127,9 +1125,8 @@ pub fn brush_dabs_within(s: &BrushStroke, frame: &Frame, w: usize, h: usize, max
         hard,
         flow: (s.flow / 100.0).clamp(0.0, 1.0) as f32,
         density: (s.density / 100.0).clamp(0.0, 1.0) as f32,
-        erase: s.erase,
-        accumulate: s.accumulate && !s.erase,
-        joins: s.accumulate && !s.erase && s.joins_previous,
+        rule: s.rule(),
+        joins: s.continues_line(),
         auto: s.auto_mask,
         pressure,
         flows: Vec::new(),
@@ -1466,8 +1463,8 @@ fn stamp_stroke(bd: &BrushDabs, bounds: (usize, usize, usize, usize), origin: (u
     }
 }
 
-/// Stamp brush strokes into `out` (max-combine; erase strokes subtract; accumulating paint adds
-/// its coverage, [`BrushDabs::accumulate`], once for the pieces of one ⇧-click line, [`BrushDabs::joins`]). Auto Mask strokes weight
+/// Stamp brush strokes into `out`, each by its [`StrokeRule`] (paint by `max`, erase strokes subtract, accumulating
+/// paint adds its coverage), the pieces of one ⇧-click line once, as one stroke ([`BrushDabs::joins`]). Auto Mask strokes weight
 /// each dab by [`auto_similarity`] to the pixel under its centre and are refined with
 /// [`guided_cross`] on log luminance.
 pub(crate) fn rasterize_brush(strokes: &[BrushStroke], frame: &Frame, guide: Option<(&Rgb32f, &Plane)>, out: &mut Plane) -> Option<()> {
@@ -1485,7 +1482,7 @@ pub(crate) fn rasterize_brush(strokes: &[BrushStroke], frame: &Frame, guide: Opt
         }
         let bd = brush_dabs_within(s, frame, w, h, room);
         room = room.saturating_sub(bd.dabs.len());
-        if !bd.joins {
+        if !(bd.joins && line.rule == bd.rule) {
             // a stroke that is no further piece of the open ⇧-click line ends it
             line.add_to(out);
         }
@@ -1509,13 +1506,15 @@ pub(crate) fn rasterize_brush(strokes: &[BrushStroke], frame: &Frame, guide: Opt
                 *v = v.max(refined);
             }
         }
-        if bd.accumulate {
+        if bd.rule != StrokeRule::Max {
+            // (a stroke of one piece too: it combines when the next stroke shows the line ends)
+            line.rule = bd.rule;
             line.take_max(alpha, (left, top), (w, h));
             continue;
         }
         for (y, row) in alpha.data.chunks_exact(alpha.width).enumerate() {
             for (o, &a) in out.row_mut(top + y)[left..right].iter_mut().zip(row) {
-                *o = if bd.erase { *o * (1.0 - a) } else { o.max(a) };
+                *o = combine(StrokeRule::Max, *o, a);
             }
         }
     }
@@ -1523,17 +1522,33 @@ pub(crate) fn rasterize_brush(strokes: &[BrushStroke], frame: &Frame, guide: Opt
     Some(())
 }
 
-/// The coverage of the accumulating strokes of one ⇧-click line not yet added to the brush ([`BrushDabs::joins`]).
-/// The line's first piece is kept as it is, so a line of one piece (any single accumulating stroke) needs no
-/// plane of its own; from its second piece on, its pieces combine by `max` in a plane the size of the brush's,
-/// allocated then and reused by later lines.
-#[derive(Default)]
+/// The coverage of the strokes of one ⇧-click line whose rule is not `max`, not yet combined with the brush
+/// ([`BrushDabs::joins`]). The line's first piece is kept as it is, so a line of one piece (any single erase or
+/// accumulating stroke) needs no plane of its own; from its second piece on, its pieces combine by `max` in a plane
+/// the size of the brush's, allocated then and reused by later lines.
 struct LineCoverage {
+    /// How the line combines with the brush.
+    rule: StrokeRule,
     /// The open line's only piece so far, and where it sits on the brush.
     first: Option<(Plane, (usize, usize))>,
     plane: Option<Plane>,
     /// `(x0, y0, x1, y1)` of what `plane` holds, end exclusive; empty while it holds nothing.
     bounds: (usize, usize, usize, usize),
+}
+
+impl Default for LineCoverage {
+    fn default() -> Self {
+        LineCoverage { rule: StrokeRule::Max, first: None, plane: None, bounds: (0, 0, 0, 0) }
+    }
+}
+
+/// A stroke's coverage `a` combined with the brush's `o` by `rule`.
+fn combine(rule: StrokeRule, o: f32, a: f32) -> f32 {
+    match rule {
+        StrokeRule::Max => o.max(a),
+        StrokeRule::Erase => o * (1.0 - a),
+        StrokeRule::Add => o + a - o * a,
+    }
 }
 
 impl LineCoverage {
@@ -1567,7 +1582,7 @@ impl LineCoverage {
         self.bounds = if x0 >= x1 || y0 >= y1 { (left, top, right, bottom) } else { (x0.min(left), y0.min(top), x1.max(right), y1.max(bottom)) };
     }
 
-    /// Add the open line's coverage to `out` once (`o + a - o·a`), and start over with nothing open.
+    /// Combine the open line's coverage with `out` once, by its rule, and start over with nothing open.
     fn add_to(&mut self, out: &mut Plane) {
         if let Some((alpha, (left, top))) = self.first.take() {
             // a line of one piece: its coverage as the plane would hold it (`max` with 0)
@@ -1577,13 +1592,13 @@ impl LineCoverage {
                     break;
                 }
                 for (o, &a) in out.row_mut(top + y)[left.min(right)..right].iter_mut().zip(row) {
-                    let a = 0f32.max(a);
-                    *o = *o + a - *o * a;
+                    *o = combine(self.rule, *o, 0f32.max(a));
                 }
             }
             return;
         }
         let (x0, y0, x1, y1) = std::mem::take(&mut self.bounds);
+        let rule = self.rule;
         let Some(plane) = self.plane.as_mut() else { return };
         if x0 >= x1 || y0 >= y1 {
             return;
@@ -1591,7 +1606,7 @@ impl LineCoverage {
         for y in y0..y1.min(out.height) {
             let line = &mut plane.row_mut(y)[x0..x1];
             for (o, a) in out.row_mut(y)[x0..x1].iter_mut().zip(line.iter_mut()) {
-                *o = *o + *a - *o * *a;
+                *o = combine(rule, *o, *a);
                 *a = 0.0;
             }
         }

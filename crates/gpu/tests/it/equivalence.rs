@@ -989,6 +989,14 @@ fn cases() -> Vec<(&'static str, Edit)> {
         ("masks (radial, then a soft erase and a tapered ⇧-click erase whose pieces count once, as Auto Mask strokes)", |s| {
             tapered_erase(s, true);
         }),
+        ("masks (a user's brush, then a soft erase and a tapered ⇧-click erase of erase strokes whose pieces count once)", |s| {
+            tapered_erase(s, false);
+            erase_lines_in_a_user_brush(s);
+        }),
+        ("masks (a user's brush, then tapered ⇧-click erase lines of erase strokes, as Auto Mask strokes)", |s| {
+            tapered_erase(s, true);
+            erase_lines_in_a_user_brush(s);
+        }),
         ("masks (brush, process V16: an Auto Mask stroke keeps V15 accumulation)", |s| {
             s.process = lightcraft_develop::Process::V16.version();
             let stroke = BrushStroke {
@@ -3348,6 +3356,26 @@ fn local_moire_weighting_starts_at_the_same_size_as_on_the_cpu() {
         check(&format!("local moiré, black stripes, {w} px"), &src, &raw, &at(Process::V37), &req);
         let gpu = |p: Process| lightcraft_gpu::render(&src, &raw, &at(p), &req, None).expect("gpu render").image.data;
         assert_eq!(gpu(Process::V31) == gpu(Process::V37), w == edge, "{w} px: V37 against V31 on the GPU");
+    }
+}
+
+/// [`tapered_erase`]'s strokes as a brush the user made would store them: erase strokes, after paint over the photo,
+/// with a paint line drawn on from the last erase (a piece of another rule starts a line of its own).
+fn erase_lines_in_a_user_brush(s: &mut DevelopSettings) {
+    let Some(MaskShape::Brush { strokes }) = s.masks.first().and_then(|m| m.components.get(1)).map(|c| c.shape.clone()) else { return };
+    let auto_mask = strokes.first().is_some_and(|st| st.auto_mask);
+    let paint = BrushStroke { points: vec![Point::new(0.5, 0.5)], size: 1.5, feather: 0.0, auto_mask: false, ..Default::default() };
+    let erases = strokes.into_iter().map(|st| BrushStroke { erase: true, accumulate: false, ..st });
+    let line = (0..3).map(|i| BrushStroke {
+        points: vec![Point::new(0.3 + 0.05 * i as f64, 0.6), Point::new(0.35 + 0.05 * i as f64, 0.62)],
+        size: 0.04 + 0.01 * i as f64,
+        joins_previous: true,
+        auto_mask,
+        ..Default::default()
+    });
+    let strokes = std::iter::once(paint).chain(erases).chain(line).collect();
+    if let Some(m) = s.masks.first_mut() {
+        m.components = vec![MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes } }];
     }
 }
 
