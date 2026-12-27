@@ -24,7 +24,7 @@
   says so then, and keeps thumbnails in memory only; nothing is written to the library's drive instead. While it is
   missing, Settings says so on its In use row. Discard Preview Cache discards the previews in memory at once and
   deletes a chosen folder's thumbnails in the background, and says how many files it could not delete or list. One
-  such job runs at a time: a change of folder and Discard Preview Cache each wait for the other to end. A library
+  such job runs at a time: a change of folder and Discard Preview Cache are each refused while the other runs. A library
   that keeps its thumbnails in its own folder discards them as before.
 - Automation and the command line use `library.thumbnailCacheLocation {path?, reset?, existing?: move|leave|discard,
   wait?}` (`wait` holds the answer until a move or delete ends from the command line and MCP; the app answers at

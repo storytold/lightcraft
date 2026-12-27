@@ -2106,3 +2106,26 @@ fn a_temp_file_left_in_a_shard_of_unknown_identity_is_a_failure() {
     assert!(seen.lock().unwrap().iter().all(|(d, t)| d <= t), "no thumbnail counted for it: {:?}", seen.lock().unwrap());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A move across drives (the rename fails) opens an entry as the cache does: one past the cache's entry bound is
+/// a failure and stays where it is, never read whole into memory (PR #6935 review).
+#[test]
+fn a_move_across_drives_leaves_an_entry_past_the_bound_in_place() {
+    let root = temp_dir("move-bound");
+    let (from, to) = (root.join("from"), root.join("to"));
+    std::fs::create_dir_all(&from).unwrap();
+    std::fs::create_dir_all(&to).unwrap();
+    let src = from.join("big.lcthumb");
+    // (sparse: no disk space used)
+    std::fs::File::create(&src).unwrap().set_len((2u64 << 30) + 1).unwrap();
+    let dst = to.join("big.lcthumb");
+    assert!(super::disk::copy_across(&src, &dst).is_err());
+    assert!(src.is_file() && !dst.exists(), "the source stays and nothing is written");
+    assert_eq!(std::fs::read_dir(&to).unwrap().count(), 0, "no temp file left");
+    // an entry within the bound is moved
+    let small = from.join("small.lcthumb");
+    std::fs::write(&small, b"\xFF\xD8ok\xFF\xD9").unwrap();
+    super::disk::copy_across(&small, &to.join("small.lcthumb")).unwrap();
+    assert!(!small.exists() && to.join("small.lcthumb").is_file());
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -989,9 +989,20 @@ impl DiskCache {
     /// bytes as known, so the folder is counted as it is once it is back. A closed gate removes
     /// nothing more.
     pub fn clear(&self) -> Cleared {
+        self.clear_until(&|| false)
+    }
+
+    /// [`Self::clear`] that ends, removing nothing more, once `stop` says so (asked before the listing and between
+    /// files).
+    pub fn clear_until(&self, stop: &dyn Fn() -> bool) -> Cleared {
         const NOT_THERE: &str = "the folder is not available";
         const GATE: &str = "the folder is not the one the library was opened with, or does not answer";
+        const STOPPED: &str = "stopped";
         let mut c = Cleared::default();
+        if stop() {
+            c.stopped = Some(STOPPED.into());
+            return c;
+        }
         // (a chosen folder is asked about by the listing's look)
         if !self.gated() {
             c.stopped = Some(GATE.into());
@@ -1010,6 +1021,10 @@ impl DiskCache {
         };
         c.unlisted = listing.unlisted;
         for (done, (p, _, _)) in listing.files.into_iter().enumerate() {
+            if stop() {
+                c.stopped = Some(STOPPED.into());
+                break;
+            }
             if !self.may_go_on(done) {
                 c.stopped = Some(GATE.into());
                 break;
@@ -1480,12 +1495,31 @@ fn move_one(src: &Path, dir: &Path, dst: &Path) -> std::io::Result<()> {
     if std::fs::rename(src, dst).is_ok() {
         return Ok(());
     }
-    // across drives (a temp name of the cache's own shape: one left by a crash is the cache's)
+    copy_across(src, dst)
+}
+
+/// The step of [`move_one`] across drives, where a rename cannot move `src` to `dst`. The source is opened as the
+/// cache opens an entry ([`open_entry`]: a regular file within [`MAX_ENTRY_BYTES`], else a failure and it stays) and
+/// streamed into a temp file, never held whole in memory.
+pub(crate) fn copy_across(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::io::Read;
+    let file = open_entry(src)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    if meta.len() > MAX_ENTRY_BYTES {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "cache entry too large"));
+    }
+    // (a temp name of the cache's own shape: one left by a crash is the cache's)
     let tmp = temp_of(dst, "move");
     let _ = std::fs::remove_file(&tmp);
-    let copied = std::fs::read(src).and_then(|bytes| {
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        std::io::Write::write_all(&mut f, &bytes)
+    let copied = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).and_then(|mut out| {
+        let n = std::io::copy(&mut (&file).take(MAX_ENTRY_BYTES + 1), &mut out)?;
+        if n > MAX_ENTRY_BYTES {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "cache entry too large"));
+        }
+        Ok(())
     });
     match copied.and_then(|()| std::fs::rename(&tmp, dst)) {
         Ok(()) => std::fs::remove_file(src),

@@ -2506,14 +2506,15 @@ fn discard_chosen(s: &mut Session, dir: PathBuf) -> Result<Box<dyn FnOnce() -> R
     s.media.clear_sources();
     s.forget_preview_sizes();
     let cache = s.media.rendered.clone();
-    let (job, row) = s.start_thumbs_job("clear", dir.clone(), lightcraft_preview::disk::Place::Chosen, None);
+    let (job, row) = s.start_thumbs_job("clear", dir.clone(), lightcraft_preview::disk::Place::Chosen);
     // (a rest dropped unrun, or that ends unexpectedly, still ends the job: nothing is refused for it)
     let ended = ThumbsJobEnd(job.clone());
     Ok(Box::new(move || {
         let _ended = ended;
         old.retire();
         drop(old);
-        let cleared = cache.disk().map(lightcraft_preview::DiskCache::clear).unwrap_or_default();
+        let stop = || job.stop.load(Ordering::Relaxed);
+        let cleared = cache.disk().map(|d| d.clear_until(&stop)).unwrap_or_default();
         drop(row);
         let answer = match cleared.complete() {
             true => super::ok(),
@@ -2619,8 +2620,8 @@ pub(crate) struct ThumbsJob {
     result: Mutex<Option<lightcraft_preview::disk::Handled>>,
     /// The session has taken in its end ([`Session::settle_thumbs_job`]).
     settled: AtomicBool,
-    /// Stops it, when it can be stopped (a change's move or delete).
-    stop: Option<Arc<AtomicBool>>,
+    /// Stops it (its row's ✕, and another library opening): asked between files.
+    stop: Arc<AtomicBool>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2652,21 +2653,19 @@ impl ThumbsJob {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Session {
-    /// Start a [`ThumbsJob`] on `from` (whose folder it is: `place`), with its activity row; `stop`
-    /// (the row's ✕, and another library opening) when it can be stopped.
+    /// Start a [`ThumbsJob`] on `from` (whose folder it is: `place`), with its activity row, which can stop it.
     fn start_thumbs_job(
         &mut self,
         action: &'static str,
         from: PathBuf,
         place: lightcraft_preview::disk::Place,
-        stop: Option<Arc<AtomicBool>>,
     ) -> (Arc<ThumbsJob>, crate::activity::TaskGuard) {
         let label = match action {
             "move" => "Moving thumbnails",
             _ => "Deleting thumbnails",
         };
-        let cancel = stop.clone().map_or(Cancel::No, Cancel::Flag);
-        let row = self.activity.start("thumbnailFolder", label, cancel);
+        let stop = Arc::new(AtomicBool::new(false));
+        let row = self.activity.start("thumbnailFolder", label, Cancel::Flag(stop.clone()));
         row.detail(&from.to_string_lossy());
         let job = Arc::new(ThumbsJob {
             action,
@@ -2682,11 +2681,11 @@ impl Session {
         (job, row)
     }
 
-    /// Another library opens: a move or delete of the one before stops (what it has not handled
-    /// stays in the old folder, nothing is lost); a Discard Preview Cache runs to its end.
+    /// Another library opens: the job of the one before stops before its next file (what it has not handled stays
+    /// in the old folder, nothing is lost), so nothing it does runs beside a job started after a switch back.
     pub(crate) fn leave_thumbs_job(&mut self) {
-        if let Some(stop) = self.thumbs_job.take().and_then(|j| j.stop.clone()) {
-            stop.store(true, Ordering::Relaxed);
+        if let Some(job) = self.thumbs_job.take() {
+            job.stop.store(true, Ordering::Relaxed);
         }
     }
 
@@ -3113,8 +3112,8 @@ fn make_change(s: &mut Session, checked: ThumbsChecked, wait: bool) -> Result<Va
         Existing::Move => "move",
         Existing::Discard => "discard",
     };
-    let stop = Arc::new(AtomicBool::new(false));
-    let (job, task) = s.start_thumbs_job(action, from.current, from.place, Some(stop.clone()));
+    let (job, task) = s.start_thumbs_job(action, from.current, from.place);
+    let stop = job.stop.clone();
     // stopped by its row's ✕, and when the new cache is retired (another library opened): what is
     // not handled by then stays in the old folder, nothing is lost
     #[cfg(test)]
@@ -3225,7 +3224,7 @@ mod thumbs_job_tests {
             progress: Mutex::new((0, 0)),
             result: Mutex::new(None),
             settled: AtomicBool::new(false),
-            stop: None,
+            stop: Arc::new(AtomicBool::new(false)),
         });
         let worker = job.clone();
         let joined = std::thread::spawn(move || {

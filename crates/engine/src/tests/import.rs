@@ -11071,6 +11071,29 @@ fn thumbnail_folder_jobs_run_one_at_a_time_discard_included() {
     assert_eq!(r["custom"], false, "{r}");
 }
 
+/// Another library opening stops a Discard Preview Cache of a chosen folder before its next file, as it stops a move
+/// (PR #6935 review): after a switch away and back, a second Discard (or a change) is accepted, and the first one's
+/// deletion, run after that, deletes nothing beside it.
+#[test]
+fn a_discard_left_by_a_switch_away_and_back_deletes_nothing_beside_the_next_one() {
+    use crate::cmd::previews::clear_previews_job;
+    let mut t = Thumbs::new("thumbdiscard-leave");
+    let chosen = t.drive.join("thumbs");
+    assert_eq!(t.choose(&chosen, "move")["handled"], 1);
+    let first = clear_previews_job(&mut t.s).unwrap().expect("a job");
+    t.s.open_library(t.root.join("other"), false).unwrap();
+    let lib = t.lib.clone();
+    t.s.open_library(&lib, false).unwrap();
+    let _ = notices_once_looked(&mut t.s);
+    let second = clear_previews_job(&mut t.s).unwrap().expect("accepted: the first one was stopped");
+    let err = first().unwrap_err().to_string();
+    assert!(err.contains("stopped"), "{err}");
+    let left = lightcraft_preview::disk::stats(&chosen, lightcraft_preview::disk::Place::Chosen).0;
+    assert!(left > 0, "the first Discard deleted beside the second one");
+    assert_eq!(second().unwrap(), Value::Null);
+    assert_eq!(lightcraft_preview::disk::stats(&chosen, lightcraft_preview::disk::Place::Chosen).0, 0);
+}
+
 /// A library without a chosen thumbnail folder discards its previews as it always did (issue #903
 /// changes nothing there): in place, as no job, and answered `ok` also when the library's own
 /// folder could not be emptied (here: the library's folder replaced since it opened, issue #3240,
