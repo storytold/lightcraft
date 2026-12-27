@@ -253,6 +253,24 @@ fn library(dir: &Scratch) -> Session {
 }
 
 #[test]
+fn a_photo_synchronizing_moves_to_recently_deleted_is_dated() {
+    let dir = Scratch::new("sync-deletion-date");
+    let mut s = library(&dir);
+    let a = s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id;
+    std::fs::remove_file(dir.path("trip/a.png")).unwrap();
+    s.clock = Box::new(|| "2026-03-01T10:00:00".to_string());
+    let r = s.execute("folder.synchronize", &json!({"path": dir.path("trip"), "removeMissing": true})).unwrap();
+    assert_eq!(r["removed"], 1, "{r}");
+    let date = |s: &Session| s.catalog.photo(a).unwrap().deleted_at.clone();
+    assert_eq!(date(&s).as_deref(), Some("2026-03-01T10:00:00"));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(date(&s), None);
+    s.clock = Box::new(|| "2026-03-02T10:00:00".to_string());
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(date(&s).as_deref(), Some("2026-03-01T10:00:00"), "redo is no new deletion");
+}
+
+#[test]
 fn scan_reports_an_original_replaced_at_its_path() {
     let dir = Scratch::new("replaced-original");
     let mut s = library(&dir);

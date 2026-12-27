@@ -31,6 +31,8 @@ pub fn photo_summary(p: &Photo) -> Value {
         "keywords": p.meta.keywords,
         "camera": p.meta.camera,
         "deleted": p.deleted,
+        // when it moved to Recently Deleted; null when it is not there, or the date was not kept yet
+        "deletedAt": p.deleted_at,
         "copyOf": p.copy_of.map(|c| c.0),
         "copyName": p.copy_name,
         // an undecodable raw variant, shown and edited from its embedded JPEG: why
@@ -373,7 +375,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let mut tests_missing = false;
             let ids = if p.get("filter").is_some() || p.get("sort").is_some() {
                 let f = p.get("filter").map(|f| super::filters::command_filter("catalog.query", f, None)).transpose()?.unwrap_or_default();
-                let so = p.get("sort").map(|f| serde_json::from_value(f.clone())).transpose().map_err(|e| bad("catalog.query", e.to_string()))?.unwrap_or(s.sort);
+                let so = p.get("sort").map(|f| serde_json::from_value(f.clone())).transpose().map_err(|e| bad("catalog.query", e.to_string()))?.unwrap_or_else(|| s.chosen_sort());
                 tests_missing = lightcraft_catalog::Filter::tests_missing_metadata(&f);
                 if tests_missing && let Some(rules) = &f.rule_set && let Some(problem) = rules.check(&s.catalog).first() {
                     return Err(bad("catalog.query", problem.to_string()));
@@ -417,7 +419,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "libraryFolder": s.library_folder.as_ref().filter(|_| s.source == LibrarySource::LibraryFolder),
                 "sourceLabel": label,
                 "filter": s.filter,
-                "sort": s.sort,
+                "sort": s.chosen_sort(),
                 "selection": s.selection,
                 "visibleCount": n,
                 "activeMask": s.active_mask,
@@ -511,7 +513,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let counts = lightcraft_catalog::tally::AlbumTally::of(&s.catalog);
             Ok(Value::Array(all.iter().filter(|a| a.parent.is_none()).map(|a| album_json(a, &all, counts.counts(), &s.catalog, 0)).collect()))
         }),
-        cmd!(read "photo.inspect", "Inspect Photo", [], None, "{id?} → the photo, its albums, history and stack; `appliedMasks`: the ids of the masks whose adjustments its renders apply (also one whose selection is not made yet), and `maxMasks`: the most there can be at its size (null while its size is unknown, and then `appliedMasks` lists every visible mask with components and says nothing about the limit); a visible mask with components that is not in `appliedMasks` is past that and its adjustments are left out, though Lens Blur can still use it as its `focus_mask` (an export enlarged past the photo's own size can apply fewer, and the preview of a built-in demo photo, drawn afresh at its size, can apply a mask that is not in `appliedMasks`); `develop.profile.missing: true` as in develop.get", always, |s, p| {
+        cmd!(read "photo.inspect", "Inspect Photo", [], None, "{id?} → the photo, its albums, history and stack; `deleted_at`: when a photo in Recently Deleted was moved there (absent for one moved there before the date was kept); `appliedMasks`: the ids of the masks whose adjustments its renders apply (also one whose selection is not made yet), and `maxMasks`: the most there can be at its size (null while its size is unknown, and then `appliedMasks` lists every visible mask with components and says nothing about the limit); a visible mask with components that is not in `appliedMasks` is past that and its adjustments are left out, though Lens Blur can still use it as its `focus_mask` (an export enlarged past the photo's own size can apply fewer, and the preview of a built-in demo photo, drawn afresh at its size, can apply a mask that is not in `appliedMasks`); `develop.profile.missing: true` as in develop.get", always, |s, p| {
             let id = photo_arg(s, p, "photo.inspect")?;
             let ph = s.catalog.photo(id).ok_or_else(|| bad("photo.inspect", "no such photo"))?;
             let mut v = serde_json::to_value(ph.as_ref()).unwrap_or_default();
