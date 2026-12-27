@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Preview Color Grading Blending at full saturation
+- Hold Alt (Option on macOS) while dragging **Blending** to see how the tonal ranges mix. The preview shows wheels
+  that already have a tint at saturation 100. Release Alt to see your actual colours again while you keep dragging
+  (#6526).
+
 ### Edit In works from the Flatpak
 - When LightCraft runs as a Flatpak, Edit in PhotoCraft now finds PhotoCraft on the computer outside LightCraft's
   sandbox (its Flatpak, user or system installation, then the PATH, its desktop entry or an AppImage) and starts it
@@ -298,6 +303,11 @@
 - **Older versions cannot open a library upgraded to format 35**, so they cannot drop a saved shape by saving the
   library again. On desktop, LightCraft backs up the old catalog files in the library folder before upgrading.
   See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
+
+### Left and Right on a button in the Edit panel no longer change the photo
+- After Tab had gone from a slider to a button in the Edit panel, such as 3-Way in Color Grading, Left and Right still
+  went to the next photo, as they do on a slider. Now only a focused slider passes them on, also when Tab and Right
+  arrive together: a Right that follows the Tab is judged by the control the Tab moved to (issue #7023).
 
 ### Cancelling HDR for Each Bracket Set always stops it
 - When you cancelled **HDR for Each Bracket Set** at the moment one of its merges finished, the next set was merged

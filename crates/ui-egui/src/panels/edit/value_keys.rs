@@ -17,6 +17,13 @@ use crate::i18n::tr;
 struct HeldKeys {
     horizontal: Vec<egui::Event>,
     after_edit: bool,
+    /// The focus stop the keys were judged by (#7023). A Tab the framework holds for this pass moves the focus after
+    /// the key pass looked, and presses that follow it belong to the control it moved to.
+    focus: Option<egui::Id>,
+}
+
+fn focus_stop(ctx: &egui::Context) -> Option<egui::Id> {
+    craft::ui::runtime::focus::focused_rec(ctx).map(|rec| rec.stop.id)
 }
 
 /// The photo the waiting nudge was made for.
@@ -162,7 +169,7 @@ pub(crate) fn prepare_keys(app: &LightcraftApp, ctx: &egui::Context, raw: &mut e
         return;
     }
     let mut steps = 0i32;
-    let mut held = HeldKeys::default();
+    let mut held = HeldKeys { focus: focus_stop(ctx), ..HeldKeys::default() };
     raw.events.retain(|event| {
         let egui::Event::Key { key, pressed, modifiers, .. } = event else { return true };
         match key {
@@ -220,8 +227,13 @@ pub(crate) fn guard(app: &LightcraftApp, ctx: &egui::Context) {
 
 /// The Left/Right presses [`prepare_keys`] took from the input, and whether a slider edit came in the same batch (a
 /// nudge, a plain Up/Down press or a horizontal key left to a focused slider). The keys then run after the panels
-/// drew, so the edit lands on the photo that is on screen.
+/// drew, so the edit lands on the photo that is on screen. Left/Right presses were taken because of the focus when the
+/// key pass looked: when the focus has moved since (a Tab the framework held for this pass), they are dropped, as they
+/// follow that Tab and a button, say, does not pass them on.
 pub(crate) fn take_horizontal(ctx: &egui::Context) -> (Vec<egui::Event>, bool) {
     let held = ctx.data_mut(|data| data.remove_temp::<HeldKeys>(held_key())).unwrap_or_default();
+    if held.focus != focus_stop(ctx) {
+        return (Vec::new(), held.after_edit);
+    }
     (held.horizontal, held.after_edit)
 }
