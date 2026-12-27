@@ -141,6 +141,15 @@ none of it). With an accepted CR3 lens warp, the fit follows the JPEG framing an
 position for each gain. It keeps the whole correction when the share cannot be measured, for example when too few
 usable pixels remain or the warp's source positions are unavailable. The render still applies the profile at the Vignetting amount.
 
+A distortion that stretches the frame past its edges (pincushion, or a wave that turns outward toward the corners)
+is zoomed in until the corrected photo fills the frame again, as the cameras' own corrections are, instead of
+leaving an empty border for the crop to cut off (#3547). The zoom is the frame-filling zoom of the Sony in-file
+correction, zoom in only (`lightcraft_geom::fill_zoom_in`), the largest one any of the three planes needs, so a red or
+blue plane with TCA stays inside the photo too: red and blue keep their TCA scale to green, and vignetting is unchanged. A distortion whose frame already reads inside the photo (barrel) is not zoomed, and the
+Distortion amount scales the zoom with the rest of the warp. A photo keeps the profile stored when it was looked up:
+one looked up before this change keeps its border until Reload from Disk (or `library.refreshLensProfiles` with
+`all: true`) looks it up again.
+
 Normalisation follows lensfun's documentation: distortion and TCA radii are 1 at half the shorter side of the
 calibration frame (its `cropfactor` and `aspect-ratio`), vignetting radii 1 at its corner; the optical centre is
 the image centre (lensfun's `<center>` offsets are not read). Missing or invalid crop factors remain unknown;

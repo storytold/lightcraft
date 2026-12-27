@@ -270,7 +270,7 @@ fn reference_photo_ids_do_not_cross_library_boundaries() {
     app.run("library.select", json!({"ids": [old_reference.0]})).unwrap();
     app.run("photo.setReference", json!({})).unwrap();
     app.run("view.reference", json!({})).unwrap();
-    let held = lightcraft_catalog::LibraryLock::acquire(&second, "another program").unwrap();
+    let held = crate::tests_fixtures::lock_as_another_process(&second, "another program");
     assert!(app.run("app.openLibrary", json!({"path": second.to_string_lossy()})).is_err());
     assert_eq!(app.ui.reference, Some(old_reference.0), "a refused switch keeps the live pin");
     assert_eq!(app.ui.view, crate::state::ViewMode::Reference);
@@ -300,9 +300,9 @@ fn switching_to_a_locked_library_keeps_the_current_one_open() {
     app.run("app.openLibrary", json!({"path": dir.join("first").to_string_lossy()})).unwrap();
     // "another program" holds Other's lock
     let other = dir.join("Other");
-    let held = lightcraft_catalog::LibraryLock::acquire(&other, "someone else").unwrap();
+    let held = crate::tests_fixtures::lock_as_another_process(&other, "someone else");
     let e = app.run("app.openLibrary", json!({"path": other.to_string_lossy()})).unwrap_err();
-    assert!(e.contains("already open"), "{e}");
+    assert!(e.contains("already open in someone else"), "{e}");
     assert!(app.session.library.as_ref().unwrap().dir.ends_with("first"), "the current library stays");
     assert!(app.session.library.as_ref().unwrap().on_disk);
     assert!(app.ui.settings.library_path.ends_with("first"));
@@ -574,7 +574,7 @@ fn a_successful_command_open_wins_over_an_older_waiting_one() {
 
     // a command that fails leaves A waiting, and A opens
     wait_for(&mut h, &a);
-    let held = lightcraft_catalog::LibraryLock::acquire(&locked, "someone else").unwrap();
+    let held = crate::tests_fixtures::lock_as_another_process(&locked, "someone else");
     let r = h.request("engine.execute", json!({"command": "app.openLibrary", "params": {"path": locked.to_string_lossy()}}), t);
     assert_ne!(r["ok"], true, "the locked library is refused: {r}");
     assert!(h.app.opening_library.is_some(), "the refusal keeps the waiting open");
