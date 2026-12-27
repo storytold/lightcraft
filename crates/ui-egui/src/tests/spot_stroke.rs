@@ -490,8 +490,8 @@ fn execute(h: &mut Headless, command: &str, params: serde_json::Value) {
     h.step();
 }
 
-/// `]` (the bigger brush) pressed while a pin is held resizes the dragged spot, and the drag goes on: the pin keeps
-/// to the pointer, nothing else moves, and the resize and the move are one undo step, as before the limit (#2556).
+/// `]` (the bigger brush) pressed while a pin is held resizes the dragged spot, and the drag goes on: the pin moves
+/// with the pointer, nothing else moves, and the resize and the move are one undo step, as before the limit (#2556).
 #[test]
 fn a_bracket_key_resizes_a_dragged_spot_and_the_drag_goes_on() {
     let mut h = remove_tool();
@@ -507,11 +507,12 @@ fn a_bracket_key_resizes_a_dragged_spot_and_the_drag_goes_on() {
     h.step();
     let grown = spots(&h)[1].clone();
     assert!(grown.size > before[1].size, "the key resized the held spot: {grown:?}");
+    let from = grown.points[0];
     for i in 1..=5 {
         pointer(&mut h, "drag", 0.54 + 0.03 * f64::from(i), 0.3 + 0.02 * f64::from(i));
         let at = spots(&h)[1].points[0];
-        let want = (0.54 + 0.03 * f64::from(i), 0.3 + 0.02 * f64::from(i));
-        assert!((at.x - want.0).abs() < 0.002 && (at.y - want.1).abs() < 0.002, "the pin follows the pointer to {want:?}: {at:?}");
+        let want = (from.x + 0.03 * f64::from(i), from.y + 0.02 * f64::from(i));
+        assert!((at.x - want.0).abs() < 0.002 && (at.y - want.1).abs() < 0.002, "the pin moves with the pointer to {want:?}: {at:?}");
     }
     pointer(&mut h, "up", 0.69, 0.4);
     let after = spots(&h);
@@ -521,7 +522,7 @@ fn a_bracket_key_resizes_a_dragged_spot_and_the_drag_goes_on() {
     assert!(h.app.session.interaction.is_none(), "the drag's undo step is closed");
 }
 
-/// The wheel turned over a held pin resizes its spot, and the drag goes on as before the limit: the pin keeps to the
+/// The wheel turned over a held pin resizes its spot, and the drag goes on as before the limit: the pin moves with the
 /// pointer (#2556).
 #[test]
 fn the_wheel_over_a_dragged_spot_leaves_the_drag_going() {
@@ -537,13 +538,14 @@ fn the_wheel_over_a_dragged_spot_leaves_the_drag_going() {
     h.step();
     let turned = spots(&h)[1].clone();
     assert!(turned.size != before[1].size, "the wheel resized the held spot: {turned:?}");
+    let from = turned.points[0];
     for i in 1..=5 {
         pointer(&mut h, "drag", 0.54 + 0.03 * f64::from(i), 0.3 + 0.02 * f64::from(i));
     }
     pointer(&mut h, "up", 0.69, 0.4);
     let after = spots(&h);
     let at = after[1].points[0];
-    assert!((at.x - 0.69).abs() < 0.002 && (at.y - 0.4).abs() < 0.002, "the pin is under the pointer: {at:?}");
+    assert!((at.x - from.x - 0.15).abs() < 0.002 && (at.y - from.y - 0.1).abs() < 0.002, "the pin moved with the pointer: {at:?}");
     assert_eq!((&after[0], &after[2]), (&before[0], &before[2]), "no other spot moves");
     assert!(h.app.session.interaction.is_none(), "no undo step is left open");
 }
