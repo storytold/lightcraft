@@ -36,6 +36,7 @@ use crate::Session;
 use crate::media::ProbeInfo;
 
 mod auto_read;
+pub(crate) mod claims;
 mod commit;
 mod defaults;
 mod files;

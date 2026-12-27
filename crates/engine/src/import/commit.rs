@@ -173,6 +173,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     let mut original = crate::import_move::Original {
         path: PathBuf::from(&path),
         content: info.content_hash.as_deref().and_then(lightcraft_preview::Hash128::parse),
+        temporary: false,
     };
     // the hash of the bytes the import read, or of the DNG it made from them
     let content_of = |info: &ProbeInfo| info.content_hash.as_deref().and_then(lightcraft_preview::Hash128::parse);
@@ -690,6 +691,8 @@ struct DuplicateSource<'a> {
     reason: &'a str,
     replacement: Option<&'a RestoreCheck>,
     hash: Option<&'a str>,
+    /// [`ImportOptions::temporary_sources`]
+    temporary: bool,
 }
 
 /// Append a duplicate's Restore only after verifying the file it will reference.
@@ -702,7 +705,7 @@ fn restore_duplicate(
     held_paths: &mut Option<Box<RestorePaths>>,
     ops: &mut Vec<Op>,
 ) -> Result<(), &'static str> {
-    let DuplicateSource { path, reason, hash, replacement } = source;
+    let DuplicateSource { path, reason, hash, replacement, temporary } = source;
     if reason == "path" {
         if !cfg!(target_arch = "wasm32")
             && let Some(expected) = crate::cmd::missing::stored_hash(photo)
@@ -735,6 +738,9 @@ fn restore_duplicate(
             RestoreTarget::Relink(_) => true,
         };
         if relink {
+            if temporary && !matches!(target, RestoreTarget::Relink(_)) {
+                return Err("the deleted photo's original changed before Restore; import the photo again");
+            }
             let copy = match target {
                 RestoreTarget::Relink(copy) => copy.as_ref(),
                 _ => None,
@@ -789,8 +795,11 @@ fn promote_photo(s: &Session, id: PhotoId, fresh: Option<&ProbeInfo>, ops: &mut 
         return;
     }
     if let Some(info) = fresh {
-        let targets = s.catalog.photos().filter(|p| p.id == id || p.copy_of == Some(id)).map(|p| p.id);
-        crate::cmd::convert::reload_ops(&s.catalog, id, info, ops, &mut Vec::new(), targets, |target| target == id);
+        // The probe was read when the import was prepared: a Reload since may have given the photo and its copies
+        // newer camera and lens names, so it only fills names they lack.
+        let targets = s.catalog.photos().filter(|p| p.id == id || p.copy_of == Some(id)).map(|p| (p.id, false));
+        let member = |target| if target == id { crate::cmd::convert::Member::Fills } else { crate::cmd::convert::Member::Keeps };
+        crate::cmd::convert::reload_ops_held(&s.catalog, id, info, ops, &mut Vec::new(), targets, member);
     }
     ops.push(Op::SetLocal { id, local: false });
 }
@@ -798,7 +807,7 @@ fn promote_photo(s: &Session, id: PhotoId, fresh: Option<&ProbeInfo>, ops: &mut 
 /// Record hashes a transfer can match, using the new content for browsed files that will be promoted.
 fn prepared_hashes(s: &Session, opts: &ImportOptions, items: &[PreparedItem]) -> HashMap<String, PhotoId> {
     let converted = items.iter().filter_map(|it| match it {
-        PreparedItem::Ready(r) if r.generated_dng && !opts.local => r.info.content_hash.as_deref(),
+        PreparedItem::Ready(r) if (r.generated_dng || opts.temporary_sources) && !opts.local => r.info.content_hash.as_deref(),
         _ => None,
     });
     let mut hashes =
@@ -1115,8 +1124,13 @@ pub fn commit_batch(
                     Some(id) if opts.on_deleted == OnDeleted::Restore && !opts.local => {
                         if !batch.restored.contains(&id) {
                             let Some(photo) = s.catalog.photo(id) else { continue };
-                            let source =
-                                DuplicateSource { path: &path, reason, hash: hash.as_deref(), replacement: prepared.replacements.get(&path) };
+                            let source = DuplicateSource {
+                                path: &path,
+                                reason,
+                                hash: hash.as_deref(),
+                                replacement: prepared.replacements.get(&path),
+                                temporary: opts.temporary_sources,
+                            };
                             match restore_duplicate(s, photo, source, &restore, prepared.restore_checks.get(&id), &mut held_paths, &mut ops) {
                                 Ok(()) => {
                                     batch.restored.insert(id);
@@ -1190,7 +1204,7 @@ pub fn commit_batch(
                 if let Some(preset) = &opts.preset {
                     let before = p.develop.profile.clone();
                     let preset_kept = auto.stage(s, &mut p, WbNamed::by_preset(&preset.settings), |p| {
-                        let fits = |id: &str| crate::presets::profile_fits(&s.lut_profiles, id, crate::presets::photo_camera(&p.meta));
+                        let fits = |id: &str| crate::presets::profile_fits(&s.lut_profiles, id, &*p);
                         let (d, kept) = crate::presets::apply_preset_to_photo(preset, &p.develop, None, 1.0, &crate::media::source_info(p), &fits);
                         p.develop = std::sync::Arc::new(d);
                         kept
