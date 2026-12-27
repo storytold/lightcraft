@@ -117,21 +117,15 @@ impl MoveFs for RealFs {
         {
             // no stable file id in std here: `a` and `b` are one file under two spellings when
             // they look alike and the folder doesn't list both (on a case-sensitive folder
-            // holding both `IMG.JPG` and `img.jpg`, both entries are listed). Either may be the
-            // listed one: the answer must not depend on the argument order.
+            // holding both `IMG.JPG` and `img.jpg`, both entries are listed; [`two_entries`] also
+            // answers where the folder can't be listed). Either may be the listed one: the answer
+            // must not depend on the argument order.
             let (Some(dir), Some(name_a), Some(name_b)) = (b.parent(), a.file_name(), b.file_name()) else { return false };
             let respelled = name_a.to_string_lossy().to_lowercase() == name_b.to_string_lossy().to_lowercase();
             if !respelled || a.parent() != Some(dir) || ma.len() != mb.len() || ma.modified().ok() != mb.modified().ok() {
                 return false;
             }
-            let Ok(entries) = std::fs::read_dir(dir) else { return false };
-            let (mut listed_a, mut listed_b) = (false, false);
-            for e in entries.flatten() {
-                let name = e.file_name();
-                listed_a |= name == name_a;
-                listed_b |= name == name_b;
-            }
-            !(listed_a && listed_b)
+            !two_entries(std::fs::read_dir(dir), a, b)
         }
     }
 
@@ -674,15 +668,43 @@ fn one_entry(_a: &Path, _b: &Path) -> bool {
     false
 }
 
+/// `a` and `b` are one plain file on disk that has no other hard link, so they can only be one directory entry. Asked
+/// where the folder can't be listed: it needs only the file itself.
+fn one_unlinked_file(a: &Path, b: &Path) -> bool {
+    let plain = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file());
+    plain(a) && plain(b) && same_id(a, b) && !lightcraft_catalog::safe_file::has_multiple_links(a)
+}
+
+/// `a` and `b` have one file id. Only the full 128-bit id counts: on ReFS two files can share the shorter one, and a
+/// rename would then replace another photo. Where the drive gives no full id, they are two files.
+#[cfg(windows)]
+fn same_id(a: &Path, b: &Path) -> bool {
+    use lightcraft_catalog::safe_file::open_full_file_id;
+    let (Ok(a), Ok(b)) = (std::fs::File::open(a), std::fs::File::open(b)) else { return false };
+    open_full_file_id(&a).is_some_and(|id| open_full_file_id(&b) == Some(id))
+}
+
+#[cfg(not(windows))]
+fn same_id(a: &Path, b: &Path) -> bool {
+    lightcraft_catalog::safe_file::same_file_identity(a, b) == Some(true)
+}
+
 /// The folder lists entries spelled exactly like `a` and like `b`: two entries, not one respelled.
-/// The folder is read once. When it can't be listed: `true`, so nothing is respelled blindly.
+/// The folder is read once. When it can't be listed: `true`, so nothing is respelled blindly, unless the file itself
+/// shows that it is one entry ([`one_unlinked_file`]).
 fn both_listed(fs: &dyn MoveFs, a: &Path, b: &Path) -> bool {
-    let (Some(dir), Some(name_a), Some(name_b)) = (a.parent(), a.file_name(), b.file_name()) else { return true };
+    let (Some(dir), Some(_), Some(_)) = (a.parent(), a.file_name(), b.file_name()) else { return true };
     if b.parent() != Some(dir) {
         return fs.listed(a) && fs.listed(b);
     }
     let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
-    let Ok(entries) = std::fs::read_dir(dir) else { return true };
+    two_entries(std::fs::read_dir(dir), a, b)
+}
+
+/// [`both_listed`] with what listing the folder of `a` and `b` gave.
+pub(super) fn two_entries(listing: std::io::Result<std::fs::ReadDir>, a: &Path, b: &Path) -> bool {
+    let Ok(entries) = listing else { return !one_unlinked_file(a, b) };
+    let (name_a, name_b) = (a.file_name().unwrap_or_default(), b.file_name().unwrap_or_default());
     let (mut listed_a, mut listed_b) = (false, false);
     for e in entries.flatten() {
         let name = e.file_name();

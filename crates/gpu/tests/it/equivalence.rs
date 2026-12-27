@@ -922,6 +922,16 @@ fn cases() -> Vec<(&'static str, Edit)> {
                 m(linear, L { noise: -60.0, moire: -40.0, ..Default::default() }),
             ];
         }),
+        // V31 blurs every pixel's chromaticity alike, V37 weighs it by its luminance (#2866)
+        ("masks (local noise, moiré, process V31)", |s| {
+            s.process = Process::V31.version();
+            let radial = MaskShape::Radial { center: Point::new(0.4, 0.6), rx: 0.3, ry: 0.25, angle: 0.0, feather: 50.0, invert: false };
+            s.masks = vec![Mask {
+                components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: radial }],
+                adjust: lightcraft_develop::LocalAdjustments { noise: 80.0, moire: 60.0, ..Default::default() },
+                ..Default::default()
+            }];
+        }),
         // local grain: the global grain, a radial mask adding to it and a linear one grain-only (crystals, then V6's value noise)
         ("masks (local grain)", local_grain),
         ("masks (local grain, process V6)", |s| {
@@ -3023,4 +3033,73 @@ fn lens_blur_follows_mask_order_in_a_cached_window() {
     s.masks.swap(limit - 1, limit);
     s.masks.insert(0, Mask { id: limit as u32 + 2, ..plain });
     assert!(draw(&s) == sharp);
+}
+
+/// #2866: process V37's luminance-weighted chromaticity for local Moiré and Noise, in an HDR float render large enough
+/// for its luminance blur to reach past a pixel (uncropped, over about 1 160 px on the long edge; smaller uncropped
+/// renders weigh every pixel as V31 does, so the cases above at 720 px don't reach it).
+#[test]
+fn local_moire_and_noise_weighting_matches_cpu_in_hdr() {
+    if !gpu() {
+        return;
+    }
+    use lightcraft_pipeline::{DeepSamples, OutputDepth};
+    let src = scene(1, 1800, 1200);
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let req = RenderRequest::fit(1800, 1200);
+    let at = |p: Process| {
+        let mut s = DevelopSettings { process: p.version(), ..Default::default() };
+        s.hdr.enabled = true;
+        s.hdr.max_ev = 3.0;
+        s.light.exposure = 1.5;
+        let radial = MaskShape::Radial { center: Point::new(0.4, 0.6), rx: 0.3, ry: 0.25, angle: 0.0, feather: 50.0, invert: false };
+        s.masks = vec![Mask {
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: radial }],
+            adjust: lightcraft_develop::LocalAdjustments { noise: 80.0, moire: 60.0, ..Default::default() },
+            ..Default::default()
+        }];
+        s
+    };
+    // the weighting is reached: the CPU renders V37 apart from V31 at this size
+    let samples = |p: Process| {
+        let deep = render(&src, &raw, &at(p), &RenderRequest { depth: OutputDepth::F32Hdr, ..req }).deep.expect("float samples");
+        let DeepSamples::F32(v) = deep.samples else { panic!("float samples") };
+        v
+    };
+    assert!(samples(Process::V31) != samples(Process::V37), "V37 renders as V31 at 1800 px");
+    check_hdr("HDR local noise and moiré (V37, 1800 px)", &src, &raw, &at(Process::V37), &req, true);
+}
+
+/// #2866: around the largest render whose local Moiré luminance blur blurs nothing (`local::chroma_weighted`), the GPU
+/// takes the same path as the CPU: V31's plane at that size, black pixels included, and the weighting one pixel wider.
+#[test]
+fn local_moire_weighting_starts_at_the_same_size_as_on_the_cpu() {
+    if !gpu() {
+        return;
+    }
+    let h = 32;
+    let at = |p: Process| {
+        let mut s = DevelopSettings { process: p.version(), ..Default::default() };
+        let linear = MaskShape::Linear { start: Point::new(1.5, 0.5), end: Point::new(1.6, 0.5) };
+        s.masks = vec![Mask {
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: linear }],
+            adjust: lightcraft_develop::LocalAdjustments { moire: 100.0, ..Default::default() },
+            ..Default::default()
+        }];
+        s
+    };
+    let weighted = |w: usize| {
+        let s = at(Process::V37);
+        let sg = lightcraft_pipeline::local::plane_sigmas(&s, w as f64, w as f64, Quality::Full, false).chroma.expect("a chroma plane");
+        lightcraft_pipeline::local::chroma_weighted(&s, sg, w, h)
+    };
+    let edge = (2..4000).find(|&w| weighted(w)).expect("weighted at some size") - 1;
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    for w in [edge, edge + 1] {
+        let src = Arc::new(Rgb32f::from_fn(w, h, |x, _| if x % 2 == 0 { [0.0; 3] } else { [0.1; 3] }));
+        let req = RenderRequest::fit(w, h);
+        check(&format!("local moiré, black stripes, {w} px"), &src, &raw, &at(Process::V37), &req);
+        let gpu = |p: Process| lightcraft_gpu::render(&src, &raw, &at(p), &req, None).expect("gpu render").image.data;
+        assert_eq!(gpu(Process::V31) == gpu(Process::V37), w == edge, "{w} px: V37 against V31 on the GPU");
+    }
 }
