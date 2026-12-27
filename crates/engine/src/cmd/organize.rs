@@ -133,6 +133,7 @@ fn virtual_copies(s: &mut Session, targets: &[PhotoId], name: Option<&str>) -> R
         copy.versions.clear();
         copy.history = vec![HistoryStep { label: "Virtual Copy".into(), settings: copy.develop.clone(), start: false }];
         copy.deleted = false;
+        copy.deleted_at = None;
         ops.push(Op::AddPhoto { photo: Box::new(copy) });
         copies
             .entry(src)
