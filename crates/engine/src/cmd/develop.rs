@@ -1098,11 +1098,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 let mode: WbMode =
                     serde_json::from_value(p.get("mode").cloned().unwrap_or(json!("custom"))).map_err(|e| bad("develop.wb", e.to_string()))?;
                 let id = active(s, "develop.wb")?;
-                s.recheck_as_shot_wb(&[id]);
-                // (the pixels first: reading the photo again can change its facts)
+                // (the pixels first: reading the photo again can change its facts, its as-shot white among them)
                 let src = match mode {
                     WbMode::Auto => Some(s.source_now(id, SourceLevel::Thumb).map_err(|e| bad("develop.wb", e))?),
-                    _ => None,
+                    _ => {
+                        s.recheck_as_shot_wb(&[id]);
+                        None
+                    }
                 };
                 let info = s.source_info(id);
                 let (mut t, mut tint) = match (mode, src) {

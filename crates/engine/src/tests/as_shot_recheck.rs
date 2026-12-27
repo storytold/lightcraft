@@ -262,6 +262,58 @@ fn an_edit_keeps_the_white_it_started_from() {
     }
 }
 
+/// The photo's decode gives its files' pixels with [`RIGHT`] as their white; `loads` counts them.
+fn decoding(s: &mut Session, loads: &Arc<AtomicUsize>) {
+    let loads = loads.clone();
+    s.media.file_loader = Some(Arc::new(move |_, _, _| {
+        loads.fetch_add(1, Ordering::Relaxed);
+        let info = lightcraft_pipeline::SourceInfo { raw: true, as_shot_temp: RIGHT.0, as_shot_tint: RIGHT.1, ..Default::default() };
+        Ok((lightcraft_raster::Rgb32f::filled(60, 40, [0.3, 0.25, 0.2]), info))
+    }));
+}
+
+/// A decode that arrives in a drag, after a header that couldn't be read, brings the as-shot white: the Tint a Temp drag
+/// left alone is that white's then, not the wrong one the drag began with, and stays off the photos Auto Sync carries
+/// the Temp to. One the drag did set is kept.
+#[test]
+fn a_decode_that_arrives_in_a_drag_leaves_the_other_number_alone() {
+    for tint in [None, Some(-30.0)] {
+        let (mut s, ids, _) = imported(&format!("decoded-{}", tint.is_some()), WRONG);
+        s.execute("library.select", &json!({"ids": [ids[1].0]})).unwrap();
+        s.execute("develop.wb", &json!({"temp": 3000, "tint": 42})).unwrap();
+        s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
+        s.auto_sync = true;
+        s.media.file_probe = Some(Arc::new(|_| Err("in use".into())));
+        s.execute("develop.beginInteraction", &json!({"label": "Temp"})).unwrap();
+        s.execute("develop.set", &json!({"control": "wb.temp", "value": 5500})).unwrap();
+        if let Some(tint) = tint {
+            s.execute("develop.set", &json!({"control": "wb.tint", "value": tint})).unwrap();
+        }
+        decoding(&mut s, &Arc::default());
+        s.source_now(ids[0], crate::media::SourceLevel::Thumb).unwrap();
+        assert_eq!(s.catalog.photo(ids[0]).unwrap().as_shot_wb, Some(RIGHT));
+        s.execute("develop.endInteraction", &json!({})).unwrap();
+        assert_eq!(wb(&s, ids[0]), (5500.0, tint.unwrap_or(RIGHT.1)));
+        assert_eq!(wb(&s, ids[1]), (5500.0, tint.unwrap_or(42.0)));
+    }
+}
+
+/// Auto reads each photo's pixels, which bring its as-shot white: its header isn't read beside them.
+#[test]
+fn auto_white_balance_reads_the_file_once() {
+    let (mut s, ids, headers) = imported("auto", WRONG);
+    let loads = Arc::new(AtomicUsize::new(0));
+    decoding(&mut s, &loads);
+    s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
+    s.auto_sync = true;
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    assert_eq!((headers.load(Ordering::Relaxed), loads.load(Ordering::Relaxed)), (0, 2), "one decode of each photo");
+    for id in ids {
+        assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, Some(RIGHT));
+        assert_eq!(s.develop_of(id).unwrap().wb.mode, lightcraft_develop::WbMode::Auto);
+    }
+}
+
 /// An edit's read doesn't wait for the memory background work holds.
 #[test]
 fn the_read_does_not_wait_for_background_work() {

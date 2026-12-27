@@ -580,6 +580,9 @@ pub struct Interaction {
     /// out on the positive they draw, or keep the last one for a photo that doesn't load: only what is shown changes
     /// then, and the end commits this one against the start.
     pub requested_wb: lightcraft_develop::WhiteBalance,
+    /// The Temp and Tint the photo rendered with when the interaction began. As Shot's come from the catalog, which a
+    /// decode that arrives meanwhile can put right ([`Session::untouched_wb`]).
+    pub began_wb: (f64, f64),
     /// `requested_wb` is an Auto that no preview worked out (its reads failed, or none was made) while the preview
     /// shows another white balance: the end works it out on the final positive, whether or not the conversion changed.
     pub auto_unresolved: bool,
@@ -2796,7 +2799,9 @@ impl Session {
             }
             return self.apply_silent(Op::SetDevelop { id, settings, label: label.into(), edited: Some(now) });
         }
-        if self.auto_sync_applies(id, label) && self.develop_of(id).is_some_and(|d| d.wb != requested.wb) {
+        // (Auto is worked out on each photo's own pixels, and that read brings its as-shot white)
+        let names_white = requested.wb.mode != lightcraft_develop::WbMode::Auto;
+        if names_white && self.auto_sync_applies(id, label) && self.develop_of(id).is_some_and(|d| d.wb != requested.wb) {
             // the others keep the number that didn't move: this photo's as-shot white says which one moved, and each
             // of them starts from its own (the photo edited need not be among the selected ones)
             let mut ids = self.selection.ids.clone();
@@ -3312,6 +3317,7 @@ impl Session {
             self.apply_silent(Op::SetDevelop { id, settings: Arc::new(on), label: label.into(), edited: original_edited.clone() })?;
         }
         let original = self.develop_of(id).unwrap_or_default();
+        let began_wb = lightcraft_pipeline::local::effective_wb(&self.source_info(id), &original);
         self.media.as_shot_unread.clear();
         self.interaction_serial = self.interaction_serial.wrapping_add(1);
         let serial = self.interaction_serial;
@@ -3320,6 +3326,7 @@ impl Session {
             label: label.into(),
             photo: id,
             requested_wb: original.wb,
+            began_wb,
             auto_unresolved: false,
             numbers_wb: false,
             auto_failed_at: None,
@@ -3345,6 +3352,7 @@ impl Session {
         let Some(cur) = self.develop_of(i.photo) else { return Ok(()) };
         // What the drag started from: its own snapshot, or the edit committed over it mid-drag
         // (which is then what Undo of this step goes back to).
+        let from_original = i.superseded.is_none();
         let (start, start_edited) = match i.superseded {
             Some((settings, edited)) => (settings, edited),
             None => (i.original, i.original_edited),
@@ -3355,6 +3363,9 @@ impl Session {
         // (review of #1990).
         let mut last = (*cur).clone();
         last.wb = i.requested_wb;
+        if from_original {
+            self.untouched_wb(i.photo, &start, i.began_wb, &mut last.wb);
+        }
         if !i.crop_edited {
             last.crop.geometry = start.crop.geometry;
         }
@@ -3406,6 +3417,22 @@ impl Session {
             self.write_deferred_sidecar(i.photo, i.deferred_sidecar);
         }
         Ok(())
+    }
+
+    /// An interaction moved one white balance number of photo `id`, from an As Shot that rendered as `began`, and a
+    /// decode has given the photo another as-shot white since: `wb`'s other number, still the one it began with, becomes
+    /// the one As Shot has now. Kept, it would be a change the edit didn't make, which Auto Sync carries over.
+    fn untouched_wb(&self, id: PhotoId, start: &DevelopSettings, began: (f64, f64), wb: &mut lightcraft_develop::WhiteBalance) {
+        if wb.mode != lightcraft_develop::WbMode::Custom || start.wb.mode != lightcraft_develop::WbMode::AsShot {
+            return;
+        }
+        let now = lightcraft_pipeline::local::effective_wb(&self.source_info(id), start);
+        for (number, began, now, control) in [(&mut wb.temp, began.0, now.0, "wb.temp"), (&mut wb.tint, began.1, now.1, "wb.tint")] {
+            let clamped = lightcraft_develop::controls::find(control).map_or(began, |c| began.clamp(c.min, c.max));
+            if (*number - began).abs() < 1e-6 || (*number - clamped).abs() < 1e-6 {
+                *number = now;
+            }
+        }
     }
 
     pub fn cancel_interaction(&mut self) -> Result<()> {
