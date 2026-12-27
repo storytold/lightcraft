@@ -1117,7 +1117,9 @@ pub(crate) fn call_tool_with_access(b: &mut dyn Backend, name: &str, args: &Valu
             );
             // the photo itself goes along: another client may change the selection before the export runs, and a
             // permission given for this photo (`allowPreviewOnly`) is not for that one
-            if let Some(id) = args.get("id").and_then(Value::as_u64).filter(|_| args.get("ids").is_none_or(Value::is_null)) {
+            if let Some(id) = args.get("id").and_then(Value::as_u64)
+                && args.get("ids").is_none_or(|ids| ids.is_null() || ids.as_array().is_some_and(Vec::is_empty))
+            {
                 params["ids"] = json!([id]);
             }
             exec(b, "app.export", params)

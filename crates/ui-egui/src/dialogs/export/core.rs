@@ -1251,6 +1251,40 @@ mod sdk_export_tests {
         h.settle(T);
     }
 
+    /// Copy Active Photo beside that checkbox: the permission is for the photos the dialog names, and the active one can
+    /// be outside the selection it exports.
+    #[test]
+    fn copy_active_photo_takes_no_permission_given_for_another_photo() {
+        let (mut h, _) = fixture();
+        let ids: Vec<_> = h.app.session.visible_cloned().into_iter().take(2).collect();
+        for &id in &ids {
+            let p = h.app.session.catalog.photo(id).unwrap().clone();
+            let op = lightcraft_catalog::Op::SetContent {
+                id,
+                width: p.width,
+                height: p.height,
+                file_size: p.file_size,
+                content_hash: p.content_hash.clone(),
+                preview_only: Some("Nikon High Efficiency NEF".into()),
+                preview_checked: lightcraft_catalog::APP_VERSION.into(),
+            };
+            h.app.session.catalog.apply(op).unwrap();
+        }
+        for (active, copied) in [(ids[1], false), (ids[0], true)] {
+            ask(&mut h, "engine.execute", json!({"command": "library.select", "params": {"ids": [ids[0].0], "active": active.0}}));
+            assert_eq!((h.app.session.selected(), h.app.session.active()), (vec![ids[0]], Some(active)));
+            h.settle(T);
+            if !opts(&h).allow_preview_only {
+                click(&mut h, "check:exportAllowPreviewOnly");
+            }
+            assert!(opts(&h).allow_preview_only);
+            h.app.ui.toast = None;
+            click(&mut h, "button:exportClipboard");
+            h.settle(T);
+            assert_eq!(h.view.clipboard_image.take().is_some(), copied, "{:?}", h.app.ui.toast);
+        }
+    }
+
     #[test]
     fn sdk_export_pointer_choice_then_single_escape_cancels_without_writes() {
         for id in ["exportFormat:png", "check:exportHdr"] {

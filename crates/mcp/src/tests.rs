@@ -382,7 +382,13 @@ fn export_tool_forwards_every_argument_it_lists() {
 /// user allowed for that photo) into one of another photo. A list given beside `id` stays the list.
 #[test]
 fn an_export_of_one_photo_names_it() {
-    for (args, ids) in [(json!({"id": 7}), json!([7])), (json!({"id": 7, "ids": [8, 9]}), json!([8, 9])), (json!({}), Value::Null)] {
+    let cases = [
+        (json!({"id": 7}), json!([7])),
+        (json!({"id": 7, "ids": []}), json!([7])),
+        (json!({"id": 7, "ids": [8, 9]}), json!([8, 9])),
+        (json!({}), Value::Null),
+    ];
+    for (args, ids) in cases {
         let mut b = Recorder(vec![]);
         let mut call = json!({"path": "/x.jpg", "allowPreviewOnly": true});
         call.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());

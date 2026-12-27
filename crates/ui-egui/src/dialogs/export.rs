@@ -11,9 +11,12 @@ pub(super) fn copy_photo(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &sup
     if !opts.format.is_rendered() {
         return;
     }
-    // `app.copyPhoto` copies the photo as it is shown; this button stands beside the dialog's question, so it follows it
+    // `app.copyPhoto` copies the photo as it is shown; this button stands beside the dialog's question, so it follows it.
+    // The answer is for the photos the dialog names: the active one may be outside the selection
     let active: Vec<_> = app.session.active().into_iter().collect();
-    if let Err(e) = check_preview_only(&app.session.catalog, &active, opts) {
+    let asked = preview_only_photos(app, None);
+    let allow_preview_only = preview_only_allowed(app, opts, None) && active.iter().all(|id| asked.ids.contains(id));
+    if let Err(e) = check_preview_only(&app.session.catalog, &active, &ExportOptions { allow_preview_only, ..opts.clone() }) {
         return app.toast_error(ctx, e);
     }
     // The clipboard never receives file metadata, destinations or naming preferences.
