@@ -573,16 +573,107 @@ pub fn write_atomic_nosync_with(path: &Path, fill: &mut dyn FnMut(&mut dyn Write
 
 /// Temp file (synced when `sync`) renamed over `path`, then the folder synced when `sync`.
 fn replace_with(path: &Path, sync: bool, private: bool, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<u64> {
+    replace_waiting(path, sync, private, fill, &mut std::thread::sleep)
+}
+
+/// [`replace_with`], with `wait` called before each new try of a Windows rename. The temp file's handle is kept until the
+/// end: the retry and the cleanup go by it, so a file that came to the temp name meanwhile is neither published nor removed.
+fn replace_waiting(
+    path: &Path,
+    sync: bool,
+    private: bool,
+    fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>,
+    wait: &mut dyn FnMut(std::time::Duration),
+) -> io::Result<u64> {
     let (tmp, n, file) = write_temp(path, sync, private, fill)?;
-    drop(file);
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
+    #[cfg(windows)]
+    let renamed = rename_retrying(&tmp, path, Some(&file), false, wait);
+    #[cfg(not(windows))]
+    let renamed = {
+        let _ = wait;
+        fs::rename(&tmp, path)
+    };
+    if let Err(e) = renamed {
+        discard_temp(&tmp, &file);
         return Err(e);
     }
+    drop(file);
     if sync {
         sync_dir(parent_of(path));
     }
     Ok(n)
+}
+
+/// Remove the temp file of a save that failed, never a file that came to the temp name since. On Windows by its handle
+/// (it goes when the caller's handle closes, whatever the name is by then); only where that is refused and the volume
+/// gives no file ID is it removed by name, as nothing else can be done there. Elsewhere by name, while that still names
+/// the file.
+fn discard_temp(tmp: &Path, file: &File) {
+    #[cfg(windows)]
+    if discard_open_output(file).is_err() && open_file_id(file).is_none() {
+        let _ = fs::remove_file(tmp);
+    }
+    #[cfg(not(windows))]
+    if crate::store::check_held_file(tmp, file, "the temp file was replaced").is_ok() {
+        let _ = fs::remove_file(tmp);
+    }
+}
+
+/// `fs::rename` of a finished temp file over `path`. Windows refuses it while another program (a virus scanner, the
+/// search indexer, a backup) has either file open; that is mostly over in a moment, so it is tried again a few times,
+/// for about a third of a second in all (issue #6940). It stops when `path` was changed during a wait: that change is
+/// newer than what the caller read. A temp file under a fixed name is given as `staged`, held open: it also stops when
+/// `tmp` can't be shown to be that file still (the folder or the name may belong to something else by then).
+pub(crate) fn rename_over(tmp: &Path, path: &Path, staged: Option<&File>) -> io::Result<()> {
+    #[cfg(windows)]
+    return rename_when_free(tmp, path, staged, &mut std::thread::sleep);
+    #[cfg(not(windows))]
+    {
+        let _ = staged;
+        fs::rename(tmp, path)
+    }
+}
+
+/// [`rename_over`], with `wait` called before each new try.
+#[cfg(windows)]
+fn rename_when_free(tmp: &Path, path: &Path, staged: Option<&File>, wait: &mut dyn FnMut(std::time::Duration)) -> io::Result<()> {
+    rename_retrying(tmp, path, staged, true, wait)
+}
+
+/// The retrying rename. With `staged`, it stops when `tmp` is shown to be another file than that handle. When `strict`,
+/// a name that can't be shown to be the handle's file (the volume gives no file ID) counts as another file; otherwise
+/// the retry goes on there, so that files on such volumes are still saved.
+#[cfg(windows)]
+fn rename_retrying(tmp: &Path, path: &Path, staged: Option<&File>, strict: bool, wait: &mut dyn FnMut(std::time::Duration)) -> io::Result<()> {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let version = || fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
+    // (a read-only file or a folder at that name is refused with the same errors, and stays refused)
+    let refuses_for_good = || fs::symlink_metadata(path).is_ok_and(|m| !m.is_file() || m.permissions().readonly());
+    let before = version();
+    for ms in [10, 20, 40, 80, 160] {
+        let e = match fs::rename(tmp, path) {
+            Err(e) => e,
+            done => return done,
+        };
+        let held = match e.raw_os_error() {
+            // (a missing target: the held file is the temp file)
+            Some(ERROR_SHARING_VIOLATION) => !refuses_for_good(),
+            Some(ERROR_ACCESS_DENIED) => fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !m.permissions().readonly()),
+            _ => false,
+        };
+        if !held {
+            return Err(e);
+        }
+        wait(std::time::Duration::from_millis(ms));
+        let replaced = staged.is_some_and(|file| {
+            (strict || open_file_id(file).is_some()) && crate::store::check_held_file(tmp, file, "the staging file was replaced").is_err()
+        });
+        if replaced || version() != before {
+            return Err(e);
+        }
+    }
+    fs::rename(tmp, path)
 }
 
 /// Write `data` as the new file `path`: never replaces an existing file (`AlreadyExists`), and
@@ -1171,22 +1262,23 @@ pub fn open_or_create_regular(path: &Path, opts: &OpenOptions) -> io::Result<(Fi
 }
 
 /// Whether `a` and `b` are one file by their identity on disk alone: the device and inode, or on
-/// Windows the volume serial number and file index. Unlike [`same_file`], whose Windows fallback
-/// compares resolved paths in lower case, two files a folder that tells letter case apart holds
-/// as `IMG.JPG` and `img.jpg` are not taken for one by their names (on ReFS two files can still
-/// share a 64-bit file index). `None` when either identity can't be read (a path that doesn't
-/// exist, a file index of 0, a platform without one).
+/// Windows the 128-bit `FileIdInfo` when both handles report one, and only when neither does the
+/// volume serial number and file index (which must not be 0). Unlike [`same_file`], whose Windows
+/// fallback compares resolved paths in lower case, two files a folder that tells letter case
+/// apart holds as `IMG.JPG` and `img.jpg` are not taken for one by their names. `None` when
+/// either identity can't be read (a path that doesn't exist, an inode or legacy file index of 0,
+/// only one of the two files reporting a full Windows ID, a platform without an identity).
 pub fn same_file_identity(a: &Path, b: &Path) -> Option<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let (ma, mb) = (fs::metadata(a).ok()?, fs::metadata(b).ok()?);
-        Some(ma.dev() == mb.dev() && ma.ino() == mb.ino())
+        (ma.ino() != 0 && mb.ino() != 0).then_some(ma.dev() == mb.dev() && ma.ino() == mb.ino())
     }
     #[cfg(windows)]
     {
-        let (ia, ib) = file_ids(a, b).ok()?;
-        (ia.1 != 0 && ib.1 != 0).then_some(ia == ib)
+        let (ia, ib) = file_identities(a, b).ok()?;
+        same_windows_identity(ia, ib)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -1212,6 +1304,37 @@ pub fn has_multiple_links(path: &Path) -> bool {
         let _ = path;
         true
     }
+}
+
+/// Full Windows file identity (`FileIdInfo` plus legacy 64-bit fallback), so ReFS 64-bit index
+/// collisions cannot alias distinct files.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowsIdentity {
+    full: Option<(u64, [u8; 16])>,
+    legacy: (u64, u64),
+}
+
+/// Compare two Windows file identities, preferring full 128-bit `FileIdInfo` when both handles
+/// provide it; otherwise fall back to the non-zero legacy 64-bit volume/index pair.
+#[cfg(any(windows, test))]
+fn same_windows_identity(a: WindowsIdentity, b: WindowsIdentity) -> Option<bool> {
+    match (a.full, b.full) {
+        (Some(fa), Some(fb)) => Some(fa == fb),
+        (None, None) => (a.legacy.1 != 0 && b.legacy.1 != 0).then_some(a.legacy == b.legacy),
+        _ => None,
+    }
+}
+
+/// The full and legacy Windows file identities of `a` and `b`, read while both handles are open.
+#[cfg(windows)]
+fn file_identities(a: &Path, b: &Path) -> io::Result<(WindowsIdentity, WindowsIdentity)> {
+    use winapi_util::Handle;
+    let (ha, hb) = (Handle::from_path_any(a)?, Handle::from_path_any(b)?);
+    Ok((
+        WindowsIdentity { full: lightcraft_wincolor::open_file_id(ha.as_file()), legacy: windows_file_id(&ha)? },
+        WindowsIdentity { full: lightcraft_wincolor::open_file_id(hb.as_file()), legacy: windows_file_id(&hb)? },
+    ))
 }
 
 /// The volume serial number and file index of `a` and `b`, read while both files are open.
@@ -1253,6 +1376,94 @@ pub(crate) fn plant_link(target: &Path, link: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Another program has the file open for a moment: the save waits for it. A file that stays open, or is read-only,
+    /// keeps its content and the save fails, the read-only one without waiting. So it does when that program changed it, or
+    /// when the temp file's name came to belong to something else meanwhile (that file is not removed either).
+    #[cfg(windows)]
+    #[test]
+    fn a_file_another_program_has_open_for_a_moment_is_still_replaced() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let dir = temp("held-target");
+        let (new, path) = (dir.join("new.tmp"), dir.join("photo.xmp"));
+        // (shared for reading and writing, not for deleting)
+        let open = || Some(OpenOptions::new().read(true).share_mode(3).open(&path).unwrap());
+        fs::write(&new, b"new").unwrap();
+        fs::write(&path, b"old").unwrap();
+
+        let (held, mut waits) = (open(), 0);
+        assert!(rename_when_free(&new, &path, None, &mut |_| waits += 1).is_err());
+        assert!(waits > 1);
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        drop(held);
+
+        let read_only = |on| {
+            let mut p = fs::metadata(&path).unwrap().permissions();
+            p.set_readonly(on);
+            fs::set_permissions(&path, p).unwrap();
+        };
+        read_only(true);
+        assert!(rename_when_free(&new, &path, None, &mut |_| panic!("waited for a read-only file")).is_err());
+        read_only(false);
+
+        // the temp file held open (error 32) over a read-only file or a folder: no waiting for that either
+        let held_new = OpenOptions::new().read(true).share_mode(3).open(&new).unwrap();
+        read_only(true);
+        assert!(rename_when_free(&new, &path, None, &mut |_| panic!("waited for a read-only file")).is_err());
+        read_only(false);
+        let folder = dir.join("folder");
+        fs::create_dir(&folder).unwrap();
+        assert!(rename_when_free(&new, &folder, None, &mut |_| panic!("waited for a folder")).is_err());
+        drop(held_new);
+
+        // another file took the temp file's name during the wait: it is not put in place
+        let staged = File::open(&new).unwrap();
+        let mut held = open();
+        let mut replace = |_| {
+            held = None;
+            fs::rename(&new, dir.join("ours")).unwrap();
+            fs::write(&new, b"other").unwrap();
+        };
+        assert!(rename_when_free(&new, &path, Some(&staged), &mut replace).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        fs::rename(dir.join("ours"), &new).unwrap();
+
+        // the other program saved its own change: that is not overwritten
+        let mut held = open();
+        let mut change = |_| {
+            held = None;
+            fs::write(&path, b"theirs").unwrap();
+        };
+        assert!(rename_when_free(&new, &path, None, &mut change).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"theirs");
+
+        let mut held = open();
+        rename_when_free(&new, &path, Some(&staged), &mut |_| held = None).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+
+        // the general writer keeps its temp file's handle: a file that takes the temp name during the wait is neither put
+        // in place of the destination nor removed when the save fails
+        fs::write(&path, b"old").unwrap();
+        let temp_name = || dir.read_dir().unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "tmp")).unwrap();
+        let mut held = open();
+        let mut swapped = None;
+        let mut swap = |_| {
+            held = None;
+            let tmp = temp_name();
+            fs::rename(&tmp, dir.join("ours")).unwrap();
+            fs::write(&tmp, b"other").unwrap();
+            swapped = Some(tmp);
+        };
+        assert!(replace_waiting(&path, false, false, &mut |w| w.write_all(b"new"), &mut swap).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(fs::read(swapped.unwrap()).unwrap(), b"other");
+
+        // without a swap it goes through once the file is free
+        let mut held = open();
+        replace_waiting(&path, false, false, &mut |w| w.write_all(b"new"), &mut |_| held = None).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[cfg(any(unix, windows))]
     #[test]
@@ -1804,6 +2015,22 @@ mod tests {
             assert!(same_file_id(a, b, true).is_err(), "strict comparison must reject an unavailable identity: {a:?}, {b:?}");
             assert!(!same_file_id(a, b, false).unwrap(), "lenient comparison can fall back to resolved paths");
         }
+    }
+
+    #[test]
+    fn full_windows_id_breaks_legacy_file_index_collisions() {
+        let legacy = (7, 42);
+        let id_a = WindowsIdentity { full: Some((7, [1; 16])), legacy };
+        let id_b = WindowsIdentity { full: Some((7, [2; 16])), legacy };
+        assert_eq!(same_windows_identity(id_a, id_a), Some(true));
+        assert_eq!(same_windows_identity(id_a, id_b), Some(false), "distinct 128-bit IDs with the same legacy pair are different files");
+        let leg_a = WindowsIdentity { full: None, legacy };
+        let leg_b = WindowsIdentity { full: None, legacy: (7, 43) };
+        let leg_zero = WindowsIdentity { full: None, legacy: (7, 0) };
+        assert_eq!(same_windows_identity(leg_a, leg_a), Some(true));
+        assert_eq!(same_windows_identity(leg_a, leg_b), Some(false));
+        assert_eq!(same_windows_identity(leg_a, leg_zero), None);
+        assert_eq!(same_windows_identity(id_a, leg_a), None);
     }
 
     #[cfg(unix)]
