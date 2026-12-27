@@ -7,6 +7,7 @@
 //! mid-tone tints, roll-offs). The sliders are develop controls (`negative.*`); everything else,
 //! the measurement border included, goes through `develop.negative`.
 
+use craft::theme::TypeRole;
 use egui::{Color32, Sense, vec2};
 use lightcraft_catalog::PhotoId;
 use lightcraft_pipeline::negative::film::PRESETS;
@@ -106,7 +107,8 @@ const WBS: [(&str, &str); 4] = [("as_is", "As Shot"), ("warm", "Warm"), ("cool",
 const BALANCES: [(&str, &str); 2] = [("neutral", "Neutral"), ("scene", "Scene Color")];
 
 fn padded(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 6, bottom: 6 }).show(ui, add);
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(gap.stack, gap.stack)).show(ui, add);
 }
 
 /// Runs `develop.negative` with `p`, telling the user when it fails.
@@ -128,7 +130,7 @@ fn choice(app: &mut LightcraftApp, ui: &mut egui::Ui, key: &str, label: &str, cu
     items.extend(options.iter().map(|(value, name)| (*value, *name, *value)));
     padded(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(crate::i18n::tr(label)).font(t.font(13.0)).color(t.text_dim));
+            ui.label(egui::RichText::new(crate::i18n::tr(label)).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
             if let Some(value) = crate::widgets::menu_dropdown(ui, &format!("negative-{key}"), label, "", &items, current) {
                 set(app, ui, json!({ key: value }));
             }
@@ -147,7 +149,7 @@ fn picker_row(app: &mut LightcraftApp, ui: &mut egui::Ui, tool: &str, label: &st
     let t = Tokens::get(ui.ctx());
     padded(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(crate::i18n::tr(label)).font(t.font(13.0)).color(t.text_dim));
+            ui.label(egui::RichText::new(crate::i18n::tr(label)).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
             let (r, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
             // (the swatch is painted: its node carries the name and the colour's numbers)
             let name = crate::i18n::tr(if tool == "negBase" { "Film Base color" } else { "Gray Point color" });
@@ -170,7 +172,7 @@ fn picker_row(app: &mut LightcraftApp, ui: &mut egui::Ui, tool: &str, label: &st
                 }
                 None => {
                     ui.painter().rect_stroke(r, 4.0, egui::Stroke::new(1.0, t.text_dim), egui::StrokeKind::Inside);
-                    ui.label(egui::RichText::new(crate::i18n::tr(fallback)).font(t.font(12.0)).color(t.text_dim));
+                    ui.label(egui::RichText::new(crate::i18n::tr(fallback)).font(Tokens::role(ui, TypeRole::Label)).color(t.text_dim));
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -256,7 +258,7 @@ fn frame_options(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let items: Vec<(&str, &str, &str)> = options.iter().map(|(v, name)| (*v, *name, *v)).collect();
         padded(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(crate::i18n::tr(label)).font(t.font(13.0)).color(t.text_dim));
+                ui.label(egui::RichText::new(crate::i18n::tr(label)).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
                 if let Some(value) = crate::widgets::menu_dropdown(ui, key, label, "", &items, &current) {
                     let slot = if key == "negative-frameFormat" { &mut app.ui.settings.film_format } else { &mut app.ui.settings.frame_method };
                     *slot = value.to_string();
@@ -318,6 +320,7 @@ fn done_button(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 }
 
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let d = app.session.develop_of(id).unwrap_or_default();
     let n = d.negative.clone();
     let t = Tokens::get(ui.ctx());
@@ -339,7 +342,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             }
             set(app, ui, json!({"on": on}));
         }
-        ui.add_space(6.0);
+        ui.add_space(gap.stack);
         // (a conversion whose section is hidden keeps its mode until it is shown: a mode change sends
         // `on`, and either value would change more than the mode)
         ui.add_enabled_ui(!hidden, |ui| {
@@ -360,7 +363,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     if !shown {
         padded(ui, |ui| {
             ui.label(egui::RichText::new(crate::i18n::tr("Switch on to render this scan of a film negative as a positive.")).color(t.text_dim));
-            ui.add_space(6.0);
+            ui.add_space(gap.stack);
             ui.horizontal_wrapped(|ui| {
                 crop_to_frame_button(app, ui);
                 done_button(app, ui);
@@ -372,7 +375,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let preset = lightcraft_pipeline::negative::preset_of(&n);
     padded(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(crate::i18n::tr("Film")).font(t.font(13.0)).color(t.text_dim));
+            ui.label(egui::RichText::new(crate::i18n::tr("Film")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
             let items: Vec<(&str, &str, &str)> = PRESETS.iter().map(|p| (p.name, p.name, p.name)).collect();
             if let Some(name) = crate::widgets::menu_dropdown(ui, "negative-preset", "Film", "", &items, preset.name) {
                 set(app, ui, json!({"preset": name}));
@@ -424,13 +427,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 app.toast_error(ui.ctx(), e);
             }
         }
-        ui.add_space(6.0);
+        ui.add_space(gap.stack);
         ui.label(
             egui::RichText::new(crate::i18n::tr_format!(
                 "The film base and levels are measured inside the crop, {} % in from each edge. Crop to Frame finds the picture and measures it again. Measure Again alone re-reads the current crop.",
                 format!("{}", (n.measure_border * 1e8).round() / 1e6)
             ))
-            .font(t.font(12.0))
+            .font(Tokens::role(ui, TypeRole::Label))
             .color(t.text_dim),
         );
     });

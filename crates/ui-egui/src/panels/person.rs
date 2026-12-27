@@ -15,8 +15,12 @@ use serde_json::{Value, json};
 use crate::LightcraftApp;
 use crate::theme::Tokens;
 use crate::widgets::register_response;
+use craft::theme::TypeRole;
 
 const PAD: f32 = 20.0;
+/// How many look-alikes More asks for: the most `faces.person` gives. The engine scores every unnamed face whatever the
+/// number, so a long list costs little more than a short one, and "all above" reaches further down.
+const MORE: usize = 1000;
 const SECTION_H: f32 = 56.0;
 
 /// One face: which photo, which of its regions, the box to show it by, and (for the "More" faces) how alike.
@@ -85,7 +89,10 @@ fn page_for(app: &mut LightcraftApp, name: &str, now: f64) -> Arc<PersonPage> {
     }
     let previous = app.caches.person_page.as_ref().filter(|(n, r, i, _, page)| n == name && *r == rev && (page.updating || *i == indexed));
     let retained = previous.map(|(_, _, i, _, page)| (*i, page.clone()));
-    let v = app.session.execute("faces.person", &json!({"name": name, "budgetMs": 4, "moreOnly": retained.is_some()})).unwrap_or(Value::Null);
+    let v = app
+        .session
+        .execute("faces.person", &json!({"name": name, "more": MORE, "budgetMs": 4, "moreOnly": retained.is_some()}))
+        .unwrap_or(Value::Null);
     let mut page = parse(&v);
     let confirmed_indexed = if let Some((i, previous)) = retained {
         page.name = previous.name.clone();
@@ -171,7 +178,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
         ui.ctx().request_repaint();
     }
     let shown_name = if page.name.is_empty() { name.to_string() } else { page.name.clone() };
-    ui.add_space(8.0);
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    ui.add_space(gap.item);
     ui.horizontal(|ui| {
         ui.add_space(PAD - 4.0);
         let back = Button::new(crate::i18n::tr("People"))
@@ -186,7 +194,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
                 let _ = app.run("view.people", json!({}));
             }
         }
-        ui.label(RichText::new(&shown_name).font(t.semibold(15.0)).color(t.text));
+        ui.label(RichText::new(&shown_name).font(Tokens::role(ui, TypeRole::Heading)).color(t.text));
         let rename = Button::new(crate::i18n::tr("Rename Person…")).id_salt("person:rename").variant(craft::theme::Variant::GHOST).show(ui);
         // Measurement must not publish automation targets or dispatch page actions.
         let real_pass = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
@@ -213,11 +221,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
             }
             if real_pass && clicked {
                 let _ = app.run("library.filter", json!({"person": shown_name}));
-                let _ = app.run("view.photoGrid", json!({}));
+                // (from the People view, the grid toggle goes back to the grid last on show)
+                let _ = app.run("view.gridToggle", json!({}));
             }
         });
     });
-    ui.add_space(6.0);
+    ui.add_space(gap.stack);
     if page.total == 0 {
         super::empty_message(
             ui,
@@ -278,12 +287,18 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
         }
         // the "More" section
         let heading = pos2(area.left() + PAD, area.top() + more_top + 14.0);
-        let title = ui.painter().text(heading, Align2::LEFT_CENTER, "More", t.semibold(15.0), t.text);
+        let title = ui.painter().text(heading, Align2::LEFT_CENTER, "More", Tokens::role(ui, TypeRole::Heading), t.text);
         let sub = match &note {
             Some(n) => n.clone(),
             None => format!("Faces that look like {shown_name}. Click to confirm one, ↑ for all above, or × to hide."),
         };
-        ui.painter().text(pos2(area.left() + PAD, area.top() + more_top + 36.0), Align2::LEFT_CENTER, sub, t.font(12.0), t.text_dim);
+        ui.painter().text(
+            pos2(area.left() + PAD, area.top() + more_top + 36.0),
+            Align2::LEFT_CENTER,
+            sub,
+            Tokens::role(ui, TypeRole::Body),
+            t.text_dim,
+        );
         if !recognising {
             // beside the heading, above the line of text (which can be long)
             let r = Rect::from_min_size(pos2(title.right() + 14.0, heading.y - 12.0), vec2(120.0, 24.0));
@@ -402,24 +417,24 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
         p.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     }
     if hovered {
-        p.rect_stroke(r, 3.0, Stroke::new(1.5, Color32::WHITE), StrokeKind::Outside);
+        p.rect_stroke(r, 3.0, Stroke::new(1.5, t.photo_mark), StrokeKind::Outside);
     }
     let mut hit = Hit::Nothing;
     if more && hovered {
         // a check at the bottom right says a click confirms; × hides and ↑ names all above this score
         let badge = Rect::from_min_size(pos2(r.right() - 28.0, r.bottom() - 28.0), vec2(24.0, 24.0));
-        p.circle_filled(badge.center(), 12.0, Color32::from_rgba_unmultiplied(30, 30, 30, 220));
+        p.circle_filled(badge.center(), 12.0, t.shade(220));
         let c = badge.center();
         let check = [pos2(c.x - 5.0, c.y), pos2(c.x - 1.5, c.y + 4.0), pos2(c.x + 5.5, c.y - 4.0)];
-        p.line_segment([check[0], check[1]], Stroke::new(2.0, Color32::WHITE));
-        p.line_segment([check[1], check[2]], Stroke::new(2.0, Color32::WHITE));
-        p.circle_filled(x_rect.center(), 10.0, Color32::from_rgba_unmultiplied(30, 30, 30, 220));
+        p.line_segment([check[0], check[1]], Stroke::new(2.0, t.photo_mark));
+        p.line_segment([check[1], check[2]], Stroke::new(2.0, t.photo_mark));
+        p.circle_filled(x_rect.center(), 10.0, t.shade(220));
         let xc: Pos2 = x_rect.center();
-        p.line_segment([pos2(xc.x - 3.5, xc.y - 3.5), pos2(xc.x + 3.5, xc.y + 3.5)], Stroke::new(1.6, Color32::WHITE));
-        p.line_segment([pos2(xc.x - 3.5, xc.y + 3.5), pos2(xc.x + 3.5, xc.y - 3.5)], Stroke::new(1.6, Color32::WHITE));
-        p.rect_filled(above_rect, 4.0, Color32::from_rgba_unmultiplied(30, 30, 30, 220));
+        p.line_segment([pos2(xc.x - 3.5, xc.y - 3.5), pos2(xc.x + 3.5, xc.y + 3.5)], Stroke::new(1.6, t.photo_mark));
+        p.line_segment([pos2(xc.x - 3.5, xc.y + 3.5), pos2(xc.x + 3.5, xc.y - 3.5)], Stroke::new(1.6, t.photo_mark));
+        p.rect_filled(above_rect, 4.0, t.shade(220));
         let ac = above_rect.center();
-        let arrow = Stroke::new(2.0, Color32::WHITE);
+        let arrow = Stroke::new(2.0, t.photo_mark);
         p.line_segment([pos2(ac.x, ac.y + 5.0), pos2(ac.x, ac.y - 5.0)], arrow);
         p.line_segment([pos2(ac.x - 4.0, ac.y - 1.0), pos2(ac.x, ac.y - 5.0)], arrow);
         p.line_segment([pos2(ac.x, ac.y - 5.0), pos2(ac.x + 4.0, ac.y - 1.0)], arrow);

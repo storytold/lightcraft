@@ -7,10 +7,15 @@ use lightcraft_catalog::{ColorLabel, Op};
 use super::{CommandSpec, always, bad, bool_or, cmd, f64_or, has_selection, str_param};
 use crate::Result;
 
-fn rename_args(s: &crate::Session, p: &Value, c: &str) -> Result<(Vec<lightcraft_catalog::PhotoId>, String, usize)> {
+fn rename_args(s: &mut crate::Session, p: &Value, c: &str) -> Result<(Vec<lightcraft_catalog::PhotoId>, String, usize)> {
     let template = str_param(p, "template").ok_or_else(|| bad(c, "missing `template`"))?.to_string();
     let start = p.get("start").and_then(Value::as_u64).unwrap_or(1);
-    let ids = s.targets(p)?;
+    let mut ids = s.targets(p)?;
+    if !super::names_photos(c, p) {
+        // the selection is numbered (`{seq}`) in the order the grid shows it (Custom Order too), as the
+        // Rename dialog's preview shows it
+        ids = s.in_shown_order(ids);
+    }
     // every number of the sequence `start..start + n` must fit
     let last = start.checked_add((ids.len() as u64).saturating_sub(1));
     let start = last.and_then(|l| usize::try_from(l).ok()).and_then(|_| usize::try_from(start).ok());
@@ -169,6 +174,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "{template: e.g. `{date}_{name}`, `Trip-{seq:3}` (tokens: {name} {num} {seq} {seq:N} {date} {date:%Y%m%d} {folder} {camera} {lens} {iso} {rating} {title} {creator} {ext}; photo.renameTokens explains each), start?: first sequence number (1), ids?} — renames the files on disk (sidecars too, never overwriting: collisions get -1, -2…); undoable",
             has_selection,
             |s, p| {
+                s.refuse_while_trashing("photo.rename")?;
                 let (ids, template, start) = rename_args(s, p, "photo.rename")?;
                 let plans = s.plan_rename(&ids, &template, start);
                 let n = s.apply_rename(&plans)?;

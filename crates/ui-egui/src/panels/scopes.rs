@@ -1,8 +1,15 @@
-//! The scopes under the Edit panel's histogram (Window ▸ Vectorscope, Waveform).
+//! The scopes under the Edit panel's histogram (Window ▸ Vectorscope, Waveform), or in dock panels of their own.
 //!
-//! Any number of scopes can be on at once ([`crate::state::ScopeStack`]): one is drawn as it is, two or more as
-//! tabs of a strip over the plot of the one in front. Only that one is measured, so a scope behind a tab costs
-//! nothing, and it keeps its last plot to show at once when it comes forward.
+//! Any number of scopes can be on at once ([`crate::state::ScopeStack`]). A scope is under the histogram until it
+//! is moved to a dock panel (`view.scopePlace`, or its settings menu); the dock workspace alone records its place
+//! ([`crate::docking`]). Under the histogram one is drawn as it is, two or more as tabs of a strip over the plot
+//! of the one in front. Only the plots that are drawn are measured, so a scope behind a tab costs nothing, and it
+//! keeps its last plot to show at once when it comes forward.
+//!
+//! Unless the workspace is locked, a scope's tab can be dragged off the strip to a dock spot or a floating window
+//! ([`crate::docking::ScopeDrag`]), and a scope's dock panel dragged back onto the strip or the histogram
+//! ([`take_panels`]; Ctrl or Cmd at the release leaves it to the dock, which floats it). Both run `view.scopePlace`,
+//! and a cancelled drag changes nothing.
 //!
 //! Every scope measures one small render of the photo ([`Slot::Scopes`], kept as
 //! [`crate::render::ScopeFrame`]) in the colour space the user chose ([`crate::state::UiState::scope_space`],
@@ -20,12 +27,19 @@
 //! through `marker`, which also applies the selected area (no marker outside it) and reads the colour with
 //! `color_at` itself.
 
+use craft::behavior::dock::Layout;
+use craft::theme::TypeRole;
+use craft::ui::contract::{DropMark, DropOperation, DropTarget, DropZone, ListDrag};
+use craft::ui::docking::{DragUnit, GroupDrag, PanelDrag, PanelKey};
+use craft::ui::runtime::drag;
 use egui::{Pos2, Rect};
 use lightcraft_catalog::PhotoId;
 
 use crate::LightcraftApp;
+use crate::docking::{Panel, ScopeDrag, ScopePlace, dragged_scopes};
 use crate::render::{ScopeFrame, ScopeMeasurement, Slot};
-use crate::state::{BeforeAfter, Scope};
+use crate::state::{BeforeAfter, RightPanel, Scope};
+use crate::theme::Tokens;
 
 pub(super) mod area;
 mod vectorscope;
@@ -93,6 +107,60 @@ pub(crate) fn command_checked(ui: &crate::state::UiState, command: &str) -> Opti
     SCOPES.iter().find(|row| row.command == command).map(|row| shown(ui, row.scope))
 }
 
+/// How a scope's plot is sized: under the histogram, or in a dock panel with `height` points for it.
+#[derive(Clone, Copy)]
+pub(super) enum Mode {
+    Strip,
+    Docked { height: f32 },
+}
+
+/// Whether `scope` has a dock place: a panel in the layout, or a recorded place to reopen it at.
+pub(crate) fn placed(app: &LightcraftApp, scope: Scope) -> bool {
+    app.ui.docking.as_ref().is_some_and(|workspace| crate::docking::has_place(workspace, Panel::of_scope(scope)))
+}
+
+/// The scopes under the histogram, in the order they were turned on.
+pub(crate) fn strip(app: &LightcraftApp) -> Vec<Scope> {
+    app.ui.scopes.on().iter().copied().filter(|&scope| !placed(app, scope)).collect()
+}
+
+/// The scope in front under the histogram, if one is there.
+pub(crate) fn strip_front(app: &LightcraftApp) -> Option<Scope> {
+    let strip = strip(app);
+    app.ui.scopes.front().filter(|front| strip.contains(front)).or_else(|| strip.last().copied())
+}
+
+/// The scopes that are on and showing in dock panels.
+pub(crate) fn docked_exposed(app: &LightcraftApp) -> Vec<Scope> {
+    if app.ui.docking.is_none() {
+        return Vec::new();
+    }
+    app.ui.scopes.on().iter().copied().filter(|&scope| crate::docking::drawn_exposed(app, Panel::of_scope(scope))).collect()
+}
+
+/// The strip's front while the Tools panel shows Edit, where it is drawn.
+fn strip_drawn(app: &LightcraftApp) -> Option<Scope> {
+    strip_front(app).filter(|_| app.ui.right == RightPanel::Edit && crate::docking::drawn_exposed(app, Panel::Tools))
+}
+
+/// The scopes drawn now, the ones to measure.
+pub(crate) fn drawn(app: &LightcraftApp) -> Vec<Scope> {
+    if app.ui.fullscreen {
+        return Vec::new();
+    }
+    strip_drawn(app).into_iter().chain(docked_exposed(app)).collect()
+}
+
+/// The one drawn scope that has the selected area's controls, so their ids and automation names stay unique.
+fn controls_owner(app: &LightcraftApp) -> Option<Scope> {
+    strip_drawn(app).or_else(|| docked_exposed(app).first().copied())
+}
+
+/// Whether there is somewhere for the selected area's controls to stay open.
+pub(crate) fn area_available(app: &LightcraftApp) -> bool {
+    controls_owner(app).is_some() || app.ui.right == RightPanel::Edit && strip_front(app).is_some()
+}
+
 /// The room around the tab strip, which is part of the scope card: its left and right are the card title's inset
 /// (`left + 12`), above and below the tabs.
 const TABS_INSET: i8 = 12;
@@ -114,36 +182,235 @@ pub(crate) fn request_frame(app: &mut LightcraftApp, ui: &egui::Ui, id: PhotoId)
     if app.ui.histogram && app.ui.histogram_mode == crate::state::HistogramMode::Lab {
         return;
     }
-    let needed = !app.ui.scopes.is_empty() || (app.ui.pixel_values && hovered_point(app, ui.ctx()).is_some());
+    let needed = !strip(app).is_empty() || (app.ui.pixel_values && hovered_point(app, ui.ctx()).is_some());
     if needed && crate::panels::detail::host::live(ui) {
         request(app, id);
     }
 }
 
-/// Draw the scopes for photo `id`: nothing when none is on, the plot of the one that is on, and with several a strip
-/// of tabs (in the order they were turned on) over the plot of the one in front. A polite live region says which one
-/// is in front.
+/// Draw the scopes under the histogram for photo `id`: nothing when none is there, the plot of the one that is, and
+/// with several a strip of tabs (in the order they were turned on) over the plot of the one in front. A polite live
+/// region says which one is in front.
 pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
-    let Some(front) = app.ui.scopes.front() else { return };
-    if app.ui.scopes.on().len() > 1 {
+    let Some(front) = strip_front(app) else { return };
+    if strip(app).len() > 1 {
         tabs(app, ui, front);
     }
     // a tab may have brought another scope forward in this pass
-    let Some(front) = app.ui.scopes.front() else { return };
+    let Some(front) = strip_front(app) else { return };
     // what a screen reader says when another scope comes forward, also when hiding one leaves a single scope: a polite
     // live region whose text is the scope in front
     let says = ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover());
     says.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, crate::i18n::tr(row_of(front).front_message)));
     crate::widgets::announce_live(&says);
     announce_space(ui, app.ui.scope_space);
-    match front {
-        Scope::Vectorscope => vectorscope::show(app, ui, id),
-        Scope::Waveform => waveform::show(app, ui, id),
+    plot(app, ui, id, front, Mode::Strip);
+    if controls_owner(app) == Some(front) {
+        area::controls(app, ui, id, row_of(front).command);
     }
-    area::controls(app, ui, id, row_of(front).command);
 }
 
-/// The tab strip of the scopes that are on, `front` shown. One Tab stop: arrows move the focus along the tabs, a click,
+fn plot(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, scope: Scope, mode: Mode) {
+    match scope {
+        Scope::Vectorscope => vectorscope::show(app, ui, id, mode),
+        Scope::Waveform => waveform::show(app, ui, id, mode),
+    }
+}
+
+/// Draw `scope` in its dock panel: the plot grows with the panel, over the area's controls when it has them. It
+/// measures the active photo in every view and Tools mode.
+pub(crate) fn show_docked(app: &mut LightcraftApp, ui: &mut egui::Ui, scope: Scope) {
+    let t = Tokens::get(ui.ctx());
+    let rect = ui.max_rect();
+    let Some(id) = app.session.active() else {
+        ui.allocate_rect(rect, egui::Sense::hover());
+        super::empty_message(ui, rect, "Nothing to measure", "Select a photo");
+        return;
+    };
+    if crate::panels::detail::host::live(ui) {
+        request(app, id);
+    }
+    ui.painter().rect_filled(rect, 0.0, t.field);
+    let room = ui.available_height();
+    // the controls' height, as they were last drawn, comes off the plot's
+    let key = egui::Id::unique(("lc-scope-docked-controls", scope));
+    let controls = ui.data(|d| d.get_temp::<f32>(key)).unwrap_or(0.0);
+    egui::ScrollArea::vertical().id_salt(("scope-docked", scope)).auto_shrink([false, false]).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let owner = controls_owner(app) == Some(scope);
+        if owner {
+            announce_space(ui, app.ui.scope_space);
+        }
+        plot(app, ui, id, scope, Mode::Docked { height: room - controls });
+        let top = ui.cursor().top();
+        if owner {
+            area::controls(app, ui, id, row_of(scope).command);
+        }
+        let height = ui.cursor().top() - top;
+        if crate::panels::detail::host::live(ui) && (height - controls).abs() > 0.5 {
+            ui.data_mut(|d| d.insert_temp(key, height));
+            ui.ctx().request_repaint();
+        }
+    });
+}
+
+/// The settings menus' rows that move `scope` from `current` to another place; the one chosen leaves it in `picked`.
+pub(super) fn place_rows(ui: &mut egui::Ui, scope: Scope, current: ScopePlace, locked: bool, picked: &mut Option<ScopePlace>) {
+    use craft::ui::contract::{Props as _, Show as _};
+    use craft::ui::menu::MenuItem;
+
+    craft::ui::display::Divider::horizontal().show(ui);
+    let live = crate::panels::detail::host::live(ui);
+    for place in [ScopePlace::Column, ScopePlace::Below, ScopePlace::Floating, ScopePlace::Histogram] {
+        if place == current {
+            continue;
+        }
+        let label = match place {
+            ScopePlace::Column => crate::i18n::tr("Move to Its Own Column"),
+            ScopePlace::Below => crate::i18n::tr("Move Below the Photo View"),
+            ScopePlace::Floating => crate::i18n::tr("Float"),
+            ScopePlace::Histogram => crate::i18n::tr("Back to the Histogram"),
+            ScopePlace::Docked => continue,
+        };
+        let shown = MenuItem::new(label.to_owned()).id_salt(("scope-place", place.name())).enabled(!locked).show(ui);
+        if live {
+            crate::widgets::register_response(
+                format!("scopePlace:{}:{}", Panel::of_scope(scope).id(), place.name()),
+                shown.response.rect,
+                &shown.response,
+            );
+            if shown.ran {
+                *picked = Some(place);
+            }
+        }
+    }
+}
+
+/// What a move says once done.
+fn moved_message(scope: Scope, place: ScopePlace) -> &'static str {
+    use crate::i18n::tr;
+    match (scope, place) {
+        (Scope::Vectorscope, ScopePlace::Column) => tr("Vectorscope moved to its own column"),
+        (Scope::Vectorscope, ScopePlace::Below) => tr("Vectorscope moved below the photo view"),
+        (Scope::Vectorscope, ScopePlace::Floating) => tr("Vectorscope floating"),
+        (Scope::Vectorscope, ScopePlace::Docked) => tr("Vectorscope moved to a dock panel"),
+        (Scope::Vectorscope, ScopePlace::Histogram) => tr("Vectorscope back under the histogram"),
+        (Scope::Waveform, ScopePlace::Column) => tr("Waveform moved to its own column"),
+        (Scope::Waveform, ScopePlace::Below) => tr("Waveform moved below the photo view"),
+        (Scope::Waveform, ScopePlace::Floating) => tr("Waveform floating"),
+        (Scope::Waveform, ScopePlace::Docked) => tr("Waveform moved to a dock panel"),
+        (Scope::Waveform, ScopePlace::Histogram) => tr("Waveform back under the histogram"),
+    }
+}
+
+/// Move `scope` as its settings menu asked.
+pub(super) fn move_scope(app: &mut LightcraftApp, ui: &egui::Ui, scope: Scope, place: ScopePlace) {
+    run_place(app, ui.ctx(), scope, serde_json::json!({"scope": scope, "place": place.name()}));
+}
+
+/// Run `view.scopePlace` with `params`, which move `scope`, and say where it ended up. Keyboard focus follows it to its
+/// dock panel.
+pub(crate) fn run_place(app: &mut LightcraftApp, ctx: &egui::Context, scope: Scope, params: serde_json::Value) {
+    match place_scope(app, ctx, scope, params) {
+        Ok(place) => app.toast(ctx, moved_message(scope, place)),
+        Err(error) => app.toast(ctx, error),
+    }
+}
+
+/// Run `view.scopePlace` with `params`, which move `scope`, without saying so: the place it ended up in.
+fn place_scope(app: &mut LightcraftApp, ctx: &egui::Context, scope: Scope, params: serde_json::Value) -> Result<ScopePlace, String> {
+    let result = app.run("view.scopePlace", params)?;
+    let place = result["place"].as_str().and_then(ScopePlace::parse).unwrap_or(ScopePlace::Histogram);
+    if place != ScopePlace::Histogram {
+        app.dock_focus = Some(Panel::of_scope(scope));
+        ctx.request_repaint();
+    }
+    Ok(place)
+}
+
+/// The strip and the histogram over it, as the place a scope's dock panel is dropped to come back.
+struct StripTarget<'a> {
+    layout: &'a Layout<Panel>,
+    area: Rect,
+}
+
+impl StripTarget<'_> {
+    fn take(&self, unit: &DragUnit<Panel>, op: DropOperation) -> Option<Vec<Scope>> {
+        if !matches!(op, DropOperation::Move) {
+            return None;
+        }
+        dragged_scopes(self.layout, unit)
+    }
+}
+
+impl DropTarget<PanelDrag> for StripTarget<'_> {
+    type Drop = Vec<Scope>;
+
+    fn accept(&self, payload: &PanelDrag, _: Pos2, op: DropOperation) -> Option<Vec<Scope>> {
+        let panel = Scope::ALL.into_iter().map(Panel::of_scope).find(|panel| PanelKey::of(panel) == payload.panel)?;
+        self.take(&DragUnit::Panel(panel), op)
+    }
+
+    fn mark(&self, _: &Vec<Scope>) -> DropMark {
+        DropMark::region(self.area)
+    }
+}
+
+impl DropTarget<GroupDrag<Panel>> for StripTarget<'_> {
+    type Drop = Vec<Scope>;
+
+    fn accept(&self, payload: &GroupDrag<Panel>, _: Pos2, op: DropOperation) -> Option<Vec<Scope>> {
+        self.take(&payload.unit, op)
+    }
+
+    fn mark(&self, _: &Vec<Scope>) -> DropMark {
+        DropMark::region(self.area)
+    }
+}
+
+/// Takes the dock panels of scopes dropped on `rect`, the histogram and the strip under it.
+pub(crate) fn take_panels(app: &mut LightcraftApp, ui: &egui::Ui, rect: Rect) {
+    if !crate::panels::detail::host::live(ui) || app.drawing_offscreen || !rect.is_positive() {
+        return;
+    }
+    let area = rect.intersect(ui.clip_rect());
+    app.scope_strip = Some(area);
+    // Ctrl or Cmd at the release means "do not dock": the dock's own target takes it, as it did before this one
+    if drag::drop_modifiers(ui.ctx()).cmd {
+        return;
+    }
+    if app.ui.docking.as_ref().is_none_or(|workspace| workspace.locked) {
+        return;
+    }
+    // the unit is named in the layout the dock drew, where a narrow window merges columns the saved one keeps apart
+    let dropped = {
+        let Some(drawn) = crate::docking::drawn_workspace(app) else { return };
+        let target = StripTarget { layout: drawn.layout(), area };
+        let zone = DropZone::new(ui.layer_id(), area);
+        let owner = egui::Id::unique("lc-scope-strip-drop");
+        drag::zone_target::<GroupDrag<Panel>, _>(ui, owner, zone, &target).or_else(|| drag::zone_target::<PanelDrag, _>(ui, owner, zone, &target))
+    };
+    let mut back = Vec::new();
+    let mut failed = None;
+    for scope in dropped.into_iter().flatten() {
+        match place_scope(app, ui.ctx(), scope, serde_json::json!({"scope": scope, "place": ScopePlace::Histogram.name()})) {
+            Ok(_) => back.push(scope),
+            Err(error) => {
+                failed = Some(error);
+                break;
+            }
+        }
+    }
+    // one drop, one toast: the app keeps a single slot, so one per scope would leave only the last
+    match (failed, back.as_slice()) {
+        (Some(error), _) => app.toast(ui.ctx(), error),
+        (None, [scope]) => app.toast(ui.ctx(), moved_message(*scope, ScopePlace::Histogram)),
+        (None, [_, _, ..]) => app.toast(ui.ctx(), crate::i18n::tr("Vectorscope and Waveform back under the histogram")),
+        (None, []) => {}
+    }
+}
+
+/// The tab strip of the scopes under the histogram, `front` shown. One Tab stop: arrows move the focus along the tabs, a click,
 /// Space or Enter brings one forward, through `view.scopeFront` (and only in the pass that acts for real).
 fn tabs(app: &mut LightcraftApp, ui: &mut egui::Ui, front: Scope) {
     use std::borrow::Cow;
@@ -152,22 +419,22 @@ fn tabs(app: &mut LightcraftApp, ui: &mut egui::Ui, front: Scope) {
     use craft::ui::contract::{CollectionEvent, ShowCollection as _};
     use craft::ui::tabs::{Tab, TabKind, TabStrip};
 
-    let names: Vec<(Scope, String)> = app.ui.scopes.on().iter().map(|&s| (s, crate::i18n::tr(label_of(s)).to_owned())).collect();
+    let names: Vec<(Scope, String)> = strip(app).into_iter().map(|s| (s, crate::i18n::tr(label_of(s)).to_owned())).collect();
     let source = keyed(&names[..], |t: &(Scope, String)| t.0).with_text(|t| Cow::Borrowed(t.1.as_str()));
     // part of the scope card below: its fill and the hairline across its top (between it and what is above), the first tab
     // where the card's title starts
     let t = crate::theme::Tokens::get(ui.ctx());
     let width = ui.available_width();
+    let locked = app.ui.docking.as_ref().is_some_and(|workspace| workspace.locked);
     let framed = egui::Frame::new()
         .fill(t.field)
         .inner_margin(egui::Margin { left: TABS_INSET, right: TABS_INSET, top: TABS_TOP, bottom: TABS_BOTTOM })
         .show(ui, |ui| {
             ui.set_width(width - f32::from(TABS_INSET) * 2.0);
-            TabStrip::new(crate::i18n::tr("Scopes").to_owned()).kind(TabKind::Text).shown(front).natural_height(true).show_items(
-                ui,
-                &source,
-                &mut |key, _| Tab::new(names.iter().find(|t| t.0 == *key).map_or_else(String::new, |t| t.1.clone())),
-            )
+            let tabs = TabStrip::new(crate::i18n::tr("Scopes").to_owned()).kind(TabKind::Text).shown(front).natural_height(true);
+            // a tab drags out to the dock, unless the workspace is locked
+            tabs.drag_payload(move |drag: &ListDrag<Scope>| (!locked).then_some(ScopeDrag(drag.grabbed)))
+                .show_items(ui, &source, &mut |key, _| Tab::new(names.iter().find(|t| t.0 == *key).map_or_else(String::new, |t| t.1.clone())))
         });
     let out = framed.inner;
     let card = framed.response.rect;
@@ -194,7 +461,8 @@ fn tabs(app: &mut LightcraftApp, ui: &mut egui::Ui, front: Scope) {
 }
 
 /// Ask for the scopes' render of `id` as the loupe shows it: cropped, soft-proofed and with hidden
-/// grading wheels hidden, a draft while a control is being dragged, in the scopes' colour space.
+/// grading wheels hidden and without the edit the loupe's Alt preview of a Colour Mixer band leaves out, a draft
+/// while a control is being dragged, in the scopes' colour space.
 pub(crate) fn request(app: &mut LightcraftApp, id: PhotoId) -> Option<u64> {
     let job = job(app, id)?;
     let key = job.key;
@@ -206,6 +474,10 @@ pub(crate) fn request(app: &mut LightcraftApp, id: PhotoId) -> Option<u64> {
 fn job(app: &mut LightcraftApp, id: PhotoId) -> Option<lightcraft_engine::media::RenderJob> {
     let job = app.session.render_job(id, EDGE, EDGE, false, true)?;
     let job = if app.session.interaction.is_some() { job.draft() } else { job };
+    // the loupe's Alt preview of a Colour Mixer band leaves that band's edit out: the scopes measure the same photo,
+    // without the preview's grey
+    let overlay = super::detail::view_overlay(app, &job.settings);
+    let job = if matches!(overlay, lightcraft_pipeline::Overlay::MixerBand { .. }) { job.without_overlay_edits(overlay) } else { job };
     Some(super::detail::view_edits(app, job.with_proof(app.ui.soft_proof.then_some(app.ui.proof)).with_space(app.ui.scope_space)))
 }
 
@@ -223,7 +495,7 @@ fn frame(app: &LightcraftApp, id: PhotoId) -> Option<&ScopeFrame> {
     app.renderer.scope_frame.as_ref().filter(|f| f.photo == id)
 }
 
-/// What the scope in front can say about its photo: measured (the last measurement while the next is made, also
+/// What `scope` can say about its photo: measured (the last measurement while the next is made, also
 /// one of an older frame of a scope that has just come forward),
 /// still on its way, or not to be had. A measurement in another colour space than the one now chosen is
 /// not one: it is never drawn against this space's graticule, so the scope says it is measuring, or that it
@@ -234,10 +506,10 @@ enum State<'a> {
     Unavailable,
 }
 
-fn state(app: &LightcraftApp, id: PhotoId) -> State<'_> {
+fn state(app: &LightcraftApp, id: PhotoId, scope: Scope) -> State<'_> {
     let area = app.ui.scope_region.for_photo(Some(id)).area;
     // the last measurement of this photo in this space, of whichever area
-    let last = app.ui.scopes.front().and_then(|s| app.renderer.scope_measurement(s)).filter(|m| m.photo == id && m.space == app.ui.scope_space);
+    let last = app.renderer.scope_measurement(scope).filter(|m| m.photo == id && m.space == app.ui.scope_space);
     if let Some(m) = last.filter(|m| m.area == area) {
         return State::Measured(m);
     }
@@ -246,7 +518,7 @@ fn state(app: &LightcraftApp, id: PhotoId) -> State<'_> {
     // the last render of this photo for the scopes failed, and none is on its way
     let failed = app.renderer.failure_of(Slot::Scopes, id).is_some() && !app.renderer.is_pending(Slot::Scopes);
     match frame(app, id) {
-        Some(_) if app.renderer.scope_measure_failed() => State::Unavailable,
+        Some(_) if app.renderer.scope_measure_failed(scope) => State::Unavailable,
         // a frame of another space is never measured for this one: only the render in this space could be
         Some(f) if f.space != app.ui.scope_space && failed => State::Unavailable,
         Some(_) => meanwhile(),
@@ -260,7 +532,7 @@ fn state(app: &LightcraftApp, id: PhotoId) -> State<'_> {
 /// Whether the scope in front has a measurement to draw for `id` right now (an older frame's counts).
 #[cfg(test)]
 pub(crate) fn measured_now(app: &LightcraftApp, id: PhotoId) -> bool {
-    matches!(state(app, id), State::Measured(_))
+    app.ui.scopes.front().is_some_and(|scope| matches!(state(app, id, scope), State::Measured(_)))
 }
 
 /// A point on the plot, unlike the independent Pixel Values readout, is relative to the selection.
@@ -318,7 +590,7 @@ pub(super) fn space_wraps(
     if space == lightcraft_engine::pipeline::OutputSpace::Srgb {
         return false;
     }
-    let wide = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), t.font(12.5), t.text_dim).size().x;
+    let wide = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), Tokens::role(ui, TypeRole::Body), t.text_dim).size().x;
     let used: f32 = labels.iter().map(|label| wide(label) + LABEL_GAP).sum();
     // (12 in from the left; the settings button takes the 30 at the right end, and a gap stays before it)
     12.0 + used + wide(crate::i18n::tr(space_short(space))) > width - 30.0 - LABEL_GAP
@@ -338,11 +610,12 @@ pub(super) fn paint_header_labels(
     let mut right = at.x - LABEL_GAP;
     for (i, label) in labels.iter().enumerate() {
         let color = if i == 0 { t.text_label } else { t.text_dim };
-        right = p.text(egui::pos2(right + LABEL_GAP, at.y), egui::Align2::LEFT_CENTER, label, t.font(12.5), color).right();
+        right =
+            p.text(egui::pos2(right + LABEL_GAP, at.y), egui::Align2::LEFT_CENTER, label, Tokens::role_ctx(p.ctx(), TypeRole::Body), color).right();
     }
     if space != lightcraft_engine::pipeline::OutputSpace::Srgb {
         let to = if wraps { egui::pos2(at.x, at.y + SPACE_LINE) } else { egui::pos2(right + LABEL_GAP, at.y) };
-        p.text(to, egui::Align2::LEFT_CENTER, crate::i18n::tr(space_short(space)), t.font(12.5), t.text_dim);
+        p.text(to, egui::Align2::LEFT_CENTER, crate::i18n::tr(space_short(space)), Tokens::role_ctx(p.ctx(), TypeRole::Body), t.text_dim);
     }
 }
 
@@ -444,7 +717,7 @@ mod tests {
         let rect = h.app.image_rect.unwrap();
         h.events.push(egui::Event::PointerMoved(pos2(rect.left() + rect.width() * point, rect.center().y)));
         h.step();
-        let x = |h: &Headless| marker(&h.app, &h.view.ctx, id, &state(&h.app, id)).unwrap().1[0];
+        let x = |h: &Headless| marker(&h.app, &h.view.ctx, id, &state(&h.app, id, Scope::Waveform)).unwrap().1[0];
         let full = x(&h);
         assert!((full - point).abs() < 0.001);
         // The narrow request covers six columns, starting at the left edge of column.
@@ -457,7 +730,7 @@ mod tests {
         h.events.push(egui::Event::PointerMoved(pos2(rect.left() + rect.width() * outside, rect.center().y)));
         h.step();
         assert!(hovered_point(&h.app, &h.view.ctx).is_some());
-        assert!(marker(&h.app, &h.view.ctx, id, &state(&h.app, id)).is_none(), "the edge pixel extends beyond the selected area");
+        assert!(marker(&h.app, &h.view.ctx, id, &state(&h.app, id, Scope::Waveform)).is_none(), "the edge pixel extends beyond the selected area");
     }
 
     /// The point under the pointer is its place on the photo, also zoomed in past the canvas; off
@@ -487,5 +760,27 @@ mod tests {
         let side = |pos| frame_point(pos, zoomed, canvas, after, BeforeAfter::SideBySide, false);
         assert_eq!(side(pos2(100.0, 150.0)), None, "the Before pane");
         assert!(side(pos2(300.0, 150.0)).is_some(), "the After pane");
+    }
+
+    /// The scopes measure the photo the loupe's Alt preview of a Colour Mixer band shows: without that band's edit.
+    #[test]
+    fn the_scopes_leave_out_the_edit_the_alt_preview_leaves_out() {
+        let library = crate::tests_fixtures::SyntheticLibrary::with_dimensions("scope-alt", 1, [64, 48]);
+        let mut app = library.app();
+        let id = app.session.visible_cloned()[0];
+        app.session.execute("develop.set", &serde_json::json!({"values": {"mixer.orange.hue": 40, "mixer.blue.hue": 30}})).unwrap();
+        app.ui.right = crate::state::RightPanel::Edit;
+        let mixer = |app: &mut LightcraftApp| job(app, id).unwrap().settings.mixer;
+        let edited = mixer(&mut app);
+        let key = job(&mut app, id).unwrap().key;
+        app.ui.dragging_control = Some("mixer.orange.hue".into());
+        assert_eq!(mixer(&mut app), edited, "no Alt: the photo as edited");
+        app.ui.alt_held = true;
+        let shown = mixer(&mut app);
+        assert_eq!(shown.orange, lightcraft_develop::Hsl::default(), "Alt on the band's slider: its edit is left out");
+        assert_eq!(shown.blue, edited.blue);
+        assert_ne!(job(&mut app, id).unwrap().key, key, "the measurement is asked for again");
+        app.ui.dragging_control = Some("light.contrast".into());
+        assert_eq!(mixer(&mut app), edited, "another control's Alt preview leaves the mixer alone");
     }
 }

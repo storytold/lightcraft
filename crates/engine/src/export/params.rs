@@ -633,9 +633,13 @@ impl ExportOptions {
         (!used.is_empty()).then(|| Box::new(used))
     }
 
+    /// The params that each name an output size ([`ExportOptions::from_json`] reads the first given, in
+    /// this order; `width` and `height` together).
+    pub(crate) const SIZE_PARAMS: &[&str] = &["resize", "width", "height", "longEdge", "shortEdge", "megapixels", "percent"];
+
     /// Whether `p` names an output size (any of the size params, even 0 = full size).
     pub fn has_size_param(p: &serde_json::Value) -> bool {
-        ["resize", "longEdge", "shortEdge", "width", "height", "megapixels", "percent"].iter().any(|k| p.get(k).is_some())
+        Self::SIZE_PARAMS.iter().any(|k| p.get(k).is_some())
     }
 
     /// The size params of [`ExportOptions::from_json`] for `resize` (`{}` = full size).

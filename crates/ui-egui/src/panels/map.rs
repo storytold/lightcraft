@@ -3,11 +3,12 @@
 //! default, under its tile usage policy) and are drawn by [`tiles`].
 //!
 //! - **Pins**: the photos of the current list (source, filter and sort, as the grid) with a valid
-//!   position, projected once per change of the list ([`Points`]), grouped every frame into
-//!   world-anchored cells of about 60 px ([`lightcraft_engine::map::cluster`]): panning never
-//!   regroups them and zooming in only splits them. A click selects a pin's photos (⌘ adds), a
-//!   double-click opens a single photo in Detail or zooms in on a cluster, hovering shows the first
-//!   photo's thumbnail; "N photos without GPS" counts the rest.
+//!   position, projected once per change of the list ([`Points`]), grouped into world-anchored
+//!   cells of about 60 px ([`lightcraft_engine::map::cluster`]) when the view, the points or the pin
+//!   visibility change (a still map reuses the last grouping): panning never regroups them and
+//!   zooming in only splits them. A click selects a pin's photos (⌘ adds), a double-click opens a
+//!   single photo in Detail or zooms in on a cluster, hovering shows the first photo's thumbnail;
+//!   "N photos without GPS" counts the rest.
 //! - **Location filter** (the bar over the map, as Lightroom Classic's): Visible on Map, Tagged,
 //!   Untagged or None, each with its count (`map.locationFilter`). It narrows the photos in view
 //!   through [`lightcraft_engine::Session::narrow`] (the Has GPS / GPS Area rules `library.filter`
@@ -30,9 +31,11 @@ pub mod search;
 pub mod tiles;
 pub mod tracks;
 
+use craft::theme::TypeRole;
 use std::collections::HashSet;
+use std::sync::Arc;
 
-use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
+use egui::{Align2, Color32, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use lightcraft_catalog::PhotoId;
 use lightcraft_catalog::rules::GpsArea;
 use lightcraft_engine::map::{Bounds, CLUSTER_CELL, Cluster, LocationFilter, MapPoint, Viewport, fit_bounds};
@@ -98,6 +101,33 @@ pub struct Points {
     /// The photos each location folder holds (every location inside it, at any depth, each photo
     /// once), found with [`Points::inside`] for the same key: its count and checkbox.
     folder_inside: std::collections::HashMap<u64, Vec<u64>>,
+    /// The last grouping of these points into pins and clusters ([`Points::clusters`]) and what it was found
+    /// for: drawn and hit-tested again on every frame whose view and pin visibility are the same, not grouped
+    /// again (grouping walks every point). Points that change make a new [`Points`], which starts without it.
+    clusters: std::cell::Cell<Option<(ClusterKey, Arc<[Cluster]>)>>,
+}
+
+/// What a grouping of [`Points::points`] depends on besides the points: whether the pins are shown (Hide
+/// Pins, the Untagged filter) and the view, bit for bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClusterKey {
+    shown: bool,
+    view: [u64; 5],
+}
+
+impl Points {
+    /// The pins and clusters of the points in `view` (none unless `shown`, as [`pins_shown`] says): the last
+    /// grouping when it was found for the same, else grouped now and kept.
+    fn clusters(&self, shown: bool, view: &Viewport) -> Arc<[Cluster]> {
+        let (c, z) = (view.center, view.zoom);
+        let key = ClusterKey { shown, view: [c.lat, c.lon, z, view.width, view.height].map(f64::to_bits) };
+        let clusters = match self.clusters.take() {
+            Some((k, clusters)) if k == key => clusters,
+            _ => clusters_in(if shown { &self.points } else { &[] }, view).into(),
+        };
+        self.clusters.set(Some((key, Arc::clone(&clusters))));
+        clusters
+    }
 }
 
 /// The current list's points (recomputed only when the list changed).
@@ -119,7 +149,9 @@ fn refresh_points(app: &mut LightcraftApp) {
     let same = points == app.map_points.points;
     let inside = if same { app.map_points.inside.take() } else { None };
     let folder_inside = if same { std::mem::take(&mut app.map_points.folder_inside) } else { Default::default() };
-    app.map_points = Points { generation: Some(generation), points, without, inside, folder_inside };
+    // …and neither is how they group
+    let clusters = std::cell::Cell::new(if same { app.map_points.clusters.take() } else { None });
+    app.map_points = Points { generation: Some(generation), points, without, inside, folder_inside, clusters };
 }
 
 /// The area the map shows now (`None` before it was first drawn): the whole world's width when the
@@ -197,10 +229,16 @@ fn choose_location(m: &mut crate::state::MapUi, mode: LocationFilter) {
 }
 
 /// The pins on the map: none with the Untagged filter (the filmstrip holds the photos without a
-/// position) or with Hide Pins. Drawing and the drag that moves a pin both use this, so a pin that
-/// isn't drawn can't be clicked, hovered or dragged.
+/// position) or with Hide Pins. A pin being dragged is checked against these; drawing and hit testing
+/// share the rule, [`pins_shown`], through [`Points::clusters`], so a pin that isn't drawn can't be
+/// clicked, hovered or dragged.
 fn shown_points<'a>(points: &'a [MapPoint], map_ui: &crate::state::MapUi) -> &'a [MapPoint] {
-    if map_ui.filter == LocationFilter::Untagged || !map_ui.show_pins { &[] } else { points }
+    if pins_shown(map_ui) { points } else { &[] }
+}
+
+/// Whether the map draws its pins (not with Hide Pins or the Untagged filter).
+fn pins_shown(map_ui: &crate::state::MapUi) -> bool {
+    map_ui.filter != LocationFilter::Untagged && map_ui.show_pins
 }
 
 /// The location filter's choices as the menus list them: (mode, label).
@@ -302,7 +340,7 @@ pub struct MapDrawn {
     /// Photos with and without a position in the current list.
     pub with_gps: usize,
     pub without_gps: usize,
-    /// Time the clustering took this frame (ms).
+    /// Time the clustering took this frame (ms; near 0 when the last grouping was reused).
     pub cluster_ms: f64,
     /// The saved locations drawn (circles in view).
     pub locations: Vec<locations::DrawnLocation>,
@@ -774,10 +812,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let (w, h) = (f64::from(canvas_rect.width()), f64::from(canvas_rect.height()));
     let local = |p: Pos2| Point::new(f64::from(p.x - canvas_rect.min.x), f64::from(p.y - canvas_rect.min.y));
     let screen = |p: Point| pos2(canvas_rect.min.x + p.x as f32, canvas_rect.min.y + p.y as f32);
-    // nothing lands under the search field (carried photos, a moved pin, a location's handle)
+    // nothing lands under the search field or a panel floating over the map (carried photos, a moved pin, a
+    // location's handle)
     let search_area = search::area(canvas_rect, &map_ui, if map_ui.show_filter_bar { FILTER_BAR_H } else { 0.0 });
-    let over_search = ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| search_area.is_some_and(|r| r.contains(p)));
-    let zone = if over_search { Rect::NOTHING } else { drop_zone(canvas_rect, map_ui.show_filter_bar) };
+    let pointer = ui.input(|i| i.pointer.latest_pos());
+    let over_search = pointer.is_some_and(|p| search_area.is_some_and(|r| r.contains(p)));
+    let covered = over_search || !crate::docking::document_drop_target(ui, canvas_rect, pointer);
+    let zone = if covered { Rect::NOTHING } else { drop_zone(canvas_rect, map_ui.show_filter_bar) };
     let vp = navigate(app, ui, &canvas_response, Viewport::new(center, zoom, w, h), (canvas_rect, zone, max_zoom), &mut map_ui);
     center = vp.center;
     zoom = vp.zoom;
@@ -793,10 +834,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let drop = drop_photos(app, ui, zone, |p| vp.to_lat_lon(local(p)));
     refresh_points(app);
 
-    // 2. Cluster the pins of the view (world-anchored cells: panning never regroups them)
+    // 2. Cluster the pins of the view (world-anchored cells: panning never regroups them; a still view
+    // reuses the last grouping)
     let started = web_time::Instant::now();
-    let shown = shown_points(&app.map_points.points, &map_ui);
-    let clusters = lightcraft_engine::map::cluster::cluster(shown, &vp, CLUSTER_CELL);
+    let clusters = app.map_points.clusters(pins_shown(&map_ui), &vp);
     app.map_drawn.cluster_ms = started.elapsed().as_secs_f64() * 1e3;
     app.map_drawn.with_gps = app.map_points.points.len();
     app.map_drawn.without_gps = app.map_points.without;
@@ -1030,7 +1071,11 @@ fn navigate(
     if map_ui.pin_drag.is_some_and(|d| !pins.iter().any(|p| p.id == d.id)) {
         map_ui.pin_drag = None;
     }
-    let before = lightcraft_engine::map::cluster::cluster(pins, &vp, CLUSTER_CELL);
+    // the pins as they were before this frame's navigation, looked up only for an event that hit-tests them
+    // (the last frame's grouping when the view is unchanged; drawing keeps the one it finds)
+    let start = vp;
+    let (points, shown) = (&app.map_points, pins_shown(map_ui));
+    let before = || points.clusters(shown, &start);
     if canvas_response.drag_started() {
         map_ui.pin_drag = None;
         map_ui.zoom_box = None;
@@ -1041,7 +1086,7 @@ fn navigate(
             && !busy
             && !carrying
             && let Some(origin) = ui.input(|i| i.pointer.press_origin()).filter(|o| !on_open_card(map_ui, carrying, *o))
-            && let Some(c) = pin_at(&before, local(origin))
+            && let Some(c) = pin_at(&before(), local(origin))
             && let [id] = c.ids[..]
         {
             let at = screen(c.center);
@@ -1082,12 +1127,12 @@ fn navigate(
     }
 
     // Scroll wheel zoom anchored to cursor; a double-click on the empty map zooms in
-    let hovered_before = pointer.filter(|p| canvas_rect.contains(*p)).and_then(|p| pin_at(&before, local(p)));
+    let on_pin = || pointer.is_some_and(|p| canvas_rect.contains(p) && pin_at(&before(), local(p)).is_some());
     // (the open hover card takes the wheel and the double-click)
     let on_card = pointer.is_some_and(|p| on_open_card(map_ui, carrying, p));
     if crate::panels::wheel_hovered(ui.ctx(), canvas_response) && !on_card {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-        let delta_zoom = if canvas_response.double_clicked() && hovered_before.is_none() {
+        let delta_zoom = if canvas_response.double_clicked() && !on_pin() {
             1.0
         } else if scroll.abs() > 0.5 {
             f64::from(scroll) * 0.005
@@ -1191,7 +1236,7 @@ pub fn mini_map(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, pos:
     // the tile provider's credit, always visible (tile licences require it)
     let credit = app.session.map.attribution();
     if !credit.is_empty() {
-        let g = painter.layout(credit, FontId::proportional(9.5), t.map_credit_text, (w - 8.0).max(20.0));
+        let g = painter.layout(credit, Tokens::role_ctx(painter.ctx(), TypeRole::Caption), t.map_credit_text, (w - 8.0).max(20.0));
         let r = Rect::from_min_size(pos2(rect.right() - g.size().x - 6.0, rect.bottom() - g.size().y - 4.0), g.size() + vec2(6.0, 4.0));
         painter.rect_filled(r, 2.0, t.map_credit_plate);
         painter.galley(r.min + vec2(3.0, 2.0), g, t.map_credit_text);
@@ -1297,7 +1342,7 @@ fn draw_tiles(
 ) -> Option<TileGate<(u64, u64, u64)>> {
     let gate = private_view_gate(app, center, m);
     if gate.is_some() {
-        painter.rect_filled(canvas_rect, 0.0, tiles::MAP_GREY);
+        painter.rect_filled(canvas_rect, 0.0, crate::theme::Tokens::get(painter.ctx()).map_blank);
     } else {
         tiles::draw(&mut app.session, painter, canvas_rect, center, zoom, 1);
     }
@@ -1326,7 +1371,7 @@ pub(crate) fn incomplete_note(app: &LightcraftApp, m: &crate::state::MapUi) -> O
 /// Show Map records the approval in `m`.
 fn private_view_note(ui: &mut egui::Ui, canvas_rect: Rect, (key, incomplete, text): TileGate<(u64, u64, u64)>, m: &mut crate::state::MapUi) {
     let t = Tokens::get(ui.ctx());
-    let galley = ui.painter().layout(text, FontId::proportional(12.0), t.text, (canvas_rect.width() - 80.0).max(120.0));
+    let galley = ui.painter().layout(text, Tokens::role(ui, TypeRole::Body), t.text, (canvas_rect.width() - 80.0).max(120.0));
     let button_h = 24.0;
     let size = vec2(galley.size().x.max(120.0) + 24.0, galley.size().y + button_h + 30.0);
     let card = Rect::from_center_size(canvas_rect.center(), size);
@@ -1351,7 +1396,7 @@ fn map_notes(app: &LightcraftApp, ui: &egui::Ui, canvas_rect: Rect, map_ui: &cra
     // Untagged: what the filmstrip holds, and what to do with it
     if map_ui.filter == LocationFilter::Untagged && app.map_points.without > 0 {
         let text = crate::i18n::tr("Untagged: the filmstrip shows the photos without a location. Drag them onto the map to place them.");
-        let g = ui.painter().layout(text.to_string(), FontId::proportional(12.0), t.text, (canvas_rect.width() - 80.0).max(120.0));
+        let g = ui.painter().layout(text.to_string(), Tokens::role(ui, TypeRole::Body), t.text, (canvas_rect.width() - 80.0).max(120.0));
         let top = canvas_rect.top() + if map_ui.show_filter_bar { FILTER_BAR_H + 12.0 } else { 12.0 };
         let r = Rect::from_center_size(pos2(canvas_rect.center().x, top + g.size().y / 2.0 + 6.0), g.size() + vec2(20.0, 12.0));
         ui.painter().rect_filled(r, 6.0, t.chrome);
@@ -1364,7 +1409,7 @@ fn map_notes(app: &LightcraftApp, ui: &egui::Ui, canvas_rect: Rect, map_ui: &cra
         let n = app.map_points.without;
         let text = if n == 1 { crate::i18n::tr("1 photo without GPS").to_string() } else { crate::i18n::tr_format!("{n} photos without GPS", n = n) };
         let at = pos2(canvas_rect.left() + 12.0, canvas_rect.bottom() - TOOLBAR_H - 10.0);
-        let galley = ui.painter().layout_no_wrap(text, FontId::proportional(11.5), t.text);
+        let galley = ui.painter().layout_no_wrap(text, Tokens::role(ui, TypeRole::Label), t.text);
         let r = Rect::from_min_size(pos2(at.x, at.y - galley.size().y - 8.0), galley.size() + vec2(14.0, 8.0));
         ui.painter().rect_filled(r, 4.0, t.chrome);
         ui.painter().galley(r.min + vec2(7.0, 4.0), galley, t.text);
@@ -1376,6 +1421,19 @@ fn map_notes(app: &LightcraftApp, ui: &egui::Ui, canvas_rect: Rect, map_ui: &cra
 fn drop_zone(canvas: Rect, filter_bar: bool) -> Rect {
     let top = if filter_bar { canvas.top() + FILTER_BAR_H } else { canvas.top() };
     Rect::from_min_max(pos2(canvas.left(), top), pos2(canvas.right(), (canvas.bottom() - TOOLBAR_H).max(top)))
+}
+
+/// The pins and clusters of `points` in `view`.
+fn clusters_in(points: &[MapPoint], view: &Viewport) -> Vec<Cluster> {
+    #[cfg(test)]
+    CLUSTER_PASSES.with(|n| n.set(n.get() + 1));
+    lightcraft_engine::map::cluster::cluster(points, view, CLUSTER_CELL)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: how often this thread's map grouped its points.
+    pub(crate) static CLUSTER_PASSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The pin or cluster under canvas point `p` (nearest first), as a click finds it.
@@ -1765,9 +1823,12 @@ fn hover_thumbnail(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, (at, 
     crate::widgets::register(ui, "map:hoverThumb", card);
     if ids.len() > 1 {
         let text = crate::i18n::tr_format!("{n} of {count}", n = index + 1, count = ids.len());
-        let b = Rect::from_min_size(pos2(card.right() - 58.0, card.top() + 4.0), vec2(54.0, 16.0));
+        // sized from the text (a three-digit count is wider than the usual pill), right-aligned on the card
+        let g = p.layout_no_wrap(text, Tokens::role_ctx(p.ctx(), TypeRole::Caption), t.text);
+        let w = (g.size().x + 12.0).max(54.0);
+        let b = Rect::from_min_size(pos2(card.right() - 4.0 - w, card.top() + 4.0), vec2(w, 16.0));
         p.rect_filled(b, 8.0, t.map_selected_bubble);
-        p.text(b.center(), Align2::CENTER_CENTER, text, FontId::proportional(10.0), t.text);
+        p.galley(b.center() - g.size() / 2.0, g, t.text);
         // over the card: the next frame shows the photo stepped to
         for (icon, key, step, x) in
             [(Icon::ChevronLeft, "prev", ids.len() - 1, card.left() + 4.0), (Icon::ChevronRight, "next", 1, card.right() - 24.0)]
@@ -1834,14 +1895,14 @@ fn render_cluster_badge(p: &Painter, t: &Tokens, pos: Pos2, count: usize, select
 
     p.rect_filled(badge_rect, 11.0, badge_color);
     p.rect_stroke(badge_rect, 11.0, border_stroke, StrokeKind::Inside);
-    p.text(pos, Align2::CENTER_CENTER, label, FontId::proportional(12.0), text_color);
+    p.text(pos, Align2::CENTER_CENTER, label, Tokens::role_ctx(p.ctx(), TypeRole::Label), text_color);
     if selected {
         let text = selected_count.to_string();
         let w = (text.len() as f32 * 6.5 + 8.0).max(16.0);
         let bubble = Rect::from_center_size(pos2(badge_rect.right() - 2.0, badge_rect.top() - 2.0), vec2(w, 16.0));
         p.rect_filled(bubble, 8.0, t.map_selected_bubble);
         p.rect_stroke(bubble, 8.0, Stroke::new(1.0, t.map_edge_hover), StrokeKind::Inside);
-        p.text(bubble.center(), Align2::CENTER_CENTER, text, FontId::proportional(10.0), t.map_mark_text);
+        p.text(bubble.center(), Align2::CENTER_CENTER, text, Tokens::role_ctx(p.ctx(), TypeRole::Caption), t.map_mark_text);
     }
 }
 
@@ -1879,7 +1940,7 @@ fn drop_indicator(p: &Painter, t: &Tokens, at: Pos2, n: usize) {
         let w = (text.len() as f32 * 6.5 + 10.0).max(18.0);
         let bubble = Rect::from_center_size(pos2(at.x + 12.0, at.y - 22.0), vec2(w, 16.0));
         p.rect_filled(bubble, 8.0, t.accent);
-        p.text(bubble.center(), Align2::CENTER_CENTER, text, FontId::proportional(10.5), t.map_mark_text);
+        p.text(bubble.center(), Align2::CENTER_CENTER, text, Tokens::role_ctx(p.ctx(), TypeRole::Caption), t.map_mark_text);
     }
 }
 
@@ -2042,7 +2103,7 @@ fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
     let credit = app.session.map.attribution();
     if !credit.is_empty() {
         let p = ui.painter();
-        let g = p.layout(credit, FontId::proportional(10.0), t.map_credit_text, (canvas.width() - 24.0).max(40.0));
+        let g = p.layout(credit, Tokens::role_ctx(p.ctx(), TypeRole::Caption), t.map_credit_text, (canvas.width() - 24.0).max(40.0));
         let r = Rect::from_min_size(pos2(canvas.right() - g.size().x - 8.0, bar_rect.top() - g.size().y - 6.0), g.size() + vec2(8.0, 4.0));
         p.rect_filled(r, 2.0, t.map_credit_plate);
         p.galley(r.min + vec2(4.0, 2.0), g, t.map_credit_text);
@@ -2126,7 +2187,7 @@ fn render_legend_overlay(ui: &mut egui::Ui, canvas: Rect, _map_ui: &mut crate::s
     for (i, (color, text)) in items.iter().enumerate() {
         let y = legend_rect.top() + 20.0 + i as f32 * 28.0;
         p.circle_filled(pos2(legend_rect.left() + 20.0, y), 5.0, *color);
-        p.text(pos2(legend_rect.left() + 34.0, y), Align2::LEFT_CENTER, crate::i18n::tr(text), FontId::proportional(11.0), t.text);
+        p.text(pos2(legend_rect.left() + 34.0, y), Align2::LEFT_CENTER, crate::i18n::tr(text), Tokens::role(ui, TypeRole::Label), t.text);
     }
 }
 

@@ -252,10 +252,20 @@ pub fn stitch(frames: Vec<Frame>, opts: &PanoOptions, progress: &Progress) -> Re
 /// make it smaller than the sum of their pixels). An `Err` from it is returned as
 /// [`MergeError::Refused`], and nothing is projected.
 pub fn stitch_with(
-    mut frames: Vec<Frame>,
+    frames: Vec<Frame>,
     opts: &PanoOptions,
     progress: &Progress,
     canvas: &dyn Fn(f64) -> std::result::Result<(), String>,
+) -> Result<PanoResult> {
+    stitch_with_registered(frames, opts, progress, &|mp, _| canvas(mp))
+}
+
+/// [`stitch_with`], also reporting the indices of the frames registered on the canvas.
+pub fn stitch_with_registered(
+    mut frames: Vec<Frame>,
+    opts: &PanoOptions,
+    progress: &Progress,
+    canvas: &dyn Fn(f64, &[usize]) -> std::result::Result<(), String>,
 ) -> Result<PanoResult> {
     let n = frames.len();
     if n < 2 {
@@ -290,7 +300,7 @@ pub fn stitch_with(
     let lens = used.iter().filter_map(|&i| exif_focal(&frames[i])).fold(0.0, f64::max);
     let native = if fmed > 0.0 { (lens / fmed).max(1.0) } else { 1.0 };
     let own = (MAX_EDGE / (bx1 - bx0).max(by1 - by0)).min(native);
-    canvas(surface * own * own / 1e6).map_err(MergeError::Refused)?;
+    canvas(surface * own * own / 1e6, &used).map_err(MergeError::Refused)?;
     let s = (max_px / surface).sqrt().min(own);
     let f_out = fmed * s;
     let (ox, oy) = (bx0 * s, by0 * s);
@@ -379,6 +389,7 @@ pub fn stitch_with(
             }
         });
     }
+    drop(best); // only the labels are read from here on
     check(progress, 0.7, "Blending")?;
     let mut blender = Blender::new(pw, ph, levels);
     for i in 0..tiles.len() {
@@ -438,7 +449,7 @@ pub fn stitch_with(
         }
     });
     check(progress, 0.92, "Finishing")?;
-    let (mut image, alpha) = finish::boundary_warp(&image, &alpha, opts.boundary_warp / 100.0);
+    let (mut image, alpha) = finish::boundary_warp(image, alpha, opts.boundary_warp / 100.0);
     let crop = if opts.auto_crop {
         finish::auto_crop(&alpha).map(|(x, y, w, h)| [x as f64 / cw as f64, y as f64 / ch as f64, w as f64 / cw as f64, h as f64 / ch as f64])
     } else {

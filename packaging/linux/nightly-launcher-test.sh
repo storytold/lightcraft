@@ -89,8 +89,8 @@ expect "$(printf 'CONFIG=<%s>\nLIBRARY=<%s>\n<calibrate>\n' "$work/cli settings"
   "$(LIGHTCRAFT_CONFIG_DIR="$work/cli settings" LIGHTCRAFT_LIBRARY="$work/cli library" "$fhs/bin/lightcraft-nightly-cli" calibrate)"
 
 # Neither launcher writes anything by itself (no folder, no file).
-test ! -e "$profile"
-test ! -e "$fhs_profile"
-test ! -e "$HOME/Pictures"
+[[ ! -e "$profile" ]]
+[[ ! -e "$fhs_profile" ]]
+[[ ! -e "$HOME/Pictures" ]]
 
 echo "PASS: the Nightly tar launcher is the shared template and the FHS launchers isolate the profile"

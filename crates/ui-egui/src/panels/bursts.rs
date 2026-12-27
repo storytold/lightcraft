@@ -10,6 +10,7 @@
 //! Widgets: `burst:{n}` (a burst's title, `n` its number), `burstPhoto:{id}`, `burstPick:{n}`,
 //! `burst:new`, `burst:none`.
 
+use craft::theme::TypeRole;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -28,7 +29,8 @@ const INSET: f32 = 20.0;
 /// A burst's title row.
 const TITLE_H: f32 = 30.0;
 
-/// The bursts shown, by the view's generation (which follows every catalog change).
+/// The bursts shown, by the view's generation (which moves with every catalog change but one that changed only
+/// develop state, which bursts don't read).
 pub type Shown = Arc<Vec<(u32, Vec<PhotoId>)>>;
 
 /// The bursts among the photos in view and the hidden members of their stacks, in view order.
@@ -58,7 +60,8 @@ fn bursts(app: &mut LightcraftApp) -> Shown {
 /// Every burst of the library: its number → its photos, pick first.
 pub type All = Arc<HashMap<u32, Vec<PhotoId>>>;
 
-/// Every burst of the library, built once per view generation (it follows every catalog change).
+/// Every burst of the library, built once per view generation (it moves with every catalog change but one that
+/// changed only develop state, which bursts don't read).
 fn all_bursts(app: &mut LightcraftApp) -> All {
     let (generation, _) = app.session.visible_shared();
     if let Some((g, b)) = &app.caches.burst_index
@@ -91,6 +94,7 @@ type Drop = Option<(Target, Option<Rect>)>;
 
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     egui::ScrollArea::vertical().id_salt("bursts-scroll").auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         super::left::drag_auto_scroll(app, ui);
@@ -105,9 +109,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         } else {
             "Drag a photo to its place: the first of a burst is its pick. Drag one into another burst, or a burst by its title onto another to merge them."
         };
-        egui::Frame::NONE.inner_margin(egui::Margin { left: INSET as i8, right: INSET as i8, top: 0, bottom: 10 }).show(ui, |ui| {
+        egui::Frame::NONE.inner_margin(egui::Margin { left: INSET as i8, right: INSET as i8, top: 0, bottom: gap.item as i8 }).show(ui, |ui| {
             ui.set_width(width - 2.0 * INSET);
-            ui.label(egui::RichText::new(crate::i18n::tr(explain)).color(t.text_dim).size(12.0));
+            ui.label(egui::RichText::new(crate::i18n::tr(explain)).color(t.text_dim).font(Tokens::role(ui, TypeRole::Label)));
         });
         for (k, (g, photos)) in shown.iter().enumerate() {
             burst_rows(app, ui, &t, (k, *g, photos), pointer, dragged.is_some(), &mut target);
@@ -121,7 +125,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         {
             drop_on(app, ui, &shown, &ids, tgt, mark);
         }
-        ui.add_space(12.0);
+        ui.add_space(gap.section);
     });
 }
 
@@ -193,9 +197,9 @@ fn burst_title(
     register(ui, format!("burst:{g}"), title);
     let p = ui.painter();
     let name = format!("{} {}", crate::i18n::tr("Burst"), k + 1);
-    p.text(pos2(title.left() + INSET, title.center().y), Align2::LEFT_CENTER, name, t.semibold(12.5), t.text);
+    p.text(pos2(title.left() + INSET, title.center().y), Align2::LEFT_CENTER, name, Tokens::role(ui, TypeRole::BodyStrong), t.text);
     let count = crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n);
-    p.text(pos2(title.right() - INSET, title.center().y), Align2::RIGHT_CENTER, count, t.font(11.5), t.text_dim);
+    p.text(pos2(title.right() - INSET, title.center().y), Align2::RIGHT_CENTER, count, Tokens::role(ui, TypeRole::Caption), t.text_dim);
     if resp.hovered() && !dragging {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
@@ -212,7 +216,7 @@ fn burst_title(
 /// The drop places for a new burst and for none. Sets `target` when a drag is over one.
 fn drop_zones(ui: &mut egui::Ui, t: &Tokens, pointer: Option<egui::Pos2>, dragging: bool, target: &mut Drop) {
     let width = ui.available_width();
-    ui.add_space(8.0);
+    ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.item);
     for (key, label, tgt) in [("burst:new", "New burst", Target::New), ("burst:none", "Not in a burst", Target::Nowhere)] {
         let (row, _) = ui.allocate_exact_size(vec2(width, 40.0), Sense::hover());
         let zone = row.shrink2(vec2(INSET, 4.0));
@@ -220,7 +224,13 @@ fn drop_zones(ui: &mut egui::Ui, t: &Tokens, pointer: Option<egui::Pos2>, draggi
         let over = dragging && pointer.is_some_and(|p| zone.contains(p));
         let stroke = if over { Stroke::new(1.5, t.accent) } else { Stroke::new(1.0, t.divider) };
         ui.painter().rect_stroke(zone, 6.0, stroke, StrokeKind::Inside);
-        ui.painter().text(zone.center(), Align2::CENTER_CENTER, crate::i18n::tr(label), t.font(12.0), if over { t.text } else { t.text_dim });
+        ui.painter().text(
+            zone.center(),
+            Align2::CENTER_CENTER,
+            crate::i18n::tr(label),
+            Tokens::role(ui, TypeRole::Label),
+            if over { t.text } else { t.text_dim },
+        );
         if over {
             *target = Some((tgt, None));
         }
@@ -238,13 +248,13 @@ fn photo_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect) 
     // Any thumbnail will do at this size: one is asked for only when there is none, so the grid's
     // larger ones are never asked again at this size (and back) every frame. Above the grid's own
     // priorities: a member hidden in a collapsed stack isn't in the grid, which evicts the rest.
-    app.renderer.thumbs_in_use.insert(id);
+    app.renderer.thumb_asked(id);
     if app.renderer.thumb(id).is_none() && !app.renderer.is_pending(crate::render::Slot::Thumb(id)) {
         let px = (CELL * ui.ctx().pixels_per_point()).ceil() as usize;
         super::grid::request_thumb(app, id, px, 12);
     }
     let p = ui.painter();
-    p.rect_filled(r, 3.0, Color32::from_gray(30));
+    p.rect_filled(r, 3.0, t.skeleton);
     let shown = match app.renderer.thumb(id) {
         Some(tex) => {
             let fit = super::detail::fit_texture_rect(r, tex.size);
@@ -254,19 +264,19 @@ fn photo_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect) 
         None => r,
     };
     if photo.flag == Flag::Reject {
-        p.rect_filled(shown, 0.0, Color32::from_black_alpha(110));
+        p.rect_filled(shown, 0.0, t.shade(110));
     }
     let state = app.session.selection.state_of(id);
     if state == lightcraft_engine::SelectionState::Active {
-        p.rect_stroke(shown, 0.0, Stroke::new(2.0, Color32::WHITE), StrokeKind::Outside);
+        p.rect_stroke(shown, 0.0, Stroke::new(2.0, t.ring_active), StrokeKind::Outside);
     } else if state != lightcraft_engine::SelectionState::NotSelected {
-        p.rect_stroke(shown, 0.0, Stroke::new(2.0, Color32::from_gray(170)), StrokeKind::Outside);
+        p.rect_stroke(shown, 0.0, Stroke::new(2.0, t.ring_selected), StrokeKind::Outside);
     }
     let badge = pick.then(|| {
-        let g = p.layout_no_wrap(crate::i18n::tr("Pick").into(), t.semibold(9.5), Color32::WHITE);
+        let g = p.layout_no_wrap(crate::i18n::tr("Pick").into(), Tokens::role(ui, TypeRole::Caption), t.on_accent);
         let badge = Rect::from_min_size(r.min + vec2(3.0, 3.0), vec2(g.size().x + 10.0, 14.0));
         p.rect_filled(badge, 7.0, t.accent);
-        p.galley(pos2(badge.left() + 5.0, badge.center().y - g.size().y / 2.0), g, Color32::WHITE);
+        p.galley(pos2(badge.left() + 5.0, badge.center().y - g.size().y / 2.0), g, t.on_accent);
         badge
     });
     if photo.flag == Flag::Pick {

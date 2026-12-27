@@ -1,9 +1,9 @@
 //! A once-per-session alert when the drive holding the library's preview cache runs low.
 //!
-//! The automatic preview cache budget grows with the library and has no ceiling
-//! ([`crate::media::default_disk_cache_bytes`]): a large library can fill its drive. Rather than cap
-//! it, the session looks at the drive's free space when the library opens and, at most every
-//! [`CHECK_EVERY`] while the app runs (thumbnails and previews fill the cache); when it has under
+//! The automatic preview cache budget grows with the number of photos and the size of their
+//! previews ([`crate::Session::automatic_cache_bytes`]). A large library can fill its drive.
+//! The session checks free space when the library opens and at most once every
+//! [`CHECK_EVERY`] while the app runs. When the drive has under
 //! [`LOW_FREE_BYTES`] free, it hands out one [`LowDiskAlert`] ([`crate::Session::take_disk_space_alert`])
 //! that the UI shows with a way to Settings ▸ Performance, where the cache can be given a limit. It is
 //! not repeated until the next library open or app run. Reading the free space can fail (a network

@@ -111,13 +111,17 @@ impl WindowClient {
     /// One method on the window. A connection the app closed (it was idle) is made again before
     /// anything is sent; one lost after sending is not replayed, as the method may have run.
     fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.with_client(|client| client.call(method, params))
+    }
+
+    fn with_client(&self, run: impl FnOnce(&mut WindowConnection) -> Result<Value, String>) -> Result<Value, String> {
         let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         if !conn.as_ref().is_some_and(WindowConnection::is_usable) {
             *conn = None;
             *conn = Some(WindowConnection::sign_in(self.addr, &self.token)?);
         }
         let Some(client) = conn.as_mut() else { return Err("no connection to LightCraft".into()) };
-        client.call(method, params)
+        run(client)
     }
 }
 
@@ -241,6 +245,17 @@ impl Backend for Live {
                 }
                 session.call(method, params)
             }
+        }
+    }
+
+    fn import_requiring(&mut self, option: &str, params: Value) -> Result<Value, String> {
+        // Resolve once, without the side-effect-free listing fallback used
+        // for tool discovery. The executing window must answer both requests.
+        match self.shared.resolve()? {
+            Route::Window(window) => {
+                window.with_client(|client| crate::backend::checked_import(option, params, |method, args| client.call(method, args)))
+            }
+            Route::Headless(session) => session.lock().unwrap_or_else(PoisonError::into_inner).import_requiring(option, params),
         }
     }
 
@@ -475,6 +490,9 @@ mod tests {
         assert!(!LAUNCHED.load(Ordering::SeqCst), "listing started the app");
         let _ = live.call("ui.inspect", json!({}));
         assert!(LAUNCHED.load(Ordering::SeqCst), "a tool call follows the closed-app choice");
+        LAUNCHED.store(false, Ordering::SeqCst);
+        assert!(live.import_requiring("event", json!({})).is_err());
+        assert!(LAUNCHED.load(Ordering::SeqCst), "an import must check the executing app, even when it needs launching");
         let _ = std::fs::remove_dir_all(dir);
     }
 

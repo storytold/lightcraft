@@ -10,7 +10,7 @@ other tools), and let LightCraft pick up edits made elsewhere.
 |---|---|
 | Name | `<stem>.xmp` by default (`IMG_0001.CR3` → `IMG_0001.xmp`); `<file>.xmp` (`IMG_0001.CR3.xmp`) with `naming: "full"`. Reading accepts either (preferred first) and `.XMP`. With stem naming, files sharing a stem don't share a sidecar: see *Shared names* below. |
 | Write | `photo.saveMetadataToFile {ids?}` (Photo ▸ Metadata ▸ Save Metadata to File, ⌘S), or automatically after every change with `library.xmpPreferences {autoWrite: true}` (File ▸ Automatically Write Changes into XMP). Slider drags are written once, when the drag ends; undo/redo rewrite the sidecar. An existing sidecar is **merged into, never replaced** (see *Saving into an existing sidecar*). Written atomically (temp file, fsync, rename). The result lists `written`, `merged` and `backups`. `folder.saveMetadata {path, background?}` does the same for every library photo imported from a folder and the folders inside it (not Local-only browse records, Recently Deleted or virtual copies), with a row in the activity stack; a photo whose file can't be written lands in `failed` and the rest go on. Plain, it does every photo before it returns; with `background: true` it only plans the work and `folder.metadataPump` (a frontend calls it every frame) does it a few milliseconds at a time, so the row shows its count and its ✕ stops it between photos (the sidecars already written stay, `cancelled: true`). |
-| Read | On import (`library.import`, the report counts `sidecars`), and `photo.readMetadataFromFile {ids?}` (one undo step). Manual rereading uses embedded XMP in raw/DNG and JPEG files when no sidecar exists. A discovered sidecar that cannot be read or parsed is reported in `failed`, without applying embedded values. `photo.readMetadataFromFile` never writes the sidecar, even with auto-write on: writing back what it has just read would add `lc:settings`, which later reads prefer over another app's `crs:` edits (issue #934). `folder.readMetadata {path, background?}` reads every library photo of a folder and the folders inside it the same way (one undo step, never writes the sidecars; a photo without a readable sidecar, or edited while a background read waited, is in `failed` while the rest are read; stopped, it commits what it had read). A file arriving in an import is ranked as if it were catalogued already: it reads its own `<file>.xmp` when another file of its stem (a raw first) owns the shared stem sidecar (issue #1905). |
+| Read | On import (`library.import`, the report counts `sidecars`), and `photo.readMetadataFromFile {ids?}` (one undo step). When no sidecar exists, manual rereading takes the packet import takes from the original: the XMP embedded in a raw, DNG, HEIF, PSD, JPEG XL, PNG, TIFF, WebP or JPEG (a JPEG's from its header alone), else, except for a JPEG, one written from a rating the file's Exif states (issue #5700). As at import, only a raw's embedded packet gives develop settings: a rendered file's are already in its pixels and are not applied again. A discovered sidecar that cannot be read or parsed is reported in `failed`, without applying embedded values. A virtual copy is not read, as it is not saved: its settings live only in the library, and the file is its master's, so it is reported in `failed` and the other photos are read. `photo.readMetadataFromFile` never writes the sidecar, even with auto-write on: writing back what it has just read would add `lc:settings`, which later reads prefer over another app's `crs:` edits (issue #934). `folder.readMetadata {path, background?}` reads every library photo of a folder and the folders inside it the same way (one undo step, never writes the sidecars; a photo without a readable sidecar, or edited while a background read waited, is in `failed` while the rest are read; stopped, it commits what it had read). A file arriving in an import is ranked as if it were catalogued already: it reads its own `<file>.xmp` when another file of its stem (a raw first) owns the shared stem sidecar (issue #1905). |
 | Preferences | `library.xmpPreferences {autoWrite?, naming?: stem\|full, regionFrame?: detect\|stored}`, stored in the library's `prefs.json` (an older file without `regionFrame`, or one whose `regionFrame` isn't one of these, reads as `detect`; the other preferences still load). Every value given is checked first: an unknown value or a wrong type anywhere refuses the whole call, and nothing is changed. `regionFrame` is only about reading face regions: see *Orientation* under Face regions. |
 
 During a slider drag, automatic writes and retries for that photo wait until the preview ends.
@@ -34,7 +34,7 @@ What we write (standard namespaces, so other tools can read the metadata):
 | Keywords | `dc:subject` (names: `Places`, `Italy`, `Rome`) and, when any keyword has levels, `lr:hierarchicalSubject` (paths: `Places\|Italy\|Rome`, with the flat keywords too) |
 | Capture time, GPS | `exif:DateTimeOriginal`, `photoshop:DateCreated`, `exif:GPSLatitude`/`GPSLongitude` |
 | Pick / reject flag | `lc:flag` (`pick`, `reject`, `none`) |
-| Location | `lc:location` |
+| Location | `Iptc4xmpCore:Location`, and `lc:location` (read only when the IPTC property is absent or blank) |
 | Film stock / film camera / film lens | `lc:filmStock` / `lc:filmCamera` / `lc:filmLens` (free text, written only when set) |
 | Develop settings | `lc:settings` — our complete `DevelopSettings` as JSON (exact round trip, incl. masks, spots, crop and the rendering process; settings without `process` are V1, see [process-versions.md](process-versions.md)) |
 
@@ -177,7 +177,8 @@ sidecar.
 LightCraft reads face, pet, focus and barcode regions in the Metadata Working Group's region schema
 (`mwg-rs:Regions`, `http://www.metadataworkinggroup.com/schemas/regions/`), as Lightroom, digiKam, Picasa and others
 write them, from sidecars and from XMP embedded in the file. Named faces become people in the People view
-(LR-LIB-PEOPLE in [`parity-checklist.md`](parity-checklist.md)), and every region is drawn as a box in the loupe.
+(LR-LIB-PEOPLE in [`parity-checklist.md`](parity-checklist.md)), and every region is drawn as a box in the loupe except focus
+regions: an iPhone writes one over the face it focused on, and it is no face to name or move.
 
 - **Read only.** LightCraft never writes `mwg-rs:Regions`; saving a sidecar keeps another application's regions byte
   for byte. Removing or resizing a box in the loupe changes the library only.
@@ -305,6 +306,23 @@ unmapped adjustments. The packet bookkeeping beside them
 (auto-defaults, preview cache, file handling, profile match keys, `Converter`, `What`) is ignored silently. The
 coverage test in `crates/engine/src/crs/tests.rs` keeps every field of the Adobe registry in one of those buckets.
 
+## The camera's own defaults (`crd:`)
+
+Nikon Z bodies write the camera's settings, as Camera Raw slider values, into every NEF: an embedded XMP description in
+`http://ns.adobe.com/camera-raw-defaults/1.0/` (prefix `crd`, values as elements) with `Sharpness`, `SharpenRadius`,
+`SharpenDetail`, `SharpenEdgeMasking`, the six noise-reduction fields, `Exposure2012`, `Contrast2012`, `Saturation`,
+`Highlights2012`, `Shadows2012` and `CameraProfile`; the Z 8, Z 9 and Z f also write `Clarity2012` and `Texture`. They
+follow the Picture Control (a Standard Sharpening of 3 is `Sharpness` 40, a Sharpening of 9 is 136) and, under Auto,
+the values the camera chose for the frame.
+
+With Settings → Import → **Use the sharpening and noise reduction the camera recorded** (`library.preferences`
+`{"import": {"cameraDetail": true}}`, off by default) a raw's import look starts from the sharpening, noise-reduction,
+`Clarity2012` and `Texture` values its file records, read as the same `crs:` names are and kept within the sliders'
+ranges (`crates/engine/src/camera_detail.rs`, issue #6397). A raw that records none, or is shown only from its embedded
+preview, keeps the usual defaults, and so does any single value a file doesn't record. A default preset goes on top;
+Reset and Before return to it, and the photo counts as unedited. The tone and colour fields are not read: the camera
+look fitted to the embedded JPEG already follows them. Photos already in the library don't change when the setting does.
+
 ## Spot removal
 
 Heal and clone spots stored as `crs:RetouchAreas` (one structure per spot, a mask component inside) and the older
@@ -335,8 +353,10 @@ mask: `CorrectionName` → name, `CorrectionAmount` → Amount, inactive correct
 |---|---|---|
 | `LocalExposure2012` | `adjust.exposure` | stored as a fraction, ×4 EV |
 | `LocalContrast2012`, `LocalHighlights2012`, `LocalShadows2012`, `LocalWhites2012`, `LocalBlacks2012`, `LocalClarity2012`, `LocalTexture`, `LocalDehaze`, `LocalTemperature`, `LocalTint`, `LocalSaturation`, `LocalHue`, `LocalSharpness`, `LocalLuminanceNoise`, `LocalMoire`, `LocalDefringe`, `LocalToningSaturation` | the matching `adjust.*` | stored −1..1, ×100 |
+| `LocalGrain` | `adjust.grain` | stored 0..1, ×100 (a negative value is read as 0) |
 | `LocalToningHue` | `adjust.color_hue` | degrees |
-| other `Local*` sliders (`LocalGrain`…) | — | no counterpart in our masks: reported as `Mask: LocalGrain` when set (`LocalCurveRefineSaturation` 100 is neutral) |
+| `LocalPointColors`, `LocalColorVariance` (child `rdf:Seq` of the correction: 19 comma-separated numbers per Point Color sample, and the variance) | — | the mask's `point_colors` exist (`mask.pointColor.*`) but the numbers aren't mapped: the photo's own `crs:PointColors` isn't imported either and there is no verified layout to follow. Reported as `Mask: LocalPointColors` / `Mask: LocalColorVariance` when a sample is set (slots of -1 and a variance of 0 are what Lightroom writes for none) |
+| other `Local*` sliders (`LocalBrightness`…) | — | no counterpart in our masks: reported as `Mask: LocalBrightness` when set (`LocalCurveRefineSaturation` 100 is neutral) |
 | `Mask/Gradient` (`FullX/Y`, `ZeroX/Y`) | linear gradient | full effect at the Full point |
 | `Mask/CircularGradient` (`Top/Left/Bottom/Right`, `Angle`, `Feather`, `Flipped`) | radial gradient | box fractions → long-edge radii (presets assume 3:2; sidecars use the photo's shape). `Flipped="true"` means effect inside: in `MaskGroupBasedCorrections` with `Version` 2 (what Lightroom writes for an ordinary radial) and in the legacy `CircularGradientBasedCorrections` Radial Filter, whose default (no `Flipped`) is outside. A `MaskGroupBasedCorrections` radial without `Version` is inside whatever `Flipped` says, and its `Feather` is halved (Lightroom rescales it that way when it upgrades one). Inverting is `MaskInverted` |
 | `Mask/Paint` (`Dabs` "d x y", `Radius`, `Flow`, `CenterWeight`, `MaskValue`) | brush | one brush component per correction; `MaskValue` ≤ 0 erases |
@@ -369,9 +389,9 @@ Enhancers*); presets without a number keep their folder's group. An earlier impo
 Same-named effects are replaced (a star is kept).
 
 Settings with no local slider here are listed per preset in `unmapped` (and the toast) and **kept** with the effect in
-`extra` (an `.lceffect` export carries them), but not applied: `grain` (Grain; LightCraft has no local grain),
+`extra` (an `.lceffect` export carries them), but not applied:
 `pointColors` (Point Color: `SrcHue/Sat/Lum`, `HueShift`, `SatScale`, `LumScale`, `RangeAmount`, `Hue/Sat/LumRange`
-`{LowerNone, LowerFull, UpperFull, UpperNone}`; there is global Point Color only), `toningLuminance`. Zero values aren't
+`{LowerNone, LowerFull, UpperFull, UpperNone}`; the photo's own Point Color isn't imported from Lightroom either), `toningLuminance`. Zero values aren't
 listed (`refineSaturation = 0` in most files). Lightroom keeps brush size, feather, flow and density per brush, not in
 presets, so there is nothing to import for them; an effect saved here can carry them (`brush`).
 

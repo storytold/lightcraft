@@ -68,6 +68,41 @@ fn imported_profile_tile_offers_rename_move_and_delete_but_a_built_in_one_only_t
     assert!(h.state().session.profile_info(&id).is_none(), "deleted");
 }
 
+/// A measured camera look ships with the app: its menu offers the favourite and neither Rename… nor Delete Profile,
+/// which the engine refuses for a profile that isn't imported.
+#[test]
+fn a_measured_look_offers_the_favorite_only() {
+    let look = "look:x-t4/velvia";
+    assert!(lightcraft_engine::camera_looks::find(look).is_some());
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services { png: None, ..Default::default() });
+    let ctx = egui::Context::default();
+    crate::theme::install_fonts(&ctx);
+    crate::theme::apply(&ctx);
+    app.install_framework(&ctx);
+    let tile = std::rc::Rc::new(std::cell::Cell::new(egui::Rect::NOTHING));
+    let seen = tile.clone();
+    let mut h = Harness::builder().with_context(ctx).with_size(vec2(360.0, 400.0)).build_ui_state(
+        move |ui, app: &mut LightcraftApp| {
+            let r = ui.allocate_response(vec2(120.0, 40.0), egui::Sense::click());
+            seen.set(r.rect);
+            profile_context_menu(app, ui, &r, look, "Vivid");
+        },
+        app,
+    );
+    h.run_steps(3);
+    let pos = tile.get().center();
+    h.event(egui::Event::PointerMoved(pos));
+    h.run_steps(2);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE });
+        h.run_steps(if pressed { 1 } else { 3 });
+    }
+    assert!(h.query_by_label("Add to Favorites").is_some(), "the menu is open");
+    for entry in ["Rename…", "Move to Group", "Delete Profile"] {
+        assert!(h.query_by_label(entry).is_none(), "{entry}");
+    }
+}
+
 #[test]
 fn rename_opens_the_prompt_for_the_profile() {
     let (mut h, id) = harness();
@@ -122,6 +157,7 @@ fn group_delete_confirmation_refuses_a_group_that_changed_since_it_was_asked() {
         group: "Imported".into(),
         file: String::new(),
         look: None,
+        imported_as: None,
     };
     h.state_mut().session.lut_profiles.push(other);
     assert!(crate::dialogs::confirm_dialog(h.state_mut(), &dlg).is_err());
@@ -198,8 +234,14 @@ fn the_group_menu_opens_from_the_keyboard_on_an_imported_group_only() {
 fn a_move_the_group_refuses_is_shown_to_the_user() {
     let (mut h, id) = harness();
     let name = h.state().session.profile_info(&id).map(|(n, _)| n.to_string()).unwrap();
-    let twin =
-        lightcraft_engine::cmd::lut_profiles::LutProfile { id: "lut:twin".into(), name, group: "Other".into(), file: String::new(), look: None };
+    let twin = lightcraft_engine::cmd::lut_profiles::LutProfile {
+        id: "lut:twin".into(),
+        name,
+        group: "Other".into(),
+        file: String::new(),
+        look: None,
+        imported_as: None,
+    };
     h.state_mut().session.lut_profiles.push(twin);
     h.run_steps(3);
     right_click(&mut h, &format!("profileCell:{id}"));

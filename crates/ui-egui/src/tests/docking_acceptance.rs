@@ -73,6 +73,89 @@ fn release(h: &mut Headless, pos: egui::Pos2) {
     h.step();
 }
 
+/// Collapses `panel`'s column to its icon rail and opens the panel as a flyout from its icon, in a window too
+/// short for the panel's contents.
+fn open_flyout(panel: Panel, label: &str) -> Headless {
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    app.ui.left_panel = true;
+    app.ui.presets = panel == Panel::Presets;
+    app.ui.right = RightPanel::Edit;
+    let mut h = Headless::new(app, [1280.0, 440.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    for _ in 0..5 {
+        h.step();
+    }
+    dock(&mut h, json!({"action": craft::behavior::dock::Action::set_iconic(panel, true)}));
+    // (tabs and toolbar buttons may share the panel's name: the icon is the button in its collapsed column)
+    let column = crate::docking::column_rect(&h.view.ctx, panel).expect("the collapsed column is drawn");
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("AccessKit is on");
+    let icon = tree
+        .update()
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.role() == egui::accesskit::Role::Button && node.label().is_some_and(|name| name == label))
+        .filter_map(|(_, node)| node.bounds())
+        .map(|b| egui::pos2((b.x0 + b.x1) as f32 / 2.0, (b.y0 + b.y1) as f32 / 2.0))
+        .find(|center| column.contains(*center))
+        .unwrap_or_else(|| panic!("no {label} icon in {column:?}"));
+    release(&mut h, icon);
+    for _ in 0..4 {
+        h.step();
+    }
+    h
+}
+
+#[test]
+fn a_panel_opened_from_a_collapsed_column_scrolls_by_wheel_and_scrollbar() {
+    for (panel, label, prefix, id) in [
+        (Panel::Tools, "Tools", "section:", "section:light"),
+        (Panel::Presets, "Presets", "presetGroup:", "presetGroup:"),
+        (Panel::Library, "Library", "source:", "source:recentlyDeleted"),
+    ] {
+        for wheel in [true, false] {
+            let mut h = open_flyout(panel, label);
+            assert!(h.app.widgets.iter().any(|(key, r)| key.starts_with(prefix) && r.bottom() > h.size.y), "{label} overflows");
+            let (id, before) = h.app.widgets.iter().find(|(key, _)| key.starts_with(id)).cloned().expect("the panel's content is drawn");
+            let at = egui::pos2(before.right() - 4.0, before.center().y);
+            h.app.synthetic.push(Event::PointerMoved(if wheel { before.center() } else { at }));
+            for _ in 0..3 {
+                h.step();
+            }
+            if wheel {
+                h.app.synthetic.push(Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, -3.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Modifiers::NONE,
+                });
+            } else {
+                h.app.synthetic.push(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+                h.step();
+                for step in 1..=4 {
+                    h.app.synthetic.push(Event::PointerMoved(at + egui::vec2(0.0, 20.0 * step as f32)));
+                    h.step();
+                }
+                h.app.synthetic.push(Event::PointerButton {
+                    pos: at + egui::vec2(0.0, 80.0),
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            for _ in 0..30 {
+                h.step();
+            }
+            let after = rect(&h, &id);
+            let gesture = if wheel { "the wheel" } else { "the scrollbar" };
+            assert!(after.is_finite(), "{label}: {gesture} leaves {id} drawn: {after:?}");
+            // (the bottom edge: a row's registered rect is clipped to what shows of it; from before the press, as one
+            // beside the thumb jumps there, maybe to the end already)
+            assert!(after.bottom() < before.bottom() - 10.0, "{label}: {gesture} scrolls {id} up: {before:?} -> {after:?}");
+        }
+    }
+}
+
 #[test]
 fn window_menu_reopens_closed_panels_in_their_dock_columns() {
     use craft::behavior::dock::DockEdge as Side;

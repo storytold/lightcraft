@@ -119,7 +119,7 @@ impl Fixture {
                         let original = p.width as f64 / p.height as f64;
                         ui.horizontal(|ui| {
                             ui.label(crate::i18n::tr("Aspect Ratio"));
-                            aspect_picker(app, ui, owner, Some(original));
+                            aspect_picker(app, ui, owner, Some(original), 160.0);
                         });
                     }
                 };

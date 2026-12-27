@@ -31,7 +31,7 @@ impl ScopeArea {
     /// The position of a photo point on the plot, if it is in the measured rectangle.
     pub fn relative(self, [x, y]: [f32; 2]) -> Option<[f32; 2]> {
         let [l, t, r, b] = self.0;
-        ((l..=r).contains(&x) && (t..=b).contains(&y)).then(|| [(x - l) / (r - l), (y - t) / (b - t)])
+        ((l..=r).contains(&x) && (t..=b).contains(&y)).then_some([(x - l) / (r - l), (y - t) / (b - t)])
     }
 
     /// Measure every pixel touched by the rectangle, even for an area smaller than a preview pixel.

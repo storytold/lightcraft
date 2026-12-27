@@ -134,7 +134,7 @@ pub(crate) fn finish(p: &crate::Prepared, plan: &crate::Plan<'_>, info: &SourceI
     let weights = if fp.sample_at_curve_stage { crate::light_v3::PRO_Y } else { fp.out_luma };
     let histogram = of_encoded(&samples, weights);
     let image = Rgba8 { width: w, height: h, data };
-    Rendered { image, histogram, deep: None }
+    Rendered { image, histogram, deep: None, alpha: None }
 }
 
 fn of_encoded(samples: &[[f32; 3]], weights: [f32; 3]) -> Histogram {

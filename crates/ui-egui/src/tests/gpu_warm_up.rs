@@ -1,5 +1,5 @@
 //! A test is a process of its own under nextest, and that process ends as soon as the test
-//! returns. The app's first frame starts the GPU device warm-up on a thread of its own; a process
+//! returns. Photos in the library or an explicit GPU request start the GPU device warm-up on a thread of its own; a process
 //! that ends while that thread is still loading the driver crashes there (issue #620; in CI,
 //! tests killed by SIGSEGV after they had passed). So dropping the app waits for a warm-up that
 //! is still in flight. This exercises that wait with a substitute warm-up held on the same gate,

@@ -1,3 +1,4 @@
+use craft::theme::TypeRole;
 use craft::ui::contract::{Props as _, Show as _};
 use serde_json::json;
 
@@ -131,16 +132,23 @@ pub(super) fn dup_counts(d: &ImportDialog) -> (usize, usize, usize) {
 /// stopped at its limit, folders it couldn't read, files that are not a supported photo type.
 /// `None` when it left nothing out (the review then shows no line at all).
 pub(crate) fn scan_note(d: &ImportDialog) -> Option<String> {
+    scan_summary(d.scan_limited, d.unreadable, d.inaccessible, d.unsupported)
+}
+
+pub(super) fn scan_summary(limited: bool, unreadable: usize, inaccessible: usize, unsupported: usize) -> Option<String> {
     let plural = |n: usize| if n == 1 { "" } else { "s" };
     let mut parts: Vec<String> = Vec::new();
-    if d.scan_limited {
+    if limited {
         parts.push(crate::i18n::tr("Stopped at the scan limit: there may be more photos").to_string());
     }
-    if d.unreadable > 0 {
-        parts.push(crate::i18n::tr_format!("{n} folder{} could not be read", plural(d.unreadable), n = d.unreadable));
+    if unreadable > 0 {
+        parts.push(crate::i18n::tr_format!("{n} folder{} could not be read", plural(unreadable), n = unreadable));
     }
-    if d.unsupported > 0 {
-        parts.push(crate::i18n::tr_format!("{n} file{} skipped (not a supported photo type)", plural(d.unsupported), n = d.unsupported));
+    if inaccessible > 0 {
+        parts.push(crate::i18n::tr_format!("{n} link target{} could not be read", plural(inaccessible), n = inaccessible));
+    }
+    if unsupported > 0 {
+        parts.push(crate::i18n::tr_format!("{n} file{} skipped (not a supported photo type)", plural(unsupported), n = unsupported));
     }
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
@@ -197,6 +205,7 @@ fn preset_entries(app: &LightcraftApp, ui: &egui::Ui) -> std::sync::Arc<Vec<craf
 }
 
 fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let t = Tokens::get(ui.ctx());
     let n = d.candidates.len();
     let (_, _, trashed) = dup_counts(d);
@@ -207,7 +216,7 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
     if d.copy {
         dups.in_library += (0..n).filter(|&i| d.is_browsed(i)).count();
     }
-    let sel = d.selected_paths().len();
+    let sel = d.selected_count();
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} found · {sel} selected", n = n, sel = sel)).color(t.text));
         if dups.in_library > 0 {
@@ -299,7 +308,7 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
     }
     // (in a measuring run too: see `note_dialog_bottom`)
     ui.ctx().data_mut(|m| m.insert_temp(egui::Id::unique((GRID_BOTTOM, controls::measuring(ui))), grid.inner_rect.bottom()));
-    ui.add_space(4.0);
+    ui.add_space(gap.row);
     // options
     if !d.sources.is_empty() {
         field(ui, "Source", |ui| {
@@ -324,9 +333,10 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
         );
     }
     field(ui, "Transfer", |ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        if choice(ui, "importAdd", crate::i18n::tr("Add in place"), !d.copy)
-            .on_hover_text(crate::i18n::tr("Reference the files where they are"))
+        ui.spacing_mut().item_spacing.x = gap.inline;
+        let r = ui.add_enabled_ui(!d.staged, |ui| choice(ui, "importAdd", crate::i18n::tr("Add in place"), !d.copy)).inner;
+        if r.on_hover_text(crate::i18n::tr("Reference the files where they are"))
+            .on_disabled_hover_text(crate::i18n::tr("A camera's photos are in a temporary folder that the system clears: copy or move them"))
             .clicked()
         {
             d.set_transfer(false, false);
@@ -359,7 +369,7 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
     register(ui, "label:importModeHelp", r.rect);
     if d.copy {
         field(ui, if d.move_files { "Move to" } else { "Copy to" }, |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().item_spacing.x = gap.inline;
             let shown = if d.destination.trim().is_empty() { crate::i18n::tr("Library Originals").to_string() } else { d.destination.clone() };
             ui.label(egui::RichText::new(shown).color(Tokens::get(ui.ctx()).text_label));
             if app.services.pick_folder.is_some()
@@ -374,7 +384,7 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
         });
         // an optional second, verified copy of each file, mirroring the destination's folders and names
         field(ui, "Backup to", |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().item_spacing.x = gap.inline;
             let t = Tokens::get(ui.ctx());
             let none = d.backup.trim().is_empty();
             let shown = if none { crate::i18n::tr("No backup copy").to_string() } else { d.backup.clone() };
@@ -405,7 +415,7 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
         if d.organize == "custom" {
             let folders_id = egui::Id::unique("import-folder-template");
             let tags_open = field(ui, "Template", |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().item_spacing.x = gap.inline;
                 let w = tag_field_width(ui);
                 native_template(ui, "field:importFolderTemplate", &mut d.folder_template, folders_id, DEFAULT_FOLDER_TEMPLATE, w);
                 native_tags(ui, "importFolders")
@@ -442,7 +452,7 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
         }
         let rename_id = egui::Id::unique("import-rename");
         let tags_open = field(ui, "Rename", |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().item_spacing.x = gap.inline;
             let w = tag_field_width(ui);
             native_template(ui, "field:importRename", &mut d.rename, rename_id, crate::i18n::tr("keep names — or e.g. {date}_{seq:3}"), w);
             native_tags(ui, "importRename")
@@ -451,7 +461,7 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
             native_tag_help(ui, "importRename", &mut d.rename, rename_id);
         }
         import_unknown_tags_warning(ui, &d.rename);
-        if d.needs_event() {
+        if d.needs_event(app) {
             field(ui, "Event name", |ui| {
                 controls::text(ui, "field:importEvent", "Event name", &mut d.event, "For this import only", f32::INFINITY);
             });
@@ -511,22 +521,24 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
             if controls::measuring(ui) {
                 // The retained native picker must not register its real widget or mutate focus.
                 ui.allocate_exact_size(vec2(ui.available_width(), ui.spacing().interact_size.y), Sense::hover());
-                if d.album.is_none() && !d.new_album.is_empty() {
-                    controls::text(ui, "field:importAlbumName", "New album", &mut d.new_album, "", f32::INFINITY);
+                if d.album.is_none()
+                    && let Some(name) = &mut d.new_album
+                {
+                    controls::text(ui, "field:importAlbumName", "New album", name, "", f32::INFINITY);
                 }
                 return;
             }
             let mut chosen = d.album;
             let mut extra = None;
-            let empty = crate::i18n::tr(if d.new_album.is_empty() { "None" } else { "New album" });
+            let empty = crate::i18n::tr(if d.new_album.is_none() { "None" } else { "New album" });
             let response = crate::album_picker::AlbumPicker::new("import-album", &mut chosen, &albums)
                 .width(ui.available_width())
                 .empty_text(empty)
                 .show_with_choices(ui, |ui| {
                     // The picker's own choices before its albums: framework rows, the current one selected.
                     for (name, label, new, current) in [
-                        ("importAlbum:none", "None", false, d.album.is_none() && d.new_album.is_empty()),
-                        ("importAlbum:new", "New album…", true, d.album.is_none() && !d.new_album.is_empty()),
+                        ("importAlbum:none", "None", false, d.album.is_none() && d.new_album.is_none()),
+                        ("importAlbum:new", "New album…", true, d.album.is_none() && d.new_album.is_some()),
                     ] {
                         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ui.spacing().interact_size.y.max(24.0)), Sense::hover());
                         let row = craft::ui::buttons::Button::new(crate::i18n::tr(label).to_owned())
@@ -545,18 +557,20 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
                 });
             if response.changed() {
                 d.album = chosen;
-                d.new_album.clear();
+                d.new_album = None;
             }
             if let Some(new) = extra {
                 d.album = None;
                 if !new {
-                    d.new_album.clear();
-                } else if d.new_album.is_empty() {
-                    d.new_album = crate::i18n::tr("Imported Photos").into();
+                    d.new_album = None;
+                } else if d.new_album.as_deref().is_none_or(|name| name.trim().is_empty()) {
+                    d.new_album = Some(crate::i18n::tr("Imported Photos").into());
                 }
             }
-            if d.album.is_none() && !d.new_album.is_empty() {
-                controls::text(ui, "field:importAlbumName", "New album", &mut d.new_album, "", f32::INFINITY);
+            if d.album.is_none()
+                && let Some(name) = &mut d.new_album
+            {
+                controls::text(ui, "field:importAlbumName", "New album", name, "", f32::INFINITY);
             }
         });
     });
@@ -662,11 +676,12 @@ pub(super) fn note_recipe_value(recipe: &mut std::collections::BTreeMap<String, 
 /// The recipe lives only in the dialog until the import runs, so cancelling changes neither the
 /// catalog nor the preset collections; "Save as Preset" is the explicit way to keep one for reuse.
 fn recipe_section(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let t = Tokens::get(ui.ctx());
     let open_id = egui::Id::unique("import-recipe-open");
     let mut open = ui.ctx().data(|m| m.get_temp::<bool>(open_id)).unwrap_or(false);
     field(ui, "Batch edits", |ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = gap.inline;
         if choice(ui, "importRecipeToggle", if open { "Hide adjustments" } else { "Adjust…" }, open).clicked() {
             open = !open;
         }
@@ -695,7 +710,7 @@ fn recipe_section(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
         }
     }
     field(ui, "Recipe", |ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = gap.inline;
         controls::text(ui, "field:importRecipeName", "Recipe name", &mut d.recipe_name, "name for a saved preset", 160.0);
         let can = !d.recipe.is_empty() && !d.recipe_name.trim().is_empty();
         let b = ui.add_enabled_ui(can, |ui| button(ui, "importRecipeSave", "Save as Preset", false)).inner;
@@ -757,9 +772,14 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
     let Ok(slot_index) = u32::try_from(i) else { return };
     let ok = d.importable(i);
     let img = Rect::from_min_size(rect.min, vec2(rect.width(), rect.width()));
+    let refused = d.restore_refused(i).map(str::to_owned);
     let tip = candidate_tip(&c);
     let tip = match match_line(&app.session.catalog, &c) {
         Some(m) => format!("{m}\n{tip}"),
+        None => tip,
+    };
+    let tip = match &refused {
+        Some(why) => format!("{why}\n{tip}"),
         None => tip,
     };
     let on = d.checked.get(i).copied().unwrap_or(false) && ok;
@@ -768,9 +788,12 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
         // checked with "Leave them", the file goes without `onDeleted`: the engine restores it
         (Some(_), _) if in_trash && on => Some(if d.on_deleted == "fresh" { "Will be replaced" } else { "Will be restored" }),
         (Some(_), _) if d.is_copy_twin(i) => None,
+        // (a restore would be refused: the tooltip says why)
         (Some(_), _) if in_trash => Some("In Recently Deleted"),
         (Some(r), _) if r == "path" => Some("In library"),
         (Some(_), _) => Some("Duplicate"),
+        // (its restore would be refused: the tooltip says why)
+        (None, None) if refused.is_some() => Some("In Recently Deleted"),
         (None, None) if d.copy && d.is_browsed(i) => Some("In library"),
         (None, Some(_)) => Some("Unreadable"),
         _ => None,
@@ -802,7 +825,8 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
         let [tw, th] = tex.size;
         let s = ((img.width() - 8.0) / tw as f32).min((img.height() - 8.0) / th as f32);
         let fit = Rect::from_center_size(img.center(), vec2(tw as f32 * s, th as f32 * s));
-        let tint = if ok { Color32::WHITE } else { Color32::from_gray(110) };
+        // an image tint, not a theme colour: it greys a file that can't be imported
+        let tint = if ok { Color32::WHITE } else { crate::theme::UNAVAILABLE_TINT };
         p.image(tex.id(), fit, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
     }
     if on {
@@ -810,22 +834,22 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
     }
     // checkbox
     let cb = Rect::from_min_size(img.min + vec2(6.0, 6.0), vec2(16.0, 16.0));
-    p.rect(cb, 3.0, if on { t.accent } else { Color32::from_black_alpha(150) }, Stroke::new(1.0, Color32::from_gray(200)), StrokeKind::Inside);
+    p.rect(cb, 3.0, if on { t.accent } else { t.shade(150) }, Stroke::new(1.0, t.photo_text), StrokeKind::Inside);
     if on {
-        p.line_segment([cb.left_center() + vec2(3.5, 0.5), cb.center_bottom() + vec2(-1.0, -4.0)], Stroke::new(2.0, Color32::WHITE));
-        p.line_segment([cb.center_bottom() + vec2(-1.0, -4.0), cb.right_top() + vec2(-3.5, 4.0)], Stroke::new(2.0, Color32::WHITE));
+        p.line_segment([cb.left_center() + vec2(3.5, 0.5), cb.center_bottom() + vec2(-1.0, -4.0)], Stroke::new(2.0, t.on_accent));
+        p.line_segment([cb.center_bottom() + vec2(-1.0, -4.0), cb.right_top() + vec2(-3.5, 4.0)], Stroke::new(2.0, t.on_accent));
     }
     if let Some(b) = badge {
-        let mut label = egui::text::LayoutJob::simple_singleline(crate::i18n::tr(b).to_string(), t.semibold(10.0), Color32::WHITE);
+        let mut label = egui::text::LayoutJob::simple_singleline(crate::i18n::tr(b).to_string(), Tokens::role(ui, TypeRole::Caption), t.photo_mark);
         label.wrap.max_width = (img.width() - 16.0).max(1.0);
         label.wrap.max_rows = 1;
         let g = p.layout_job(label);
         let br = badge_rect(img, cb, g.size());
-        p.rect_filled(br, 3.0, Color32::from_rgba_unmultiplied(170, 60, 50, 220));
-        p.galley(br.min + vec2(4.0, 2.0), g, Color32::WHITE);
+        p.rect_filled(br, 3.0, t.photo_error.gamma_multiply_u8(220));
+        p.galley(br.min + vec2(4.0, 2.0), g, t.photo_mark);
     }
     let color = if ok { t.text_label } else { t.text_dim };
-    let mut name = egui::text::LayoutJob::simple_singleline(c.name.clone(), t.font(10.5), color);
+    let mut name = egui::text::LayoutJob::simple_singleline(c.name.clone(), Tokens::role(ui, TypeRole::Caption), color);
     name.wrap.max_width = (rect.width() - 4.0).max(1.0);
     name.wrap.max_rows = 1;
     let name = p.layout_job(name);
@@ -871,7 +895,7 @@ pub fn example_backup(app: &LightcraftApp, d: &ImportDialog) -> Option<String> {
 /// The first selected photo's folders and name as the import gives them, under `root`.
 fn example_under(app: &LightcraftApp, d: &ImportDialog, root: String) -> Option<String> {
     let event = d.event.trim();
-    if d.needs_event() && event.is_empty() {
+    if d.needs_event(app) && event.is_empty() {
         return None;
     }
     let c = d.candidates.iter().zip(&d.checked).enumerate().find(|(i, (_, on))| **on && d.importable(*i)).map(|(_, (c, _))| c)?;

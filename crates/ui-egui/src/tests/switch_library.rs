@@ -56,6 +56,22 @@ fn app_in(dir: &std::path::Path) -> LightcraftApp {
 }
 
 #[test]
+fn a_damaged_catalog_does_not_discard_preview_work_in_the_open_library() {
+    let dir = temp("switch-damaged");
+    let mut app = app_in(&dir);
+    let other = dir.join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("catalog.snap"), b"{").unwrap();
+    assert!(app.session.check_library(&other).is_ok(), "the damage only shows up at open");
+    let build = lightcraft_engine::activity::Request { command: "library.buildPreviews".into(), params: json!({"edge": 4096}) };
+    let (id, _) = app.session.activity.enqueue("previews", "Building previews", build).unwrap();
+    app.run("app.openLibrary", json!({"path": other})).unwrap_err();
+    assert!(app.session.activity.waiting().iter().any(|task| task.id == id));
+    drop(app);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn switching_libraries_dismisses_the_previous_lightroom_result() {
     let dir = temp("switch-lightroom-result");
     let mut app = app_in(&dir);

@@ -15,6 +15,7 @@ use crate::i18n::{tr, tr_format};
 use crate::progress::BACKGROUND_REFRESH;
 use crate::theme::Tokens;
 use crate::widgets::register;
+use craft::theme::TypeRole;
 
 /// A task shows once it has run this long, so quick ones don't flash.
 pub const SHOW_AFTER_MS: u64 = 500;
@@ -100,7 +101,8 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             // (the scroll area keeps to `max_scroll_h`).
             let has_footer = hidden > 0 || (app.activity_expanded && tasks.len() > MAX_ROWS);
             // the footer (or the frame's margins alone) and the grip strip with its spacing
-            let footer_reserve = if has_footer { 44.0 } else { 20.0 } + HANDLE_H + 3.0;
+            let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+            let footer_reserve = if has_footer { 44.0 } else { 20.0 } + HANDLE_H + gap.tight;
             let space_below = (ctx.content_rect().bottom() - ui.cursor().top() - 16.0).max(0.0);
             // Cap at the true viewport capacity so the stack never claims more height
             // than the viewport can provide, even when it is shorter than `footer_reserve`.
@@ -110,7 +112,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             let frame_resp = frame.show(ui, |ui| {
                 let inner = WIDTH - 2.0 * (f32::from(MARGIN) + 1.0);
                 ui.set_width(inner);
-                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.spacing_mut().item_spacing.y = gap.tight;
                 let mut interactive_hovered = false;
                 // the grip: not a widget, so a drag on it is the area's (moves the stack), never the list's
                 let (grip, _) = ui.allocate_exact_size(vec2(inner, HANDLE_H), Sense::hover());
@@ -123,7 +125,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                 egui::ScrollArea::vertical().max_height(max_scroll_h).min_scrolled_height(0.0).auto_shrink([false, true]).show(ui, |ui| {
                     for (i, task) in tasks.iter().take(shown).enumerate() {
                         if i > 0 {
-                            ui.add_space(6.0);
+                            ui.add_space(gap.stack);
                         }
                         let (clicked, hovered) = row_with_hover(ui, &t, task, inner);
                         if clicked {
@@ -133,7 +135,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                     }
                 });
                 if has_footer {
-                    ui.add_space(4.0);
+                    ui.add_space(gap.row);
                     let text = if hidden > 0 { tr_format!("+{n} more", n = hidden) } else { tr("Show less").to_string() };
                     let (clicked, hovered) = more_control_with_hover(ui, &t, &text);
                     toggle = clicked;
@@ -177,7 +179,7 @@ fn row_with_hover(ui: &mut egui::Ui, t: &Tokens, task: &TaskInfo, width: f32) ->
             ui.allocate_ui_with_layout(vec2(label_w, 18.0), Layout::left_to_right(Align::Center), |ui| {
                 // the whole width, so the cross lands at the right edge however short the name
                 ui.set_width(label_w);
-                ui.add(egui::Label::new(RichText::new(tr(&task.label)).font(t.font(12.5)).color(t.text)).truncate());
+                ui.add(egui::Label::new(RichText::new(tr(&task.label)).font(Tokens::role(ui, TypeRole::Body)).color(t.text)).truncate());
             });
             if cross {
                 (clicked, cross_hovered) = cancel_control(ui, task.id);
@@ -186,7 +188,7 @@ fn row_with_hover(ui: &mut egui::Ui, t: &Tokens, task: &TaskInfo, width: f32) ->
         bar(ui, task, width);
         let line = detail_line(task);
         if !line.is_empty() {
-            ui.add(egui::Label::new(RichText::new(line).font(t.font(11.0)).color(t.text_dim)).truncate());
+            ui.add(egui::Label::new(RichText::new(line).font(Tokens::role(ui, TypeRole::Caption)).color(t.text_dim)).truncate());
         }
     });
     if !measuring(ui) {
@@ -217,7 +219,7 @@ fn more_control_with_hover(ui: &mut egui::Ui, t: &Tokens, text: &str) -> (bool, 
     let measuring = measuring(ui);
     // show_at does not allocate: reserve the same text-sized row as the native label,
     // rather than importing a push button's larger padded minimum into the activity stack.
-    let size = ui.painter().layout_no_wrap(text.to_owned(), t.font(11.0), t.accent).size();
+    let size = ui.painter().layout_no_wrap(text.to_owned(), Tokens::role(ui, TypeRole::Caption), t.accent).size();
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let shown = Link::new(text.to_owned())
         .role(craft::theme::TypeRole::Caption)
@@ -243,7 +245,7 @@ fn more_control(ui: &mut egui::Ui, t: &Tokens, text: &str) -> bool {
 /// The progress bar, named after its task for screen readers; while the amount of work isn't
 /// known, a segment sweeps across (it stands still with Reduce motion on).
 pub(crate) fn bar(ui: &mut egui::Ui, task: &TaskInfo, width: f32) -> egui::Response {
-    let fraction = (task.total > 0).then(|| (task.done as f64 / task.total as f64) as f32);
+    let fraction = (task.total > 0).then_some((task.done as f64 / task.total as f64) as f32);
     let response = crate::progress::Progress::new(fraction).width(width).dimmed(task.cancelling).show_with_refresh(ui, BACKGROUND_REFRESH);
     crate::widgets::screen_reader_name(ui.ctx(), response.id, tr(&task.label));
     response

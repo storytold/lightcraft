@@ -1,6 +1,6 @@
 //! Shared feedback for every paste entry point, including commands invoked without a UI context.
 
-use super::{AiModel, CommandError, ErrorKind, LightcraftApp, TOAST_SECONDS, Value, i18n, state};
+use super::{AiModel, CommandError, ErrorKind, LightcraftApp, TOAST_SECONDS, Value, i18n, kept_own_profile_count, state};
 
 impl LightcraftApp {
     pub(super) fn paste_feedback(&mut self, result: &Result<Value, CommandError>) {
@@ -21,6 +21,9 @@ impl LightcraftApp {
             Ok(v) if v.get("pending").and_then(Value::as_bool) == Some(true) => return,
             // (a paste that left frames unmeasured has said so already: its toast stays)
             Ok(v) if v.get("notMeasured").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) => return,
+            // (nor one some photos of which kept their own profile, the copied one being made for another camera: that
+            // is a partial paste, and its notice must not give way to plain success)
+            Ok(v) if kept_own_profile_count(v) > 0 => return,
             Ok(v) if v.get("changed").and_then(Value::as_u64).is_some_and(|n| n > 0) => (i18n::tr("Settings pasted").to_string(), TOAST_SECONDS),
             Ok(_) => return,
         };
@@ -66,6 +69,18 @@ mod tests {
         app.session.set_develop(photo, settings, "Paste Settings").unwrap();
         app.apply_ai_mask_results(&ctx, 1.0, Polled { changed: true, ..Default::default() });
         assert_eq!(app.ui.mask_overlay_hidden, [(photo, 8)]);
+    }
+
+    /// A finished paste reports `changed` alone: the panel marks its masks, no notice pops up later.
+    #[test]
+    fn only_a_found_describe_mask_past_the_limit_is_announced() {
+        let mut app = LightcraftApp::new(crate::Session::with_demo(), crate::Services::default());
+        let ctx = egui::Context::default();
+        app.apply_ai_mask_results(&ctx, 0.0, Polled { changed: true, ..Default::default() });
+        assert!(app.ui.toast.is_none());
+        app.apply_ai_mask_results(&ctx, 0.0, Polled { changed: true, past_limit: true, ..Default::default() });
+        let max = app.session.max_masks(app.session.active().unwrap()).unwrap();
+        assert_eq!(app.ui.toast.as_ref().map(|t| t.0.clone()), Some(crate::panels::masking::mask_limit_text(max)));
     }
 
     #[test]

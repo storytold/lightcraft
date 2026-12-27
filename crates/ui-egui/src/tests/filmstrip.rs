@@ -130,6 +130,10 @@ fn filmstrip_stack_badge_expands_and_collapses_the_stack() {
     assert!(!h.app.session.catalog.stack(StackId(1)).unwrap().collapsed, "a click on the badge expands the stack");
     assert!(h.app.session.visible_cloned().contains(&member));
     assert_eq!(h.app.session.selection.active, Some(loose), "the loupe keeps its photo");
+    // a click of its own: one soon after the first is a double-click's second, which the badge ignores
+    for _ in 0..60 {
+        h.step();
+    }
     let r = h.request("ui.clickWidget", json!({"id": badge}), T);
     assert_eq!(r["ok"], true, "{r}");
     assert!(h.settle(SETTLE), "the collapsed stack settles");
@@ -137,9 +141,9 @@ fn filmstrip_stack_badge_expands_and_collapses_the_stack() {
     assert!(!h.app.session.visible_cloned().contains(&member));
 }
 
-/// The filmstrip rings its selected photos by the same rule as the grid, in the theme's colours:
-/// the active photo's ring is heavier than the other selected photo's, and a light theme gets no
-/// fixed white or grey ring.
+/// The filmstrip rings each selected photo in the theme's colours, set off from the picture by a
+/// gap and inside its cell: the active photo's ring is heavier than the other selected photo's, and
+/// a light theme gets no fixed white or grey ring.
 #[test]
 fn the_filmstrip_marks_the_active_photo_heavier_than_the_other_selected_one() {
     use egui::epaint::Shape;
@@ -159,20 +163,51 @@ fn the_filmstrip_marks_the_active_photo_heavier_than_the_other_selected_one() {
     let active = h.app.session.selection.active.expect("active");
     let other = if active == a { b } else { a };
     let shapes = h.view.painted_shapes();
-    let strokes = |id: lightcraft_catalog::PhotoId| -> Vec<(f32, egui::Color32)> {
+    // the rings in a photo's cell, after checking each is set off from the picture and stays in the cell
+    let rings = |id: lightcraft_catalog::PhotoId| -> Vec<egui::Stroke> {
         let cell = h.app.widgets.iter().find(|(w, _)| *w == format!("film:{}", id.0)).map(|(_, r)| *r).expect("cell drawn");
+        let tex = h.app.renderer.thumb(id).expect("thumbnail loaded").id();
+        let picture = shapes
+            .iter()
+            .find_map(|s| match s {
+                Shape::Mesh(m) if m.texture_id == tex && cell.contains_rect(m.calc_bounds()) => Some(m.calc_bounds()),
+                _ => None,
+            })
+            .expect("the cell's picture is painted");
         shapes
             .iter()
             .filter_map(|s| match s {
                 Shape::Rect(rs) if rs.stroke.width > 0.0 && rs.stroke_kind == egui::StrokeKind::Outside && cell.contains_rect(rs.rect) => {
-                    Some((rs.stroke.width, rs.stroke.color))
+                    let (ring, outer) = (rs.rect, rs.rect.expand(rs.stroke.width));
+                    assert!(
+                        ring.left() < picture.left()
+                            && ring.right() > picture.right()
+                            && ring.top() < picture.top()
+                            && ring.bottom() > picture.bottom(),
+                        "a gap parts the ring {ring:?} from the picture {picture:?}"
+                    );
+                    let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+                    assert!(
+                        near(picture.left() - ring.left(), 2.0)
+                            && near(ring.right() - picture.right(), 2.0)
+                            && near(picture.top() - ring.top(), 2.0)
+                            && near(ring.bottom() - picture.bottom(), 2.0),
+                        "a 2 pt gap parts the ring {ring:?} from the picture {picture:?}"
+                    );
+                    assert!(cell.contains_rect(outer), "the ring {outer:?} stays in the cell {cell:?}");
+                    Some(rs.stroke)
                 }
                 _ => None,
             })
             .collect()
     };
-    let (on_active, on_other, on_unselected) = (strokes(active), strokes(other), strokes(c));
-    assert_eq!(on_active, vec![(3.0, t.ring_active), (1.0, t.ring_inner)]);
-    assert_eq!(on_other, vec![(1.5, t.ring_selected)]);
+    let (on_active, on_other, on_unselected) = (rings(active), rings(other), rings(c));
+    assert_eq!((on_active.len(), on_other.len()), (1, 1), "one ring each: {on_active:?} {on_other:?}");
+    assert_eq!((on_active[0].color, on_other[0].color), (t.ring_active, t.ring_selected));
+    assert!(on_active[0].width > on_other[0].width, "{on_active:?} {on_other:?}");
+    assert!(
+        (on_active[0].width - 2.0).abs() < 0.01 && (on_other[0].width - 1.0).abs() < 0.01,
+        "the active ring is 2 pt and the other 1 pt: {on_active:?} {on_other:?}"
+    );
     assert!(on_unselected.is_empty(), "{on_unselected:?}");
 }

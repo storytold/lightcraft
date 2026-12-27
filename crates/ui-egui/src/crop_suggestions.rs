@@ -1,5 +1,6 @@
 //! Suggestions for the current edit. At most one preview runs at a time. No
 //! result can be applied to a different edit, even with the same photo id.
+use craft::theme::TypeRole;
 use std::sync::{Arc, Weak, atomic::AtomicBool};
 
 use egui::{Align2, Rect, Stroke, StrokeKind, TextureHandle, Ui, pos2, vec2};
@@ -99,8 +100,7 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut Ui, id: PhotoId) {
         Some(Ok(Display::Choices(_, choices))) => tr_format!("Crop Suggestions ({})", choices.len()),
         _ => tr(LABEL).to_owned(),
     };
-    let t = Tokens::get(ui.ctx());
-    announce_live(&ui.label(egui::RichText::new(title).font(t.semibold(12.5))));
+    announce_live(&ui.label(egui::RichText::new(title).font(Tokens::role(ui, TypeRole::BodyStrong))));
     let height = 88.0;
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::hover());
     if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) || !ui.is_enabled() || app.session.active() != Some(id) {
@@ -172,7 +172,7 @@ fn thumbnails(ui: &mut Ui, row: Rect, id: PhotoId, texture: &TextureHandle, choi
         for stroke in [Stroke::new(3.0, t.chrome), Stroke::new(1.0, t.text)] {
             painter.add(egui::Shape::closed_line(corners.to_vec(), stroke));
         }
-        painter.text(r.center_bottom() - vec2(0., 3.), Align2::CENTER_BOTTOM, label, t.font(11.0), t.text);
+        painter.text(r.center_bottom() - vec2(0., 3.), Align2::CENTER_BOTTOM, label, Tokens::role(ui, TypeRole::Caption), t.text);
         if hit.has_focus() {
             painter.rect_stroke(r, 3.0, Stroke::new(2.0, t.focus), StrokeKind::Inside);
         }

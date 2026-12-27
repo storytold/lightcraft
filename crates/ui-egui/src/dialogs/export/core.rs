@@ -12,7 +12,7 @@ use lightcraft_engine::export::{ExportOptions, Resize};
 use serde_json::json;
 
 use super::{LIMIT_KB, QUALITY, START_NUMBER, WM_IMAGE_WIDTH, WM_INSET_X, WM_INSET_Y, WM_OPACITY, WM_POSITIONS, WM_SIZE};
-use super::{LightcraftApp, Tokens, export_dialog_params, export_size, preset_lzw_note, tiff_lzw_note, watermark_preview};
+use super::{LightcraftApp, Tokens, export_dialog_params, export_size, preset_lzw_note, size_limit_tight, tiff_lzw_note, watermark_preview};
 use crate::dialogs::frame::trailing_button_row;
 use crate::state::Dialog;
 
@@ -24,9 +24,13 @@ fn register(id: impl Into<String>, response: &egui::Response) {
 }
 
 pub(super) fn field<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    const LABEL_H: f32 = 24.0;
     ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(egui::vec2(super::LABEL_W, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.allocate_ui_with_layout(egui::vec2(super::LABEL_W, LABEL_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.set_min_width(super::LABEL_W);
+            // The cell otherwise keeps only its text's height, so a row with a shorter control measured less than
+            // it draws and the dialog's scroll ended before its last row (#6664).
+            ui.set_min_height(LABEL_H);
             Text::new(crate::i18n::tr(label).to_owned()).shade(Shade::Muted).show(ui);
         });
         add(ui)
@@ -174,6 +178,7 @@ fn naming_tags(ui: &mut egui::Ui) -> bool {
 
 /// The body of the Export dialog.
 pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     if craft::ui::runtime::measure::active(ui.ctx()) {
         ui.disable();
     }
@@ -181,19 +186,24 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
     let n = photos.as_ref().map_or_else(|| app.session.selection.ids.len().max(1), |(_, ids)| ids.len());
     ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n)).color(t.text_dim));
     export_preset_row(app, ui, opts, full_size, resize, limit_kb);
-    ui.add_space(4.0);
+    ui.add_space(gap.row);
     export_format_rows(ui, t, opts);
     export_color_rows(ui, t, opts);
-    export_quality_rows(ui, opts, limit_kb);
+    export_quality_rows(ui, t, opts, limit_kb);
     if opts.format.is_rendered() {
         export_size(ui, full_size, resize, &mut opts.ppi);
-        export_output_rows(app, ui, opts, (!*full_size).then_some(*resize), photos.as_ref().map(|(_, ids)| ids.as_slice()));
+        let held = photos.as_ref().map(|(_, ids)| ids.as_slice());
+        if opts.format == lightcraft_engine::export::ExportFormat::Jpeg && *limit_kb > 0 && size_limit_tight(app, held, *full_size, resize, *limit_kb)
+        {
+            export_limit_warning(ui, t);
+        }
+        export_output_rows(app, ui, opts, (!*full_size).then_some(*resize), held);
     } else {
         // an original, or a DNG of it, still leaves its location out when this is on (and is refused
         // when its file holds one): the setting stays in view, so it can be seen and turned off
         check(ui, "check:exportRemoveLocation", "Remove location info", &mut opts.remove_location);
     }
-    ui.add_space(4.0);
+    ui.add_space(gap.row);
     export_naming_rows(ui, opts);
     export_destination_rows(app, ui, t, opts, dir);
     export_save_preset_row(app, ui, opts, *full_size, resize, *limit_kb, preset_name);
@@ -352,7 +362,7 @@ fn export_color_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions) {
 }
 
 /// Export dialog: quality and the other options of a lossy or JPEG XL file.
-fn export_quality_rows(ui: &mut egui::Ui, opts: &mut ExportOptions, limit_kb: &mut u32) {
+fn export_quality_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions, limit_kb: &mut u32) {
     use lightcraft_engine::export::ExportFormat as F;
     if opts.format == F::Jxl {
         let tip = "Mathematically lossless: every pixel is kept exactly (larger files)";
@@ -375,6 +385,25 @@ fn export_quality_rows(ui: &mut egui::Ui, opts: &mut ExportOptions, limit_kb: &m
         if num(ui, &LIMIT_KB, &mut k) {
             *limit_kb = k as u32;
         }
+        if *limit_kb > 0 {
+            let note = "The limit picks the highest quality, up to Quality, whose file fits.";
+            ui.label(egui::RichText::new(crate::i18n::tr(note)).color(t.text_dim));
+        }
+    }
+}
+
+/// Export dialog: the caution when a JPEG size limit is tight at the chosen size. Issue #3033: too
+/// few bytes per pixel break skies into flat blocks.
+fn export_limit_warning(ui: &mut egui::Ui, t: &Tokens) {
+    let warn = "At this size the limit leaves little data per pixel, so skies and other smooth areas can turn blotchy. A smaller size or a larger limit keeps more quality.";
+    // the sentence is in the text colour (the caution colour is under 4.5:1 on the light themes);
+    // the mark in front of it carries the caution colour
+    let mut job = egui::text::LayoutJob::default();
+    egui::RichText::new("⚠ ").color(t.caution).append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::LEFT);
+    egui::RichText::new(crate::i18n::tr(warn)).color(t.text).append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::LEFT);
+    let shown = ui.add(egui::Label::new(job).wrap());
+    if crate::panels::detail::host::live(ui) {
+        crate::widgets::announce_live(&shown);
     }
 }
 
@@ -610,7 +639,7 @@ fn export_naming_rows(ui: &mut egui::Ui, opts: &mut ExportOptions) {
     // editor is ported as one unit; replacing only its field would break insertion at the caret.
     let naming_id = egui::Id::unique("export-naming");
     let tags_open = field(ui, "File name", |ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.inline;
         // the room the SDK Tags button actually takes (the old reserve was for a smaller native button, which cut
         // the SDK one down to an ellipsis)
         let tags = Button::new(crate::i18n::tr("Tags")).measure_in(ui, Proposal::Ideal).x.ceil();
@@ -754,7 +783,9 @@ fn export_apple_photos_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOpti
             text(ui, "field:exportPhotosAlbum", "Album", &mut opts.photos_album, "none");
         });
         ui.label(
-            egui::RichText::new(crate::i18n::tr("The first time, macOS asks whether LightCraft may control Photos.")).size(11.0).color(t.text_dim),
+            egui::RichText::new(crate::i18n::tr("The first time, macOS asks whether LightCraft may control Photos."))
+                .font(Tokens::role(ui, craft::theme::TypeRole::Caption))
+                .color(t.text_dim),
         );
     }
 }
@@ -775,7 +806,7 @@ fn export_save_preset_row(
     limit_kb: u32,
     preset_name: &mut String,
 ) {
-    ui.add_space(4.0);
+    ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.row);
     field(ui, "Save preset", |ui| {
         trailing_button_row(ui, |ui| {
             let named = !preset_name.trim().is_empty();

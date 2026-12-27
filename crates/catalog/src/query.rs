@@ -47,6 +47,9 @@ pub struct Filter {
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "null_as_empty")]
     pub flags: Vec<Flag>,
     pub kind: Option<MediaKind>,
+    /// Only JPEG images. This narrows the Photos kind without turning a file format into a media kind.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub jpeg_only: bool,
     pub edited: Option<bool>,
     /// Virtual copies only (`true`) or originals only (`false`); `None` = both (#5029).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -112,6 +115,9 @@ pub enum SortKey {
     /// A shuffle fixed by [`Sort::seed`]: the same seed always gives the same order, and photos
     /// added or edited later never reshuffle the others. Pick a new seed to reshuffle.
     Random,
+    /// Custom Order: the order set by hand in a regular album ([`Catalog::album_photo_order`]).
+    /// Anywhere else (no album, a smart album) it sorts by capture date.
+    Custom,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,7 +135,8 @@ impl Sort {
     /// Which of two photos comes first in this order (never `Equal` for two photos: the id decides last).
     pub fn order(&self, a: &Photo, b: &Photo) -> std::cmp::Ordering {
         let o = match self.key {
-            SortKey::CaptureDate => a.captured.cmp(&b.captured).then_with(|| a.imported.cmp(&b.imported)),
+            // `Custom` only reaches here outside a Custom Order (see [`Catalog::query_keeping`]): capture date
+            SortKey::CaptureDate | SortKey::Custom => a.captured.cmp(&b.captured).then_with(|| a.imported.cmp(&b.imported)),
             SortKey::ImportDate => a.imported.cmp(&b.imported),
             SortKey::EditDate => a.edited.cmp(&b.edited),
             SortKey::FileName => cmp_name(&a.file_name, &b.file_name),
@@ -343,6 +350,20 @@ fn has_person(p: &Photo, name: &str) -> bool {
 }
 
 impl Filter {
+    /// Constraints outside the editable rule group. Replacing rules releases a deleted
+    /// source album, so the preview must release it too. The editor sends the retained
+    /// kind explicitly, including on the next save after the JPEG condition is cleared.
+    pub fn album_rule_scope(&self, catalog: &Catalog) -> Self {
+        Self {
+            library_folder: self.library_folder.clone(),
+            album: self.album.filter(|id| catalog.album(*id).is_some()),
+            missing: self.missing.clone(),
+            jpeg_only: self.jpeg_only,
+            kind: self.kind,
+            ..Default::default()
+        }
+    }
+
     /// The labels that `label` and `labels` (with [`Filter::unlabeled`]) let through together (they
     /// AND), in `labels`' order; `None` when neither is set, empty when they exclude each other or
     /// only the photos without a label pass ([`Filter::unlabeled_shown`]). The chip and the filter
@@ -414,11 +435,30 @@ impl Filter {
         if let Some(k) = self.kind {
             v.push(format!("kind {}", format!("{k:?}").to_lowercase()));
         }
+        if self.jpeg_only {
+            v.push("JPEG".into());
+        }
+        if let Some(m) = &self.merged {
+            // the filter bar's Type names
+            v.push(match m.as_str() {
+                "hdr" => "HDR".into(),
+                "panorama" => "panoramas".into(),
+                "hdrPanorama" => "HDR panoramas".into(),
+                "any" => "merged".into(),
+                // (no such type: it matches nothing)
+                other => format!("merged “{other}”"),
+            });
+        }
         if let Some(e) = self.edited {
             v.push(if e { "edited".into() } else { "unedited".into() });
         }
         if let Some(c) = self.virtual_copy {
             v.push(if c { "virtual copies".into() } else { "originals".into() });
+        }
+        if let Some(a) = self.album {
+            // named as an Album rule names it
+            let name = cat.and_then(|c| c.album(a)).map_or_else(|| format!("#{}", a.0), |a| format!("“{}”", a.name));
+            v.push(format!("album {name}"));
         }
         for (name, val) in [
             ("keyword", &self.keyword),
@@ -443,11 +483,17 @@ impl Filter {
             (None, Some(b)) => v.push(format!("captured until {b}")),
             _ => {}
         }
+        if let Some(d) = &self.imported_from {
+            v.push(format!("imported from {d}"));
+        }
         if !self.text.trim().is_empty() {
             v.push(format!("“{}”", self.text.trim()));
         }
         if let Some(rs) = self.rule_set.as_ref().filter(|r| !r.rules.is_empty()) {
             v.push(cat.map_or_else(|| rs.describe(), |c| rs.describe_with(c)));
+        }
+        if self.only_none || !self.only.is_empty() {
+            v.push(format!("only {} photos", if self.only_none { 0 } else { self.only.len() }));
         }
         if v.is_empty() { "all photos".into() } else { v.join(", ") }
     }
@@ -576,6 +622,12 @@ impl Filter {
         }
         if self.flag.is_some_and(|f| f != p.flag) || self.label.is_some_and(|l| Some(l) != p.label) || self.kind.is_some_and(|k| k != p.kind) {
             return false;
+        }
+        if self.jpeg_only {
+            let jpeg = p.format.eq_ignore_ascii_case("jpeg") || p.format.eq_ignore_ascii_case("jpg");
+            if p.kind != MediaKind::Image || !jpeg {
+                return false;
+            }
         }
         if self.edited.is_some_and(|e| e != p.is_edited()) {
             return false;
@@ -878,7 +930,13 @@ impl Catalog {
             .map(|p| p.as_ref())
             .filter(|p| filter.matches_in(p, self, &prepared) || (keep.contains(&p.id) && within.matches_in(p, self, &within_prepared)))
             .collect();
-        if sort.key == SortKey::FileName {
+        if let Some(rank) = self.custom_rank(filter, sort) {
+            let at = |p: &Photo| rank.get(&p.id).copied().unwrap_or(usize::MAX);
+            v.sort_by(|a, b| {
+                let o = at(a).cmp(&at(b)).then(a.id.cmp(&b.id));
+                if sort.ascending { o } else { o.reverse() }
+            });
+        } else if sort.key == SortKey::FileName {
             // `Sort::order` for `FileName` is (`cmp_name`, id), reversed when descending. Ids are
             // unique, so that order is total and descending is exactly the reverse of ascending.
             v.sort_by_cached_key(|p| (NameKey::new(&p.file_name), p.id));
@@ -891,6 +949,13 @@ impl Catalog {
         v.into_iter().map(|p| p.id).collect()
     }
 
+    /// Where each photo of the album sits in its Custom Order, when `sort` is [`SortKey::Custom`] and `filter`
+    /// looks into a regular album; `None` for every other query (they sort by [`Sort::order`]).
+    fn custom_rank(&self, filter: &Filter, sort: &Sort) -> Option<std::collections::HashMap<PhotoId, usize>> {
+        let album = filter.album.filter(|a| sort.key == SortKey::Custom && self.has_custom_order(*a))?;
+        Some(self.album_photo_order(album).into_iter().enumerate().map(|(i, p)| (p, i)).collect())
+    }
+
     /// The list `was` (a [`Catalog::query`] of `filter` in `sort` order, or a [`Catalog::query_keeping`]), after ops
     /// that touched only the photos `touched` (sorted by id, each once: [`Catalog::touched_since`]): those photos
     /// taken out, and the ones that match `filter` now put back at their place in the order. With `within`, a
@@ -898,6 +963,17 @@ impl Catalog {
     /// the query would give, without asking every photo again.
     pub fn follow(&self, was: &[PhotoId], touched: &[PhotoId], filter: &Filter, sort: &Sort, within: Option<&Filter>) -> Vec<PhotoId> {
         let listed: std::collections::HashSet<PhotoId> = was.iter().copied().filter(|id| touched.binary_search(id).is_ok()).collect();
+        // a Custom Order isn't a property of each photo: the album's ranks stand in for `sort.order` (an edit that
+        // changes the order itself touches no single photo, so it is never followed)
+        let rank = self.custom_rank(filter, sort);
+        let before = |a: &Photo, b: &Photo| match &rank {
+            Some(rank) => {
+                let at = |p: &Photo| rank.get(&p.id).copied().unwrap_or(usize::MAX);
+                let o = at(a).cmp(&at(b)).then(a.id.cmp(&b.id));
+                (if sort.ascending { o } else { o.reverse() }).is_lt()
+            }
+            None => sort.order(a, b).is_lt(),
+        };
         let mut ids: Vec<PhotoId> = was.iter().copied().filter(|id| !listed.contains(id)).collect();
         let (prepared, within_prepared) = (filter.prepare_one(self), within.map(|w| w.prepare_one(self)));
         for id in touched {
@@ -905,7 +981,7 @@ impl Catalog {
             let kept = within.zip(within_prepared.as_ref()).is_some_and(|(w, wp)| listed.contains(id) && w.matches_in(p, self, wp));
             if filter.matches_in(p, self, &prepared) || kept {
                 // (the list is in order without the touched photos, and stays so as each is put back)
-                let at = ids.partition_point(|other| self.photo(*other).is_some_and(|o| sort.order(o, p).is_lt()));
+                let at = ids.partition_point(|other| self.photo(*other).is_some_and(|o| before(o, p)));
                 ids.insert(at, *id);
             }
         }
@@ -916,6 +992,22 @@ impl Catalog {
     pub fn count(&self, filter: &Filter) -> usize {
         let prepared = filter.prepare(self);
         self.photos().filter(|p| filter.matches_in(p, self, &prepared)).count()
+    }
+
+    /// Whether the album can have a Custom Order (a regular album, not a smart album or folder).
+    pub fn has_custom_order(&self, id: AlbumId) -> bool {
+        self.album(id).is_some_and(|a| !a.folder && a.smart.is_none())
+    }
+
+    /// The album's photos in Custom Order: [`crate::Album::photo_order`] (members only), then the
+    /// photos it doesn't list in the order they were added. Empty for smart albums and folders.
+    pub fn album_photo_order(&self, id: AlbumId) -> Vec<PhotoId> {
+        let Some(a) = self.album(id).filter(|_| self.has_custom_order(id)) else { return Vec::new() };
+        let members: std::collections::HashSet<PhotoId> = a.photos.iter().copied().collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut out: Vec<PhotoId> = a.photo_order.iter().copied().filter(|p| members.contains(p) && seen.insert(*p)).collect();
+        out.extend(a.photos.iter().copied().filter(|p| seen.insert(*p)));
+        out
     }
 
     /// Year → month → day counts for the "By Date" section (newest first).

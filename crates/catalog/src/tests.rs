@@ -79,11 +79,14 @@ fn orf_support_checks_keep_a_stamp_even_when_sensor_data_decodes() {
     p.kind = MediaKind::Raw;
     assert!(p.preview_only_stale(), "legacy supported ORF needs the withdrawal recheck");
     p.set_preview_only(None);
-    assert_eq!(p.preview_checked, APP_VERSION);
+    let checked = p.preview_checked.clone();
+    assert_ne!(checked, APP_VERSION, "the shared decoder must invalidate legacy app-only stamps");
     assert!(!p.preview_only_stale());
     assert!(p.develops_raw(), "supported uncompressed ORF remains sensor-decodable");
+    p.preview_checked = APP_VERSION.into();
+    assert!(p.preview_only_stale(), "even a supported ORF needs checking after a same-version decoder change");
     p.set_preview_only(Some("Olympus compressed ORF".into()));
-    assert_eq!(p.preview_checked, APP_VERSION);
+    assert_eq!(p.preview_checked, checked, "both outcomes record the same decoder identity");
     assert!(!p.preview_only_stale());
     assert!(!p.develops_raw());
     p.format = "DNG".into();
@@ -149,7 +152,18 @@ fn albums_and_folders() {
     let a = photo(&mut c, "a.jpg", "2026-04-01");
     let f = c.alloc_album_id();
     c.apply(Op::AddAlbum {
-        album: Album { id: f, name: "Trips".into(), parent: None, folder: true, photos: vec![], cover: None, smart: None, quick: false, order: None },
+        album: Album {
+            id: f,
+            name: "Trips".into(),
+            parent: None,
+            folder: true,
+            photos: vec![],
+            cover: None,
+            smart: None,
+            quick: false,
+            order: None,
+            photo_order: vec![],
+        },
     })
     .unwrap();
     let al = c.alloc_album_id();
@@ -164,6 +178,7 @@ fn albums_and_folders() {
             smart: None,
             quick: false,
             order: None,
+            photo_order: vec![],
         },
     })
     .unwrap();
@@ -283,6 +298,19 @@ fn a_stored_filter_with_an_unknown_missing_value_loads_and_matches_nothing() {
     assert!(!filter.matches(&photo, &Catalog::new()));
     assert_eq!(rules::missing_key(" Caption "), Some("caption"));
     assert_eq!(rules::missing_key("altText"), None);
+}
+
+#[test]
+fn jpeg_filter_uses_photo_format_and_does_not_match_raw_or_jpeg_xl() {
+    let c = Catalog::new();
+    let f = Filter { jpeg_only: true, ..Default::default() };
+    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 1 }, "photo.jpg", "PNG", 64, 48, "2026-01-02T03:04:05");
+    for (format, expected) in [("PNG", false), ("JPEG XL", false), ("jPg", true), ("JPEG", true)] {
+        p.format = format.into();
+        assert_eq!(f.matches(&p, &c), expected, "{format}");
+    }
+    p.kind = MediaKind::Raw;
+    assert!(!f.matches(&p, &c));
 }
 
 /// A search word with a colon whose left part is not a known field ("10:30", "Re:") is plain
@@ -755,6 +783,29 @@ fn focus_point_is_not_serialized_when_unknown_and_round_trips() {
     assert_eq!(back, with);
 }
 
+/// A film recipe is camera data, like the focus point: older catalogs have neither field, a photo
+/// with no recipe does not grow a null in the JSON, and a recipe that was stored comes back whole.
+#[test]
+fn fuji_recipe_is_not_serialized_when_unknown_and_round_trips() {
+    let old: Meta = serde_json::from_value(serde_json::json!({"camera": "X"})).unwrap();
+    assert!(!old.fuji_recipe_known && old.fuji_recipe.is_none());
+    let m = Meta { camera: "FUJIFILM X-T5".into(), ..Default::default() };
+    let v = serde_json::to_value(&m).unwrap();
+    assert!(v.get("fuji_recipe").is_none() && v.get("fuji_recipe_known").is_none(), "{v}");
+    let mut with = m.clone();
+    with.fuji_recipe_known = true;
+    with.fuji_recipe = Some(lightcraft_meta::FujiRecipe {
+        rows: vec![lightcraft_meta::FujiRow { tag: 0x1401, label: "Film simulation".into(), value: "Classic Chrome".into() }],
+    });
+    let json = serde_json::to_string(&with).unwrap();
+    assert!(json.contains("fuji_recipe_known") && json.contains("Classic Chrome"), "{json}");
+    let back: Meta = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, with);
+    let absent = Meta { fuji_recipe_known: true, ..m };
+    let back: Meta = serde_json::from_str(&serde_json::to_string(&absent).unwrap()).unwrap();
+    assert!(back.fuji_recipe_known && back.fuji_recipe.is_none(), "known absence must survive reopening");
+}
+
 // ---- random sort: Given a seed, the order is a stable, reproducible shuffle of the matching photos
 
 fn many(c: &mut Catalog, n: usize) -> Vec<PhotoId> {
@@ -993,9 +1044,38 @@ fn summaries_name_albums() {
     assert!(f.describe_with(&c).contains("album isn't “Excluded Photos”"));
 }
 
+/// A summary names the merge type, the album, the import date and a fixed list of photos: a smart
+/// album saved from a Type: HDR view, an album or Recently Added doesn't read "all photos".
+#[test]
+fn summaries_name_merged_album_and_recently_added() {
+    let mut c = Catalog::new();
+    c.apply(Op::AddAlbum { album: Album::new(AlbumId(4), "Road Trip") }).unwrap();
+    let all = Filter::default().describe();
+    for kind in ["hdr", "panorama", "hdrPanorama", "any"] {
+        let text = Filter { merged: Some(kind.into()), ..Default::default() }.describe();
+        assert_ne!(text, all, "{kind}");
+    }
+    assert!(Filter { merged: Some("hdr".into()), ..Default::default() }.describe().contains("HDR"));
+    // a type there isn't matches nothing: it doesn't read as `any`
+    assert!(Filter { merged: Some("other".into()), ..Default::default() }.describe().contains("other"));
+    let album = Filter { album: Some(AlbumId(4)), ..Default::default() };
+    assert!(album.describe_with(&c).contains("Road Trip"), "{}", album.describe_with(&c));
+    // without a catalog, and for an album that is gone, its number
+    assert!(album.describe().contains("#4"), "{}", album.describe());
+    assert!(Filter { album: Some(AlbumId(9)), ..Default::default() }.describe_with(&c).contains("#9"));
+    let recent = Filter { imported_from: Some("2026-03-14".into()), ..Default::default() };
+    assert!(recent.describe().contains("2026-03-14"), "{}", recent.describe());
+    // a fixed list of photos (Find Similar), or none of them
+    assert!(Filter { only: vec![PhotoId(1), PhotoId(2)], ..Default::default() }.describe().contains('2'));
+    assert_ne!(Filter { only_none: true, ..Default::default() }.describe(), all);
+    // next to the other conditions, not in place of them
+    let both = Filter { rating: 3, merged: Some("panorama".into()), ..Default::default() }.describe();
+    assert!(both.contains("rating") && both.to_lowercase().contains("panorama"), "{both}");
+}
+
 /// A chain of smart albums each testing the one before twice ("all of: album is X(k-1), album is
 /// X(k-1)") costs a pass per album, not 2^depth: each album's answer for a photo is worked out once
-/// per question. 25 albums deep stays instant.
+/// per question, at most once per album and photo however deep the chain goes.
 #[test]
 fn chains_of_smart_albums_stay_linear() {
     let mut c = Catalog::new();
@@ -1010,9 +1090,13 @@ fn chains_of_smart_albums_stay_linear() {
     for i in 0..20 {
         photo(&mut c, &format!("p{i}.jpg"), "2026-09-01T10:00:00");
     }
-    let start = std::time::Instant::now();
-    assert_eq!(c.album_count(AlbumId(26)), 20);
-    assert!(start.elapsed() < std::time::Duration::from_secs(2), "took {:?}", start.elapsed());
+    // halfway first: without the memo that already costs 2^12 passes (a second), not the minutes of 2^25
+    for (albums, top) in [(13, AlbumId(13)), (26, AlbumId(26))] {
+        crate::rules::EVALUATED.with(|n| n.set(0));
+        assert_eq!(c.album_count(top), 20);
+        let worked = crate::rules::EVALUATED.with(std::cell::Cell::get);
+        assert!(worked <= albums * 20, "{worked} evaluations for {albums} albums of 20 photos");
+    }
 }
 
 /// A smart album's own album filter (not only its rules) counts in loops: A filtered to "in A" is
@@ -1488,6 +1572,43 @@ fn photos_changed_since_names_the_photos_whose_read_aspects_changed() {
     assert_eq!(c.photos_changed_since(old, files), None);
 }
 
+#[test]
+fn losing_a_touch_only_loses_the_answers_that_need_it() {
+    let mut c = Catalog::default();
+    let a = photo(&mut c, "a.jpg", "2026-01-01T10:00:00");
+    let b = photo(&mut c, "b.jpg", "2026-01-01T10:00:00");
+    let files = Aspects::PRESENCE.with(Aspects::FILE);
+    let ratings = || (0..MAX_TOUCHED).map(|i| Op::SetRating { id: a, rating: (i % 5) as u8 });
+    let start = c.revision;
+    c.apply(Op::Batch { ops: ratings().collect() }).unwrap();
+    assert_eq!(c.touched_since(start), Some(vec![a]), "the whole batch still fits");
+    c.apply(Op::SetFlag { id: b, flag: Flag::Pick }).unwrap();
+    assert_eq!(c.photos_changed_since(start, files), Some(vec![]));
+    assert_eq!(c.photos_changed_since(start, Aspects::FLAG), Some(vec![b]));
+    assert_eq!(c.photos_changed_since(start, Aspects::RATING), None);
+    assert_eq!(c.touched_since(start), None);
+    assert_eq!(c.aspects_since(start), None);
+
+    // A batch has one revision even when only part of it fits in the log.
+    let before = c.revision;
+    let mut ops: Vec<_> = ratings().collect();
+    ops.push(Op::RemovePhoto { id: b });
+    let undo = c.apply(Op::Batch { ops }).unwrap();
+    assert_eq!(c.photos_changed_since(before, files), Some(vec![b]), "the removal is still known");
+    assert_eq!(c.photos_changed_since(before, Aspects::RATING), None, "an edit from the same batch was dropped");
+    let after = c.revision;
+    c.apply(undo).unwrap();
+    assert_eq!(c.photos_changed_since(before, files), None, "the removal was evicted");
+    assert_eq!(c.photos_changed_since(after, files), None, "the undo added the photo back before the ratings, losing that note too");
+    let restored = c.revision;
+    let mut failed: Vec<_> = ratings().collect();
+    failed.push(Op::SetRating { id: PhotoId(9_999), rating: 1 });
+    assert!(c.apply(Op::Batch { ops: failed }).is_err());
+    assert_eq!(c.revision, restored);
+    assert_eq!(c.photos_changed_since(restored, files), Some(vec![]), "the failed edit changed no file");
+    assert_eq!(c.photos_changed_since(after, files), None, "the rollback did not restore the lost note");
+}
+
 /// What the catalog remembers of its latest ops: which photos each changed and what of them, as long as that can be
 /// said photo by photo.
 #[test]
@@ -1866,4 +1987,24 @@ fn contains_lowered_matches_lowercase_contains() {
     assert!(!contains_lowered("Canon", "canonx"));
     assert!(contains_lowered("abc", ""));
     assert!(contains_lowered("\u{212A}ODAK", "kodak"));
+}
+
+#[test]
+fn photos_after_walks_the_library_in_id_order_from_where_it_stopped() {
+    let mut c = Catalog::default();
+    let ids: Vec<PhotoId> = (0..5)
+        .map(|i| {
+            let id = c.alloc_photo_id();
+            c.apply(Op::AddPhoto {
+                photo: Box::new(Photo::new(id, Source::File { path: format!("/p/{i}.jpg") }, "n.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00")),
+            })
+            .unwrap();
+            id
+        })
+        .collect();
+    let of = |after: Option<PhotoId>| c.photos_after(after).map(|p| p.id).collect::<Vec<_>>();
+    assert_eq!(of(None), ids);
+    assert_eq!(of(Some(ids[1])), ids[2..].to_vec(), "after the photo, not from it");
+    assert_eq!(of(Some(ids[4])), vec![]);
+    assert_eq!(of(Some(PhotoId(99))), vec![]);
 }
