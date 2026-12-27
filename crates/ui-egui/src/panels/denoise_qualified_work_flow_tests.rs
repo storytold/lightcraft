@@ -33,7 +33,7 @@ impl Owned {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let root = loop {
             let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let root = std::env::temp_dir().join(format!("lc-denoise-work-{}-{n}", std::process::id()));
+            let root = std::env::temp_dir().join(format!("lc-denoise-qual-{}-{n}", std::process::id()));
             match std::fs::create_dir(&root) {
                 Ok(()) => break root,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
