@@ -47,6 +47,23 @@ long edge over 36 mm, the length of a 35 mm frame: a scan of a medium format fra
 frame, needs `pxPerMm` on the command. A scan finer than a pixel at the smallest scale is clamped to
 0.8 px, so very low resolutions (under about 80 px/mm) see only the larger defects.
 
+## In the app
+
+For a photo with Convert Negative on, the Remove panel shows **Search** (Whole scan or Crop, sent as `area:
+"crop"`, so the crop's straighten angle applies), **Find Film Defects** and **Sensitivity**, which starts at 35, or at 75 when Search is Crop and the photo has a crop, and until it is moved is left out of the command, so the command's own default applies; once moved, its value is sent in both modes. The scan is read
+and searched on a worker, with a row in the activity stack ("Finding film defects", with its ✕ and a tile
+count) and nothing changes while it runs. When it ends the spots are added as one undo step. A toast states
+how many, how many defects had no clean place to heal from, how many the limit of a run left out, and whether
+the scan has more marks than one run reads. With none of these it says that existing spots already cover all
+that was found, or that nothing was found. When the photo changed meanwhile (its settings, its lens or camera profile, its
+file, or it was deleted) it says so and nothing is added. A
+file replaced on disk during the search is only noticed once it is reloaded: undo the spots and search again.
+The command answers `{pending: true}`: `activity.list` shows the search while it runs, and `status` of `ui.inspect` has the
+toast's words when it ends, after the photo's file name when another photo is shown by then. `wait: true` or `add: false` runs it in place, holds the window until it ends and returns the report; both are refused while a search runs.
+
+The browser build has no worker to search on. There the button is disabled with a note, and the command returns an
+error unless `wait: true` or `add: false` asks for a run in place.
+
 ## The command
 
 `spot.findFilmDefects {sensitivity?, add?, area?, pxPerMm?}`
@@ -62,7 +79,8 @@ frame, needs `pxPerMm` on the command. A scan finer than a pixel at the smallest
   it by up to its radius.
 - `add: false` only reports. A run that adds spots is refused with an error while a develop interaction
   (a slider drag) is open on the photo, because its spots would be a preview with no undo step of their
-  own; run it again after the interaction.
+  own; run it again after the interaction. The app refuses it before it searches, and a search that named an
+  `interaction` adds nothing once that interaction is over.
 - At most 400 spots per run. Findings outside the area, outside the photo (Geometry can push a part of the scan
   out of it), inside an existing spot or without a clear source do not use up the limit, however many they are, and a
   second run adds only what the limit left out of the first. A stroke longer than 16 radii is cut
