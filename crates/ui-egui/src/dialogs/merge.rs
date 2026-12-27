@@ -131,7 +131,7 @@ pub struct MergeState {
     /// HDR for Each Bracket Set: the sets still to merge after the running one, each as its photos (one per file,
     /// `ids`) and the photos asked for of those files (`named`, [`MergeState::named`]).
     pub batch: std::collections::VecDeque<(Vec<PhotoId>, Vec<PhotoId>)>,
-    /// HDR for Each Bracket Set: the sets of the running batch refused or failed so far, each as `{photos, error}`. A
+    /// HDR for Each Bracket Set: the sets of the running batch refused or failed so far, each as `{photos, error}` (and `ran` when it failed while merging). A
     /// toast shows one message at a time, so the message after each later merge of the batch tells them again.
     pub refused: Vec<Value>,
     /// A finished panorama's list of omitted photos, waiting for the dialog open when it finished to close.
@@ -385,13 +385,17 @@ fn next_in_batch(app: &mut LightcraftApp) -> Vec<Value> {
 }
 
 /// The one message for the bracket sets [`next_in_batch`] returned as not merged (`failed`, not empty): the first error
-/// when one set was refused, its count and the first error when several were. `prefixed` puts "HDR merge failed:"
+/// when one set was refused, its count and the first error when several were (and, when some were refused before they
+/// started and some failed while merging, the first of each: they need different fixes). `prefixed` puts "HDR merge failed:"
 /// before a single error. `earlier` is the message the user is reading already (the merge that just ended), which stays
 /// in front of it.
 pub(crate) fn refusal_message(failed: &[Value], earlier: Option<&str>, prefixed: bool) -> String {
-    let first = failed.first().and_then(|f| f["error"].as_str()).unwrap_or_default();
+    let error = |f: &Value| f["error"].as_str().unwrap_or_default().to_string();
+    let first = failed.first().map(error).unwrap_or_default();
     let message = if failed.len() > 1 {
-        crate::i18n::tr_format!("{n} bracket sets were not merged: {e}", n = failed.len(), e = first)
+        let other = failed.iter().find(|f| f["ran"] != failed[0]["ran"]).map(error).filter(|e| *e != first);
+        let errors = other.map_or_else(|| first.clone(), |other| format!("{first}; {other}"));
+        crate::i18n::tr_format!("{n} bracket sets were not merged: {e}", n = failed.len(), e = errors)
     } else if prefixed {
         crate::i18n::tr_format!("{what} merge failed: {e}", e = first, what = crate::i18n::tr("HDR"))
     } else {
@@ -500,7 +504,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                         app.ui.status = e.to_string();
                         app.toast(ctx, crate::i18n::tr_format!("{what} merge failed: {e}", e = e, what = what));
                         let photos: Vec<u64> = t.ids.iter().map(|id| id.0).collect();
-                        failed_running = Some(json!({"photos": photos, "error": e.to_string()}));
+                        failed_running = Some(json!({"photos": photos, "error": e.to_string(), "ran": true}));
                     }
                 }
                 // a failed set doesn't stop the others; the sets refused so far in the batch are told in one message,
@@ -1159,8 +1163,11 @@ mod tests {
         assert!(app.merge.batch.is_empty());
     }
 
-    #[test]
-    fn a_set_that_fails_while_running_is_named_when_the_batch_ends() {
+    /// Runs a batch of two bracket sets, A with a file missing from disk (it fails while it merges) and B (it merges),
+    /// and with `refused` a third of demo photos, which is refused before it starts. Returns the last message.
+    fn run_batch_with_a_failing_set(refused: bool) -> String {
+        use lightcraft_catalog::{Op, Photo, Source};
+
         let dir = tempfile::tempdir().unwrap();
         let mut paths = Vec::new();
         // different exposures, or the import would take set B for duplicates of set A
@@ -1173,15 +1180,24 @@ mod tests {
         }
         let mut session = lightcraft_engine::Session::new().with_fs();
         let imported = session.execute("library.import", &json!({"paths": paths})).unwrap();
-        let ids: Vec<u64> = imported["imported"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+        let mut ids: Vec<u64> = imported["imported"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
         assert_eq!(ids.len(), 6);
         session.execute("stack.group", &json!({"ids": ids[..3]})).unwrap();
         session.execute("stack.group", &json!({"ids": ids[3..]})).unwrap();
-        // set A's first photo is gone from disk, so its merge fails while it runs; set B still merges
+        if refused {
+            for name in ["c1.jpg", "c2.jpg"] {
+                let id = session.catalog.alloc_photo_id();
+                let photo = Photo::new(id, Source::Demo { scene: 0 }, name, "JPEG", 600, 400, "2026-01-14T05:58:48");
+                session.commit("fixture", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+                ids.push(id.0);
+            }
+            session.execute("stack.group", &json!({"ids": ids[6..]})).unwrap();
+        }
         std::fs::remove_file(dir.path().join("A_0.dng")).unwrap();
         let mut app = LightcraftApp::new(session, crate::Services { local_places: Some(vec![]), ..Default::default() });
 
-        start_batch(&mut app, &json!({"ids": ids})).unwrap();
+        let started = start_batch(&mut app, &json!({"ids": ids})).unwrap();
+        assert_eq!((&started["sets"], &started["failed"]), (&json!(if refused { 3 } else { 2 }), &json!([])), "set A runs first");
         let ctx = egui::Context::default();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         while app.merge.final_task.is_some() || !app.merge.batch.is_empty() {
@@ -1190,9 +1206,22 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(app.merge.refused.is_empty(), "the batch's failures are told once, and forgotten when it ends");
-        let message = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
-        assert!(message.contains("A_0.dng"), "the last message must name the set that was not merged: {message}");
         assert_eq!(app.merge.last_result.as_ref().and_then(|r| r["path"].as_str()).map(|p| p.ends_with("B_0-HDR.dng")), Some(true));
+        app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_set_that_fails_while_running_is_named_when_the_batch_ends() {
+        let message = run_batch_with_a_failing_set(false);
+        assert!(message.contains("A_0.dng"), "the last message must name the set that was not merged: {message}");
+    }
+
+    /// The set that failed while merging and the one refused after it need different fixes: the last message tells both.
+    #[test]
+    fn a_set_refused_after_one_failed_while_running_keeps_its_own_reason() {
+        let message = run_batch_with_a_failing_set(true);
+        assert!(message.contains("A_0.dng") && message.contains("Photo Merge needs photo files"), "{message}");
+        assert!(message.contains("2 bracket sets were not merged"), "{message}");
     }
 
     fn area() -> egui::Rect {
