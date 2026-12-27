@@ -394,6 +394,114 @@ fn a_move_of_a_photo_the_merged_steps_did_not_add_is_still_merged() {
     assert!(dir.has("out/a.png") && !dir.has("in/a.png"));
 }
 
+/// The files under `dir` with a hash of their bytes, and where each record says its file is.
+type State = (Vec<(PathBuf, u64)>, Vec<(u64, String)>);
+
+fn state(dir: &Scratch, s: &Session) -> State {
+    let (mut files, mut folders) = (Vec::new(), vec![dir.0.clone()]);
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            match path.is_dir() {
+                true => folders.push(path),
+                false => {
+                    let mut hash = std::hash::DefaultHasher::new();
+                    std::hash::Hash::hash(&std::fs::read(&path).unwrap(), &mut hash);
+                    files.push((path.strip_prefix(&dir.0).unwrap().to_path_buf(), std::hash::Hasher::finish(&hash)));
+                }
+            }
+        }
+    }
+    files.sort();
+    let mut records: Vec<(u64, String)> = s
+        .catalog
+        .photos()
+        .filter_map(|p| match &p.source {
+            Source::File { path } => Some((p.id.0, path.clone())),
+            _ => None,
+        })
+        .collect();
+    records.sort();
+    (files, records)
+}
+
+/// `older` is added, then an import adds `in/a.png` (with a sidecar), `act` moves files about, and
+/// the import adds one more photo before its steps are merged. Undoing and redoing all of it must
+/// work step by step, with every record finding its own file after each, and end where it began.
+fn undoes_and_redoes_an_import_with_moves(tag: &str, older: &str, moves: usize, act: impl Fn(&Scratch, &mut Session, PhotoId, PhotoId)) {
+    let dir = Scratch::new(tag);
+    std::fs::create_dir_all(dir.0.join(older).parent().unwrap()).unwrap();
+    png(&dir.path(older), 1);
+    png(&dir.path("in/a.png"), 2);
+    png(&dir.path("in/r.png"), 3);
+    std::fs::write(dir.path("in/a.xmp"), "<a/>").unwrap();
+    let mut s = Session::new().with_fs();
+    let import = |s: &mut Session, path: String| s.execute("library.import", &json!({"paths": [path]})).unwrap();
+    import(&mut s, dir.path(older));
+    let old = the(&s, &dir.path(older));
+    let before = state(&dir, &s);
+    let start = s.undo.len();
+    import(&mut s, dir.path("in/a.png"));
+    let new = the(&s, &dir.path("in/a.png"));
+    act(&dir, &mut s, new, old);
+    import(&mut s, dir.path("in/r.png"));
+    s.merge_undo(s.undo.len() - start, "Add 2 Photos");
+    let after = state(&dir, &s);
+    let bytes: std::collections::HashMap<u64, Vec<u8>> = after.1.iter().map(|(id, path)| (*id, std::fs::read(path).unwrap())).collect();
+    let found = |s: &Session, when: &str| {
+        for (id, path) in state(&dir, s).1 {
+            assert_eq!(std::fs::read(&path).ok().as_ref(), bytes.get(&id), "{when}: photo {id} at {path}");
+        }
+    };
+    let mut steps = 0;
+    while s.undo.len() > start {
+        s.execute("edit.undo", &json!({})).unwrap();
+        steps += 1;
+        found(&s, &format!("undo {steps}"));
+    }
+    assert_eq!(state(&dir, &s), before, "undone");
+    for step in 1..=steps {
+        s.execute("edit.redo", &json!({})).unwrap();
+        found(&s, &format!("redo {step}"));
+    }
+    assert_eq!(state(&dir, &s), after, "redone");
+    assert_eq!(steps, moves + 1, "the import is still one step, beside the moves");
+}
+
+#[test]
+fn a_move_into_the_path_a_new_photo_left_is_undone_in_turn() {
+    undoes_and_redoes_an_import_with_moves("merge-freed", "x/a.png", 2, |dir, s, new, old| {
+        move_out(dir, s, new);
+        move_to(s, &[old], &dir.path("in")).unwrap();
+    });
+}
+
+#[test]
+fn a_rename_to_the_name_a_new_photo_left_is_undone_in_turn() {
+    undoes_and_redoes_an_import_with_moves("merge-freed-name", "in/b.png", 2, |_, s, new, old| {
+        s.execute("photo.rename", &json!({"ids": [new.0], "template": "Trip"})).unwrap();
+        s.execute("photo.rename", &json!({"ids": [old.0], "template": "a"})).unwrap();
+    });
+}
+
+#[test]
+fn a_move_of_the_same_stem_into_that_folder_leaves_the_sidecar_with_its_photo() {
+    undoes_and_redoes_an_import_with_moves("merge-freed-stem", "x/a.jpg", 2, |dir, s, new, old| {
+        move_out(dir, s, new);
+        move_to(s, &[old], &dir.path("in")).unwrap();
+    });
+}
+
+/// An older photo moved out of the way first: that move is undone in turn too.
+#[test]
+fn a_move_that_frees_a_path_for_a_new_photo_is_undone_in_turn() {
+    undoes_and_redoes_an_import_with_moves("merge-made-room", "x/a.png", 3, |dir, s, new, old| {
+        move_to(s, &[old], &dir.path("out")).unwrap();
+        move_to(s, &[new], &dir.path("x")).unwrap();
+        move_to(s, &[old], &dir.path("in")).unwrap();
+    });
+}
+
 #[test]
 fn another_case_of_a_name_or_folder_counts_only_where_the_disk_ignores_it() {
     let dir = Scratch::new("case-stale");
@@ -419,6 +527,71 @@ fn another_case_of_a_name_or_folder_counts_only_where_the_disk_ignores_it() {
             moved.unwrap();
             assert_eq!(the(&s, &dir.path(to)), photo, "{record}: another file's record does not stand in the way");
             assert_eq!(the(&s, &dir.path(record)), gone, "{record}: and is left alone");
+        }
+    }
+}
+
+/// Where the folder holds nothing to ask whether it ignores letter case, a record in another case
+/// is taken to be in the way.
+#[cfg(unix)]
+#[test]
+fn a_folder_with_nothing_to_ask_counts_another_case_as_the_same_file() {
+    let dir = Scratch::new("case-unasked");
+    png(&dir.path("in/a.png"), 1);
+    png(&dir.path("out/A.png"), 2);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [dir.path("out/A.png")]})).unwrap();
+    std::fs::remove_file(dir.path("out/A.png")).unwrap();
+    // neither a link to nothing nor a name whose capitals differ in length tells
+    std::os::unix::fs::symlink(dir.0.join("nowhere.png"), dir.0.join("out/Broken.png")).unwrap();
+    std::fs::write(dir.path("out/straße.txt"), "x").unwrap();
+    browse(&mut s, &dir.path("in"));
+    let a = the(&s, &dir.path("in/a.png"));
+    let e = move_to(&mut s, &[a], &dir.path("out")).unwrap_err().to_string();
+    assert!(e.contains("missing") && dir.has("in/a.png"), "{e}");
+}
+
+/// Two hard links of their own in the destination do not make it a folder that ignores letter case.
+#[cfg(unix)]
+#[test]
+fn hard_links_in_the_destination_do_not_hide_that_case_counts() {
+    let dir = Scratch::new("case-probe");
+    png(&dir.path("out/b.png"), 1);
+    if dir.has("out/B.PNG") {
+        lightcraft_testkit::skip!(System, "this volume ignores letter case: b.png and B.PNG are one entry");
+        return;
+    }
+    std::fs::hard_link(dir.0.join("out/b.png"), dir.0.join("out/B.PNG")).unwrap();
+    png(&dir.path("in/z.png"), 2);
+    png(&dir.path("out/Z.png"), 3);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [dir.path("out/Z.png")]})).unwrap();
+    let gone = the(&s, &dir.path("out/Z.png"));
+    std::fs::remove_file(dir.path("out/Z.png")).unwrap();
+    browse(&mut s, &dir.path("in"));
+    let z = the(&s, &dir.path("in/z.png"));
+    move_to(&mut s, &[z], &dir.path("out")).unwrap();
+    assert_eq!(the(&s, &dir.path("out/Z.png")), gone);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_does_not_move_with_the_file_it_points_at_by_a_path() {
+    for (tag, target, refused) in [("link-absolute", None, true), ("link-beside", Some("a.png"), false)] {
+        let dir = Scratch::new(tag);
+        png(&dir.path("in/a.png"), 1);
+        let target = target.map_or_else(|| dir.0.join("in/a.png"), PathBuf::from);
+        std::os::unix::fs::symlink(target, dir.0.join("in/b.png")).unwrap();
+        let mut s = Session::new().with_fs();
+        browse(&mut s, &dir.path("in"));
+        let ids = [the(&s, &dir.path("in/a.png")), the(&s, &dir.path("in/b.png"))];
+        let moved = move_to(&mut s, &ids, &dir.path("out"));
+        if refused {
+            let e = moved.unwrap_err().to_string();
+            assert!(e.contains("is a link to") && dir.has("in/a.png") && dir.has("in/b.png"), "{e}");
+        } else {
+            moved.unwrap();
+            assert_eq!(std::fs::read(dir.path("out/b.png")).unwrap(), std::fs::read(dir.path("out/a.png")).unwrap());
         }
     }
 }

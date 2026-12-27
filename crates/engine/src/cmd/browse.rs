@@ -326,7 +326,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move to Folder",
             [],
             None,
-            "{folder, ids?} — move the photos' files (default: the selection) with their XMP sidecars into `folder` on disk and relink them; virtual copies follow their master; across volumes the file is copied, verified and only then removed; never overwrites (a name taken in `folder`, by a file or by a sidecar with other contents, refuses the whole move); library and Local moves alike are also refused when a record (missing, in Recently Deleted, edited…) is where a file would arrive with its file missing, or is of a moving file under another path (a link, other letter case) — an untouched Local one that is not selected or being edited is dropped instead, in the same undo step; Local photos move too and stay Local; missing/offline photos are refused; one undo step (undo moves them back) → {moved, folder}",
+            "{folder, ids?} — move the photos' files (default: the selection) with their XMP sidecars into `folder` on disk and relink them; virtual copies follow their master; across volumes the file is copied, verified and only then removed; never overwrites (a name taken in `folder`, by a file or by a sidecar with other contents, refuses the whole move, as does a symlink moving with the file it points at by a path); library and Local moves alike are also refused when a record (missing, in Recently Deleted, edited…) is where a file would arrive with its file missing, or is of a moving file under another path (a link, other letter case) — an untouched Local one that is not selected or being edited is dropped instead, in the same undo step; Local photos move too and stay Local; missing/offline photos are refused; one undo step (undo moves them back) → {moved, folder}",
             always,
             move_to_folder
         ),
@@ -527,16 +527,30 @@ fn goes_with(from: &Path, other: &Path) -> bool {
 }
 
 /// Whether the folder `dir` finds a file under another letter case than its own, asked of an entry
-/// in it, or else of the folder's own name; nothing is written. `true` when there is no letter to
+/// in it that has a plain (ASCII) name and is there; nothing is written. `true` when it holds none to
 /// ask with, so no record is let take an arriving file unnoticed.
 fn ignores_case(dir: &Path) -> bool {
-    let other_case = |name: &str| [name.to_uppercase(), name.to_lowercase()].into_iter().find(|n| n != name);
-    let finds = |entry: &Path, name: String| lightcraft_catalog::safe_file::same_file(entry, &entry.with_file_name(name));
-    let mut entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
-    if let Some((entry, name)) = entries.find_map(|e| Some((e.path(), other_case(e.file_name().to_str()?)?))) {
-        return finds(&entry, name);
-    }
-    dir.file_name().and_then(|n| n.to_str()).and_then(other_case).is_none_or(|name| finds(dir, name))
+    let probe = std::fs::read_dir(dir).into_iter().flatten().flatten().find_map(|e| {
+        let name = e.file_name().into_string().ok().filter(|n| n.is_ascii())?;
+        let other = [name.to_ascii_uppercase(), name.to_ascii_lowercase()].into_iter().find(|n| *n != name)?;
+        let entry = e.path();
+        entry.exists().then(|| (entry.with_file_name(other), entry))
+    });
+    // (two names listed apart are two files, however they are linked)
+    probe.is_none_or(|(other, entry)| {
+        lightcraft_catalog::safe_file::same_file(&entry, &other) && !crate::rename::both_listed(&crate::rename::RealFs, &entry, &other)
+    })
+}
+
+/// A moving link and the moving file it names, by a path that would not find it from another folder
+/// (any but a bare file name, which names the file that moves along).
+fn stranded_link(plans: &[crate::rename::RenamePlan]) -> Option<(&str, &str)> {
+    let files: Vec<&str> = plans.iter().filter_map(|p| p.from_path.as_deref()).collect();
+    let link = |p: &str| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    files.iter().filter(|f| std::fs::read_link(f).is_ok_and(|to| to.components().count() > 1)).find_map(|f| {
+        let named = files.iter().find(|o| !link(o) && lightcraft_catalog::safe_file::same_file(Path::new(f), Path::new(o)))?;
+        Some((*f, *named))
+    })
 }
 
 /// The files a move takes into `dir`, as the records they would leave wrong are looked for.
@@ -700,6 +714,9 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
     let n = plans.len();
     if n == 0 {
         return Ok(json!({"moved": 0, "folder": folder}));
+    }
+    if let Some((link, file)) = stranded_link(&plans) {
+        return Err(bad(C, format!("{link} is a link to {file} and would lose it if both moved: nothing was moved. Move the link without it")));
     }
     let cleared = make_way(s, &plans, dir).map_err(|e| bad(C, e))?;
     let moves: Vec<(String, String)> = plans.iter().filter_map(|p| p.from_path.clone().zip(p.to_path.clone())).collect();

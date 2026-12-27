@@ -389,9 +389,11 @@ fn single_photo(op: &Op, depth: usize) -> Option<PhotoId> {
 }
 
 /// Which of the undo steps `steps` (oldest first) [`Session::merge_undo`] keeps apart for the files
-/// they move: those that move or rename a photo one of the steps adds, and any after them that change
-/// it or a copy of it. Redo plans a step's file moves from the records as they are before the step, and
-/// a step that also adds the photo has none to go by there: the catalog would follow, the file stay.
+/// they move. None, unless one moves or renames a photo one of the steps adds: redo plans a step's file
+/// moves from the records as they are before the step, and a step that also adds the photo has none to go
+/// by there, so the catalog would follow and the file stay. Then every step that moves files is kept apart
+/// (photos with nothing in common can still pass through one path, so they are undone in turn), and any
+/// after one that changes its photos or their copies.
 fn apart_for_files(catalog: &Catalog, steps: &[UndoEntry]) -> Vec<bool> {
     // (a step's op takes it back: the step that added a photo removes it)
     let mut added = HashSet::new();
@@ -409,13 +411,9 @@ fn apart_for_files(catalog: &Catalog, steps: &[UndoEntry]) -> Vec<bool> {
         Some(lightcraft_catalog::Source::File { path }) => Some(path.as_str()),
         _ => None,
     };
-    let moved: HashSet<PhotoId> = steps
-        .iter()
-        .flat_map(|e| rename::file_sources(&e.op))
-        .filter(|(id, before, _)| added.contains(id) && now(*id) != Some(before.as_str()))
-        .map(|(id, ..)| id)
-        .collect();
-    if moved.is_empty() {
+    let moved_added =
+        steps.iter().flat_map(|e| rename::file_sources(&e.op)).any(|(id, before, _)| added.contains(&id) && now(id) != Some(before.as_str()));
+    if !moved_added {
         return vec![false; steps.len()];
     }
     let mut held: HashSet<PhotoId> = HashSet::new();
@@ -423,7 +421,7 @@ fn apart_for_files(catalog: &Catalog, steps: &[UndoEntry]) -> Vec<bool> {
         .iter()
         .map(|e| {
             let photos = changed_photos(&e.op);
-            let apart = !photos.is_disjoint(&held) || rename::file_sources(&e.op).iter().any(|(id, ..)| moved.contains(id));
+            let apart = !photos.is_disjoint(&held) || !rename::file_sources(&e.op).is_empty();
             if apart {
                 held.extend(photos);
                 let copies: Vec<PhotoId> = catalog.photos().filter(|p| p.copy_of.is_some_and(|of| held.contains(&of))).map(|p| p.id).collect();
@@ -1935,7 +1933,7 @@ impl Session {
     ///
     /// A step that switched the sort ([`UndoEntry::sort`]: a merged step has no one sort to put back) stays a step of
     /// its own, and so do those that leave the sidecars alone ([`UndoEntry::leave_sidecars`]) when only some do, and
-    /// a move or rename of a photo these steps add, with what changed it since ([`apart_for_files`]); the
+    /// the file moves and renames when one is of a photo these steps add ([`apart_for_files`]); the
     /// others are folded. The ones apart keep their order and go below the folded step, or else above it, moving only
     /// past steps that change none of the same photos and albums; when neither can be done, all stay apart.
     pub fn merge_undo(&mut self, n: usize, label: &str) {
