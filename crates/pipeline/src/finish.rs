@@ -213,7 +213,7 @@ impl GrainModel {
             | Process::V31
             | Process::V37
             | Process::V42
-            | Process::V43
+            | Process::V44
                 if draft =>
             {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
@@ -237,7 +237,7 @@ impl GrainModel {
             | Process::V31
             | Process::V37
             | Process::V42
-            | Process::V43 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
+            | Process::V44 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
 }
@@ -424,7 +424,7 @@ pub struct FinishParams {
     /// Process V18: Highlights acts relative to the frame's tonal range, exposure included ([`crate::hs_range`]); from
     /// process V42 global Shadows does too.
     pub hs_range: Option<crate::hs_range::FrameRange>,
-    /// Process V43: Highlights follows the frame's light ([`crate::hs_range::LightHighlights`]) instead of its range.
+    /// Process V44: Highlights follows the frame's light ([`crate::hs_range::LightHighlights`]) instead of its range.
     pub hl_follows_light: bool,
     pub clar: f32,
     pub tex: f32,
@@ -501,7 +501,7 @@ impl FinishParams {
     }
 
     /// What the channels' mean adds to the base layer in row `y` before global Shadows (process V42) or Highlights
-    /// (V43) read their tone there ([`crate::hs_range::FrameLight::mean`]); empty when neither does.
+    /// (V44) read their tone there ([`crate::hs_range::FrameLight::mean`]); empty when neither does.
     fn tone_mean(&self, range: &crate::hs_range::RangeCurves, y: usize) -> Vec<f32> {
         let reads = range.shadows.is_some() || range.highlights.as_ref().is_some_and(crate::hs_range::HighlightCurve::reads_tone);
         let Some(light) = self.hs_range.as_ref().and_then(|r| r.light.as_ref()).filter(|_| reads) else { return Vec::new() };
@@ -866,7 +866,7 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         | Process::V31
         | Process::V37
         | Process::V42
-        | Process::V43 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
+        | Process::V44 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
             Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
             None if crate::light_v3::even_blacks(s, info) => ToneMap::rolloff_hdr(l.contrast, 0.0, 0.0, peak),
             None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
@@ -1833,7 +1833,7 @@ fn proraw_tone(map: &crate::proraw::ProRawMap, lr_hs: Option<&crate::proraw::LrH
 /// The log₂ luminances a pixel's local tone reads.
 struct ToneLevels {
     base: f32,
-    /// The base layer as global Shadows and, from V43, Highlights read it ([`FinishParams::tone_mean`]).
+    /// The base layer as global Shadows and, from V44, Highlights read it ([`FinishParams::tone_mean`]).
     shadows: f32,
     /// The pixel's own.
     own: f32,

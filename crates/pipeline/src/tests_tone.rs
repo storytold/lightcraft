@@ -280,44 +280,44 @@ fn shadows_still_lifts_the_darkest_tones_after_dehaze() {
 }
 
 #[test]
-fn v43_highlights_pull_down_the_brightest_tones_of_a_dim_photo() {
+fn v44_highlights_pull_down_the_brightest_tones_of_a_dim_photo() {
     // a dim photo: its brightest tones lie two stops below where V18's Highlights reaches full weight
     let tone = |x: usize| -6.0 + 6.0 * x as f32 / 1000.0;
     let src = Rgb32f::from_fn(1000, 64, |x, _| [0.18 * tone(x).exp2(); 3]);
     let shot = |p: Process, h: f64| render(&src, &SourceInfo::default(), &with_on(p, "light.highlights", h), &RenderRequest::fit(1000, 64)).image;
     let drop = |p: Process| field(&shot(p, 0.0), 900) - field(&shot(p, -100.0), 900);
-    let (v42, v43) = (drop(Process::V42), drop(Process::V43));
-    assert!(v43 > 2.0 * v42 && v43 > 10.0, "V42 {v42}, V43 {v43}");
+    let (v42, v44) = (drop(Process::V42), drop(Process::V44));
+    assert!(v44 > 2.0 * v42 && v44 > 10.0, "V42 {v42}, V44 {v44}");
     // and leaves the darkest ones alone
-    let dark = field(&shot(Process::V43, 0.0), 20) - field(&shot(Process::V43, -100.0), 20);
+    let dark = field(&shot(Process::V44, 0.0), 20) - field(&shot(Process::V44, -100.0), 20);
     assert!(dark.abs() < 1.5, "{dark}");
 }
 
 #[test]
 fn photos_on_v37_keep_their_highlights_until_updated() {
-    // `main` saves edits on V37: their Highlights keep V18's tonal range, as on V31; only V43 follows the light
+    // `main` saves edits on V37: their Highlights keep V18's tonal range, as on V31; only V44 follows the light
     let tone = |x: usize| -6.0 + 6.0 * x as f32 / 1000.0;
     let src = Rgb32f::from_fn(1000, 64, |x, _| [0.18 * tone(x).exp2(); 3]);
     let shot = |p: Process| render(&src, &SourceInfo::default(), &with_on(p, "light.highlights", -100.0), &RenderRequest::fit(1000, 64)).image;
     assert!(shot(Process::V37) == shot(Process::V31), "V37 renders Highlights as V31");
-    assert!(shot(Process::V43) != shot(Process::V42), "V43 moves them, V42 does not");
+    assert!(shot(Process::V44) != shot(Process::V42), "V44 moves them, V42 does not");
 }
 
 #[test]
-fn a_preview_and_an_export_get_the_same_v43_highlights() {
+fn a_preview_and_an_export_get_the_same_v44_highlights() {
     // as for Shadows: Highlights alone measures the light with one filter, whatever the output's
     let src = Rgb32f::from_fn(960, 640, |x, y| if (x * 7 + y * 13) % 97 == 0 { [2.0; 3] } else { [0.002 + 0.00002 * x as f32; 3] });
-    let s = with_on(Process::V43, "light.highlights", -100.0);
+    let s = with_on(Process::V44, "light.highlights", -100.0);
     let [preview, export] = [Downscale::Smooth, Downscale::Sharp]
         .map(|downscale| render(&src, &SourceInfo::default(), &s, &RenderRequest { downscale, ..RenderRequest::fit(960, 640) }).image);
     assert!(preview == export);
 }
 
 #[test]
-fn a_crop_leaves_v43_highlights_as_it_is() {
+fn a_crop_leaves_v44_highlights_as_it_is() {
     // a bright sky on the left, darker steps on the right
     let src = Rgb32f::from_fn(1000, 64, |x, _| [0.18 * [1.5, 0.5, -1.0, -3.0, -6.0f32][x / 200].exp2(); 3]);
-    let mut s = with_on(Process::V43, "light.highlights", -100.0);
+    let mut s = with_on(Process::V44, "light.highlights", -100.0);
     let whole = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(1000, 64)).image;
     s.crop.geometry.rect = lightcraft_geom::Rect::new(0.0, 0.0, 0.6, 1.0);
     let bright = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(600, 64)).image;
@@ -328,10 +328,10 @@ fn a_crop_leaves_v43_highlights_as_it_is() {
 }
 
 #[test]
-fn v43_highlights_down_and_shadows_up_never_swap_tones() {
+fn v44_highlights_down_and_shadows_up_never_swap_tones() {
     let tone = |x: usize| [-7.0, -1.2, -0.2, 1.9, 2.4f32][[150, 300, 450, 950].iter().filter(|&&e| x >= e).count()];
     let src = Rgb32f::from_fn(1000, 64, |x, _| [0.18 * tone(x).exp2(); 3]);
-    let mut s = on(Process::V43);
+    let mut s = on(Process::V44);
     (s.light.highlights, s.light.shadows) = (-100.0, 100.0);
     let img = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(1000, 64)).image;
     let fields: Vec<f32> = [20, 185, 335, 600].into_iter().map(|x| field(&img, x)).collect();

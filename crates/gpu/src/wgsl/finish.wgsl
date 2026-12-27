@@ -155,7 +155,7 @@ fn hs_range_highlights(hh: f32, base: f32) -> f32 {
     return hh * amp * sstep(low, 2.8, base);
 }
 
-// `hs_range::LightHighlights::highlights` (process V43): Highlights from the frame's light to its bright end, on `tone`
+// `hs_range::LightHighlights::highlights` (process V44): Highlights from the frame's light to its bright end, on `tone`
 // (the base layer plus the channels' mean, `shadow_mean`).
 fn hl_light_highlights(hh: f32, level: f32) -> f32 {
     if (hh == 0.0) {
@@ -1287,7 +1287,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let hh = pf(F_HL) + lt[4];
     let ss = pf(F_SH) + lt[5];
     if (hh != 0.0 || pf(F_SH) != 0.0 || lt[5] != 0.0) {
-        // the tone global Shadows (V42) and Highlights (V43) read: the base layer of the channels' mean
+        // the tone global Shadows (V42) and Highlights (V44) read: the base layer of the channels' mean
         let tone = base + shadow_mean(x, y);
         if (pu(F_HL_LIGHT) != 0u) {
             delta += hl_light_highlights(hh, tone);

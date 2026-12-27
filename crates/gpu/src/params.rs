@@ -40,7 +40,7 @@ const FIELDS: &[(&str, usize)] = &[
     ("HS_RANGE", 1),
     ("HS_RANGE_LO", 1),
     ("HS_RANGE_HI", 1),
-    // `hs_range::LightHighlights` (process V43)
+    // `hs_range::LightHighlights` (process V44)
     ("HL_LIGHT", 1),
     ("HL_START", 1),
     ("HL_DARK", 1),
@@ -51,7 +51,7 @@ const FIELDS: &[(&str, usize)] = &[
     ("SH_KNEE", 1),
     ("SH_PEAK", 1),
     ("SH_TOP", 1),
-    // `hs_range::FrameLight::mean`, for Shadows (V42) and Highlights (V43): its size and offset in `aux`
+    // `hs_range::FrameLight::mean`, for Shadows (V42) and Highlights (V44): its size and offset in `aux`
     ("SH_MEAN_W", 1),
     ("SH_MEAN_H", 1),
     ("SH_MEAN_OFF", 1),
@@ -368,7 +368,7 @@ fn haze_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams, haze: Optio
     }
 }
 
-/// Global Shadows relative to the frame (process V42, `hs_range::ShadowRange`) and Highlights following its light (V43,
+/// Global Shadows relative to the frame (process V42, `hs_range::ShadowRange`) and Highlights following its light (V44,
 /// `hs_range::LightHighlights`), with the small plane of the channels' mean they read appended to `aux`.
 fn shadow_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams) {
     let shadows = fp.shadow_range();

@@ -653,7 +653,7 @@ pub(crate) fn frame_airlight(src: Src<'_>, info: &SourceInfo, s: &DevelopSetting
     airlight(&gaussian(&img.map(dark_of), sigma))
 }
 
-/// The tonal range of the whole output frame for process V18's Highlights and process V42's Shadows and V43's Highlights ([`crate::hs_range`]):
+/// The tonal range of the whole output frame for process V18's Highlights and process V42's Shadows and V44's Highlights ([`crate::hs_range`]):
 /// measured in the base layer of a small render of it (`proxy_w` × `proxy_h`), so that a window, a preview and an export of
 /// one photo share it. Before exposure, like [`Prepared::base`](crate::Prepared), and after the same stages before it that
 /// change tone: Convert Negative when it is on, the camera's local tone mapping when it is on, then the white balance (as
@@ -697,7 +697,7 @@ pub(crate) fn frame_range(
     CACHE.get(src, key, || frame_range_uncached(src, info, s, frame, (proxy_w, proxy_h), stages, haze))
 }
 
-/// Whether a slider reads the light of [`frame_range`]: global Shadows, and from V43 Highlights
+/// Whether a slider reads the light of [`frame_range`]: global Shadows, and from V44 Highlights
 /// ([`crate::hs_range::reads_light`]).
 fn reads_light(info: &SourceInfo, s: &DevelopSettings) -> bool {
     crate::hs_range::reads_light(s, crate::proraw::active(s, info).is_some())

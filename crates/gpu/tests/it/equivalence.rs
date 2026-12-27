@@ -1669,7 +1669,7 @@ fn hs_range_shadows_match() {
     }
 }
 
-/// Process V43's Highlights from the frame's light, on the tones of the channels' mean: both directions, with Shadows,
+/// Process V44's Highlights from the frame's light, on the tones of the channels' mean: both directions, with Shadows,
 /// Exposure and Highlights in a mask, in a window and at a zoom.
 #[test]
 fn light_highlights_match() {
@@ -1679,15 +1679,15 @@ fn light_highlights_match() {
     let src = scene(0, 960, 640);
     let raw = SourceInfo { raw: true, ..Default::default() };
     let req = RenderRequest::fit(720, 720);
-    let mut s = DevelopSettings { process: Process::V43.version(), ..Default::default() };
+    let mut s = DevelopSettings { process: Process::V44.version(), ..Default::default() };
     s.light.highlights = -100.0;
-    check("V43 Highlights -100", &src, &raw, &s, &req);
+    check("V44 Highlights -100", &src, &raw, &s, &req);
     s.light.highlights = 100.0;
-    check("V43 Highlights +100", &src, &raw, &s, &req);
+    check("V44 Highlights +100", &src, &raw, &s, &req);
     s.light.highlights = -70.0;
     s.light.shadows = 60.0;
     s.light.exposure = -0.5;
-    check("V43 Highlights, Shadows, Exposure", &src, &raw, &s, &req);
+    check("V44 Highlights, Shadows, Exposure", &src, &raw, &s, &req);
     s.masks = vec![Mask {
         components: vec![MaskComponent {
             name: None,
@@ -1698,13 +1698,13 @@ fn light_highlights_match() {
         adjust: lightcraft_develop::LocalAdjustments { highlights: -40.0, ..Default::default() },
         ..Default::default()
     }];
-    check("V43 Highlights, in a mask too", &src, &raw, &s, &req);
+    check("V44 Highlights, in a mask too", &src, &raw, &s, &req);
     let zoomed = RenderRequest::fit(3600, 3600);
     for (req, window) in [
         (req, lightcraft_pipeline::PixelWindow { x: 400, y: 240, w: 320, h: 240 }),
         (zoomed, lightcraft_pipeline::PixelWindow { x: 1500, y: 900, w: 400, h: 300 }),
     ] {
-        check("V43 Highlights in a window", &src, &raw, &s, &RenderRequest { window: Some(window), ..req });
+        check("V44 Highlights in a window", &src, &raw, &s, &RenderRequest { window: Some(window), ..req });
     }
 }
 

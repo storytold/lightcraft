@@ -1,9 +1,9 @@
-# Highlights and Shadows relative to the photo's own tones (processes V18, V42 and V43)
+# Highlights and Shadows relative to the photo's own tones (processes V18, V42 and V44)
 
 > **Changes:** [revision history](#revision-history)
 
-From process V42 global Shadows depends on the photo too: see [Shadows (process V42)](#shadows-process-v42). From V43
-Highlights follows the same light instead of the tonal range: see [Highlights (process V43)](#highlights-process-v43). The
+From process V42 global Shadows depends on the photo too: see [Shadows (process V42)](#shadows-process-v42). From V44
+Highlights follows the same light instead of the tonal range: see [Highlights (process V44)](#highlights-process-v44). The
 rest of this page is about V18.
 
 Process V18 makes Highlights act relative to the photo's own tonal range, as Lightroom's does. V1 to V17 are unchanged
@@ -262,7 +262,7 @@ rule of this kind.
 - The black point Lightroom takes off a picture follows its darkest part, so its Shadows moves it too. V42's
   [base curve](default-tone.md#the-darkest-tones-process-v42) keeps one for all.
 
-## Highlights (process V43)
+## Highlights (process V44)
 
 V18's Highlights follows the frame's tonal range, and it reaches full weight at a fixed tone, 2.8 stops above middle grey.
 On a photo without very bright tones it hardly acts: on 19 Sony ILCE-7CR and Panasonic DMC-G70 photos measured by
@@ -271,7 +271,7 @@ than about 1.8 stops above middle grey at most 0.2. Lightroom's Highlights is th
 below a start point, then a constant pull per stop up to the photo's bright end. What moves from photo to photo is mostly
 the start, which lies lower the further the darks lie below the light, not the strength.
 
-### What V43 does
+### What V44 does
 
 Tones are in stops from middle grey before the base curve, Exposure and Dehaze included, read as Shadows reads them since V42: the
 base layer plus the difference the mean of the three channels makes (`FrameLight::mean`). It reads them before Shadows,
@@ -317,7 +317,7 @@ The error of the slider's effect, lightness RMS (OkLab × 100), mean over Highli
 
 Computed by @noddings outside the app on LightCraft's base layer (V18 computed the same way is within 0.1 of its renders):
 
-| Photos | Lightroom's own change | V18 | First rule | V43 |
+| Photos | Lightroom's own change | V18 | First rule | V44 |
 |---|---:|---:|---:|---:|
 | 17 in no fit (14 ILCE-7CR, 3 DMC-G70) | 4.73 | 4.14 | 1.49 | 1.26 |
 | 37 used for the fit | 4.29 | 3.07 | 1.39 | 1.18 |
@@ -329,7 +329,7 @@ Rendered by LightCraft against Camera Raw (Adobe Standard, 1,500 px) on 64 Panas
 the light after Exposure and Dehaze. These have not been rerun on V42's Shadows yet. Each body has its own profile, and each
 photo's geometry is matched on its unedited pair first.
 
-| Photos | V31 | First rule | V43 |
+| Photos | V31 | First rule | V44 |
 |---|---:|---:|---:|
 | All 64 | 3.04 | 1.63 | 1.45 |
 | 6 DC-S5 | 2.00 | 1.22 | 0.88 |
@@ -364,5 +364,5 @@ gets 0.88 of Lightroom's change.
 | 2026-12-03 | patch | The range is measured after the camera's local tone map; ProRAW's global Highlights stays in its chain (review on #4100 and #4103) |
 | 2026-12-04 | patch | Black below −14 stops stays out of the range, and the span is capped at 8 stops, just past the fit's widest photo: a black border no longer stretches Highlights to 8× (review on #4100) |
 | 2026-12-04 | minor | Global Shadows linear again under V18, without V13's easing: on the measured base curve it left Shadows too weak (series 2.739 → 2.369 in tone) |
-| 2026-12-27 | minor | Process V43: Highlights from the frame's dark end, mean tone and bright end, on the same tones as Shadows, rule fitted by @noddings (#523, #6917; first claimed as V35, then V36) |
+| 2026-12-27 | minor | Process V44: Highlights from the frame's dark end, mean tone and bright end, on the same tones as Shadows, rule fitted by @noddings (#523, #6917; first claimed as V35, then V36 and V43) |
 | 2026-12-27 | minor | Process V42: global Shadows between the frame's light and its dark end, on the mean of the three channels (#523) |

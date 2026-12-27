@@ -651,7 +651,7 @@ pub struct Plan<'a> {
     /// V30 Dehaze's proxy of the whole output frame, shared across sizes and windows.
     pub haze: Option<Arc<haze::HazeMap>>,
     /// Process V18 with Highlights, or V42 with Shadows: the whole frame's tonal range ([`hs_range`]), from a small render of it so that
-    /// every render of the photo (a window, a preview, an export) shares it. Shadows, and from V43 Highlights, take their
+    /// every render of the photo (a window, a preview, an export) shares it. Shadows, and from V44 Highlights, take their
     /// tones from the uncropped photo.
     pub hs_range: Option<hs_range::FrameRange>,
     /// A windowed render works on a larger window when spots reach into it (see
@@ -720,7 +720,7 @@ fn plan_with<'a>(source: Src<'_>, info: &SourceInfo, s: &'a DevelopSettings, req
         let (pw, ph) = RenderRequest::fit(hs_range::PROXY_EDGE, hs_range::PROXY_EDGE).size(frame);
         local::frame_range(source, info, s, frame, (pw.max(1), ph.max(1)), whole, haze)
     };
-    // (a crop keeps the light of its photo, which Shadows and from V43 Highlights read, measured on a frame of its own)
+    // (a crop keeps the light of its photo, which Shadows and from V44 Highlights read, measured on a frame of its own)
     let photo = (measure && hs_range::reads_light(s, lr_tone))
         .then(|| geometry::Frame { downscale: frame.downscale, ..photo_frame(src, info, s) })
         .filter(|photo| *photo != frame);
