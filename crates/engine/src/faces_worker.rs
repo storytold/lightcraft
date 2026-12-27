@@ -653,37 +653,33 @@ mod tests {
     /// fails answers nobody instead of hanging them.
     #[test]
     fn questions_asked_together_are_answered_in_one_run_each_with_its_own_answer() {
-        use std::sync::atomic::AtomicUsize;
-        let runs = Arc::new(AtomicUsize::new(0));
+        let (started, runs) = channel::<Vec<u32>>();
         let (go, wait) = channel::<()>();
-        let wait = Mutex::new(wait);
-        let counted = runs.clone();
-        let gather = Arc::new(
-            Gather::start("test-gather", 1, 64, move |asks: Vec<u32>| {
-                // the first run waits until it is let go, so the others pile up behind it
-                if counted.fetch_add(1, Ordering::SeqCst) == 0 {
-                    let _ = wait.lock().unwrap().recv();
-                }
-                assert!(!asks.contains(&13), "a run that fails");
-                asks.into_iter().map(|n| n * 2).collect()
-            })
-            .unwrap(),
-        );
-        let askers: Vec<_> = (0..9u32)
-            .map(|n| {
-                let gather = gather.clone();
-                std::thread::spawn(move || (n, gather.ask(n)))
-            })
-            .collect();
-        // let every asker reach the queue, then let the first run go
-        std::thread::sleep(Duration::from_millis(200));
+        let (started, wait) = (Mutex::new(started), Mutex::new(wait));
+        let gather = Gather::start("test-gather", 1, 64, move |asks: Vec<u32>| {
+            started.lock().unwrap().send(asks.clone()).unwrap();
+            // the first run waits until it is let go, so the others pile up behind it
+            if asks.contains(&0) {
+                let _ = wait.lock().unwrap().recv();
+            }
+            assert!(!asks.contains(&13), "a run that fails");
+            asks.into_iter().map(|n| n * 2).collect()
+        })
+        .unwrap();
+        // what `ask` does before it waits, so the test knows every question is in the queue
+        let queue = |n: u32| {
+            let (to, answer) = std::sync::mpsc::sync_channel(1);
+            gather.asks.send((n, to)).unwrap();
+            (n, answer)
+        };
+        let first = queue(0);
+        assert_eq!(runs.recv().unwrap(), [0], "a question that comes alone runs alone");
+        let others: Vec<_> = (1..9).map(queue).collect();
         go.send(()).unwrap();
-        for a in askers {
-            let (n, answer) = a.join().unwrap();
-            assert_eq!(answer, Some(n * 2));
+        for (n, answer) in std::iter::once(first).chain(others) {
+            assert_eq!(answer.recv().ok(), Some(n * 2));
         }
-        let used = runs.load(Ordering::SeqCst);
-        assert!(used < 9, "{used} runs for 9 questions: they were not gathered");
+        assert_eq!(runs.recv().unwrap(), (1..9).collect::<Vec<_>>(), "the questions that waited go together");
         assert_eq!(gather.ask(13), None, "a failed run answers nobody");
         assert_eq!(gather.ask(4), Some(8), "and the next one is answered again");
     }
