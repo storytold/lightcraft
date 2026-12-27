@@ -155,7 +155,7 @@ fn hs_range_highlights(hh: f32, base: f32) -> f32 {
     return hh * amp * sstep(low, 2.8, base);
 }
 
-// finish::shape_headroom, process V40: Whites shapes luminance between SDR white and the peak.
+// finish::shape_headroom, process V47: Whites shapes luminance between SDR white and the peak.
 fn shape_headroom(o: f32) -> f32 {
     let whites = pf(F_HDR_WHITES);
     let peak = pf(F_PEAK);
@@ -184,6 +184,48 @@ fn rgb_tone(c: vec3<f32>) -> vec3<f32> {
         o = vec3<f32>(fb) + vec3<f32>(fa - fb) * (p - vec3<f32>(b)) / (a - b);
     }
     return mul3(PRO_TO_2020, o);
+}
+
+// `vibrance_stage::VibranceStage::apply`: process V41's Vibrance on the scene's light.
+fn vibrance_stage(c: vec3<f32>) -> vec3<f32> {
+    let gain = pf(F_VSTAGE_GAIN);
+    let p = max(mul3(PRO_FROM_2020, c), vec3<f32>(0.0)) * gain;
+    let hi = max(p.x, max(p.y, p.z));
+    let lo = min(p.x, min(p.y, p.z));
+    let span = hi - lo;
+    if (!(span > 0.0 && hi <= 3.4e38)) {
+        return c;
+    }
+    let s = span / hi;
+    let v = pf(F_VSTAGE);
+    var s1 = 0.0;
+    var hi1 = 0.0;
+    if (v > 0.0) {
+        var h = 0.0;
+        if (p.x == hi) {
+            h = 60.0 * (p.y - p.z) / span;
+        } else if (p.y == hi) {
+            h = 120.0 + 60.0 * (p.z - p.x) / span;
+        } else {
+            h = 240.0 + 60.0 * (p.x - p.y) / span;
+        }
+        if (h < 0.0) {
+            h += 360.0;
+        }
+        let skin = select(max((h - 285.0) / 75.0, 0.0), min((45.0 - h) / 15.0, 1.0), h < 45.0);
+        let dark = 1.0 - min(hi / 0.075, 1.0);
+        let share = 1.0 - skin * (1.0 - s * s) * (1.0 - 0.52 * v);
+        let k = 0.85 * v * (1.0 - dark * dark) * share * max(1.0 - lo, 0.0);
+        s1 = s / (1.0 - k * (1.0 - s));
+        hi1 = hi * (1.0 + 0.75 * k * s * (1.0 - s) * max(1.0 - 0.75 * hi, 0.0));
+    } else {
+        s1 = s * (1.0 - pf(F_VSTAGE_FADE) * (1.0 - 0.38 * s - 0.28 * s * s));
+        let t = 0.02 / max(hi, 1e-9);
+        let stops = -2.9 * pf(F_VSTAGE_DARKEN) * s * (1.0 - 0.9 * s) * (1.0 - 0.95 * min(hi, 1.0)) / (1.0 + t * t);
+        hi1 = hi * exp2(stops);
+    }
+    let q = hi1 * (vec3<f32>(1.0) - s1 * ((vec3<f32>(hi) - p) / span));
+    return mul3(PRO_TO_2020, q / gain);
 }
 
 // `Operator::luminance`: scaled by F of the ProPhoto luminance over it.
@@ -1318,6 +1360,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (pu(F_TONE_RGB) != 0u) {
         d = proraw_tone(c, base);
     } else {
+        // --- process V41: Vibrance on the scene's light
+        if (pf(F_VSTAGE) != 0.0) {
+            c = vibrance_stage(c);
+        }
         let yl = lum2020(c);
         let o = shape_headroom(tone_apply(yl));
         if (pu(F_MONOTONE_CHROMA) != 0u) {

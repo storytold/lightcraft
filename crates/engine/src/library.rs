@@ -1244,6 +1244,8 @@ impl Session {
         // nor does a folder's metadata job (dropped here, after the steps that can fail: a library that stays open keeps its job)
         self.folder_metadata = None;
         // nor do tasks waiting in line carry over: they name the old library's photos and folders
+        #[cfg(not(target_arch = "wasm32"))]
+        self.drop_follow_ups();
         let dropped = self.activity.library_changed();
         if dropped > 0 {
             log::info!("library: {dropped} task(s) waiting in line were dropped with the old library");
@@ -1487,6 +1489,7 @@ impl Session {
             crate::cmd::previews::refresh_stale_smart_previews(self);
         }
         self.library_identity = std::sync::Arc::new(());
+        self.sync_frames = Default::default();
         self.trash_retry_survey = None;
         self.last_failed_trash_commit.clear();
         // a library open is a new session for the low-disk alert: look at the drive now
@@ -1787,6 +1790,7 @@ impl Session {
             self.finish_prep_handoff();
             self.release_preview_budget(true);
             self.library_identity = std::sync::Arc::new(());
+            self.sync_frames = Default::default();
             self.trash_retry_survey = None;
             self.last_failed_trash_commit.clear();
         }

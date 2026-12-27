@@ -1512,11 +1512,11 @@ fn curve_stage_matches() {
     s.hdr.enabled = true;
     s.hdr.max_ev = 2.0;
     check("V18 HDR preview", &src, &raw, &s, &req);
-    s.process = Process::V40.version();
+    s.process = Process::V47.version();
     s.light.exposure = 1.5;
     for w in [-100.0, 100.0] {
         s.light.whites = w;
-        check_hdr(&format!("V40 HDR Whites {w}"), &src, &raw, &s, &req, true);
+        check_hdr(&format!("V47 HDR Whites {w}"), &src, &raw, &s, &req, true);
     }
 }
 
@@ -1604,6 +1604,47 @@ fn default_tone_matches() {
     let mut h = v18();
     h.hdr.enabled = true;
     check("V18 default curve, HDR", &src, &plain, &h, &req);
+}
+
+/// Process V41's Vibrance on a raw (`vibrance_stage`): the GPU applies it to the scene's light before the tone map as the
+/// CPU does, on every raw tone curve and with a camera's exposure offset, both signs, with other sliders and in HDR, and
+/// keeps the earlier Vibrance for black & white and for a JPEG.
+#[test]
+fn vibrance_stage_matches() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(0, 480, 320);
+    let req = RenderRequest::fit(360, 360);
+    let curve = lightcraft_pipeline::tone::CameraTone::new(std::array::from_fn(|i| {
+        let x = 0.004 * 1.18f32.powi(i as i32);
+        [x, 1.0 - (-2.0 * x).exp()]
+    }))
+    .unwrap();
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let sources = [
+        ("default curve", SourceInfo { default_tone: Some(0.0), ..raw.clone() }),
+        ("default curve, offset", SourceInfo { default_tone: Some(0.4), ..raw.clone() }),
+        ("profile curve", SourceInfo { camera_tone: Some(curve), camera_tone_rgb: true, ..raw.clone() }),
+        ("camera curve", SourceInfo { camera_tone: Some(curve), ..raw.clone() }),
+        ("generic curve", raw.clone()),
+        ("JPEG", SourceInfo::default()),
+    ];
+    for vibrance in [-100.0, -35.0, 40.0, 100.0] {
+        let mut s = DevelopSettings { process: Process::V41.version(), ..Default::default() };
+        s.color.vibrance = vibrance;
+        for (name, info) in &sources {
+            check(&format!("V41 Vibrance {vibrance}, {name}"), &src, info, &s, &req);
+        }
+        let mut hdr = s.clone();
+        (hdr.hdr.enabled, hdr.light.exposure) = (true, 1.5);
+        check_hdr(&format!("V41 Vibrance {vibrance}, HDR"), &src, &sources[0].1, &hdr, &req, true);
+        (s.light.exposure, s.light.contrast, s.light.shadows, s.color.saturation) = (0.6, 25.0, 40.0, 20.0);
+        s.mixer.orange.sat = 30.0;
+        check(&format!("V41 Vibrance {vibrance} with other sliders"), &src, &sources[1].1, &s, &req);
+        s.treatment = lightcraft_develop::Treatment::Bw;
+        check(&format!("V41 Vibrance {vibrance}, B&W"), &src, &sources[0].1, &s, &req);
+    }
 }
 
 /// Process V18's Highlights relative to the frame's tonal range (`hs_range`): the GPU uses the plan's range as the CPU
@@ -2504,15 +2545,15 @@ fn hdr_float_render_matches() {
     check_hdr("ProRAW HDR", &src, &proraw, &s, &req, true);
     (s.light.contrast, s.light.highlights, s.light.shadows, s.light.whites) = (25.0, -40.0, 30.0, 20.0);
     check_hdr("ProRAW HDR edited", &src, &proraw, &s, &req, true);
-    s.process = Process::V40.version();
-    check_hdr("V40 ProRAW HDR edited", &src, &proraw, &s, &req, true);
+    s.process = Process::V47.version();
+    check_hdr("V47 ProRAW HDR edited", &src, &proraw, &s, &req, true);
     for whites in [-100.0, 100.0] {
-        let mut s = hdr(Process::V40);
+        let mut s = hdr(Process::V47);
         s.hdr.max_ev = 5.0;
         s.light.exposure = 3.0;
         s.light.highlights = -40.0;
         s.light.whites = whites;
-        check_hdr(&format!("V40 HDR Highlights with Whites {whites}"), &src, &raw, &s, &req, true);
+        check_hdr(&format!("V47 HDR Highlights with Whites {whites}"), &src, &raw, &s, &req, true);
     }
     let s = hdr(Process::LATEST);
     for space in lightcraft_pipeline::OutputSpace::ALL {
@@ -2833,15 +2874,15 @@ fn profile_tone_curve_per_channel() {
     let lum = render(&src, &SourceInfo { camera_tone_rgb: false, ..info.clone() }, &s, &req).image;
     let (_, max, _) = diff(&cpu, &lum);
     assert!(max > 4, "the per-channel curve renders like the luminance one");
-    // HDR Whites (V40) on the per-channel curve: saturated reds whose red channel crosses white while their
+    // HDR Whites (V47) on the per-channel curve: saturated reds whose red channel crosses white while their
     // luminance stays below it take the per-channel shaping on both
-    let mut s = DevelopSettings { process: Process::V40.version(), ..Default::default() };
+    let mut s = DevelopSettings { process: Process::V47.version(), ..Default::default() };
     s.hdr.enabled = true;
     s.hdr.max_ev = 2.0;
     s.light.exposure = 1.0;
     for whites in [-100.0, 100.0] {
         s.light.whites = whites;
-        check_hdr(&format!("V40 HDR Whites {whites}, per-channel curve"), &src, &info, &s, &req, true);
+        check_hdr(&format!("V47 HDR Whites {whites}, per-channel curve"), &src, &info, &s, &req, true);
     }
 }
 

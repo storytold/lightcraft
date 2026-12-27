@@ -348,7 +348,7 @@ fn an_sdr_only_look_whose_curve_the_photo_already_has_leaves_the_photos_vignette
 }
 
 #[test]
-fn whites_moves_hdr_highlights_on_v40() {
+fn whites_moves_hdr_highlights_on_v47() {
     let src = Rgb32f::from_fn(32, 16, |_, _| [2.0; 3]);
     let req = RenderRequest { depth: OutputDepth::F32Hdr, ..RenderRequest::fit(32, 16) };
     let camera = SourceInfo { camera_tone: crate::tone::default_raw_camera_tone(), ..raw() };
@@ -364,12 +364,12 @@ fn whites_moves_hdr_highlights_on_v40() {
             }
         };
         use lightcraft_develop::Process;
-        let mid = sample(Process::V40, 0.0);
-        let low = sample(Process::V40, -100.0);
-        let high = sample(Process::V40, 100.0);
+        let mid = sample(Process::V47, 0.0);
+        let low = sample(Process::V47, -100.0);
+        let high = sample(Process::V47, 100.0);
         assert!((1.0..4.0).contains(&mid));
         assert!(low < mid - 0.05 && high > mid + 0.05 && high <= 4.0, "{low} {mid} {high}");
-        // V37, the process V40 builds on, and every earlier one leave the headroom to the tone map, also the
+        // V37, the process V47 builds on, and every earlier one leave the headroom to the tone map, also the
         // shipped V30, V31 and V37 with Whites set
         for old in [Process::V18, Process::V26, Process::V28, Process::V30, Process::V31, Process::V37] {
             assert_eq!(mid, sample(old, 0.0), "{old:?}");
@@ -384,7 +384,7 @@ fn hdr_whites_preserves_tone_order_and_unaffected_renders() {
     let ramp = Rgb32f::from_fn(192, 8, |x, _| [2.0f32.powf(x as f32 / 16.0 - 5.0); 3]);
     for whites in [-100.0, 0.0, 100.0] {
         let mut s = hdr_on(2.0);
-        s.process = Process::V40.version();
+        s.process = Process::V47.version();
         s.light.whites = whites;
         let old = DevelopSettings { process: Process::V37.version(), ..s.clone() };
         for src in [&ramp, &sunset()] {
@@ -424,7 +424,7 @@ fn hdr_whites_stays_in_the_proraw_chain() {
     };
     let old = samples(Process::V37);
     assert!(old.iter().any(|v| *v > 1.0));
-    assert_eq!(old, samples(Process::V40));
+    assert_eq!(old, samples(Process::V47));
 }
 
 #[test]
@@ -432,7 +432,7 @@ fn hdr_whites_shapes_the_result_of_highlights() {
     let src = Rgb32f::from_fn(32, 16, |_, _| [2.0; 3]);
     for highlights in [-50.0, 50.0] {
         let mut s = hdr_on(2.0);
-        s.process = lightcraft_develop::Process::V40.version();
+        s.process = lightcraft_develop::Process::V47.version();
         s.light.highlights = highlights;
         let neutral = deep(&src, &s, OutputDepth::F32Hdr)[0];
         assert!((1.0..4.0).contains(&neutral));
@@ -473,18 +473,18 @@ fn hdr_whites_on_a_per_channel_profile_curve_shapes_the_channel_above_white() {
     let order = |c: [f32; 3]| (c[0] >= c[1], c[1] >= c[2], c[0] >= c[2]);
     let mut crossed = 0;
     for level in [0.8f32, 1.2, 1.6, 2.0] {
-        let mid = sample(&rgb, level, Process::V40, 0.0);
-        assert_eq!(mid, sample(&rgb, level, Process::V37, 0.0), "{level}: V40 without Whites renders as V37");
-        let flat = sample(&lum, level, Process::V40, 0.0);
+        let mid = sample(&rgb, level, Process::V47, 0.0);
+        assert_eq!(mid, sample(&rgb, level, Process::V37, 0.0), "{level}: V47 without Whites renders as V37");
+        let flat = sample(&lum, level, Process::V47, 0.0);
         if max(mid) <= 1.0 || luminance(flat) >= 1.0 || luminance(mid) >= 1.0 {
             continue;
         }
         crossed += 1;
-        let (low, high) = (sample(&rgb, level, Process::V40, -100.0), sample(&rgb, level, Process::V40, 100.0));
+        let (low, high) = (sample(&rgb, level, Process::V47, -100.0), sample(&rgb, level, Process::V47, 100.0));
         assert!(max(low) < max(mid) && max(mid) < max(high) && max(high) <= 4.0, "{level}: {low:?} {mid:?} {high:?}");
         assert!([low, high].iter().all(|c| order(*c) == order(mid) && c.iter().all(|v| v.is_finite() && *v >= 0.0)), "{level}");
         for w in [-100.0, 100.0] {
-            assert_eq!(sample(&lum, level, Process::V40, w), sample(&lum, level, Process::V37, w), "{level} {w}: luminance below white");
+            assert_eq!(sample(&lum, level, Process::V47, w), sample(&lum, level, Process::V37, w), "{level} {w}: luminance below white");
         }
     }
     assert!(crossed > 0, "no level puts one channel above white and the luminance below it");

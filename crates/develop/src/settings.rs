@@ -168,17 +168,23 @@ pub enum Process {
     /// tint the shadows of a mask; V1 to V31 average every pixel's chromaticity alike.
     /// Processes 32 to 36 are taken by open work and render as V31 in this build.
     V37,
-    /// V37 with Whites also shaping HDR luminance between SDR white and the render peak (#5507).
-    /// `ProcessVersion(38)` and `ProcessVersion(39)` name no process in this build and render as V37.
-    V40,
+    /// V37, with Vibrance on a raw acting on the scene's light right before the tone curve, by a rule measured
+    /// against Lightroom (`lightcraft_pipeline::vibrance_stage`, `docs/vibrance-stage.md`, issue #521); V1 to V37
+    /// scale OkLCh chroma after the tone map.
+    /// Processes 38 to 40 are taken by open work and render as V37 in this build.
+    V41,
+    /// V41 with Whites also shaping HDR luminance between SDR white and the render peak (#5507); V1 to V41 leave
+    /// that headroom to the tone map alone.
+    /// Processes 42 to 46 are taken by open work and render as V41 in this build.
+    V47,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10; 20 and 21 name none and render as V19; 25 names none and renders as V24; 27 names none and
-    /// renders as V26; 29 names none and renders as V28; 32 to 36 name none and render as V31; 38 and 39 name none
-    /// and render as V37).
-    pub const ALL: [Process; 25] = [
+    /// renders as V26; 29 names none and renders as V28; 32 to 36 name none and render as V31; 38 to 40
+    /// name none and render as V37; 42 to 46 name none and render as V41).
+    pub const ALL: [Process; 26] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -203,9 +209,10 @@ impl Process {
         Process::V30,
         Process::V31,
         Process::V37,
-        Process::V40,
+        Process::V41,
+        Process::V47,
     ];
-    pub const LATEST: Process = Process::V40;
+    pub const LATEST: Process = Process::V47;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -233,7 +240,8 @@ impl Process {
             Process::V30 => ProcessVersion(30),
             Process::V31 => ProcessVersion(31),
             Process::V37 => ProcessVersion(37),
-            Process::V40 => ProcessVersion(40),
+            Process::V41 => ProcessVersion(41),
+            Process::V47 => ProcessVersion(47),
         }
     }
 }
