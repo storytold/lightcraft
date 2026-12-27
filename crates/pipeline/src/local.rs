@@ -2,6 +2,7 @@
 //! needs (edge-aware base layer for highlights/shadows, clarity/texture bands, dehaze veil),
 //! backed by `craft_develop::local`.
 
+use std::any::Any;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use lightcraft_color::Xy;
@@ -627,20 +628,21 @@ impl<K: PartialEq, V: Clone> SourceCache<K, V> {
     }
 }
 
-/// The camera's local tone map in a key: known by its buffer and held weakly, as the source is in [`SourceCache`].
-pub(crate) struct SameMap(Weak<crate::local_tone::LocalTone>);
-
-impl SameMap {
-    /// The map of a render of `s`, where it is on.
-    pub(crate) fn of(info: &SourceInfo, s: &DevelopSettings) -> Option<SameMap> {
-        info.local_tone.as_ref().filter(|_| crate::local_tone::enabled(info, s)).map(|map| SameMap(Arc::downgrade(map)))
+/// A number for something a photo brings to its renders besides its pixels, such as its gain map, for the keys of what is made
+/// with it: the same for as long as it is the same buffer, and never given to another. As in [`SourceCache`], the weak
+/// reference keeps the buffer's address from being used again, and its content from being changed in place.
+pub(crate) fn id_of<T: Any + Send + Sync>(part: &Arc<T>) -> u64 {
+    static KNOWN: Mutex<(u64, Vec<(Weak<dyn Any + Send + Sync>, u64)>)> = Mutex::new((0, Vec::new()));
+    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    let (last, parts) = &mut *known;
+    parts.retain(|(p, _)| p.strong_count() > 0);
+    if let Some((_, id)) = parts.iter().find(|(p, _)| std::ptr::addr_eq(p.as_ptr(), Arc::as_ptr(part))) {
+        return *id;
     }
-}
-
-impl PartialEq for SameMap {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.ptr_eq(&other.0)
-    }
+    let part: Arc<dyn Any + Send + Sync> = part.clone();
+    *last += 1;
+    parts.push((Arc::downgrade(&part), *last));
+    *last
 }
 
 /// The airlight of the whole output frame, estimated on a small render of it (`proxy_w` px wide).
@@ -677,7 +679,7 @@ pub(crate) fn frame_range(
     whole: bool,
     haze: Option<&Arc<crate::haze::HazeMap>>,
 ) -> Option<crate::hs_range::FrameRange> {
-    type Key = (Frame, usize, usize, Process, usize, bool, Option<[[u32; 3]; 3]>, Option<SameMap>, Option<String>, Option<(f32, f32)>);
+    type Key = (Frame, usize, usize, Process, usize, bool, Option<[[u32; 3]; 3]>, Option<u64>, Option<String>, Option<(f32, f32)>);
     static CACHE: SourceCache<Key, Option<crate::hs_range::FrameRange>> = SourceCache::new(FRAME_RANGES_KEPT);
     let frame = &Frame { downscale: crate::hs_range::proxy_filter(s.process.process(), frame.downscale), ..frame.clone() };
     let ppl = frame.px_per_long(proxy_w);
@@ -690,7 +692,7 @@ pub(crate) fn frame_range(
         tone_base_detail(s, ppl),
         base_keeps_gaps(s),
         wb_matrix_for(info, s).map(|m| m.map(|r| r.map(f32::to_bits))),
-        SameMap::of(info, s),
+        crate::local_tone::id(info, s),
         crate::negative::enabled(s).then(|| format!("{:?}", s.negative)),
         reads_light(info, s).then_some(stages),
     );
@@ -863,15 +865,21 @@ mod tests {
         assert!(on.hi - off.hi > 1.0, "{off:?} -> {on:?}");
         assert!(on.hi - off.hi > on.lo - off.lo, "{off:?} -> {on:?}");
 
-        // a map changed in place is not the one the range was kept for (review on #6877)
+        // another map is measured again, and so are the pixels made with it: neither is kept from the one before, also when it
+        // was changed in place (reviews on #6877)
         s.profile.camera_local_tone = true;
         let src = Arc::new(src);
         let frame = crate::frame_for(&src, &info, &s, true);
-        let kept = |info: &SourceInfo| frame_range(Src::Shared(&src), info, &s, &frame, (96, 64), true, None).expect("a range");
-        let before = kept(&info);
+        let (req, stages) = (crate::RenderRequest::fit(96, 64), crate::StageCache::default());
+        let warm = |info: &SourceInfo| {
+            let range = frame_range(Src::Shared(&src), info, &s, &frame, (96, 64), true, None).expect("a range");
+            (range, crate::render_cached(&src, info, &s, &req, &stages).image)
+        };
+        let (before, old) = warm(&info);
         Arc::make_mut(info.local_tone.as_mut().expect("a map")).map.gains = vec![1.0, 1.0];
-        let after = kept(&info);
+        let (after, new) = warm(&info);
         assert!(before.hi - after.hi > 1.0, "{before:?} -> {after:?}");
+        assert!(old != new && new == crate::render(&src, &info, &s, &req).image, "the render keeps pixels of the map before");
     }
 
     /// The cached frame range is always the one the settings would measure: a white balance or crop change measures

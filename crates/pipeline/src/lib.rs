@@ -779,7 +779,11 @@ fn plan_with<'a>(source: Src<'_>, info: &SourceInfo, s: &'a DevelopSettings, req
         && local::nrc_params(s, detail_scale).is_some();
     let pre_nr_key = hash_of((
         geo,
-        [wb_t, wb_tint, info.as_shot_temp, info.as_shot_tint].map(f64::to_bits),
+        // (the matrix holds the camera's colour model, which can change with the same pixels too)
+        (
+            [wb_t, wb_tint, info.as_shot_temp, info.as_shot_tint].map(f64::to_bits),
+            local::wb_matrix_for(info, s).map(|m| m.map(|r| r.map(f32::to_bits))),
+        ),
         // Updating or undoing the process can switch between legacy, checked and bounded Bradford WB.
         (local::checked_wb(s), local::smooth_wb_tint(s)),
         format!("{:?}", s.spots),
@@ -788,8 +792,8 @@ fn plan_with<'a>(source: Src<'_>, info: &SourceInfo, s: &'a DevelopSettings, req
         format!("{eyes:?}"),
         // defringe runs in this stage, and the Optics section's eye switches it off
         (s.section_enabled("optics"), format!("{:?}", s.optics)),
-        // and the local tone mapping
-        local_tone::enabled(info, s),
+        // and the local tone mapping, by the map it applies, which can change with the same pixels (review on #6877)
+        local_tone::id(info, s),
         // and Convert Negative
         negative::enabled(s).then(|| format!("{:?}", s.negative)),
         src_long,
