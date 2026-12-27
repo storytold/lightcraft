@@ -1542,9 +1542,10 @@ fn another_photo_given_the_copy_under_another_spelling_lets_the_original_go() {
         let (base, mut s, mut cleanup) = committed_move(&format!("own-spelling-{moved_then}"), false);
         let other = another_photo(&mut s, &base);
         std::fs::create_dir_all(base.join("out").join("sub")).unwrap();
-        let spelled = base.join("out").join("sub").join("..").join("a.png");
+        // (Windows takes `..` out of a path before it is stored, and finds a folder in any letter case)
+        let spelled = if cfg!(windows) { base.join("OUT") } else { base.join("out").join("sub").join("..") }.join("a.png");
         s.execute("photo.relink", &json!({"id": other, "path": spelled.to_string_lossy()})).unwrap();
-        assert!(photo_paths(&s).iter().any(|p| p.contains("..")), "the photo has the copy under another spelling");
+        assert!(photo_paths(&s).iter().any(|p| Path::new(p).as_os_str() == spelled.as_os_str()), "the photo has the copy under another spelling");
         inject(fault);
         let (moved, kept) = run_moves_elsewhere(&mut cleanup, false);
         inject(Fault::None);
