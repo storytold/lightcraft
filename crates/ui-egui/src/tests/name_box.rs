@@ -347,6 +347,45 @@ fn a_face_with_no_ranking_gets_matching_names_alphabetically() {
     assert_eq!(listed(&mut h), ["Anders Bo", "Ann Lee", "Anna Fox", "Joanna Ann"]);
 }
 
+/// Switches recognition on with a small test model (`dim` numbers a face) and embeds the six faces of [`loupe`].
+fn recognise(h: &mut Headless, dir: &std::path::Path, dim: u64) {
+    let models = dir.join("models");
+    if !models.exists() {
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::write(models.join("settings.json"), br#"{"cpuOnly":true}"#).unwrap();
+    }
+    h.app.session.face_models_dir = Some(models);
+    assert_eq!(h.app.session.execute("faces.gpu", &json!({})).unwrap()["cpuOnly"], true);
+    let file = dir.join(format!("tiny{dim}.onnx"));
+    std::fs::write(&file, lightcraft_faces::synthetic::tiny_embedder_model(dim)).unwrap();
+    h.app.session.execute("faces.models.install", &json!({"path": file.to_string_lossy(), "acknowledged": true})).unwrap();
+    let r = h.app.session.execute("faces.index", &json!({"budgetMs": 600_000})).unwrap();
+    assert_eq!((r["indexedFaces"].as_u64(), r["pendingPhotos"].as_u64()), (Some(6), Some(0)), "{r}");
+    h.app.caches.faces_next_pump = 0.0;
+    step(h);
+    step(h);
+}
+
+#[test]
+fn a_face_is_ranked_when_its_box_opens_and_not_before() {
+    let (mut h, _) = loupe([Some("Zed"), None, None]);
+    let dir = tempfile::tempdir().unwrap();
+    recognise(&mut h, dir.path(), 64);
+    let known = |h: &Headless, i: usize| -> usize {
+        let (.., hints) = h.app.caches.face_hints.as_ref().expect("recognition is on");
+        hints.by_index.get(&i).map_or(0, |hint| hint.candidates.len())
+    };
+    assert_eq!([known(&h, 0), known(&h, 1), known(&h, 2)], [0, 3, 3], "no box is open: only the closest few of the unnamed faces");
+    open(&mut h, 0);
+    step(&mut h);
+    assert_eq!(listed(&mut h).len(), 3, "everyone but the face itself, for a face that has a name");
+    assert_eq!([known(&h, 1), known(&h, 2)], [3, 3], "the other faces are not ranked");
+    key(&mut h, "tab");
+    step(&mut h);
+    assert_eq!(listed(&mut h).len(), 4, "the next face is ranked as its box opens");
+    assert_eq!(known(&h, 2), 3);
+}
+
 #[test]
 fn opening_the_box_starts_no_embedding() {
     let (mut h, id) = loupe([None, None, None]);
