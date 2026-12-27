@@ -135,6 +135,9 @@ mod size_tests {
         assert_eq!(crate::read_size(&reduced_first).unwrap(), (d.source_width, d.source_height), "its size, not the first directory's");
         let plain = tiff(&[(32, 24, 0), (4, 3, 1)]);
         assert_eq!(crate::read_size(&plain).unwrap(), (32, 24), "a first directory that is the picture, as before");
+        let two_pages = tiff(&[(8, 6, 0), (32, 24, 0)]);
+        let d = crate::decode(&two_pages, crate::DecodeOptions::default()).unwrap();
+        assert_eq!(crate::read_size(&two_pages).unwrap(), (d.source_width, d.source_height), "the first page, not the largest");
         let only_reduced = tiff(&[(4, 3, 1)]);
         let d = crate::decode(&only_reduced, crate::DecodeOptions::default()).unwrap();
         assert_eq!(crate::read_size(&only_reduced).unwrap(), (d.source_width, d.source_height), "a file of reduced copies alone");

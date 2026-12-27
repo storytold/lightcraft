@@ -1516,11 +1516,12 @@ fn patch_raw_ifd_short(file: &mut [u8], tag: u16, value: u16) {
 }
 
 /// Issue #4790: a raw whose samples can't be decoded (damaged, or a variant not supported yet) gets the answer it got
-/// before on a computer too small to develop it, its embedded preview with the reason, not a memory error; a raw that
-/// decodes is still refused there, with a memory error and not its preview (an export must not take the preview for
-/// the photo).
+/// before on a computer too small to develop it, its embedded preview with the reason, not a memory error, wherever
+/// that preview can be held (priced as an image of its own before it is decoded); a raw that decodes is still refused
+/// there, with a memory error and not its preview (an export must not take the preview for the photo).
 #[test]
 fn a_raw_that_cant_be_decoded_keeps_its_preview_where_it_couldnt_be_developed() {
+    use crate::memory::admission::{Ceiling, admit_image};
     let mut raw = dng_fit_scene();
     raw.opcodes.list3.clear();
     let good = dng_with_preview(&raw, &dng_fit_jpeg(&raw), None, None);
@@ -1528,26 +1529,35 @@ fn a_raw_that_cant_be_decoded_keeps_its_preview_where_it_couldnt_be_developed() 
     let mut unsupported = good.clone();
     patch_raw_ifd_short(&mut unsupported, 259, 9);
     assert!(lightcraft_raw::probe_geometry(&unsupported).is_ok() && lightcraft_raw::decode(&unsupported).is_err(), "the fixture");
+    let preview = lightcraft_raw::embedded_preview(&unsupported).unwrap();
+    // its preview exactly when that can be held, else a memory error: never the raw
+    let shown = |edge, ceiling| match super::load::load_vec_within(unsupported.clone(), edge, ceiling) {
+        Ok((_, info)) => !info.raw,
+        Err(why) => {
+            assert!(why.contains("memory"), "{edge}: {why}");
+            false
+        }
+    };
     // room for the samples (memory and swap: twice `ram`), and for nothing developed beside them
     let info = lightcraft_raw::probe_geometry(&good).unwrap();
     let samples = (info.width * info.height * info.cpp) as u64;
-    let room = crate::memory::admission::Ceiling { ram: Some(samples), swap: Some(0), ..Default::default() };
+    let room = Ceiling { ram: Some(samples), swap: Some(0), ..Default::default() };
     for edge in [usize::MAX, 96] {
         let why = super::load::load_vec_within(good.clone(), edge, room).map(|_| ()).unwrap_err();
         assert!(why.contains("memory"), "{edge}: the raw that decodes is refused: {why}");
-        let (_, info) = super::load::load_vec_within(unsupported.clone(), edge, room).unwrap();
-        assert!(!info.raw, "{edge}: its embedded preview, as before");
-        let (_, info) = super::load::load_vec_within(unsupported.clone(), edge, Default::default()).unwrap();
-        assert!(!info.raw, "{edge}: the same answer with room");
+        assert_eq!(shown(edge, room), admit_image(&preview, edge, room).is_ok(), "{edge}: its embedded preview where it can be held");
+        assert!(shown(edge, Default::default()), "{edge}: the same answer with room");
         let (_, info) = super::load::load_vec_within(good.clone(), edge, Default::default()).unwrap();
         assert!(info.raw, "{edge}: with room, the raw itself");
     }
     // no room even for the samples: the raw that decodes is refused by its decoder before they are unpacked; the
-    // unsupported one gets its preview, as on main (its decoder refuses its variant before it counts its samples)
-    let none = crate::memory::admission::Ceiling { ram: Some(samples / 2), swap: Some(0), ..Default::default() };
+    // unsupported one gets its preview where that can be held, as on main (its decoder refuses its variant before it
+    // counts its samples)
+    let none = Ceiling { ram: Some(samples / 2), swap: Some(0), ..Default::default() };
     assert!(super::load::load_vec_within(good, usize::MAX, none).map(|_| ()).unwrap_err().contains("memory"));
-    let (_, info) = super::load::load_vec_within(unsupported, usize::MAX, none).unwrap();
-    assert!(!info.raw, "its embedded preview");
+    for edge in [96, usize::MAX] {
+        assert_eq!(shown(edge, none), admit_image(&preview, edge, none).is_ok(), "{edge}: its embedded preview where it can be held");
+    }
 }
 
 /// A Pentax PEF, `w` × `h` (at least 256 a side) uncompressed 12-bit samples in 16-bit words (a dark border of 4 px
