@@ -1275,6 +1275,16 @@ impl Discs {
         ((q.0 / self.cell).floor() as i32, (q.1 / self.cell).floor() as i32)
     }
 
+    /// How many discs there are.
+    pub fn len(&self) -> usize {
+        self.grid.values().map(Vec::len).sum()
+    }
+
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.grid.is_empty()
+    }
+
     /// Whether any of them lies less than `reach` from `q`.
     pub fn any_within(&self, q: (f32, f32), reach: f32) -> bool {
         if self.grid.is_empty() {

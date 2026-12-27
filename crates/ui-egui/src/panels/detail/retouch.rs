@@ -132,36 +132,15 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
         if Some(spot) != active {
             let _ = app.run("spot.select", json!({"index": spot}));
         }
-        let _ = app.run("develop.beginInteraction", json!({"label": "Edit Spot"}));
-        app.gesture = Some(Gesture::SpotMove { photo: app.session.active(), spot, source, behind: [0.0, 0.0] });
+        let photo = app.session.active();
+        let last = photo.and_then(|id| app.session.develop_of(id)).and_then(|d| d.spots.get(spot).cloned());
+        if let (Some(from), Some(last)) = (press, last) {
+            let _ = app.run("develop.beginInteraction", json!({"label": "Edit Spot"}));
+            app.gesture =
+                Some(Gesture::SpotMove { photo, spot, source, from: map.norm(from), at: [0.0, 0.0], tried: [0.0, 0.0], last: Box::new(last) });
+        }
     }
-    if let Some(Gesture::SpotMove { photo, spot, source, behind }) = app.gesture.clone() {
-        // the drag belongs to the photo it started on (it names its spot by index): another photo made active mid-drag
-        // (the arrow keys, the filmstrip) ends it, and what was refused is dropped rather than applied to that photo
-        if photo.is_some() && photo != app.session.active() {
-            app.gesture = Some(Gesture::SpotMove { photo: None, spot, source, behind: [0.0, 0.0] });
-            app.end_drag();
-        } else if photo.is_some() && (resp.dragged() || resp.drag_stopped()) {
-            // this frame's step (the release's too), with the steps refused before: a step the spot area limit refuses
-            // leaves the spot behind the pointer. Only a pointer that moved tries again: held still, the same refused
-            // step would be sent, and its message renewed, every frame.
-            let step = resp.interact_pointer_pos().map_or([0.0, 0.0], |q| {
-                let (n, n0) = (map.norm(q), map.norm(q - resp.drag_delta()));
-                [n.x - n0.x, n.y - n0.y]
-            });
-            let dn = [step[0] + behind[0], step[1] + behind[1]];
-            if step != [0.0, 0.0] && dn != [0.0, 0.0] {
-                let moved = app.run("spot.update", json!({"index": spot, if source { "moveSource" } else { "move" }: dn})).is_ok();
-                let behind = if moved { [0.0, 0.0] } else { dn };
-                app.gesture = Some(Gesture::SpotMove { photo, spot, source, behind });
-            }
-        }
-        if resp.drag_stopped() {
-            app.gesture = None;
-            if photo.is_some() {
-                let _ = app.run("develop.endInteraction", json!({}));
-            }
-        }
+    if spot_move(app, ui, resp, map) {
         return;
     }
     if resp.clicked()
@@ -201,6 +180,62 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
             json!({"mode": mode, "points": pts, "size": app.ui.remove_size, "feather": app.ui.remove_feather, "opacity": app.ui.remove_opacity}),
         );
     }
+}
+
+/// A pin drag of the Remove tool (`Gesture::SpotMove`) this frame: whether one is going on (the pointer is then the
+/// drag's).
+fn spot_move(app: &mut LightcraftApp, ui: &egui::Ui, resp: &egui::Response, map: &CanvasMap) -> bool {
+    let Some(Gesture::SpotMove { photo, spot, source, from, at, tried, .. }) = &app.gesture else {
+        return false;
+    };
+    let (photo, spot, source, from, at, tried) = (*photo, *spot, *source, *from, *at, *tried);
+    // the drag belongs to the spot it started on, which it names by index: another photo made active mid-drag (the
+    // arrow keys, the filmstrip), or another spot at that index (Delete, Undo or Redo with the button held, a change
+    // over the control channel) ends it, and nothing else is moved
+    let current = photo.filter(|id| Some(*id) == app.session.active()).and_then(|id| app.session.develop_of(id));
+    let same = current.as_deref().and_then(|d| d.spots.get(spot)).is_some_and(|sp| match &app.gesture {
+        Some(Gesture::SpotMove { last, .. }) => **last == *sp,
+        _ => false,
+    });
+    if photo.is_some() && !same {
+        if let Some(Gesture::SpotMove { photo, .. }) = &mut app.gesture {
+            *photo = None;
+        }
+        app.end_drag();
+    } else if photo.is_some()
+        && (resp.dragged() || resp.drag_stopped())
+        && let Some(q) = resp.interact_pointer_pos().or(ui.input(|i| i.pointer.latest_pos()))
+    {
+        // where the pointer is from where it was pressed, so the spot keeps to it: the move is what is left from
+        // where the spot is now. A move the spot area limit refuses leaves the spot where it was; the next one,
+        // from the same place, makes it up. Nothing is sent while the pointer stays where the spot is, or where
+        // a refused move was tried (held still, the same move would be refused, and its message renewed, again).
+        let n = map.norm(q);
+        let off = [n.x - from.x, n.y - from.y];
+        let dn = [off[0] - at[0], off[1] - at[1]];
+        if off != at && off != tried {
+            let moved = app.run("spot.update", json!({"index": spot, if source { "moveSource" } else { "move" }: dn})).is_ok();
+            let now = photo.and_then(|id| app.session.develop_of(id)).and_then(|d| d.spots.get(spot).cloned());
+            if let Some(Gesture::SpotMove { at, tried, last, .. }) = &mut app.gesture {
+                *tried = off;
+                // (a move kept in memory whose write to the library failed moved the spot too)
+                let changed = now.as_ref().is_some_and(|now| *now != **last);
+                if moved || changed {
+                    *at = off;
+                    // (what the drag wrote: the next frame checks the spot is still this one)
+                    if let Some(now) = now {
+                        **last = now;
+                    }
+                }
+            }
+        }
+    }
+    if resp.drag_stopped() {
+        app.gesture = None;
+        // (none open when the drag was ended mid-way, so this adds nothing then)
+        app.end_drag();
+    }
+    true
 }
 
 /// Whether the discs of radius `r` at `pts` can show in `clip`.

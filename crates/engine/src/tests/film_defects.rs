@@ -907,3 +907,30 @@ fn a_long_finding_is_added_whole_or_not_at_all() {
     assert_eq!((count(&r, "added"), count(&r, "overLimit")), (Some(1), Some(3)), "{r}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The spots a run looks up (to leave out findings they cover, and to keep sources off what they were put on) are
+/// indexed once, each point of a point-heavy stroke too, whatever part of them renders: those that render apart from
+/// the rest, not twice (#2556).
+#[test]
+fn a_run_indexes_each_spot_point_once() {
+    use crate::cmd::film_defects::SpotDiscs;
+    use lightcraft_geom::Point;
+    let stroke = |y: f64, n: usize| lightcraft_develop::Spot {
+        points: (0..n).map(|i| Point::new(i as f64 / n as f64, y)).collect(),
+        size: 0.01,
+        ..Default::default()
+    };
+    let spots = vec![stroke(0.2, 5000), stroke(0.5, 3000), lightcraft_develop::Spot { opacity: 0.0, ..stroke(0.7, 100) }, stroke(0.9, 2000)];
+    let at = |n: Point| ((n.x * 1000.0) as f32, (n.y * 1000.0) as f32);
+    for rendered in [0, 1, 2, 4, 9] {
+        let d = SpotDiscs::new(&spots, rendered, at, 1000.0);
+        // (a spot that heals nothing is not indexed)
+        assert_eq!(d.rendering.len() + d.rest.len(), 10_000, "every point once ({rendered} render)");
+        let first: usize = spots.iter().take(rendered).filter(|s| s.opacity > 0.0).map(|s| s.points.len()).sum();
+        assert_eq!(d.rendering.len(), first, "only the spots that render cover a finding ({rendered} render)");
+        // a point of the last spot: covered only when it renders, near a spot always
+        assert_eq!(d.rendering.any_within(at(Point::new(0.5, 0.9)), 0.0), rendered >= 4);
+        assert!(d.any_within(at(Point::new(0.5, 0.9)), 0.0));
+        assert!(!d.any_within(at(Point::new(0.5, 0.7)), 0.0), "an empty spot heals nothing");
+    }
+}

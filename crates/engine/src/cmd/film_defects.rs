@@ -236,6 +236,36 @@ pub fn run(plan: &Plan, cancel: &AtomicBool, progress: &(dyn Fn(usize, usize) + 
     run_capped(plan, cancel, progress, MAX_SPOTS)
 }
 
+/// A photo's spots as discs (each point of a spot that heals anything, at its radius), in the spots' frame: those
+/// that render (the first `rendered` of them, within the spot area limit) and the rest, each point indexed once.
+pub(crate) struct SpotDiscs {
+    pub(crate) rendering: film_dust::Discs,
+    pub(crate) rest: film_dust::Discs,
+}
+
+impl SpotDiscs {
+    /// `at`: a normalized point in the spots' frame, in pixels; `long`: the pixels of the long edge spot sizes are of.
+    pub(crate) fn new(spots: &[lightcraft_develop::Spot], rendered: usize, at: impl Fn(Point) -> (f32, f32), long: f64) -> Self {
+        let (first, rest) = spots.split_at(rendered.min(spots.len()));
+        let at = &at;
+        let discs = |spots: &[lightcraft_develop::Spot]| {
+            film_dust::Discs::new(spots.iter().filter(|sp| sp.opacity > 0.0).flat_map(|sp| {
+                let r = (sp.size * long) as f32;
+                sp.points.iter().map(move |p| {
+                    let q = at(*p);
+                    (q.0, q.1, r)
+                })
+            }))
+        };
+        SpotDiscs { rendering: discs(first), rest: discs(rest) }
+    }
+
+    /// Whether any spot, rendering or not, lies less than `reach` from `q`.
+    pub(crate) fn any_within(&self, q: (f32, f32), reach: f32) -> bool {
+        self.rendering.any_within(q, reach) || self.rest.any_within(q, reach)
+    }
+}
+
 /// [`run`] adding at most `max_spots`.
 pub(crate) fn run_capped(
     plan: &Plan,
@@ -323,18 +353,11 @@ pub(crate) fn run_capped(
     // cap left out of the first
     // (in the spots' frame, in pixels)
     let at = |n: Point| ((n.x * ow) as f32, (n.y * oh) as f32);
-    let discs = |spots: &[lightcraft_develop::Spot]| {
-        film_dust::Discs::new(spots.iter().filter(|sp| sp.opacity > 0.0).flat_map(|sp| {
-            let r = (sp.size * long) as f32;
-            sp.points.iter().map(move |p| (at(*p).0, at(*p).1, r))
-        }))
-    };
-    let existing = discs(&plan.settings.spots);
-    // (a spot past the spot area limit heals nothing: the mark under it is still found, and then counted over the limit)
-    let rendering = discs(plan.settings.spots.get(..plan.rendered_spots).unwrap_or(&plan.settings.spots));
+    let existing = SpotDiscs::new(&plan.settings.spots, plan.rendered_spots, at, long);
     let duplicates = std::cell::Cell::new(0usize);
     let within = |q: &(f32, f32)| norm(*q).is_some_and(|n| in_convex(&polygon, n));
-    let covered = |q: &(f32, f32)| norm(*q).is_some_and(|n| rendering.any_within(at(n), 0.0));
+    // (a spot past the spot area limit heals nothing: the mark under it is still found, and then counted over the limit)
+    let covered = |q: &(f32, f32)| norm(*q).is_some_and(|n| existing.rendering.any_within(at(n), 0.0));
     // where the line between two points outside the area crosses it, when a scan point lies there
     let crossing = |a: (f32, f32), b: (f32, f32)| {
         let (from, to) = clip_line(&polygon, norm(a)?, norm(b)?)?;

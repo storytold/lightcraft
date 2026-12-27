@@ -94,15 +94,23 @@ pub enum Gesture {
     Spot {
         points: Vec<Point>,
     },
-    /// Remove tool: dragging spot `spot`'s target (or its source) on photo `photo`. `None` once another photo became
-    /// the active one mid-drag: the drag was ended there, and the pointer still held does nothing until it is let go.
+    /// Remove tool: dragging spot `spot`'s target (or its source) on photo `photo`. `None` once the drag was ended
+    /// mid-way (another photo became the active one, or the spot at `spot` is no longer `last`): the pointer still
+    /// held does nothing until it is let go.
     SpotMove {
         photo: Option<PhotoId>,
         spot: usize,
         source: bool,
-        /// The part of the drag not applied yet (normalized): steps the spot area limit refused, which the next step
-        /// it allows makes up, so the spot stays under the pointer.
-        behind: [f64; 2],
+        /// Where the pointer was pressed (normalized): the spot goes where it was plus how far the pointer is from here.
+        from: Point,
+        /// How far from `from` the pointer was when the spot was last moved (normalized): where the spot is now.
+        at: [f64; 2],
+        /// How far from `from` the pointer was at the last move sent, allowed or refused: a pointer still there (held
+        /// still after a refusal) sends nothing, as the same move would be refused again.
+        tried: [f64; 2],
+        /// The spot as the drag last saw or wrote it: one at index `spot` that is not this one (deleted, undone,
+        /// redone, changed over the control channel) ends the drag, so it never moves another spot.
+        last: Box<lightcraft_develop::Spot>,
     },
     CropHandle {
         handle: u8,

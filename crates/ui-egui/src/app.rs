@@ -481,8 +481,10 @@ impl LightcraftApp {
         let r = self.run_command(id, params);
         // a refused spot edit (one past the photo's spot area limit) says why, whichever way it was made: a stroke, the
         // Enter key, dragging a pin, the arrow keys, the Size and Feather sliders, the wheel or the bracket keys
+        // (only those: another error, such as an index a stale selection names, stays as quiet as before)
         if matches!(id, "spot.add" | "spot.update")
             && let Err(e) = &r
+            && e.message.contains(lightcraft_engine::cmd::SPOT_LIMIT)
         {
             self.toast_error_now(e.message.clone());
         }

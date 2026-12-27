@@ -50,6 +50,7 @@ mod preset_groups;
 pub mod previews;
 mod print;
 mod query;
+pub use masks::SPOT_LIMIT;
 pub use query::gpu_status;
 pub mod recheck;
 pub mod reload;

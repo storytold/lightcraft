@@ -1489,12 +1489,13 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
+/// What every refusal of `spot.add` and `spot.update` by the photo's spot area limit says (and no other error does): a
+/// frontend that tells of those refusals, and only those, matches on it.
+pub const SPOT_LIMIT: &str = "the photo's spots already cover the most area that renders";
+
 /// Why a spot is not added or changed: past it, spots would not render (#2556).
 pub(super) fn spot_limit() -> String {
-    format!(
-        "the photo's spots already cover the most area that renders ({MAX_SPOT_AREA} times what is rendered, each spot counting at least 1/{})",
-        (1.0 / MIN_SPOT_AREA).round()
-    )
+    format!("{SPOT_LIMIT} ({MAX_SPOT_AREA} times what is rendered, each spot counting at least 1/{})", (1.0 / MIN_SPOT_AREA).round())
 }
 
 /// Spot radius limits (fraction of the long edge).
