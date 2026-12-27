@@ -74,3 +74,24 @@ fn the_same_toast_shown_again_is_read_out_again() {
     let again = live(&h, "Nothing to paint").expect("the toast is still read out");
     assert_ne!(again, first, "the same text shown again is a new node, so screen readers announce it again");
 }
+
+/// Auto Import tags its undo steps with an invisible marker while it runs; the Undo and Redo keys still say plain "Undo"
+/// and "Redo" for such a step, not an error with its label.
+#[test]
+fn undo_and_redo_keys_on_an_auto_import_step_give_the_plain_toast() {
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    let id = h.app.session.execute("album.create", &json!({"name": "A"})).unwrap()["id"].as_u64().unwrap();
+    h.app.session.execute("album.delete", &json!({"ids": [id]})).unwrap();
+    let tag = crate::auto_import_undo_tag(3);
+    h.app.session.undo.last_mut().unwrap().label.push_str(&tag);
+    h.settle(T);
+    let toast = |h: &Headless| h.app.ui.toast.as_ref().map(|(t, _, _)| t.clone()).unwrap_or_default();
+    let r = h.request("ui.key", json!({"key": "Z", "cmd": true}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(toast(&h), "Undo", "the tagged step's label is not an error message");
+    assert!(h.app.session.redo.last().is_some_and(|e| e.label.contains(&tag)), "the step moved with its tag");
+    let r = h.request("ui.key", json!({"key": "Z", "cmd": true, "shift": true}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(toast(&h), "Redo");
+}

@@ -1037,7 +1037,7 @@ pub enum SyncStep {
     /// The folder (given) is not there any more.
     Offline(String),
     /// A batch of new files, readied for the catalog.
-    Import(crate::import::Prepared),
+    Import(Box<crate::import::Prepared>),
     /// Moved photos whose file is still at its new place.
     Relink(Vec<FolderMoved>),
     /// Missing photos whose file is still gone.
@@ -1151,7 +1151,7 @@ impl SyncWork {
                     step(chunk.len());
                 }
                 // (the files are added in place: a batch nobody takes leaves nothing behind on disk)
-                if !send(SyncStep::Import(prepared)) {
+                if !send(SyncStep::Import(Box::new(prepared))) {
                     return;
                 }
             }
@@ -1272,7 +1272,7 @@ impl SyncCommit {
                 report.offline = true;
                 report.failed.push((folder, "the folder is not there any more: nothing was removed".into()));
             }
-            SyncStep::Import(prepared) => match crate::import::commit_prepared(s, &self.opts, &self.now, prepared) {
+            SyncStep::Import(prepared) => match crate::import::commit_prepared(s, &self.opts, &self.now, *prepared) {
                 Ok(r) => {
                     report.imported += r.imported.len();
                     report.failed.extend(r.failed);

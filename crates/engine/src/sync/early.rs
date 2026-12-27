@@ -215,7 +215,7 @@ impl<'a> Running<'a> {
                 }
                 let prepared = job.prepare_files(batch.to_vec(), &self.progress.files.cancel);
                 all &= !prepared.cut_short;
-                if !(self.order.send)(SyncStep::Import(prepared)) {
+                if !(self.order.send)(SyncStep::Import(Box::new(prepared))) {
                     self.progress.files.cancel.store(true, Ordering::Relaxed);
                     return;
                 }
