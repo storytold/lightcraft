@@ -129,9 +129,16 @@ pub(crate) struct PasteItems {
     pub(crate) profiles: Option<u64>,
 }
 
-/// Prepare the settings `partial` gives each of `ids` for a paste or sync. A conversion that comes without its
+/// Prepare the settings `partial` gives each of `ids` for a paste or sync, with the Upright correction settled from
+/// `upright`, the photo the settings come from ([`crate::upright_transfer::settle`]). A conversion that comes without its
 /// measurement onto a photo with none is not measured here: [`super::paste::PastePlan`] does that.
-pub(crate) fn paste_items(s: &mut Session, ids: &[PhotoId], source: Option<&str>, partial: &Value) -> PasteItems {
+pub(crate) fn paste_items(
+    s: &mut Session,
+    ids: &[PhotoId],
+    source: Option<&str>,
+    partial: &Value,
+    upright: Option<&crate::upright_transfer::UprightSource>,
+) -> PasteItems {
     // (a profile made for another camera than a photo's stays off it: `source` is the profile of the photo the
     // settings come from, when known, [`Session::carried_onto`])
     let mut kept_profiles = HashSet::new();
@@ -139,7 +146,10 @@ pub(crate) fn paste_items(s: &mut Session, ids: &[PhotoId], source: Option<&str>
         .iter()
         .filter_map(|id| {
             let current = s.develop_of(*id)?;
-            let (d, kept_own) = s.carried_onto(*id, source, &current, partial);
+            let (mut d, kept_own) = s.carried_onto(*id, source, &current, partial);
+            if let Some(photo) = s.catalog.photo(*id) {
+                crate::upright_transfer::settle(photo, &current, &mut d, partial, upright);
+            }
             if kept_own {
                 kept_profiles.insert(*id);
             }
@@ -668,6 +678,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let info = s.source_info(id);
             let before = s.develop_of(id).unwrap_or_default();
             let mut d = merge_settings_for_photo(&before, &partial, &info).map_err(|e| bad("develop.merge", e.to_string()))?;
+            crate::upright_transfer::settle_json(&before, &mut d, &partial);
             if partial.get("infrared").is_some() && d.infrared {
                 check_infrared(s, id, &d.profile.id, "develop.merge")?;
             }
@@ -1784,6 +1795,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let d = s.develop_of(id).unwrap_or_default();
                 s.clipboard = Some(lightcraft_develop::extract_groups(&d, &s.copy_groups));
+                s.clipboard_source = s.catalog.photo(id).map(|p| crate::upright_transfer::source_of(p, &d, &s.library_identity));
                 Ok(json!({"groups": s.copy_groups}))
             }
         ),
@@ -1982,7 +1994,10 @@ pub fn specs() -> Vec<CommandSpec> {
             // (#4903): two presets with one id act as one, and the second is lost when the library is opened again
             let base = format!("user.{}.{}", s.presets.len(), name.to_lowercase().replace(' ', "-"));
             let pid = crate::presets::free_id(&base, |id| s.presets.iter().any(|q| q.id == id));
-            s.presets.push(Preset::from_settings(&pid, name, group, &d, &groups));
+            let mut preset = Preset::from_settings(&pid, name, group, &d, &groups);
+            // an Upright correction is this photo's own analysis: a preset keeps the mode
+            preset.settings = crate::upright_transfer::without_correction(preset.settings);
+            s.presets.push(preset);
             Ok(json!({"id": pid}))
         }),
         cmd!(
@@ -2068,7 +2083,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let d = s.develop_of(id).unwrap_or_default();
                 let groups = groups_param(p, c)?;
                 let pr = user_preset(s, p, c)?;
-                pr.settings = match groups {
+                pr.settings = crate::upright_transfer::without_correction(match groups {
                     Some(g) => {
                         let mut current = lightcraft_develop::preset_settings(&d, &g);
                         let g = lightcraft_develop::SettingsGroup::expanded(&g);
@@ -2098,7 +2113,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         keep_own_negative(&mut current, &pr.settings, conversion, measurement);
                         Value::Object(keys.into_iter().filter_map(|k| current.get(&k).cloned().map(|v| (k, v))).collect())
                     }
-                };
+                });
                 ok()
             }
         ),

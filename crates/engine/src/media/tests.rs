@@ -1230,4 +1230,23 @@ fn a_read_depends_on_the_camera_profiles_by_what_it_was_asked() {
     // (at the thumbnail level, 5 and 6 are fitted from what is in memory)
     let reads = s.frame_reads(&asked, SourceLevel::Thumb);
     assert_eq!(reads.iter().map(FrameRead::profiled).collect::<Vec<_>>(), [true, false, false, false, true, false]);
+    // a raw whose original is offline and that has a smart preview is read from that, which keeps the file's own
+    // colour: it does not count, at either level, and it loads
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let dir = crate::tests::TestDir::new("profiled-smart-preview");
+        let smart_dir = dir.join("smart");
+        let offline = file(7, "cr3", MediaKind::Raw);
+        let path = crate::smart::sharded_file_path(&smart_dir, &offline);
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(offline) }).unwrap();
+        s.media.smart_dir = Some(smart_dir);
+        let pixels = Rgb32f::from_fn(64, 64, |x, _| [0.1 + 0.7 * x as f32 / 63.0; 3]);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, crate::smart::encode(&pixels, Some(&SourceInfo { raw: true, ..Default::default() })).unwrap()).unwrap();
+        for level in [SourceLevel::Preview, SourceLevel::Thumb] {
+            let reads = s.frame_reads(&[(PhotoId(7), None)], level);
+            assert!(!reads[0].profiled(), "{level:?}");
+            assert!(reads[0].load().is_ok_and(|d| d.from_proxy), "{level:?}: served from the smart preview");
+        }
+    }
 }

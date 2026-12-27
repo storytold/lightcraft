@@ -37,11 +37,19 @@ fn prepare_paste_partial(partial: &mut Value) -> Result<usize> {
 
 impl Session {
     /// Paste `partial` onto `ids`. `source` is the profile of the photo the settings come from, when known
-    /// ([`Session::carried_onto`]). The reply is `{changed}` with the photos a conversion could not be measured on
+    /// ([`Session::carried_onto`]); `upright` the photo itself, for its Upright correction
+    /// ([`crate::upright_transfer::settle`]). The reply is `{changed}` with the photos a conversion could not be measured on
     /// (`notMeasured`).
     #[cfg(test)]
-    pub(crate) fn paste_settings(&mut self, ids: &[PhotoId], source: Option<&str>, partial: Value, label: &str) -> Result<Value> {
-        crate::cmd::paste::PastePlan::of(self, "develop.paste", ids.to_vec(), source, partial, label, true)?.run_here(self)
+    pub(crate) fn paste_settings(
+        &mut self,
+        ids: &[PhotoId],
+        source: Option<&str>,
+        partial: Value,
+        label: &str,
+        upright: Option<&crate::upright_transfer::UprightSource>,
+    ) -> Result<Value> {
+        crate::cmd::paste::PastePlan::of(self, "develop.paste", ids.to_vec(), source, partial, label, true, upright)?.run_here(self)
     }
 
     /// Readies `partial` for a paste onto `ids`: the AI selections it copies are left to be recomputed on each photo

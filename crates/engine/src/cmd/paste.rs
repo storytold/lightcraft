@@ -46,6 +46,8 @@ struct What {
     ai: bool,
     /// The photo Paste from Previous takes the settings from.
     from: Option<PhotoId>,
+    /// The photo the settings come from, for its Upright correction ([`crate::upright_transfer::settle`]).
+    upright: Option<crate::upright_transfer::UprightSource>,
 }
 
 impl What {
@@ -55,7 +57,7 @@ impl What {
         if !(spec.explicit_targets && super::names_photos(command, p)) {
             (spec.enabled)(s).map_err(|why| EngineError::Disabled(command.to_string(), why))?;
         }
-        let what = |ids, source, partial, label, ai, from| What { command: spec.id, ids, source, partial, label, ai, from };
+        let what = |ids, source, partial, label, ai, from, upright| What { command: spec.id, ids, source, partial, label, ai, from, upright };
         match command {
             "develop.paste" => {
                 let mut clip = s.clipboard.clone().unwrap_or_default();
@@ -65,7 +67,9 @@ impl What {
                     let full = lightcraft_develop::apply_partial(&DevelopSettings::default(), &clip, 1.0);
                     clip = lightcraft_develop::extract_groups(&full, &only);
                 }
-                Ok(what(s.targets(p)?, None, clip, "Paste Settings", true, None))
+                // copied in another library: its photo ids say nothing about this one's
+                let upright = s.clipboard_source.clone().filter(|from| from.taken_in(&s.library_identity));
+                Ok(what(s.targets(p)?, None, clip, "Paste Settings", true, None, upright))
             }
             "develop.pastePrevious" => {
                 let prev = s
@@ -76,7 +80,8 @@ impl What {
                 let prev_settings = s.develop_of(prev).unwrap_or_default();
                 let partial = lightcraft_develop::extract_groups(&prev_settings, &groups);
                 let ids: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| *id != prev).collect();
-                Ok(what(ids, Some(prev_settings.profile.id.clone()), partial, "Paste from Previous", true, Some(prev)))
+                let upright = s.catalog.photo(prev).map(|ph| crate::upright_transfer::source_of(ph, &prev_settings, &s.library_identity));
+                Ok(what(ids, Some(prev_settings.profile.id.clone()), partial, "Paste from Previous", true, Some(prev), upright))
             }
             "develop.sync" => {
                 let id = active(s, command)?;
@@ -84,7 +89,8 @@ impl What {
                 let d = s.develop_of(id).unwrap_or_default();
                 let partial = lightcraft_develop::extract_groups(&d, &groups);
                 let ids: Vec<PhotoId> = s.selection.ids.iter().copied().filter(|x| *x != id).collect();
-                Ok(what(ids, Some(d.profile.id.clone()), partial, "Sync Settings", false, None))
+                let upright = s.catalog.photo(id).map(|ph| crate::upright_transfer::source_of(ph, &d, &s.library_identity));
+                Ok(what(ids, Some(d.profile.id.clone()), partial, "Sync Settings", false, None, upright))
             }
             _ => Err(bad(command, "not a paste")),
         }
@@ -94,8 +100,8 @@ impl What {
 impl PastePlan {
     /// The plan of `develop.paste`, `develop.pastePrevious` or `develop.sync` (`command`) called with `p`.
     pub fn new(s: &mut Session, command: &str, p: &Value) -> Result<PastePlan> {
-        let What { command, ids, source, partial, label, ai, from } = What::of(s, command, p)?;
-        let mut plan = Self::of(s, command, ids, source.as_deref(), partial, label, ai)?;
+        let What { command, ids, source, partial, label, ai, from, upright } = What::of(s, command, p)?;
+        let mut plan = Self::of(s, command, ids, source.as_deref(), partial, label, ai, upright.as_ref())?;
         plan.from = from;
         Ok(plan)
     }
@@ -109,7 +115,10 @@ impl PastePlan {
 
     /// The plan that puts `partial` on `ids`, as `command` with the undo step `label`. `source` is the profile of the
     /// photo the settings come from, when known ([`Session::carried_onto`]); `ai`: copied AI selections are recomputed
-    /// on each photo (a paste; a sync copies them as they are).
+    /// on each photo (a paste; a sync copies them as they are); `upright` is the photo the settings come from, for its
+    /// Upright correction ([`crate::upright_transfer::settle`]). The correction is settled here, against each target's
+    /// settings now: [`Unchanged`] refuses the write when a target's settings or file moved since.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn of(
         s: &mut Session,
         command: &'static str,
@@ -118,9 +127,10 @@ impl PastePlan {
         mut partial: Value,
         label: &str,
         ai: bool,
+        upright: Option<&crate::upright_transfer::UprightSource>,
     ) -> Result<PastePlan> {
         let copied_ai = if ai { s.paste_prepare(&ids, &mut partial)? } else { 0 };
-        let items = super::paste_items(s, &ids, source, &partial);
+        let items = super::paste_items(s, &ids, source, &partial, upright);
         let measure = MeasurePlan::new(s, &items.settings, &partial);
         let targets = items.settings.iter().filter_map(|(id, _)| Some((*id, s.develop_of(*id)?))).collect();
         let unchanged = Unchanged::of(s, targets);

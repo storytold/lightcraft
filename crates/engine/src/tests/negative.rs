@@ -2749,6 +2749,79 @@ fn a_paste_is_refused_when_the_camera_profiles_change_before_it_is_written() {
     assert!(negative_of(&s, ids[1]).measured.is_some());
 }
 
+/// A paste, Paste from Previous or Sync that brings a conversion without its measurement and an Upright correction gives
+/// the same settings from the background (planned, read on a worker, written) as in place: the conversion is measured on
+/// each target's own scan, and the correction moves into a virtual copy turned a quarter right turned with it.
+#[test]
+fn a_measuring_paste_with_an_upright_writes_the_same_from_the_background_as_in_place() {
+    use crate::cmd::paste::PastePlan;
+    use lightcraft_geom::{Homography, Orientation};
+    let h = Homography([1.0, 0.02, 3.0, -0.01, 1.0, 2.0, 0.0001, 0.0002, 1.0]);
+    let pasted = |command: &str, background: bool| {
+        let (mut s, ids) = roll(vec![roll_frame(0.0), roll_frame(1.5)]);
+        let (from, other) = (crate::PhotoId(ids[0]), crate::PhotoId(ids[1]));
+        // a virtual copy of the source, turned, with a scan of its own in memory
+        s.execute("library.select", &json!({"ids": [from.0], "active": from.0})).unwrap();
+        let copy = crate::PhotoId(s.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+        let info = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
+        let scan = std::sync::Arc::new(roll_frame(-1.5));
+        s.execute("library.select", &json!({"ids": [copy.0], "active": copy.0})).unwrap();
+        s.execute("photo.rotateRight", &json!({})).unwrap();
+        for level in [crate::media::SourceLevel::Thumb, crate::media::SourceLevel::Preview] {
+            s.media.insert_with_info(copy, level, scan.clone(), info.clone());
+        }
+        // the source: an Upright correction and a conversion, both copied without the measurement
+        s.execute("library.select", &json!({"ids": [from.0], "active": from.0})).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"geometry": {"upright": "full", "upright_transform": h}}})).unwrap();
+        let groups = json!(["convertNegative", "geometry"]);
+        copy_from(&mut s, from.0, groups.clone());
+        let targets = [copy, other];
+        let params = json!({"groups": groups});
+        match command {
+            "develop.sync" => s.selection = crate::Selection { ids: vec![from, copy, other], active: Some(from) },
+            "develop.pastePrevious" => {
+                s.execute("library.select", &json!({"ids": [from.0], "active": from.0})).unwrap();
+                s.execute("library.select", &json!({"ids": [copy.0, other.0], "active": copy.0})).unwrap();
+            }
+            _ => {
+                s.execute("library.select", &json!({"ids": [copy.0, other.0], "active": copy.0})).unwrap();
+            }
+        }
+        let r = if background {
+            let plan = PastePlan::new(&mut s, command, &params).unwrap();
+            assert_eq!(plan.frames(), 2, "{command}: the paste measures both targets");
+            let run = plan.run(&std::sync::atomic::AtomicBool::new(false), &|_, _| {}).unwrap();
+            s.execute_fn(command, |s| run.apply(s)).unwrap()
+        } else {
+            s.execute(command, &params).unwrap()
+        };
+        assert!(r.get("notMeasured").is_none(), "{command}: {r}");
+        let source = s.develop_of(from).unwrap();
+        let after: Vec<_> = targets.iter().map(|id| (*s.develop_of(*id).unwrap()).clone()).collect();
+        (source, after)
+    };
+    for command in ["develop.paste", "develop.pastePrevious", "develop.sync"] {
+        let (source, here) = pasted(command, false);
+        let (_, background) = pasted(command, true);
+        assert_eq!(background, here, "{command}: the background writes what the paste in place writes");
+        let [copy, other] = [&here[0], &here[1]];
+        assert_eq!(source.orientation, Orientation::Normal);
+        assert_ne!(copy.orientation, source.orientation, "the copy is turned");
+        let turned = lightcraft_pipeline::upright::turned(&h, source.orientation.inverse().then(copy.orientation));
+        assert_eq!(copy.geometry.upright_transform, Some(turned), "{command}: the same file's correction, turned");
+        assert_ne!(turned, h);
+        assert_eq!(
+            (other.geometry.upright, other.geometry.upright_transform),
+            (source.geometry.upright, None),
+            "{command}: another file solves its own"
+        );
+        for d in [copy, other] {
+            assert!(d.negative.enabled && d.negative.measured.is_some(), "{command}: measured on its own scan");
+            assert_ne!(d.negative.measured, source.negative.measured, "{command}: not the source's measurement");
+        }
+    }
+}
+
 /// A change of the camera profiles after the plan, before the worker loads what the plan found in memory, makes every
 /// raw read stale: the worker refuses each. The run still depended on the profiles, so the write is refused as when the
 /// change lands after the reads: for a paste whose scans are raws, for one whose only raw read is a target's Auto
