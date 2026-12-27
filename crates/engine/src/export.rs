@@ -51,7 +51,7 @@ pub use prepare::{
 };
 #[cfg(test)]
 use prepare::{can_carry_alpha, render_weight, too_big_for_memory};
-pub use preview_only::PreviewOnlyPhotos;
+pub use preview_only::{PreviewOnlyPhotos, PreviewUse};
 pub(crate) use watermark::watermark_logo;
 pub use watermark::{Anchor, Watermark, draw_watermark, draw_watermark_deep, draw_watermark_in, draw_watermark_preview, read_graphic};
 #[cfg(test)]

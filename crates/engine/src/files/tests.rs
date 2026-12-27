@@ -2240,6 +2240,52 @@ fn an_export_from_an_embedded_preview_needs_permission() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The permission to export from an embedded preview is for the file the library read: another one put in its place
+/// while the export waits is not rendered from its embedded JPEG, nor from the first one's smart preview. The same goes
+/// for a raw that could be decoded, which has no permission.
+#[test]
+fn an_export_does_not_use_the_embedded_preview_of_a_file_put_in_place_while_it_waits() {
+    use crate::export::{ExportFormat, ExportOptions, Resize, prepare_export};
+    use serde_json::json;
+    let dir = std::env::temp_dir().join(format!("lc-preview-only-replaced-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (preview, sensor) = (dir.join("preview.cr3"), dir.join("sensor.dng"));
+    let approved = cr3_with_preview(96, 64);
+    std::fs::write(&preview, &approved).unwrap();
+    std::fs::write(&sensor, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    let mut s = crate::Session::new().with_fs();
+    let mut import = |path: &std::path::Path| {
+        let r = s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+        lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap())
+    };
+    let ids = [import(&preview), import(&sensor)];
+    s.media.smart_dir = Some(dir.join("smart"));
+    let refused = ExportOptions { format: ExportFormat::Png, resize: Some(Resize::long_edge(16)), ..Default::default() };
+    let allowed = ExportOptions { allow_preview_only: true, ..refused.clone() };
+
+    prepare_export(&mut s, ids[0], &allowed, 1).unwrap().run().unwrap();
+    // (the same size, so only the bytes tell)
+    let mut other = approved.clone();
+    let at = other.len() / 2;
+    other[at] ^= 1;
+    for (id, path, o) in [(ids[0], &preview, &allowed), (ids[1], &sensor, &refused), (ids[1], &sensor, &allowed)] {
+        for smart in [false, true] {
+            let before = std::fs::read(path).unwrap();
+            if smart {
+                s.execute("library.smartPreviews", &json!({"ids": [id.0]})).unwrap();
+            }
+            s.media.forget(id);
+            let waiting = prepare_export(&mut s, id, o, 1).unwrap();
+            std::fs::write(path, &other).unwrap();
+            let error = waiting.run().err().unwrap_or_else(|| panic!("{path:?} was exported from another file"));
+            assert!(error.contains("replaced") && error.contains(&*path.file_name().unwrap().to_string_lossy()), "{error}");
+            std::fs::write(path, before).unwrap();
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Issue #10: a raw variant we can't decode imports as "preview only" with the decoder's
 /// reason, is rendered as the rendered JPEG it is (not as raw), says so to agents, survives a
 /// library reopen, and Reload / Relink clear it once the file decodes (undoably).

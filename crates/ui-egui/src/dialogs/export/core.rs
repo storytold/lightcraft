@@ -9,7 +9,7 @@ use craft::ui::pickers::Select;
 use craft::ui::text::{NumberField, TextField};
 use craft::ui::value_drag::Slider;
 use lightcraft_catalog::PhotoId;
-use lightcraft_engine::export::{ExportOptions, Resize};
+use lightcraft_engine::export::{ExportOptions, PreviewOnlyPhotos, Resize};
 use serde_json::json;
 
 use super::{ALLOW_PREVIEW_ONLY_LABEL, preview_only_names, settle_preview_only};
@@ -180,14 +180,36 @@ fn naming_tags(ui: &mut egui::Ui) -> bool {
 
 /// The body of the Export dialog.
 pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
-    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     if craft::ui::runtime::measure::active(ui.ctx()) {
         ui.disable();
     }
+    let Dialog::Export { opts, photos, .. } = &mut *dlg else { return };
+    let measuring = craft::ui::runtime::measure::active(ui.ctx());
+    let found = settle_preview_only(app, measuring, opts, photos.as_ref().map(|(_, ids)| ids.as_slice()));
+    if found.ids.is_empty() {
+        settings_rows(app, ui, t, dlg);
+        return;
+    }
+    // The question about embedded previews stays beside the export buttons: in a window too short for the whole dialog
+    // the settings above it scroll on their own.
+    let height_id = egui::Id::unique("lightcraft.export.settings-height");
+    let max_height = ui.data(|d| d.get_temp::<f32>(height_id)).map_or(f32::INFINITY, |h| crate::dialogs::list_height(ui, h));
+    let settings = egui::ScrollArea::vertical().id_salt("exportSettings").max_height(max_height).auto_shrink([false, true]);
+    let height = settings.show(ui, |ui| settings_rows(app, ui, t, dlg)).content_size.y;
+    if !measuring && !ui.is_sizing_pass() {
+        ui.data_mut(|d| d.insert_temp(height_id, height));
+    }
+    if let Dialog::Export { opts, .. } = dlg {
+        export_preview_only_rows(ui, t, opts, &found);
+    }
+}
+
+/// The settings of the Export dialog.
+fn settings_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir, photos } = dlg else { return };
     let n = photos.as_ref().map_or_else(|| app.session.selection.ids.len().max(1), |(_, ids)| ids.len());
     ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n)).color(t.text_dim));
-    export_preview_only_rows(app, ui, t, opts, photos.as_ref().map(|(_, ids)| ids.as_slice()));
     export_preset_row(app, ui, opts, full_size, resize, limit_kb);
     ui.add_space(gap.row);
     export_format_rows(ui, t, opts);
@@ -215,21 +237,19 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
 /// Export dialog: which photos would be exported from the camera's embedded JPEG because their raw data can't be
 /// decoded, and the choice to do so, off each time the dialog opens. Nothing for an export that doesn't render or has
 /// no such photo; a choice made for other photos doesn't hold ([`settle_preview_only`]).
-fn export_preview_only_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions, held: Option<&[PhotoId]>) {
-    let found = settle_preview_only(app, craft::ui::runtime::measure::active(ui.ctx()), opts, held);
-    if found.ids.is_empty() || !opts.format.is_rendered() {
+fn export_preview_only_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions, found: &PreviewOnlyPhotos) {
+    if !opts.format.is_rendered() {
         return;
     }
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     ui.add_space(gap.tight);
     let text = crate::i18n::tr_format!(
         "Only the camera's embedded JPEG preview can be read from {names}, not the raw data. An export is made from that JPEG, which already includes the camera's picture style (e.g. Monochrome) and white balance.",
-        names = preview_only_names(&found)
+        names = preview_only_names(found)
     );
     let shown = caution_note(ui, t, &text);
     register("notice:previewOnly:export", &shown);
     check(ui, "check:exportAllowPreviewOnly", ALLOW_PREVIEW_ONLY_LABEL, &mut opts.allow_preview_only);
-    ui.add_space(gap.row);
 }
 
 /// Export dialog: load a built-in or saved set of options.
@@ -1256,6 +1276,39 @@ mod sdk_export_tests {
         assert!(!opts(&h).allow_preview_only);
         assert_eq!(writes.lock().unwrap().len(), 2);
         h.settle(T);
+    }
+
+    /// On a window too short for the dialog the question stays where the export starts, however the settings are scrolled.
+    #[test]
+    fn the_question_about_embedded_previews_stays_in_view_on_a_short_window() {
+        let (mut h, _) = fixture();
+        let p = h.app.session.catalog.photo(h.app.session.active().unwrap()).unwrap().clone();
+        let op = lightcraft_catalog::Op::SetContent {
+            id: p.id,
+            width: p.width,
+            height: p.height,
+            file_size: p.file_size,
+            content_hash: p.content_hash.clone(),
+            preview_only: Some("Nikon High Efficiency NEF".into()),
+            preview_checked: lightcraft_catalog::APP_VERSION.into(),
+        };
+        h.app.session.catalog.apply(op).unwrap();
+        h.size = egui::vec2(1000.0, 520.0);
+        h.settle(T);
+        let rect = |h: &Headless, id: &str| h.app.widgets.iter().find(|(key, _)| key == id).unwrap_or_else(|| panic!("missing {id}")).1;
+        let first = rect(&h, "combo:exportPreset");
+        for scroll in [0.0, -2000.0] {
+            let at = rect(&h, "dialog:body").center();
+            ask(&mut h, "ui.move", json!({"x": at.x, "y": at.y}));
+            ask(&mut h, "ui.scroll", json!({"dy": scroll}));
+            h.settle(T);
+            let (body, ok) = (rect(&h, "dialog:body"), rect(&h, "button:dialogOk"));
+            for id in ["notice:previewOnly:export", "check:exportAllowPreviewOnly"] {
+                let shown = rect(&h, id);
+                assert!(body.expand(1.0).contains_rect(shown) && shown.bottom() <= ok.top(), "{id} {shown:?} in {body:?}, after {scroll}");
+            }
+        }
+        assert!(rect(&h, "combo:exportPreset").top() < first.top(), "the settings scrolled");
     }
 
     /// Copy Active Photo beside that checkbox: the permission is for the photos the dialog names, and the active one can
