@@ -266,6 +266,11 @@
   `IMG.jpg` now, unless the file has more than one name on disk (hard links) or its drive gives no full 128-bit file
   id: then LightCraft can't tell and still numbers the name (issue #6854).
 
+### Build Previews goes on after a camera profile is saved
+- A camera profile saved while previews were being built, for example by a calibration running at the same time, made
+  every raw photo still to come fail, each after it had been read and rendered in full. These photos are now set
+  aside unread and built with the new profile right after (issue #6983).
+
 ### Cancelling a quit keeps the photos that wait to be imported
 - With tasks running and changes that can't be saved, LightCraft asks twice before it quits. **Quit Anyway** at the first
   question and **Cancel** at the second dropped the photos that still waited to be imported, for example ones opened from

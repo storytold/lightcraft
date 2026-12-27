@@ -1244,6 +1244,8 @@ impl Session {
         // nor does a folder's metadata job (dropped here, after the steps that can fail: a library that stays open keeps its job)
         self.folder_metadata = None;
         // nor do tasks waiting in line carry over: they name the old library's photos and folders
+        #[cfg(not(target_arch = "wasm32"))]
+        self.drop_follow_ups();
         let dropped = self.activity.library_changed();
         if dropped > 0 {
             log::info!("library: {dropped} task(s) waiting in line were dropped with the old library");

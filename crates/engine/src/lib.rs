@@ -1015,6 +1015,13 @@ pub struct Session {
     /// Builds that were replaced before a frontend announced them, including builds still draining
     /// ([`Session::take_unreported_builds`]).
     unreported_builds: Vec<std::sync::Arc<cmd::previews::PreviewBuild>>,
+    /// The builds of the open library that run on a worker, for the photos they set aside.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) follow_ups: Vec<cmd::previews::FollowUp>,
+    /// The builds whose follow-up waits in line, each with the id of its waiting task, so that taking that task out of
+    /// the line also says that nothing follows ([`Session::cancel_follow_up`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) queued_follow_ups: Vec<(u64, std::sync::Arc<cmd::previews::PreviewBuild>)>,
     /// Develop defaults applied on import (persisted in prefs.json).
     pub import_defaults: import::ImportDefaults,
     /// Disk budget of the library's thumbnail cache in MB (0 = default; persisted in prefs.json).
@@ -1229,6 +1236,10 @@ impl Session {
             prep: Default::default(),
             loupe_edge: 0,
             unreported_builds: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            follow_ups: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            queued_follow_ups: Vec::new(),
             slideshow_export: None,
             import_defaults: import::ImportDefaults::default(),
             cache_mb: 0,
@@ -1347,24 +1358,49 @@ impl Session {
 
     /// Start the tasks waiting in line whose lane is free ([`crate::activity`]), each by running the command it was
     /// asked with. One that can't start is logged and the next in line goes on. Every frontend gets this after each
-    /// command; the app also calls it every frame, for a lane that frees while nothing is asked.
+    /// command; the app also calls it every frame, and the MCP server while [`Session::has_waiting`], for a lane that
+    /// frees while nothing is asked.
     pub fn start_waiting(&mut self) {
         if self.depth > 0 || self.starting_waiting {
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
+        cmd::previews::line_up_follow_ups(self);
+        #[cfg(not(target_arch = "wasm32"))]
         self.apply_smart_whites();
         self.starting_waiting = true;
         // (bounded: each turn takes one task out of a line that is at most this long)
         for _ in 0..activity::MAX_WAITING {
-            let Some(w) = self.activity.take_ready() else { break };
+            #[cfg(not(target_arch = "wasm32"))]
+            let next = self.activity.take_ready_if(|r| !cmd::previews::held_back(self, r));
+            #[cfg(target_arch = "wasm32")]
+            let next = self.activity.take_ready();
+            let Some(w) = next else { break };
+            // (it starts now: it is no longer a waiting follow-up that can be cancelled)
+            #[cfg(not(target_arch = "wasm32"))]
+            let follow_up = self.queued_follow_ups.iter().position(|(id, _)| *id == w.id).map(|at| self.queued_follow_ups.remove(at).1);
             let r = self.dispatch(&w.request.command, &w.request.params, false);
             self.activity.started();
             if let Err(e) = r {
                 log::warn!("{}: a task that waited could not start: {e}", w.request.command);
+                // (a follow-up that can't start is not coming: the build it follows stops saying that it does)
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(build) = follow_up {
+                    build.nothing_follows.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         }
         self.starting_waiting = false;
+    }
+
+    /// Whether [`Session::start_waiting`] has something to start once a running task ends: a task in line, or the
+    /// follow-up of a preview build.
+    pub fn has_waiting(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.follow_ups.is_empty() {
+            return true;
+        }
+        !self.activity.waiting().is_empty()
     }
 
     /// Run `f` as command `id` with what [`Session::execute`] does around every command: the
