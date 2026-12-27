@@ -205,6 +205,11 @@ fn apply(app: &mut LightcraftApp, plan: &engine::Plan, read: &Option<Read>, foun
 mod tests {
     use super::*;
 
+    /// How long a test waits for a search to end before it calls the search lost. A search reads the demo scan at its
+    /// full size: a search takes 40 s or more on its own, and longer while other tests run beside it, so
+    /// the bound only catches a search that never ends.
+    const SEARCH_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+
     fn app() -> LightcraftApp {
         LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default())
     }
@@ -223,7 +228,7 @@ mod tests {
         assert_eq!(app.session.activity.list().iter().filter(|t| t.kind == "filmDefects").count(), 1);
         app.session.execute("develop.set", &json!({"control": "light.exposure", "value": 1.25})).unwrap();
         let ctx = egui::Context::default();
-        assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, std::time::Duration::from_secs(60)));
+        assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, SEARCH_WAIT));
         assert!(app.session.develop_of(id).unwrap().spots.is_empty());
         assert!(app.ui.toast.is_some());
         assert!(app.session.activity.list().iter().all(|t| t.kind != "filmDefects"), "the row ends with the job");
@@ -247,7 +252,7 @@ mod tests {
         };
         app.session.catalog.apply(reloaded).unwrap();
         let ctx = egui::Context::default();
-        assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, std::time::Duration::from_secs(60)));
+        assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, SEARCH_WAIT));
         let refused = crate::i18n::tr("Find Film Defects was not applied because the photo changed; try again");
         assert_eq!(app.ui.toast.as_ref().map(|t| t.0.as_str()), Some(refused));
         assert!(app.session.develop_of(id).unwrap().spots.is_empty());
@@ -286,7 +291,7 @@ mod tests {
             }
             let undo = app.session.undo.len();
             let ctx = egui::Context::default();
-            assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, std::time::Duration::from_secs(60)));
+            assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, SEARCH_WAIT));
             let added = !app.session.develop_of(other).unwrap().spots.is_empty();
             assert_eq!((added, app.session.undo.len() > undo), (!cancel, !cancel), "{}", app.ui.status);
             if cancel {
@@ -305,7 +310,7 @@ mod tests {
         let row = app.session.activity.list().into_iter().find(|t| t.kind == "filmDefects").unwrap();
         app.session.activity.cancel(row.id).unwrap();
         let ctx = egui::Context::default();
-        assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, std::time::Duration::from_secs(60)));
+        assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, SEARCH_WAIT));
         assert_eq!(app.ui.toast.as_ref().map(|t| t.0.as_str()), Some(crate::i18n::tr("Find Film Defects stopped")));
         assert!(app.session.develop_of(id).unwrap().spots.is_empty());
         assert!(app.session.activity.list().iter().all(|t| t.kind != "filmDefects"));
@@ -322,7 +327,7 @@ mod tests {
         d.light.exposure += 0.5;
         app.session.set_develop(b, d, "Edit").unwrap();
         let ctx = egui::Context::default();
-        assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, std::time::Duration::from_secs(60)));
+        assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, SEARCH_WAIT));
         let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap();
         assert!(!toast.contains("not applied"), "{toast}");
     }
@@ -484,7 +489,7 @@ mod tests {
             assert_eq!(app.run(ID, p).unwrap_err(), RUNNING);
         }
         let ctx = egui::Context::default();
-        assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, std::time::Duration::from_secs(60)));
+        assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, SEARCH_WAIT));
         assert!(app.run(ID, json!({"add": false})).is_ok());
     }
 

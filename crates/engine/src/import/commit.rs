@@ -173,6 +173,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     let mut original = crate::import_move::Original {
         path: PathBuf::from(&path),
         content: info.content_hash.as_deref().and_then(lightcraft_preview::Hash128::parse),
+        temporary: false,
     };
     // the hash of the bytes the import read, or of the DNG it made from them
     let content_of = |info: &ProbeInfo| info.content_hash.as_deref().and_then(lightcraft_preview::Hash128::parse);
@@ -690,6 +691,8 @@ struct DuplicateSource<'a> {
     reason: &'a str,
     replacement: Option<&'a RestoreCheck>,
     hash: Option<&'a str>,
+    /// [`ImportOptions::temporary_sources`]
+    temporary: bool,
 }
 
 /// Append a duplicate's Restore only after verifying the file it will reference.
@@ -702,7 +705,7 @@ fn restore_duplicate(
     held_paths: &mut Option<Box<RestorePaths>>,
     ops: &mut Vec<Op>,
 ) -> Result<(), &'static str> {
-    let DuplicateSource { path, reason, hash, replacement } = source;
+    let DuplicateSource { path, reason, hash, replacement, temporary } = source;
     if reason == "path" {
         if !cfg!(target_arch = "wasm32")
             && let Some(expected) = crate::cmd::missing::stored_hash(photo)
@@ -735,6 +738,9 @@ fn restore_duplicate(
             RestoreTarget::Relink(_) => true,
         };
         if relink {
+            if temporary && !matches!(target, RestoreTarget::Relink(_)) {
+                return Err("the deleted photo's original changed before Restore; import the photo again");
+            }
             let copy = match target {
                 RestoreTarget::Relink(copy) => copy.as_ref(),
                 _ => None,
@@ -801,7 +807,7 @@ fn promote_photo(s: &Session, id: PhotoId, fresh: Option<&ProbeInfo>, ops: &mut 
 /// Record hashes a transfer can match, using the new content for browsed files that will be promoted.
 fn prepared_hashes(s: &Session, opts: &ImportOptions, items: &[PreparedItem]) -> HashMap<String, PhotoId> {
     let converted = items.iter().filter_map(|it| match it {
-        PreparedItem::Ready(r) if r.generated_dng && !opts.local => r.info.content_hash.as_deref(),
+        PreparedItem::Ready(r) if (r.generated_dng || opts.temporary_sources) && !opts.local => r.info.content_hash.as_deref(),
         _ => None,
     });
     let mut hashes =
@@ -1118,8 +1124,13 @@ pub fn commit_batch(
                     Some(id) if opts.on_deleted == OnDeleted::Restore && !opts.local => {
                         if !batch.restored.contains(&id) {
                             let Some(photo) = s.catalog.photo(id) else { continue };
-                            let source =
-                                DuplicateSource { path: &path, reason, hash: hash.as_deref(), replacement: prepared.replacements.get(&path) };
+                            let source = DuplicateSource {
+                                path: &path,
+                                reason,
+                                hash: hash.as_deref(),
+                                replacement: prepared.replacements.get(&path),
+                                temporary: opts.temporary_sources,
+                            };
                             match restore_duplicate(s, photo, source, &restore, prepared.restore_checks.get(&id), &mut held_paths, &mut ops) {
                                 Ok(()) => {
                                     batch.restored.insert(id);

@@ -166,15 +166,6 @@ pub const REDO_WITHOUT_TRASH: &str = "_withoutTrash";
 /// The most undo steps the history keeps; a commit past it drops the oldest.
 const UNDO_LIMIT: usize = 1000;
 
-/// End of a command's undo range, which later edits may have covered even at the history limit.
-#[derive(Clone, Copy, Debug)]
-pub struct UndoMark {
-    library: u64,
-    branch: u64,
-    commits: u64,
-    len: usize,
-}
-
 /// [`Session::before_step`]: the commit count, the length of the queue of ops not yet written to the library's log, and
 /// the history the step's commit would drop, set aside until the step is kept ([`Session::step_kept`]) or taken back
 /// ([`Session::take_back`]).
@@ -318,6 +309,28 @@ impl CheckedDngRedo {
 
     pub fn finish(self, session: &mut Session) -> Result<Value> {
         session.execute_fn("edit.redo", |s| Ok(serde_json::json!({"redone": self.apply(s, &rename::RealFs)?})))
+    }
+}
+
+/// What an Auto Import appends to the label of each undo step it commits (and strips when it folds them into one), so its
+/// own steps can be told from those of other callers in between. Invisible; nothing that reports a label shows it
+/// ([`undo_label_text`]).
+const AUTO_IMPORT_UNDO_TAG: &str = "\u{200b}lightcraft-auto-import:";
+
+/// The tag that marks the undo steps of the Auto Import `group`.
+pub fn auto_import_undo_tag(group: u64) -> String {
+    format!("{AUTO_IMPORT_UNDO_TAG}{group}\u{200b}")
+}
+
+/// The label without Auto Import's in-progress tag: what the Edit menu, the state and the results of an undo or redo show.
+pub fn undo_label_text(label: &str) -> &str {
+    label.find(AUTO_IMPORT_UNDO_TAG).map_or(label, |at| &label[..at])
+}
+
+/// Remove Auto Import's tag from `label`, in place.
+pub fn strip_auto_import_undo_tag(label: &mut String) {
+    if let Some(at) = label.find(AUTO_IMPORT_UNDO_TAG) {
+        label.truncate(at);
     }
 }
 
@@ -749,8 +762,6 @@ pub struct Session {
     /// its length can't tell how many steps a command just made; see [`Session::commits`]).
     commits: u64,
     pub redo: Vec<UndoEntry>,
-    /// An Undo followed by a new edit can leave a full stack the same length.
-    undo_branch: u64,
     /// Exact filesystem repairs from discarded history; catalog inverses stay discarded.
     pub(crate) pending_sidecar_repairs: Vec<rename::SidecarMove>,
     /// File restores that no longer have a matching undo or redo step.
@@ -955,6 +966,9 @@ pub struct Session {
     pub before: HashMap<PhotoId, Arc<DevelopSettings>>,
     /// File probes from the last import review (`library.importPreview`), reused by the import.
     pub import_probes: std::collections::HashMap<String, media::ProbeInfo>,
+    /// Paths prepared imports have readied but not committed yet. Cleanup of an abandoned
+    /// background import consults this so it cannot unlink a file another import is about to use.
+    pub(crate) import_claims: import::claims::ImportClaims,
     /// Serialize duplicate claims with ownership changes. Workers resolve any new paths off the UI thread.
     cleanup_identity: Arc<std::sync::Mutex<()>>,
     cleanup_changes: Vec<std::sync::mpsc::Sender<(PhotoId, Option<String>)>>,
@@ -974,6 +988,19 @@ pub struct Session {
     pub slideshow_export: Option<std::sync::Arc<slideshow_export::ExportRun>>,
     /// The last (or running) Build Previews.
     pub preview_build: Option<std::sync::Arc<cmd::previews::PreviewBuild>>,
+    /// Configured Immich servers (persisted per user in the config folder, never in the library).
+    pub immich_servers: Vec<cmd::immich::ImmichServer>,
+    /// Where the Immich settings file lives; `None` = the default in the per-user config folder.
+    /// Tests point it at a scratch path so they never touch the real one.
+    pub immich_store: Option<std::path::PathBuf>,
+    /// A background `immich.import` run (the dialog's path): the engine's worker downloads, this
+    /// session commits. Poll with [`Session::poll_immich_import`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub immich_import: Option<cmd::immich::ImmichImportJob>,
+    /// Commit workers of abandoned Immich imports. The session drains them on its own thread,
+    /// where cleanup can check the live catalog before removing a prepared copy.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) retired_immich: Vec<cmd::immich::RetiredImmich>,
     #[cfg(not(target_arch = "wasm32"))]
     smart_whites: cmd::previews::SmartWhites,
     /// Preparing photos in the background: settings (app-wide and this library's) and the build
@@ -1092,7 +1119,6 @@ impl Session {
             total: None,
             undo: Vec::new(),
             commits: 0,
-            undo_branch: 0,
             redo: Vec::new(),
             pending_sidecar_repairs: Vec::new(),
             pending_trash_restores: Arc::default(),
@@ -1180,6 +1206,7 @@ impl Session {
             recent_keywords: Vec::new(),
             before: Default::default(),
             import_probes: Default::default(),
+            import_claims: Default::default(),
             cleanup_identity: Arc::default(),
             cleanup_changes: Vec::new(),
             folder_changes: None,
@@ -1187,6 +1214,12 @@ impl Session {
             detector_region_edits: Default::default(),
             activity: Default::default(),
             preview_build: None,
+            immich_servers: Vec::new(),
+            immich_store: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            immich_import: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            retired_immich: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             smart_whites: Default::default(),
             prep: Default::default(),
@@ -1894,47 +1927,30 @@ impl Session {
         self.commits
     }
 
-    /// Mark the end of a batch before yielding control to the user.
-    pub fn undo_mark(&self) -> UndoMark {
-        UndoMark { library: self.library_generation(), branch: self.undo_branch, commits: self.commits, len: self.undo.len() }
+    /// How far a marked import step is below the top, and whether only sort switches
+    /// cover it. Those steps can be passed to [`Session::merge_undo`], which keeps them
+    /// separate and checks album and photo conflicts before moving them.
+    pub fn import_undo_gap(&self, tag: &str) -> Option<(usize, bool)> {
+        let end = self.undo.iter().rposition(|entry| entry.label.ends_with(tag))? + 1;
+        let newer = self.undo.get(end..)?;
+        Some((newer.len(), newer.iter().all(|entry| entry.sort.is_some())))
     }
 
-    /// How many newer steps cover the batch, if its history is still intact. An intervening
-    /// switch to Custom Order can be passed to merge_undo, which keeps it separate and checks
-    /// album and photo conflicts. An ordinary edit must stay outside the range.
-    pub fn undo_gap(&self, mark: UndoMark) -> Option<(usize, bool)> {
-        let newer = usize::try_from(self.commits.wrapping_sub(mark.commits)).ok()?;
-        if mark.library != self.library_generation()
-            || mark.branch != self.undo_branch
-            || self.undo.len() != mark.len.saturating_add(newer).min(UNDO_LIMIT)
-        {
-            return None;
+    /// Merge a run below `newer` independent edits, either to finish it or to reserve
+    /// room for the next batch. Return the run's remaining length, sort switches included.
+    pub fn fold_import_undo(&mut self, steps: usize, newer: usize, reserve: usize, label: impl FnOnce() -> String) -> usize {
+        let Some(end) = self.undo.len().checked_sub(newer) else { return 0 };
+        if steps > end {
+            return 0;
         }
-        let tail = self.undo.get(self.undo.len().checked_sub(newer)?..)?;
-        Some((newer, tail.iter().all(|e| e.sort.is_some())))
-    }
-
-    /// Close only the recorded batch range. Later edits stay above it in their original order.
-    pub fn merge_undo_at(&mut self, mark: UndoMark, steps: usize, label: &str) {
-        let Some((newer, _)) = self.undo_gap(mark) else { return };
-        let end = self.undo.len() - newer;
-        if steps < 2 || steps > end {
-            return;
-        }
-        let later = self.undo.split_off(end);
-        self.merge_undo(steps, label);
-        self.undo.extend(later);
-    }
-
-    /// Fold a command's last `steps` before its next batch could push the first of them out of history.
-    /// Return how many remain, including any that [`Session::merge_undo`] had to keep apart.
-    pub fn make_undo_room(&mut self, steps: usize, next: usize, label: impl FnOnce() -> String) -> usize {
-        if steps.saturating_add(next) <= UNDO_LIMIT {
+        if steps < 2 || (reserve != 0 && steps.saturating_add(newer).saturating_add(reserve) <= UNDO_LIMIT) {
             return steps;
         }
-        let before = self.undo.len();
+        let later = self.undo.split_off(end);
         self.merge_undo(steps, &label());
-        steps - (before - self.undo.len())
+        let remaining = steps - (end - self.undo.len());
+        self.undo.extend(later);
+        remaining
     }
 
     /// Fold the last `n` undo steps into one, labelled `label` (commands that commit step by step because each op
@@ -1981,7 +1997,6 @@ impl Session {
         }
         let Some(stem_shares) = self.merged_stem_shares(&rename::RealFs, &folded) else { return };
         let tail = self.undo.split_off(self.undo.len() - n);
-        self.undo_branch = self.undo_branch.wrapping_add(1);
         let (kept, folded): (Vec<_>, Vec<_>) = tail.into_iter().partition(apart);
         let ops = folded.into_iter().rev().map(|e| e.op).collect();
         let merged = UndoEntry {
@@ -2256,7 +2271,6 @@ impl Session {
     pub(crate) fn undo_step_with(&mut self, fs: &dyn rename::MoveFs) -> Result<String> {
         self.refuse_while_trashing("edit.undo")?;
         let mut e = self.undo.pop().ok_or_else(|| EngineError::Other("nothing to undo".into()))?;
-        self.undo_branch = self.undo_branch.wrapping_add(1);
         let album_order = self.album_removal_order(&e.op);
         let redo = match self.apply_with_files(&mut e, fs) {
             Ok(r) => r,
@@ -2270,7 +2284,7 @@ impl Session {
                 return Err(err);
             }
         };
-        let (trash, note) = self.trash_step(e.trash.as_ref(), false, &e.label);
+        let (trash, note) = self.trash_step(e.trash.as_ref(), false, undo_label_text(&e.label));
         let album_selection = self.follow_album_change(album_order, e.album_selection);
         let sort = self.put_back_sort(e.sort);
         self.show_undone(&e.op);
@@ -2292,7 +2306,7 @@ impl Session {
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
         });
-        Ok(noted(e.label, note))
+        Ok(noted(undo_label_text(&e.label).to_string(), note))
     }
 
     /// The step that takes back what an undo or redo step (`e`) left in the catalog when it failed part-way
@@ -2385,7 +2399,6 @@ impl Session {
 
     fn redo_checked_step(&mut self, fs: &dyn rename::MoveFs) -> Result<String> {
         let mut e = self.redo.pop().ok_or_else(|| EngineError::Other("nothing to redo".into()))?;
-        self.undo_branch = self.undo_branch.wrapping_add(1);
         match e.label.as_str() {
             cmd::missing::RELINK_LABEL => e.op = cmd::missing::redo_relink(&self.catalog, e.op),
             cmd::missing::FIND_LABEL => cmd::missing::redo_find(&self.catalog, &mut e.op),
@@ -2410,7 +2423,7 @@ impl Session {
                 return Err(err);
             }
         };
-        let (trash, note) = self.trash_step(e.trash.as_ref(), true, &e.label);
+        let (trash, note) = self.trash_step(e.trash.as_ref(), true, undo_label_text(&e.label));
         let album_selection = self.follow_album_change(album_order, e.album_selection);
         let sort = self.put_back_sort(e.sort);
         // (a drag still open takes the redone edit as its start, as a committed one: its end must not put the
@@ -2435,7 +2448,7 @@ impl Session {
             preserve_faces: e.preserve_faces.clone(),
             leave_sidecars: e.leave_sidecars,
         });
-        Ok(noted(e.label, note))
+        Ok(noted(undo_label_text(&e.label).to_string(), note))
     }
 
     /// Puts back the sort an undo or redo step `swap` carries, if the session is still in the one the step left
