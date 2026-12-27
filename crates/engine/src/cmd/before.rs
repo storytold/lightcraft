@@ -55,13 +55,14 @@ fn set_before(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Copy the before settings to the photo (an edit, undoable); `swap` also makes the old
-/// current settings the new before.
+/// current settings the new before. The photo gets what the before side shows, so it keeps
+/// its current crop and orientation.
 fn before_to_after(s: &mut Session, swap: bool) -> Result<Value> {
     let c = if swap { "beforeAfter.swap" } else { "beforeAfter.copyBeforeToAfter" };
     let id = active(s, c)?;
     let photo = s.catalog.photo(id).ok_or_else(|| bad(c, "no photo"))?;
     let after = photo.develop.clone();
-    let before = s.before.get(&id).map(|b| (**b).clone()).unwrap_or_else(|| photo.import_defaults());
+    let before = s.before_settings(photo);
     // (the before side shows its own white balance, Auto numbers included: they are restored as they are)
     s.set_develop_keeping_wb(id, before, if swap { "Swap Before and After" } else { "Copy Before to After" })?;
     if swap {

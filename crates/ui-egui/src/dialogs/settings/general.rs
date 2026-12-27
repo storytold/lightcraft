@@ -184,15 +184,16 @@ fn library_launch_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
         path_label(ui, "settingsLocation", &location, egui::TextStyle::Body.resolve(ui.style()), t.text, 0.0);
     });
     row(ui, t, "", |ui| {
-        let can = app.services.pick_folder.is_some();
+        let switch = if app.services.pick_folder.is_some() { super::can_switch_library(app) } else { Err("not available here".into()) };
+        let can = switch.is_ok();
         if library_launch_button(ui, "button:settingsOpenLibrary", "Open Library…", can) {
             let _ = app.run("app.openLibrary", json!({}));
         }
         if library_launch_button(ui, "button:settingsNewLibrary", "New Library…", can) {
             let _ = app.run("app.newLibrary", json!({}));
         }
-        if !can {
-            hint(ui, t, crate::i18n::tr("not available here"));
+        if let Err(reason) = switch {
+            hint(ui, t, &reason);
         }
     });
     // Preserve the host's existing capability rule, including the whole native Settings route.

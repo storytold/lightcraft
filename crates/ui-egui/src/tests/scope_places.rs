@@ -7,7 +7,7 @@ use std::time::Duration;
 use craft::behavior::dock::{Action, DockEdge, DockPlacement, Location, Target};
 use serde_json::{Value, json};
 
-use crate::docking::Panel;
+use crate::docking::{Panel, ScopeDrag};
 use crate::headless::Headless;
 use crate::state::{Scope, UiState};
 use crate::{LightcraftApp, Services};
@@ -124,6 +124,20 @@ fn each_place_is_where_it_says_and_both_scopes_are_measured_there() {
         measures_an_edit(&mut h, Scope::Vectorscope, 40);
         measures_an_edit(&mut h, Scope::Waveform, -40);
     }
+}
+
+/// A `view.scopePlace` docked target: a group of its own under `anchor`'s.
+fn below(anchor: &str) -> Value {
+    json!({"At": {"anchor": anchor, "placement": {"Group": {"below": true}}}})
+}
+
+#[test]
+fn a_docked_place_goes_where_its_target_says() {
+    let mut h = edit_panel();
+    let r = done(&mut h, "view.scopePlace", json!({"scope": "waveform", "place": "docked", "to": below("tools")}));
+    assert_eq!(r["on"], true, "{r}");
+    let (tools, panel) = (rect(&h, "panel:right_panel"), rect(&h, "panel:waveform"));
+    assert!(panel.top() > tools.top() && tools.x_range().contains(panel.center().x), "under Tools, in its column: {tools:?} {panel:?}");
 }
 
 #[test]
@@ -266,6 +280,10 @@ fn a_locked_workspace_and_bad_params_change_nothing() {
         json!({"scope": "vectorscope", "place": "floating", "rect": [0, 0, 0, 100]}),
         json!({"scope": "vectorscope", "place": "floating", "rect": "big"}),
         json!({"scope": "vectorscope", "place": "column", "rect": [0, 0, 100, 100]}),
+        json!({"scope": "vectorscope", "place": "column", "to": below("tools")}),
+        json!({"scope": "vectorscope", "place": "docked", "to": "tools"}),
+        json!({"scope": "vectorscope", "place": "docked", "to": {"Float": {"rect": [0, 0, 100, 100]}}}),
+        json!({"scope": "vectorscope", "place": "docked", "to": below("vectorscope")}),
     ] {
         let before = (h.app.ui.docking.clone(), h.app.ui.scopes.clone());
         let r = run(&mut h, "view.scopePlace", bad.clone());
@@ -463,4 +481,237 @@ fn an_open_flyout_measures_and_shows_controls_for_a_strip_or_docked_scope() {
         settled(&mut h);
         assert!(!h.app.renderer.measure_scopes.contains(&Scope::Waveform));
     }
+}
+
+fn pointer(h: &mut Headless, event: egui::Event) {
+    h.app.synthetic.push(event);
+    h.step();
+}
+
+fn button(h: &mut Headless, pos: egui::Pos2, pressed: bool) {
+    pointer(h, egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+}
+
+/// Press at `from` and move to `to` in steps, the button still down.
+fn drag_to(h: &mut Headless, from: egui::Pos2, to: egui::Pos2) {
+    pointer(h, egui::Event::PointerMoved(from));
+    button(h, from, true);
+    for i in 1..=8 {
+        pointer(h, egui::Event::PointerMoved(from + (to - from) * (i as f32 / 8.0)));
+    }
+    h.step();
+}
+
+/// Release at `at`; a drop is delivered in the pass after it.
+fn let_go(h: &mut Headless, at: egui::Pos2) {
+    button(h, at, false);
+    for _ in 0..3 {
+        h.step();
+    }
+    settled(h);
+}
+
+fn escape(h: &mut Headless) {
+    pointer(h, egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+}
+
+/// Both scopes under the histogram, so it has a tab for each.
+fn two_tabs() -> Headless {
+    let mut h = edit_panel();
+    done(&mut h, "view.vectorscope", json!({"show": true}));
+    done(&mut h, "view.waveform", json!({"show": true}));
+    h
+}
+
+/// The middle of the tab of the dock panel named `label`.
+fn dock_tab(h: &mut Headless, label: &str) -> egui::Pos2 {
+    h.view.ctx.enable_accesskit();
+    settled(h);
+    let tree = craft::ui::runtime::windows::WindowHost::of(&h.view.ctx).access_tree(egui::ViewportId::ROOT).expect("AccessKit is on");
+    let bounds = tree
+        .update()
+        .nodes
+        .iter()
+        .find(|(_, node)| node.role() == egui::accesskit::Role::Tab && node.label().is_some_and(|name| name == label))
+        .and_then(|(_, node)| node.bounds())
+        .unwrap_or_else(|| panic!("no tab named {label}"));
+    egui::pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32)
+}
+
+fn floating_rect(h: &Headless, panel: Panel) -> Option<egui::Rect> {
+    let workspace = h.app.ui.docking.as_ref()?;
+    workspace.layout().floating.iter().find(|window| window.contains(&panel)).map(|window| window.rect)
+}
+
+/// The arrangement and which scopes are on.
+fn state(h: &Headless) -> (Option<crate::docking::Docked>, crate::state::ScopeStack) {
+    (h.app.ui.docking.clone(), h.app.ui.scopes.clone())
+}
+
+fn strip_point(h: &Headless) -> egui::Pos2 {
+    h.app.scope_strip.expect("the histogram and the scopes under it").center()
+}
+
+#[test]
+fn a_tab_dragged_over_the_photo_floats_there() {
+    let mut h = two_tabs();
+    let from = rect(&h, "scopeTab:waveform").center();
+    let to = h.app.canvas_rect.expect("the photo").center();
+    drag_to(&mut h, from, to);
+    assert!(craft::ui::runtime::drag::active::<ScopeDrag>(&h.view.ctx).is_some(), "the tab is being dragged");
+    let_go(&mut h, to);
+    let window = floating_rect(&h, Panel::Waveform).expect("a floating window");
+    assert!(window.contains(to), "{window:?} {to:?}");
+    assert!(!docked(&h, Panel::Vectorscope) && h.app.ui.scopes.is_on(Scope::Vectorscope), "the other stays under the histogram");
+}
+
+#[test]
+fn a_tab_dragged_to_the_edge_of_tools_docks_beside_it() {
+    let mut h = two_tabs();
+    let tools = rect(&h, "panel:right_panel");
+    let from = rect(&h, "scopeTab:waveform").center();
+    let to = egui::pos2(tools.left() + 3.0, tools.bottom() - 60.0);
+    drag_to(&mut h, from, to);
+    let_go(&mut h, to);
+    assert!(docked(&h, Panel::Waveform) && floating_rect(&h, Panel::Waveform).is_none(), "in the dock");
+    let (tools, panel) = (rect(&h, "panel:right_panel"), rect(&h, "panel:waveform"));
+    assert!(panel.center().x < tools.center().x, "beside Tools, on the photo side: {tools:?} {panel:?}");
+}
+
+#[test]
+fn a_docked_panel_dragged_onto_the_histogram_comes_back() {
+    for other in [true, false] {
+        let mut h = edit_panel();
+        done(&mut h, "view.vectorscope", json!({"show": other}));
+        place(&mut h, "waveform", "column");
+        let from = dock_tab(&mut h, "Waveform");
+        let to = strip_point(&h);
+        drag_to(&mut h, from, to);
+        let_go(&mut h, to);
+        assert!(!docked(&h, Panel::Waveform) && h.app.ui.scopes.is_on(Scope::Waveform), "back under the histogram, other: {other}");
+        assert!(widget(&h, "waveform").is_some(), "drawn there, other: {other}");
+    }
+}
+
+#[test]
+fn a_floating_panel_dragged_by_its_title_row_onto_the_histogram_comes_back() {
+    let mut h = edit_panel();
+    done(&mut h, "view.scopePlace", json!({"scope": "waveform", "place": "floating", "rect": [200, 150, 340, 280]}));
+    let sizes = craft::ui::docking::DockSizes::of(&h.view.ctx);
+    let window = floating_rect(&h, Panel::Waveform).expect("floating");
+    let from = egui::pos2(window.center().x, window.top() + sizes.top_band + sizes.title_row / 2.0);
+    let to = strip_point(&h);
+    drag_to(&mut h, from, to);
+    let_go(&mut h, to);
+    assert!(!docked(&h, Panel::Waveform) && h.app.ui.scopes.is_on(Scope::Waveform), "{:?}", h.app.ui.docking);
+}
+
+#[test]
+fn a_cancelled_drag_changes_nothing() {
+    let mut h = two_tabs();
+    let from = rect(&h, "scopeTab:waveform").center();
+    let photo = h.app.canvas_rect.expect("the photo").center();
+    let before = state(&h);
+    drag_to(&mut h, from, photo);
+    assert!(craft::ui::runtime::drag::active::<ScopeDrag>(&h.view.ctx).is_some(), "the drag had started");
+    escape(&mut h);
+    let_go(&mut h, photo);
+    assert_eq!(state(&h), before, "Escape");
+    // let go where it was picked up, on the strip
+    let mut h = two_tabs();
+    let from = rect(&h, "scopeTab:waveform").center();
+    let photo = h.app.canvas_rect.expect("the photo").center();
+    let before = state(&h);
+    drag_to(&mut h, from, photo);
+    pointer(&mut h, egui::Event::PointerMoved(from));
+    h.step();
+    let_go(&mut h, from);
+    assert_eq!(state(&h), before, "released on the strip");
+    // and a dock panel on its way back
+    let mut h = edit_panel();
+    place(&mut h, "waveform", "column");
+    let from = dock_tab(&mut h, "Waveform");
+    let to = strip_point(&h);
+    let before = state(&h);
+    drag_to(&mut h, from, to);
+    escape(&mut h);
+    let_go(&mut h, to);
+    assert_eq!(state(&h), before, "Escape over the histogram");
+}
+
+#[test]
+fn a_locked_workspace_takes_no_scope_drag() {
+    let lock = |h: &mut Headless| {
+        let r = h.request("ui.set", json!({"docking": {"locked": true}}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        settled(h);
+    };
+    let mut h = two_tabs();
+    lock(&mut h);
+    let from = rect(&h, "scopeTab:waveform").center();
+    let photo = h.app.canvas_rect.expect("the photo").center();
+    let before = state(&h);
+    drag_to(&mut h, from, photo);
+    assert!(craft::ui::runtime::drag::active::<ScopeDrag>(&h.view.ctx).is_none(), "no drag starts");
+    let_go(&mut h, photo);
+    assert_eq!(state(&h), before);
+    let mut h = edit_panel();
+    place(&mut h, "waveform", "column");
+    lock(&mut h);
+    let from = dock_tab(&mut h, "Waveform");
+    let to = strip_point(&h);
+    let before = state(&h);
+    drag_to(&mut h, from, to);
+    let_go(&mut h, to);
+    assert_eq!(state(&h), before);
+}
+
+/// Both scopes as tabs of one floating window, the Vectorscope in front.
+fn window_of_both() -> Headless {
+    let mut h = edit_panel();
+    done(&mut h, "view.scopePlace", json!({"scope": "vectorscope", "place": "floating", "rect": [200, 150, 340, 280]}));
+    place(&mut h, "waveform", "floating");
+    let tab = craft::behavior::dock::DockPlacement::tab(None);
+    done(&mut h, "ui.dock", json!({"action": Action::move_beside(Panel::Waveform, Panel::Vectorscope, tab)}));
+    done(&mut h, "ui.dock", json!({"action": Action::<Panel>::activate(Panel::Vectorscope)}));
+    h
+}
+
+/// The point on the title row of the floating window that holds `panel`.
+fn title_row(h: &Headless, panel: Panel) -> egui::Pos2 {
+    let sizes = craft::ui::docking::DockSizes::of(&h.view.ctx);
+    let window = floating_rect(h, panel).expect("floating");
+    egui::pos2(window.center().x, window.top() + sizes.top_band + sizes.title_row / 2.0)
+}
+
+#[test]
+fn a_window_of_both_scopes_comes_back_with_the_one_in_front_still_in_front_and_one_toast() {
+    let mut h = window_of_both();
+    assert!(floating_rect(&h, Panel::Waveform) == floating_rect(&h, Panel::Vectorscope), "one window");
+    let from = title_row(&h, Panel::Vectorscope);
+    let to = strip_point(&h);
+    drag_to(&mut h, from, to);
+    let_go(&mut h, to);
+    assert!(!docked(&h, Panel::Vectorscope) && !docked(&h, Panel::Waveform), "{:?}", h.app.ui.docking);
+    assert_eq!(h.app.ui.scopes.front(), Some(Scope::Vectorscope), "the tab that was showing stays in front");
+    let toast = h.app.ui.toast.as_ref().map(|(text, ..)| text.clone()).unwrap_or_default();
+    assert!(toast.contains("Vectorscope") && toast.contains("Waveform"), "one toast for both: {toast}");
+}
+
+#[test]
+fn ctrl_or_cmd_at_the_release_keeps_a_floating_scope_floating_over_the_histogram() {
+    let mut h = edit_panel();
+    done(&mut h, "view.scopePlace", json!({"scope": "waveform", "place": "floating", "rect": [200, 150, 340, 280]}));
+    let from = title_row(&h, Panel::Waveform);
+    let to = strip_point(&h);
+    drag_to(&mut h, from, to);
+    pointer(
+        &mut h,
+        egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::COMMAND },
+    );
+    for _ in 0..3 {
+        h.step();
+    }
+    settled(&mut h);
+    assert!(floating_rect(&h, Panel::Waveform).is_some(), "still a window: {:?}", h.app.ui.docking);
 }

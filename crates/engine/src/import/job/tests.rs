@@ -2,12 +2,13 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
+use super::PreparedItem;
 use crate::Session;
-use crate::import::ImportCandidate;
-use crate::media::QuickSource;
+use crate::import::{ImportCandidate, ImportJob, ImportMode, ImportOptions};
+use crate::media::{ProbeInfo, QuickSource};
 
 #[cfg(unix)]
 #[test]
@@ -160,4 +161,118 @@ fn import_preview_retains_the_camera_jpeg_if_the_render_fails_or_is_absent() {
         assert_eq!(result.rendered.unwrap().image.width, 64);
         assert_eq!(reads.load(Ordering::SeqCst), usize::from(!no_render));
     }
+}
+
+#[test]
+fn restore_verifies_both_sony_dng_generations_and_rejects_changed_colour() {
+    use crate::camera_preview::with_starting_colour;
+    use crate::cmd::convert::same_dng_image;
+    use lightcraft_raw::{ColorData, RawData, RawFormat, decode, spectral, write_dng};
+
+    let analog_balance = [2.25, 1.0, 1.625];
+    let mut raw = decode(&crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    raw.format = RawFormat::Arw;
+    raw.metadata.make = Some("Sony".into());
+    raw.cfa = None;
+    raw.cpp = 3;
+    raw.data = RawData::U16(vec![1024; raw.width * raw.height * 3]);
+    raw.wb_multipliers = Some([1.0; 3]);
+    raw.color = ColorData { as_shot_neutral: Some([1.0; 3]), analog_balance: Some(analog_balance), ..Default::default() };
+
+    for model in ["ILCE-7M4", "ILCE-7RM5", "ILCE-7CM2"] {
+        raw.metadata.model = Some(model.into());
+        let camera = spectral::find(raw.metadata.make.as_deref(), model).unwrap();
+        let mut legacy = raw.clone();
+        legacy.color.analog_balance = None;
+        let [mut legacy, current] = [legacy, raw.clone()].map(|mut source| {
+            with_starting_colour(&mut source, &[]);
+            assert_eq!(source.color.color_matrix, camera.color_matrix.map(Some));
+            source
+        });
+        let old = write_dng(&legacy, &Default::default()).unwrap();
+        let current = write_dng(&current, &Default::default()).unwrap();
+        assert_eq!(decode(&current).unwrap().color.analog_balance, Some(analog_balance));
+        let matches = |bytes: &[u8]| {
+            let reference = super::restore_reference(raw.clone(), Vec::new(), bytes).unwrap();
+            same_dng_image(&reference, &decode(bytes).unwrap())
+        };
+        assert!(matches(&old), "{model}: legacy DNG");
+        assert!(matches(&current), "{model}: current DNG");
+
+        // A zero gain leaves the tag present but undecodable. Its absence alone permits the legacy fit.
+        legacy.color.analog_balance = Some([1.0, 0.0, 1.0]);
+        let malformed = write_dng(&legacy, &Default::default()).unwrap();
+        let decoded = decode(&malformed).unwrap();
+        assert_eq!(decoded.color.analog_balance, None);
+        let mut changed = decode(&old).unwrap();
+        assert_eq!(changed.color.analog_balance, None);
+        assert!(same_dng_image(&changed, &decoded), "{model}: malformed DNG matches the decoded legacy DNG");
+        assert!(!matches(&malformed), "{model}: malformed AnalogBalance");
+
+        changed.color.baseline_exposure += 1.0;
+        assert!(!matches(&write_dng(&changed, &Default::default()).unwrap()), "{model}: changed colour");
+    }
+}
+
+#[test]
+fn a_staged_file_is_prepared_again_whose_duplicate_disappeared() {
+    let dir = std::env::temp_dir().join(format!("lc-import-stale-duplicate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let staging = dir.join("staging");
+    let destination = dir.join("Originals");
+    std::fs::create_dir_all(&staging).unwrap();
+    let source = staging.join("STALE.JPG");
+    let bytes = b"the staged download";
+    std::fs::write(&source, bytes).unwrap();
+
+    let mut session = Session::new().with_fs();
+    session.media.file_probe = Some(Arc::new(|path: &str| {
+        Ok(ProbeInfo {
+            format: "JPG".into(),
+            file_size: std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+            content_hash: Some("same-content".into()),
+            captured: Some("2026-01-02T03:04:05".into()),
+            ..Default::default()
+        })
+    }));
+    let existing_id = session.catalog.alloc_photo_id();
+    let mut existing = lightcraft_catalog::Photo::new(
+        existing_id,
+        lightcraft_catalog::Source::File { path: dir.join("existing.jpg").to_string_lossy().into_owned() },
+        "existing.jpg",
+        "JPG",
+        1,
+        1,
+        "now",
+    );
+    existing.content_hash = Some("same-content".into());
+    session.commit("existing", lightcraft_catalog::Op::AddPhoto { photo: Box::new(existing) }).unwrap();
+
+    let mut job = ImportJob::new(
+        &mut session,
+        ImportOptions {
+            mode: ImportMode::Copy,
+            destination: Some(destination.to_string_lossy().into_owned()),
+            organize: crate::import::Organize::Flat,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut batch = job.prepare_files(vec![source.to_string_lossy().into_owned()], &AtomicBool::new(false));
+    assert!(matches!(batch.items.first(), Some(PreparedItem::Duplicate { existing: Some(id), .. }) if *id == existing_id));
+
+    let remove = session.catalog.delete_photos_permanently_ops(&[existing_id]);
+    session.commit("remove the stale duplicate", remove).unwrap();
+    assert!(session.catalog.photo(existing_id).is_none());
+    batch.reprepare_vanished_duplicates(&mut session, &job.opts).unwrap();
+    assert!(matches!(batch.items.first(), Some(PreparedItem::Ready(_))), "the staged download is prepared again: {:?}", batch.items);
+
+    let report = crate::import::commit_prepared(&mut session, &job.opts, job.now(), batch).unwrap();
+    assert_eq!(report.imported.len(), 1, "{report:?}");
+    let imported = session.catalog.photo(lightcraft_catalog::PhotoId(report.imported[0])).unwrap();
+    let lightcraft_catalog::Source::File { path } = &imported.source else { panic!("not a file") };
+    let stored = std::path::Path::new(path);
+    assert!(stored.starts_with(&destination), "{} is not in {destination:?}", stored.display());
+    assert_eq!(std::fs::read(stored).unwrap(), bytes);
+    let _ = std::fs::remove_dir_all(&dir);
 }

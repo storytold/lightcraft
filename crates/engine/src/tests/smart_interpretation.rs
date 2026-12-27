@@ -102,11 +102,96 @@ fn header(bytes: &[u8]) -> (usize, usize, Value) {
     (start, end, serde_json::from_slice(&bytes[start..end]).unwrap())
 }
 
+fn write_pre_facts_proxy(path: &Path, version: Option<u64>) -> Vec<u8> {
+    let mut bytes = crate::smart::encode(&Rgb32f::filled(48, 32, [0.2, 0.4, 0.6]), None).unwrap();
+    let (start, end, _) = header(&bytes);
+    let mut h = json!({"w": 48, "h": 32, "scale": 1.0});
+    if let Some(version) = version {
+        h["enc"] = json!(version);
+    }
+    bytes.splice(start..end, h.to_string().bytes());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, &bytes).unwrap();
+    bytes
+}
+
 fn wait_build(s: &Session) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while s.preview_build.as_ref().is_some_and(|state| state.running()) {
         assert!(Instant::now() < deadline, "the proxy build finished");
         std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn pre_facts_sensor_proxy_stays_usable_offline() {
+    for (version, flat) in [(None, true), (Some(2), false)] {
+        let mut x = Lib::new(&format!("legacy-sensor-{version:?}"), true);
+        let photo = x.photo();
+        let dir = x.smart_dir();
+        let legacy = old_path(&dir, &photo, flat);
+        let bytes = write_pre_facts_proxy(&legacy, version);
+        std::fs::remove_file(&x.file).unwrap();
+
+        let status = x.s.execute("photo.smartPreview", &json!({"id": x.id.0})).unwrap();
+        assert_eq!(status, json!({"smartPreview": true, "originalOnline": false}));
+        let source = x.offline_source().unwrap();
+        assert!(source.from_proxy && source.info.is_none());
+        assert!(source.info_or(crate::media::source_info(&photo)).raw);
+
+        let (wake, receive) = mpsc::channel();
+        x.s.media.smart_availability.run_in_background(Arc::new(move || {
+            let _ = wake.send(());
+        }));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !x.s.media.smart_availability.exists(&dir, &photo) {
+            let remaining = deadline.checked_duration_since(Instant::now()).expect("the worker validates the legacy proxy");
+            receive.recv_timeout(remaining).unwrap();
+        }
+        assert!(x.offline_source().unwrap().from_proxy);
+        let build = x.build();
+        assert_eq!(build["staleKept"], 1, "{build}");
+        crate::cmd::previews::refresh_stale_smart_previews(&mut x.s).unwrap().join().unwrap();
+        assert!(x.status());
+        assert_eq!(std::fs::read(&legacy).unwrap(), bytes);
+        assert!(!crate::smart::sharded_file_path(&dir, &photo).exists());
+    }
+}
+
+#[test]
+fn pre_facts_exception_requires_legacy_sensor_identity_and_a_clean_header() {
+    for case in ["current-key", "preview-only", "orf", "v3", "bad-version", "zero-tail", "bad-tail", "preview-facts"] {
+        let mut x = Lib::new(case, case != "preview-only");
+        if case == "orf" {
+            let photo = x.photo();
+            x.s.catalog
+                .apply(Op::Relink { id: x.id, file_name: "offline.orf".into(), source: photo.source.clone(), format: Some("oRf".into()), kind: None })
+                .unwrap();
+        }
+        let photo = x.photo();
+        let dir = x.smart_dir();
+        let path = if case == "current-key" { crate::smart::sharded_file_path(&dir, &photo) } else { old_path(&dir, &photo, true) };
+        let mut bytes = write_proxy(&path, (case == "preview-facts").then_some(&SourceInfo::default()), false);
+        let (start, end, mut h) = header(&bytes);
+        h["enc"] = match case {
+            "bad-version" => json!("2"),
+            "v3" => json!(3),
+            _ => json!(2),
+        };
+        match case {
+            "zero-tail" => h["tail"] = json!(0),
+            "bad-tail" => h["tail"] = json!(null),
+            _ => {}
+        }
+        bytes.splice(start..end, h.to_string().bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        std::fs::remove_file(&x.file).unwrap();
+
+        let preview = crate::smart::PreviewPath::new(&dir, &photo);
+        assert!(!preview.has_candidate(), "{case}");
+        assert!(!x.s.media.smart_availability.exists(&dir, &photo), "{case}");
+        assert!(!x.status(), "{case}");
+        assert!(x.offline_source().is_err(), "{case}");
     }
 }
 
@@ -474,15 +559,422 @@ fn malformed_declared_facts_cannot_pass_status_build_or_loading() {
 
 #[test]
 fn discard_leaves_a_legacy_sensor_for_offline_undo() {
-    let mut x = Lib::new("discard-undo", true);
-    let path = old_path(&x.smart_dir(), &x.photo(), true);
-    let bytes = write_proxy(&path, Some(&SourceInfo { raw: true, ..Default::default() }), false);
+    for pre_facts in [false, true] {
+        let mut x = Lib::new(&format!("discard-undo-{pre_facts}"), true);
+        let path = old_path(&x.smart_dir(), &x.photo(), true);
+        let bytes = if pre_facts {
+            write_pre_facts_proxy(&path, Some(2))
+        } else {
+            write_proxy(&path, Some(&SourceInfo { raw: true, ..Default::default() }), false)
+        };
+        std::fs::remove_file(&x.file).unwrap();
+        x.set_preview(true, true);
+        x.s.execute("library.smartPreviews", &json!({"id": x.id.0, "discard": true})).unwrap();
+        x.s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        let source = x.offline_source().unwrap();
+        assert!(source.from_proxy);
+        if pre_facts {
+            assert!(source.info.is_none());
+        } else {
+            assert!(source.info.unwrap().raw);
+        }
+    }
+}
+
+#[test]
+fn discard_removes_a_cut_off_pre_facts_proxy_instead_of_keeping_it_for_undo() {
+    for cut in [None, Some("header"), Some("jpeg")] {
+        let mut x = Lib::new(&format!("discard-cut-{}", cut.unwrap_or("none")), false);
+        let path = old_path(&x.smart_dir(), &x.photo(), true);
+        let mut bytes = write_pre_facts_proxy(&path, Some(2));
+        if let Some(cut) = cut {
+            let end = if cut == "header" { header(&bytes).1 + 1 } else { bytes.len() - 8 };
+            bytes.truncate(end);
+            std::fs::write(&path, &bytes).unwrap();
+        }
+        std::fs::remove_file(&x.file).unwrap();
+        x.s.execute("library.smartPreviews", &json!({"id": x.id.0, "discard": true})).unwrap();
+        assert_eq!(path.exists(), cut.is_none(), "a complete legacy proxy stays for Undo; a cut-off one is damage");
+    }
+}
+
+#[test]
+fn promotion_replaces_a_pre_facts_proxy_before_its_pixels_can_be_read_as_sensor() {
+    for (n, command) in ["library.recheckPreviewOnly", "photo.reload"].into_iter().enumerate() {
+        let mut x = Lib::new(&format!("promote-pre-facts-{n}"), false);
+        let dir = x.smart_dir();
+        let legacy = old_path(&dir, &x.photo(), true);
+        let bytes = write_pre_facts_proxy(&legacy, Some(2));
+        let params = json!({"ids": [x.id.0], "all": true});
+
+        // A sensor read that fails leaves the photo preview-only, so the old file is never adopted.
+        let loader = x.s.media.file_loader.replace(Arc::new(|_, _, _| Err("sensor read interrupted".into())));
+        let refused = x.s.execute(command, &params).unwrap();
+        assert!(refused.to_string().contains("sensor read interrupted"), "{refused}");
+        assert!(x.photo().preview_only.is_some());
+        x.s.media.file_loader = loader;
+
+        x.s.execute(command, &params).unwrap();
+        let promoted = x.photo();
+        assert!(promoted.develops_raw());
+        assert!(crate::smart::sharded_file_path(&dir, &promoted).exists(), "a verified sensor proxy replaces the ambiguous file");
+        std::fs::remove_file(&x.file).unwrap();
+        assert!(x.status());
+        let source = x.offline_source().unwrap();
+        assert!(source.from_proxy && source.info.unwrap().raw, "the stored sensor facts, not the catalog's, describe the pixels");
+        assert_eq!(std::fs::read(&legacy).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn relink_replaces_a_pre_facts_proxy_before_promoting_to_sensor() {
+    let mut x = Lib::new("relink-promotes", false);
+    let dir = x.smart_dir();
+    let legacy = old_path(&dir, &x.photo(), true);
+    let bytes = write_pre_facts_proxy(&legacy, Some(2));
+    let moved = x.dir.join("moved.dng");
+    std::fs::rename(&x.file, &moved).unwrap();
+    let params = json!({"id": x.id.0, "path": moved.to_string_lossy()});
+
+    // A sensor read that fails still relinks the photo, but it stays preview-only (with its old stamp),
+    // so the old file is never adopted.
+    let before = x.photo();
+    let loader = x.s.media.file_loader.replace(Arc::new(|_, _, _| Err("sensor read interrupted".into())));
+    let held = x.s.execute("photo.relink", &params).unwrap();
+    assert!(held["warnings"][0].as_str().unwrap().contains("sensor read interrupted"), "{held}");
+    let relinked = x.photo();
+    assert_eq!(relinked.source, lightcraft_catalog::Source::File { path: moved.to_string_lossy().into() });
+    assert_eq!((&relinked.preview_only, &relinked.preview_checked), (&before.preview_only, &before.preview_checked));
+    assert!(!crate::smart::sharded_file_path(&dir, &before).exists());
+    x.s.media.file_loader = loader;
+
+    let done = x.s.execute("photo.relink", &params).unwrap();
+    assert!(done.get("warnings").is_none(), "{done}");
+    let promoted = x.photo();
+    assert!(promoted.develops_raw());
+    assert!(crate::smart::sharded_file_path(&dir, &promoted).exists(), "a verified sensor proxy replaces the ambiguous file");
+    std::fs::remove_file(&moved).unwrap();
+    let source = x.offline_source().unwrap();
+    assert!(source.from_proxy && source.info.unwrap().raw, "the stored sensor facts, not the catalog's, describe the pixels");
+    assert_eq!(std::fs::read(&legacy).unwrap(), bytes);
+}
+
+#[test]
+fn the_opening_scan_runs_again_for_folders_checked_at_the_previous_layout() {
+    for online in [true, false] {
+        let mut x = Lib::new(&format!("layout-rescan-{online}"), true);
+        let dir = x.smart_dir();
+        let legacy = old_path(&dir, &x.photo(), true);
+        let bytes = write_pre_facts_proxy(&legacy, Some(2));
+        crate::smart::mark_look_checked(&dir).unwrap();
+        std::fs::write(dir.join("source-version"), format!("{} 1\n", crate::smart::SOURCE_VERSION)).unwrap();
+        assert!(crate::smart::look_checked(&dir) && !crate::smart::source_checked(&dir));
+        if !online {
+            std::fs::remove_file(&x.file).unwrap();
+        }
+
+        crate::cmd::previews::refresh_stale_smart_previews(&mut x.s).unwrap().join().unwrap();
+        let current = crate::smart::sharded_file_path(&dir, &x.photo());
+        assert_eq!(current.exists(), online, "an online original is read to replace the facts-less file; an offline one keeps it");
+        if online {
+            assert!(crate::smart::load(&current).unwrap().info.unwrap().raw);
+        } else {
+            assert!(x.offline_source().unwrap().from_proxy);
+        }
+        assert_eq!(std::fs::read(&legacy).unwrap(), bytes);
+        assert!(crate::smart::source_checked(&dir));
+        assert!(crate::cmd::previews::refresh_stale_smart_previews(&mut x.s).is_none(), "once per layout");
+    }
+}
+
+#[test]
+fn relink_does_not_wait_for_a_disconnected_smart_previews_folder() {
+    let mut x = Lib::new("relink-folder-away", false);
+    let dir = x.smart_dir();
+    let legacy = old_path(&dir, &x.photo(), true);
+    let bytes = write_pre_facts_proxy(&legacy, Some(2));
+    let moved = x.dir.join("moved.dng");
+    std::fs::rename(&x.file, &moved).unwrap();
+    let params = json!({"id": x.id.0, "path": moved.to_string_lossy()});
+    let disconnected = x.dir.join("disconnected");
+    x.s.smart_previews_dir = Some(dir.clone());
+    std::fs::rename(&dir, &disconnected).unwrap();
+
+    let done = x.s.execute("photo.relink", &params).unwrap();
+    assert!(done.get("warnings").is_none(), "{done}");
+    let relinked = x.photo();
+    assert_eq!(relinked.source, lightcraft_catalog::Source::File { path: moved.to_string_lossy().into() });
+    assert!(relinked.develops_raw(), "a DNG has no preview-derived proxy to move, so it is promoted");
+    assert!(!dir.exists(), "the missing folder is not recreated");
+
+    std::fs::rename(&disconnected, &dir).unwrap();
+    std::fs::remove_file(&moved).unwrap();
+    assert!(x.offline_source().is_err(), "the facts-less file is not read as sensor pixels after the promotion");
+    assert_eq!(std::fs::read(&legacy).unwrap(), bytes);
+}
+
+#[test]
+fn a_disconnected_smart_previews_folder_does_not_hold_a_dng_on_reload_and_recheck() {
+    for (n, command) in ["photo.reload", "library.recheckPreviewOnly"].into_iter().enumerate() {
+        let mut x = Lib::new(&format!("folder-away-{n}"), false);
+        let dir = x.smart_dir();
+        x.s.smart_previews_dir = Some(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::rename(&dir, x.dir.join("disconnected")).unwrap();
+
+        let done = x.s.execute(command, &json!({"ids": [x.id.0], "all": true})).unwrap();
+        assert!(done["warnings"].is_null() && done["deferred"].as_array().is_none_or(Vec::is_empty), "{done}");
+        assert!(x.photo().develops_raw(), "{command}");
+        assert!(!dir.exists(), "the missing folder is not recreated");
+    }
+}
+
+#[test]
+fn a_held_back_promotion_still_takes_the_files_other_facts_on_reload_and_recheck() {
+    for (n, (command, key)) in [("photo.reload", "warnings"), ("library.recheckPreviewOnly", "deferred")].into_iter().enumerate() {
+        let mut x = Lib::new(&format!("held-facts-{n}"), false);
+        let dir = x.smart_dir();
+        let before = x.photo();
+        // The file changed on disk, and the sensor data for its replacement Smart Preview can't be read.
+        let mut file = std::fs::OpenOptions::new().append(true).open(&x.file).unwrap();
+        std::io::Write::write_all(&mut file, b"changed after import").unwrap();
+        drop(file);
+        let probe = x.s.media.file_probe.clone().unwrap();
+        let mut changed = (*before).clone();
+        changed.content_hash = probe(&x.file.to_string_lossy()).unwrap().content_hash;
+        write_pre_facts_proxy(&old_path(&dir, &changed, true), Some(2));
+        let loader = x.s.media.file_loader.replace(Arc::new(|_, _, _| Err("sensor read interrupted".into())));
+
+        let held = x.s.execute(command, &json!({"ids": [x.id.0], "all": true})).unwrap();
+        assert!(held["failed"].is_null(), "a held promotion is not an unreadable file: {held}");
+        assert!(held[key].to_string().contains("sensor read interrupted"), "{held}");
+        assert!(!held[key].to_string().contains("recheck"), "the reason does not name another command: {held}");
+        let after = x.photo();
+        assert!(after.file_size != before.file_size && after.content_hash != before.content_hash, "the file's new facts are applied");
+        assert_eq!((&after.preview_only, &after.preview_checked), (&before.preview_only, &before.preview_checked), "only the promotion waits");
+
+        x.s.media.file_loader = loader;
+        let done = x.s.execute(command, &json!({"ids": [x.id.0], "all": true})).unwrap();
+        assert!(done[key].is_null() || done[key].as_array().is_some_and(Vec::is_empty), "{done}");
+        assert!(x.photo().develops_raw(), "it is promoted once the sensor data can be read");
+    }
+}
+
+/// Facts and framing stay valid; only decoding the JPEG fails.
+fn undecodable(path: &Path) {
+    let mut bytes = std::fs::read(path).unwrap();
+    let (_, end, head) = header(&bytes);
+    let tail = bytes.len() - head["tail"].as_u64().unwrap() as usize;
+    bytes[end + 3..tail - 2].fill(0);
+    std::fs::write(path, &bytes).unwrap();
+}
+
+#[test]
+fn promotion_replaces_an_undecodable_sensor_proxy_beside_a_pre_facts_proxy() {
+    let mut x = Lib::new("promote-undecodable", false);
+    let dir = x.smart_dir();
+    let legacy = old_path(&dir, &x.photo(), true);
+    let bytes = write_pre_facts_proxy(&legacy, Some(2));
+    let mut sensor = (*x.photo()).clone();
+    sensor.preview_only = None;
+    let current = crate::smart::sharded_file_path(&dir, &sensor);
+    write_proxy(&current, Some(&SourceInfo { raw: true, ..Default::default() }), false);
+    undecodable(&current);
+    assert!(crate::smart::load(&current).is_err());
+
+    x.s.execute("library.recheckPreviewOnly", &json!({"ids": [x.id.0], "all": true})).unwrap();
+    assert!(x.photo().develops_raw());
+    assert!(crate::smart::load(&current).unwrap().info.unwrap().raw, "the damaged sensor proxy is rebuilt before the promotion");
+    assert_eq!(std::fs::read(&legacy).unwrap(), bytes);
+}
+
+#[test]
+fn a_promoted_photo_never_falls_back_to_the_ambiguous_file_when_its_replacement_is_damaged() {
+    let mut x = Lib::new("promote-durable", false);
+    let dir = x.smart_dir();
+    let legacy = old_path(&dir, &x.photo(), true);
+    let bytes = write_pre_facts_proxy(&legacy, Some(2));
+    x.s.execute("library.recheckPreviewOnly", &json!({"ids": [x.id.0], "all": true})).unwrap();
+    let current = crate::smart::sharded_file_path(&dir, &x.photo());
+    assert!(crate::smart::load(&current).is_ok());
     std::fs::remove_file(&x.file).unwrap();
-    x.set_preview(true, true);
-    x.s.execute("library.smartPreviews", &json!({"id": x.id.0, "discard": true})).unwrap();
-    x.s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(std::fs::read(path).unwrap(), bytes);
     assert!(x.offline_source().unwrap().info.unwrap().raw);
+
+    undecodable(&current);
+    assert!(x.offline_source().is_err(), "preview pixels must not be read as sensor data");
+    assert!(!x.status());
+    assert_eq!(std::fs::read(&legacy).unwrap(), bytes);
+}
+
+#[test]
+fn a_partial_move_cannot_expose_a_promoted_photos_legacy_pixels_after_reopen() {
+    let mut x = Lib::new("promote-partial-move", false);
+    let dir = x.smart_dir();
+    let legacy = old_path(&dir, &x.photo(), true);
+    let bytes = write_pre_facts_proxy(&legacy, Some(2));
+    x.s.execute("library.recheckPreviewOnly", &json!({"all": true})).unwrap();
+    assert!(x.photo().develops_raw());
+
+    let elsewhere = x.dir.join("elsewhere");
+    let target = crate::smart::sharded_file_path(&elsewhere, &x.photo());
+    std::fs::create_dir_all(&target).unwrap();
+    let result = x.s.execute("library.smartPreviewsLocation", &json!({"path": elsewhere.to_string_lossy(), "existing": "move"})).unwrap();
+    assert_eq!(result["handled"], 1, "{result}");
+    assert_eq!(result["failed"].as_array().unwrap().len(), 1, "{result}");
+    assert!(crate::smart::sharded_file_path(&dir, &x.photo()).is_file());
+    assert_eq!(std::fs::read(old_path(&elsewhere, &x.photo(), false)).unwrap(), bytes);
+    std::fs::remove_dir(&target).unwrap();
+    // A subsequent Reload and a catalog reopen must both carry the promotion's provenance.
+    x.s.execute("photo.reload", &json!({"ids": [x.id.0]})).unwrap();
+    x.s.open_library(x.dir.join("library"), false).unwrap();
+    std::fs::remove_file(&x.file).unwrap();
+    assert!(!x.status());
+    assert!(!x.s.media.smart_availability.exists(&elsewhere, &x.photo()));
+    assert!(x.offline_source().is_err());
+}
+
+#[test]
+fn relink_checks_the_destination_format_when_the_old_photo_was_an_orf() {
+    let mut x = Lib::new("relink-from-orf", false);
+    let dir = x.smart_dir();
+    let legacy = old_path(&dir, &x.photo(), true);
+    write_pre_facts_proxy(&legacy, Some(2));
+    let source = x.photo().source.clone();
+    x.s.catalog.apply(Op::Relink { id: x.id, file_name: "old.orf".into(), source, format: Some("ORF".into()), kind: None }).unwrap();
+    let moved = x.dir.join("moved.dng");
+    std::fs::rename(&x.file, &moved).unwrap();
+
+    let done = x.s.execute("photo.relink", &json!({"id": x.id.0, "path": moved.to_string_lossy()})).unwrap();
+    assert!(done.get("warnings").is_none(), "{done}");
+    assert_eq!(x.photo().format, "DNG");
+    assert!(x.photo().develops_raw());
+    let sensor = crate::smart::sharded_file_path(&dir, &x.photo());
+    assert!(crate::smart::load(&sensor).unwrap().info.unwrap().raw);
+}
+
+#[test]
+fn opening_refresh_repairs_a_preview_only_raw_without_removing_its_legacy_file() {
+    let mut x = Lib::new("refresh-ambiguous", false);
+    let dir = x.smart_dir();
+    let legacy = old_path(&dir, &x.photo(), true);
+    let bytes = write_pre_facts_proxy(&legacy, Some(2));
+    let native = x.s.media.file_loader.clone().unwrap();
+    x.s.media.file_loader = Some(Arc::new(move |path, edge, options| {
+        let (pixels, mut facts) = native(path, edge, options)?;
+        facts.raw = false;
+        Ok((pixels, facts))
+    }));
+
+    crate::cmd::previews::refresh_stale_smart_previews(&mut x.s).unwrap().join().unwrap();
+    let current = crate::smart::sharded_file_path(&dir, &x.photo());
+    assert!(!crate::smart::load(&current).unwrap().info.unwrap().raw);
+    assert_eq!(std::fs::read(&legacy).unwrap(), bytes);
+}
+
+#[test]
+fn an_existing_sensor_proxy_can_be_reused_only_in_the_current_folder() {
+    let mut x = Lib::new("promote-reuse-folder", false);
+    let dir = x.smart_dir();
+    let mut sensor = (*x.photo()).clone();
+    sensor.preview_only = None;
+    let ready = crate::smart::sharded_file_path(&dir, &sensor);
+    write_proxy(&ready, Some(&SourceInfo { raw: true, ..Default::default() }), true);
+    let probe = crate::cmd::recheck::file_probe(&x.s).unwrap();
+    let listed = crate::cmd::recheck::stale(&mut x.s, true);
+    let job = crate::cmd::recheck::probe_job(&mut x.s, probe, listed);
+    let elsewhere = x.dir.join("elsewhere");
+    x.s.execute("library.smartPreviewsLocation", &json!({"path": elsewhere.to_string_lossy(), "existing": "leave"})).unwrap();
+
+    let checked = job();
+    assert_eq!(checked.deferred.len(), 1, "{:?}", checked.deferred);
+    assert!(ready.is_file(), "the original sensor proxy remains in the retired folder");
+    assert!(!crate::smart::sharded_file_path(&elsewhere, &sensor).exists());
+}
+
+#[test]
+fn a_background_build_cannot_write_after_its_library_is_retired() {
+    let mut x = Lib::new("build-retired", true);
+    let target = crate::smart::sharded_file_path(&x.smart_dir(), &x.photo());
+    let native = x.s.media.file_loader.clone().unwrap();
+    let (entered, receive_entered) = mpsc::channel();
+    let (release, receive_release) = mpsc::channel();
+    let receive_release = Mutex::new(receive_release);
+    x.s.media.file_loader = Some(Arc::new(move |path, edge, options| {
+        entered.send(()).unwrap();
+        receive_release.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+        native(path, edge, options)
+    }));
+    x.s.execute("library.smartPreviews", &json!({"id": x.id.0, "background": true})).unwrap();
+    let work = x.s.preview_build.as_ref().unwrap().clone();
+    receive_entered.recv_timeout(Duration::from_secs(10)).unwrap();
+    x.s.open_library(x.dir.join("other-library"), false).unwrap();
+    release.send(()).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while work.running() {
+        assert!(Instant::now() < deadline, "the retired worker finished");
+        std::thread::yield_now();
+    }
+    assert!(!target.exists(), "the retired worker did not write to the previous library");
+}
+
+#[test]
+fn a_folder_change_fences_off_a_promotion_that_was_already_prepared() {
+    let mut x = Lib::new("promote-folder-change", false);
+    let dir = x.smart_dir();
+    let legacy = old_path(&dir, &x.photo(), true);
+    write_pre_facts_proxy(&legacy, Some(2));
+    let probe = crate::cmd::recheck::file_probe(&x.s).unwrap();
+    let listed = crate::cmd::recheck::stale(&mut x.s, true);
+    let job = crate::cmd::recheck::probe_job(&mut x.s, probe, listed);
+
+    let elsewhere = x.dir.join("elsewhere");
+    x.s.execute("library.smartPreviewsLocation", &json!({"path": elsewhere.to_string_lossy(), "existing": "discard"})).unwrap();
+    let checked = job();
+    assert_eq!(checked.deferred.len(), 1, "{:?}", checked.deferred);
+    let mut sensor = (*x.photo()).clone();
+    sensor.preview_only = None;
+    assert!(!crate::smart::sharded_file_path(&dir, &sensor).exists(), "nothing is written into the retired folder");
+    assert!(!crate::smart::sharded_file_path(&elsewhere, &sensor).exists());
+}
+
+#[test]
+fn a_newer_verified_reload_with_a_deferred_promotion_supersedes_an_older_reload() {
+    use crate::cmd::reload;
+    use std::sync::atomic::AtomicBool;
+
+    let mut x = Lib::new("deferred-reload-ticket", false);
+    let params = json!({"ids": [x.id.0]});
+    let cancel = AtomicBool::new(false);
+    let probe = reload::file_probe(&x.s).unwrap();
+    let mut older = reload::plan(&mut x.s, &params).unwrap();
+    let upgrade = reload::upgrade_job(&mut x.s, &older);
+    let mut older_results = reload::probe(Some(&probe), &older, &cancel, &|_| {});
+    upgrade(&mut older, &mut older_results, &cancel);
+    assert!(older_results[0].is_ok());
+
+    let legacy = old_path(&x.smart_dir(), &x.photo(), true);
+    write_pre_facts_proxy(&legacy, Some(2));
+    x.s.media.file_loader = Some(Arc::new(|_, _, _| Err("sensor read interrupted".into())));
+    let deferred = x.s.execute("photo.reload", &params).unwrap();
+    assert!(deferred.to_string().contains("sensor read interrupted"), "{deferred}");
+
+    let report = reload::apply(&mut x.s, older, older_results).unwrap();
+    assert!(report.reloaded.is_empty());
+    assert!(x.photo().preview_only.is_some());
+}
+
+#[test]
+fn promotion_builds_nothing_without_a_pre_facts_proxy() {
+    for command in ["library.recheckPreviewOnly", "photo.reload"] {
+        let mut x = Lib::new(&format!("promote-nothing-{command}"), false);
+        let dir = x.smart_dir();
+        x.s.execute(command, &json!({"ids": [x.id.0], "all": true})).unwrap();
+        let promoted = x.photo();
+        assert!(promoted.develops_raw());
+        assert!(!crate::smart::sharded_file_path(&dir, &promoted).exists());
+    }
 }
 
 #[test]

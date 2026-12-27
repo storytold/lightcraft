@@ -247,6 +247,7 @@ impl WireJob {
             proof: None,
             window: self.window.map(|[x, y, w, h]| lightcraft_engine::pipeline::PixelWindow { x, y, w, h }),
             display: None,
+            alpha: false,
             downscale: lightcraft_engine::pipeline::Downscale::Smooth,
         }
     }
@@ -353,7 +354,7 @@ impl WorkerCore {
                         let outliers = job.settings.removes_hot_pixels();
                         let infrared = job.infrared;
                         let lens = job.chosen_lens();
-                        let with = lightcraft_engine::media::RawDecode { dcp: None, outliers, infrared, lens: lens.as_ref() };
+                        let with = lightcraft_engine::media::RawDecode { dcp: None, outliers, infrared, lens: lens.as_ref(), ..Default::default() };
                         let (image, info) = lightcraft_engine::files::load_bytes_decoded(bytes, job.max_edge, with)?;
                         if infrared && !info.raw {
                             return Err("infrared requires the original RAW sensor data".into());

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use lightcraft_color::Xy;
 use lightcraft_develop::{DevelopSettings, Process};
-use lightcraft_raster::blur::{gauss_taps, gaussian, gaussian_taps};
+use lightcraft_raster::blur::{gauss_taps, gaussian, gaussian_owned, gaussian_taps};
 use lightcraft_raster::{Plane, Rgb32f, par_join};
 
 use crate::geometry::{Frame, ViewWindow};
@@ -17,6 +17,103 @@ pub use craft_develop::local::{
     NrcNoise, NrcParams, NrcPass, SHARPEN_SIGMA_MAX, SHARPEN_SIGMA_MIN, SharpenKey, airlight_of, base_detail_radius, dark_of, detail_scale,
     fit_nonneg_line, guided_fast_step, log_lum, plane_at, sharpen_gain, sharpen_sigma, texture_sigma,
 };
+
+/// Floor `v` at the lowest of black and the two inputs, preserving signed colours that already exist.
+#[inline]
+pub(crate) fn no_lower(v: f32, a: f32, b: f32) -> f32 {
+    v.max(a.min(b).min(0.0))
+}
+
+/// The sigma of the luminance a pixel's weight in the local chromaticity blur is measured against, as a share of
+/// that blur's sigma ([`chroma_plane`]). Chosen on made-up flat patches with shot and read noise and on edges between
+/// dark and bright and between saturated colours (#2866): wider and the colour of the brighter side of an edge
+/// reaches further into the darker one than before V37; narrower and it no longer averages the noise.
+pub const CHROMA_LUMA_SHARE: f32 = 0.125;
+
+/// Whether local Moiré and positive local Noise blur luminance-weighted chromaticity ([`chroma_plane`], process V37,
+/// #2866). Before, every pixel's `rgb / Y` counted alike, and in noisy shadows the darkest pixels, whose `rgb / Y` is
+/// mostly noise over almost nothing, pulled the average of a mask's shadows towards a tint. Not for a blur of
+/// `sigma` on a `w × h` image whose luminance blur ([`chroma_luma_sigma`]) blurs nothing, a render whose uncropped
+/// frame is under about 1 160 px on its long edge at the render's scale (`sigma` follows that scale, not the crop's
+/// size): there each pixel's weight would be 1 but a black pixel's 0, which V31 counts as any other, so those
+/// renders keep V31's plane exactly.
+pub fn chroma_weighted(s: &DevelopSettings, sigma: f32, w: usize, h: usize) -> bool {
+    s.process.process() >= Process::V37
+        && lightcraft_raster::blur::radii_for(chroma_luma_sigma(sigma), w, h).is_some_and(|r| r.iter().any(|&r| r > 0))
+}
+
+/// The key of the blurred-chromaticity plane: its sigma, and whether it is weighted ([`chroma_weighted`]).
+pub fn chroma_key(sigma: f32, weighted: bool) -> u32 {
+    // (a sigma is positive: its sign bit is free)
+    sigma.to_bits() | (u32::from(weighted) << 31)
+}
+
+/// The sigma of the luminance [`chroma_weigh`] measures a pixel against, for a chromaticity blur of `sigma`. Below
+/// about 0.6 px it blurs nothing (`lightcraft_raster::blur::box_radii`), and [`chroma_weighted`] keeps V31's plane.
+/// That is a render whose uncropped frame is under about 1 160 px on its long edge at the render's scale, where
+/// resampling has already averaged most of the noise.
+pub fn chroma_luma_sigma(sigma: f32) -> f32 {
+    sigma * CHROMA_LUMA_SHARE
+}
+
+/// Process V37's blurred chromaticity for local Moiré and Noise: each pixel's `rgb / Y` weighted by its luminance
+/// over the luminance around it, `Y / Ŷ` ([`chroma_weigh`], [`chroma_weight`], [`chroma_unweigh`]). In a flat area this is the blur of
+/// `rgb` over the blur of `Y`, so the area keeps its average colour however noisy its darkest pixels; across an edge
+/// both sides weigh about 1, as every pixel did before V37, but for a band about as wide as `Ŷ`'s blur, where the
+/// darker side takes up to about a fifth more of the brighter side's colour and the brighter side less of the
+/// darker's. The GPU twin is `lightcraft_gpu`'s `prepare` (`map.wgsl::chroma_weigh_k`, `chroma_weight_k`,
+/// `chroma_unweigh_k`).
+pub fn chroma_plane(img: &Rgb32f, sigma: f32) -> Rgb32f {
+    // (each plane is blurred in place and dropped once read: the plane holds about as much as V31's)
+    let around = gaussian_owned(img.map(|c| lightcraft_color::luminance_2020(c).max(0.0)), chroma_luma_sigma(sigma));
+    let w = img.width;
+    let mut weight = Plane::new(w, img.height);
+    for_rows(&mut weight.data, w, |y, row| {
+        for (x, q) in row.iter_mut().enumerate() {
+            let i = y * w + x;
+            *q = chroma_weight(img.data[i], around.data[i]);
+        }
+    });
+    let mut weighed = Rgb32f::new(w, img.height);
+    for_rows(&mut weighed.data, w, |y, row| {
+        for (x, q) in row.iter_mut().enumerate() {
+            let i = y * w + x;
+            // (a signed pixel at or below zero luminance has no chromaticity: it stays out of the blur, as in
+            // `blurred_chromaticity`)
+            *q = if lightcraft_color::luminance_2020(img.data[i]) > 0.0 { chroma_weigh(img.data[i], around.data[i]) } else { [0.0; 3] };
+        }
+    });
+    drop(around);
+    let weight = gaussian_owned(weight, sigma);
+    let mut out = gaussian_owned(weighed, sigma);
+    for_rows(&mut out.data, w, |y, row| {
+        for (x, q) in row.iter_mut().enumerate() {
+            *q = chroma_unweigh(*q, weight.data[y * w + x]);
+        }
+    });
+    out
+}
+
+/// A pixel's chromaticity `rgb / Y` times its weight `Y / Ŷ` (`around`), that is `rgb / Ŷ`; none where `Ŷ` is 0,
+/// which takes the pixel to be black too.
+#[inline]
+pub fn chroma_weigh(c: [f32; 3], around: f32) -> [f32; 3] {
+    if around > 0.0 { [c[0] / around, c[1] / around, c[2] / around] } else { [0.0; 3] }
+}
+
+/// A pixel's weight `Y / Ŷ` for [`chroma_weigh`]; none where `Ŷ` is 0. It is at most one over the centre tap of `Ŷ`'s
+/// blur: a pixel near black can't dominate.
+#[inline]
+pub fn chroma_weight(c: [f32; 3], around: f32) -> f32 {
+    if around > 0.0 { lightcraft_color::luminance_2020(c).max(0.0) / around } else { 0.0 }
+}
+
+/// The weighted average chromaticity from blurs of [`chroma_weigh`] and [`chroma_weight`]; none (0) where no pixel
+/// in reach is above black.
+#[inline]
+pub fn chroma_unweigh(q: [f32; 3], weight: f32) -> [f32; 3] {
+    if weight > 0.0 { [q[0] / weight, q[1] / weight, q[2] / weight] } else { [0.0; 3] }
+}
 
 /// White balance (relative to the source's as-shot white) and exposure, in place.
 pub fn scene_linear_pre(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings) {
@@ -49,6 +146,7 @@ pub(crate) fn clamp_after_nr(img: &mut Rgb32f) {
 
 fn wb_gain(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings, gain: f32, retain_signed: bool) {
     let m = wb_matrix_for(info, s);
+    let deferred = crate::looks::keeps_negatives(info);
     let w = img.width;
     crate::for_rows(&mut img.data, w, |_, row| {
         for p in row.iter_mut() {
@@ -60,7 +158,14 @@ fn wb_gain(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings, gain: f32, 
                     m[2][0] * c[0] + m[2][1] * c[1] + m[2][2] * c[2],
                 ];
             }
-            *p = if retain_signed { c.map(|v| v * gain) } else { c.map(|v| (v * gain).max(0.0)) };
+            let c = c.map(|v| v * gain);
+            *p = if deferred {
+                c.map(|v| if v.is_finite() { v } else { 0.0 })
+            } else if retain_signed {
+                c
+            } else {
+                c.map(|v| v.max(0.0))
+            };
         }
     });
 }
@@ -193,13 +298,65 @@ fn apply_luminance(img: &mut Rgb32f, nr: NrLum, contrast: f32) {
     });
 }
 
+/// The chromaticity ([`masks::chromaticity`]) of `img` blurred by `sigma`. On signed samples (a look decode), a pixel at
+/// or below zero luminance has none: its channels over the 1e-6 floor are hundreds of times the pixel, and would spill
+/// into every neighbour. Such a pixel is left out of the average (the others weigh in by their share of it), and keeps
+/// its own value where no pixel above zero is near. A nonnegative image is blurred as it is.
+pub(crate) fn blurred_chromaticity(img: &Rgb32f, sigma: f32) -> Rgb32f {
+    let chroma = img.map(masks::chromaticity);
+    if !img.data.iter().flatten().any(|&v| v < 0.0) {
+        return gaussian(&chroma, sigma);
+    }
+    let above = |p: [f32; 3]| lightcraft_color::luminance_2020(p) > 0.0;
+    let mut kept = chroma.clone();
+    for (c, p) in kept.data.iter_mut().zip(&img.data) {
+        if !above(*p) {
+            *c = [0.0; 3];
+        }
+    }
+    let weight = img.map(|p| if above(p) { [1.0; 3] } else { [0.0; 3] });
+    let (sum, norm) = (gaussian(&kept, sigma), gaussian(&weight, sigma));
+    let data = sum
+        .data
+        .iter()
+        .zip(&norm.data)
+        .zip(&chroma.data)
+        .map(|((s, n), c)| std::array::from_fn(|k| if n[k] > 1e-6 { s[k] / n[k] } else { c[k] }))
+        .collect();
+    Rgb32f { data, ..sum }
+}
+
 pub fn denoise(img: &mut Rgb32f, s: &DevelopSettings, scale: f32, colour_noise: Option<&crate::nrc_joint::JointNoise>) {
-    // The shared developer's blend with its luminance step here ([`apply_luminance`]: at Contrast 0
-    // the same filter, which also keeps V19's signed samples from turning into specks), then its
-    // colour step, unchanged, including joint colour NR.
-    let (lum, _) = nr_params(s, scale);
+    // Run luminance here so Contrast and V19's signed-sample guard apply, then use the
+    // shared colour step wherever it preserves the input's sign policy.
+    let (lum, col) = nr_params(s, scale);
     if let Some(nr) = lum {
         apply_luminance(img, nr, nr_contrast_weight(s));
+    }
+    if let Some(nr) = col
+        && !joint_colour_nr(s)
+        && img.data.iter().flatten().any(|&v| v < 0.0)
+    {
+        // The shared legacy filter floors each channel at black. A deferred camera decode
+        // needs its signed chromaticity for the look's inverse transform.
+        let chroma = img.map(masks::chromaticity);
+        let blurred = blurred_chromaticity(img, nr.sigma);
+        let w = img.width;
+        for_rows(&mut img.data, w, |y, row| {
+            for (x, p) in row.iter_mut().enumerate() {
+                let i = y * w + x;
+                let yl = lightcraft_color::luminance_2020(*p);
+                // (a pixel at or below zero luminance has no level to scale its chromaticity by: it stays, as in
+                // `apply_luminance`)
+                if yl <= 0.0 {
+                    continue;
+                }
+                let a = chroma.data[i];
+                let b = blurred.data[i];
+                *p = std::array::from_fn(|k| no_lower((a[k] + (b[k] - a[k]) * nr.t) * yl, p[k], b[k] * yl));
+            }
+        });
+        return;
     }
     let mut rest = s.clone();
     rest.detail.nr_luminance = 0.0;
@@ -311,7 +468,7 @@ pub fn plane_sigmas(s: &DevelopSettings, px_per_long: f64, native_long: f64, q: 
         clarity: inner.clarity,
         texture: inner.texture,
         sharpen: inner.sharpen,
-        dark: inner.dark,
+        dark: if crate::haze::active(s) { None } else { inner.dark },
         chroma: inner.chroma,
     }
 }
@@ -339,12 +496,16 @@ pub(crate) fn prepare(img: Arc<Rgb32f>, plan: &Plan<'_>, q: Quality, planes: &mu
     let whole = plan.frame_context.as_ref().zip(frame.view).filter(|_| base_gaussian);
 
     let Planes { base: sb, clarity: sc, texture: st, sharpen: ss, dark: sd, chroma: sch, .. } = planes;
-    let chroma_blur = chroma_sigma.map(|sg| match sch {
-        Some((k, c)) if *k == sg.to_bits() => c.clone(),
-        _ => {
-            let c = timed("chroma", || Arc::new(gaussian(&img.map(masks::chromaticity), sg)));
-            *sch = Some((sg.to_bits(), c.clone()));
-            c
+    let chroma_blur = chroma_sigma.map(|sg| {
+        let weighted = chroma_weighted(s, sg, img.width, img.height);
+        let key = chroma_key(sg, weighted);
+        match sch {
+            Some((k, c)) if *k == key => c.clone(),
+            _ => {
+                let c = timed("chroma", || Arc::new(if weighted { chroma_plane(&img, sg) } else { blurred_chromaticity(&img, sg) }));
+                *sch = Some((key, c.clone()));
+                c
+            }
         }
     });
     let l = &log_l;
@@ -403,7 +564,21 @@ pub(crate) fn prepare(img: Arc<Rgb32f>, plan: &Plan<'_>, q: Quality, planes: &mu
         }
         None => masks::evaluate(&s.masks, frame, img.width, img.height, &img, &log_l, ev, mattes.map(Arc::as_ref)),
     });
-    Prepared { img, log_l, base, clarity_blur, texture_blur, sharpen_blur, dark, chroma_blur, air, hs_range: None, masks, px_per_long }
+    Prepared {
+        img,
+        log_l,
+        base,
+        clarity_blur,
+        texture_blur,
+        sharpen_blur,
+        dark,
+        haze: plan.haze.clone(),
+        chroma_blur,
+        air,
+        hs_range: None,
+        masks,
+        px_per_long,
+    }
 }
 
 /// The airlight of the whole output frame, estimated on a small render of it (`proxy_w` px wide).
@@ -554,6 +729,27 @@ pub fn airlight(dark: &Plane) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Colour noise reduction on a look decode's signed samples leaves a pixel whose luminance is at or below zero as it
+    /// is: its chromaticity (divided by a 1e-6 floor) times a negative luminance would flip its channels and scale them up.
+    #[test]
+    fn colour_nr_leaves_signed_pixels_at_or_below_zero_luminance_alone() {
+        use lightcraft_develop::{DevelopSettings, Process};
+        let dark = [0.0003, -0.0002, 0.0001];
+        assert!(lightcraft_color::luminance_2020(dark) < 0.0);
+        let mut img = Rgb32f::from_fn(24, 24, |x, y| if (x + y) % 3 == 0 { [0.2, 0.1, 0.05] } else { dark });
+        let before = img.clone();
+        let mut s = DevelopSettings { process: Process::V5.version(), ..Default::default() };
+        s.detail.nr_color = 100.0;
+        assert!(!joint_colour_nr(&s) && nr_params(&s, 1.0).1.is_some());
+        denoise(&mut img, &s, 1.0, None);
+        for (a, b) in img.data.iter().zip(&before.data) {
+            if lightcraft_color::luminance_2020(*b) <= 0.0 {
+                assert_eq!(a, b);
+            }
+            assert!(a.iter().all(|v| v.is_finite() && *v < 0.5));
+        }
+    }
 
     /// Highlights' range is measured on the tones it adjusts: with the camera's local tone mapping on, the range proxy
     /// gets the same gain as the render before its base (review on #4100).

@@ -3,6 +3,7 @@ use super::proxy::{align_profile_geometry, resample_correspondence, sample_corre
 use super::tone::{ELASTICITY_BLACK, MAX_TONE_ELASTICITY, TONE_REPAIR_ELASTICITY, limit_elasticity};
 use super::*;
 use lightcraft_color::SRGB;
+use lightcraft_raw::color::{as_shot_white_xy, camera_transform};
 use lightcraft_raw::profile::{HsvTableApply, ProfileLookHueSat};
 
 fn steep_toe_scene() -> (Rgb32f, Rgb32f) {
@@ -758,114 +759,10 @@ fn rejected_profile_preserves_a_usable_per_photo_fit() {
     assert_eq!(look.tone, per_photo.tone);
 }
 
+/// The hue/saturation fit needs samples (`HueSat`'s own tests are in `lightcraft_pipeline::hue_sat`).
 #[test]
-fn hue_sat_passes_black_and_non_finite_pixels_through() {
-    let table = HsvTable { hue_divisions: 4, sat_divisions: 2, val_divisions: 1, data: vec![[10.0, 1.5, 1.0]; 8], srgb_value: false };
-    let hue_sat = HueSat::new(&table).unwrap();
-    assert_eq!(hue_sat.apply([0.0; 3]), [0.0; 3]);
-    let nan = hue_sat.apply([f32::NAN, 0.2, 0.1]);
-    assert!(nan[0].is_nan() && nan[1] == 0.2 && nan[2] == 0.1);
+fn hue_sat_fit_needs_samples() {
     assert!(fit_hue_sat(&[], &Mat3::IDENTITY).is_none(), "too few samples");
-}
-
-#[test]
-fn hue_sat_never_turns_near_black_noise_white() {
-    // a saturating table, as fitted to high-ISO Sony files; near-black noise with mixed-sign channels
-    let table = HsvTable { hue_divisions: 4, sat_divisions: 2, val_divisions: 1, data: vec![[10.0, 1.5, 1.0]; 8], srgb_value: false };
-    let hue_sat = HueSat::new(&table).unwrap();
-    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-    let mut next = || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        (seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0
-    };
-    let mut worst = 0.0f32;
-    for _ in 0..200_000 {
-        let rgb = [0.002 + 0.004 * next(), 0.002 + 0.004 * next(), 0.002 + 0.004 * next()];
-        if luminance_2020(rgb) <= 0.0 {
-            continue;
-        }
-        let out = hue_sat.apply(rgb);
-        let scale = rgb.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-        worst = worst.max(out.iter().fold(0.0f32, |m, v| m.max(v.abs())) / scale);
-    }
-    assert!(worst < 20.0, "a near-black pixel came out {worst}× its largest channel");
-}
-
-/// `apply_lanes` gives `apply`'s bits for any colour: random, near-black noise (the restore's blend), grey,
-/// negative, tiny, above 1, huge, NaN and infinite components; on a fitted look's shape and a saturating table.
-#[test]
-fn hue_sat_lanes_match_one_by_one_bit_for_bit() {
-    let mut seed = 0x2545_f491_4f6c_dd1du64;
-    let mut next = move || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        seed
-    };
-    let unit = |r: u64, i: usize| ((r >> (16 * i)) & 0xffff) as f32 / 65535.0;
-    let fitted = (0..72 * 5 * 5)
-        .map(|_| {
-            let r = next();
-            [unit(r, 0) * 60.0 - 30.0, 0.5 + unit(r, 1), 1.0]
-        })
-        .collect();
-    let fitted = HsvTable { hue_divisions: 72, sat_divisions: 5, val_divisions: 5, data: fitted, srgb_value: true };
-    let saturating = HsvTable { hue_divisions: 4, sat_divisions: 2, val_divisions: 1, data: vec![[10.0, 1.5, 1.0]; 8], srgb_value: false };
-    let special = [0.0, -0.0, 1e-30, -1e-6, 0.002, 0.5, 1.0, 3.0, 1e30, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
-    let mut colours = Vec::new();
-    for a in special {
-        for b in special {
-            colours.extend(special.map(|c| [a, b, c]));
-        }
-    }
-    for _ in 0..60_000 {
-        let r = next();
-        let (offset, scale) = [(0.15, 1.3), (0.15e-3, 1.3e-3), (0.6, 5.0), (-0.002, 0.008)][(r >> 62) as usize];
-        colours.push(std::array::from_fn(|i| unit(r, i) * scale - offset));
-    }
-    for table in [fitted, saturating] {
-        let hue_sat = HueSat::new(&table).unwrap();
-        for chunk in colours.chunks(16) {
-            let rgb: [[f32; 16]; 3] = std::array::from_fn(|c| std::array::from_fn(|l| chunk.get(l).map_or(0.0, |p| p[c])));
-            let out = hue_sat.apply_lanes(rgb);
-            for (l, p) in chunk.iter().enumerate() {
-                let (got, want) = ([out[0][l], out[1][l], out[2][l]], hue_sat.apply(*p));
-                assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "{p:?}: {got:?} vs {want:?}");
-            }
-        }
-    }
-}
-
-#[test]
-fn hue_sat_restore_weight_blends_smoothly_between_the_thresholds() {
-    assert_eq!(restore_weight(0.0), 0.0);
-    assert_eq!(restore_weight(NO_LUMINANCE_KEPT), 0.0);
-    assert_eq!(restore_weight(MIN_LUMINANCE_KEPT), 1.0);
-    assert_eq!(restore_weight(1.0), 1.0);
-    assert_eq!(restore_weight(f32::NAN), 0.0);
-    // monotonic and without a step: neighbouring shares 0.001 apart differ by little
-    let mut last = 0.0f32;
-    for i in 0..=400 {
-        let w = restore_weight(i as f32 * 0.001);
-        assert!(w >= last && w - last < 0.02, "step at {}: {last} → {w}", i as f32 * 0.001);
-        last = w;
-    }
-}
-
-#[test]
-fn hue_sat_keeps_colours_the_table_leaves_bright_exactly_as_before() {
-    // the blend only touches colours whose luminance the table cut below MIN_LUMINANCE_KEPT
-    let table = HsvTable { hue_divisions: 4, sat_divisions: 2, val_divisions: 1, data: vec![[10.0, 1.5, 1.0]; 8], srgb_value: false };
-    let hue_sat = HueSat::new(&table).unwrap();
-    let mul = |m: &[[f32; 3]; 3], v: [f32; 3]| -> [f32; 3] { std::array::from_fn(|i| m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2]) };
-    for rgb in [[0.4, 0.2, 0.1], [0.05, 0.3, 0.2], [0.18, 0.18, 0.18], [0.6, 0.1, 0.5]] {
-        let out = mul(&hue_sat.from, table.apply(mul(&hue_sat.to, rgb)));
-        let (before, after) = (luminance_2020(rgb), luminance_2020(out));
-        assert!(after >= MIN_LUMINANCE_KEPT * before);
-        assert_eq!(hue_sat.apply(rgb), out.map(|v| v * before / after));
-    }
 }
 
 fn raw_of(format: RawFormat, make: &str, model: &str, color: lightcraft_raw::ColorData) -> RawImage {
@@ -1005,6 +902,8 @@ fn an_accepted_jpeg_fit_comes_before_the_spectral_matrices() {
     for (make, model) in [("SONY", "ILCE-7M4"), ("Canon", "Canon EOS 600D")] {
         assert!(lightcraft_raw::spectral::find(Some(make), model).is_some(), "{model}");
         let mut raw = raw_of(RawFormat::Cr2, make, model, Default::default());
+        let as_shot = as_shot_white_xy(&raw);
+        let fallback = camera_transform(&raw, as_shot);
         let fitted = dro_test_look(&std::array::from_fn(|i| 0.006 * 1.13f32.powi(i as i32)), &|x| x.sqrt());
         let (xy, t, look) = starting_colour_with(
             &mut raw,
@@ -1015,10 +914,18 @@ fn an_accepted_jpeg_fit_comes_before_the_spectral_matrices() {
             |_, _| panic!("no black-and-white JPEG fit after an accepted fit"),
             |_, _| panic!("no dark tone fit after an accepted fit"),
         );
-        assert_eq!(look.map(|l| l.matrix), Some(fitted.matrix), "{model}");
+        let look = look.expect("the accepted JPEG look");
+        assert_eq!(t.matrix, fitted.matrix.mul(&fallback.matrix), "{model}");
+        assert_eq!(look.matrix, Mat3::IDENTITY, "{model}");
+        assert_eq!(look.hue_sat, fitted.hue_sat, "{model}");
         assert_eq!(raw.color, lightcraft_raw::ColorData::default(), "{model}: spectral matrices left out");
         assert!(t.matrix_is_fallback, "{model}");
-        assert_eq!(xy, lightcraft_raw::color::as_shot_white_xy(&raw));
+        assert_eq!((xy, t.white_xy, t.wb), (as_shot, fallback.white_xy, fallback.wb), "{model}");
+
+        let white = crate::files::DngWhite::At(as_shot);
+        let tags = dng_colour(&raw.color, &white, &t, Some(&look)).unwrap();
+        let separate = CameraLook { matrix: fitted.matrix, ..look };
+        assert_eq!(tags, dng_colour(&raw.color, &white, &fallback, Some(&separate)).unwrap(), "{model}");
     }
 }
 
@@ -1085,7 +992,7 @@ fn dng_tone_fit_keeps_fitted_chroma() {
     assert!(original.iter().any(|k| *k > 1.0), "fixture has a gain above unity: {original:?}");
     assert!(original.iter().any(|k| *k < 1.0), "fixture has a gain below unity: {original:?}");
     let fitted_for_dng = fitted.clone();
-    let (_, t, look) =
+    let (_, t, look, _) =
         super::colour::starting_colour_for_with(&mut raw, &[], None, None, false, FitPolicy::StandardPhoto, move |_, _, _, _| Some(fitted_for_dng));
     assert!(!t.matrix_is_fallback, "a DNG with its own matrices is not a fallback");
     let look = look.expect("the DNG branch returns the fitted look");
@@ -3422,6 +3329,7 @@ fn a_fitted_looks_sky_does_not_depend_on_the_files_baseline_exposure() {
     let sky = |baseline: f64| {
         let color = lightcraft_raw::ColorData { baseline_exposure: baseline, ..Default::default() };
         let mut raw = raw_of(RawFormat::Raf, "FUJIFILM", "X-T50", color);
+        let to_camera = camera_transform(&raw, as_shot_white_xy(&raw)).matrix.inverse().unwrap();
         let (_, t, look) = starting_colour_with(
             &mut raw,
             |_, t| {
@@ -3435,14 +3343,15 @@ fn a_fitted_looks_sky_does_not_depend_on_the_files_baseline_exposure() {
             |_, _| panic!("an accepted fit takes no dark tone fit"),
         );
         let look = look.expect("the fit accepts the look");
-        // as `load` renders a pixel: the look's matrix, the file's gain, then the tone with its chroma curve
+        // The synthetic samples are already in the input space of the fit.
+        let matrix = t.matrix.mul(&to_camera);
         let gain = 2f64.powf(t.baseline_exposure);
         let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
         let sky = &sensor.data[..sensor.data.len() / 4];
         let chroma = sky
             .iter()
             .map(|x| {
-                let p = displayed(look.matrix.apply(x.map(|v| f64::from(v) * gain)), &tone);
+                let p = displayed(matrix.apply(x.map(|v| f64::from(v) * gain)), &tone);
                 let y = luma(p);
                 p.iter().map(|v| (v / y - 1.0).powi(2)).sum::<f64>().sqrt()
             })
@@ -3474,7 +3383,8 @@ fn a_kept_tone_is_fitted_with_the_baseline_its_profiles_render_keeps() {
     let error = |keep_baseline: bool| {
         let color = lightcraft_raw::ColorData { baseline_exposure: baseline, ..Default::default() };
         let mut raw = raw_of(RawFormat::Raf, "FUJIFILM", "X-T50", color);
-        let (_, _, look) = starting_colour_at(
+        let to_camera = camera_transform(&raw, as_shot_white_xy(&raw)).matrix.inverse().unwrap();
+        let (_, t, look) = starting_colour_at(
             keep_baseline,
             &mut raw,
             |_, t| {
@@ -3492,11 +3402,12 @@ fn a_kept_tone_is_fitted_with_the_baseline_its_profiles_render_keeps() {
         // the profile's render of the foliage: the file's gain on the sensor, a matrix (here the one the look was
         // fitted with), then the kept tone; against the camera's JPEG
         let gain = 2f64.powf(baseline);
+        let matrix = t.matrix.mul(&to_camera);
         let foliage = sensor.data.len() / 4..sensor.data.len();
         let off: f64 = foliage
             .clone()
             .map(|i| {
-                let p = displayed(look.matrix.apply(sensor.data[i].map(|v| f64::from(v) * gain)), &tone);
+                let p = displayed(matrix.apply(sensor.data[i].map(|v| f64::from(v) * gain)), &tone);
                 (luma(p) / luma(reference.data[i].map(f64::from))).log2().abs()
             })
             .sum();
@@ -3708,7 +3619,6 @@ fn partial_look_keeps_the_generic_colour_when_the_measured_one_misses_the_gates(
 /// look.
 #[test]
 fn fit_preview_gives_a_covered_models_partial_look_its_measured_colour() {
-    use lightcraft_raw::color::{as_shot_white_xy, camera_transform};
     // each proxy pixel from 2×2 file pixels: the file's preview is large enough, and the proxy is the scene again
     let (w, h) = (192usize, 128usize);
     let (sensor, reference) = lens_corrected_foliage();
@@ -4321,9 +4231,10 @@ fn the_colour_look_is_fitted_on_the_vignetting_corrected_sensor() {
     let (raw, bytes) = grey_raw_with_jpeg((w, h), |x, y| scene(x, y) / gain(x, y), scene, [1.0, 0.9, 0.8]);
     let lens = EmbeddedLens { vignette: Some(vignette), ..Default::default() };
     let at_quarter = |embedded: Option<&EmbeddedLens>| {
-        let (_, _, look) = starting_colour(&mut raw.clone(), &bytes, None, embedded);
+        let mut raw = raw.clone();
+        let (xy, t, look) = starting_colour(&mut raw, &bytes, None, embedded);
         let look = look.expect("a colour look");
-        assert!(look.matrix != Mat3::IDENTITY || look.hue_sat.is_some(), "the colour fit, not the black-and-white one");
+        assert!(t.matrix != camera_transform(&raw, xy).matrix || look.hue_sat.is_some(), "the colour fit, not the black-and-white one");
         ToneMap::camera(&look.tone, 0.0, 0.0, 0.0).apply(0.25)
     };
     let (corrected, uncorrected) = (at_quarter(Some(&lens)), at_quarter(None));
@@ -4363,9 +4274,10 @@ fn a_lens_database_vignetting_reaches_the_fit_as_far_as_the_camera_jpeg_shows_it
     let tint = [1.0, 0.9, 0.8];
     let (raw, bytes) = grey_raw_with_jpeg((w, h), vignetted, vignetted, tint);
     let colour_at_quarter = |raw: &RawImage, bytes: &[u8], embedded: Option<&EmbeddedLens>| {
-        let (_, _, look) = starting_colour(&mut raw.clone(), bytes, None, embedded);
+        let mut raw = raw.clone();
+        let (xy, t, look) = starting_colour(&mut raw, bytes, None, embedded);
         let look = look.expect("a colour look");
-        assert!(look.matrix != Mat3::IDENTITY || look.hue_sat.is_some(), "the colour fit, not the black-and-white one");
+        assert!(t.matrix != camera_transform(&raw, xy).matrix || look.hue_sat.is_some(), "the colour fit, not the black-and-white one");
         ToneMap::camera(&look.tone, 0.0, 0.0, 0.0).apply(0.25)
     };
     let (with_profile, without) = (colour_at_quarter(&raw, &bytes, Some(&database)), colour_at_quarter(&raw, &bytes, None));
@@ -5265,6 +5177,29 @@ fn a_fit_from_one_hue_keeps_grey_neutral_and_a_diverse_fit_is_unchanged() {
     }
 }
 
+/// #6584: a NIKON D800E photo of skin under flash fitted a matrix that tinted grey, and with grey anchored its blue row
+/// was still green's weight against blue's: right on skin, but green leaves turned neon and blown skin pink. Pairs of
+/// skin hues made by that matrix give no fit; an infrared photo keeps its channel weights.
+#[test]
+fn a_fit_from_one_hue_with_strongly_cancelling_channels_is_refused() {
+    use super::pairs::{MAX_NEUTRAL_TINT, fit_matrix, neutral_tint, plausible_matrix};
+    let d800e = Mat3([[1.4609, 0.6691, -0.8806], [-0.2140, 1.0263, 0.0797], [0.4049, -3.2648, 3.9896]]);
+    assert!(neutral_tint(&d800e) > MAX_NEUTRAL_TINT && plausible_matrix(&d800e));
+    let mut skin = Vec::new();
+    for level in [0.15, 0.4, 0.8] {
+        for r in 0..5 {
+            for g in 0..5 {
+                for b in 0..5 {
+                    let x = [1.0 + 0.15 * f64::from(r), 0.75 + 0.0625 * f64::from(g), 0.62 + 0.0575 * f64::from(b)].map(|v| level * v);
+                    skin.push((x, d800e.apply(x)));
+                }
+            }
+        }
+    }
+    assert_eq!(fit_matrix(&skin, FitPolicy::StandardPhoto), None);
+    assert!(fit_matrix(&skin, FitPolicy::InfraredPhoto).is_some());
+}
+
 #[test]
 fn infrared_fits_allow_cross_channel_colour_and_tinted_grey() {
     use super::pairs::{MAX_NEUTRAL_TINT, fit_matrix, improves_chromaticity, neutral_tint, plausible_matrix};
@@ -5650,7 +5585,6 @@ fn camera_vignetting_amount_follows_a_cr3_proxys_framing() {
 /// matrices develop the raw, keeps white white, and is absent for a model without them or a file with its own.
 #[test]
 fn measured_colour_is_the_spectral_matrices_in_the_proxy_space() {
-    use lightcraft_raw::color::{as_shot_white_xy, camera_transform};
     let raw = raw_of(RawFormat::Cr3, "Canon", "Canon EOS R50", Default::default());
     let generic = camera_transform(&raw, as_shot_white_xy(&raw));
     assert!(generic.matrix_is_fallback);

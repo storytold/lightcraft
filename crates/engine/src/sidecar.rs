@@ -488,7 +488,7 @@ fn merge_develop(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profil
         None => return Merged::default(),
     };
     // a profile made for another camera than the photo's stays off it
-    let kept_own_profile = crate::presets::fit_profile(luts, crate::presets::photo_camera(&p.meta), &p.develop.profile, &mut develop);
+    let kept_own_profile = crate::presets::fit_profile(luts, &*p, &p.develop.profile, &mut develop);
     if develop == *p.develop {
         return Merged { develop: false, kept_own_profile };
     }
@@ -554,13 +554,23 @@ impl SidecarData {
     /// Whether the develop settings it carries state a white balance of their own: complete settings, or a partial that
     /// names numbers or a mode other than Auto. These are this photo's, whatever a preset brought before. A partial
     /// that names Auto alone (what a `crs:` Auto becomes) carries no numbers: Auto is then to be worked out.
-    pub(crate) fn names_wb(&self) -> bool {
+    fn names_wb(&self) -> bool {
         match &self.develop {
             Some(DevelopPatch::Full(_)) => true,
             Some(DevelopPatch::Partial(v)) => v
                 .get("wb")
                 .and_then(Value::as_object)
                 .is_some_and(|w| ["temp", "tint", "scale"].iter().any(|k| w.contains_key(*k)) || w.get("mode").is_some_and(|m| m != "auto")),
+            None => false,
+        }
+    }
+
+    /// Whether the develop settings it carries state both white balance numbers: nothing is left of what a preset
+    /// brought before.
+    pub(crate) fn states_wb_numbers(&self) -> bool {
+        match &self.develop {
+            Some(DevelopPatch::Full(_)) => true,
+            Some(DevelopPatch::Partial(v)) => ["temp", "tint"].iter().all(|k| v.get("wb").is_some_and(|w| w.get(k).is_some())),
             None => false,
         }
     }
@@ -1528,6 +1538,8 @@ pub(crate) fn op_photos(op: &Op, out: &mut Vec<PhotoId>) {
         {
             out.push(*id);
         }
+        // (a change of the country code alone: a sidecar would be rewritten for what it cannot carry)
+        Op::SetCountryCode { id, .. } if lightcraft_catalog::Meta::COUNTRY_CODE_IN_FILES && !out.contains(id) => out.push(*id),
         Op::Batch { ops } => ops.iter().for_each(|o| op_photos(o, out)),
         _ => {}
     }
@@ -1897,7 +1909,8 @@ impl Session {
         with_look(sidecar_packet(p, &self.catalog), crate::profile_refs::sidecar_look(&p.develop, &self.lut_profiles).as_ref())
     }
 
-    /// The op that applies a photo's sidecar (or embedded XMP) to the catalog, if there is one.
+    /// The op that applies a photo's sidecar (or embedded XMP) to the catalog, if there is one. A virtual copy is
+    /// refused, as [`Session::save_sidecar`] refuses it.
     pub fn read_sidecar_op(&self, id: PhotoId) -> Result<Option<(Op, PathBuf)>> {
         self.read_sidecar_op_with_warnings(id).map(|result| result.map(|(op, from, _)| (op, from)))
     }
@@ -1915,6 +1928,10 @@ impl Session {
         lookup: SidecarLookup,
     ) -> Result<Option<(Op, PathBuf, Vec<crate::import::ImportWarning>)>> {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
+        // A copy shares its master's file: reading it would put the master's settings over the copy's own.
+        if p.copy_of.is_some() {
+            return Err(EngineError::Other(format!("{} is a virtual copy: its settings live only in the library", p.file_name)));
+        }
         let Some(orig) = file_path(p) else { return Ok(None) };
         let Some((packet, from)) = read_packet(orig, p.kind, lookup).map_err(EngineError::Other)? else { return Ok(None) };
         let mut sc = parse_sidecar_with(&packet, crate::crs::Target::for_photo(p), self.xmp.region_frame)
@@ -1957,7 +1974,11 @@ impl Session {
             ops.push(Op::SetSidecarReadProfile { id, profile: q.sidecar_read_profile.clone() });
         }
         if merged.develop {
-            ops.extend(self.develop_op(id, (*q.develop).clone(), "Read Metadata from File"));
+            let supplied = match &sc.develop {
+                Some(DevelopPatch::Partial(v)) => crate::Supplied::of_partial(v),
+                _ => crate::Supplied::ALL,
+            };
+            ops.extend(self.develop_op_supplied(id, (*q.develop).clone(), "Read Metadata from File", supplied));
         }
         Ok(Op::Batch { ops })
     }

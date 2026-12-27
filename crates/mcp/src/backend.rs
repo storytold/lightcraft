@@ -14,6 +14,11 @@ const MAX_REPLY: usize = 64 * 1024 * 1024;
 pub trait Backend {
     /// Call one method. `Ok` carries the `result`, `Err` the error message.
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String>;
+    /// Check and import on one engine. Backends that can switch engines or
+    /// reconnect must keep both requests on the same connection.
+    fn import_requiring(&mut self, option: &str, params: Value) -> Result<Value, String> {
+        checked_import(option, params, |method, args| self.call(method, args))
+    }
     /// True when a real UI is attached (`ui.inspect`, `ui.clickWidget`, `ui.pointer` … work).
     fn has_ui(&self) -> bool;
     /// Short human description ("headless", "remote 127.0.0.1:7980").
@@ -36,6 +41,16 @@ pub trait Backend {
 
 /// `(completed photos, total photos, next filename)`; false stops before the next photo.
 pub type ProgressHook = Box<dyn FnMut(usize, usize, &str) -> bool + Send>;
+
+/// Older engines ignore unknown import options, even for moves that remove the originals.
+pub(crate) fn checked_import(option: &str, params: Value, mut call: impl FnMut(&str, Value) -> Result<Value, String>) -> Result<Value, String> {
+    let commands = call("engine.commands", json!({}))?;
+    let spec = commands.as_array().and_then(|list| list.iter().find(|c| c["id"] == "library.import")).and_then(|c| c["params"].as_str());
+    if !spec.is_some_and(|s| s.contains(&format!("{option}?:"))) {
+        return Err(format!("The connected LightCraft does not advertise {option}. Update the app before importing."));
+    }
+    call("engine.execute", json!({"command":"library.import","params":params}))
+}
 
 /// A running LightCraft app, reached through its loopback control port.
 pub struct Remote {
@@ -82,13 +97,13 @@ impl Remote {
 
     /// Send one request line and read the reply line. On failure the flag says whether the request
     /// may have reached the app (written in full); only an unsent request is safe to resend.
-    fn roundtrip(&mut self, line: &str) -> Result<String, (std::io::Error, bool)> {
+    fn roundtrip(&mut self, line: &str, reconnect: bool) -> Result<String, (std::io::Error, bool)> {
         // A connection the app already closed (it restarted, or closed it after an error reply) is
         // replaced before anything is sent on it, so that case still reconnects without a resend.
         if self.conn.as_ref().is_some_and(|(reader, writer)| !reader.buffer().is_empty() || peer_closed(writer)) {
             self.conn = None;
         }
-        if self.conn.is_none() {
+        if self.conn.is_none() && reconnect {
             self.reconnect().map_err(|e| (e, false))?;
         }
         let Some((reader, writer)) = self.conn.as_mut() else {
@@ -181,8 +196,8 @@ pub(crate) fn desktop_method<'a>(method: &'a str, request: &Value) -> &'a str {
     method
 }
 
-impl Backend for Remote {
-    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+impl Remote {
+    fn request(&mut self, method: &str, params: Value, reconnect: bool) -> Result<Value, String> {
         let method = desktop_method(method, &params);
         let id = self.next_id;
         self.next_id += 1;
@@ -194,12 +209,17 @@ impl Backend for Remote {
         // outcome instead. One resend at most, whatever the reason, so this can't loop.
         let mut resent = false;
         let v = loop {
-            let reply = match self.roundtrip(&line) {
+            let reply = match self.roundtrip(&line, reconnect) {
                 Ok(r) => r,
                 Err((e, sent)) => {
                     self.conn = None;
                     if sent {
                         return Err(self.unknown_outcome(method, &e));
+                    }
+                    if !reconnect {
+                        return Err(format!(
+                            "The checked LightCraft connection closed before import ({e}). Retry the import to check the app again."
+                        ));
                     }
                     if resent {
                         return Err(format!("LightCraft app at {} is not reachable: {e} (start it with `lightcraft --control PORT`)", self.addr));
@@ -214,7 +234,7 @@ impl Backend for Remote {
             })?;
             if v.get("id").is_none() {
                 self.conn = None;
-                if !resent && is_idle_close(&v) {
+                if reconnect && !resent && is_idle_close(&v) {
                     resent = true;
                     continue;
                 }
@@ -226,6 +246,18 @@ impl Backend for Remote {
         } else {
             Err(v.get("error").and_then(Value::as_str).unwrap_or("unknown error").to_string())
         }
+    }
+}
+
+impl Backend for Remote {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.request(method, params, true)
+    }
+
+    fn import_requiring(&mut self, option: &str, params: Value) -> Result<Value, String> {
+        // Only the read can reconnect. Even a safe-to-resend write needs a
+        // fresh check if the app at this address changes.
+        checked_import(option, params, |method, args| self.request(method, args, method == "engine.commands"))
     }
 
     fn has_ui(&self) -> bool {
@@ -537,6 +569,44 @@ mod tests {
     /// The app's idle-close notice, as `apps/lightcraft/src/control_server.rs` writes it.
     fn idle_notice() -> Value {
         json!({"ok": false, "error": IDLE_CLOSE_ERROR, "closed": "idle"})
+    }
+
+    #[test]
+    fn a_checked_import_cannot_be_replayed_on_a_different_desktop() {
+        let _serial = crate::serial_sockets_and_children();
+        // Discover the tool on another engine first. The remote still needs its own
+        // capability check, separate from the lookup used to repair tool arguments.
+        crate::tools::command_tools(&mut crate::Headless::demo()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (mut reader, mut writer) = accept(&listener);
+            let check = read_request(&mut reader);
+            assert_eq!(check["method"], "engine.commands");
+            let commands = json!([{"id":"library.import","params":"{event?: string}"}]);
+            writeln!(writer, "{}", json!({"id":check["id"], "ok":true, "result":commands})).unwrap();
+            let import = read_request(&mut reader);
+            assert_eq!(import["method"], "engine.execute");
+            assert_eq!(import["params"]["command"], "library.import");
+            assert_eq!(import["params"]["params"]["event"], "Trip");
+            // The import crossed an idle close. A different desktop now owns this address.
+            writeln!(writer, "{}", idle_notice()).unwrap();
+            drop((reader, writer));
+            let (mut reader, mut writer) = accept(&listener);
+            let next = read_request(&mut reader);
+            writeln!(writer, "{}", json!({"id":next["id"], "ok":true, "result":[]})).unwrap();
+            next["method"].clone()
+        });
+        let mut remote = Remote::lazy(&addr);
+        let args = json!({"paths":["card/one.png"],"mode":"move","event":"Trip","organize":"{event}"});
+        let result = crate::call_tool(&mut remote, "cmd_library_import", &args);
+        if result.is_error {
+            // A new call may reconnect normally.
+            let _ = remote.call("engine.commands", json!({}));
+        }
+        assert_eq!(server.join().unwrap(), "engine.commands");
+        assert!(result.is_error);
     }
 
     /// Issue #3069. The app closes an idle connection with an id-less notice. Either the notice

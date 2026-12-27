@@ -21,10 +21,14 @@ use lightcraft_engine::gpu::backend::{self, Backends, WindowRenderer};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Seek, Write};
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 /// Environment variable counting automatic relaunches after a failed start (bounds the chain).
 const RETRY_VAR: &str = "LIGHTCRAFT_WINDOW_RETRY";
+/// One-shot flag for a renderer retry whose stdin is a private pipe of pending Finder opens.
+const FINDER_STDIN_VAR: &str = "LIGHTCRAFT_WINDOW_RETRY_FINDER_STDIN";
 /// Never more relaunches than renderers to try.
 const MAX_RETRIES: u32 = 4;
 
@@ -360,8 +364,14 @@ pub fn check_pipeline(device: &wgpu::Device, build: impl FnOnce(&wgpu::Device)) 
 /// process gets `LIGHTCRAFT_GPU=0` unless the user's own off value is already in the environment,
 /// which is left as it is. If this start was itself a GPU-loss restart, the retry carries that
 /// marker forward so the window that comes up still shows the reset notice and keeps the
-/// repeat-loss guard.
-pub fn relaunch_after_failure(files: &Files, cpu_only: bool, before_spawn: impl FnOnce()) -> bool {
+/// repeat-loss guard. `finder_paths` are transferred on stdin without changing `args`.
+pub fn relaunch_after_failure(
+    files: &Files,
+    args: &[std::ffi::OsString],
+    finder_paths: &[String],
+    cpu_only: bool,
+    before_spawn: impl FnOnce(),
+) -> bool {
     if !files.armed() {
         return false;
     }
@@ -369,8 +379,7 @@ pub fn relaunch_after_failure(files: &Files, cpu_only: bool, before_spawn: impl 
     // this copy shows its error), and a lock still held here would hide it from that one
     files.release_for_relaunch();
     log::warn!("window: the renderer failed to start; starting again with the next one");
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    respawn(&args, RespawnReason::RendererFailure, cpu_only, before_spawn)
+    respawn(args, RespawnReason::RendererFailure, finder_paths, cpu_only, before_spawn)
 }
 
 /// The window stopped on a lost GPU device (issue #1337): start the app again with `args`, which
@@ -381,7 +390,7 @@ pub fn relaunch_after_failure(files: &Files, cpu_only: bool, before_spawn: impl 
 /// recorded in the settings folder.
 pub fn relaunch_after_gpu_lost(args: Vec<std::ffi::OsString>, cpu_only: bool, before_spawn: impl FnOnce()) -> bool {
     log::warn!("window: the GPU device was lost; starting again");
-    respawn(&args, RespawnReason::GpuLost, cpu_only, before_spawn)
+    respawn(&args, RespawnReason::GpuLost, &[], cpu_only, before_spawn)
 }
 
 /// Set on the process [`relaunch_after_gpu_lost`] starts (and on a renderer retry of it), so it can
@@ -415,9 +424,9 @@ impl RelaunchEnv {
     /// Environment variables this process must strip from child processes it spawns.
     pub fn vars_to_strip(self) -> &'static [&'static str] {
         if self.relaunch_set_gpu_off {
-            &[GPU_LOST_VAR, RELAUNCH_CPU_ONLY_VAR, RETRY_VAR, GPU_VAR]
+            &[GPU_LOST_VAR, RELAUNCH_CPU_ONLY_VAR, RETRY_VAR, FINDER_STDIN_VAR, GPU_VAR]
         } else {
-            &[GPU_LOST_VAR, RELAUNCH_CPU_ONLY_VAR, RETRY_VAR]
+            &[GPU_LOST_VAR, RELAUNCH_CPU_ONLY_VAR, RETRY_VAR, FINDER_STDIN_VAR]
         }
     }
 
@@ -506,10 +515,48 @@ fn retries() -> u32 {
     std::env::var(RETRY_VAR).ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0)
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn read_finder_retry_paths() -> serde_json::Result<Vec<String>> {
+    if (1..=MAX_RETRIES).contains(&retries()) && std::env::var_os(FINDER_STDIN_VAR).is_some_and(|flag| flag == "1") {
+        serde_json::from_reader(std::io::stdin().lock())
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+/// How long a retry that did not take the Finder paths has to show that it exited.
+const EXIT_GRACE: Duration = Duration::from_secs(1);
+
+fn spawn_with_finder_paths(command: &mut Command, paths: &[String]) -> std::io::Result<Child> {
+    if paths.is_empty() {
+        return command.spawn();
+    }
+    let mut child = command.env(FINDER_STDIN_VAR, "1").stdin(Stdio::piped()).spawn()?;
+    let sent = child.stdin.take().ok_or_else(|| std::io::Error::other("missing Finder retry pipe")).and_then(|stdin| {
+        let mut writer = std::io::BufWriter::new(stdin);
+        serde_json::to_writer(&mut writer, paths)?;
+        writer.flush()
+    });
+    // Dropping the writer signals EOF, including after a failed write. A live child can still start.
+    if let Err(e) = sent {
+        log::error!("window: could not transfer Finder opens to the renderer retry: {e}");
+        // The pipe can break just before an exiting child can be reaped: give it a moment.
+        let until = Instant::now() + EXIT_GRACE;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Err(std::io::Error::other(format!("the retry ended ({status}) before reading the Finder opens"))),
+                Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
+                Ok(None) | Err(_) => break,
+            }
+        }
+    }
+    Ok(child)
+}
+
 /// Start this program again with `args`, counting the relaunch. `before_spawn` runs once the
 /// decision is made and before the new process exists, so a resource the new process must own (the
 /// Nightly session lease) is released first.
-fn respawn(args: &[std::ffi::OsString], reason: RespawnReason, cpu_only: bool, before_spawn: impl FnOnce()) -> bool {
+fn respawn(args: &[std::ffi::OsString], reason: RespawnReason, finder_paths: &[String], cpu_only: bool, before_spawn: impl FnOnce()) -> bool {
     let tries = retries();
     if tries >= MAX_RETRIES {
         log::error!("window: relaunched {tries} times already; not again");
@@ -519,7 +566,7 @@ fn respawn(args: &[std::ffi::OsString], reason: RespawnReason, cpu_only: bool, b
     before_spawn();
     let current_gpu_var = std::env::var(GPU_VAR).ok();
     let mut command = build_respawn_command(&exe, args, tries, relaunch_env(), current_gpu_var.as_deref(), reason, cpu_only);
-    command.spawn().map_err(|e| log::error!("window: could not start again: {e}")).is_ok()
+    spawn_with_finder_paths(&mut command, finder_paths).map_err(|e| log::error!("window: could not start again: {e}")).is_ok()
 }
 
 /// Only DX12 windows use the compositor; fallback renderers retain their normal presentation.
@@ -580,7 +627,7 @@ mod tests {
         // nothing written without a settings folder
         let none = Files::new(None);
         none.arm(dx);
-        assert!(!none.armed() && !relaunch_after_failure(&none, false, || {}));
+        assert!(!none.armed() && !relaunch_after_failure(&none, &[], &[], false, || {}));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -790,6 +837,68 @@ mod tests {
         cmd.get_envs().find(|(k, _)| *k == std::ffi::OsStr::new(key)).map(|(_, v)| v)
     }
 
+    #[test]
+    fn renderer_retry_transfers_a_large_finder_batch_without_changing_arguments() {
+        const CHILD: &str = "LIGHTCRAFT_TEST_FINDER_RETRY_CHILD";
+        let args = ["--exact", "window_gpu::tests::renderer_retry_transfers_a_large_finder_batch_without_changing_arguments", "--nocapture"];
+        let stem = "réunion \"photos\"".repeat(12);
+        let paths: Vec<_> = (0..4096).map(|n| format!("/photos/{stem}-{n}.dng")).collect();
+        if std::env::var_os(CHILD).is_some() {
+            assert!(std::env::args().skip(1).eq(args));
+            assert!(read_finder_retry_paths().unwrap() == paths, "the whole batch should arrive through stdin");
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let mut command =
+            build_respawn_command(&exe, &args.map(Into::into), 0, RelaunchEnv::from_env(None, None), None, RespawnReason::RendererFailure, false);
+        command.env(CHILD, "1");
+        let mut child = spawn_with_finder_paths(&mut command, &paths).unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn a_retry_that_exits_without_reading_the_finder_batch_is_a_failed_start() {
+        const CHILD: &str = "LIGHTCRAFT_TEST_FINDER_RETRY_EXITING_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return;
+        }
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "window_gpu::tests::a_retry_that_exits_without_reading_the_finder_batch_is_a_failed_start"])
+            .env(CHILD, "1")
+            .stdout(Stdio::null());
+        // far more than a pipe holds, so the write is still under way when the child exits
+        let paths = vec!["/photos/a.dng".repeat(100); 4096];
+        assert!(spawn_with_finder_paths(&mut command, &paths).is_err());
+    }
+
+    #[test]
+    fn finder_retry_leaves_stdin_unread_without_both_markers() {
+        use std::io::Read as _;
+
+        const CHILD: &str = "LIGHTCRAFT_TEST_FINDER_RETRY_UNMARKED_CHILD";
+        const INPUT: &str = "unrelated stdin";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(read_finder_retry_paths().unwrap().is_empty());
+            let mut input = String::new();
+            std::io::stdin().read_to_string(&mut input).unwrap();
+            assert_eq!(input, INPUT);
+            return;
+        }
+        for (present, absent) in [(RETRY_VAR, FINDER_STDIN_VAR), (FINDER_STDIN_VAR, RETRY_VAR)] {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", "window_gpu::tests::finder_retry_leaves_stdin_unread_without_both_markers", "--nocapture"])
+                .env(CHILD, "1")
+                .env(present, "1")
+                .env_remove(absent)
+                .stdin(Stdio::piped());
+            let mut child = spawn_with_finder_paths(&mut command, &[]).unwrap();
+            child.stdin.take().unwrap().write_all(INPUT.as_bytes()).unwrap();
+            assert!(child.wait().unwrap().success());
+        }
+    }
+
     /// Issue #5513: one-shot relaunch markers are stripped from spawned children, while a user's
     /// own `LIGHTCRAFT_GPU=0` is never dropped.
     #[test]
@@ -805,6 +914,7 @@ mod tests {
         assert_eq!(cmd_env(&child, GPU_LOST_VAR), Some(None), "restart marker stripped");
         assert_eq!(cmd_env(&child, RELAUNCH_CPU_ONLY_VAR), Some(None), "cpu-only marker stripped");
         assert_eq!(cmd_env(&child, RETRY_VAR), Some(None), "retry counter stripped");
+        assert_eq!(cmd_env(&child, FINDER_STDIN_VAR), Some(None), "Finder pipe flag stripped");
         assert_eq!(cmd_env(&child, GPU_VAR), None, "user's LIGHTCRAFT_GPU left untouched");
 
         let gpu_lost_cpu_only = RelaunchEnv::from_env(Some("1"), Some("1"));

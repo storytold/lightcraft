@@ -241,6 +241,31 @@ fn max_diff(a: &lightcraft_raster::Rgba8, b: &lightcraft_raster::Rgba8) -> i32 {
     a.data.iter().zip(&b.data).map(|(p, q)| (0..3).map(|c| (p[c] as i32 - q[c] as i32).abs()).max().unwrap_or(0)).max().unwrap_or(0)
 }
 
+/// Defringe runs in the cached linear stage: switching the Optics section off or on shows at once.
+#[test]
+fn switching_the_optics_section_is_not_served_from_the_stage_cache() {
+    use crate::{StageCache, render_cached};
+    // white | black edge with a purple fringe on it
+    let src = std::sync::Arc::new(Rgb32f::from_fn(80, 40, |x, _| match x {
+        0..40 => [0.9; 3],
+        40..42 => [0.25, 0.05, 0.45],
+        _ => [0.02; 3],
+    }));
+    let info = SourceInfo::default();
+    let req = RenderRequest::fit(80, 40);
+    let mut on = DevelopSettings::default();
+    on.optics.defringe_purple_amount = 10.0;
+    let mut off = on.clone();
+    off.set_section_enabled("optics", false);
+    let fresh = |s: &DevelopSettings| render(&src, &info, s, &req).image;
+    assert!(fresh(&on) != fresh(&off), "the picture has a fringe to remove");
+    for (first, then) in [(&on, &off), (&off, &on)] {
+        let cache = StageCache::default();
+        render_cached(&src, &info, first, &req, &cache);
+        assert!(render_cached(&src, &info, then, &req, &cache).image == fresh(then));
+    }
+}
+
 #[test]
 fn stage_cache_matches_uncached_render_through_a_slider_session() {
     use crate::{Quality, StageCache, render_cached};

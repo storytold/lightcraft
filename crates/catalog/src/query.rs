@@ -438,11 +438,27 @@ impl Filter {
         if self.jpeg_only {
             v.push("JPEG".into());
         }
+        if let Some(m) = &self.merged {
+            // the filter bar's Type names
+            v.push(match m.as_str() {
+                "hdr" => "HDR".into(),
+                "panorama" => "panoramas".into(),
+                "hdrPanorama" => "HDR panoramas".into(),
+                "any" => "merged".into(),
+                // (no such type: it matches nothing)
+                other => format!("merged “{other}”"),
+            });
+        }
         if let Some(e) = self.edited {
             v.push(if e { "edited".into() } else { "unedited".into() });
         }
         if let Some(c) = self.virtual_copy {
             v.push(if c { "virtual copies".into() } else { "originals".into() });
+        }
+        if let Some(a) = self.album {
+            // named as an Album rule names it
+            let name = cat.and_then(|c| c.album(a)).map_or_else(|| format!("#{}", a.0), |a| format!("“{}”", a.name));
+            v.push(format!("album {name}"));
         }
         for (name, val) in [
             ("keyword", &self.keyword),
@@ -467,11 +483,17 @@ impl Filter {
             (None, Some(b)) => v.push(format!("captured until {b}")),
             _ => {}
         }
+        if let Some(d) = &self.imported_from {
+            v.push(format!("imported from {d}"));
+        }
         if !self.text.trim().is_empty() {
             v.push(format!("“{}”", self.text.trim()));
         }
         if let Some(rs) = self.rule_set.as_ref().filter(|r| !r.rules.is_empty()) {
             v.push(cat.map_or_else(|| rs.describe(), |c| rs.describe_with(c)));
+        }
+        if self.only_none || !self.only.is_empty() {
+            v.push(format!("only {} photos", if self.only_none { 0 } else { self.only.len() }));
         }
         if v.is_empty() { "all photos".into() } else { v.join(", ") }
     }
