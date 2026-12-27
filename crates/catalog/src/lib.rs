@@ -146,9 +146,14 @@ pub enum Op {
         id: PhotoId,
         code: String,
     },
+    /// Move to Recently Deleted (`true`, see [`Catalog::delete_op`]) or out of it.
     SetDeleted {
         id: PhotoId,
         deleted: bool,
+        /// [`Photo::deleted_at`]; dropped when `deleted` is `false`. Without one, a photo that is already
+        /// deleted keeps the date it has (an older build sends no date).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deleted_at: Option<String>,
     },
     /// Browsed-only (`true`) or part of the library.
     SetLocal {
@@ -1205,9 +1210,23 @@ impl Catalog {
                 self.index.text_changed(id, self.photos.get(&id).map(|p| &**p));
                 Op::SetCountryCode { id, code: old }
             }
-            Op::SetDeleted { id, deleted } => {
+            Op::SetDeleted { id, deleted, deleted_at } => {
                 let p = self.photo_mut(id)?;
-                Op::SetDeleted { id, deleted: std::mem::replace(&mut p.deleted, deleted) }
+                // the inverse puts the old date back, so undo and redo keep the date of each deletion
+                // an undated delete of a photo that is already deleted (an older build's record) keeps its date
+                let new_at = if deleted && p.deleted && deleted_at.is_none() { p.deleted_at.clone() } else { deleted_at.filter(|_| deleted) };
+                let was_at = std::mem::replace(&mut p.deleted_at, new_at);
+                let dated = p.deleted_at.is_some();
+                let was_deleted = std::mem::replace(&mut p.deleted, deleted);
+                if was_deleted && was_at.is_none() && dated {
+                    // a deleted photo with no date that was just dated: a single undated delete would keep the new
+                    // date, so the inverse restores it first and then deletes it again without one
+                    Op::Batch {
+                        ops: vec![Op::SetDeleted { id, deleted: false, deleted_at: None }, Op::SetDeleted { id, deleted: true, deleted_at: None }],
+                    }
+                } else {
+                    Op::SetDeleted { id, deleted: was_deleted, deleted_at: was_at }
+                }
             }
             Op::SetLocal { id, local } => {
                 let p = self.photo_mut(id)?;
@@ -1568,6 +1587,16 @@ impl Catalog {
                 Op::Batch { ops: inverses }
             }
         })
+    }
+
+    /// The op that moves `id` to Recently Deleted at `now`. A photo already there keeps the date it
+    /// has, or none.
+    pub fn delete_op(&self, id: PhotoId, now: &str) -> Op {
+        let deleted_at = match self.photos.get(&id) {
+            Some(p) if p.deleted => p.deleted_at.clone(),
+            _ => Some(now.to_string()),
+        };
+        Op::SetDeleted { id, deleted: true, deleted_at }
     }
 
     /// Ops that remove a photo permanently including album and stack memberships (one undoable

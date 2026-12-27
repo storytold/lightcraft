@@ -1,5 +1,5 @@
 use super::load::WbScaleOf;
-use super::preview::embedded_preview_size;
+use super::preview::embedded_preview_frame;
 use super::{MediaKind, Meta, Orientation, ProbeInfo};
 
 /// How a damaged file's preview-only reason starts: what [`lightcraft_raw::RawError::Corrupt`] displays, and what
@@ -233,7 +233,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
             Ok(r) => r,
             Err(Ok(why)) => {
                 // a raw variant we can't decode yet: describe it from its embedded preview
-                let (w, h) = embedded_preview_size(bytes).ok_or_else(|| no_preview_error(&why))?;
+                let (w, h, orientation) = embedded_preview_frame(bytes).ok_or_else(|| no_preview_error(&why))?;
                 return Ok(ProbeInfo {
                     width: w,
                     height: h,
@@ -249,6 +249,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
                     orientation: m.orientation,
                     stated_orientation: lightcraft_meta::exif_orientation(bytes),
                     preview_only: Some(why),
+                    frame_orientation: Some(orientation),
                     ..Default::default()
                 });
             }
@@ -289,6 +290,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
             orientation: Some(raw.orientation),
             stated_orientation: Some(raw.orientation),
             preview_only: None,
+            frame_orientation: Some(raw.orientation),
             generated_dng,
         });
     }
@@ -346,6 +348,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         orientation: m.orientation,
         stated_orientation: lightcraft_meta::exif_orientation(bytes),
         preview_only: None,
+        frame_orientation: Some(o),
         generated_dng: false,
     })
 }
