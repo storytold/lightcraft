@@ -1132,34 +1132,8 @@ impl<'a> Worker<'a> {
             self.leave(p.id);
             return;
         }
-        let symlink = match std::fs::symlink_metadata(&p.file) {
-            Ok(meta) => {
-                let t = meta.file_type();
-                if !(t.is_file() || (t.is_symlink() && std::fs::metadata(&p.file).is_ok_and(|m| m.is_file()))) {
-                    self.fail(p, format!("{}: not a file", p.path));
-                    return;
-                }
-                t.is_symlink()
-            }
-            // gone from a folder that is there: the photo just leaves. A folder that isn't
-            // there says nothing about the file (a disk that is away): the photo stays
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if self.requires_reported_original(p.id) {
-                    self.changed_originals.push(p.id.0);
-                    self.stay(p);
-                } else if p.folder.is_dir() {
-                    self.missing.insert(p.id);
-                    self.leave(p.id);
-                } else {
-                    self.fail(p, format!("{}: its folder can't be reached (is the disk connected?)", p.path));
-                }
-                return;
-            }
-            // (it may well be there: only "not found" means gone)
-            Err(e) => {
-                self.fail(p, format!("{}: can't be read: {e}", p.path));
-                return;
-            }
+        let Some(symlink) = self.inspect_file(p) else {
+            return;
         };
         if self.mark_changed(p) {
             return;
@@ -1193,6 +1167,40 @@ impl<'a> Worker<'a> {
         self.trash_one(p, &others, erasing, symlink);
     }
 
+    /// Check that `p.file` still exists and is a file (or symlink to one), returning whether it is
+    /// a symlink. Missing files and errors record the outcome on `self` and return `None`.
+    fn inspect_file(&mut self, p: &Planned) -> Option<bool> {
+        match std::fs::symlink_metadata(&p.file) {
+            Ok(meta) => {
+                let t = meta.file_type();
+                if !(t.is_file() || (t.is_symlink() && std::fs::metadata(&p.file).is_ok_and(|m| m.is_file()))) {
+                    self.fail(p, format!("{}: not a file", p.path));
+                    return None;
+                }
+                Some(t.is_symlink())
+            }
+            // gone from a folder that is there: the photo just leaves. A folder that isn't
+            // there says nothing about the file (a disk that is away): the photo stays
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if self.requires_reported_original(p.id) {
+                    self.changed_originals.push(p.id.0);
+                    self.stay(p);
+                } else if p.folder.is_dir() {
+                    self.missing.insert(p.id);
+                    self.leave(p.id);
+                } else {
+                    self.fail(p, format!("{}: its folder can't be reached (is the disk connected?)", p.path));
+                }
+                None
+            }
+            // (it may well be there: only "not found" means gone)
+            Err(e) => {
+                self.fail(p, format!("{}: can't be read: {e}", p.path));
+                None
+            }
+        }
+    }
+
     fn mark_changed(&mut self, p: &Planned) -> bool {
         if self.marks.is_some_and(|marks| !marks.still(p.id, &p.file)) {
             self.fail(p, format!("{}: the original file changed since you were asked, so it was not moved", p.path));
@@ -1201,7 +1209,7 @@ impl<'a> Worker<'a> {
         false
     }
 
-    fn trash_one(&mut self, p: &Planned, others: &[&Planned], erasing: bool, symlink: bool) {
+    fn trash_one(&mut self, p: &Planned, others: &[&Planned], erasing: bool, mut symlink: bool) {
         let entry = real_entry(self.real_folders, &p.file);
         if self.stopped_at(p) {
             return;
@@ -1213,8 +1221,17 @@ impl<'a> Worker<'a> {
                 self.stay(p);
                 return;
             }
-            if scanned && self.mark_changed(p) {
-                return;
+            if scanned {
+                if self.marks.is_some() {
+                    if self.mark_changed(p) {
+                        return;
+                    }
+                } else {
+                    let Some(fresh_symlink) = self.inspect_file(p) else {
+                        return;
+                    };
+                    symlink = fresh_symlink;
+                }
             }
             if self.held(p.id, entry, None) {
                 self.share(p);
