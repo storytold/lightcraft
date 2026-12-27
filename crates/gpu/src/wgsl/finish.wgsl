@@ -155,7 +155,7 @@ fn hs_range_highlights(hh: f32, base: f32) -> f32 {
     return hh * amp * sstep(low, 2.8, base);
 }
 
-// `hs_range::LightHighlights::highlights` (process V36): Highlights from the frame's light to its bright end, on `tone`
+// `hs_range::LightHighlights::highlights` (process V43): Highlights from the frame's light to its bright end, on `tone`
 // (the base layer plus the channels' mean, `shadow_mean`).
 fn hl_light_highlights(hh: f32, level: f32) -> f32 {
     if (hh == 0.0) {
@@ -178,7 +178,7 @@ fn hs_above(d: f32) -> f32 {
     return 0.5 * (d + sqrt(d * d + HS_S_ROUND * HS_S_ROUND));
 }
 
-// `hs_range::ShadowRange::shadows` (process V32): global Shadows between the frame's light and its dark end.
+// `hs_range::ShadowRange::shadows` (process V42): global Shadows between the frame's light and its dark end.
 fn hs_range_shadows(ss: f32, level: f32) -> f32 {
     let knee = pf(F_SH_KNEE);
     let peak = pf(F_SH_PEAK);
@@ -190,7 +190,7 @@ fn hs_range_shadows(ss: f32, level: f32) -> f32 {
     return ss * (max(tent, 0.0) + rest);
 }
 
-// `FinishParams::shadow_mean` (process V32): what global Shadows adds to the base layer at pixel (x, y) before it reads
+// `FinishParams::shadow_mean` (process V42): what global Shadows adds to the base layer at pixel (x, y) before it reads
 // its tone there, from a small plane of the whole frame in `aux` (bilinear, clamped).
 fn shadow_mean(x: u32, y: u32) -> f32 {
     let size = vec2<u32>(pu(F_SH_MEAN_W), pu(F_SH_MEAN_H));
@@ -1287,7 +1287,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let hh = pf(F_HL) + lt[4];
     let ss = pf(F_SH) + lt[5];
     if (hh != 0.0 || pf(F_SH) != 0.0 || lt[5] != 0.0) {
-        // the tone global Shadows (V32) and Highlights (V36) read: the base layer of the channels' mean
+        // the tone global Shadows (V42) and Highlights (V43) read: the base layer of the channels' mean
         let tone = base + shadow_mean(x, y);
         if (pu(F_HL_LIGHT) != 0u) {
             delta += hl_light_highlights(hh, tone);
@@ -1296,7 +1296,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         } else {
             delta += hh * 1.7 * sstep(-1.0, 2.8, base);
         }
-        // from V32 global Shadows follows the frame, on the tone Highlights left; Shadows in masks keeps the fixed weight
+        // from V42 global Shadows follows the frame, on the tone Highlights left; Shadows in masks keeps the fixed weight
         let sh_range = pu(F_SH_RANGE) != 0u;
         if (sh_range) {
             delta += hs_range_shadows(pf(F_SH), tone + delta);

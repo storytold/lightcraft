@@ -922,6 +922,16 @@ fn cases() -> Vec<(&'static str, Edit)> {
                 m(linear, L { noise: -60.0, moire: -40.0, ..Default::default() }),
             ];
         }),
+        // V31 blurs every pixel's chromaticity alike, V37 weighs it by its luminance (#2866)
+        ("masks (local noise, moiré, process V31)", |s| {
+            s.process = Process::V31.version();
+            let radial = MaskShape::Radial { center: Point::new(0.4, 0.6), rx: 0.3, ry: 0.25, angle: 0.0, feather: 50.0, invert: false };
+            s.masks = vec![Mask {
+                components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: radial }],
+                adjust: lightcraft_develop::LocalAdjustments { noise: 80.0, moire: 60.0, ..Default::default() },
+                ..Default::default()
+            }];
+        }),
         // local grain: the global grain, a radial mask adding to it and a linear one grain-only (crystals, then V6's value noise)
         ("masks (local grain)", local_grain),
         ("masks (local grain, process V6)", |s| {
@@ -1588,6 +1598,11 @@ fn default_tone_matches() {
     let mut h = v18();
     h.hdr.enabled = true;
     check("V18 default curve, HDR", &src, &plain, &h, &req);
+    // V42's darkest tones, in a dark frame
+    let dark = Arc::new(src.map(|c| c.map(|v| v / 64.0)));
+    let v42 = DevelopSettings { process: Process::V42.version(), ..Default::default() };
+    check("V42 default curve", &dark, &plain, &v42, &req);
+    check("V42 default curve, offset", &dark, &shifted, &v42, &req);
 }
 
 /// Process V18's Highlights relative to the frame's tonal range (`hs_range`): the GPU uses the plan's range as the CPU
@@ -1612,7 +1627,7 @@ fn hs_range_matches() {
     check("V18 Highlights in a window", &src, &raw, &s, &win);
 }
 
-/// Process V32's Shadows relative to the frame, read through its small plane: both directions, with Highlights, Exposure,
+/// Process V42's Shadows relative to the frame, read through its small plane: both directions, with Highlights, Exposure,
 /// Dehaze and Shadows in a mask, in a window and at a zoom.
 #[test]
 fn hs_range_shadows_match() {
@@ -1622,16 +1637,18 @@ fn hs_range_shadows_match() {
     let src = scene(0, 960, 640);
     let raw = SourceInfo { raw: true, ..Default::default() };
     let req = RenderRequest::fit(720, 720);
-    let mut s = DevelopSettings { process: Process::V32.version(), ..Default::default() };
+    let mut s = DevelopSettings { process: Process::V42.version(), ..Default::default() };
     s.light.shadows = 100.0;
-    check("V32 Shadows +100", &src, &raw, &s, &req);
+    check("V42 Shadows +100", &src, &raw, &s, &req);
     s.light.shadows = -100.0;
-    check("V32 Shadows -100", &src, &raw, &s, &req);
+    check("V42 Shadows -100", &src, &raw, &s, &req);
     s.light.shadows = 70.0;
     s.light.highlights = -50.0;
     s.light.exposure = 0.7;
     s.effects.dehaze = 20.0;
-    check("V32 Shadows, Highlights, Exposure, Dehaze", &src, &raw, &s, &req);
+    check("V42 Shadows, Highlights, Exposure, Dehaze", &src, &raw, &s, &req);
+    // (Exposure compresses a rendered source towards white)
+    check("V42 Shadows, Highlights, Exposure, Dehaze, rendered source", &src, &SourceInfo::default(), &s, &req);
     s.masks = vec![Mask {
         components: vec![MaskComponent {
             name: None,
@@ -1642,17 +1659,17 @@ fn hs_range_shadows_match() {
         adjust: lightcraft_develop::LocalAdjustments { exposure: 0.5, shadows: 40.0, ..Default::default() },
         ..Default::default()
     }];
-    check("V32 Shadows, in a mask too", &src, &raw, &s, &req);
+    check("V42 Shadows, in a mask too", &src, &raw, &s, &req);
     let zoomed = RenderRequest::fit(3600, 3600);
     for (req, window) in [
         (req, lightcraft_pipeline::PixelWindow { x: 400, y: 240, w: 320, h: 240 }),
         (zoomed, lightcraft_pipeline::PixelWindow { x: 1500, y: 900, w: 400, h: 300 }),
     ] {
-        check("V32 Shadows in a window", &src, &raw, &s, &RenderRequest { window: Some(window), ..req });
+        check("V42 Shadows in a window", &src, &raw, &s, &RenderRequest { window: Some(window), ..req });
     }
 }
 
-/// Process V36's Highlights from the frame's light, on the tones of the channels' mean: both directions, with Shadows,
+/// Process V43's Highlights from the frame's light, on the tones of the channels' mean: both directions, with Shadows,
 /// Exposure and Highlights in a mask, in a window and at a zoom.
 #[test]
 fn light_highlights_match() {
@@ -1662,15 +1679,15 @@ fn light_highlights_match() {
     let src = scene(0, 960, 640);
     let raw = SourceInfo { raw: true, ..Default::default() };
     let req = RenderRequest::fit(720, 720);
-    let mut s = DevelopSettings { process: Process::V36.version(), ..Default::default() };
+    let mut s = DevelopSettings { process: Process::V43.version(), ..Default::default() };
     s.light.highlights = -100.0;
-    check("V36 Highlights -100", &src, &raw, &s, &req);
+    check("V43 Highlights -100", &src, &raw, &s, &req);
     s.light.highlights = 100.0;
-    check("V36 Highlights +100", &src, &raw, &s, &req);
+    check("V43 Highlights +100", &src, &raw, &s, &req);
     s.light.highlights = -70.0;
     s.light.shadows = 60.0;
     s.light.exposure = -0.5;
-    check("V36 Highlights, Shadows, Exposure", &src, &raw, &s, &req);
+    check("V43 Highlights, Shadows, Exposure", &src, &raw, &s, &req);
     s.masks = vec![Mask {
         components: vec![MaskComponent {
             name: None,
@@ -1681,13 +1698,13 @@ fn light_highlights_match() {
         adjust: lightcraft_develop::LocalAdjustments { highlights: -40.0, ..Default::default() },
         ..Default::default()
     }];
-    check("V36 Highlights, in a mask too", &src, &raw, &s, &req);
+    check("V43 Highlights, in a mask too", &src, &raw, &s, &req);
     let zoomed = RenderRequest::fit(3600, 3600);
     for (req, window) in [
         (req, lightcraft_pipeline::PixelWindow { x: 400, y: 240, w: 320, h: 240 }),
         (zoomed, lightcraft_pipeline::PixelWindow { x: 1500, y: 900, w: 400, h: 300 }),
     ] {
-        check("V36 Highlights in a window", &src, &raw, &s, &RenderRequest { window: Some(window), ..req });
+        check("V43 Highlights in a window", &src, &raw, &s, &RenderRequest { window: Some(window), ..req });
     }
 }
 
@@ -3102,4 +3119,73 @@ fn lens_blur_follows_mask_order_in_a_cached_window() {
     s.masks.swap(limit - 1, limit);
     s.masks.insert(0, Mask { id: limit as u32 + 2, ..plain });
     assert!(draw(&s) == sharp);
+}
+
+/// #2866: process V37's luminance-weighted chromaticity for local Moiré and Noise, in an HDR float render large enough
+/// for its luminance blur to reach past a pixel (uncropped, over about 1 160 px on the long edge; smaller uncropped
+/// renders weigh every pixel as V31 does, so the cases above at 720 px don't reach it).
+#[test]
+fn local_moire_and_noise_weighting_matches_cpu_in_hdr() {
+    if !gpu() {
+        return;
+    }
+    use lightcraft_pipeline::{DeepSamples, OutputDepth};
+    let src = scene(1, 1800, 1200);
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let req = RenderRequest::fit(1800, 1200);
+    let at = |p: Process| {
+        let mut s = DevelopSettings { process: p.version(), ..Default::default() };
+        s.hdr.enabled = true;
+        s.hdr.max_ev = 3.0;
+        s.light.exposure = 1.5;
+        let radial = MaskShape::Radial { center: Point::new(0.4, 0.6), rx: 0.3, ry: 0.25, angle: 0.0, feather: 50.0, invert: false };
+        s.masks = vec![Mask {
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: radial }],
+            adjust: lightcraft_develop::LocalAdjustments { noise: 80.0, moire: 60.0, ..Default::default() },
+            ..Default::default()
+        }];
+        s
+    };
+    // the weighting is reached: the CPU renders V37 apart from V31 at this size
+    let samples = |p: Process| {
+        let deep = render(&src, &raw, &at(p), &RenderRequest { depth: OutputDepth::F32Hdr, ..req }).deep.expect("float samples");
+        let DeepSamples::F32(v) = deep.samples else { panic!("float samples") };
+        v
+    };
+    assert!(samples(Process::V31) != samples(Process::V37), "V37 renders as V31 at 1800 px");
+    check_hdr("HDR local noise and moiré (V37, 1800 px)", &src, &raw, &at(Process::V37), &req, true);
+}
+
+/// #2866: around the largest render whose local Moiré luminance blur blurs nothing (`local::chroma_weighted`), the GPU
+/// takes the same path as the CPU: V31's plane at that size, black pixels included, and the weighting one pixel wider.
+#[test]
+fn local_moire_weighting_starts_at_the_same_size_as_on_the_cpu() {
+    if !gpu() {
+        return;
+    }
+    let h = 32;
+    let at = |p: Process| {
+        let mut s = DevelopSettings { process: p.version(), ..Default::default() };
+        let linear = MaskShape::Linear { start: Point::new(1.5, 0.5), end: Point::new(1.6, 0.5) };
+        s.masks = vec![Mask {
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: linear }],
+            adjust: lightcraft_develop::LocalAdjustments { moire: 100.0, ..Default::default() },
+            ..Default::default()
+        }];
+        s
+    };
+    let weighted = |w: usize| {
+        let s = at(Process::V37);
+        let sg = lightcraft_pipeline::local::plane_sigmas(&s, w as f64, w as f64, Quality::Full, false).chroma.expect("a chroma plane");
+        lightcraft_pipeline::local::chroma_weighted(&s, sg, w, h)
+    };
+    let edge = (2..4000).find(|&w| weighted(w)).expect("weighted at some size") - 1;
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    for w in [edge, edge + 1] {
+        let src = Arc::new(Rgb32f::from_fn(w, h, |x, _| if x % 2 == 0 { [0.0; 3] } else { [0.1; 3] }));
+        let req = RenderRequest::fit(w, h);
+        check(&format!("local moiré, black stripes, {w} px"), &src, &raw, &at(Process::V37), &req);
+        let gpu = |p: Process| lightcraft_gpu::render(&src, &raw, &at(p), &req, None).expect("gpu render").image.data;
+        assert_eq!(gpu(Process::V31) == gpu(Process::V37), w == edge, "{w} px: V37 against V31 on the GPU");
+    }
 }

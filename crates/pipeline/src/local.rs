@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use lightcraft_color::Xy;
 use lightcraft_develop::{DevelopSettings, Process};
-use lightcraft_raster::blur::{gauss_taps, gaussian, gaussian_taps};
+use lightcraft_raster::blur::{gauss_taps, gaussian, gaussian_owned, gaussian_taps};
 use lightcraft_raster::{Plane, Rgb32f, par_join};
 
 use crate::geometry::{Frame, ViewWindow};
@@ -17,6 +17,103 @@ pub use craft_develop::local::{
     NrcNoise, NrcParams, NrcPass, SHARPEN_SIGMA_MAX, SHARPEN_SIGMA_MIN, SharpenKey, airlight_of, base_detail_radius, dark_of, detail_scale,
     fit_nonneg_line, guided_fast_step, log_lum, plane_at, sharpen_gain, sharpen_sigma, texture_sigma,
 };
+
+/// Floor `v` at the lowest of black and the two inputs, preserving signed colours that already exist.
+#[inline]
+pub(crate) fn no_lower(v: f32, a: f32, b: f32) -> f32 {
+    v.max(a.min(b).min(0.0))
+}
+
+/// The sigma of the luminance a pixel's weight in the local chromaticity blur is measured against, as a share of
+/// that blur's sigma ([`chroma_plane`]). Chosen on made-up flat patches with shot and read noise and on edges between
+/// dark and bright and between saturated colours (#2866): wider and the colour of the brighter side of an edge
+/// reaches further into the darker one than before V37; narrower and it no longer averages the noise.
+pub const CHROMA_LUMA_SHARE: f32 = 0.125;
+
+/// Whether local Moiré and positive local Noise blur luminance-weighted chromaticity ([`chroma_plane`], process V37,
+/// #2866). Before, every pixel's `rgb / Y` counted alike, and in noisy shadows the darkest pixels, whose `rgb / Y` is
+/// mostly noise over almost nothing, pulled the average of a mask's shadows towards a tint. Not for a blur of
+/// `sigma` on a `w × h` image whose luminance blur ([`chroma_luma_sigma`]) blurs nothing, a render whose uncropped
+/// frame is under about 1 160 px on its long edge at the render's scale (`sigma` follows that scale, not the crop's
+/// size): there each pixel's weight would be 1 but a black pixel's 0, which V31 counts as any other, so those
+/// renders keep V31's plane exactly.
+pub fn chroma_weighted(s: &DevelopSettings, sigma: f32, w: usize, h: usize) -> bool {
+    s.process.process() >= Process::V37
+        && lightcraft_raster::blur::radii_for(chroma_luma_sigma(sigma), w, h).is_some_and(|r| r.iter().any(|&r| r > 0))
+}
+
+/// The key of the blurred-chromaticity plane: its sigma, and whether it is weighted ([`chroma_weighted`]).
+pub fn chroma_key(sigma: f32, weighted: bool) -> u32 {
+    // (a sigma is positive: its sign bit is free)
+    sigma.to_bits() | (u32::from(weighted) << 31)
+}
+
+/// The sigma of the luminance [`chroma_weigh`] measures a pixel against, for a chromaticity blur of `sigma`. Below
+/// about 0.6 px it blurs nothing (`lightcraft_raster::blur::box_radii`), and [`chroma_weighted`] keeps V31's plane.
+/// That is a render whose uncropped frame is under about 1 160 px on its long edge at the render's scale, where
+/// resampling has already averaged most of the noise.
+pub fn chroma_luma_sigma(sigma: f32) -> f32 {
+    sigma * CHROMA_LUMA_SHARE
+}
+
+/// Process V37's blurred chromaticity for local Moiré and Noise: each pixel's `rgb / Y` weighted by its luminance
+/// over the luminance around it, `Y / Ŷ` ([`chroma_weigh`], [`chroma_weight`], [`chroma_unweigh`]). In a flat area this is the blur of
+/// `rgb` over the blur of `Y`, so the area keeps its average colour however noisy its darkest pixels; across an edge
+/// both sides weigh about 1, as every pixel did before V37, but for a band about as wide as `Ŷ`'s blur, where the
+/// darker side takes up to about a fifth more of the brighter side's colour and the brighter side less of the
+/// darker's. The GPU twin is `lightcraft_gpu`'s `prepare` (`map.wgsl::chroma_weigh_k`, `chroma_weight_k`,
+/// `chroma_unweigh_k`).
+pub fn chroma_plane(img: &Rgb32f, sigma: f32) -> Rgb32f {
+    // (each plane is blurred in place and dropped once read: the plane holds about as much as V31's)
+    let around = gaussian_owned(img.map(|c| lightcraft_color::luminance_2020(c).max(0.0)), chroma_luma_sigma(sigma));
+    let w = img.width;
+    let mut weight = Plane::new(w, img.height);
+    for_rows(&mut weight.data, w, |y, row| {
+        for (x, q) in row.iter_mut().enumerate() {
+            let i = y * w + x;
+            *q = chroma_weight(img.data[i], around.data[i]);
+        }
+    });
+    let mut weighed = Rgb32f::new(w, img.height);
+    for_rows(&mut weighed.data, w, |y, row| {
+        for (x, q) in row.iter_mut().enumerate() {
+            let i = y * w + x;
+            // (a signed pixel at or below zero luminance has no chromaticity: it stays out of the blur, as in
+            // `blurred_chromaticity`)
+            *q = if lightcraft_color::luminance_2020(img.data[i]) > 0.0 { chroma_weigh(img.data[i], around.data[i]) } else { [0.0; 3] };
+        }
+    });
+    drop(around);
+    let weight = gaussian_owned(weight, sigma);
+    let mut out = gaussian_owned(weighed, sigma);
+    for_rows(&mut out.data, w, |y, row| {
+        for (x, q) in row.iter_mut().enumerate() {
+            *q = chroma_unweigh(*q, weight.data[y * w + x]);
+        }
+    });
+    out
+}
+
+/// A pixel's chromaticity `rgb / Y` times its weight `Y / Ŷ` (`around`), that is `rgb / Ŷ`; none where `Ŷ` is 0,
+/// which takes the pixel to be black too.
+#[inline]
+pub fn chroma_weigh(c: [f32; 3], around: f32) -> [f32; 3] {
+    if around > 0.0 { [c[0] / around, c[1] / around, c[2] / around] } else { [0.0; 3] }
+}
+
+/// A pixel's weight `Y / Ŷ` for [`chroma_weigh`]; none where `Ŷ` is 0. It is at most one over the centre tap of `Ŷ`'s
+/// blur: a pixel near black can't dominate.
+#[inline]
+pub fn chroma_weight(c: [f32; 3], around: f32) -> f32 {
+    if around > 0.0 { lightcraft_color::luminance_2020(c).max(0.0) / around } else { 0.0 }
+}
+
+/// The weighted average chromaticity from blurs of [`chroma_weigh`] and [`chroma_weight`]; none (0) where no pixel
+/// in reach is above black.
+#[inline]
+pub fn chroma_unweigh(q: [f32; 3], weight: f32) -> [f32; 3] {
+    if weight > 0.0 { [q[0] / weight, q[1] / weight, q[2] / weight] } else { [0.0; 3] }
+}
 
 /// White balance (relative to the source's as-shot white) and exposure, in place.
 pub fn scene_linear_pre(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings) {
@@ -49,6 +146,7 @@ pub(crate) fn clamp_after_nr(img: &mut Rgb32f) {
 
 fn wb_gain(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings, gain: f32, retain_signed: bool) {
     let m = wb_matrix_for(info, s);
+    let deferred = crate::looks::keeps_negatives(info);
     let w = img.width;
     crate::for_rows(&mut img.data, w, |_, row| {
         for p in row.iter_mut() {
@@ -60,7 +158,14 @@ fn wb_gain(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings, gain: f32, 
                     m[2][0] * c[0] + m[2][1] * c[1] + m[2][2] * c[2],
                 ];
             }
-            *p = if retain_signed { c.map(|v| v * gain) } else { c.map(|v| (v * gain).max(0.0)) };
+            let c = c.map(|v| v * gain);
+            *p = if deferred {
+                c.map(|v| if v.is_finite() { v } else { 0.0 })
+            } else if retain_signed {
+                c
+            } else {
+                c.map(|v| v.max(0.0))
+            };
         }
     });
 }
@@ -193,13 +298,65 @@ fn apply_luminance(img: &mut Rgb32f, nr: NrLum, contrast: f32) {
     });
 }
 
+/// The chromaticity ([`masks::chromaticity`]) of `img` blurred by `sigma`. On signed samples (a look decode), a pixel at
+/// or below zero luminance has none: its channels over the 1e-6 floor are hundreds of times the pixel, and would spill
+/// into every neighbour. Such a pixel is left out of the average (the others weigh in by their share of it), and keeps
+/// its own value where no pixel above zero is near. A nonnegative image is blurred as it is.
+pub(crate) fn blurred_chromaticity(img: &Rgb32f, sigma: f32) -> Rgb32f {
+    let chroma = img.map(masks::chromaticity);
+    if !img.data.iter().flatten().any(|&v| v < 0.0) {
+        return gaussian(&chroma, sigma);
+    }
+    let above = |p: [f32; 3]| lightcraft_color::luminance_2020(p) > 0.0;
+    let mut kept = chroma.clone();
+    for (c, p) in kept.data.iter_mut().zip(&img.data) {
+        if !above(*p) {
+            *c = [0.0; 3];
+        }
+    }
+    let weight = img.map(|p| if above(p) { [1.0; 3] } else { [0.0; 3] });
+    let (sum, norm) = (gaussian(&kept, sigma), gaussian(&weight, sigma));
+    let data = sum
+        .data
+        .iter()
+        .zip(&norm.data)
+        .zip(&chroma.data)
+        .map(|((s, n), c)| std::array::from_fn(|k| if n[k] > 1e-6 { s[k] / n[k] } else { c[k] }))
+        .collect();
+    Rgb32f { data, ..sum }
+}
+
 pub fn denoise(img: &mut Rgb32f, s: &DevelopSettings, scale: f32, colour_noise: Option<&crate::nrc_joint::JointNoise>) {
-    // The shared developer's blend with its luminance step here ([`apply_luminance`]: at Contrast 0
-    // the same filter, which also keeps V19's signed samples from turning into specks), then its
-    // colour step, unchanged, including joint colour NR.
-    let (lum, _) = nr_params(s, scale);
+    // Run luminance here so Contrast and V19's signed-sample guard apply, then use the
+    // shared colour step wherever it preserves the input's sign policy.
+    let (lum, col) = nr_params(s, scale);
     if let Some(nr) = lum {
         apply_luminance(img, nr, nr_contrast_weight(s));
+    }
+    if let Some(nr) = col
+        && !joint_colour_nr(s)
+        && img.data.iter().flatten().any(|&v| v < 0.0)
+    {
+        // The shared legacy filter floors each channel at black. A deferred camera decode
+        // needs its signed chromaticity for the look's inverse transform.
+        let chroma = img.map(masks::chromaticity);
+        let blurred = blurred_chromaticity(img, nr.sigma);
+        let w = img.width;
+        for_rows(&mut img.data, w, |y, row| {
+            for (x, p) in row.iter_mut().enumerate() {
+                let i = y * w + x;
+                let yl = lightcraft_color::luminance_2020(*p);
+                // (a pixel at or below zero luminance has no level to scale its chromaticity by: it stays, as in
+                // `apply_luminance`)
+                if yl <= 0.0 {
+                    continue;
+                }
+                let a = chroma.data[i];
+                let b = blurred.data[i];
+                *p = std::array::from_fn(|k| no_lower((a[k] + (b[k] - a[k]) * nr.t) * yl, p[k], b[k] * yl));
+            }
+        });
+        return;
     }
     let mut rest = s.clone();
     rest.detail.nr_luminance = 0.0;
@@ -339,12 +496,16 @@ pub(crate) fn prepare(img: Arc<Rgb32f>, plan: &Plan<'_>, q: Quality, planes: &mu
     let whole = plan.frame_context.as_ref().zip(frame.view).filter(|_| base_gaussian);
 
     let Planes { base: sb, clarity: sc, texture: st, sharpen: ss, dark: sd, chroma: sch, .. } = planes;
-    let chroma_blur = chroma_sigma.map(|sg| match sch {
-        Some((k, c)) if *k == sg.to_bits() => c.clone(),
-        _ => {
-            let c = timed("chroma", || Arc::new(gaussian(&img.map(masks::chromaticity), sg)));
-            *sch = Some((sg.to_bits(), c.clone()));
-            c
+    let chroma_blur = chroma_sigma.map(|sg| {
+        let weighted = chroma_weighted(s, sg, img.width, img.height);
+        let key = chroma_key(sg, weighted);
+        match sch {
+            Some((k, c)) if *k == key => c.clone(),
+            _ => {
+                let c = timed("chroma", || Arc::new(if weighted { chroma_plane(&img, sg) } else { blurred_chromaticity(&img, sg) }));
+                *sch = Some((key, c.clone()));
+                c
+            }
         }
     });
     let l = &log_l;
@@ -424,17 +585,18 @@ pub(crate) fn prepare(img: Arc<Rgb32f>, plan: &Plan<'_>, q: Quality, planes: &mu
 /// [`fingerprint`](crate::optics::fingerprint) takes two photos that differ between its samples for one (review on #6877),
 /// and to read all of its pixels would slow every frame of a drag. The weak reference keeps the buffer's address from
 /// being used again, and its pixels from being changed in place.
-struct SourceCache<K, V> {
+pub(crate) struct SourceCache<K, V> {
     entries: Mutex<Vec<(Weak<Rgb32f>, K, V)>>,
     capacity: usize,
 }
 
 impl<K: PartialEq, V: Clone> SourceCache<K, V> {
-    const fn new(capacity: usize) -> Self {
+    pub(crate) const fn new(capacity: usize) -> Self {
         SourceCache { entries: Mutex::new(Vec::new()), capacity }
     }
 
-    fn lock(&self) -> MutexGuard<'_, Vec<(Weak<Rgb32f>, K, V)>> {
+    /// What is kept, least recently used first.
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Vec<(Weak<Rgb32f>, K, V)>> {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         entries.retain(|e| e.0.strong_count() > 0); // entries of a freed source can never hit
         entries
@@ -442,23 +604,38 @@ impl<K: PartialEq, V: Clone> SourceCache<K, V> {
 
     /// What `measure` gives for `src`, kept under `key`: everything else it depends on. A borrowed source can't be known
     /// again, so it is measured every time.
-    fn get(&self, src: Src<'_>, key: K, measure: impl FnOnce() -> V) -> V {
+    pub(crate) fn get(&self, src: Src<'_>, key: K, measure: impl FnOnce() -> V) -> V {
         let Src::Shared(src) = src else { return measure() };
-        let found = self.lock().iter().find(|e| std::ptr::eq(e.0.as_ptr(), Arc::as_ptr(src)) && e.1 == key).map(|e| e.2.clone());
-        found.unwrap_or_else(|| {
-            let value = measure();
+        let same = |e: &(Weak<Rgb32f>, K, V)| std::ptr::eq(e.0.as_ptr(), Arc::as_ptr(src)) && e.1 == key;
+        {
             let mut entries = self.lock();
-            entries.push((Arc::downgrade(src), key, value.clone()));
-            if entries.len() > self.capacity {
-                entries.remove(0);
+            if let Some(i) = entries.iter().position(same) {
+                let hit = entries.remove(i);
+                let value = hit.2.clone();
+                entries.push(hit);
+                return value;
             }
-            value
-        })
+        }
+        let value = measure();
+        let mut entries = self.lock();
+        entries.retain(|e| !same(e)); // (a render at the same time may have kept it too)
+        entries.push((Arc::downgrade(src), key, value.clone()));
+        if entries.len() > self.capacity {
+            entries.remove(0);
+        }
+        value
     }
 }
 
 /// The camera's local tone map in a key: known by its buffer and held weakly, as the source is in [`SourceCache`].
-struct SameMap(Weak<crate::local_tone::LocalTone>);
+pub(crate) struct SameMap(Weak<crate::local_tone::LocalTone>);
+
+impl SameMap {
+    /// The map of a render of `s`, where it is on.
+    pub(crate) fn of(info: &SourceInfo, s: &DevelopSettings) -> Option<SameMap> {
+        info.local_tone.as_ref().filter(|_| crate::local_tone::enabled(info, s)).map(|map| SameMap(Arc::downgrade(map)))
+    }
+}
 
 impl PartialEq for SameMap {
     fn eq(&self, other: &Self) -> bool {
@@ -476,27 +653,35 @@ pub(crate) fn frame_airlight(src: Src<'_>, info: &SourceInfo, s: &DevelopSetting
     airlight(&gaussian(&img.map(dark_of), sigma))
 }
 
-/// The tonal range of the whole output frame for process V18's Highlights and process V32's Shadows ([`crate::hs_range`]):
-/// measured in the base layer of a small render of it (`proxy_w` px wide), so that a window, a preview and an export of one
-/// photo share it. Before exposure, like [`Prepared::base`](crate::Prepared), and after the same stages before it that
+/// The tonal range of the whole output frame for process V18's Highlights and process V42's Shadows and V43's Highlights ([`crate::hs_range`]):
+/// measured in the base layer of a small render of it (`proxy_w` × `proxy_h`), so that a window, a preview and an export of
+/// one photo share it. Before exposure, like [`Prepared::base`](crate::Prepared), and after the same stages before it that
 /// change tone: Convert Negative when it is on, the camera's local tone mapping when it is on, then the white balance (as
-/// `lin_cpu`).
+/// `lin_cpu`). The light that Shadows and Highlights read is measured on the tones after Dehaze and Exposure's compression too.
 ///
 /// Cached on what it depends on (the source, frame and proxy size, the process, the base layer's detail settings, the
-/// white balance, the local tone map, Convert Negative and whether Shadows or Highlights reads the light), so the renders of one slider
-/// drag measure it once (review on #4100).
+/// white balance, the local tone map, Convert Negative and, where Shadows or Highlights reads the light, the stages that move
+/// it), so the renders of one slider drag measure it once (review on #4100), but for a drag of Dehaze, or of Exposure on a
+/// rendered source, with Shadows or Highlights set.
+///
+/// `whole`: the frame is the whole photo. A crop takes its light from there ([`crate::hs_range::FrameRange::measured_on`]), so
+/// the stages that move only the light are left out for it. `haze` is this frame's map where the caller has built it. Those
+/// of a borrowed source are not kept, so asking [`crate::haze::for_frame`] for it again would build it twice (review on
+/// #6877).
 pub(crate) fn frame_range(
     src: Src<'_>,
     info: &SourceInfo,
     s: &DevelopSettings,
     frame: &Frame,
-    proxy_w: usize,
-    proxy_h: usize,
+    (proxy_w, proxy_h): (usize, usize),
+    whole: bool,
+    haze: Option<&Arc<crate::haze::HazeMap>>,
 ) -> Option<crate::hs_range::FrameRange> {
-    type Key = (Frame, usize, usize, Process, usize, bool, Option<[[u32; 3]; 3]>, Option<SameMap>, Option<String>, bool);
+    type Key = (Frame, usize, usize, Process, usize, bool, Option<[[u32; 3]; 3]>, Option<SameMap>, Option<String>, Option<(f32, f32)>);
     static CACHE: SourceCache<Key, Option<crate::hs_range::FrameRange>> = SourceCache::new(FRAME_RANGES_KEPT);
+    let frame = &Frame { downscale: crate::hs_range::proxy_filter(s.process.process(), frame.downscale), ..frame.clone() };
     let ppl = frame.px_per_long(proxy_w);
-    let local_tone = info.local_tone.as_ref().filter(|_| crate::local_tone::enabled(info, s)).map(|lt| SameMap(Arc::downgrade(lt)));
+    let stages = if whole { crate::finish::uneven_stages(s, info) } else { (1.0, 0.0) };
     let key: Key = (
         frame.clone(),
         proxy_w,
@@ -505,14 +690,15 @@ pub(crate) fn frame_range(
         tone_base_detail(s, ppl),
         base_keeps_gaps(s),
         wb_matrix_for(info, s).map(|m| m.map(|r| r.map(f32::to_bits))),
-        local_tone,
+        SameMap::of(info, s),
         crate::negative::enabled(s).then(|| format!("{:?}", s.negative)),
-        reads_light(info, s),
+        reads_light(info, s).then_some(stages),
     );
-    CACHE.get(src, key, || frame_range_uncached(src, info, s, frame, proxy_w, proxy_h))
+    CACHE.get(src, key, || frame_range_uncached(src, info, s, frame, (proxy_w, proxy_h), stages, haze))
 }
 
-/// Whether global Shadows or Highlights reads the light of [`frame_range`] ([`crate::hs_range::reads_light`]).
+/// Whether a slider reads the light of [`frame_range`]: global Shadows, and from V43 Highlights
+/// ([`crate::hs_range::reads_light`]).
 fn reads_light(info: &SourceInfo, s: &DevelopSettings) -> bool {
     crate::hs_range::reads_light(s, crate::proraw::active(s, info).is_some())
 }
@@ -520,14 +706,15 @@ fn reads_light(info: &SourceInfo, s: &DevelopSettings) -> bool {
 /// How many frame ranges [`frame_range`] keeps (a few bytes each, under 0.6 MB where Shadows or Highlights reads the light).
 const FRAME_RANGES_KEPT: usize = 16;
 
-/// [`frame_range`], measured.
+/// [`frame_range`], measured, with the light after the [`uneven_stages`](crate::finish::uneven_stages) `stages`.
 fn frame_range_uncached(
     src: Src<'_>,
     info: &SourceInfo,
     s: &DevelopSettings,
     frame: &Frame,
-    proxy_w: usize,
-    proxy_h: usize,
+    (proxy_w, proxy_h): (usize, usize),
+    stages: (f32, f32),
+    haze: Option<&Arc<crate::haze::HazeMap>>,
 ) -> Option<crate::hs_range::FrameRange> {
     let mut img = Rgb32f::clone(&frame_proxy(src, frame, proxy_w, proxy_h));
     // (the positive of a negative, as the render it stands in for sees it)
@@ -538,12 +725,21 @@ fn frame_range_uncached(
     let layer = |l: &Plane| tone_base(l, (0.015 * ppl as f32).max(1.0), tone_base_detail(s, ppl), base_keeps_gaps(s));
     let base = layer(&img.map(log_lum));
     let range = crate::hs_range::FrameRange::of(&base.data, 0.0)?;
-    let light = if reads_light(info, s) { crate::hs_range::FrameLight::of(&layer(&img.map(log_mean)), &base) } else { None };
-    Some(crate::hs_range::FrameRange { light, ..range })
+    if !reads_light(info, s) {
+        return Some(range);
+    }
+    let mean = layer(&img.map(log_mean));
+    let to_mean = mean.zip_map(&base, |m, l| m - l);
+    // Shadows and Highlights read the tones that Exposure and Dehaze leave, so their light is measured on them.
+    let haze = (stages.1 != 0.0).then(|| haze.cloned().unwrap_or_else(|| crate::haze::for_frame(src, info, s, frame)));
+    let shift = crate::finish::uneven_shift(&img, stages, haze.as_deref(), crate::looks::keeps_negatives(info));
+    let shifted = shift.map(|shift| mean.zip_map(&shift, |t, d| t + d));
+    let tones = shifted.as_ref().unwrap_or(&mean);
+    Some(crate::hs_range::FrameRange { light: crate::hs_range::FrameLight::of(&mean.data, &tones.data, to_mean), ..range })
 }
 
 /// log₂ of the mean of a colour's three channels (linear Rec.2020) from middle grey, as [`log_lum`] is of its luminance.
-fn log_mean(c: [f32; 3]) -> f32 {
+pub(crate) fn log_mean(c: [f32; 3]) -> f32 {
     ((c[0] + c[1] + c[2]).max(3e-7) / (3.0 * crate::tone::GREY)).log2()
 }
 
@@ -607,6 +803,27 @@ pub fn airlight(dark: &Plane) -> f32 {
 mod tests {
     use super::*;
 
+    /// Colour noise reduction on a look decode's signed samples leaves a pixel whose luminance is at or below zero as it
+    /// is: its chromaticity (divided by a 1e-6 floor) times a negative luminance would flip its channels and scale them up.
+    #[test]
+    fn colour_nr_leaves_signed_pixels_at_or_below_zero_luminance_alone() {
+        use lightcraft_develop::{DevelopSettings, Process};
+        let dark = [0.0003, -0.0002, 0.0001];
+        assert!(lightcraft_color::luminance_2020(dark) < 0.0);
+        let mut img = Rgb32f::from_fn(24, 24, |x, y| if (x + y) % 3 == 0 { [0.2, 0.1, 0.05] } else { dark });
+        let before = img.clone();
+        let mut s = DevelopSettings { process: Process::V5.version(), ..Default::default() };
+        s.detail.nr_color = 100.0;
+        assert!(!joint_colour_nr(&s) && nr_params(&s, 1.0).1.is_some());
+        denoise(&mut img, &s, 1.0, None);
+        for (a, b) in img.data.iter().zip(&before.data) {
+            if lightcraft_color::luminance_2020(*b) <= 0.0 {
+                assert_eq!(a, b);
+            }
+            assert!(a.iter().all(|v| v.is_finite() && *v < 0.5));
+        }
+    }
+
     /// Highlights' range is measured on the tones it adjusts: with the camera's local tone mapping on, the range proxy
     /// gets the same gain as the render before its base (review on #4100).
     #[test]
@@ -640,7 +857,7 @@ mod tests {
             let mut s = s.clone();
             s.profile.camera_local_tone = on;
             let frame = crate::frame_for(&src, &info, &s, true);
-            frame_range(Src::Borrowed(&src), &info, &s, &frame, 96, 64).expect("a range")
+            frame_range(Src::Borrowed(&src), &info, &s, &frame, (96, 64), true, None).expect("a range")
         };
         let (off, on) = (range(false), range(true));
         // the brightened right lifts the top of the range by up to log2(4) = 2 stops, the dark end by less
@@ -651,7 +868,7 @@ mod tests {
         s.profile.camera_local_tone = true;
         let src = Arc::new(src);
         let frame = crate::frame_for(&src, &info, &s, true);
-        let kept = |info: &SourceInfo| frame_range(Src::Shared(&src), info, &s, &frame, 96, 64).expect("a range");
+        let kept = |info: &SourceInfo| frame_range(Src::Shared(&src), info, &s, &frame, (96, 64), true, None).expect("a range");
         let before = kept(&info);
         Arc::make_mut(info.local_tone.as_mut().expect("a map")).map.gains = vec![1.0, 1.0];
         let after = kept(&info);
@@ -659,8 +876,8 @@ mod tests {
     }
 
     /// The cached frame range is always the one the settings would measure: a white balance or crop change measures
-    /// again, and so does the first move of Shadows, which reads the light too. An exposure change (which the range does
-    /// not depend on) reuses it.
+    /// again, and so does the first move of Shadows, which reads the light too, and what moves that light: Dehaze, and
+    /// Exposure on a rendered source. Any other exposure change (which the range does not depend on) reuses it.
     #[test]
     fn the_cached_range_follows_what_it_depends_on() {
         use lightcraft_develop::{DevelopSettings, Process};
@@ -668,7 +885,6 @@ mod tests {
             let t = 0.01 + 0.4 * ((x * 7 + y * 5) % 192) as f32 / 192.0;
             [t, t * 0.8, t * 0.5]
         }));
-        let info = SourceInfo { raw: true, ..Default::default() };
         let base = DevelopSettings { process: Process::V18.version(), ..Default::default() };
         let mut variants = vec![base.clone()];
         for change in [
@@ -676,16 +892,22 @@ mod tests {
             |s| s.wb.temp = 3200.0,
             |s| s.wb.tint = 40.0,
             |s| s.crop.flip_h = true,
-            |s| s.process = Process::V32.version(),
-            |s| (s.process, s.light.shadows) = (Process::V32.version(), 40.0),
+            |s| s.process = Process::V42.version(),
+            |s| (s.process, s.light.shadows) = (Process::V42.version(), 40.0),
+            |s| (s.process, s.light.shadows, s.light.exposure) = (Process::V42.version(), 40.0, 1.5),
+            |s| (s.process, s.light.shadows, s.effects.dehaze) = (Process::V42.version(), 40.0, 60.0),
         ] {
             let mut s = base.clone();
             change(&mut s);
             variants.push(s);
         }
-        for s in variants.iter().chain(variants.iter()) {
-            let frame = crate::frame_for(&src, &info, s, true);
-            assert_eq!(frame_range(Src::Shared(&src), &info, s, &frame, 96, 64), frame_range(Src::Borrowed(&src), &info, s, &frame, 96, 64));
+        for raw in [true, false] {
+            let info = SourceInfo { raw, ..Default::default() };
+            for s in variants.iter().chain(variants.iter()) {
+                let frame = crate::frame_for(&src, &info, s, true);
+                let range = |src: Src<'_>| frame_range(src, &info, s, &frame, (96, 64), true, None);
+                assert_eq!(range(Src::Shared(&src)), range(Src::Borrowed(&src)));
+            }
         }
     }
 

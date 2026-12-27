@@ -72,7 +72,8 @@ USAGE:
         --preset ID          apply a preset (see `commands`/presets.list)
         --size N             long edge in pixels (default: full size, cropped)
         --quality Q          JPEG/AVIF/JPEG XL quality 1..100 (default 92)
-        --opt KEY=VALUE      any export option of `app.export`, repeatable (VALUE is JSON or a
+        --opt KEY=VALUE      any export option of `app.export` but a preset and those for the
+                             file's name and place, repeatable (VALUE is JSON or a
                              string), e.g. --opt colorSpace=displayP3 --opt bitDepth=16
                              --opt percent=50 --opt shortEdge=1080 --opt ppi=300
                              --opt format=original (copy + XMP sidecar) --opt metadata=none
@@ -844,8 +845,13 @@ fn read_settings(p: &str) -> Result<SettingsFile, String> {
 /// The session `render` and `merge` develop files in: with the lens database the desktop app downloaded, when it is
 /// there (never fetched from here: scripts and tests stay offline).
 fn file_session() -> Session {
-    Session::new().with_fs().with_default_denoise_models().with_system_clock().with_default_lens_database()
+    let mut s = Session::new().with_fs().with_default_denoise_models().with_system_clock().with_default_lens_database();
+    s.load_immich();
+    s
 }
+
+/// The export options that say where files go and what they are called: `render` has its `-o` for that.
+const NAMING_PARAMS: &[&str] = &["naming", "startNumber", "destinationMode", "subfolder", "conflict"];
 
 fn render(args: &[String]) -> Result<(), String> {
     let started = std::time::Instant::now();
@@ -876,7 +882,14 @@ fn render(args: &[String]) -> Result<(), String> {
             "--opt" => {
                 let kv = take_value(args, &mut i, "--opt")?;
                 let (k, v) = kv.split_once('=').ok_or_else(|| format!("--opt expects key=value, got `{kv}`"))?;
-                opts.insert(k.trim().to_string(), serde_json::from_str(v).unwrap_or_else(|_| json!(v)));
+                let k = k.trim();
+                if lightcraft_engine::export::TARGET_PARAMS.contains(&k) || NAMING_PARAMS.contains(&k) {
+                    let command = if k == "background" { "run --connect" } else { "run" };
+                    return Err(format!(
+                        "--opt {k}: render writes one file, the one -o names, and can't use `{k}` (use `{command}` with app.export)"
+                    ));
+                }
+                opts.insert(k.to_string(), serde_json::from_str(v).unwrap_or_else(|_| json!(v)));
             }
             a if a.starts_with('-') => return Err(format!("unknown option `{a}`")),
             f if input.is_none() => input = Some(f.to_string()),
@@ -1000,6 +1013,7 @@ fn snapshot(args: &[String]) -> Result<(), String> {
     if let Some(dir) = &library {
         session.open_library(dir, false).map_err(|e| library_error(dir, e))?;
     }
+    session.load_immich();
     // Apply compute policy before imports or the first scripted query can discover an adapter.
     session.execute("app.gpu", &json!({"enabled": false})).map_err(|e| e.to_string())?;
     if !files.is_empty() {
@@ -1123,6 +1137,8 @@ fn snapshot(args: &[String]) -> Result<(), String> {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
+    // A Smart Preview worker can finish after the last scripted command or frame.
+    h.app.session.finish_headless_previews().map_err(|e| e.to_string())?;
     eprintln!("lightcraft-cli snapshot: done in {:.2} s ({} frames)", t0.elapsed().as_secs_f64(), h.frames());
     if failed > 0 { Err(format!("{failed} scripted request(s) failed")) } else { Ok(()) }
 }

@@ -49,6 +49,7 @@ pub mod grading_stage;
 mod grading_stage_model;
 pub mod haze;
 pub mod hs_range;
+pub mod hue_sat;
 pub mod imported;
 pub mod lens_blur;
 pub mod light_v3;
@@ -57,6 +58,7 @@ pub mod light_v3;
 pub mod light_v3_params;
 pub mod local;
 pub mod local_tone;
+pub mod looks;
 pub mod lut;
 pub mod mask_space;
 pub mod masks;
@@ -149,6 +151,9 @@ pub struct SourceInfo {
     /// or when a DNG's embedded edits make its preview unsuitable for a tone fit. The scene is shifted
     /// by this many stops, the camera's measured exposure offset ([`default_tone`]; 0 for a camera not measured).
     pub default_tone: Option<f32>,
+    /// How the decoded pixels relate to the camera's own colour, for a camera with measured looks
+    /// ([`looks::CameraRgb`]); `None`: the photo can't render one.
+    pub camera_rgb: Option<Arc<looks::CameraRgb>>,
     /// Segmentation mattes stored in the file (DNG semantic masks): AI masks use them.
     pub mattes: Option<Arc<masks::Mattes>>,
     /// The raw's own local tone mapping (DNG `ProfileGainTableMap`), rendered only when the
@@ -191,6 +196,7 @@ impl Default for SourceInfo {
             camera_tone: None,
             camera_tone_rgb: false,
             default_tone: None,
+            camera_rgb: None,
             mattes: None,
             local_tone: None,
             proraw: None,
@@ -413,7 +419,7 @@ pub struct Prepared {
     pub chroma_blur: Option<Arc<Rgb32f>>,
     /// Airlight of `dark` (before exposure).
     pub air: f32,
-    /// The whole frame's tonal range for process V18's Highlights and process V32's Shadows (before exposure; [`Plan::hs_range`]).
+    /// The whole frame's tonal range for process V18's Highlights and process V42's Shadows (before exposure; [`Plan::hs_range`]).
     pub hs_range: Option<hs_range::FrameRange>,
     pub masks: Vec<masks::Evaluated>,
     /// Output pixels per unit of the source long edge.
@@ -644,8 +650,8 @@ pub struct Plan<'a> {
     pub fixed_air: Option<f32>,
     /// V30 Dehaze's proxy of the whole output frame, shared across sizes and windows.
     pub haze: Option<Arc<haze::HazeMap>>,
-    /// Process V18 with Highlights, or V32 with Shadows: the whole frame's tonal range ([`hs_range`]), from a small render of it so that
-    /// every render of the photo (a window, a preview, an export) shares it. Shadows, and from V36 Highlights, take their
+    /// Process V18 with Highlights, or V42 with Shadows: the whole frame's tonal range ([`hs_range`]), from a small render of it so that
+    /// every render of the photo (a window, a preview, an export) shares it. Shadows, and from V43 Highlights, take their
     /// tones from the uncropped photo.
     pub hs_range: Option<hs_range::FrameRange>,
     /// A windowed render works on a larger window when spots reach into it (see
@@ -708,26 +714,22 @@ fn plan_with<'a>(source: Src<'_>, info: &SourceInfo, s: &'a DevelopSettings, req
     let mut fixed_air = None;
     let mut frame_context = None;
     let mut keep = None;
+    let haze = (measure && haze::wanted(s)).then(|| haze::for_frame(source, info, s, &frame));
     // a proxy of one fixed size whatever the output's, so a thumbnail, a preview, a window and an export share the range
-    let range_of = |frame: &geometry::Frame| {
+    let range_of = |frame: &geometry::Frame, whole, haze| {
         let (pw, ph) = RenderRequest::fit(hs_range::PROXY_EDGE, hs_range::PROXY_EDGE).size(frame);
-        local::frame_range(source, info, s, frame, pw.max(1), ph.max(1))
+        local::frame_range(source, info, s, frame, (pw.max(1), ph.max(1)), whole, haze)
     };
-    // …and one fixed filter where Shadows (V32) or Highlights (V36) reads its light (V18's Highlights keeps its measure, by
-    // the output's own)
-    let light = hs_range::reads_light(s, lr_tone);
-    let measured = geometry::Frame { downscale: if light { hs_range::PROXY_FILTER } else { frame.downscale }, ..frame.clone() };
-    let mut hs_range = if measure && hs_range::wanted(s, lr_tone) { range_of(&measured) } else { None };
-    if light && let Some(range) = &mut hs_range {
-        // (a crop keeps the Shadows, and from V36 the Highlights, of its photo)
-        let photo = geometry::Frame { downscale: measured.downscale, ..photo_frame(src, info, s) };
-        if photo != measured
-            && let Some(whole) = range_of(&photo)
-        {
-            range.measured_on(&whole);
-        }
+    // (a crop keeps the light of its photo, which Shadows and from V43 Highlights read, measured on a frame of its own)
+    let photo = (measure && hs_range::reads_light(s, lr_tone))
+        .then(|| geometry::Frame { downscale: frame.downscale, ..photo_frame(src, info, s) })
+        .filter(|photo| *photo != frame);
+    let mut hs_range = if measure && hs_range::wanted(s, lr_tone) { range_of(&frame, photo.is_none(), haze.as_ref()) } else { None };
+    if let (Some(range), Some(photo)) = (&mut hs_range, &photo)
+        && let Some(light) = range_of(photo, true, None)
+    {
+        range.measured_on(&light);
     }
-    let haze = (measure && haze::wanted(s)).then(|| haze::for_frame(src, info, s, &frame));
     let full = (frame.clone(), full_w, full_h);
     let (frame, w, h) = match req.window {
         Some(win) => {
@@ -969,10 +971,13 @@ fn lin_cpu_with_alpha(img: &mut Rgb32f, alpha: Option<&mut Plane>, info: &Source
     // (before the white balance: the gain's input is the as-shot development, as in the file)
     local_tone::apply(img, info, p);
     local::white_balance_for_nr(img, info, s, p.signed_nr);
-    optics::defringe(img, s, p.px_per_long / optics::DEFRINGE_REF_LONG);
+    let measured = looks::keeps_negatives(info);
+    optics::defringe_for_source(img, s, p.px_per_long / optics::DEFRINGE_REF_LONG, measured);
     // (a plan that keeps signed samples heals them signed at its measured noise at black; without a
     // measurement, as before V19)
-    let black = black.filter(|_| p.signed_nr);
+    // A measured look needs signed healing even without colour NR. With no noise
+    // estimate, LogSpace::signed uses its minimum scale.
+    let black = black.filter(|_| p.signed_nr).or(measured.then_some(0.0));
     spots::apply_with_alpha(img, alpha, &s.spots, &p.frame, p.px_per_long, spots::HealMethod::of(s), black);
     redeye::apply(img, &p.eyes);
 }
@@ -1142,7 +1147,7 @@ fn prepare_cpu(
                 colour_noise = self::colour_noise(src_img, info, plan).map(|n| (plan.noise_key, n));
             }
             local::denoise(&mut img, s, detail_scale, colour_noise.as_ref().map(|c| &c.1));
-            if plan.signed_nr {
+            if plan.signed_nr && !looks::keeps_negatives(info) {
                 local::clamp_after_nr(&mut img);
             }
             // (made only here: a render that finds this stage cached, as in an exposure drag, doesn't read it)
@@ -1353,7 +1358,9 @@ fn with_select_image<R>(
         // Signed samples are clamped to black only after noise reduction, as the render does: clamped first, the
         // noise of a dark area no longer averages out and tints the picked colour (#5639).
         local::denoise(&mut img, &plan.settings, plan.detail_scale, colour_noise(src, info, &plan).as_ref());
-        local::clamp_after_nr(&mut img);
+        if !looks::keeps_negatives(info) {
+            local::clamp_after_nr(&mut img);
+        }
     }
     let gain = (plan.settings.light.exposure as f32).exp2();
     f(&plan, &img, gain)

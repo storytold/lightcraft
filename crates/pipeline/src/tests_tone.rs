@@ -144,12 +144,39 @@ fn highlights_add_no_halo_at_a_strong_edge() {
     }
 }
 
+/// What V42 changes, a photo saved with V37 keeps: global Shadows, and the darkest tones of a raw on the default base curve
+/// without an edit (review on #6877). The 16-bit samples, from dark to bright, were captured on main at 029c53c9c, before V42.
+#[test]
+fn a_photo_on_v37_keeps_its_shadows_and_darkest_tones() {
+    use crate::tests_blacks::{deep, default_curve, scene, settings};
+    const AT: [(usize, usize); 6] = [(100, 20), (140, 20), (180, 100), (220, 180), (264, 260), (400, 60)];
+    let (src, raw, jpeg) = (scene(1.0), default_curve(), SourceInfo::default());
+    let mut got: Vec<[u16; 3]> = Vec::new();
+    for (info, shadows) in [(&raw, 0.0), (&raw, 60.0), (&raw, -60.0), (&jpeg, 60.0), (&jpeg, -60.0)] {
+        let v = deep(&src, info, &settings(Process::V37, &[("light.shadows", shadows)]));
+        got.extend(AT.map(|(x, y)| [0, 1, 2].map(|k| v[(y * 480 + x) * 3 + k])));
+    }
+    let worst = got.iter().flatten().zip(V37.iter().flatten()).map(|(a, b)| a.abs_diff(*b)).max();
+    // exact where they were captured; the maths of another platform may round differently
+    let tolerance = if cfg!(all(target_os = "linux", target_arch = "x86_64")) { 0 } else { 16 };
+    assert!(worst <= Some(tolerance), "worst difference {worst:?} 16-bit steps\n{got:?}");
+}
+
+#[rustfmt::skip]
+const V37: [[u16; 3]; 30] = [
+    [0, 0, 0], [112, 112, 112], [3197, 979, 0], [0, 3917, 5296], [9796, 881, 9512], [46791, 46791, 46791],
+    [118, 118, 118], [1562, 1562, 1562], [6791, 2998, 440], [0, 8261, 10437], [17066, 1233, 16616], [46792, 46792, 46792],
+    [0, 0, 0], [0, 0, 0], [369, 112, 0], [0, 1201, 1799], [4834, 0, 4645], [46791, 46791, 46791],
+    [1933, 1933, 1933], [3740, 3740, 3740], [8468, 5026, 2663], [0, 9219, 11571], [15073, 5445, 14729], [33513, 33513, 33513],
+    [470, 470, 470], [947, 947, 947], [3093, 1396, 648], [0, 3526, 4834], [7139, 1706, 6942], [33512, 33512, 33512],
+];
+
 #[test]
 fn highlights_down_and_shadows_up_never_swap_tones() {
     // a bright photo with a wide range: darkness, two middle tones a stop apart, a bright sky and a little of the sun
     let tone = |x: usize| [-7.0, -1.2, -0.2, 1.9, 2.4f32][[150, 300, 450, 950].iter().filter(|&&e| x >= e).count()];
     let src = Rgb32f::from_fn(1000, 64, |x, _| [0.18 * tone(x).exp2(); 3]);
-    let mut s = on(Process::V32);
+    let mut s = on(Process::V42);
     (s.light.highlights, s.light.shadows) = (-100.0, 100.0);
     let img = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(1000, 64)).image;
     let (darker, lighter) = (field(&img, 185), field(&img, 335));
@@ -167,7 +194,7 @@ fn a_crop_leaves_shadows_as_it_is() {
     let src = Rgb32f::from_fn(1000, 64, |x, _| [0.18 * [-6.0, -4.0, -1.0, 0.5, 2.5f32][x / 200].exp2(); 3]);
     // (Highlights itself follows the crop, but it does not reach down to the first of them)
     for (highlights, steps) in [(0.0, &[0, 200, 400][..]), (-100.0, &[0])] {
-        let mut s = with_on(Process::V32, "light.shadows", 100.0);
+        let mut s = with_on(Process::V42, "light.shadows", 100.0);
         s.light.highlights = highlights;
         let whole = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(1000, 64)).image;
         s.crop.geometry.rect = lightcraft_geom::Rect::new(0.2, 0.0, 0.8, 1.0);
@@ -179,48 +206,118 @@ fn a_crop_leaves_shadows_as_it_is() {
     }
 }
 
+/// A photo full of small lamps on V42, as a preview (`Smooth`) or an export (`Sharp`) renders it. The two shrink it
+/// differently to measure it; the picture itself is not shrunk here.
+fn lamps(highlights: f64, shadows: f64, downscale: Downscale) -> Rgba8 {
+    let src = Rgb32f::from_fn(960, 640, |x, y| if (x * 7 + y * 13) % 97 == 0 { [4.0; 3] } else { [0.02 + 0.0002 * x as f32; 3] });
+    let mut s = on(Process::V42);
+    (s.light.highlights, s.light.shadows) = (highlights, shadows);
+    render(&src, &SourceInfo::default(), &s, &RenderRequest { downscale, ..RenderRequest::fit(960, 640) }).image
+}
+
 #[test]
-fn a_preview_and_an_export_get_the_same_shadows() {
-    // a dark photo full of lamps, which the two shrink differently to measure it; at its own size the picture is not shrunk
-    let src = Rgb32f::from_fn(960, 640, |x, y| if (x * 7 + y * 13) % 97 == 0 { [2.0; 3] } else { [0.002 + 0.00002 * x as f32; 3] });
-    for highlights in [0.0, -100.0] {
-        let mut s = with_on(Process::V32, "light.shadows", 100.0);
-        s.light.highlights = highlights;
-        let [preview, export] = [Downscale::Smooth, Downscale::Sharp]
-            .map(|downscale| render(&src, &SourceInfo::default(), &s, &RenderRequest { downscale, ..RenderRequest::fit(960, 640) }).image);
-        assert!(preview == export, "Highlights {highlights}");
+fn a_preview_measures_its_photo_as_the_export_does() {
+    for (highlights, shadows) in [(0.0, 100.0), (-100.0, 100.0), (-100.0, 0.0)] {
+        let [preview, export] = [Downscale::Smooth, Downscale::Sharp].map(|downscale| lamps(highlights, shadows, downscale));
+        assert!(preview == export, "Highlights {highlights}, Shadows {shadows}");
     }
 }
 
 #[test]
-fn v36_highlights_pull_down_the_brightest_tones_of_a_dim_photo() {
+fn highlights_does_not_jump_when_shadows_leaves_zero() {
+    // (nor Shadows when Highlights does)
+    for [before, after] in [[(-100.0, 0.0), (-100.0, 0.01)], [(0.0, 100.0), (-0.01, 100.0)]] {
+        let [a, b] = [before, after].map(|(highlights, shadows)| lamps(highlights, shadows, Downscale::Smooth));
+        let most = a.data.iter().zip(&b.data).flat_map(|(a, b)| (0..3).map(|c| a[c].abs_diff(b[c]))).max();
+        assert!(most <= Some(1), "{before:?} to {after:?}: {most:?}");
+    }
+}
+
+#[test]
+fn shadows_does_not_burn_out_a_brightened_jpeg() {
+    // Exposure brightens a rendered picture towards white, not past it, and Shadows follows the light that leaves
+    let sky = Rgb32f::from_fn(1000, 64, |x, _| [if x < 100 { 0.03 } else { 0.2 + 0.6 * x as f32 / 1000.0 }; 3]);
+    let shot = |exposure: f64, shadows: f64| {
+        let mut s = with_on(Process::V42, "light.shadows", shadows);
+        s.light.exposure = exposure;
+        field(&render(&sky, &SourceInfo::default(), &s, &RenderRequest::fit(1000, 64)).image, 150)
+    };
+    let lift = |exposure: f64| shot(exposure, 100.0) - shot(exposure, 0.0);
+    assert!(lift(1.5) < lift(0.0), "{} {}", lift(1.5), lift(0.0));
+}
+
+#[test]
+fn a_drag_of_exposure_or_dehaze_never_turns_shadows_back() {
+    // dark tones below an even sky, which both sliders push towards the few white parts or away from them
+    let tones = [0.006, 0.03, 0.06, 0.65, 0.75, 1.0f32];
+    let photo = Arc::new(Rgb32f::from_fn(1000, 64, |x, _| [tones[[200, 400, 600, 790, 980].iter().filter(|&&e| x >= e).count()]; 3]));
+    let brighter =
+        [[(0.0, 0.0), (0.25, 0.0), (0.5, 0.0), (1.0, 0.0), (2.0, 0.0)], [(0.0, 100.0), (0.0, 50.0), (0.0, 0.0), (0.0, -50.0), (0.0, -100.0)]];
+    for drag in brighter {
+        let steps = drag.map(|(exposure, dehaze)| {
+            let mut s = with_on(Process::V42, "light.shadows", 100.0);
+            (s.light.exposure, s.effects.dehaze) = (exposure, dehaze);
+            render(&photo, &SourceInfo::default(), &s, &RenderRequest::fit(1000, 64)).image
+        });
+        for x0 in [50, 250, 450] {
+            let level = steps.each_ref().map(|img| field(img, x0));
+            assert!(level.windows(2).all(|w| w[1] > w[0]), "{x0}: {level:?} at {drag:?}");
+        }
+    }
+}
+
+#[test]
+fn shadows_still_lifts_the_darkest_tones_after_dehaze() {
+    // a ramp in fog, whose dark end Dehaze pushes far down
+    let fog = Rgb32f::from_fn(1000, 640, |x, _| [0.18 * (x as f32 * 0.0035 - 2.7).exp2(); 3]);
+    let shot = |dehaze: f64, shadows: f64| {
+        let mut s = with_on(Process::V42, "light.shadows", shadows);
+        s.effects.dehaze = dehaze;
+        field(&render(&fog, &SourceInfo::default(), &s, &RenderRequest::fit(1000, 640)).image, 0)
+    };
+    let lift = |dehaze: f64| shot(dehaze, 100.0) - shot(dehaze, 0.0);
+    assert!(lift(100.0) > 0.5 * lift(0.0), "{} {}", lift(100.0), lift(0.0));
+}
+
+#[test]
+fn v43_highlights_pull_down_the_brightest_tones_of_a_dim_photo() {
     // a dim photo: its brightest tones lie two stops below where V18's Highlights reaches full weight
     let tone = |x: usize| -6.0 + 6.0 * x as f32 / 1000.0;
     let src = Rgb32f::from_fn(1000, 64, |x, _| [0.18 * tone(x).exp2(); 3]);
     let shot = |p: Process, h: f64| render(&src, &SourceInfo::default(), &with_on(p, "light.highlights", h), &RenderRequest::fit(1000, 64)).image;
     let drop = |p: Process| field(&shot(p, 0.0), 900) - field(&shot(p, -100.0), 900);
-    let (v32, v36) = (drop(Process::V32), drop(Process::V36));
-    assert!(v36 > 2.0 * v32 && v36 > 10.0, "V32 {v32}, V36 {v36}");
+    let (v42, v43) = (drop(Process::V42), drop(Process::V43));
+    assert!(v43 > 2.0 * v42 && v43 > 10.0, "V42 {v42}, V43 {v43}");
     // and leaves the darkest ones alone
-    let dark = field(&shot(Process::V36, 0.0), 20) - field(&shot(Process::V36, -100.0), 20);
+    let dark = field(&shot(Process::V43, 0.0), 20) - field(&shot(Process::V43, -100.0), 20);
     assert!(dark.abs() < 1.5, "{dark}");
 }
 
 #[test]
-fn a_preview_and_an_export_get_the_same_v36_highlights() {
+fn photos_on_v37_keep_their_highlights_until_updated() {
+    // `main` saves edits on V37: their Highlights keep V18's tonal range, as on V31; only V43 follows the light
+    let tone = |x: usize| -6.0 + 6.0 * x as f32 / 1000.0;
+    let src = Rgb32f::from_fn(1000, 64, |x, _| [0.18 * tone(x).exp2(); 3]);
+    let shot = |p: Process| render(&src, &SourceInfo::default(), &with_on(p, "light.highlights", -100.0), &RenderRequest::fit(1000, 64)).image;
+    assert!(shot(Process::V37) == shot(Process::V31), "V37 renders Highlights as V31");
+    assert!(shot(Process::V43) != shot(Process::V42), "V43 moves them, V42 does not");
+}
+
+#[test]
+fn a_preview_and_an_export_get_the_same_v43_highlights() {
     // as for Shadows: Highlights alone measures the light with one filter, whatever the output's
     let src = Rgb32f::from_fn(960, 640, |x, y| if (x * 7 + y * 13) % 97 == 0 { [2.0; 3] } else { [0.002 + 0.00002 * x as f32; 3] });
-    let s = with_on(Process::V36, "light.highlights", -100.0);
+    let s = with_on(Process::V43, "light.highlights", -100.0);
     let [preview, export] = [Downscale::Smooth, Downscale::Sharp]
         .map(|downscale| render(&src, &SourceInfo::default(), &s, &RenderRequest { downscale, ..RenderRequest::fit(960, 640) }).image);
     assert!(preview == export);
 }
 
 #[test]
-fn a_crop_leaves_v36_highlights_as_it_is() {
+fn a_crop_leaves_v43_highlights_as_it_is() {
     // a bright sky on the left, darker steps on the right
     let src = Rgb32f::from_fn(1000, 64, |x, _| [0.18 * [1.5, 0.5, -1.0, -3.0, -6.0f32][x / 200].exp2(); 3]);
-    let mut s = with_on(Process::V36, "light.highlights", -100.0);
+    let mut s = with_on(Process::V43, "light.highlights", -100.0);
     let whole = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(1000, 64)).image;
     s.crop.geometry.rect = lightcraft_geom::Rect::new(0.0, 0.0, 0.6, 1.0);
     let bright = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(600, 64)).image;
@@ -231,6 +328,17 @@ fn a_crop_leaves_v36_highlights_as_it_is() {
 }
 
 #[test]
+fn v43_highlights_down_and_shadows_up_never_swap_tones() {
+    let tone = |x: usize| [-7.0, -1.2, -0.2, 1.9, 2.4f32][[150, 300, 450, 950].iter().filter(|&&e| x >= e).count()];
+    let src = Rgb32f::from_fn(1000, 64, |x, _| [0.18 * tone(x).exp2(); 3]);
+    let mut s = on(Process::V43);
+    (s.light.highlights, s.light.shadows) = (-100.0, 100.0);
+    let img = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(1000, 64)).image;
+    let fields: Vec<f32> = [20, 185, 335, 600].into_iter().map(|x| field(&img, x)).collect();
+    assert!(fields.windows(2).all(|w| w[1] > w[0] + 1.0), "{fields:?}");
+}
+
+#[test]
 fn a_photo_never_gets_the_shadows_of_another() {
     // two dark photos that differ in a bright patch, which `optics::fingerprint` does not see (on 64-bit targets)
     let photo = |patch: f32| {
@@ -238,7 +346,7 @@ fn a_photo_never_gets_the_shadows_of_another() {
         Arc::new(Rgb32f::from_fn(384, 384, |x, y| [tone(x, y); 3]))
     };
     let (plain, lit) = (photo(0.02), photo(0.9));
-    let s = with_on(Process::V32, "light.shadows", 100.0);
+    let s = with_on(Process::V42, "light.shadows", 100.0);
     let (info, req) = (SourceInfo::default(), RenderRequest::fit(384, 384));
     let (before, after) = (render(&plain, &info, &s, &req).image, render(&lit, &info, &s, &req).image);
     // the patch lifts the dark around it, by as much as in a photo measured afresh, as a borrowed one always is
@@ -247,23 +355,12 @@ fn a_photo_never_gets_the_shadows_of_another() {
 }
 
 #[test]
-fn v36_highlights_down_and_shadows_up_never_swap_tones() {
-    let tone = |x: usize| [-7.0, -1.2, -0.2, 1.9, 2.4f32][[150, 300, 450, 950].iter().filter(|&&e| x >= e).count()];
-    let src = Rgb32f::from_fn(1000, 64, |x, _| [0.18 * tone(x).exp2(); 3]);
-    let mut s = on(Process::V36);
-    (s.light.highlights, s.light.shadows) = (-100.0, 100.0);
-    let img = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(1000, 64)).image;
-    let fields: Vec<f32> = [20, 185, 335, 600].into_iter().map(|x| field(&img, x)).collect();
-    assert!(fields.windows(2).all(|w| w[1] > w[0] + 1.0), "{fields:?}");
-}
-
-#[test]
 fn shadows_lifts_blue_less_than_green_as_light() {
     // near black, a dark blue and a dark green of the same luminance, and two bright greys
     let colours = [[0.0007; 3], [0.0100, 0.0125, 0.0300], [0.0100, 0.0149, 0.0040], [0.5; 3], [0.9f32; 3]];
     let src = Rgb32f::from_fn(1000, 64, |x, _| colours[[100, 350, 600, 950].iter().filter(|&&e| x >= e).count()]);
     let shot =
-        |shadows: f64| render(&src, &SourceInfo::default(), &with_on(Process::V32, "light.shadows", shadows), &RenderRequest::fit(1000, 64)).image;
+        |shadows: f64| render(&src, &SourceInfo::default(), &with_on(Process::V42, "light.shadows", shadows), &RenderRequest::fit(1000, 64)).image;
     let (before, after) = (shot(0.0), shot(100.0));
     let gain = |x0: usize| field(&after, x0) / field(&before, x0);
     assert!(gain(185) > 1.2 && gain(435) > 1.1 * gain(185), "blue {} green {}", gain(185), gain(435));
