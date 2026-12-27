@@ -560,14 +560,17 @@ fn crop_display(app: &mut LightcraftApp, d: &DevelopSettings, map: &CanvasMap, c
 /// the Loupe Background colours (issue #4102).
 fn loupe_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, id: PhotoId, photos: &[Outline]) {
     use craft::ui::contract::Show as _;
-    // where the right-click that opened the menu landed, kept while the menu stays open
+    // where the right-click that opened the menu landed, kept while the menu stays open and
+    // forgotten once it closes: Shift+F10, the Menu key and a screen reader open the photo menu
     let key = egui::Id::unique("loupe-menu-background");
     if resp.secondary_clicked() {
         let around = resp.interact_pointer_pos().is_some_and(|p| !on_photo(photos, p));
         resp.ctx.data_mut(|d| d.insert_temp(key, around));
     }
     let around = resp.ctx.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+    let mut open = false;
     host::context_menu(ui, resp, crate::i18n::tr("Photo"), |ui| {
+        open = true;
         if around {
             background_menu(app, ui);
             return;
@@ -582,6 +585,9 @@ fn loupe_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::R
         craft::ui::display::Divider::horizontal().show(ui);
         super::grid::context_menu(app, ui, id);
     });
+    if !open && !resp.secondary_clicked() {
+        resp.ctx.data_mut(|d| d.remove::<bool>(key));
+    }
 }
 
 /// Text painted straight on the canvas (render messages, Before / After labels) in colours that read

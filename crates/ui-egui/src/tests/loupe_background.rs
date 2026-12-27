@@ -283,3 +283,25 @@ fn the_no_photo_message_reads_on_the_chosen_colour() {
         assert!(ratio >= 4.5, "the {name} reads at 4.5:1 on white: {c:?} at {ratio:.2}:1");
     }
 }
+
+/// The colours come only from a right-click around the photo: once that menu closes, where the click landed is
+/// forgotten, so the loupe's menu opened another way (Shift+F10, the Menu key, a screen reader's request), which sets
+/// no position, is the photo menu again, not the colour list.
+#[test]
+fn closing_the_colour_menu_forgets_where_the_right_click_landed() {
+    let around = |h: &Headless| h.view.ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("loupe-menu-background")));
+    let mut h = loupe();
+    let out = around_photo(&h);
+    right_click(&mut h, out);
+    assert!(text_rect(&h, "Light Gray").is_some(), "the background menu opens around the photo");
+    assert_eq!(around(&h), Some(true), "kept while the menu is open");
+    let r = h.request("ui.key", json!({"key": "Escape"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(T);
+    assert!(text_rect(&h, "Light Gray").is_none(), "Escape closes it");
+    assert_eq!(around(&h), None, "and the position is forgotten");
+    // a right-click on the photo still opens the photo menu
+    let photo = h.app.image_rect.unwrap().center();
+    right_click(&mut h, photo);
+    assert!(h.painted_text().iter().any(|t| t == "Zoom"), "the photo menu: {:?}", h.painted_text());
+}
