@@ -130,6 +130,9 @@ pub struct RawDecode<'a> {
     pub dcp: Option<&'a DcpProfile>,
     /// Replace a raw's single outlier photosites first ([`DevelopSettings`] `detail.nr_outliers`).
     pub outliers: bool,
+    /// Decode for a measured look ([`crate::files::load_vec_for_look`]): a camera with looks leaves its starting
+    /// colour's hue/saturation table to the look's finishing stage.
+    pub for_look: bool,
     /// Fit the camera look for an infrared photo.
     pub infrared: bool,
     /// The profile chosen by hand for the photo ([`lightcraft_develop::LensSource::Chosen`], issue #1049), which the
@@ -440,6 +443,7 @@ impl SourceRef {
                     outliers: *outliers,
                     infrared: *infrared,
                     lens: lens.as_deref(),
+                    ..RawDecode::default()
                 };
                 // (asked before the file is read: a profile that changes during the decode may not be in it)
                 let profiles = crate::camera_profiles::profiles_key();

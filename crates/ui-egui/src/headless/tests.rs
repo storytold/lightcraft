@@ -5441,7 +5441,7 @@ fn import_review_dialog() {
     assert_eq!(r["ok"], true, "{r}");
     if let Some(crate::state::Dialog::Import { opts }) = &mut h.app.ui.dialog {
         assert_eq!(opts.selected_paths().len(), 4, "duplicate and unchecked photo left out");
-        opts.new_album = "Card 1".into();
+        opts.new_album = Some("Card 1".into());
         opts.keywords = "cardone, 2026".into();
     } else {
         panic!("no import dialog");
@@ -5985,7 +5985,7 @@ fn a_refused_backup_folder_creates_no_album() {
         opts.set_transfer(true, false);
         opts.destination = dest.to_string_lossy().to_string();
         opts.backup = dest.join("bk").to_string_lossy().to_string();
-        opts.new_album = "Backup refused".into();
+        opts.new_album = Some("Backup refused".into());
     } else {
         panic!("no import dialog");
     }
@@ -6460,7 +6460,12 @@ fn settings_dialog_by_keyboard_and_clicks() {
     assert!(!h.app.ui.settings.film_names);
     h.request("ui.clickWidget", json!({"id": "button:settingsGridBadges-1"}), t);
     assert_eq!(h.app.ui.settings.grid_badges, crate::state::GridBadges::Always);
-    h.request("ui.scroll", json!({"dy": 700.0}), t);
+    // Back to the top of the tab, deterministically: a large wheel delta clamps the scroll
+    // offset to 0 no matter how tall the appearance cards are (the -700 wheel above animates,
+    // so undoing it by an equal and opposite delta can leave a residual offset on fonts whose
+    // metrics differ — FreeBSD's, for one — which would clip the rows at the top of the
+    // next tab).
+    h.request("ui.scroll", json!({"dy": 100000.0}), t);
     for _ in 0..4 {
         h.step();
     }
