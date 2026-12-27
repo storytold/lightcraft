@@ -336,3 +336,29 @@ fn a_thumbnail_folder_status_request_looks_at_the_folder_on_a_worker() {
     let r = h.request("engine.execute", json!({"command": C, "params": {}}), T);
     assert_eq!(r["result"]["available"], true, "{r}");
 }
+
+/// After the window changes the folder, the new cache's first look runs off the window and opens its
+/// reads: the thumbnails a folder of the library's already holds are read at once, without a write
+/// first (each would otherwise be rendered again; issue #903).
+#[test]
+fn thumbnails_in_a_folder_chosen_from_the_window_are_read_without_a_write_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let (lib, chosen) = (dir.path().join("lib"), dir.path().join("thumbs"));
+    std::fs::create_dir_all(&chosen).unwrap();
+    let mut s = lightcraft_engine::Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute(C, &json!({"path": chosen.to_string_lossy(), "existing": "leave"})).unwrap();
+    let img = lightcraft_raster::Rgba8 { width: 4, height: 4, data: vec![[1, 2, 3, 255]; 16] };
+    let key = lightcraft_preview::hash_bytes(b"kept there");
+    assert!(s.media.rendered.disk().unwrap().put(key, &img));
+    s.execute(C, &json!({"reset": true, "existing": "leave"})).unwrap();
+    let mut h = Headless::new(LightcraftApp::new(s, Services { png: None, ..Default::default() }), [1000.0, 700.0], 1.0);
+    let r = h.request("engine.execute", json!({"command": C, "params": {"path": chosen.to_string_lossy(), "existing": "leave"}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let t0 = Instant::now();
+    while h.app.session.media.rendered.disk().unwrap().get(key).is_none() {
+        assert!(t0.elapsed() < Duration::from_secs(20), "the chosen folder's thumbnail was never read");
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}

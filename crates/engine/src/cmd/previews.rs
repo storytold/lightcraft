@@ -3072,14 +3072,15 @@ pub fn thumbs_change_make(s: &mut Session, checked: ThumbsChecked) -> Result<Thu
     // does not wait for the old one's writes
     let old = s.media.unhook_rendered();
     s.attach_thumb_cache();
-    // the change is made: the chosen folder is marked as the library's (and declared a cache when
-    // it was made for it) by the new cache's first look, off this thread
-    let claimed = claim.then(|| s.media.rendered.clone());
-    if let Some(d) = claimed.as_ref().and_then(|c| c.disk()) {
+    // the change is made: the new cache's first look, off this thread, marks the chosen folder as
+    // the library's when it is not (and declares it a cache when it was made for it), and opens its
+    // reads once it is proven
+    let fresh = s.media.rendered.clone();
+    if let Some(d) = fresh.disk().filter(|_| claim) {
         d.claim(made.is_some());
     }
     if same {
-        retire_later(old, claimed);
+        retire_later(old, fresh);
         let mut r = thumbs_status_job(s).0;
         r["handled"] = json!(0);
         r["same"] = json!(true);
@@ -3094,7 +3095,7 @@ pub fn thumbs_change_make(s: &mut Session, checked: ThumbsChecked) -> Result<Thu
     }
     let action = match existing {
         Existing::Leave => {
-            retire_later(old, claimed);
+            retire_later(old, fresh);
             let mut r = thumbs_status_job(s).0;
             r["handled"] = json!(0);
             return Ok(ThumbsApplied::Made(r));
@@ -3130,10 +3131,10 @@ pub fn thumbs_change_make(s: &mut Session, checked: ThumbsChecked) -> Result<Thu
             // the writes in flight into the old folder end first, and none comes after
             old.retire();
             drop(old);
-            // (the new folder is marked as the library's first, when the change chose it: the
-            // move's gate asks for the mark)
-            if let Some(d) = claimed.as_ref().and_then(|c| c.disk()) {
-                d.finish_claim();
+            // (the new cache's first look: the new folder is marked as the library's first, when the
+            // change chose it, since the move's gate asks for the mark)
+            if let Some(d) = fresh.disk() {
+                d.look();
             }
             #[cfg(test)]
             if let Some(hold) = hold {
@@ -3201,14 +3202,15 @@ impl Drop for ThumbsJobEnd {
 /// Retire the thumbnail cache used before on a thread of its own: that waits for its writes in
 /// flight, which a sleeping share can hold. Where no thread can be started it is not retired: a
 /// render still holding it may then write one more thumbnail into the folder left, which is kept
-/// as it is anyway. Then `claimed`, the cache of a folder the change chose, marks it as the
-/// library's (its look; without that thread its first write does it).
+/// as it is anyway. Then `fresh`, the cache now in use, makes its first look: it marks a folder the
+/// change chose as the library's, and opens its reads once the folder is proven (without that
+/// thread its first write does it).
 #[cfg(not(target_arch = "wasm32"))]
-fn retire_later(old: Arc<lightcraft_preview::PreviewCache>, claimed: Option<Arc<lightcraft_preview::PreviewCache>>) {
+fn retire_later(old: Arc<lightcraft_preview::PreviewCache>, fresh: Arc<lightcraft_preview::PreviewCache>) {
     let retire = move || {
         old.retire();
-        if let Some(d) = claimed.as_ref().and_then(|c| c.disk()) {
-            d.finish_claim();
+        if let Some(d) = fresh.disk() {
+            d.look();
         }
     };
     if std::thread::Builder::new().name("lc-thumbs-retire".into()).spawn(retire).is_err() {
