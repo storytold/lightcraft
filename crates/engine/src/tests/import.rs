@@ -3909,7 +3909,7 @@ fn thumbnail_cache_folder_is_chosen_per_library() {
     assert_eq!(disk_dir(&s), Some(other.join("thumbs")));
     assert_eq!(s.execute(C, &json!({})).unwrap()["custom"], false);
     s.open_library(&lib, false).unwrap();
-    assert!(s.take_library_warnings().is_empty());
+    assert_eq!(notices_once_looked(&mut s), "");
     assert_eq!(s.execute(C, &json!({})).unwrap()["path"], to.to_string_lossy().as_ref());
     assert_eq!(disk_dir(&s), Some(to.clone()));
 
@@ -3927,8 +3927,8 @@ fn thumbnail_cache_folder_is_chosen_per_library() {
     std::fs::remove_dir_all(&on_drive).unwrap();
     let mut again = Session::new().with_fs();
     again.open_library(&lib, false).unwrap();
-    let warnings = again.take_library_warnings();
-    assert!(warnings.iter().any(|w| w.contains("not available") && w.contains("thumbs")), "{warnings:?}");
+    let warnings = notices_once_looked(&mut again);
+    assert!(warnings.contains("not available") && warnings.contains("thumbs"), "{warnings}");
     let loc = again.execute(C, &json!({})).unwrap();
     assert_eq!((loc["available"].clone(), loc["path"].clone()), (json!(false), json!(on_drive.to_string_lossy())), "{loc}");
     assert!(!again.media.rendered.disk().unwrap().put(key, &img));

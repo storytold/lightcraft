@@ -1382,11 +1382,9 @@ impl Session {
         let own = dir.join("thumbs");
         self.thumbs_dir = prefs.thumbs_dir.filter(|d| on_disk && !d.trim().is_empty()).map(PathBuf::from).filter(|d| *d != own);
         self.thumbs_owner = prefs.thumbs_owner.filter(|w| on_disk && !w.trim().is_empty());
-        // (a move or delete still running for the library before stops: its cache is retired below)
+        // (a move or delete still running for the library before stops)
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.thumbs_job = None;
-        }
+        self.leave_thumbs_job();
         // presets
         self.presets.clear_group_names();
         if let Some(f) = settings.read::<PresetsFile>(files.as_mut(), "presets.json") {

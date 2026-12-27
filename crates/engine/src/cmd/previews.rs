@@ -2506,7 +2506,7 @@ fn discard_chosen(s: &mut Session, dir: PathBuf) -> Result<Box<dyn FnOnce() -> R
     s.media.clear_sources();
     s.forget_preview_sizes();
     let cache = s.media.rendered.clone();
-    let (job, row) = s.start_thumbs_job("clear", dir.clone(), lightcraft_preview::disk::Place::Chosen, Cancel::No);
+    let (job, row) = s.start_thumbs_job("clear", dir.clone(), lightcraft_preview::disk::Place::Chosen, None);
     // (a rest dropped unrun, or that ends unexpectedly, still ends the job: nothing is refused for it)
     let ended = ThumbsJobEnd(job.clone());
     Ok(Box::new(move || {
@@ -2534,6 +2534,7 @@ fn discard_chosen(s: &mut Session, dir: PathBuf) -> Result<Box<dyn FnOnce() -> R
 /// What Discard Preview Cache says when [`lightcraft_preview::disk::DiskCache::clear`] did not
 /// remove every thumbnail of the cache folder `dir` (`c`): the previews in memory were discarded,
 /// and how far it got on disk (the folder's size is then not known: it is counted again).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn not_cleared(dir: &std::path::Path, c: &lightcraft_preview::disk::Cleared) -> String {
     let start = format!("The previews in memory were discarded, but not every thumbnail in the thumbnail cache folder {} was deleted", dir.display());
     if c.removed == 0
@@ -2618,6 +2619,8 @@ pub(crate) struct ThumbsJob {
     result: Mutex<Option<lightcraft_preview::disk::Handled>>,
     /// The session has taken in its end ([`Session::settle_thumbs_job`]).
     settled: AtomicBool,
+    /// Stops it, when it can be stopped (a change's move or delete).
+    stop: Option<Arc<AtomicBool>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2649,18 +2652,20 @@ impl ThumbsJob {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Session {
-    /// Start a [`ThumbsJob`] on `from` (whose folder it is: `place`), with its activity row.
+    /// Start a [`ThumbsJob`] on `from` (whose folder it is: `place`), with its activity row; `stop`
+    /// (the row's ✕, and another library opening) when it can be stopped.
     fn start_thumbs_job(
         &mut self,
         action: &'static str,
         from: PathBuf,
         place: lightcraft_preview::disk::Place,
-        cancel: Cancel,
+        stop: Option<Arc<AtomicBool>>,
     ) -> (Arc<ThumbsJob>, crate::activity::TaskGuard) {
         let label = match action {
             "move" => "Moving thumbnails",
             _ => "Deleting thumbnails",
         };
+        let cancel = stop.clone().map_or(Cancel::No, Cancel::Flag);
         let row = self.activity.start("thumbnailFolder", label, cancel);
         row.detail(&from.to_string_lossy());
         let job = Arc::new(ThumbsJob {
@@ -2671,9 +2676,18 @@ impl Session {
             progress: Mutex::new((0, 0)),
             result: Mutex::new(None),
             settled: AtomicBool::new(false),
+            stop,
         });
         self.thumbs_job = Some(job.clone());
         (job, row)
+    }
+
+    /// Another library opens: a move or delete of the one before stops (what it has not handled
+    /// stays in the old folder, nothing is lost); a Discard Preview Cache runs to its end.
+    pub(crate) fn leave_thumbs_job(&mut self) {
+        if let Some(stop) = self.thumbs_job.take().and_then(|j| j.stop.clone()) {
+            stop.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Take in the end of a thumbnail move: when it did not move every thumbnail (or moved none),
@@ -3100,7 +3114,7 @@ fn make_change(s: &mut Session, checked: ThumbsChecked, wait: bool) -> Result<Va
         Existing::Discard => "discard",
     };
     let stop = Arc::new(AtomicBool::new(false));
-    let (job, task) = s.start_thumbs_job(action, from.current, from.place, Cancel::Flag(stop.clone()));
+    let (job, task) = s.start_thumbs_job(action, from.current, from.place, Some(stop.clone()));
     // stopped by its row's ✕, and when the new cache is retired (another library opened): what is
     // not handled by then stays in the old folder, nothing is lost
     #[cfg(test)]
@@ -3211,6 +3225,7 @@ mod thumbs_job_tests {
             progress: Mutex::new((0, 0)),
             result: Mutex::new(None),
             settled: AtomicBool::new(false),
+            stop: None,
         });
         let worker = job.clone();
         let joined = std::thread::spawn(move || {
