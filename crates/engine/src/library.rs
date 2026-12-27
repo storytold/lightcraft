@@ -1329,17 +1329,22 @@ impl Session {
         // A chosen thumbnail cache folder that is gone (drive unplugged, share not mounted) is
         // reported, and stays the cache's folder: thumbnails are kept in memory only until it is
         // back. Nothing is written to the library's drive instead, and the folder is not made again.
+        // One that the command choosing it would refuse (relative, in a library's folder: edited
+        // into prefs.json, copied from another library, or allowed by an earlier version) is
+        // reported with why, and not used at all.
         self.thumbs_dir = prefs.thumbs_dir.filter(|d| on_disk && !d.trim().is_empty()).map(PathBuf::from);
+        self.thumbs_refused = self.thumbs_dir.as_deref().and_then(|d| crate::cmd::previews::thumbs_refused(d, &dir));
         // (a move or delete still running for the library before stops: its cache is retired below)
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.thumbs_job = None;
         }
-        let thumbs_notice = self
-            .thumbs_dir
-            .as_ref()
-            .and_then(|d| crate::cmd::previews::thumbs_unavailable(d))
-            .map(|text| LibraryWarning { kind: LibraryWarningKind::ThumbnailFolder, text });
+        let thumbs_notice = match (&self.thumbs_dir, &self.thumbs_refused) {
+            (Some(_), Some(why)) => Some(crate::cmd::previews::thumbs_refused_warning(why)),
+            (Some(d), None) => crate::cmd::previews::thumbs_unavailable(d),
+            (None, _) => None,
+        }
+        .map(|text| LibraryWarning { kind: LibraryWarningKind::ThumbnailFolder, text });
         // presets
         self.presets.clear_group_names();
         if let Some(f) = settings.read::<PresetsFile>(files.as_mut(), "presets.json") {
@@ -1410,8 +1415,10 @@ impl Session {
         if on_disk {
             match self.thumbs_dir.clone() {
                 // (a folder of the person's choosing is not the library's: the library's gate is not asked)
-                Some(chosen) if chosen.is_absolute() => self.media.attach_chosen_disk_cache(&chosen, self.cache_bytes()),
-                // (a relative folder written into prefs.json by hand would depend on where the app was started: reported, unused)
+                Some(chosen) if self.thumbs_refused.is_none() && chosen.is_absolute() => {
+                    self.media.attach_chosen_disk_cache(&chosen, self.cache_bytes())
+                }
+                // (one the rule refuses: reported, unused)
                 Some(_) => self.media.detach_disk_cache(),
                 None => self.media.attach_disk_cache(&dir.join("thumbs"), self.cache_bytes(), disk_gate(folder.as_ref())),
             }
@@ -2157,7 +2164,7 @@ impl Session {
         let bytes = self.cache_bytes();
         let Some(lib) = self.library.as_ref().filter(|l| l.on_disk) else { return };
         match &self.thumbs_dir {
-            Some(chosen) if chosen.is_absolute() => self.media.attach_chosen_disk_cache(chosen, bytes),
+            Some(chosen) if self.thumbs_refused.is_none() && chosen.is_absolute() => self.media.attach_chosen_disk_cache(chosen, bytes),
             Some(_) => self.media.detach_disk_cache(),
             None => self.media.attach_disk_cache(&lib.thumbs_dir(), bytes, disk_gate(lib.folder.as_ref())),
         }
@@ -2196,7 +2203,9 @@ impl Session {
         }
         if let Some(lib) = self.library.as_ref().filter(|l| l.on_disk) {
             match self.thumbs_dir.clone() {
-                Some(chosen) if chosen.is_absolute() => self.media.set_chosen_disk_cache_bytes(&chosen, self.cache_bytes()),
+                Some(chosen) if self.thumbs_refused.is_none() && chosen.is_absolute() => {
+                    self.media.set_chosen_disk_cache_bytes(&chosen, self.cache_bytes())
+                }
                 Some(_) => {}
                 None => {
                     let (dir, gate) = (lib.thumbs_dir(), disk_gate(lib.folder.as_ref()));

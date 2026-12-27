@@ -11,7 +11,9 @@
   new one (through a link or a mount) is left as it is. If the chosen folder is missing when the library
   opens, LightCraft says so and keeps thumbnails in memory only; nothing is written to the library's drive instead.
   While it is missing, Settings says so on its In use row, and Discard Preview Cache discards the previews in memory
-  and says that the folder's thumbnails were not deleted.
+  and says that the folder's thumbnails were not deleted. A folder saved for the library that could not be chosen
+  (inside a library's folder, or not an absolute path) is reported with why and not used. Discard Preview Cache says
+  how many files it could not delete or list, and waits for a move of thumbnails into the folder to end first.
 - Automation and the command line use `library.thumbnailCacheLocation {path?, reset?, existing?: move|leave|discard,
   wait?}`. The web version keeps its thumbnails in the browser and has no such setting.
 

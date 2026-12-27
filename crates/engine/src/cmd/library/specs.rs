@@ -2070,18 +2070,19 @@ pub fn specs() -> Vec<CommandSpec> {
             ok()
         }),
         cmd!("library.clearPreviews", "Discard Preview Cache", ["File"], None, "{}", always, |s, _| {
+            // (a move of thumbnails into the folder would bring them back after the discard)
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(busy) = crate::cmd::previews::thumbs_moving_in(s) {
+                return Err(crate::EngineError::Other(busy));
+            }
             let cleared = s.media.rendered.clear();
             s.media.clear_sources();
             s.forget_preview_sizes();
-            // (what could be cleared is: a chosen thumbnail folder on a drive that is away is not
-            // said to be cleared, issue #903)
-            if !cleared {
-                let dir = s.media.rendered.disk().map(|d| d.dir().display().to_string()).unwrap_or_default();
-                return Err(crate::EngineError::Other(format!(
-                    "The previews in memory were discarded, but the thumbnail cache folder {dir} is not available (drive disconnected?): its thumbnails were not deleted."
-                )));
+            // (what could be cleared is; what was not is said, never as success, issue #903)
+            match s.media.rendered.disk().filter(|_| !cleared.complete()) {
+                Some(d) => Err(crate::EngineError::Other(crate::cmd::previews::not_cleared(d.dir(), &cleared))),
+                None => ok(),
             }
-            ok()
         }),
     ]
 }

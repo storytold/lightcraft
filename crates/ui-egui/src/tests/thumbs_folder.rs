@@ -134,8 +134,11 @@ fn settings_draws_while_the_thumbnail_cache_in_use_is_counted_or_written() {
     h.app.ui.dialog = Some(crate::state::Dialog::Settings { tab: "performance".into() });
     // the probe of the Settings row counts the cache too: held as well
     let (_never, rx) = std::sync::mpsc::channel::<Value>();
-    frames_without_answer(&mut h, &rx, 3);
-    inside.recv_timeout(T).expect("the probe's count started");
+    let t0 = Instant::now();
+    while inside.try_recv().is_err() {
+        assert!(t0.elapsed() < T, "the probe's count never started");
+        frames_without_answer(&mut h, &rx, 1);
+    }
     frames_without_answer(&mut h, &rx, 20);
     assert!(!writer.is_finished(), "the write was let go early");
     open.store(true, Ordering::SeqCst);
@@ -179,9 +182,14 @@ fn a_waited_thumbnail_move_runs_off_the_window() {
     let mut h = Headless::new(LightcraftApp::new(s, Services { png: None, ..Default::default() }), [1000.0, 700.0], 1.0);
 
     let rx = h.send("engine.execute", json!({"command": C, "params": {"reset": true, "existing": "move", "wait": true}})).unwrap();
-    frames_without_answer(&mut h, &rx, 40);
+    // (the change is made once the check's worker has ended: waited for, with a bound)
+    let t0 = Instant::now();
+    while h.app.session.thumb_cache_dir() != Some(lib.join("thumbs")) {
+        assert!(t0.elapsed() < T, "the new folder was never put in use");
+        frames_without_answer(&mut h, &rx, 1);
+    }
+    frames_without_answer(&mut h, &rx, 20);
     assert!(!writer.is_finished(), "the window waited for the write to the old folder");
-    assert_eq!(h.app.session.thumb_cache_dir(), Some(lib.join("thumbs")), "the new folder is in use while the move waits");
     open.store(true, Ordering::SeqCst);
     let reply = answer(&mut h, &rx);
     assert!(writer.join().unwrap());
@@ -220,4 +228,30 @@ fn settings_says_when_the_chosen_thumbnail_folder_is_away() {
     assert!(r.as_ref().is_err_and(|e| e.contains("not available")), "{r:?}");
     let toast = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
     assert!(toast.contains("not available") && !toast.starts_with('✓'), "{toast}");
+}
+
+/// A request over the control channel that only asks where the thumbnail cache folder is runs its
+/// look at the folder (a sleeping share, say) on a worker, as a change does, and is answered when
+/// that ends: the window does no file system work for it (issue #903).
+#[test]
+fn a_thumbnail_folder_status_request_looks_at_the_folder_on_a_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let (lib, chosen) = (dir.path().join("lib"), dir.path().join("thumbs"));
+    std::fs::create_dir_all(&chosen).unwrap();
+    let mut s = lightcraft_engine::Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute(C, &json!({"path": chosen.to_string_lossy(), "existing": "leave"})).unwrap();
+    let mut h = Headless::new(LightcraftApp::new(s, Services { png: None, ..Default::default() }), [1000.0, 700.0], 1.0);
+    // (not run by the frame as any command: answered later, by the task that looks)
+    let (tx, rx) = std::sync::mpsc::channel();
+    let started = crate::thumbs_folder::ask(&mut h.app, &json!({}), tx);
+    assert!(matches!(started, Some(crate::control::Outcome::Later)), "the frame looks at the folder itself");
+    assert!(h.app.tasks.labels().iter().any(|l| l.contains("Thumbnail")), "{:?}", h.app.tasks.labels());
+    let reply = answer(&mut h, &rx);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["result"]["path"], chosen.to_string_lossy().as_ref(), "{reply}");
+    assert_eq!((reply["result"]["available"].clone(), reply["result"]["thumbnails"].clone()), (json!(true), json!(false)), "{reply}");
+    // and over the control channel
+    let r = h.request("engine.execute", json!({"command": C, "params": {}}), T);
+    assert_eq!(r["result"]["available"], true, "{r}");
 }

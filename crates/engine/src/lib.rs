@@ -994,12 +994,20 @@ pub struct Session {
     /// Where the thumbnail cache is kept when not in the library's `thumbs` folder (persisted in
     /// prefs.json; see [`Session::thumb_cache_dir`], issue #903).
     pub thumbs_dir: Option<std::path::PathBuf>,
+    /// Why `thumbs_dir` is not used, when the rule every chosen folder meets refuses it
+    /// ([`crate::cmd::previews::thumbs_refused`]: found when the library opened with it; a change
+    /// that the command makes meets the rule). Thumbnails are then kept in memory only.
+    pub(crate) thumbs_refused: Option<String>,
     /// The move or delete of the thumbnails left in the folder before (runs in the background).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) thumbs_job: Option<std::sync::Arc<crate::cmd::previews::ThumbsJob>>,
     /// Tests: the next thumbnail move or delete waits for this before it starts.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) thumbs_job_hold: Option<std::sync::mpsc::Receiver<()>>,
+    /// Tests: the next removal of a folder made for a refused thumbnail folder change waits for
+    /// the first, and tells the second when it ended.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) thumbs_unmake_hold: Option<(std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>)>,
     /// Untouched Local records of folders not browsed for this many days are forgotten when the
     /// library opens (0 = never; persisted in prefs.json). See `cmd/browse.rs`.
     pub forget_local_days: u32,
@@ -1190,10 +1198,13 @@ impl Session {
             slide_backdrop: Default::default(),
             smart_previews_dir: None,
             thumbs_dir: None,
+            thumbs_refused: None,
             #[cfg(not(target_arch = "wasm32"))]
             thumbs_job: None,
             #[cfg(all(test, not(target_arch = "wasm32")))]
             thumbs_job_hold: None,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            thumbs_unmake_hold: None,
             forget_local_days: lightcraft_catalog::DEFAULT_FORGET_DAYS,
             #[cfg(not(target_arch = "wasm32"))]
             apple_photos: None,

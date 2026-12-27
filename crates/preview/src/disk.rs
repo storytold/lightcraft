@@ -158,6 +158,41 @@ fn read_regular(path: &Path) -> std::io::Result<Entry> {
     Ok(Entry { file: f, bytes: b })
 }
 
+/// What [`DiskCache::listed`] found: the cache files, and how many folders or entries could not be
+/// listed (what they hold is not in `files`).
+struct Listing {
+    files: Vec<(PathBuf, u64, std::time::SystemTime)>,
+    unlisted: usize,
+}
+
+impl Listing {
+    /// Whether everything was listed: only then do `files` say what the folder holds.
+    fn complete(&self) -> bool {
+        self.unlisted == 0
+    }
+}
+
+/// What [`DiskCache::clear`] did. It cleared the cache only when [`Self::complete`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Cleared {
+    /// Cache files removed.
+    pub removed: usize,
+    /// Cache files that could not be removed.
+    pub failed: usize,
+    /// Folders or entries that could not be listed: what they hold was not removed, and is not
+    /// counted in `failed`.
+    pub unlisted: usize,
+    /// Why it removed nothing more (the folder is not there, the gate closed), or `None`.
+    pub stopped: Option<String>,
+}
+
+impl Cleared {
+    /// Whether every cache file is gone: everything was listed and removed, and it was not stopped.
+    pub fn complete(&self) -> bool {
+        self.failed == 0 && self.unlisted == 0 && self.stopped.is_none()
+    }
+}
+
 impl DiskCache {
     pub fn new(dir: &Path, budget: u64) -> DiskCache {
         DiskCache {
@@ -384,13 +419,16 @@ impl DiskCache {
         // Serialize the file replacement and its size accounting. A repeated render of
         // the same key replaces its JPEG; it must not count as another cache entry.
         let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
+        let mut known = true;
         let used = match *total {
             Some(used) => used,
             None => {
                 // (a chosen folder gone since its shard was made: the write is skipped)
-                let Some(files) = self.listed() else { return false };
-                let used = files.iter().map(|f| f.1).sum();
-                self.store(&mut total, Some(used));
+                let Some(listing) = self.listed() else { return false };
+                let used = listing.files.iter().map(|f| f.1).sum();
+                // (a listing that missed a shard is no total: it is counted again by the next look)
+                known = listing.complete();
+                self.store(&mut total, known.then_some(used));
                 used
             }
         };
@@ -407,7 +445,7 @@ impl DiskCache {
         }
         self.writes.fetch_add(1, Ordering::Relaxed);
         let used = used.saturating_sub(old_len).saturating_add(bytes.len() as u64);
-        self.store(&mut total, Some(used));
+        self.store(&mut total, known.then_some(used));
         let over = used > self.budget();
         drop(total);
         if over {
@@ -448,28 +486,26 @@ impl DiskCache {
         !self.make_dir && !self.dir.is_dir()
     }
 
-    /// The listing every count, prune and clear goes by: [`Self::scan`], or `None` when the cache
-    /// is [`Self::chosen`] and its folder is not there before or after it is listed (a drive
-    /// unplugged meanwhile). A missing chosen folder is never taken for an empty one, so its
-    /// bytes are never remembered as 0 and nothing is said to be cleared there.
-    fn listed(&self) -> Option<Vec<(PathBuf, u64, std::time::SystemTime)>> {
+    /// The listing every count, prune and clear goes by, with how many folders or entries could
+    /// not be listed (the cache's folder itself among them: a share that answers a look but not a
+    /// listing); `None` when the cache is [`Self::chosen`] and its folder is not there before or
+    /// after it is listed (a drive unplugged meanwhile). Neither is ever taken for an empty folder:
+    /// a missing chosen folder's bytes are never remembered as 0 and nothing is said to be cleared
+    /// there, and a listing that missed anything ([`Listing::complete`]) is no total.
+    fn listed(&self) -> Option<Listing> {
         if self.away() {
             return None;
         }
-        let files = self.scan();
+        let mut unlisted = 0usize;
+        let files = self.scan_noting(&|| false, &mut |_, _| unlisted = unlisted.saturating_add(1))?;
         if self.away() {
             return None;
         }
-        Some(files)
+        Some(Listing { files, unlisted })
     }
 
-    /// All cache files (only names of the cache's own shape, see [`is_cache_file`]):
-    /// (path, size, modified).
-    fn scan(&self) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
-        self.scan_until(&|| false).unwrap_or_default()
-    }
-
-    /// [`Self::scan`], given up (`None`) when `stop` says so, which is asked for each shard.
+    /// All cache files (only names of the cache's own shape, see [`is_cache_file`]): (path, size,
+    /// modified); given up (`None`) when `stop` says so, which is asked for each shard.
     fn scan_until(&self, stop: &dyn Fn() -> bool) -> Option<Vec<(PathBuf, u64, std::time::SystemTime)>> {
         self.scan_noting(stop, &mut |_, _| {})
     }
@@ -483,7 +519,7 @@ impl DiskCache {
         unlisted: &mut dyn FnMut(&Path, std::io::Error),
     ) -> Option<Vec<(PathBuf, u64, std::time::SystemTime)>> {
         let mut out = Vec::new();
-        let rd = match std::fs::read_dir(&self.dir) {
+        let rd = match list_dir(&self.dir) {
             Ok(rd) => rd,
             Err(e) => {
                 if e.kind() != std::io::ErrorKind::NotFound {
@@ -513,7 +549,7 @@ impl DiskCache {
             if !is_real_dir(&sub.path()) {
                 continue;
             }
-            let files = match std::fs::read_dir(sub.path()) {
+            let files = match list_dir(&sub.path()) {
                 Ok(files) => files,
                 Err(e) => {
                     unlisted(&sub.path(), e);
@@ -668,7 +704,7 @@ impl DiskCache {
         if !self.writable() {
             return;
         }
-        let Some(mut files) = self.listed() else { return };
+        let Some(Listing { mut files, unlisted }) = self.listed() else { return };
         let mut total: u64 = files.iter().map(|f| f.1).sum();
         let target = self.budget() / 5 * 4;
         let read = self.read.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -694,7 +730,8 @@ impl DiskCache {
             }
         }
         let mut t = self.total.lock().unwrap_or_else(|e| e.into_inner());
-        self.store(&mut t, Some(total));
+        // (a listing that missed a shard is no total: it is counted again by the next look)
+        self.store(&mut t, (unlisted == 0).then_some(total));
     }
 
     /// Bytes on disk (scans if not yet known). A [`Self::chosen`] folder that is not there now (on
@@ -709,13 +746,13 @@ impl DiskCache {
             return known;
         }
         let before = self.changes.load(Ordering::Acquire);
-        let Some(files) = self.listed() else { return 0 };
-        let counted: u64 = files.iter().map(|f| f.1).sum();
+        let Some(listing) = self.listed() else { return 0 };
+        let counted: u64 = listing.files.iter().map(|f| f.1).sum();
         let mut t = self.total.lock().unwrap_or_else(|e| e.into_inner());
         match *t {
             Some(known) => known,
             None => {
-                if self.changes.load(Ordering::Acquire) == before {
+                if self.changes.load(Ordering::Acquire) == before && listing.complete() {
                     self.store(&mut t, Some(counted));
                 }
                 counted
@@ -729,29 +766,62 @@ impl DiskCache {
         Some(self.shown.load(Ordering::Acquire)).filter(|&b| b != UNKNOWN)
     }
 
-    /// Remove every cache file. `false` when the cache is [`Self::chosen`] and its folder is not
-    /// there: nothing was removed, and the bytes stay as known, so the
-    /// folder is counted as it is once it is back.
-    pub fn clear(&self) -> bool {
+    /// Remove every cache file, and say what was done ([`Cleared::complete`] only when every one is
+    /// gone). When not complete the bytes on disk are not known: they are counted again by the next
+    /// look. A [`Self::chosen`] folder that is not there (or can't be listed) is left as it is, its
+    /// bytes as known, so the folder is counted as it is once it is back. A closed gate removes
+    /// nothing more.
+    pub fn clear(&self) -> Cleared {
+        const NOT_THERE: &str = "the folder is not available";
+        const GATE: &str = "the folder is not the one the library was opened with, or does not answer";
+        let mut c = Cleared::default();
         if !self.writable() {
-            return true;
+            c.stopped = Some(GATE.into());
+            return c;
         }
-        let Some(files) = self.listed() else { return false };
-        for (done, (p, _, _)) in files.into_iter().enumerate() {
+        let Some(listing) = self.listed() else {
+            c.stopped = Some(NOT_THERE.into());
+            return c;
+        };
+        c.unlisted = listing.unlisted;
+        for (done, (p, _, _)) in listing.files.into_iter().enumerate() {
             if !self.may_go_on(done) {
-                // (the files left are counted again by the next look)
-                let mut t = self.total.lock().unwrap_or_else(|e| e.into_inner());
-                self.store(&mut t, None);
-                return true;
+                c.stopped = Some(GATE.into());
+                break;
             }
-            let _ = std::fs::remove_file(p);
+            self.held("clear");
+            match std::fs::remove_file(p) {
+                Ok(()) => c.removed = c.removed.saturating_add(1),
+                // (gone meanwhile: not left behind)
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => c.failed = c.failed.saturating_add(1),
+            }
+        }
+        // (a drive unplugged while its files were removed: what is left on it is counted when it is back)
+        if c.stopped.is_none() && self.away() {
+            c.stopped = Some(NOT_THERE.into());
         }
         let mut t = self.total.lock().unwrap_or_else(|e| e.into_inner());
-        // (a drive unplugged while its files were removed: what is left on it is counted when it is back)
-        let away = self.away();
-        self.store(&mut t, if away { None } else { Some(0) });
-        !away
+        self.store(&mut t, c.complete().then_some(0));
+        c
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: folders that can't be listed (on this thread only), as a share that answers a look
+    /// but not a listing, or a folder without permission (which the root user of a test machine
+    /// does not see).
+    pub(crate) static UNLISTABLE: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `std::fs::read_dir`, for the cache's listings (tests: [`UNLISTABLE`] can't be listed).
+fn list_dir(p: &Path) -> std::io::Result<std::fs::ReadDir> {
+    #[cfg(test)]
+    if UNLISTABLE.with(|u| u.borrow().iter().any(|x| x == p)) {
+        return Err(std::io::Error::other("test: this folder can't be listed"));
+    }
+    std::fs::read_dir(p)
 }
 
 /// Whether `p` is a directory itself, not a symlink or Windows reparse point to one.
@@ -1135,6 +1205,12 @@ pub fn remove_all(from: &Path, place: Place, in_use: &Path, ctl: &Control) -> Ha
     h.total = listed.iter().filter(|f| is_thumbnail(&f.0)).count();
     (ctl.progress)(0, h.total);
     let mut shards = ShardCheck::new(in_use);
+    // (temp files left in place as failures: not in `total`, so not in the progress)
+    let mut others = 0usize;
+    let progress = |h: &Handled, others: usize| {
+        let seen = h.done.saturating_add(h.kept).saturating_add(h.failed_count.saturating_sub(unlisted).saturating_sub(others));
+        (ctl.progress)(seen, h.total);
+    };
     for (path, _, _) in listed {
         if (ctl.stop)() {
             h.stopped = Some("stopped".into());
@@ -1150,7 +1226,12 @@ pub fn remove_all(from: &Path, place: Place, in_use: &Path, ctl: &Control) -> Ha
             found => {
                 if thumbnail {
                     h.leave(&path, found);
-                    (ctl.progress)(h.done.saturating_add(h.kept).saturating_add(h.failed_count.saturating_sub(unlisted)), h.total);
+                    progress(&h, others);
+                } else if let Shard::Unknown(why) = found {
+                    // a temp file left because its shard's identity is unknown is left behind too:
+                    // a failure, but no thumbnail
+                    h.fail(format!("{}: {why}", path.display()));
+                    others = others.saturating_add(1);
                 }
                 continue;
             }
@@ -1168,7 +1249,7 @@ pub fn remove_all(from: &Path, place: Place, in_use: &Path, ctl: &Control) -> Ha
             Err(_) => {}
         }
         if thumbnail {
-            (ctl.progress)(h.done.saturating_add(h.kept).saturating_add(h.failed_count.saturating_sub(unlisted)), h.total);
+            progress(&h, others);
         }
     }
     h

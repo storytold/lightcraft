@@ -1340,7 +1340,7 @@ fn a_closed_gate_keeps_the_cache_from_changing_its_folder() {
     assert!(d.get(junk).is_none(), "unreadable, and not removed");
     d.set_budget(1);
     d.prune();
-    d.clear();
+    assert!(d.clear().stopped.is_some(), "a clear that the gate keeps out is not said to be done");
     assert_eq!(d.take_over_old(&|| false, &|_, _| {}), 0);
     assert_eq!(folder_as_is(&dir), before, "the folder is as it was");
     // a folder that isn't there is not made
@@ -1389,13 +1389,15 @@ fn a_gate_that_closes_during_a_prune_or_a_clear_stops_it() {
         d.set_gate(Arc::new(move || looks.fetch_add(1, Ordering::SeqCst) < 1 || again.load(Ordering::SeqCst)));
         let pass = |d: &DiskCache| {
             if what == "prune" {
-                d.prune()
+                d.prune();
+                None
             } else {
-                let _ = d.clear();
+                Some(d.clear())
             }
         };
 
-        pass(&d);
+        let cleared = pass(&d);
+        assert!(cleared.is_none_or(|c| c.stopped.is_some() && !c.complete()), "{what}: a clear the gate stopped says so");
         let left = files.iter().filter(|p| p.exists()).count();
         assert_eq!(left, n - disk::TIDY_GATE_EVERY, "{what}: stopped at the first look inside the pass");
 
@@ -1465,7 +1467,7 @@ fn clearing_a_missing_chosen_folder_is_said_and_forgets_nothing() {
     let held = d.size();
     assert!(held > 0);
     std::fs::rename(&dir, &aside).unwrap();
-    assert!(!d.clear(), "a folder that is not there is not cleared");
+    assert!(!d.clear().complete(), "a folder that is not there is not cleared");
     d.prune();
     assert_eq!(d.known_size(), Some(held), "neither the clear nor the prune took the missing folder for an empty one");
     std::fs::rename(&aside, &dir).unwrap();
@@ -1479,7 +1481,7 @@ fn clearing_a_missing_chosen_folder_is_said_and_forgets_nothing() {
     std::fs::rename(&aside, &dir).unwrap();
     assert_eq!(d.size(), on_disk);
     // and with the folder there, a clear is one
-    assert!(d.clear());
+    assert!(d.clear().complete());
     assert_eq!((d.size(), DiskCache::chosen(&dir, 1 << 20).size()), (0, 0));
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -1505,7 +1507,7 @@ fn a_chosen_folder_gone_while_it_is_listed_is_not_counted() {
     };
     let d = DiskCache::chosen(&dir, 1 << 20);
     pull(&d);
-    assert!(!d.clear(), "a folder gone while it was listed is not cleared");
+    assert!(!d.clear().complete(), "a folder gone while it was listed is not cleared");
     std::fs::rename(&aside, &dir).unwrap();
     let on_disk = DiskCache::chosen(&dir, 1 << 20).size();
     assert!(on_disk > 0, "the thumbnail is still there");
@@ -1710,5 +1712,106 @@ fn a_shard_of_the_same_identity_is_kept_and_an_unknown_one_fails() {
         put();
     }
     super::disk::FOLDER_ID.with(|f| *f.borrow_mut() = None);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Discard is said to be done only when every cache file is gone (issue #903): a shard folder that
+/// can't be listed (a share that answers a look but not a listing), a cache folder that can't be
+/// listed, and a file that can't be removed are each counted in what the clear says, and the bytes
+/// on disk are then not known (counted again by the next look), never 0. Each, once it can, is
+/// cleared.
+#[test]
+fn a_clear_that_could_not_list_or_remove_everything_says_so() {
+    let root = temp_dir("clear-partial");
+    let dir = root.join("chosen");
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = DiskCache::chosen(&dir, 1 << 20);
+    let (ka, kb) = two_shards();
+    let put = || assert!(d.put(ka, &gradient(8, 8, 1)) && d.put(kb, &gradient(8, 8, 2)));
+    let unlistable = |p: Option<std::path::PathBuf>| super::disk::UNLISTABLE.with(|u| *u.borrow_mut() = p.into_iter().collect());
+    // a shard that can't be listed
+    put();
+    unlistable(Some(dir.join(&kb.to_string()[..2])));
+    let c = d.clear();
+    assert!(!c.complete() && c.unlisted == 1 && c.removed == 1, "{c:?}");
+    assert!(thumb_in(&dir, kb).is_file() && !thumb_in(&dir, ka).exists());
+    assert_eq!(d.known_size(), None, "what was not listed is not taken for gone");
+    d.size();
+    assert_eq!(d.known_size(), None, "a count that missed a shard is not kept");
+    d.prune();
+    assert_eq!(d.known_size(), None, "nor is a prune's");
+    // the cache's folder itself can't be listed
+    unlistable(Some(dir.clone()));
+    let c = d.clear();
+    assert!(!c.complete() && c.unlisted == 1 && c.removed == 0, "{c:?}");
+    assert!(thumb_in(&dir, kb).is_file());
+    unlistable(None);
+    // a file that can't be removed (a folder put under its name after the listing)
+    put();
+    let blocked = thumb_in(&dir, ka);
+    d.set_hold(Arc::new(move |at| {
+        if at == "clear" && blocked.is_file() {
+            std::fs::remove_file(&blocked).unwrap();
+            std::fs::create_dir_all(blocked.join("inside")).unwrap();
+        }
+    }));
+    let c = d.clear();
+    assert!(!c.complete() && c.failed >= 1, "{c:?}");
+    assert_eq!(d.known_size(), None);
+    std::fs::remove_dir_all(thumb_in(&dir, ka)).unwrap();
+    let c = d.clear();
+    assert!(c.complete(), "{c:?}");
+    assert_eq!((d.known_size(), DiskCache::chosen(&dir, 1 << 20).size()), (Some(0), 0));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A chosen folder whose drive goes away while its files are removed is not said to be cleared,
+/// and its bytes are not known then (issue #903: the check after the removals).
+#[test]
+fn a_chosen_folder_gone_while_it_is_cleared_is_not_cleared() {
+    let root = temp_dir("clear-gone");
+    let (dir, aside) = (root.join("chosen"), root.join("aside"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = DiskCache::chosen(&dir, 1 << 20);
+    let (ka, kb) = two_shards();
+    assert!(d.put(ka, &gradient(8, 8, 1)) && d.put(kb, &gradient(8, 8, 2)));
+    let (from, to) = (dir.clone(), aside.clone());
+    let once = std::sync::atomic::AtomicBool::new(true);
+    d.set_hold(Arc::new(move |at| {
+        if at == "clear" && once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            std::fs::rename(&from, &to).unwrap();
+        }
+    }));
+    let c = d.clear();
+    assert!(!c.complete() && c.stopped.is_some(), "{c:?}");
+    assert_eq!(d.known_size(), None);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A delete leaves a temp file whose shard folder's identity can't be read, as it leaves the
+/// thumbnails there, and says so: a failure with why, but no thumbnail (issue #903).
+#[test]
+fn a_temp_file_left_in_a_shard_of_unknown_identity_is_a_failure() {
+    let root = temp_dir("temp-unknown");
+    let (old, in_use) = (root.join("old"), root.join("in-use"));
+    let shard = old.join("01");
+    std::fs::create_dir_all(&shard).unwrap();
+    std::fs::create_dir_all(in_use.join("01")).unwrap();
+    let tmp = shard.join("0123456789abcdef0123456789abcdef.tmpThreadId9");
+    std::fs::write(&tmp, b"partial").unwrap();
+    let unknown = shard.clone();
+    super::disk::FOLDER_ID.with(|f| {
+        *f.borrow_mut() =
+            Some(Box::new(move |p: &std::path::Path| if p == unknown { None } else { Some(Some(super::disk::FolderId::Path(p.to_path_buf()))) }))
+    });
+    let seen = std::sync::Mutex::new(Vec::new());
+    let progress = |done: usize, total: usize| seen.lock().unwrap().push((done, total));
+    let ctl = super::disk::Control { stop: &|| false, progress: &progress, gate: &|| true };
+    let h = super::disk::remove_all(&old, super::disk::Place::Library, &in_use, &ctl);
+    super::disk::FOLDER_ID.with(|f| *f.borrow_mut() = None);
+    assert!(tmp.is_file(), "left as it is");
+    assert_eq!((h.done, h.total, h.failed_count), (0, 0, 1), "{h:?}");
+    assert!(h.failed.first().is_some_and(|w| w.contains("can't be read")), "{h:?}");
+    assert!(seen.lock().unwrap().iter().all(|(d, t)| d <= t), "no thumbnail counted for it: {:?}", seen.lock().unwrap());
     let _ = std::fs::remove_dir_all(&root);
 }

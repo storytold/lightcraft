@@ -257,17 +257,17 @@ impl PreviewCache {
         Some(tx)
     }
 
-    /// Drop everything (memory and disk). Does nothing once [`Self::retire`]d. `false` when the
-    /// disk folder is a chosen one that is not there ([`DiskCache::clear`]): the memory is
-    /// cleared, the thumbnails on that folder's drive are not.
-    pub fn clear(&self) -> bool {
+    /// Drop everything (memory and disk), and say what was done on disk ([`DiskCache::clear`]: the
+    /// memory is cleared whatever it says). Does nothing once [`Self::retire`]d (a retired cache
+    /// owns no folder: nothing to clear).
+    pub fn clear(&self) -> disk::Cleared {
         let mut generation = self.generation.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         // a retired cache no longer owns its directory (its replacement may)
-        let Some(g) = generation.as_mut() else { return true };
+        let Some(g) = generation.as_mut() else { return disk::Cleared::default() };
         // (never reaches u64::MAX, which stands for "retired")
         *g = g.wrapping_add(1) % u64::MAX;
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.disk.as_ref().is_none_or(DiskCache::clear)
+        self.disk.as_ref().map(DiskCache::clear).unwrap_or_default()
     }
 
     /// Stop this cache object for good, leaving its disk files alone: called when another cache

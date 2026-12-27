@@ -4357,12 +4357,15 @@ fn use_library_folder_works_from_a_folder_that_holds_the_library() {
         v["thumbsDir"] = json!(dir);
         std::fs::write(&prefs, serde_json::to_vec(&v).unwrap()).unwrap();
     };
+    // (the library folder itself: refused by the rule a chosen folder meets, so not used at all,
+    // and its files are never moved or deleted; see thumbnail_folders_the_command_refuses_are_not_used_when_a_library_opens)
     edit(&lib.to_string_lossy());
-    let (mut s, key) = thumbs_session(&lib);
-    assert!(lib.join(&key.to_string()[..2]).is_dir(), "the hand-edited folder is in use");
-    let r = s.execute(C, &json!({"reset": true, "existing": "move", "wait": true})).unwrap();
-    assert_eq!((r["custom"].clone(), r["handled"].clone()), (json!(false), json!(1)), "{r}");
-    assert!(s.media.rendered.disk().unwrap().get(key).is_some());
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert!(s.media.rendered.disk().is_none(), "the hand-edited folder is not in use");
+    let r = s.execute(C, &json!({"reset": true})).unwrap();
+    assert_eq!((r["custom"].clone(), r["handled"].clone()), (json!(false), json!(0)), "{r}");
+    assert!(s.media.rendered.disk().unwrap().get(key).is_some(), "the library's own thumbnails are used again");
     drop(s);
     edit("rel-thumbs");
     let mut s = Session::new().with_fs();
@@ -9974,6 +9977,178 @@ fn thumbnails_of_a_relative_folder_are_never_moved_or_deleted() {
     }
     let r = s.execute(C, &json!({"path": to.to_string_lossy(), "existing": "leave"})).unwrap();
     assert_eq!(r["custom"], true, "{r}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&lib);
+    let _ = std::fs::remove_dir_all(&away);
+}
+
+/// prefs.json for `lib` naming `dir` as its thumbnail cache folder (edited by hand, copied from
+/// another library, or saved by an earlier version).
+fn thumbs_prefs(lib: &std::path::Path, dir: &std::path::Path) {
+    let prefs = lib.join("prefs.json");
+    let mut v: Value = std::fs::read(&prefs).map_or(json!({}), |b| serde_json::from_slice(&b).unwrap());
+    v["thumbsDir"] = json!(dir.to_string_lossy());
+    std::fs::write(&prefs, serde_json::to_vec(&v).unwrap()).unwrap();
+}
+
+/// A library that opens with a thumbnail cache folder the command would refuse (inside another
+/// library's folder, inside its own) does not use it: it is reported with why, nothing is written
+/// there (not by a write, nor by a change of the cache size), Settings' status says it is not
+/// available, choosing it again is refused, its thumbnails are never moved or deleted, and Use
+/// Library Folder works without asking about them (issue #903).
+#[test]
+fn thumbnail_folders_the_command_refuses_are_not_used_when_a_library_opens() {
+    const C: &str = "library.thumbnailCacheLocation";
+    let root = temp_dir("thumbrefused");
+    let (lib, other) = (root.join("lib"), root.join("other"));
+    let (s, _) = thumbs_session(&other);
+    let theirs = s.media.rendered.disk().unwrap().dir().to_path_buf();
+    drop(s);
+    let before = lightcraft_preview::disk::stats(&theirs, lightcraft_preview::disk::Place::Chosen);
+    assert_eq!(before.0, 1);
+    for refused in [theirs.clone(), lib.join("Originals").join("thumbs")] {
+        let (s, _) = thumbs_session(&lib);
+        drop(s);
+        thumbs_prefs(&lib, &refused);
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        let said = s.take_library_warnings().join(" ");
+        assert!(said.contains("can't be used") && said.contains("library"), "{}: {said}", refused.display());
+        assert!(s.media.rendered.disk().is_none(), "{}: not in use", refused.display());
+        s.set_cache_mb(512).unwrap();
+        assert!(s.media.rendered.disk().is_none(), "{}: a change of the size does not take it into use", refused.display());
+        let loc = s.execute(C, &json!({})).unwrap();
+        assert_eq!((loc["custom"].clone(), loc["available"].clone(), loc["thumbnails"].clone()), (json!(true), json!(false), json!(false)), "{loc}");
+        let err = s.execute(C, &json!({"path": refused.to_string_lossy(), "existing": "leave"})).unwrap_err().to_string();
+        assert!(err.contains("library"), "chosen again: {err}");
+        for existing in ["move", "discard"] {
+            let err = s.execute(C, &json!({"reset": true, "existing": existing, "wait": true})).unwrap_err().to_string();
+            assert!(err.contains("can't be moved or deleted"), "{existing}: {err}");
+        }
+        assert_eq!(
+            lightcraft_preview::disk::stats(&theirs, lightcraft_preview::disk::Place::Chosen),
+            before,
+            "the other library's thumbnails are as they were"
+        );
+        let r = s.execute(C, &json!({"reset": true})).unwrap();
+        assert_eq!((r["custom"].clone(), r["available"].clone(), r["handled"].clone()), (json!(false), json!(true), json!(0)), "{r}");
+        assert_eq!(s.media.rendered.disk().map(|d| d.dir().to_path_buf()), Some(lib.join("thumbs")));
+        drop(s);
+    }
+    assert!(!lib.join("Originals").join("thumbs").exists(), "nothing was made in the library's folder");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Discard Preview Cache is refused, with what to do, while thumbnails are being moved into the
+/// thumbnail cache folder: the move would bring them back after it reported success. It works once
+/// the move has ended (issue #903).
+#[test]
+fn discarding_previews_while_thumbnails_move_in_is_refused() {
+    const C: &str = "library.thumbnailCacheLocation";
+    let lib = temp_dir("thumbdiscardmove-lib");
+    let away = temp_dir("thumbdiscardmove-away");
+    std::fs::create_dir_all(&away).unwrap();
+    let (mut s, key) = thumbs_session(&lib);
+    let (release, hold) = std::sync::mpsc::channel();
+    s.thumbs_job_hold = Some(hold);
+    let to = away.join("thumbs");
+    s.execute(C, &json!({"path": to.to_string_lossy(), "existing": "move"})).unwrap();
+    let generation = s.media.rendered.generation();
+    let err = s.execute("library.clearPreviews", &json!({})).unwrap_err().to_string();
+    assert!(err.contains("being moved") && err.contains("nothing was discarded"), "{err}");
+    assert_eq!(s.media.rendered.generation(), generation, "nothing was discarded");
+    drop(release);
+    let job = thumbs_job_end(&mut s);
+    assert_eq!(job["handled"], 1, "{job}");
+    s.execute("library.clearPreviews", &json!({})).unwrap();
+    assert!(s.media.rendered.disk().unwrap().get(key).is_none());
+    assert_eq!(lightcraft_preview::disk::stats(&to, lightcraft_preview::disk::Place::Chosen).0, 0);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&lib);
+    let _ = std::fs::remove_dir_all(&away);
+}
+
+/// The answer to a change asked to `wait` names the folders of the change it answers, also when
+/// another library was opened while its move ran (issue #903).
+#[test]
+fn a_waited_thumbnail_move_is_answered_for_its_own_library() {
+    use crate::cmd::previews::{ThumbsApplied, thumbs_change_ended, thumbs_change_job, thumbs_change_make};
+    let lib = temp_dir("thumbreply-lib");
+    let next = temp_dir("thumbreply-next");
+    let away = temp_dir("thumbreply-away");
+    std::fs::create_dir_all(&away).unwrap();
+    let (mut s, _) = thumbs_session(&lib);
+    let to = away.join("thumbs");
+    let check = thumbs_change_job(&s, &json!({"path": to.to_string_lossy(), "existing": "move", "wait": true})).unwrap().unwrap();
+    let ThumbsApplied::Waiting(work) = thumbs_change_make(&mut s, check().unwrap()).unwrap() else { panic!("a waited move") };
+    s.open_library(&next, false).unwrap();
+    let ended = std::thread::spawn(move || work.run()).join().unwrap();
+    let r = thumbs_change_ended(&mut s, ended);
+    assert_eq!(r["path"], to.to_string_lossy().as_ref(), "{r}");
+    assert_eq!(r["default"], lib.join("thumbs").to_string_lossy().as_ref(), "{r}");
+    assert_eq!(r["custom"], true, "{r}");
+    assert_eq!(r["job"]["running"], false, "{r}");
+    assert_eq!(r["job"]["from"], lib.join("thumbs").to_string_lossy().as_ref(), "{r}");
+    drop(s);
+    for d in [lib, next, away] {
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A folder made for a change that could not be saved is taken away later, off the caller's
+/// thread. A retry of the same change that takes it into use before that runs keeps it: the
+/// removal does not take its cache tag or the folder from under the cache now in use (issue #903).
+#[test]
+fn a_retried_thumbnail_folder_is_not_removed_by_the_cleanup_of_the_failed_change() {
+    const C: &str = "library.thumbnailCacheLocation";
+    let lib = temp_dir("thumbretry-lib");
+    let away = temp_dir("thumbretry-away");
+    std::fs::create_dir_all(&away).unwrap();
+    let (mut s, _) = thumbs_session(&lib);
+    let to = away.join("thumbs");
+    let ask = json!({"path": to.to_string_lossy(), "existing": "leave"});
+    let blocked = lib.join("prefs.json.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    let (go, wait) = std::sync::mpsc::channel();
+    let (ended, done) = std::sync::mpsc::channel();
+    s.thumbs_unmake_hold = Some((wait, ended));
+    assert!(s.execute(C, &ask).is_err());
+    assert!(to.is_dir(), "the removal waits");
+    std::fs::remove_dir(&blocked).unwrap();
+    let r = s.execute(C, &ask).unwrap();
+    assert_eq!(r["custom"], true, "{r}");
+    go.send(()).unwrap();
+    done.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+    assert!(to.is_dir() && to.join(lightcraft_preview::disk::TAG).is_file(), "the folder in use and its tag are still there");
+    let img = lightcraft_raster::Rgba8 { width: 4, height: 4, data: vec![[1, 2, 3, 255]; 16] };
+    assert!(s.media.rendered.disk().unwrap().put(lightcraft_preview::hash_bytes(b"after"), &img));
+    drop(s);
+    let _ = std::fs::remove_dir_all(&lib);
+    let _ = std::fs::remove_dir_all(&away);
+}
+
+/// A move that kept thumbnails in a shard shared with the new folder (a link the new cache does not
+/// read through) is not complete: what the background preparation knows it has prepared is
+/// forgotten, as for any move that did not carry every thumbnail (issue #903).
+#[cfg(unix)]
+#[test]
+fn a_thumbnail_move_that_kept_a_shared_shard_forgets_what_was_prepared() {
+    use crate::prep::Prepared;
+    const C: &str = "library.thumbnailCacheLocation";
+    let lib = temp_dir("thumbkept-lib");
+    let away = temp_dir("thumbkept-away");
+    let (mut s, ka) = thumbs_session(&lib);
+    let kb = (0u32..).map(|i| lightcraft_preview::hash_bytes(&i.to_le_bytes())).find(|k| k.to_string()[..2] != ka.to_string()[..2]).unwrap();
+    let img = lightcraft_raster::Rgba8 { width: 4, height: 4, data: vec![[5, 6, 7, 255]; 16] };
+    assert!(s.media.rendered.disk().unwrap().put(kb, &img));
+    let to = away.join("thumbs");
+    std::fs::create_dir_all(&to).unwrap();
+    let shard = ka.to_string()[..2].to_string();
+    std::os::unix::fs::symlink(lib.join("thumbs").join(&shard), to.join(&shard)).unwrap();
+    s.prep.prepared.push(Prepared { view: 1, edge: 256 });
+    let r = s.execute(C, &json!({"path": to.to_string_lossy(), "existing": "move", "wait": true})).unwrap();
+    assert_eq!((r["handled"].clone(), r["kept"].clone(), r["failedCount"].clone()), (json!(1), json!(1), json!(0)), "{r}");
+    assert!(s.prep.prepared.is_empty(), "{r}");
     drop(s);
     let _ = std::fs::remove_dir_all(&lib);
     let _ = std::fs::remove_dir_all(&away);

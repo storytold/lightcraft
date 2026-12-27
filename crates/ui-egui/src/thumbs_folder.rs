@@ -3,7 +3,8 @@
 //! on a folder: the check of the old and new folders runs on a worker, and the change is made on
 //! the UI thread when it ends, without waiting for a write to the old folder in flight (see
 //! [`lightcraft_engine::cmd::previews::thumbs_change_job`]). A move or delete asked to `wait` for
-//! runs on a worker too, and is answered when it ends.
+//! runs on a worker too, and is answered when it ends; so is a request from the control channel
+//! that only asks where the folder is (whether it is there is looked at on a worker).
 
 use std::sync::mpsc::Sender;
 
@@ -14,6 +15,8 @@ use crate::control::{self, Outcome};
 
 /// The task's name (`ui.inspect` → `tasks`).
 const LABEL: &str = "Thumbnail Cache Location";
+/// The name of the task that looks at the folder for a request that only asks where it is.
+const STATUS: &str = "Thumbnail Cache Status";
 /// The name of the task that runs a move or delete asked to `wait` for (its activity row is the
 /// job's own, kind `thumbnailFolder`).
 const WAITED: &str = "Thumbnail Cache Move";
@@ -92,9 +95,11 @@ fn run_waited(
 }
 
 /// `library.thumbnailCacheLocation` from the control channel: a change is answered when it is made
-/// or refused (`None`: the request only asks where the folder is, and runs as any command). A
-/// refusal nobody waits for any more is shown to the person.
+/// or refused; a request that only asks where the folder is, when a worker has looked at the folder
+/// (a sleeping share, say: the window never waits on it). A refusal nobody waits for any more is
+/// shown to the person.
 pub(crate) fn ask(app: &mut LightcraftApp, p: &Value, reply: Sender<Value>) -> Option<Outcome> {
+    let status_reply = reply.clone();
     let started = change(app, p, move |app, ctx, r| {
         let answer = match &r {
             Ok(v) => control::success(v.clone()),
@@ -108,7 +113,35 @@ pub(crate) fn ask(app: &mut LightcraftApp, p: &Value, reply: Sender<Value>) -> O
     });
     match started {
         Ok(true) => Some(Outcome::Later),
-        Ok(false) => None,
+        Ok(false) => Some(status(app, status_reply)),
         Err(e) => Some(Outcome::Done(control::failure(e))),
+    }
+}
+
+/// Answer a request that only asks where the thumbnail cache folder is: the status as it is now
+/// (no file system work), and what a worker finds of the folder, when it has looked.
+fn status(app: &mut LightcraftApp, reply: Sender<Value>) -> Outcome {
+    use lightcraft_engine::cmd::previews::{thumbs_status_job, with_thumbs_probe};
+    let (mut status, probe) = thumbs_status_job(&app.session);
+    let started = crate::tasks::spawn(
+        app,
+        STATUS,
+        None,
+        move || lightcraft_engine::guard::catch(STATUS, probe),
+        move |_, _, found| {
+            let answer = match found {
+                Ok(found) => {
+                    with_thumbs_probe(&mut status, &found);
+                    control::success(status)
+                }
+                Err(e) => control::failure(e),
+            };
+            // (a caller that gave up has no one to send to)
+            let _ = reply.send(answer);
+        },
+    );
+    match started {
+        Ok(()) => Outcome::Later,
+        Err(e) => Outcome::Done(control::failure(e)),
     }
 }
