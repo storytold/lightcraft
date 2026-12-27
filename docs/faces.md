@@ -321,7 +321,9 @@ click is aimed at a place on the screen, so when a new order comes in, the faces
 are, and everything out of sight is in the new order. When a face leaves the list (named, or its box removed), the face
 after it moves into its place, from below the window too, so you can keep clicking in one spot. Undo puts the face back
 where it was, also when every face had left. When naming adds or removes a row of person cards above, the view scrolls by
-that row so the faces stay at the same height. Opening People again shows the list in the engine's order. **More** on a
+that row so the faces stay at the same height, and so it does when the naming bar above them comes, grows by the row of
+matching names, or goes. (Only a view scrolled all the way up while the bar is open cannot follow: the faces move up when
+the bar goes.) Opening People again shows the list in the engine's order. **More** on a
 person's page works the same way while faces are confirmed, also when they start a new row above it. A face is followed
 by its photo and its own box, not its number among the photo's boxes, which changes when a box is removed
 (`crates/ui-egui/src/panels/keep_places.rs`).

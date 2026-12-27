@@ -42,8 +42,12 @@ fn tiles(h: &mut Headless) -> (Vec<(u64, usize)>, i64) {
 /// The People view of the demo library with four unnamed faces in each of six photos, shown in the reverse of the
 /// engine's order.
 fn reversed() -> Headless {
+    reversed_in([1000.0, 420.0])
+}
+
+fn reversed_in(size: [f32; 2]) -> Headless {
     let services = Services { png: None, write_shared: Some(Arc::new(|_: &str, _: &[u8]| Ok(()))), ..Default::default() };
-    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo(), services), [1000.0, 420.0], 1.0);
+    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo(), services), size, 1.0);
     h.settle(T);
     let ids: Vec<PhotoId> = h.app.session.catalog.photos().map(|p| p.id).take(6).collect();
     for id in ids {
@@ -194,4 +198,116 @@ fn a_new_row_of_person_cards_does_not_move_the_faces_on_the_screen() {
     assert_eq!(after.first(), before.get(1), "the next face took its place");
     // (to the pixel: the tops are whole pixels of positions that are not, and a row of cards is a hundred or more)
     assert!((top_after - top).abs() <= 1, "at the same height on the screen: {top}, then {top_after}");
+}
+
+/// The left and top of every unnamed tile on screen, by id, top to bottom, left to right.
+fn places(h: &mut Headless) -> Vec<(String, [i64; 2])> {
+    let r = h.request("ui.widgets", json!({"filter": "unnamed-face:"}), T);
+    let mut out: Vec<(String, [i64; 2])> = r["result"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|w| Some((w["id"].as_str()?.to_string(), [w["rect"][0].as_f64()? as i64, w["rect"][1].as_f64()? as i64])))
+        .collect();
+    out.sort_by_key(|(_, [x, y])| (*y, *x));
+    out
+}
+
+fn gesture(h: &mut Headless, method: &str, params: Value) {
+    let r = h.request(method, params, T);
+    assert_eq!(r["ok"], true, "{method}: {r}");
+}
+
+/// The tile `id` is at `at` in each of the next frames, not only once the view has settled.
+#[track_caller]
+fn stays(h: &mut Headless, id: &str, at: [i64; 2], when: &str) {
+    for frame in 0..6 {
+        let now = places(h).into_iter().find(|p| p.0 == id).unwrap_or_else(|| panic!("{when}: {id} is not on screen")).1;
+        assert!(now[0] == at[0] && (now[1] - at[1]).abs() <= 1, "{when}, look {frame}: {id} was at {at:?} and is at {now:?}");
+        h.step();
+    }
+}
+
+/// Click a face, type a name that lists a matching person on the way, press Enter: no tile moves, and the next face is
+/// where the named one was. Again right after, at the same spot.
+fn name_two_faces_through_the_bar(size: [f32; 2], scrolled: f32) {
+    let mut h = reversed_in(size);
+    let first = tiles(&mut h).0[0];
+    run(&mut h, "faces.nameFaces", json!({"faces": [{"photo": first.0, "index": first.1}], "name": "Ann Lee"}));
+    let over = places(&mut h)[0].1;
+    let scroll = |h: &mut Headless, dy: f32| {
+        gesture(h, "ui.move", json!({"x": over[0] + 5, "y": over[1] + 5}));
+        gesture(h, "ui.scroll", json!({"dy": dy}));
+        for _ in 0..60 {
+            h.step();
+        }
+        h.settle(T);
+    };
+    scroll(&mut h, 5000.0);
+    let at_top = places(&mut h);
+    if scrolled > 0.0 {
+        scroll(&mut h, -scrolled);
+        assert_ne!(places(&mut h), at_top, "the view scrolled");
+    }
+    for _ in 0..2 {
+        let before = places(&mut h);
+        // (a tile of the second row in view: the bar covers part of the first)
+        let i = before.iter().position(|p| p.1[1] > before[0].1[1]).expect("two rows are in view");
+        let ((face, at), (next, next_at)) = (before[i].clone(), before[i + 1].clone());
+        gesture(&mut h, "ui.clickWidget", json!({"id": face}));
+        h.step();
+        assert_eq!(h.app.ui.unnamed_selected.len(), 1);
+        stays(&mut h, &face, at, "selected");
+        gesture(&mut h, "ui.text", json!({"text": "Ann"}));
+        stays(&mut h, &face, at, "a matching name is listed");
+        let r = h.request("ui.widgets", json!({"filter": "unnamed:pick:"}), T);
+        assert_eq!(r["result"].as_array().map(Vec::len), Some(1), "{r}");
+        gesture(&mut h, "ui.text", json!({"text": " Lee"}));
+        stays(&mut h, &next, next_at, "the whole name is typed");
+        gesture(&mut h, "ui.key", json!({"key": "Enter"}));
+        h.step();
+        assert!(h.app.ui.unnamed_selected.is_empty(), "the face was named");
+        stays(&mut h, &next, at, "named: the next face took its place");
+    }
+}
+
+#[test]
+fn the_naming_bar_does_not_move_the_faces_at_the_top_of_the_view() {
+    name_two_faces_through_the_bar([1000.0, 700.0], 0.0);
+}
+
+#[test]
+fn the_naming_bar_does_not_move_the_faces_of_a_scrolled_view() {
+    name_two_faces_through_the_bar([1000.0, 700.0], 60.0);
+}
+
+#[test]
+fn the_naming_bar_does_not_move_faces_that_all_fit_in_the_view() {
+    name_two_faces_through_the_bar([1000.0, 1300.0], 0.0);
+}
+
+#[test]
+fn scrolling_past_the_last_face_does_not_make_the_page_longer() {
+    let mut h = reversed_in([1000.0, 700.0]);
+    let over = places(&mut h)[0].1;
+    let settle = |h: &mut Headless| {
+        for _ in 0..60 {
+            h.step();
+        }
+        h.settle(T);
+    };
+    gesture(&mut h, "ui.move", json!({"x": over[0] + 5, "y": over[1] + 5}));
+    gesture(&mut h, "ui.scroll", json!({"dy": -5000.0}));
+    settle(&mut h);
+    let at_the_end = places(&mut h);
+    // fingers on a trackpad pull the page past its end, and let it go
+    gesture(&mut h, "ui.scroll", json!({"dy": 0.0, "source": "trackpad", "phase": "start"}));
+    for _ in 0..5 {
+        gesture(&mut h, "ui.scroll", json!({"dy": -80.0, "source": "trackpad"}));
+        h.step();
+    }
+    assert_ne!(places(&mut h), at_the_end, "past the end");
+    gesture(&mut h, "ui.scroll", json!({"dy": 0.0, "source": "trackpad", "phase": "end"}));
+    settle(&mut h);
+    assert_eq!(places(&mut h), at_the_end);
 }

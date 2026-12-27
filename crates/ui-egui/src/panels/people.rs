@@ -57,6 +57,10 @@ pub struct Layout {
     cards: f32,
     /// How far the view was scrolled.
     top: f32,
+    /// Where the scrolled view started on the screen, below the naming bar.
+    screen_top: f32,
+    /// The height of all there is to scroll through.
+    height: f32,
 }
 
 /// The height `count` person cards take, `cols` a row.
@@ -135,13 +139,20 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let (edge, tile) = (card_edge(thumb), tile_edge(thumb));
     let row_h = edge + NAME_H + GAP;
     let mut scroll = egui::ScrollArea::vertical().auto_shrink(false);
-    // a row of person cards that came or went above the faces (someone new was named, or the last face of someone) moves
-    // the view by its height while unnamed faces are in view, so that they stay where they are on the screen
+    // a row of person cards that came or went above the faces (someone new was named, or the last face of someone), and the
+    // naming bar or its row of names, which take room above the view, move the view by their height while unnamed faces are
+    // in view, so that they stay where they are on the screen
+    let screen_top = ui.available_rect_before_wrap().top();
     let faces_in_view = app.caches.unnamed_seen.shown.is_some_and(|shown| shown.on_screen > 0);
+    // how far down the page may reach past its last face to let the view stay where it is
+    let mut room = 0.0;
     if let Some(was) = app.caches.people_layout.filter(|was| faces_in_view && was.row_h == row_h) {
-        let moved = cards_height(people.len(), was.cols, row_h) - was.cards;
+        let moved = cards_height(people.len(), was.cols, row_h) - was.cards + screen_top - was.screen_top;
+        // (no further than it did, unless the view is moved: scrolling past the end must not make the page longer)
+        room = was.height;
         if moved != 0.0 {
             scroll = scroll.vertical_scroll_offset((was.top + moved).max(0.0));
+            room = f32::INFINITY;
         }
     }
     scroll.show_viewport(ui, |ui, viewport| {
@@ -149,13 +160,15 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let cols = columns(width, edge);
         let rows = people.len().div_ceil(cols);
         let named_h = cards_height(people.len(), cols, row_h);
-        if super::detail::host::live(ui) {
-            app.caches.people_layout = Some(Layout { cols, row_h, cards: named_h, top: viewport.top() });
-        }
         let (tile_cols, tile_row) = (columns(width, tile), tile + GAP);
         let tile_rows = tiles.len().div_ceil(tile_cols);
         let section_top = named_h + 6.0;
-        let (area, _) = ui.allocate_exact_size(vec2(width, section_top + SECTION_H + tile_rows as f32 * tile_row + PAD), Sense::hover());
+        let height = (section_top + SECTION_H + tile_rows as f32 * tile_row + PAD).max(viewport.bottom().min(room));
+        // (an off-screen screenshot lays the window out for itself: the window did not move)
+        if super::detail::host::live(ui) && !app.drawing_offscreen {
+            app.caches.people_layout = Some(Layout { cols, row_h, cards: named_h, top: viewport.top(), screen_top, height });
+        }
+        let (area, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
         let visible = |top: f32, rows: usize, row_h: f32| {
             let first = ((viewport.top() - top) / row_h).floor().max(0.0) as usize;
             let last = (((viewport.bottom() - top) / row_h).ceil().max(0.0) as usize).min(rows);
