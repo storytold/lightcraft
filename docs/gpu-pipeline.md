@@ -647,7 +647,7 @@ A view's stages keep an uploaded source only up to 96 MB (a Preview-level source
   caches and frees any buffers they return to the pool. The displayed textures stay on screen.
   The next edit rebuilds the stages. Pending work or a zoom window (including Before and
   Compare) prevents both idle trims so the next pan can reuse the uploaded original.
-- Leaving the Detail view (for the grid, Compare, Reference, Survey, Map, People) lets go at once
+- Leaving the Detail view (for the grid, Compare, Reference, Survey, Map, People, or a slideshow started from it) lets go at once
   of the stage caches of the loupe, its zoomed-in windows, Before and Hover (in the browser, the
   render workers drop theirs too, and a job sent to them before that renders without them), the
   queued work of those views and of the loupe's stand-ins (the photo's while the loupe renders it,
@@ -655,8 +655,10 @@ A view's stages keep an uploaded source only up to 96 MB (a Preview-level source
   stand-in asked for again), the zoomed-in windows' pictures, and the look-ahead's work (queued and
   running stand-ins, prepared decodes and thumbnails; a running job's memory stays counted until it
   ends). The look-ahead keeps one record of what it asked for and how each attempt ended: on return
-  it asks again only for what was queued or running, not for a stand-in made or failed, until that
-  photo changes or leaves the plan. A render already running finishes and then lets go of its
+  it asks again only for what was dropped (queued work, and a running stand-in, whose result is
+  thrown away), not for a stand-in made or failed, until that photo changes or leaves the plan. A
+  running decode or thumbnail runs on and its result is used, so it is not asked again, however it
+  ends. A render already running finishes and then lets go of its
   stage cache. Finished pictures stay (the loupe, Before, Hover, the stand-ins
   and finished look-ahead stand-ins): going back shows them with no new render, and only the first
   edit there rebuilds the stages (issue #6792). The scopes, the histogram and the tone curve's

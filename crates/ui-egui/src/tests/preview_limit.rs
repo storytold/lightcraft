@@ -594,6 +594,34 @@ mod in_the_loupe {
         assert!(!h.app.renderer.is_pending(Slot::Before), "no new Before render to go back");
     }
 
+    // Given an edited photo in Detail, zoomed in with Before and After side by side, when a slideshow
+    // starts from there, then what only Detail uses goes as for any other view (its stage caches and
+    // its windows) while the slides render; ending the slideshow goes back to Detail, whose pictures
+    // were kept (#6792)
+    #[test]
+    fn a_slideshow_started_from_detail_lets_go_of_its_working_images() {
+        let (_fx, mut h, _) = detail();
+        h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "light.exposure", "value": 0.5}}), T);
+        h.app.ui.before_after = crate::state::BeforeAfter::SideBySide;
+        h.request("engine.execute", json!({"command": "view.zoom100"}), T);
+        h.settle(SETTLE);
+        assert!(stage_bytes(&h) > 0, "the loupe keeps its stages for the next drag");
+        assert!(tile(&h, Slot::Region).is_some(), "a zoomed-in window is shown");
+        let before = h.app.renderer.textures.get(&Slot::Before).map(|t| t.key).expect("Before is shown");
+        let r = h.request("engine.execute", json!({"command": "view.slideshow", "params": {"interval": 60, "fadeDuration": 0}}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        assert!(h.app.ui.slideshow.is_some() && h.app.ui.view == crate::state::ViewMode::Detail, "playing, started from Detail");
+        assert_eq!(stage_bytes(&h), 0, "nothing of the loupe's or Before's stages is kept during the slideshow");
+        assert_eq!((tile(&h, Slot::Region), h.app.region_view), (None, None), "nor its windows");
+        assert!(h.step_until(SETTLE, |h| h.app.renderer.textures.keys().any(|s| matches!(s, Slot::Slide(_)))), "the slides still render");
+        assert_eq!(h.app.renderer.textures.get(&Slot::Before).map(|t| t.key), Some(before), "Before's picture is kept");
+        let r = h.request("engine.execute", json!({"command": "slideshow.end"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        assert!(h.app.ui.slideshow.is_none() && h.app.renderer.textures.contains_key(&Slot::Main), "back in Detail, the photo is shown");
+    }
+
     /// Runs every job at once, except the loupe's, which it starts and keeps running until the test
     /// finishes it ([`finish_main`]); records the views whose stages it was told to retire.
     #[derive(Default)]

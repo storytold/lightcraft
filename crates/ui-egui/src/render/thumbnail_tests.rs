@@ -4112,6 +4112,60 @@ fn a_retry_signal_brings_back_a_neighbours_unreadable_camera_preview_on_the_next
     }
 }
 
+// Given a neighbour's thumbnail running when Detail is left, whose camera preview turns out unreadable
+// while another view is shown, then the return to Detail does not read it again: the job was let go,
+// not dropped (it ran on and its result was used), so only a step asks for it again (review of #7034)
+#[test]
+fn a_thumbnail_running_when_detail_is_left_is_not_asked_again_on_return() {
+    use crate::panels::detail::{Prepare, update_look_ahead};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let Gated { mut app, ctx, gate, .. } = gated_loupe();
+    // (photo 2's camera preview, read for its thumbnail, waits for the gate and can't be read; its
+    // file can't be rendered either, so the thumbnail fails)
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (g, n) = (gate.clone(), reads.clone());
+    app.session.media.preview_loader = Some(Arc::new(move |path: &str, edge| {
+        if path != "r2.cr3" {
+            return Some(lightcraft_raster::Rgba8 { width: 4, height: 4, data: vec![[200, 100, 50, 255]; 16] });
+        }
+        if edge >= 200 {
+            n.fetch_add(1, Ordering::SeqCst);
+            drop(g.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        }
+        None
+    }));
+    app.session.media.file_loader = Some(Arc::new(|_, _, _| Err("No such file or directory (os error 2)".into())));
+    let prepare = Prepare::of(1, lightcraft_engine::prep::Scope::All);
+    let wait = |app: &mut crate::LightcraftApp, done: &dyn Fn(&crate::LightcraftApp) -> bool, what: &str| {
+        let t0 = std::time::Instant::now();
+        while !done(app) {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(20), "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.renderer.poll(&ctx, &mut app.session);
+        }
+    };
+    let thumbs = [Slot::Thumb(PhotoId(2)), Slot::ThumbQuick(PhotoId(2))];
+    let running = |a: &crate::LightcraftApp| thumbs.iter().any(|&s| a.renderer.is_pending(s) && !a.renderer.is_queued(s));
+    let held = gate.lock().unwrap();
+    app.ui.view = crate::state::ViewMode::Detail;
+    update_look_ahead(&mut app, PhotoId(1), 64, true, prepare, 384 << 20);
+    assert!(ahead_asked(&app).contains(&("thumbnail", 2)), "photo 2's thumbnail is asked for ahead");
+    wait(&mut app, &|a| reads.load(Ordering::SeqCst) >= 1 && running(a), "the thumbnail never started");
+    app.ui.view = crate::state::ViewMode::PhotoGrid;
+    crate::panels::compare::prepare(&mut app);
+    assert!(running(&app), "a running thumbnail can't be stopped: it runs on");
+    drop(held);
+    wait(&mut app, &|a| !thumbs.iter().any(|&s| a.renderer.is_pending(s)), "the thumbnail never ended");
+    assert!(app.renderer.thumb(PhotoId(2)).is_none(), "its camera preview couldn't be read");
+    let read = reads.load(Ordering::SeqCst);
+    app.ui.view = crate::state::ViewMode::Detail;
+    update_look_ahead(&mut app, PhotoId(1), 64, true, prepare, 384 << 20);
+    assert!(!ahead_asked(&app).contains(&("thumbnail", 2)), "the return doesn't ask for it again: {:?}", ahead_asked(&app));
+    assert!(!thumbs.iter().any(|&s| app.renderer.is_pending(s)), "nothing reads its camera preview again");
+    wait(&mut app, &|a| !a.renderer.neighbours_pending(), "the look-ahead never settled");
+    assert_eq!(reads.load(Ordering::SeqCst), read, "its camera preview isn't read again on the return");
+}
+
 // Given a neighbour's stand-in running when Detail is left, then its memory stays counted until its
 // worker ends and nothing replaces it over that memory; its result, which arrives outside Detail, is
 // thrown away, and the look-ahead asks for it again (review of #7034)

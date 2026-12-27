@@ -1399,39 +1399,46 @@ impl Renderer {
     /// so no stand-in is made outside the plan's budget. A running decode or thumbnail can't be
     /// stopped and its result is used (the source caches, the photo's thumbnail), so it is let go:
     /// its memory counts until it ends, and a plan on return may take it back. A thumbnail request a
-    /// view took over stays. The photos of what went are noted: on return the planner asks again for
-    /// those alone. Runs every frame outside Detail and finds nothing to do once its work is let go.
+    /// view took over stays.
+    ///
+    /// Only work that will not run, or whose result nobody gets, is noted as dropped (see
+    /// [`ahead::Attempts::note_dropped`]): on return the planner asks again for that alone. A job let
+    /// go runs on and its result is used, so it is not asked again, however it ends. Runs every frame
+    /// outside Detail and finds nothing to do once its work is dropped or let go.
     pub(crate) fn drop_ahead_work(&mut self) {
-        let ours: Vec<(ahead::Work, Slot, PhotoId, bool)> = [ahead::Work::StandIn, ahead::Work::Decode, ahead::Work::Thumbnail]
+        let ours: Vec<(ahead::Work, Slot, PhotoId)> = [ahead::Work::StandIn, ahead::Work::Decode, ahead::Work::Thumbnail]
             .into_iter()
             .flat_map(|w| {
                 self.ahead
                     .of(w)
-                    .filter_map(|a| match a.outcome {
-                        ahead::Outcome::Pending { wanted, ours: true } => Some((a.work, a.slot, a.photo, wanted)),
-                        _ => None,
-                    })
+                    .filter(|a| matches!(a.outcome, ahead::Outcome::Pending { ours: true, .. }))
+                    .map(|a| (a.work, a.slot, a.photo))
                     .collect::<Vec<_>>()
             })
             .collect();
-        for (work, slot, photo, wanted) in ours {
-            if self.drop_queued(slot) {
+        for (work, slot, photo) in ours {
+            let dropped = if self.drop_queued(slot) {
                 if let Slot::ThumbQuick(id) = slot {
                     self.forget_quick_note(id);
                 }
+                true
             } else if !self.pending.contains_key(&slot) {
+                // (its job is gone already: nothing runs for it)
                 self.ahead.remove(slot);
+                true
             } else if work == ahead::Work::StandIn {
                 self.ahead.detach(slot, true);
                 self.pending.remove(&slot);
                 self.requests.remove(&slot);
-            } else if wanted {
-                self.ahead.unwant(slot);
+                true
             } else {
-                // (let go on an earlier frame, still running: nothing changed)
-                continue;
+                // (running on, its result used: let go, not dropped; a no-op when it already was)
+                self.ahead.unwant(slot);
+                false
+            };
+            if dropped {
+                self.ahead.note_dropped(work, photo);
             }
-            self.ahead.note_dropped(work, photo);
         }
     }
 
@@ -1799,8 +1806,8 @@ impl Renderer {
         self.ahead.orphaned()
     }
 
-    /// Whether look-ahead work was dropped or let go since the last call (Detail was left, see
-    /// [`Self::drop_ahead_work`]), and the photos whose thumbnails were: the plan stands, and that
+    /// Whether look-ahead work was dropped since the last call (Detail was left, see
+    /// [`Self::drop_ahead_work`]: it will not run, or its result is thrown away), and the photos whose thumbnails were: the plan stands, and that
     /// work is asked for again (a stand-in's or decode's by its entry, see [`Self::submit_ahead`]).
     pub(crate) fn take_ahead_dropped(&mut self) -> Option<Vec<PhotoId>> {
         let dropped = self.ahead.take_dropped();

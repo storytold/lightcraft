@@ -2,7 +2,8 @@
 //! decode, a thumbnail), by the job's key (the photo and its look), with how it went and what it
 //! holds (its request and estimated working memory). It is the one place that says what the
 //! look-ahead has asked for: the planner asks for what has no entry, leaving Detail drops the
-//! unfinished entries as a whole (and notes their photos, asked for again on return), and a
+//! unfinished entries as a whole (and notes the work that will not run or whose result is thrown
+//! away, asked for again on return; a running job whose result is used is let go, not noted), and a
 //! finished stand-in or decode stays until its key changes or its photo leaves the plan.
 //!
 //! Whether an unfinished job is still queued or already running is the job queue's to say
@@ -75,8 +76,9 @@ pub(crate) struct Attempts {
     /// Running jobs nobody waits for any more (their result is thrown away when it arrives):
     /// request id → estimated memory, held until the worker is done.
     let_go: Vec<(u64, u64)>,
-    /// The work whose unfinished entries were dropped or let go since the planner last looked
-    /// (Detail left): its plan is the same, and it asks again for that work alone.
+    /// The work dropped since the planner last looked (Detail left): its job will not run, or its
+    /// result is thrown away. The plan is the same, and it asks again for that work alone. A job let
+    /// go (it runs on and its result is used) is never here.
     dropped: Vec<(Work, PhotoId)>,
 }
 
@@ -256,7 +258,7 @@ impl Attempts {
         !self.let_go.is_empty() || self.list.iter().any(|a| a.ours() && in_flight(a.slot))
     }
 
-    /// `photo`'s unfinished `work` was dropped or let go: see `dropped`.
+    /// `photo`'s unfinished `work` was dropped (it will not run, or nobody gets its result): see `dropped`.
     pub(crate) fn note_dropped(&mut self, work: Work, photo: PhotoId) {
         if !self.dropped.contains(&(work, photo)) {
             self.dropped.push((work, photo));
