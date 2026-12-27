@@ -2817,7 +2817,8 @@ mod smart_provenance_tests {
         let target = super::SmartWhiteTarget::new(&session.media, &photo).unwrap();
         session.commit("Add", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
         {
-            let _locks = old.lock();
+            let lock = super::smart_write_lock(&dir);
+            let _locks = old.lock(&lock);
             super::write_smart_preview(&dir, &path, &bytes, crate::lens_profiles::cache_key(), read, &[target], &old).unwrap();
         }
 
