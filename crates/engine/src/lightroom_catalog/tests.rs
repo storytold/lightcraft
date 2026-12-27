@@ -672,8 +672,10 @@ fn a_new_library_takes_the_catalog_develop_over_the_files_own_xmp() {
 /// set and the packet leaves out is the file's older edit, not kept. So for a new import, a browsed record not changed
 /// since (its original there or offline), a new record of an original whose bytes match another library photo's, and a
 /// photo an earlier row of the same file gave only metadata (a caption). So too for the third row of a matching-bytes
-/// original whose second row, untouched, put it back to the state it was made with (its file's alone). Before, the
-/// packet merged onto the sidecar's settings and the file's Contrast stayed.
+/// original whose second row, untouched, put it back to the state it was made with (its file's alone), and for one
+/// whose bytes match a photo a person chose a lens profile for: the new record takes that lens as a fact of the
+/// bytes, not as a person's edit, also when the catalog is imported again. Before, the packet merged onto the
+/// sidecar's settings and the file's Contrast stayed.
 #[test]
 fn a_cached_xmp_only_row_doesnt_keep_the_files_other_sliders() {
     use SqlValue::{Integer as I, Null as N, Text as T};
@@ -692,6 +694,7 @@ fn a_cached_xmp_only_row_doesnt_keep_the_files_other_sliders() {
         "browsed, rated",
         "imported before",
         "same bytes",
+        "same bytes, lens chosen",
         "after a caption row",
         "same bytes, after an untouched row",
     ];
@@ -741,7 +744,7 @@ fn a_cached_xmp_only_row_doesnt_keep_the_files_other_sliders() {
             // an earlier File > Import of the folder, nothing changed since
             "imported before" => Some((path.clone(), false)),
             // another photo of the library with the same bytes, no sidecar of its own
-            "same bytes" | "same bytes, after an untouched row" => {
+            "same bytes" | "same bytes, lens chosen" | "same bytes, after an untouched row" => {
                 std::fs::create_dir_all(dir.join("Other")).unwrap();
                 std::fs::write(dir.join("Other/copy.ARW"), b"original").unwrap();
                 Some((dir.join("Other/copy.ARW").to_string_lossy().to_string(), false))
@@ -758,25 +761,38 @@ fn a_cached_xmp_only_row_doesnt_keep_the_files_other_sliders() {
                 s.commit("Rating", Op::SetRating { id, rating: 3 }).unwrap();
                 assert!(!s.catalog.photo(id).unwrap().untouched_local(), "{case}: the record counts as changed");
             }
+            if case == "same bytes, lens chosen" {
+                // a lens profile chosen by hand for the other photo (the record fact the new record copies with the bytes)
+                let lens = lightcraft_develop::EmbeddedLens { source: lightcraft_develop::LensSource::Chosen, ..Default::default() };
+                s.commit("Lens Profile", Op::SetEmbeddedLens { id, lens: Some(Box::new(lens)) }).unwrap();
+            }
         }
         if case == "browsed, original offline" {
             // (the import doesn't promote the Local record: it finds it with its original gone)
             std::fs::remove_dir_all(dir.join("Photos")).unwrap();
         }
-        let mut job = crate::lightroom_job::LightroomJob::new(&mut s, source, false).unwrap();
-        let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
-        let r = crate::lightroom_job::commit_prepared(&mut s, prepared).unwrap().report;
-        let p = s.catalog.photos().find(|p| matches!(&p.source, Source::File { path: at } if *at == path)).unwrap();
-        if case.starts_with("same bytes") {
-            assert_eq!(s.catalog.len(), 2, "{case}: a record of its own: {r}");
-        }
-        let look = p.import_defaults();
-        assert!(p.develop.light.exposure < 0.0, "{case}: the packet's Exposure: {r}");
-        assert_eq!(p.develop.light.contrast, look.light.contrast, "{case}: not the file's Contrast: {r}");
-        assert_eq!(r["preservedExistingEdits"], 0, "{case}: {r}");
-        if case == "after a caption row" {
-            assert_eq!(s.catalog.len(), 1, "{case}: one record for the file: {r}");
-            assert_eq!(p.meta.caption, "Harbour", "{case}: the first row's caption stays: {r}");
+        // (the lens case imports the catalog a second time: nobody here touched the photo in between)
+        let rounds = if case == "same bytes, lens chosen" { 2 } else { 1 };
+        for round in 1..=rounds {
+            let mut job = crate::lightroom_job::LightroomJob::new(&mut s, source.clone(), false).unwrap();
+            let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
+            let r = crate::lightroom_job::commit_prepared(&mut s, prepared).unwrap().report;
+            let p = s.catalog.photos().find(|p| matches!(&p.source, Source::File { path: at } if *at == path)).unwrap();
+            if case.starts_with("same bytes") {
+                assert_eq!(s.catalog.len(), 2, "{case}, import {round}: a record of its own: {r}");
+            }
+            if case == "same bytes, lens chosen" {
+                assert_eq!(p.embedded_lens.as_ref().map(|l| l.source), Some(lightcraft_develop::LensSource::Chosen), "{case}: the bytes' lens");
+                assert!(!p.edited_here(), "{case}, import {round}: nobody here edited the new record: {r}");
+            }
+            let look = p.import_defaults();
+            assert!(p.develop.light.exposure < 0.0, "{case}, import {round}: the packet's Exposure: {r}");
+            assert_eq!(p.develop.light.contrast, look.light.contrast, "{case}, import {round}: not the file's Contrast: {r}");
+            assert_eq!(r["preservedExistingEdits"], 0, "{case}, import {round}: {r}");
+            if case == "after a caption row" {
+                assert_eq!(s.catalog.len(), 1, "{case}: one record for the file: {r}");
+                assert_eq!(p.meta.caption, "Harbour", "{case}: the first row's caption stays: {r}");
+            }
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -6081,6 +6097,70 @@ fn an_older_unedited_record_says_who_made_a_catalogs_settings() {
     s.execute("edit.undo", &json!({})).unwrap();
     let p = s.catalog.photo(id).unwrap();
     assert!(!p.settings_by_no_one && p.edited.is_none() && p.develop.light.exposure == 0.0, "as it was");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Review of #6885: the import repairs an older record's word that nobody made its settings by removing the record
+/// and adding it back. Its albums with their manual order, its stack, versions, keywords and flag and the selection
+/// come out as an import of the same library with the word already said gives them (no repair), and its undo gives
+/// back the library as it was.
+#[test]
+fn repairing_an_older_records_word_keeps_its_albums_stack_versions_and_selection() {
+    let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-6885-repair-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Photos")).unwrap();
+    std::fs::write(dir.join("Photos/test.ARW"), b"original").unwrap();
+    let source = catalog_naming(&dir, "test.ARW", 1.0, None);
+    let path = dir.join("Photos/test.ARW").to_string_lossy().to_string();
+    // the same library twice: the photo's record an earlier version wrote (no word), and one that says it
+    let library = |said: bool| {
+        let mut s = arw_session();
+        let id = library_photo(&mut s, &path, |p| {
+            p.content_hash = None;
+            p.settings_by_no_one = said;
+            p.flag = Flag::Reject;
+            p.meta.keywords = vec!["harbour".into(), "boats".into()];
+            let settings = Arc::new(lightcraft_develop::DevelopSettings::default());
+            p.versions = vec![lightcraft_catalog::Version { name: "Kept".into(), created: "before".into(), settings, auto: false }];
+        });
+        let peer = library_photo(&mut s, "/missing/peer.ARW", |p| p.content_hash = None);
+        let mut album = Album::new(s.catalog.alloc_album_id(), "Harbour");
+        album.photos = vec![id, peer];
+        s.commit("Album", Op::AddAlbum { album: album.clone() }).unwrap();
+        // a manual order that differs from the members' order
+        s.commit("Order", Op::SetAlbumPhotoOrder { id: album.id, order: vec![peer, id] }).unwrap();
+        let stack = lightcraft_catalog::Stack { id: s.catalog.alloc_stack_id(), photos: vec![peer, id], collapsed: true };
+        s.commit("Stack", Op::AddStack { stack }).unwrap();
+        s.selection = crate::Selection { ids: vec![peer, id], active: Some(id) };
+        (s, id)
+    };
+    let state = |s: &crate::Session| {
+        let photos: Vec<Photo> = s
+            .catalog
+            .photos()
+            .map(|p| {
+                let mut p = (**p).clone();
+                p.settings_by_no_one = false;
+                p
+            })
+            .collect();
+        (photos, s.catalog.albums().cloned().collect::<Vec<_>>(), s.catalog.stacks().cloned().collect::<Vec<_>>(), s.selection.clone())
+    };
+    let (mut repaired, id) = library(false);
+    let (mut said, _) = library(true);
+    let before = repaired.catalog.to_snapshot();
+    let (_, albums, stacks, selection) = state(&repaired);
+    let r = import_catalog(&mut repaired, &source);
+    import_catalog(&mut said, &source);
+    assert!(repaired.catalog.photo(id).unwrap().settings_by_no_one, "the word is repaired: {r}");
+    assert!(repaired.catalog.photo(id).unwrap().develop.light.exposure > 0.0, "the catalog's settings: {r}");
+    assert_eq!(state(&repaired), state(&said), "as an import that needs no repair: {r}");
+    let (photos, after_albums, after_stacks, after_selection) = state(&repaired);
+    assert_eq!((after_albums, after_stacks, after_selection), (albums, stacks, selection), "{r}");
+    let p = photos.iter().find(|p| p.id == id).unwrap();
+    assert_eq!((p.versions.len(), p.meta.keywords.len()), (1, 2), "its versions and keywords: {r}");
+    repaired.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(repaired.catalog.to_snapshot(), before, "undo gives back the library as it was");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

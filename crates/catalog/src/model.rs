@@ -388,7 +388,8 @@ pub struct HistoryStep {
 /// Who made a photo's develop settings, as its record says ([`Photo::settings_by`], #3434).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsBy {
-    /// A person changed them in LightCraft: History lists the change.
+    /// A person changed them in LightCraft: History lists the change (in a record an earlier version wrote, a lens
+    /// profile chosen by hand can stand for it).
     Person,
     /// Nobody here: they are what an import or a browse gave the photo (its import look, its file's XMP, a
     /// catalogue's), as [`Photo::settings_by_no_one`] says, and History has no step.
@@ -842,10 +843,12 @@ impl Photo {
     /// Who made the photo's develop settings, as the record says (#3434). Every change a person makes in LightCraft (a
     /// slider, Reset, a preset, Paste, Sync, a snapshot, a lens chosen, the import dialog's preset or adjustments, a
     /// command, Read Metadata from File, Clear History) adds a History step. So:
-    /// - a History step, or a lens profile chosen by hand (versions before choosing one added a step have the choice
-    ///   without one): [`SettingsBy::Person`];
+    /// - a History step: [`SettingsBy::Person`];
     /// - else [`Photo::settings_by_no_one`], which an import, a browse or a catalogue import sets on the record it gives
-    ///   settings: [`SettingsBy::NoOne`];
+    ///   settings: [`SettingsBy::NoOne`]. It outranks the lens fact below: a record's lens is a fact of its file,
+    ///   copied with it to another record of the same bytes, and says nothing about who made that record's settings;
+    /// - else a lens profile chosen by hand: [`SettingsBy::Person`]. Only records an earlier version wrote, before
+    ///   choosing a lens added a History step, have the choice without one, and those never carry the word above;
     /// - else an edit time: [`SettingsBy::Unknown`], a record an earlier version wrote, which set the edit time for a
     ///   person's change and for settings read from a file alike. A record this version makes from a sidecar
     ///   LightCraft saved without saying who made its settings stays so too;
@@ -854,9 +857,13 @@ impl Photo {
     /// LightCraft's own settings read back from a photo's XMP sidecar are a person's when the sidecar says so
     /// (`lc:edited`), with a step of their own.
     pub fn settings_by(&self) -> SettingsBy {
-        if !self.history.is_empty() || self.embedded_lens.as_ref().is_some_and(|l| l.source == lightcraft_develop::LensSource::Chosen) {
+        if !self.history.is_empty() {
             SettingsBy::Person
-        } else if !self.settings_by_no_one && self.edited.is_some() {
+        } else if self.settings_by_no_one {
+            SettingsBy::NoOne
+        } else if self.embedded_lens.as_ref().is_some_and(|l| l.source == lightcraft_develop::LensSource::Chosen) {
+            SettingsBy::Person
+        } else if self.edited.is_some() {
             SettingsBy::Unknown
         } else {
             SettingsBy::NoOne
