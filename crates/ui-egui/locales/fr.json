@@ -3748,5 +3748,6 @@
   "Force Quit": "Forcer à quitter",
   "Cancel Quit": "Annuler la fermeture",
   "Waiting for Trash to finish": "En attente de la fin de l’opération sur la corbeille",
-  "Wait for Move Files to Trash to finish before switching libraries": "Attendez la fin du placement des fichiers dans la corbeille avant de changer de bibliothèque"
+  "Wait for Move Files to Trash to finish before switching libraries": "Attendez la fin du placement des fichiers dans la corbeille avant de changer de bibliothèque",
+  "the craft-fonts families": "les familles craft-fonts"
 }
