@@ -196,7 +196,8 @@ pub(crate) fn handle_bulk_key(app: &mut LightcraftApp, ctx: &egui::Context) -> b
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
     let t = Tokens::get(ui.ctx());
     let now = ui.input(|i| i.time);
-    if app.caches.more_seen.visit(&name.trim().to_lowercase(), ui.ctx().cumulative_pass_nr()) {
+    // (an off-screen screenshot counts its own passes: it is no visit)
+    if !app.drawing_offscreen && app.caches.more_seen.visit(&name.trim().to_lowercase(), ui.ctx().cumulative_pass_nr()) {
         // opened again: More is in the engine's order, not where its faces were kept last time
         app.caches.person_page = None;
     }

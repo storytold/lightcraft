@@ -111,7 +111,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     super::chips::show(app, ui, &chips);
     // what is selected below, and the box to name it with
     super::unnamed::naming_bar(app, ui);
-    if app.caches.unnamed_seen.visit("", ui.ctx().cumulative_pass_nr()) {
+    // (an off-screen screenshot counts its own passes: it is no visit)
+    if !app.drawing_offscreen && app.caches.unnamed_seen.visit("", ui.ctx().cumulative_pass_nr()) {
         // opened again: the faces are in the engine's order, not where they were kept last time
         app.caches.unnamed = None;
     }

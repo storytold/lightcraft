@@ -114,6 +114,20 @@ fn opening_people_again_shows_the_faces_in_the_engines_order() {
     assert!(again.len() > 1 && again.is_sorted(), "in the engine's order: {again:?}");
 }
 
+#[test]
+fn an_off_screen_screenshot_leaves_the_faces_where_they_are() {
+    let mut h = reversed();
+    let named = tiles(&mut h).0[0];
+    run(&mut h, "faces.nameFaces", json!({"faces": [{"photo": named.0, "index": named.1}], "name": "Ann Lee"}));
+    let (kept, _) = tiles(&mut h);
+    assert!(kept[0] > kept[1], "the faces kept their places: {kept:?}");
+    let ctx = h.view.ctx.clone();
+    h.app.headless_screenshot(&ctx, false);
+    h.step();
+    h.step();
+    assert_eq!(tiles(&mut h).0, kept);
+}
+
 /// The tiles whose id starts with `prefix`: the id and the top, top to bottom.
 fn tops(h: &mut Headless, prefix: &str) -> Vec<(String, i64)> {
     let r = h.request("ui.widgets", json!({"filter": prefix}), T);
