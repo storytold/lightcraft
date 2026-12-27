@@ -713,24 +713,22 @@ fn plan_with<'a>(source: Src<'_>, info: &SourceInfo, s: &'a DevelopSettings, req
     let mut fixed_air = None;
     let mut frame_context = None;
     let mut keep = None;
-    // a proxy of one fixed size whatever the output's, so a thumbnail, a preview, a window and an export share the range
-    let range_of = |frame: &geometry::Frame| {
-        let (pw, ph) = RenderRequest::fit(hs_range::PROXY_EDGE, hs_range::PROXY_EDGE).size(frame);
-        local::frame_range(source, info, s, frame, pw.max(1), ph.max(1))
-    };
-    let mut hs_range = if measure && hs_range::wanted(s, lr_tone) { range_of(&frame) } else { None };
-    if let Some(range) = &mut hs_range
-        && range.light.is_some()
-    {
-        // (a crop keeps the light of its photo)
-        let photo = geometry::Frame { downscale: frame.downscale, ..photo_frame(src, info, s) };
-        if photo != frame
-            && let Some(whole) = range_of(&photo)
-        {
-            range.measured_on(&whole);
-        }
-    }
     let haze = (measure && haze::wanted(s)).then(|| haze::for_frame(source, info, s, &frame));
+    // a proxy of one fixed size whatever the output's, so a thumbnail, a preview, a window and an export share the range
+    let range_of = |frame: &geometry::Frame, whole, haze| {
+        let (pw, ph) = RenderRequest::fit(hs_range::PROXY_EDGE, hs_range::PROXY_EDGE).size(frame);
+        local::frame_range(source, info, s, frame, (pw.max(1), ph.max(1)), whole, haze)
+    };
+    // (a crop keeps the light of its photo, which is measured on a frame of its own)
+    let photo = (measure && hs_range::shadows_relative(s, lr_tone))
+        .then(|| geometry::Frame { downscale: frame.downscale, ..photo_frame(src, info, s) })
+        .filter(|photo| *photo != frame);
+    let mut hs_range = if measure && hs_range::wanted(s, lr_tone) { range_of(&frame, photo.is_none(), haze.as_ref()) } else { None };
+    if let (Some(range), Some(photo)) = (&mut hs_range, &photo)
+        && let Some(light) = range_of(photo, true, None)
+    {
+        range.measured_on(&light);
+    }
     let full = (frame.clone(), full_w, full_h);
     let (frame, w, h) = match req.window {
         Some(win) => {

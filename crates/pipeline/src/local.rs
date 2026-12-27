@@ -654,8 +654,8 @@ pub(crate) fn frame_airlight(src: Src<'_>, info: &SourceInfo, s: &DevelopSetting
 }
 
 /// The tonal range of the whole output frame for process V18's Highlights and process V42's Shadows ([`crate::hs_range`]):
-/// measured in the base layer of a small render of it (`proxy_w` px wide), so that a window, a preview and an export of one
-/// photo share it. Before exposure, like [`Prepared::base`](crate::Prepared), and after the same stages before it that
+/// measured in the base layer of a small render of it (`proxy_w` × `proxy_h`), so that a window, a preview and an export of
+/// one photo share it. Before exposure, like [`Prepared::base`](crate::Prepared), and after the same stages before it that
 /// change tone: Convert Negative when it is on, the camera's local tone mapping when it is on, then the white balance (as
 /// `lin_cpu`). The light that Shadows reads is measured on the tones after Dehaze and Exposure's compression too.
 ///
@@ -663,18 +663,25 @@ pub(crate) fn frame_airlight(src: Src<'_>, info: &SourceInfo, s: &DevelopSetting
 /// white balance, the local tone map, Convert Negative and, where Shadows reads the light, the stages that move it), so the
 /// renders of one slider drag measure it once (review on #4100), but for a drag of Dehaze, or of Exposure on a rendered
 /// source, with Shadows set.
+///
+/// `whole`: the frame is the whole photo. A crop takes its light from there ([`crate::hs_range::FrameRange::measured_on`]), so
+/// the stages that move only the light are left out for it. `haze` is this frame's map where the caller has built it. Those
+/// of a borrowed source are not kept, so asking [`crate::haze::for_frame`] for it again would build it twice (review on
+/// #6877).
 pub(crate) fn frame_range(
     src: Src<'_>,
     info: &SourceInfo,
     s: &DevelopSettings,
     frame: &Frame,
-    proxy_w: usize,
-    proxy_h: usize,
+    (proxy_w, proxy_h): (usize, usize),
+    whole: bool,
+    haze: Option<&Arc<crate::haze::HazeMap>>,
 ) -> Option<crate::hs_range::FrameRange> {
     type Key = (Frame, usize, usize, Process, usize, bool, Option<[[u32; 3]; 3]>, Option<SameMap>, Option<String>, Option<(f32, f32)>);
     static CACHE: SourceCache<Key, Option<crate::hs_range::FrameRange>> = SourceCache::new(FRAME_RANGES_KEPT);
     let frame = &Frame { downscale: crate::hs_range::proxy_filter(s.process.process(), frame.downscale), ..frame.clone() };
     let ppl = frame.px_per_long(proxy_w);
+    let stages = if whole { crate::finish::uneven_stages(s, info) } else { (1.0, 0.0) };
     let key: Key = (
         frame.clone(),
         proxy_w,
@@ -685,9 +692,9 @@ pub(crate) fn frame_range(
         wb_matrix_for(info, s).map(|m| m.map(|r| r.map(f32::to_bits))),
         SameMap::of(info, s),
         crate::negative::enabled(s).then(|| format!("{:?}", s.negative)),
-        reads_light(info, s).then(|| crate::finish::uneven_stages(s, info)),
+        reads_light(info, s).then_some(stages),
     );
-    CACHE.get(src, key, || frame_range_uncached(src, info, s, frame, proxy_w, proxy_h))
+    CACHE.get(src, key, || frame_range_uncached(src, info, s, frame, (proxy_w, proxy_h), stages, haze))
 }
 
 /// Whether a slider reads the light of [`frame_range`]: global Shadows, so far.
@@ -698,14 +705,15 @@ fn reads_light(info: &SourceInfo, s: &DevelopSettings) -> bool {
 /// How many frame ranges [`frame_range`] keeps (a few bytes each, under 0.6 MB where Shadows reads the light).
 const FRAME_RANGES_KEPT: usize = 16;
 
-/// [`frame_range`], measured.
+/// [`frame_range`], measured, with the light after the [`uneven_stages`](crate::finish::uneven_stages) `stages`.
 fn frame_range_uncached(
     src: Src<'_>,
     info: &SourceInfo,
     s: &DevelopSettings,
     frame: &Frame,
-    proxy_w: usize,
-    proxy_h: usize,
+    (proxy_w, proxy_h): (usize, usize),
+    stages: (f32, f32),
+    haze: Option<&Arc<crate::haze::HazeMap>>,
 ) -> Option<crate::hs_range::FrameRange> {
     let mut img = Rgb32f::clone(&frame_proxy(src, frame, proxy_w, proxy_h));
     // (the positive of a negative, as the render it stands in for sees it)
@@ -722,8 +730,7 @@ fn frame_range_uncached(
     let mean = layer(&img.map(log_mean));
     let to_mean = mean.zip_map(&base, |m, l| m - l);
     // Shadows reads the tones that Exposure and Dehaze leave, so its light is measured on them.
-    let stages = crate::finish::uneven_stages(s, info);
-    let haze = (stages.1 != 0.0).then(|| crate::haze::for_frame(src, info, s, frame));
+    let haze = (stages.1 != 0.0).then(|| haze.cloned().unwrap_or_else(|| crate::haze::for_frame(src, info, s, frame)));
     let shifted = crate::finish::uneven_shift(&img, stages, haze.as_deref()).map(|shift| mean.zip_map(&shift, |t, d| t + d));
     let tones = shifted.as_ref().unwrap_or(&mean);
     Some(crate::hs_range::FrameRange { light: crate::hs_range::FrameLight::of(&mean.data, &tones.data, to_mean), ..range })
@@ -848,7 +855,7 @@ mod tests {
             let mut s = s.clone();
             s.profile.camera_local_tone = on;
             let frame = crate::frame_for(&src, &info, &s, true);
-            frame_range(Src::Borrowed(&src), &info, &s, &frame, 96, 64).expect("a range")
+            frame_range(Src::Borrowed(&src), &info, &s, &frame, (96, 64), true, None).expect("a range")
         };
         let (off, on) = (range(false), range(true));
         // the brightened right lifts the top of the range by up to log2(4) = 2 stops, the dark end by less
@@ -859,7 +866,7 @@ mod tests {
         s.profile.camera_local_tone = true;
         let src = Arc::new(src);
         let frame = crate::frame_for(&src, &info, &s, true);
-        let kept = |info: &SourceInfo| frame_range(Src::Shared(&src), info, &s, &frame, 96, 64).expect("a range");
+        let kept = |info: &SourceInfo| frame_range(Src::Shared(&src), info, &s, &frame, (96, 64), true, None).expect("a range");
         let before = kept(&info);
         Arc::make_mut(info.local_tone.as_mut().expect("a map")).map.gains = vec![1.0, 1.0];
         let after = kept(&info);
@@ -896,7 +903,8 @@ mod tests {
             let info = SourceInfo { raw, ..Default::default() };
             for s in variants.iter().chain(variants.iter()) {
                 let frame = crate::frame_for(&src, &info, s, true);
-                assert_eq!(frame_range(Src::Shared(&src), &info, s, &frame, 96, 64), frame_range(Src::Borrowed(&src), &info, s, &frame, 96, 64));
+                let range = |src: Src<'_>| frame_range(src, &info, s, &frame, (96, 64), true, None);
+                assert_eq!(range(Src::Shared(&src)), range(Src::Borrowed(&src)));
             }
         }
     }
