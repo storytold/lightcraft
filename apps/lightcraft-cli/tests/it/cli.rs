@@ -1585,13 +1585,14 @@ fn render_applies_ai_denoise_and_leaves_no_temporary_files() {
     let (input, temp, config) = (tmp("denoise-render.dng"), tmp("denoise-render-temp"), tmp("denoise-render-config"));
     noisy_dng(&input);
     std::fs::create_dir_all(&temp).unwrap();
-    let render = |input: &std::path::Path, out: &std::path::Path, amount: &str| {
+    let render_in = |temp: &std::path::Path, input: &std::path::Path, out: &std::path::Path, amount: &str| {
         Command::new(binary())
             .args(["render", input.to_str().unwrap(), "-o", out.to_str().unwrap(), "--set", &format!("enhance.denoise={amount}")])
-            .envs([("TMPDIR", &temp), ("TMP", &temp), ("TEMP", &temp), ("LIGHTCRAFT_CONFIG_DIR", &config)])
+            .envs([("TMPDIR", temp), ("TMP", temp), ("TEMP", temp), ("LIGHTCRAFT_CONFIG_DIR", config.as_path())])
             .output()
             .unwrap()
     };
+    let render = |input: &std::path::Path, out: &std::path::Path, amount: &str| render_in(&temp, input, out, amount);
     let left = || std::fs::read_dir(&temp).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir()).collect::<Vec<_>>();
     let (plain, clean) = (tmp("denoise-render-plain.png"), tmp("denoise-render-clean.png"));
     for (out, amount) in [(&plain, "0"), (&clean, "100")] {
@@ -1610,6 +1611,9 @@ fn render_applies_ai_denoise_and_leaves_no_temporary_files() {
     let o = render(&png, &tmp("denoise-render-png.png"), "100");
     assert!(o.status.success() && String::from_utf8_lossy(&o.stderr).contains("AI Denoise was not applied"), "{o:?}");
     assert_eq!(left(), Vec::<std::path::PathBuf>::new());
+    // and one that isn't a raw needs no temporary folder at all
+    let o = render_in(&temp.join("missing"), &png, &tmp("denoise-render-no-temp.png"), "100");
+    assert!(o.status.success() && String::from_utf8_lossy(&o.stderr).contains("AI Denoise was not applied"), "{o:?}");
     // a folder is in the way of the output file
     let taken = tmp("denoise-render-taken.png");
     std::fs::create_dir_all(taken.join("x")).unwrap();
