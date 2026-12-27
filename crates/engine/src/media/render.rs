@@ -40,6 +40,9 @@ pub struct RenderJob {
     /// Shown on screen at once and not kept: the result may stay on the GPU as a texture
     /// ([`Self::on_screen`]).
     pub on_screen: bool,
+    /// An export: it fails when its source can't render the measured look its settings name, rather than come out with
+    /// the starting look ([`crate::camera_looks::missing`]).
+    pub needs_look: bool,
     /// Compose the render into a slideshow slide ([`Self::with_slide`]).
     pub slide: Option<Arc<crate::slide::SlideCompose>>,
     /// A face tile that can be cut from the raw's embedded preview, tried before `source`
@@ -572,6 +575,23 @@ impl RenderJob {
                 }
                 let src = corrected.as_ref().unwrap_or(src);
                 let info = source.info_or(std::mem::take(&mut self.info));
+                let missing_look = crate::camera_looks::missing(&self.settings, &info, source.from_proxy);
+                if let Some(why) = missing_look.as_ref().filter(|_| self.needs_look) {
+                    return RenderResult {
+                        request_id: self.request_id,
+                        source_key: self.source_key,
+                        photo: self.photo,
+                        level: self.level,
+                        key: self.key,
+                        rendered: Err(why.to_string()),
+                        gpu_fallback: None,
+                        loaded: None,
+                        quick: None,
+                        display: None,
+                        frame: None,
+                        slide_photo: None,
+                    };
+                }
                 let fits_alpha = |a: &lightcraft_raster::Plane, size| (a.width, a.height) == size && a.data.len() == a.width.saturating_mul(a.height);
                 if self.request.alpha && info.alpha.as_ref().is_some_and(|a| !fits_alpha(a, (src.width, src.height))) {
                     return self.failed("the source transparency does not match the image".into());
@@ -720,7 +740,7 @@ impl RenderJob {
                 let proxy_fallback = source.from_proxy && matches!(self.source, SourceRef::File { .. });
                 // The camera profiles can change between making the job and reading the file.
                 let same_profiles = self.profiles.is_some_and(|profiles| source.fits_profiles(profiles));
-                let can_keep = !missing_denoise && !proxy_fallback && same_profiles;
+                let can_keep = !missing_denoise && !proxy_fallback && same_profiles && missing_look.is_none();
                 let saved = if require_thumbnail && !same_profiles {
                     // (a preview build keeps the picture itself, and must not count this one as built)
                     Err("the camera profiles changed while the preview was built: build it again".into())
@@ -848,6 +868,7 @@ pub fn develop_reporting(
     (rendered, fallback)
 }
 
+/// Render `src` with `s`: on the GPU when it handles the render, else on the CPU (with the reason the GPU fell back).
 fn develop_image(
     src: &Arc<Rgb32f>,
     info: &SourceInfo,

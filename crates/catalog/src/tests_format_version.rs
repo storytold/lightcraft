@@ -1,7 +1,7 @@
 //! Issue #102: catalog format versions. Older formats load and are upgraded; a newer format is
 //! refused with a clear error and left untouched (never read in part, truncated or set aside).
 
-use crate::journal::{LOG, SNAPSHOT, VERSION, encode_record};
+use crate::journal::{FORMATS, LOG, SNAPSHOT, VERSION, encode_record};
 use crate::*;
 use lightcraft_develop::{Mask, PointColor};
 
@@ -634,7 +634,7 @@ fn v13_analysis_loads_unarranged_and_is_upgraded() {
 }
 
 #[test]
-fn upgrades_from_v15_through_v34_preserve_denoiser_choices_and_prior_ignored_faces() {
+fn upgrades_from_v15_through_v35_preserve_denoiser_choices_and_prior_ignored_faces() {
     // Include an intentionally unpinned denoise edit: these earlier builds already migrated the
     // old global model, so opening their catalogs must not ask for it or pin the edit to it.
     let body = r#"{"photos":{
@@ -646,9 +646,10 @@ fn upgrades_from_v15_through_v34_preserve_denoiser_choices_and_prior_ignored_fac
     },"albums":{},"next_photo":3,"next_album":1}"#;
     // From format 16, a lens lookup stamp can appear alongside an earlier feature build's ignored region.
     let lens_record = r#"{"op":"setLensChecked","id":2,"checked":"1:00000000000000ff"}"#;
-    // The earlier Face Ignore build stamped 34 without a defaults block.
-    for version in 15..=34 {
-        let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{version},\"seq\":0,\"catalog\":{body}}}").into_bytes();
+    // The earlier Face Ignore build stamped 34 without defaults; its v35 snapshot stated them.
+    for version in 15..=35 {
+        let defaults = if version == 35 { format!("\"defaults\":{},", crate::stored::base().0) } else { String::new() };
+        let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{version},\"seq\":0,{defaults}\"catalog\":{body}}}").into_bytes();
         let store = MemStore::new();
         store.set(SNAPSHOT, snapshot.clone());
         if version >= 16 {
@@ -933,6 +934,102 @@ fn v26_custom_order_replays_and_survives_the_face_ignore_upgrade() {
     assert_eq!(upgraded.album(duplicate).unwrap().photo_order, order);
 }
 
+#[test]
+fn a_bokeh_shape_is_protected_while_the_library_is_in_its_old_format() {
+    for version in [34, 35] {
+        assert_bokeh_shape_is_protected(version);
+    }
+}
+
+fn assert_bokeh_shape_is_protected(version: u32) {
+    use lightcraft_develop::Bokeh;
+    let files = MemStore::new();
+    let (base, old_log, _) = legacy_parts();
+    files.set(SNAPSHOT, snap_at(version, &base, &format!("\"defaults\":{},", crate::stored::base().0)));
+    files.set(LOG, old_log.into_bytes());
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut catalog, report) = Journal::open(Box::new(store)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    let seq = journal.seq();
+    let id = catalog.photos().next().unwrap().id;
+    let set = |bokeh: Bokeh| {
+        let mut settings = DevelopSettings::default();
+        settings.lens_blur.bokeh = bokeh;
+        Op::SetDevelop { id, settings: Arc::new(settings), label: "Bokeh".into(), edited: None }
+    };
+    let (circle, ring) = (set(Bokeh::Circle), set(Bokeh::Ring));
+    let batch = Op::Batch { ops: vec![set(Bokeh::CatEye)] };
+    catalog.apply(circle.clone()).unwrap();
+    catalog.apply(ring.clone()).unwrap();
+    catalog.apply(batch.clone()).unwrap();
+    journal.append(&[circle.clone(), ring.clone(), batch.clone()]).unwrap();
+    let log = String::from_utf8(files.get(LOG).unwrap()).unwrap();
+    let mut tail = log.lines().rev();
+    let (protected_batch, protected_ring) = (tail.next().unwrap(), tail.next().unwrap());
+    assert_eq!(tail.next().unwrap(), encode_record(seq + 1, &circle), "a circle stays readable");
+    for (line, op) in [(protected_ring, &ring), (protected_batch, &batch)] {
+        assert_eq!(journal::decode_record(line).map(|(_, op)| op), Some(op.clone()));
+        let body = line.split_once(",\"op\":").unwrap().1.strip_suffix('}').unwrap();
+        assert!(serde_json::from_str::<Op>(body).is_err(), "an older build refuses it");
+    }
+
+    // a crash before the upgrade replays the tagged records
+    let crashed = MemStore::new();
+    crashed.set(SNAPSHOT, files.get(SNAPSHOT).unwrap());
+    crashed.set(LOG, log.into_bytes());
+    let (_, reopened, _) = Journal::open(Box::new(crashed)).unwrap();
+    assert_eq!(reopened.photo(id).unwrap().develop.lens_blur.bokeh, Bokeh::CatEye);
+}
+
+#[test]
+fn a_bokeh_shape_beside_older_protected_fields_is_refused_by_format_33() {
+    use lightcraft_develop::Bokeh;
+    let files = MemStore::new();
+    let (base, old_log, _) = legacy_parts();
+    // below every format that has a journal tag, so each check matches
+    let old_snap = format!("{{\"format\":\"lightcraft-catalog\",\"version\":14,\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot());
+    files.set(SNAPSHOT, old_snap.into_bytes());
+    files.set(LOG, old_log.into_bytes());
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut catalog, _) = Journal::open(Box::new(store)).unwrap();
+    let id = catalog.photos().next().unwrap().id;
+    let mut settings = DevelopSettings::default();
+    settings.lens_blur.bokeh = Bokeh::Ring;
+    let shaped = Arc::new(settings.clone());
+    settings.enhance.denoise_model = Some(DenoiseModelPin { id: "custom".into(), version: "2".into(), sha256: None });
+    let pinned = Arc::new(settings);
+    let step = |settings, start| Op::PushHistory { id, step: HistoryStep { label: IMPORT_STEP.into(), settings, start } };
+    let album = Album { photo_order: vec![id], photos: vec![id], ..Album::new(catalog.alloc_album_id(), "Ordered") };
+    let set = |settings| Op::SetDevelop { id, settings, label: "Bokeh".into(), edited: None };
+    let ops = [
+        Op::Batch { ops: vec![set(shaped.clone()), step(shaped.clone(), true)] },
+        Op::Batch { ops: vec![set(shaped), Op::AddAlbum { album }] },
+        set(pinned),
+    ];
+    for op in &ops {
+        catalog.apply(op.clone()).unwrap();
+    }
+    journal.append(&ops).unwrap();
+    let log = String::from_utf8(files.get(LOG).unwrap()).unwrap();
+    // what a format-33 build knows: a plain op, or one of the older tags around one
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "op", rename_all = "camelCase")]
+    enum Format33 {
+        PinnedDenoise { change: Op },
+        StartStep { change: Op },
+        PinnedAlbumOrder { change: Op },
+    }
+    let lines: Vec<&str> = log.lines().collect();
+    for (line, op) in lines[lines.len() - ops.len()..].iter().zip(&ops) {
+        assert_eq!(journal::decode_record(line).map(|(_, op)| op), Some(op.clone()));
+        let body = line.split_once(",\"op\":").unwrap().1.strip_suffix('}').unwrap();
+        assert!(serde_json::from_str::<Op>(body).is_err(), "{body}");
+        let format33 = serde_json::from_str(body)
+            .map(|(Format33::PinnedDenoise { change } | Format33::StartStep { change } | Format33::PinnedAlbumOrder { change })| change);
+        assert!(format33.is_err(), "a format-33 build refuses it: {body}");
+    }
+}
+
 /// Both automatic and hand-picked profiles used five gain coefficients before v20. A library whose upgrade
 /// is deferred must not journal measured attenuation, which an older reader would refuse the whole library for;
 /// it is journaled once a snapshot has upgraded the library.
@@ -1117,9 +1214,10 @@ fn v27_dng_origins_remain_writable_and_survive_the_face_ignore_upgrade() {
 }
 
 /// Guard for the version rule (see `journal` → *Format versions*): adding an [`Op`] variant breaks
-/// this match. When it does, bump `journal::VERSION`, add a row to the format table, and add the
-/// variant here under the new version. A version that only adds serialized fields raises
-/// `NEWEST_FIELDS` instead.
+/// this match. When it does, add a row to `journal::FORMATS` (flagged `NEW_OP`, naming the op), the
+/// variant here under the new number and a sample of it to the list below (a variant that is neither
+/// sampled nor one of format 1's fails the test too). A format that only adds serialized fields is a
+/// `FIELDS` row instead.
 #[test]
 fn op_variants_are_versioned() {
     fn since(op: &Op) -> u32 {
@@ -1168,24 +1266,148 @@ fn op_variants_are_versioned() {
             Op::SetCountryCode { .. } => 32,
         }
     }
-    /// v35: `RegionKind::IgnoredFace`.
-    /// v34: the snapshot's `defaults`.
-    /// v33: `LocalAdjustments.grain`, `Mask.disabled_sections` and `Mask.point_colors`.
-    /// v32: `Meta.country_code`.
-    /// v31: `Photo.sensor_promoted` and the promotion stamp in `Op::SetContent.preview_checked`.
-    /// v30: `DevelopSettings.infrared`.
-    /// v29: `Filter.jpeg_only`.
-    /// v28: `Meta.fuji_recipe`, `Meta.fuji_recipe_known` and `Meta.fuji_recipe_recheck`.
-    /// v27: `Photo.dng_origin`.
-    /// v26: `Album.photo_order`; v25: `Meta.film_stock`, `film_camera` and `film_lens`.
-    /// v24: the `Negative` toning controls; v23: `Photo.sidecar_read_profile`; v22: `HistoryStep.start`;
-    /// v21 adds `Filter.missing` to saved smart albums;
-    /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
-    /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
-    /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 35;
-    let newest = since(&Op::SetDngOrigin { id: PhotoId(1), origin: None });
-    assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
+    // each op a later format added is named in the row of its format, and no other format says it adds one
+    let (id, album) = (PhotoId(1), AlbumId(1));
+    let added = [
+        Op::SetBrowsed { folder: String::new(), at: None },
+        Op::SetAlbumOrder { id: album, order: None },
+        Op::SetEmbeddedLens { id, lens: None },
+        Op::SetKeyword { path: String::new(), info: None },
+        Op::SetFolderRecord { folder: String::new(), record: None },
+        Op::SetAsShotWb { id, wb: None },
+        Op::SetHistoryCursor { id, cursor: None },
+        Op::SetLensChecked { id, checked: String::new() },
+        Op::SetSourceWb { id, wb: None, relative: None },
+        Op::SetSidecarReadProfile { id, profile: None },
+        Op::SetAlbumPhotoOrder { id: album, order: Vec::new() },
+        Op::SetDngOrigin { id, origin: None },
+        Op::SetCountryCode { id, code: String::new() },
+    ];
+    let mut versions = Vec::new();
+    for op in &added {
+        // (the variant's name, from the tag its record carries)
+        let tag = serde_json::to_value(op).unwrap()["op"].as_str().unwrap().to_string();
+        let mut chars = tag.chars();
+        let name: String = chars.next().into_iter().map(|c| c.to_ascii_uppercase()).chain(chars).collect();
+        let row = FORMATS.iter().find(|f| f.version == since(op)).unwrap();
+        assert!(row.adds_op && row.adds.contains(&format!("`Op::{name}`")), "{name}: {row:?}");
+        versions.push(row.version);
+    }
+    versions.sort_unstable();
+    versions.dedup();
+    // every variant is either sampled above (a later format's op) or one of format 1's: the tags serde knows
+    // are read off its unknown-variant error, so a new variant cannot slip past by being left out of the sample list
+    const FORMAT_1: [&str; 29] = [
+        "addPhoto",
+        "removePhoto",
+        "setRating",
+        "setFlag",
+        "setLabel",
+        "setDevelop",
+        "setMeta",
+        "setDeleted",
+        "setLocal",
+        "setVersions",
+        "setHistory",
+        "pushHistory",
+        "addAlbum",
+        "removeAlbum",
+        "renameAlbum",
+        "moveAlbum",
+        "setAlbumPhotos",
+        "setAlbumCover",
+        "setAlbumRules",
+        "addStack",
+        "removeStack",
+        "setStack",
+        "setCaptured",
+        "setAnalysis",
+        "setFile",
+        "relink",
+        "setContent",
+        "setLabelName",
+        "batch",
+    ];
+    let error = serde_json::from_str::<Op>(r#"{"op":"?"}"#).unwrap_err().to_string();
+    let listed = error.split_once("expected one of ").unwrap_or_else(|| panic!("no list of variants in: {error}")).1;
+    let mut known: Vec<&str> = listed.split('`').skip(1).step_by(2).collect();
+    let mut accounted: Vec<String> = FORMAT_1.iter().map(|t| t.to_string()).collect();
+    for op in &added {
+        assert_ne!(since(op), 1, "{op:?} was added after format 1");
+        accounted.push(serde_json::to_value(op).unwrap()["op"].as_str().unwrap().to_string());
+    }
+    known.sort_unstable();
+    accounted.sort_unstable();
+    assert_eq!(
+        known,
+        accounted.iter().map(String::as_str).collect::<Vec<_>>(),
+        "every op is a format 1 op or has a sample in `added` (and so a row naming it)"
+    );
+    let flagged: Vec<u32> = FORMATS.iter().filter(|f| f.here && f.adds_op).map(|f| f.version).collect();
+    assert_eq!(versions, flagged, "the formats that say they add an op are the ones that do");
+}
+
+/// Given the list of catalog formats, then each number is there once, in order and without a
+/// gap, and what this build writes is the newest of them it has (a number spoken for by a change
+/// that is not here yet, [`Format::here`] false, comes after it): a number never means two formats.
+#[test]
+fn a_format_number_means_one_format() {
+    let numbers: Vec<u32> = FORMATS.iter().map(|f| f.version).collect();
+    assert_eq!(numbers, (1..=FORMATS.len() as u32).collect::<Vec<_>>());
+    let here: Vec<u32> = FORMATS.iter().filter(|f| f.here).map(|f| f.version).collect();
+    assert_eq!(here, (1..=VERSION).collect::<Vec<_>>(), "this build has every format up to the one it writes, and none after");
+}
+
+/// The formats this build has that carry no fixture: 10 to 35 came with main, from builds whose libraries are not kept
+/// here (a fixture is what that build wrote, so none is made up).
+const WITHOUT_FIXTURE: std::ops::RangeInclusive<u32> = 10..=35;
+
+/// The library `fixtures/v<N>-catalog.*` holds, in format `N` (see the module docs of `journal` → *Format versions*).
+fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
+    match version {
+        6 => Some((include_str!("fixtures/v6-catalog.snap.json"), include_str!("fixtures/v6-catalog.log.jsonl"))),
+        7 => Some((include_str!("fixtures/v7-catalog.snap.json"), include_str!("fixtures/v7-catalog.log.jsonl"))),
+        8 => Some((include_str!("fixtures/v8-catalog.snap.json"), include_str!("fixtures/v8-catalog.log.jsonl"))),
+        9 => Some((include_str!("fixtures/v9-catalog.snap.json"), include_str!("fixtures/v9-catalog.log.jsonl"))),
+        36 => Some((include_str!("fixtures/v36-catalog.snap.json"), include_str!("fixtures/v36-catalog.log.jsonl"))),
+        _ => None,
+    }
+}
+
+/// Given a library written by the build of each format from 6 on (its fixture), when this build
+/// opens it, then it reads as that library and is left in this build's format. A format whose
+/// change is not in this build yet has no fixture here, nor do the ones in [`WITHOUT_FIXTURE`]; every other one must
+/// have its own.
+#[test]
+fn every_format_has_a_fixture_that_opens_as_it_was() {
+    for f in FORMATS.iter().filter(|f| f.version >= 6) {
+        let expected = crate::tests_stored::fixture_library(f.version);
+        let Some((snap, log)) = fixture(f.version) else {
+            assert!(
+                !f.here || WITHOUT_FIXTURE.contains(&f.version),
+                "format {} has no fixture (tests_stored::write_this_formats_fixture writes it)",
+                f.version
+            );
+            continue;
+        };
+        assert!(f.here, "format {} has a fixture: it is in this build", f.version);
+        assert!(snap.starts_with(&format!("{{\"format\":\"lightcraft-catalog\",\"version\":{},", f.version)), "v{}", f.version);
+        let m = MemStore::new();
+        m.set(SNAPSHOT, snap.as_bytes().to_vec());
+        m.set(LOG, log.as_bytes().to_vec());
+        let (_, mut loaded, r) = Journal::open(Box::new(m.clone())).unwrap();
+        loaded.revision = expected.revision;
+        assert_eq!(loaded, expected, "v{}", f.version);
+        assert_eq!((r.failed, r.upgraded_from), (0, (f.version != VERSION).then_some(f.version)), "v{}", f.version);
+        assert_eq!(snapshot_version(&m), u64::from(VERSION), "v{}", f.version);
+        // what it was rewritten as reads the same
+        let (_, mut again, _) = Journal::open(Box::new(m)).unwrap();
+        again.revision = expected.revision;
+        assert_eq!(again, expected, "v{} reopened", f.version);
+    }
+    for version in WITHOUT_FIXTURE {
+        assert!(fixture(version).is_none(), "format {version} is listed as having no fixture");
+    }
 }
 
 /// A v27 reader silently drops recipe metadata. Require the new snapshot before writing it, including known absence.
@@ -1779,7 +2001,7 @@ fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved()
     use lightcraft_develop::{EmbeddedLens, EmbeddedVignette, VignettePolynomial};
     use lightcraft_meta::RegionKind;
 
-    for version in 18..=34 {
+    for version in 18..=35 {
         let (base, log, _) = legacy_parts();
         let files = MemStore::new();
         let defaults = if version >= 34 { format!("\"defaults\":{},", crate::stored::base().0) } else { String::new() };
@@ -1842,6 +2064,9 @@ fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved()
         let toning = (version >= 24).then(|| {
             let mut settings = (*photo.develop).clone();
             settings.infrared = version >= 30;
+            if version == 35 {
+                settings.lens_blur.bokeh = lightcraft_develop::Bokeh::Ring;
+            }
             if version >= 33 {
                 let mut mask = Mask::default();
                 mask.adjust.grain = 20.0;
@@ -1876,6 +2101,7 @@ fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved()
         assert_eq!(reopened.sidecar_read_profile, profile, "the format-23 sidecar profile survives the upgrade");
         if let Some(settings) = toning {
             assert_eq!(reopened.develop.negative, settings.negative, "the format-24 film toning survives the upgrade");
+            assert_eq!(reopened.develop.lens_blur.bokeh, settings.lens_blur.bokeh, "the format-35 bokeh shape survives the upgrade");
             assert_eq!(reopened.develop.masks, settings.masks, "the format-33 mask effects survive the upgrade");
         }
         if let Some(lens) = shading {
@@ -2039,14 +2265,6 @@ impl Store for Refusing {
     }
     fn describe(&self) -> String {
         "refusing".into()
-    }
-}
-
-/// The library `fixtures/v<N>-catalog.*` holds, written by the build of format `N`.
-fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
-    match version {
-        6 => Some((include_str!("fixtures/v6-catalog.snap.json"), include_str!("fixtures/v6-catalog.log.jsonl"))),
-        _ => None,
     }
 }
 
