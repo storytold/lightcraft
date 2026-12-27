@@ -1382,6 +1382,7 @@ impl Renderer {
         }
         self.note_request(slot, job.key, priority, "requested", || render_subject(slot, job.photo, Some(&job.origin)));
         let superseded = self.supersede_ahead(slot);
+        let displaced = self.pending.get(&slot).map(|p| p.0);
         self.pending.insert(slot, (job.key, priority));
         if slot == Slot::Scopes {
             self.scope_spaces.retain(|(k, _)| *k != job.key);
@@ -1401,6 +1402,9 @@ impl Renderer {
             let waiting = self.queue.len();
             self.queue.retain(|q| q.slot != slot);
             self.settle_superseded(superseded, self.queue.len() != waiting);
+            if self.queue.len() != waiting {
+                self.preview_ask_never_runs(slot, displaced);
+            }
             self.queue.push(Queued { slot, priority, seq: self.seq, job });
             self.dispatch(); // an idle worker starts now rather than next frame
             return;
@@ -1423,6 +1427,9 @@ impl Renderer {
             }),
         );
         self.settle_superseded(superseded, replaced);
+        if replaced {
+            self.preview_ask_never_runs(slot, displaced);
+        }
     }
 
     /// Prepare a visible import preview at its size bucket, retaining a sharper existing texture.
@@ -2668,22 +2675,28 @@ impl Renderer {
     /// asked for, carries the Blending preview's saturated grading (`saturated`), or `None`: nothing is asked for
     /// now. A superseded draft of the slot is still taken ([`Self::is_newer_draft`]), except one that was asked with
     /// the other answer: pressing or releasing Alt must not show the old colours again until the new render
-    /// arrives. Past [`PREVIEW_ASKS_KEPT`] keys the oldest one whose job is done is forgotten first, so a job still
-    /// running keeps its answer however many keys come after it; a stored HDR histogram of the other answer is
-    /// dropped.
+    /// arrives. Past [`PREVIEW_ASKS_KEPT`] keys the oldest one whose job is over is forgotten first (one whose job
+    /// came back or was replaced while it waited), so a job still running keeps its answer however many keys come
+    /// after it. The answer of what the slot shows (its texture, or the stored HDR histogram) is never forgotten
+    /// while it is shown. A stored HDR histogram of the other answer is dropped.
     pub fn want_preview_state(&mut self, slot: Slot, key: Option<u64>, saturated: bool) {
+        // (what is shown keeps its answer: the checks of the shown colours read it)
+        let live = if slot == Slot::HdrHistogram { self.live_hdr_histogram.as_ref().map(|l| l.1) } else { None };
+        let shown = self.textures.get(&slot).map(|t| t.key).or(live);
         let asks = self.preview_asks.entry(slot).or_default();
         asks.saturated = saturated;
         if let Some(key) = key {
+            // (the key of what is shown is asked for again every frame, and no job comes of it: it stays done)
+            let done = Some(key) == shown && asks.keys.iter().any(|ask| ask.key == key && ask.done);
             asks.keys.retain(|ask| ask.key != key);
             if asks.keys.len() >= PREVIEW_ASKS_KEPT {
-                if let Some(at) = asks.keys.iter().position(|ask| ask.done) {
+                if let Some(at) = asks.keys.iter().position(|ask| ask.done && Some(ask.key) != shown) {
                     asks.keys.remove(at);
                 } else if asks.keys.len() >= PREVIEW_ASKS_LIMIT {
                     asks.keys.pop_front();
                 }
             }
-            asks.keys.push_back(PreviewAsk { key, saturated, done: false });
+            asks.keys.push_back(PreviewAsk { key, saturated, done });
         }
         if slot == Slot::HdrHistogram && self.live_hdr_histogram.as_ref().is_some_and(|l| self.preview_superseded(slot, l.1)) {
             self.live_hdr_histogram = None;
@@ -2693,6 +2706,14 @@ impl Renderer {
     /// Whether the job `key` of `slot` was asked with the other saturated-grading answer than the one wanted now.
     fn preview_superseded(&self, slot: Slot, key: u64) -> bool {
         self.preview_asks.get(&slot).is_some_and(|asks| asks.keys.iter().any(|ask| ask.key == key && ask.saturated != asks.saturated))
+    }
+
+    /// The queued job `key` of `slot` (if one) was replaced by a newer one before it ran, so it never reports back:
+    /// its answer may be forgotten when room is needed.
+    fn preview_ask_never_runs(&mut self, slot: Slot, key: Option<u64>) {
+        if let Some(key) = key {
+            self.preview_ask_done(slot, key);
+        }
     }
 
     /// The result of the job `key` of `slot` has come back: its answer may be forgotten when room is needed.

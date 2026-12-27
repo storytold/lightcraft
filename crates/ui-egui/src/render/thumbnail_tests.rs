@@ -1560,6 +1560,25 @@ fn a_job_still_running_keeps_its_blending_preview_answer_however_many_keys_follo
 }
 
 #[test]
+fn jobs_replaced_while_they_wait_do_not_crowd_out_the_answers_that_matter() {
+    let (mut app, _work, _ctx) = fixture();
+    // a job that runs for the whole drag, asked with Alt held
+    app.renderer.want_preview_state(Slot::Region, Some(1), true);
+    // then far more asks than the limit, each replaced by the next before it ran
+    for key in 10..10 + 3 * PREVIEW_ASKS_LIMIT as u64 {
+        app.renderer.want_preview_state(Slot::Region, Some(key), false);
+        app.renderer.preview_ask_never_runs(Slot::Region, Some(key));
+    }
+    assert!(app.renderer.preview_superseded(Slot::Region, 1), "the running job keeps its answer");
+    let kept = app.renderer.preview_asks[&Slot::Region].keys.len();
+    assert!(kept <= PREVIEW_ASKS_KEPT, "{kept} answers kept");
+    // the newest ask is remembered, not thrown out by the next one
+    let newest = 9 + 3 * PREVIEW_ASKS_LIMIT as u64;
+    app.renderer.want_preview_state(Slot::Region, Some(newest + 1), false);
+    assert!(app.renderer.preview_asks[&Slot::Region].keys.iter().any(|ask| ask.key == newest));
+}
+
+#[test]
 fn the_newest_request_asked_with_the_other_blending_preview_answer_is_not_shown_and_is_asked_again() {
     let (mut app, work, ctx) = fixture();
     let job = app.session.render_job(PhotoId(1), 32, 32, false, true).unwrap();
