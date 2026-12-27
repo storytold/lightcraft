@@ -18,6 +18,10 @@ fn brush_in_use(app: &LightcraftApp, right: RightPanel) -> bool {
 /// As in Lightroom, a smooth-scrolling mouse and a two-finger trackpad swipe do the same (a line's
 /// worth of points a notch) instead of zooming or panning; pinch and ⌘-wheel still zoom.
 pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, right: RightPanel) {
+    // (the off-screen frame of a screenshot has no pointer: that is no release, and no pointer gone off the spot)
+    if app.drawing_offscreen {
+        return;
+    }
     super::retouch::end_unseen_spot_drag(app, ui, resp);
     let id = egui::Id::unique("brush-wheel");
     let now = ui.input(|i| i.time);

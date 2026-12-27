@@ -436,6 +436,30 @@ fn a_pin_drag_let_go_of_in_the_full_screen_preview_is_over() {
     assert_eq!(spots(&h).len(), before.len() + 1, "the first stroke paints");
 }
 
+/// A headless screenshot is drawn without a pointer: it ends neither a pin drag nor the wheel's step on a spot.
+#[test]
+fn a_screenshot_leaves_a_pin_drag_and_a_wheel_step_alone() {
+    let mut h = remove_tool();
+    let ctx = h.view.ctx.clone();
+    pointer(&mut h, "down", 0.4, 0.4);
+    pointer(&mut h, "up", 0.4, 0.4);
+    let steps = h.app.session.undo.len();
+    pointer(&mut h, "down", 0.4, 0.4);
+    pointer(&mut h, "drag", 0.4, 0.45);
+    pointer(&mut h, "drag", 0.4, 0.5);
+    let held = spots(&h);
+    h.app.headless_screenshot(&ctx, false);
+    pointer(&mut h, "drag", 0.4, 0.6);
+    assert_ne!(spots(&h), held, "the drag goes on");
+    pointer(&mut h, "up", 0.4, 0.6);
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step for the drag");
+    turn(&mut h);
+    let step = h.app.session.interaction_serial();
+    assert!(step.is_some(), "the wheel's step is open");
+    h.app.headless_screenshot(&ctx, false);
+    assert_eq!(h.app.session.interaction_serial(), step);
+}
+
 /// Once something else has ended a drag, the wheel leaves the spots and the brush alone until the button is up.
 #[test]
 fn the_wheel_waits_for_the_release_of_an_ended_drag() {
