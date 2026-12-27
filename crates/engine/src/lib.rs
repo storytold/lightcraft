@@ -166,6 +166,15 @@ pub const REDO_WITHOUT_TRASH: &str = "_withoutTrash";
 /// The most undo steps the history keeps; a commit past it drops the oldest.
 const UNDO_LIMIT: usize = 1000;
 
+/// End of a command's undo range, which later edits may have covered even at the history limit.
+#[derive(Clone, Copy, Debug)]
+pub struct UndoMark {
+    library: u64,
+    branch: u64,
+    commits: u64,
+    len: usize,
+}
+
 /// [`Session::before_step`]: the commit count, the length of the queue of ops not yet written to the library's log, and
 /// the history the step's commit would drop, set aside until the step is kept ([`Session::step_kept`]) or taken back
 /// ([`Session::take_back`]).
@@ -740,6 +749,8 @@ pub struct Session {
     /// its length can't tell how many steps a command just made; see [`Session::commits`]).
     commits: u64,
     pub redo: Vec<UndoEntry>,
+    /// An Undo followed by a new edit can leave a full stack the same length.
+    undo_branch: u64,
     /// Exact filesystem repairs from discarded history; catalog inverses stay discarded.
     pub(crate) pending_sidecar_repairs: Vec<rename::SidecarMove>,
     /// File restores that no longer have a matching undo or redo step.
@@ -1081,6 +1092,7 @@ impl Session {
             total: None,
             undo: Vec::new(),
             commits: 0,
+            undo_branch: 0,
             redo: Vec::new(),
             pending_sidecar_repairs: Vec::new(),
             pending_trash_restores: Arc::default(),
@@ -1882,6 +1894,38 @@ impl Session {
         self.commits
     }
 
+    /// Mark the end of a batch before yielding control to the user.
+    pub fn undo_mark(&self) -> UndoMark {
+        UndoMark { library: self.library_generation(), branch: self.undo_branch, commits: self.commits, len: self.undo.len() }
+    }
+
+    /// How many newer steps cover the batch, if its history is still intact. An intervening
+    /// switch to Custom Order can be passed to merge_undo, which keeps it separate and checks
+    /// album and photo conflicts. An ordinary edit must stay outside the range.
+    pub fn undo_gap(&self, mark: UndoMark) -> Option<(usize, bool)> {
+        let newer = usize::try_from(self.commits.wrapping_sub(mark.commits)).ok()?;
+        if mark.library != self.library_generation()
+            || mark.branch != self.undo_branch
+            || self.undo.len() != mark.len.saturating_add(newer).min(UNDO_LIMIT)
+        {
+            return None;
+        }
+        let tail = self.undo.get(self.undo.len().checked_sub(newer)?..)?;
+        Some((newer, tail.iter().all(|e| e.sort.is_some())))
+    }
+
+    /// Close only the recorded batch range. Later edits stay above it in their original order.
+    pub fn merge_undo_at(&mut self, mark: UndoMark, steps: usize, label: &str) {
+        let Some((newer, _)) = self.undo_gap(mark) else { return };
+        let end = self.undo.len() - newer;
+        if steps < 2 || steps > end {
+            return;
+        }
+        let later = self.undo.split_off(end);
+        self.merge_undo(steps, label);
+        self.undo.extend(later);
+    }
+
     /// Fold a command's last `steps` before its next batch could push the first of them out of history.
     /// Return how many remain, including any that [`Session::merge_undo`] had to keep apart.
     pub fn make_undo_room(&mut self, steps: usize, next: usize, label: impl FnOnce() -> String) -> usize {
@@ -1937,6 +1981,7 @@ impl Session {
         }
         let Some(stem_shares) = self.merged_stem_shares(&rename::RealFs, &folded) else { return };
         let tail = self.undo.split_off(self.undo.len() - n);
+        self.undo_branch = self.undo_branch.wrapping_add(1);
         let (kept, folded): (Vec<_>, Vec<_>) = tail.into_iter().partition(apart);
         let ops = folded.into_iter().rev().map(|e| e.op).collect();
         let merged = UndoEntry {
@@ -2211,6 +2256,7 @@ impl Session {
     pub(crate) fn undo_step_with(&mut self, fs: &dyn rename::MoveFs) -> Result<String> {
         self.refuse_while_trashing("edit.undo")?;
         let mut e = self.undo.pop().ok_or_else(|| EngineError::Other("nothing to undo".into()))?;
+        self.undo_branch = self.undo_branch.wrapping_add(1);
         let album_order = self.album_removal_order(&e.op);
         let redo = match self.apply_with_files(&mut e, fs) {
             Ok(r) => r,
@@ -2339,6 +2385,7 @@ impl Session {
 
     fn redo_checked_step(&mut self, fs: &dyn rename::MoveFs) -> Result<String> {
         let mut e = self.redo.pop().ok_or_else(|| EngineError::Other("nothing to redo".into()))?;
+        self.undo_branch = self.undo_branch.wrapping_add(1);
         match e.label.as_str() {
             cmd::missing::RELINK_LABEL => e.op = cmd::missing::redo_relink(&self.catalog, e.op),
             cmd::missing::FIND_LABEL => cmd::missing::redo_find(&self.catalog, &mut e.op),
