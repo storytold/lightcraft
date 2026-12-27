@@ -1109,7 +1109,7 @@ impl LightcraftApp {
                     n = n,
                     e = e
                 );
-                self.keep_after_save(text.clone(), None);
+                // no recovery entry: once saved this reads only "Library saved", told as briefly as any confirmation
                 self.ui.toast = Some((text, t + 6.0, None));
             }
             (None, true) => {
@@ -1130,11 +1130,11 @@ impl LightcraftApp {
     }
 
     /// The one rule for what a save that lands does to a toast that tells of the failed save: while the toast still
-    /// shows `shown`, it becomes `rest` (`None`: "Library saved"); any other toast is replaced by "Library saved".
-    /// The save warning and Edit In's toast set it here, and a notice joining either keeps it ([`Self::keep_notice_after_save`]).
+    /// shows `shown`, it becomes `rest`, for at least as long as a new toast; any other toast, and one with nothing
+    /// to keep (`rest` is `None`), is replaced by "Library saved" for the usual confirmation time. Edit In's toast sets
+    /// it here, and a notice joining it or the save warning keeps it ([`Self::keep_notice_after_save`]).
     pub(crate) fn keep_after_save(&mut self, shown: String, rest: Option<String>) {
-        let rest = rest.unwrap_or_else(|| crate::i18n::tr("Library saved").to_string());
-        self.ui.toast_once_saved = Some((shown, rest));
+        self.ui.toast_once_saved = rest.map(|rest| (shown, rest));
     }
 
     /// The toast went from `before` (`None`: nothing on screen) to `after` by telling `notice`. A save that lands later

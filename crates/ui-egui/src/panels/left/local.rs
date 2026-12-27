@@ -1509,6 +1509,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Makes saves fail and runs a command whose save fails, so the warning is on screen. Returns the warning.
+    fn fail_saves(h: &mut crate::headless::Headless, store: &crate::tests::unsaved::Flaky, name: &str) -> String {
+        store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let r =
+            h.request("engine.execute", serde_json::json!({"command": "album.create", "params": {"name": name}}), std::time::Duration::from_secs(20));
+        assert_eq!(r["ok"], false, "{r}");
+        h.step();
+        h.step();
+        let warning = h.app.ui.toast.clone().map(|t| t.0).unwrap_or_default();
+        assert!(warning.contains("not written to disk"), "the failed save is told: {warning}");
+        warning
+    }
+
+    /// Seconds the toast on screen has left.
+    fn toast_left(h: &crate::headless::Headless) -> f64 {
+        h.app.ui.toast.as_ref().map_or(0.0, |t| t.1 - h.app.tick_now())
+    }
+
+    /// The save lands while its warning is still on screen and nothing joined it: "Library saved" is told as briefly
+    /// as any confirmation. Before, it took over the warning's deadline and stayed up to six seconds.
+    #[test]
+    fn library_saved_after_a_plain_recovery_is_told_briefly() {
+        let (mut h, store) = flaky_app(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        fail_saves(&mut h, &store, "Kept");
+        assert!(toast_left(&h) > crate::TOAST_SECONDS, "the warning has longer than a confirmation left");
+        let after = recover(&mut h, &store);
+        assert_eq!(after, crate::i18n::tr("Library saved"));
+        assert!(toast_left(&h) <= crate::TOAST_SECONDS, "told as briefly as a confirmation: {}", toast_left(&h));
+    }
+
+    /// A notice joined the save warning: once the save lands the notice stays as long as a notice, not only as long
+    /// as the "Library saved" before it.
+    #[test]
+    fn a_notice_joined_to_the_save_warning_keeps_its_time_after_the_recovery() {
+        let (mut h, store) = flaky_app(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        fail_saves(&mut h, &store, "Kept");
+        let notice = cap_notice(&mut h, 1);
+        let after = recover(&mut h, &store);
+        assert!(after.contains(notice.as_str()) && after.contains(crate::i18n::tr("Library saved")), "the notice stays: {after}");
+        // what the test itself took since the notice was told, never close to a whole second
+        assert!(toast_left(&h) > crate::ERROR_TOAST_SECONDS - 1.0, "for as long as a notice: {}", toast_left(&h));
+    }
+
+    /// Edit In while saves already fail, and the save is all that went wrong: when it lands the toast reads "Library
+    /// saved" as briefly as any confirmation. Before, it kept Edit In's error deadline, up to six seconds.
+    #[test]
+    fn library_saved_after_edit_ins_failed_save_is_told_briefly() {
+        let dir = std::env::temp_dir().join(format!("lc-ui-local-edit-in-brief-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = lightcraft_raster::Rgba8 { width: 32, height: 24, data: vec![[90, 120, 150, 255]; 32 * 24] };
+        let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        std::fs::write(dir.join("a.png"), png).unwrap();
+        let services = crate::Services { png: None, open_with: Some(Box::new(|_: &str, _: &str| Ok(()))), ..Default::default() };
+        let (mut h, store) = flaky_app(lightcraft_engine::Session::new().with_fs(), services);
+        h.app.ui.settings.external_editor = "PhotoCraft".into();
+        let t = std::time::Duration::from_secs(20);
+        let r = h.request(
+            "engine.execute",
+            serde_json::json!({"command": "library.import", "params": {"paths": [dir.join("a.png").to_string_lossy()]}}),
+            t,
+        );
+        assert_eq!(r["ok"], true, "{r}");
+        let file = h.app.session.catalog.photos().find(|p| p.file_name == "a.png").expect("imported").id.0;
+        fail_saves(&mut h, &store, "Kept");
+        let r = h.request("engine.execute", serde_json::json!({"command": "photo.editInExternal", "params": {"ids": [file]}}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        let unsaved = r["result"]["notSaved"].as_str().expect("the save's error").to_owned();
+        assert!(r["result"]["notMade"].as_array().is_none_or(Vec::is_empty) && r["result"]["stacked"] != false, "only the save failed: {r}");
+        h.step();
+        let shown = h.app.ui.toast.clone().map(|t| t.0).unwrap_or_default();
+        assert!(shown.contains(unsaved.as_str()) && shown.contains("opened for editing"), "Edit In's toast is on screen: {shown}");
+        assert!(toast_left(&h) > crate::TOAST_SECONDS, "an error toast, longer than a confirmation");
+        let after = recover(&mut h, &store);
+        assert_eq!(after, crate::i18n::tr("Library saved"));
+        assert!(toast_left(&h) <= crate::TOAST_SECONDS, "told as briefly as a confirmation: {}", toast_left(&h));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A Local notice says what to do next: it stays as long as an error toast, alone or joining a short toast.
     /// Before, it got the short confirmation time.
     #[test]
