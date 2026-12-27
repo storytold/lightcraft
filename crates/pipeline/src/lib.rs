@@ -756,12 +756,12 @@ fn plan_with<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &
     };
     let geo = hash_of((format!("{frame:?}"), w, h));
     let (wb_t, wb_tint) = local::effective_wb(info, s);
+    let eyes = redeye::resolve(src, s, &frame, w, h, px_per_long);
     let d = &s.detail;
-    // (raw decoding keeps negative channels; from V19 the pipeline reads them signed)
-    let signed_source = info.raw && s.process.process() >= lightcraft_develop::Process::V19;
-    let signed_nr = signed_source && local::nr_params(s, detail_scale).1.is_some() && local::nrc_params(s, detail_scale).is_some();
-    // (the detector reads the source itself, signed with or without colour NR)
-    let eyes = redeye::resolve(src, s, &frame, w, h, px_per_long, signed_source);
+    let signed_nr = info.raw
+        && s.process.process() >= lightcraft_develop::Process::V19
+        && local::nr_params(s, detail_scale).1.is_some()
+        && local::nrc_params(s, detail_scale).is_some();
     let pre_nr_key = hash_of((
         geo,
         [wb_t, wb_tint, info.as_shot_temp, info.as_shot_tint].map(f64::to_bits),
@@ -931,16 +931,7 @@ pub fn black_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<f32>
             img
         })
         .collect();
-    noise_at_black(&tiles)
-}
-
-/// The noise at black of `tiles` (linear RGB keeping its sign, see [`nrc_joint::tiles`]): the
-/// per-channel deviation of their fitted noise model at the level where the signal equals its own
-/// noise ([`black_noise`]). `None` when no tile gave samples to measure. Red eye measures the
-/// source it finds pupils on with it too ([`redeye::resolve`]), so both judge a red against the
-/// noise of the samples they read.
-pub(crate) fn noise_at_black(tiles: &[Rgb32f]) -> Option<f32> {
-    let n = nrc_joint::noise_of_tiles(tiles);
+    let n = nrc_joint::noise_of_tiles(&tiles);
     if n.ymax.iter().all(|y| *y <= 0.0) {
         return None;
     }

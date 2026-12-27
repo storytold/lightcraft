@@ -377,18 +377,13 @@ fn a_red_at_the_noise_floor_is_not_red() {
 
     // through the render: red eye over a dark patch of noise and a dark pupil, no spots; the noise
     // at black is measured for red eye, and no pixel whose red is under a quarter of it is touched
-    // (the detector finds the pupil at its own size, `the_pupil_is_found_above_the_noise`: the
-    // correction is given a disc twice the pupil's, reaching the noise around it)
     let src = dark_pupil(0.012, 0.004, true, 0x5638_0002);
     let s = DevelopSettings { red_eye: vec![dark_eye()], ..settings() };
+    let (fixed, _) = linear(&src, &s, true);
     let (plain, _) = linear(&src, &settings(), true);
     let info = SourceInfo { raw: true, ..Default::default() };
-    let mut p = plan(&src, &info, &s, &RenderRequest::fit(N, N));
-    p.eyes = vec![EyeK { cx: 176.0, cy: 176.0, r: 16.0, ..p.eyes[0] }];
-    let black = crate::black_noise(&src, &info, &p);
-    let mut fixed = src.clone();
-    crate::lin_cpu(&mut fixed, &info, &p, black);
-    let black = black.unwrap_or(0.0);
+    let p = plan(&src, &info, &s, &RenderRequest::fit(N, N));
+    let black = crate::black_noise(&src, &info, &p).unwrap_or(0.0);
     assert!(black > 0.001, "the noise at black is measured: {black}");
     let (mut low, mut witnesses, mut changed) = (0, 0, 0);
     for (i, (a, b)) in fixed.data.iter().zip(&plain.data).enumerate() {
@@ -437,85 +432,4 @@ fn a_dark_red_eye_in_signed_noise_is_still_corrected() {
         assert!(with <= 1.05 * without, "r {r}, σ {sigma}: {with} of the red left, {without} without the floor");
     }
     assert!(differ > 0, "the floor leaves some pupil's reds");
-}
-
-/// A raw's linear patch: a 6 px pupil of colour `pupil` at `at` (pixels), in a dark iris and skin
-/// (`iris`) or in near-black, all under noise of deviation 0.004, times `scale` (an exposure).
-fn eye_in_noise(pupil: Option<((f32, f32), [f32; 3])>, iris: bool, scale: f32, seed: u64) -> Rgb32f {
-    let rng = std::cell::RefCell::new(Rng(seed));
-    Rgb32f::from_fn(N, N, |x, y| {
-        let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-        let base = match pupil {
-            Some(((px, py), c)) if (fx - px).hypot(fy - py) < 6.0 => c,
-            Some(((px, py), _)) if iris && (fx - px).hypot(fy - py) < 12.0 => [0.01; 3],
-            _ if iris => [0.03, 0.022, 0.018],
-            _ => [0.0; 3],
-        };
-        base.map(|v| scale * (v + 0.004 * rng.borrow_mut().normal()))
-    })
-}
-
-/// The pupil red eye finds in `src` (centre and radius, in units of `src`'s width) rendered at
-/// `size` with `s` (red eye added), on process V19 or (`!signed`) V18, as before.
-fn found_with(src: &Rgb32f, s: &DevelopSettings, signed: bool, size: usize) -> ((f32, f32), f32) {
-    let n = N as f64;
-    let eye = RedEye { center: Point::new(176.0 / n, 176.0 / n), rx: 28.0 / n, ry: 28.0 / n, ..Default::default() };
-    let mut s = DevelopSettings { red_eye: vec![eye], ..s.clone() };
-    if !signed {
-        s.process = Process::V18.version();
-    }
-    let info = SourceInfo { raw: true, ..Default::default() };
-    let p = plan(src, &info, &s, &RenderRequest::fit(size, size));
-    let k = N as f32 / p.w as f32;
-    p.eyes.first().map_or(((0.0, 0.0), 0.0), |e| ((e.cx * k, e.cy * k), e.r * k))
-}
-
-fn found(src: &Rgb32f, signed: bool, size: usize) -> ((f32, f32), f32) {
-    found_with(src, &settings(), signed, size)
-}
-
-fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
-    (a.0 - b.0).hypot(a.1 - b.1)
-}
-
-/// The pupil detector judges a red against the noise at black of the source it reads, as the
-/// correction does against the frame's (#5638): on signed RAW samples, noise at black whose
-/// channels sum to about zero scored far redder than a real pupil and pulled the pupil found
-/// towards it. Synthetic linear patches: a real pupil alone, noise alone, both, a very dark pupil,
-/// a scaled exposure.
-#[test]
-fn the_pupil_is_found_above_the_noise() {
-    let pupil = (160.0, 176.0);
-    let seed = 0x5638_1001;
-    // a real pupil alone, in an iris: found where it was found before
-    for c in [[0.3, 0.03, 0.03], [0.012, 0.0012, 0.0012]] {
-        let src = eye_in_noise(Some(((170.0, 178.0), c)), true, 1.0, seed);
-        let (with, without) = (found(&src, true, N), found(&src, false, N));
-        assert!(dist(with.0, (170.0, 178.0)) < 2.5, "{c:?}: {with:?}");
-        assert!(dist(with.0, without.0) < 1.0 && with.1 > 0.75 * without.1, "{c:?}: {with:?} against {without:?}");
-    }
-    // noise alone: nothing is found, as on a plain grey (the ellipse's centre and default size)
-    let none = found(&Rgb32f::from_fn(N, N, |_, _| [0.2; 3]), true, N);
-    let noise = eye_in_noise(None, false, 1.0, seed);
-    assert_eq!(found(&noise, true, N), none, "noise alone is no pupil");
-    assert_ne!(found(&noise, false, N), none, "the fixture's noise is taken for a pupil when judged by its sum");
-    // both, and a very dark pupil, in near-black noise filling the rest of the ellipse
-    for c in [[0.06, 0.006, 0.006], [0.02, 0.002, 0.002]] {
-        let src = eye_in_noise(Some((pupil, c)), false, 1.0, seed);
-        let (with, without) = (found(&src, true, N), found(&src, false, N));
-        assert!(dist(with.0, pupil) < 2.0 && (with.1 - 6.0).abs() < 1.5, "{c:?}: {with:?}");
-        assert!(dist(without.0, pupil) > 8.0, "{c:?}: the noise pulled the pupil without the floor: {without:?}");
-        // the source is read signed with or without colour noise reduction
-        let plain =
-            found_with(&src, &DevelopSettings { detail: lightcraft_develop::Detail { nr_color: 0.0, ..settings().detail }, ..settings() }, true, N);
-        assert_eq!(plain, with, "{c:?} without colour noise reduction");
-        // the source's noise, whatever the render's size
-        let small = found(&src, true, N / 4);
-        assert!(dist(small.0, with.0) < 0.5, "{c:?}: {small:?} at a quarter size, {with:?}");
-        // a scaled exposure scales the noise with it: the same pupil
-        for k in [0.25, 4.0] {
-            let scaled = found(&eye_in_noise(Some((pupil, c)), false, k, seed), true, N);
-            assert!(dist(scaled.0, with.0) < 0.5 && (scaled.1 - with.1).abs() < 0.5, "{c:?} ×{k}: {scaled:?}, {with:?}");
-        }
-    }
 }
