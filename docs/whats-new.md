@@ -31,11 +31,14 @@
 
 ### Edit In works again after your editor saved over the copy
 - Edit In a second time, after the external editor saved over the last edit copy, could fail with "the edit copy
-  could not be added" (#4252), or open the saved-over copy instead of the new render. Edit In now opens one of the photo's own edit copies only when its file still holds
-  exactly the new render; otherwise the render is added as a copy of its own and stacked on top, and the copy the
-  editor saved over is left as it was. It works from the original and from a copy.
+  could not be added" (#4252), or open the saved-over copy instead of the new render. Edit In now opens one of the
+  photo's own edit copies only when its file still holds exactly the new render; otherwise the render is added as a
+  copy of its own and stacked on top, and the copy the editor saved over is left as it was. It works from the
+  original and from a copy.
 - A photo that merely holds the same bytes as the render (one that is not this photo's edit copy) is never handed to
   the editor, brought back from Recently Deleted or changed, also when Edit In fails (#6114, #6115).
+- An edit copy whose file was deleted outside LightCraft keeps its name: the new render is added beside it instead
+  of taking over the old copy with its old edits and details, and the old copy stays as it was for Find Missing.
 - Edit In of several photos is one undo step.
 
 ### The import review keeps up with big scans

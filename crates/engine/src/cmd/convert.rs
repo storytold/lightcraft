@@ -644,11 +644,14 @@ const MAX_EDIT_COPIES: usize = 50;
 /// One photo's edit copy for [`edit_external`]: rendered with `opts` next to its original (a demo
 /// photo into `dir`), added to the library and stacked on top of the original, expanded.
 ///
-/// An edit copy of this photo made before ([`own_copy`]) whose file holds exactly the render is the one to open: it is
-/// brought back from Recently Deleted when it is there, and the render, an orphan nobody would ever see, is removed
-/// (#3617). Otherwise the render is a photo of its own, whatever other photo stored the same content: a copy the editor
-/// saved over still has the render's content in its record (#4252), and a photo that is not this photo's copy is never
-/// restored, reloaded or handed to the editor (#6114, #6115).
+/// The records that could be this photo's edit copies ([`edit_copy_records`]) are taken once, before the render, and
+/// decide two things. The render never lands on a name one of them holds, whether its file is there or gone: so a
+/// record is never taken for the render because of its path, and one whose file is gone stays as it was (missing, or
+/// in Recently Deleted), for Find Missing. And one whose file holds exactly the render's bytes is the copy to open
+/// ([`own_copy`]): it is brought back from Recently Deleted when it is there, and the render, an orphan nobody would
+/// ever see, is removed (#3617). Otherwise the render is a photo of its own, whatever other photo stored the same
+/// content: a copy the editor saved over still has the render's content in its record (#4252), and a photo that is not
+/// this photo's copy is never restored, reloaded or handed to the editor (#6114, #6115).
 fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: &crate::export::ExportOptions) -> Result<Value> {
     const C: &str = "photo.editExternal";
     let ph = s.catalog.photo(id).cloned().ok_or_else(|| bad(C, format!("no photo {}", id.0)))?;
@@ -659,16 +662,27 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
             None => return Err(bad(C, "a generated demo photo has no folder: give `dir`")),
         },
     };
+    let records = edit_copy_records(s, &opts.file_name_for(&ph, 1), &dir, &mut |folder| is_same_file(folder, &dir));
+    let held: std::collections::HashSet<String> =
+        records.iter().filter_map(|(path, _)| Path::new(path).file_name()).map(|n| fold_name(&n.to_string_lossy())).collect();
+    // A name is taken when a file is there or one of those records holds it (all of them are in `dir`).
+    let exists = |path: &str| {
+        std::fs::symlink_metadata(path).is_ok() || Path::new(path).file_name().is_some_and(|n| held.contains(&fold_name(&n.to_string_lossy())))
+    };
     // The edit copy becomes a library photo. Publish it durably even under Unique.
-    let disk = crate::export::Disk { publish_new: Some(lightcraft_catalog::safe_file::write_new_group_durable), ..crate::export::Disk::native() };
+    let disk = crate::export::Disk {
+        publish_new: Some(lightcraft_catalog::safe_file::write_new_group_durable),
+        exists: &exists,
+        ..crate::export::Disk::native()
+    };
     let mut write = crate::export::write_file_durable;
     let to = crate::export::Destination { dir: dir.clone(), exact: None };
     let files = crate::export::export_batch(s, &[id], opts, &to, &mut write, disk).map_err(|e| bad(C, e))?;
     let out = files.first().and_then(|entry| entry["path"].as_str()).ok_or_else(|| bad(C, "nothing was written"))?.to_string();
-    if let Some(copy) = own_copy(s, &out, &opts.file_name_for(&ph, 1), &dir) {
+    if let Some(copy) = own_copy(&records, &out) {
         return reused_copy(s, copy, id, &out);
     }
-    // (a photo in Recently Deleted at the render's path that is no copy of this photo's stays there)
+    // (no record names the render's path: `onDeleted` is moot, and nothing is ever restored by import here)
     let mut req = crate::cmd::library::import_params(s, &json!({"paths": [out], "onDeleted": "skip"}))?;
     req.opts.new_by_content = true;
     let commit0 = s.commits();
@@ -676,56 +690,60 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
     let report = crate::cmd::library::import_batch_done(s, report, None, None)?;
     let r = crate::cmd::library::import_finished(s, commit0, report)?;
     let Some(new) = r["imported"].get(0).and_then(Value::as_u64) else {
-        // a library photo already names the render's own file, by a spelling of its path that [`own_copy`] did not
-        // take for this photo's copy (#6158): it is the copy to open (the photo whose file it is), and that file stays
-        let found = r["duplicates"]
-            .get(0)
-            .and_then(|d| d["existing"].as_u64())
-            .and_then(|i| s.catalog.photo(lightcraft_catalog::PhotoId(i)))
-            .and_then(|p| file_owner(s, p))
-            .filter(|p| !p.deleted && matches!(&p.source, Source::File { path } if is_same_file(path, &out)))
-            .map(|p| p.id);
-        return match found {
-            Some(copy) => reused_copy(s, copy, id, &out),
-            None => {
-                let _ = std::fs::remove_file(&out);
-                let why = match (r["failed"].get(0).and_then(|f| f[1].as_str()), r["duplicates"].get(0)) {
-                    (Some(why), _) => why.to_string(),
-                    (None, Some(d)) if d["existingDeleted"] == true => {
-                        "a photo in Recently Deleted that is not this photo's edit copy names its file: it was left there".into()
-                    }
-                    _ => "a photo that is not this photo's edit copy names its file".into(),
-                };
-                Err(bad(C, format!("the edit copy could not be added to the library: {why}")))
-            }
-        };
+        let _ = std::fs::remove_file(&out);
+        let why = r["failed"].get(0).and_then(|f| f[1].as_str()).unwrap_or("import left it out");
+        return Err(bad(C, format!("the edit copy could not be added to the library: {why}")));
     };
     let stacked = stack_on_top(s, new, id.0);
     Ok(stacked_result(json!({"path": out, "id": new, "original": id.0}), stacked))
 }
 
-/// The edit copy of this photo to open for the render `out` (named `name`, in `dir`), if one holds exactly the render:
-/// a library photo, or one in Recently Deleted, whose file is in `dir` and named as Edit In names this photo's copies
-/// ([`is_edit_copy_name`]), and that file is the render itself (a copy whose file was gone: the render took its free
-/// name) or holds the render's bytes. One file is one copy, whatever records name it: the photo whose file it is
-/// ([`file_owner`]), never one of its virtual copies. A file of another size is not read; the render is read only
-/// when a copy is the same size.
-fn own_copy(s: &Session, out: &str, name: &str, dir: &str) -> Option<lightcraft_catalog::PhotoId> {
-    let mut files: Vec<(&str, lightcraft_catalog::PhotoId)> = Vec::new();
+/// The library records that could be this photo's edit copies, exported as `export_name` into `dir`: every photo, in
+/// the library or in Recently Deleted, virtual copies too, whether its file is there or not, whose file name is that name
+/// or one of the numbered names export gives it on a clash (letter case aside, as a disk may fold it), in `dir` itself
+/// on disk. The name is tested first, on the string alone; only a record that passes it and spells its folder other
+/// than `dir` asks `same_dir` (once a spelling), so a library of photos with other names costs no file system call.
+/// Each with the photo whose file it is ([`file_owner`]), if any; one entry a path.
+fn edit_copy_records(
+    s: &Session,
+    export_name: &str,
+    dir: &str,
+    same_dir: &mut dyn FnMut(&str) -> bool,
+) -> Vec<(String, Option<lightcraft_catalog::PhotoId>)> {
+    let name = fold_name(export_name);
+    let mut folders: HashMap<String, bool> = HashMap::new();
+    let mut records: Vec<(String, Option<lightcraft_catalog::PhotoId>)> = Vec::new();
     for p in s.catalog.photos().filter(|p| !p.local) {
         let Source::File { path } = &p.source else { continue };
-        if files.iter().any(|(f, _)| *f == path.as_str()) || !is_edit_copy_name(name, dir, path) {
+        let file = Path::new(path);
+        if !file.file_name().is_some_and(|n| crate::export::matches_export_name(&name, &fold_name(&n.to_string_lossy()))) {
             continue;
         }
-        if let Some(owner) = file_owner(s, p) {
-            files.push((path, owner.id));
+        // (`edit/link/..` is not `edit` when `link` is a linked folder elsewhere, so `..` is never taken back by the
+        // spelling alone; a folder whose identity can't be read is not this one)
+        let Some(folder) = file.parent() else { continue };
+        let here = folder == Path::new(dir) || *folders.entry(folder.to_string_lossy().to_string()).or_insert_with_key(|f| same_dir(f));
+        if !here || records.iter().any(|(f, _)| f == path) {
+            continue;
         }
+        records.push((path.clone(), file_owner(s, p).map(|o| o.id)));
     }
+    records
+}
+
+/// `name` in one case and Unicode form, as a disk may fold it ([`crate::export::fold_key`]).
+fn fold_name(name: &str) -> String {
+    if name.is_ascii() { name.to_ascii_uppercase() } else { crate::export::fold_key(name) }
+}
+
+/// The edit copy of this photo to open for the render `out`, among `records` ([`edit_copy_records`]): the owner of a
+/// file that holds exactly the render's bytes, the newest first. A file of another size is not read; the render is read
+/// only when a copy is the same size. No record names `out` itself (the render never takes a name a record holds), so
+/// the bytes alone decide.
+fn own_copy(records: &[(String, Option<lightcraft_catalog::PhotoId>)], out: &str) -> Option<lightcraft_catalog::PhotoId> {
+    let mut files: Vec<(&str, lightcraft_catalog::PhotoId)> = records.iter().filter_map(|(path, owner)| Some((path.as_str(), (*owner)?))).collect();
     // (the newest copy first, as import named it)
     files.sort_by_key(|(_, id)| std::cmp::Reverse(id.0));
-    if let Some((_, id)) = files.iter().find(|(path, _)| is_same_file(path, out)) {
-        return Some(*id);
-    }
     let size = std::fs::metadata(out).ok()?.len();
     let mut render = None;
     files.into_iter().find_map(|(path, id)| {
@@ -750,26 +768,16 @@ fn file_owner<'a>(s: &'a Session, ph: &'a lightcraft_catalog::Photo) -> Option<&
 }
 
 /// Open `copy`, an edit copy of `original` whose file holds the render `out` ([`own_copy`]): it is brought back from
-/// Recently Deleted when it is there, ends on top of the original's stack, open, and the render is removed unless it is
-/// the copy's own file.
+/// Recently Deleted when it is there and ends on top of the original's stack, open; the render is removed.
 fn reused_copy(s: &mut Session, copy: lightcraft_catalog::PhotoId, original: lightcraft_catalog::PhotoId, out: &str) -> Result<Value> {
     const C: &str = "photo.editExternal";
+    let _ = std::fs::remove_file(out);
     let (deleted, path) = match s.catalog.photo(copy).map(|p| (p.deleted, &p.source)) {
         Some((deleted, Source::File { path })) => (deleted, path.clone()),
-        _ => {
-            let _ = std::fs::remove_file(out);
-            return Err(bad(C, "the edit copy was not added: the photo it matched has no file"));
-        }
+        _ => return Err(bad(C, "the edit copy was not added: the photo it matched has no file")),
     };
-    if deleted && let Err(e) = s.commit("Restore Edit Copy", Op::SetDeleted { id: copy, deleted: false, deleted_at: None }) {
-        if !is_same_file(&path, out) {
-            let _ = std::fs::remove_file(out);
-        }
-        return Err(bad(C, e.to_string()));
-    }
-    // (the copy's record can name the render's file by another spelling: then it is the copy's file and stays, #6158)
-    if !is_same_file(&path, out) {
-        let _ = std::fs::remove_file(out);
+    if deleted {
+        s.commit("Restore Edit Copy", Op::SetDeleted { id: copy, deleted: false, deleted_at: None }).map_err(|e| bad(C, e.to_string()))?;
     }
     // as for a new copy, it ends on top of the original's stack and the stack is open, so both show: a restored
     // copy left its stack when it was deleted, and one still in it may be under the original or collapsed
@@ -781,16 +789,6 @@ fn reused_copy(s: &mut Session, copy: lightcraft_catalog::PhotoId, original: lig
 /// Whether paths `a` and `b` name one file, whatever their spelling (as export placement checks it).
 fn is_same_file(a: &str, b: &str) -> bool {
     a == b || (crate::export::Disk::native().same_file)(a, b)
-}
-
-/// Whether `copy` is where and as Edit In names a copy it exported as `export_name` in `dir`: in `dir` (the folder itself
-/// on disk, by any spelling of its path) and under that name or one of the numbered names export gives it on a clash.
-fn is_edit_copy_name(export_name: &str, dir: &str, copy: &str) -> bool {
-    let copy = Path::new(copy);
-    // (`edit/link/..` is not `edit` when `link` is a linked folder elsewhere, so `..` is never taken back by the spelling
-    // alone; a folder whose identity can't be read is not this one)
-    copy.parent().is_some_and(|p| p == Path::new(dir) || is_same_file(&p.to_string_lossy(), dir))
-        && copy.file_name().and_then(|s| s.to_str()).is_some_and(|name| crate::export::matches_export_name(export_name, name))
 }
 
 /// Stack an edit copy on top of its original, expanded so both show. Whether it worked.
@@ -1546,6 +1544,56 @@ mod tests {
         let image = lightcraft_raster::Rgb32f::new(8, 8);
         let source = crate::media::source_info(photo);
         std::fs::write(path, crate::smart::encode(&image, Some(&source)).unwrap()).unwrap();
+    }
+
+    /// Review of #5593: Edit In takes the records that could be the photo's copies by their file name first, the string
+    /// alone; only the few that pass it and spell their folder another way ask the file system whether it is the
+    /// original's folder, once a spelling. 200 photos elsewhere, or beside the original under other names, ask nothing
+    /// (each question is one file identity, or more stats on a volume without file ids). Gone, trashed and virtual
+    /// records are all in the list, with the photo whose file it is.
+    #[test]
+    fn edit_copy_records_ask_the_disk_only_about_records_with_an_edit_copy_name() {
+        let mut s = Session::new();
+        let mut next = 0u64;
+        let mut add = |s: &mut Session, path: &str, copy_of: Option<u64>, deleted: bool| {
+            next += 1;
+            let name = Path::new(path).file_name().unwrap().to_string_lossy().to_string();
+            let mut ph = Photo::new(PhotoId(next), Source::File { path: path.into() }, &name, "TIFF", 8, 8, "");
+            ph.copy_of = copy_of.map(PhotoId);
+            ph.deleted = deleted;
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(ph) }).unwrap();
+            next
+        };
+        add(&mut s, "/a/beach.png", None, false);
+        for i in 0..200 {
+            add(&mut s, &format!("/b/IMG_{i:04}.tif"), None, false);
+        }
+        // beside the original, other names: an edit copy's of another photo, a lookalike, another extension
+        for name in ["dune-Edit.tif", "beach-Edit-backup.tif", "beach-Edited.tif", "beach-Edit.psd", "beach-Edit-1.tif"] {
+            add(&mut s, &format!("/a/{name}"), None, false);
+        }
+        let mut asked = Vec::new();
+        let records = edit_copy_records(&s, "beach-Edit.tif", "/a", &mut |f| {
+            asked.push(f.to_string());
+            false
+        });
+        assert!(records.is_empty() && asked.is_empty(), "{records:?}, asked about {asked:?}");
+        // the photo's copies: one live, one in Recently Deleted, a virtual copy of it, one with the name in another case
+        let live = add(&mut s, "/a/beach-Edit.tif", None, false);
+        let trashed = add(&mut s, "/a/beach-Edit-2.tif", None, true);
+        add(&mut s, "/a/beach-Edit.tif", Some(live), false);
+        let folded = add(&mut s, "/a/BEACH-edit-3.TIF", None, false);
+        // two records spelling another folder, one spelling it twice
+        let other = add(&mut s, "/c/beach-Edit-4.tif", None, false);
+        add(&mut s, "/c/beach-Edit-5.tif", None, false);
+        let mut asked = Vec::new();
+        let records = edit_copy_records(&s, "beach-Edit.tif", "/a", &mut |f| {
+            asked.push(f.to_string());
+            f == "/c"
+        });
+        assert_eq!(asked, ["/c"], "one question, for the one other spelling");
+        let ids: Vec<_> = records.iter().map(|(_, owner)| owner.map(|o| o.0)).collect();
+        assert_eq!(ids, [Some(live), Some(trashed), Some(folded), Some(other), Some(other + 1)], "{records:?}");
     }
 
     #[test]
