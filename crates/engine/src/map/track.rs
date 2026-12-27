@@ -67,6 +67,12 @@ fn seg_dist(p: Point, a: Point, b: Point) -> f64 {
     (ex * ex + ey * ey).sqrt()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Distances [`ranks`] worked out on this thread (tests count them).
+    pub(crate) static MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The Douglas–Peucker rank of every point of `xy` (ends: infinite).
 fn ranks(xy: &[Point]) -> Vec<f64> {
     let n = xy.len();
@@ -96,6 +102,8 @@ fn ranks(xy: &[Point]) -> Vec<f64> {
             continue;
         }
         budget -= inner;
+        #[cfg(test)]
+        MEASURED.with(|m| m.set(m.get() + inner));
         let (mut best, mut at) = (-1.0, a + 1);
         for (i, p) in xy.iter().enumerate().take(b).skip(a + 1) {
             let d = seg_dist(*p, pa, pb);
