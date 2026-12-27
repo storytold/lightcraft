@@ -229,6 +229,7 @@ pub struct ColorData {
     pub kelvin_presets: Option<kelvin_presets::KelvinPresets>,
     /// Optional recorded as-shot multipliers for already balanced samples in the application data model. The RAW
     /// converter represents supported Sony downsized lossless ARWs using [`Self::analog_balance`].
+    /// For the RX1RM3, only the gains already applied to the samples belong there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balanced_with: Option<[f32; 3]>,
 }

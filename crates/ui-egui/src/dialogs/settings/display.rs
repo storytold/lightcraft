@@ -332,7 +332,8 @@ pub fn display_profile(app: &mut LightcraftApp, p: &Value) -> Result<Value, Stri
     let path = match p.get("path") {
         None => None,
         Some(Value::Null) => Some(String::new()),
-        Some(Value::String(s)) => Some(s.trim().to_string()),
+        Some(Value::String(s)) if s.trim().is_empty() => Some(String::new()),
+        Some(Value::String(s)) => Some(s.clone()),
         Some(_) => return Err("app.displayProfile: path must be a string or null".into()),
     };
     if let Some(path) = path {

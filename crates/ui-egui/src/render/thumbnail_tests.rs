@@ -3607,7 +3607,7 @@ fn a_profile_reimported_with_other_content_refreshes_its_photos_thumbnails() {
 fn a_camera_profile_loaded_since_refreshes_its_photos_thumbnails() {
     use lightcraft_engine::media::{DcpProfile, LoadedCameraProfile};
     let loaded = |fingerprint: u64| LoadedCameraProfile {
-        profile: Arc::new(DcpProfile { name: String::new(), camera_model: String::new(), color: Default::default() }),
+        profile: Arc::new(DcpProfile { name: String::new(), camera_model: String::new(), color: Default::default(), default_black_render: 0 }),
         fingerprint,
     };
     let mut catalog = Catalog::default();
