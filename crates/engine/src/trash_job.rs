@@ -2213,7 +2213,7 @@ impl TrashWork {
         // a slider drag open on one of the photos that leave is its own undo step first, as for
         // Delete Permanently: undo then brings the photo back with its edit (a drag on a photo
         // that stays goes on: this runs after the files moved, which may have taken a while)
-        let drag_leaves = s.interaction.as_ref().is_some_and(|i| removed.contains(&i.photo));
+        let drag_leaves = s.interaction.as_ref().is_some_and(|i| s.catalog.affects_photo_on_delete(&removed, i.photo));
         let mut partial = false;
         let committed = (if drag_leaves { s.end_interaction() } else { Ok(()) }).and_then(|()| {
             let op = s.catalog.delete_photos_permanently_ops(&removed);

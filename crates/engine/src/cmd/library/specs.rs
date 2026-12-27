@@ -1042,6 +1042,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     result["deleted"] = result["removed"].clone();
                     return Ok(result);
                 }
+                if s.interaction.as_ref().is_some_and(|i| s.catalog.affects_photo_on_delete(&ids, i.photo)) {
+                    s.end_interaction()?;
+                }
                 let op = s.catalog.delete_photos_permanently_ops(&ids);
                 s.commit("Empty Recently Deleted", op)?;
                 s.selection = Selection::default();

@@ -1254,7 +1254,7 @@ impl Journal {
         // Promote orphaned virtual copies after replay so a replayed AddPhoto restores an
         // original before its copy is detached, and a replayed legacy RemovePhoto still promotes
         // its surviving copies (#6868).
-        j.repair_orphaned_copies_after_replay(&mut catalog, &mut report);
+        let repaired_copies = j.repair_orphaned_copies_after_replay(&mut catalog, &mut report);
         // An older (or snapshot-less) library is brought to this build's format before anything
         // is appended: a snapshot in this format makes older builds refuse the library instead
         // of misreading ops or dropping fields they don't know.
@@ -1293,7 +1293,7 @@ impl Journal {
             // New changes that an older reader cannot replay wait for an upgrade (see `needs_snapshot_for`).
             // What is appended is this build's ops; the files kept when a later snapshot upgrades it are
             // the library as it is here (`behind_at`), which an older build reads.
-            let how = if requires_upgrade || report.other_defaults { Upgrade::Required } else { Upgrade::May };
+            let how = if requires_upgrade || report.other_defaults || repaired_copies { Upgrade::Required } else { Upgrade::May };
             if let Some(kept) = j.upgrade(&catalog, from, snap.as_deref(), &log, how)? {
                 rewritten = true;
                 report.upgraded_from = Some(from);
@@ -1308,20 +1308,26 @@ impl Journal {
             // anything is appended. Nothing is kept for that: any build reads a library over
             // the defaults it states.
             j.snapshot(&catalog).map_err(unwritten)?;
+        } else if repaired_copies && !rewritten {
+            // Persist the promoted/repointed family before later edits append against the
+            // unrepaired snapshot, which could otherwise choose a different copy on reopen.
+            j.snapshot(&catalog)?;
         }
         catalog.revision = 0;
         Ok((j, catalog, report))
     }
 
-    fn repair_orphaned_copies_after_replay(&mut self, catalog: &mut Catalog, report: &mut LoadReport) {
+    fn repair_orphaned_copies_after_replay(&mut self, catalog: &mut Catalog, report: &mut LoadReport) -> bool {
         let copy_repairs = catalog.repair_orphaned_copies();
         for r in &copy_repairs {
             log::warn!("{LOG}: {r}");
         }
-        if !copy_repairs.is_empty() {
+        let repaired = !copy_repairs.is_empty();
+        if repaired {
             report.repaired.extend(copy_repairs);
             self.snapshot_due = true;
         }
+        repaired
     }
 
     fn reconcile_log_tail(&mut self, log: &[u8], good_end: usize, needs_newline: bool, report: &mut LoadReport) -> Result<()> {

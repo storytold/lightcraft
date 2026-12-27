@@ -1762,6 +1762,14 @@ impl Catalog {
         Ok(())
     }
 
+    /// Whether permanently deleting `ids` removes `photo` or rewrites it as a surviving virtual
+    /// copy being promoted or repointed.
+    pub fn affects_photo_on_delete(&self, ids: &[PhotoId], photo: PhotoId) -> bool {
+        let gone: std::collections::HashSet<PhotoId> = ids.iter().copied().collect();
+        gone.contains(&photo)
+            || self.photos.get(&photo).and_then(|p| p.copy_of).is_some_and(|orig| gone.contains(&orig) && self.photos.contains_key(&orig))
+    }
+
     /// Ops that promote the oldest surviving virtual copy of each photo in `gone` (preferring a
     /// live copy over one in Recently Deleted) to become the photo, and point the other surviving
     /// copies at it.

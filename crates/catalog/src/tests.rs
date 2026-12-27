@@ -230,7 +230,7 @@ fn deleting_an_original_promotes_its_oldest_surviving_virtual_copy_and_undoes() 
 
     // Batch permanent delete of orig + c1 when c2 is trashed and c3 is live: c3 is promoted.
     let c3 = add_copy(&mut c, orig, "Copy 3", false);
-    c.apply(Op::SetDeleted { id: c2, deleted: true }).unwrap();
+    c.apply(Op::SetDeleted { id: c2, deleted: true, deleted_at: None }).unwrap();
     let before_batch = c.to_snapshot();
     let inv_batch = c.apply(c.delete_photos_permanently_ops(&[orig, c1])).unwrap();
     assert!(c.photo(orig).is_none() && c.photo(c1).is_none());
