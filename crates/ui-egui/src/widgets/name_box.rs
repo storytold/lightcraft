@@ -190,15 +190,17 @@ pub fn show(ctx: &egui::Context, at: Pos2, state: &mut NameBoxState, spec: &Name
         i.consume_key(Modifiers::NONE, Key::ArrowDown);
         i.consume_key(Modifiers::NONE, Key::ArrowUp);
     });
-    let listed = rules::offered(state.query(), spec.candidates, spec.people);
-    let place = |picked: Option<&str>| picked.and_then(|name| listed.iter().position(|o| o.name == name));
+    // The chosen name is always one of those listed, so what is highlighted is what gets saved. One that no longer
+    // matches (the person was renamed meanwhile) is chosen no longer.
+    let listed = rules::offered(state.query(), spec.candidates, spec.people, state.picked.as_deref());
+    let mut place = state.picked.as_deref().map(rules::key).and_then(|name| listed.iter().position(|o| rules::key(&o.name) == name));
     if down && !listed.is_empty() {
-        let to = place(state.picked.as_deref()).map_or(0, |i| (i + 1).min(listed.len() - 1));
-        state.picked = listed.get(to).map(|o| o.name.clone());
+        place = Some(place.map_or(0, |i| (i + 1).min(listed.len() - 1)));
     }
     if up {
-        state.picked = place(state.picked.as_deref()).and_then(|i| i.checked_sub(1)).and_then(|i| listed.get(i)).map(|o| o.name.clone());
+        place = place.and_then(|i| i.checked_sub(1));
     }
+    state.picked = place.and_then(|i| listed.get(i)).map(|o| o.name.clone());
 
     let mut clicked: Option<Outcome> = None;
     // a box that is only being measured (its first pass) is not yet the box the user sees: it keeps the opening frame
@@ -222,7 +224,7 @@ pub fn show(ctx: &egui::Context, at: Pos2, state: &mut NameBoxState, spec: &Name
                 ended = (r.ending, r.tab_forward);
                 let changed = state.text != was;
                 track(ui.ctx(), state, spec, &field, before, changed);
-                let listed = rules::offered(state.query(), spec.candidates, spec.people);
+                let listed = rules::offered(state.query(), spec.candidates, spec.people, state.picked.as_deref());
                 for offer in &listed {
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(220.0, 24.0), egui::Sense::hover());
                     let chosen = state.picked.as_deref() == Some(offer.name.as_str());
@@ -328,7 +330,7 @@ fn track(ctx: &egui::Context, state: &mut NameBoxState, spec: &NameBox, field: &
         let at_end = range.is_some_and(|r| r.is_empty() && r.primary.index == egui::text::CharIndex(len));
         state.typed = state.text.clone();
         if grew && at_end {
-            let offers = rules::offered(&state.typed, spec.candidates, spec.people);
+            let offers = rules::offered(&state.typed, spec.candidates, spec.people, None);
             if let Some(full) = rules::completion(&state.typed, &offers) {
                 // what was typed stays as typed, and only the rest of the name is added: saving gives the person's
                 // spelling, and a face that has the name already can have its capitalization changed by typing

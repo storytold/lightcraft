@@ -29,8 +29,9 @@ fn rank(name: &str, typed: &str) -> Option<u8> {
 /// The names to offer for `typed`: at most [`MAX_OFFERS`]. With nothing typed, the closest people (`candidates`, best
 /// first, as the engine returned them). Otherwise the names that match: those that begin with the text before those
 /// where a later word begins with it; within each, the people the face looks like (best first), then the rest
-/// alphabetically. A name appears once, whatever its capitalization.
-pub fn offered(typed: &str, candidates: &[(String, f32)], people: &[String]) -> Vec<Offer> {
+/// alphabetically. A name appears once, whatever its capitalization. The name `chosen` with the arrow keys stays offered
+/// while there is such a person and it matches: ranked past the end of the list, it takes the last place.
+pub fn offered(typed: &str, candidates: &[(String, f32)], people: &[String], chosen: Option<&str>) -> Vec<Offer> {
     let typed = key(typed);
     let mut seen = std::collections::HashSet::new();
     let mut known: Vec<Offer> = Vec::new();
@@ -39,16 +40,28 @@ pub fn offered(typed: &str, candidates: &[(String, f32)], people: &[String]) -> 
             known.push(Offer { name: name.clone(), score: Some(*score) });
         }
     }
+    let chosen = chosen.map(key);
     if typed.is_empty() {
-        known.truncate(MAX_OFFERS);
-        return known;
+        let unranked = chosen.as_ref().filter(|name| !seen.contains(*name)).and_then(|name| people.iter().find(|p| key(p) == *name));
+        known.extend(unranked.map(|p| Offer { name: p.clone(), score: None }));
+        return shortened(known, chosen.as_deref());
     }
     let mut rest: Vec<Offer> = people.iter().filter(|p| seen.insert(key(p))).map(|p| Offer { name: p.clone(), score: None }).collect();
     rest.sort_by_key(|o| key(&o.name));
     let mut ranked: Vec<(u8, Offer)> = known.into_iter().chain(rest).filter_map(|o| Some((rank(&o.name, &typed)?, o))).collect();
     // (the sort keeps the order within each group)
     ranked.sort_by_key(|(group, _)| *group);
-    ranked.into_iter().map(|(_, offer)| offer).take(MAX_OFFERS).collect()
+    shortened(ranked.into_iter().map(|(_, offer)| offer).collect(), chosen.as_deref())
+}
+
+/// The first [`MAX_OFFERS`] of `offers`, the last of them giving its place to the name with the key `chosen` when that
+/// comes later.
+fn shortened(mut offers: Vec<Offer>, chosen: Option<&str>) -> Vec<Offer> {
+    if let Some(at) = offers.iter().position(|o| Some(key(&o.name).as_str()) == chosen).filter(|at| *at >= MAX_OFFERS) {
+        offers.swap(MAX_OFFERS - 1, at);
+    }
+    offers.truncate(MAX_OFFERS);
+    offers
 }
 
 /// What a listed name says: the name, and when the face was ranked, how much it looks like them as a percentage.
@@ -105,7 +118,7 @@ mod tests {
     #[test]
     fn names_that_begin_with_the_text_come_before_names_where_a_later_word_does() {
         let p = people(&["Maria Ann", "Anna", "Zed", "Ann Lee", "Joanna"]);
-        let o = offered("ann", &[], &p);
+        let o = offered("ann", &[], &p, None);
         assert_eq!(names(&o), ["Ann Lee", "Anna", "Maria Ann"], "Joanna only contains it inside a word");
     }
 
@@ -113,7 +126,7 @@ mod tests {
     fn the_closest_people_come_first_within_each_group_then_alphabetical() {
         let p = people(&["Bob", "Bea", "Bo", "Abe Bell"]);
         let c = vec![("Bo".to_string(), 0.9), ("Abe Bell".to_string(), 0.8)];
-        let o = offered("b", &c, &p);
+        let o = offered("b", &c, &p, None);
         assert_eq!(names(&o), ["Bo", "Bea", "Bob", "Abe Bell"]);
         assert_eq!(o[0].score, Some(0.9));
         assert_eq!(o[1].score, None);
@@ -122,20 +135,20 @@ mod tests {
     #[test]
     fn nothing_typed_offers_the_closest_people_and_at_most_seven_names_are_offered() {
         let c = vec![("Ann".to_string(), 0.7), ("Bob".to_string(), 0.5)];
-        assert_eq!(names(&offered("  ", &c, &people(&["Zed"]))), ["Ann", "Bob"]);
+        assert_eq!(names(&offered("  ", &c, &people(&["Zed"]), None)), ["Ann", "Bob"]);
         let many: Vec<String> = (0..20).map(|i| format!("Name {i:02}")).collect();
-        assert_eq!(offered("name", &[], &many).len(), MAX_OFFERS);
+        assert_eq!(offered("name", &[], &many, None).len(), MAX_OFFERS);
     }
 
     #[test]
     fn a_person_is_offered_once_whatever_the_capitalization() {
         let c = vec![("ann".to_string(), 0.7)];
-        assert_eq!(names(&offered("a", &c, &people(&["Ann", "Al"]))), ["ann", "Al"]);
+        assert_eq!(names(&offered("a", &c, &people(&["Ann", "Al"]), None)), ["ann", "Al"]);
     }
 
     #[test]
     fn it_completes_to_the_first_name_that_begins_with_the_text() {
-        let o = offered("an", &[], &people(&["Anna", "Ann", "Joan"]));
+        let o = offered("an", &[], &people(&["Anna", "Ann", "Joan"]), None);
         assert_eq!(completion("an", &o), Some("Ann"));
         assert_eq!(completion("Ann", &o), Some("Anna"), "a longer name still completes");
         assert_eq!(completion("Anna", &o), None, "nothing left to complete");

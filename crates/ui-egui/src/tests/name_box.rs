@@ -473,6 +473,51 @@ fn a_name_chosen_with_the_arrows_stays_chosen_when_the_list_changes_order() {
 }
 
 #[test]
+fn a_chosen_name_stays_listed_when_a_new_ranking_puts_it_past_the_end_of_the_list() {
+    let people = ["An One", "An Two", "An Three", "An Four", "An Five", "An Six", "An Seven", "An Eight"];
+    let ranking = |order: [usize; 8]| -> Vec<(&str, f32)> { order.iter().enumerate().map(|(at, p)| (people[*p], 0.9 - 0.05 * at as f32)).collect() };
+    for typed in ["", "An"] {
+        let (mut h, id) = loupe([None, None, None]);
+        h.view.ctx.enable_accesskit();
+        let other = h.app.session.catalog.photos().map(|p| p.id).find(|p| *p != id).unwrap();
+        set_regions(&mut h, other, people.iter().enumerate().map(|(i, p)| region(0.1 * i as f64, Some(p))).collect());
+        suggest(&mut h, id, &[(0, None, &ranking([0, 1, 2, 3, 4, 5, 6, 7]))]);
+        open(&mut h, 0);
+        if !typed.is_empty() {
+            type_text(&mut h, typed);
+        }
+        for _ in 0..7 {
+            key(&mut h, "down");
+        }
+        let chosen = |h: &Headless| said(h).iter().any(|s| s.starts_with("An Seven"));
+        assert!(chosen(&h), "{typed:?}: {:?}", said(&h));
+        // the scan learns more faces: the chosen name is now the eighth
+        suggest(&mut h, id, &[(0, None, &ranking([0, 1, 2, 3, 4, 5, 7, 6]))]);
+        let names_listed = listed(&mut h);
+        assert!(names_listed.len() == 7 && names_listed.contains(&"An Seven".to_string()), "{typed:?}: {names_listed:?}");
+        assert!(chosen(&h), "{typed:?}: still the name the arrows are on: {:?}", said(&h));
+        key(&mut h, "enter");
+        assert_eq!(names(&h, id)[0], n("An Seven"), "{typed:?}");
+    }
+}
+
+#[test]
+fn a_chosen_name_that_no_longer_exists_is_not_saved() {
+    let (mut h, id) = loupe([None, None, None]);
+    open(&mut h, 0);
+    type_text(&mut h, "a");
+    key(&mut h, "down");
+    key(&mut h, "down");
+    // something else renames the person the arrows are on (Joanna Ann)
+    let other = h.app.session.catalog.photos().map(|p| p.id).find(|p| *p != id).unwrap();
+    set_regions(&mut h, other, vec![region(0.1, Some("Ann Lee")), region(0.7, Some("Zoe"))]);
+    step(&mut h);
+    assert_eq!(listed(&mut h), ["Ann Lee"]);
+    key(&mut h, "enter");
+    assert_eq!(names(&h, id)[0], n("Ann Lee"), "the text in the box, as no listed name is highlighted");
+}
+
+#[test]
 fn tab_on_a_photos_only_face_saves_and_closes_the_box() {
     let (mut h, id) = loupe([Some("Zed"), None, None]);
     for (shift, name) in [(false, "Bea"), (true, "Cy")] {

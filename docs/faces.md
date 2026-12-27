@@ -257,7 +257,7 @@ suggest names for the ones you have not:
   listed name, else the text), Esc cancels and restores what was there, a click outside saves text you changed and
   otherwise just closes the box. Tab and Shift-Tab save what you typed and move to the next or previous face of the
   photo; they never confirm a suggestion you did not touch. A name that Up or Down is on counts as chosen: Tab and a
-  click outside save it too. A name that cannot be saved (longer than 200 characters) stays in the box. A name that differs from an existing person only in
+  click outside save it too, and it stays in the list when a new ranking would put it past the seventh place. A name that cannot be saved (longer than 200 characters) stays in the box. A name that differs from an existing person only in
   capitalization is stored with that person's spelling, unless the face already has that name (so you can still correct
   a capitalization). The box is one component (`crates/ui-egui/src/widgets/name_box.rs`); its rules for the names
   offered, the completion and the stored spelling are plain functions in `name_box/rules.rs`.
