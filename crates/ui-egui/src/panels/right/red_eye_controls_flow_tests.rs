@@ -619,6 +619,12 @@ fn red_eye_actual_parent_disabled_sizing_measurement_missing_selection_and_empty
 }
 #[test]
 fn red_eye_actual_parent_numeric_capture_cannot_retarget_photos_replacements_hidden_parent_or_foreign_interaction() {
+    photo_selection_and_parent_disable_end_the_capture();
+    removed_rows_and_hidden_panels_cannot_recover_a_draft();
+    losing_capture_does_not_finish_a_different_edit();
+}
+
+fn photo_selection_and_parent_disable_end_the_capture() {
     // library.select genuinely ends/commits a live drag on the old photo; retain that policy.
     let mut f = Fixture::new(1, true);
     let original = f.develop();
@@ -667,6 +673,9 @@ fn red_eye_actual_parent_numeric_capture_cannot_retarget_photos_replacements_hid
     assert_eq!(f.document(), before, "natural traversal to the fresh numeric owner is inert");
     f.key(Key::Enter);
     assert_eq!(f.document(), before);
+}
+
+fn removed_rows_and_hidden_panels_cannot_recover_a_draft() {
     // A real deletion shifts the correction at the same index; its old draft cannot submit.
     let mut f = Fixture::new(0, true);
     f.draft(DARKEN, "91");
@@ -694,6 +703,9 @@ fn red_eye_actual_parent_numeric_capture_cannot_retarget_photos_replacements_hid
     assert_eq!(f.document(), before, "a returning numeric owner cannot recover the hidden parent's draft");
     f.key(Key::Enter);
     assert_eq!(f.document(), before);
+}
+
+fn losing_capture_does_not_finish_a_different_edit() {
     // Losing our exact interaction token must not cancel/commit a later owner's transaction.
     let mut f = Fixture::new(1, true);
     let end = f.begin_drag(PUPIL, 0.75);
