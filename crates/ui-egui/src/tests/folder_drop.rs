@@ -739,3 +739,34 @@ fn a_local_folder_with_no_folders_inside_does_not_open_under_the_pointer() {
     assert!(!h.step_until(std::time::Duration::from_secs(4), |h| local_row(h, &inside).is_some()), "the leaf folder was opened");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_move_made_while_the_folder_is_read_survives_undo_and_redo() {
+    let (root, _, home, mut h) = local("local-reading");
+    let fresh = root.join("fresh");
+    std::fs::create_dir(&fresh).unwrap();
+    std::fs::copy(root.join("trip").join("beach.png"), fresh.join("late.png")).unwrap();
+    h.app.run("library.browse", json!({"path": fresh.to_string_lossy()})).unwrap();
+    let added = |h: &Headless| h.app.session.catalog.photos().any(|p| p.file_name == "late.png");
+    assert!(h.step_until(std::time::Duration::from_secs(10), added), "browsed");
+    assert!(h.app.import.is_some(), "the read has not ended yet");
+    let late = id_of(&h, "late.png");
+    h.app.run("photo.moveToFolder", json!({"ids": [late], "folder": home.to_string_lossy()})).unwrap();
+    assert!(h.step_until(std::time::Duration::from_secs(10), |h| h.app.import.is_none()), "read");
+    let mut steps = 0;
+    while added(&h) && steps < 5 {
+        h.app.run("edit.undo", json!({})).unwrap();
+        steps += 1;
+    }
+    assert!(fresh.join("late.png").is_file() && !home.join("late.png").exists(), "undone");
+    for _ in 0..steps {
+        h.app.run("edit.redo", json!({})).unwrap();
+    }
+    let path = h.app.session.catalog.photo(lightcraft_catalog::PhotoId(late)).map(|p| p.source.clone());
+    assert!(
+        matches!(&path, Some(lightcraft_catalog::Source::File { path }) if Path::new(path) == home.join("late.png")),
+        "the record is redone: {path:?}"
+    );
+    assert!(home.join("late.png").is_file() && !fresh.join("late.png").exists(), "and the file is where the record says");
+    let _ = std::fs::remove_dir_all(&root);
+}

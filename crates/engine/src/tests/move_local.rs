@@ -6,6 +6,7 @@
 //! * A record of a file deleted from the destination gives way; one with edits refuses the move.
 //! * Another record of a moving file (its folder spelled another way) is never left without it.
 //! * A move that fails partway puts back what it had moved.
+//! * A move made while the photo's folder is still being read survives undo and redo.
 
 use std::path::{Path, PathBuf};
 
@@ -214,6 +215,7 @@ fn keeps_the_library_record(tag: &str, alias: &str) {
     std::os::unix::fs::symlink(dir.0.join("in"), dir.0.join("link")).unwrap();
     // only a volume that ignores letter case has another spelling of `in`
     if !dir.has(alias) {
+        lightcraft_testkit::skip!(System, "this volume tells letter case apart: {alias} is not another spelling of the folder");
         return;
     }
     let mut s = Session::new().with_fs();
@@ -275,4 +277,109 @@ fn a_link_to_a_moving_file_refuses_the_move_and_a_hard_link_of_it_does_not() {
     // a hard link is a file of its own: it stays where it is
     move_to(&mut s, &[b], &dir.path("out")).unwrap();
     assert!(dir.has("out/b.png") && dir.has("hard/b.png"));
+}
+
+/// `in/a.png` added with `add`, then moved or renamed by `act`, and the steps merged, as a folder
+/// read that ends afterwards merges them: undo takes it all back, and redo brings it all again,
+/// with the file where the record says (`ends_at`). Gives the session and the photo.
+fn merged_after_adding(dir: &Scratch, add: &str, act: impl Fn(&Scratch, &mut Session, PhotoId), ends_at: &str) -> (Session, PhotoId) {
+    png(&dir.path("in/a.png"), 1);
+    let mut s = Session::new().with_fs();
+    let start = s.undo.len();
+    if add == "library.browse" {
+        browse(&mut s, &dir.path("in"));
+    } else {
+        s.execute(add, &json!({"paths": [dir.path("in/a.png")]})).unwrap();
+    }
+    std::fs::write(dir.path("in/a.xmp"), "<a/>").unwrap();
+    let photo = the(&s, &dir.path("in/a.png"));
+    act(dir, &mut s, photo);
+    s.merge_undo(s.undo.len() - start, "Add 1 Photo");
+    let mut steps = 0;
+    while s.undo.len() > start {
+        s.execute("edit.undo", &json!({})).unwrap();
+        steps += 1;
+    }
+    assert!(dir.has("in/a.png") && dir.has("in/a.xmp"), "undone");
+    assert!(s.catalog.photo(photo).is_none(), "the photo left with the step that added it");
+    for _ in 0..steps {
+        s.execute("edit.redo", &json!({})).unwrap();
+    }
+    assert!(at(&s, &dir.path(ends_at)).contains(&photo), "the record followed");
+    for file in ["in/a.png", "out/a.png", "in/Trip.png"] {
+        assert_eq!(dir.has(file), file == ends_at, "redo left the file where the record says: {file}");
+    }
+    assert!(dir.has(&std::path::Path::new(ends_at).with_extension("xmp").to_string_lossy()), "with its sidecar");
+    (s, photo)
+}
+
+fn move_out(dir: &Scratch, s: &mut Session, photo: PhotoId) {
+    move_to(s, &[photo], &dir.path("out")).unwrap();
+}
+
+#[test]
+fn a_local_move_made_while_the_folder_is_read_redoes() {
+    merged_after_adding(&Scratch::new("merge-local"), "library.browse", move_out, "out/a.png");
+}
+
+#[test]
+fn a_library_move_made_during_an_import_redoes() {
+    merged_after_adding(&Scratch::new("merge-library"), "library.import", move_out, "out/a.png");
+}
+
+#[test]
+fn a_rename_made_during_an_import_redoes() {
+    let rename = |_: &Scratch, s: &mut Session, photo: PhotoId| {
+        s.execute("photo.rename", &json!({"ids": [photo.0], "template": "Trip"})).unwrap();
+    };
+    merged_after_adding(&Scratch::new("merge-rename"), "library.import", rename, "in/Trip.png");
+}
+
+#[test]
+fn a_change_made_after_such_a_move_redoes_with_it() {
+    let act = |dir: &Scratch, s: &mut Session, photo: PhotoId| {
+        move_out(dir, s, photo);
+        s.execute("photo.virtualCopy", &json!({"ids": [photo.0]})).unwrap();
+        s.execute("photo.rate", &json!({"ids": [photo.0], "rating": 5})).unwrap();
+    };
+    let dir = Scratch::new("merge-rated");
+    let (s, photo) = merged_after_adding(&dir, "library.import", act, "out/a.png");
+    assert_eq!(s.catalog.photo(photo).unwrap().rating, 5);
+    let paths: Vec<_> = s
+        .catalog
+        .photos()
+        .filter_map(|p| match &p.source {
+            Source::File { path } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(paths, vec![dir.path("out/a.png"); 2], "the virtual copy follows");
+}
+
+#[test]
+fn a_photo_moved_and_moved_back_during_an_import_redoes() {
+    let act = |dir: &Scratch, s: &mut Session, photo: PhotoId| {
+        move_out(dir, s, photo);
+        move_to(s, &[photo], &dir.path("in")).unwrap();
+    };
+    merged_after_adding(&Scratch::new("merge-back"), "library.import", act, "in/a.png");
+}
+
+#[test]
+fn a_move_of_a_photo_the_merged_steps_did_not_add_is_still_merged() {
+    let dir = Scratch::new("merge-old");
+    png(&dir.path("in/a.png"), 1);
+    png(&dir.path("in/b.png"), 2);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [dir.path("in/a.png")]})).unwrap();
+    let a = the(&s, &dir.path("in/a.png"));
+    let start = s.undo.len();
+    s.execute("library.import", &json!({"paths": [dir.path("in/b.png")]})).unwrap();
+    move_to(&mut s, &[a], &dir.path("out")).unwrap();
+    s.merge_undo(s.undo.len() - start, "Add 1 Photo");
+    assert_eq!(s.undo.len(), start + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(dir.has("in/a.png") && !dir.has("out/a.png"));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(dir.has("out/a.png") && !dir.has("in/a.png"));
 }
