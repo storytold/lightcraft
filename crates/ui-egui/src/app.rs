@@ -193,6 +193,7 @@ impl LightcraftApp {
             notice_input: Default::default(),
             smart_rules_refocus: Default::default(),
             quit_confirmed: false,
+            quit_given_up: Default::default(),
             quit_tasks_confirmed: false,
             quit_waiting_for_trash: None,
             quit_force_trash: false,
@@ -1094,6 +1095,15 @@ impl LightcraftApp {
         };
         if failed > 0 {
             msg.push_str(&crate::i18n::tr_format!(" · {failed} couldn't be rendered", failed = failed));
+        }
+        let again = b.again();
+        if again > 0 {
+            let plural = crate::i18n::plural_s(again);
+            msg.push_str(&crate::i18n::tr_format!(
+                " · {again} photo{plural} will follow with the new camera profile",
+                again = again,
+                plural = plural
+            ));
         }
         Some(msg)
     }

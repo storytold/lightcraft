@@ -172,13 +172,16 @@ fn poles_nan_and_degenerate_tracks_never_crash() {
 
 #[test]
 fn a_logger_lying_still_costs_nothing_and_draws_little() {
-    let mut pts = vec![(46.0, 7.0); 200_000];
+    // big enough that a pass per point would show, small enough that one ends in a second
+    let n = 20_000;
+    let mut pts = vec![(46.0, 7.0); n];
     pts.push((46.001, 7.001));
-    let t0 = std::time::Instant::now();
-    let shape = TrackShape::new([pts]);
-    let level = shape.level(18);
-    assert!(level.points <= 3, "{}", level.points);
-    assert!(t0.elapsed().as_secs_f64() < 5.0, "{:?}", t0.elapsed());
+    super::track::MEASURED.with(|m| m.set(0));
+    let points = TrackShape::new([pts]).level(18).points;
+    let measured = super::track::MEASURED.with(std::cell::Cell::get);
+    assert!(points <= 3, "{points}");
+    // the still points lie on the chord: one look at each, and the range is dropped
+    assert!((1..=2 * n).contains(&measured), "{measured} distances for {n} points");
 }
 
 #[test]

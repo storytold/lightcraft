@@ -572,6 +572,21 @@ impl crate::drop_gate::QueuedDrops for WebApp {
     }
 }
 
+/// The browser's local time (`YYYY-MM-DDTHH:MM:SS`), for the session's clock. `Session::new`'s own is a fixed stand-in,
+/// which would be kept and shown as when a photo was imported, edited or deleted.
+fn browser_clock() -> String {
+    let now = js_sys::Date::new_0();
+    // (the offset is in minutes, positive west of UTC)
+    let secs = now.get_time() / 1000.0 - now.get_timezone_offset() * 60.0;
+    lightcraft_engine::import::civil(secs as i64)
+}
+
+fn new_session() -> Session {
+    let mut session = Session::new();
+    session.clock = Box::new(browser_clock);
+    session
+}
+
 impl WebApp {
     /// Construct the web app from the boot options: install originals and open the library from
     /// browser storage (a read failure starts an empty session and a blocking `LibraryProblem`),
@@ -580,7 +595,7 @@ impl WebApp {
         let Boot { opts, backend, files, index, lib_dir, bridge, load_error, newest_backup } = boot;
         let originals = Originals::default();
         let t = perf_now();
-        let mut session = Session::new();
+        let mut session = new_session();
         originals.install(&mut session);
         let stores = LibraryStores {
             dir: format!("browser:{}/{lib_dir}", backend.as_ref().map_or("memory", |b| b.kind())).into(),
@@ -606,7 +621,7 @@ impl WebApp {
             Err(e) => {
                 // never a silent demo session (issue #100): an empty one, and the window says why
                 log::error!("opening the library failed: {e}");
-                session = Session::new();
+                session = new_session();
                 originals.install(&mut session);
                 problem = Some(lightcraft_ui_egui::panels::library_problem::LibraryProblem {
                     can_retry: false,
