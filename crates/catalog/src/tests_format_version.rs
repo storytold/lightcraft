@@ -1016,23 +1016,37 @@ fn older_catalogs_already_carrying_mask_effects_require_an_upgrade() {
     }
 }
 
-/// One develop edit per field format 35 added to masks: an Invert between components, a brush a stroke started and
-/// an erase whose coverage adds up.
+/// A develop edit for each field format 35 needs a snapshot for: an Invert between components, an erase whose
+/// coverage adds up and a piece of a ⇧-click line of it.
 fn mask_boundary_settings() -> [Arc<DevelopSettings>; 3] {
     use lightcraft_develop::{BrushStroke, MaskComponent, MaskOp, MaskShape};
-    let brush = |from_stroke, accumulate| MaskComponent {
-        from_stroke,
+    let brush = |stroke| MaskComponent {
+        from_stroke: true,
         name: None,
         op: MaskOp::Subtract,
         invert: false,
-        shape: MaskShape::Brush { strokes: vec![BrushStroke { accumulate, ..BrushStroke::default() }] },
+        shape: MaskShape::Brush { strokes: vec![stroke] },
     };
     let with = |mask: Mask| Arc::new(DevelopSettings { masks: vec![mask], ..DevelopSettings::default() });
     [
         with(Mask { inverted_prefixes: [0].into(), ..Mask::default() }),
-        with(Mask { components: vec![brush(true, false)], ..Mask::default() }),
-        with(Mask { components: vec![brush(false, true)], ..Mask::default() }),
+        with(Mask { components: vec![brush(BrushStroke { accumulate: true, ..BrushStroke::default() })], ..Mask::default() }),
+        with(Mask { components: vec![brush(BrushStroke { joins_previous: true, ..BrushStroke::default() })], ..Mask::default() }),
     ]
+}
+
+/// Format 35 also added `MaskComponent.from_stroke`, which needs no snapshot: it changes nothing that renders.
+fn stroke_brush_settings() -> Arc<DevelopSettings> {
+    use lightcraft_develop::{BrushStroke, MaskComponent, MaskOp, MaskShape};
+    let sky = MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Sky };
+    let brush = MaskComponent {
+        from_stroke: true,
+        name: None,
+        op: MaskOp::Add,
+        invert: false,
+        shape: MaskShape::Brush { strokes: vec![BrushStroke::default()] },
+    };
+    Arc::new(DevelopSettings { masks: vec![Mask { components: vec![sky, brush], ..Mask::default() }], ..DevelopSettings::default() })
 }
 
 /// Review of #5582: a reader from before format 35 would drop where Invert sits between a mask's components and
@@ -1060,9 +1074,14 @@ fn mask_boundaries_wait_for_a_durable_upgrade() {
         }
     }
     assert_eq!(files.get(LOG), before);
-    // a mask without any of them is nothing new
+    // a mask without any of them is nothing new, nor is a brush a stroke started: both are appended
     let plain = Arc::new(DevelopSettings { masks: vec![Mask { invert: true, ..Mask::default() }], ..DevelopSettings::default() });
-    assert!(!journal.needs_snapshot_for(&[Op::SetDevelop { id, settings: plain, label: "Mask".into(), edited: None }]));
+    for settings in [plain, stroke_brush_settings()] {
+        let op = Op::SetDevelop { id, settings, label: "Mask".into(), edited: None };
+        assert!(!journal.needs_snapshot_for(std::slice::from_ref(&op)), "{op:?}");
+        journal.append(&[op]).unwrap();
+    }
+    assert_ne!(files.get(LOG), before);
 }
 
 #[test]
@@ -1091,6 +1110,16 @@ fn older_catalogs_already_carrying_mask_boundaries_require_an_upgrade() {
             }
         }
     }
+    // a brush a stroke started is not one of them: the library opens as it is, where no upgrade can be written
+    let op =
+        Op::Batch { ops: vec![Op::PushHistory { id, step: HistoryStep { label: "Mask".into(), settings: stroke_brush_settings(), start: false } }] };
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(34, &base, ""));
+    files.set(LOG, format!("{}\n", encode_record(3, &op)).into_bytes());
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (_, catalog, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    assert_eq!(catalog.photo(id).unwrap().history.last().unwrap().settings, stroke_brush_settings());
 }
 
 /// Once the upgrade is written, the edit is appended and reads back whole after reopening.

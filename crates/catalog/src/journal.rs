@@ -109,7 +109,7 @@
 //! | 32 | ISO country code of a photo | `Meta.country_code`, `Op::SetCountryCode` |
 //! | 33 | local effects on masks: Grain, section eyes, Point Color | `LocalAdjustments.grain`, `Mask.disabled_sections`, `Mask.point_colors` (develop settings) |
 //! | 34 | a library states what its missing develop settings read as (#800) | `catalog.snap` `defaults` |
-//! | 35 | Invert between a mask's components, and the brushes and erases strokes add after it (#2677) | `Mask.inverted_prefixes`, `MaskComponent.from_stroke`, `BrushStroke.accumulate`, `BrushStroke.joins_previous` (develop settings) |
+//! | 35 | Invert between a mask's components, and erases whose coverage adds up (#2677) | `Mask.inverted_prefixes`, `BrushStroke.accumulate`, `BrushStroke.joins_previous` (develop settings); `MaskComponent.from_stroke` came with it but needs no snapshot: it only says where later strokes go, and a reader that drops it renders the same selection |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -530,15 +530,16 @@ fn has_mask_effects(op: &Op) -> bool {
     any_settings(op, settings_have_mask_effects)
 }
 
-/// A mask with an inversion boundary between its components (`Mask.inverted_prefixes`), a brush a stroke started
-/// (`MaskComponent.from_stroke`) or paint whose coverage adds up (`BrushStroke.accumulate`, and the pieces of one
-/// ⇧-click line of it, `BrushStroke.joins_previous`).
+/// A mask with an inversion boundary between its components (`Mask.inverted_prefixes`) or paint whose coverage adds
+/// up (`BrushStroke.accumulate`, and the pieces of one ⇧-click line of it, `BrushStroke.joins_previous`): a reader
+/// that drops them renders another selection. `MaskComponent.from_stroke` is not among them: it changes nothing that
+/// renders, only where this build puts later strokes, and an older build paints into such a brush as into any other.
 fn settings_have_mask_boundaries(s: &lightcraft_develop::DevelopSettings) -> bool {
     s.masks.iter().any(|m| {
-        !m.inverted_prefixes.is_empty() || m.components.iter().any(|c| {
-            c.from_stroke
-                || matches!(&c.shape, lightcraft_develop::MaskShape::Brush { strokes } if strokes.iter().any(|st| st.accumulate || st.joins_previous))
-        })
+        !m.inverted_prefixes.is_empty()
+            || m.components.iter().any(|c| {
+                matches!(&c.shape, lightcraft_develop::MaskShape::Brush { strokes } if strokes.iter().any(|st| st.accumulate || st.joins_previous))
+            })
     })
 }
 

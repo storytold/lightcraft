@@ -121,7 +121,8 @@ copies of the files beside the library, byte for byte:
   country code require a format 32 snapshot first; when that snapshot can't be written, setting a code (typed, pasted
   or from a metadata preset, at import too) is refused, so that later changes still save. Changes carrying a mask's
   Grain, section eyes or Point Color require a format 33 snapshot first, and changes carrying an Invert between a
-  mask's components (or a brush or erase a stroke added after one) a format 35 snapshot. If an older snapshot or a
+  mask's components, or an erase whose coverage adds up (the erases a stroke adds to a mask with shapes), a format 35
+  snapshot. (A brush a stroke started on a mask with shapes is not enough: an older build renders it the same.) If an older snapshot or a
   replayed log record already contains enabled infrared settings or any of those mask effects or inversions, the
   library requires a successful upgrade to open. (If the session ends without that snapshot, the next open keeps the log as it is then, which holds
   those changes, and tells so; the files kept earlier stay beside it.)

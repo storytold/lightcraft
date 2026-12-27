@@ -654,6 +654,41 @@ fn mask_effects_wait_for_a_deferred_upgrade() {
     assert_eq!(eyes(&open(&store.crash_copy(), false)), ["tone"]);
 }
 
+/// Review of #5582: a paint stroke on a shape mask starts a brush of its own (`MaskComponent::from_stroke`), which
+/// an older build renders the same, so it is saved while a library's upgrade is deferred. A stroke past an Invert
+/// between components is not: it waits for the upgrade.
+#[test]
+fn a_paint_stroke_on_a_shape_mask_saves_while_the_upgrade_is_deferred() {
+    use lightcraft_catalog::{Catalog, Op, Photo, Source};
+
+    let store = Flaky { snapshots_only: true, ..Default::default() };
+    let mut catalog = Catalog::new();
+    let id = catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: "old.png".into() }, "old.png", "PNG", 4, 3, "");
+    catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":34,\"seq\":0,\"catalog\":{}}}\n", catalog.to_snapshot());
+    store.files.set("catalog.snap", snapshot.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false);
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let components = |s: &Session| s.develop_of(id).unwrap().masks.first().map(|m| m.components.clone()).unwrap_or_default();
+
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    s.execute("mask.brushStroke", &json!({"points": [[0.5, 0.5]]})).unwrap();
+    assert_eq!(s.unsaved(), None, "saved");
+    let painted = components(&s);
+    assert!(painted.len() == 2 && painted[1].from_stroke, "{painted:?}");
+    assert_eq!(components(&open(&store.crash_copy(), false)), painted, "on disk");
+
+    // with the mask inverted, the next stroke goes past a boundary between its components
+    s.execute("mask.invert", &json!({})).unwrap();
+    assert_eq!(s.unsaved(), None, "a whole-mask Invert is saved as before");
+    let e = s.execute("mask.brushStroke", &json!({"points": [[0.2, 0.2]]})).unwrap_err();
+    assert!(matches!(e, EngineError::NotSaved(_)), "{e:?}");
+    assert!(s.develop_of(id).unwrap().masks[0].inverted_prefixes.len() == 1, "applied in memory");
+    assert!(open(&store.crash_copy(), false).develop_of(id).unwrap().masks[0].inverted_prefixes.is_empty(), "not on disk");
+}
+
 /// An automatic lens sweep must not make the save write a library upgrade it can't: while the upgrade is
 /// deferred, measured shading waits, and every other change keeps saving. Once the library is upgraded the same
 /// result applies and is saved.

@@ -613,10 +613,10 @@ fn add_masks(out: &mut DevelopSettings, masks: &[Value], amount: f64) -> usize {
             continue;
         };
         m.retain_interior_inversions();
+        // a mask the photo already has (same name and shapes) is skipped, whatever its whole-mask Invert, as
+        // before inversions between shapes; where those sit is part of the selection and must match too
         if by_name.get(&m.name).is_some_and(|ix| {
-            ix.iter().any(|&i| {
-                out.masks.get(i).is_some_and(|q| q.invert == m.invert && q.inverted_prefixes == m.inverted_prefixes && q.components == m.components)
-            })
+            ix.iter().any(|&i| out.masks.get(i).is_some_and(|q| q.inverted_prefixes == m.inverted_prefixes && q.components == m.components))
         }) {
             continue;
         }
@@ -684,6 +684,27 @@ mod tests {
         let mut settings = DevelopSettings::default();
         add_masks(&mut settings, &[json!(mask), inverted.clone(), inverted], 1.0);
         assert_eq!(settings.masks.len(), 2);
+    }
+
+    /// Review of #5582: a preset mask the photo already has is skipped as it always was, the whole-mask Invert left
+    /// out of the comparison; only where Invert sits between its shapes is compared on top.
+    #[test]
+    fn a_preset_mask_differing_only_in_its_whole_mask_invert_is_skipped() {
+        let gradient = json!({"shape":{"kind":"linear","start":{"x":0.0,"y":0.0},"end":{"x":1.0,"y":0.0}}});
+        let component: crate::MaskComponent = serde_json::from_value(gradient).unwrap();
+        let plain = crate::Mask { components: vec![component.clone()], ..crate::Mask::default() };
+        let inverted = crate::Mask { invert: true, ..plain.clone() };
+        let mut settings = DevelopSettings { masks: vec![plain.clone()], ..DevelopSettings::default() };
+        add_masks(&mut settings, &[json!(inverted)], 1.0);
+        assert_eq!(settings.masks, std::slice::from_ref(&plain), "skipped, as before");
+
+        // the same name and shapes with an Invert between them is another selection: it is added
+        let mut boundary = crate::Mask { components: vec![component.clone(), component], ..crate::Mask::default() };
+        let mut settings = DevelopSettings { masks: vec![boundary.clone()], ..DevelopSettings::default() };
+        boundary.inverted_prefixes = [1].into();
+        add_masks(&mut settings, &[json!(boundary)], 1.0);
+        assert_eq!(settings.masks.len(), 2, "{:?}", settings.masks);
+        assert_eq!(settings.masks[1].inverted_prefixes, boundary.inverted_prefixes);
     }
 
     /// Copying the Channel Mixer group carries the channel mixer, and pasting an untouched one resets a mixed photo,
