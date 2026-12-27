@@ -7,11 +7,13 @@
 //! ([`super::typed_value`]), the Kelvin temperature track, the coloured tracks and the automation names
 //! (`slider:`, `sliderValue:`, `sliderField:`, `sliderLabel:`, `sliderThumb:`).
 
-use craft::behavior::{EditEvent, EditEvents, Mixed, NumberCodec, Proposal, Reader};
+use craft::behavior::press::MAX_CLICK_TIME;
+use craft::behavior::{Buttons, EditEvent, EditEvents, Mixed, NumberCodec, PointerButton, PointerEvent, PressStart, Proposal, Reader};
 use craft::ui::contract::{Bind, MemoProps, MemoView, Outbox, Props as _, Show as _, Sizing};
 use craft::ui::form::{FieldDecimals, SliderField};
 use craft::ui::runtime::env::{WheelScope, with_env};
 use craft::ui::runtime::keys::{ScalarKeyPolicy, ScalarKeyTrigger};
+use craft::ui::runtime::pointer;
 use craft::ui::value_drag::{DragModifier, DragModifiers, SliderFill, SliderScale, TrackFace};
 use egui::{Rect, Ui};
 use lightcraft_develop::{ControlSpec, KelvinScale, Track};
@@ -209,14 +211,19 @@ pub(crate) fn field_on(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>, kelvin:
     let id = ui.scope_id().with(("lc-slider", spec.id, row.salt));
     // A scrub of the value moves it as far as the same drag on the thumb where the press starts: the track's slope
     // at the value over the track's value span (as the last pass laid it out; before that, the row's width less its
-    // margins and a thumb). The rate is held while a button is down, so it stays the same for the whole drag: one
-    // that followed the scrubbed value would feed back on itself on a track that is not linear.
-    let span = ui.data(|data| data.get_temp::<f32>(id.with("span"))).unwrap_or(ui.available_width() - 46.0 - 14.0).max(1.0);
-    let held = ui.input(|input| input.pointer.any_down()).then(|| ui.data(|data| data.get_temp::<f64>(id.with("scrub-slope")))).flatten();
-    let slope = held.unwrap_or_else(|| track_slope(spec, row.value, kelvin));
-    ui.data_mut(|data| data.insert_temp(id.with("scrub-slope"), slope));
-    // the Straighten value scrubs 0.05° a point, as the angle field of the Crop panel always did
-    let scrub_rate = if spec.id == CROP_ANGLE { ANGLE_SCRUB } else { slope / f64::from(span) };
+    // margins and a thumb). Keep the rate through release, which uses it again to apply the last pointer position.
+    // A rate recomputed after a pointer move would feed back on itself on a non-linear track.
+    let rate_key = id.with("scrub-rate");
+    let continuing = pointer::press_state(ui.ctx()).press.is_none() && pointer::press_running(ui.ctx());
+    let held = continuing.then(|| ui.data(|data| data.get_temp::<f64>(rate_key))).flatten();
+    let scrub_rate = held.unwrap_or_else(|| {
+        if spec.id == CROP_ANGLE {
+            return ANGLE_SCRUB;
+        }
+        let span = ui.data(|data| data.get_temp::<f32>(id.with("span"))).unwrap_or(ui.available_width() - 46.0 - 14.0).max(1.0);
+        track_slope(spec, row.value, kelvin) / f64::from(span)
+    });
+    ui.data_mut(|data| data.insert_temp(rate_key, scrub_rate));
     let mut sent = Vec::new();
     let props = RowProps {
         spec: *spec,
@@ -554,8 +561,51 @@ fn publish(
     } else if keyed && number_focus.is_none() && ui.input(|input| input.pointer.any_released()) {
         ctx.data_mut(|data| data.insert_temp(pending_key, true));
     }
+    if let Some(value_id) = value
+        && real(ui)
+        && stationary_readout_release(ctx, value_id, row.enabled && ui.is_enabled() && !keyed && !pending && number_focus.is_none())
+    {
+        super::text_field::focus_id(ctx, value_id);
+    }
     ctx.data_mut(|data| data.insert_temp(id.with("engaged"), engaged));
     (track, value)
+}
+
+/// The pinned framework treats a stationary hold on a click-and-drag part as a drag. Restore the readout's
+/// click when its own primary press is released without moving, pending craft-libs#10848.
+fn stationary_readout_release(ctx: &egui::Context, owner: egui::Id, enabled: bool) -> bool {
+    let key = owner.with("lc-readout-hold");
+    let saved = ctx.data_mut(|data| data.remove_temp::<PressStart>(key));
+    if !enabled {
+        return false;
+    }
+    let state = pointer::press_state(ctx);
+    let Some(start) = state.press.or(saved).filter(|press| press.button == PointerButton::Primary) else { return false };
+    let still = pointer::with_pass_pointer(ctx, |pass| {
+        !pass.focus_lost
+            && !pass.gesture
+            && !pass.events.iter().any(|event| match *event {
+                PointerEvent::Moved { at, .. } => at != start.origin,
+                PointerEvent::Gone => true,
+                _ => false,
+            })
+    });
+    if !still {
+        return false;
+    }
+    if state.buttons.contains(Buttons::PRIMARY) {
+        if pointer::held_press_in(ctx, owner).is_some() {
+            ctx.data_mut(|data| data.insert_temp(key, start));
+        }
+        return false;
+    }
+    if state.release != Some(PointerButton::Primary) {
+        return false;
+    }
+    let frame = pointer::frame(ctx);
+    frame.time - start.time > MAX_CLICK_TIME
+        && frame.pick_pos == Some(start.origin)
+        && pointer::press_winner_at(ctx, start.origin).is_some_and(|(winner, _)| winner == owner)
 }
 
 /// Whether the key named `code` went down in this pass, for the reader `key`, which keeps its own memory of the key

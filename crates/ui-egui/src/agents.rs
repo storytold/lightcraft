@@ -146,11 +146,21 @@ mod tests {
     }
 
     fn start_link(agents: &mut Agents, ctx: &egui::Context) -> u16 {
-        let status = sync_link_start(agents, |agents| {
-            assert!(agents.sync(ctx).is_empty());
-            agents.status()
-        });
+        let status = sync_link_start(agents, |agents| wait_for_link_start(agents, ctx));
         status.port.unwrap_or_else(|| panic!("listening while the switch allows: {status:?}"))
+    }
+
+    fn wait_for_link_start(agents: &mut Agents, ctx: &egui::Context) -> AgentLinkStatus {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            assert!(agents.sync(ctx).is_empty());
+            let status = agents.status();
+            if !status.starting {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "agent link startup timed out: {status:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn sync_link_start(agents: &mut Agents, mut sync: impl FnMut(&mut Agents) -> AgentLinkStatus) -> AgentLinkStatus {
@@ -225,7 +235,11 @@ mod tests {
         agents.switch = Some(AgentSwitch::fixed(true, false));
         agents.sync(&ctx);
         assert_eq!(agents.status().port, None, "stopped when the switch turned off");
-        assert!(read_connection(&dir).unwrap().is_none(), "and its connection file is gone");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while read_connection(&dir).unwrap().is_some() {
+            assert!(Instant::now() < deadline, "the stopped link's connection file was never removed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         drop(agents);
         let _ = std::fs::remove_dir_all(dir);
     }

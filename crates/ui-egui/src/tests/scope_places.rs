@@ -597,11 +597,7 @@ fn a_docked_panel_dragged_onto_the_histogram_comes_back() {
 fn a_floating_panel_dragged_by_its_title_row_onto_the_histogram_comes_back() {
     let mut h = edit_panel();
     done(&mut h, "view.scopePlace", json!({"scope": "waveform", "place": "floating", "rect": [200, 150, 340, 280]}));
-    let sizes = craft::ui::docking::DockSizes::of(&h.view.ctx);
-    let window = floating_rect(&h, Panel::Waveform).expect("floating");
-    let from = egui::pos2(window.center().x, window.top() + sizes.top_band + sizes.title_row / 2.0);
-    let to = strip_point(&h);
-    drag_to(&mut h, from, to);
+    let to = drag_window_to_strip(&mut h, Panel::Waveform);
     let_go(&mut h, to);
     assert!(!docked(&h, Panel::Waveform) && h.app.ui.scopes.is_on(Scope::Waveform), "{:?}", h.app.ui.docking);
 }
@@ -677,20 +673,23 @@ fn window_of_both() -> Headless {
     h
 }
 
-/// The point on the title row of the floating window that holds `panel`.
-fn title_row(h: &Headless, panel: Panel) -> egui::Pos2 {
+/// Drag the title row of the window that holds `panel` to the histogram, leaving the button held.
+fn drag_window_to_strip(h: &mut Headless, panel: Panel) -> egui::Pos2 {
     let sizes = craft::ui::docking::DockSizes::of(&h.view.ctx);
     let window = floating_rect(h, panel).expect("floating");
-    egui::pos2(window.center().x, window.top() + sizes.top_band + sizes.title_row / 2.0)
+    let from = egui::pos2(window.center().x, window.top() + sizes.top_band + sizes.title_row / 2.0);
+    let to = strip_point(h);
+    drag_to(h, from, to);
+    let drag = craft::ui::runtime::drag::active::<craft::ui::docking::GroupDrag<Panel>>(&h.view.ctx).expect("the window drag started");
+    assert!(matches!(drag.unit, craft::ui::docking::DragUnit::Window(_)), "the title row drags the whole window");
+    to
 }
 
 #[test]
 fn a_window_of_both_scopes_comes_back_with_the_one_in_front_still_in_front_and_one_toast() {
     let mut h = window_of_both();
     assert!(floating_rect(&h, Panel::Waveform) == floating_rect(&h, Panel::Vectorscope), "one window");
-    let from = title_row(&h, Panel::Vectorscope);
-    let to = strip_point(&h);
-    drag_to(&mut h, from, to);
+    let to = drag_window_to_strip(&mut h, Panel::Vectorscope);
     let_go(&mut h, to);
     assert!(!docked(&h, Panel::Vectorscope) && !docked(&h, Panel::Waveform), "{:?}", h.app.ui.docking);
     assert_eq!(h.app.ui.scopes.front(), Some(Scope::Vectorscope), "the tab that was showing stays in front");
@@ -702,9 +701,7 @@ fn a_window_of_both_scopes_comes_back_with_the_one_in_front_still_in_front_and_o
 fn ctrl_or_cmd_at_the_release_keeps_a_floating_scope_floating_over_the_histogram() {
     let mut h = edit_panel();
     done(&mut h, "view.scopePlace", json!({"scope": "waveform", "place": "floating", "rect": [200, 150, 340, 280]}));
-    let from = title_row(&h, Panel::Waveform);
-    let to = strip_point(&h);
-    drag_to(&mut h, from, to);
+    let to = drag_window_to_strip(&mut h, Panel::Waveform);
     pointer(
         &mut h,
         egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::COMMAND },
