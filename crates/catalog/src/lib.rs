@@ -150,7 +150,8 @@ pub enum Op {
     SetDeleted {
         id: PhotoId,
         deleted: bool,
-        /// [`Photo::deleted_at`]; dropped when `deleted` is `false`.
+        /// [`Photo::deleted_at`]; dropped when `deleted` is `false`. Without one, a photo that is already
+        /// deleted keeps the date it has (an older build sends no date).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         deleted_at: Option<String>,
     },
@@ -1196,7 +1197,9 @@ impl Catalog {
             Op::SetDeleted { id, deleted, deleted_at } => {
                 let p = self.photo_mut(id)?;
                 // the inverse puts the old date back, so undo and redo keep the date of each deletion
-                let was_at = std::mem::replace(&mut p.deleted_at, deleted_at.filter(|_| deleted));
+                // an undated delete of a photo that is already deleted (an older build's record) keeps its date
+                let new_at = if deleted && p.deleted && deleted_at.is_none() { p.deleted_at.clone() } else { deleted_at.filter(|_| deleted) };
+                let was_at = std::mem::replace(&mut p.deleted_at, new_at);
                 Op::SetDeleted { id, deleted: std::mem::replace(&mut p.deleted, deleted), deleted_at: was_at }
             }
             Op::SetLocal { id, local } => {

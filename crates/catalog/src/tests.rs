@@ -2000,6 +2000,27 @@ fn a_deletion_date_follows_its_deletion_through_undo_redo_and_restore() {
     assert!(date(&c) > first);
 }
 
+/// An older build deletes a photo again with no date; replaying that leaves the date already recorded.
+#[test]
+fn an_undated_deletion_of_a_deleted_photo_keeps_its_date() {
+    let mut c = Catalog::new();
+    let id = photo(&mut c, "a.jpg", "2026-01-01T00:00:00");
+    let delete = c.delete_op(id, "2026-03-01T10:00:00");
+    c.apply(delete).unwrap();
+    let first = c.photo(id).unwrap().deleted_at.clone();
+    assert!(first.is_some());
+    let undo = c.apply(Op::SetDeleted { id, deleted: true, deleted_at: None }).unwrap();
+    assert_eq!(c.photo(id).unwrap().deleted_at, first);
+    // its inverse puts the same date back
+    c.apply(undo).unwrap();
+    assert!(c.photo(id).unwrap().deleted);
+    assert_eq!(c.photo(id).unwrap().deleted_at, first);
+    // a photo that was not deleted still takes the op's date, or none
+    c.apply(Op::SetDeleted { id, deleted: false, deleted_at: None }).unwrap();
+    c.apply(Op::SetDeleted { id, deleted: true, deleted_at: None }).unwrap();
+    assert_eq!(c.photo(id).unwrap().deleted_at, None);
+}
+
 #[test]
 fn delete_date_order_puts_the_latest_deletion_first_and_undated_ones_last() {
     let mut c = Catalog::new();
