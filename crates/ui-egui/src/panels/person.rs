@@ -193,6 +193,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
     let t = Tokens::get(ui.ctx());
     let now = ui.input(|i| i.time);
     let page = page_for(app, name, now);
+    app.caches.wake_people_scope(&app.session, ui.ctx());
     if page.updating {
         ui.ctx().request_repaint();
     }

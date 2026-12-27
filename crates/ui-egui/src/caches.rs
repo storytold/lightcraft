@@ -688,6 +688,14 @@ impl Caches {
         let now = (s.clock)();
         format!("{base}|{}", now.get(..16).unwrap_or(&now))
     }
+    /// Ask for a frame when the clock's next minute begins, if the last [`Caches::people_scope`] depends on it: an idle
+    /// window would go on showing faces that an "in the last…" rule no longer lets through.
+    pub(crate) fn wake_people_scope(&self, s: &lightcraft_engine::Session, ctx: &egui::Context) {
+        if self.people_scope_reads.as_ref().is_some_and(|(_, _, clocked, _)| *clocked) {
+            let second = (s.clock)().get(17..19).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            ctx.request_repaint_after(std::time::Duration::from_secs(60_u64.saturating_sub(second).max(1)));
+        }
+    }
     /// The people named on faces among the photos the view shows (its source and filter bar:
     /// [`lightcraft_engine::Session::people_filter`]), with photo counts.
     pub fn people(&mut self, s: &lightcraft_engine::Session) -> std::sync::Arc<Vec<lightcraft_catalog::Person>> {

@@ -76,6 +76,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let now = ui.input(|i| i.time);
     let thumb = app.ui.thumb_size;
     let people = app.caches.people(&app.session);
+    app.caches.wake_people_scope(&app.session, ui.ctx());
     let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H), Sense::hover());
     let title = ui.painter().text(
         pos2(head.left() + PAD, head.center().y),

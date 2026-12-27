@@ -228,3 +228,41 @@ fn an_in_the_last_filter_follows_the_clock_in_the_people_view() {
     exec(&mut h, "view.person", json!({"name": "Nobody"}));
     assert!(says(&h, "No faces by that name"), "{:?}", h.painted_text());
 }
+
+/// With an "in the last N days" filter an idle window draws the cards, and a person's page, again when the clock's next
+/// minute begins: nothing else need ask for that frame.
+#[test]
+fn an_idle_people_view_asks_for_a_frame_when_the_minute_turns() {
+    let mut h = demo();
+    let id = h.app.session.catalog.photos().map(|p| p.id).next().unwrap();
+    set_faces(&mut h, id, vec![face(0.1, Some("Jane Doe"))]);
+    let captured = h.app.session.catalog.photo(id).unwrap().captured.clone().unwrap();
+    let minute = captured[..16].to_string();
+    h.app.session.clock = Box::new(move || format!("{minute}:40"));
+    // The view alone, in a window of its own: other parts of the app ask for frames in their own right.
+    let idle_for = |h: &mut Headless, person: Option<&str>| {
+        match person {
+            Some(name) => exec(h, "view.person", json!({"name": name})),
+            None => exec(h, "view.people", json!({})),
+        };
+        let mut window = crate::headless::HeadlessView::new();
+        // (a window's first frames ask for more to lay out: draw until it settles)
+        for i in 0..30 {
+            let raw = crate::headless::HeadlessView::raw_input(egui::vec2(1400.0, 900.0), 1.0, h.time + f64::from(i) / 60.0, vec![]);
+            window.run(raw, |ui| crate::panels::people::show(&mut h.app, ui));
+            if !window.repaint_after.is_zero() {
+                break;
+            }
+        }
+        window.repaint_after
+    };
+    let next_minute = Duration::from_secs(20);
+    for person in [None, Some("Jane Doe")] {
+        assert!(idle_for(&mut h, person) > next_minute, "{person:?}: without such a rule the clock changes nothing");
+    }
+    exec(&mut h, "library.filter", json!({"ruleSet": {"rules": [{"field": "captureDate", "op": "inLast", "value": 1}]}}));
+    for person in [None, Some("Jane Doe")] {
+        let idle = idle_for(&mut h, person);
+        assert!(!idle.is_zero() && idle <= next_minute, "{person:?}: {idle:?}");
+    }
+}
