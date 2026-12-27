@@ -269,8 +269,9 @@ fn test_step(step: TestStep) -> io::Result<()> {
 pub(crate) type FileId = (u64, u128);
 
 /// Which file `file` is: its device and inode number on Unix, its volume and full file ID on Windows
-/// ([`crate::safe_file::open_file_id`]) (`None`: unknown: Windows volumes and shares that give no file
-/// ID, a failed `fstat`, and systems without file identity).
+/// ([`crate::safe_file::open_full_file_id`], without the shorter index two files on ReFS can share)
+/// (`None`: unknown: Windows volumes and shares that give no full file ID, a failed `fstat`, inode 0, and
+/// systems without file identity).
 pub(crate) fn file_id(file: &File) -> Option<FileId> {
     #[cfg(test)]
     if UNKNOWN_IDENTITY.with(std::cell::Cell::get) {
@@ -283,11 +284,13 @@ pub(crate) fn file_id(file: &File) -> Option<FileId> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        file.metadata().ok().map(|m| (m.dev(), u128::from(m.ino())))
+        // Inode 0 is no identity (as in `safe_file`): a file system reporting it for every file would give
+        // all its lock files one identity.
+        file.metadata().ok().filter(|m| m.ino() != 0).map(|m| (m.dev(), u128::from(m.ino())))
     }
     #[cfg(windows)]
     {
-        crate::safe_file::open_file_id(file).map(|(volume, id)| (volume, u128::from_le_bytes(id)))
+        crate::safe_file::open_full_file_id(file).map(|(volume, id)| (volume, u128::from_le_bytes(id)))
     }
     #[cfg(not(any(unix, windows)))]
     {
