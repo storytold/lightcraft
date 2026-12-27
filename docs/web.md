@@ -111,8 +111,10 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
 
   For a temporary embedded session use `?host=parent&store=memory&workers=0` (the parameters can appear in any order).
   Inline rendering lets the app read imported photos from memory. Default render workers cannot fetch
-  those originals without a storage backend. The originals cache evicts older entries to meet a 768 MiB budget. A single larger
-  original stays in memory after the others are evicted. An evicted original cannot be reloaded from browser storage. Keep the source files.
+  those originals without a storage backend. In a memory-only session the app keeps every
+  imported original in memory. If a new file would put the originals over 768 MiB, the app
+  names the file it skipped and keeps the earlier photos available. Files with identical
+  contents count once. Keep the source files.
   Reloading discards the temporary catalog, edits and settings. The frame takes no library Web Lock.
   Backup and restore are unavailable. A same-origin host receives exports in a `lightcraft:save` message. For a cross-origin parent or a frame with an opaque origin, exports download instead.
   The `lightcraft:dirty` signal tracks pending writes, flushes and save errors. Even a periodic UI

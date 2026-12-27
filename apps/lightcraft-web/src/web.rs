@@ -107,7 +107,7 @@ impl Options {
     }
 }
 
-/// Store a picked/dropped file (bytes into browser storage, then queue its import).
+/// Queue a picked, dropped or host-supplied file only once its original has a home.
 async fn store_file(originals: Originals, backend: Option<Backend>, name: String, bytes: Vec<u8>, ctx: egui::Context) {
     let hash = content_hash(&bytes);
     if let Some(b) = &backend
@@ -117,7 +117,13 @@ async fn store_file(originals: Originals, backend: Option<Backend>, name: String
         notice(format!("{name} was not added: browser storage refused it ({e}). Free up space or back up and clear old photos."));
         return;
     }
-    originals.added(&name, &hash, Arc::from(bytes));
+    if originals.added(&name, &hash, bytes, backend.is_some()).is_none() {
+        let reason = lightcraft_ui_egui::i18n::tr(
+            "Photo not added. The originals would exceed this session's memory limit. Try a smaller file or enable browser storage.",
+        );
+        notice(format!("{name}: {reason}"));
+        return;
+    }
     ctx.request_repaint();
 }
 

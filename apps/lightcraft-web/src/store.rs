@@ -1,5 +1,5 @@
 //! Imported originals on the web. There is no filesystem: the bytes of every photo picked or
-//! dropped in the browser are stored in browser storage as `originals/<content hash>`, and the
+//! dropped in the browser can be saved in browser storage as `originals/<content hash>`, and the
 //! catalog refers to them by a synthetic path `web/<content hash>/<file name>` (so the decoders
 //! still see the file's extension).
 //!
@@ -7,7 +7,8 @@
 //! the bytes it needs in a bounded memory cache ([`Originals`]). A miss (e.g. after a reload)
 //! queues an asynchronous load from storage ([`Originals::take_wanted`]) and fails for now; the
 //! host prefetches the active photo's original so commands that need its pixels (auto tone,
-//! export) find it. Render workers read originals from storage themselves.
+//! export) find it. Render workers read originals from storage themselves. Without browser
+//! storage the bytes in memory are the only copy, so an import that won't fit is refused.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -57,39 +58,63 @@ struct Inner {
     loading: std::collections::HashSet<String>,
 }
 
+impl Inner {
+    fn insert(&mut self, hash: &str, bytes: Arc<[u8]>, budget: usize) {
+        self.clock += 1;
+        self.loading.remove(hash);
+        if let Some((old, _)) = self.bytes.remove(hash) {
+            self.total -= old.len();
+        }
+        // Make room before adding the sizes. A stored original larger than the budget can sit alone.
+        let remaining = budget.checked_sub(bytes.len());
+        while remaining.is_none_or(|room| self.total > room) {
+            let Some(oldest) = self.bytes.iter().min_by_key(|(_, v)| v.1).map(|(h, _)| h.clone()) else { break };
+            if let Some(v) = self.bytes.remove(&oldest) {
+                self.total -= v.0.len();
+            }
+        }
+        self.total += bytes.len();
+        self.bytes.insert(hash.to_string(), (bytes, self.clock));
+    }
+}
+
 /// Original bytes in memory, shared between the engine hooks and the host (cheap to clone).
-#[derive(Clone, Default)]
-pub struct Originals(Arc<Mutex<Inner>>);
+#[derive(Clone)]
+pub struct Originals {
+    inner: Arc<Mutex<Inner>>,
+    budget: usize,
+}
+
+impl Default for Originals {
+    fn default() -> Self {
+        Self { inner: Arc::default(), budget: MEM_BUDGET }
+    }
+}
 
 impl Originals {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Keep `bytes` (hash `hash`) in memory, evicting the least recently used others if needed.
+    /// Reload a stored original, evicting the least recently used others if needed.
     pub fn insert(&self, hash: &str, bytes: Arc<[u8]>) {
+        self.lock().insert(hash, bytes, self.budget);
+    }
+
+    /// Queue the import only if the bytes can be kept. Without a copy in browser storage,
+    /// no import may evict another original, even one still waiting for the next frame.
+    pub fn added(&self, name: &str, hash: &str, bytes: Vec<u8>, stored: bool) -> Option<String> {
         let mut g = self.lock();
-        g.clock += 1;
-        let clock = g.clock;
-        g.loading.remove(hash);
-        if let Some(old) = g.bytes.insert(hash.to_string(), (bytes.clone(), clock)) {
-            g.total -= old.0.len();
-        }
-        g.total += bytes.len();
-        while g.total > MEM_BUDGET && g.bytes.len() > 1 {
-            let Some(oldest) = g.bytes.iter().filter(|(h, _)| *h != hash).min_by_key(|(_, v)| v.1).map(|(h, _)| h.clone()) else { break };
-            if let Some(v) = g.bytes.remove(&oldest) {
-                g.total -= v.0.len();
+        if !stored {
+            let other = g.total - g.bytes.get(hash).map_or(0, |(old, _)| old.len());
+            if other.checked_add(bytes.len())? > self.budget {
+                return None;
             }
         }
-    }
-
-    /// A file was stored (bytes in storage and in memory): queue its path for import.
-    pub fn added(&self, name: &str, hash: &str, bytes: Arc<[u8]>) -> String {
-        self.insert(hash, bytes);
+        g.insert(hash, bytes.into(), self.budget);
         let path = original_path(hash, name);
-        self.lock().pending.push(path.clone());
-        path
+        g.pending.push(path.clone());
+        Some(path)
     }
 
     /// Bytes for a catalog path, if in memory. A miss for a stored original queues its load.
@@ -221,13 +246,47 @@ mod tests {
     }
 
     #[test]
+    fn memory_only_import_refuses_the_new_file_and_keeps_every_accepted_original() {
+        let s = Originals { budget: 4, ..Originals::default() };
+        assert!(s.added("large.jpg", "large", vec![0; 5], false).is_none(), "even the first file has to fit");
+        let a = s.added("a.jpg", "a", vec![1, 2], false).unwrap();
+        let b = s.added("b.jpg", "b", vec![3, 4], false).unwrap();
+        let copy = s.added("copy.jpg", "a", vec![1, 2], false).unwrap();
+        assert!(s.added("c.jpg", "c", vec![5], false).is_none());
+        assert_eq!(s.usage(), (2, 4));
+        assert_eq!(s.take_pending(), vec![a.clone(), b.clone(), copy.clone()], "only accepted imports reach the catalog");
+        assert_eq!(s.get(&a).as_deref(), Some([1, 2].as_slice()));
+        assert_eq!(s.get(&copy), s.get(&a));
+        assert_eq!(s.get(&b).as_deref(), Some([3, 4].as_slice()));
+        assert!(s.take_wanted().is_empty(), "no accepted original needs a reload");
+    }
+
+    #[test]
+    fn stored_originals_can_still_be_evicted_and_reloaded() {
+        let s = Originals { budget: 4, ..Originals::default() };
+        let a = s.added("a.jpg", "a", vec![1, 2], true).unwrap();
+        let b = s.added("b.jpg", "b", vec![3, 4], true).unwrap();
+        s.prefetch(&a);
+        let c = s.added("c.jpg", "c", vec![5, 6], true).unwrap();
+        assert!(s.contains(&a) && s.contains(&c), "the recent file and the new one stay");
+        assert!(s.get(&b).is_none());
+        assert_eq!(s.take_wanted(), vec!["b"]);
+        s.insert("b", Arc::from([3, 4]));
+        assert_eq!(s.get(&b).as_deref(), Some([3, 4].as_slice()));
+        assert_eq!(s.usage(), (2, 4));
+        let large = s.added("large.jpg", "large", vec![7; 5], true).unwrap();
+        assert_eq!(s.usage(), (1, 5));
+        assert!(s.contains(&large));
+    }
+
+    #[test]
     fn import_and_render_from_memory() {
         let store = Originals::default();
         let mut session = lightcraft_engine::Session::new();
         store.install(&mut session);
         let bytes = png_bytes(40, 30);
         let hash = content_hash(&bytes);
-        let path = store.added("tiny.png", &hash, bytes.into());
+        let path = store.added("tiny.png", &hash, bytes, false).unwrap();
         assert_eq!(store.take_pending(), vec![path.clone()]);
         let r = session.execute("library.import", &json!({"paths": [path]})).unwrap();
         let id = lightcraft_engine::catalog::PhotoId(r["imported"][0].as_u64().unwrap());
