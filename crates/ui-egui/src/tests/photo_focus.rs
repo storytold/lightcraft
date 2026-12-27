@@ -552,6 +552,11 @@ fn cell_and_view(h: &Headless, id: lightcraft_catalog::PhotoId) -> (egui::Rect, 
     (cell, view)
 }
 
+/// Whether some area of `cell` is inside `view` (an edge it only touches is not).
+fn shows_part(cell: egui::Rect, view: egui::Rect) -> bool {
+    cell.intersect(view).is_positive()
+}
+
 fn selected(h: &Headless) -> Vec<lightcraft_catalog::PhotoId> {
     h.app.session.selection.ids.clone()
 }
@@ -588,7 +593,7 @@ fn page_away(h: &mut Headless, id: lightcraft_catalog::PhotoId) {
     let away = (0..MAX_PRESSES).any(|_| {
         press(h, egui::Key::PageDown, false);
         let (cell, view) = cell_and_view(h, id);
-        !cell.intersects(view)
+        !shows_part(cell, view)
     });
     assert!(away, "Page Down scrolled the focused photo out of view");
     assert_eq!(focused_name(h), thumb(id), "the focus stays on the photo");
@@ -604,7 +609,7 @@ fn a_key_for_the_focused_photo_out_of_view_brings_it_into_view_and_the_next_one_
         page_away(&mut h, order[0]);
         press(&mut h, key, shift);
         let (cell, view) = cell_and_view(&h, order[0]);
-        assert!(cell.intersects(view), "{key:?}: the photo is brought into view");
+        assert!(shows_part(cell, view), "{key:?}: the photo is brought into view");
         assert_eq!(selected(&h).len(), 3, "{key:?}: the press out of view keeps the selection");
         assert!(!menu_open(&h), "{key:?}: the press out of view opens no menu");
         assert_eq!(focused_name(&h), thumb(order[0]), "{key:?}: the photo keeps the focus");
@@ -635,7 +640,7 @@ fn a_key_for_the_focused_photo_in_view_or_partly_in_view_acts_at_once() {
                 assert_eq!(r["ok"], true, "{r}");
                 h.settle(SETTLE);
                 let (cell, view) = cell_and_view(&h, order[0]);
-                assert!(cell.intersects(view) && !view.contains_rect(cell), "the photo is partly in view: {cell:?} in {view:?}");
+                assert!(shows_part(cell, view) && !view.contains_rect(cell), "the photo is partly in view: {cell:?} in {view:?}");
             }
             let before = cell_and_view(&h, order[0]).0;
             press(&mut h, key, shift);
@@ -671,7 +676,7 @@ fn a_screen_readers_click_on_the_focused_photo_out_of_view_acts_and_its_show_men
     page_away(&mut h, order[0]);
     ask(&mut h, egui::accesskit::Action::ShowContextMenu, order[0]);
     let (cell, view) = cell_and_view(&h, order[0]);
-    assert!(cell.intersects(view), "Show Menu brings the photo into view");
+    assert!(shows_part(cell, view), "Show Menu brings the photo into view");
     assert!(!menu_open(&h));
     assert_eq!(selected(&h).len(), 3, "and keeps the selection");
     ask(&mut h, egui::accesskit::Action::ShowContextMenu, order[0]);

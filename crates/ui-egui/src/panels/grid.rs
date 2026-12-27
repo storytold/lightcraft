@@ -1250,7 +1250,8 @@ fn detail_stop_key() -> egui::Id {
 /// its keys; returns whether it took a request, so the caller scrolls to the photo.
 fn press_brings_into_view(ctx: &egui::Context, widget: egui::Id, r: Rect, clip: Rect) -> bool {
     use craft::ui::runtime::keys::{Intent, intents_of, pass_events, settle};
-    if r.intersects(clip) || ctx.memory(|m| m.focused()) != Some(widget) {
+    // (in view as the menus count it: some area of the cell inside the view, not an edge it only touches)
+    if r.intersect(clip).is_positive() || ctx.memory(|m| m.focused()) != Some(widget) {
         return false;
     }
     let presses: HashSet<usize> = pass_events(ctx).into_iter().filter(|(_, e)| matches!(e, egui::Event::Key { .. })).map(|(at, _)| at).collect();
