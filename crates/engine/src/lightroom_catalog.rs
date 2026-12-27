@@ -1950,13 +1950,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         let orientation = lightroom_orientation(text(&src.image, "orientation")).unwrap_or_default();
         let stored_aspect = number(&src.image, "fileWidth") as f64 / number(&src.image, "fileHeight") as f64;
         let mut read_xmp = false;
-        // a packet that gives the photo a develop setting, over settings no person changed in LightCraft (its file's,
-        // its master's, an earlier catalogue's), is the whole edit: it goes on the import look, as on a record made from
-        // the row alone, so a slider its file's sidecar set and the packet leaves out doesn't stay (#3434). A packet with
-        // nothing usable (a caption, a slider holding no number) leaves the file's look.
-        if !keep_develop && !src.untouched && !p.edited_here() && packet_edit(src, &p) {
-            back_to_file_import_look(&mut p, true);
-        }
+        packet_on_import_look(&mut p, src, keep_develop);
         if !src.xmp.is_empty() {
             let stored_frame = s.xmp.region_frame;
             // a record kept from an earlier offline import (or a copy of one) still has the file's size as stored: it
@@ -2157,6 +2151,17 @@ impl StartState {
     }
 }
 
+/// A packet that gives photo `p` a develop setting, over settings no person changed in LightCraft (its file's, its
+/// master's, an earlier catalogue's), is the whole edit: it goes on the import look, as on a record made from the row
+/// alone, so a slider its file's sidecar set and the packet leaves out doesn't stay (#3434). A packet with nothing
+/// usable (a caption, a slider holding no number) leaves the file's look, and the library's own edits (`keep_develop`)
+/// stay.
+fn packet_on_import_look(p: &mut Photo, src: &CatalogPhoto, keep_develop: bool) {
+    if !keep_develop && !src.untouched && !p.edited_here() && packet_edit(src, p) {
+        back_to_file_import_look(p, true);
+    }
+}
+
 /// Whether row `src`'s cached packet gives photo `p` a develop setting. A packet of bookkeeping alone, such as a digest,
 /// maps to no setting and warns of nothing but skipped metadata; an adjustment no setting maps, an Upright transform
 /// say, warns of itself; a slider, curve or crop left unset, Lightroom's deferred value, or holding an invalid one warns
@@ -2170,10 +2175,7 @@ fn packet_edit(src: &CatalogPhoto, p: &Photo) -> bool {
     crate::sidecar::parse_sidecar(&src.xmp, crate::crs::Target::for_photo(p)).is_ok_and(|sc| match &sc.develop {
         Some(crate::sidecar::DevelopPatch::Full(_)) => true,
         Some(crate::sidecar::DevelopPatch::Partial(v)) => {
-            // (what the merge would apply: Lightroom's deferred values go first, as they do there)
-            let mut v = v.clone();
-            strip_xmp_sentinels(&mut v);
-            gives_value(&v)
+            v.as_object().is_none_or(|o| !o.is_empty())
                 || sc.warnings.iter().any(|w| match w.code {
                     crate::import::ImportWarningCode::SkippedXmpMetadata => false,
                     crate::import::ImportWarningCode::UnmappedXmp => !w.fields.iter().all(nothing),
@@ -2182,14 +2184,6 @@ fn packet_edit(src: &CatalogPhoto, p: &Photo) -> bool {
         }
         None => false,
     })
-}
-
-/// Whether a develop patch sets anything: an object with no value under it (`{}`, `{"light": {}}`) sets nothing.
-fn gives_value(v: &Value) -> bool {
-    match v {
-        Value::Object(fields) => fields.values().any(gives_value),
-        _ => true,
-    }
 }
 
 /// The photo a catalogue row of library photo `stored` starts from: what an earlier row of this import staged for it

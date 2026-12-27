@@ -1178,7 +1178,10 @@ fn a_catalog_import_cut_short_in_the_log(older: Older) {
         assert_eq!(r["preservedExistingEdits"], 0, "{older:?}, {lost} record(s) lost: {r}");
         if older != Older::No {
             assert_eq!(p.meta.country_code, "FR", "{r}");
-            assert!(s.catalog.photos().any(|p| p.file_name == "a.ARW"), "{older:?}: the edit queued before the import was saved");
+            // (its record comes before the import's: only a cut of every record the save wrote takes it too)
+            if lost < saved_by_import {
+                assert!(s.catalog.photos().any(|p| p.file_name == "a.ARW"), "{older:?}, {lost} lost: the edit queued before the import was saved");
+            }
         }
         drop(s);
     }
