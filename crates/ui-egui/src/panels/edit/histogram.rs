@@ -9,7 +9,7 @@ use super::{
 };
 use craft::theme::TypeRole;
 
-use crate::panels::histogram::PlotClick;
+use crate::panels::histogram::{PlotClick, take_plot_click};
 use crate::state::{ClippingEnd, ClippingWarnings};
 
 // ------------------------------------------------------------------------------ histogram
@@ -277,6 +277,8 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
     }
     // a corner button switches its own warnings, a click elsewhere on the plot both
     if let Some(which) = end_clicked {
+        // (two clicks on the plot with this one between them are no double-click)
+        let _ = take_plot_click(ui.ctx());
         let _ = app.run("view.clipping", json!({"which": which}));
     } else if let Some(click) = click {
         toggle_both(app, click);

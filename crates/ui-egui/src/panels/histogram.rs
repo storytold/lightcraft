@@ -134,16 +134,27 @@ pub enum PlotClick {
     },
 }
 
+/// A plot click's time and place, and the clipping warnings shown before it.
+pub type LastClick = (f64, Pos2, ClippingWarnings);
+
+fn last_click_id() -> egui::Id {
+    egui::Id::unique("histogram-last-plot-click")
+}
+
+/// The plot's last click, which is no longer remembered then: the next click on the plot is a first one. A click on a
+/// corner button asks for that, as it comes between.
+pub fn take_plot_click(ctx: &egui::Context) -> Option<LastClick> {
+    ctx.data_mut(|d| {
+        let last = d.get_temp::<LastClick>(last_click_id());
+        d.remove::<LastClick>(last_click_id());
+        last
+    })
+}
+
 /// What this frame's click on the plot (`resp`) is, with the warnings `shown` now. Only two clicks on the plot itself
 /// make a double-click: the framework also counts one on a corner button, or with another mouse button, before them.
 pub fn plot_click(ctx: &egui::Context, resp: &Response, shown: ClippingWarnings) -> PlotClick {
-    type Last = (f64, Pos2, ClippingWarnings);
-    let id = egui::Id::unique("histogram-last-plot-click");
-    let last = ctx.data_mut(|d| {
-        let last = d.get_temp::<Last>(id);
-        d.remove::<Last>(id);
-        last
-    });
+    let last = take_plot_click(ctx);
     // (none for a click from the keyboard)
     let Some(pos) = resp.interact_pointer_pos() else { return PlotClick::First };
     let (now, releases) = ctx.input(|i| {
@@ -158,7 +169,7 @@ pub fn plot_click(ctx: &egui::Context, resp: &Response, shown: ClippingWarnings)
     match last {
         Some((at, from, before)) if now - at < delay && from.distance(pos) < dist => PlotClick::Second { before },
         _ => {
-            ctx.data_mut(|d| d.insert_temp::<Last>(id, (now, pos, shown)));
+            ctx.data_mut(|d| d.insert_temp::<LastClick>(last_click_id(), (now, pos, shown)));
             PlotClick::First
         }
     }
