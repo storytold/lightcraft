@@ -256,6 +256,13 @@ impl Attempts {
         self.let_go.iter().map(|&(_, c)| c).chain(attached).fold(0, u64::saturating_add)
     }
 
+    /// What the job of `request` holds while it runs, wanted or let go (bytes).
+    #[cfg(test)]
+    pub(crate) fn held_for(&self, request: u64) -> u64 {
+        let attached = self.list.iter().filter(|a| a.pending() && a.request == request).map(|a| a.cost);
+        self.let_go.iter().filter(|&&(r, _)| r == request).map(|&(_, c)| c).chain(attached).fold(0, u64::saturating_add)
+    }
+
     /// Whether any job of the look-ahead is queued or running.
     pub(crate) fn any_pending(&self) -> bool {
         !self.let_go.is_empty() || self.list.iter().any(Attempt::pending)

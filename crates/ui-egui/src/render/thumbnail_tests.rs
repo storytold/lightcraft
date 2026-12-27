@@ -3957,8 +3957,8 @@ fn run_all(app: &mut crate::LightcraftApp, ctx: &egui::Context) {
     app.renderer.poll(ctx, &mut app.session);
 }
 
-/// Room for the look-ahead to prepare every photo it may.
-const ROOMY: u64 = 64 << 30;
+/// Room for the look-ahead to prepare the photos ahead, not all of them with the render to fall back to.
+const ROOMY: u64 = 384 << 20;
 
 /// Another view is shown (Detail is left), then Detail again on photo `id`.
 fn leave_and_return(app: &mut crate::LightcraftApp, id: u64) {
@@ -4005,10 +4005,17 @@ fn the_look_ahead_asks_again_only_for_what_did_not_finish_or_changed() {
         leave_and_return(&mut app, 1);
         assert_eq!(ahead_asked(&app), none, "round {round}: a return asks for nothing that finished");
     }
-    // a step: only the photos new to the plan (7 ahead, 1 behind) are asked for, not photo 3, still in it
+    // a step: the photos new to the plan (7 ahead, 1 behind) are asked for; photo 3, still in it, only
+    // where the step makes its job another one (a stand-in now allowed the render to fall back to)
     look(&mut app, 2);
     let step = ahead_asked(&app);
-    assert_eq!(photos(&step), [1, 7].into(), "{step:?}");
+    let r = &app.renderer;
+    let again: Vec<Slot> =
+        r.ahead_tried().into_iter().map(|(s, _)| s).filter(|&s| r.is_pending(s) && r.ahead.at(s).is_some_and(|a| a.photo == PhotoId(3))).collect();
+    assert!(again.iter().all(|s| r.ahead_fallback.contains(s)), "photo 3's failed stand-in is not asked again as it was");
+    assert!(!step.contains(&("thumbnail", 3)), "nor its unreadable camera preview: {step:?}");
+    let new: BTreeSet<_> = step.iter().copied().filter(|&(_, p)| p != 3).collect();
+    assert_eq!(photos(&new), [1, 7].into(), "{step:?}");
     leave_and_return(&mut app, 2);
     assert_eq!(ahead_asked(&app), step, "left while those were queued: the return asks for them again, and not for photo 3");
     run_all(&mut app, &ctx);
@@ -4030,7 +4037,7 @@ fn the_look_ahead_asks_again_only_for_what_did_not_finish_or_changed() {
     assert_eq!(reload, [("stand-in", 3), ("thumbnail", 3)].into(), "the reloaded photo, and nothing else");
     run_all(&mut app, &ctx);
     leave_and_return(&mut app, 2);
-    assert_eq!(ahead_asked(&app), none, "its new attempts finished (and failed): not asked again");
+    assert_eq!(ahead_asked(&app), none, "its new attempts finished: not asked again");
     // an edit: photo 3's key changes again; what it can be asked for now is asked, nothing else
     let mut edit = (*app.session.catalog.photo(PhotoId(3)).unwrap().develop).clone();
     edit.light.exposure += 1.0;
@@ -4075,15 +4082,18 @@ fn a_stand_in_running_when_detail_is_left_keeps_its_memory_counted_until_it_ends
         |a: &crate::LightcraftApp| a.renderer.ahead_tried().into_iter().find(|&(s, _)| a.renderer.is_pending(s) && !a.renderer.is_queued(s));
     wait(&mut app, &|a| previews.load(Ordering::SeqCst) >= 1 && running(a).is_some(), "the stand-in never started");
     let (slot, _) = running(&app).expect("photo 2's stand-in is running");
+    let request = app.renderer.request_id(slot).expect("its request");
+    assert!(app.renderer.ahead.held_for(request) >= one, "the plan counts its memory");
     app.ui.view = crate::state::ViewMode::PhotoGrid;
     crate::panels::compare::prepare(&mut app);
     assert!(!ahead_asked(&app).contains(&("stand-in", 2)), "the running stand-in is no longer the look-ahead's");
-    assert!(app.renderer.ahead_orphaned() >= one, "its memory stays counted while it runs");
+    assert!(app.renderer.ahead.held_for(request) >= one, "its memory stays counted while it runs");
+    assert!(app.renderer.ahead_orphaned() >= one);
     app.ui.view = crate::state::ViewMode::Detail;
     update_look_ahead(&mut app, PhotoId(1), 64, true, prepare, one + one / 2);
     assert!(!ahead_asked(&app).contains(&("stand-in", 2)), "no second stand-in over the memory still held");
     drop(held);
-    wait(&mut app, &|a| a.renderer.ahead_orphaned() == 0, "the stand-in never finished");
+    wait(&mut app, &|a| a.renderer.ahead.held_for(request) == 0, "the stand-in never finished");
     assert!(!app.renderer.textures.contains_key(&slot), "its result, no longer wanted, is thrown away");
     update_look_ahead(&mut app, PhotoId(1), 64, true, prepare, one + one / 2);
     let again = ahead_asked(&app).contains(&("stand-in", 2)) || app.renderer.textures.keys().any(|s| matches!(s, Slot::QuickAhead(_)));
