@@ -363,6 +363,8 @@ impl Slide {
     }
 
     fn restore_previous(&mut self, staging: &Staging, guard: &mut OriginalGuard) -> Result<(), String> {
+        #[cfg(windows)]
+        let _ = staging;
         let target = &self.part.target;
         if let Some(old) = &self.previous {
             let backup = self.backup();
