@@ -422,8 +422,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 "visibleCount": n,
                 "activeMask": s.active_mask,
                 "activeSpot": s.active_spot,
-                "undo": s.undo.last().map(|u| u.label.clone()),
-                "redo": s.redo.last().map(|u| u.label.clone()),
+                "undo": s.undo.last().map(|u| crate::undo_label_text(&u.label).to_string()),
+                "redo": s.redo.last().map(|u| crate::undo_label_text(&u.label).to_string()),
                 "clipboard": s.clipboard.is_some(),
             }))
         }),

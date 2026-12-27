@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### The import review keeps up with big scans
+- The import review no longer copies its whole list of files on every frame, and its counts and file type buttons
+  no longer build a piece of text per file when the file's type is already in upper case (a lower-case extension,
+  as on a file that could not be read, still builds one). On a test list of 20,000 files a frame took about a
+  third of the time it did before (#5354); other lists will differ.
+
 ### Point Color has a field you can drag
 - Under the sample swatches, a small field now sets a Point Color sample's Hue and Saturation together: drag right
   or left for hue, up or down for saturation. The cross in the middle is the sampled colour and the ring is the

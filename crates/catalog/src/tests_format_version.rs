@@ -1,7 +1,7 @@
 //! Issue #102: catalog format versions. Older formats load and are upgraded; a newer format is
 //! refused with a clear error and left untouched (never read in part, truncated or set aside).
 
-use crate::journal::{LOG, SNAPSHOT, VERSION, encode_record};
+use crate::journal::{FORMATS, LOG, SNAPSHOT, VERSION, encode_record};
 use crate::*;
 use lightcraft_develop::{Mask, PointColor};
 
@@ -856,9 +856,10 @@ fn dng_origins_wait_for_the_snapshot_upgrade_and_replay_together() {
 }
 
 /// Guard for the version rule (see `journal` → *Format versions*): adding an [`Op`] variant breaks
-/// this match. When it does, bump `journal::VERSION`, add a row to the format table, and add the
-/// variant here under the new version. A version that only adds serialized fields raises
-/// `NEWEST_FIELDS` instead.
+/// this match. When it does, add a row to `journal::FORMATS` (flagged `NEW_OP`, naming the op), the
+/// variant here under the new number and a sample of it to the list below (a variant that is neither
+/// sampled nor one of format 1's fails the test too). A format that only adds serialized fields is a
+/// `FIELDS` row instead.
 #[test]
 fn op_variants_are_versioned() {
     fn since(op: &Op) -> u32 {
@@ -907,24 +908,147 @@ fn op_variants_are_versioned() {
             Op::SetCountryCode { .. } => 32,
         }
     }
-    /// v35: `LensBlur.bokeh` (develop settings).
-    /// v34: the snapshot's `defaults`.
-    /// v33: `LocalAdjustments.grain`, `Mask.disabled_sections` and `Mask.point_colors`.
-    /// v32: `Meta.country_code`.
-    /// v31: `Photo.sensor_promoted` and the promotion stamp in `Op::SetContent.preview_checked`.
-    /// v30: `DevelopSettings.infrared`.
-    /// v29: `Filter.jpeg_only`.
-    /// v28: `Meta.fuji_recipe`, `Meta.fuji_recipe_known` and `Meta.fuji_recipe_recheck`.
-    /// v27: `Photo.dng_origin`.
-    /// v26: `Album.photo_order`; v25: `Meta.film_stock`, `film_camera` and `film_lens`.
-    /// v24: the `Negative` toning controls; v23: `Photo.sidecar_read_profile`; v22: `HistoryStep.start`;
-    /// v21 adds `Filter.missing` to saved smart albums;
-    /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
-    /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
-    /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 35;
-    let newest = since(&Op::SetDngOrigin { id: PhotoId(1), origin: None });
-    assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
+    // each op a later format added is named in the row of its format, and no other format says it adds one
+    let (id, album) = (PhotoId(1), AlbumId(1));
+    let added = [
+        Op::SetBrowsed { folder: String::new(), at: None },
+        Op::SetAlbumOrder { id: album, order: None },
+        Op::SetEmbeddedLens { id, lens: None },
+        Op::SetKeyword { path: String::new(), info: None },
+        Op::SetFolderRecord { folder: String::new(), record: None },
+        Op::SetAsShotWb { id, wb: None },
+        Op::SetHistoryCursor { id, cursor: None },
+        Op::SetLensChecked { id, checked: String::new() },
+        Op::SetSourceWb { id, wb: None, relative: None },
+        Op::SetSidecarReadProfile { id, profile: None },
+        Op::SetAlbumPhotoOrder { id: album, order: Vec::new() },
+        Op::SetDngOrigin { id, origin: None },
+        Op::SetCountryCode { id, code: String::new() },
+    ];
+    let mut versions = Vec::new();
+    for op in &added {
+        // (the variant's name, from the tag its record carries)
+        let tag = serde_json::to_value(op).unwrap()["op"].as_str().unwrap().to_string();
+        let mut chars = tag.chars();
+        let name: String = chars.next().into_iter().map(|c| c.to_ascii_uppercase()).chain(chars).collect();
+        let row = FORMATS.iter().find(|f| f.version == since(op)).unwrap();
+        assert!(row.adds_op && row.adds.contains(&format!("`Op::{name}`")), "{name}: {row:?}");
+        versions.push(row.version);
+    }
+    versions.sort_unstable();
+    versions.dedup();
+    // every variant is either sampled above (a later format's op) or one of format 1's: the tags serde knows
+    // are read off its unknown-variant error, so a new variant cannot slip past by being left out of the sample list
+    const FORMAT_1: [&str; 29] = [
+        "addPhoto",
+        "removePhoto",
+        "setRating",
+        "setFlag",
+        "setLabel",
+        "setDevelop",
+        "setMeta",
+        "setDeleted",
+        "setLocal",
+        "setVersions",
+        "setHistory",
+        "pushHistory",
+        "addAlbum",
+        "removeAlbum",
+        "renameAlbum",
+        "moveAlbum",
+        "setAlbumPhotos",
+        "setAlbumCover",
+        "setAlbumRules",
+        "addStack",
+        "removeStack",
+        "setStack",
+        "setCaptured",
+        "setAnalysis",
+        "setFile",
+        "relink",
+        "setContent",
+        "setLabelName",
+        "batch",
+    ];
+    let error = serde_json::from_str::<Op>(r#"{"op":"?"}"#).unwrap_err().to_string();
+    let listed = error.split_once("expected one of ").unwrap_or_else(|| panic!("no list of variants in: {error}")).1;
+    let mut known: Vec<&str> = listed.split('`').skip(1).step_by(2).collect();
+    let mut accounted: Vec<String> = FORMAT_1.iter().map(|t| t.to_string()).collect();
+    for op in &added {
+        assert_ne!(since(op), 1, "{op:?} was added after format 1");
+        accounted.push(serde_json::to_value(op).unwrap()["op"].as_str().unwrap().to_string());
+    }
+    known.sort_unstable();
+    accounted.sort_unstable();
+    assert_eq!(
+        known,
+        accounted.iter().map(String::as_str).collect::<Vec<_>>(),
+        "every op is a format 1 op or has a sample in `added` (and so a row naming it)"
+    );
+    let flagged: Vec<u32> = FORMATS.iter().filter(|f| f.here && f.adds_op).map(|f| f.version).collect();
+    assert_eq!(versions, flagged, "the formats that say they add an op are the ones that do");
+}
+
+/// Given the list of catalog formats, then each number is there once, in order and without a
+/// gap, and what this build writes is the newest of them it has (a number spoken for by a change
+/// that is not here yet, [`Format::here`] false, comes after it): a number never means two formats.
+#[test]
+fn a_format_number_means_one_format() {
+    let numbers: Vec<u32> = FORMATS.iter().map(|f| f.version).collect();
+    assert_eq!(numbers, (1..=FORMATS.len() as u32).collect::<Vec<_>>());
+    let here: Vec<u32> = FORMATS.iter().filter(|f| f.here).map(|f| f.version).collect();
+    assert_eq!(here, (1..=VERSION).collect::<Vec<_>>(), "this build has every format up to the one it writes, and none after");
+}
+
+/// The formats this build has that carry no fixture: 10 to 35 came with main, from builds whose libraries are not kept
+/// here (a fixture is what that build wrote, so none is made up).
+const WITHOUT_FIXTURE: std::ops::RangeInclusive<u32> = 10..=35;
+
+/// The library `fixtures/v<N>-catalog.*` holds, in format `N` (see the module docs of `journal` → *Format versions*).
+fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
+    match version {
+        6 => Some((include_str!("fixtures/v6-catalog.snap.json"), include_str!("fixtures/v6-catalog.log.jsonl"))),
+        7 => Some((include_str!("fixtures/v7-catalog.snap.json"), include_str!("fixtures/v7-catalog.log.jsonl"))),
+        8 => Some((include_str!("fixtures/v8-catalog.snap.json"), include_str!("fixtures/v8-catalog.log.jsonl"))),
+        9 => Some((include_str!("fixtures/v9-catalog.snap.json"), include_str!("fixtures/v9-catalog.log.jsonl"))),
+        _ => None,
+    }
+}
+
+/// Given a library written by the build of each format from 6 on (its fixture), when this build
+/// opens it, then it reads as that library and is left in this build's format. A format whose
+/// change is not in this build yet has no fixture here, nor do the ones in [`WITHOUT_FIXTURE`]; every other one must
+/// have its own.
+#[test]
+fn every_format_has_a_fixture_that_opens_as_it_was() {
+    for f in FORMATS.iter().filter(|f| f.version >= 6) {
+        let expected = crate::tests_stored::fixture_library(f.version);
+        let Some((snap, log)) = fixture(f.version) else {
+            assert!(
+                !f.here || WITHOUT_FIXTURE.contains(&f.version),
+                "format {} has no fixture (tests_stored::write_this_formats_fixture writes it)",
+                f.version
+            );
+            continue;
+        };
+        assert!(f.here, "format {} has a fixture: it is in this build", f.version);
+        assert!(snap.starts_with(&format!("{{\"format\":\"lightcraft-catalog\",\"version\":{},", f.version)), "v{}", f.version);
+        let m = MemStore::new();
+        m.set(SNAPSHOT, snap.as_bytes().to_vec());
+        m.set(LOG, log.as_bytes().to_vec());
+        let (_, mut loaded, r) = Journal::open(Box::new(m.clone())).unwrap();
+        loaded.revision = expected.revision;
+        assert_eq!(loaded, expected, "v{}", f.version);
+        assert_eq!((r.failed, r.upgraded_from), (0, (f.version != VERSION).then_some(f.version)), "v{}", f.version);
+        assert_eq!(snapshot_version(&m), u64::from(VERSION), "v{}", f.version);
+        // what it was rewritten as reads the same
+        let (_, mut again, _) = Journal::open(Box::new(m)).unwrap();
+        again.revision = expected.revision;
+        assert_eq!(again, expected, "v{} reopened", f.version);
+    }
+    for version in WITHOUT_FIXTURE {
+        assert!(fixture(version).is_none(), "format {version} is listed as having no fixture");
+    }
 }
 
 /// A v27 reader silently drops recipe metadata. Require the new snapshot before writing it, including known absence.
@@ -1560,14 +1684,6 @@ impl Store for Refusing {
     }
     fn describe(&self) -> String {
         "refusing".into()
-    }
-}
-
-/// The library `fixtures/v<N>-catalog.*` holds, written by the build of format `N`.
-fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
-    match version {
-        6 => Some((include_str!("fixtures/v6-catalog.snap.json"), include_str!("fixtures/v6-catalog.log.jsonl"))),
-        _ => None,
     }
 }
 

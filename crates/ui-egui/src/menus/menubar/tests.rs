@@ -354,7 +354,7 @@ fn export_with_preset_submenu() {
         .collect();
     assert_eq!(presets.first().map(String::as_str), Some("JPEG (Small)"));
     let Some(MenuNode::Item { label, .. }) = find(children, "dialog.export") else {
-        panic!("Custom… opens the dialog");
+        panic!("Export Custom… opens the dialog");
     };
     assert!(label.contains("Export"), "custom export label: {label:?}");
     // a user preset appears after the built-ins; choosing it exports with its settings
