@@ -244,6 +244,7 @@ between Fit and the most recent manual percentage, including pinch and wheel zoo
 If a gesture reaches Fit, Last Used keeps the percentage remembered before the gesture. With a
 wheel, or a trackpad pinch that reports no touches, there are two exceptions: zooming back in
 partway sets a new level, and a pause of 0.75 s or more starts a new gesture.
+Z goes to that percentage in Compare and Reference too, but zooming there doesn't change it.
 The mode is saved. The percentage is shared across photos for the session and defaults to 100%.
 Numeric ratios (1, 2, 3, 4 and 8) select a fixed target. An empty request reads the selection.
 
@@ -296,6 +297,12 @@ Auto → Light → Dark → Auto, like the top bar's `icon:appearance` button) a
 Both reply `{mode, darkTheme, lightTheme}`; the same values are `settings.appearanceMode`,
 `settings.darkTheme` and `settings.lightTheme` in `ui.set`. Auto follows the system (on Linux the
 XDG desktop portal, watched for changes rather than polled) and is dark when the system says nothing.
+The colour around the photo in the Detail view (View ▸ Appearance ▸ Loupe Background, also on a right-click around
+the photo) is `view.loupeBackground {color?: "theme" | "black" | "darkGray" | "mediumGray" |
+"lightGray" | "white"}`. Theme (the default) keeps the theme's canvas colour; Medium Gray is L\* 50
+(`#777777`), White is `#FFFFFF`. Full Screen Preview uses the same colour (black for Theme). No
+`color` reads the value; a value that is not one of these is refused and changes nothing. It replies
+`{color}`; the choice is kept with the app settings (`loupeBackground`).
 Mask brushing uses the UI command `tool.brush` through `engine.execute`. With `{}` it activates
 painting on the current mask. `{"new": true}` creates a separate brush mask; `{"op": "add"}` or
 `{"op": "subtract"}` appends a brush component to the selected mask. Creating either starts in
@@ -723,8 +730,9 @@ If the chosen album is deleted while the review is open, the destination returns
 confirmation instead of submitting the deleted ID.
 
 `importAlbum:none` clears the destination and any pending new album name. `importAlbum:new` keeps
-or initializes that name, edited through `field:importAlbumName`. Choosing an existing album clears
-the pending name. `ui.dialog.confirm` starts the same import into the selected album ID; engine
+or initializes that name, edited through `field:importAlbumName`. An emptied name keeps the choice,
+and `ui.dialog.confirm` fails until a name is given. Choosing an existing album clears the pending
+name. `ui.dialog.confirm` starts the same import into the selected album ID; engine
 `library.import` parameters `album` and `albumName` are unchanged.
 
 ## Add to Album menus

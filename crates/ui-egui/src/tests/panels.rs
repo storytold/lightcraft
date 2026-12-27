@@ -102,7 +102,7 @@ fn assert_inside_right_panel(h: &Headless, what: &str) {
 }
 
 #[test]
-fn mask_tools_stay_centred_across_panel_widths_with_one_accessible_heading() {
+fn mask_tools_line_up_with_the_title_across_panel_widths_with_one_accessible_heading() {
     let mut h = demo([1400.0, 900.0], json!({"view":"detail","right":"masking"}));
     h.view.ctx.enable_accesskit();
     for width in [RIGHT_WIDTH.max, RIGHT_WIDTH.min, RIGHT_WIDTH.default] {
@@ -112,9 +112,11 @@ fn mask_tools_stay_centred_across_panel_widths_with_one_accessible_heading() {
         let panel = widget(&h, "panel:right_panel");
         let grid = h.app.widgets.iter().filter(|(id, _)| id.starts_with("maskNew:")).map(|(_, r)| *r).reduce(egui::Rect::union).unwrap();
         let left = grid.left() - panel.left();
-        let right = panel.right() - grid.right();
-        assert!(left > 0.0 && right > 0.0 && (left - right).abs() <= 2.0, "panel {panel:?}, grid {grid:?}");
+        assert!((left - crate::widgets::PANEL_LEFT).abs() <= 2.0 && grid.right() < panel.right(), "panel {panel:?}, grid {grid:?}");
         let tree = h.view.accesskit.as_ref().unwrap();
+        let empty = tree.nodes.iter().map(|(_, n)| n).find(|n| n.value() == Some("No masks yet. Choose a mask type above."));
+        let text = empty.and_then(|n| n.bounds()).expect("the empty list says so");
+        assert!((text.x0 as f32 - grid.left()).abs() <= 2.0, "text {text:?}, grid {grid:?}");
         let mut titles = tree.nodes.iter().map(|(_, n)| n).filter(|n| n.label() == Some("Masks"));
         let header = titles.next().expect("the panel title is announced");
         assert_eq!(header.role(), egui::accesskit::Role::Heading);
@@ -2584,10 +2586,11 @@ fn a_folder_menu_locates_its_missing_tree_only() {
     assert!(sources.contains(&format!("{old}/other/c.jpg")), "another missing folder stays untouched: {sources:?}");
 }
 
+#[derive(Clone)]
 struct ProbePause {
     file: String,
     started: std::sync::mpsc::Sender<()>,
-    release: std::sync::mpsc::Receiver<()>,
+    release: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
 }
 
 type ProbeGate = std::sync::Arc<std::sync::Mutex<Option<ProbePause>>>;
@@ -2598,13 +2601,11 @@ fn folders_app_with_probe_gate(paths: &[&str]) -> (Headless, ProbeGate) {
     let services = Services { png: None, ..Default::default() };
     let h = folders_app_prepared(paths, [1400.0, 900.0], services, |app| {
         app.session.media.availability.set_probe(std::sync::Arc::new(move |path| {
-            let pause = {
-                let mut slot = worker.lock().unwrap();
-                if slot.as_ref().is_some_and(|pause| pause.file == path) { slot.take() } else { None }
-            };
+            let pause = worker.lock().unwrap().clone().filter(|pause| pause.file == path);
             if let Some(pause) = pause {
                 let _ = pause.started.send(());
-                let _ = pause.release.recv_timeout(crate::headless::test_wait(T));
+                // (a second check waits for the lock, and once the sender is gone neither waits)
+                let _ = pause.release.lock().unwrap().recv_timeout(crate::headless::test_wait(T));
             }
             std::path::Path::new(path).exists()
         }));
@@ -2612,11 +2613,12 @@ fn folders_app_with_probe_gate(paths: &[&str]) -> (Headless, ProbeGate) {
     (h, gate)
 }
 
-/// Hold the next probe of `file` until the test drops its sender.
+/// Hold every probe of `file` until the test drops its sender: a timed refresh and a frame that shows the photo check
+/// it at the same time, on two threads.
 fn hold_file_probe(gate: &ProbeGate, file: &str) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
     let (started, seen) = std::sync::mpsc::channel();
     let (release, held) = std::sync::mpsc::channel();
-    *gate.lock().unwrap() = Some(ProbePause { file: file.into(), started, release: held });
+    *gate.lock().unwrap() = Some(ProbePause { file: file.into(), started, release: std::sync::Arc::new(held.into()) });
     (seen, release)
 }
 
@@ -3744,6 +3746,53 @@ fn delete_permanently_shows_the_key_only_when_it_would_do_that() {
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     assert_eq!(hint(&h), None, "Masking takes the key");
+}
+
+/// #2690: Recently Deleted says when each photo was moved there, on its thumbnail and in the Info panel, and says
+/// so where that was before the date was kept.
+#[test]
+fn recently_deleted_says_when_each_photo_was_moved_there() {
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid", "right": "info"}));
+    h.view.ctx.enable_accesskit();
+    let all = h.app.session.visible_cloned();
+    let (dated, undated) = (all[0], all[1]);
+    h.app.session.clock = Box::new(|| "2026-03-01T10:00:00".to_string());
+    exec(&mut h, "photo.delete", json!({"ids": [dated.0]}));
+    let as_before = lightcraft_catalog::Op::SetDeleted { id: undated, deleted: true, deleted_at: None };
+    h.app.session.catalog.apply(as_before).unwrap();
+    exec(&mut h, "library.source", json!({"kind": "recentlyDeleted"}));
+    let when = crate::i18n::display_time("2026-03-01T10:00:00");
+    for (id, on_thumbnail, in_panel) in
+        [(dated, format!("Deleted {when}"), when.clone()), (undated, "Deletion date not recorded".into(), "Not recorded".into())]
+    {
+        exec(&mut h, "library.select", json!({"ids": [id.0]}));
+        h.settle(SETTLE);
+        let name = h.app.session.catalog.photo(id).unwrap().file_name.clone();
+        let tree = h.view.accesskit.as_ref().expect("accessibility tree");
+        let nodes = || tree.nodes.iter().map(|(_, n)| n);
+        assert!(nodes().any(|n| n.label().is_some_and(|l| l.starts_with(&name) && l.contains(&on_thumbnail))), "thumbnail: {on_thumbnail}");
+        assert!(nodes().any(|n| n.value() == Some("Date Deleted")), "the Info panel's line");
+        assert!(nodes().any(|n| n.value() == Some(in_panel.as_str())), "Info panel: {in_panel}");
+    }
+    // and its hover, once the pointer has rested there
+    let note = format!("Deleted {when}");
+    let shown = |h: &Headless| {
+        let tree = h.view.accesskit.as_ref().expect("accessibility tree");
+        tree.nodes.iter().any(|(_, n)| n.value() == Some(note.as_str()) || n.label() == Some(note.as_str()))
+    };
+    assert!(!shown(&h), "not before the hover");
+    let r = h.request("ui.hoverWidget", json!({"id": format!("thumb:{}", dated.0)}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..180 {
+        h.step();
+    }
+    assert!(shown(&h), "the hover says {note}");
+    // a screen reader hears it once: in the thumbnail's name, not again as its description
+    let name = h.app.session.catalog.photo(dated).unwrap().file_name.clone();
+    let tree = h.view.accesskit.as_ref().expect("accessibility tree");
+    let thumbnail = tree.nodes.iter().map(|(_, n)| n).find(|n| n.label().is_some_and(|l| l.starts_with(&name) && l.contains(&note)));
+    let thumbnail = thumbnail.expect("the thumbnail's node");
+    assert!(!thumbnail.description().is_some_and(|d| d.contains(&note)), "read twice: {:?}", thumbnail.description());
 }
 
 /// Photo ▸ Empty Recently Deleted asks first (#4894): the photos leave the library and their files stay

@@ -2570,5 +2570,6 @@
   "Force Quit": "强制退出",
   "Cancel Quit": "取消退出",
   "Waiting for Trash to finish": "正在等待废纸篓操作完成",
-  "Wait for Move Files to Trash to finish before switching libraries": "请等文件移到废纸篓完成后再切换图库"
+  "Wait for Move Files to Trash to finish before switching libraries": "请等文件移到废纸篓完成后再切换图库",
+  "the craft-fonts families": "craft-fonts 字体系列"
 }

@@ -223,8 +223,11 @@ pub fn inspect(app: &LightcraftApp, ctx: &egui::Context) -> Value {
         "unsaved": app.session.unsaved().map(|(n, e)| json!({"ops": n, "error": e})),
         "libraryProblem": app.library_problem.as_ref().map(crate::panels::library_problem::LibraryProblem::to_json),
         "scan": app.scan.as_ref().map(crate::import::ScanTask::status),
+        "camera": app.camera.as_ref().map(crate::camera_import::CameraTask::inspect),
         "export": {"running": app.export.as_ref().map(crate::export_task::ExportTask::status), "queued": crate::export_task::waiting(app), "last": app.last_export_result},
         "import": app.import.as_ref().map(crate::import::ImportTask::status),
+        "immich": immich_status(app),
+        "immichImport": immich_import_status(app),
         "tasks": app.tasks.labels(),
         // every long-running task in flight and every task waiting in line (`activity.list`); the stack draws the running ones
         "activity": app.session.activity.list(),
@@ -254,6 +257,38 @@ pub fn memory(app: &LightcraftApp) -> Value {
         o.insert("thumbnails".into(), app.renderer.thumbnail_memory());
     }
     v
+}
+
+/// The Immich dialog's workers (`ui.inspect` → `immich`); the browser build talks to no server.
+#[cfg(not(target_arch = "wasm32"))]
+fn immich_status(app: &LightcraftApp) -> Option<Value> {
+    app.immich_task.as_ref().map(|t| t.status_for(&app.session))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn immich_status(_app: &LightcraftApp) -> Option<Value> {
+    None
+}
+
+/// The engine's background `immich.import` job, whoever started it (`ui.inspect` →
+/// `immichImport`), keyed by the `jobId` the command returned.
+#[cfg(not(target_arch = "wasm32"))]
+fn immich_import_status(app: &LightcraftApp) -> Option<Value> {
+    app.session.immich_import.as_ref().map(|j| {
+        json!({
+            "id": j.id,
+            "total": j.total,
+            "done": j.done,
+            "failed": j.failed,
+            "cancelled": j.cancelled,
+            "finished": j.finished,
+        })
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn immich_import_status(_app: &LightcraftApp) -> Option<Value> {
+    None
 }
 
 fn modifiers(p: &Value) -> egui::Modifiers {
@@ -463,9 +498,21 @@ fn dialog_stays_open<T>(app: &LightcraftApp, d: &crate::state::Dialog, r: &Resul
                     | crate::state::Dialog::ReportBug { .. }
                     | crate::state::Dialog::TextPrompt { .. }
                     | crate::state::Dialog::PasteSettings { .. }
-            )))
+            )
+            || keeps_photo_server_open(d)))
         || (r.is_ok() && crate::panels::dialogs::keeps_open(app, d))
         || (r.is_err() && crate::lightroom_destination::keeps_open_on_error(app, d))
+}
+
+/// Whether `d` is the Immich import, which stays open on an error; the browser build has none.
+#[cfg(not(target_arch = "wasm32"))]
+fn keeps_photo_server_open(d: &crate::state::Dialog) -> bool {
+    matches!(d, crate::state::Dialog::Immich { .. })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn keeps_photo_server_open(_d: &crate::state::Dialog) -> bool {
+    false
 }
 
 /// Why `ui.set` refuses the UI state `u` it was asked for, if it does.
@@ -501,8 +548,8 @@ fn ui_set_refusal(app: &LightcraftApp, u: &crate::UiState, asked_for: &Value) ->
     None
 }
 
-/// Engine commands that look at every photo's file or the other drives, or wait for the GPU device (`app.gpu`), run on
-/// a worker thread and are answered when done, not by holding this thread: `None` when `id` is not one of them (or is asked in a way that runs inline).
+/// Engine commands that look at every photo's file or the other drives, wait for the GPU device (`app.gpu`) or for a
+/// Photo Server, run on a worker thread and are answered when done, not by holding this thread: `None` when `id` is not one of them (or is asked in a way that runs inline).
 fn on_worker(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: &Value, req: &ControlRequest) -> Option<Outcome> {
     if id == "library.missing" {
         // looks at every photo's file: on a worker thread, answered when it is done
@@ -537,7 +584,7 @@ fn on_worker(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: &Va
         // a device that is not there yet is waited for (up to 15 s) off this thread: the request is
         // answered when the wait ends, not by holding the window
         if let Some(on) = params.get("enabled").and_then(Value::as_bool) {
-            lightcraft_engine::gpu::set_enabled(on);
+            lightcraft_engine::cmd::set_gpu_rendering(&app.session, on);
         }
         if lightcraft_engine::gpu::enabled() && !lightcraft_engine::gpu::ready() {
             lightcraft_engine::gpu::warm_up();
@@ -550,6 +597,14 @@ fn on_worker(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: &Va
                 return Some(Outcome::Later);
             }
         }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if id.starts_with("immich.")
+        && let Some(started) = crate::immich::ask(app, ctx, id, params, req.reply.clone())
+    {
+        // the server is waited for off this thread, and an import is answered when its run ends
+        ctx.request_repaint();
+        return Some(started);
     }
     if id == "library.findSimilar" {
         // reads every photo: on a worker thread, answered when it is done
@@ -576,9 +631,19 @@ fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -
     // these add files as they are asked, where the window's imports are refused where they start: an import and a
     // synchronize at once could add the same file
     if matches!(id, "library.import" | "library.autoImportScan")
-        && let Err(why) = crate::import::busy_synchronizing(app)
+        && let Err(why) = crate::import::busy_importing(app)
     {
         return err(why);
+    }
+    // a Photo Server import's batch is committed from whatever frame its worker finishes, and a window import closes
+    // its undo step by length: started in the middle of one, its photos would be folded into that import's step
+    if id == "immich.import" {
+        if crate::import::running(app) {
+            return err(crate::i18n::tr("An import is running"));
+        }
+        if let Err(why) = crate::import::busy_synchronizing(app) {
+            return err(why);
+        }
     }
     if let Some(started) = on_worker(app, ctx, id, &params, req) {
         return started;
@@ -603,28 +668,59 @@ fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -
     wrap(r)
 }
 
-/// Press the open dialog's confirm button (`ui.dialog.confirm`).
+/// `ui.dialog.confirm`: the open dialog's OK button.
 fn confirm_dialog(app: &mut LightcraftApp, ctx: &egui::Context) -> Outcome {
     if crate::panels::trash_files::checking(app) {
         return err(crate::i18n::tr(crate::panels::trash_files::CHECKING));
     }
-    let Some(mut d) = app.ui.dialog.take() else { return err("no dialog open") };
-    let r = crate::dialogs::confirm_open_dialog(app, &mut d);
-    // a refused one-line prompt says why on screen, as with its button, and so does an album dialog asked
-    // in another library (it closes); a folder made says where
-    match (&r, &d) {
-        (Err(e), crate::state::Dialog::TextPrompt { .. }) => app.toast_error(ctx, e.clone()),
-        (Err(e), _) if crate::dialogs::asked_in_another_library(app, &d) => app.toast_error(ctx, e.clone()),
-        (Ok(made), crate::state::Dialog::TextPrompt { .. }) => crate::dialogs::toast_created_folder(app, ctx, &d, made),
-        _ => {}
+    match app.ui.dialog.take() {
+        Some(mut d) => {
+            let r = crate::dialogs::confirm_open_dialog(app, &mut d);
+            // a refused one-line prompt says why on screen, as with its button, and so does an album dialog asked
+            // in another library (it closes); a folder made says where
+            match (&r, &d) {
+                (Err(e), crate::state::Dialog::TextPrompt { .. }) => app.toast_error(ctx, e.clone()),
+                (Err(e), _) if crate::dialogs::asked_in_another_library(app, &d) => app.toast_error(ctx, e.clone()),
+                (Ok(made), crate::state::Dialog::TextPrompt { .. }) => crate::dialogs::toast_created_folder(app, ctx, &d, made),
+                _ => {}
+            }
+            if dialog_stays_open(app, &d, &r)
+                // a refused paste that opened the model download offer leaves that offer in place
+                && !(matches!(d, crate::state::Dialog::PasteSettings { .. }) && app.ui.dialog.is_some())
+            {
+                // `start_import` leaves the error line to its caller, and this handler holds the
+                // dialog it is confirming: a successful retry clears it here, a refusal shows why.
+                #[cfg(not(target_arch = "wasm32"))]
+                if let crate::state::Dialog::Immich { opts } = &mut d {
+                    opts.error = r.as_ref().err().cloned();
+                }
+                app.ui.dialog = Some(d);
+            }
+            wrap(r)
+        }
+        None => err("no dialog open"),
     }
-    if dialog_stays_open(app, &d, &r)
-        // a refused paste that opened the model download offer leaves that offer in place
-        && !(matches!(d, crate::state::Dialog::PasteSettings { .. }) && app.ui.dialog.is_some())
-    {
-        app.ui.dialog = Some(d);
+}
+
+/// `ui.dialog.cancel`: the open dialog's Cancel button.
+fn cancel_dialog(app: &mut LightcraftApp, ctx: &egui::Context) -> Outcome {
+    // closing the Immich dialog stops a running import first; an active one instead
+    // takes the same cancellation path as its Cancel button, keeping completed downloads
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(app.ui.dialog, Some(crate::state::Dialog::Immich { .. })) {
+        if crate::dialogs::cancel_immich_import(app) {
+            ctx.request_repaint();
+            return ok(Value::Null);
+        }
+        crate::immich::close(app);
     }
-    wrap(r)
+    if matches!(app.ui.dialog, Some(crate::state::Dialog::Import { .. })) {
+        app.renderer.forget_imports();
+        app.review_listed = None;
+    }
+    app.ui.dialog = None;
+    ctx.request_repaint();
+    ok(Value::Null)
 }
 
 /// Dispatch one control request: run engine commands, list menus/widgets, inspect state, queue
@@ -795,6 +891,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     let right_changed = u.right != app.ui.right;
                     crate::docking::cancel_replaced_gesture(app, u.docking.as_ref());
                     app.ui = u;
+                    // it may change what the views show; a hidden window needs a pass to tell
+                    app.full_demand_stale = true;
                     app.end_stale_mask_preview();
                     if right_changed {
                         // noted now, as a command does: the next request may open a tool before a frame is drawn
@@ -808,14 +906,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             }
         }
         "ui.dialog.confirm" => confirm_dialog(app, ctx),
-        "ui.dialog.cancel" => {
-            if matches!(app.ui.dialog, Some(crate::state::Dialog::Import { .. })) {
-                app.renderer.forget_imports();
-                app.review_listed = None;
-            }
-            app.ui.dialog = None;
-            ok(Value::Null)
-        }
+        "ui.dialog.cancel" => cancel_dialog(app, ctx),
         "ui.resize" => {
             for name in ["width", "height"] {
                 if p.get(name).is_some() && f(name).is_none() {
@@ -1439,6 +1530,17 @@ fn ui_set_preserves_the_save_toast_state() {
     assert_eq!(reply["ok"], true, "{reply}");
     assert!(app.ui.unsaved_seen);
     assert_eq!(app.ui.toast_once_saved, Some(("both".to_string(), "the rest".to_string())));
+}
+
+#[test]
+fn ui_set_marks_the_views_demand_for_originals_stale() {
+    let ctx = egui::Context::default();
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+    assert!(!app.full_demand_stale);
+    let (req, _) = ControlRequest::new("ui.set", json!({ "leftPanel": true }));
+    let Outcome::Done(reply) = handle(&mut app, &ctx, &req) else { panic!("expected a reply") };
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(app.full_demand_stale, "only a UI pass can tell what the new view still needs");
 }
 
 #[cfg(test)]

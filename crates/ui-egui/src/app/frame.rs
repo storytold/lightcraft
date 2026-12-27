@@ -164,8 +164,13 @@ impl LightcraftApp {
         self.renderer.measure_scopes = panels::scopes::drawn(self);
         self.renderer.measure_lab = self.ui.histogram && self.ui.histogram_mode == crate::state::HistogramMode::Lab;
         self.renderer.scope_region = self.ui.scope_region;
+        // Alt may have changed since the last frame: the renders collected now are judged against what it wants now
+        let alt = ctx.input(|i| i.modifiers.alt);
+        self.renderer.want_preview_states(panels::detail::active_previews_saturated_grading(self, alt));
         self.renderer.poll(ctx, &mut self.session);
+        self.expire_full_sources(ctx);
         merge::poll(self, ctx);
+        crate::camera_import::poll(self, ctx);
         import::poll_scan(self, ctx);
         sync::poll(self, ctx);
         sync::poll_run(self, ctx);
@@ -178,6 +183,8 @@ impl LightcraftApp {
             import::tick(self, ctx);
         }
         panels::library_problem::import_waiting(self, ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::immich::tick(self, ctx);
         lightroom_import::tick(self, ctx);
         recheck::tick(self);
         tasks::poll(self, ctx);
@@ -211,6 +218,8 @@ impl LightcraftApp {
                 && self.sync_run.is_none()
                 && !sync::scanning_for_request(self)
                 && self.lightroom.is_none()
+                // the other import path commits through the engine: do not overlap undo windows
+                && self.session.immich_import.as_ref().is_none_or(|j| j.finished.is_some())
                 && !self.tasks.is_running(LABEL)
             {
                 self.ui.auto_import_at = now;
@@ -242,11 +251,12 @@ impl LightcraftApp {
                         }
                     };
                     // an import, a scan (a finished Local browse replaces `app.import`), a Synchronize Folder (its scan,
-                    // the dialog's or a control request's, or its run) or a Lightroom migration that started while the
-                    // folder was listed: scanning now would mark the new files as tried without importing them; the next
-                    // listing picks them up
+                    // the dialog's or a control request's, or its run), a Lightroom migration or an Immich import that
+                    // started while the folder was listed: scanning now would mark the new files as tried without
+                    // importing them; the next listing picks them up
                     let synchronizing = app.sync.is_some() || app.sync_run.is_some() || sync::scanning_for_request(app);
-                    if import::running(app) || synchronizing || app.lightroom.is_some() {
+                    let downloading = app.session.immich_import.as_ref().is_some_and(|j| j.finished.is_none());
+                    if import::running(app) || synchronizing || app.lightroom.is_some() || downloading {
                         return;
                     }
                     app.auto_import_retries.filter(&mut listing, &app.session, app.tick_now());
@@ -381,15 +391,18 @@ impl LightcraftApp {
     }
 
     /// A hidden window needs a real UI pass for queued/settling captures, for control gestures
-    /// that still have to resolve or deliver, and for an injected synthetic step. An already
-    /// issued screenshot has its own compositor-driven paint and must not request another
-    /// `RequestPaintWhileHidden`; its fallback and timeout keep running from `logic`.
+    /// that still have to resolve or deliver, and for an injected synthetic step. So does a
+    /// command run since the last pass while originals are in demand: only a pass can drop that
+    /// demand and let them expire. An already issued screenshot has its own compositor-driven
+    /// paint and must not request another `RequestPaintWhileHidden`; its fallback and timeout
+    /// keep running from `logic`.
     pub(crate) fn needs_ui_pass_while_hidden(&self) -> bool {
         !self.pending_gestures.is_empty()
             || self.pointer_cleanup
             || self.pending_screenshots.iter().any(|shot| shot.sent_at_ms.is_none())
             || !self.synthetic.is_empty()
             || self.synthetic_in_flight
+            || (self.full_demand_stale && self.session.media.has_full_demand())
     }
 
     /// Queued synthetic input, including a queued pointer cancellation that is not part of
@@ -639,6 +652,7 @@ impl LightcraftApp {
         match self.save_unfinished_edits(ctx) {
             Ok(()) => panels::notices::may_close(self),
             Err(e) => {
+                panels::notices::quit_refused(self);
                 self.toast_error(ctx, e);
                 false
             }
@@ -677,6 +691,26 @@ impl LightcraftApp {
         }
         ctx.request_repaint();
         refused
+    }
+
+    pub(crate) fn request_view_render(&mut self, slot: crate::render::Slot, job: lightcraft_engine::media::RenderJob, priority: u32) {
+        if job.needs_full_source() {
+            self.need_full_source(job.photo);
+        }
+        self.renderer.request(slot, job, priority);
+    }
+
+    pub(crate) fn need_full_source(&mut self, photo: lightcraft_catalog::PhotoId) {
+        if !self.drawing_offscreen {
+            self.session.media.need_full_source(photo);
+        }
+    }
+
+    pub(super) fn expire_full_sources(&mut self, ctx: &egui::Context) {
+        let now = std::time::Duration::try_from_secs_f64(self.tick_now()).unwrap_or(std::time::Duration::MAX);
+        if let Some(delay) = self.session.media.expire_full_sources(now) {
+            ctx.request_repaint_after(delay);
+        }
     }
 
     /// Presentation only: the window's panels, dialogs and overlays.
@@ -747,9 +781,11 @@ impl LightcraftApp {
             // Capture pointer, scroll/wheel, pinch and touch activity before panels::detail::show
             // can consume and zero `smooth_scroll_delta` during gesture navigation (#5532).
             let pointer_active = Self::fullscreen_pointer_active(&ctx);
-            // full-screen preview: the photo alone on black
+            // full-screen preview: the photo alone on the theme's photo shade, or on the chosen loupe
+            // background (a slideshow composes its own slides on the photo shade)
+            let fixed = if self.ui.slideshow.is_some() { None } else { self.ui.settings.loupe_background.color() };
             egui::CentralPanel::default()
-                .frame(egui::Frame::NONE.fill(crate::theme::Tokens::get(&ctx).photo_shade))
+                .frame(egui::Frame::NONE.fill(fixed.unwrap_or_else(|| crate::theme::Tokens::get(&ctx).photo_shade)))
                 .show(background, |ui| if self.ui.slideshow.is_some() { panels::slideshow::show(self, ui) } else { panels::detail::show(self, ui) });
             panels::second::show(self, &ctx);
             updates_ui::show(self, &ctx);

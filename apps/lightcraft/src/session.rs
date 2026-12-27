@@ -277,6 +277,17 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
 /// (`<config>/slideshow-templates`) are kept in. With [`Launch::Ask`] no library is opened yet:
 /// the window lists the recent ones.
 pub(crate) fn open_session(in_memory: bool, launch: &Launch, seed_demo: bool) -> (Session, Option<LibraryProblem>) {
+    open_session_with_servers(in_memory, launch, seed_demo, None)
+}
+
+/// [`open_session`], reading the Photo Servers from `immich_store` instead of the per-user settings file when it is given
+/// (tests, so they never read the real file).
+pub(crate) fn open_session_with_servers(
+    in_memory: bool,
+    launch: &Launch,
+    seed_demo: bool,
+    immich_store: Option<std::path::PathBuf>,
+) -> (Session, Option<LibraryProblem>) {
     let (mut s, problem) = match launch {
         Launch::Ask => (Session::new().with_fs().with_default_denoise_models().with_default_map_cache().with_system_clock(), None),
         Launch::Open { dir, remembered, .. } => open_library_session(in_memory, dir.clone(), *remembered, seed_demo),
@@ -289,6 +300,12 @@ pub(crate) fn open_session(in_memory: bool, launch: &Launch, seed_demo: bool) ->
     s.slide_templates_dir = lightcraft_engine::config::config_dir().map(|d| d.join(lightcraft_engine::slide_template::DIR_NAME));
     // Control requests are answered on the UI thread: Add to Apple Photos must not wait there
     s.apple_photos_background = true;
+    // The Photo Servers are per-user settings, not the library's: a session that opens no library (the launch that asks,
+    // `--memory`, a library that failed to open) lists and offers them as well. Opening a library loads them too.
+    if immich_store.is_some() {
+        s.immich_store = immich_store;
+    }
+    s.load_immich();
     (s, problem)
 }
 

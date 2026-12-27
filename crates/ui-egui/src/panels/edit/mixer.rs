@@ -301,7 +301,7 @@ fn mixer_by_color(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSetting
 // ------------------------------------------------------------------------------ point color
 
 /// Display colour of an OkLCh sample (lightness, chroma, hue in degrees).
-fn oklch_color(l: f64, c: f64, h_deg: f64) -> Color32 {
+pub(super) fn oklch_color(l: f64, c: f64, h_deg: f64) -> Color32 {
     use lightcraft_color::perceptual::{lch_to_lab, oklab_to_2020};
     let lin = oklab_to_2020(lch_to_lab([l as f32, c as f32, (h_deg as f32).to_radians()]));
     let s = lightcraft_color::REC2020.to_space(&lightcraft_color::SRGB).apply_f32(lin);
@@ -391,7 +391,7 @@ impl PointTarget {
     }
 
     /// Prefix of the widget ids (`<prefix>Picker`, `<prefix>:<i>`, `<prefix>Delete`).
-    fn prefix(self) -> &'static str {
+    pub(super) fn prefix(self) -> &'static str {
         match self {
             Self::Develop => "pointColor",
             Self::Mask(_) => "maskPointColor",
@@ -413,7 +413,7 @@ impl PointTarget {
     }
 
     /// Set field `k` (`hueShift`, `range`, ...) of sample `sel`.
-    fn set(self, app: &mut LightcraftApp, sel: usize, k: &str, v: f64) -> Result<serde_json::Value, String> {
+    pub(super) fn set(self, app: &mut LightcraftApp, sel: usize, k: &str, v: f64) -> Result<serde_json::Value, String> {
         match self {
             Self::Develop => app.run("develop.set", json!({"control": format!("pointColor.{sel}.{k}"), "value": v})),
             Self::Mask(id) => app.run("mask.pointColor.set", json!({"id": id, "index": sel, k: v})),
@@ -505,6 +505,7 @@ fn point_color_block(app: &mut LightcraftApp, ui: &mut egui::Ui, target: PointTa
         PointTarget::Develop => egui::Id::unique(app.session.active()),
         PointTarget::Mask(id) => egui::Id::unique((app.session.active(), id)),
     };
+    super::point_color_field::show(app, ui, target, sel, sample, salt);
     let field = |app: &mut LightcraftApp, ui: &mut egui::Ui, k: &str| {
         let Some(spec) = controls::find(&format!("pointColor.{sel}.{k}")) else { return };
         let out = crate::widgets::slider_salted(ui, spec, sample_field(sample, k), true, None, salt);

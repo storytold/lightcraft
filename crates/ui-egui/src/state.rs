@@ -19,8 +19,9 @@ pub use settings::{
 };
 pub use view::{
     BRIEF_INFO_SECS, BeforeAfter, BriefInfo, CLICK_ZOOMS, ClickZoom, CropOverlay, FILM_HEIGHT_MAX, FILM_HEIGHT_MIN, FILM_HEIGHT_STEP,
-    FOCUS_KEYWORDS_PASSES, InfoOverlay, KeywordingView, LEFT_WIDTH, LayoutImage, LightsOut, LoupeInfo, LoupeInfoField, MAX_ZOOM, MIN_PHOTO_WIDTH,
-    PanelWidth, RIGHT_WIDTH, RightPanel, SecondView, THUMB_SIZE_MAX, THUMB_SIZE_MIN, THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom, film_height,
+    FOCUS_KEYWORDS_PASSES, InfoOverlay, KeywordingView, LEFT_WIDTH, LayoutImage, LightsOut, LoupeBackground, LoupeInfo, LoupeInfoField, MAX_ZOOM,
+    MIN_PHOTO_WIDTH, PanelWidth, RIGHT_WIDTH, RightPanel, SecondView, THUMB_SIZE_MAX, THUMB_SIZE_MIN, THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom,
+    film_height,
 };
 
 /// Distribution shown in the Edit panel's histogram.
@@ -662,19 +663,17 @@ pub struct UiState {
     /// library's empty queue says nothing about whether those writes succeeded.
     #[serde(skip)]
     pub sidecars_waiting_in: Option<u64>,
-    /// The cards and cameras already seen (volume roots) while Settings → Import → "Show the
+    /// The cards and cameras already seen (volume roots, camera ids) while Settings → Import → "Show the
     /// import review when a camera or card is connected" is on; `None` = not looked yet.
     #[serde(skip)]
     pub known_cards: Option<Vec<String>>,
     /// The develop control whose slider is being dragged (geometry sliders show a grid).
     #[serde(skip)]
     pub dragging_control: Option<String>,
-    /// The engine interaction the dragged control's slider began (`panels::edit::apply_slider_out`), so its
-    /// cancel reaches that interaction and not one another client began in its place.
+    /// The shared slider's control and engine interaction. Other controls can show a drag without owning this.
     #[serde(skip)]
-    pub dragging_interaction: Option<InteractionOwner>,
-    /// Alt (Option on macOS) is held this frame: a dragged Edit slider shows its temporary
-    /// preview ([`lightcraft_pipeline::Overlay::for_control`]).
+    pub dragging_interaction: Option<SliderInteraction>,
+    /// Alt (Option on macOS) is held this frame: a dragged Edit slider can show a temporary preview.
     #[serde(skip)]
     pub alt_held: bool,
     /// The crop as it stood when a Straighten slider or Angle field drag began, so every step of
@@ -791,6 +790,14 @@ pub struct UiState {
     /// Remove tool: Visualize Spots (high-pass black/white view) and its threshold 0..100.
     pub visualize_spots: bool,
     pub spots_threshold: f32,
+    /// Remove tool: Find Film Defects, its sensitivity 0..100 and whether it searches only the crop. `None`: the user has
+    /// not moved the slider, so it shows (and the command uses) the default for what is searched.
+    pub film_defect_sensitivity: Option<f32>,
+    pub film_defect_crop: bool,
+    /// The button that started the search had the keyboard focus: it takes it back when the search ends, while the panel
+    /// stays on this photo. With the last frame that drew the button. Not saved: it means something only in this session.
+    #[serde(skip)]
+    pub film_defects_refocus: Option<(lightcraft_catalog::PhotoId, u64)>,
     /// The library filter bar above the grid.
     pub filter_bar: bool,
     /// The optional capture-date chart. Auto drills down as the date filter narrows.
@@ -1264,6 +1271,9 @@ impl Default for UiState {
             eye_pet: false,
             visualize_spots: false,
             spots_threshold: 50.0,
+            film_defect_sensitivity: None,
+            film_defect_crop: false,
+            film_defects_refocus: None,
             auto_advance: false,
             fullscreen: false,
             lights_out: LightsOut::On,
@@ -1634,6 +1644,21 @@ impl InteractionOwner {
     /// gesture that began it has nothing left to cancel.
     pub fn is_live(&self, session: &lightcraft_engine::Session) -> bool {
         session.interaction.as_ref().is_some_and(|interaction| self.owns(interaction))
+    }
+}
+
+/// A shared slider owns both its control and the specific engine interaction it began.
+#[derive(Clone, Debug)]
+pub struct SliderInteraction {
+    pub(crate) control: &'static str,
+    pub(crate) owner: InteractionOwner,
+}
+
+impl SliderInteraction {
+    pub(crate) fn same_drag(&self, other: &Self) -> bool {
+        self.control == other.control
+            && self.owner.serial == other.owner.serial
+            && std::sync::Arc::ptr_eq(&self.owner.original, &other.owner.original)
     }
 }
 

@@ -63,6 +63,12 @@ pub(super) enum WindowRequest {
     Unavailable,
 }
 
+/// The size of the frame a window is cut from: `frame_edge` on its long side, at `aspect`.
+pub(super) fn frame_size(frame_edge: usize, aspect: f32) -> (usize, usize) {
+    let (fw, fh) = if aspect >= 1.0 { (frame_edge as f32, frame_edge as f32 / aspect) } else { (frame_edge as f32 * aspect, frame_edge as f32) };
+    (fw.round().max(1.0) as usize, fh.round().max(1.0) as usize)
+}
+
 /// Ask for the window of `v` that holds what is on screen; remember it so its texture can be
 /// drawn where it belongs. A deferred request can still draw its previous window.
 pub(super) fn request_window(app: &mut LightcraftApp, c: &WindowCtx, v: &WindowView) -> WindowRequest {
@@ -73,9 +79,7 @@ pub(super) fn request_window(app: &mut LightcraftApp, c: &WindowCtx, v: &WindowV
     if c.holding {
         return WindowRequest::Deferred(previous);
     }
-    let (fw, fh) =
-        if c.aspect >= 1.0 { (frame_edge as f32, frame_edge as f32 / c.aspect) } else { (frame_edge as f32 * c.aspect, frame_edge as f32) };
-    let (fw, fh) = (fw.round().max(1.0) as usize, fh.round().max(1.0) as usize);
+    let (fw, fh) = frame_size(frame_edge, c.aspect);
     // what is on screen, in pixels of the window's frame (the drawn frame, scaled)
     let to_px = c.ppp * frame_edge as f32 / drawn_long.max(1.0);
     let visible = (
@@ -85,16 +89,17 @@ pub(super) fn request_window(app: &mut LightcraftApp, c: &WindowCtx, v: &WindowV
         to_px * (v.visible.bottom() - v.target.top()),
     );
     let Some(win) = crate::region::window_for(fw, fh, visible, crate::region::max_span(c.texture_side)) else { return WindowRequest::Unavailable };
-    // a window waits for the original another window job is decoding (see `defer_window`)
-    let original_held = app.session.media.has_source(id, lightcraft_engine::SourceLevel::for_size(fw.max(fh)));
-    let window_pending = app.renderer.is_pending(Slot::Region) || app.renderer.is_pending(Slot::RegionBefore);
-    if crate::region::defer_window(window_pending, original_held) {
-        return WindowRequest::Deferred(previous);
-    }
     let job = if v.before { app.session.region_job_before(id, fw, fh, win, !crop_tool) } else { app.session.region_job(id, fw, fh, win, !crop_tool) };
     // refused: what the window reads (a spot's source, an Auto Mask stroke) is too far for one
     // render, so the whole frame is rendered at the drawn size instead (see `region::plan`)
     let Some(job) = job else { return WindowRequest::Refused };
+    // A window waits for the source another window job is decoding. A tight crop can need a
+    // full-size source even when its output fits within the preview's dimensions.
+    let source_held = app.session.media.has_source(id, job.level);
+    let window_pending = app.renderer.is_pending(Slot::Region) || app.renderer.is_pending(Slot::RegionBefore);
+    if crate::region::defer_window(window_pending, source_held) {
+        return WindowRequest::Deferred(previous);
+    }
     // a drag renders drafts of the window, as it does of the whole frame. The Before tile stays
     // plain; the After tile carries the same mask overlay as the whole-frame render.
     let job = if c.interacting { job.draft() } else { job };
@@ -106,11 +111,24 @@ pub(super) fn request_window(app: &mut LightcraftApp, c: &WindowCtx, v: &WindowV
     let job = job.with_overlay(overlay).with_proof(if v.before { None } else { proof });
     // keyed as the renderer keys the texture (a display profile changes the key)
     let job = app.renderer.job_for(v.slot, job);
+    // a tile draft still running from before Alt changed is not drawn over the one asked for now (the Before side never
+    // carries the preview)
+    if !v.before {
+        app.renderer.want_preview_state(v.slot, Some(job.key), super::previews_saturated_grading(app, id));
+    }
     // The overlay and the proof are part of the tile's identity too, so changing mask view/colour
     // or the proof never leaves a stale region tile on screen while its replacement renders.
     let proof_key = if v.before { 0 } else { proof.map_or(0, |p| p.key()) };
     let look = job.settings.hash64() ^ overlay.key().rotate_left(17) ^ proof_key.rotate_left(41);
-    let view = crate::region::RegionView { photo: id, before: v.before, key: job.key, full: (fw, fh), window: win, settings: look };
+    let view = crate::region::RegionView {
+        photo: id,
+        before: v.before,
+        key: job.key,
+        full: (fw, fh),
+        window: win,
+        settings: look,
+        needs_full_source: job.needs_full_source(),
+    };
     // windows of other photos, looks and zooms of this side can't be drawn any more
     app.region_tiles.retain(|(before, _), t| *before != v.before || t.is_current(id, (fw, fh), look, c.interacting));
     app.region_tiles.insert((v.before, job.key), view);
@@ -119,16 +137,14 @@ pub(super) fn request_window(app: &mut LightcraftApp, c: &WindowCtx, v: &WindowV
 }
 
 /// Draw `v`'s window texture over the whole-frame render, if it is the one asked for (or, in a
-/// drag, an earlier draft of it).
-pub(super) fn draw_window(p: &egui::Painter, app: &LightcraftApp, c: &WindowCtx, v: &WindowView, wanted: &crate::region::RegionView) -> bool {
+/// drag, an earlier draft of it). Returns where it was drawn.
+pub(super) fn draw_window(p: &egui::Painter, app: &LightcraftApp, c: &WindowCtx, v: &WindowView, wanted: &crate::region::RegionView) -> Option<Rect> {
     let id = c.scope.id;
-    let Some(tex) = app.renderer.textures.get(&v.slot).filter(|t| t.photo == id) else { return false };
-    let Some(tile) = app.region_tiles.get(&(v.before, tex.key)).filter(|t| t.is_current(id, wanted.full, wanted.settings, c.interacting)) else {
-        return false;
-    };
+    let tex = app.renderer.textures.get(&v.slot).filter(|t| t.photo == id)?;
+    let tile = app.region_tiles.get(&(v.before, tex.key)).filter(|t| t.is_current(id, wanted.full, wanted.settings, c.interacting))?;
     let (fw, fh) = (tile.full.0 as f32, tile.full.1 as f32);
     let at = v.img.min + vec2(tile.window.x as f32 / fw * v.img.width(), tile.window.y as f32 / fh * v.img.height());
     let dst = Rect::from_min_size(at, vec2(tile.window.w as f32 / fw * v.img.width(), tile.window.h as f32 / fh * v.img.height()));
     p.image(tex.id(), dst, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-    true
+    Some(dst)
 }

@@ -12,6 +12,7 @@ mod albums_local;
 mod autosync_wb;
 mod batch_sidebar;
 mod bursts;
+mod camera_looks;
 mod color;
 mod constrain_crop;
 mod crop_angle;
@@ -42,6 +43,8 @@ mod grading_wheel;
 mod history_cursor;
 mod hold_view;
 mod ids_params;
+#[cfg(not(target_arch = "wasm32"))]
+mod immich;
 mod import;
 mod import_move;
 mod interaction;
@@ -54,7 +57,7 @@ mod library;
 mod lightroom_folder;
 mod lightroom_history;
 mod location;
-mod look_profiles;
+pub(crate) mod look_profiles;
 mod map;
 mod mask_effects;
 mod mask_geometry;
@@ -75,6 +78,7 @@ mod presets_scale;
 mod preview_prep;
 mod print;
 mod process;
+mod recently_deleted;
 mod recheck;
 mod relocate;
 mod saved_locations;
@@ -662,6 +666,27 @@ fn lens_blur_brush_strokes_and_reset() {
     assert!(s.execute("lensBlur.brushReset", &json!({"mode": "nope"})).is_err());
     s.execute("lensBlur.brushReset", &json!({})).unwrap();
     assert!(s.develop_of(id).unwrap().lens_blur.focus_strokes.is_empty());
+}
+
+/// `lensBlur.bokeh` sets every shape by its JSON name (one undo step each); an unknown or missing
+/// name is an error and changes nothing.
+#[test]
+fn lens_blur_bokeh_sets_each_shape() {
+    use lightcraft_develop::Bokeh;
+    let mut s = demo();
+    let id = s.active().unwrap();
+    for (name, b) in
+        [("bubble", Bokeh::Bubble), ("blades5", Bokeh::Blades5), ("ring", Bokeh::Ring), ("catEye", Bokeh::CatEye), ("circle", Bokeh::Circle)]
+    {
+        s.execute("lensBlur.bokeh", &json!({"bokeh": name})).unwrap();
+        assert_eq!(s.develop_of(id).unwrap().lens_blur.bokeh, b, "{name}");
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.develop_of(id).unwrap().lens_blur.bokeh, Bokeh::CatEye, "a shape is one undo step");
+    for bad in [json!({"bokeh": "heart"}), json!({"bokeh": 3}), json!({})] {
+        assert!(s.execute("lensBlur.bokeh", &bad).is_err(), "{bad}");
+    }
+    assert_eq!(s.develop_of(id).unwrap().lens_blur.bokeh, Bokeh::CatEye);
 }
 
 /// `lensBlur.findSubject` without the SAM 3 model (or in a build without AI masks) is an error that
@@ -2090,6 +2115,21 @@ fn auto_bw_mix_separates_colours() {
 }
 
 #[test]
+fn auto_bw_mix_preserves_builtin_creative_profile_at_non_default_amount() {
+    let mut s = demo();
+    s.execute("develop.autoBwMix", &json!({})).unwrap();
+    let plain_mix = active_dev(&s).bw_mix.bands();
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    s.execute("develop.profile", &json!({"id": "lc.bw.red-filter", "amount": 150})).unwrap();
+    s.execute("develop.autoBwMix", &json!({})).unwrap();
+    let with_profile = active_dev(&s);
+    assert_eq!(with_profile.profile.id, "lc.bw.red-filter");
+    assert_eq!(with_profile.profile.amount, 150.0);
+    assert_eq!(with_profile.bw_mix.bands(), plain_mix, "Auto B&W must not subtract built-in creative profile offsets");
+}
+
+#[test]
 fn auto_sync_carries_only_the_changed_settings() {
     use lightcraft_catalog::PhotoId;
     let mut s = demo();
@@ -2175,6 +2215,26 @@ fn a_default_sync_leaves_the_other_photos_lens_blur_alone() {
     s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
     s.execute("develop.sync", &json!({})).unwrap();
     assert_eq!(s.develop_of(ids[1]).unwrap().lens_blur, other, "a default Sync keeps the other photo's Lens Blur");
+}
+
+#[test]
+fn auto_sync_carries_a_ring_bokeh_back_to_a_circle() {
+    use lightcraft_catalog::PhotoId;
+    use lightcraft_develop::Bokeh;
+    let mut s = demo();
+    let ids: Vec<PhotoId> = s.catalog.photos().take(2).map(|p| p.id).collect();
+    for id in &ids {
+        let mut d = (*s.develop_of(*id).unwrap()).clone();
+        d.lens_blur.bokeh = Bokeh::Ring;
+        s.set_develop(*id, d, "Setup").unwrap();
+    }
+    s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    // a circle is omitted from the stored JSON: going back to it is still a change Auto Sync carries
+    let mut d = (*s.develop_of(ids[0]).unwrap()).clone();
+    d.lens_blur.bokeh = Bokeh::Circle;
+    s.set_develop(ids[0], d, "Bokeh").unwrap();
+    assert_eq!(s.develop_of(ids[1]).unwrap().lens_blur.bokeh, Bokeh::Circle);
 }
 
 #[test]
