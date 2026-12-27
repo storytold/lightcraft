@@ -23,7 +23,8 @@
 //!   different shot under the same name and size) it is read again. Anything else in the
 //!   staging folder (files no longer on the camera, or now in the library) is removed, except a
 //!   file a library photo still uses: that file is its original. (Add in place is refused for
-//!   staged files, [`holds_staged`], but a library may already have one.)
+//!   staged files, [`holds_staged`], but a library may already have one, or reach one through a
+//!   link that doesn't name the staging folder.)
 //! - **Two files for one path** (a camera with two card slots): a file with the same name, size and
 //!   date as one already taken is its backup copy, read only when the camera fails to give the
 //!   first (a damaged card) and staged in its place; a different one is staged under
@@ -37,6 +38,7 @@
 //! temp folder can be shared), and nothing is written or removed through a link. Nothing on the camera is ever changed (the
 //! session is read-only).
 
+use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -155,6 +157,57 @@ pub struct Known {
     /// stored and, when they exist, with links resolved (macOS's temp folder is under `/var`, a
     /// link to `/private/var`), each as a [`path_key`].
     in_use: HashSet<String>,
+    /// The other library photos, whose files may be staged ones reached through a link.
+    linked: Linked,
+}
+
+/// Library photos whose stored paths don't name a staging folder. Such a path can still lead to a
+/// staged file, through a link to its folder. The disk is asked only about photos with the file
+/// name of a staged file that is there, once per fetch: a library can hold thousands of photos on
+/// a network share. (A link to the file itself under another name isn't noticed.)
+#[derive(Default)]
+struct Linked {
+    /// The stored paths, by file name in lower case.
+    paths: HashMap<String, Vec<String>>,
+    found: RefCell<Found>,
+}
+
+/// What the disk said so far about [`Linked`] photos.
+#[derive(Default)]
+struct Found {
+    /// By file name in lower case: where the photos of that name really are, each as a [`path_key`].
+    files: HashMap<String, HashSet<String>>,
+    /// Whether a photo's folder can be reached: one on a drive that is away is asked about once,
+    /// not once per photo.
+    folders: HashMap<PathBuf, bool>,
+}
+
+impl Linked {
+    fn add(&mut self, path: &str) {
+        if let Some(name) = Path::new(path).file_name() {
+            self.paths.entry(path_key(Path::new(name))).or_default().push(path.to_string());
+        }
+    }
+
+    /// One of the photos is the file that really is at `real`.
+    fn reaches(&self, real: &Path) -> bool {
+        let Some(name) = real.file_name().map(|n| path_key(Path::new(n))) else { return false };
+        let Some(paths) = self.paths.get(&name) else { return false };
+        let Found { files, folders } = &mut *self.found.borrow_mut();
+        let places = files.entry(name).or_insert_with(|| {
+            let mut places = HashSet::new();
+            for path in paths.iter().map(Path::new) {
+                let folder = path.parent().unwrap_or(path);
+                if *folders.entry(folder.to_path_buf()).or_insert_with(|| folder.is_dir())
+                    && let Ok(place) = path.canonicalize()
+                {
+                    places.insert(path_key(&place));
+                }
+            }
+            places
+        });
+        places.contains(&path_key(real))
+    }
 }
 
 impl Known {
@@ -166,10 +219,12 @@ impl Known {
             }
             // every photo that has its file in a staging folder, also in Recently Deleted (restoring
             // it needs the file) and browsed ones
-            if let lightcraft_catalog::Source::File { path } = &p.source
-                && Path::new(path).components().any(|c| c.as_os_str().eq_ignore_ascii_case(STAGING))
-            {
-                k.uses(Path::new(path));
+            if let lightcraft_catalog::Source::File { path } = &p.source {
+                if Path::new(path).components().any(|c| c.as_os_str().eq_ignore_ascii_case(STAGING)) {
+                    k.uses(Path::new(path));
+                } else {
+                    k.linked.add(path);
+                }
             }
         }
         k
@@ -183,9 +238,10 @@ impl Known {
         self.in_use.insert(path_key(path));
     }
 
-    /// A library photo uses the file at `path` (as given or with links resolved).
+    /// A library photo uses the file at `path` (as given or with links resolved, on either side).
     fn in_use(&self, path: &Path) -> bool {
-        self.in_use.contains(&path_key(path)) || path.canonicalize().is_ok_and(|real| self.in_use.contains(&path_key(&real)))
+        self.in_use.contains(&path_key(path))
+            || path.canonicalize().is_ok_and(|real| self.in_use.contains(&path_key(&real)) || self.linked.reaches(&real))
     }
 
     pub fn add(&mut self, file_name: &str, size: u64, captured: Option<&str>) {
@@ -994,6 +1050,43 @@ mod tests {
         assert!(k.in_use(&a) && k.in_use(&b));
         assert!(k.in_use(&a.canonicalize().unwrap()), "found with links resolved");
         assert!(!k.in_use(&elsewhere), "only files in a staging folder are tracked");
+    }
+
+    /// A library photo added through a link to its folder doesn't name the staging folder (#7088):
+    /// its file is neither cleaned away nor replaced by another shot of that name.
+    #[test]
+    fn a_staged_original_reached_through_a_link_is_kept() {
+        use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+        let dir = temp("behind-a-link");
+        let cam = fake(vec![file("DCIM/100", "A.JPG", 16, Some("2026-10-11T09:17:08")), file("DCIM/100", "B.JPG", 16, Some("2026-10-11T09:17:09"))]);
+        let r = fetch(&cam, "cam-1", &Known::default(), &dir, &Progress::default()).unwrap();
+        let (a, b) = (PathBuf::from(&r.staged[0]), PathBuf::from(&r.staged[1]));
+        let base = dir.parent().unwrap().parent().unwrap().to_path_buf();
+        let link = base.join("shortcut");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(a.parent().unwrap(), &link).is_ok();
+        // a junction: a symbolic link needs a permission most Windows users don't have
+        #[cfg(windows)]
+        let made =
+            std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(a.parent().unwrap()).output().unwrap().status.success();
+        assert!(made, "can't link {link:?}");
+        let mut c = lightcraft_catalog::Catalog::default();
+        for (id, folder, name) in [(1, link, "A.JPG"), (2, base.join("not-there"), "B.JPG")] {
+            let path = folder.join(name).to_string_lossy().into_owned();
+            let p = Photo::new(PhotoId(id), Source::File { path }, name, "JPEG", 8, 8, "2026-10-11T09:17:08");
+            c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        }
+        let before = std::fs::read(&a).unwrap();
+        // the camera's counter started over: another A.JPG, of another size and time
+        let cam = fake(vec![file("DCIM/100", "A.JPG", 24, Some("2026-10-20T10:00:00"))]);
+        let r = fetch(&cam, "cam-1", &Known::of(&c), &dir, &Progress::default()).unwrap();
+        assert_eq!(std::fs::read(&a).unwrap(), before, "the library's original is unchanged");
+        assert_staged(&cam, &r);
+        assert!(!b.exists(), "a staged file no photo leads to is still cleaned away");
+        // nothing on the camera any more: the cleanup leaves the original too
+        fetch(&fake(Vec::new()), "cam-1", &Known::of(&c), &dir, &Progress::default()).unwrap();
+        assert!(a.is_file(), "the library's original stays");
+        assert!(!Path::new(&r.staged[0]).exists());
     }
 
     /// The staging folder is found whatever its case: some file systems ignore it.
