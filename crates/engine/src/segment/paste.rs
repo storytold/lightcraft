@@ -40,7 +40,9 @@ impl Session {
     /// ([`Session::carried_onto`]). The reply is `{changed}` with the photos a conversion could not be measured on
     /// (`notMeasured`).
     pub(crate) fn paste_settings(&mut self, ids: &[PhotoId], source: Option<&str>, mut partial: Value, label: &str) -> Result<Value> {
-        if ids.is_empty() {
+        // A selected paste can have no groups in common with the clipboard. An empty
+        // patch must not add history, clear redo or report a successful edit.
+        if ids.is_empty() || partial.as_object().is_some_and(serde_json::Map::is_empty) {
             return Ok(json!({"changed": 0}));
         }
         // A build without the AI model (the web build, the CLI and MCP) cannot recompute selections: its paste keeps
