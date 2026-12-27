@@ -127,5 +127,13 @@ fn include_subfolders_keeps_the_active_photo_in_view() {
     assert_eq!(h.app.session.visible_cloned().len(), 63);
     assert_eq!(active(&h), Some(top[1]));
     assert!(in_viewport(&h), "the active photo left the screen");
+    // and by the folder header's own checkbox, which browses while the grid is being drawn
+    exec(&mut h, "library.browse", json!({"path": path, "subfolders": false}));
+    assert!(in_viewport(&h));
+    let r = h.request("ui.clickWidget", json!({"id": "check:includeSubfolders"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.visible_cloned().len(), 63);
+    assert!(in_viewport(&h), "the checkbox moved the active photo off screen");
     let _ = std::fs::remove_dir_all(&dir);
 }

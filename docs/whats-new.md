@@ -4,8 +4,8 @@
 
 ### Your place is kept when a filter, stack or source changes
 - When a filter or another source hides the active photo, the photo next to it becomes active, not the first one.
-  Clear the filter or go back, and the photo you were on is selected again, unless you selected something else in
-  the meantime (issue #4837).
+  With several photos selected, it is the nearest of those still shown. Clear the filter or go back, and the photo
+  you were on is selected again, unless you selected something else in the meantime (issue #4837).
 - Applying or clearing a filter, switching Include subfolders, and expanding or collapsing stacks no longer leave
   the active photo off screen if it was on screen. (Photos of a folder not read before still arrive a few at a time
   and don't scroll the view.) Left, Right and Delete also go on from where a hidden photo was.

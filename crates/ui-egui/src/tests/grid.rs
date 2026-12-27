@@ -603,3 +603,38 @@ fn the_grid_keeps_the_active_photo_in_view_when_stacks_or_the_filter_change() {
         assert!(tile.is_some_and(|r| strip.contains(r.center())), "{command} moved the active photo out of the filmstrip: {tile:?}");
     }
 }
+
+/// #4837: a filter that lands while the filmstrip is still gliding to the active photo doesn't leave it behind.
+#[test]
+fn a_filter_during_the_filmstrips_glide_still_ends_on_the_active_photo() {
+    let mut h = grid(ViewMode::Detail);
+    select(&mut h, PhotoId(1));
+    let target = PhotoId(2050);
+    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [target.0]}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    // the strip is on its way
+    for _ in 0..3 {
+        h.step();
+    }
+    run(&mut h, "library.filter", json!({"text": "IMG_020"}));
+    let strip = widget(&h, "filmstrip").expect("filmstrip drawn");
+    let tile = widget(&h, &format!("film:{}", target.0));
+    assert!(tile.is_some_and(|r| strip.contains(r.center())), "the active photo is out of the filmstrip: {tile:?}");
+}
+
+/// The same in the second window's grid.
+#[test]
+fn a_filter_during_the_second_windows_glide_still_ends_on_the_active_photo() {
+    let mut h = grid(ViewMode::Detail);
+    select(&mut h, PhotoId(1));
+    run(&mut h, "view.secondWindow", json!({"view": "grid"}));
+    let target = PhotoId(2050);
+    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [target.0]}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..3 {
+        h.step();
+    }
+    run(&mut h, "library.filter", json!({"text": "IMG_020"}));
+    let tile = crate::control::widget_hit(&h.app, &format!("secondPhoto:{}", target.0));
+    assert!(tile.is_some_and(|w| w.interact_rect.is_positive()), "the active photo is out of the second window's grid");
+}

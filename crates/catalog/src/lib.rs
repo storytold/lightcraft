@@ -978,9 +978,11 @@ impl Catalog {
     pub fn apply(&mut self, op: Op) -> Result<Op> {
         if self.changes.seen != self.revision {
             // the revision was set from outside: what is remembered is of another past
-            self.changes = Changes { floor: self.revision, seen: self.revision, ..Default::default() };
+            // (the stack count goes on: a view compares it with the one it drew last)
+            self.changes = Changes { floor: self.revision, seen: self.revision, stacks: self.changes.stacks, ..Default::default() };
         }
         let broad = self.changes.broad;
+        let stacks = self.changes.stacks;
         let keyword_list = self.changes.keyword_list;
         let before = self.revision;
         let inv = match self.apply_inner(op) {
@@ -996,6 +998,7 @@ impl Catalog {
                         self.changes.touched.pop_back();
                     }
                     self.changes.broad = broad;
+                    self.changes.stacks = stacks;
                     self.changes.keyword_list = keyword_list;
                     return Err(cause);
                 }

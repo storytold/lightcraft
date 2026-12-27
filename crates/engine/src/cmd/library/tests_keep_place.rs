@@ -238,3 +238,79 @@ fn leaving_missing_photos_checks_no_file_again() {
     assert!(edit_and_count(&mut s, 1, "library.filter", json!({"flags": ["pick", "none"]})) <= 5, "only the new view's files are checked");
     assert_eq!(edit_and_count(&mut s, 2, "library.source", json!({"kind": "all"})), 0);
 }
+
+#[test]
+fn a_hidden_active_photo_of_several_selected_passes_to_its_neighbour() {
+    let mut s = six();
+    run(&mut s, "library.select", json!({"ids": [1, 2, 3, 4, 5, 6], "active": 3}));
+    hide_rejects(&mut s);
+    let ids = |ids: &[u64]| ids.iter().map(|id| PhotoId(*id)).collect::<Vec<_>>();
+    assert_eq!(s.selection, Selection { ids: ids(&[1, 2, 4, 5, 6]), active: Some(PhotoId(4)) });
+    run(&mut s, "library.clearFilter", json!({}));
+    assert_eq!(s.selection, Selection { ids: ids(&[1, 2, 3, 4, 5, 6]), active: Some(PhotoId(3)) });
+    // a collapsed stack still stands in for its own photo, beside the others that stay selected
+    let a = album(&mut s, &[5, 6]);
+    run(&mut s, "library.select", json!({"ids": [2, 5]}));
+    run(&mut s, "stack.group", json!({"ids": [2, 5], "top": 2, "collapsed": true}));
+    run(&mut s, "library.source", json!({"kind": "album", "id": a}));
+    run(&mut s, "library.select", json!({"ids": [6, 5], "active": 5}));
+    run(&mut s, "library.source", json!({"kind": "all"}));
+    assert_eq!(s.selection, Selection { ids: ids(&[6, 2]), active: Some(PhotoId(2)) });
+}
+
+#[test]
+fn after_a_view_that_showed_nothing_the_next_one_goes_on_from_the_same_place() {
+    let mut s = six();
+    let a = album(&mut s, &[1, 5, 6]);
+    select(&mut s, 3);
+    run(&mut s, "library.source", json!({"kind": "picks"}));
+    run(&mut s, "library.source", json!({"kind": "album", "id": a}));
+    assert_eq!(active(&s), Some(5), "the photo after 3, not the album's first");
+    run(&mut s, "library.source", json!({"kind": "all"}));
+    assert_eq!(active(&s), Some(3));
+}
+
+/// [`six`] with photos 1, 4 and 5 in an expanded stack: the view lists 1 4 5 2 3 6.
+fn expanded_stack() -> Session {
+    let mut s = six();
+    run(&mut s, "library.select", json!({"ids": [1, 4, 5]}));
+    run(&mut s, "stack.group", json!({"ids": [1, 4, 5], "top": 1, "collapsed": false}));
+    s
+}
+
+#[test]
+fn a_photo_of_an_expanded_stack_is_stood_in_for_by_its_neighbour() {
+    let mut s = expanded_stack();
+    select(&mut s, 4);
+    run(&mut s, "photo.reject", json!({"ids": [4]}));
+    hide_rejects(&mut s);
+    assert_eq!(active(&s), Some(5), "the photo after it, not the stack's first");
+}
+
+#[test]
+fn arrows_from_a_hidden_photo_follow_the_order_the_stacks_give_the_view() {
+    let mut s = expanded_stack();
+    hide_rejects(&mut s);
+    for (hidden, previous) in [(4, 1), (2, 5)] {
+        select(&mut s, hidden);
+        run(&mut s, "photo.reject", json!({"ids": [hidden]}));
+        run(&mut s, "library.previous", json!({}));
+        assert_eq!(active(&s), Some(previous), "before {hidden}");
+        run(&mut s, "photo.unflag", json!({"ids": [hidden]}));
+    }
+}
+
+#[test]
+fn an_open_edit_ends_before_the_view_picks_the_photo_that_stands_in() {
+    let mut s = six();
+    select(&mut s, 3);
+    run(&mut s, "develop.set", json!({"control": "light.exposure", "value": 1.0}));
+    run(&mut s, "develop.autoSync", json!({"on": true}));
+    run(&mut s, "library.select", json!({"ids": [3, 4], "active": 3}));
+    run(&mut s, "develop.beginInteraction", json!({"label": "Exposure"}));
+    run(&mut s, "develop.set", json!({"control": "light.exposure", "value": 1.5}));
+    // the drag, once it ends, edits photo 4 too, which then is not one of the unedited photos either
+    run(&mut s, "library.filter", json!({"edited": false}));
+    let shown = s.visible().to_vec();
+    assert!(s.selection.active.is_some_and(|a| shown.contains(&a)), "active {:?} is not shown: {shown:?}", s.selection.active);
+}

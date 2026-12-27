@@ -379,6 +379,9 @@ pub fn rows_between(rows: &[GridRow], top: f32, bottom: f32) -> &[GridRow] {
 
 fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let (generation, ids) = app.session.visible_shared();
+    // what goes with `ids`: the header and filter chips drawn below can run commands, which the next pass follows,
+    // with its own list
+    let drawn = Seen::grid(app);
     // header: source title + count
     let sel_n = app.session.selection.ids.len();
     let chips = lightcraft_engine::filter_chips(&app.session.filter, &app.session.catalog);
@@ -400,6 +403,9 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         if let Some(by) = app.ui.timeline {
             super::filterbar::timeline::show(app, ui, by);
         }
+    }
+    if Seen::grid(app) != drawn {
+        ui.ctx().request_repaint();
     }
     let pages = ui.ctx().data_mut(|d| d.remove_temp::<Vec<f32>>(egui::Id::unique("grid-page-scroll"))).unwrap_or_default();
     app.canvas_rect = Some(ui.max_rect());
@@ -471,7 +477,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     };
     let stacks = app.caches.grid.stacks(stats, &app.session.catalog, generation);
     let total_h = lay.height + 12.0;
-    let active = app.session.selection.active;
+    let active = drawn.active;
     // bring the active photo into view when it changes (keyboard, click, command) or the grid
     // comes back on screen; a new order (sort, reshuffle, grouping) keeps it in view if it was, else
     // starts at the top; a filter or stack change keeps it in view if it was; otherwise the scroll
@@ -479,7 +485,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let seen_key = egui::Id::unique("grid-active-seen");
     let (was_seen, settle_until) = ui.ctx().data(|d| d.get_temp::<(bool, f64)>(seen_key)).unwrap_or((false, 0.0));
     let was_in_view = was_seen || ui.ctx().input(|i| i.time) < settle_until;
-    let follow = follow_active(ui.ctx(), egui::Id::unique("grid-follow-active"), Seen::grid(app));
+    let follow = follow_active(ui.ctx(), egui::Id::unique("grid-follow-active"), drawn);
     let active_cell = match follow {
         Follow::Stay => None,
         Follow::Active | Follow::NewOrder | Follow::Rearranged => {
@@ -601,6 +607,28 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 /// How long a scroll to the active photo may glide (egui's scroll animation lasts a fraction of a second):
 /// until then the photo counts as being on screen for the next new order.
 const SCROLL_SETTLE: f64 = 0.5;
+
+/// For a strip with no start-over (the filmstrip, the second window's grid): whether its active photo counted as on
+/// screen last pass, being there or on its way there (`SCROLL_SETTLE`).
+pub(crate) fn was_in_view(ctx: &egui::Context, key: egui::Id) -> bool {
+    let (seen, settle_until) = ctx.data(|d| d.get_temp::<(bool, f64)>(key)).unwrap_or_default();
+    seen || ctx.input(|i| i.time) < settle_until
+}
+
+/// What [`was_in_view`] answers next pass, after this one asked for a scroll to the photo (`scrolls`), set the
+/// offset to keep it (`kept`), or neither, the photo then being `on_screen` or not.
+pub(crate) fn note_in_view(ctx: &egui::Context, key: egui::Id, scrolls: bool, kept: bool, on_screen: bool) {
+    let now = ctx.input(|i| i.time);
+    let (_, settle_until) = ctx.data(|d| d.get_temp::<(bool, f64)>(key)).unwrap_or_default();
+    let state = if kept {
+        (true, 0.0)
+    } else if scrolls {
+        (true, now + SCROLL_SETTLE)
+    } else {
+        (on_screen || now < settle_until, settle_until)
+    };
+    ctx.data_mut(|d| d.insert_temp(key, state));
+}
 
 /// What a scrolling photo strip (the grid, the filmstrip) showed last pass, to tell what changed.
 #[derive(Clone, Copy, PartialEq)]
