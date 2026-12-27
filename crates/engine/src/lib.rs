@@ -24,6 +24,7 @@ pub mod apple_photos;
 pub mod availability;
 pub mod camera_detail;
 pub mod camera_import;
+pub mod camera_looks;
 pub(crate) mod camera_preview;
 pub mod camera_profiles;
 pub mod cloud_files;
@@ -2613,7 +2614,7 @@ impl Session {
         let now = (self.clock)();
         // Auto Sync carries the edit as asked; each photo then fits its own crop (review of #1990)
         let requested = settings;
-        let settings = Arc::new(self.fit_constrained_crop(id, requested.clone()));
+        let settings = self.fit_constrained_crop(id, requested.clone());
         let crop_edited = self.develop_of(id).is_some_and(|d| d.crop.geometry != requested.crop.geometry);
         if self.interaction.as_ref().is_some_and(|i| i.photo == id) {
             // a preview shows the Auto white balance of the positive it draws (about 2 ms on a thumbnail, so on every step);
@@ -2629,7 +2630,12 @@ impl Session {
                 i.auto_unresolved = requested.wb.mode == lightcraft_develop::WbMode::Auto && !numbers;
                 i.auto_failed_at = None;
             }
-            let mut shown = (*settings).clone();
+            let mut shown = settings;
+            if let Some(photo) = self.catalog.photo(id)
+                && presets::fit_profile(&self.lut_profiles, photo.as_ref(), &photo.develop.profile, &mut shown)
+            {
+                self.note_kept_own_profile(id);
+            }
             // a photo that could not be read is read again only once the failure is old enough, not on every step: until
             // then a step that brings no white balance keeps the shown one
             let failed_at = self.interaction.as_ref().and_then(|i| i.auto_failed_at);
@@ -2682,7 +2688,7 @@ impl Session {
         let own_auto = self.own_auto_wb(id, &requested, label);
         // settings that bring their own white balance are whole ones (a version restore, Copy Before to After)
         let supplied = if auto_wb == AutoWb::Keep { Supplied::ALL } else { Supplied::default() };
-        let mut ops = vec![self.develop_op_supplied(id, (*settings).clone(), label, supplied).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?];
+        let mut ops = vec![self.develop_op_supplied(id, settings, label, supplied).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?];
         ops.extend(self.auto_sync_ops(id, &requested, label, &own_auto, supplied));
         let op = if ops.len() == 1 { ops.remove(0) } else { Op::Batch { ops } };
         match auto_wb {
@@ -2831,6 +2837,9 @@ impl Session {
         // Lens Blur is compared as stored, defaults left out, as on main: to_json_for_merge states them for copying only (issue #5190)
         old_json["lens_blur"] = serde_json::json!(old.lens_blur);
         new_json["lens_blur"] = serde_json::json!(new.lens_blur);
+        // except a Circle bokeh, which stored JSON leaves out: going back to it is a change Auto Sync carries
+        old_json["lens_blur"]["bokeh"] = serde_json::json!(old.lens_blur.bokeh);
+        new_json["lens_blur"]["bokeh"] = serde_json::json!(new.lens_blur.bokeh);
         let mut delta = json_delta(&old_json, &new_json)?;
         if let Some(o) = delta.as_object_mut() {
             // A selection can mix converted and ordinary cameras, even of the same model.
@@ -3011,7 +3020,7 @@ impl Session {
     fn develop_op_with(&self, id: PhotoId, settings: DevelopSettings, label: &str, carried: Option<bool>, supplied: Supplied) -> Option<Op> {
         let photo = self.catalog.photo(id)?;
         let mut settings = settings;
-        let fit_kept = presets::fit_profile(&self.lut_profiles, presets::photo_camera(&photo.meta), &photo.develop.profile, &mut settings);
+        let fit_kept = presets::fit_profile(&self.lut_profiles, photo.as_ref(), &photo.develop.profile, &mut settings);
         if fit_kept {
             self.note_kept_own_profile(id);
         }

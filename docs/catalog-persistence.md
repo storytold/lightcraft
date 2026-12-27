@@ -121,11 +121,14 @@ copies of the files beside the library, byte for byte:
   country code require a format 32 snapshot first; when that snapshot can't be written, setting a code (typed, pasted
   or from a metadata preset, at import too) is refused, so that later changes still save. Changes carrying a mask's
   Grain, section eyes or Point Color require a format 33 snapshot first, and changes carrying an Invert between a
-  mask's components, or an erase whose coverage adds up (the erases a stroke adds to a mask with shapes), a format 35
-  snapshot. (A brush a stroke started on a mask with shapes is not enough: an older build renders it the same.) If an older snapshot or a
-  replayed log record already contains enabled infrared settings or any of those mask effects or inversions, the
-  library requires a successful upgrade to open. (If the session ends without that snapshot, the next open keeps the log as it is then, which holds
-  those changes, and tells so; the files kept earlier stay beside it.)
+  mask's components, or an erase whose coverage adds up (the erases a stroke adds to a mask with shapes), a format 36
+  snapshot. (A brush a stroke started on a mask with shapes is not enough: an older version renders it the same.)
+  Changes carrying a Lens Blur bokeh shape other than Circle don't wait for a format 35 snapshot: they are logged
+  under a tag that older versions refuse. If an older snapshot or a replayed log record already contains enabled
+  infrared settings or any of those mask effects or inversions, or the snapshot states other develop defaults than
+  this version's, the library requires a successful upgrade to open. (If the session ends without that snapshot, the
+  next open keeps the log as it is then, which holds those changes, and tells so; the files kept earlier stay beside
+  it.)
 - A library whose log was damaged is upgraded like any other. The upgrade notice names its kept snapshot and its kept
   log, `catalog.log.damaged-<seq>` with a suffix such as `-2` if needed. The snapshot alone omits the changes held in
   that log. If the library had a snapshot, LightCraft records the kept snapshot and damaged log in a text file,

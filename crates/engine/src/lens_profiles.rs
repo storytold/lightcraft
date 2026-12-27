@@ -315,7 +315,7 @@ pub fn lookup(db: &LensDb, m: &lightcraft_meta::Metadata, w: f64, h: f64, orient
             None => db.find_built_in_lens("", camera?)?,
         },
     };
-    let crop = frame_crop_factor(camera.and_then(|c| c.crop_factor), focal, m.focal_length_35mm);
+    let crop = frame_crop_factor(camera.and_then(|c| c.crop_factor), focal, m.focal_length_35mm, m.lens_model.as_deref().unwrap_or_default());
     let shot = Shot { focal, aperture: m.f_number, distance: None, crop_factor: crop, width: w, height: h };
     let corr = lens.correction(&shot)?;
     Some(EmbeddedLens { source: LensSource::Database, ..lightcraft_pipeline::optics::reorient_lens(&corr, orientation, w, h) })
@@ -326,12 +326,28 @@ pub fn lookup(db: &LensDb, m: &lightcraft_meta::Metadata, w: f64, h: f64, orient
 /// Super 35 mode, or switched there by an APS-C lens) records a larger 35 mm equivalent than its own crop factor
 /// gives; the frame's corners are then nearer the optical axis, so that crop wins. Within 10 % of the body's, the
 /// difference is the tag's whole-millimetre rounding and the body's value stands.
-fn frame_crop_factor(camera: Option<f64>, focal: f64, focal_35mm: Option<f64>) -> Option<f64> {
+///
+/// Canon's files record no 35 mm equivalent, but its full-frame bodies always crop for a `lens` made for APS-C, so
+/// the lens name says it (issue #7048).
+fn frame_crop_factor(camera: Option<f64>, focal: f64, focal_35mm: Option<f64>, lens: &str) -> Option<f64> {
     let frame = focal_35mm.map(|f35| f35 / focal).filter(|c| c.is_finite() && (0.1..=20.0).contains(c));
-    match (camera, frame) {
+    let by_lens = || (camera.is_some() && canon_aps_c_lens(lens)).then_some(CANON_APS_C_CROP);
+    match (camera, frame.or_else(by_lens)) {
         (Some(body), Some(frame)) if frame > body * 1.1 => Some(frame),
         (body, frame) => body.or(frame),
     }
+}
+
+/// The crop factor of Canon's APS-C frame.
+const CANON_APS_C_CROP: f64 = 1.6;
+
+/// Whether `lens` is one of Canon's EF-S or RF-S lenses, as files ("EF-S55-250mm f/4-5.6 IS STM") and databases
+/// ("Canon EF-S 55-250mm f/4-5.6 IS STM") write them.
+fn canon_aps_c_lens(lens: &str) -> bool {
+    lens.split_whitespace().any(|word| {
+        let mount = word.get(..4).is_some_and(|m| m.eq_ignore_ascii_case("EF-S") || m.eq_ignore_ascii_case("RF-S"));
+        mount && word.chars().nth(4).is_none_or(|c| c.is_ascii_digit())
+    })
 }
 
 /// [`crate::files::embedded_lens`], else the database profile ([`lookup`]) for a raw with metadata `meta`.
@@ -408,6 +424,8 @@ pub struct ChosenFor<'a> {
     pub focal: Option<f64>,
     /// Its 35 mm equivalent, when the file records it: a full-frame body shooting a crop says so this way.
     pub focal_35mm: Option<f64>,
+    /// The lens the file names, if any: a full-frame Canon body crops for an APS-C lens without recording it otherwise.
+    pub lens: &'a str,
     pub aperture: Option<f64>,
     /// The unoriented, default-cropped image's `w × h`.
     pub size: (f64, f64),
@@ -418,7 +436,7 @@ pub struct ChosenFor<'a> {
 /// and marked [`LensSource::Chosen`] (issue #1049). A photo without a focal length takes a prime's (a profile
 /// calibrated at one focal length). `Err` says why there is none.
 pub fn chosen(db: &LensDb, name: &str, shot: &ChosenFor<'_>) -> Result<EmbeddedLens, String> {
-    let ChosenFor { camera: (make, camera), focal, focal_35mm, aperture, size: (w, h), orientation } = *shot;
+    let ChosenFor { camera: (make, camera), focal, focal_35mm, lens: file_lens, aperture, size: (w, h), orientation } = *shot;
     let cam = camera_of(db, make, camera);
     // the profile [`choices`] listed under this name: the one for the camera's own mount, else for a mount that fits
     // it (in lensfun's order), else any
@@ -450,8 +468,8 @@ pub fn chosen(db: &LensDb, name: &str, shot: &ChosenFor<'_>) -> Result<EmbeddedL
             first
         }
     };
-    // a full-frame body shooting a crop says so by its 35 mm equivalent focal length
-    let crop = frame_crop_factor(cam.and_then(|c| c.crop_factor), focal, focal_35mm);
+    // a full-frame body shooting a crop says so by its 35 mm equivalent focal length or its lens
+    let crop = frame_crop_factor(cam.and_then(|c| c.crop_factor), focal, focal_35mm, file_lens);
     let shot = Shot { focal, aperture, distance: None, crop_factor: crop, width: w, height: h };
     let corr = lens.correction(&shot).ok_or_else(|| format!("{name} gives no correction for this photo"))?;
     Ok(EmbeddedLens { source: LensSource::Chosen, ..lightcraft_pipeline::optics::reorient_lens(&corr, orientation, w, h) })
@@ -827,8 +845,58 @@ mod tests {
         for f35 in [Some(70.0), Some(71.0), None] {
             assert_eq!(lookup(&db, &m(f35), 8640.0, 5760.0, Orientation::Normal).unwrap(), at(1.0, 8640.0, 5760.0), "{f35:?}");
         }
-        assert_eq!(frame_crop_factor(None, 70.0, Some(105.0)), Some(1.5), "no body in the database: the 35 mm equivalent's");
-        assert_eq!(frame_crop_factor(Some(1.0), 0.0, Some(105.0)), Some(1.0), "a hostile focal length is ignored");
+        assert_eq!(frame_crop_factor(None, 70.0, Some(105.0), ""), Some(1.5), "no body in the database: the 35 mm equivalent's");
+        assert_eq!(frame_crop_factor(Some(1.0), 0.0, Some(105.0), ""), Some(1.0), "a hostile focal length is ignored");
+    }
+
+    /// A full-frame Canon body crops for an EF-S or RF-S lens and records no 35 mm equivalent: the profile is applied
+    /// at the crop's size, for the automatic lookup and a profile chosen by hand alike. A full-frame lens on the same
+    /// body keeps the body's crop factor, also when its profile was measured on an APS-C body (issue #7048).
+    #[test]
+    fn a_canon_aps_c_lens_on_a_full_frame_body_uses_the_crops_factor() {
+        let calibration = r#"<cropfactor>1.611</cropfactor><calibration>
+            <vignetting model="pa" focal="135" aperture="7.1" distance="1000" k1="0.0778" k2="-0.3676" k3="-0.0283" />
+          </calibration>"#;
+        let db = LensDb::parse(&format!(
+            r#"<lensdatabase>
+              <mount><name>Canon RF</name><compat>Canon EF</compat><compat>Canon EF-S</compat></mount>
+              <camera><maker>Canon</maker><model>Canon EOS RP</model><mount>Canon RF</mount><cropfactor>1</cropfactor></camera>
+              <lens><maker>Canon</maker><model>Canon EF-S 55-250mm f/4-5.6 IS STM</model><mount>Canon EF-S</mount>{calibration}</lens>
+              <lens><maker>Canon</maker><model>Canon EF 70-300mm f/4-5.6L IS USM</model><mount>Canon EF</mount>{calibration}</lens>
+            </lensdatabase>"#
+        ))
+        .unwrap();
+        let at = |lens: usize, crop: f64| {
+            let shot = Shot { focal: 135.0, aperture: Some(7.1), distance: None, crop_factor: Some(crop), width: 3888.0, height: 2592.0 };
+            db.lenses[lens].correction(&shot).and_then(|l| l.vignette).unwrap()
+        };
+        for (file_lens, profile, crop) in [("EF-S55-250mm f/4-5.6 IS STM", 0, CANON_APS_C_CROP), ("EF70-300mm f/4-5.6L IS USM", 1, 1.0)] {
+            let m = lightcraft_meta::Metadata {
+                make: Some("Canon".into()),
+                model: Some("Canon EOS RP".into()),
+                lens_model: Some(file_lens.into()),
+                focal_length: Some(135.0),
+                f_number: Some(7.1),
+                ..Default::default()
+            };
+            let found = lookup(&db, &m, 3888.0, 2592.0, Orientation::Normal).unwrap_or_else(|| panic!("{file_lens} is in the database"));
+            assert_eq!(found.vignette, Some(at(profile, crop)), "{file_lens}");
+            let shot = ChosenFor {
+                camera: ("Canon", "Canon EOS RP"),
+                focal: Some(135.0),
+                focal_35mm: None,
+                lens: file_lens,
+                aperture: Some(7.1),
+                size: (3888.0, 2592.0),
+                orientation: Orientation::Normal,
+            };
+            let picked = chosen(&db, &db.lenses[profile].models[0], &shot).unwrap();
+            assert_eq!(picked.vignette, found.vignette, "{file_lens}, chosen by hand");
+        }
+        let crop = |camera: f64, f35: Option<f64>, lens: &str| frame_crop_factor(Some(camera), 18.0, f35, lens);
+        assert_eq!(crop(1.0, None, "RF-S18-45mm F4.5-6.3 IS STM"), Some(CANON_APS_C_CROP));
+        assert_eq!(crop(1.622, None, "RF-S18-45mm F4.5-6.3 IS STM"), Some(1.622), "an APS-C body keeps its own");
+        assert_eq!(crop(1.0, Some(18.0), "EF-S18-55mm f/3.5-5.6"), Some(1.0), "a recorded 35 mm equivalent decides");
     }
 
     #[test]

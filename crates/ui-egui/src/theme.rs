@@ -722,6 +722,9 @@ pub fn font_definitions_with_chinese(craft: &'static [lightcraft_engine::CraftFo
     fonts
 }
 
+/// The name the font credit gives the embedded craft-fonts: a phrase, so every catalog translates it.
+pub(crate) const CRAFT_FONTS_GROUP: &str = "the craft-fonts families";
+
 /// The font families used by this app instance, including the browser's separately loaded face.
 ///
 /// The embedded craft-fonts are named as a group, not family by family: the list is long, and the About dialog
@@ -729,7 +732,7 @@ pub fn font_definitions_with_chinese(craft: &'static [lightcraft_engine::CraftFo
 pub fn font_credits(chinese_loaded: bool) -> String {
     let mut families = vec!["Inter"];
     if !lightcraft_engine::CRAFT_FONTS.is_empty() {
-        families.push(crate::i18n::tr("the craft-fonts families"));
+        families.push(crate::i18n::tr(CRAFT_FONTS_GROUP));
     }
     if chinese_loaded && !lightcraft_engine::CRAFT_FONTS.iter().any(|f| f.family == "Noto Sans CJK SC") {
         families.push("Noto Sans CJK SC");

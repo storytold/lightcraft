@@ -1601,10 +1601,10 @@ pub struct BrushStroke {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pressure: Vec<f32>,
     /// A paint stroke whose coverage adds to what the brush has (`o + a - o·a`) instead of
-    /// combining by `max`: an erase stored as paint in the Subtract brush a stroke started
-    /// ([`Mask::brush_for_stroke_mut`]), so separate soft erases over one spot keep taking from
-    /// it, as erase strokes in a brush do. Off (absent) everywhere else, so saved edits render as
-    /// before. Ignored on an erase stroke.
+    /// combining by `max`: an erase stored as paint in a brush a stroke started
+    /// ([`Mask::brush_for_stroke_mut`]; the Subtract one, or the Add one under a whole-mask Invert),
+    /// so separate soft erases over one spot keep taking from it, as erase strokes in a brush do.
+    /// Off (absent) everywhere else, so saved edits render as before. Ignored on an erase stroke.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub accumulate: bool,
     /// An [`accumulate`](Self::accumulate) stroke that is a piece of the same tapered ⇧-click line as the stroke
@@ -2233,7 +2233,7 @@ impl Default for RedEye {
 
 /// Lens Blur: a shallow depth of field added after the fact (`lightcraft_pipeline::lens_blur`).
 /// What stays sharp is the photo's subject, or the selection of the mask [`LensBlur::focus_mask`]
-/// names; everything else gets disc-shaped (bokeh) blur up to [`LensBlur::amount`].
+/// names; everything else gets bokeh blur ([`LensBlur::bokeh`]) up to [`LensBlur::amount`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LensBlur {
@@ -2273,6 +2273,50 @@ pub struct LensBlur {
     /// the shape's preset, in the middle of the crop.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub area: Option<FocusArea>,
+    /// The shape out-of-focus highlights take (Lightroom's Bokeh). Omitted while a circle, so
+    /// settings without it keep their JSON (and hash).
+    #[serde(skip_serializing_if = "Bokeh::is_circle")]
+    pub bokeh: Bokeh,
+}
+
+/// The shape of [`LensBlur`]'s out-of-focus highlights, as Lightroom's Bokeh.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Bokeh {
+    /// A disc with a bright rim and a softer middle.
+    Bubble,
+    /// A pentagon, as a lens stopped down with five aperture blades.
+    Blades5,
+    /// A doughnut, as a mirror lens.
+    Ring,
+    /// A disc that narrows towards the frame's edges into an almond along them, as a lens
+    /// vignetting its own aperture.
+    CatEye,
+    /// A disc. Also what a shape this build doesn't know reads as (so it is last: serde's
+    /// `other`).
+    #[default]
+    #[serde(other)]
+    Circle,
+}
+
+impl Bokeh {
+    pub const ALL: [Bokeh; 5] = [Bokeh::Circle, Bokeh::Bubble, Bokeh::Blades5, Bokeh::Ring, Bokeh::CatEye];
+
+    /// Whether this is the default (Circle), for skipping it in the JSON.
+    fn is_circle(&self) -> bool {
+        *self == Bokeh::Circle
+    }
+
+    /// The name shown on the shape's button (translated by the UI).
+    pub fn label(self) -> &'static str {
+        match self {
+            Bokeh::Circle => "Circle",
+            Bokeh::Bubble => "Bubble",
+            Bokeh::Blades5 => "5-Blade",
+            Bokeh::Ring => "Ring",
+            Bokeh::CatEye => "Cat Eye",
+        }
+    }
 }
 
 /// A fixed focus shape on the photo: an upright ellipse.
@@ -2380,6 +2424,7 @@ impl Default for LensBlur {
             transition: Self::DEFAULT_TRANSITION,
             shape: FocusShape::Auto,
             area: None,
+            bokeh: Bokeh::Circle,
         }
     }
 }

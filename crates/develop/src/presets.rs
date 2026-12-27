@@ -597,6 +597,11 @@ impl Preset {
 
 /// The preset's masks, added to the photo's own (ones it already has are skipped), their effect
 /// scaled by the amount. Returns how many of the preset's masks did not parse and were skipped.
+/// The same components, leaving out [`MaskComponent::from_stroke`](crate::MaskComponent::from_stroke).
+fn same_shapes(a: &[crate::MaskComponent], b: &[crate::MaskComponent]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.name == y.name && x.op == y.op && x.invert == y.invert && x.shape == y.shape)
+}
+
 fn add_masks(out: &mut DevelopSettings, masks: &[Value], amount: f64) -> usize {
     // the masks by name, kept up to date: a preset of many masks compares each with its
     // namesakes only, not with every mask added before it
@@ -614,9 +619,11 @@ fn add_masks(out: &mut DevelopSettings, masks: &[Value], amount: f64) -> usize {
         };
         m.retain_interior_inversions();
         // a mask the photo already has (same name and shapes) is skipped, whatever its whole-mask Invert, as
-        // before inversions between shapes; where those sit is part of the selection and must match too
+        // before inversions between shapes; where those sit is part of the selection and must match too. Whether a
+        // stroke started a brush (`from_stroke`) changes nothing that renders, and an older build drops it.
         if by_name.get(&m.name).is_some_and(|ix| {
-            ix.iter().any(|&i| out.masks.get(i).is_some_and(|q| q.inverted_prefixes == m.inverted_prefixes && q.components == m.components))
+            ix.iter()
+                .any(|&i| out.masks.get(i).is_some_and(|q| q.inverted_prefixes == m.inverted_prefixes && same_shapes(&q.components, &m.components)))
         }) {
             continue;
         }
@@ -697,6 +704,17 @@ mod tests {
         let mut settings = DevelopSettings { masks: vec![plain.clone()], ..DevelopSettings::default() };
         add_masks(&mut settings, &[json!(inverted)], 1.0);
         assert_eq!(settings.masks, std::slice::from_ref(&plain), "skipped, as before");
+        // nor does it matter whether a stroke started a brush: a build that drops the flag has the same mask
+        let brush: crate::MaskComponent =
+            serde_json::from_value(json!({"op":"subtract","shape":{"kind":"brush","strokes":[{"points":[{"x":0.5,"y":0.5}]}]}})).unwrap();
+        let dropped = crate::Mask { components: vec![plain.components[0].clone(), brush.clone()], ..crate::Mask::default() };
+        let started =
+            crate::Mask { components: vec![plain.components[0].clone(), crate::MaskComponent { from_stroke: true, ..brush }], ..dropped.clone() };
+        for (have, preset) in [(&dropped, &started), (&started, &dropped)] {
+            let mut settings = DevelopSettings { masks: vec![have.clone()], ..DevelopSettings::default() };
+            add_masks(&mut settings, &[json!(preset)], 1.0);
+            assert_eq!(settings.masks, std::slice::from_ref(have), "skipped");
+        }
 
         // the same name and shapes with an Invert between them is another selection: it is added
         let mut boundary = crate::Mask { components: vec![component.clone(), component], ..crate::Mask::default() };
