@@ -65,6 +65,8 @@ pub use lightcraft_geom::Orientation;
 pub use lightcraft_meta::Metadata;
 pub use lightcraft_raster::Rgb32f;
 pub use opcodes::{Opcode, OpcodeLists};
+/// Version of the white-balance estimate ([`ColorData::wb_estimated`]): it changes when an estimate does.
+pub use wb_estimate::VERSION as WB_ESTIMATE_VERSION;
 
 /// Compatibility identity for ORF support checks and cached sensor pixels. Change this when
 /// ORF support or its pixel interpretation changes, including within the same app version.
@@ -137,6 +139,13 @@ pub fn probe_info(bytes: &[u8]) -> Result<RawInfo> {
     decode_with(bytes, Mode::Header).map(RawImage::into_info)
 }
 
+/// [`probe_info`] without the white balance a raw that records none would have estimated from its samples: its gains
+/// are left unset. For callers that need the size, orientation or layout only, which never wait on the samples for a
+/// white they don't read.
+pub fn probe_layout(bytes: &[u8]) -> Result<RawInfo> {
+    decode_with(bytes, Mode::Layout).map(RawImage::into_info)
+}
+
 /// How much of a file a decoder reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -145,6 +154,8 @@ pub(crate) enum Mode {
     /// Headers only: the returned image has no samples, and black/white levels measured from
     /// the samples are placeholders. Only [`RawImage::into_info`] may look at it.
     Header,
+    /// [`Mode::Header`] without a white-balance estimate, which would read the samples ([`probe_layout`]).
+    Layout,
 }
 
 fn decode_with(bytes: &[u8], mode: Mode) -> Result<RawImage> {

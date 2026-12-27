@@ -7,6 +7,10 @@
 //! cast), and a look fitted to the preview does not take that cast out (see [`as_shot_rgb`]).
 use crate::{BlackLevel, Cfa, Rect};
 
+/// Version of the estimate. Colour fitted on samples balanced at an estimate (a pooled camera profile) holds only for
+/// the estimate it was fitted at: raise this whenever a change gives a file other gains, so such colour is fitted
+/// again rather than applied at the new gains.
+pub const VERSION: u32 = 1;
 /// Preview pixels whose largest and smallest channel differ by less than this (8-bit codes) count as neutral.
 const NEUTRAL_SPREAD: u8 = 12;
 /// A preview is monochrome when nearly all its pixels ([`MONO_SHARE`]) carry the same chroma, (R-G, B-G) within this

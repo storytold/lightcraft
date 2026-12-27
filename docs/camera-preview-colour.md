@@ -40,6 +40,35 @@ preview counts as unusable also when it is stored as RGB, toned, or has
 a small accent in colour: nearly all its pixels (99 %) share one
 chroma, so its grey cells say nothing of what was neutral.
 
+A camera profile made by `lightcraft-cli calibrate` maps camera RGB
+balanced at the white its photos had when it was calibrated, and says
+which (`white`: the recorded white, an estimate with its version, or
+none). A raw balanced at another white does not use it: it is fitted as
+for a model without a profile, and a warning says to calibrate the
+model again. A profile file from before this field counts as calibrated
+at the recorded white: right for every body that records one (all the
+built-in profiles), and for a body that records none it was balanced at
+no gains, or for ERF and MEF at an earlier estimate, which today's
+estimate is not, so such a profile is no longer used until the model is
+calibrated again. `calibrate` fits a model on the white most of its
+photos have and names the photos it leaves out.
+
+White balance edits relative to As Shot (the Temp and Tint of a raw
+without colour matrices or white-balance presets, such as these CRWs)
+are offsets from the as-shot white. For a raw that records no white,
+As Shot is now the estimate rather than unit gains, so an edit saved
+before keeps its offset from the new As Shot, and the photo's white
+changes once. Edits are not rewritten: the catalog learns the as-shot
+white again only for raws edited in Kelvin. A white balance of As Shot
+gets the estimate, which is the intent. A film negative measured on
+such a raw is measured at the white it had then; Measure again takes the
+new one.
+
+The layout probe (`lightcraft_raw::probe_layout`) reads a raw's headers
+without the estimate, for callers that need only its size or
+orientation (Synchronize Folder, merge planning), so they never decode
+the samples for a white they don't read.
+
 Which raws record no white takes their original to tell, so every raw's
 smart preview from before this estimate is rebuilt once, at the opening
 scan or by Build Smart Previews (`smart::SOURCE_VERSION` 4); one whose

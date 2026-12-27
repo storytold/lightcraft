@@ -630,14 +630,18 @@ fn an_estimate_needs_no_recorded_white_no_colour_matrix_and_a_mosaic() {
     for format in [RawFormat::Nef, RawFormat::Cr2, RawFormat::Crw, RawFormat::Erf, RawFormat::Mef, RawFormat::Dng] {
         assert!(crate::convert::needs_estimate(&RawImage { format, ..base.clone() }), "{format:?}");
     }
+    assert!(crate::convert::needs_estimate(&RawImage { cfa: Some(Cfa::xtrans()), ..base.clone() }), "X-Trans: three colours");
     let matrix = Mat3([[0.9, -0.3, -0.1], [-0.4, 1.2, 0.2], [-0.1, 0.2, 0.6]]);
-    let recorded: [(&str, &dyn Fn(&mut RawImage)); 6] = [
+    let recorded: [(&str, &dyn Fn(&mut RawImage)); 8] = [
         ("gains", &|r| r.wb_multipliers = Some([2.0, 1.0, 1.5])),
         ("a neutral", &|r| r.color.as_shot_neutral = Some([0.5, 1.0, 0.7])),
         ("a white point", &|r| r.color.as_shot_white_xy = Some(lightcraft_color::Xy { x: 0.33, y: 0.34 })),
         ("a colour matrix", &|r| r.color.color_matrix = [Some(matrix), None]),
         ("three samples a pixel", &|r| r.cpp = 3),
         ("no mosaic", &|r| r.cfa = None),
+        // what the estimator can't read: a fourth filter colour (CYGM, an emerald green), or a colour missing
+        ("a four-colour mosaic", &|r| r.cfa = Some(Cfa { width: 2, height: 2, pattern: vec![0, 1, 3, 2], origin_x: 0, origin_y: 0 })),
+        ("a mosaic without blue", &|r| r.cfa = Some(Cfa { width: 2, height: 2, pattern: vec![0, 1, 1, 0], origin_x: 0, origin_y: 0 })),
     ];
     for (what, change) in recorded {
         let mut raw = base.clone();

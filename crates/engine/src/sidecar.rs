@@ -728,7 +728,7 @@ impl SidecarData {
 }
 
 /// The orientation the photo file at `path` states, matching what the import stores on [`crate::media::ProbeInfo`]:
-/// for a raw, the decoder's (`lightcraft_raw::probe_info`: CIFF for a CRW, the raw IFD for a MEF, …); otherwise Exif,
+/// for a raw, the decoder's (`lightcraft_raw::probe_layout`: CIFF for a CRW, the raw IFD for a MEF, …); otherwise Exif,
 /// else XMP, as [`lightcraft_meta::extract`] reads it. A file shorter than [`ORIENTATION_SPAN`] is read whole. Most
 /// non-raws state it in the Exif of their first [`ORIENTATION_SPAN`]; when that part doesn't, the Exif may come later
 /// ([`late_orientation`]). A WebP's or PNG's chunks are always walked, since the last Exif chunk is the one that counts
@@ -755,7 +755,7 @@ fn file_orientation_in(path: &str, xmp: bool) -> Option<lightcraft_meta::Orienta
             file.read_to_end(&mut all).ok()?;
             all
         };
-        return match lightcraft_raw::probe_info(&bytes) {
+        return match lightcraft_raw::probe_layout(&bytes) {
             Ok(raw) => Some(raw.orientation),
             // unsupported / preview-only: same fallback the import uses (`ProbeInfo::orientation` from meta)
             Err(_) if xmp => lightcraft_meta::extract(&bytes).orientation,

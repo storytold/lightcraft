@@ -376,7 +376,8 @@ fn every_container_without_a_recorded_white_or_a_matrix_gets_an_estimate() {
         let (Ok(recorded), Ok(img)) = (craft_raw::decode(&bytes), lightcraft_raw::decode(&bytes)) else { continue };
         let c = &img.color;
         let no_white = recorded.wb_multipliers.is_none() && c.as_shot_neutral.is_none() && c.as_shot_white_xy.is_none();
-        let needs = no_white && !lightcraft_raw::color::has_matrix(c) && recorded.cpp == 1 && recorded.cfa.is_some();
+        let three_colours = recorded.cfa.as_ref().is_some_and(|f| f.pattern.iter().all(|&k| k < 3) && (0..3).all(|k| f.pattern.contains(&k)));
+        let needs = no_white && !lightcraft_raw::color::has_matrix(c) && recorded.cpp == 1 && three_colours;
         let format = img.format;
         if needs {
             // (an estimate can fail, on a frame without usable samples: then nothing is marked)
@@ -390,6 +391,13 @@ fn every_container_without_a_recorded_white_or_a_matrix_gets_an_estimate() {
             assert!(!c.wb_estimated, "{format:?}");
         }
         assert_eq!(lightcraft_raw::probe_info(&bytes).unwrap(), img.info(), "{format:?}: the header probe agrees");
+        // the layout probe is the header probe without the estimate, which is all it leaves out
+        let mut without_estimate = img.info();
+        if c.wb_estimated {
+            without_estimate.wb_multipliers = None;
+            without_estimate.color.wb_estimated = false;
+        }
+        assert_eq!(lightcraft_raw::probe_layout(&bytes).unwrap(), without_estimate, "{format:?}: the layout probe");
     }
     assert!(estimated.iter().any(|f| *f != lightcraft_raw::RawFormat::Crw), "only CRWs were estimated: {estimated:?}");
 }

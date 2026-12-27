@@ -19,12 +19,12 @@ use crate::{ColorData, Mat3, Mode, Orientation, RawFormat, RawImage, Rect, Resul
 pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     // the header tells whether the white balance must be estimated from the samples; a file that records one stops here
     let mut header = None;
-    if mode == Mode::Header {
+    if mode != Mode::Full {
         let info = craft_raw::probe_info(bytes)?;
         let metadata = metadata(bytes, info.format, &info.camera, info.developed_size());
         let balanced_with = info.color.balanced_with;
         let mut img = header_image(info, metadata);
-        if !needs_estimate(&img) {
+        if mode == Mode::Layout || !needs_estimate(&img) {
             finish(bytes, &mut img, balanced_with);
             return Ok(img);
         }
@@ -57,14 +57,15 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
 /// Whether the white balance of `img` must be estimated from its samples ([`crate::wb_estimate`]): it records no
 /// as-shot white (no gains, neutral or white point) and has no colour matrix to place one, whatever its container.
 /// Developed as it is, such a raw sits at unit gains, which render grey as green; a look fitted to its preview keeps
-/// that cast. Needs a colour filter mosaic, which the estimate reads.
+/// that cast. Needs what the estimate reads: a mosaic of red, green and blue filters, every one of them (a four-colour
+/// mosaic or one without a colour would be read as three it doesn't have).
 pub(crate) fn needs_estimate(img: &RawImage) -> bool {
     img.wb_multipliers.is_none()
         && img.color.as_shot_neutral.is_none()
         && img.color.as_shot_white_xy.is_none()
         && !crate::color::has_matrix(&img.color)
         && img.cpp == 1
-        && img.cfa.is_some()
+        && img.cfa.as_ref().is_some_and(|cfa| cfa.pattern.iter().all(|&k| k < 3) && (0..3).all(|k| cfa.pattern.contains(&k)))
 }
 
 pub(crate) fn decode_reduced(bytes: &[u8], min_long: usize) -> Result<Option<RawImage>> {

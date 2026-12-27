@@ -74,7 +74,7 @@ impl PhotoSize {
         use lightcraft_codecs::Format;
         let file = bytes.len() as u64;
         if lightcraft_raw::probe(bytes).is_some() {
-            let info = lightcraft_raw::probe_info(bytes).ok()?;
+            let info = lightcraft_raw::probe_layout(bytes).ok()?;
             let (w, h) = info.developed_size();
             let size = PhotoSize::new(u32::try_from(w).ok()?, u32::try_from(h).ok()?, file)?;
             let sensor = (info.width as u64).saturating_mul(info.height as u64).saturating_mul(info.cpp.max(1) as u64);

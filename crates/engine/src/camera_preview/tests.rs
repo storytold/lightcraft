@@ -1512,9 +1512,13 @@ fn configured_lens_geometry_reaches_pool_add_after_raw_decode() {
     let colour = capped(corrected.colour);
     let (matrix, hue_sat) = fit_profile(&colour).expect("synthetic scene spans enough colours for pooled calibration");
     let tone = fit_profile_tone(&capped(corrected.tone), &matrix).expect("the camera JPEG supplies a pooled curve");
-    let expected = crate::camera_profiles::CameraProfile::new("Uncalibrated", 1, colour.len(), matrix, hue_sat).with_tone(Some(tone));
+    // this NEF records no white and has no matrix: its samples are balanced at an estimate, which the profile records
+    let white = crate::camera_profiles::white_basis(&decoded);
+    assert_eq!(white, crate::camera_profiles::WhiteBasis::Estimated(lightcraft_raw::WB_ESTIMATE_VERSION));
+    let expected = crate::camera_profiles::CameraProfile::new("Uncalibrated", 1, colour.len(), matrix, hue_sat).with_tone(Some(tone)).on(white);
+    assert!(expected.fits(&decoded));
     let mut pool = crate::camera_profiles::Pool::default();
-    assert_eq!(pool.add(&file).unwrap(), Some(crate::camera_profiles::Added { model: "Uncalibrated".into(), colour: true }));
+    assert_eq!(pool.add(&file).unwrap(), Some(crate::camera_profiles::Added { model: "Uncalibrated".into(), colour: true, white }));
     assert_eq!(pool.files(), vec![("Uncalibrated".into(), 1)]);
     assert_eq!(pool.fit(1), vec![Ok(expected)], "Pool::add must forward the database correction after decoding the actual bytes");
 }
