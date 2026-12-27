@@ -2,6 +2,38 @@ use super::*;
 
 mod settings_keyboard_contract;
 
+/// #2643: a GPU-resident view is registered with the sampler the renderer chose: nearest
+/// magnification and linear minification for a native-resolution photo past 100 %, linear
+/// otherwise (before, the window used one linear sampler for every view).
+#[test]
+fn gpu_views_use_the_sampler_the_renderer_chose() {
+    let nearest = egui::TextureOptions { magnification: egui::TextureFilter::Nearest, ..egui::TextureOptions::LINEAR };
+    let s = view_sampler(nearest);
+    assert_eq!((s.mag_filter, s.min_filter), (eframe::wgpu::FilterMode::Nearest, eframe::wgpu::FilterMode::Linear));
+    let s = view_sampler(egui::TextureOptions::LINEAR);
+    assert_eq!((s.mag_filter, s.min_filter), (eframe::wgpu::FilterMode::Linear, eframe::wgpu::FilterMode::Linear));
+    assert_eq!(s.address_mode_u, eframe::wgpu::AddressMode::ClampToEdge);
+}
+
+#[test]
+fn no_update_check_is_a_single_launch_option() {
+    let parse = |args: &[&str]| {
+        let args = args.iter().map(|arg| (*arg).to_string()).collect::<Vec<_>>();
+        app_command(&args, false)
+    };
+    let AppCommand::Start(default) = parse(&["--memory", "Trip"]).unwrap() else { panic!("expected startup options") };
+    assert!(!default.skip_update_check);
+    assert_eq!(parse(&["--memory", "--no-update-check", "Trip"]).unwrap(), AppCommand::Start(AppOptions { skip_update_check: true, ..default }));
+    let AppCommand::Start(positional) = parse(&["--", "--no-update-check"]).unwrap() else { panic!("expected startup options") };
+    assert!(!positional.skip_update_check);
+    assert_eq!(positional.files, ["--no-update-check"]);
+    let AppCommand::Start(library) = parse(&["--library", "--no-update-check"]).unwrap() else { panic!("expected startup options") };
+    assert!(!library.skip_update_check);
+    assert_eq!(library.library.as_deref(), Some(std::path::Path::new("--no-update-check")));
+    assert!(parse(&["--no-update-check=false"]).is_err());
+    assert!(HELP.contains("--no-update-check"));
+}
+
 #[test]
 fn desktop_clear_color_stays_opaque_with_a_modal_open() {
     let mut app = App(
@@ -84,6 +116,7 @@ fn launcher_forwarded_option_names_stay_files_from_prepare_through_app_command()
             in_memory: false,
             control: None,
             seed_demo: true,
+            skip_update_check: false,
         })
     );
     let _ = std::fs::remove_dir_all(&root);
@@ -106,6 +139,7 @@ fn launcher_forwarded_option_names_stay_files_from_prepare_through_app_command()
             in_memory: true,
             control: None,
             seed_demo: false,
+            skip_update_check: false,
         })
     );
 }
@@ -208,6 +242,29 @@ fn startup_view_grid_with_file() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// #6404: a launch with files opens the remembered grid, and keeps it remembered.
+#[test]
+fn startup_view_grid_with_file_keeps_the_remembered_grid() {
+    use lightcraft_ui_egui::state::{StartupView, ViewMode};
+    for startup in [StartupView::Grid, StartupView::Last] {
+        let (root, mut h) = startup_headless("startup-remembered-grid", startup, false);
+        let mut ui = h.app.ui.clone();
+        ui.view = ViewMode::SquareGrid;
+        ui.last_grid = ViewMode::SquareGrid;
+        h.app.ui = ui.sanitized();
+        let file = root.join("square.png");
+        startup_png(&file, 200);
+
+        start_launch_photo(&mut h, &file);
+        h.app.ui.note_grid();
+
+        assert_eq!(h.app.ui.view, ViewMode::SquareGrid, "{startup:?}: the launch opens the remembered grid");
+        assert_eq!(h.app.ui.last_grid, ViewMode::SquareGrid, "{startup:?}: the remembered grid is kept");
+        drop(h);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
 #[test]
 fn startup_view_without_files_preserves_preferences() {
     use lightcraft_ui_egui::state::{StartupView, ViewMode};
@@ -248,7 +305,11 @@ fn launch_arguments_never_walk_a_drive_or_the_home_folder() {
     assert_eq!(library, None);
     assert_eq!(files, [home.join("Trip").to_string_lossy().to_string()]);
     assert_eq!(notices.len(), 2, "{notices:?}");
-    assert!(notices.iter().all(|n| n.contains("was not imported")), "{notices:?}");
+    // (headed as an import that was refused, not as a library that wasn't opened: CodeRabbit on #5706)
+    assert!(
+        notices.iter().all(|n| n.text.contains("was not imported") && n.heading == lightcraft_ui_egui::panels::notices::NOT_IMPORTED),
+        "{notices:?}"
+    );
     // the working folder is a drive root (a launcher's choice): `.` is never the whole drive
     let root = home.ancestors().last().unwrap().to_path_buf();
     let LaunchArgs { files, notices, .. } = launch_imports_in(&[".".to_string()], Some(&root), None);
@@ -305,6 +366,26 @@ fn the_desktop_session_adds_to_apple_photos_in_the_background() {
     assert!(!lightcraft_engine::Session::new().apple_photos_background);
 }
 
+/// The Photo Servers are the user's, not a library's: a desktop session that opens no library (the launch that asks, a
+/// `--memory` session, a library that failed to open) lists them too, so Settings ▸ Integrations shows them and File ▸
+/// Import from Photo Server can be enabled.
+#[test]
+fn a_session_that_opens_no_library_still_lists_the_saved_photo_servers() {
+    let d = dir("no-library-servers");
+    let store = d.join("immich.json");
+    let mut writer = Session::new().with_fs();
+    writer.immich_store = Some(store.clone());
+    writer.execute("immich.servers", &serde_json::json!({"add": {"url": "http://127.0.0.1:9", "apiKey": "secret", "name": "Home"}})).unwrap();
+    let missing = Launch::Open { dir: Some(d.join("gone").join("Lib")), alt_asks: true, remembered: true };
+    let launches = [(false, Launch::Ask), (true, Launch::Open { dir: None, alt_asks: false, remembered: false }), (false, missing)];
+    for (in_memory, launch) in launches {
+        let (s, _) = crate::session::open_session_with_servers(in_memory, &launch, false, Some(store.clone()));
+        assert!(s.library.is_none() || in_memory, "no library is open");
+        assert_eq!(s.immich_servers.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["Home"], "{launch:?}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Issue #1290: with Settings ▸ At launch ▸ Ask me nothing is opened (nor seeded with demo
 /// photos) before the user chooses, and the settings are still saved while the list shows (a
 /// removed entry is kept), unlike the failed-library window's temporary session.
@@ -321,15 +402,39 @@ fn asking_at_launch_opens_nothing_and_still_saves_the_settings() {
     app.library_problem = Some(LibraryProblem::choose_later(&app.ui.settings));
     let mut w = PrefsWriter { path: Some(path.clone()), ..Default::default() };
     app.ui.settings.recent_libraries.remove(0);
-    w.save(&app).unwrap();
+    w.save(&mut app).unwrap();
     let saved: UiState = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved.settings.recent_libraries, ["/gone/b"]);
     // the failed-library window still writes nothing
     app.library_problem = Some(LibraryProblem::new("/gone/b", "not there"));
     app.ui.settings.recent_libraries.clear();
-    w.save(&app).unwrap();
+    w.save(&mut app).unwrap();
     let saved: UiState = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved.settings.recent_libraries, ["/gone/b"]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Review of #3762: a change to the crop tool's aspect list made after the last logic pass is still in the ui.json
+/// written as the app quits.
+#[test]
+fn the_aspect_list_changed_just_before_quitting_is_saved() {
+    let d = dir("exit-aspects");
+    let path = d.join("ui.json");
+    let mut h = lightcraft_ui_egui::headless::Headless::new(LightcraftApp::new(Session::new(), Services::default()), [800.0, 600.0], 1.0);
+    h.step();
+    h.app.run("crop.customAspect.save", serde_json::json!({"name": "Story", "aspect": [9, 16]})).unwrap();
+    let app = std::mem::replace(&mut h.app, LightcraftApp::new(Session::new(), Services::default()));
+    let mut app = App(
+        app,
+        PrefsWriter { path: Some(path.clone()), ..Default::default() },
+        None,
+        NightlyExit::none(),
+        #[cfg(target_os = "macos")]
+        None,
+    );
+    app.save_settings_at_exit();
+    let saved: UiState = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved.settings.crop_aspects.custom.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Story"]);
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -360,6 +465,55 @@ fn a_remembered_library_missing_at_launch_is_reported_not_made_anew() {
     assert!(problem.is_none() && s.library.is_some() && !s.catalog.is_empty(), "{problem:?}");
     assert!(lightcraft_engine::library::is_library(&fresh));
     drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Issue #6044: a library made in the default location whose first snapshot can't be written is
+/// not remembered while it has no catalog on disk. Once a later change is saved, the settings
+/// remember it, so the next launch opens it though the Pictures folder moved. Not when another
+/// library is the one open by then.
+#[test]
+fn a_default_library_is_remembered_once_its_catalog_reaches_the_disk() {
+    use lightcraft_engine::library::is_library;
+    use lightcraft_ui_egui::panels::library_problem::launch_plan;
+    let d = dir("late-catalog");
+    let (path, lib, moved) = (d.join("ui.json"), d.join("Afbeeldingen").join("Lib"), d.join("Bilder").join("Lib"));
+    // a folder where the snapshot is staged: writing it fails
+    let blocked = |lib: &std::path::Path| {
+        std::fs::create_dir_all(lib.join("catalog.snap.tmp")).unwrap();
+        let launch = launch_plan(false, None, None, None, || Some(lib.to_path_buf()));
+        let (s, problem) = open_session(false, &launch, false);
+        assert!(problem.is_none() && !is_library(lib), "open, with no catalog yet: {problem:?}");
+        let dir = s.library.as_ref().unwrap().dir.clone();
+        let writer = PrefsWriter { path: Some(path.clone()), default_library: Some((launch, dir)), ..Default::default() };
+        (LightcraftApp::new(s, Services::default()), writer)
+    };
+    let relaunch = || {
+        let (saved, ..) = load_prefs_at(&path, false);
+        launch_plan(false, None, None, saved.as_ref().map(|ui| &ui.settings), || Some(moved.clone()))
+    };
+
+    let (mut app, mut writer) = blocked(&lib);
+    writer.save(&mut app).unwrap();
+    assert_eq!(relaunch(), Launch::Open { dir: Some(moved.clone()), alt_asks: true, remembered: false }, "no library to go back to");
+    app.run("album.create", serde_json::json!({"name": "Trip"})).unwrap();
+    app.session.persist().unwrap();
+    let wait = std::time::Instant::now();
+    while !is_library(&lib) && wait.elapsed() < std::time::Duration::from_secs(20) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(is_library(&lib), "the change is in the catalog's log");
+    writer.save(&mut app).unwrap();
+    assert_eq!(relaunch(), Launch::Open { dir: Some(lib.clone()), alt_asks: true, remembered: true });
+
+    // another library is open when the settings are saved: the default one is not remembered
+    let late = d.join("Late").join("Lib");
+    let (mut app, mut writer) = blocked(&late);
+    app.session.open_library(d.join("Other"), false).unwrap();
+    std::fs::write(late.join("catalog.log"), b"").unwrap();
+    writer.save(&mut app).unwrap();
+    assert!(app.ui.settings.library_path.is_empty(), "{}", app.ui.settings.library_path);
+    drop(app);
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -408,7 +562,7 @@ fn damaged_ui_json_is_kept_and_reported() {
     let d = dir("damaged");
     let path = d.join("ui.json");
     std::fs::write(&path, br#"{"settings": {"library_path": "/Volumes/Photos/Lib"#).unwrap();
-    let (ui, warning, keep) = load_prefs_at(&path, true);
+    let (ui, warning, keep, ..) = load_prefs_at(&path, true);
     assert!(ui.is_none() && !keep);
     let warning = warning.unwrap();
     assert!(warning.contains("damaged") && warning.contains("ui.json.corrupt-"), "{warning}");
@@ -428,7 +582,7 @@ fn memory_session_leaves_a_damaged_ui_json_alone() {
     let path = d.join("ui.json");
     let bytes = br#"{"settings": {"library_path": "/Volumes/Photos/Lib"#;
     std::fs::write(&path, bytes).unwrap();
-    let (ui, warning, keep) = load_prefs_at(&path, false);
+    let (ui, warning, keep, ..) = load_prefs_at(&path, false);
     assert!(ui.is_none() && keep);
     let warning = warning.unwrap();
     assert!(warning.contains("damaged") && warning.contains("nothing is saved"), "{warning}");
@@ -446,7 +600,7 @@ fn legacy_ui_json_shows_whats_new_not_the_first_run_tour() {
     let d = dir("legacy-startup");
     let path = d.join("ui.json");
     std::fs::write(&path, br#"{"language":"en","settings":{"startupView":"detail"}}"#).unwrap();
-    let (ui, warning, keep) = load_prefs_at(&path, true);
+    let (ui, warning, keep, ..) = load_prefs_at(&path, true);
     assert!(warning.is_none() && !keep);
     let ui = ui.unwrap();
     assert_eq!(ui.seen_version.as_deref(), Some(lightcraft_ui_egui::startup::LEGACY_SEEN_VERSION));
@@ -456,13 +610,13 @@ fn legacy_ui_json_shows_whats_new_not_the_first_run_tour() {
     );
     // a file that already records the running version is migrated nowhere
     std::fs::write(&path, format!(r#"{{"seenVersion":"{}"}}"#, env!("CARGO_PKG_VERSION"))).unwrap();
-    let (ui, warning, _) = load_prefs_at(&path, true);
+    let (ui, warning, ..) = load_prefs_at(&path, true);
     assert!(warning.is_none());
     assert_eq!(ui.unwrap().seen_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
     // an explicit `null` is this version's "not presented yet" (the launch chooser saves while
     // the tour still waits): it stays a first run, not a pre-feature file
     std::fs::write(&path, br#"{"language":"en","seenVersion":null}"#).unwrap();
-    let (ui, warning, _) = load_prefs_at(&path, true);
+    let (ui, warning, ..) = load_prefs_at(&path, true);
     assert!(warning.is_none());
     let ui = ui.unwrap();
     assert_eq!(ui.seen_version, None);
@@ -470,6 +624,129 @@ fn legacy_ui_json_shows_whats_new_not_the_first_run_tour() {
         lightcraft_ui_egui::startup::startup_dialog(ui.seen_version.as_deref(), env!("CARGO_PKG_VERSION")),
         Some(lightcraft_ui_egui::startup::StartupDialog::FirstRun)
     );
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn click_zoom_migration_reports_one_failure_and_retries_before_rollback() {
+    let d = dir("click-zoom-retry");
+    let path = d.join("ui.json");
+    std::fs::write(&path, br#"{"clickZoom":"lastUsed","settings":{"libraryPath":"my-library"}}"#).unwrap();
+    let (ui, _, _, migration) = load_prefs_at(&path, true);
+    let mut app = LightcraftApp::new(Session::with_demo(), Services::default());
+    app.ui = ui.unwrap();
+    let mut writer = PrefsWriter { migration, written: serde_json::to_vec_pretty(&app.ui).unwrap(), ..Default::default() };
+    writer.finish_migration(&mut app, false);
+    assert!(!app.notices.is_empty());
+    assert!(writer.migration);
+    app.notices.clear();
+    writer.path = Some(path.clone());
+    let blocked = path.with_extension("json.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    writer.finish_migration(&mut app, false);
+    assert!(writer.failing);
+    writer.finish_migration(&mut app, false);
+    assert_eq!(app.notices.len(), 1);
+    assert!(writer.migration);
+    std::fs::remove_dir(&blocked).unwrap();
+    // A second instance saved a different library while our startup write was blocked.
+    std::fs::write(&path, br#"{"clickZoom":"lastUsed","settings":{"libraryPath":"new-library"},"extra":42}"#).unwrap();
+    app.notices.clear();
+    writer.save(&mut app).unwrap();
+    assert!(!writer.migration);
+    assert_eq!(app.notices.len(), 1);
+    writer.save(&mut app).unwrap();
+    assert_eq!(app.notices.len(), 1);
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(saved["clickZoom"].is_number());
+    assert_eq!(saved["settings"]["libraryPath"], "new-library");
+    assert_eq!(saved["extra"], 42);
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn click_zoom_migration_leaves_replaced_settings_untouched() {
+    let d = dir("click-zoom-replaced");
+    let path = d.join("ui.json");
+    std::fs::write(&path, br#"{"clickZoom":"lastUsed"}"#).unwrap();
+    let (ui, _, _, migration) = load_prefs_at(&path, true);
+    let ui = ui.unwrap();
+    let written = lightcraft_ui_egui::docking::encode_prefs(&ui).unwrap();
+    let mut writer = PrefsWriter { path: Some(path.clone()), written, migration, ..Default::default() };
+    let damaged = br#"{"clickZoom":"lastUsed","filmstrip":"bad"}"#;
+    std::fs::write(&path, damaged).unwrap();
+    assert!(writer.save_ui(&ui, false).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), damaged);
+    let current = br#"{ "clickZoom": 200, "settings": {"libraryPath":"another-library"} }"#;
+    std::fs::write(&path, current).unwrap();
+    writer.save_ui(&ui, false).unwrap();
+    assert!(!writer.migration);
+    assert_eq!(std::fs::read(&path).unwrap(), current);
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn legacy_click_zoom_rewrites_an_unchanged_snapshot_only_when_writable() {
+    let d = dir("click-zoom-migration");
+    let path = d.join("ui.json");
+    let legacy = br#"{"clickZoom":"lastUsed","settings":{"libraryPath":"saved-library"},"extra":42}"#;
+    std::fs::write(&path, legacy).unwrap();
+    let (ui, warning, keep_file, migration) = load_prefs_at(&path, true);
+    assert!(warning.is_none());
+    let ui = ui.unwrap();
+    assert!(ui.click_zoom_last_used);
+    let mut writer =
+        PrefsWriter { path: Some(path.clone()), written: serde_json::to_vec_pretty(&ui).unwrap(), keep_file, migration, ..Default::default() };
+    writer.save_ui(&ui, true).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), legacy);
+    writer.save_ui(&ui, false).unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["clickZoom"], UiState::default().click_zoom);
+    assert_eq!(saved["settings"]["libraryPath"], "saved-library");
+    assert_eq!(saved["extra"], 42);
+    assert!(load_prefs_at(&path, true).0.unwrap().click_zoom_last_used);
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn last_used_click_zoom_survives_reload_with_a_fresh_manual_level() {
+    use lightcraft_ui_egui::state::Zoom;
+    use serde_json::json;
+
+    let d = dir("click-zoom-reload");
+    let path = d.join("ui.json");
+    // Older versions saved the fixed ratio in percent.
+    std::fs::write(&path, br#"{"view":"detail","clickZoom":300}"#).unwrap();
+    let open = || {
+        let (ui, warning, ..) = load_prefs_at(&path, false);
+        assert!(warning.is_none(), "{warning:?}");
+        let mut app = LightcraftApp::new(Session::with_demo(), Services::default());
+        app.ui = ui.unwrap();
+        app
+    };
+    let mut app = open();
+    app.run("view.zoomToggle", json!({})).unwrap();
+    assert_eq!(app.ui.zoom, Zoom::Percent(300.0));
+    app.ui.settings.library_path = "saved-library".into();
+    app.run("view.clickZoom", json!({"ratio": "lastUsed"})).unwrap();
+    app.run("view.navigate", json!({"zoom": {"percent": 67.375}})).unwrap();
+    app.run("view.zoomFit", json!({})).unwrap();
+    app.run("view.zoomToggle", json!({})).unwrap();
+    assert_eq!(app.ui.zoom, Zoom::Percent(67.375));
+    app.run("view.zoomToggle", json!({})).unwrap();
+    let mut writer = PrefsWriter { path: Some(path.clone()), ..Default::default() };
+    writer.save(&mut app).unwrap();
+    drop(app);
+
+    // A rollback must still decode the fixed percentage and reopen the same library.
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["clickZoom"], 300);
+    assert_eq!(saved["settings"]["libraryPath"], "saved-library");
+
+    let mut reopened = open();
+    assert_eq!(reopened.run("view.clickZoom", json!({})).unwrap()["ratio"], "lastUsed");
+    reopened.run("view.zoomToggle", json!({})).unwrap();
+    assert_eq!(reopened.ui.zoom, Zoom::Percent(100.0));
     std::fs::remove_dir_all(d).unwrap();
 }
 
@@ -483,7 +760,7 @@ fn docking_survives_native_settings_file_reload() {
     app.run("ui.dock", serde_json::json!({"operation":"close", "panel":"tools"})).unwrap();
     let mut writer = PrefsWriter { path: Some(path.clone()), ..Default::default() };
     writer.save_ui(&app.ui, false).unwrap();
-    let (restored, warning, keep) = load_prefs_at(&path, false);
+    let (restored, warning, keep, ..) = load_prefs_at(&path, false);
     assert!(warning.is_none());
     assert!(!keep);
     let mut restored_app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
@@ -493,6 +770,29 @@ fn docking_survives_native_settings_file_reload() {
         restored_app.ui.docking.as_ref().unwrap().layout().floating.iter().find(|g| g.contains(&Panel::Tools)).unwrap().rect,
         egui::Rect::from_min_size(egui::pos2(70.0, 80.0), egui::vec2(310.0, 500.0))
     );
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn click_zoom_rollback_warning_survives_docking_recovery() {
+    let d = dir("click-zoom-docking");
+    let path = d.join("ui.json");
+    // Keep the current docking version so the loader attempts to recover the invalid layout.
+    let mut saved = serde_json::to_value(UiState::default()).unwrap();
+    saved["clickZoom"] = serde_json::json!("lastUsed");
+    saved["docking"] = serde_json::json!(false);
+    let bytes = serde_json::to_vec(&saved).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    let (ui, warning, keep_file, migration) = load_prefs_at(&path, true);
+    assert!(warning.is_some() && keep_file);
+    let mut app = LightcraftApp::new(Session::with_demo(), Services::default());
+    app.ui = ui.unwrap();
+    let mut writer = PrefsWriter { path: Some(path.clone()), keep_file, migration, ..Default::default() };
+    let before = app.notices.len();
+    writer.finish_migration(&mut app, false);
+    assert_eq!(app.notices.len(), before + 1);
+    writer.save(&mut app).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
     std::fs::remove_dir_all(d).unwrap();
 }
 
@@ -509,7 +809,7 @@ fn future_docking_preserves_library_settings_and_the_original_preferences_file()
         let bytes = serde_json::to_vec(&saved).unwrap();
         for set_aside in [false, true] {
             std::fs::write(&path, &bytes).unwrap();
-            let (loaded, warning, keep) = load_prefs_at(&path, set_aside);
+            let (loaded, warning, keep, ..) = load_prefs_at(&path, set_aside);
             let loaded = loaded.unwrap();
             assert_eq!(loaded.settings.library_path, ui.settings.library_path);
             assert_eq!(loaded.thumb_size, ui.thumb_size);
@@ -605,12 +905,104 @@ fn a_gpu_lost_while_running_turns_the_gpu_off_next_time() {
     assert_eq!(gpu_lost_check_at(Some(&m), false), None, "said once");
     // the message box: LightCraft stopped (not "could not open its window"), and why
     let text = stopped_text("its window stopped drawing (the renderer panicked)", Some("device lost (Unknown): Device is lost"));
-    assert!(text.contains("reset the GPU (device lost (Unknown)") && text.contains("renders on the CPU from its next start"), "{text}");
+    assert!(text.contains("device lost (Unknown)") && text.contains("renders on the CPU from its next start"), "{text}");
     assert_eq!(stopped_text("its window stopped drawing", None), "its window stopped drawing");
     let (title, body) = lightcraft_ui_egui::i18n::stopped_message(&text, Some("/logs/lightcraft.log"));
     assert_eq!(title, "LightCraft stopped");
     assert!(body.starts_with("LightCraft stopped unexpectedly: its window stopped drawing") && body.ends_with("/logs/lightcraft.log"), "{body}");
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// An allocation failure reports the available diagnostic and does not trigger a device-loss restart.
+#[test]
+fn gpu_out_of_memory_is_not_reported_as_device_loss() {
+    let d = dir("gpu-oom");
+    let marker = d.join("gpu-lost.marker");
+    let reason = "device error: Out of Memory";
+    assert!(record_gpu_lost(Some(&marker), reason));
+    let notice = gpu_lost_check_at(Some(&marker), false).unwrap();
+    let stopped = stopped_text("its window stopped drawing", Some(reason));
+    for text in [notice, stopped] {
+        assert!(text.contains(reason) && !text.contains("reset") && !text.contains("device was lost"), "{text}");
+    }
+    let payload: Box<dyn std::any::Any + Send> = Box::new("wgpu error: Out of Memory");
+    assert_eq!(lost_device_panic(payload.as_ref(), false), None);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Issue #1337: the window's own device was lost (DX12 "device instance has been suspended",
+/// 0x887A0005) and wgpu-core panicked in `PendingWrites::activate` with `Err(Lost)`; the compute
+/// device never noticed, so the stop was not even recognised as a GPU loss. The panic payload says
+/// it; other panics are not mistaken for one.
+#[test]
+fn a_lost_window_device_is_recognised_from_the_panic() {
+    let payload: Box<dyn std::any::Any + Send> = Box::new("called `Result::unwrap()` on an `Err` value: Lost".to_string());
+    assert_eq!(lost_device_panic(payload.as_ref(), false).as_deref(), Some("the window's GPU device was lost"));
+    let payload: Box<dyn std::any::Any + Send> = Box::new("Validation Error\n\nCaused by:\n  Parent device is lost");
+    assert!(lost_device_panic(payload.as_ref(), false).is_some());
+    let payload: Box<dyn std::any::Any + Send> = Box::new("device lost (Unknown): Device is lost".to_string());
+    assert!(lost_device_panic(payload.as_ref(), false).is_some());
+    for other in ["index out of bounds: the len is 3 but the index is 7", "called `Result::unwrap()` on an `Err` value: Lost connection to peer"] {
+        let payload: Box<dyn std::any::Any + Send> = Box::new(other.to_string());
+        assert_eq!(lost_device_panic(payload.as_ref(), false), None, "{other}");
+    }
+    let payload: Box<dyn std::any::Any + Send> = Box::new(42u32);
+    assert_eq!(lost_device_panic(payload.as_ref(), false), None, "not a message");
+}
+
+/// Issue #5566: on Linux/Vulkan the window shares its device with the GPU renderer, which got the
+/// device-lost callback; egui-wgpu then panicked with a message that does not name the loss. With
+/// the shared device reported lost the panic is a lost window device; on a healthy device the same
+/// panic is not mistaken for one.
+#[test]
+fn a_renderer_panic_after_the_shared_device_was_lost_is_a_lost_window_device() {
+    let msg = "Failed to create staging buffer for index data. Index count: 70338. Required index buffer size: 281352. Actual size 434064 and capacity: 434064 (bytes)";
+    let payload: Box<dyn std::any::Any + Send> = Box::new(msg.to_string());
+    assert!(lost_device_panic(payload.as_ref(), true).is_some());
+    assert_eq!(lost_device_panic(payload.as_ref(), false), None);
+}
+
+/// Issue #1337: the restart keeps the options and the library the launch chose (also one named
+/// by a `catalog.snap` or folder argument), but not the files, which were imported already.
+#[test]
+fn a_gpu_loss_restart_keeps_the_options_and_the_library_not_the_files() {
+    let os = |a: &[&str]| -> Vec<std::ffi::OsString> { a.iter().map(Into::into).collect() };
+    let lib = std::path::Path::new("D:\\Lib");
+    let kept = restart_args(os(&["--control", "7980", "a.jpg", "--library", "E:\\Old", "--no-demo", "b.arw", "--", "--c.jpg"]), Some(lib));
+    assert_eq!(kept, os(&["--control", "7980", "--no-demo", "--library", "D:\\Lib"]));
+    assert_eq!(restart_args(os(&["x.arw"]), None), os(&[]), "no library chosen: the remembered one opens");
+}
+
+/// Issue #1337: a Nightly Launcher start's profile header survives the restart, with its values,
+/// and the child's own parser accepts it; the files after the Launcher's `--` do not.
+#[test]
+fn a_gpu_loss_restart_keeps_the_nightly_header_and_parses_again() {
+    let root = if cfg!(windows) { r"C:\NightlyData\profiles\lightcraft" } else { "/nightly-data/profiles/lightcraft" };
+    let library = std::path::Path::new(if cfg!(windows) { r"D:\Lib" } else { "/lib" });
+    let argv: Vec<std::ffi::OsString> =
+        ["--launch-profile", craft_nightly::NIGHTLY_V1_CONTRACT, "--profile-root", root, "--", "a.jpg"].iter().map(Into::into).collect();
+    let restarted = restart_args(argv, Some(library));
+    let launch = craft_nightly::parse_startup(
+        craft_nightly::BuildFlavor::NightlyV1,
+        &crate::profile_root::app_profile_spec(),
+        restarted,
+        &craft_nightly::StartupOptions::new(),
+    )
+    .unwrap();
+    assert!(launch.profile.is_nightly());
+    let rest = launch.passthrough_args_with_launcher_separator();
+    let at = rest.iter().position(|a| a == "--library").unwrap();
+    assert_eq!(rest.get(at + 1).map(std::path::PathBuf::from).as_deref(), Some(library));
+    assert!(!rest.iter().any(|a| a == "a.jpg"));
+}
+
+/// Issue #1337: a GPU loss soon after a GPU-loss restart is not restarted again.
+#[test]
+fn a_gpu_loss_right_after_a_restart_is_not_restarted_again() {
+    use crate::gpu_crash::{RAPID_REPEAT, lost_again_too_soon};
+    assert!(lost_again_too_soon(true, RAPID_REPEAT / 2));
+    assert!(!lost_again_too_soon(true, RAPID_REPEAT * 2));
+    assert!(!lost_again_too_soon(false, RAPID_REPEAT / 2));
 }
 
 /// Issue #136: a GPU init marker left by a crashed launch is reported once and removed.
@@ -624,6 +1016,46 @@ fn gpu_crash_marker_is_reported_once() {
     let notice = gpu_crash_notice(&what);
     assert!(notice.contains("GPU rendering is now off") && notice.contains("Use the GPU for rendering"), "{notice}");
     assert!(!m.exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Issues #5813, #5951: the first start on a Mac with an older AMD card has GPU rendering off, once,
+/// and says so only when the preference was on; the environment, an earlier start and other cards
+/// leave the preference alone.
+#[test]
+fn the_first_start_on_an_older_amd_card_turns_the_gpu_off_once() {
+    let card = || Some("AMD Radeon Pro 560");
+    let started = older_amd_start(false, false, false, true, card).unwrap();
+    assert!(started.notice.as_deref().is_some_and(|n| n.contains("AMD Radeon Pro 560") && n.contains("Use the GPU for rendering")), "{started:?}");
+    assert_eq!(older_amd_start(false, false, false, false, card).map(|s| s.notice), Some(None), "off already: no notice");
+    assert_eq!(older_amd_start(false, false, true, true, card), None, "the user's checkbox rules after that");
+    assert_eq!(older_amd_start(true, false, false, true, card), None, "LIGHTCRAFT_GPU=0");
+    assert_eq!(older_amd_start(false, true, false, true, card), None, "LIGHTCRAFT_GPU=1");
+    assert_eq!(older_amd_start(false, false, false, true, || None), None, "another card");
+    // the card is not even looked up when the answer does not depend on it
+    let looked_up = std::cell::Cell::new(false);
+    let spy = || {
+        looked_up.set(true);
+        card()
+    };
+    assert_eq!(older_amd_start(true, false, false, true, spy), None);
+    assert!(!looked_up.get());
+}
+
+/// Only an incomplete GPU image is recorded for the next launch (the GPU renders on the CPU
+/// again), and not by a `--memory` session.
+#[test]
+fn an_incomplete_gpu_image_is_recorded_for_the_next_launch() {
+    use crate::gpu_crash::record_incomplete_image;
+    let d = dir("gpu-incomplete");
+    let m = d.join("gpu-lost.marker");
+    let why = "the GPU returned an incomplete image (3 of 100 pixels unwritten)";
+    assert!(!record_incomplete_image(None, Some(&m), false), "nothing incomplete");
+    assert!(!record_incomplete_image(Some(why), Some(&m), true), "--memory writes nothing");
+    assert!(!m.exists());
+    assert!(record_incomplete_image(Some(why), Some(&m), false));
+    let notice = gpu_lost_check_at(Some(&m), false).unwrap();
+    assert!(notice.contains("incomplete image") && notice.contains("GPU rendering is now off"), "{notice}");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -673,6 +1105,104 @@ fn windows_links_open_in_the_browser() {
     assert_eq!(args, ["url.dll,FileProtocolHandler", url]);
 }
 
+/// A scratch directory this test owns: created exclusively under a name no other test or earlier run has used,
+/// and removed when dropped, so a failed assertion leaves no handshake files behind.
+#[cfg(unix)]
+struct Scratch(std::path::PathBuf);
+
+#[cfg(unix)]
+impl Scratch {
+    fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        loop {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("lc-link-opener-{}-{n}", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Self(dir),
+                // only a name collision is retried; an unwritable or full temp directory fails the test at once
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => panic!("cannot create the scratch directory {}: {e}", dir.display()),
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The desktop `open_url` handler starts the link opener and leaves it to run: it returns while the opener still
+/// waits (an `xdg-open` that stays attached to the browser froze the window; review of #3694), hands the opener the
+/// link, and refuses a link that is not `https://` without starting anything. An opener that can't start is an error.
+#[test]
+#[cfg(unix)]
+fn a_link_opener_is_not_waited_for() {
+    use crate::platform::{launch, open_url_with};
+    let dir = Scratch::new();
+    let (gate, passed, seen) = (dir.0.join("gate"), dir.0.join("passed"), dir.0.join("seen"));
+    let url = "https://github.com/storytold/lightcraft";
+    // a fake opener that records the link it was given, then waits at a gate this test opens only after the
+    // handler has returned (but gives up after two minutes, so a failed assertion cannot leave it polling a
+    // removed scratch directory for ever); the paths are arguments, so no quoting of the temp path is involved
+    let (g, se, pa) = (gate.clone(), seen.clone(), passed.clone());
+    let fake = move |link: &str| {
+        let mut c = std::process::Command::new("sh");
+        c.arg("-c")
+            .arg(r#"printf %s "$3" > "$2"; i=0; while [ ! -e "$1" ] && [ "$i" -lt 2400 ]; do sleep 0.05; i=$((i+1)); done; : > "$4""#)
+            .arg("opener")
+            .arg(&g)
+            .arg(&se)
+            .arg(link)
+            .arg(&pa);
+        c
+    };
+    // a refused link starts no opener
+    let built = std::cell::Cell::new(false);
+    for refused in ["http://example.com", "file:///etc/passwd"] {
+        let r = open_url_with(refused, |_| {
+            built.set(true);
+            std::process::Command::new("true")
+        });
+        assert!(r.is_err(), "{refused} is refused");
+    }
+    assert!(!built.get(), "an opener was built for a refused link");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(open_url_with(url, fake));
+    });
+    // (a watchdog, not a timing check: an opener that was waited for never returns at all)
+    let returned = rx.recv_timeout(std::time::Duration::from_secs(120));
+    let still_gated = !passed.exists();
+    std::fs::write(&gate, b"").unwrap();
+    assert_eq!(returned, Ok(Ok(())), "the handler returned while its opener still waited at the gate");
+    assert!(still_gated, "the opener had not got past its gate when the handler returned");
+    // and the opener was left running: it gets through the gate afterwards
+    for _ in 0..2400 {
+        if passed.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(passed.exists(), "the opener kept running after the handler returned");
+    assert_eq!(std::fs::read_to_string(&seen).unwrap(), url, "the opener was given the link");
+    let missing = launch(std::process::Command::new("lc-no-such-opener"));
+    assert!(missing.as_ref().is_err_and(|e| e.starts_with("lc-no-such-opener: ")), "{missing:?}");
+}
+
+/// The desktop `open_url` service is the system's browser command started by `launch`: an `https://` link only,
+/// handed to the browser command as its last argument.
+#[test]
+fn open_url_hands_https_links_to_the_browser_command() {
+    assert!(crate::platform::open_url("http://example.com").is_err(), "only https links");
+    assert!(crate::platform::open_url("file:///etc/passwd").is_err());
+    let url = "https://github.com/storytold/lightcraft";
+    let c = crate::platform::open_url_command(url);
+    assert_eq!(c.get_args().last().map(|a| a.to_string_lossy().to_string()), Some(url.to_string()));
+}
+
 /// Issue #272: Explorer gets the file to select quoted after `/select,`, with backslashes and
 /// without the verbatim prefix, even when the path has spaces (else it opens Documents).
 #[test]
@@ -688,6 +1218,254 @@ fn explorer_select_quotes_the_path() {
     assert_eq!(c.get_program(), "explorer");
     let args: Vec<&std::ffi::OsStr> = c.get_args().collect();
     assert_eq!(args, [r#"/select,"C:\My Photos\a.jpg""#]);
+}
+
+/// A native absolute path under the temp dir that nothing creates: `/photos/...` is rooted but
+/// not absolute on Windows, where the helpers would prepend the current drive. The temp dir is
+/// taken as UTF-8 (lossy) because the tests pass these paths on as `String`s; the native-byte
+/// case is covered by `file_uri_keeps_non_utf8_bytes_of_the_base_directory`.
+fn reveal_fixture(name: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::temp_dir().to_string_lossy().into_owned()).join(name)
+}
+
+/// Issue #4652: reveal builds `file://` URIs for `FileManager1.ShowItems`, so the file manager
+/// selects the file instead of opening its folder. The exact spelling is POSIX.
+#[cfg(unix)]
+#[test]
+fn file_uris_encode_for_show_items() {
+    assert_eq!(file_uri("/photos/IMG_0001.CR3"), "file:///photos/IMG_0001.CR3");
+    assert_eq!(file_uri("/home/Me/My Photos/IMG 1.jpg"), "file:///home/Me/My%20Photos/IMG%201.jpg");
+    assert_eq!(file_uri("/photos/café-étude.jpg"), "file:///photos/caf%C3%A9-%C3%A9tude.jpg");
+    assert_eq!(file_uri("/photos/a#b%c.jpg"), "file:///photos/a%23b%25c.jpg");
+}
+
+/// Platform-neutral part of the URI contract: a native absolute path stays a `file://` URI whose
+/// reserved bytes are percent-encoded, so no space, `#` or non-ASCII byte reaches D-Bus raw.
+#[test]
+fn file_uris_escape_reserved_bytes_for_native_paths() {
+    let path = reveal_fixture("lc-uri-fixture").join("My Photos").join("a#b café.jpg");
+    let uri = file_uri(&path);
+    assert!(uri.starts_with("file://"), "got {uri}");
+    assert!(uri.ends_with("a%23b%20caf%C3%A9.jpg"), "got {uri}");
+    assert!(uri.contains("My%20Photos"), "got {uri}");
+    assert!(uri.is_ascii() && !uri.contains(' ') && !uri.contains('#'), "got {uri}");
+}
+
+/// Review on #4653: a relative path resolves against the working directory before encoding,
+/// so Help ▸ Open Log Folder with `LIGHTCRAFT_CONFIG_DIR=settings` never mints
+/// `file://settings/...` (`settings` as the URI authority). A missing file still resolves (no
+/// `canonicalize`, no existence check).
+#[test]
+fn relative_paths_resolve_against_the_working_directory() {
+    let uri = file_uri("settings/logs/lightcraft.log");
+    assert!(!uri.starts_with("file://settings"), "relative path must not mint a URI authority, got {uri}");
+    assert!(uri.len() > "file://settings/logs/lightcraft.log".len(), "the working directory must be prepended, got {uri}");
+    assert!(uri.ends_with("lightcraft.log"), "suffix must survive, got {uri}");
+    // a deleted file still resolves: nothing may require it to exist
+    let missing = file_uri("nowhere-lightcraft-relative/a b.jpg");
+    assert!(!missing.starts_with("file://nowhere"), "missing file must still resolve, got {missing}");
+    assert!(missing.contains("nowhere-lightcraft-relative"), "got {missing}");
+    assert!(missing.ends_with("a%20b.jpg"), "got {missing}");
+    #[cfg(unix)]
+    {
+        assert!(uri.starts_with("file:///") && uri.ends_with("/settings/logs/lightcraft.log"), "got {uri}");
+        assert_eq!(file_uri("/a/b.jpg"), "file:///a/b.jpg");
+    }
+}
+
+/// Review on #4653: revealing a deleted relative file falls back to its resolved parent, so the
+/// Open Log Folder fallback keeps working when the log is gone.
+#[test]
+fn deleted_relative_file_falls_back_to_its_resolved_parent() {
+    use platform::reveal_files_with;
+    use platform::reveal_one_with;
+    use std::cell::RefCell;
+    let failed = |_: &[String]| Err("no service".to_string());
+    let resolved = |dir: &std::path::Path| dir.is_absolute() && dir.ends_with("nowhere-lightcraft-relative");
+    // single reveal opens the resolved parent, not the relative one
+    let opened = RefCell::new(Vec::new());
+    let ok = reveal_one_with("nowhere-lightcraft-relative/a.jpg", failed, |dir: &std::path::Path| {
+        opened.borrow_mut().push(dir.to_path_buf());
+        Ok(())
+    });
+    assert!(ok.is_ok());
+    assert_eq!(opened.borrow().len(), 1);
+    assert!(resolved(&opened.borrow()[0]), "fallback must be resolved, got {}", opened.borrow()[0].display());
+    // batch reveal does the same for the first file's folder
+    let opened = RefCell::new(Vec::new());
+    let paths = ["nowhere-lightcraft-relative/a.jpg", "nowhere-lightcraft-relative/b.jpg"].map(String::from);
+    let ok = reveal_files_with(&paths, failed, |dir: &std::path::Path| {
+        opened.borrow_mut().push(dir.to_path_buf());
+        Ok(())
+    });
+    assert!(ok.is_ok());
+    assert_eq!(opened.borrow().len(), 1);
+    assert!(resolved(&opened.borrow()[0]), "fallback must be resolved, got {}", opened.borrow()[0].display());
+}
+
+/// Review on #4653 (P2): a failed batch `ShowItems` opens the first file's folder directly —
+/// one D-Bus attempt, never a second `ShowItems` for `paths[0]` (an unresponsive file manager
+/// would otherwise cost two reply timeouts on one UI command).
+#[test]
+fn batch_reveal_falls_back_without_a_second_show_items() {
+    use platform::{parent_dir_for, reveal_files_with};
+    use std::cell::{Cell, RefCell};
+    let attempts = Cell::new(0);
+    let opened = RefCell::new(Vec::new());
+    let folder = reveal_fixture("nowhere-lightcraft-batch");
+    let paths = [folder.join("a.jpg"), folder.join("b.jpg")].map(|p| p.to_string_lossy().to_string());
+    let result = reveal_files_with(
+        &paths,
+        |_: &[String]| {
+            attempts.set(attempts.get() + 1);
+            Err("no service".to_string())
+        },
+        |dir: &std::path::Path| {
+            opened.borrow_mut().push(dir.to_path_buf());
+            Ok(())
+        },
+    );
+    assert_eq!(result, Ok(lightcraft_ui_egui::Revealed::All), "the one folder holds every file");
+    assert_eq!(attempts.get(), 1, "batch failure must cost one ShowItems, not two");
+    assert_eq!(opened.borrow().as_slice(), [parent_dir_for(&paths[0])]);
+    assert_eq!(opened.borrow().as_slice(), [folder]);
+}
+
+/// Issue #4652: several files are selected with one `ShowItems` call carrying every file's URI,
+/// and no folder opens.
+#[test]
+fn batch_reveal_selects_every_file_in_one_show_items_call() {
+    use platform::reveal_files_with;
+    use std::cell::RefCell;
+    let paths = [reveal_fixture("nowhere-lightcraft-many-a").join("a.jpg"), reveal_fixture("nowhere-lightcraft-many-b").join("b.jpg")]
+        .map(|p| p.to_string_lossy().to_string());
+    let calls = RefCell::new(Vec::new());
+    let opened = RefCell::new(Vec::new());
+    let result = reveal_files_with(
+        &paths,
+        |uris: &[String]| {
+            calls.borrow_mut().push(uris.to_vec());
+            Ok(())
+        },
+        |dir: &std::path::Path| {
+            opened.borrow_mut().push(dir.to_path_buf());
+            Ok(())
+        },
+    );
+    assert_eq!(result, Ok(lightcraft_ui_egui::Revealed::All));
+    assert_eq!(calls.borrow().as_slice(), [paths.iter().map(platform::file_uri).collect::<Vec<_>>()]);
+    assert!(opened.borrow().is_empty());
+}
+
+/// Review on #5137: when `ShowItems` fails for files in two folders, only the first file's folder
+/// opens and the result says one file is not shown, instead of plain success.
+#[test]
+fn batch_fallback_reports_the_files_in_other_folders() {
+    use platform::reveal_files_with;
+    use std::cell::RefCell;
+    let first = reveal_fixture("nowhere-lightcraft-split-a");
+    let other = reveal_fixture("nowhere-lightcraft-split-b");
+    let paths = [first.join("a.jpg"), other.join("b.jpg"), first.join("c.jpg")].map(|p| p.to_string_lossy().to_string());
+    let opened = RefCell::new(Vec::new());
+    let result = reveal_files_with(
+        &paths,
+        |_: &[String]| Err("no service".to_string()),
+        |dir: &std::path::Path| {
+            opened.borrow_mut().push(dir.to_path_buf());
+            Ok(())
+        },
+    );
+    assert_eq!(opened.borrow().as_slice(), std::slice::from_ref(&first), "one window, on the first file's folder");
+    assert_eq!(result, Ok(lightcraft_ui_egui::Revealed::OneFolder { folder: first.to_string_lossy().into_owned(), missed: 1 }));
+    // an opener that fails is the error, not a partial success
+    let failed = reveal_files_with(&paths, |_: &[String]| Err("no service".to_string()), |_: &std::path::Path| Err("no opener".to_string()));
+    assert_eq!(failed, Err("no opener".to_string()));
+}
+
+/// A single file through the multi-file entry point: one `ShowItems` call with its URI, and when
+/// that fails its folder opens, which shows everything that was asked for.
+#[test]
+fn batch_reveal_of_one_file_selects_or_opens_its_folder() {
+    use platform::{parent_dir_for, reveal_files_with};
+    use std::cell::RefCell;
+    let file = reveal_fixture("nowhere-lightcraft-one").join("a b.jpg").to_string_lossy().to_string();
+    for selects in [true, false] {
+        let calls = RefCell::new(Vec::new());
+        let opened = RefCell::new(Vec::new());
+        let result = reveal_files_with(
+            std::slice::from_ref(&file),
+            |uris: &[String]| {
+                calls.borrow_mut().push(uris.to_vec());
+                if selects { Ok(()) } else { Err("no service".to_string()) }
+            },
+            |dir: &std::path::Path| {
+                opened.borrow_mut().push(dir.to_path_buf());
+                Ok(())
+            },
+        );
+        assert_eq!(result, Ok(lightcraft_ui_egui::Revealed::All));
+        assert_eq!(calls.borrow().as_slice(), [vec![platform::file_uri(&file)]]);
+        let expected: Vec<std::path::PathBuf> = if selects { Vec::new() } else { vec![parent_dir_for(&file)] };
+        assert_eq!(opened.borrow().as_slice(), expected.as_slice());
+    }
+}
+
+/// A non-UTF-8 base directory keeps its raw bytes in the URI (`%FF`), not U+FFFD.
+#[cfg(unix)]
+#[test]
+fn file_uri_keeps_non_utf8_bytes_of_the_base_directory() {
+    use std::os::unix::ffi::OsStrExt;
+    let base = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/tmp/lc-\xFF"));
+    let uri = platform::file_uri_in(std::path::Path::new("a b.jpg"), base);
+    assert_eq!(uri, "file:///tmp/lc-%FF/a%20b.jpg");
+}
+
+/// A bare file name's fallback folder is the current directory, not the empty string.
+#[test]
+fn parent_dir_for_a_bare_name_is_the_current_directory() {
+    assert_eq!(platform::parent_dir_for("a.jpg"), std::path::Path::new("."));
+}
+
+/// The single-file reveal is unchanged: `ShowItems` success selects, failure opens the parent.
+#[test]
+fn single_reveal_selects_or_falls_back_to_its_parent() {
+    use platform::{parent_dir_for, reveal_one_with};
+    use std::cell::{Cell, RefCell};
+    let file = reveal_fixture("nowhere-lightcraft-single").join("a.jpg").to_string_lossy().to_string();
+    // success: selected, no folder opened
+    let attempts = Cell::new(0);
+    let opened = RefCell::new(Vec::new());
+    let ok = reveal_one_with(
+        &file,
+        |_: &[String]| {
+            attempts.set(attempts.get() + 1);
+            Ok(())
+        },
+        |dir: &std::path::Path| {
+            opened.borrow_mut().push(dir.to_path_buf());
+            Ok(())
+        },
+    );
+    assert!(ok.is_ok());
+    assert_eq!(attempts.get(), 1);
+    assert!(opened.borrow().is_empty());
+    // failure: one attempt, then the parent opens
+    let attempts = Cell::new(0);
+    let opened = RefCell::new(Vec::new());
+    let ok = reveal_one_with(
+        &file,
+        |_: &[String]| {
+            attempts.set(attempts.get() + 1);
+            Err("no service".to_string())
+        },
+        |dir: &std::path::Path| {
+            opened.borrow_mut().push(dir.to_path_buf());
+            Ok(())
+        },
+    );
+    assert!(ok.is_ok());
+    assert_eq!(attempts.get(), 1);
+    assert_eq!(opened.borrow().as_slice(), [parent_dir_for(&file)]);
 }
 
 #[test]
@@ -714,7 +1492,7 @@ fn ui_json_is_written_atomically() {
     assert_eq!(std::fs::read(&path).unwrap(), b"{\"new\": true}");
     let ui = UiState::default();
     write_atomic(&path, &serde_json::to_vec_pretty(&ui).unwrap()).unwrap();
-    let (loaded, warning, _) = load_prefs_at(&path, true);
+    let (loaded, warning, ..) = load_prefs_at(&path, true);
     assert!(loaded.is_some() && warning.is_none());
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -749,12 +1527,12 @@ fn the_settings_keep_how_the_window_was() {
     let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
     app.ui.settings.library_path = "/pictures/library".into();
     let mut writer = PrefsWriter { path: Some(path.clone()), ..Default::default() };
-    writer.save(&app).unwrap();
+    writer.save(&mut app).unwrap();
     assert!(!std::fs::read_to_string(&path).unwrap().contains("\"window\""), "nothing to remember yet");
     let window = WindowPlace { size: [1300.0, 800.0], zoomed: true };
     app.ui.window = Some(window);
-    writer.save(&app).unwrap();
-    let (restored, warning, _) = load_prefs_at(&path, false);
+    writer.save(&mut app).unwrap();
+    let (restored, warning, ..) = load_prefs_at(&path, false);
     assert_eq!((restored.unwrap().window, warning), (Some(window), None));
 
     // a window that is no window: the file is read all the same, with its other settings
@@ -763,7 +1541,7 @@ fn the_settings_keep_how_the_window_was() {
         let start = text.find("\"window\"").unwrap();
         let end = start + text[start..].find('}').unwrap() + 1;
         std::fs::write(&path, format!("{}{odd}{}", &text[..start], &text[end..])).unwrap();
-        let (restored, warning, keep) = load_prefs_at(&path, true);
+        let (restored, warning, keep, ..) = load_prefs_at(&path, true);
         let restored = restored.unwrap_or_else(|| panic!("{odd}: {warning:?}"));
         assert_eq!((restored.window, restored.settings.library_path.as_str(), warning, keep), (None, "/pictures/library", None, false), "{odd}");
     }
@@ -879,6 +1657,50 @@ fn on_exit_removes_the_lock_owner_note() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Issue #6044: a default library whose catalog first reaches the disk as the app quits is remembered, though the
+/// settings are saved before the library. In a child, as `on_exit` ends the process on macOS.
+#[test]
+fn on_exit_remembers_a_default_library_it_first_puts_on_disk() {
+    use lightcraft_engine::library::is_library;
+    use lightcraft_ui_egui::panels::library_problem::launch_plan;
+    if let Some(d) = std::env::var_os("LIGHTCRAFT_TEST_EXIT_DEFAULT") {
+        let d = std::path::PathBuf::from(d);
+        let lib = d.join("Lib");
+        // a folder where the snapshot is staged: writing it fails until the app quits
+        let staged = lib.join("catalog.snap.tmp");
+        std::fs::create_dir_all(&staged).unwrap();
+        let launch = launch_plan(false, None, None, None, || Some(lib.clone()));
+        let (session, problem) = open_session(false, &launch, false);
+        assert!(problem.is_none() && !is_library(&lib), "open, with no catalog yet: {problem:?}");
+        let dir = session.library.as_ref().unwrap().dir.clone();
+        let writer = PrefsWriter { path: Some(d.join("ui.json")), default_library: Some((launch, dir)), ..Default::default() };
+        let mut app = App(
+            LightcraftApp::new(session, Services::default()),
+            writer,
+            None,
+            NightlyExit::none(),
+            #[cfg(target_os = "macos")]
+            None,
+        );
+        std::fs::remove_dir(&staged).unwrap();
+        eframe::App::on_exit(&mut app, None);
+        return;
+    }
+    let d = dir("exit-default");
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::on_exit_remembers_a_default_library_it_first_puts_on_disk", "--nocapture"])
+        .env("LIGHTCRAFT_TEST_EXIT_DEFAULT", &d)
+        .env("LIGHTCRAFT_NO_PREFS", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(is_library(&d.join("Lib")), "quitting saved the library");
+    let (saved, ..) = load_prefs_at(&d.join("ui.json"), false);
+    let next = launch_plan(false, None, None, saved.as_ref().map(|ui| &ui.settings), || Some(d.join("Moved")));
+    assert_eq!(next, Launch::Open { dir: Some(d.join("Lib")), alt_asks: true, remembered: true });
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Quitting waits for a GPU device warm-up still inside the driver, past the exit wait for renders
 /// (issue #620): the process can't end safely until it leaves. Shown with a substitute warm-up held
 /// on the gate the real one enters, so no GPU and no race; in a child, since shutting down is
@@ -953,6 +1775,8 @@ fn quit_warns_when_an_ordinary_render_outlasts_the_deadline() {
             denoise: None,
             camera_profile: None,
             outliers: false,
+            infrared: false,
+            lens: None,
             reduced: None,
         };
         app.renderer.request(Slot::Main, job, 1);

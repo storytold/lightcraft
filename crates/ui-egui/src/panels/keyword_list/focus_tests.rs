@@ -179,3 +179,97 @@ fn hidden_panel_keeps_filter_but_reopening_starts_a_fresh_edit() {
     assert_eq!(filter(&h), "Seam boundary", "hidden edit cannot restore a stale empty value");
     assert_eq!(h.app.session.undo.len(), undo);
 }
+
+/// The widget whose control has keyboard focus.
+fn focused_widget(h: &Headless) -> Option<String> {
+    let stop = craft::ui::runtime::focus::focused_rec(&h.view.ctx)?.stop.id;
+    h.app.widget_hits.iter().rev().find(|(_, hit)| hit.id == stop).map(|(name, _)| name.clone())
+}
+
+/// Sixty keywords, filtered down to them, in a window that shows about twenty rows.
+fn long_list() -> Headless {
+    let mut session = lightcraft_engine::Session::with_demo();
+    for n in 0..60 {
+        session.execute("keyword.create", &json!({"name": format!("Seam long {n:02}")})).expect("fixture keyword");
+    }
+    let app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1400.0, 760.0], 1.0);
+    ask(&mut h, "ui.set", json!({"view": "photoGrid", "right": "keywords"}));
+    ask(&mut h, "engine.execute", json!({"command": "library.select", "params": {"ids": []}}));
+    click(&mut h, FILTER);
+    text(&mut h, "Seam long");
+    h
+}
+
+/// Given a list longer than the view, when Tab goes from row to row, then it reaches the last row
+/// before it leaves the list: a row Tab reaches is scrolled into view, so the one after it is built
+/// (rows out of view are not, issue #4353).
+#[test]
+fn tab_reaches_every_row_of_a_list_longer_than_the_view() {
+    let mut h = long_list();
+    assert!(!h.app.widgets.iter().any(|(name, _)| name == "keywordRow:Seam long 59"), "the last row starts out of view, not built");
+    click(&mut h, FILTER);
+    let mut reached = Vec::new();
+    for _ in 0..130 {
+        key(&mut h, "Tab", false);
+        let widget = focused_widget(&h).unwrap_or_default();
+        if let Some(row) = widget.strip_prefix("keywordRow:") {
+            reached.push(row.to_string());
+        } else if !reached.is_empty() && !widget.starts_with("keywordShow:") {
+            break; // out of the list
+        }
+    }
+    let expected: Vec<String> = (0..60).map(|n| format!("Seam long {n:02}")).collect();
+    assert_eq!(reached, expected, "Tab stops on every row in order");
+}
+
+/// Given a row with keyboard focus, when the list is scrolled until the row is far out of view and
+/// then back, then the row keeps the focus all along, and Tab goes on from it to its arrow.
+#[test]
+fn a_focused_row_keeps_focus_while_scrolled_away_and_back() {
+    let mut h = long_list();
+    click(&mut h, FILTER);
+    // (Create, then the first row: Delete is off with no keyword picked)
+    for _ in 0..2 {
+        key(&mut h, "Tab", false);
+    }
+    assert_eq!(focused_widget(&h).as_deref(), Some("keywordRow:Seam long 00"));
+    ask(&mut h, "ui.hoverWidget", json!({"id": "keywordRow:Seam long 05"}));
+    ask(&mut h, "ui.scroll", json!({"dx": 0, "dy": -1200}));
+    let hit = h.app.widget_hits.iter().rev().find(|(name, _)| name == "keywordRow:Seam long 00").map(|(_, hit)| hit.interact_rect);
+    assert!(hit.is_some_and(|r| !r.is_positive()), "the row is out of view: {hit:?}");
+    assert_eq!(focused_widget(&h).as_deref(), Some("keywordRow:Seam long 00"), "focus stays while it is out of view");
+    ask(&mut h, "ui.scroll", json!({"dx": 0, "dy": 2400}));
+    assert_eq!(focused_widget(&h).as_deref(), Some("keywordRow:Seam long 00"), "and once it is back");
+    key(&mut h, "Tab", false);
+    assert_eq!(focused_widget(&h).as_deref(), Some("keywordShow:Seam long 00"));
+}
+
+/// Given a focused row scrolled out of view, when Tab moves the focus on to the row's arrow, then the
+/// arrow has it and is scrolled into view: the row stays built while focus passes between its controls.
+#[test]
+fn tab_from_a_row_scrolled_away_moves_to_its_arrow() {
+    let mut h = long_list();
+    click(&mut h, FILTER);
+    // (Create, then the first row: Delete is off with no keyword picked)
+    for _ in 0..2 {
+        key(&mut h, "Tab", false);
+    }
+    assert_eq!(focused_widget(&h).as_deref(), Some("keywordRow:Seam long 00"));
+    ask(&mut h, "ui.hoverWidget", json!({"id": "keywordRow:Seam long 05"}));
+    ask(&mut h, "ui.scroll", json!({"dx": 0, "dy": -1200}));
+    // (the wheel glides over a few frames)
+    for _ in 0..60 {
+        h.step();
+    }
+    let hit = |h: &Headless| h.app.widget_hits.iter().rev().find(|(name, _)| name == "keywordShow:Seam long 00").map(|(_, hit)| hit.interact_rect);
+    assert!(hit(&h).is_some_and(|r| !r.is_positive()), "the row is out of view: {:?}", hit(&h));
+    key(&mut h, "Tab", false);
+    assert_eq!(focused_widget(&h).as_deref(), Some("keywordShow:Seam long 00"));
+    // (the scroll glides over a few frames)
+    for _ in 0..60 {
+        h.step();
+    }
+    assert_eq!(focused_widget(&h).as_deref(), Some("keywordShow:Seam long 00"), "and keeps it");
+    assert!(hit(&h).is_some_and(|r| r.is_positive()), "the arrow is scrolled into view: {:?}", hit(&h));
+}

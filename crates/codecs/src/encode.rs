@@ -140,18 +140,46 @@ fn shared_image(img: &EncodeImage, refuse_float: Option<&str>) -> Result<craft_i
 
 /// Encode PNG (8- or 16-bit; float input is rejected — quantize first).
 pub fn encode_png(img: &EncodeImage, meta: &EncodeMeta) -> Result<Vec<u8>> {
+    encode_png_with(img, meta, PngCompression::Fast)
+}
+
+/// Encode PNG like [`encode_png`], with a chosen zlib effort.
+pub fn encode_png_with(img: &EncodeImage, meta: &EncodeMeta, compression: PngCompression) -> Result<Vec<u8>> {
     img.validate()?;
     let mut ic_img = shared_image(img, Some("PNG needs 8- or 16-bit samples"))?;
     ic_img.icc = meta.icc.map(|b| b.to_vec());
     ic_img.meta.exif = meta.exif.map(|b| b.to_vec());
     ic_img.meta.xmp = meta.xmp.map(|x| x.to_string());
     ic_img.meta.dpi = meta.ppi.filter(|p| *p > 0).map(|p| (p as f32, p as f32));
-    let ic_opts = craft_image_codecs::EncodeOptions { png_compression: craft_image_codecs::PngCompression::Fast, ..Default::default() };
+    let ic_opts = craft_image_codecs::EncodeOptions { png_compression: compression.to_shared(), ..Default::default() };
     let mut out = craft_image_codecs::encode(&ic_img, craft_image_codecs::Format::Png, &ic_opts).map_err(|e| Error::Encode(e.to_string()))?;
     if let Some(exif) = meta.exif {
         craft_image_codecs::raw_metadata::replace_png_exif(&mut out, exif).map_err(|e| Error::Encode(e.to_string()))?;
     }
     Ok(out)
+}
+
+/// PNG compression (zlib effort). Fast is the default (fastest export); Best gives smaller files
+/// with identical pixels and takes longer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PngCompression {
+    None,
+    #[default]
+    Fast,
+    Default,
+    Best,
+}
+
+impl PngCompression {
+    fn to_shared(self) -> craft_image_codecs::PngCompression {
+        match self {
+            Self::None => craft_image_codecs::PngCompression::None,
+            Self::Fast => craft_image_codecs::PngCompression::Fast,
+            Self::Default => craft_image_codecs::PngCompression::Default,
+            Self::Best => craft_image_codecs::PngCompression::Best,
+        }
+    }
 }
 
 /// TIFF compression.
@@ -321,7 +349,7 @@ pub fn encode_avif_hdr(width: u32, height: u32, rgb: &[f32], quality: u8, speed:
 /// levels the HDR AVIF records). EXIF and XMP are embedded; an ICC profile is not (`cICP`
 /// describes the colour, and readers prefer it). Readers without `cICP` support show the PQ
 /// samples as if they were sRGB (flat, washed out): expected for a PQ PNG, there is no fallback.
-pub fn encode_png_pq(width: u32, height: u32, rgb: &[f32], meta: &EncodeMeta) -> Result<Vec<u8>> {
+pub fn encode_png_pq(width: u32, height: u32, rgb: &[f32], meta: &EncodeMeta, compression: PngCompression) -> Result<Vec<u8>> {
     let (w, h) = (width as usize, height as usize);
     let n = w.checked_mul(h).ok_or_else(|| Error::Encode("image too large".into()))?;
     let samples = n.checked_mul(3).ok_or_else(|| Error::Encode("image too large".into()))?;
@@ -338,7 +366,7 @@ pub fn encode_png_pq(width: u32, height: u32, rgb: &[f32], meta: &EncodeMeta) ->
     image.meta.exif = meta.exif.map(ToOwned::to_owned);
     image.meta.xmp = meta.xmp.map(ToOwned::to_owned);
     image.meta.dpi = meta.ppi.filter(|&ppi| ppi > 0).map(|ppi| (f32::from(ppi), f32::from(ppi)));
-    let options = craft_image_codecs::EncodeOptions { png_compression: craft_image_codecs::PngCompression::Fast, ..Default::default() };
+    let options = craft_image_codecs::EncodeOptions { png_compression: compression.to_shared(), ..Default::default() };
     craft_image_codecs::encode_png_pq(&image, &options).map_err(|e| Error::Encode(e.to_string()))
 }
 

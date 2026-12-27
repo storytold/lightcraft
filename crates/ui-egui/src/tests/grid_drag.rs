@@ -132,3 +132,23 @@ fn a_right_button_release_over_a_keyword_row_does_not_tag_the_dragged_photos() {
     assert_eq!(h.app.session.catalog.photo(lightcraft_catalog::PhotoId(a)).unwrap().meta.keywords, before, "a right-button release is not a drop");
     assert!(h.app.ui.dragging_photos.is_some(), "and the drag goes on");
 }
+
+/// A collapsed stack dragged onto an album by its top photo adds every photo of the stack (issue #4977).
+#[test]
+fn dragging_a_collapsed_stack_onto_an_album_adds_all_its_photos() {
+    let mut h = app();
+    let album = h.app.run("album.create", json!({"name": "Stack Target", "addSelected": false})).unwrap()["id"].as_u64().unwrap();
+    let [a, b, _] = three(&mut h);
+    h.app.run("stack.group", json!({"ids": [a, b], "top": a})).unwrap();
+    h.step();
+    h.step();
+    select(&mut h, &[a]);
+    let row = widget(&h, &format!("source:album:{album}")).center();
+    let from = widget(&h, &format!("thumb:{a}")).center();
+    button(&mut h, from, egui::PointerButton::Primary, true);
+    glide(&mut h, from, row);
+    button(&mut h, row, egui::PointerButton::Primary, false);
+    h.step();
+    let held = &h.app.session.catalog.album(AlbumId(album)).unwrap().photos;
+    assert!(held.iter().any(|p| p.0 == a) && held.iter().any(|p| p.0 == b), "the photo under the top came along: {held:?}");
+}

@@ -172,3 +172,36 @@ fn a_gain_goes_back_to_the_source_pixel_its_plane_was_read_from() {
     let top = (0..index.len()).max_by(|&a, &b| f16_value(gain[a][0]).total_cmp(&f16_value(gain[b][0]))).unwrap();
     assert_eq!(index[top] as usize, 30 * w + 95);
 }
+
+/// The prepared-preview marker (`prep.rs`) holds a photo's correction by what it is: the same correction in memory
+/// or let go of from it gives the same marker, while the renderer's view key still tells the two apart. Another
+/// model's correction is another marker.
+#[test]
+fn the_prepared_marker_follows_the_correction_not_whether_it_is_in_memory() {
+    let mut s = Session::with_demo();
+    let id = s.catalog.photos().next().unwrap().id;
+    let mut d = (*s.catalog.photo(id).unwrap().develop).clone();
+    d.optics.ai_defringe = 100.0;
+    s.catalog.apply(lightcraft_catalog::Op::SetDevelop { id, settings: Arc::new(d), label: "AI Defringe".into(), edited: None }).unwrap();
+    let install =
+        |s: &mut Session, sha: &str| s.aidefringe.installed = Some((Manifest::parse(&manifest_json(sha)).unwrap(), PathBuf::from("model.onnx")));
+    let sha = "ab".repeat(32);
+    install(&mut s, &sha);
+    let marker = |s: &Session| crate::prep::prepared_marker(s, 1, &[id.0]);
+    let view_key = |s: &Session| s.view_key(&s.catalog.photo(id).unwrap().clone(), true);
+    let absent = (marker(&s), view_key(&s));
+    // the same correction, made and in memory
+    let mut c = correction(4, 2, &[(1, [0.5, -0.5, 0.0])]);
+    c.key = key(&s.catalog.photo(id).unwrap().clone(), &sha);
+    s.aidefringe_keep(id, Arc::new(c));
+    let resident = (marker(&s), view_key(&s));
+    assert_ne!(resident.1, absent.1, "the renderer's key still says whether the correction is in memory");
+    assert_eq!(resident.0, absent.0, "the marker doesn't");
+    // let go of from memory: the same marker
+    s.aidefringe.ready.clear();
+    assert_eq!(view_key(&s), absent.1);
+    assert_eq!(marker(&s), resident.0, "let go of from memory");
+    // another model: another correction, so another marker
+    install(&mut s, &"cd".repeat(32));
+    assert_ne!(marker(&s), resident.0, "another model's correction");
+}

@@ -17,8 +17,12 @@ use super::detail::host;
 use crate::LightcraftApp;
 use crate::theme::Tokens;
 use crate::widgets::register_response;
+use craft::theme::TypeRole;
 
 const PAD: f32 = 20.0;
+/// How many look-alikes More asks for: the most `faces.person` gives. The engine scores every unnamed face whatever the
+/// number, so a long list costs little more than a short one, and "all above" reaches further down.
+const MORE: usize = 1000;
 const SECTION_H: f32 = 56.0;
 
 /// One face: which photo, which of its regions, the box to show it by, and (for the "More" faces) how alike.
@@ -35,11 +39,13 @@ pub struct Face {
 pub struct PersonPage {
     pub name: String,
     pub total: usize,
-    pub confirmed: Vec<Face>,
+    pub confirmed: Arc<[Face]>,
     pub more: Vec<Face>,
     /// Recognition is on, so an empty "More" means "none yet" and not "not looking".
     pub ready: bool,
     pub pending: usize,
+    pub updating: bool,
+    pub matching: (usize, usize),
 }
 
 fn face_of(v: &Value) -> Option<Face> {
@@ -55,50 +61,78 @@ fn face_of(v: &Value) -> Option<Face> {
 
 /// The engine's answer as a page (anything that does not make sense is left out).
 pub fn parse(v: &Value) -> PersonPage {
-    let faces = |k: &str| v[k].as_array().map(|a| a.iter().filter_map(face_of).collect()).unwrap_or_default();
+    let faces = |k: &str| v[k].as_array().map(|a| a.iter().filter_map(face_of).collect::<Vec<_>>()).unwrap_or_default();
     PersonPage {
         name: v["name"].as_str().unwrap_or("").to_string(),
         total: v["total"].as_u64().map_or(0, |n| usize::try_from(n).unwrap_or(0)),
-        confirmed: faces("confirmed"),
+        confirmed: faces("confirmed").into(),
         more: faces("more"),
         ready: v["ready"] == true,
         pending: v["pendingPhotos"].as_u64().map_or(0, |n| usize::try_from(n).unwrap_or(0)),
+        updating: v["complete"] == false,
+        matching: (
+            v["matching"]["done"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0),
+            v["matching"]["total"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0),
+        ),
     }
 }
 
 /// The page for `name`, asked for again only when the catalog changed, or (while the scan runs) at most once a second
 /// as it learns more faces.
 fn page_for(app: &mut LightcraftApp, name: &str, now: f64) -> Arc<PersonPage> {
-    let (rev, indexed) = (app.session.catalog.revision, app.caches.faces_indexed);
+    let (rev, indexed) = (app.session.catalog.revision, app.session.face_index_generation());
     if let Some((n, r, i, at, page)) = &app.caches.person_page
         && n == name
         && *r == rev
-        && (*i == indexed || now - *at < 1.0)
+        && !page.updating
+        && ((*i == indexed && page.pending == 0) || now - *at < 1.0)
     {
         return page.clone();
     }
-    let v = app.session.execute("faces.person", &json!({"name": name})).unwrap_or(Value::Null);
-    let page = Arc::new(parse(&v));
+    let previous = app.caches.person_page.as_ref().filter(|(n, r, i, _, page)| n == name && *r == rev && (page.updating || *i == indexed));
+    let retained = previous.map(|(_, _, i, _, page)| (*i, page.clone()));
+    let v = app
+        .session
+        .execute("faces.person", &json!({"name": name, "more": MORE, "budgetMs": 4, "moreOnly": retained.is_some()}))
+        .unwrap_or(Value::Null);
+    let mut page = parse(&v);
+    let confirmed_indexed = if let Some((i, previous)) = retained {
+        page.name = previous.name.clone();
+        page.total = previous.total;
+        page.confirmed = previous.confirmed.clone();
+        i
+    } else {
+        indexed
+    };
+    let page = Arc::new(page);
     let old = app.caches.person_page.as_ref().filter(|c| c.0 == name).map(|c| c.4.clone());
     forget_replaced(&mut app.ui, name, old.as_deref(), &page);
-    app.caches.person_page = Some((name.to_string(), rev, indexed, now, page.clone()));
+    app.caches.person_page = Some((name.to_string(), rev, confirmed_indexed, now, page.clone()));
     page
 }
 
 /// Unselects the suggestions on `name`'s page that are gone from `new` or replaced since `old` (a new detection reuses
 /// its number, so a box that moved is another face), and no Shift-click range starts from one, as on the unnamed side.
+/// While `new` is still being matched, a face it doesn't list may be on its way: it stays selected, with its box, until
+/// the list is complete.
 fn forget_replaced(ui: &mut crate::state::UiState, name: &str, old: Option<&PersonPage>, new: &PersonPage) {
+    let mut known = std::mem::take(&mut ui.more_awaited);
     if ui.more_selected.0 != name {
         return;
     }
     let rects = |p: &PersonPage| p.more.iter().map(|f| ((f.photo, f.index), f.rect)).collect::<std::collections::HashMap<_, _>>();
-    let (old, new) = (old.map(rects).unwrap_or_default(), rects(new));
-    let same = |k: &(u64, usize)| new.get(k).is_some_and(|r| old.get(k).is_none_or(|o| o == r));
+    known.extend(old.map(rects).unwrap_or_default());
+    let (updating, new) = (new.updating, rects(new));
+    let same = |k: &(u64, usize)| new.get(k).map_or(updating, |r| known.get(k).is_none_or(|o| o == r));
     ui.more_selected.1.retain(same);
     ui.more_anchor = ui.more_anchor.filter(same);
     if let Some((_, selected, anchor)) = &mut ui.more_before_click {
         selected.retain(same);
         *anchor = anchor.filter(same);
+    }
+    if updating {
+        known.retain(|k, _| !new.contains_key(k));
+        ui.more_awaited = known;
     }
 }
 
@@ -207,6 +241,59 @@ pub(crate) fn open_in_its_folder(app: &mut LightcraftApp, photo: u64) {
     let _ = app.run("view.detail", json!({}));
 }
 
+/// Which photos the view shows: the source, the folder a folder source shows, and the filter.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shown {
+    source: lightcraft_engine::LibrarySource,
+    browse: Option<lightcraft_engine::Browse>,
+    library_folder: Option<String>,
+    filter: lightcraft_catalog::Filter,
+}
+
+impl Shown {
+    pub(crate) fn of(s: &lightcraft_engine::Session) -> Self {
+        Shown { source: s.source, browse: s.browse.clone(), library_folder: s.library_folder.clone(), filter: s.filter.clone() }
+    }
+}
+
+/// What the People view listed the faces of when a photo was opened from it, and what opening it showed instead (the
+/// person's photos, or the photo's own folder). People lists the faces of what the view shows, so going back to it from
+/// the photo shows the first again.
+#[derive(Clone, Debug)]
+pub struct OpenedFrom {
+    before: Shown,
+    opened: Shown,
+}
+
+impl OpenedFrom {
+    /// The photo is open now; `before` is what was shown before.
+    pub(crate) fn now(app: &LightcraftApp, before: Shown) -> Self {
+        OpenedFrom { before, opened: Shown::of(&app.session) }
+    }
+
+    /// Show it again (an album deleted meanwhile: the library), unless the user has since chosen something else to see.
+    fn put_back(self, s: &mut lightcraft_engine::Session) {
+        if Shown::of(s) != self.opened {
+            return;
+        }
+        let Shown { source, browse, library_folder, filter } = self.before;
+        let gone = matches!(source, lightcraft_engine::LibrarySource::Album(a) if s.catalog.album(a).is_none());
+        s.source = if gone { lightcraft_engine::LibrarySource::All } else { source };
+        s.browse = browse;
+        s.library_folder = library_folder;
+        s.filter = filter;
+        s.keep_active_in_view();
+    }
+}
+
+/// Going to People from a photo opened there: show the photos it listed the faces of then, not the ones the photo opened
+/// among.
+pub(crate) fn put_back_shown(app: &mut LightcraftApp) {
+    if let Some(from) = app.ui.person_opened_from.take() {
+        from.put_back(&mut app.session);
+    }
+}
+
 /// A click on suggestion number `i` of `more`: select it or not, or with Shift every one from the last one clicked, where
 /// it is now (the scan may have put new suggestions before it); if it is gone, a Shift-click selects as a click does.
 fn select(app: &mut LightcraftApp, more: &[&Face], i: usize, shift: bool) {
@@ -231,7 +318,7 @@ pub(crate) fn check_rect(r: Rect) -> Rect {
 
 /// The backing of a check (✓ or ✓✓) on a face: blue when it is selected or in use (`on`), dark otherwise.
 pub(crate) fn check_backing(t: &Tokens, on: bool) -> Color32 {
-    if on { t.face_check_on } else { t.face_check_off }
+    if on { t.photo_accent_fill } else { t.shade(220) }
 }
 
 /// The selection's check at the top left of a face tile `r`, styled as ✓✓: blue on a selected face, or under the
@@ -239,8 +326,8 @@ pub(crate) fn check_backing(t: &Tokens, on: bool) -> Color32 {
 pub(crate) fn selection_check(p: &egui::Painter, t: &Tokens, r: Rect, on: bool) {
     let c = check_rect(r).center();
     p.circle_filled(c, 10.0, check_backing(t, on));
-    p.line_segment([pos2(c.x - 4.5, c.y), pos2(c.x - 1.0, c.y + 3.5)], Stroke::new(2.0, t.face_check_mark));
-    p.line_segment([pos2(c.x - 1.0, c.y + 3.5), pos2(c.x + 5.0, c.y - 4.0)], Stroke::new(2.0, t.face_check_mark));
+    p.line_segment([pos2(c.x - 4.5, c.y), pos2(c.x - 1.0, c.y + 3.5)], Stroke::new(2.0, t.photo_mark));
+    p.line_segment([pos2(c.x - 1.0, c.y + 3.5), pos2(c.x + 5.0, c.y - 4.0)], Stroke::new(2.0, t.photo_mark));
 }
 
 /// Whether the pointer is on the selection's check of a face tile `r` that is hovered (`resp`).
@@ -269,7 +356,7 @@ fn selection_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str, more: &
     // the row is there while there are suggestions, selected or not, so the faces don't move when the first is selected
     // (and a double click's second click lands on the face its first one did)
     if selected.is_empty() {
-        if !more.is_empty() {
+        if !more.is_empty() || !app.ui.more_selected.1.is_empty() {
             ui.horizontal(|ui| ui.set_height(bar_height(ui)));
             ui.add_space(4.0);
         }
@@ -312,10 +399,13 @@ fn selection_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str, more: &
         for f in more.iter().filter(|f| selected.contains(&(f.photo, f.index))) {
             hide_face(&mut app.ui, f);
         }
-    } else if !clear {
+    } else if clear {
+        app.ui.more_selected.1.clear();
+    } else {
         return;
     }
-    app.ui.more_selected.1.clear();
+    // (one selected and not listed yet, while the suggestions are matched again, stays selected)
+    app.ui.more_selected.1.retain(|k| !selected.contains(k));
     app.ui.more_anchor = None;
 }
 
@@ -323,12 +413,17 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
     let t = Tokens::get(ui.ctx());
     let now = ui.input(|i| i.time);
     let page = page_for(app, name, now);
+    if page.updating {
+        ui.ctx().request_repaint();
+    }
     let shown_name = if page.name.is_empty() { name.to_string() } else { page.name.clone() };
-    ui.add_space(8.0);
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    ui.add_space(gap.item);
     ui.horizontal(|ui| {
         ui.add_space(PAD - 4.0);
         let back = Button::new(crate::i18n::tr("People"))
             .id_salt("person:back")
+            .variant(craft::theme::Variant::GHOST)
             .icon(IconSpec::glyph(&host::IconGlyph(crate::icons::Icon::ChevronLeft)))
             .show(ui);
         // Measurement must not publish automation targets or dispatch page actions.
@@ -338,8 +433,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
                 let _ = app.run("view.people", json!({}));
             }
         }
-        ui.label(RichText::new(&shown_name).font(t.semibold(15.0)).color(t.text));
-        let rename = Button::new(crate::i18n::tr("Rename Person…")).id_salt("person:rename").show(ui);
+        ui.label(RichText::new(&shown_name).font(Tokens::role(ui, TypeRole::Heading)).color(t.text));
+        let rename = Button::new(crate::i18n::tr("Rename Person…")).id_salt("person:rename").variant(craft::theme::Variant::GHOST).show(ui);
         // Measurement must not publish automation targets or dispatch page actions.
         let real_pass = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
         if real_pass {
@@ -352,8 +447,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
         ui.label(RichText::new(count).color(t.text_dim));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(PAD - 4.0);
-            let photos =
-                Button::new(crate::i18n::tr("Show photos")).id_salt("person:photos").tooltip(crate::i18n::tr("Their photos in the grid")).show(ui);
+            let photos = Button::new(crate::i18n::tr("Show photos"))
+                .id_salt("person:photos")
+                .variant(craft::theme::Variant::GHOST)
+                .tooltip(crate::i18n::tr("Their photos in the grid"))
+                .show(ui);
             let clicked = photos.clicked();
             let response = photos.response;
             let real_pass = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
@@ -362,11 +460,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
             }
             if real_pass && clicked {
                 let _ = app.run("library.filter", json!({"person": shown_name}));
-                let _ = app.run("view.photoGrid", json!({}));
+                // (from the People view, the grid toggle goes back to the grid last on show)
+                let _ = app.run("view.gridToggle", json!({}));
             }
         });
     });
-    ui.add_space(6.0);
+    ui.add_space(gap.stack);
     if page.total == 0 {
         super::empty_message(
             ui,
@@ -382,8 +481,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
         app.ui.more_selected = (name.to_string(), Default::default());
         app.ui.more_anchor = None;
     }
-    let still: std::collections::HashSet<(u64, usize)> = more.iter().map(|f| (f.photo, f.index)).collect();
-    app.ui.more_selected.1.retain(|k| still.contains(k));
+    if !page.updating {
+        let still: std::collections::HashSet<(u64, usize)> = more.iter().map(|f| (f.photo, f.index)).collect();
+        app.ui.more_selected.1.retain(|k| still.contains(k));
+    }
     selection_bar(app, ui, &shown_name, &more);
     // what the "More" section says when it has no faces to show
     let recognising = app.caches.faces_active || page.ready;
@@ -393,6 +494,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
         Some(format!("Face recognition is off. Turn it on to find more photos of {shown_name}."))
     } else if !recognising {
         Some(format!("Face recognition needs a model, in Settings, to find more photos of {shown_name}."))
+    } else if page.updating {
+        Some(format!("{}  {} / {}", crate::i18n::tr("Finding faces"), page.matching.0, page.matching.1))
     } else if more.is_empty() && page.pending > 0 {
         Some(format!("Looking through your photos… {} left", page.pending))
     } else if more.is_empty() {
@@ -443,7 +546,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
         }
         // the "More" section
         let heading = pos2(area.left() + PAD, area.top() + more_top + 14.0);
-        ui.painter().text(heading, Align2::LEFT_CENTER, "More", t.semibold(15.0), t.text);
+        let title = ui.painter().text(heading, Align2::LEFT_CENTER, "More", Tokens::role(ui, TypeRole::Heading), t.text);
         let sub = match &note {
             Some(n) => n.clone(),
             None => crate::i18n::tr_format!(
@@ -451,11 +554,18 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
                 name = shown_name
             ),
         };
-        ui.painter().text(pos2(area.left() + PAD, area.top() + more_top + 36.0), Align2::LEFT_CENTER, sub, t.font(12.0), t.text_dim);
+        ui.painter().text(
+            pos2(area.left() + PAD, area.top() + more_top + 36.0),
+            Align2::LEFT_CENTER,
+            sub,
+            Tokens::role(ui, TypeRole::Body),
+            t.text_dim,
+        );
         if !recognising {
-            let r = Rect::from_min_size(pos2(area.left() + PAD + 330.0, area.top() + more_top + 8.0), vec2(120.0, 24.0));
+            // beside the heading, above the line of text (which can be long)
+            let r = Rect::from_min_size(pos2(title.right() + 14.0, heading.y - 12.0), vec2(120.0, 24.0));
             let label = if step == super::faces::Setup::TurnOn { "Turn on" } else { "Open Settings" };
-            let b = Button::new(label).id_salt("faces:setup").show_at(ui, r);
+            let b = Button::new(label).id_salt("faces:setup").variant(craft::theme::Variant::GHOST).show_at(ui, r);
             if host::live(ui) {
                 register_response("faces:setup", r, &b.response);
                 if b.clicked() {
@@ -513,6 +623,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
     if let Some((what, f)) = hit {
         match what {
             Hit::Open { .. } | Hit::OpenMore => {
+                let before = Shown::of(&app.session);
                 // the loupe's neighbours are not the folder or album shown last: a suggested face shows in its own
                 // folder, as Show in Folders does; one of the person's in their photos
                 if matches!(what, Hit::OpenMore) {
@@ -527,6 +638,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
                 // Escape comes back to this page; the People button to everyone, with this person next to its title
                 // (under the name it was opened with, which the selection is kept under too)
                 app.ui.person_from = Some((Some(name.to_string()), f.photo));
+                app.ui.person_opened_from = Some(OpenedFrom::now(app, before));
                 app.ui.last_person = Some(shown_name.clone());
                 app.ui.person_page = None;
             }
@@ -624,11 +736,11 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
         p.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     }
     if selected {
-        p.rect_filled(r, 3.0, t.face_selected_tint);
-        p.rect_stroke(r, 3.0, Stroke::new(2.0, t.face_selected_edge), StrokeKind::Inside);
+        p.rect_filled(r, 3.0, t.photo_accent_fill.gamma_multiply_u8(55));
+        p.rect_stroke(r, 3.0, Stroke::new(2.0, t.photo_accent), StrokeKind::Inside);
         selection_check(p, &t, r, true);
     } else if hovered || focused {
-        p.rect_stroke(r, 3.0, Stroke::new(1.5, Color32::WHITE), StrokeKind::Outside);
+        p.rect_stroke(r, 3.0, Stroke::new(1.5, t.photo_mark), StrokeKind::Outside);
         // what a click does: the selection's check, dark, and blue while the pointer is on it, as ✓✓ (not while ✓✓ is
         // in use: that one selects more); a click on a confirmed face selects nothing
         if more && !aiming {
@@ -641,7 +753,7 @@ fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &TileSpec) -> Hit {
         let backing = check_backing(&t, aiming || preview);
         p.circle_filled(above_rect.center(), above_rect.width() / 2.0, backing);
         let ac = above_rect.center();
-        let stroke = Stroke::new(1.8, t.face_check_mark);
+        let stroke = Stroke::new(1.8, t.photo_mark);
         for dx in [-2.5, 2.0] {
             let tick = [pos2(ac.x + dx - 4.0, ac.y), pos2(ac.x + dx - 1.2, ac.y + 3.0), pos2(ac.x + dx + 4.0, ac.y - 3.0)];
             p.line_segment([tick[0], tick[1]], stroke);
@@ -709,6 +821,27 @@ mod tests {
         assert_eq!(ui.more_selected.1, kept, "the face whose box moved is another face, and not selected");
         assert_eq!(ui.more_anchor, None, "nor where a Shift-click range starts");
         assert_eq!(ui.more_before_click.as_ref().map(|b| (&b.1, b.2)), Some((&kept, None)), "nor brought back by a double click");
+    }
+
+    /// The suggestions are matched again in steps (after a face is named, say), and the first answers may list none.
+    #[test]
+    fn a_selection_waits_for_suggestions_that_are_being_matched_again() {
+        let at = |x0| lightcraft_geom::Rect { x0, y0: 0.2, x1: x0 + 0.2, y1: 0.5 };
+        let face = |photo, x0| Face { photo, index: 0, rect: at(x0), score: 0.9 };
+        let page = |more: Vec<Face>, updating| PersonPage { more, updating, ..Default::default() };
+        let before = page(vec![face(1, 0.1), face(2, 0.1), face(3, 0.1)], false);
+        let (none, one) = (page(vec![], true), page(vec![face(1, 0.1)], true));
+        // 2 is another face now, and 3 no longer looks like them
+        let after = page(vec![face(1, 0.1), face(2, 0.6)], false);
+        let mut ui = crate::state::UiState::default();
+        let all: std::collections::HashSet<_> = [(1, 0), (2, 0), (3, 0)].into();
+        ui.more_selected = ("Jane Doe".into(), all.clone());
+        forget_replaced(&mut ui, "Jane Doe", Some(&before), &none);
+        forget_replaced(&mut ui, "Jane Doe", Some(&none), &one);
+        assert_eq!(ui.more_selected.1, all, "nothing is unselected while they come in");
+        forget_replaced(&mut ui, "Jane Doe", Some(&one), &after);
+        assert_eq!(ui.more_selected.1, [(1, 0)].into(), "then only the same faces still suggested are");
+        assert!(ui.more_awaited.is_empty());
     }
 
     /// Removing a region gives the ones after it the number before theirs: what was hidden is the face, not the number.

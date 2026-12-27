@@ -66,18 +66,19 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
         },
         keep_orientation: false,
     };
-    let (img, bit_depth) = craft_image_codecs::decode_avif_with_depth(bytes, &options).map_err(err)?;
+    let (mut img, bit_depth) = craft_image_codecs::decode_avif_with_depth(bytes, &options).map_err(err)?;
     let (w, h) = (img.width(), img.height());
     check_size(F, w as u64, h as u64, opts)?;
+    let alpha = img.layout().has_alpha();
+    let hint = img.cicp.and_then(|c| SourceSpace::from_cicp(c.primaries, c.transfer));
+    let meta = Meta { icc: img.icc.take(), exif: img.meta.exif.take(), xmp: img.meta.xmp.take(), orientation: Some(1), hint, ..Default::default() };
     let buf = match img.sample_type() {
-        craft_image_codecs::SampleType::U8 => Buf::U8(img.as_u8().ok_or_else(|| Error::Malformed(F, "expected 8-bit samples".into()))?.to_vec()),
+        craft_image_codecs::SampleType::U8 => Buf::U8(img.into_data()),
         craft_image_codecs::SampleType::U16 => Buf::U16(img.to_u16_samples().ok_or_else(|| Error::Malformed(F, "expected 16-bit samples".into()))?),
         craft_image_codecs::SampleType::F32 => Buf::F32(img.to_f32_samples().ok_or_else(|| Error::Malformed(F, "expected float samples".into()))?),
         _ => return Err(Error::Unsupported(F, "unsupported AVIF sample type")),
     };
-    let hint = img.cicp.and_then(|c| SourceSpace::from_cicp(c.primaries, c.transfer));
-    let raw = Raw { width: w as usize, height: h as usize, model: Model::Rgb, alpha: img.layout().has_alpha(), premultiplied: false, buf, bit_depth };
-    let meta = Meta { icc: img.icc, exif: img.meta.exif, xmp: img.meta.xmp, orientation: Some(1), hint, ..Default::default() };
+    let raw = Raw { width: w as usize, height: h as usize, model: Model::Rgb, alpha, premultiplied: false, buf, bit_depth };
     let mut decoded = finish(F, raw, meta, (w, h), opts)?;
     // AV1 stores integer samples even when HDR transfer decoding produces linear float pixels.
     decoded.float = false;

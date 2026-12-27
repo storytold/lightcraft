@@ -166,7 +166,7 @@ fn space_held_click_zooms_to_the_point_clicked_and_back() {
     pointer(&mut h, json!([{"kind": "move", "x": 0.25, "y": 0.3}]));
     assert_eq!(h.last_cursor, egui::CursorIcon::ZoomIn, "at Fit the hand zooms in");
     click(&mut h, (0.25, 0.3));
-    assert_eq!(h.app.ui.zoom, Zoom::Percent(h.app.ui.click_zoom as f32));
+    assert_eq!(h.app.ui.zoom, Zoom::Percent(100.0));
     let (u, v) = h.app.ui.pan;
     assert!((u - 0.25).abs() < 0.02 && (v - 0.3).abs() < 0.02, "zoomed to {:?}, not the point clicked", h.app.ui.pan);
     // zoomed in, a click goes back to Fit
@@ -197,7 +197,7 @@ fn a_click_down_and_up_within_one_frame_is_not_a_tap() {
     // one-press rule): the release that came with it reaches the next frame
     h.step();
     h.step();
-    let zoomed = Zoom::Percent(h.app.ui.click_zoom as f32);
+    let zoomed = Zoom::Percent(100.0);
     assert_eq!(h.app.ui.zoom, zoomed, "the click did not zoom");
     space(&mut h, "up");
     assert!(h.app.space_hand.is_none());
@@ -263,4 +263,22 @@ fn space_held_over_the_crop_tool_pans_and_leaves_the_crop() {
     space(&mut h, "up");
     assert_eq!(develop(&h), before, "the drag moved the crop");
     assert_ne!(h.app.ui.pan, pan, "the drag did not pan");
+}
+
+#[test]
+fn space_held_with_a_convert_negative_selector_armed_lends_the_hand() {
+    for tool in ["negBase", "negGray"] {
+        // the selectors are armed from the Advanced Convert Negative panel, which puts them away otherwise
+        let mut h = detail(None);
+        h.app.run("develop.negative", json!({"advanced": true})).unwrap();
+        h.app.run("panel.negative", json!({})).unwrap();
+        h.step();
+        h.app.ui.tool = tool.into();
+        zoom_in(&mut h);
+        assert_eq!(h.app.ui.tool, tool, "the panel put the selector away");
+        space(&mut h, "down");
+        assert!(h.app.space_hand.is_some(), "{tool}: no hand");
+        assert_eq!(h.app.ui.zoom, Zoom::Percent(200.0), "{tool}: the press zoomed");
+        space(&mut h, "up");
+    }
 }
