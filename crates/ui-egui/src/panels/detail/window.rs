@@ -111,6 +111,11 @@ pub(super) fn request_window(app: &mut LightcraftApp, c: &WindowCtx, v: &WindowV
     let job = job.with_overlay(overlay).with_proof(if v.before { None } else { proof });
     // keyed as the renderer keys the texture (a display profile changes the key)
     let job = app.renderer.job_for(v.slot, job);
+    // a tile draft still running from before Alt changed is not drawn over the one asked for now (the Before side never
+    // carries the preview)
+    if !v.before {
+        app.renderer.want_preview_state(v.slot, Some(job.key), super::previews_saturated_grading(app, id));
+    }
     // The overlay and the proof are part of the tile's identity too, so changing mask view/colour
     // or the proof never leaves a stale region tile on screen while its replacement renders.
     let proof_key = if v.before { 0 } else { proof.map_or(0, |p| p.key()) };

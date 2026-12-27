@@ -1558,11 +1558,35 @@ fn loupe_request_job(
     job
 }
 
-/// The after image, its zoomed windows and the scopes must agree on what the eyes hide.
+fn preview_blending(app: &LightcraftApp, alt: bool) -> bool {
+    !app.ui.fullscreen
+        && app.ui.right == RightPanel::Edit
+        && alt
+        && app
+            .ui
+            .dragging_interaction
+            .as_ref()
+            .is_some_and(|drag| drag.control == "grading.blending" && super::edit::captured_slider_is_live(app, drag))
+}
+
+/// Whether renders of photo `id` ([`view_edits`]) show the Blending preview's saturated grading now.
+pub(crate) fn previews_saturated_grading(app: &LightcraftApp, id: PhotoId) -> bool {
+    Some(id) == app.session.active() && preview_blending(app, app.ui.alt_held)
+}
+
+/// Whether the active photo's renders show the Blending preview's saturated grading when Alt is `alt` (the frame's
+/// own reading of the modifier, before `alt_held` is refreshed).
+pub(crate) fn active_previews_saturated_grading(app: &LightcraftApp, alt: bool) -> bool {
+    app.session.active().is_some() && preview_blending(app, alt)
+}
+
+/// Apply temporary develop previews to the after image, its zoomed windows and the scopes.
 pub(super) fn view_edits(app: &LightcraftApp, job: lightcraft_engine::media::RenderJob) -> lightcraft_engine::media::RenderJob {
     let id = job.photo;
+    let active = Some(id) == app.session.active();
     let job = job.with_hidden_grading(app.ui.grading_hidden_for(id));
-    if Some(id) == app.session.active() && app.mask_effects_hidden() { job.without_masks() } else { job }
+    let job = if previews_saturated_grading(app, id) { job.with_saturated_grading() } else { job };
+    if active && app.mask_effects_hidden() { job.without_masks() } else { job }
 }
 
 /// Request the loupe's own render at `[rw, rh]` (drafts during drags).
@@ -1572,6 +1596,10 @@ fn request_main(app: &mut LightcraftApp, ui: &egui::Ui, a: &LoupeAsk, [rw, rh]: 
         let job = loupe_request_job(app, job, interacting, fit_px);
         let job = job.with_overlay(overlay).with_proof(app.ui.soft_proof.then_some(app.ui.proof));
         let job = view_edits(app, job);
+        // a draft still running from before Alt changed is not shown over the render asked for now
+        // (keyed as the renderer keys the texture: a display profile changes the key)
+        let job = app.renderer.job_for(Slot::Main, job);
+        app.renderer.want_preview_state(Slot::Main, Some(job.key), previews_saturated_grading(app, id));
         app.request_view_render(Slot::Main, job, 100);
         // the photo on screen comes first: background preparation waits while it is being made
         // (only then: this runs every loupe frame, and a render already shown asks for nothing)
@@ -1989,7 +2017,9 @@ pub(crate) fn all_masks_showable(d: &DevelopSettings, busy: bool) -> bool {
 /// visualized range, Visualize Spots, the clipping warnings).
 pub(crate) fn view_overlay(app: &LightcraftApp, d: &DevelopSettings) -> lightcraft_pipeline::Overlay {
     use lightcraft_pipeline::{MaskView, Overlay};
-    if app.ui.fullscreen {
+    // Blending previews change the render itself. Like other Alt previews, they take priority
+    // over diagnostics such as Visualize HDR, which would grey out the colours being previewed.
+    if app.ui.fullscreen || preview_blending(app, app.ui.alt_held) {
         return Overlay::None;
     }
     // Lightroom's temporary previews: clipping, greyscale, sharpening detail / mask
