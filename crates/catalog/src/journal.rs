@@ -72,49 +72,26 @@
 //! infrared settings before v30, sensor promotion history before v31, country codes before v32 and mask effects (Grain,
 //! section eyes, Point Color) before v33.)
 //!
-//! | Version | Written by | Adds |
-//! |---|---|---|
-//! | (none) | early builds: a log without a snapshot | |
-//! | 1 | up to v0.2.0 | |
-//! | 2 | after v0.2.0 | `Op::SetBrowsed`, `Catalog.browsed`, `Photo.local_baseline` |
-//! | 3 | albums by hand | `Op::SetAlbumOrder`, `Album.order` |
-//! | 4 | Reload reads lens data | `Op::SetEmbeddedLens` |
-//! | 5 | the keyword list | `Op::SetKeyword`, `Catalog.keyword_list` |
-//! | 6 | folder labels | `Op::SetFolderRecord`, `Catalog.folder_records` |
-//! | 7 | Kelvin white balance for raws whose camera has matrices (#730) | `Op::SetAsShotWb`, `WhiteBalance.scale` |
-//! | 8 | History cursor: Go to History Step adds no step | `Op::SetHistoryCursor`, `Photo.history_cursor` |
-//! | 9 | preview-only recheck | `Photo.preview_checked`, `Op::SetContent.preview_checked` |
-//! | 10 | masks stay on the photo under lens corrections, Upright and Transform | `Mask.on_photo` (develop settings) |
-//! | 11 | lens database profiles named in the Optics panel | `EmbeddedLens.source` |
-//! | 12 | history steps and versions share segmentation grids (#2154) | `Catalog.grids`, `SegMask.grid` |
-//! | 13 | Lens Blur | `DevelopSettings.lens_blur`, `Mask.adjust.lens_blur` |
-//! | 14 | bursts arranged by hand in Assisted Culling | `Analysis.rank` |
-//! | 15 | per-photo denoiser selection | `DevelopSettings.enhance.denoise_model` |
-//! | 16 | a lens lookup that found nothing isn't repeated at every start (#3767) | `Op::SetLensChecked`, `Photo.lens_checked` |
-//! | 17 | lens profiles chosen by hand (#1049) | `EmbeddedLens.source = chosen` |
-//! | 18 | probed source classification and white balance on Relink and Reload | `Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb` |
-//! | 19 | the measurement border kept per photo | `Negative.measure_border` (develop settings) |
-//! | 20 | lens shading stored as measured attenuation | `EmbeddedVignette.k` also accepts an attenuation model |
-//! | 21 | smart albums with missing metadata | `Filter.missing` and Missing Value rules at any level of a rule set |
-//! | 22 | History's Import step is marked, so an older edit labelled Import is trimmed as an edit (#4203) | `HistoryStep.start` |
-//! | 23 | the profile a photo had when another app's sidecar was read | `Op::SetSidecarReadProfile`, `Photo.sidecar_read_profile` |
-//! | 24 | film toning controls kept per photo | `Negative.separation`, `highlight_hue`, `highlight_amount`, `highlight_reach`, `shadow_hue`, `shadow_amount`, `shadow_reach`, `mid_hue`, `mid_amount`, `highlight_rolloff`, `shadow_rolloff` (develop settings) |
-//! | 25 | film stock, film camera and film lens (#5897) | `Meta.film_stock`, `Meta.film_camera`, `Meta.film_lens` |
-//! | 26 | Custom Order of an album's photos | `Op::SetAlbumPhotoOrder`, `Album.photo_order` |
-//! | 27 | raw duplicate detection after conversion | `Photo.dng_origin`, `Op::SetDngOrigin` |
-//! | 28 | Fujifilm film recipe kept on the photo | `Meta.fuji_recipe`, `Meta.fuji_recipe_known`, `Meta.fuji_recipe_recheck` |
-//! | 29 | JPEG-only smart albums and filter presets | `Filter.jpeg_only` |
-//! | 30 | an infrared camera look for an individual raw (#5533) | `DevelopSettings.infrared` |
-//! | 31 | sensor promotion history for Smart Preview interpretation | `Photo.sensor_promoted`, promotion stamp in `Op::SetContent.preview_checked` |
-//! | 32 | ISO country code of a photo | `Meta.country_code`, `Op::SetCountryCode` |
-//! | 33 | local effects on masks: Grain, section eyes, Point Color | `LocalAdjustments.grain`, `Mask.disabled_sections`, `Mask.point_colors` (develop settings) |
-//! | 34 | a library states what its missing develop settings read as (#800) | `catalog.snap` `defaults` |
+//! Every format, what it adds and which build wrote it first is one row of [`FORMATS`]: the
+//! newest row that is in this build ([`Format::here`]) is [`VERSION`], what this build writes.
 //!
 //! Rules:
-//! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
-//!   serialized field to the catalog, a photo, an album, a stack or develop settings that an older
-//!   build would misread or silently drop. New fields must deserialize from older data
-//!   (`#[serde(default)]`), so newer builds keep reading every older format.
+//! - **Add a row to [`FORMATS`]** in the change that adds an [`Op`] variant or a serialized field
+//!   to the catalog, a photo, an album, a stack or develop settings that an older build would
+//!   misread or silently drop. New fields must deserialize from older data (`#[serde(default)]`),
+//!   so newer builds keep reading every older format. The row says whether it adds an op
+//!   ([`NEW_OP`]), which its description must then name, or only fields ([`FIELDS`]); the
+//!   description of those is free to name an op too (a field an op carries).
+//! - **A number means one format, and is final only on `main`.** Two changes written at the same
+//!   time both take the next number; the one that lands second takes the number after it (and
+//!   renames its fixture). A number that is spoken for but not in this build yet can have its
+//!   row all the same ([`Format::here`] set to `false`), so nothing else takes it.
+//! - **Each new format needs a fixture** (`fixtures/v<N>-catalog.*`, `tests_format_version`): a
+//!   small library in that format, written by `tests_stored::write_this_formats_fixture`, which
+//!   every later build must open as it was. Formats 6 and 7 have the files that build wrote; those
+//!   of 8 and 9 are format 7's library under their own number plus a record of what the format
+//!   added (the History cursor; the preview-only recheck stamp) added by hand in that build's
+//!   form; formats 10 to 35 have none.
 //! - **Opening an older format upgrades it**: right after loading, [`Journal::open`] writes a
 //!   snapshot in this build's format (also for a new library), before anything is appended — so a
 //!   library is never a mix, and older builds refuse it from then on instead of reading part of it.
@@ -153,9 +130,13 @@
 //!   Until the new snapshot is written, ops carrying a denoiser pin use a journal tag older
 //!   builds refuse (while the library is below the format that records denoiser choices), and an
 //!   album with a Custom Order (`Op::AddAlbum`, alone or in a batch) uses a tag that every build
-//!   before format 26 refuses. Otherwise they would accept the op and silently drop the new field.
+//!   before format 26 refuses. Develop settings with a Lens Blur bokeh shape other than Circle (in a
+//!   photo, its versions, history or import look, alone or in a batch) use a tag that every build before
+//!   format 35 refuses. Otherwise they would accept the op and silently drop the new field. An op that
+//!   holds more than one of these takes the tag of the newest format among them.
 //!   If an older snapshot or a replayed log record already carries enabled infrared settings,
-//!   sensor promotion history or mask effects, the upgrade must succeed before the library opens.
+//!   sensor promotion history or mask effects, or the snapshot states other develop defaults than
+//!   this build's, the upgrade must succeed before the library opens.
 //! - **A newer format is refused, untouched**: a snapshot whose `version` is above [`VERSION`],
 //!   or a log record whose CRC matches (so it is exactly what was written) but whose op doesn't
 //!   parse, fails [`Journal::open`] with [`CatalogError::Newer`] before any file is modified — it
@@ -175,6 +156,103 @@ use crate::{Catalog, CatalogError, Op, Result, SENSOR_PROMOTION_STAMP};
 pub const SNAPSHOT: &str = "catalog.snap";
 pub const LOG: &str = "catalog.log";
 const FORMAT: &str = "lightcraft-catalog";
+
+/// One catalog format: a number in `catalog.snap` that says how the library beside it is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Format {
+    pub version: u32,
+    /// What it came with.
+    pub written_by: &'static str,
+    /// What it adds to the format before it.
+    pub adds: &'static str,
+    /// It adds an [`Op`] variant ([`NEW_OP`]), not only fields ([`FIELDS`]): the guard test
+    /// `op_variants_are_versioned` holds every row's flag and name against the ops.
+    pub adds_op: bool,
+    /// This build reads and writes what the format adds. `false`: the number is spoken for by a
+    /// change that is not in this build yet (see the module docs → *Format versions*).
+    pub here: bool,
+}
+
+/// A row of [`FORMATS`] that adds an [`Op`] variant ([`Format::adds_op`]).
+pub const NEW_OP: bool = true;
+/// A row of [`FORMATS`] that adds fields, or a way of storing records, but no op.
+pub const FIELDS: bool = false;
+
+const fn format(version: u32, written_by: &'static str, adds_op: bool, adds: &'static str) -> Format {
+    Format { version, written_by, adds, adds_op, here: true }
+}
+
+/// Every catalog format, oldest first. (Before them: early builds wrote a log without a snapshot.)
+pub const FORMATS: &[Format] = &[
+    format(1, "up to v0.2.0", FIELDS, ""),
+    format(2, "after v0.2.0", NEW_OP, "`Op::SetBrowsed`, `Catalog.browsed`, `Photo.local_baseline`"),
+    format(3, "albums by hand", NEW_OP, "`Op::SetAlbumOrder`, `Album.order`"),
+    format(4, "Reload reads lens data", NEW_OP, "`Op::SetEmbeddedLens`"),
+    format(5, "the keyword list", NEW_OP, "`Op::SetKeyword`, `Catalog.keyword_list`"),
+    format(6, "folder labels", NEW_OP, "`Op::SetFolderRecord`, `Catalog.folder_records`"),
+    format(7, "Kelvin white balance (#730)", NEW_OP, "`Op::SetAsShotWb`, `WhiteBalance.scale`"),
+    format(8, "the History cursor", NEW_OP, "`Op::SetHistoryCursor`, `Photo.history_cursor`"),
+    format(9, "preview-only recheck (#974)", FIELDS, "`Photo.preview_checked`, `Op::SetContent`'s `preview_checked`"),
+    format(10, "masks stay on the photo under lens corrections, Upright and Transform", FIELDS, "`Mask.on_photo` (develop settings)"),
+    format(11, "lens database profiles named in the Optics panel", FIELDS, "`EmbeddedLens.source`"),
+    format(12, "history steps and versions share segmentation grids (#2154)", FIELDS, "`Catalog.grids`, `SegMask.grid`"),
+    format(13, "Lens Blur", FIELDS, "`DevelopSettings.lens_blur`, `Mask.adjust.lens_blur`"),
+    format(14, "bursts arranged by hand in Assisted Culling", FIELDS, "`Analysis.rank`"),
+    format(15, "per-photo denoiser selection", FIELDS, "`DevelopSettings.enhance.denoise_model`"),
+    format(16, "a lens lookup that found nothing isn't repeated at every start (#3767)", NEW_OP, "`Op::SetLensChecked`, `Photo.lens_checked`"),
+    format(17, "lens profiles chosen by hand (#1049)", FIELDS, "`EmbeddedLens.source = chosen`"),
+    format(
+        18,
+        "probed source classification and white balance on Relink and Reload",
+        NEW_OP,
+        "`Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb`",
+    ),
+    format(19, "the measurement border kept per photo", FIELDS, "`Negative.measure_border` (develop settings)"),
+    format(20, "lens shading stored as measured attenuation", FIELDS, "`EmbeddedVignette.k` also accepts an attenuation model"),
+    format(21, "smart albums with missing metadata", FIELDS, "`Filter.missing` and Missing Value rules at any level of a rule set"),
+    format(22, "History's Import step is marked, so an older edit labelled Import is trimmed as an edit (#4203)", FIELDS, "`HistoryStep.start`"),
+    format(23, "the profile a photo had when another app's sidecar was read", NEW_OP, "`Op::SetSidecarReadProfile`, `Photo.sidecar_read_profile`"),
+    format(
+        24,
+        "film toning controls kept per photo",
+        FIELDS,
+        "`Negative.separation`, `highlight_hue`, `highlight_amount`, `highlight_reach`, `shadow_hue`, `shadow_amount`, `shadow_reach`, `mid_hue`, `mid_amount`, `highlight_rolloff`, `shadow_rolloff` (develop settings)",
+    ),
+    format(25, "film stock, film camera and film lens (#5897)", FIELDS, "`Meta.film_stock`, `Meta.film_camera`, `Meta.film_lens`"),
+    format(26, "Custom Order of an album's photos", NEW_OP, "`Op::SetAlbumPhotoOrder`, `Album.photo_order`"),
+    format(27, "raw duplicate detection after conversion", NEW_OP, "`Photo.dng_origin`, `Op::SetDngOrigin`"),
+    format(28, "Fujifilm film recipe kept on the photo", FIELDS, "`Meta.fuji_recipe`, `Meta.fuji_recipe_known`, `Meta.fuji_recipe_recheck`"),
+    format(29, "JPEG-only smart albums and filter presets", FIELDS, "`Filter.jpeg_only`"),
+    format(30, "an infrared camera look for an individual raw (#5533)", FIELDS, "`DevelopSettings.infrared`"),
+    format(
+        31,
+        "sensor promotion history for Smart Preview interpretation",
+        FIELDS,
+        "`Photo.sensor_promoted`, promotion stamp in `Op::SetContent.preview_checked`",
+    ),
+    format(32, "ISO country code of a photo", NEW_OP, "`Meta.country_code`, `Op::SetCountryCode`"),
+    format(
+        33,
+        "local effects on masks: Grain, section eyes, Point Color",
+        FIELDS,
+        "`LocalAdjustments.grain`, `Mask.disabled_sections`, `Mask.point_colors` (develop settings)",
+    ),
+    format(34, "a library states what its missing develop settings read as (#800)", FIELDS, "`catalog.snap` `defaults`"),
+    format(35, "Lens Blur bokeh shapes", FIELDS, "`LensBlur.bokeh` (develop settings, left out while Circle)"),
+];
+
+/// The catalog format this build writes (and the newest it reads): the newest of [`FORMATS`]
+/// that is [`Format::here`].
+pub const VERSION: u32 = newest(FORMATS);
+
+const fn newest(formats: &[Format]) -> u32 {
+    match formats.split_last() {
+        Some((f, _)) if f.here => f.version,
+        Some((_, rest)) => newest(rest),
+        None => 0,
+    }
+}
+
 const DENOISER_FORMAT_VERSION: u32 = 15;
 /// The format that records and replays source facts (`Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb`).
 const SOURCE_FACTS_FORMAT_VERSION: u32 = 18;
@@ -209,9 +287,9 @@ const MASK_EFFECTS_FORMAT_VERSION: u32 = 33;
 /// waits for it: a record states what it holds whatever the library's format is.
 #[cfg(test)]
 pub(crate) const STATED_DEFAULTS_FORMAT_VERSION: u32 = 34;
-/// The catalog format this build writes (and the newest it reads). See the module docs →
-/// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 34;
+/// The format that records and replays the Lens Blur bokeh shape (`LensBlur.bokeh`); an older reader
+/// silently drops it.
+const BOKEH_FORMAT_VERSION: u32 = 35;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -274,7 +352,8 @@ impl SnapshotPolicy {
 enum Upgrade<'a> {
     /// The library may go on as it is if it can't be upgraded now.
     May,
-    /// The old format does not protect infrared settings, sensor promotion history or mask effects already on disk.
+    /// The old format does not protect infrared settings, sensor promotion history or mask effects already on disk,
+    /// or the library states other develop defaults than this build's.
     Required,
     /// The library can't be used as it is: its damaged log would be appended to after the damage,
     /// so the snapshot must also have replaced that log.
@@ -472,12 +551,18 @@ enum ProtectedOp<T> {
     /// An album with a Custom Order (format 26): a build from format 15 to 25 reads `PinnedDenoise` and
     /// `StartStep` and would keep the album and drop its order, so this tag is new.
     PinnedAlbumOrder { change: T },
+    /// Develop settings with a Lens Blur bokeh shape other than Circle (format 35): a build from format 15 to 34
+    /// reads the tags above and would keep the settings and drop the shape, so this tag is new.
+    BokehShape { change: T },
 }
 
 impl<T> ProtectedOp<T> {
     fn change(self) -> T {
         match self {
-            ProtectedOp::PinnedDenoise { change } | ProtectedOp::StartStep { change } | ProtectedOp::PinnedAlbumOrder { change } => change,
+            ProtectedOp::PinnedDenoise { change }
+            | ProtectedOp::StartStep { change }
+            | ProtectedOp::PinnedAlbumOrder { change }
+            | ProtectedOp::BokehShape { change } => change,
         }
     }
 }
@@ -530,6 +615,21 @@ fn has_sensor_promotion(op: &Op) -> bool {
         Op::AddPhoto { photo } => photo.sensor_promoted,
         Op::SetContent { preview_checked, .. } => preview_checked == SENSOR_PROMOTION_STAMP,
         Op::Batch { ops } => ops.iter().any(has_sensor_promotion),
+        _ => false,
+    }
+}
+
+/// Develop settings with a Lens Blur bokeh shape other than Circle, in the photo, its versions, its history or its
+/// import look: an older build would keep the settings and drop the shape.
+fn has_bokeh_shape(op: &Op) -> bool {
+    let shaped = |s: &lightcraft_develop::DevelopSettings| s.lens_blur.bokeh != lightcraft_develop::Bokeh::Circle;
+    match op {
+        Op::AddPhoto { photo } => photo.settings_holders().any(|s| shaped(s)),
+        Op::SetDevelop { settings, .. } => shaped(settings),
+        Op::SetVersions { versions, .. } => versions.iter().any(|v| shaped(&v.settings)),
+        Op::SetHistory { history, .. } => history.iter().any(|h| shaped(&h.settings)),
+        Op::PushHistory { step, .. } => shaped(&step.settings),
+        Op::Batch { ops } => ops.iter().any(has_bokeh_shape),
         _ => false,
     }
 }
@@ -1184,11 +1284,13 @@ impl Journal {
             j.write_first_snapshot(&catalog);
         } else if let (Some(from), false) = (older, rewritten) {
             // The library may go on as it is when it can't be upgraded now (the next open tries
-            // again), unless it already contains settings or promotion history an older build would drop.
+            // again), unless it already contains settings or promotion history an older build would drop,
+            // or states other defaults than this build's: what is appended would leave out values
+            // that mean something else there.
             // New changes that an older reader cannot replay wait for an upgrade (see `needs_snapshot_for`).
             // What is appended is this build's ops; the files kept when a later snapshot upgrades it are
             // the library as it is here (`behind_at`), which an older build reads.
-            let how = if requires_upgrade { Upgrade::Required } else { Upgrade::May };
+            let how = if requires_upgrade || report.other_defaults { Upgrade::Required } else { Upgrade::May };
             if let Some(kept) = j.upgrade(&catalog, from, snap.as_deref(), &log, how)? {
                 rewritten = true;
                 report.upgraded_from = Some(from);
@@ -1550,7 +1652,11 @@ impl Journal {
         let mut seq = self.seq;
         for op in ops {
             seq = seq.checked_add(1).ok_or_else(|| CatalogError::Corrupt(format!("{LOG}: op counter overflow")))?;
-            let line = if self.behind.is_some_and(|version| version < ALBUM_ORDER_FORMAT_VERSION) && has_album_order(op) {
+            // newest format first: an op can hold several of these, and its one tag must be refused by every build
+            // that would drop any of them
+            let line = if self.behind.is_some_and(|version| version < BOKEH_FORMAT_VERSION) && has_bokeh_shape(op) {
+                record(seq, serde_json::to_string(&ProtectedOp::BokehShape { change: op }).unwrap_or_default())
+            } else if self.behind.is_some_and(|version| version < ALBUM_ORDER_FORMAT_VERSION) && has_album_order(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::PinnedAlbumOrder { change: op }).unwrap_or_default())
             } else if self.behind.is_some_and(|version| version < START_STEP_FORMAT_VERSION) && has_start_step(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::StartStep { change: op }).unwrap_or_default())
@@ -1948,48 +2054,5 @@ mod tests_format_table {
         let source = "const A_FORMAT_VERSION: u32 = 1;\npub(crate) const B_FORMAT_VERSION: u32 = 2; // note\npub const VERSION: u32 = 2;\n";
         assert_eq!(format_version_constants(source), Ok(vec![("A_FORMAT_VERSION", 1), ("B_FORMAT_VERSION", 2)]));
         assert_eq!(format_version_constants("const C_FORMAT_VERSION: u32 = VERSION;\n"), Err("C_FORMAT_VERSION".to_string()));
-    }
-
-    /// The numbers of the *Format versions* table rows in `source`, with or without a leading pipe. A first cell
-    /// that is neither a number nor one of the table's own labels is returned as the error.
-    fn format_table_rows(source: &str) -> std::result::Result<Vec<u32>, String> {
-        source
-            .lines()
-            .skip_while(|line| line.trim_end() != "//! # Format versions")
-            .map_while(|line| line.strip_prefix("//!"))
-            .skip(1)
-            .take_while(|line| !line.trim_start().starts_with('#'))
-            .filter_map(|line| line.trim_start().trim_start_matches('|').split_once('|'))
-            .map(|(cell, _)| cell.trim())
-            .filter(|cell| !matches!(*cell, "Version" | "(none)") && (cell.is_empty() || !cell.chars().all(|c| matches!(c, '-' | ':'))))
-            .map(|cell| cell.parse::<u32>().map_err(|_| cell.to_string()))
-            .collect()
-    }
-
-    /// The numbered rows of the format table in the module docs strictly increase and end at `VERSION`.
-    #[test]
-    fn format_table_rows_strictly_increase_and_end_at_version() {
-        let rows = format_table_rows(include_str!("journal.rs")).unwrap();
-        assert!(!rows.is_empty(), "no format table rows found");
-        assert!(rows.windows(2).all(|pair| pair[0] < pair[1]), "format table rows do not strictly increase: {rows:?}");
-        assert_eq!(rows.last().copied(), Some(VERSION), "the last format table row is not VERSION");
-    }
-
-    #[test]
-    fn format_table_row_without_a_leading_pipe_is_counted() {
-        let source = "//! # Format versions\n//!\n//! | Version | Adds |\n//! |---|---|\n//! | 1 | one |\n//! 1 | another |\n";
-        assert_eq!(format_table_rows(source), Ok(vec![1, 1]));
-    }
-
-    #[test]
-    fn format_table_rows_stop_at_the_next_heading() {
-        let source = "//! # Format versions\n//!\n//! | 1 | one |\n//!\n//! # Later section\n//!\n//! | 7 | other |\n";
-        assert_eq!(format_table_rows(source), Ok(vec![1]));
-    }
-
-    #[test]
-    fn format_table_row_with_an_unreadable_number_is_rejected() {
-        let source = "//! # Format versions\n//!\n//! | 1 | one |\n//! | **1** | another |\n";
-        assert_eq!(format_table_rows(source), Err("**1**".to_string()));
     }
 }
