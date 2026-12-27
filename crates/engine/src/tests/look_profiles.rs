@@ -2047,6 +2047,38 @@ fn assert_keeps_look_members(text: &str, amount: f64) {
     assert!(look["amount"].as_f64().is_some_and(|a| (a - amount).abs() < 1e-6), "at {amount}: {look}");
 }
 
+/// Issue #5771: a profile imported in this library is written as before references were kept: a save over a sidecar
+/// whose reference names it replaces that reference with the profile's name, group, UUID and the photo's amount, so
+/// another app sees the amount the photo has. Only a profile this library doesn't have keeps the file's reference as it
+/// is ([`a_save_over_keeps_the_files_reference_to_the_same_profile`]).
+#[test]
+fn a_save_writes_an_imported_profiles_reference_at_the_photos_amount() {
+    let src = temp_dir("keepref");
+    let lib = temp_dir("keepref-lib");
+    super::xmp::write_jpeg(&src.join("photo.jpg"), None);
+    let f = write(&src, "mb1.xmp", &mb1("keepref"));
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("profile.import", &json!({"paths": [f]})).unwrap();
+    s.execute("library.import", &json!({"paths": [src.join("photo.jpg").to_string_lossy()]})).unwrap();
+    let p = the_profile(&s);
+    let photo = s.catalog.photos().next().unwrap().id;
+    s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
+    s.execute("develop.profile", &json!({"id": p.id, "amount": 80})).unwrap();
+    s.save_sidecar(photo).unwrap();
+    let lightcraft_catalog::Source::File { path } = &s.catalog.photo(photo).unwrap().source else { panic!("not a file") };
+    let file = s.sidecar_lookup(photo).find(path).expect("a sidecar");
+    std::fs::write(&file, with_look_members(&std::fs::read_to_string(&file).unwrap())).unwrap();
+    s.execute("develop.profile", &json!({"id": p.id, "amount": 50})).unwrap();
+    s.save_sidecar(photo).unwrap();
+    let look = sidecar_look_on_disk(&s, photo).unwrap();
+    assert_eq!((look["name"].as_str(), look["amount"].as_f64()), (Some(p.name.as_str()), Some(50.0)), "{look}");
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [photo.0]})).unwrap();
+    assert_eq!((s.develop_of(photo).unwrap().profile.id.as_str(), s.develop_of(photo).unwrap().profile.amount), (p.id.as_str(), 50.0));
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// Issue #5771: syncing between two photos that each name a profile this library doesn't have gives the target the
 /// source's reference whole. Before, the two were merged key by key: the source's name kept the target's group and
 /// UUID, a reference to neither profile, so the target named no profile in any packet written after.
