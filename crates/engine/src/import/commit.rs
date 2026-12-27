@@ -1361,7 +1361,8 @@ impl OwnAuto<'_> {
         self.warn_missed(p.id, "import look");
         if self.open && p.import_look.is_some() {
             p.import_look = Some(p.develop.clone());
-            if self.skipped && self.missed {
+            // The negative worker skips videos even when the default already named Auto.
+            if self.skipped && self.missed && !p.is_video() {
                 // A later stage may replace the settings' white balance, but Before still shows this look.
                 log::warn!(
                     "Auto white balance on imported photo {}: no read for the new default, the import look keeps the preset's numbers",

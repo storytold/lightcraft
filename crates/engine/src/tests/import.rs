@@ -8992,6 +8992,35 @@ fn a_default_switched_to_auto_after_preparation_reports_each_affected_import_loo
 }
 
 #[test]
+fn a_video_skipped_by_the_negative_worker_does_not_report_a_changed_default() {
+    use crate::import::{ImportJob, ImportOptions, commit_prepared};
+    let src = temp_dir("auto-wb-skip-video");
+    write_png(&src.join("clip.png"), 40);
+    let mut s = Session::new().with_fs();
+    let probe = s.media.file_probe.clone().unwrap();
+    s.media.file_probe = Some(std::sync::Arc::new(move |path: &str| {
+        let mut info = probe(path)?;
+        info.kind = lightcraft_catalog::MediaKind::Video;
+        Ok(info)
+    }));
+    let mut preset = auto_foreign_preset();
+    preset.settings["negative"] = json!({"enabled": true});
+    s.import_defaults.other_preset = Some(preset.id.clone());
+    s.presets.push(preset);
+    let mut job = ImportJob::new(&mut s, ImportOptions::default()).unwrap();
+    let prepared = job.prepare(&[src.join("clip.png").to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+    assert!(prepared.auto_reads_with_pixels().is_empty());
+    let logs = crate::presets::tests::logged_during(|| {
+        commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+    });
+    let p = photo_named(&s, "clip.png");
+    assert!(p.is_video());
+    assert_eq!(p.import_look.as_ref().unwrap().wb.mode, lightcraft_develop::WbMode::Auto);
+    assert!(!logs.iter().any(|line| line.contains("Auto white balance")), "{logs:?}");
+    let _ = std::fs::remove_dir_all(src);
+}
+
+#[test]
 fn a_catalog_record_with_no_worker_does_not_report_a_missed_auto_read() {
     use crate::import::{FileFacts, LookDefaults, OwnAuto, start_from_file};
     use lightcraft_catalog::{Photo, Source};

@@ -287,7 +287,7 @@ impl ScanReader {
         let mut cut = false;
         let mut gone = std::collections::HashSet::new();
         for chunk in asked.chunks(batch) {
-            let read: Vec<Option<(Option<ScanRead>, Option<AutoRead>)>> = on_read_pool(|| {
+            let read = on_read_pool(|| {
                 let read_one = |a: &Ask| {
                     if cancel.load(Relaxed) {
                         return None;
@@ -326,7 +326,7 @@ impl ScanReader {
                     });
                     Some((scan, auto_read))
                 };
-                chunk.par_iter().map(read_one).collect()
+                chunk.par_iter().map(read_one).collect::<Vec<_>>()
             });
             for (a, read) in chunk.iter().zip(read) {
                 let Some(slot) = items.get_mut(a.i) else { continue };
