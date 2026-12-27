@@ -311,6 +311,37 @@ fn a_click_beside_a_corner_button_just_clicked_brings_back_no_earlier_warnings()
     }
 }
 
+/// A click with another mouse button and then a left click count as a double-click too: that left click switches both
+/// ends' warnings, it does not bring back those of an earlier click on the plot.
+#[test]
+fn a_left_click_after_a_middle_click_brings_back_no_earlier_warnings() {
+    use egui::PointerButton::{Middle, Primary};
+    let mut h = edit_panel();
+    let pos = rect(&h, "histogram").center();
+    let click = |h: &mut Headless, button| {
+        for pressed in [true, false] {
+            h.app.synthetic.push(egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE });
+            h.step();
+        }
+    };
+    h.app.ui.show_clipping = ClippingWarnings::One(ClippingEnd::Shadows);
+    h.app.synthetic.push(egui::Event::PointerMoved(pos));
+    h.step();
+    click(&mut h, Primary);
+    assert_eq!(h.app.ui.show_clipping, ClippingWarnings::Both(false));
+    after(&mut h, 0.7);
+    click(&mut h, Middle);
+    assert_eq!(h.app.ui.show_clipping, ClippingWarnings::Both(false));
+    click(&mut h, Primary);
+    assert_eq!(h.app.ui.show_clipping, ClippingWarnings::Both(true));
+    // and two left clicks still leave them as they were
+    h.app.ui.show_clipping = ClippingWarnings::One(ClippingEnd::Shadows);
+    after(&mut h, 0.7);
+    click(&mut h, Primary);
+    click(&mut h, Primary);
+    assert_eq!(h.app.ui.show_clipping, ClippingWarnings::One(ClippingEnd::Shadows));
+}
+
 /// The strip under the plot — the readout and the EXIF line — is not a zone: a drag there leaves
 /// every control alone.
 #[test]
