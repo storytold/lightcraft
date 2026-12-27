@@ -797,6 +797,83 @@ fn a_cached_xmp_only_row_doesnt_keep_the_files_other_sliders() {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+/// Review of #6885: choosing a lens profile is a person's change also when the lens correction was already on (the
+/// camera defaults or a lens refresh turned it on, so the choice changes no develop setting). The photo and its virtual
+/// copy each get a History step, which outranks the record's word that nobody made its settings: a catalog import then
+/// keeps the photo's settings and the chosen lens and counts the photo, and one undo takes the steps and the lens
+/// back. Before, the choice left no step and the photo read as nobody's, so the catalog's settings replaced its own.
+#[test]
+fn a_lens_chosen_with_the_correction_already_on_is_kept_by_a_catalog_import() {
+    use SqlValue::{Integer as I, Null as N, Text as T};
+    use lightcraft_catalog::SettingsBy;
+    use lightcraft_develop::LensSource;
+    let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-6885-lens-on-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Photos")).unwrap();
+    std::fs::write(dir.join("Photos/test.ARW"), b"original").unwrap();
+    let mut tables = one_row(photo_tables((dir.to_str().unwrap(), "")));
+    tables.push((
+        "Adobe_imageDevelopSettings",
+        "id_local INTEGER PRIMARY KEY, image, text, hasDevelopAdjustmentsEx",
+        vec![vec![N, I(1), T("s = { Exposure2012 = -0.5, LensProfileEnable = 0 }".into()), I(1)]],
+    ));
+    let source = dir.join("source.lrcat");
+    std::fs::write(&source, native_catalog_rows(&tables, None)).unwrap();
+    let mut s = crate::Session::new();
+    s.media.file_probe = Some(Arc::new(|_| {
+        let mut meta = lightcraft_catalog::Meta { focal_mm: Some(50.0), ..Default::default() };
+        meta.make = "Testcam".into();
+        meta.camera = "Testcam TC-1".into();
+        let kind = lightcraft_catalog::MediaKind::Raw;
+        Ok(crate::media::ProbeInfo { format: "ARW".into(), kind, width: 20, height: 10, file_size: 8, meta, ..Default::default() })
+    }));
+    let path = read(&source).unwrap().photos[0].path.clone();
+    let mut import = crate::import::ImportJob::new(&mut s, crate::import::ImportOptions::default()).unwrap();
+    let files = import.prepare_files(vec![path.clone()], &AtomicBool::new(false));
+    let id = PhotoId(crate::import::commit_prepared(&mut s, &import.opts, import.now(), files).unwrap().imported[0]);
+    // the correction on, as the camera defaults or a lens refresh turn it on: no person's change
+    let mut on = (*s.catalog.photo(id).unwrap().develop).clone();
+    on.optics.lens_profile = true;
+    s.catalog.apply(Op::SetDevelop { id, settings: Arc::new(on), label: "Lens Corrections".into(), edited: None }).unwrap();
+    let copy = Photo { id: PhotoId(id.0 + 100), copy_of: Some(id), ..(**s.catalog.photo(id).unwrap()).clone() };
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
+    let ids = [id, PhotoId(id.0 + 100)];
+    for i in ids {
+        let p = s.catalog.photo(i).unwrap();
+        assert!(p.develop.optics.lens_profile && p.history.is_empty(), "photo {}", i.0);
+        assert_eq!(p.settings_by(), SettingsBy::NoOne, "photo {}", i.0);
+    }
+    let db = lightcraft_lensdb::LensDb::parse(
+        r#"<lensdatabase><camera><maker>Testcam</maker><model>TC-1</model><mount>T</mount><cropfactor>1</cropfactor></camera>
+  <lens><maker>Testcam</maker><model>Testcam 50mm f/1.8</model><mount>T</mount><cropfactor>1</cropfactor>
+    <calibration><distortion model="poly3" focal="50" k1="-0.01" /></calibration></lens></lensdatabase>"#,
+    )
+    .unwrap();
+    let info = (s.media.file_probe.clone().unwrap())(&path).unwrap();
+    let ops = crate::cmd::lens_choice::ops_for(&s, id, &db, "Testcam 50mm f/1.8", &info).unwrap();
+    s.commit("Choose Lens Profile", Op::Batch { ops }).unwrap();
+    for i in ids {
+        let p = s.catalog.photo(i).unwrap();
+        assert_eq!(p.embedded_lens.as_ref().map(|l| l.source), Some(LensSource::Chosen), "photo {}", i.0);
+        assert!(p.edited_here(), "photo {}: a person chose the lens: {:?} {:?}", i.0, p.history, p.settings_by());
+        assert_eq!(p.history.last().map(|h| h.settings.optics.lens_profile), Some(true), "photo {}", i.0);
+    }
+    let mut job = crate::lightroom_job::LightroomJob::new(&mut s, source.clone(), false).unwrap();
+    let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
+    let r = crate::lightroom_job::commit_prepared(&mut s, prepared).unwrap().report;
+    let p = s.catalog.photo(id).unwrap();
+    assert!(p.develop.optics.lens_profile && p.develop.light.exposure == 0.0, "the photo's own settings stay: {r}");
+    assert_eq!(p.embedded_lens.as_ref().map(|l| l.source), Some(LensSource::Chosen), "{r}");
+    assert_eq!(r["preservedExistingEdits"], 1, "the photo is counted: {r}");
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    for i in ids {
+        let p = s.catalog.photo(i).unwrap();
+        assert!(p.embedded_lens.is_none() && p.history.is_empty(), "photo {}: one undo takes the choice back", i.0);
+        assert_eq!(p.settings_by(), SettingsBy::NoOne, "photo {}", i.0);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
 /// Review of #6885: a virtual copy whose master has only its file's settings (its sidecar's Exposure and Contrast; the
 /// master's row brings none) and whose own row has only a cached packet (Exposure): the copy's packet goes on the import
 /// look, so the file's Contrast isn't left under it, and no edit is counted as kept. Before, the copy kept the sidecar's

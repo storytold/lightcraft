@@ -69,19 +69,24 @@ pub(crate) fn ops_for(
             meta.lens = name.to_string();
             ops.push(Op::SetMeta { id: f.id, meta: Box::new(meta) });
         }
-        if !f.develop.optics.lens_profile {
+        let label = "Lens Profile";
+        let settings = if f.develop.optics.lens_profile {
+            f.develop.clone()
+        } else {
             let mut d = (*f.develop).clone();
             d.optics.lens_profile = true;
             let settings = std::sync::Arc::new(d);
-            let label = "Lens Corrections";
             ops.push(Op::SetDevelop { id: f.id, settings: settings.clone(), label: label.into(), edited: Some((s.clock)()) });
-            // a change of the person's, in History as every other one (a first edit also lists where it started)
-            if f.history.is_empty() {
-                let start = HistoryStep { label: lightcraft_catalog::IMPORT_STEP.into(), settings: f.develop.clone(), start: true };
-                ops.push(Op::PushHistory { id: f.id, step: start });
-            }
-            ops.push(Op::PushHistory { id: f.id, step: HistoryStep { label: label.into(), settings, start: false } });
+            settings
+        };
+        // a change of the person's, in History as every other one, also when the correction was already on: the
+        // record's word that nobody made its settings outranks a chosen lens, a History step outranks the word (#3434).
+        // A first edit also lists where it started.
+        if f.history.is_empty() {
+            let start = HistoryStep { label: lightcraft_catalog::IMPORT_STEP.into(), settings: f.develop.clone(), start: true };
+            ops.push(Op::PushHistory { id: f.id, step: start });
         }
+        ops.push(Op::PushHistory { id: f.id, step: HistoryStep { label: label.into(), settings, start: false } });
     }
     Ok(ops)
 }
