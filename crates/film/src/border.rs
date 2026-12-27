@@ -33,6 +33,9 @@ const GAP: f32 = 0.25;
 const ACCEPT: f32 = 0.3;
 /// The most the channels of a colourless light differ by (a colour negative's base is orange).
 const NEUTRAL: f32 = 1.3;
+/// The least red over blue, against the light through the holes, of film that carries the orange
+/// mask of a colour negative.
+const MASKED: f32 = 2.0;
 /// A line across the film is bare when at least this share of it is not exposed.
 const BARE: f32 = 0.95;
 
@@ -604,10 +607,27 @@ fn slide_rows(img: &Img, light: f32) -> (Window, Vec<Option<Holes>>) {
     (whole, rows)
 }
 
+/// Red over blue of the film between the holes of a row, against that of the light through them (so
+/// the scan's white balance drops out). `None` when the film there is as black as the holder.
+fn tint(img: &Img, win: Window, s: usize, holes: Holes, light: f32) -> Option<f32> {
+    let row = || win.lines(s, 0.0).flat_map(|i| (0..holes.inner).map(move |t| win.at(s, i, t, img.w)));
+    // the red and blue of the cells with a luma in `range`
+    let sum = |from: f32, to: f32| {
+        row()
+            .filter(|&c| img.luma.get(c).is_some_and(|&l| l > from && l <= to))
+            .filter_map(|c| img.rgb.get(c))
+            .fold((0.0f32, 0.0f32), |(red, blue), p| (red + p[0], blue + p[2]))
+    };
+    let (red, blue) = sum(0.005 * light, 0.2 * light);
+    let (lamp_red, lamp_blue) = sum(0.4 * light, f32::INFINITY);
+    (red > 0.0 && blue > 0.0 && lamp_red > 0.0).then(|| (red / blue) * (lamp_blue / lamp_red))
+}
+
 /// A slide: the film beside its holes is as dark as the holder, so there is no rebate to read. The
 /// frame is 24 mm high midway between the rows of holes, and runs along as far as the picture shows.
-/// `None` when the scan is not read as a slide.
-fn slide(img: &Img, light: f32, hint: Option<Format>, (win, rows): (Window, Vec<Option<Holes>>)) -> Option<Slide> {
+/// `None` when the scan is not read as a slide; `Some(None)` when what is as dark as that is a dense
+/// colour negative.
+fn slide(img: &Img, light: f32, hint: Option<Format>, (win, rows): (Window, Vec<Option<Holes>>)) -> Option<Option<Slide>> {
     let across =
         [(TOP, BOTTOM), (LEFT, RIGHT)].into_iter().find_map(|(a, b)| Some((a, rows.get(a).copied().flatten()?, b, rows.get(b).copied().flatten()?)));
     let (near, first, far, second) = across?;
@@ -620,8 +640,13 @@ fn slide(img: &Img, light: f32, hint: Option<Format>, (win, rows): (Window, Vec<
         quantile(&v, 0.4)
     };
     let dark = beside(near, first).max(beside(far, second));
+    // a dense negative exposed over its holes is as dark there, but keeps the colour of its mask
+    let masked = |s: usize, h: Holes| tint(img, win, s, h, light).is_some_and(|t| t > MASKED);
     if dark >= 0.09 * light {
         return None;
+    }
+    if masked(near, first) && masked(far, second) {
+        return Some(None);
     }
     let [x0, y0, x1, y1] = win.0;
     let flat = near == TOP;
@@ -667,7 +692,7 @@ fn slide(img: &Img, light: f32, hint: Option<Format>, (win, rows): (Window, Vec<
         start = ((middle - length / 2.0).max(a as f32)) as usize;
         end = ((middle + length / 2.0).min(b as f32)) as usize;
     }
-    Some(Slide { rect: if flat { [start, lo, end, hi] } else { [lo, start, hi, end] }, rows })
+    Some(Some(Slide { rect: if flat { [start, lo, end, hi] } else { [lo, start, hi, end] }, rows }))
 }
 
 // ---- more than one frame -----------------------------------------------------------------------
@@ -801,11 +826,13 @@ pub(crate) fn locate(pixels: &[[f32; 3]], w: usize, h: usize, given_base: Option
         .as_ref()
         .and_then(|(t, img)| Some((*t, slide(img, light, hint, slide_rows(img, light))?)))
         .or_else(|| Some((0.0, slide(&flat, light, hint, (whole, rows))?)));
-    if let Some((angle, Slide { rect, rows })) = found {
+    // (the holder is darker still than the dense picture of such a negative)
+    let floor = if matches!(found, Some((_, None))) { FILM / 8.0 } else { FILM };
+    if let Some((angle, Some(Slide { rect, rows }))) = found {
         // (a slide that does not fit is declined here: it has no rebate to be read as a negative)
         return finish(angle, Reading { rect, rows, confidence: 0.5, lean: 0.0, over_holes: false }, (w, h), hint);
     }
-    let lit = |luma: &[f32]| largest_group(&luma.iter().map(|&l| l > FILM * light).collect::<Vec<_>>(), w, h);
+    let lit = |luma: &[f32]| largest_group(&luma.iter().map(|&l| l > floor * light).collect::<Vec<_>>(), w, h);
     let mask = lit(&cells.luma);
     // (a few holes are under a hundredth of the scan)
     let bright = quantile(&cells.luma, 0.999);
@@ -1125,6 +1152,25 @@ mod tests {
         assert!(found.rect[2] < 0.77, "{found:?}");
         // two frames are left to the strip reader, exposed over their holes or not
         assert!(locate(&over_holes(&[[0.0, 0.11, 0.45, 0.89], [0.55, 0.11, 1.0, 0.89]]), W, H, None, None).is_none());
+    }
+
+    /// A colour negative so dense that its picture is as dark as a slide's rebate, exposed over the
+    /// holes: it keeps the colour of its mask, so it is not cut to a slide's 24 mm.
+    #[test]
+    fn a_dense_negative_over_its_holes_keeps_the_films_height() {
+        let scan = render(|x, u, v| {
+            if ((0.12..0.20).contains(&v) || (0.80..0.88).contains(&v)) && x % 41 < 16 {
+                [1.0; 3]
+            } else if (0.12..0.88).contains(&v) {
+                picture(u, v).map(|c| c * 0.1)
+            } else if (0.1..0.9).contains(&v) {
+                BASE.map(|b| b * 0.2)
+            } else {
+                [0.0004; 3]
+            }
+        });
+        let found = locate(&scan, W, H, None, None).expect("a frame");
+        assert!(found.rect[3] - found.rect[1] > 0.75 && found.rect[2] - found.rect[0] > 0.9, "{found:?}");
     }
 
     /// A flat sky along one side is darker than the rebate on another: the coloured band is the film.

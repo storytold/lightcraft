@@ -179,7 +179,9 @@ function of the scan's pixels (film is a layer 1 crate) with two detectors, chos
   density steps, the place where the film leaves the base, the window's own edge, and a place just inside a row of
   sprocket holes. The four edges are chosen together: a candidate loses when the film just outside it is not bare, or
   when bare film is left just inside it, and the shapes of the film formats are preferred. When no side of the holder shows, the rows of holes give the turn.
-  A slide, whose border is as dark as the holder, is turned by its rows of holes and placed between them: its length is
+  A slide, whose border is as dark as the holder, is turned by its rows of holes and placed between them (a dense colour
+  negative exposed over its holes is as dark there, but still has the colour of its orange mask, and is read as a
+  negative): its length is
   what the picture shows when that is a frame's (36, 18 or 65 mm), the stated or 36 mm length when the picture fades out
   short of it, and the frame nearest the middle when dark film parts several. A slide without the shape of the format
   asked for is declined. Film exposed over its holes along nearly its whole length is cropped to the film window, with no
