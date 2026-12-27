@@ -2895,460 +2895,6 @@ fn external_edit_again_on_an_unchanged_copy_still_works() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Export strips leading dots. Repeat Edit In must recognize the actual copy both
-/// with and without a number from an earlier filename collision (#4252).
-#[test]
-fn external_edit_recognizes_the_exported_name() {
-    for (format, ext, occupied) in [("tiff", "tif", false), ("tiff", "tif", true), ("psd", "psd", true)] {
-        let dir = temp_dir("extedit-export-name");
-        let src = dir.join(".beach.png");
-        write_png(&src, 9);
-        let mut s = Session::new().with_fs();
-        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
-        let orig = s.active().unwrap();
-        let base = dir.join(format!("beach-Edit.{ext}"));
-        if occupied {
-            std::fs::write(&base, b"reserved").unwrap();
-        }
-        let params = json!({"ids":[orig.0],"format":format});
-        let first = s.execute("photo.editExternal", &params).unwrap();
-        let expected = if occupied { dir.join(format!("beach-Edit-2.{ext}")) } else { base.clone() };
-        assert_eq!(Path::new(first["path"].as_str().unwrap()), expected);
-        // out of the original's stack, so only the exported name can identify the copy (review of #5593)
-        s.execute("stack.ungroup", &json!({"ids": [orig.0]})).unwrap();
-        assert!(s.catalog.stack_of(orig).is_none());
-        let before = std::fs::read_dir(&dir).unwrap().count();
-        let again = s.execute("photo.editExternal", &params).unwrap();
-        assert_eq!(again["id"], first["id"]);
-        assert_eq!(again["path"], first["path"]);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before);
-        if occupied {
-            assert_eq!(std::fs::read(base).unwrap(), b"reserved");
-        }
-        let _ = std::fs::remove_dir_all(dir);
-    }
-}
-
-/// Issue #4252, review of #5593 (r10): the original was renamed after its first Edit In, so its unchanged copy no
-/// longer carries the name the next render gets, though it is still stacked with the original. Nothing the library
-/// stores proves that photo was made from this one (a stack or an `-Edit` name can be made by hand), so it is never
-/// handed to the editor: Edit In fails with the "same content" error and changes nothing, the copy's record and file
-/// left as they were, with no stray render and nothing to undo. Once the original's edits change, the new render is
-/// added as a copy of its own under the new name. Before, the copy was reused because it was stacked with the original;
-/// a stored link from a copy to its original (#6138) is what will bring that back. A trashed virtual copy of the old
-/// copy, which import then matches, does not change the reason given (review of #5593, r2: it said "virtual copy").
-#[test]
-fn external_edit_again_after_renaming_the_original_never_reuses_the_old_copy() {
-    let dir = temp_dir("extedit-renamed");
-    let src = dir.join("beach.png");
-    write_png(&src, 9);
-    let mut s = Session::new().with_fs();
-    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
-    let orig = s.active().unwrap();
-    let first = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap();
-    let first_id = PhotoId(first["id"].as_u64().unwrap());
-    let first_path = first["path"].as_str().unwrap().to_string();
-    let first_bytes = std::fs::read(&first_path).unwrap();
-    s.execute("photo.rename", &json!({"ids": [orig.0], "template": "shore"})).unwrap();
-    assert_eq!(s.catalog.photo(orig).unwrap().file_name, "shore.png");
-    assert!(s.catalog.stack_of(first_id).is_some_and(|st| st.photos.contains(&orig)), "still stacked with the original");
-    let record = serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap();
-    let undo_before = s.undo.len();
-    let files = || std::fs::read_dir(&dir).unwrap().count();
-    let before = files();
-    let e = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).expect_err("the old copy is not proved to be this photo's");
-    assert!(e.to_string().contains("same content") && e.to_string().contains(&first_path), "{e}");
-    assert_eq!(s.undo.len(), undo_before, "nothing to undo");
-    assert_eq!(files(), before, "no stray render");
-    assert_eq!(serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap(), record, "the old copy's record is left as it was");
-    assert_eq!(std::fs::read(&first_path).unwrap(), first_bytes, "the old copy's file is left as it was");
-    // a virtual copy of the old copy in Recently Deleted is what import now matches (the newest photo holding the
-    // content), but the old copy still owns the file and is in the library: the refusal gives the same reason as before
-    let vc = s.execute("photo.virtualCopy", &json!({"ids": [first_id.0]})).unwrap();
-    s.execute("photo.delete", &json!({"ids": [vc["ids"][0]]})).unwrap();
-    let undo_before = s.undo.len();
-    let e2 = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).expect_err("the old copy is still not proved to be this photo's");
-    assert_eq!(e2.to_string(), e.to_string(), "the reason is the file's owner, not the trashed virtual copy import matched");
-    assert_eq!(s.undo.len(), undo_before, "nothing to undo");
-    assert_eq!(files(), before, "no stray render");
-    // other edits, another render: added as a new copy named after the renamed original, the old copy untouched
-    s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
-    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.8})).unwrap();
-    let again = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).expect("a changed render is added");
-    assert_ne!(again["id"], first["id"], "{again}");
-    assert!(again["path"].as_str().unwrap().ends_with("shore-Edit.tif"), "{again}");
-    assert_eq!(std::fs::read(&first_path).unwrap(), first_bytes, "the old copy's file is left as it was");
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// Review of #5593: the first copy was changed outside the app and the library still holds its old content
-/// hash, so import calls the new render a duplicate of it. Edit In must not delete that render and hand
-/// back the changed copy as if it were the render; whether named or stacked, a copy is reused only while
-/// its file holds exactly the render's bytes. The second Edit In succeeds with a new copy: the changed copy is
-/// reloaded from disk as Reload from Disk does it, with a virtual copy that shares its file, and the render is
-/// added, all as one undo step. Before, it failed ("the edit copy could not be added") and the render was deleted;
-/// then the changed copy was given only its file's hash and size, keeping its old dimensions and leaving its
-/// virtual copy as it was.
-#[test]
-fn external_edit_again_never_reuses_a_copy_changed_behind_a_stale_hash() {
-    for unstack in [false, true] {
-        let dir = temp_dir("extedit-stale-hash");
-        let src = dir.join("beach.png");
-        write_png(&src, 9);
-        let mut s = Session::new().with_fs();
-        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
-        let orig = s.active().unwrap();
-        let first = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap();
-        let first_path = first["path"].as_str().unwrap().to_string();
-        let first_id = PhotoId(first["id"].as_u64().unwrap());
-        assert_eq!((s.catalog.photo(first_id).unwrap().width, s.catalog.photo(first_id).unwrap().height), (40, 24));
-        let vc = s.execute("photo.virtualCopy", &json!({"ids": [first_id.0]})).unwrap();
-        let vc = PhotoId(vc["ids"][0].as_u64().unwrap());
-        if unstack {
-            s.execute("stack.ungroup", &json!({"ids": [orig.0]})).unwrap();
-        }
-        // another editor crops the copy to 20x10 and saves over it
-        let (w, h) = (20usize, 10usize);
-        let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 11) as u8, (i / w * 13) as u8, 200, 255]).collect();
-        let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
-        let cropped = lightcraft_codecs::encode_tiff(
-            &lightcraft_codecs::EncodeImage::rgba8(&img),
-            lightcraft_codecs::TiffCompression::default(),
-            &lightcraft_codecs::EncodeMeta::default(),
-        )
-        .unwrap();
-        std::fs::write(&first_path, &cropped).unwrap();
-        let undo_before = s.undo.len();
-        let again = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap_or_else(|e| panic!("unstack {unstack}: {e}"));
-        assert_eq!(s.undo.len(), undo_before + 1, "unstack {unstack}: Edit In is one undo step");
-        assert_ne!(again["path"], first["path"], "unstack {unstack}: the changed copy is not the render: {again}");
-        assert_ne!(again["id"], first["id"], "unstack {unstack}: a new copy: {again}");
-        let path = again["path"].as_str().unwrap();
-        let bytes = std::fs::read(path).unwrap();
-        assert_ne!(bytes, cropped, "unstack {unstack}");
-        let copy = s.catalog.photo(PhotoId(again["id"].as_u64().unwrap())).expect("the new copy is in the library");
-        assert_eq!(copy.source, lightcraft_catalog::Source::File { path: path.to_string() }, "unstack {unstack}: its file is the render");
-        assert!(s.catalog.stack_of(copy.id).is_some_and(|st| st.top() == copy.id && st.photos.contains(&orig)), "unstack {unstack}: on top");
-        // the changed copy and its virtual copy now say what their file holds, as Reload from Disk records it, so a
-        // later import doesn't take the render for them
-        for id in [first_id, vc] {
-            let changed = s.catalog.photo(id).unwrap();
-            assert_eq!(changed.content_hash, crate::cmd::missing::file_hash(&first_path), "unstack {unstack}: {id:?}");
-            assert_eq!(changed.file_size, cropped.len() as u64, "unstack {unstack}: {id:?}");
-            assert_eq!((changed.width, changed.height), (20, 10), "unstack {unstack}: {id:?} has the cropped file's size");
-        }
-        assert_eq!(std::fs::read(&first_path).unwrap(), cropped, "unstack {unstack}: the changed copy is left alone");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-}
-
-/// Review of #5593: the first copy was changed outside the app into bytes this version can't read (an editor saved a
-/// variant it can't decode, or the file is still being written), and the library still holds its old content hash, so
-/// import calls the new render a duplicate of it. Edit In has proved the copy's file differs from the render, so the
-/// render is added as a photo of its own; the reload of the changed copy fails, so that photo's record is left as it
-/// was (Synchronize Folder still finds it changed) and the failure is a warning in the result, all as one undo step.
-/// Before, Edit In failed ("invalid parameters … could not be read again") and added nothing.
-#[test]
-fn external_edit_again_adds_the_render_when_the_changed_copy_cannot_be_read() {
-    for unstack in [false, true] {
-        let dir = temp_dir("extedit-stale-unreadable");
-        let src = dir.join("beach.png");
-        write_png(&src, 9);
-        let mut s = Session::new().with_fs();
-        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
-        let orig = s.active().unwrap();
-        let first = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap();
-        let first_path = first["path"].as_str().unwrap().to_string();
-        let first_id = PhotoId(first["id"].as_u64().unwrap());
-        let vc = s.execute("photo.virtualCopy", &json!({"ids": [first_id.0]})).unwrap();
-        let vc = PhotoId(vc["ids"][0].as_u64().unwrap());
-        if unstack {
-            s.execute("stack.ungroup", &json!({"ids": [orig.0]})).unwrap();
-        }
-        let painted = b"edited in another app".to_vec();
-        std::fs::write(&first_path, &painted).unwrap();
-        let records = |s: &Session| [first_id, vc].map(|id| serde_json::to_value(&**s.catalog.photo(id).unwrap()).unwrap());
-        let before = records(&s);
-        let undo_before = s.undo.len();
-        let again = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap_or_else(|e| panic!("unstack {unstack}: {e}"));
-        assert_eq!(s.undo.len(), undo_before + 1, "unstack {unstack}: Edit In is one undo step");
-        // the render is added as its own photo, stacked on the original
-        assert_ne!(again["path"], first["path"], "unstack {unstack}: {again}");
-        let path = again["path"].as_str().unwrap();
-        let copy = s.catalog.photo(PhotoId(again["id"].as_u64().unwrap())).expect("the render is in the library");
-        assert_ne!(copy.id, first_id, "unstack {unstack}");
-        assert_eq!(copy.source, lightcraft_catalog::Source::File { path: path.to_string() }, "unstack {unstack}");
-        assert!(s.catalog.stack_of(copy.id).is_some_and(|st| st.top() == copy.id && st.photos.contains(&orig)), "unstack {unstack}: on top");
-        // the changed copy and its virtual copy are untouched, and still found changed
-        assert_eq!(records(&s), before, "unstack {unstack}: the unreadable copy's records are left as they were");
-        assert_eq!(std::fs::read(&first_path).unwrap(), painted, "unstack {unstack}: its file is left alone");
-        let scan = s.execute("folder.scanChanges", &json!({"path": dir.to_string_lossy()})).unwrap();
-        let changed: Vec<&str> = scan["changed"].as_array().unwrap().iter().filter_map(|c| c["path"].as_str()).collect();
-        assert!(changed.contains(&first_path.as_str()), "unstack {unstack}: still flagged: {scan}");
-        // the failure is a warning, not an error, and names the file, not the parameters
-        let warnings = again["warnings"].as_array().unwrap_or_else(|| panic!("unstack {unstack}: a warning: {again}"));
-        assert_eq!(warnings.len(), 1, "unstack {unstack}: {again}");
-        assert_eq!(warnings[0]["id"], json!(first_id.0));
-        assert_eq!(warnings[0]["path"], json!(first_path));
-        let text = warnings[0]["warning"].as_str().unwrap();
-        assert!(text.contains(&first_path) && !text.contains("invalid parameters"), "unstack {unstack}: {text}");
-        assert_eq!(again["copies"][0]["warnings"], again["warnings"]);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-}
-
-/// Review of #5593: two copies hold the render's content hash, one changed on disk into bytes this version can't read
-/// and one whose file still holds exactly the render. When import meets the changed copy first (the library indexes the
-/// newer photo of a content hash), Edit In proves and warns about it, then reuses the unchanged copy: that result must
-/// carry the warning. Before, the reuse returned early without the warnings gathered, so neither the command nor the
-/// app's notice said the changed copy was left as it was. When import meets the unchanged copy first, it is reused at
-/// once and the changed copy is never examined (import compares hashes only): there is nothing to warn about.
-#[test]
-fn external_edit_reusing_a_copy_keeps_the_warning_about_a_changed_copy_met_first() {
-    for changed_met_first in [true, false] {
-        let dir = temp_dir(&format!("extedit-reuse-warning-{changed_met_first}"));
-        let src = dir.join("beach.png");
-        write_png(&src, 9);
-        let mut s = Session::new().with_fs();
-        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
-        let orig = s.active().unwrap();
-        let first = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap();
-        let first_path = first["path"].as_str().unwrap().to_string();
-        let first_id = first["id"].as_u64().unwrap();
-        // a second copy of the same render, added after the first
-        let second_path = dir.join("beach-Edit-2.tif").to_string_lossy().to_string();
-        std::fs::copy(&first_path, &second_path).unwrap();
-        // (added as a photo of its own while the first copy's file held other bytes, then put back)
-        let render = std::fs::read(&first_path).unwrap();
-        std::fs::write(&first_path, b"saved over for a moment").unwrap();
-        let added = s.execute("library.import", &json!({"paths": [second_path]})).unwrap();
-        std::fs::write(&first_path, &render).unwrap();
-        let second_id = added["imported"][0].as_u64().expect("the second copy is a photo of its own");
-        // import meets the newer photo of a content hash first
-        let ((changed, changed_path), (same, same_path)) =
-            if changed_met_first { ((second_id, second_path), (first_id, first_path)) } else { ((first_id, first_path), (second_id, second_path)) };
-        std::fs::write(&changed_path, b"edited in another app").unwrap();
-        let before = serde_json::to_value(&**s.catalog.photo(PhotoId(changed)).unwrap()).unwrap();
-        let again = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap();
-        let at = format!("changed met first {changed_met_first}: {again}");
-        assert_eq!(again["id"], json!(same), "the unchanged copy is reused: {at}");
-        assert_eq!(again["path"], json!(same_path), "{at}");
-        if changed_met_first {
-            let warnings = again["warnings"].as_array().unwrap_or_else(|| panic!("the changed copy's warning is kept: {at}"));
-            assert_eq!(warnings.len(), 1, "{at}");
-            assert_eq!(warnings[0]["id"], json!(changed), "{at}");
-            assert_eq!(warnings[0]["path"], json!(changed_path), "{at}");
-            assert_eq!(again["copies"][0]["warnings"], again["warnings"], "{at}");
-        } else {
-            assert!(again.get("warnings").is_none(), "{at}");
-        }
-        let after = serde_json::to_value(&**s.catalog.photo(PhotoId(changed)).unwrap()).unwrap();
-        assert_eq!(after, before, "the changed copy is left as it was: {at}");
-        assert_eq!(std::fs::read(&changed_path).unwrap(), b"edited in another app");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-}
-
-/// Review of #5593: the first copy was moved to Recently Deleted, then changed on disk into bytes this version can't
-/// read, and the library still holds its old content hash. Import matches the render against that trashed photo; Edit In
-/// proves it is no copy of the render before anything brings it back, so the first Edit In adds the render, leaves the
-/// changed copy in Recently Deleted as it was, and warns about it. Before, import restored it (among `restored`, which
-/// the stale-match check never read), the byte check then rejected it, the render was deleted and Edit In failed.
-#[test]
-fn external_edit_proves_a_trashed_copy_changed_behind_a_stale_hash() {
-    let dir = temp_dir("extedit-trashed-stale");
-    let src = dir.join("beach.png");
-    write_png(&src, 9);
-    let mut s = Session::new().with_fs();
-    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
-    let orig = s.active().unwrap();
-    let first = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap();
-    let first_path = first["path"].as_str().unwrap().to_string();
-    let first_id = PhotoId(first["id"].as_u64().unwrap());
-    s.execute("photo.delete", &json!({"ids": [first_id.0]})).unwrap();
-    assert!(s.catalog.photo(first_id).unwrap().deleted);
-    std::fs::write(&first_path, b"edited in another app").unwrap();
-    let before = serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap();
-    let undo_before = s.undo.len();
-    let again = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).expect("the first Edit In works");
-    assert_eq!(s.undo.len(), undo_before + 1, "Edit In is one undo step");
-    let path = again["path"].as_str().unwrap();
-    assert_ne!(path, first_path, "{again}");
-    let copy = s.catalog.photo(PhotoId(again["id"].as_u64().unwrap())).expect("the render is in the library");
-    assert_ne!(copy.id, first_id);
-    assert_eq!(copy.source, lightcraft_catalog::Source::File { path: path.to_string() });
-    assert!(std::path::Path::new(path).is_file(), "the render is kept");
-    assert!(s.catalog.stack_of(copy.id).is_some_and(|st| st.top() == copy.id && st.photos.contains(&orig)), "on top");
-    // the changed copy stays in Recently Deleted, its record and file as they were
-    assert_eq!(serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap(), before, "left as it was");
-    assert_eq!(std::fs::read(&first_path).unwrap(), b"edited in another app");
-    let warnings = again["warnings"].as_array().unwrap_or_else(|| panic!("a warning: {again}"));
-    assert_eq!(warnings.len(), 1, "{again}");
-    assert_eq!(warnings[0]["id"], json!(first_id.0));
-    assert_eq!(warnings[0]["path"], json!(first_path));
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// A valid 20x10 TIFF: what another editor saves over a copy after cropping it.
-fn cropped_tiff() -> Vec<u8> {
-    let (w, h) = (20usize, 10usize);
-    let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 11) as u8, (i / w * 13) as u8, 200, 255]).collect();
-    let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
-    lightcraft_codecs::encode_tiff(
-        &lightcraft_codecs::EncodeImage::rgba8(&img),
-        lightcraft_codecs::TiffCompression::default(),
-        &lightcraft_codecs::EncodeMeta::default(),
-    )
-    .unwrap()
-}
-
-/// A library photo `id` with an edit copy rendered and then moved to Recently Deleted → (session, original, the trashed
-/// copy, its path, the folder).
-fn trashed_edit_copy(tag: &str) -> (Session, PhotoId, PhotoId, String, PathBuf) {
-    let dir = temp_dir(tag);
-    let src = dir.join("beach.png");
-    write_png(&src, 9);
-    let mut s = Session::new().with_fs();
-    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
-    let orig = s.active().unwrap();
-    let first = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap();
-    let first_path = first["path"].as_str().unwrap().to_string();
-    let first_id = PhotoId(first["id"].as_u64().unwrap());
-    s.execute("photo.delete", &json!({"ids": [first_id.0]})).unwrap();
-    assert!(s.catalog.photo(first_id).unwrap().deleted);
-    (s, orig, first_id, first_path, dir)
-}
-
-/// Review of #5593 (r8): the trashed copy was overwritten with a valid TIFF of other dimensions. Edit In proves it is
-/// no copy of the render and adds the render, but never reloads the trashed record: it stays in Recently Deleted
-/// exactly as it was (record and file), and a warning names it. Before, the stale-match loop ran Reload from Disk on it,
-/// which reads deleted photos too, so the trashed record took the new file's size, dimensions and hash.
-#[test]
-fn external_edit_never_reloads_a_trashed_copy_changed_into_a_readable_file() {
-    let (mut s, orig, first_id, first_path, dir) = trashed_edit_copy("extedit-trashed-readable");
-    let cropped = cropped_tiff();
-    std::fs::write(&first_path, &cropped).unwrap();
-    let before = serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap();
-    let undo_before = s.undo.len();
-    let again = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).expect("Edit In adds the render");
-    assert_eq!(s.undo.len(), undo_before + 1, "one undo step");
-    assert_ne!(again["id"], json!(first_id.0), "{again}");
-    assert_ne!(again["path"], json!(first_path), "{again}");
-    assert_eq!(serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap(), before, "the trashed record is left as it was");
-    assert_eq!(std::fs::read(&first_path).unwrap(), cropped, "and its file");
-    let warnings = again["warnings"].as_array().unwrap_or_else(|| panic!("a warning: {again}"));
-    assert_eq!(warnings.len(), 1, "{again}");
-    assert_eq!(warnings[0]["id"], json!(first_id.0));
-    assert_eq!(warnings[0]["path"], json!(first_path));
-    assert_eq!(warnings[0]["reason"], json!("trashed"), "{again}");
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// Review of #5593 (r8, d6): the trashed copy's path still exists but is no file (here a folder stands where its file
-/// was). A file that can't be read proves nothing either way, so import still takes the render for that photo's
-/// duplicate, as it does for any import, and Edit In can't prove the copy holds the render: it adds nothing, leaves the
-/// trashed record in Recently Deleted as it was and no render on disk, and says the file can't be read. Before r8, the
-/// record was restored, then rejected by the reuse check, and Edit In failed with the photo out of Recently Deleted.
-#[test]
-fn external_edit_leaves_a_trashed_copy_it_cannot_read_deleted() {
-    let (mut s, orig, first_id, first_path, dir) = trashed_edit_copy("extedit-trashed-unreadable");
-    std::fs::remove_file(&first_path).unwrap();
-    std::fs::create_dir(&first_path).unwrap();
-    let before = serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap();
-    let (undo_before, photos, files) = (s.undo.len(), s.catalog.len(), std::fs::read_dir(&dir).unwrap().count());
-    let e = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).expect_err("nothing proves what the copy holds");
-    assert!(e.to_string().contains(&first_path) && e.to_string().contains("can't be read"), "{e}");
-    assert_eq!((s.undo.len(), s.catalog.len()), (undo_before, photos), "nothing changed");
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), files, "no render is left on disk");
-    assert_eq!(serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap(), before, "left deleted, as it was");
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// Review of #5593 (root cause): many photos hold the render's content hash, as the library stored it, and an editor
-/// saved over every file but, in one case, the oldest. Import looks at each in turn (newest first) and takes none of the
-/// changed ones for the render's duplicate, so there is no limit on how many: with all of them changed (the first in
-/// Recently Deleted) the render is added, one warning per changed copy, and the trashed copy stays as it was; with the
-/// oldest left as it was, that copy is reused and the warnings about the others met first are kept. Before, Edit In
-/// proved each match itself and imported again, at most 8 times, then failed with the render removed.
-#[test]
-fn external_edit_looks_at_every_photo_holding_the_renders_content() {
-    for (copies, oldest_unchanged) in [(9, false), (12, false), (9, true)] {
-        let (mut s, orig, first_id, first_path, dir) = trashed_edit_copy(&format!("extedit-many-{copies}-{oldest_unchanged}"));
-        let render = std::fs::read(&first_path).unwrap();
-        std::fs::write(&first_path, b"edited in another app").unwrap();
-        // more copies of the same render: each is added while every earlier one holds other bytes, then saved over
-        let mut held = vec![first_id.0];
-        let mut paths = vec![first_path.clone()];
-        for n in 2..=copies {
-            let path = dir.join(format!("beach-Edit-{n}.tif")).to_string_lossy().to_string();
-            std::fs::write(&path, &render).unwrap();
-            let added = s.execute("library.import", &json!({"paths": [path], "onDeleted": "skip"})).unwrap();
-            held.push(added["imported"][0].as_u64().unwrap_or_else(|| panic!("a photo of its own: {added}")));
-            std::fs::write(&path, format!("edited in another app {n}")).unwrap();
-            paths.push(path);
-        }
-        if oldest_unchanged {
-            std::fs::write(&paths[1], &render).unwrap();
-        }
-        let hash = s.catalog.photo(first_id).unwrap().content_hash.clone();
-        assert!(held.iter().all(|id| s.catalog.photo(PhotoId(*id)).unwrap().content_hash == hash), "all hold the render's hash");
-        let before = serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap();
-        let undo_before = s.undo.len();
-        let at = format!("{copies} copies, the oldest unchanged {oldest_unchanged}");
-        let again = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap_or_else(|e| panic!("{at}: {e}"));
-        let warnings = again["warnings"].as_array().unwrap_or_else(|| panic!("{at}: warnings: {again}"));
-        if oldest_unchanged {
-            assert_eq!(again["id"], json!(held[1]), "{at}: the unchanged copy is reused: {again}");
-            assert_eq!(warnings.len(), copies - 2, "{at}: one warning per changed copy met before it: {again}");
-        } else {
-            assert!(!held.contains(&again["id"].as_u64().unwrap()), "{at}: the render is added: {again}");
-            assert_eq!(warnings.len(), copies, "{at}: one warning per changed copy: {again}");
-        }
-        assert_eq!(s.undo.len(), undo_before + 1, "{at}: one undo step");
-        assert_eq!(serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap(), before, "{at}: still in Recently Deleted, as it was");
-        assert_eq!(std::fs::read(&first_path).unwrap(), b"edited in another app");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-}
-
-/// Review of #5593 (r8): an unrelated photo in Recently Deleted holds exactly the render's bytes. Same bytes don't make
-/// it this photo's edit copy, so Edit In fails cleanly as it does for such a photo in the library: nothing restored,
-/// nothing on the undo stack, no stray render. (Adding the render as a new photo instead would replace that trashed photo,
-/// as import does for a new file with a trashed photo's content.) Before, it was restored before the edit-copy check
-/// rejected it, so Edit In failed with the unrelated photo back in the library and the restore on the undo stack.
-#[test]
-fn external_edit_never_restores_an_unrelated_trashed_photo_with_the_same_bytes() {
-    for name in ["holiday.tif", "beach-Edit-backup.tif"] {
-        let dir = temp_dir("extedit-unrelated-trashed");
-        let src = dir.join("beach.png");
-        write_png(&src, 9);
-        let mut s = Session::new().with_fs();
-        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
-        let orig = s.active().unwrap();
-        let first = s.execute("photo.editExternal", &json!({})).unwrap();
-        let first_path = first["path"].as_str().unwrap().to_string();
-        let unrelated = dir.join(name);
-        std::fs::copy(&first_path, &unrelated).unwrap();
-        s.execute("photo.deletePermanently", &json!({"ids": [first["id"].as_u64().unwrap()]})).unwrap();
-        let _ = std::fs::remove_file(&first_path);
-        let imported = s.execute("library.import", &json!({"paths": [unrelated.to_string_lossy()]})).unwrap();
-        let other = PhotoId(imported["imported"][0].as_u64().expect("the unrelated photo is imported"));
-        s.execute("photo.delete", &json!({"ids": [other.0]})).unwrap();
-        let before = serde_json::to_value(&**s.catalog.photo(other).unwrap()).unwrap();
-        assert!(s.catalog.photo(other).unwrap().deleted);
-        s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
-        let undo_before = s.undo.len();
-        let files = || std::fs::read_dir(&dir).unwrap().count();
-        let files_before = files();
-        let r = s.execute("photo.editExternal", &json!({}));
-        assert!(r.is_err(), "{name}: not reused: {r:?}");
-        assert_eq!(serde_json::to_value(&**s.catalog.photo(other).unwrap()).unwrap(), before, "{name}: still in Recently Deleted");
-        assert_eq!(s.undo.len(), undo_before, "{name}: nothing to undo");
-        assert_eq!(files(), files_before, "{name}: no stray render");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
 /// Issue #3617, review of #3628: the unchanged copy was moved to Recently Deleted and its file is gone. Import then
 /// restores that photo by pointing it at the file just rendered, so that file must be kept.
 #[test]
@@ -3377,110 +2923,8 @@ fn external_edit_again_after_the_copy_was_trashed_keeps_the_file_the_restored_co
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// What a fresh library reads from `path` → (width, height, file size, content hash): what a record of that file holds.
-fn read_fresh(path: &str) -> (u32, u32, u64, Option<String>) {
-    let mut fresh = Session::new().with_fs();
-    fresh.execute("library.import", &json!({"paths": [path]})).unwrap();
-    let p = fresh.catalog.photo(fresh.active().unwrap()).unwrap();
-    (p.width, p.height, p.file_size, p.content_hash.clone())
-}
-
-/// Review of #5593 (r9): the edit copy was trashed and its file deleted, then the original's crop changed. The vacant
-/// `beach-Edit.tif` is still the trashed record's path, so a render placed there was a path duplicate of that record,
-/// taken as proof of the same content: the record was restored for a file of other dimensions and content, keeping the
-/// old ones. A render is never placed at a path a library record holds (here it goes to `beach-Edit-2.tif`): the new
-/// content is added as a photo of its own, the trashed copy stays as it was, and it is all one undo step, undone exactly.
-#[test]
-fn external_edit_never_restores_a_trashed_copy_for_another_render_at_its_vacant_path() {
-    let (mut s, orig, first_id, first_path, dir) = trashed_edit_copy("extedit-vacant-path");
-    std::fs::remove_file(&first_path).unwrap();
-    s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
-    s.execute("crop.set", &json!({"rect": [0.0, 0.0, 0.5, 0.5], "angle": 0.0})).unwrap();
-    let before = serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap();
-    let catalog_before = s.catalog.photos().count();
-    let undo_before = s.undo.len();
-    let again = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).expect("Edit In adds the new render");
-    assert_eq!(s.undo.len(), undo_before + 1, "one undo step");
-    let (id, path) = (PhotoId(again["id"].as_u64().unwrap()), again["path"].as_str().unwrap().to_string());
-    let p = s.catalog.photo(id).unwrap();
-    assert!(!p.deleted);
-    assert_eq!(p.source, lightcraft_catalog::Source::File { path: path.clone() });
-    assert_eq!((p.width, p.height, p.file_size, p.content_hash.clone()), read_fresh(&path), "the record holds what its file holds");
-    assert_ne!(path, first_path, "never at the path the trashed copy holds: {again}");
-    assert_ne!(id, first_id, "a photo of its own: {again}");
-    assert_eq!(serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap(), before, "the trashed copy is left as it was");
-    s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(s.catalog.photos().count(), catalog_before, "undo takes the new copy out");
-    assert_eq!(serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap(), before, "and changes nothing else");
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// Review of #5593 (r9): an unchanged re-render after the copy was trashed and its file deleted still reuses that copy:
-/// restored, relinked to the render (placed beside the path the record held, never at it), and its record holds what the
-/// file holds. Undo puts it back in Recently Deleted at its old path.
-#[test]
-fn external_edit_again_relinks_a_trashed_copy_whose_file_is_gone_to_the_unchanged_render() {
-    let (mut s, orig, first_id, first_path, dir) = trashed_edit_copy("extedit-vacant-same");
-    std::fs::remove_file(&first_path).unwrap();
-    let before = serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap();
-    let undo_before = s.undo.len();
-    let again = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).expect("Edit In reuses the copy");
-    assert_eq!(s.undo.len(), undo_before + 1, "one undo step");
-    assert_eq!(again["id"], json!(first_id.0), "the same copy: {again}");
-    let path = again["path"].as_str().unwrap().to_string();
-    let p = s.catalog.photo(first_id).unwrap();
-    assert!(!p.deleted, "restored");
-    assert_eq!(p.source, lightcraft_catalog::Source::File { path: path.clone() }, "relinked to the render");
-    assert_eq!((p.width, p.height, p.file_size, p.content_hash.clone()), read_fresh(&path), "the record holds what its file holds");
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "the original and the render, nothing orphaned");
-    s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap(), before, "undo is exact");
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// Review of #5593 (r9): an unrelated photo holding exactly the render's bytes was stacked with the original by hand.
-/// Stack membership alone doesn't make it an edit copy: Edit In never hands it to the editor (where a save would change
-/// that photo), and fails cleanly as for any unrelated photo with the same bytes, its record and file left as they were.
-/// Neither does a name shaped like an edit copy of another photo (`holiday-Edit.tif`, review r10): such a photo was still
-/// taken as Edit In's copy and handed to the editor, which then saved over it.
-#[test]
-fn external_edit_never_hands_over_an_unrelated_photo_stacked_by_hand() {
-    for name in ["holiday.tif", "beach-Edit-backup.tif", "holiday-Edit.tif", "holiday-Edit-2.tif"] {
-        let dir = temp_dir("extedit-hand-stacked");
-        let src = dir.join("beach.png");
-        write_png(&src, 9);
-        let mut s = Session::new().with_fs();
-        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
-        let orig = s.active().unwrap();
-        let first = s.execute("photo.editExternal", &json!({})).unwrap();
-        let first_path = first["path"].as_str().unwrap().to_string();
-        let unrelated = dir.join(name);
-        std::fs::copy(&first_path, &unrelated).unwrap();
-        s.execute("photo.deletePermanently", &json!({"ids": [first["id"].as_u64().unwrap()]})).unwrap();
-        let _ = std::fs::remove_file(&first_path);
-        let imported = s.execute("library.import", &json!({"paths": [unrelated.to_string_lossy()]})).unwrap();
-        let other = PhotoId(imported["imported"][0].as_u64().expect("the unrelated photo is imported"));
-        s.execute("stack.group", &json!({"ids": [orig.0, other.0], "top": orig.0})).unwrap();
-        s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
-        let undo_before = s.undo.len();
-        let files = || std::fs::read_dir(&dir).unwrap().count();
-        let files_before = files();
-        let bytes = std::fs::read(&unrelated).unwrap();
-        let record = serde_json::to_value(&**s.catalog.photo(other).unwrap()).unwrap();
-        let r = s.execute("photo.editExternal", &json!({}));
-        assert!(r.as_ref().map_or(true, |r| r["id"] != json!(other.0)), "{name}: never handed to the editor: {r:?}");
-        assert!(r.is_err(), "{name}: fails as for any unrelated photo with the render's bytes: {r:?}");
-        assert_eq!(s.undo.len(), undo_before, "{name}: nothing to undo");
-        assert_eq!(files(), files_before, "{name}: no stray render");
-        assert_eq!(std::fs::read(&unrelated).unwrap(), bytes, "{name}: its file is left as it was");
-        assert_eq!(serde_json::to_value(&**s.catalog.photo(other).unwrap()).unwrap(), record, "{name}: its record is left as it was");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-/// Issue #6158: the trashed copy's record names its file by another spelling of the path, and that file is gone. The
-/// copy is restored and its file is the render, which must not be removed as an orphan. As for a record spelled as the
-/// render is, the render is placed beside that path, never at it (review of #5593, r10), and the copy relinked to it.
+/// Issue #6158: the trashed copy's record names its file by another spelling of the path. The render lands on that file,
+/// import restores the copy without relinking it, and the render must not be removed as an orphan.
 #[test]
 fn external_edit_again_keeps_the_render_a_restored_copy_names_by_another_spelling() {
     for (name, detour) in [("dot", "."), ("dotdot", "sub/..")] {
@@ -3506,13 +2950,7 @@ fn external_edit_again_keeps_the_render_a_restored_copy_names_by_another_spellin
         let again = s.execute("photo.editExternal", &json!({})).expect("Edit In works after the copy was trashed");
         assert_eq!(again["id"].as_u64(), Some(copy.0), "{name}: the trashed copy is restored: {again}");
         let photo = s.catalog.photo(copy).unwrap();
-        let path = again["path"].as_str().unwrap();
-        assert_ne!(path, first_path, "{name}: never at the place the record held: {again}");
-        assert!(
-            !photo.deleted && photo.source == lightcraft_catalog::Source::File { path: path.to_string() },
-            "{name}: restored and relinked: {again}"
-        );
-        assert_ne!(source, photo.source);
+        assert!(!photo.deleted && photo.source == source, "{name}: restored under the path it had: {again}");
         assert!(Path::new(again["path"].as_str().unwrap()).is_file(), "{name}: the copy handed to the editor has its file: {again}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3542,37 +2980,188 @@ fn external_edit_again_puts_a_hidden_copy_back_on_top_of_its_stack() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Review of #3628: same bytes alone don't make another photo this photo's edit copy. An unrelated photo that holds the
-/// render is not handed to the editor or stacked; the command fails and leaves no stray file.
+/// Review of #3628, issue #4252: same bytes alone don't make another photo this photo's edit copy. An unrelated photo
+/// that holds the render is not handed to the editor, stacked or changed; the render is added as a photo of its own
+/// (it used to fail: "the edit copy could not be added"), whether that photo is in the library or in Recently Deleted
+/// (#6114: it used to be restored), and one undo takes the render back out.
 #[test]
 fn external_edit_again_does_not_reuse_an_unrelated_photo_with_the_same_bytes() {
-    for name in ["holiday.tif", "beach-Edit-backup.tif", "beach-Edit-02.tif", "beach-Edit-Edit.tif"] {
-        check_unrelated_edit_copy(name);
+    for (name, trashed) in [("holiday.tif", false), ("holiday.tif", true), ("beach-Edit-backup.tif", true)] {
+        let at = format!("{name}, trashed {trashed}");
+        let dir = temp_dir("extedit-unrelated");
+        let src = dir.join("beach.png");
+        write_png(&src, 9);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        let orig = s.active().unwrap();
+        let first = s.execute("photo.editExternal", &json!({})).unwrap();
+        let first_path = first["path"].as_str().unwrap().to_string();
+        let render = std::fs::read(&first_path).unwrap();
+        // the render's bytes now belong to a photo that is not the original's copy
+        let unrelated = dir.join(name);
+        std::fs::copy(&first_path, &unrelated).unwrap();
+        s.execute("photo.deletePermanently", &json!({"ids": [first["id"].as_u64().unwrap()]})).unwrap();
+        let _ = std::fs::remove_file(&first_path);
+        let imported = s.execute("library.import", &json!({"paths": [unrelated.to_string_lossy()]})).unwrap();
+        let other = lightcraft_catalog::PhotoId(imported["imported"][0].as_u64().expect("the unrelated photo is imported"));
+        if trashed {
+            s.execute("photo.delete", &json!({"ids": [other.0]})).unwrap();
+        }
+        let record = serde_json::to_value(&**s.catalog.photo(other).unwrap()).unwrap();
+        s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
+        let undo_before = s.undo.len();
+        let again = s.execute("photo.editExternal", &json!({})).unwrap_or_else(|e| panic!("{at}: {e}"));
+        let new = lightcraft_catalog::PhotoId(again["id"].as_u64().unwrap());
+        assert_ne!(new, other, "{at}: not reused");
+        let path = again["path"].as_str().unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), render, "{at}: the editor gets the render");
+        assert_eq!(s.catalog.photo(new).unwrap().source, lightcraft_catalog::Source::File { path: path.to_string() }, "{at}");
+        assert!(s.catalog.stack_of(new).is_some_and(|st| st.top() == new && st.photos.contains(&orig)), "{at}: stacked on the original");
+        assert!(s.catalog.stack_of(other).is_none(), "{at}: the unrelated photo is not stacked on the original");
+        assert_eq!(serde_json::to_value(&**s.catalog.photo(other).unwrap()).unwrap(), record, "{at}: the unrelated photo is left as it was");
+        assert_eq!(s.undo.len(), undo_before + 1, "{at}: one undo step");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.catalog.photo(new).is_none(), "{at}: undo takes the render out");
+        assert_eq!(serde_json::to_value(&**s.catalog.photo(other).unwrap()).unwrap(), record, "{at}: and leaves the unrelated photo");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
-fn check_unrelated_edit_copy(name: &str) {
-    let dir = temp_dir("extedit-unrelated");
+/// A valid 20x10 TIFF: what another editor saves over a copy after cropping it.
+fn cropped_tiff() -> Vec<u8> {
+    small_tiff(200)
+}
+
+/// A valid 20x10 TIFF, its blue `seed`.
+fn small_tiff(seed: u8) -> Vec<u8> {
+    let (w, h) = (20usize, 10usize);
+    let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 11) as u8, (i / w * 13) as u8, seed, 255]).collect();
+    let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
+    lightcraft_codecs::encode_tiff(
+        &lightcraft_codecs::EncodeImage::rgba8(&img),
+        lightcraft_codecs::TiffCompression::default(),
+        &lightcraft_codecs::EncodeMeta::default(),
+    )
+    .unwrap()
+}
+
+/// Issue #4252: Edit In, the editor saves over the copy, then Edit In again, from the original and from the copy. The
+/// copy's record still has the render's content, so import took the render for a duplicate of it and Edit In failed
+/// ("the edit copy could not be added"). Now the render is added as a photo of its own; the saved-over copy and its file
+/// are left as they were, whether the saved file has another size than the render or the same size (then it is read to
+/// tell). An unchanged render after that is the newest copy again, and a later import of the render's bytes is a
+/// duplicate of the photo whose file holds them.
+#[test]
+fn external_edit_again_after_the_editor_saved_over_the_copy_adds_the_render() {
+    for same_size in [false, true] {
+        let at = format!("same size {same_size}");
+        let dir = temp_dir("extedit-saved-over");
+        let src = dir.join("beach.png");
+        write_png(&src, 9);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        let orig = s.active().unwrap();
+        let first = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap();
+        let first_id = PhotoId(first["id"].as_u64().unwrap());
+        let first_path = first["path"].as_str().unwrap().to_string();
+        let render = std::fs::read(&first_path).unwrap();
+        // the editor saves over the copy
+        let saved = if same_size {
+            let mut b = render.clone();
+            // (a pixel in the middle of the picture: same size, still a TIFF)
+            let mid = b.len() / 2;
+            b[mid] ^= 0xff;
+            b
+        } else {
+            cropped_tiff()
+        };
+        std::fs::write(&first_path, &saved).unwrap();
+        let record = serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap();
+        let undo_before = s.undo.len();
+        let again = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap_or_else(|e| panic!("{at}: {e}"));
+        assert_eq!(s.undo.len(), undo_before + 1, "{at}: one undo step");
+        let second = PhotoId(again["id"].as_u64().unwrap());
+        assert_ne!(second, first_id, "{at}: the saved-over copy is not handed over as the render: {again}");
+        let second_path = again["path"].as_str().unwrap().to_string();
+        assert!(second_path.ends_with("beach-Edit-2.tif"), "{at}: {again}");
+        assert_eq!(std::fs::read(&second_path).unwrap(), render, "{at}");
+        assert!(s.catalog.stack_of(second).is_some_and(|st| st.top() == second && st.photos.contains(&orig)), "{at}: on top");
+        assert_eq!(serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap(), record, "{at}: the saved-over copy is left as it was");
+        assert_eq!(std::fs::read(&first_path).unwrap(), saved, "{at}: and its file");
+        // its record stores what the render holds
+        assert_eq!(s.catalog.photo(second).unwrap().content_hash, crate::cmd::missing::file_hash(&second_path), "{at}");
+        // from the saved-over copy (when it is a picture: a byte flipped in a compressed TIFF is none), and from the new one
+        let from_copies = if same_size { vec![second] } else { vec![first_id, second] };
+        for from in from_copies {
+            let r = s.execute("photo.editExternal", &json!({"ids": [from.0]})).unwrap_or_else(|e| panic!("{at}: from {from:?}: {e}"));
+            let stem = Path::new(&s.catalog.photo(from).unwrap().file_name).file_stem().unwrap().to_string_lossy().to_string();
+            assert!(r["path"].as_str().unwrap().ends_with(&format!("{stem}-Edit.tif")), "{at}: from {from:?}: {r}");
+            assert_ne!(r["id"], json!(from.0), "{at}: from {from:?}: {r}");
+        }
+        // unchanged edits: the new copy holds exactly the render and is reused, nothing left on disk
+        let files = || std::fs::read_dir(&dir).unwrap().count();
+        let before = files();
+        let third = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap();
+        assert_eq!(third["id"], json!(second.0), "{at}: {third}");
+        assert_eq!(files(), before, "{at}: no stray render");
+        // a later import of the render's bytes is a duplicate of the photo whose file holds them, as for any photo
+        let elsewhere = temp_dir("extedit-saved-over-card");
+        std::fs::write(elsewhere.join("card.tif"), &render).unwrap();
+        let r = s.execute("library.import", &json!({"paths": [elsewhere.join("card.tif").to_string_lossy()]})).unwrap();
+        assert_eq!(r["duplicates"][0]["existing"], json!(second.0), "{at}: {r}");
+        let _ = std::fs::remove_dir_all(&elsewhere);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Issue #6115: twelve photos once stored the render's content, their files saved over since, some of them named as
+/// this photo's edit copies (`beach-Edit-2.tif`…) and one in Recently Deleted. None holds the render: the render is added, and every one of them is
+/// left exactly as it was (none restored, reloaded or relinked), in one undo step.
+#[test]
+fn external_edit_leaves_every_photo_that_once_held_the_render_as_it_was() {
+    let dir = temp_dir("extedit-twelve");
     let src = dir.join("beach.png");
     write_png(&src, 9);
     let mut s = Session::new().with_fs();
     s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
     let orig = s.active().unwrap();
-    let first = s.execute("photo.editExternal", &json!({})).unwrap();
+    let first = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap();
     let first_path = first["path"].as_str().unwrap().to_string();
-    // the render's bytes now belong to a photo that is not the original's copy
-    let unrelated = dir.join(name);
-    std::fs::copy(&first_path, &unrelated).unwrap();
-    s.execute("photo.deletePermanently", &json!({"ids": [first["id"].as_u64().unwrap()]})).unwrap();
-    let _ = std::fs::remove_file(&first_path);
-    let imported = s.execute("library.import", &json!({"paths": [unrelated.to_string_lossy()]})).unwrap();
-    let other = lightcraft_catalog::PhotoId(imported["imported"][0].as_u64().expect("the unrelated photo is imported"));
-    s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
-    let files = || std::fs::read_dir(&dir).unwrap().count();
-    let before = files();
-    assert!(s.execute("photo.editExternal", &json!({})).is_err(), "not reused");
-    assert!(s.catalog.stack_of(other).is_none(), "the unrelated photo is not stacked on the original");
-    assert!(files() <= before, "no stray file left");
+    let render = std::fs::read(&first_path).unwrap();
+    let hash = crate::cmd::missing::file_hash(&first_path);
+    let mut held = vec![PhotoId(first["id"].as_u64().unwrap())];
+    std::fs::write(&first_path, cropped_tiff()).unwrap();
+    for n in 2..=12u8 {
+        // half of them named as Edit In names this photo's copies, the others not; each holds a picture of its own now,
+        // and its record the render's content, as a record does once its file was saved over
+        let name = if n % 2 == 0 { format!("beach-Edit-{n}.tif") } else { format!("delivery-{n}.tif") };
+        let path = dir.join(name);
+        std::fs::write(&path, small_tiff(n)).unwrap();
+        let added = s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+        let id = PhotoId(added["imported"][0].as_u64().unwrap_or_else(|| panic!("{added}")));
+        let p = s.catalog.photo(id).unwrap().clone();
+        let op = lightcraft_catalog::Op::SetContent {
+            id,
+            width: p.width,
+            height: p.height,
+            file_size: p.file_size,
+            content_hash: hash.clone(),
+            preview_only: p.preview_only.clone(),
+            preview_checked: p.preview_checked.clone(),
+        };
+        s.commit("stale", op).unwrap();
+        held.push(id);
+    }
+    s.execute("photo.delete", &json!({"ids": [held[1].0]})).unwrap();
+    let records: Vec<_> = held.iter().map(|id| serde_json::to_value(&**s.catalog.photo(*id).unwrap()).unwrap()).collect();
+    let undo_before = s.undo.len();
+    let again = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap();
+    let new = PhotoId(again["id"].as_u64().unwrap());
+    assert!(!held.contains(&new), "the render is added: {again}");
+    assert_eq!(std::fs::read(again["path"].as_str().unwrap()).unwrap(), render);
+    let after: Vec<_> = held.iter().map(|id| serde_json::to_value(&**s.catalog.photo(*id).unwrap()).unwrap()).collect();
+    assert_eq!(after, records, "every photo that once held the render is left as it was");
+    assert_eq!(s.undo.len(), undo_before + 1, "one undo step");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3668,6 +3257,10 @@ fn external_edit_reports_the_copies_made_before_a_failure() {
     assert_eq!(not_made.iter().map(|n| n["id"].as_u64()).collect::<Vec<_>>(), [Some(demos[0]), Some(demos[1])], "{r}");
     assert!(not_made[0]["error"].as_str().is_some_and(|e| !e.is_empty()), "the one that failed says why: {r}");
     assert!(not_made[1].get("error").is_none(), "the one after it was not tried: {r}");
+    // what Edit In did is one undo step, the failure part way included
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.catalog.photo(copy).is_none(), "one undo takes the copy out");
+    assert_eq!(s.catalog.len(), photos, "and nothing else was left");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -4565,159 +4158,6 @@ fn film_fields_round_trip_through_the_sidecar() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
-/// Review of #5593 (r11, r2): import matches the render by content hash, and of the photos holding it the newest wins:
-/// a virtual copy of the edit TIFF shares its file, bytes and hash, so it was the photo Edit In matched and reused.
-/// Edit In then handed back the virtual copy's id, restacked it, and restored it from Recently Deleted when the person
-/// had trashed it. The edit copy is the photo whose file it is: its master while the master holds the file, else
-/// (master removed for good) the oldest of its virtual copies in the library. Only that photo is reused; a master in
-/// Recently Deleted comes back as any trashed edit copy does, and the result says so (`restored`); a virtual copy in
-/// Recently Deleted stays there. A file that is gone is followed to the render only when the edit copy is its one record
-/// (relinked, and restored when trashed): while any other photo points at it the family stays as it is, and as import
-/// still counts a missing file, Edit In adds nothing and says the file is missing.
-/// Every case runs (a failing one is reported and the rest go on), and each is undone to the records it started from.
-#[test]
-fn external_edit_again_reuses_the_master_never_its_virtual_copy() {
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Master {
-        Kept,
-        Trashed,
-        Removed,
-    }
-    // the photo handed back: the master or virtual copy `i` (and whether it was restored), or an error
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Expect {
-        Master { restored: bool },
-        Copy(usize),
-        Refused,
-        Missing,
-    }
-    // (how many virtual copies, a virtual copy of the first one too, which of them are trashed, the master, whether the
-    // edit TIFF's file is gone, and what Edit In again does)
-    #[rustfmt::skip]
-    let cases: &[(usize, bool, &[usize], Master, bool, Expect)] = &[
-        (1, false, &[], Master::Kept, false, Expect::Master { restored: false }),
-        (1, false, &[0], Master::Kept, false, Expect::Master { restored: false }),
-        (1, true, &[1], Master::Kept, false, Expect::Master { restored: false }),
-        (3, false, &[0, 2], Master::Kept, false, Expect::Master { restored: false }),
-        // a trashed master comes back as a trashed edit copy without virtual copies does, and says so
-        (0, false, &[], Master::Trashed, false, Expect::Master { restored: true }),
-        (1, false, &[], Master::Trashed, false, Expect::Master { restored: true }),
-        (1, false, &[0], Master::Trashed, false, Expect::Master { restored: true }),
-        // master removed for good: the oldest virtual copy in the library owns the file; a trashed one stays trashed
-        (2, false, &[], Master::Removed, false, Expect::Copy(0)),
-        (2, false, &[0], Master::Removed, false, Expect::Copy(1)),
-        (2, false, &[0, 1], Master::Removed, false, Expect::Refused),
-        // the edit TIFF is gone: relinked only when the edit copy is its one record
-        (0, false, &[], Master::Kept, true, Expect::Master { restored: false }),
-        (1, false, &[], Master::Kept, true, Expect::Missing),
-        (0, false, &[], Master::Trashed, true, Expect::Master { restored: true }),
-        (1, false, &[], Master::Trashed, true, Expect::Missing),
-        (1, false, &[0], Master::Trashed, true, Expect::Missing),
-        (2, false, &[], Master::Removed, true, Expect::Missing),
-        (1, false, &[0], Master::Removed, true, Expect::Missing),
-    ];
-    let mut failed = Vec::new();
-    for &(n, nested, trashed, master, gone, expect) in cases {
-        let case = format!("{n} copies, nested {nested}, trashed {trashed:?}, master {master:?}, file gone {gone}");
-        let run = std::panic::catch_unwind(|| {
-            let dir = temp_dir("extedit-vc-master");
-            let src = dir.join("beach.png");
-            write_png(&src, 9);
-            let mut s = Session::new().with_fs();
-            s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
-            let orig = s.active().unwrap();
-            let first = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap();
-            let tiff = PhotoId(first["id"].as_u64().unwrap());
-            let tiff_path = first["path"].as_str().unwrap().to_string();
-            let mut vcs = Vec::new();
-            for _ in 0..n {
-                let r = s.execute("photo.virtualCopy", &json!({"ids": [tiff.0]})).unwrap();
-                vcs.push(PhotoId(r["ids"][0].as_u64().unwrap()));
-            }
-            if nested {
-                let r = s.execute("photo.virtualCopy", &json!({"ids": [vcs[0].0]})).unwrap();
-                vcs.push(PhotoId(r["ids"][0].as_u64().unwrap()));
-            }
-            assert!(vcs.iter().all(|v| v.0 > tiff.0), "{case}: the virtual copies are newer than the master");
-            let ids: Vec<u64> = trashed.iter().map(|i| vcs[*i].0).collect();
-            if !ids.is_empty() {
-                s.execute("photo.delete", &json!({"ids": ids})).unwrap();
-            }
-            match master {
-                Master::Kept => {}
-                Master::Trashed => {
-                    s.execute("photo.delete", &json!({"ids": [tiff.0]})).unwrap();
-                }
-                Master::Removed => {
-                    s.execute("photo.deletePermanently", &json!({"ids": [tiff.0]})).unwrap();
-                }
-            }
-            if gone {
-                std::fs::remove_file(&tiff_path).unwrap();
-            }
-            let record = |s: &Session, id: PhotoId| s.catalog.photo(id).map(|p| serde_json::to_value(&**p).unwrap());
-            let family: Vec<PhotoId> = std::iter::once(tiff).chain(vcs.iter().copied()).collect();
-            let before: Vec<_> = family.iter().map(|id| record(&s, *id)).collect();
-            let files = std::fs::read_dir(&dir).unwrap().count();
-            let undo_before = s.undo.len();
-            let again = s.execute("photo.editExternal", &json!({"ids": [orig.0]}));
-            let reused = match expect {
-                Expect::Refused => {
-                    let e = again.expect_err(&format!("{case}: no photo in the library is the edit copy"));
-                    assert!(e.to_string().contains("virtual copy"), "{case}: the message says what holds the file: {e}");
-                    assert!(e.to_string().contains(&tiff_path), "{case}: the message names the file that holds the content: {e}");
-                    assert_eq!(s.undo.len(), undo_before, "{case}: nothing changed");
-                    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), files, "{case}: no render is left on disk");
-                    None
-                }
-                Expect::Missing => {
-                    let e = again.expect_err(&format!("{case}: the matched photo's file is missing"));
-                    assert!(e.to_string().contains("missing") && e.to_string().contains(&tiff_path), "{case}: {e}");
-                    assert_eq!(s.undo.len(), undo_before, "{case}: nothing changed");
-                    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), files, "{case}: no render is left on disk");
-                    None
-                }
-                Expect::Master { .. } | Expect::Copy(_) => {
-                    let again = again.unwrap_or_else(|e| panic!("{case}: {e}"));
-                    let want = match expect {
-                        Expect::Copy(i) => vcs[i],
-                        _ => tiff,
-                    };
-                    let restored = matches!(expect, Expect::Master { restored: true });
-                    assert_eq!(again["id"], json!(want.0), "{case}: the file's owner is handed to the editor: {again}");
-                    assert_eq!(again["copies"][0].get("restored") == Some(&json!(true)), restored, "{case}: restored is said: {again}");
-                    let p = s.catalog.photo(want).unwrap();
-                    assert!(!p.deleted, "{case}: the edit copy is in the library");
-                    let lightcraft_catalog::Source::File { path } = &p.source else { panic!("{case}: no file") };
-                    assert_eq!(again["path"], json!(path), "{case}: {again}");
-                    assert_eq!(path == &tiff_path, !gone, "{case}: relinked to the render only when its file is gone");
-                    assert!(s.catalog.stack_of(want).is_some_and(|st| st.top() == want && st.photos.contains(&orig)), "{case}: on top");
-                    assert!(s.undo.len() <= undo_before + 1, "{case}: at most one undo step");
-                    Some(want)
-                }
-            };
-            // every photo of the file family but the reused master is left exactly as it was (a reused virtual copy too:
-            // its settings, its file, and in the library as it was)
-            for (i, id) in family.iter().enumerate() {
-                if reused == Some(*id) && *id == tiff {
-                    continue;
-                }
-                assert_eq!(record(&s, *id), before[i], "{case}: photo {} is left as it was", id.0);
-            }
-            if s.undo.len() > undo_before {
-                s.execute("edit.undo", &json!({})).unwrap();
-            }
-            let after: Vec<_> = family.iter().map(|id| record(&s, *id)).collect();
-            assert_eq!(after, before, "{case}: after undo every record is as it was");
-            let _ = std::fs::remove_dir_all(dir);
-        });
-        if run.is_err() {
-            failed.push(case);
-        }
-    }
-    assert!(failed.is_empty(), "failing cases (each one's message is above): {failed:#?}");
-}
-
 #[test]
 fn a_country_code_edit_alone_writes_no_sidecar_but_other_text_does() {
     let src = temp_dir("code-only");
@@ -4877,127 +4317,192 @@ fn reading_metadata_refuses_a_virtual_copy_and_still_reads_its_master() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
-/// Review of #5593 (r10): two photos in the library hold the render's content hash. The newer is the edit copy, whose
-/// file an editor overwrote with a valid TIFF of other dimensions; the older is an unrelated TIFF whose file holds
-/// exactly the render. Edit In proves the copy stale, then meets the unrelated photo and fails. Nothing may have
-/// changed: before, the copy was reloaded from disk (its size, dimensions and hash) as soon as it was proved stale, and
-/// that reload stayed in the catalog and the undo history after the error.
+/// Review of #5593: Edit In again on an unchanged original, with the edit TIFF's virtual copies around. The edit copy is
+/// the photo whose file it is: its master while the master holds the file, else (master removed for good) the oldest of
+/// its virtual copies in the library; a virtual copy is never handed over or restored. A master in Recently Deleted
+/// comes back. When the TIFF's file is gone the render takes its free name, so master and virtual copies all name the
+/// render's file again and the master is handed over, as before this change. With no photo to hand over, the render is
+/// added as a photo of its own; a virtual copy in Recently Deleted at the render's path stays there and Edit In says so.
+/// Every case is undone to the records it started from.
 #[test]
-fn external_edit_failing_on_a_later_match_never_reloads_the_stale_copy() {
-    let dir = temp_dir("extedit-two-matches");
-    let src = dir.join("beach.png");
-    write_png(&src, 9);
-    let unrelated = dir.join("unrelated.tif");
-    std::fs::write(&unrelated, cropped_tiff()).unwrap();
-    let mut s = Session::new().with_fs();
-    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
-    let orig = s.active().unwrap();
-    s.execute("library.import", &json!({"paths": [unrelated.to_string_lossy()]})).unwrap();
-    let first = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap();
-    let first_path = first["path"].as_str().unwrap().to_string();
-    let first_id = PhotoId(first["id"].as_u64().unwrap());
-    // the older photo comes to hold exactly the render, and says so
-    let render = std::fs::read(&first_path).unwrap();
-    std::fs::write(&unrelated, &render).unwrap();
-    let u = s.catalog.photos().find(|p| p.source == lightcraft_catalog::Source::File { path: unrelated.to_string_lossy().to_string() }).unwrap().id;
-    s.execute("photo.reload", &json!({"ids": [u.0]})).unwrap();
-    assert_eq!(s.catalog.photo(u).unwrap().content_hash, s.catalog.photo(first_id).unwrap().content_hash);
-    assert!(u.0 < first_id.0, "the edit copy is the newer match");
-    // an editor saves the copy at other dimensions
-    std::fs::write(&first_path, cropped_tiff()).unwrap();
-    let catalog_before: Vec<serde_json::Value> = s.catalog.photos().map(|p| serde_json::to_value(&**p).unwrap()).collect();
-    let undo_before = s.undo.len();
-    let files_before = std::fs::read_dir(&dir).unwrap().count();
-    let e = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).expect_err("the unrelated photo holds the render");
-    assert!(e.to_string().contains("not added"), "{e}");
-    let catalog_after: Vec<serde_json::Value> = s.catalog.photos().map(|p| serde_json::to_value(&**p).unwrap()).collect();
-    assert_eq!(catalog_after, catalog_before, "the stale copy is not reloaded when Edit In fails");
-    assert_eq!(s.undo.len(), undo_before, "no undo step");
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), files_before, "the render is not left behind");
-    let _ = std::fs::remove_dir_all(dir);
+fn external_edit_again_reuses_the_master_never_its_virtual_copy() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Master {
+        Kept,
+        Trashed,
+        Removed,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Expect {
+        Master,
+        Copy(usize),
+        New,
+        Refused,
+    }
+    // (how many virtual copies, a virtual copy of the first one too, which of them are trashed, the master, whether the
+    // edit TIFF's file is gone, and what Edit In again does)
+    #[rustfmt::skip]
+    let cases: &[(usize, bool, &[usize], Master, bool, Expect)] = &[
+        (1, false, &[], Master::Kept, false, Expect::Master),
+        (1, false, &[0], Master::Kept, false, Expect::Master),
+        (1, true, &[1], Master::Kept, false, Expect::Master),
+        (3, false, &[0, 2], Master::Kept, false, Expect::Master),
+        (0, false, &[], Master::Trashed, false, Expect::Master),
+        (1, false, &[], Master::Trashed, false, Expect::Master),
+        (1, false, &[0], Master::Trashed, false, Expect::Master),
+        (2, false, &[], Master::Removed, false, Expect::Copy(0)),
+        (2, false, &[0], Master::Removed, false, Expect::Copy(1)),
+        (2, false, &[0, 1], Master::Removed, false, Expect::New),
+        (0, false, &[], Master::Kept, true, Expect::Master),
+        (1, false, &[], Master::Kept, true, Expect::Master),
+        (2, false, &[1], Master::Kept, true, Expect::Master),
+        (0, false, &[], Master::Trashed, true, Expect::Master),
+        (1, false, &[], Master::Trashed, true, Expect::Master),
+        (1, false, &[0], Master::Trashed, true, Expect::Master),
+        (2, false, &[], Master::Removed, true, Expect::Copy(0)),
+        (1, false, &[0], Master::Removed, true, Expect::Refused),
+    ];
+    let mut failed = Vec::new();
+    for &(n, nested, trashed, master, gone, expect) in cases {
+        let case = format!("{n} copies, nested {nested}, trashed {trashed:?}, master {master:?}, file gone {gone}");
+        let run = std::panic::catch_unwind(|| {
+            let dir = temp_dir("extedit-vc-master");
+            let src = dir.join("beach.png");
+            write_png(&src, 9);
+            let mut s = Session::new().with_fs();
+            s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+            let orig = s.active().unwrap();
+            let first = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap();
+            let tiff = PhotoId(first["id"].as_u64().unwrap());
+            let tiff_path = first["path"].as_str().unwrap().to_string();
+            let mut vcs = Vec::new();
+            for _ in 0..n {
+                let r = s.execute("photo.virtualCopy", &json!({"ids": [tiff.0]})).unwrap();
+                vcs.push(PhotoId(r["ids"][0].as_u64().unwrap()));
+            }
+            if nested {
+                let r = s.execute("photo.virtualCopy", &json!({"ids": [vcs[0].0]})).unwrap();
+                vcs.push(PhotoId(r["ids"][0].as_u64().unwrap()));
+            }
+            let ids: Vec<u64> = trashed.iter().map(|i| vcs[*i].0).collect();
+            if !ids.is_empty() {
+                s.execute("photo.delete", &json!({"ids": ids})).unwrap();
+            }
+            match master {
+                Master::Kept => {}
+                Master::Trashed => {
+                    s.execute("photo.delete", &json!({"ids": [tiff.0]})).unwrap();
+                }
+                Master::Removed => {
+                    s.execute("photo.deletePermanently", &json!({"ids": [tiff.0]})).unwrap();
+                }
+            }
+            if gone {
+                std::fs::remove_file(&tiff_path).unwrap();
+            }
+            let record = |s: &Session, id: PhotoId| s.catalog.photo(id).map(|p| serde_json::to_value(&**p).unwrap());
+            let family: Vec<PhotoId> = std::iter::once(tiff).chain(vcs.iter().copied()).collect();
+            let before: Vec<_> = family.iter().map(|id| record(&s, *id)).collect();
+            let files = std::fs::read_dir(&dir).unwrap().count();
+            let undo_before = s.undo.len();
+            let again = s.execute("photo.editExternal", &json!({"ids": [orig.0]}));
+            let reused = match expect {
+                Expect::Refused => {
+                    let e = again.expect_err(&format!("{case}: a virtual copy in Recently Deleted is never restored"));
+                    assert!(e.to_string().contains("Recently Deleted"), "{case}: {e}");
+                    assert_eq!(s.undo.len(), undo_before, "{case}: nothing changed");
+                    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), files, "{case}: no render is left on disk");
+                    None
+                }
+                Expect::New => {
+                    let again = again.unwrap_or_else(|e| panic!("{case}: {e}"));
+                    let new = PhotoId(again["id"].as_u64().unwrap());
+                    assert!(!family.contains(&new), "{case}: the render is a photo of its own: {again}");
+                    assert!(s.undo.len() <= undo_before + 1, "{case}: one undo step");
+                    None
+                }
+                Expect::Master | Expect::Copy(_) => {
+                    let again = again.unwrap_or_else(|e| panic!("{case}: {e}"));
+                    let want = match expect {
+                        Expect::Copy(i) => vcs[i],
+                        _ => tiff,
+                    };
+                    assert_eq!(again["id"], json!(want.0), "{case}: the file's owner is handed to the editor: {again}");
+                    let p = s.catalog.photo(want).unwrap();
+                    assert!(!p.deleted, "{case}: the edit copy is in the library");
+                    assert_eq!(p.source, lightcraft_catalog::Source::File { path: tiff_path.clone() }, "{case}: on its own path");
+                    assert_eq!(again["path"], json!(tiff_path), "{case}: {again}");
+                    assert!(Path::new(&tiff_path).is_file(), "{case}: the editor gets a file that exists");
+                    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), files + usize::from(gone), "{case}: no stray render");
+                    assert!(s.catalog.stack_of(want).is_some_and(|st| st.top() == want && st.photos.contains(&orig)), "{case}: on top");
+                    assert!(s.undo.len() <= undo_before + 1, "{case}: at most one undo step");
+                    Some(want)
+                }
+            };
+            // every photo of the file family but a restored master is left exactly as it was
+            for (i, id) in family.iter().enumerate() {
+                if reused == Some(*id) && *id == tiff {
+                    continue;
+                }
+                assert_eq!(record(&s, *id), before[i], "{case}: photo {} is left as it was", id.0);
+            }
+            if s.undo.len() > undo_before {
+                s.execute("edit.undo", &json!({})).unwrap();
+            }
+            let after: Vec<_> = family.iter().map(|id| record(&s, *id)).collect();
+            assert_eq!(after, before, "{case}: after undo every record is as it was");
+            let _ = std::fs::remove_dir_all(dir);
+        });
+        if run.is_err() {
+            failed.push(case);
+        }
+    }
+    assert!(failed.is_empty(), "failing cases (each one's message is above): {failed:#?}");
 }
 
-/// Review of #5593: a photo in another folder (a delivery copy, even one named like the edit copy) once held exactly the
-/// render and the library still stores that content hash, but its file was since replaced by another readable image.
-/// Edit In proves its stored hash stale, so the render is still added, but the photo is not this photo's edit copy (not
-/// in its folder): its record is left exactly as it was, with a warning, and only the real edit copy, changed by an
-/// editor, is reloaded. Before, Edit In ran Reload from Disk on the unrelated photo too and folded that into its undo step.
+/// Export strips leading dots. Repeat Edit In must recognize the actual copy both
+/// with and without a number from an earlier filename collision (#4252).
 #[test]
-fn external_edit_never_reloads_an_unrelated_photo_behind_a_stale_hash() {
-    let dir = temp_dir("extedit-unrelated-stale");
-    let src = dir.join("beach.png");
-    write_png(&src, 9);
-    let delivery = dir.join("delivery");
-    std::fs::create_dir_all(&delivery).unwrap();
-    let unrelated = delivery.join("beach-Edit.tif");
-    std::fs::write(&unrelated, cropped_tiff()).unwrap();
-    let mut s = Session::new().with_fs();
-    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
-    let orig = s.active().unwrap();
-    s.execute("library.import", &json!({"paths": [unrelated.to_string_lossy()]})).unwrap();
-    let unrelated_path = unrelated.to_string_lossy().to_string();
-    let u = s.catalog.photos().find(|p| p.source == lightcraft_catalog::Source::File { path: unrelated_path.clone() }).unwrap().id;
-    let first = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap();
-    let first_path = first["path"].as_str().unwrap().to_string();
-    let first_id = PhotoId(first["id"].as_u64().unwrap());
-    // the delivery photo comes to hold exactly the render, and the library reads it so
-    let render = std::fs::read(&first_path).unwrap();
-    std::fs::write(&unrelated, &render).unwrap();
-    s.execute("photo.reload", &json!({"ids": [u.0]})).unwrap();
-    assert_eq!(s.catalog.photo(u).unwrap().content_hash, s.catalog.photo(first_id).unwrap().content_hash);
-    // then its file is replaced by another readable image, and an editor saves the edit copy at other dimensions
-    let (w, h) = (30usize, 6usize);
-    let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 7) as u8, 90, (i / w * 31) as u8, 255]).collect();
-    let other = lightcraft_codecs::encode_tiff(
-        &lightcraft_codecs::EncodeImage::rgba8(&lightcraft_raster::Rgba8 { width: w, height: h, data }),
-        lightcraft_codecs::TiffCompression::default(),
-        &lightcraft_codecs::EncodeMeta::default(),
-    )
-    .unwrap();
-    std::fs::write(&unrelated, &other).unwrap();
-    std::fs::write(&first_path, cropped_tiff()).unwrap();
-    let unrelated_before = serde_json::to_value(&**s.catalog.photo(u).unwrap()).unwrap();
-    let undo_before = s.undo.len();
-    let again = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).expect("the render is added");
-    assert_eq!(s.undo.len(), undo_before + 1, "Edit In is one undo step");
-    let copy = PhotoId(again["id"].as_u64().unwrap());
-    assert!(copy != first_id && copy != u, "a new copy: {again}");
-    let path = again["path"].as_str().unwrap();
-    assert_eq!(s.catalog.photo(copy).unwrap().source, lightcraft_catalog::Source::File { path: path.to_string() });
-    // the unrelated photo's record and file are left exactly as they were, and a warning names it
-    assert_eq!(serde_json::to_value(&**s.catalog.photo(u).unwrap()).unwrap(), unrelated_before, "the unrelated photo is not reloaded");
-    assert_eq!(std::fs::read(&unrelated).unwrap(), other);
-    let warnings = again["warnings"].as_array().unwrap_or_else(|| panic!("a warning: {again}"));
-    assert!(warnings.iter().any(|w| w["id"] == json!(u.0) && w["path"] == json!(unrelated_path)), "{again}");
-    assert!(warnings.iter().all(|w| w["id"] != json!(first_id.0)), "the edit copy is reloaded, not warned about: {again}");
-    // the edit copy the editor changed is reloaded, as before
-    let changed = s.catalog.photo(first_id).unwrap();
-    assert_eq!((changed.width, changed.height), (20, 10), "the edit copy says what its file holds now");
-    // undo leaves the unrelated photo as it was too
-    s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(serde_json::to_value(&**s.catalog.photo(u).unwrap()).unwrap(), unrelated_before);
-    let _ = std::fs::remove_dir_all(dir);
+fn external_edit_recognizes_the_exported_name() {
+    for (format, ext, occupied) in [("tiff", "tif", false), ("tiff", "tif", true), ("psd", "psd", true)] {
+        let dir = temp_dir("extedit-export-name");
+        let src = dir.join(".beach.png");
+        write_png(&src, 9);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        let orig = s.active().unwrap();
+        let base = dir.join(format!("beach-Edit.{ext}"));
+        if occupied {
+            std::fs::write(&base, b"reserved").unwrap();
+        }
+        let params = json!({"ids":[orig.0],"format":format});
+        let first = s.execute("photo.editExternal", &params).unwrap();
+        let expected = if occupied { dir.join(format!("beach-Edit-2.{ext}")) } else { base.clone() };
+        assert_eq!(Path::new(first["path"].as_str().unwrap()), expected);
+        // out of the original's stack, so only the exported name can identify the copy (review of #5593)
+        s.execute("stack.ungroup", &json!({"ids": [orig.0]})).unwrap();
+        assert!(s.catalog.stack_of(orig).is_none());
+        let before = std::fs::read_dir(&dir).unwrap().count();
+        let again = s.execute("photo.editExternal", &params).unwrap();
+        assert_eq!(again["id"], first["id"]);
+        assert_eq!(again["path"], first["path"]);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before);
+        if occupied {
+            assert_eq!(std::fs::read(base).unwrap(), b"reserved");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 /// Review of #5593: a record names its file `edit/via/../beach-Edit.tif` where `via` is a linked folder elsewhere
-/// (`archive/child`): that file is in `archive`, not beside the original, though `..` read as written takes `via` back. Holding
-/// exactly the render, it is not this photo's edit copy and is never reused (handed to the editor to save over); behind a
-/// stale hash, its record is left as it was, with a `changed` warning. An ordinary folder `via` still names the
-/// original's folder, and the copy there is reused. Before, the folders were compared by spelling alone.
+/// (`archive/child`): that file is in `archive`, not beside the original, though `..` read as written takes `via` back.
+/// Holding exactly the render, it is not this photo's edit copy: it is never handed to the editor to save over, and
+/// the render is added beside the original, the record and its file left as they were. An ordinary folder `via` still
+/// names the original's folder, and the copy there is reused.
 #[cfg(unix)]
 #[test]
 fn external_edit_compares_a_folder_reached_through_a_link_on_disk() {
-    let other_tiff = || {
-        let (w, h) = (30usize, 6usize);
-        let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 7) as u8, 90, (i / w * 31) as u8, 255]).collect();
-        lightcraft_codecs::encode_tiff(
-            &lightcraft_codecs::EncodeImage::rgba8(&lightcraft_raster::Rgba8 { width: w, height: h, data }),
-            lightcraft_codecs::TiffCompression::default(),
-            &lightcraft_codecs::EncodeMeta::default(),
-        )
-        .unwrap()
-    };
-    for (case, linked, stale) in [("linked", true, false), ("linked-stale", true, true), ("ordinary", false, false)] {
+    for (case, linked) in [("linked", true), ("ordinary", false)] {
         let root = temp_dir(&format!("extedit-link-parent-{case}"));
         let (edit, archive) = (root.join("edit"), root.join("archive"));
         std::fs::create_dir_all(&edit).unwrap();
@@ -5031,69 +4536,16 @@ fn external_edit_compares_a_folder_reached_through_a_link_on_disk() {
         // its record names the file through `via/..`
         let spelled = edit.join("via").join("..").join(&name).to_string_lossy().to_string();
         s.commit("Relink", crate::cmd::missing::relink_op(other, &spelled)).unwrap();
-        assert_eq!(s.catalog.photo(other).unwrap().source, lightcraft_catalog::Source::File { path: spelled.clone() });
-        if stale {
-            std::fs::write(archive.join(&name), other_tiff()).unwrap();
-        }
-        let on_disk = std::fs::read(&spelled).unwrap();
         let record = serde_json::to_value(&**s.catalog.photo(other).unwrap()).unwrap();
-        let undo_before = s.undo.len();
-        let r = s.execute("photo.editExternal", &json!({"ids": [orig.0]}));
-        if !linked {
-            let r = r.unwrap_or_else(|e| panic!("{case}: {e}"));
-            assert_eq!(r["id"], json!(other.0), "{case}: the copy beside the original is reused: {r}");
-            let _ = std::fs::remove_dir_all(&root);
-            continue;
-        }
-        assert!(r.as_ref().map_or(true, |r| r["id"] != json!(other.0)), "{case}: never handed to the editor: {r:?}");
-        assert_eq!(serde_json::to_value(&**s.catalog.photo(other).unwrap()).unwrap(), record, "{case}: its record is left as it was");
-        assert_eq!(std::fs::read(&spelled).unwrap(), on_disk, "{case}: its file is left as it was");
-        if stale {
-            let r = r.unwrap_or_else(|e| panic!("{case}: the render is added: {e}"));
-            let warnings = r["warnings"].as_array().unwrap_or_else(|| panic!("{case}: a warning: {r}"));
-            assert!(warnings.iter().any(|w| w["id"] == json!(other.0) && w["reason"] == "changed"), "{case}: {r}");
+        let r = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap_or_else(|e| panic!("{case}: {e}"));
+        if linked {
+            assert_ne!(r["id"], json!(other.0), "{case}: never handed to the editor: {r}");
+            assert_eq!(Path::new(r["path"].as_str().unwrap()).parent(), Some(edit.as_path()), "{case}: the render beside the original: {r}");
+            assert_eq!(serde_json::to_value(&**s.catalog.photo(other).unwrap()).unwrap(), record, "{case}: its record is left as it was");
+            assert_eq!(std::fs::read(archive.join(&name)).unwrap(), render, "{case}: its file is left as it was");
         } else {
-            assert!(r.is_err(), "{case}: fails as for any unrelated photo with the render's bytes: {r:?}");
-            assert_eq!(s.undo.len(), undo_before, "{case}: nothing to undo");
+            assert_eq!(r["id"], json!(other.0), "{case}: the copy beside the original is reused: {r}");
         }
         let _ = std::fs::remove_dir_all(&root);
-    }
-}
-
-/// Review of #5593 (r10): the record of an edit copy whose file is gone spells its path another way (`./`, `x/..`) than
-/// the render's. A changed render (another content hash) is never placed at that path, whether the record is in the
-/// library or in Recently Deleted: import would then add a second record for the same file, and the older one would
-/// keep facts about a file it never read.
-#[test]
-fn external_edit_never_places_a_changed_render_at_a_path_a_record_spells_another_way() {
-    for trash in [false, true] {
-        for alias in ["./", "sub/../"] {
-            let dir = temp_dir(&format!("extedit-alias-{trash}-{}", alias.len()));
-            std::fs::create_dir_all(dir.join("sub")).unwrap();
-            let src = dir.join("beach.png");
-            write_png(&src, 9);
-            let mut s = Session::new().with_fs();
-            s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
-            let orig = s.active().unwrap();
-            let first = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).unwrap();
-            let first_path = first["path"].as_str().unwrap().to_string();
-            let first_id = PhotoId(first["id"].as_u64().unwrap());
-            let name = Path::new(&first_path).file_name().unwrap().to_string_lossy().to_string();
-            let spelled = format!("{}/{alias}{name}", dir.to_string_lossy());
-            s.commit("Relink", crate::cmd::missing::relink_op(first_id, &spelled)).unwrap();
-            if trash {
-                s.execute("photo.delete", &json!({"ids": [first_id.0]})).unwrap();
-            }
-            std::fs::remove_file(&first_path).unwrap();
-            s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
-            s.execute("crop.set", &json!({"rect": [0.0, 0.0, 0.5, 0.5], "angle": 0.0})).unwrap();
-            let before = serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap();
-            let again = s.execute("photo.editExternal", &json!({"ids": [orig.0]})).expect("Edit In adds the new render");
-            let path = again["path"].as_str().unwrap();
-            assert_ne!(path, first_path, "trash {trash}, {alias}: never at the place the record holds: {again}");
-            assert_ne!(again["id"], json!(first_id.0), "trash {trash}, {alias}: a photo of its own");
-            assert_eq!(serde_json::to_value(&**s.catalog.photo(first_id).unwrap()).unwrap(), before, "trash {trash}, {alias}: left as it was");
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 }

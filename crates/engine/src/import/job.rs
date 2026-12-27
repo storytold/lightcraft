@@ -40,13 +40,6 @@ pub struct ImportJob {
     /// whether a photo in Recently Deleted is passed over (an import that replaces such photos,
     /// as the options said when the import was set up).
     pub(super) library: Option<(lightcraft_catalog::Catalog, bool)>,
-    /// The library as it was looked up (with the first files): the photos a match by content is checked against
-    /// ([`super::holder`]).
-    looked_up: Option<lightcraft_catalog::Catalog>,
-    /// What library files held when they were last read ([`crate::Session::content_memo`]).
-    memo: super::ContentMemo,
-    /// The contents [`ImportJob::check_holders`] has asked about.
-    holders_asked: std::collections::HashSet<String>,
     /// The library's files and the ones earlier batches brought in, by stem: what each batch's
     /// files are ranked against for the shared stem sidecars ([`crate::sidecar::ImportStems::against`]).
     /// Made with the first files, from the library as it was then.
@@ -116,8 +109,6 @@ pub struct Prepared {
     pub(super) held_paths: Option<Box<RestorePaths>>,
     /// Deleted DNGs whose input raw is being converted again in this batch.
     pub(super) regenerate: HashMap<String, PhotoId>,
-    /// Library photos whose files were found to hold other bytes than the content they stored ([`super::holder`]).
-    pub(super) changed: Vec<PhotoId>,
     /// Paths this batch references, held until it commits or is dropped.
     pub(super) claims: Option<ImportClaim>,
     /// The library the batch was prepared in; its cleanup is only valid against that catalog.
@@ -1179,9 +1170,6 @@ impl ImportJob {
             copy_root,
             backup_root,
             library: Some((s.catalog.clone(), fresh)),
-            looked_up: None,
-            memo: s.content_memo.clone(),
-            holders_asked: Default::default(),
             stem_rivals: None,
             by_path: HashMap::new(),
             local_files: HashMap::new(),
@@ -1293,11 +1281,13 @@ impl ImportJob {
             if !p.local
                 && let Some(h) = &p.content_hash
             {
-                if let Some(raw) = p.imported_raw_hash() {
+                // (Edit In's render: no library photo makes it a duplicate by its content)
+                let by_content = !self.opts.new_by_content;
+                if let Some(raw) = p.imported_raw_hash().filter(|_| by_content) {
                     self.by_hash.entry(raw.to_owned()).or_insert(Some(p.id));
                 }
                 // Restoring a deleted master updates its same-source virtual copies too.
-                if !p.copy_of.is_some_and(|id| self.restore_sources.contains_key(&id) && self.by_hash.get(h) == Some(&Some(id))) {
+                if by_content && !p.copy_of.is_some_and(|id| self.restore_sources.contains_key(&id) && self.by_hash.get(h) == Some(&Some(id))) {
                     self.by_hash.insert(h.clone(), Some(p.id));
                 }
                 if p.deleted
@@ -1333,9 +1323,6 @@ impl ImportJob {
             files.iter().filter(|f| is_browsed(f)).map(|f| (f.as_str(), self.local_files.get(f.as_str()).map_or(0, |(size, _)| *size))).collect();
         let mut looked_at = browsed_files_changed(&browsed, cancel).into_iter();
         let verdicts: Vec<Option<BrowsedFile>> = files.iter().map(|f| is_browsed(f).then(|| looked_at.next()).flatten()).collect();
-        // (a browsed file is promoted unless the library has its content: asked as for any other file)
-        let browsed_contents: Vec<String> = browsed.iter().filter_map(|(f, _)| self.by_path.get(*f)?.2.clone()).collect();
-        self.check_holders(browsed_contents.iter(), out, cancel);
         let mut todo = Vec::new();
         let mut changed = HashMap::new();
         let adding = self.opts.mode == ImportMode::Add && !local;
@@ -1410,40 +1397,6 @@ impl ImportJob {
         // a file that was only browsed (Local) joins the library when it is imported for real
         self.by_path.insert(f, (id, false, hash));
         PreparedItem::Promote(id, None)
-    }
-
-    /// Point each content in `hashes` the library has at the photo whose file still holds it ([`super::holder`]), or
-    /// forget it when none does, so the file is imported; the photos found changed go to `out.changed`. Every content
-    /// [`ImportJob::by_hash`] is asked for is first passed here: the browsed files' before they are promoted
-    /// ([`ImportJob::sort_by_library`]), the probed files' before anything is matched by them. A photo in Recently
-    /// Deleted is looked at only when the import leaves it there (Restore has its own check of the file). The reads are
-    /// counted with the files read; a Cancel stops them: the contents not reached count as the library's, as they
-    /// always did.
-    fn check_holders<'h>(&mut self, hashes: impl Iterator<Item = &'h String>, out: &mut Prepared, cancel: &std::sync::atomic::AtomicBool) {
-        // (browsing looks no duplicate up)
-        let Some(library) = self.looked_up.as_ref().filter(|_| !self.opts.local) else { return };
-        let skip = self.opts.on_deleted == OnDeleted::Skip;
-        let counts = |q: &Photo| !q.local && (!q.deleted || skip);
-        let reading = super::Reading::on_worker(cancel, &self.read_total, &self.read_done);
-        for h in hashes {
-            if !self.holders_asked.insert(h.clone()) {
-                continue;
-            }
-            let Some(Some(first)) = self.by_hash.get(h).copied() else { continue };
-            if !library.photo(first).is_some_and(|p| counts(p)) {
-                continue;
-            }
-            let found = super::holder(library, first, h, &self.memo, &reading, counts);
-            for id in found.changed {
-                if !out.changed.contains(&id) {
-                    out.changed.push(id);
-                }
-            }
-            match found.id {
-                Some(id) => self.by_hash.insert(h.clone(), Some(id)),
-                None => self.by_hash.remove(h),
-            };
-        }
     }
 
     fn can_transfer(&self, path: &str) -> bool {
@@ -1539,7 +1492,6 @@ impl ImportJob {
         // the library as it was, kept for the ownership of the shared stem sidecars below
         if let Some(library) = self.look_up_library() {
             self.stem_rivals = Some(crate::sidecar::StemRivals::of_library(&library));
-            self.looked_up = Some(library);
         }
         self.listed.new_batch();
         let opts = self.opts.clone();
@@ -1571,9 +1523,6 @@ impl ImportJob {
         let probed: Vec<Result<ProbeInfo, String>> =
             cached.into_iter().map(|c| c.map(Ok).unwrap_or_else(|| fresh.next().unwrap_or_else(|| Err("not probed".into())))).collect();
         crate::memory::release();
-        // A library photo whose file no longer holds the content it stored is no copy of anything by that content: looked
-        // at here, on the thread that prepares the files, before anything is skipped as its duplicate
-        self.check_holders(probed.iter().filter_map(|p| p.as_ref().ok()?.content_hash.as_ref()), &mut out, cancel);
         // Who owns the shared stem sidecar (`IMG_0001.xmp`) among the library's files and the ones
         // arriving with this import: a JPEG or a TIFF arriving beside its raw reads its own sidecar
         // and never the raw's packet (issue #1905), in this batch or a later one.
@@ -2025,12 +1974,6 @@ impl ImportJob {
             if let PreparedItem::Ready(r) = &item {
                 for h in r.info.content_hash.iter().chain(&r.input_hash) {
                     self.by_hash.entry(h.clone()).or_insert(None);
-                }
-                // what a copy this import wrote holds, as it was verified: a later import of the same bytes asks the disk
-                // only for its stamp (a file added in place is not noted: it may have changed since it was read, and its
-                // time tells whether it did)
-                if let Some(h) = r.info.content_hash.as_ref().filter(|_| r.copy.is_some()) {
-                    self.memo.note(&r.stored, h);
                 }
             }
             out.items.push(item);

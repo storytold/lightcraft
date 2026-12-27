@@ -96,6 +96,11 @@ pub struct ImportOptions {
     /// one skipped as a duplicate, restored from Recently Deleted, or joined from a browsed
     /// folder (Local) is never touched, as the preset and keywords never are.
     pub recipe: Vec<(String, f64)>,
+    /// A file is never a duplicate by its content alone: only a library photo at its own path makes it one. Set by
+    /// Edit In alone, for the render it has just written once none of the photo's own edit copies holds it
+    /// ([`crate::cmd::convert`]): another photo that stored the same content is no reason to leave it out. Not an
+    /// option of `library.import`.
+    pub(crate) new_by_content: bool,
 }
 
 /// A separate folder can keep undated files out of the dated folders, without changing
@@ -286,11 +291,6 @@ pub struct ImportReport {
     pub kept: Vec<Kept>,
     /// (path, error)
     pub failed: Vec<(String, String)>,
-    /// Library photos whose files were read and hold other bytes now than the content the library stored for them (an
-    /// editor saved over them): a file with their old bytes was not taken for their duplicate. Their
-    /// records are left as they were (Reload from Disk or Synchronize Folder brings them up to date).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub changed: Vec<u64>,
     /// [`ImportOptions::backup`]: the backup copies made.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub backups: Vec<BackupCopy>,

@@ -906,25 +906,6 @@ fn restore_by_origin(s: &Session, ready: ReadyFile, id: PhotoId, cleanup: &mut V
     PreparedItem::Duplicate { path: ready.path, existing: Some(id), reason: "content", hash: Some(raw), restore: RestoreTarget::Keep, file: None }
 }
 
-/// [`super::holder`] at commit: photo `id`, which import matched by content `hash`, or another photo that still holds
-/// it; `None` when none does. The photos found changed go to the report. A photo in Recently Deleted is looked at only
-/// when the import leaves it there (Restore checks the file itself), one added by this import not at all.
-fn holder_now(s: &Session, opts: &ImportOptions, id: PhotoId, hash: &str, report: &mut ImportReport) -> Option<PhotoId> {
-    let skip = opts.on_deleted == OnDeleted::Skip;
-    let counts = |q: &Photo| !q.local && (!q.deleted || skip);
-    if !s.catalog.photo(id).is_some_and(|p| counts(p)) {
-        return Some(id);
-    }
-    // (no file is read here, on the window's thread: a file not known unchanged counts, as preparation's unread ones do)
-    let found = super::holder(&s.catalog, id, hash, &s.content_memo, &super::Reading::NONE, counts);
-    for c in found.changed {
-        if !report.changed.contains(&c.0) {
-            report.changed.push(c.0);
-        }
-    }
-    found.id
-}
-
 fn existing_hashes(s: &Session) -> HashMap<String, PhotoId> {
     let mut index = HashMap::new();
     for photo in s.catalog.photos().filter(|p| !p.local) {
@@ -1082,12 +1063,7 @@ pub fn commit_batch(
 ) -> crate::Result<ImportReport> {
     check_promotions(s, &mut prepared);
     let now = now.to_string();
-    let mut report = ImportReport {
-        scanned: prepared.scanned,
-        skipped: prepared.skipped,
-        changed: prepared.changed.iter().map(|id| id.0).collect(),
-        ..Default::default()
-    };
+    let mut report = ImportReport { scanned: prepared.scanned, skipped: prepared.skipped, ..Default::default() };
     let mut default_denoiser = None;
     let mut ops = Vec::new();
     let mut unverified_dng_paths = Vec::new();
@@ -1131,7 +1107,6 @@ pub fn commit_batch(
             }
             PreparedItem::UnverifiedDngPath { id, path, hash } => unverified_dng_paths.push((id, path, hash)),
             PreparedItem::Duplicate { path, existing, reason, hash, restore, file } => {
-                let looked_up = existing.is_none();
                 let existing = existing.or_else(|| {
                     let h = hash.as_ref()?;
                     batch.owners.get(h).copied().or_else(|| {
@@ -1139,20 +1114,6 @@ pub fn commit_batch(
                         index.get(h).copied()
                     })
                 });
-                // A match by content counts only while the photo's file still holds it. Preparation looked at the photos it
-                // matched, on its own thread; one looked up here (the file earlier in this import that had the content was
-                // not added) is looked at as preparation would (by its stamp alone, unless it changed since it was read).
-                let existing = match (existing, hash.as_deref()) {
-                    (Some(id), Some(h)) if looked_up && reason == "content" => match holder_now(s, opts, id, h, &mut report) {
-                        Some(id) => Some(id),
-                        None => {
-                            let why = "the library photo with the same content changed on disk since the library read it: import the file again";
-                            report.failed.push((path, why.into()));
-                            continue;
-                        }
-                    },
-                    (existing, _) => existing,
-                };
                 if existing.is_none() && reason == "content" && opts.convert_dng {
                     report.failed.push((path, "the matching conversion was not imported".into()));
                     continue;

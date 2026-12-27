@@ -29,16 +29,14 @@
 - Guided Upright doesn't come across yet (Lightroom's guides aren't read), and the import report says so. The
   report no longer lists Lightroom's Upright analysis fields as adjustments that weren't imported.
 
-### Import no longer skips a file whose twin in the library was saved over
-- A photo counts as already imported unless its file in the library now holds other bytes. If you saved over a
-  library photo in another editor, importing a file with its old bytes, from a backup, a card or a watched folder,
-  adds that file instead of skipping it as a duplicate; the import preview offers it too. The changed photo is left
-  as it was (Reload from Disk or Synchronize Folder brings it up to date). A photo whose file is missing (renamed,
-  moved, deleted or offline) still counts, so Find Missing can relink it.
-- A library file not modified since its photo was imported is not read to tell, so importing a card imported before
-  reads none of the library's files. A changed one is read once per session, in the background, and ✕ stops it.
-- Edit In again after your editor saved over the last edit copy adds the new render and reloads that copy from disk,
-  however many photos once held the same content.
+### Edit In works again after your editor saved over the copy
+- Edit In a second time, after the external editor saved over the last edit copy, could fail with "the edit copy
+  could not be added" (#4252), or open the saved-over copy instead of the new render. Edit In now opens one of the photo's own edit copies only when its file still holds
+  exactly the new render; otherwise the render is added as a copy of its own and stacked on top, and the copy the
+  editor saved over is left as it was. It works from the original and from a copy.
+- A photo that merely holds the same bytes as the render (one that is not this photo's edit copy) is never handed to
+  the editor, brought back from Recently Deleted or changed, also when Edit In fails (#6114, #6115).
+- Edit In of several photos is one undo step.
 
 ### The import review keeps up with big scans
 - The import review no longer copies its whole list of files on every frame, and its counts and file type buttons

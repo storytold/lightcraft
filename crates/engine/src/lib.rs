@@ -987,9 +987,6 @@ pub struct Session {
     pub before: HashMap<PhotoId, Arc<DevelopSettings>>,
     /// File probes from the last import review (`library.importPreview`), reused by the import.
     pub import_probes: std::collections::HashMap<String, media::ProbeInfo>,
-    /// What library files held when an import last read or added them, with their stamps: a match by content counts only
-    /// while the photo's file still holds it, and an unchanged file is not read again to tell ([`import::holder`]).
-    pub content_memo: import::ContentMemo,
     /// Paths prepared imports have readied but not committed yet. Cleanup of an abandoned
     /// background import consults this so it cannot unlink a file another import is about to use.
     pub(crate) import_claims: import::claims::ImportClaims,
@@ -1241,7 +1238,6 @@ impl Session {
             recent_keywords: Vec::new(),
             before: Default::default(),
             import_probes: Default::default(),
-            content_memo: Default::default(),
             import_claims: Default::default(),
             cleanup_identity: Arc::default(),
             cleanup_changes: Vec::new(),

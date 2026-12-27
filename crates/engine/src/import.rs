@@ -40,7 +40,6 @@ pub(crate) mod claims;
 mod commit;
 mod defaults;
 mod files;
-mod held;
 mod job;
 mod naming;
 mod negative_read;
@@ -67,8 +66,6 @@ pub use files::{
     launch_path, launch_path_until,
 };
 pub(crate) use files::{expand_noting, probe_all, probe_paths, probe_with};
-pub use held::ContentMemo;
-pub(crate) use held::{Holds, Reading, holder};
 #[cfg(test)]
 use job::PreparedItem;
 pub(crate) use job::{CopyOutput, RestoreCheck, RestoreStamp, check_dng_redo, copy_path_stamp, restore_stamp};
