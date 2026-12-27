@@ -309,7 +309,8 @@ pub struct Library {
     prefs_error: Option<String>,
     /// Library copies of imported profiles that a new copy replaced: the prefs on disk may still name them, so they
     /// are removed only once a save of this library's prefs lands ([`Session::save_prefs`]), whichever command makes
-    /// it. A library closed first keeps them, with the prefs that name them.
+    /// it. A library closed first keeps them, with the prefs that name them. One a save couldn't tell apart from a file a
+    /// profile names stays listed for the next save.
     replaced_copies: Vec<std::path::PathBuf>,
     /// Library copies of imported profiles written since the last save of the prefs that landed: no prefs on disk
     /// name them, so one a newer copy replaces goes at once ([`Session::remove_copies_after_prefs_save`]) rather than
@@ -1359,6 +1360,11 @@ impl Session {
             self.profile_favorites = f.profile_favorites.into_iter().filter(known).collect();
             self.profile_recent = f.profile_recent.into_iter().filter(known).take(crate::presets::RECENT_PROFILES).collect();
         }
+        // a preset names its profile by reference (UUID, name, group), and by the id that reference resolved to when it
+        // was last saved: that id may be one the prefs read above don't have, or no longer have (presets.json saved
+        // while prefs.json couldn't be, or by an older version). Resolved again against the profiles there are, as
+        // after every import and deletion, so a preset never applies a profile the library doesn't hold (issue #5769)
+        crate::profile_refs::refresh(self);
         // view state
         if let Some(v) = settings.read::<ViewFile>(files.as_mut(), "view.json") {
             self.source = v.source;
@@ -2049,8 +2055,12 @@ impl Session {
             // Only while this library holds its lock: one opened unlocked (a file system that can't lock) may be open
             // in another process too, whose next save of its prefs names the old copies again. Those are kept, as a
             // library closed before a save keeps them.
+            // (one that can't be told apart from a file a profile names stays listed: the next save tries it again)
             if lib.lock.as_ref().is_some_and(|k| k.held()) {
-                crate::cmd::lut_profiles::remove_unnamed_copies(self, &replaced);
+                let unsure = crate::cmd::lut_profiles::remove_unnamed_copies(self, replaced);
+                if let Some(lib) = self.library.as_mut() {
+                    lib.replaced_copies.extend(unsure);
+                }
             }
         }
         written.map_err(EngineError::Other)
@@ -2080,7 +2090,10 @@ impl Session {
         }
         lib.replaced_copies.extend(saved);
         if lib.lock.as_ref().is_some_and(|k| k.held()) {
-            crate::cmd::lut_profiles::remove_unnamed_copies(self, &never_saved);
+            let unsure = crate::cmd::lut_profiles::remove_unnamed_copies(self, never_saved);
+            if let Some(lib) = self.library.as_mut() {
+                lib.replaced_copies.extend(unsure);
+            }
         }
     }
 

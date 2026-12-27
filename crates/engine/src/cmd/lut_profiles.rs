@@ -408,10 +408,12 @@ pub(crate) fn ready_profiles_dir(dir: Option<&Path>) -> Option<String> {
 /// under `<stem>.<ext>`, else `<stem>_2.<ext>`, … (no slug holds a `_`, so each is still this id's alone): the first
 /// name nothing in the folder has. A file already there is never replaced: the prefs on disk may name it, also prefs
 /// the library couldn't read when it opened (the session then knows none of their profiles, and mints an id one of
-/// them had). The copy is a new file renamed into place, so nothing half-written is left, and an entry put under the
-/// name meanwhile (a link planted in the folder) is replaced, never written through. `dir_error`: the folder couldn't
-/// be made ([`ready_profiles_dir`]). The error is the file's `failed` row; the batch goes on. The one writer of
-/// `.cube`, XMP and `.dcp` copies.
+/// them had). Nor is one that appears under the free name before the copy is published (another session of a library
+/// opened without its lock, which picked the same name): the copy is published without replacing anything
+/// ([`lightcraft_catalog::safe_file::write_new_group_durable`]: a hard link, or on a volume without them an exclusive
+/// create, also where files have no ids), and takes the next name. Nothing half-written is left, and a link planted
+/// under the name is never written through. `dir_error`: the folder couldn't be made ([`ready_profiles_dir`]). The
+/// error is the file's `failed` row; the batch goes on. The one writer of `.cube`, XMP and `.dcp` copies.
 pub(crate) fn write_profile_copy(dir: &Path, stem: &str, ext: &str, bytes: &[u8], dir_error: Option<&str>) -> std::result::Result<PathBuf, String> {
     if let Some(e) = dir_error {
         return Err(e.to_string());
@@ -419,13 +421,35 @@ pub(crate) fn write_profile_copy(dir: &Path, stem: &str, ext: &str, bytes: &[u8]
     for f in copy_names(dir, stem, ext) {
         match std::fs::symlink_metadata(&f) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return lightcraft_catalog::safe_file::write_atomic(&f, bytes).map(|()| f.clone()).map_err(|e| format!("{}: {e}", f.display()));
+                #[cfg(test)]
+                if let Some(hook) = BEFORE_PUBLISH.with(std::cell::Cell::take) {
+                    hook(&f);
+                }
+                match lightcraft_catalog::safe_file::write_new_group_durable(&[(&f, bytes)]) {
+                    Ok(()) => return Ok(f),
+                    // taken since it was looked at: the next name
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(format!("{}: {e}", f.display())),
+                }
             }
             Err(e) => return Err(format!("{}: {e}", f.display())),
             Ok(_) => {}
         }
     }
     Err(format!("no free file name is left for a copy named {stem}.{ext} in {}", dir.display()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once, on this thread, between [`write_profile_copy`]'s look at a free name and the copy's publication.
+    static BEFORE_PUBLISH: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+}
+
+/// For tests: `hook` runs with the name the next [`write_profile_copy`] on this thread found free, just before the copy
+/// is published there (another writer taking the name meanwhile).
+#[cfg(test)]
+pub(crate) fn before_publish(hook: fn(&Path)) {
+    BEFORE_PUBLISH.with(|c| c.set(Some(hook)));
 }
 
 /// Most names [`write_profile_copy`] tries for one profile's copy.
@@ -807,7 +831,9 @@ fn library_file(s: &Session, p: &LutProfile) -> Option<PathBuf> {
 enum Identity {
     Missing,
     Known(lightcraft_catalog::safe_file::FileIdentity, u64),
-    Unknown(Option<u64>),
+    Unknown(u64),
+    /// why the file's metadata can't be read
+    Unreadable(String),
 }
 
 #[cfg(test)]
@@ -836,26 +862,27 @@ fn read_identity(f: &Path) -> Identity {
         Ok(Some(read)) => {
             #[cfg(test)]
             if NO_FILE_ID.with(std::cell::Cell::get).is_some_and(|pick| pick(f)) {
-                return Identity::Unknown(Some(read.len));
+                return Identity::Unknown(read.len);
             }
             match read.identity {
                 Ok(id) => Identity::Known(id, read.len),
-                Err(_) => Identity::Unknown(Some(read.len)),
+                Err(_) => Identity::Unknown(read.len),
             }
         }
-        Err(_) => Identity::Unknown(None),
+        Err(e) => Identity::Unreadable(format!("{}: {e}", f.display())),
     }
 }
 
 /// Whether a profile still uses a copy ([`NamedFiles::names`]).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 enum Use {
     /// a profile names it, by its path or as the same file on disk
     Named,
     /// no profile names it
     Free,
-    /// it can't be told apart from a file a profile names (an identity that can't be read, of the same length)
-    Unsure,
+    /// it can't be told apart from a file a profile names (an identity that can't be read, of the same length; or
+    /// metadata that can't be read): why
+    Unsure(String),
 }
 
 /// The files the session's imported profiles name, to tell whether one names a copy (the prefs file is anyone's to
@@ -876,8 +903,9 @@ struct NamedIdentities {
     lengths: std::collections::HashSet<u64>,
     /// the lengths of the named files whose identity can't be told: a copy of such a length may be one of them
     unknown_lengths: std::collections::HashSet<u64>,
-    /// a named file whose metadata can't be read at all (a folder that can't be entered): it may be any copy
-    unreadable: bool,
+    /// a named file whose metadata can't be read at all (a folder that can't be entered): it may be any copy. Why the
+    /// first one can't be read
+    unreadable: Option<String>,
 }
 
 impl NamedFiles {
@@ -902,11 +930,13 @@ impl NamedFiles {
                         named.known.insert(id);
                         named.lengths.insert(len);
                     }
-                    Identity::Unknown(Some(len)) => {
+                    Identity::Unknown(len) => {
                         named.unknown_lengths.insert(len);
                         named.lengths.insert(len);
                     }
-                    Identity::Unknown(None) => named.unreadable = true,
+                    Identity::Unreadable(e) => {
+                        named.unreadable.get_or_insert(e);
+                    }
                 }
             }
             named
@@ -924,29 +954,42 @@ impl NamedFiles {
         }
         let named = self.identities();
         let copy = read_identity(f);
-        if named.unreadable || matches!(copy, Identity::Unknown(None)) {
-            return Use::Unsure;
+        if let Identity::Unreadable(e) = copy {
+            return Use::Unsure(format!("kept: it can't be read ({e})"));
         }
+        if let Some(e) = &named.unreadable {
+            return Use::Unsure(format!("kept: a file another imported profile uses can't be read ({e})"));
+        }
+        let alike = || Use::Unsure("kept: it can't be told apart from a file another imported profile uses".into());
         match copy {
             Identity::Known(id, _) if named.known.contains(&id) => Use::Named,
-            Identity::Known(_, len) if named.unknown_lengths.contains(&len) => Use::Unsure,
-            Identity::Unknown(Some(len)) if named.lengths.contains(&len) => Use::Unsure,
+            Identity::Known(_, len) if named.unknown_lengths.contains(&len) => alike(),
+            Identity::Unknown(len) if named.lengths.contains(&len) => alike(),
             _ => Use::Free,
         }
     }
 }
 
 /// Remove the library copies `files` that new copies replaced, called once the prefs naming the new ones are saved
-/// ([`Session::remove_copies_after_prefs_save`]). A copy a profile still names stays; so does one that can't be told
-/// apart from a file a profile names, or that can't be removed, unlisted: its profile reads the new copy.
-pub(crate) fn remove_unnamed_copies(s: &Session, files: &[PathBuf]) {
+/// ([`Session::remove_copies_after_prefs_save`]). A copy a profile still names stays; so does one that can't be removed,
+/// unlisted: its profile reads the new copy. One that can't be told apart from a file a profile names (an identity or
+/// metadata that can't be read) stays too and is returned, for the caller to try again with the next save.
+pub(crate) fn remove_unnamed_copies(s: &Session, files: Vec<PathBuf>) -> Vec<PathBuf> {
     if files.is_empty() {
-        return;
+        return files;
     }
     let named = NamedFiles::of(s);
-    for f in files.iter().filter(|f| named.names(f) == Use::Free) {
-        let _ = std::fs::remove_file(f);
+    let mut unsure = Vec::new();
+    for f in files {
+        match named.names(&f) {
+            Use::Named => {}
+            Use::Unsure(_) => unsure.push(f),
+            Use::Free => {
+                let _ = std::fs::remove_file(&f);
+            }
+        }
     }
+    unsure
 }
 
 /// Forget the imported LUT profiles `ids` (and their place in the favourites and the recent list), then delete the
@@ -973,8 +1016,7 @@ fn remove_luts(s: &mut Session, ids: &[String]) -> Result<Vec<Value>> {
     for f in files {
         match named.names(&f) {
             Use::Named => continue,
-            Use::Unsure => {
-                let why = "kept: it can't be told apart from a file another imported profile uses";
+            Use::Unsure(why) => {
                 stayed.push(json!([f.display().to_string(), why]));
                 continue;
             }
@@ -1226,5 +1268,33 @@ mod tests {
             assert!(!super::windows_device_name(fine), "{fine}");
             assert_eq!(super::copy_stem(&format!("lut:{fine}"), super::LUT_PREFIX).as_deref(), Some(fine));
         }
+    }
+
+    /// A file another writer puts under the name a copy found free, before the copy is published there (two sessions
+    /// of a library opened without its lock picked the same name), keeps its bytes: the copy takes the next free name.
+    /// For every kind of copy, on a volume with hard links, one without them, and one without file ids.
+    #[test]
+    fn a_copy_never_replaces_a_file_that_took_its_name_meanwhile() {
+        fn theirs(f: &std::path::Path) {
+            std::fs::write(f, "theirs").unwrap();
+        }
+        let root = std::env::temp_dir().join(format!("lc-lutprofiles-race-{}", std::process::id()));
+        for (mode, volume) in ["hard links", "no hard links", "no file ids"].into_iter().enumerate() {
+            let _links = (mode == 1).then(lightcraft_catalog::safe_file::without_hard_links);
+            let _ids = (mode == 2).then(lightcraft_catalog::safe_file::without_file_ids);
+            for ext in ["xmp", "cube", "dcp"] {
+                let dir = root.join(format!("{mode}-{ext}"));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                super::before_publish(theirs);
+                let ours = super::write_profile_copy(&dir, "pack", ext, b"ours", None).unwrap();
+                let taken = dir.join(format!("pack.{ext}"));
+                assert_eq!(std::fs::read_to_string(&taken).unwrap(), "theirs", "{volume}, .{ext}: the other writer's file stays");
+                assert_ne!(ours, taken, "{volume}, .{ext}");
+                assert_eq!(std::fs::read_to_string(&ours).unwrap(), "ours", "{volume}, .{ext}: the copy has a name of its own");
+                assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "{volume}, .{ext}: no temp file left");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

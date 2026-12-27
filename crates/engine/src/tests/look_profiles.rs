@@ -353,6 +353,83 @@ fn a_failed_prefs_save_keeps_the_batch_going_and_the_saved_copy_with_its_setting
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// Issue #5769, on a volume that reports no file ids: a copy no save named, replaced by a newer one of the same length
+/// while the preferences can't be written, can't be told apart from it and stays; the save that lands later tries it
+/// again, with the copy the saved preferences named. Before, the uncertain copy was forgotten at once and stayed for good.
+#[test]
+fn an_uncertain_copy_no_save_named_is_tried_again_by_the_next_save() {
+    let src = temp_dir("noidunsaved");
+    let lib = temp_dir("noidunsavedlib");
+    let version = |contrast: u32| look_xmp("noid look", Some("No Ids Unsaved"), UUID, &format!(r#"crs:Contrast2012="+{contrast}""#), None);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, true).unwrap();
+    let import = |s: &mut Session, contrast: u32| {
+        s.execute("profile.import", &json!({"paths": [write(&src, "noid.xmp", &version(contrast))]})).unwrap();
+        PathBuf::from(the_profile(s).file)
+    };
+    let saved = import(&mut s, 10);
+    // the preferences can't be written (a folder in the way)
+    let prefs = lib.join("prefs.json");
+    std::fs::rename(&prefs, lib.join("prefs.bak")).unwrap();
+    std::fs::create_dir_all(prefs.join("in-the-way")).unwrap();
+    let no_ids = crate::cmd::lut_profiles::without_file_ids(no_id);
+    let unsaved = import(&mut s, 100);
+    let newest = import(&mut s, 200);
+    assert!(no_id(&unsaved) && unsaved != newest && unsaved != saved);
+    assert_eq!(std::fs::metadata(&unsaved).unwrap().len(), std::fs::metadata(&newest).unwrap().len());
+    assert!(unsaved.exists(), "can't be told apart from the newest copy, so it stays");
+    assert!(saved.exists(), "the saved preferences name it");
+    drop(no_ids);
+    std::fs::remove_dir_all(&prefs).unwrap();
+    std::fs::rename(lib.join("prefs.bak"), &prefs).unwrap();
+    s.save_prefs().unwrap();
+    assert!(!unsaved.exists(), "the uncertain copy is tried again with the save that lands");
+    assert!(!saved.exists() && newest.exists());
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// Issue #5769: a batch whose profile couldn't be saved with the preferences still imports the preset beside it, and the
+/// preset list is saved. The library opened again (the app ended before the preferences could be saved) has the preset
+/// but not the profile: the preset applies no profile the library doesn't have, and takes the profile again once it is
+/// imported. Before, the saved preset kept the id of the profile that was never saved, and applied it.
+#[test]
+fn a_preset_saved_without_its_profile_applies_no_profile_the_library_lacks() {
+    let src = temp_dir("lookunsaved");
+    let lib = temp_dir("lookunsavedlib");
+    let profile = write(&src, "mb1.xmp", &mb1("lookunsaved"));
+    let preset = write(&src, "preset.xmp", &preset_naming_mb1(UUID));
+    let named = |s: &Session| s.presets.iter().find(|x| x.name == "mb1 preset").unwrap().settings["profile"].get("id").cloned();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, true).unwrap();
+    // the preferences can't be written (a folder in the way); the preset list can
+    let prefs = lib.join("prefs.json");
+    let _ = std::fs::remove_file(&prefs);
+    std::fs::create_dir_all(prefs.join("in-the-way")).unwrap();
+    let r = s.execute("preset.import", &json!({"paths": [&profile, &preset]})).unwrap();
+    assert!(r["notSaved"].is_string(), "{r}");
+    let id = the_profile(&s).id;
+    assert_eq!(named(&s), Some(json!(id)), "the session's preset uses the profile the session has");
+    assert!(std::fs::read_to_string(lib.join("presets.json")).unwrap().contains("mb1 preset"), "the preset list was saved");
+    drop(s);
+    std::fs::remove_dir_all(&prefs).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert!(s.lut_profiles.iter().all(|p| p.id != id), "the profile was never saved");
+    assert_eq!(named(&s), None, "the preset applies no profile the library doesn't have");
+    s.execute("profile.import", &json!({"paths": [&profile]})).unwrap();
+    let id = the_profile(&s).id;
+    assert_eq!(named(&s), Some(json!(id)), "and takes it once it is imported");
+    // saved together this time: the library opened again keeps the preset's profile
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert_eq!(named(&s), Some(json!(id)), "a preset whose profile the library holds keeps it");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// Issue #5769: the copy a reimport replaced while the preferences couldn't be written goes with the next save that
 /// lands, whichever command makes it; until then it stays, as the saved preferences name it. Before, the failed
 /// import forgot it, and it stayed in the library's Profiles folder for good.
@@ -829,7 +906,9 @@ fn a_deleted_profiles_copy_without_a_file_id_goes_unless_a_kept_file_has_its_len
 
 /// Issue #5769, on a volume that reports no file ids: a re-import of a changed Look removes the replaced copy when its
 /// length differs from the new copy's (the only file the profile names); one of the same length can't be told apart and
-/// stays. Before, no replaced copy was ever removed there, and a Look re-imported often enough ran out of copy names.
+/// stays, and the next save tries it again: once its identity can be read, it goes. Before, no replaced copy was ever
+/// removed there, and a Look re-imported often enough ran out of copy names; then one kept as uncertain was forgotten
+/// after that one save, and stayed for good.
 #[test]
 fn a_replaced_copy_without_a_file_id_goes_when_its_length_differs() {
     let src = temp_dir("noidreplace");
@@ -851,6 +930,11 @@ fn a_replaced_copy_without_a_file_id_goes_when_its_length_differs() {
     let third = import(&mut s, 200);
     assert_eq!(std::fs::metadata(&second).unwrap().len(), std::fs::metadata(&third).unwrap().len());
     assert!(second.exists(), "a replaced copy of the same length can't be told apart from the new one and stays");
+    // its identity can be read again (the volume answers): the next save of the preferences, whatever makes it, removes it
+    drop(_no_ids);
+    s.save_prefs().unwrap();
+    assert!(!second.exists(), "an uncertain copy is tried again with the next save");
+    assert!(third.exists(), "the profile's copy stays");
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
 }

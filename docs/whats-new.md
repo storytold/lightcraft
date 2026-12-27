@@ -13,7 +13,10 @@
   open, unless another profile still uses it; a copy no save ever named goes as soon as a newer version replaces it.
 - An import never writes over a file already in the library's Profiles folder: when the preferences couldn't be read
   as the library opened, a changed profile, LUT or camera profile imported then gets a copy of its own, and the copy
-  the saved preferences name keeps its contents for when they can be read again.
+  the saved preferences name keeps its contents for when they can be read again. Nor is a copy another session of
+  the same library writes at the same moment replaced: each takes a name of its own.
+- A preset imported beside a profile whose save failed no longer applies a profile the library doesn't have after it
+  is opened again: the preset waits for the profile to be imported.
 
 ### Move Files to Trash in the app
 - On macOS and other Unix systems, choose **Photo ▸ Move Files to Trash…** or use a photo's grid menu. The app asks
