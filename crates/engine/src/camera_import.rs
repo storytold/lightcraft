@@ -181,6 +181,8 @@ struct Found {
     /// Whether a photo's folder can be reached: one on a drive that is away is asked about once,
     /// not once per photo.
     folders: HashMap<PathBuf, bool>,
+    /// Where photos were before the disk was asked again ([`Known::ask_again`]): a file one of them had stays theirs.
+    before: HashSet<String>,
 }
 
 impl Linked {
@@ -195,7 +197,10 @@ impl Linked {
     fn reaches(&self, real: &Path, cancel: &AtomicBool) -> bool {
         let Some(name) = real.file_name().map(|n| path_key(Path::new(n))) else { return false };
         let Some(paths) = self.paths.get(&name) else { return false };
-        let Found { files, folders } = &mut *self.found.borrow_mut();
+        let Found { files, folders, before } = &mut *self.found.borrow_mut();
+        if before.contains(&path_key(real)) {
+            return true;
+        }
         if let Some(places) = files.get(&name) {
             return places.contains(&path_key(real));
         }
@@ -260,9 +265,12 @@ impl Known {
         self.named(path) || path.canonicalize().is_ok_and(|real| self.linked.reaches(&real, cancel))
     }
 
-    /// Forget what the disk said about photos reached through a link: a folder that was away may be back.
+    /// Ask the disk again about photos reached through a link: a folder that was away may be back. A file found to be a
+    /// photo's stays one, also when its folder is away by now.
     fn ask_again(&self) {
-        self.linked.found.take();
+        let found = &mut *self.linked.found.borrow_mut();
+        found.folders.clear();
+        found.before.extend(found.files.drain().flat_map(|(_, places)| places));
     }
 
     pub fn add(&mut self, file_name: &str, size: u64, captured: Option<&str>) {
@@ -531,12 +539,17 @@ pub fn fetch(source: &dyn Source, camera: &str, known: &Known, dir: &Path, progr
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
     }
-    // what can be reused: staged, complete, and recorded as this very file from this camera
+    // what can be reused: staged, complete, and recorded as this very file from this camera; not one a photo turns out to
+    // reach through a link, now that the cleanup asked the disk again (see `place`)
     let reusable: Vec<bool> = wanted
         .iter()
-        .map(|w| identity(camera, dir, &w.file, &w.path).is_some_and(|id| manifest.get(&id.path) == Some(&id)) && already_staged(&w.file, &w.path))
+        .map(|w| {
+            identity(camera, dir, &w.file, &w.path).is_some_and(|id| manifest.get(&id.path) == Some(&id))
+                && already_staged(&w.file, &w.path)
+                && (known.named(&w.path) || !known.in_use(&w.path, &cancel))
+        })
         .collect();
-    // the cleanup asked the disk again: a place that turns out to hold a library photo's file is not written over
+    // a place that turns out to hold a library photo's file is not written over either
     let mut taken: HashSet<String> = wanted.iter().map(|w| path_key(&w.path)).collect();
     let mut next = HashMap::new();
     for (w, _) in wanted.iter_mut().zip(&reusable).filter(|(_, reuse)| !**reuse) {
@@ -1154,13 +1167,22 @@ mod tests {
         assert_staged(&cam, &r);
         assert!(read_manifest(&dir).contains_key(&rel(&dir, &a).unwrap()), "and still on record as the shot it is");
         // the very same shot is not handed out from there: a Move would take it away from the photo
+        for known in [Known::of(&c), back()] {
+            let r = fetch(&first, "cam-1", &known, &dir, &Progress::default()).unwrap();
+            assert_eq!(r.staged.len(), 2);
+            assert!(!r.staged.contains(&a.to_string_lossy().into_owned()));
+            assert_staged(&first, &r);
+        }
         let r = fetch(&first, "cam-1", &Known::of(&c), &dir, &Progress::default()).unwrap();
-        assert_eq!(r.staged.len(), 2);
-        assert!(!r.staged.contains(&a.to_string_lossy().into_owned()));
-        assert_staged(&first, &r);
         fetch(&fake(Vec::new()), "cam-1", &back(), &dir, &Progress::default()).unwrap();
         assert!(a.is_file(), "the library's original stays");
         assert!(!Path::new(&r.staged[0]).exists());
+        // the link is there when it is first asked about, and away before anything is removed
+        let known = Known::of(&c);
+        assert!(known.in_use(&a, &GO));
+        std::fs::remove_dir(&link).or_else(|_| std::fs::remove_file(&link)).unwrap();
+        fetch(&fake(Vec::new()), "cam-1", &known, &dir, &Progress::default()).unwrap();
+        assert!(a.is_file(), "the library's original stays");
     }
 
     /// Cancel ends the search for photos reached through a link: a file that wasn't asked about counts as used, and only
