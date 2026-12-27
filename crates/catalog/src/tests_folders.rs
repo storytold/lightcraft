@@ -247,11 +247,11 @@ fn a_deleted_browsed_photo_shows_in_recently_deleted_and_comes_back() {
     assert!(!recently_deleted.matches(c.photo(browsed).unwrap(), &c));
     assert!(!library.matches(c.photo(browsed).unwrap(), &c), "browsed photos stay out of the library view");
 
-    c.apply(Op::SetDeleted { id: browsed, deleted: true }).unwrap();
+    c.apply(Op::SetDeleted { id: browsed, deleted: true, deleted_at: None }).unwrap();
     assert_eq!(c.query(&recently_deleted, &Sort::default()), vec![browsed], "#1430: it was invisible everywhere");
     assert!(c.query(&library, &Sort::default()).is_empty());
 
-    c.apply(Op::SetDeleted { id: browsed, deleted: false }).unwrap();
+    c.apply(Op::SetDeleted { id: browsed, deleted: false, deleted_at: None }).unwrap();
     assert!(c.query(&recently_deleted, &Sort::default()).is_empty());
 }
 

@@ -134,7 +134,7 @@ mod tests {
         assert_eq!(c.bursts_among(&[b, other], Some(&scope)), vec![(3, vec![d, b]), (7, vec![other])]);
         assert_eq!(c.next_burst_id(), 8);
         // deleted photos are no member
-        c.apply(Op::SetDeleted { id: d, deleted: true }).unwrap();
+        c.apply(Op::SetDeleted { id: d, deleted: true, deleted_at: None }).unwrap();
         assert_eq!(c.burst(3), vec![a, b]);
         assert_eq!(c.next_burst_id(), 8);
     }

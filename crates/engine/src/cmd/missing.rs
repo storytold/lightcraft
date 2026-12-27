@@ -115,12 +115,6 @@ pub(crate) fn relink_op(id: PhotoId, path: &str) -> Op {
     Op::Relink { id, file_name, source: Source::File { path: path.to_string() }, format: None, kind: None }
 }
 
-/// The name a relink gives a photo: the file's, unless it has none, or the file is the same content and the
-/// catalog already has one (which may be the person's correction).
-fn source_name<'a>(file: &'a str, catalog: &'a str, same_content: bool) -> &'a str {
-    if file.is_empty() || (same_content && !catalog.is_empty()) { catalog } else { file }
-}
-
 fn relink_recipe(cat: &Catalog, ph: &Photo, meta: &mut Meta, info: Option<&ProbeInfo>) -> bool {
     match info {
         // a DNG LightCraft wrote has no MakerNote: its absence does not replace the stored recipe
@@ -343,24 +337,23 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         // the same bytes at a new place keep the person's corrected names (only empty fields are filled);
         // a replacement is another file, and its facts win
         let same_content = confirmed;
-        let camera = source_name(&info.meta.camera, &ph.meta.camera, same_content);
-        let make = source_name(&info.meta.make, &ph.meta.make, same_content);
-        let lens = source_name(&info.meta.lens, &ph.meta.lens, same_content);
-        let lens_make = source_name(&info.meta.lens_make, &ph.meta.lens_make, same_content);
         let mut meta = ph.meta.clone();
-        let facts_meta_changed = camera != ph.meta.camera || make != ph.meta.make || lens != ph.meta.lens || lens_make != ph.meta.lens_make;
-        if facts_meta_changed {
-            meta.camera = camera.to_string();
-            meta.make = make.to_string();
-            meta.lens = lens.to_string();
-            meta.lens_make = lens_make.to_string();
-        }
+        // film gear noted on the photo's original, or on a photo of the family already at this file, is not the device
+        let family = s.catalog.photos().filter(|member| member.id == root || at_destination(member, root, &abs));
+        let device = convert::without_film_gear(&info, family.map(|member| &member.meta));
+        let facts_meta_changed = convert::take_source_names(
+            &mut meta,
+            &device.meta,
+            convert::lens_chosen(ph),
+            if same_content { convert::NameRule::Empty } else { convert::NameRule::File },
+        );
+        let camera = meta.camera.clone();
         let recipe_changed = relink_recipe(&s.catalog, ph, &mut meta, Some(&info));
         // a record that was never read (a catalog import whose file was absent) has no content hash: this is
         // the first read of its file, so its other empty fields (exposure, capture time) are filled as Reload does
         never_read = stored_hash(ph).is_none() && ph.copy_of.is_none();
         if never_read {
-            crate::cmd::convert::fill_empty_meta(&mut meta, &info.meta);
+            crate::cmd::convert::fill_empty_meta(&mut meta, &device.meta);
             // a position set or removed by hand stays as it is: the file's does not come back
             if s.gps_edited.contains(&id) {
                 meta.gps = ph.meta.gps;
@@ -376,7 +369,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             ops.push(Op::SetCaptured { id, captured: Some(captured.to_string()) });
         }
         let same_path = matches!(&ph.source, Source::File { path } if *path == abs);
-        ops.extend(convert::reload_wb_op(ph, &info, camera, same_path));
+        ops.extend(convert::reload_wb_op(ph, &info, &camera, same_path));
         confirmed &= !facts_meta_changed;
         // a profile the user chose stays whatever the file says (as in Reload)
         let chosen = ph.embedded_lens.as_ref().is_some_and(|l| l.source == lightcraft_develop::LensSource::Chosen);
@@ -1243,7 +1236,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Locate Photo",
             [],
             None,
-            "{id?, path} — point a photo at its file's new location; the file's kind and type, white balance and lens profile follow it, and camera and lens names too when it is another file. A photo whose file was never read also gets its empty exposure, position and capture time from the file. A preview-only raw that decodes now is promoted once its old Smart Preview without decoder facts, if any, is replaced by a verified sensor one; when that fails the photo is relinked but stays preview-only (recheck it later). A chosen Smart Previews folder that can't be read does not hold the promotion back: a preview there without decoder facts is not used afterwards. Undo restores the earlier facts and never moves files → {id, path, warnings?: [why]}",
+            "{id?, path} — point a photo at its file's new location; the file's kind and type, white balance and lens profile follow it, and camera and lens names too when it is another file, except a lens name that a chosen lens profile gave, and the camera or lens (and its make) when the file names the film camera or film lens noted on the photo, its original or a virtual copy already at that file; the same bytes at a new place only fill empty names. A photo whose file was never read also gets its empty exposure, position and capture time from the file. A preview-only raw that decodes now is promoted once its old Smart Preview without decoder facts, if any, is replaced by a verified sensor one; when that fails the photo is relinked but stays preview-only (recheck it later). A chosen Smart Previews folder that can't be read does not hold the promotion back: a preview there without decoder facts is not used afterwards. Undo restores the earlier facts and never moves files → {id, path, warnings?: [why]}",
             always,
             relink
         ),
