@@ -233,6 +233,10 @@
   library again. On desktop, LightCraft backs up the old catalog files in the library folder before upgrading.
   See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
 
+### Cancelling HDR for Each Bracket Set always stops it
+- When you cancelled **HDR for Each Bracket Set** at the moment one of its merges finished, the next set was merged
+  anyway. The merge that finished is still added, and nothing is merged after it.
+
 ### Changing only the letter case of a file name in a folder that can't be listed (Windows)
 - In a folder whose files you may change but not list, renaming `img.jpg` to `IMG.jpg` gave `IMG-1.jpg`. It gives
   `IMG.jpg` now, unless the file has more than one name on disk (hard links) or its drive gives no full 128-bit file
