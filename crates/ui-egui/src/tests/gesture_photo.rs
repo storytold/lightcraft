@@ -192,6 +192,7 @@ fn a_stroke_released_in_another_panel_adds_nothing_to_the_next_one() {
         pointer(&mut h, "down", 0.3, 0.3);
         pointer(&mut h, "drag", 0.35, 0.35);
         pointer(&mut h, "drag", 0.4, 0.4);
+        assert!(matches!(h.app.gesture, Some(crate::panels::detail::Gesture::Spot { .. })), "idle {idle}: the stroke began");
         exec(&mut h, "panel.edit", json!({}));
         h.step();
         let left = egui::PointerButton::Primary;
@@ -229,4 +230,37 @@ fn a_mask_brush_stroke_released_in_another_panel_is_not_carried_on() {
     frame(&mut h, vec![button(old, left, false)]);
     h.step();
     assert!(h.app.gesture.is_none(), "the stroke is over: {:?}", h.app.gesture);
+}
+
+/// A brush stroke that already shows on the photo, let go in the grid: back on the photo it is closed, as one undo step.
+#[test]
+fn a_live_brush_stroke_released_in_the_grid_closes_its_undo_step() {
+    let mut h = loupe("panel.masking");
+    exec(&mut h, "tool.brush", json!({}));
+    h.app.ui.brush_auto_mask = false;
+    h.step();
+    for (kind, at) in [("down", 0.3), ("drag", 0.35), ("drag", 0.4), ("up", 0.4)] {
+        pointer(&mut h, kind, at, 0.3);
+    }
+    exec(&mut h, "mask.adjust", json!({"values": {"exposure": 1.0}}));
+    let undo = h.app.session.undo.len();
+    for (kind, at) in [("down", 0.3), ("drag", 0.35), ("drag", 0.4)] {
+        pointer(&mut h, kind, at, 0.6);
+    }
+    assert!(matches!(h.app.gesture, Some(crate::panels::detail::Gesture::Brush { live: Some(_), .. })), "a live stroke");
+    let old = on_photo(&h, 0.4);
+    let id = h.app.session.active().unwrap();
+    let painted = develop(&h, id).masks;
+    let view = |h: &mut Headless, view: &str| {
+        let r = h.request("ui.set", json!({"view": view}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+    };
+    view(&mut h, "photoGrid");
+    frame(&mut h, vec![button(old, egui::PointerButton::Primary, false)]);
+    view(&mut h, "detail");
+    h.step();
+    assert!(h.app.gesture.is_none() && h.app.session.interaction.is_none(), "the stroke is over, and its undo step closed");
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert_eq!(develop(&h, id).masks, painted, "what was painted stays");
 }

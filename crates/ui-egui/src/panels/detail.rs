@@ -500,8 +500,9 @@ fn leave_press_behind(app: &mut LightcraftApp, ui: &egui::Ui, resp: &mut egui::R
     // it is over
     let ended = !held && app.press_photo.is_some();
     if (ended || (fresh && !released)) && matches!(app.gesture, Some(Gesture::Spot { .. } | Gesture::Eye { .. } | Gesture::Brush { .. })) {
+        // (a brush stroke that shows on the photo stays there: its undo step is closed)
+        app.cancel_brush_gesture();
         app.gesture = None;
-        app.brush_live = None;
     }
     // a release in the same frame as a new press ends the older one, which is judged first
     if fresh && (!released || app.press_photo.is_none()) {
