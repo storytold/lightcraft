@@ -170,7 +170,8 @@ pub enum Process {
     V37,
     /// V37, with a brush stroke's Flow build-up fading in across each dab's rim instead of starting at it, so a
     /// feathered stroke below Flow 100 has no hard arcs inside it (`lightcraft_pipeline::masks::soft_dab_rim`, issue
-    /// #6719); V1 to V37 keep the step. Process 38 is taken by open work and renders as V37 in this build.
+    /// #6719); V16 to V37 keep the step (V1 to V15 build a stroke from each dab's falloff and have none). Process
+    /// 38 is taken by open work and renders as V37 in this build.
     V39,
 }
 

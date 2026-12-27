@@ -211,7 +211,7 @@ extra field and retain their existing cached renders. No cache-version bump is n
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-26 | minor | V39: a feathered brush stroke below Flow 100 has no hard arcs at its dabs' rims (#6719). V1 to V37 keep the step; 38, reserved by an open pull request, renders as V37. |
+| 2026-12-26 | minor | V39: a feathered brush stroke below Flow 100 has no hard arcs at its dabs' rims (#6719). V16 to V37 keep the step (V1 to V15 build a stroke from each dab's falloff and have none); 38, reserved by an open pull request, renders as V37. |
 | 2026-12-26 | minor | V37: local Moiré and positive local Noise weigh each pixel's chromaticity by its luminance, so noisy shadows in a mask keep their colour (#2866). V1 to V31 keep the plain average; 32 to 36 name no process and render as V31. |
 | 2026-12-24 | minor | V31: global Blacks on raws moves the shadows in even steps (#1371), first claimed as 27. V1 to V30 keep their Blacks; 27 names no process and renders as V26. |
 | 2026-12-24 | minor | V30 revises positive and negative Dehaze (#1237). Process 29 still renders as V28. |
