@@ -11,7 +11,8 @@
   your own colour photos. Only these photos change, edited ones included, and only when the raw records its white balance;
   infrared photos (and their DNGs), photos whose camera JPEG has colour or too few lit pixels to tell, and raws
   stored already white balanced (Sony's M and S size ARWs, Canon's sRAW and mRAW, Nikon's small NEFs) are
-  unchanged (#2307).
+  unchanged. Converting such a raw to DNG again writes a second DNG in the new colour beside the one converted
+  before, which is left as it was (#2307).
 
 ### Move Files to Trash in the app
 - On macOS and other Unix systems, choose **Photo ▸ Move Files to Trash…** or use a photo's grid menu. The app asks
