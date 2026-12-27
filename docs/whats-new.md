@@ -8,7 +8,7 @@
   (#6526).
 
 ### Import with Move no longer freezes the window
-- An import with **Move** compares each original with its copy, and with its backup copy, in the background before it
+- An import with **Move** started in the window compares each original with its copy, and with its backup copy, in the background before it
   removes the original. The window stays responsive while large raws on a slow card or a network drive are checked.
 - While they are checked the import's row says **Removing the moved originals…**. ✕ there stops before the next
   original: the originals not reached stay where they were, and the photos use their copies.
@@ -17,13 +17,13 @@
   to the Trash, or relinking or adding another photo with the original before then keeps the original, even through a
   linked folder, another mount or a name in another case; so does closing the library or opening another (an original
   whose removal is already under way at that moment still goes). The original, its copy and its backup are looked at
-  again right before the original goes: if any of them was replaced, changed or removed since it was compared, the
-  original stays.
-- Nothing waits for that work. Only a change that names the original being removed at that very moment (a file name in
+  again right before the original goes: if any of them was seen to be replaced, changed or removed since it was
+  compared, the original stays.
+- Editing and organising go on meanwhile. A second import from the window and Synchronize Folder wait until the
+  originals are done, as they do for any import. Only a change that names the original being removed at that very moment (a file name in
   any folder, in any case: renaming, moving, relinking, restoring, converting or moving to the Trash a photo with that
   name, adding a file of that name, undoing the import) asks you to try again in a moment, before any file is moved or
-  anything is added; everything else, other imports and Synchronize Folder included, goes ahead at once, and so does
-  opening another library. A change under way when the worker reaches an original of a name it uses is waited for, and
+  anything is added; every other change goes ahead at once, and so does opening another library. A change under way when the worker reaches an original of a name it uses is waited for, and
   the original is looked at again afterwards. An import with Move from the command line or an automation client, which
   removes its originals before it answers, waits for no change: such an original stays, and the import says why.
 
