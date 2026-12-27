@@ -295,9 +295,11 @@ fn track(ctx: &egui::Context, state: &mut NameBoxState, spec: &NameBox, field: &
         if grew && at_end {
             let offers = rules::offered(&state.typed, spec.candidates, spec.people);
             if let Some(full) = rules::completion(&state.typed, &offers) {
-                let (from, full) = (len, full.to_string());
-                let to = full.chars().count();
-                state.text = full;
+                // what was typed stays as typed, and only the rest of the name is added: saving gives the person's
+                // spelling, and a face that has the name already can have its capitalization changed by typing
+                let rest: String = full.chars().skip(len).collect();
+                let (from, to) = (len, len + rest.chars().count());
+                state.text.push_str(&rest);
                 let mut s = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
                 let at = egui::text::CCursor::new;
                 s.cursor.set_char_range(Some(egui::text::CCursorRange::two(at(from), at(to))));

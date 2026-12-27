@@ -104,6 +104,23 @@ fn a_change_of_capitalization_alone_renames_the_person() {
     assert!(h.app.ui.dialog.is_none());
 }
 
+/// Typed a letter at a time, the box completes to the name as it was; the letters typed so far stay as typed.
+#[test]
+fn a_capitalization_typed_letter_by_letter_is_not_undone_by_the_completion() {
+    let (mut h, ids) = people();
+    ok(&mut h, "ui.clickWidget", json!({"id": "personName:Jane Doe"}));
+    let mut so_far = String::new();
+    for letter in "JANE DOE".chars() {
+        so_far.push(letter);
+        ok(&mut h, "ui.text", json!({"text": letter.to_string()}));
+        let shown = h.app.ui.card_name.as_ref().map(|e| e.input.text.clone()).unwrap_or_default();
+        assert!(shown.starts_with(&so_far), "typed {so_far:?}, the box shows {shown:?}");
+    }
+    ok(&mut h, "ui.key", json!({"key": "enter"}));
+    assert_eq!(names(&h, ids[0]), vec![n("JANE DOE"), n("JANE DOE")]);
+    assert!(h.app.ui.dialog.is_none(), "the same person: nothing to combine");
+}
+
 #[test]
 fn another_persons_name_asks_first_and_combine_merges_in_one_undo_step() {
     let (mut h, ids) = people();
