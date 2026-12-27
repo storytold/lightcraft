@@ -297,3 +297,28 @@ fn a_photo_changed_while_the_folder_is_listed_is_left_as_it_is() {
     assert_eq!((report.read, report.failed.len()), (0, 1), "{report:?}");
     assert_eq!(s.catalog.photo(news).unwrap().rating, 2);
 }
+
+#[test]
+fn a_file_replaced_while_the_folder_is_listed_is_not_relinked() {
+    let (dir, mut s, reads) = changed_folder("replaced");
+    let renamed = dir.path("trip/a/renamed.jpg");
+    let (probe, path, done) = (s.media.file_probe.clone().unwrap(), renamed.clone(), Mutex::new(false));
+    s.media.file_probe = Some(Arc::new(move |p: &str| {
+        // (a file of a folder listed well after it: the moved file has been read by then)
+        if p.contains("new4") && !std::mem::replace(&mut *done.lock().unwrap(), true) {
+            std::fs::write(&path, "somebody else's picture").unwrap();
+        }
+        probe(p)
+    }));
+    let input = SyncInput::new(&mut s, &dir.path("trip"), false).unwrap();
+    let progress = Arc::new(SyncProgress::default());
+    let ordered = order(&mut s, &input, &dir.path("trip"), SyncMode::Full, EVERYTHING, &progress);
+    assert!(scan_or_synchronize(input, &progress, SyncMode::Full, &ordered.early).is_none());
+    let report = commit(&mut s, ordered);
+    assert_eq!(reads.lock().unwrap()[&renamed], 2, "read again once it changed");
+    // only the other moved photo is found again: the replacement is a new photo, and the one it replaced is missing
+    assert_eq!(report.relinked, 1, "{report:?}");
+    let held = holdings(&dir, &s);
+    assert!(held.contains(&("/trip/a/renamed.jpg".into(), false, 0)), "{held:?}");
+    assert!(held.contains(&("/trip/moved.jpg".into(), true, 0)), "{held:?}");
+}

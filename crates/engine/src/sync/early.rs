@@ -161,6 +161,7 @@ impl<'a> Running<'a> {
 
     /// Every file of the folder is known: look at those not looked at yet. The order, and what is left for the end.
     pub(super) fn finish(mut self, files: Vec<String>) -> (Box<Order>, ScanOutput) {
+        self.forget_replaced();
         let total = files.iter().filter(|f| !self.own.contains(Path::new(f))).count();
         let to_come = files.iter().filter(|f| !self.own.contains(Path::new(f)) && !self.handled.contains(*f)).count();
         self.progress.files.done.store(total.saturating_sub(to_come + self.waiting.len()), Ordering::Relaxed);
@@ -170,6 +171,31 @@ impl<'a> Running<'a> {
             self.look_at(files);
         }
         (self.order, self.rest)
+    }
+
+    /// A file held back because it may be a moved photo was read while the listing went on, and may have been replaced
+    /// since. One that is not the size it was read at is forgotten, to be looked at again with the rest: nothing is
+    /// relinked on the strength of what is no longer there.
+    fn forget_replaced(&mut self) {
+        let mut replaced = HashSet::new();
+        for c in &self.rest.candidates {
+            if self.stopped() {
+                break;
+            }
+            // (a deleted photo's file is left as it was found: a second look would read it every time)
+            if c.restore_refused.is_none()
+                && self.may_be_moved(c, &self.rest.probes)
+                && let Some(read) = self.rest.probes.get(&c.path)
+                && std::fs::metadata(&c.path).is_ok_and(|m| m.len() != read.file_size)
+            {
+                replaced.insert(c.path.clone());
+            }
+        }
+        self.rest.candidates.retain(|c| !replaced.contains(&c.path));
+        for path in &replaced {
+            self.rest.probes.remove(path);
+            self.handled.remove(path);
+        }
     }
 
     fn look_at(&mut self, files: Vec<String>) {
