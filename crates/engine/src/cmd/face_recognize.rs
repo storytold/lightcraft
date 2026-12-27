@@ -762,7 +762,11 @@ mod imp {
             }
             s.faces.saved_at = Some(Instant::now());
         }
-        fill_queue(s);
+        // while paused, a queue that still has photos is left as it is: nothing is taken from it, and the first pump that may
+        // start work makes it again when the grid asks for something else by then
+        if target > 0 || s.faces.queue.is_empty() {
+            fill_queue(s);
+        }
         if target > 0 && s.faces.worker.is_none() && !s.faces.queue.is_empty() {
             s.faces.worker = Worker::start(max_workers());
         }
@@ -1191,6 +1195,29 @@ mod imp {
             s.filter.person = Some("Bob".into());
             fill_queue(&mut s);
             assert!(next_up(&s).first() == Some(&p[3]) && !next_up(&s).contains(&p[1]));
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        #[test]
+        fn a_paused_scan_leaves_the_queue_alone_and_follows_the_last_view_once_it_resumes() {
+            let (mut s, d) = loaded("scan-view-paused");
+            let p = five_photos(&mut s);
+            let views = [p[0], p[3], p[2]].map(|id| album_of(&mut s, "Set", &[id]));
+            s.source = views[0];
+            s.execute("faces.pump", &json!({"pace": "pause"})).unwrap();
+            assert_eq!(next_up(&s).first(), Some(&p[0]), "a queue that ran dry is made while paused too");
+            let made = s.faces.queue.clone();
+            for view in [views[1], views[2]] {
+                s.source = view;
+                s.execute("faces.pump", &json!({"pace": "pause"})).unwrap();
+                assert_eq!(s.faces.queue, made, "not made again for a view nothing is taken for");
+            }
+            // room for one more photo, so the one taken is the first of the queue
+            let busy = target_workers(Pace::Light) + PREFETCH - 1;
+            s.faces.in_flight.extend((0..busy as u64).map(|n| PhotoId(u64::MAX - n)));
+            s.execute("faces.pump", &json!({"pace": "light"})).unwrap();
+            let taken: Vec<PhotoId> = p.iter().copied().filter(|id| s.faces.in_flight.contains(id)).collect();
+            assert_eq!(taken, [p[2]], "the photo of the last view");
             let _ = std::fs::remove_dir_all(&d);
         }
 
