@@ -61,6 +61,8 @@ fn main() -> Result<(), String> {
         let r = s.execute("library.import", &json!({"paths": [path]})).map_err(|e| e.to_string())?;
         let pid = r["imported"][0].as_u64().ok_or(format!("{raf}: not imported"))?;
         s.execute("library.select", &json!({"ids": [pid], "active": pid})).map_err(|e| e.to_string())?;
+        // Discard any develop edits read from a sidecar before applying the probe.
+        s.execute("develop.reset", &json!({})).map_err(|e| e.to_string())?;
         // Export runs the normal RAW loader, including its look exposure correction.
         s.execute("develop.profile", &json!({"id": id, "amount": 100})).map_err(|e| e.to_string())?;
         let e = export_photo(&mut s, PhotoId(pid), &o, 1)?;

@@ -152,6 +152,31 @@ def lab_of_enc(enc):
     return lab_of_xyz(lin @ ADOBE_TO_XYZ.T)
 
 
+def read_listing(path, look_ids):
+    blocks, cur = {}, None
+    with open(path, encoding="utf-8") as listing:
+        for lineno, line in enumerate(listing, 1):
+            line = line.strip()
+            if not line:
+                continue
+            if line == "#look" or line.startswith("#look "):
+                fields = line.split(maxsplit=2)
+                if len(fields) != 2:
+                    sys.exit(f"{path}:{lineno}: expected #look ID")
+                cur = fields[1]
+                if cur not in look_ids:
+                    sys.exit(f"{path}:{lineno}: unknown look ID {cur!r}")
+                if cur in blocks:
+                    sys.exit(f"{path}:{lineno}: duplicate #look block for {cur!r}")
+                blocks[cur] = []
+            elif cur is not None:
+                fields = line.split("\t")
+                if len(fields) != 2:
+                    sys.exit(f"{path}:{lineno}: expected STEM<TAB>JPEG_DIR")
+                blocks[cur].append(tuple(fields))
+    return blocks
+
+
 def main():
     a = sys.argv[1:]
     opt = {"--smooth": "0.3", "--prior": "0.001", "--edge": "300", "--val": None}
@@ -166,23 +191,11 @@ def main():
     lax, abx = tuple(f["input"]["lightness"]), tuple(f["input"]["ab"])
     grid_shape = (lax[2], abx[2], abx[2])
     off, step = f["node_offset"], f["node_step"]
-    blocks, cur = {}, None
-    for line in open(listing, encoding="utf-8"):
-        line = line.strip()
-        if line.startswith("#look "):
-            cur = line.split()[1]; blocks[cur] = []
-        elif line and cur:
-            stem, jdir = line.split("\t")
-            blocks[cur].append((stem, jdir))
-    val = {}
-    if opt["--val"]:
-        cur = None
-        for line in open(opt["--val"], encoding="utf-8"):
-            line = line.strip()
-            if line.startswith("#look "):
-                cur = line.split()[1]; val[cur] = []
-            elif line and cur:
-                val[cur].append(tuple(line.split("\t")))
+    look_ids = {look["id"] for look in f["looks"]}
+    blocks = read_listing(listing, look_ids)
+    if not blocks:
+        sys.exit(f"{listing}:1: training listing contains no #look blocks")
+    val = read_listing(opt["--val"], look_ids) if opt["--val"] else {}
     D = second_diff(lax, abx)
     n = lax[2] * abx[2] * abx[2]
     unfitted = []
