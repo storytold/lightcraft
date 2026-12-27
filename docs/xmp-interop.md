@@ -636,9 +636,9 @@ find it missing or holding the very bytes they were saved with. A file already u
 the copy; one with other bytes is never replaced, and that file's import fails, naming it. Copies of libraries made by
 earlier versions (`<slug>.xmp`, `.cube`, `.dcp`) keep their names. LightCraft never removes a file from `Profiles/`
 on its own; only deleting an imported profile removes its copy. So a profile imported again in a changed version
-leaves the earlier version's copy in place: the copies of one profile share its `<slug>-` start, and the one in use is
-the one the library's `prefs.json` names. An older copy can be deleted by hand while the library is closed, unless a
-backup of `prefs.json` that names it may be put back. A preset
+leaves the earlier version's copy in place. To tidy up by hand, close the library and keep every file its
+`prefs.json` names, and those named by any backup of it you may put back or by another library sharing the folder. Go
+by the full name: another profile's copies can start the same way. A preset
 names its profile by name, group and UUID: when the library opens, that reference is resolved again against the
 profiles the preferences hold, so a preset saved while the preferences couldn't be applies no profile the library
 lacks, and takes it again once it is imported. Every imported profile's id (`.cube`, XMP
