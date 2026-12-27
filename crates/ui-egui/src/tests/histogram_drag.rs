@@ -311,6 +311,34 @@ fn a_click_beside_a_corner_button_just_clicked_brings_back_no_earlier_warnings()
     }
 }
 
+/// A corner button's click right before a double-click on the plot beside it is no part of that: the double-click resets
+/// the zone's control and leaves the warnings the button switched, though the framework counts three clicks.
+#[test]
+fn a_double_click_right_after_a_corner_buttons_click_still_resets() {
+    let mut h = edit_panel();
+    after(&mut h, 0.7);
+    let button = rect(&h, "histogram:highlights");
+    let (y, beside) = (button.center().y, button.left() - 2.0);
+    // (which of the two zones is beside the button depends on the panel's width)
+    let zones = ["light.highlights", "light.whites"];
+    let moved = |h: &Headless| zones.iter().filter(|c| value(h, c) != 0.0).count();
+    for control in zones {
+        set(&mut h, control, 40.0);
+    }
+    for (x, shown) in [
+        (button.left() + 1.0, ClippingWarnings::One(ClippingEnd::Highlights)),
+        (beside, ClippingWarnings::Both(false)),
+        (beside, ClippingWarnings::One(ClippingEnd::Highlights)),
+    ] {
+        assert_eq!(moved(&h), 2, "not before the second click on the plot");
+        let r = h.request("ui.click", json!({"x": x, "y": y}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        assert_eq!(h.app.ui.show_clipping, shown);
+    }
+    assert_eq!(moved(&h), 1);
+}
+
 /// A click with another mouse button and then a left click count as a double-click too: that left click switches both
 /// ends' warnings, it does not bring back those of an earlier click on the plot.
 #[test]

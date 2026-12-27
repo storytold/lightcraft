@@ -9,6 +9,7 @@ use super::{
 };
 use craft::theme::TypeRole;
 
+use crate::panels::histogram::PlotClick;
 use crate::state::{ClippingEnd, ClippingWarnings};
 
 // ------------------------------------------------------------------------------ histogram
@@ -157,7 +158,11 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
     // double-click puts it back to its default, and Shift drags a tenth as far. Only the pass that draws
     // for real takes the pointer: a measuring run draws nothing, and the release it saw must not commit the
     // drag the live pass still holds (`panels::histogram::interact`).
-    let zone = if live { crate::panels::histogram::interact(app, ui, &resp, plot, id) } else { None };
+    // a right click opens the scope menu and leaves the clipping warnings alone
+    let clicked = live && resp.clicked() && !resp.secondary_clicked();
+    let click = clicked.then(|| crate::panels::histogram::plot_click(ui.ctx(), &resp, app.ui.show_clipping));
+    let double = matches!(click, Some(PlotClick::Second { .. }));
+    let zone = if live { crate::panels::histogram::interact(app, ui, &resp, plot, id, double) } else { None };
     if let Some(a) = &zone {
         crate::panels::histogram::paint_zone(p, plot, a, &t);
     }
@@ -226,8 +231,6 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
         }
         flow.paint_curve(p, &t, plot, &h);
     }
-    // a right click opens the scope menu and leaves the clipping warnings alone
-    let clicked = live && resp.clicked() && !resp.secondary_clicked();
     let mut end_clicked = None;
     // both buttons keep clear of the panel's right edge, where its floating scroll bar widens when
     // hovered beside the sliders, the left one too so they stay symmetric (#1640)
@@ -275,8 +278,8 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
     // a corner button switches its own warnings, a click elsewhere on the plot both
     if let Some(which) = end_clicked {
         let _ = app.run("view.clipping", json!({"which": which}));
-    } else if clicked {
-        toggle_both(app, ui.ctx(), resp.double_clicked());
+    } else if let Some(click) = click {
+        toggle_both(app, click);
     }
     // the tonal zone the pointer is on replaces the EXIF strip while it is there
     if let Some(text) = zone.as_ref().and_then(|a| a.readout()) {
@@ -303,23 +306,12 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
     }
 }
 
-/// A click on the plot switches the clipping warnings of both ends. A double-click (`double`: this is its second click)
-/// resets the zone's control and leaves the warnings as they were: it puts back those of one end alone, which its first
-/// click turned off. That click must have been on the plot, with the same button: a click on a corner button or with
-/// another mouse button counts as a first click too.
-fn toggle_both(app: &mut LightcraftApp, ctx: &egui::Context, double: bool) {
-    let shown = app.ui.show_clipping;
-    let now = ctx.input(|i| i.time);
-    // the last click on the plot: when it was, and the warnings shown before it
-    let last = egui::Id::unique("histogram-last-plot-click");
-    let before = ctx.data_mut(|d| {
-        let before = d.get_temp::<(f64, ClippingWarnings)>(last);
-        d.insert_temp(last, (now, shown));
-        before
-    });
-    let delay = ctx.options(|o| o.input_options.max_double_click_delay);
-    let params = match before {
-        Some((at, ClippingWarnings::One(end))) if double && now - at <= delay && !shown.any() => json!({"which": end}),
+/// A click on the plot switches the clipping warnings of both ends. A double-click resets the zone's control and leaves
+/// the warnings as they were: its second click puts back what its first one switched, those of one end alone too.
+fn toggle_both(app: &mut LightcraftApp, click: PlotClick) {
+    let params = match click {
+        PlotClick::Second { before } if before == app.ui.show_clipping => return,
+        PlotClick::Second { before: ClippingWarnings::One(end) } if !app.ui.show_clipping.any() => json!({"which": end}),
         _ => json!({}),
     };
     let _ = app.run("view.clipping", params);
