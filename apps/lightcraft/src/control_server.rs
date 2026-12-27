@@ -686,7 +686,7 @@ mod tests {
         let (tx, _rx) = channel::<ControlRequest>();
         let server = std::thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
-            serve(s, &tx, &egui::Context::default(), IDLE_TIMEOUT);
+            serve(s, &tx, &egui::Context::default(), IDLE_TIMEOUT, REPLY_TIMEOUT);
         });
         let mut c = TcpStream::connect(addr).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
