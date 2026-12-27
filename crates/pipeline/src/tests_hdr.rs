@@ -369,12 +369,51 @@ fn whites_moves_hdr_highlights_on_v47() {
         let high = sample(Process::V47, 100.0);
         assert!((1.0..4.0).contains(&mid));
         assert!(low < mid - 0.05 && high > mid + 0.05 && high <= 4.0, "{low} {mid} {high}");
-        // V37, the process V47 builds on, and every earlier one leave the headroom to the tone map, also the
-        // shipped V30, V31 and V37 with Whites set
-        for old in [Process::V18, Process::V26, Process::V28, Process::V30, Process::V31, Process::V37] {
+        // V41, the process V47 builds on, and every earlier one leave the headroom to the tone map, also the
+        // shipped V30, V31, V37 and V41 with Whites set
+        for old in [Process::V18, Process::V26, Process::V28, Process::V30, Process::V31, Process::V37, Process::V41] {
             assert_eq!(mid, sample(old, 0.0), "{old:?}");
             assert!((sample(old, 100.0) - mid).abs() < 0.001, "{old:?}");
         }
+    }
+}
+
+#[test]
+fn v41_and_the_numbers_after_it_keep_hdr_whites_out_of_the_headroom_with_vibrance() {
+    // V41's Vibrance acts on the scene's light before the tone curve; V47 then shapes the headroom by Whites. A raw
+    // colour whose every channel tones above SDR white, with Vibrance on: V41 (and 42 to 46, which name no process
+    // and render as V41) leave its headroom to the tone map whatever Whites is, as they did before V47 existed;
+    // V47 moves it.
+    use lightcraft_develop::{Process, ProcessVersion};
+    let src = Rgb32f::from_fn(32, 16, |_, _| [2.4, 2.0, 1.8]);
+    let req = RenderRequest { depth: OutputDepth::F32Hdr, ..RenderRequest::fit(32, 16) };
+    let sample = |process: ProcessVersion, vibrance: f64, whites: f64| {
+        let mut s = hdr_on(2.0);
+        s.process = process;
+        s.color.vibrance = vibrance;
+        s.light.whites = whites;
+        match render(&src, &raw(), &s, &req).deep.unwrap().samples {
+            DeepSamples::F32(v) => [v[0], v[1], v[2]],
+            _ => panic!("expected float samples"),
+        }
+    };
+    let v41 = Process::V41.version();
+    let base = sample(v41, 60.0, 0.0);
+    assert!(base.iter().all(|v| (1.0..4.0).contains(v)), "{base:?}");
+    // the Vibrance stage acts here: without it V41 renders as V37
+    assert_ne!(base, sample(Process::V37.version(), 60.0, 0.0));
+    for n in [41, 42, 46] {
+        assert_eq!(sample(ProcessVersion(n), 60.0, 0.0), base, "{n}");
+        for whites in [-100.0, 60.0, 100.0] {
+            let c = sample(ProcessVersion(n), 60.0, whites);
+            assert!(c.iter().zip(base).all(|(a, b)| (a - b).abs() < 0.001), "{n} {whites}: {c:?} against {base:?}");
+        }
+    }
+    let latest = Process::V47.version();
+    assert_eq!(sample(latest, 60.0, 0.0), base, "V47 without Whites renders as V41");
+    let (low, high) = (sample(latest, 60.0, -100.0), sample(latest, 60.0, 100.0));
+    for i in 0..3 {
+        assert!(low[i] < base[i] - 0.05 && high[i] > base[i] + 0.05 && high[i] <= 4.0, "{i}: {low:?} {base:?} {high:?}");
     }
 }
 
@@ -386,7 +425,7 @@ fn hdr_whites_preserves_tone_order_and_unaffected_renders() {
         let mut s = hdr_on(2.0);
         s.process = Process::V47.version();
         s.light.whites = whites;
-        let old = DevelopSettings { process: Process::V37.version(), ..s.clone() };
+        let old = DevelopSettings { process: Process::V41.version(), ..s.clone() };
         for src in [&ramp, &sunset()] {
             assert_eq!(deep(src, &s, OutputDepth::F32Linear), deep(src, &old, OutputDepth::F32Linear));
             if whites == 0.0 {
@@ -422,7 +461,7 @@ fn hdr_whites_stays_in_the_proraw_chain() {
             _ => panic!("expected float samples"),
         }
     };
-    let old = samples(Process::V37);
+    let old = samples(Process::V41);
     assert!(old.iter().any(|v| *v > 1.0));
     assert_eq!(old, samples(Process::V47));
 }
@@ -474,7 +513,7 @@ fn hdr_whites_on_a_per_channel_profile_curve_shapes_the_channel_above_white() {
     let mut crossed = 0;
     for level in [0.8f32, 1.2, 1.6, 2.0] {
         let mid = sample(&rgb, level, Process::V47, 0.0);
-        assert_eq!(mid, sample(&rgb, level, Process::V37, 0.0), "{level}: V47 without Whites renders as V37");
+        assert_eq!(mid, sample(&rgb, level, Process::V41, 0.0), "{level}: V47 without Whites renders as V41");
         let flat = sample(&lum, level, Process::V47, 0.0);
         if max(mid) <= 1.0 || luminance(flat) >= 1.0 || luminance(mid) >= 1.0 {
             continue;
@@ -484,7 +523,7 @@ fn hdr_whites_on_a_per_channel_profile_curve_shapes_the_channel_above_white() {
         assert!(max(low) < max(mid) && max(mid) < max(high) && max(high) <= 4.0, "{level}: {low:?} {mid:?} {high:?}");
         assert!([low, high].iter().all(|c| order(*c) == order(mid) && c.iter().all(|v| v.is_finite() && *v >= 0.0)), "{level}");
         for w in [-100.0, 100.0] {
-            assert_eq!(sample(&lum, level, Process::V47, w), sample(&lum, level, Process::V37, w), "{level} {w}: luminance below white");
+            assert_eq!(sample(&lum, level, Process::V47, w), sample(&lum, level, Process::V41, w), "{level} {w}: luminance below white");
         }
     }
     assert!(crossed > 0, "no level puts one channel above white and the luminance below it");

@@ -1639,6 +1639,12 @@ fn vibrance_stage_matches() {
         let mut hdr = s.clone();
         (hdr.hdr.enabled, hdr.light.exposure) = (true, 1.5);
         check_hdr(&format!("V41 Vibrance {vibrance}, HDR"), &src, &sources[0].1, &hdr, &req, true);
+        // V47 shapes the headroom by Whites after the tone map, and so after V41's Vibrance, on every tone curve
+        let mut hdr47 = hdr.clone();
+        (hdr47.process, hdr47.light.whites) = (Process::V47.version(), 80.0);
+        for (name, info) in &sources {
+            check_hdr(&format!("V47 Vibrance {vibrance} with HDR Whites, {name}"), &src, info, &hdr47, &req, true);
+        }
         (s.light.exposure, s.light.contrast, s.light.shadows, s.color.saturation) = (0.6, 25.0, 40.0, 20.0);
         s.mixer.orange.sat = 30.0;
         check(&format!("V41 Vibrance {vibrance} with other sliders"), &src, &sources[1].1, &s, &req);
