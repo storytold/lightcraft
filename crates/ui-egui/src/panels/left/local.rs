@@ -562,7 +562,18 @@ fn flatten(
     let sel = current.is_some_and(|c| same_folder(c, path));
     let on_the_way = !sel && current.is_some_and(|c| folder_within(c, path));
     let can_disclose = depth < MAX_ROW_DEPTH;
-    let allowed_above = if can_disclose { above.allowed(ui.ctx(), open_id, |said| admitted.admit(said, open_id)) } else { above.open };
+    let allowed_above = if can_disclose {
+        above.allowed(ui.ctx(), open_id, |said| {
+            let admitted = admitted.admit(said, open_id);
+            if !admitted {
+                // the expansion that said to open this row has used its folder budget
+                listings.capped_origins.insert(said.origin(), said.at());
+            }
+            admitted
+        })
+    } else {
+        above.open
+    };
     let mut open = can_disclose && tree_open(ui, open_id, false, allowed_above);
     // what an Alt-click on this folder's triangle (or folder.expandAll/collapseAll) said of the folders inside it
     let inside = above.inside(ui.ctx(), open_id, allowed_above);
@@ -613,6 +624,10 @@ fn flatten(
             }
             _ => {}
         }
+    }
+    // Visited after the rows below it, so any refusal inside this expansion is already known.
+    if let Some(&request) = listings.capped_origins.get(&open_id) {
+        listings.capped.insert(CappedExpansion { place: place.to_owned(), path: path.to_owned(), request });
     }
 }
 
@@ -934,10 +949,26 @@ fn command_listing(ctx: &egui::Context, path: &str, lookup: Lookup) -> Result<Ar
     }
 }
 
+/// A recursive expansion that stopped at [`MAX_LOCAL_EXPAND_DIRS`] and left subfolders closed.
+/// One folder can be a row under several places (Pictures on its own and inside Home), each
+/// expanded by itself, so the row is its place and path; `request` is the instruction's stamp.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct CappedExpansion {
+    place: String,
+    path: String,
+    request: u64,
+}
+
 #[derive(Clone, Default)]
 struct LocalListings {
     pending: bool,
+    /// Failed listings by folder. A listing belongs to the folder, not to a place: every
+    /// place showing that folder shares it, so its error is the same in each.
     errors: std::collections::BTreeMap<String, String>,
+    capped: std::collections::BTreeSet<CappedExpansion>,
+    /// The rows (by open key) whose expansion was refused a folder in this draw, with that
+    /// expansion's stamp.
+    capped_origins: HashMap<egui::Id, u64>,
 }
 
 impl LocalListings {
@@ -946,19 +977,54 @@ impl LocalListings {
     }
 
     fn publish(self, app: &mut LightcraftApp, ctx: &egui::Context) {
-        let notify = ctx.data_mut(|d| {
+        let (notify, notify_cap) = ctx.data_mut(|d| {
             let noticed = d.get_temp_mut_or_default::<std::collections::BTreeMap<String, String>>(Self::id().with("noticed"));
             // A listing that hangs keeps `pending` set, so the toast follows the errors alone: one for each newly failing folder.
             let notify = self.errors.keys().any(|path| !noticed.contains_key(path));
             if *noticed != self.errors {
                 noticed.clone_from(&self.errors);
             }
+            // The request last told for each row (place and path). Kept while the row is out of the tree: closing a
+            // capped expansion (or a folder above it) keeps its request, so reopening it is the same cap, told once.
+            let told = d.get_temp_mut_or_default::<std::collections::BTreeMap<(String, String), u64>>(Self::id().with("capped"));
+            // One toast for each expansion (row and request) that newly reaches the cap, not one per frame.
+            let mut notify_cap = false;
+            for row in &self.capped {
+                let key = (row.place.clone(), row.path.clone());
+                if told.get(&key) != Some(&row.request) {
+                    told.insert(key, row.request);
+                    notify_cap = true;
+                }
+            }
             d.insert_temp(Self::id(), self);
-            notify
+            (notify, notify_cap)
         });
+        // Listings arrive in the background, so an error and a cap often land a draw or two apart: each
+        // sentence joins a toast still on screen instead of replacing it before it is read.
         if notify {
-            app.toast(ctx, crate::i18n::tr("Some Local folders could not be listed"));
+            tell(app, crate::i18n::tr("Some Local folders could not be listed").to_string());
         }
+        if notify_cap {
+            tell(
+                app,
+                crate::i18n::tr_format!("Only the first {count} subfolders were opened; expand the rest separately", count = MAX_LOCAL_EXPAND_DIRS),
+            );
+        }
+    }
+}
+
+/// Show `text` as a toast, after the one still on screen if there is one (a toast only holds one text). It is a
+/// notice ([`LightcraftApp::set_toast_text`]): a save that first fails joins it, and a save that lands keeps it. A
+/// notice says what to do next, so it stays as long as an error toast, and the joined toast drops a colour label's
+/// styling (the notice is not label feedback).
+fn tell(app: &mut LightcraftApp, text: String) {
+    let now = app.tick_now();
+    match app.ui.toast.clone() {
+        Some((shown, until, _label)) if until >= now => {
+            let joined = crate::app::join_notice(&shown, &text);
+            app.set_toast_text(joined, until.max(now + crate::ERROR_TOAST_SECONDS), None, true, Some(&text));
+        }
+        _ => app.set_toast_text(text.clone(), now + crate::ERROR_TOAST_SECONDS, None, false, Some(&text)),
     }
 }
 
@@ -966,7 +1032,9 @@ impl LocalListings {
 /// acknowledges expansion immediately; callers can inspect the partial result.
 pub(in crate::panels) fn listing_status(ctx: &egui::Context) -> serde_json::Value {
     let status = ctx.data(|d| d.get_temp::<LocalListings>(LocalListings::id())).unwrap_or_default();
-    serde_json::json!({"pending": status.pending, "errors": status.errors})
+    // One draw holds one instruction per row, so place and path name each entry.
+    let capped: Vec<_> = status.capped.iter().map(|row| serde_json::json!({"place": row.place, "path": row.path})).collect();
+    serde_json::json!({"pending": status.pending, "errors": status.errors, "capped": capped})
 }
 
 fn local_listing_pending_id() -> egui::Id {
@@ -1222,6 +1290,7 @@ mod tests {
         let failed = |paths: &[&str], pending| super::LocalListings {
             pending,
             errors: paths.iter().map(|p| ((*p).to_owned(), "denied".to_owned())).collect(),
+            ..super::LocalListings::default()
         };
         failed(&["/a"], true).publish(&mut app, &ctx);
         assert!(app.ui.toast.take().is_some(), "a hung sibling listing does not hold back the toast");
@@ -1237,6 +1306,450 @@ mod tests {
         assert!(app.ui.toast.is_none(), "no toast for an empty error set");
         failed(&["/a"], true).publish(&mut app, &ctx);
         assert!(app.ui.toast.take().is_some(), "an error returning after it cleared is reported again");
+    }
+
+    fn capped_row(place: &str, path: &str, request: u64) -> super::CappedExpansion {
+        super::CappedExpansion { place: place.to_owned(), path: path.to_owned(), request }
+    }
+
+    #[test]
+    fn a_capped_expansion_is_told_once_per_row_and_request() {
+        let ctx = egui::Context::default();
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let mut told = |rows: &[super::CappedExpansion]| {
+            super::LocalListings { capped: rows.iter().cloned().collect(), ..super::LocalListings::default() }.publish(&mut app, &ctx);
+            app.ui.toast.take().is_some()
+        };
+        let under_home = capped_row("/home", "/home/Pictures", 1);
+        assert!(told(std::slice::from_ref(&under_home)), "a capped expansion is told");
+        assert!(!told(std::slice::from_ref(&under_home)), "the same expansion is not told again on the next draw");
+        let own_place = capped_row("/home/Pictures", "/home/Pictures", 1);
+        assert!(told(&[under_home.clone(), own_place]), "the same folder capped under another place is a row of its own");
+        assert!(told(&[capped_row("/home", "/home/Pictures", 2)]), "a new request at the row that caps again is told again");
+        let status = super::listing_status(&ctx);
+        assert_eq!(
+            status["capped"],
+            serde_json::json!([{"place": "/home", "path": "/home/Pictures"}]),
+            "automation sees the place and path of each capped expansion"
+        );
+    }
+
+    /// Closing a capped expansion (or a folder above it) drops it from the draw but keeps its request: reopening it
+    /// is the same cap, not told again. Before, the draw without it forgot it had been told.
+    #[test]
+    fn a_capped_expansion_closed_and_reopened_is_not_told_again() {
+        let ctx = egui::Context::default();
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let mut told = |rows: &[super::CappedExpansion]| {
+            super::LocalListings { capped: rows.iter().cloned().collect(), ..super::LocalListings::default() }.publish(&mut app, &ctx);
+            app.ui.toast.take().is_some()
+        };
+        let row = capped_row("/home", "/home/Pictures", 1);
+        assert!(told(std::slice::from_ref(&row)), "a capped expansion is told");
+        assert!(!told(&[]), "closing it tells nothing");
+        assert!(!told(std::slice::from_ref(&row)), "reopening the same request is not told again");
+        assert!(told(&[capped_row("/home", "/home/Pictures", 2)]), "a new request is told");
+    }
+
+    /// A cap notice joining a toast that also tells of a failed save: the save that lands takes off only its error,
+    /// and the earlier message and the notice both stay. Before, the toast no longer matched what the save recovery
+    /// expected, and it was replaced whole with "Library saved".
+    #[test]
+    fn a_cap_joining_a_toast_a_save_will_trim_stays_after_the_save() {
+        let ctx = egui::Context::default();
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let (shown, rest) = ("Couldn't open the editor: gone · disk full", "Couldn't open the editor: gone");
+        app.toast_error_until_saved(shown.to_owned(), Some(rest.to_owned()));
+        super::LocalListings { capped: [capped_row("/c", "/c", 1)].into(), ..super::LocalListings::default() }.publish(&mut app, &ctx);
+        let joined = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        let kept = app.ui.toast_once_saved.clone().unwrap_or_default();
+        assert_eq!(kept.shown, joined, "the recovery knows the joined toast");
+        assert_eq!(kept.rest, rest, "and keeps what Edit In keeps");
+        assert!(!kept.notices.is_empty() && !kept.notices.contains("disk full") && joined.ends_with(&kept.notices), "and the notice: {kept:?}");
+    }
+
+    /// A cap notice joining the ordinary failed-save toast stays once the save lands: the recovery leaves "Library
+    /// saved" and the notice. Before, the save toast had no `toast_once_saved` entry, so the recovery replaced the
+    /// whole toast and the notice, already recorded as told, was never shown again.
+    #[test]
+    fn a_cap_joining_the_failed_save_toast_stays_after_the_save_recovers() {
+        use std::sync::atomic::Ordering;
+        let t = std::time::Duration::from_secs(20);
+        let store = crate::tests::unsaved::Flaky::default();
+        let mut s = lightcraft_engine::Session::new();
+        let stores = lightcraft_engine::library::LibraryStores {
+            dir: "flaky".into(),
+            catalog: Box::new(store.clone()),
+            files: Box::new(lightcraft_catalog::MemStore::new()),
+            on_disk: false,
+        };
+        s.open_library_in(stores, false).unwrap();
+        let app = crate::LightcraftApp::new(s, crate::Services { png: None, ..Default::default() });
+        let mut h = crate::headless::Headless::new(app, [1200.0, 800.0], 1.0);
+        h.step();
+        store.fail.store(true, Ordering::SeqCst);
+        let r = h.request("engine.execute", serde_json::json!({"command": "album.create", "params": {"name": "Kept"}}), t);
+        assert_eq!(r["ok"], false, "{r}");
+        h.step();
+        h.step();
+        let failed = h.app.ui.toast.clone().map(|t| t.0).unwrap_or_default();
+        assert!(failed.contains("not written to disk"), "the failed save is told: {failed}");
+        let ctx = egui::Context::default();
+        super::LocalListings { capped: [capped_row("/c", "/c", 1)].into(), ..super::LocalListings::default() }.publish(&mut h.app, &ctx);
+        let joined = h.app.ui.toast.clone().map(|t| t.0).unwrap_or_default();
+        let notice = joined.strip_prefix(failed.as_str()).unwrap_or_default().trim_start_matches(['.', ' ']).to_owned();
+        assert!(!notice.is_empty(), "the cap joins the save toast: {joined}");
+        store.fail.store(false, Ordering::SeqCst);
+        let r = h.request("engine.execute", serde_json::json!({"command": "library.info"}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        h.step();
+        let (text, until, _) = h.app.ui.toast.clone().unwrap_or_default();
+        assert!(!text.contains("not written to disk"), "the save error is gone: {text}");
+        assert!(text.contains(crate::i18n::tr("Library saved")) && text.contains(notice.as_str()), "the notice stays: {text}");
+        assert!(until > h.app.tick_now(), "and is still on screen");
+    }
+
+    /// The app on a library whose saves fail while `fail` is set.
+    fn flaky_app(session: lightcraft_engine::Session, services: crate::Services) -> (crate::headless::Headless, crate::tests::unsaved::Flaky) {
+        let store = crate::tests::unsaved::Flaky::default();
+        let mut s = session;
+        let stores = lightcraft_engine::library::LibraryStores {
+            dir: "flaky".into(),
+            catalog: Box::new(store.clone()),
+            files: Box::new(lightcraft_catalog::MemStore::new()),
+            on_disk: false,
+        };
+        s.open_library_in(stores, false).unwrap();
+        let mut h = crate::headless::Headless::new(crate::LightcraftApp::new(s, services), [1200.0, 800.0], 1.0);
+        h.step();
+        (h, store)
+    }
+
+    /// Saving works again (a command writes the queue) and the app notices; returns the toast then on screen.
+    fn recover(h: &mut crate::headless::Headless, store: &crate::tests::unsaved::Flaky) -> String {
+        store.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        let r = h.request("engine.execute", serde_json::json!({"command": "library.info"}), std::time::Duration::from_secs(20));
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        h.step();
+        let (text, until, _) = h.app.ui.toast.clone().unwrap_or_default();
+        assert!(until > h.app.tick_now(), "a toast is on screen: {text}");
+        text
+    }
+
+    fn cap_notice(h: &mut crate::headless::Headless, request: u64) -> String {
+        let ctx = egui::Context::default();
+        super::LocalListings { capped: [capped_row("/c", "/c", request)].into(), ..super::LocalListings::default() }.publish(&mut h.app, &ctx);
+        crate::i18n::tr_format!("Only the first {count} subfolders were opened; expand the rest separately", count = super::MAX_LOCAL_EXPAND_DIRS)
+    }
+
+    /// The failed-save toast expired before a cap notice came: the notice is a toast of its own, and the save that
+    /// lands keeps it. Before, the recovery still looked for the expired warning and replaced the notice with
+    /// "Library saved"; the expansion, already told, never said it again.
+    #[test]
+    fn a_cap_told_after_the_save_warning_expired_stays_after_the_save() {
+        let (mut h, store) = flaky_app(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let r = h.request(
+            "engine.execute",
+            serde_json::json!({"command": "album.create", "params": {"name": "Kept"}}),
+            std::time::Duration::from_secs(20),
+        );
+        assert_eq!(r["ok"], false, "{r}");
+        h.step();
+        h.step();
+        let now = h.app.tick_now();
+        let warning = h.app.ui.toast.as_mut().expect("the failed save is told");
+        assert!(warning.0.contains("not written to disk"), "{}", warning.0);
+        warning.1 = now - 1.0; // its time is up
+        let notice = cap_notice(&mut h, 1);
+        assert_eq!(h.app.ui.toast.clone().map(|t| t.0).as_deref(), Some(notice.as_str()), "the notice is a toast of its own");
+        let after = recover(&mut h, &store);
+        assert!(after.contains(notice.as_str()) && after.contains(crate::i18n::tr("Library saved")), "the notice stays: {after}");
+    }
+
+    /// Edit In opened and stacked its copy but the library could not be saved; a cap notice joins that toast. The
+    /// save that lands takes off only its error: "Library saved" and the notice stay. Before, Edit In's toast had no
+    /// recovery entry, so the recovery replaced the notice with "Library saved".
+    #[test]
+    fn a_cap_joining_edit_ins_failed_save_toast_stays_after_the_save() {
+        let dir = std::env::temp_dir().join(format!("lc-ui-local-edit-in-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = lightcraft_raster::Rgba8 { width: 32, height: 24, data: vec![[90, 120, 150, 255]; 32 * 24] };
+        let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        std::fs::write(dir.join("a.png"), png).unwrap();
+        let services = crate::Services { png: None, open_with: Some(Box::new(|_: &str, _: &str| Ok(()))), ..Default::default() };
+        let (mut h, store) = flaky_app(lightcraft_engine::Session::new().with_fs(), services);
+        h.app.ui.settings.external_editor = "PhotoCraft".into();
+        let t = std::time::Duration::from_secs(20);
+        let r = h.request(
+            "engine.execute",
+            serde_json::json!({"command": "library.import", "params": {"paths": [dir.join("a.png").to_string_lossy()]}}),
+            t,
+        );
+        assert_eq!(r["ok"], true, "{r}");
+        let file = h.app.session.catalog.photos().find(|p| p.file_name == "a.png").expect("imported").id.0;
+        store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let r = h.request("engine.execute", serde_json::json!({"command": "photo.editInExternal", "params": {"ids": [file]}}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        let unsaved = r["result"]["notSaved"].as_str().expect("the save's error").to_owned();
+        assert!(r["result"]["notMade"].as_array().is_none_or(Vec::is_empty) && r["result"]["stacked"] != false, "only the save failed: {r}");
+        h.step();
+        let notice = cap_notice(&mut h, 1);
+        let joined = h.app.ui.toast.clone().map(|t| t.0).unwrap_or_default();
+        assert!(joined.contains(unsaved.as_str()) && joined.contains(notice.as_str()), "the notice joins: {joined}");
+        let after = recover(&mut h, &store);
+        assert!(!after.contains(unsaved.as_str()), "the save error is gone: {after}");
+        assert!(after.contains(notice.as_str()) && after.contains(crate::i18n::tr("Library saved")), "the notice stays: {after}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Makes saves fail and runs a command whose save fails, so the warning is on screen. Returns the warning.
+    fn fail_saves(h: &mut crate::headless::Headless, store: &crate::tests::unsaved::Flaky, name: &str) -> String {
+        store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let r =
+            h.request("engine.execute", serde_json::json!({"command": "album.create", "params": {"name": name}}), std::time::Duration::from_secs(20));
+        assert_eq!(r["ok"], false, "{r}");
+        h.step();
+        h.step();
+        let warning = h.app.ui.toast.clone().map(|t| t.0).unwrap_or_default();
+        assert!(warning.contains("not written to disk"), "the failed save is told: {warning}");
+        warning
+    }
+
+    /// Seconds the toast on screen has left.
+    fn toast_left(h: &crate::headless::Headless) -> f64 {
+        h.app.ui.toast.as_ref().map_or(0.0, |t| t.1 - h.app.tick_now())
+    }
+
+    /// The save lands while its warning is still on screen and nothing joined it: "Library saved" is told as briefly
+    /// as any confirmation. Before, it took over the warning's deadline and stayed up to six seconds.
+    #[test]
+    fn library_saved_after_a_plain_recovery_is_told_briefly() {
+        let (mut h, store) = flaky_app(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        fail_saves(&mut h, &store, "Kept");
+        assert!(toast_left(&h) > crate::TOAST_SECONDS, "the warning has longer than a confirmation left");
+        let after = recover(&mut h, &store);
+        assert_eq!(after, crate::i18n::tr("Library saved"));
+        assert!(toast_left(&h) <= crate::TOAST_SECONDS, "told as briefly as a confirmation: {}", toast_left(&h));
+    }
+
+    /// A notice joined the save warning: once the save lands the notice stays as long as a notice, not only as long
+    /// as the "Library saved" before it.
+    #[test]
+    fn a_notice_joined_to_the_save_warning_keeps_its_time_after_the_recovery() {
+        let (mut h, store) = flaky_app(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        fail_saves(&mut h, &store, "Kept");
+        let notice = cap_notice(&mut h, 1);
+        let after = recover(&mut h, &store);
+        assert!(after.contains(notice.as_str()) && after.contains(crate::i18n::tr("Library saved")), "the notice stays: {after}");
+        // what the test itself took since the notice was told, never close to a whole second
+        assert!(toast_left(&h) > crate::ERROR_TOAST_SECONDS - 1.0, "for as long as a notice: {}", toast_left(&h));
+    }
+
+    /// Edit In while saves already fail, and the save is all that went wrong: when it lands the toast reads "Library
+    /// saved" as briefly as any confirmation. Before, it kept Edit In's error deadline, up to six seconds.
+    #[test]
+    fn library_saved_after_edit_ins_failed_save_is_told_briefly() {
+        let dir = std::env::temp_dir().join(format!("lc-ui-local-edit-in-brief-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = lightcraft_raster::Rgba8 { width: 32, height: 24, data: vec![[90, 120, 150, 255]; 32 * 24] };
+        let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        std::fs::write(dir.join("a.png"), png).unwrap();
+        let services = crate::Services { png: None, open_with: Some(Box::new(|_: &str, _: &str| Ok(()))), ..Default::default() };
+        let (mut h, store) = flaky_app(lightcraft_engine::Session::new().with_fs(), services);
+        h.app.ui.settings.external_editor = "PhotoCraft".into();
+        let t = std::time::Duration::from_secs(20);
+        let r = h.request(
+            "engine.execute",
+            serde_json::json!({"command": "library.import", "params": {"paths": [dir.join("a.png").to_string_lossy()]}}),
+            t,
+        );
+        assert_eq!(r["ok"], true, "{r}");
+        let file = h.app.session.catalog.photos().find(|p| p.file_name == "a.png").expect("imported").id.0;
+        fail_saves(&mut h, &store, "Kept");
+        let r = h.request("engine.execute", serde_json::json!({"command": "photo.editInExternal", "params": {"ids": [file]}}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        let unsaved = r["result"]["notSaved"].as_str().expect("the save's error").to_owned();
+        assert!(r["result"]["notMade"].as_array().is_none_or(Vec::is_empty) && r["result"]["stacked"] != false, "only the save failed: {r}");
+        h.step();
+        let shown = h.app.ui.toast.clone().map(|t| t.0).unwrap_or_default();
+        assert!(shown.contains(unsaved.as_str()) && shown.contains("opened for editing"), "Edit In's toast is on screen: {shown}");
+        assert!(toast_left(&h) > crate::TOAST_SECONDS, "an error toast, longer than a confirmation");
+        let after = recover(&mut h, &store);
+        assert_eq!(after, crate::i18n::tr("Library saved"));
+        assert!(toast_left(&h) <= crate::TOAST_SECONDS, "told as briefly as a confirmation: {}", toast_left(&h));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// When a Local notice is told around a failed save, and what reaches the toast meanwhile.
+    #[derive(Clone, Copy, Debug)]
+    enum Told {
+        /// before the app sees the save fail: the warning joins the notice
+        BeforeTheFailure,
+        /// while the save warning is up
+        DuringTheFailure,
+        /// after an earlier save landed, before saving fails again
+        AfterARecovery,
+        /// while saves fail; the save lands, then fails again before the notice expires
+        BeforeASecondFailure,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Meanwhile {
+        Nothing,
+        /// a mask added past the photo's limit joins its sentence to the toast
+        MaskLimitJoins,
+        /// the person's own new toast replaces the one on screen
+        OwnToast,
+    }
+
+    /// Every way a notice meets a failed save: it stays on screen through the warning and after the save lands,
+    /// unless the person's own toast replaced it (as any toast is replaced). Before, a notice told just before the
+    /// first failure was replaced by the warning, and a mask-limit sentence joining the toast left the save recovery
+    /// looking for the old text, so it replaced the notice with "Library saved".
+    #[test]
+    fn a_notice_around_a_failed_save_stays_unless_replaced() {
+        let img = lightcraft_raster::Rgba8 { width: 32, height: 24, data: vec![[90, 120, 150, 255]; 32 * 24] };
+        let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        let dir = std::env::temp_dir().join(format!("lc-ui-local-notice-table-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.png"), png).unwrap();
+        let ctx = egui::Context::default();
+        let saved = crate::i18n::tr("Library saved");
+        let mut failures = Vec::new();
+        for told in [Told::BeforeTheFailure, Told::DuringTheFailure, Told::AfterARecovery, Told::BeforeASecondFailure] {
+            for meanwhile in [Meanwhile::Nothing, Meanwhile::MaskLimitJoins, Meanwhile::OwnToast] {
+                let case = format!("{told:?} / {meanwhile:?}");
+                let (mut h, store) = flaky_app(lightcraft_engine::Session::new().with_fs(), crate::Services { png: None, ..Default::default() });
+                let r = h.request(
+                    "engine.execute",
+                    serde_json::json!({"command": "library.import", "params": {"paths": [dir.join("a.png").to_string_lossy()]}}),
+                    std::time::Duration::from_secs(20),
+                );
+                assert_eq!(r["ok"], true, "{r}");
+                let photo = h.app.session.catalog.photos().next().expect("imported").id;
+                h.app.session.selection.active = Some(photo);
+                let mut notice = String::new();
+                let mut tell = |h: &mut crate::headless::Headless| {
+                    notice = cap_notice(h, 1);
+                    match meanwhile {
+                        Meanwhile::Nothing => {}
+                        Meanwhile::MaskLimitJoins => h.app.mask_limit_notice(None),
+                        Meanwhile::OwnToast => h.app.toast(&ctx, "Exported 1 photo"),
+                    }
+                };
+                match told {
+                    Told::BeforeTheFailure => {
+                        tell(&mut h);
+                        fail_saves(&mut h, &store, "One");
+                    }
+                    Told::DuringTheFailure => {
+                        fail_saves(&mut h, &store, "One");
+                        tell(&mut h);
+                    }
+                    Told::AfterARecovery => {
+                        fail_saves(&mut h, &store, "One");
+                        recover(&mut h, &store);
+                        tell(&mut h);
+                        fail_saves(&mut h, &store, "Two");
+                    }
+                    Told::BeforeASecondFailure => {
+                        fail_saves(&mut h, &store, "One");
+                        tell(&mut h);
+                        recover(&mut h, &store);
+                        fail_saves(&mut h, &store, "Two");
+                    }
+                }
+                let warning = h.app.ui.toast.clone().map(|t| t.0).unwrap_or_default();
+                let after = recover(&mut h, &store);
+                let left = toast_left(&h);
+                let wrong = match meanwhile {
+                    Meanwhile::OwnToast => (after != saved).then(|| format!("the person's own toast replaced the notice, as any toast: {after}")),
+                    _ if !warning.contains(notice.as_str()) => Some(format!("the save warning keeps the notice: {warning}")),
+                    _ if !after.starts_with(saved) || !after.contains(notice.as_str()) => Some(format!("the notice stays: {after}")),
+                    _ if after.contains("not written to disk") => Some(format!("the save error is gone: {after}")),
+                    _ if left <= crate::TOAST_SECONDS => Some(format!("still a notice's time: {left}")),
+                    _ => None,
+                };
+                failures.extend(wrong.map(|w| format!("{case}: {w}")));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// A Local notice says what to do next: it stays as long as an error toast, alone or joining a short toast.
+    /// Before, it got the short confirmation time.
+    #[test]
+    fn a_local_notice_stays_long_enough_to_read() {
+        let ctx = egui::Context::default();
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let left = |app: &crate::LightcraftApp| app.ui.toast.as_ref().map_or(0.0, |t| t.1 - app.tick_now());
+        super::LocalListings { capped: [capped_row("/c", "/c", 1)].into(), ..super::LocalListings::default() }.publish(&mut app, &ctx);
+        // what the test itself took since the toast was set, never close to a whole second
+        let full = crate::ERROR_TOAST_SECONDS - 1.0;
+        assert!(left(&app) > full, "a notice alone stays as long as an error toast: {}", left(&app));
+        app.toast(&ctx, "Flag changed");
+        super::LocalListings { capped: [capped_row("/c", "/c", 2)].into(), ..super::LocalListings::default() }.publish(&mut app, &ctx);
+        assert!(left(&app) > full, "and so does one joining a confirmation: {}", left(&app));
+    }
+
+    /// A Local notice joining a colour-label toast is not drawn in that label's colours. Before, the joined toast
+    /// kept the label, so the notice read as part of the label feedback.
+    #[test]
+    fn a_local_notice_joining_a_label_toast_drops_the_label_colours() {
+        let ctx = egui::Context::default();
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let until = app.tick_now() + crate::TOAST_SECONDS;
+        app.ui.toast = Some(("Label Red".to_owned(), until, Some(lightcraft_catalog::ColorLabel::Red)));
+        super::LocalListings { capped: [capped_row("/c", "/c", 1)].into(), ..super::LocalListings::default() }.publish(&mut app, &ctx);
+        let (text, _, label) = app.ui.toast.clone().unwrap_or_default();
+        assert!(text.starts_with("Label Red") && text.len() > "Label Red".len(), "the notice joins: {text}");
+        assert!(label.is_none(), "without the label's colours");
+    }
+
+    #[test]
+    fn a_cap_in_the_next_draw_does_not_hide_a_listing_error_still_on_screen() {
+        let ctx = egui::Context::default();
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let error = [("/a".to_owned(), "denied".to_owned())];
+        super::LocalListings { errors: error.clone().into(), ..super::LocalListings::default() }.publish(&mut app, &ctx);
+        let error_text = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(!error_text.is_empty(), "the listing error is told");
+        // the next draw: the same error (already told) and a newly capped expansion
+        super::LocalListings { errors: error.into(), capped: [capped_row("/c", "/c", 1)].into(), ..super::LocalListings::default() }
+            .publish(&mut app, &ctx);
+        let text = app.ui.toast.take().map(|t| t.0).unwrap_or_default();
+        assert!(text.contains(error_text.as_str()), "the error still on screen stays: {text}");
+        assert!(text.len() > error_text.len(), "and the cap is told after it: {text}");
+    }
+
+    #[test]
+    fn a_listing_error_and_a_capped_expansion_in_one_draw_are_both_told() {
+        let ctx = egui::Context::default();
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let only_error = super::LocalListings { errors: [("/a".to_owned(), "denied".to_owned())].into(), ..super::LocalListings::default() };
+        only_error.publish(&mut app, &ctx);
+        let error_text = app.ui.toast.take().map(|t| t.0).unwrap_or_default();
+        let only_capped = super::LocalListings { capped: [capped_row("/c", "/c", 1)].into(), ..super::LocalListings::default() };
+        only_capped.publish(&mut app, &ctx);
+        let cap_text = app.ui.toast.take().map(|t| t.0).unwrap_or_default();
+        assert!(!error_text.is_empty() && !cap_text.is_empty() && error_text != cap_text, "each condition alone is told");
+        let both = super::LocalListings {
+            errors: [("/b".to_owned(), "denied".to_owned())].into(),
+            capped: [capped_row("/d", "/d", 1)].into(),
+            ..super::LocalListings::default()
+        };
+        both.publish(&mut app, &ctx);
+        let text = app.ui.toast.take().map(|t| t.0).unwrap_or_default();
+        assert!(text.contains(error_text.as_str()), "the listing error is still told: {text}");
+        let cap_core = cap_text.split(';').next().unwrap_or_default().trim().to_lowercase();
+        assert!(text.to_lowercase().contains(&cap_core), "and so is the cap: {text}");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1890,6 +2403,12 @@ mod tests {
 
         let widgets = settle(&mut time, &mut app);
         assert!(has(&widgets, &root.join("c").join("leaf")), "c should expand and expose c/leaf");
+        let capped = |ctx: &egui::Context| super::listing_status(ctx)["capped"].as_array().cloned().unwrap_or_default();
+        assert!(
+            capped(&view_ctx).iter().any(|row| row["place"] == root_s.as_str() && row["path"] == root_s.as_str()),
+            "the expansion that ran out of its folder budget is reported"
+        );
+        assert!(app.ui.toast.take().is_some(), "the person is told the expansion stopped at its cap");
 
         let deferred = root.join("a").join("grand").join("great");
         std::fs::create_dir_all(&deferred).unwrap();
@@ -1919,12 +2438,145 @@ mod tests {
         assert!(super::set_branch_open(&app, &view_ctx, &root_s, &root.join("c").to_string_lossy(), true));
         let widgets = settle(&mut time, &mut app);
         assert!(has(&widgets, &root.join("c").join("leaf")), "the ancestor need not be expanded recursively");
+        assert!(capped(&view_ctx).is_empty(), "an expansion within its budget is not reported as capped");
         std::fs::remove_dir_all(&root).unwrap();
         time += 3.0;
         let widgets = settle(&mut time, &mut app);
         assert!(!has(&widgets, &root.join("c")), "an unreadable ancestor hides its descendants");
         assert!(super::listing_status(&view_ctx)["errors"][&root_s].is_string(), "report the ancestor error that hid the expansion");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_capped_expansion_names_its_place_when_places_overlap() {
+        let dir = std::env::temp_dir().join(format!("lc-ui-expand-overlap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("Home");
+        let pictures = home.join("Pictures");
+        for rel in ["x", "y"] {
+            std::fs::create_dir_all(pictures.join(rel)).unwrap();
+        }
+        let (home_s, pictures_s) = (home.to_string_lossy().to_string(), pictures.to_string_lossy().to_string());
+        let places = vec![("Home".to_owned(), home_s.clone()), ("Pictures".to_owned(), pictures_s.clone())];
+        let services = crate::Services { png: None, local_places: Some(places.clone()), ..Default::default() };
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), services);
+        let mut view = crate::headless::HeadlessView::new();
+        let now =
+            super::LocalNow { places: super::LocalPlaces { places, owner: None, browse_root: None }, current: None, visit: 0, hidden: Vec::new() };
+        // Pictures has two subfolders; an expansion may open one.
+        view.ctx.data_mut(|d| d.insert_temp(super::local_expand_admitted_id(), super::LocalExpandAdmitted::with_limit(1)));
+        let open =
+            |place: &str, path: &str, recursive| super::super::rows::set_tree_open_at(&view.ctx, super::open_key(place, path), true, recursive);
+        open(&home_s, &home_s, false);
+        open(&home_s, &pictures_s, true);
+        open(&pictures_s, &pictures_s, false);
+
+        let view_ctx = view.ctx.clone();
+        let mut time = 0.0;
+        let (first, _) = super::RecursiveLane::FirstListing.slot(&view_ctx);
+        let (refresh, _) = super::RecursiveLane::Refresh.slot(&view_ctx);
+        let pending = || {
+            super::fs_cached_running(&view_ctx)
+                + first.load(std::sync::atomic::Ordering::Acquire)
+                + refresh.load(std::sync::atomic::Ordering::Acquire)
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut prev: Option<Vec<String>> = None;
+        loop {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for folder listing");
+            time += 0.016;
+            let raw = crate::headless::HeadlessView::raw_input(egui::vec2(300.0, 600.0), 1.0, time, vec![]);
+            view.run(raw, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| super::local_rows(&mut app, ui, &now));
+            });
+            let ids: Vec<String> = crate::widgets::take_registry(&view.ctx).into_iter().map(|(id, _)| id).collect();
+            if pending() == 0 {
+                if prev.as_ref() == Some(&ids) {
+                    break;
+                }
+                prev = Some(ids);
+            } else {
+                prev = None;
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+
+        let capped = super::listing_status(&view_ctx)["capped"].clone();
+        assert_eq!(
+            capped,
+            serde_json::json!([{"place": home_s, "path": pictures_s}]),
+            "only Pictures under Home was capped, not the Pictures place showing the same folder"
+        );
+        assert!(app.ui.toast.take().is_some(), "the person is told the expansion stopped at its cap");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Each expansion has a budget of its own, and a row the person collapsed before the expansion reached it uses none:
+    /// a later place still opens after a large expansion used all of its own, and the folders after that collapsed row
+    /// get its slot. A row the expansion already opened keeps its slot when collapsed later (not covered here).
+    #[test]
+    fn a_later_place_and_the_folders_after_a_row_collapsed_before_the_expansion_keep_their_budget() {
+        let dir = std::env::temp_dir().join(format!("lc-ui-expand-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (big, later) = (dir.join("Big"), dir.join("Later"));
+        for rel in ["a/leaf", "b/leaf", "c/leaf", "d/leaf"] {
+            std::fs::create_dir_all(big.join(rel)).unwrap();
+        }
+        std::fs::create_dir_all(later.join("z").join("leaf")).unwrap();
+        let (big_s, later_s) = (big.to_string_lossy().to_string(), later.to_string_lossy().to_string());
+        let places = vec![("Big".to_owned(), big_s.clone()), ("Later".to_owned(), later_s.clone())];
+        let services = crate::Services { png: None, local_places: Some(places.clone()), ..Default::default() };
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), services);
+        let mut view = crate::headless::HeadlessView::new();
+        let now =
+            super::LocalNow { places: super::LocalPlaces { places, owner: None, browse_root: None }, current: None, visit: 0, hidden: Vec::new() };
+        // Big's expansion has three slots: b, c and d, listed together, once the collapsed a takes none; their leaves are
+        // past the cap.
+        view.ctx.data_mut(|d| d.insert_temp(super::local_expand_admitted_id(), super::LocalExpandAdmitted::with_limit(3)));
+        let open = |place: &str, path: &std::path::Path, recursive| {
+            super::super::rows::set_tree_open_at(&view.ctx, super::open_key(place, &path.to_string_lossy()), true, recursive);
+        };
+        open(&big_s, &big, true);
+        open(&later_s, &later, true);
+        super::super::rows::set_tree_open_at(&view.ctx, super::open_key(&big_s, &big.join("a").to_string_lossy()), false, false);
+
+        let view_ctx = view.ctx.clone();
+        let mut time = 0.0;
+        let (first, _) = super::RecursiveLane::FirstListing.slot(&view_ctx);
+        let (refresh, _) = super::RecursiveLane::Refresh.slot(&view_ctx);
+        let pending = || {
+            super::fs_cached_running(&view_ctx)
+                + first.load(std::sync::atomic::Ordering::Acquire)
+                + refresh.load(std::sync::atomic::Ordering::Acquire)
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut prev: Option<Vec<String>> = None;
+        let ids = loop {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for folder listing");
+            time += 0.016;
+            let raw = crate::headless::HeadlessView::raw_input(egui::vec2(300.0, 600.0), 1.0, time, vec![]);
+            view.run(raw, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| super::local_rows(&mut app, ui, &now));
+            });
+            let ids: Vec<String> = crate::widgets::take_registry(&view.ctx).into_iter().map(|(id, _)| id).collect();
+            if pending() == 0 {
+                if prev.as_ref() == Some(&ids) {
+                    break ids;
+                }
+                prev = Some(ids);
+            } else {
+                prev = None;
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        let has = |p: std::path::PathBuf| ids.iter().any(|id| id == &format!("source:local:{}", p.to_string_lossy()));
+        assert!(!has(big.join("a").join("leaf")), "the collapsed row stays collapsed");
+        assert!(has(big.join("b").join("leaf")) && has(big.join("c").join("leaf")), "b and c open: {ids:?}");
+        assert!(has(big.join("d").join("leaf")), "the collapsed row left its slot to d: {ids:?}");
+        assert!(has(later.join("z").join("leaf")), "the later place opens with a budget of its own: {ids:?}");
+        let capped = super::listing_status(&view_ctx)["capped"].clone();
+        assert_eq!(capped, serde_json::json!([{"place": big_s, "path": big_s}]), "only Big's expansion reached its cap");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

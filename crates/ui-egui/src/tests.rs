@@ -172,7 +172,7 @@ mod titlebar;
 mod toast_live;
 mod tool_overlay;
 mod trash_files;
-mod unsaved;
+pub(crate) mod unsaved;
 mod vectorscope;
 mod view_cost;
 mod waveform;
