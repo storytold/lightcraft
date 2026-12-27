@@ -1285,6 +1285,45 @@ mod sdk_export_tests {
         }
     }
 
+    /// `app.export {id}` sent straight to the app exports that photo, not the selected one, and a list beside it wins.
+    /// The next Export with Previous is of the selection again.
+    #[test]
+    fn an_export_command_with_an_id_takes_that_photo() {
+        let (mut h, writes) = fixture();
+        click(&mut h, "button:dialogCancel");
+        let ids: Vec<_> = h.app.session.visible_cloned().into_iter().take(2).collect();
+        let p = h.app.session.catalog.photo(ids[1]).unwrap().clone();
+        // (the refusal names the photo the export is of)
+        let op = lightcraft_catalog::Op::SetContent {
+            id: ids[1],
+            width: p.width,
+            height: p.height,
+            file_size: p.file_size,
+            content_hash: p.content_hash.clone(),
+            preview_only: Some("Nikon High Efficiency NEF".into()),
+            preview_checked: lightcraft_catalog::APP_VERSION.into(),
+        };
+        h.app.session.catalog.apply(op).unwrap();
+        let dir = std::env::temp_dir().to_string_lossy().into_owned();
+        let export = |h: &mut Headless, selected: usize, photos: Value| {
+            ask(h, "engine.execute", json!({"command": "library.select", "params": {"ids": [ids[selected].0]}}));
+            let mut params = json!({"dir": dir, "longEdge": 16});
+            params.as_object_mut().unwrap().extend(photos.as_object().unwrap().clone());
+            h.request("engine.execute", json!({"command": "app.export", "params": params}), T)
+        };
+        let (plain, preview) = (ids[0].0, ids[1].0);
+        for photos in [json!({"id": preview}), json!({"id": plain, "ids": [preview]})] {
+            let refused = export(&mut h, 0, photos.clone());
+            assert!(refused["error"].to_string().contains(&p.file_name), "{photos}: {refused}");
+        }
+        assert!(writes.lock().unwrap().is_empty());
+        let exported = export(&mut h, 1, json!({"id": plain}));
+        assert_eq!(exported["ok"], true, "{exported}");
+        assert_eq!(writes.lock().unwrap().len(), 1);
+        let previous = h.request("engine.execute", json!({"command": "app.exportPrevious", "params": {}}), T);
+        assert!(previous["error"].to_string().contains(&p.file_name), "{previous}");
+    }
+
     /// Measuring the dialog for other photos before drawing it for them doesn't use up the question.
     #[test]
     fn a_measuring_pass_does_not_carry_the_permission_over_to_other_photos() {

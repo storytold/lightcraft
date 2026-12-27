@@ -86,12 +86,11 @@ impl Headless {
         let exact = p.get("path").and_then(Value::as_str);
         let ids: Vec<_> = match p.get("ids").and_then(Value::as_array) {
             Some(a) => a.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect(),
-            // like the desktop app: the selection (in grid order), else the given / active photo
-            None if p.get("id").is_none() && self.session.selection.ids.len() > 1 => {
-                let sel: std::collections::HashSet<_> = self.session.selection.ids.iter().copied().collect();
-                self.session.visible_cloned().into_iter().filter(|id| sel.contains(id)).collect()
-            }
-            None => vec![self.photo_or_active(p)?],
+            // like the desktop app: the given photo, else the selection
+            None => match self.session.export_selection() {
+                selected if !selected.is_empty() && p.get("id").is_none_or(Value::is_null) => selected,
+                _ => vec![self.photo_or_active(p)?],
+            },
         };
         let dir = p.get("dir").and_then(Value::as_str).unwrap_or("");
         let write = &mut lightcraft_engine::export::write_file;
@@ -428,12 +427,16 @@ mod tests {
             .call("engine.execute", json!({"command": "app.export", "params": {"dir": dir.to_string_lossy(), "longEdge": 64, "format": "png"}}))
             .unwrap();
         assert_eq!(r["files"].as_array().map(Vec::len), Some(3), "{r}");
-        // one photo selected: that one
-        h.call("engine.execute", json!({"command": "library.select", "params": {"ids": [ids[0]]}})).unwrap();
+        // one photo selected: that one, also when another is the active photo
+        h.call("engine.execute", json!({"command": "library.select", "params": {"ids": [ids[0]], "active": ids[1]}})).unwrap();
+        assert_eq!(h.session.active().map(|p| p.0), Some(ids[1]));
         let r = h
             .call("engine.execute", json!({"command": "app.export", "params": {"dir": dir.to_string_lossy(), "longEdge": 64, "format": "png"}}))
             .unwrap();
         assert_eq!(r["files"].as_array().map(Vec::len), Some(1));
+        let name = h.session.catalog.photo(lightcraft_catalog::PhotoId(ids[0])).unwrap().file_name.clone();
+        let stem = std::path::Path::new(&name).file_stem().unwrap().to_string_lossy().into_owned();
+        assert!(r["files"][0]["path"].as_str().is_some_and(|p| p.contains(&stem)), "{r}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

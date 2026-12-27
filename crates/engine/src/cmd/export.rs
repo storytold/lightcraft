@@ -97,7 +97,7 @@ fn list(s: &Session) -> Value {
 }
 
 /// Params that describe a destination, a selection or this one export, not the export settings.
-const NOT_SETTINGS: &[&str] = &["ids", "path", "dir", "preset", crate::export::ALLOW_PREVIEW_ONLY];
+const NOT_SETTINGS: &[&str] = &["id", "ids", "path", "dir", "preset", crate::export::ALLOW_PREVIEW_ONLY];
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     const ID: &str = "export.savePreset";
