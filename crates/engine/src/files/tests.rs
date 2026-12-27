@@ -1538,9 +1538,10 @@ fn pef_without_crop_tags(w: u32, h: u32) -> Vec<u8> {
     TiffWriter::new(craft_tiff::ByteOrder::Big, false).write(&[ifd]).unwrap()
 }
 
-/// Issue #4790: a raw is read once per load, its samples held to the ceiling by its decoder itself: no header read
-/// before the decode, which for a PEF without crop tags (as for an ERF, an MEF, an ORF and a NEF's first rows) would
-/// unpack its samples a second time. Past the ceiling it is refused with a memory error before its samples are held.
+/// Issue #4790: a raw's samples are unpacked once per load, held to the ceiling by its decoder itself: no header read
+/// before the decode (every read `craft-raw` makes for the app is counted), which for a PEF without crop tags (as
+/// for an ERF, an MEF, an ORF and a NEF's first rows) would unpack its samples a second time. Past the ceiling it is
+/// refused with a memory error before its samples are held.
 #[test]
 fn a_raw_is_read_once_and_its_samples_held_to_the_ceiling_by_its_decoder() {
     let (w, h) = (320u32, 288u32);
@@ -1551,13 +1552,20 @@ fn a_raw_is_read_once_and_its_samples_held_to_the_ceiling_by_its_decoder() {
     let mut dng_raw = dng_fit_scene();
     dng_raw.opcodes.list3.clear();
     let dng = lightcraft_raw::write_dng(&dng_raw, &Default::default()).unwrap();
+    let reads = |read: &dyn Fn()| {
+        let before = lightcraft_raw::raw_reads_on_this_thread();
+        read();
+        lightcraft_raw::raw_reads_on_this_thread() - before
+    };
     for bytes in [&pef, &dng] {
         for edge in [96, usize::MAX] {
-            let before = lightcraft_raw::raw_reads_on_this_thread();
-            let (_, source) = super::load::load_vec_within(bytes.clone(), edge, Default::default()).unwrap();
-            assert!(source.raw);
-            assert_eq!(lightcraft_raw::raw_reads_on_this_thread() - before, 1, "{edge}: read once");
+            let n = reads(&|| assert!(super::load::load_vec_within(bytes.clone(), edge, Default::default()).unwrap().1.raw));
+            assert_eq!(n, 1, "{edge}: its samples are unpacked once");
         }
+        // a thumbnail first looks for a smaller copy kept in the file (none in these): that lookup, then one read
+        let lookup = reads(&|| assert!(lightcraft_raw::decode_reduced_within(bytes, 96, usize::MAX).unwrap().is_none()));
+        let n = reads(&|| assert!(super::load_vec_reduced_within(bytes.clone(), 96, Default::default()).unwrap().1.raw));
+        assert_eq!(n, lookup + 1, "a thumbnail: its samples are unpacked once beside the lookup ({lookup})");
     }
     // samples alone past the ceiling (16-bit: 2 B each), refused by the decoder before it holds them: a memory error,
     // once, never the decode's own error or a preview

@@ -79,25 +79,39 @@ fn stored_size(bytes: &[u8]) -> Option<(u32, u32)> {
     if kind != b"av01" {
         return None;
     }
-    let iprp = child_boxes(full(b"iprp")?)?;
-    let props = child_boxes(iprp.iter().find(|(t, _)| t == b"ipco")?.1)?;
-    let ipma = iprp.iter().find(|(t, _)| t == b"ipma")?.1;
-    let (version, wide) = (*ipma.first()?, ipma.get(3)? & 1 != 0);
-    let mut at = 8usize;
-    for _ in 0..be(ipma, 4, 4)? {
-        let id = be(ipma, at, wide_id(version))?;
-        at = at.checked_add(wide_id(version))?;
-        let count = usize::from(*ipma.get(at)?);
-        at = at.checked_add(1)?;
-        for _ in 0..count {
-            let index = if wide { be(ipma, at, 2)? & 0x7fff } else { be(ipma, at, 1)? & 0x7f };
-            at = at.checked_add(if wide { 2 } else { 1 })?;
-            let prop = (index as usize).checked_sub(1).and_then(|i| props.get(i));
-            if id == primary
-                && let Some((t, b)) = prop
-                && t == b"ispe"
-            {
-                return Some((be(b, 4, 4)?, be(b, 8, 4)?)).filter(|&(w, h)| w > 0 && h > 0);
+    // every ipco's properties form one list, and every ipma's associations one list, as the decoder joins them
+    let (mut props, mut ipmas) = (Vec::new(), Vec::new());
+    for (_, iprp) in children.iter().filter(|(t, _)| t == b"iprp") {
+        for (t, b) in child_boxes(iprp)? {
+            if &t == b"ipco" {
+                props.extend(child_boxes(b)?);
+                // (the decoder refuses more than 65,536)
+                if props.len() > 1 << 16 {
+                    return None;
+                }
+            } else if &t == b"ipma" {
+                ipmas.push(b);
+            }
+        }
+    }
+    for ipma in ipmas {
+        let (version, wide) = (*ipma.first()?, ipma.get(3)? & 1 != 0);
+        let mut at = 8usize;
+        for _ in 0..be(ipma, 4, 4)? {
+            let id = be(ipma, at, wide_id(version))?;
+            at = at.checked_add(wide_id(version))?;
+            let count = usize::from(*ipma.get(at)?);
+            at = at.checked_add(1)?;
+            for _ in 0..count {
+                let index = if wide { be(ipma, at, 2)? & 0x7fff } else { be(ipma, at, 1)? & 0x7f };
+                at = at.checked_add(if wide { 2 } else { 1 })?;
+                let prop = (index as usize).checked_sub(1).and_then(|i| props.get(i));
+                if id == primary
+                    && let Some((t, b)) = prop
+                    && t == b"ispe"
+                {
+                    return Some((be(b, 4, 4)?, be(b, 8, 4)?)).filter(|&(w, h)| w > 0 && h > 0);
+                }
             }
         }
     }
@@ -244,6 +258,33 @@ mod tests {
         assert!(crate::decode_canvas_bytes(&cropped).unwrap() >= 512 * 512 * 3 * 2, "its stored picture's 16-bit samples");
         assert_eq!(crate::decode_canvas_bytes(&full), crate::decode_canvas_bytes(&cropped), "the crop changes no canvas");
         assert_eq!(crate::decode_canvas_bytes(&full[..40]), None, "a container that can't be read");
+    }
+
+    /// The stored size is read from every `ipco` and `ipma` of every `iprp`, joined as the decoder joins them: an
+    /// `ispe` in a later property box, or associated by a later `ipma`, is the primary item's all the same.
+    #[test]
+    fn the_stored_size_is_found_across_every_property_box() {
+        let bx = |t: &[u8; 4], body: &[u8]| [&(8 + body.len() as u32).to_be_bytes()[..], t, body].concat();
+        let full = |t: &[u8; 4], body: &[u8]| bx(t, &[&[0u8, 0, 0, 0][..], body].concat());
+        let words = |v: &[u32]| v.iter().flat_map(|x| x.to_be_bytes()).collect::<Vec<u8>>();
+        let ispe = full(b"ispe", &words(&[2048, 1536]));
+        let clap = bx(b"clap", &words(&[64, 1, 48, 1, 0, 1, 0, 1]));
+        // item 1 associated with property `index` (1-based in the joined list)
+        let ipma = |index: u8| full(b"ipma", &[&words(&[1])[..], &[0, 1, 1, 0x80 | index]].concat());
+        let file = |iprps: Vec<Vec<u8>>| {
+            let infe = bx(b"infe", &[&[2u8, 0, 0, 0, 0, 1, 0, 0][..], b"av01", b"\0"].concat());
+            let mut meta = [full(b"pitm", &[0, 1]), full(b"iinf", &[&[0u8, 1][..], &infe].concat())].concat();
+            meta.extend(iprps.into_iter().flatten());
+            [bx(b"ftyp", b"avif\0\0\0\0avifmif1miaf"), full(b"meta", &meta)].concat()
+        };
+        let one = file(vec![bx(b"iprp", &[bx(b"ipco", &[ispe.clone(), clap.clone()].concat()), ipma(1), ipma(2)].concat())]);
+        assert_eq!(stored_size(&one), Some((2048, 1536)), "the fixture");
+        // the ispe in a second ipco, associated by a second ipma
+        let split = file(vec![bx(b"iprp", &[bx(b"ipco", &clap), bx(b"ipco", &ispe), ipma(1), ipma(2)].concat())]);
+        assert_eq!(stored_size(&split), Some((2048, 1536)), "a second ipco and ipma");
+        // the same in a second iprp
+        let two = file(vec![bx(b"iprp", &[bx(b"ipco", &clap), ipma(1)].concat()), bx(b"iprp", &[bx(b"ipco", &ispe), ipma(2)].concat())]);
+        assert_eq!(stored_size(&two), Some((2048, 1536)), "a second iprp");
     }
 
     fn be32(b: &[u8], at: usize) -> usize {

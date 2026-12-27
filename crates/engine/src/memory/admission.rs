@@ -228,10 +228,12 @@ pub fn admit_decode(size: PhotoSize, reads: Reads, ceiling: Ceiling) -> Result<(
 }
 
 /// The photo's size and how it is read at most `edge` px on the long side, from the file's header without
-/// decoding pixels; `None` when it can't be read.
+/// decoding pixels; `None` when it can't be read, and for a raw: a raw is never priced from a header read before its
+/// decode (a few formats' header reads unpack its samples themselves); its samples are held by its decoder's own cap
+/// ([`Ceiling::raw_samples`]) and what is developed from them is admitted from what was decoded ([`admit_raw`]).
 fn header(bytes: &[u8], edge: usize) -> Option<(PhotoSize, Reads)> {
     if lightcraft_raw::probe(bytes).is_some() {
-        return raw_header(&lightcraft_raw::probe_geometry(bytes).ok()?, bytes.len() as u64, edge);
+        return None;
     }
     let size = PhotoSize::from_header(bytes)?;
     let reads = match lightcraft_codecs::jpeg_decode_buffers(bytes, crate::files::fit_box(edge)) {
@@ -288,7 +290,7 @@ pub(crate) fn admit_raw(info: &lightcraft_raw::RawInfo, file: u64, edge: usize, 
 /// [`admit_decode`] for the whole picture of the file `bytes` (not a smaller copy of it kept in the file:
 /// [`Ceiling::raw_copy_samples`], [`Ceiling::image_copy_pixels`]), at most `edge` px on the long side,
 /// against `ceiling` (the process's: [`Ceiling::of_process`]). A header that can't be read admits it: the
-/// decode reports what is wrong with the file.
+/// decode reports what is wrong with the file. A raw is admitted here too: [`admit_raw`] prices it once decoded.
 pub(crate) fn admit_file(bytes: &[u8], edge: usize, ceiling: Ceiling) -> Result<(), String> {
     let Some((size, reads)) = header(bytes, edge) else { return Ok(()) };
     admit_decode(size, reads, ceiling)
@@ -419,10 +421,25 @@ mod tests {
         assert!(decode_floor(image(u32::MAX, u32::MAX), IMAGE) > 0, "saturates, never wraps");
     }
 
+    /// [`super::header`], and for a raw its price from its header (which the loader never reads before its decode:
+    /// it admits what was decoded, [`admit_raw`], priced the same way).
+    fn header(bytes: &[u8], edge: usize) -> Option<(PhotoSize, Reads)> {
+        match lightcraft_raw::probe(bytes) {
+            Some(_) => raw_header(&lightcraft_raw::probe_geometry(bytes).ok()?, bytes.len() as u64, edge),
+            None => super::header(bytes, edge),
+        }
+    }
+
     /// The floor of the file `bytes` read at most `edge` px long, as its header says the loader reads it.
     fn floor_of(bytes: &[u8], edge: usize) -> u64 {
         let (size, reads) = header(bytes, edge).unwrap();
         decode_floor(size, reads)
+    }
+
+    /// [`admit_decode`] of the file `bytes` at its [`floor_of`].
+    fn admit_header(bytes: &[u8], edge: usize, ceiling: Ceiling) -> Result<(), String> {
+        let (size, reads) = header(bytes, edge).unwrap();
+        admit_decode(size, reads, ceiling)
     }
 
     /// A ceiling whose memory and swap together are `bytes` (twice a memory of half of it, no swap).
@@ -502,7 +519,7 @@ mod tests {
         let from_active = mosaic + active / 4 * BINNED_BYTES;
         assert!(floor_of(&bytes, 50) < from_active);
         let between = holding((floor_of(&bytes, 50) + from_active) / 2);
-        assert!(admit_file(&bytes, 50, between).is_ok());
+        assert!(admit_header(&bytes, 50, between).is_ok());
         assert!(crate::files::load_vec_reduced_within(bytes, 50, between).is_ok(), "the binned preview loads");
     }
 
@@ -597,7 +614,7 @@ mod tests {
             let floor = floor_of(&bytes, edge);
             let file = bytes.len() as u64;
             assert_eq!(admit_raw(&info, file, edge, holding(floor + 1)), Ok(()), "{edge}");
-            assert_eq!(admit_raw(&info, file, edge, holding(floor - 2)), admit_file(&bytes, edge, holding(floor - 2)), "{edge}");
+            assert_eq!(admit_raw(&info, file, edge, holding(floor - 2)), admit_header(&bytes, edge, holding(floor - 2)), "{edge}");
             assert!(admit_raw(&info, file, edge, holding(floor - 2)).is_err(), "{edge}");
         }
     }

@@ -44,6 +44,7 @@ pub mod kelvin_presets;
 pub use craft_raw::lens_metadata;
 pub mod opcodes;
 pub mod profile;
+mod reads;
 mod saturation;
 pub mod semantic;
 pub use craft_raw::sparse;
@@ -114,12 +115,12 @@ pub fn decode(bytes: &[u8]) -> Result<RawImage> {
     decode_with(bytes, Mode::Full)
 }
 
-/// How many times a raw file's image was read on this thread ([`decode`], [`decode_within`], [`probe_info`],
-/// [`probe_geometry`]: each reads the format's header and some of them samples): for tests that check a file is read
-/// once.
+/// How many times `craft-raw` read a raw file's image for this crate on this thread (every read: its header, and
+/// for some formats and modes its samples too; [`decode_reduced`] counts its lookup of a smaller copy and its read
+/// of the whole picture's header): for tests that check a file's samples are unpacked once.
 #[doc(hidden)]
 pub fn raw_reads_on_this_thread() -> u64 {
-    convert::reads()
+    reads::count()
 }
 
 /// [`decode`] refusing a file whose header declares more than `max_samples` samples, with [`RawError::Limit`], as

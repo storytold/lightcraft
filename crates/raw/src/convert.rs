@@ -27,27 +27,17 @@ pub(crate) fn decode_full_within(bytes: &[u8], max_samples: usize) -> Result<Raw
     decode_in(bytes, Mode::Full, &limits)
 }
 
-thread_local! {
-    /// Reads of a file's raw image (its header, or its samples too) on this thread: [`crate::raw_reads_on_this_thread`].
-    static READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-pub(crate) fn reads() -> u64 {
-    READS.with(std::cell::Cell::get)
-}
-
 fn decode_in(bytes: &[u8], mode: Mode, limits: &craft_raw::Limits) -> Result<RawImage> {
-    READS.with(|r| r.set(r.get().saturating_add(1)));
     let format = crate::probe(bytes);
     // the white balance of these two is measured from the samples, so the probe decodes them too (not the
     // geometry probe, which needs no white balance)
     let estimate_wb = mode != Mode::Geometry && matches!(format, Some(RawFormat::Erf | RawFormat::Mef));
     let mut img = if mode == Mode::Full || estimate_wb {
-        let raw = craft_raw::decode_with(bytes, limits)?;
+        let raw = crate::reads::decode_with(bytes, limits)?;
         let metadata = metadata(bytes, raw.format, &raw.camera, raw.info().developed_size());
         image(raw, metadata)
     } else {
-        let info = craft_raw::probe_info(bytes)?;
+        let info = crate::reads::probe_info(bytes)?;
         let metadata = metadata(bytes, info.format, &info.camera, info.developed_size());
         header_image(info, metadata)
     };
@@ -64,9 +54,9 @@ fn decode_in(bytes: &[u8], mode: Mode, limits: &craft_raw::Limits) -> Result<Raw
 pub(crate) fn decode_reduced(bytes: &[u8], min_long: usize, max_samples: usize) -> Result<Option<RawImage>> {
     let mut limits = craft_raw::Limits::default();
     limits.max_samples = limits.max_samples.min(max_samples);
-    let Some(raw) = craft_raw::decode_reduced(bytes, min_long, &limits)? else { return Ok(None) };
+    let Some(raw) = crate::reads::decode_reduced(bytes, min_long, &limits)? else { return Ok(None) };
     // the developed size of the whole picture, which the metadata reports whatever copy the samples come from
-    let full = craft_raw::probe_info(bytes)?;
+    let full = crate::reads::probe_info(bytes)?;
     let metadata = metadata(bytes, full.format, &full.camera, full.developed_size());
     let mut img = image(raw, metadata);
     finish(&mut img);
