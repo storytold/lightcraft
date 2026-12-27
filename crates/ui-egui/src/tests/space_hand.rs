@@ -1293,6 +1293,98 @@ fn a_release_notch_after_hand_zoom_hits_the_spot_now_under_the_pointer() {
 }
 
 #[test]
+fn a_notch_before_space_down_is_not_hand_input_when_space_stays_down() {
+    use egui::{MouseWheelSource::Wheel, TouchPhase::Move};
+    for during in [false, true] {
+        let mut h = over_brush();
+        let size = h.app.ui.remove_size;
+        let zoom = h.app.ui.zoom;
+        h.events.extend([scroll(-1.0, Move, Wheel), space_key(true)]);
+        if during {
+            h.events.push(scroll(1.0, Move, Wheel));
+        }
+        h.step();
+        assert!((h.app.ui.remove_size - size / 1.1).abs() < f32::EPSILON);
+        if during {
+            assert!(matches!((zoom, h.app.ui.zoom), (Zoom::Percent(a), Zoom::Percent(b)) if b > a));
+        } else {
+            assert_eq!(h.app.ui.zoom, zoom);
+        }
+        h.events.push(space_key(false));
+        h.step();
+        assert_eq!(h.app.ui.zoom == Zoom::Fit, !during);
+    }
+}
+
+#[test]
+fn a_notch_before_space_down_uses_the_final_hover_in_its_frame() {
+    use egui::{Event::PointerMoved, MouseWheelSource::Wheel, TouchPhase::Move};
+    for held in [false, true] {
+        let mut h = detail(Some("panel.remove"));
+        h.app.ui.tool_overlay = crate::state::ToolOverlay::Always;
+        for x in [0.33, 0.57] {
+            h.app.run("spot.add", json!({"mode":"heal", "points":[[x,0.5]], "size":0.02, "source":[0.0,0.2]})).unwrap();
+        }
+        h.app.run("spot.select", json!({"index":0})).unwrap();
+        h.step();
+        let [a, b] = ["spotPin:0", "spotPin:1"].map(|pin| h.app.widgets.iter().find(|(id, _)| id == pin).unwrap().1.center());
+        h.events.push(PointerMoved(a));
+        h.step();
+        let before = develop(&h);
+        let undo = h.app.session.undo.len();
+        h.events.extend([scroll(1.0, Move, Wheel), space_key(true)]);
+        if !held {
+            h.events.push(space_key(false));
+        }
+        h.events.push(PointerMoved(b));
+        h.step();
+        let after = develop(&h);
+        assert_eq!(after.spots[0], before.spots[0]);
+        assert!(after.spots[1].size > before.spots[1].size);
+        assert_eq!(h.app.session.active_spot, Some(1));
+        if held {
+            h.events.push(space_key(false));
+        }
+        h.time += 0.7;
+        h.step();
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(develop(&h).spots, before.spots);
+    }
+}
+
+#[test]
+fn returning_from_the_sidebar_does_not_redirect_a_release_notch() {
+    use egui::{Event::PointerMoved, MouseWheelSource::Wheel, TouchPhase::Move};
+    for on_photo in [false, true] {
+        let mut h = detail(Some("panel.remove"));
+        h.app.ui.tool_overlay = crate::state::ToolOverlay::Always;
+        for x in [0.33, 0.57] {
+            h.app.run("spot.add", json!({"mode":"heal", "points":[[x,0.5]], "size":0.02, "source":[0.0,0.2]})).unwrap();
+        }
+        let sidebar = h.app.canvas_rect.unwrap().right_center() + egui::vec2(40.0, 0.0);
+        h.events.push(PointerMoved(sidebar));
+        h.step();
+        space(&mut h, "down");
+        h.time += 0.5;
+        let before = develop(&h);
+        let [a, b] = ["spotPin:0", "spotPin:1"].map(|pin| h.app.widgets.iter().find(|(id, _)| id == pin).unwrap().1.center());
+        if on_photo {
+            h.events.push(PointerMoved(a));
+        }
+        h.events.extend([space_key(false), scroll(1.0, Move, Wheel), PointerMoved(b)]);
+        h.step();
+        let after = develop(&h);
+        assert_eq!(after.spots[1], before.spots[1]);
+        if on_photo {
+            assert!(after.spots[0].size > before.spots[0].size);
+        } else {
+            assert_eq!(after.spots, before.spots);
+        }
+    }
+}
+
+#[test]
 fn a_notch_before_space_down_still_requires_hover_at_frame_end() {
     use egui::{Event, MouseWheelSource::Wheel, TouchPhase::Move};
     for (leave, after) in [(true, false), (true, true), (false, false)] {

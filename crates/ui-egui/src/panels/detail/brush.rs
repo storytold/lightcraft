@@ -48,36 +48,43 @@ struct ReleasedNotches {
 }
 
 // egui smooths all notches together before drawing the photo. Keep brush notches
-// after Space-up out of the hand's delta, even when they would cancel it exactly.
+// before Space-down and after Space-up out of the hand's delta, even when they cancel it.
 fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
     ctx.data_mut(|d| d.remove::<ReleasedNotches>(released_notches()));
     if !brush_in_use(app, app.ui.right) || app.ui.fullscreen || app.mask_effects_hidden() || !crate::space_hand::tool_owns_pointer(app) {
         return;
     }
-    let Some(up) = raw.events.iter().position(crate::space_hand::space_up) else { return };
     // This hook runs before shortcuts. On the first press the loupe still owns
     // hover, and on the frame after release the hand may still be drawn.
-    if app.space_hand.is_none() && !raw.events[..up].iter().any(space_press) {
+    if !raw.events.iter().any(|e| space_press(e) || (app.space_hand.is_some() && crate::space_hand::space_up(e))) {
         return;
     }
+    let (previous, dragging) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.any_down()));
     let Some(target) = [crate::space_hand::hand_id(), egui::Id::unique("loupe")]
         .into_iter()
         .filter_map(|id| ctx.read_response(id))
-        .find(|r| crate::panels::wheel_hovered(ctx, r))
+        .find(|r| crate::panels::wheel_hovered(ctx, r) || (!dragging && r.enabled() && previous.is_none_or(|p| !r.rect.contains(p))))
     else {
         return;
     };
     let navigator = ctx.read_response(egui::Id::unique("navigator"));
     let mut pointer = crate::panels::wheel_hover_pos(ctx, &target);
-    let on_photo = |p: &Pos2| target.rect.contains(*p) && !navigator.as_ref().is_some_and(|nav| nav.rect.contains(*p));
+    // A move into the canvas can precede the notch in this batch. The previous
+    // hover then belongs to a panel, so check the layer at the new position.
+    let was_hovered = pointer.is_some();
+    let on_photo = |p: &Pos2| {
+        target.rect.contains(*p)
+            && !navigator.as_ref().is_some_and(|nav| nav.rect.contains(*p))
+            && (was_hovered || ctx.layer_id_at(*p) == Some(target.layer_id))
+    };
     let motion = |e: &egui::Event| match e {
         egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } => Some(Some(*pos)),
         egui::Event::PointerGone => Some(None),
         _ => None,
     };
-    // A turn before Space-down also needs separating from the hand's zoom,
-    // but only a turn after Space-up survives leaving the photo.
-    let ends_on_photo = raw.events.iter().rev().find_map(motion).unwrap_or(pointer).filter(on_photo).is_some();
+    // Ordinary turns use the frame's final hover. Only a turn after Space-up
+    // anchors the adjustment at the pointer position of the turn itself.
+    let hover = raw.events.iter().rev().find_map(motion).unwrap_or(pointer).filter(on_photo);
     let mut released = false;
     let mut change = ReleasedNotches { photo: app.session.active(), panel: app.ui.right, ..Default::default() };
     let (mut space_held, now) = ctx.input(|i| (i.key_down(egui::Key::Space), raw.time.unwrap_or(i.time + f64::from(raw.predicted_dt))));
@@ -93,8 +100,7 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
             released |= !space_held;
         }
         let continuing = Contact::advance(&mut contact, e, now);
-        if let Some(at) = pointer.filter(on_photo)
-            && !space_held
+        if !space_held
             && !continuing
             && matches!(
                 e,
@@ -104,9 +110,11 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
             && crate::space_hand::fresh_scroll(e)
             && let Some((size, feather)) = brush_delta(e, line)
         {
+            // Leave a panel turn alone unless it would now reach the photo.
+            let Some(at) = pointer.filter(on_photo) else { return hover.is_none() };
             contact = None;
             // Never forward a photo notch to a sidebar control or the hand.
-            if released || ends_on_photo {
+            if let Some(at) = released.then_some(at).or(hover) {
                 change.at = at;
                 change.size += size;
                 change.feather += feather;
