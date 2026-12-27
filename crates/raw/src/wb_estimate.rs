@@ -9,7 +9,8 @@ use crate::{BlackLevel, Cfa, Rect};
 
 /// Version of the estimate. Colour fitted on samples balanced at an estimate (a pooled camera profile) holds only for
 /// the estimate it was fitted at: raise this whenever a change gives a file other gains, so such colour is fitted
-/// again rather than applied at the new gains.
+/// again rather than applied at the new gains. Neither the render cache nor smart previews are keyed on it: raising it
+/// also needs `RENDER_CACHE_VERSION` (engine `media/source.rs`) and the smart previews' `SOURCE_VERSION` (engine `smart.rs`) raised.
 pub const VERSION: u32 = 1;
 /// Preview pixels whose largest and smallest channel differ by less than this (8-bit codes) count as neutral.
 const NEUTRAL_SPREAD: u8 = 12;
@@ -136,8 +137,12 @@ fn mostly(shared: usize, all: usize) -> bool {
 /// turn a pattern aligned with the CFA into a false grey reference.
 fn neutral(px: &[u8], stride: usize, cell: Rect) -> bool {
     for y in cell.y..cell.y + cell.height {
-        let start = 3 * (y * stride + cell.x);
-        for p in px[start..start + 3 * cell.width].as_chunks::<3>().0 {
+        let start = y.checked_mul(stride).and_then(|o| o.checked_add(cell.x)).and_then(|o| o.checked_mul(3));
+        let end = start.zip(cell.width.checked_mul(3)).and_then(|(s, w)| s.checked_add(w));
+        let Some(row) = start.zip(end).and_then(|(s, e)| px.get(s..e)) else {
+            return false;
+        };
+        for p in row.as_chunks::<3>().0 {
             let lo = p[0].min(p[1]).min(p[2]);
             let hi = p[0].max(p[1]).max(p[2]);
             if lo < 30 || hi > 240 || hi - lo >= NEUTRAL_SPREAD {

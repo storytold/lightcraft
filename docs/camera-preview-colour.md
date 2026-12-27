@@ -17,7 +17,8 @@ bodies, and any other raw that lacks both (a CR2 without usable
 ColorData, a Kodak DCS without its vendor directory). Without it such a
 raw develops at unit gains, which render grey as green. The raw crate
 decides this once, from the decoded header (`needs_estimate`), with
-grey world for too few usable neutrals. The probe and full decode mark
+grey world for too few usable neutrals. ERF and MEF were estimated before as
+well, by an earlier estimator, so their colour may shift a little. The probe and full decode mark
 successful estimates with `ColorData::wb_estimated`. Files with recorded
 gains keep the fast header path. For large previews the estimator bins both images on a
 common grid so each bin spans at least a Bayer cell. A full-size G6
@@ -51,7 +52,12 @@ built-in profiles), and for a body that records none it was balanced at
 no gains, or for ERF and MEF at an earlier estimate, which today's
 estimate is not, so such a profile is no longer used until the model is
 calibrated again. `calibrate` fits a model on the white most of its
-photos have and names the photos it leaves out.
+photos have and names the photos it leaves out. A profile fitted at the
+recorded white is written as format version 1, as before, so older
+versions keep using it; one fitted at an estimate or at no white is
+version 2, which older versions skip (they read only version 1), so they
+don't apply it to raws they decode at unit gains or at their own
+estimate. A file whose version and `white` disagree is refused.
 
 White balance edits relative to As Shot (the Temp and Tint of a raw
 without colour matrices or white-balance presets, such as these CRWs)

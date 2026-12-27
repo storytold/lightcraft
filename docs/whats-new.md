@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Raws that record no white balance are no longer green
+- A raw that records no white balance and has no colour matrix (CRWs of the Canon D30, G1 and G6, a CR2 without
+  colour data, and others) now opens with its white balance estimated from its preview, instead of rendering grey as
+  green. Epson ERF and Mamiya MEF photos were estimated before; their estimate is better now, so their colour may
+  shift a little (#1273).
+- A white balance edit of such a photo saved as an offset from As Shot keeps its offset from the new As Shot, so its
+  white changes once. Thumbnails and smart previews are made again once.
+- A camera profile made by `lightcraft-cli calibrate` now records the white balance its photos had. A profile of such
+  a body made before is no longer used until you calibrate the model again; one fitted on an estimated white is saved
+  in a form that older versions of LightCraft skip, so they don't apply it to photos they decode another way.
+
 ### The import review keeps up with big scans
 - The import review no longer copies its whole list of files on every frame, and its counts and file type buttons
   no longer build a piece of text per file when the file's type is already in upper case (a lower-case extension,

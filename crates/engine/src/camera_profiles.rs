@@ -21,8 +21,6 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 use web_time::Instant;
 
-/// Format version of the profile files.
-const VERSION: u32 = 1;
 /// Largest profile file read (a 5 × 72 × 5 table is ~60 KB of JSON).
 const MAX_FILE: u64 = 4 << 20;
 
@@ -70,6 +68,16 @@ impl WhiteBasis {
             WhiteBasis::Estimated(v) => format!("an estimated white (estimate version {v})"),
         }
     }
+
+    /// Format version of a profile file fitted at this white: 1 at the recorded white (also every file written before
+    /// the white was recorded), 2 at any other. Releases before the field read only version 1 and apply a profile to
+    /// every raw of its model, so they must skip one fitted at another white rather than correct a raw twice.
+    fn format_version(self) -> u32 {
+        match self {
+            WhiteBasis::Recorded => 1,
+            WhiteBasis::Unbalanced | WhiteBasis::Estimated(_) => 2,
+        }
+    }
 }
 
 /// The white `raw`'s decode balanced it at.
@@ -85,7 +93,8 @@ pub fn white_basis(raw: &lightcraft_raw::RawImage) -> WhiteBasis {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CameraProfile {
-    pub version: u32,
+    /// [`WhiteBasis::format_version`] of `white`.
+    version: u32,
     /// The camera model as the files report it (Exif `Model`), e.g. `ILCE-7M4`.
     pub model: String,
     /// Photos and colour pairs the profile was fitted on.
@@ -108,7 +117,7 @@ pub struct CameraProfile {
 impl CameraProfile {
     pub fn new(model: &str, files: usize, samples: usize, matrix: Mat3, hue_sat: Option<HsvTable>) -> CameraProfile {
         CameraProfile {
-            version: VERSION,
+            version: WhiteBasis::Recorded.format_version(),
             model: model.to_owned(),
             files,
             samples,
@@ -121,7 +130,7 @@ impl CameraProfile {
 
     /// The profile fitted on samples balanced at `white`.
     pub fn on(self, white: WhiteBasis) -> CameraProfile {
-        CameraProfile { white, ..self }
+        CameraProfile { white, version: white.format_version(), ..self }
     }
 
     /// Whether the profile's colour holds for `raw`: its samples were balanced as `raw` is.
@@ -149,7 +158,7 @@ impl CameraProfile {
             let len = t.hue_divisions.checked_mul(t.sat_divisions).and_then(|n| n.checked_mul(t.val_divisions));
             dims && len == Some(t.data.len()) && t.data.iter().flatten().all(|v| v.is_finite()) && t.data.iter().all(|e| e[1] >= 0.0 && e[2] >= 0.0)
         });
-        self.version == VERSION && !self.model.is_empty() && matrix && table
+        self.version == self.white.format_version() && !self.model.is_empty() && matrix && table
     }
 }
 
@@ -1300,6 +1309,35 @@ mod tests {
             parse(br#"{"version":1,"model":"X","files":5,"samples":9,"matrix":[[1,0,0],[0,1,0],[0,0,1]],"hue_sat":null,"white":"sideways"}"#, "bad")
                 .is_err()
         );
+    }
+
+    /// A profile fitted at a white other than the recorded one is written as format version 2, which releases before
+    /// the field refuse, so they don't apply it to the raws they decode at another white; one fitted at the recorded
+    /// white stays version 1, which they keep using. A file whose version and white disagree is refused.
+    #[test]
+    fn a_profile_at_another_white_is_a_format_older_releases_refuse() {
+        let dir = std::env::temp_dir().join(format!("lc-camera-profile-white-version-{}", std::process::id()));
+        // what a release before the field accepts: version 1 (it ignores fields it doesn't know)
+        let release_reads = |path: &Path| serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap()).unwrap()["version"] == 1;
+        let whites =
+            [WhiteBasis::Recorded, WhiteBasis::Unbalanced, WhiteBasis::Estimated(lightcraft_raw::WB_ESTIMATE_VERSION), WhiteBasis::Estimated(7)];
+        for white in whites {
+            let profile = profile().on(white);
+            let path = save(&profile, &dir).unwrap();
+            assert_eq!(load(&path).unwrap(), profile, "{white:?}: this build reads it back");
+            assert_eq!(release_reads(&path), white == WhiteBasis::Recorded, "{white:?}: an older release uses it only at the recorded white");
+            // the version written goes with the white: either one changed alone is a damaged file
+            let mut json: serde_json::Value = serde_json::to_value(&profile).unwrap();
+            json["version"] = if white == WhiteBasis::Recorded { 2 } else { 1 }.into();
+            assert!(parse(&serde_json::to_vec(&json).unwrap(), "swapped").is_err(), "{white:?} with the other version");
+        }
+        // an older file (version 1, no white) reads as recorded; a version 2 file without a white is refused
+        let mut json: serde_json::Value = serde_json::to_value(profile()).unwrap();
+        json.as_object_mut().unwrap().remove("white");
+        assert_eq!(parse(&serde_json::to_vec(&json).unwrap(), "old").unwrap().white, WhiteBasis::Recorded);
+        json["version"] = 2.into();
+        assert!(parse(&serde_json::to_vec(&json).unwrap(), "no white").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The lookup the camera look is fitted with: the built-in profile of a body that records its white is used as it
