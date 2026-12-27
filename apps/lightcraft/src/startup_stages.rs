@@ -20,8 +20,8 @@
 //!   not finish, empties it and removes it. The running copy notices before its next record (the
 //!   file is no longer the length it left it at), lets the marker go without writing to it again
 //!   and keeps its stages in the log only. A marker that was emptied but could not be removed
-//!   stays empty, and the next launch's scan removes it unreported. Creating markers still never
-//!   touches another copy's.
+//!   stays empty, and the next launch's scan removes it unreported (or this copy's end does, if
+//!   it comes before the next record). Creating markers still never touches another copy's.
 //! - **Finished** once the photo view has been drawn with part of it on screen and its own
 //!   pictures are in (a frame that draws no view, such as the first one, which waits for its
 //!   fonts, has asked for nothing, and that is not needing nothing; a window hidden after that
@@ -151,16 +151,8 @@ impl RecordFile for File {
     }
 }
 
-/// The marker is no longer this writer's: its length isn't `end`, where the writer left it. On a
-/// file system without locks another copy's launch read it as a start that did not finish and
-/// emptied it (then removed it). Only the writer adds to a marker, so any other length means it
-/// was taken.
-fn taken(file: &impl RecordFile, end: u64) -> std::io::Result<bool> {
-    Ok(file.len_now()? != end)
-}
-
 /// Append `record` at `end` (the length of the complete records before it) and return the new
-/// end; `None`, with nothing written: the marker was [`taken`]. The records before `end` are
+/// end; `None`, with nothing written: the marker was taken. The records before `end` are
 /// never written over. On a failure (a full disk) the part written is cut off again, best effort;
 /// one left behind is a line that never ends, which the reader ignores and the next record
 /// writes over.
@@ -169,9 +161,11 @@ fn append_record(file: &mut impl RecordFile, end: u64, record: &str) -> std::io:
     if new_end > MAX_MARKER_BYTES {
         return Err(std::io::Error::other("the stage marker is full"));
     }
-    // (written at `end` into a file another copy emptied, a record would leave zeros before it:
-    // bytes no launch reads as a marker, so the file would stay for good)
-    if taken(file, end)? {
+    // taken: the file isn't the length this writer left it at. Only the writer adds to a marker; on
+    // a file system without locks another copy's launch may read it as a start that did not
+    // finish and empty it (then remove it). Written at `end` into such a file, a record would
+    // leave zeros before it: bytes no launch reads as a marker, so the file would stay for good
+    if file.len_now()? != end {
         return Ok(None);
     }
     let written = file.seek(SeekFrom::Start(end)).and_then(|_| file.write_all(record.as_bytes()));
@@ -389,12 +383,10 @@ impl Journal {
         }
         self.wake.notify_all();
         let marker = self.marker().take();
-        if let Some(Marker { file, path, end, .. }) = marker {
-            // taken by another copy since the last record: no longer this start's to empty or
-            // remove (an emptied one that stayed is the next launch's scan's to remove)
-            if taken(&file, end).unwrap_or(false) {
-                return;
-            }
+        if let Some(Marker { file, path, .. }) = marker {
+            // (also when another copy took it since the last record: the name is this start's
+            // alone and the start is over, so emptying it is what that copy should read, and
+            // removing it clears a taken marker that copy could not remove)
             // emptied through the locked handle first: a copy that looks between the unlock and
             // the removal finds an empty marker, not a start that died
             let _ = file.set_len(0);
@@ -1129,10 +1121,18 @@ mod tests {
         ms.store(30_000, Ordering::Relaxed);
         assert!(journal.report(&SlowStart { running: Duration::from_secs(30), paused: Duration::ZERO }));
         assert_eq!(std::fs::read(&path).unwrap(), b"");
-        // the copy dies here, or finishes: either way the emptied file is the next scan's
+        // the copy dies here: the emptied file is the next scan's
         die(journal);
         assert!(take_leftovers(&d.join("startup")).is_empty(), "an emptied marker is no report");
         assert!(markers(&d).is_empty(), "and no leftover stays");
+
+        // taken between two records, then the start finishes: the end clears it
+        let (_, c) = clock();
+        let journal = Journal::begin(Some(d.clone()), "1", c);
+        journal.reach(Stage::Settings);
+        cut_from_outside(&journal, 0);
+        journal.finish("finished");
+        assert!(markers(&d).is_empty(), "a finished start leaves nothing, taken or not");
         let _ = std::fs::remove_dir_all(&d);
     }
 
