@@ -505,18 +505,17 @@ impl StartPlace {
             return Vec::new();
         }
         self.done = true;
-        // (the app asked for the default, which eframe lowers at most to the screen: a smaller side is the system's,
-        // also when it gave its size before the screen was known, as Wayland does)
-        let below_built = (0..2).any(|i| size[i] + SAME_WITHIN < DEFAULT_SIZE[i].min(screen[i]));
-        if zoomed || below_built || !same(size, built) {
+        // (the app asked for the default, which eframe lowers at most to the screen: a smaller or larger side is the
+        // system's, also when it gave its size before the screen was known, as Wayland does)
+        let not_asked = (0..2).any(|i| size[i] + SAME_WITHIN < DEFAULT_SIZE[i].min(screen[i]) || size[i] > DEFAULT_SIZE[i] + SAME_WITHIN);
+        if zoomed || not_asked || !same(size, built) {
             return Vec::new();
         }
         let zoom = interface_zoom(zoom);
         let min = native_min(zoom);
         let side = |i: usize| DEFAULT_SIZE[i].min(screen[i] - FIRST_WINDOW_KEPT[i]).max(min[i]).min(screen[i]);
         let fit = [side(0), side(1)];
-        // (a fit larger than the built size on a side: the system holds the window to a zoomed minimum; that size
-        // stands)
+        // (never larger than the window is on a side, as a zoomed minimum would make it: that size stands)
         if same(fit, size) || (0..2).any(|i| fit[i] > size[i] + SAME_WITHIN) {
             return Vec::new();
         }
