@@ -141,6 +141,20 @@
   limit, one whose original hasn't been found on its drive (yet), or a codec LightCraft has no licence for gets
   no such link (issue #650).
 
+### Choosing the Smart Previews folder again by another name keeps its previews
+- Settings → Performance → Smart previews: choosing the folder already in use by another name (a link to it or to
+  the library, a `..` spelling, another letter case, a network share reached under another server name or a second
+  mount) no longer deletes its smart previews with **Move them** or **Delete them**. A smart preview is never
+  removed from the old folder while the new folder shows it under another name; when LightCraft can't
+  check the new folder, the preview is kept and the error reported (#6896).
+- Moving or deleting smart previews, and putting back one a crash left aside, never moves, replaces or deletes a
+  file in either folder that is not a smart preview of LightCraft (another name or other contents, a link, a
+  folder). It stays where it is, and the change of folder lists it as not handled. A smart preview that an earlier
+  version left cut short by a full drive or a crash, even an empty one, is still moved or deleted with the others.
+- A smart preview that a crash left set aside while previews were moved or deleted is counted with the folder's
+  previews, so the change of folder asks what to do with it. Move and Delete take it with the others even when its
+  name is taken; with Leave it goes back under its name when it can, or stays in the old folder.
+
 ### Imported virtual copies keep their own keywords and caption
 - File ▸ Import Lightroom Catalog… no longer gives a virtual copy its original's keywords or caption when the copy
   has none of its own in Lightroom. Such a copy showed up under keywords it never had, in filters, smart albums and
