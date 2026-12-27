@@ -1204,20 +1204,20 @@ mod sdk_export_tests {
         h.settle(T);
         let shown = |h: &Headless, id: &str| h.app.widgets.iter().any(|(key, _)| key == id);
         assert!(!shown(&h, "check:exportAllowPreviewOnly"), "nothing to ask about photos that are developed from their own data");
-        let preview_only = |h: &mut Headless, id: lightcraft_catalog::PhotoId| {
+        let preview_only = |h: &mut Headless, id: lightcraft_catalog::PhotoId, file: &str| {
             let p = h.app.session.catalog.photo(id).unwrap().clone();
             let op = lightcraft_catalog::Op::SetContent {
                 id,
                 width: p.width,
                 height: p.height,
                 file_size: p.file_size,
-                content_hash: p.content_hash.clone(),
+                content_hash: Some(file.into()),
                 preview_only: Some("Nikon High Efficiency NEF".into()),
                 preview_checked: lightcraft_catalog::APP_VERSION.into(),
             };
             h.app.session.catalog.apply(op).unwrap();
         };
-        preview_only(&mut h, ids[1]);
+        preview_only(&mut h, ids[1], "a");
         h.settle(T);
         assert!(shown(&h, "notice:previewOnly:export") && !opts(&h).allow_preview_only);
 
@@ -1232,7 +1232,14 @@ mod sdk_export_tests {
         click(&mut h, "check:exportAllowPreviewOnly");
         assert!(opts(&h).allow_preview_only);
         // the permission is for this photo: with another one beside it the question is asked again
-        preview_only(&mut h, ids[0]);
+        preview_only(&mut h, ids[0], "b");
+        h.settle(T);
+        assert!(!opts(&h).allow_preview_only);
+        click(&mut h, "check:exportAllowPreviewOnly");
+        // and for the files it was asked about: not for another one put in place of one of them and read
+        preview_only(&mut h, ids[1], "c");
+        let refused = h.request("ui.dialog.confirm", json!({}), T);
+        assert!(!refused["error"].is_null() && h.app.ui.dialog.is_some(), "{refused}");
         h.settle(T);
         assert!(!opts(&h).allow_preview_only);
         click(&mut h, "check:exportAllowPreviewOnly");
