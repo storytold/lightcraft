@@ -269,9 +269,10 @@ impl DecodedSource {
         self.info.as_ref().filter(|_| !self.from_proxy)
     }
 
-    /// The shape of the original's own picture. `None` for a smart preview, a reduced copy or a demo scene.
+    /// The shape of the original's own picture; `None` for a smart preview or a demo scene. (A smaller copy the file
+    /// keeps has it too: `lightcraft_raw::decode_reduced` takes no copy of another aspect ratio.)
     pub(super) fn shape(&self) -> Option<DecodedShape> {
-        let info = self.original_info().filter(|_| !self.reduced)?;
+        let info = self.original_info()?;
         Some(DecodedShape { width: self.image.width, height: self.image.height, raw: info.raw })
     }
 

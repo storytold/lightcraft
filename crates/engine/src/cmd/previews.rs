@@ -554,7 +554,11 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, for
             ok = false;
         }
         // (the view of a photo whose stored size is wrong isn't kept, as for the loupe; that is no failure)
-        let keep = keep.filter(|_| held_fits && r.loaded.as_ref().is_none_or(|l| l.fits_photo(&header)));
+        let fits = held_fits && r.loaded.as_ref().is_none_or(|l| l.fits_photo(&header));
+        if let Some((_, _, photo, _)) = keep.as_ref().filter(|_| !fits) {
+            log::warn!("building previews: the view of photo {} is not kept: its stored size doesn't match its file (Reload from Disk)", photo.0);
+        }
+        let keep = keep.filter(|_| fits);
         if let (Some(((cache, key), generation, photo, requested)), Ok(img)) = (keep, r.rendered.as_ref()) {
             // Hold the read guard across both put_at and record. A switch
             // must see the write in the old library's budget or prevent it.

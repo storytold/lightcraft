@@ -257,11 +257,16 @@ const WRONG_STORED_SHAPE: &str = "the size stored for this photo doesn't match i
 /// known to be wrong.
 fn crop_edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut DevelopSettings) -> Result<()>) -> Result<Value> {
     let id = active(s, c)?;
-    let mut out = edit(s, c, label, f)?;
+    let out = edit(s, c, label, f)?;
+    Ok(warn_wrong_shape(s, id, out))
+}
+
+/// `out`, the answer of a crop command for photo `id`, with the `warning` [`crop_edit`] gives.
+fn warn_wrong_shape(s: &Session, id: PhotoId, mut out: Value) -> Value {
     if s.stored_shape_is_wrong(id) {
         out["warning"] = json!(WRONG_STORED_SHAPE);
     }
-    Ok(out)
+    out
 }
 
 /// A suggestion protects one photo. Keep its validation and commit together:
@@ -1601,7 +1606,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let info = s.source_info(id);
                 let d = s.develop_of(id).unwrap_or_default();
                 let Some(level) = lightcraft_pipeline::upright::level_degrees(&src, &info, &d) else {
-                    return Ok(json!({"changed": false, "reason": "no dominant horizontal or vertical lines"}));
+                    return Ok(warn_wrong_shape(s, id, json!({"changed": false, "reason": "no dominant horizontal or vertical lines"})));
                 };
                 // Same convention as the crop angle (verified: a horizon descending 6° to the right
                 // comes out level with angle = level ≈ −6°).

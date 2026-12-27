@@ -73,7 +73,7 @@ fn cropping_a_photo_whose_file_has_another_shape_warns_until_it_is_reloaded() {
 }
 
 /// A raw that turns out not to decode is shown from its embedded preview, which may be trimmed: that says nothing about
-/// the stored size. Its raw data in another shape does.
+/// the stored size. Its raw data in another shape does, also when only a smaller copy of it was read for a thumbnail.
 #[test]
 fn a_raw_shown_from_its_embedded_preview_is_not_taken_for_another_shape() {
     use std::sync::Arc;
@@ -91,8 +91,21 @@ fn a_raw_shown_from_its_embedded_preview_is_not_taken_for_another_shape() {
         }));
         let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
         let id = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+        s.selection = crate::Selection { ids: vec![id], active: Some(id) };
+        s.media.reduced_loader = Some(Arc::new(move |_, _, _| {
+            let info = lightcraft_pipeline::SourceInfo { raw: developed, ..Default::default() };
+            Ok((lightcraft_raster::Rgb32f::filled(300, 169, [0.2; 3]), info, true))
+        }));
+        let thumbnail = s.thumb_job(id, 64).unwrap().run();
+        assert!(thumbnail.loaded.as_ref().is_some_and(|l| l.reduced));
+        s.accept(&thumbnail);
+        assert_eq!(s.stored_shape_is_wrong(id), developed, "from the smaller copy");
+        s.media.forget(id);
         s.render_now(id, 800, 800).unwrap();
         assert_eq!(s.stored_shape_is_wrong(id), developed);
+        // (a plain grey picture has no lines to level)
+        let r = s.execute("crop.autoStraighten", &json!({})).unwrap();
+        assert_eq!((r["changed"].as_bool(), r["warning"].is_string()), (Some(false), developed), "{r}");
     }
 }
 
