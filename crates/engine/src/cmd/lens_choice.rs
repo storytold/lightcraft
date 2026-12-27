@@ -174,10 +174,8 @@ pub(crate) fn choose_from(s: &mut Session, db: &lightcraft_lensdb::LensDb, name:
                 Ok(true) => remembered += 1,
                 Ok(false) => {}
                 // the photos have the profile; only the memory for the next ones failed, and the person is told
-                Err(e) => {
-                    not_remembered = Some(e);
-                    break;
-                }
+                // (the others are still tried: when no more fit, one that is kept already can be changed)
+                Err(e) => not_remembered = Some(e),
             }
         }
     }
@@ -217,7 +215,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Choose Lens Profile",
                 [],
                 None,
-                "{ids?, lens: a name from lens.profiles} — gives the photos (raws) that lens database profile, for a lens their files don't name or the database doesn't recognise (issue #1049): their Lens field takes its name, Enable Lens Corrections is switched on, and Reload from Disk or looking lens profiles up again keep it; each file's header is read for its size, orientation and focal length; one undo step. For a file that names no lens, only its specification (a Nikon DSLR's), the choice is also remembered for that camera and specification, so the next photo of them gets the profile (see lens.forgetChoices) → {chosen: [ids], skipped: [{id, why}], remembered: how many camera and lens pairs were newly remembered}",
+                "{ids?, lens: a name from lens.profiles} — gives the photos (raws) that lens database profile, for a lens their files don't name or the database doesn't recognise (issue #1049): their Lens field takes its name, Enable Lens Corrections is switched on, and Reload from Disk or looking lens profiles up again keep it; each file's header is read for its size, orientation and focal length; one undo step. For a file that names no lens, only its specification (a Nikon DSLR's), the choice is also remembered for that camera and specification, so the next photo of them gets the profile (see lens.forgetChoices) → {chosen: [ids], skipped: [{id, why}], remembered: how many camera and lens pairs were newly remembered, notRemembered?: why a choice that was applied could not be remembered}",
                 has_selection,
                 choose
             )

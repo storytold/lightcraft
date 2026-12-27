@@ -25,6 +25,8 @@ const LOCK_FILE: &str = "lens-choices.lock";
 /// The largest file read, and the most choices kept: a person chooses for a handful of lenses.
 const MAX_BYTES: u64 = 1 << 20;
 const MAX_CHOICES: usize = 2000;
+/// Why a choice past [`MAX_BYTES`] or [`MAX_CHOICES`] isn't remembered.
+const FULL: &str = "no more lens choices can be remembered (Settings → General → Lens profiles forgets them)";
 
 /// What a remembered choice is for.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -68,13 +70,17 @@ impl Memory {
         self.map.get(key).map(String::as_str)
     }
 
-    /// Keeps `profile` for `key`; whether that changed anything. Refused past [`MAX_CHOICES`] for a new key.
-    pub fn insert(&mut self, key: LensKey, profile: &str) -> bool {
+    /// Keeps `profile` for `key`; whether that changed anything. A new key past [`MAX_CHOICES`] is refused: `Err` says
+    /// so, and nothing changes.
+    pub fn insert(&mut self, key: LensKey, profile: &str) -> Result<bool, String> {
         let profile = profile.trim();
-        if profile.is_empty() || (!self.map.contains_key(&key) && self.map.len() >= MAX_CHOICES) {
-            return false;
+        if profile.is_empty() {
+            return Ok(false);
         }
-        self.map.insert(key, profile.to_string()).as_deref() != Some(profile)
+        if !self.map.contains_key(&key) && self.map.len() >= MAX_CHOICES {
+            return Err(FULL.to_string());
+        }
+        Ok(self.map.insert(key, profile.to_string()).as_deref() != Some(profile))
     }
 
     pub fn len(&self) -> usize {
@@ -111,7 +117,8 @@ impl Memory {
         for e in saved.choices {
             // a key this version doesn't know (a newer one wrote it) is skipped, and kept out of what is saved next
             if let Ok(key) = serde_json::from_value::<LensKey>(e.key) {
-                memory.insert(key, &e.profile);
+                // (a file edited by hand may hold more than are kept: the rest is left out)
+                let _ = memory.insert(key, &e.profile);
             }
         }
         Ok(memory)
@@ -175,10 +182,15 @@ pub fn get(key: &LensKey) -> Option<String> {
 }
 
 /// `change` applied to a copy of `latest`: the result, and whether it changed anything. What is saved must be read
-/// back, so a change that would make the file larger than [`Memory::load`] reads is refused: `latest` stays.
-fn apply(latest: &Memory, change: impl FnOnce(&mut Memory) -> bool) -> (Memory, bool) {
+/// back, so a change that would make the file larger than [`Memory::load`] reads is refused too: `latest` stays, and
+/// the `Err` says why.
+fn apply(latest: &Memory, change: impl FnOnce(&mut Memory) -> Result<bool, String>) -> (Memory, Result<bool, String>) {
     let mut next = latest.clone();
-    if change(&mut next) && next.to_bytes().len() as u64 <= MAX_BYTES { (next, true) } else { (latest.clone(), false) }
+    match change(&mut next) {
+        Ok(true) if next.to_bytes().len() as u64 > MAX_BYTES => (latest.clone(), Err(FULL.to_string())),
+        Ok(true) => (next, Ok(true)),
+        unchanged => (latest.clone(), unchanged),
+    }
 }
 
 /// Applies `change` to the latest choices and keeps the result, in the settings folder too. The desktop app and
@@ -186,8 +198,8 @@ fn apply(latest: &Memory, change: impl FnOnce(&mut Memory) -> bool) -> (Memory, 
 /// its start, and under a lock that the other processes take too: two processes that remember different lenses both
 /// keep theirs, and one that never saw a forgotten choice can't bring it back. The result is `Err` (and nothing
 /// changes, in the file or here) when the folder can't be written, so the caller can say so and the person retry.
-/// `change` says whether it changed anything.
-fn update(change: impl FnOnce(&mut Memory) -> bool) -> Result<(Memory, bool), String> {
+/// `change` says whether it changed anything, or why it was refused; what other processes changed is taken over then too.
+fn update(change: impl FnOnce(&mut Memory) -> Result<bool, String>) -> Result<bool, String> {
     let mut s = STATE.write().unwrap_or_else(PoisonError::into_inner);
     let (next, changed) = match s.dir.clone() {
         Some(dir) => {
@@ -203,7 +215,7 @@ fn update(change: impl FnOnce(&mut Memory) -> bool) -> Result<(Memory, bool), St
             // made to nothing would replace them all
             let latest = Memory::try_load(&dir)?;
             let (next, changed) = apply(&latest, change);
-            if changed {
+            if changed == Ok(true) {
                 next.save(&dir).map_err(|e| format!("lens choices {}: {e}", dir.join(FILE).display()))?;
             }
             // (the lock is released when `lock` is dropped, after the file is written)
@@ -212,21 +224,22 @@ fn update(change: impl FnOnce(&mut Memory) -> bool) -> Result<(Memory, bool), St
         None => apply(&s.memory, change),
     };
     let different = s.memory != next;
-    if different || changed {
-        s.memory = next.clone();
+    if different {
+        s.memory = next;
     }
-    Ok((next, changed || different))
+    changed.map(|changed| changed || different)
 }
 
 /// Remembers `profile` for `key`, in the settings folder too; whether that changed anything. `Err` when the folder
-/// can't be written: nothing is remembered then.
+/// can't be written or no more choices fit: it isn't remembered then.
 pub fn remember(key: LensKey, profile: &str) -> Result<bool, String> {
     let before = digest();
-    let (_, changed) = update(|m| m.insert(key, profile))?;
-    if changed && digest() != before {
+    let changed = update(|m| m.insert(key, profile));
+    // (also when it was refused: the file may hold choices another process added)
+    if digest() != before {
         crate::lens_profiles::note_choices_changed(true);
     }
-    Ok(changed)
+    changed
 }
 
 /// Forgets every choice; how many there were. Photos that already took a profile from one keep it until they are read
@@ -236,7 +249,7 @@ pub fn forget_all() -> Result<usize, String> {
     let before = digest();
     update(|m| {
         n = m.clear();
-        n > 0
+        Ok(n > 0)
     })?;
     if digest() != before {
         // photos that have a profile keep it (until Reload from Disk): only those without one are read again
@@ -284,8 +297,8 @@ mod tests {
         let root = std::env::temp_dir().join(format!("lightcraft-lens-memory-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let mut m = Memory::default();
-        assert!(m.insert(key("nikon d850", "24.0-70.0 mm f/2.8"), "Nikon AF-S Nikkor 24-70mm f/2.8E ED VR 170"));
-        assert!(m.insert(key("nikon d850", "70.0-200.0 mm f/2.8"), "Nikon AF-S Nikkor 70-200mm f/2.8G ED VR II"));
+        assert!(m.insert(key("nikon d850", "24.0-70.0 mm f/2.8"), "Nikon AF-S Nikkor 24-70mm f/2.8E ED VR 170").unwrap());
+        assert!(m.insert(key("nikon d850", "70.0-200.0 mm f/2.8"), "Nikon AF-S Nikkor 70-200mm f/2.8G ED VR II").unwrap());
         m.save(&root).unwrap();
         assert_eq!(Memory::load(&root), m);
         let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join(FILE)).unwrap()).unwrap();
@@ -304,12 +317,12 @@ mod tests {
         let mut m = Memory::default();
         let empty = m.digest();
         assert_eq!(empty, 0);
-        m.insert(key("nikon d850", "24.0-70.0 mm f/2.8"), "A");
+        m.insert(key("nikon d850", "24.0-70.0 mm f/2.8"), "A").unwrap();
         let one = m.digest();
         assert_ne!(one, empty);
-        assert!(!m.insert(key("nikon d850", "24.0-70.0 mm f/2.8"), "A"), "the same choice again changes nothing");
+        assert!(!m.insert(key("nikon d850", "24.0-70.0 mm f/2.8"), "A").unwrap(), "the same choice again changes nothing");
         assert_eq!(m.digest(), one);
-        m.insert(key("nikon d850", "24.0-70.0 mm f/2.8"), "B");
+        m.insert(key("nikon d850", "24.0-70.0 mm f/2.8"), "B").unwrap();
         assert_ne!(m.digest(), one);
         m.clear();
         assert_eq!(m.digest(), empty);

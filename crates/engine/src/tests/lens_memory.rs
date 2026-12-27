@@ -63,17 +63,17 @@ fn a_remembered_choice_gives_the_next_photo_of_that_camera_and_specification_its
     let mut memory = lens_memory::Memory::default();
     let guess = find(&meta(spec), &memory).expect("the profile named by the specification");
 
-    memory.insert(key(SPEC_24_70), VR);
+    memory.insert(key(SPEC_24_70), VR).unwrap();
     let got = find(&meta(spec), &memory).expect("the remembered profile");
     assert_eq!(got.source, lightcraft_develop::LensSource::Database);
     assert!(got.warp.is_some());
     assert_ne!(got, guess, "the choice comes before the guess");
 
     // each specification keeps its own choice, and another choice for the same one replaces it
-    memory.insert(key("70.0-200.0 mm f/2.8"), "Testcam 70-200mm f/2.8");
+    memory.insert(key("70.0-200.0 mm f/2.8"), "Testcam 70-200mm f/2.8").unwrap();
     let tele = find(&meta([70.0, 200.0, 2.8, 2.8]), &memory).expect("the other lens");
     assert_ne!(tele, got, "two lenses of one camera stay apart");
-    memory.insert(key(SPEC_24_70), G);
+    memory.insert(key(SPEC_24_70), G).unwrap();
     let other = find(&meta(spec), &memory);
     assert!(other.is_some() && other != Some(got) && other != Some(guess), "the later choice replaces the first");
 
@@ -82,7 +82,7 @@ fn a_remembered_choice_gives_the_next_photo_of_that_camera_and_specification_its
     let mut elsewhere = meta(spec);
     elsewhere.model = Some("TC-2".into());
     assert_eq!(find(&elsewhere, &memory), Some(guess), "the choice was for another camera");
-    memory.insert(key(SPEC_24_70), "Testcam 1-2mm f/9");
+    memory.insert(key(SPEC_24_70), "Testcam 1-2mm f/9").unwrap();
     assert_eq!(find(&meta(spec), &memory), Some(guess), "a profile the database doesn't have");
 
     // a file that names its lens is the database's business, never the memory's
@@ -209,13 +209,37 @@ fn the_remembered_choices_stay_within_what_is_read_back() {
     let mut kept = 0;
     for i in 0..100 {
         let key = LensKey::Spec { camera: format!("cam {i}"), lens: SPEC_24_70.into() };
-        if !lens_memory::remember(key, &long).unwrap() {
-            break;
+        match lens_memory::remember(key, &long) {
+            Ok(changed) => assert!(changed),
+            Err(_) => break,
         }
         kept += 1;
     }
     assert!(kept > 0 && kept < 100, "the byte budget ends it: {kept}");
     assert_eq!(lens_memory::forget_all().unwrap(), kept, "everything accepted is still there");
+}
+
+/// When no more choices fit, choosing still gives the photo its profile, and the reply says that it wasn't remembered
+/// instead of reading like a choice that was remembered already. A choice kept before can still be changed.
+#[test]
+fn a_choice_that_no_longer_fits_is_applied_and_said_not_to_be_remembered() {
+    let _lock = lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    lens_memory::forget_all().unwrap();
+    let mut full = 0;
+    while lens_memory::remember(LensKey::Spec { camera: format!("cam {full}"), lens: SPEC_24_70.into() }, VR).is_ok() {
+        full += 1;
+        assert!(full < 100_000, "the choices are bounded");
+    }
+    let db = db();
+    let mut s = session(SPEC_24_70, true);
+    let r = crate::cmd::lens_choice::choose_from(&mut s, &db, VR, &[PhotoId(1)]).unwrap();
+    assert_eq!((&r["chosen"], &r["remembered"]), (&serde_json::json!([1]), &serde_json::json!(0)), "{r}");
+    assert!(r["notRemembered"].is_string(), "{r}");
+    assert!(lens_memory::get(&key(SPEC_24_70)).is_none());
+    let kept = LensKey::Spec { camera: "cam 0".into(), lens: SPEC_24_70.into() };
+    assert!(lens_memory::remember(kept.clone(), G).unwrap());
+    assert_eq!(lens_memory::get(&kept).as_deref(), Some(G));
+    assert_eq!(lens_memory::forget_all().unwrap(), full);
 }
 
 fn temp_dir(name: &str) -> std::path::PathBuf {
@@ -240,7 +264,7 @@ fn a_choice_is_applied_to_the_choices_on_disk_not_to_what_this_process_read_at_i
     assert!(lens_memory::remember(a.clone(), VR).unwrap());
     // another process, started with the same file, remembers another lens
     let mut other = on_disk(&dir);
-    other.insert(b.clone(), "Testcam Alpha");
+    other.insert(b.clone(), "Testcam Alpha").unwrap();
     other.save(&dir).unwrap();
     assert!(lens_memory::remember(c.clone(), G).unwrap());
     let kept = on_disk(&dir);

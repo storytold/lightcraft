@@ -9,6 +9,7 @@ use craft::ui::contract::{Bind, Entry, Props as _, Show as _};
 use craft::ui::pickers::Select;
 use egui::{RichText, Ui};
 
+use crate::lens_db::Picked;
 use crate::theme::Tokens;
 
 /// The lenses listed, as the dropdown's entries.
@@ -47,17 +48,20 @@ fn entries(ui: &Ui, key: u64, current: &str, names: impl FnOnce() -> Vec<String>
     entries
 }
 
-/// The Lens Profile row: its label and the dropdown showing `chosen` (the profile chosen for the photo, or a
-/// placeholder). `names` lists the lenses to choose from; it is asked once per `key` (the photo, its camera and the
-/// lens database in use). With `settled` the field's profile is the photo's; without it, the one remembered for its
-/// camera and lens that the photo may not have taken, so picking that same profile still applies it. Returns the lens
-/// picked this frame.
-pub(super) fn show(ui: &mut Ui, key: u64, chosen: Option<&str>, settled: bool, names: impl FnOnce() -> Vec<String>) -> Option<String> {
+/// The Lens Profile row: its label and the dropdown. Its value is the profile chosen for the photo; one only remembered
+/// for the photo's camera and lens is named by the placeholder, as the photo may not have it, so picking it applies it.
+/// `names` lists the lenses to choose from; it is asked once per `key` (the photo, its camera and the lens database in
+/// use). Returns the lens picked this frame.
+pub(super) fn show(ui: &mut Ui, key: u64, shown: &Picked, names: impl FnOnce() -> Vec<String>) -> Option<String> {
     let t = Tokens::get(ui.ctx());
     let label = crate::i18n::tr("Lens Profile");
     ui.add(egui::Label::new(RichText::new(label).font(Tokens::role(ui, craft::theme::TypeRole::Body)).color(t.text_label)).wrap());
     // no choice yet: a value none of the lenses has, shown as the placeholder
-    let current = chosen.unwrap_or_default().to_owned();
+    let (current, placeholder) = match shown {
+        Picked::Chosen(name) => (name.clone(), None),
+        Picked::Suggested(name) => (String::new(), Some(crate::i18n::tr_format!("Earlier choice: {}", name))),
+        Picked::Nothing => (String::new(), None),
+    };
     let entries = entries(ui, key, &current, names);
     let owner = ui.make_persistent_id("lensProfile");
     let mut select = Select::new(label.to_owned(), Bind::given(current.clone()), entries.as_slice())
@@ -65,9 +69,9 @@ pub(super) fn show(ui: &mut Ui, key: u64, chosen: Option<&str>, settled: bool, n
         .searchable()
         .search_label(crate::i18n::tr("Search lenses"))
         .no_matches(crate::i18n::tr("No lens matches"))
-        .placeholder(crate::i18n::tr("Choose…"));
+        .placeholder(placeholder.unwrap_or_else(|| crate::i18n::tr("Choose…").to_owned()));
     // a chosen profile the list no longer has (another database) still shows by its name
-    if let Some(name) = chosen {
+    if let Picked::Chosen(name) = shown {
         select = select.unlisted_label(name.to_owned());
     }
     // the field is the panel's width: a long lens name is cut short instead of widening the panel past its edge
@@ -95,7 +99,7 @@ pub(super) fn show(ui: &mut Ui, key: u64, chosen: Option<&str>, settled: bool, n
             ui.data_mut(|d| d.remove::<egui::Id>(held));
         }
     }
-    shown.events.committed().filter(|name| ui.is_enabled() && !name.is_empty() && (!settled || **name != current)).cloned()
+    shown.events.committed().filter(|name| ui.is_enabled() && !name.is_empty() && **name != current).cloned()
 }
 
 #[cfg(test)]
