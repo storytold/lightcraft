@@ -829,22 +829,24 @@ impl Session {
         current: &DevelopSettings,
         partial: &Value,
     ) -> (DevelopSettings, bool) {
-        // A rotated Guided photo's stored transform is in its own centred-pixel frame;
-        // clear it on carried geometry so the recipient re-solves from the guides.
-        let settle_carried_geometry = |d: &mut DevelopSettings| {
-            let Some(g) = partial.get("geometry").and_then(Value::as_object) else { return };
-            if d.geometry.upright == lightcraft_develop::Upright::Guided && g.contains_key("upright_transform") {
-                d.geometry.upright_transform = None;
+        // Preserve generated rotated geometry values on successful merges, and leave
+        // `upright_transform` intact for `upright_transfer::settle` (same-file transfers turn it;
+        // different-file/preset transfers settle it against the recipient's mode and guides).
+        let apply = |patch: &Value| {
+            let mut next = match current.merged(patch) {
+                Ok(next) => next,
+                Err(_) => return current.clone(),
+            };
+            if let Some(g) = patch.get("geometry").and_then(Value::as_object) {
+                lightcraft_develop::preserve_rotated_geometry(&mut next.geometry, g);
             }
-            lightcraft_develop::preserve_rotated_geometry(&mut d.geometry, g);
+            next
         };
-        let mut asked = lightcraft_develop::apply_partial(current, partial, 1.0);
-        settle_carried_geometry(&mut asked);
+        let asked = apply(partial);
         if !profile_left_out(partial, source, &|id| self.profile_fits_photo(id, photo)) {
             return (asked, false);
         }
-        let mut fitted = lightcraft_develop::apply_partial(current, &without_profile(partial), 1.0);
-        settle_carried_geometry(&mut fitted);
+        let fitted = apply(&without_profile(partial));
         let kept = kept_own_profile(&current.profile, &asked.profile, &fitted.profile);
         if kept {
             self.note_kept_own_profile(photo);

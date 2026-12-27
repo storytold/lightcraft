@@ -96,8 +96,12 @@ pub fn settle_preset(before: &DevelopSettings, after: &mut DevelopSettings, patc
 /// that turns the photo turns the correction it keeps; one that changes the Upright mode (or
 /// Guided guides) drops it to be solved again.
 pub fn settle_edit(before: &DevelopSettings, after: &mut DevelopSettings) {
+    settle_edit_inner(before, after, true);
+}
+
+fn settle_edit_inner(before: &DevelopSettings, after: &mut DevelopSettings, invalidate_guided_guides: bool) {
     let g = &mut after.geometry;
-    let guided_guides_changed = g.upright == lightcraft_develop::Upright::Guided && g.guides != before.geometry.guides;
+    let guided_guides_changed = invalidate_guided_guides && g.upright == lightcraft_develop::Upright::Guided && g.guides != before.geometry.guides;
     if g.upright != before.geometry.upright || guided_guides_changed {
         g.upright_transform = None;
     } else if after.orientation != before.orientation {
@@ -128,6 +132,9 @@ pub fn settle_json(before: &DevelopSettings, after: &mut DevelopSettings, patch:
             return;
         }
         after.geometry.upright_transform = before.geometry.upright_transform;
+        // Recognized own correction: keep mode-change and orientation handling, but don't drop it
+        // just because restored guide coordinates sit in an earlier frame.
+        return settle_edit_inner(before, after, false);
     }
     settle_edit(before, after);
 }
