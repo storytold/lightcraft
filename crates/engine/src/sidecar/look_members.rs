@@ -425,10 +425,8 @@ mod tests {
         let look = format!(r#"<crs:Look><rdf:Description crs:Name="N">{PARAMS}</rdf:Description></crs:Look>"#);
         let doctype = format!("<!DOCTYPE x:xmpmeta>{}", packet(&look));
         assert_eq!(read(&doctype), Some(Members::Read(vec![PARAMS.to_string()])));
-        let nested = format!(
-            r#"<crs:Look><rdf:Description crs:Name="N"><crs:Parameters><rdf:Description><crs:Look><rdf:Description crs:Name="Inner"/></crs:Look></rdf:Description></crs:Parameters></rdf:Description></crs:Look>"#
-        );
-        assert!(matches!(read(&packet(&nested)), Some(Members::Read(m)) if m.len() == 1 && m[0].contains("Inner")));
+        let nested = r#"<crs:Look><rdf:Description crs:Name="N"><crs:Parameters><rdf:Description><crs:Look><rdf:Description crs:Name="Inner"/></crs:Look></rdf:Description></crs:Parameters></rdf:Description></crs:Look>"#;
+        assert!(matches!(read(&packet(nested)), Some(Members::Read(m)) if m.len() == 1 && m[0].contains("Inner")));
         let entity = format!(
             r#"<!DOCTYPE x:xmpmeta [<!ENTITY who "Pack">]>{}"#,
             packet(r#"<crs:Look><rdf:Description crs:Name="N"><crs:Copyright>&who;</crs:Copyright></rdf:Description></crs:Look>"#)
