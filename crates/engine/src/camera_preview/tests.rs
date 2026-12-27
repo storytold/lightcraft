@@ -1512,9 +1512,13 @@ fn configured_lens_geometry_reaches_pool_add_after_raw_decode() {
     let colour = capped(corrected.colour);
     let (matrix, hue_sat) = fit_profile(&colour).expect("synthetic scene spans enough colours for pooled calibration");
     let tone = fit_profile_tone(&capped(corrected.tone), &matrix).expect("the camera JPEG supplies a pooled curve");
-    let expected = crate::camera_profiles::CameraProfile::new("Uncalibrated", 1, colour.len(), matrix, hue_sat).with_tone(Some(tone));
+    // this NEF records no white and has no matrix: its samples are balanced at an estimate, which the profile records
+    let white = crate::camera_profiles::white_basis(&decoded);
+    assert_eq!(white, crate::camera_profiles::WhiteBasis::Estimated(lightcraft_raw::WB_ESTIMATE_VERSION));
+    let expected = crate::camera_profiles::CameraProfile::new("Uncalibrated", 1, colour.len(), matrix, hue_sat).with_tone(Some(tone)).on(white);
+    assert!(expected.fits(&decoded));
     let mut pool = crate::camera_profiles::Pool::default();
-    assert_eq!(pool.add(&file).unwrap(), Some(crate::camera_profiles::Added { model: "Uncalibrated".into(), colour: true }));
+    assert_eq!(pool.add(&file).unwrap(), Some(crate::camera_profiles::Added { model: "Uncalibrated".into(), colour: true, white }));
     assert_eq!(pool.files(), vec![("Uncalibrated".into(), 1)]);
     assert_eq!(pool.fit(1), vec![Ok(expected)], "Pool::add must forward the database correction after decoding the actual bytes");
 }
@@ -5581,6 +5585,55 @@ fn camera_vignetting_amount_follows_a_cr3_proxys_framing() {
     }
 }
 
+/// Review of #5558: a raw without white-balance gains (a CRW or ERF whose preview is strongly coloured and has no
+/// neutral reference) does not get its preview's white balance from the look fitted to that preview. The fit keeps
+/// sensor grey neutral at the gains it trains on (the grey anchor of `pairs::fit_matrix`), so with unit gains a real
+/// grey keeps the sensor's green; grey-world gains from the same mosaic leave it grey. A scene of saturated colours
+/// of every hue: more than 90% of the preview is over 50% saturated.
+#[test]
+fn a_coloured_scene_fitted_without_gains_renders_grey_green() {
+    fn hsv(h: f32, s: f32, v: f32) -> [f32; 3] {
+        let c = v * s;
+        let hp = (h / 60.0) % 6.0;
+        let x = c * (1.0 - ((hp % 2.0) - 1.0).abs());
+        let [r, g, b] = match hp as u32 {
+            0 => [c, x, 0.0],
+            1 => [x, c, 0.0],
+            2 => [0.0, c, x],
+            3 => [0.0, x, c],
+            4 => [x, 0.0, c],
+            _ => [c, 0.0, x],
+        };
+        [r, g, b].map(|ch| ch + v - c)
+    }
+    // the camera's raw response to white: green about twice red and 1.5× blue, as on Bayer sensors in daylight
+    let camera_white = [0.5f32, 1.0, 0.65];
+    let mut sensor = Rgb32f::new(96, 64);
+    let mut reference = sensor.clone();
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+        let scene =
+            hsv(((i * 7919) % 997) as f32 / 997.0 * 360.0, 0.6 + ((i * 131) % 37) as f32 / 37.0 * 0.35, 0.05 + ((i * 53) % 61) as f32 / 61.0 * 0.6);
+        *src = std::array::from_fn(|c| scene[c] * camera_white[c]);
+        let y = luminance_2020(scene).max(1e-6);
+        *dst = scene.map(|v| v * (1.0 - (-2.5 * y).exp()) / y);
+    }
+    let sum = |c: usize| sensor.data.iter().map(|p| f64::from(p[c])).sum::<f64>();
+    let grey_world = [(sum(1) / sum(0)) as f32, 1.0, (sum(1) / sum(2)) as f32];
+    let tint_of_grey = |gains: [f32; 3]| {
+        let mut trained = sensor.clone();
+        for p in &mut trained.data {
+            *p = std::array::from_fn(|c| p[c] * gains[c]);
+        }
+        let look = fit_look(&trained, &reference, &vec![false; trained.data.len()], None).expect("a look is fitted");
+        let grey = look.matrix.apply(std::array::from_fn(|c| f64::from(0.3 * camera_white[c] * gains[c])));
+        grey.iter().copied().fold(0.0, f64::max) / grey.iter().copied().fold(f64::INFINITY, f64::min)
+    };
+    let without = tint_of_grey([1.0; 3]);
+    assert!(without > 1.3, "no gains: grey keeps a strong cast, {without}");
+    let with = tint_of_grey(grey_world);
+    assert!(with < 1.02, "grey-world gains {grey_world:?}: grey stays grey, {with}");
+}
+
 /// The measured colour a partial look takes ([`measured_colour`]) develops the sensor proxy as the model's spectral
 /// matrices develop the raw, keeps white white, and is absent for a model without them or a file with its own.
 #[test]
@@ -5656,4 +5709,152 @@ fn unprofiled_partial_look_checks_the_subject_colour_after_fitting_chroma() {
             assert!(error(&selected) < error(&filtered), "the filtered curve worsens subject colour after fitting chroma");
         }
     }
+}
+
+/// [`with_derived_colour_of`] names every field [`dng_colour`] derives from the white balance and the fit: the tags
+/// written for one raw at two white balances (another transform, look and declared white) differ only in those fields,
+/// so taking them from the second gives the second exactly. A field dng_colour came to derive without being on the list
+/// would make the two differ after the swap. Without `white` the neutral stays ours, without `fitted` the rest does.
+#[test]
+fn the_derived_colour_list_holds_every_field_dng_colour_derives() {
+    let tags = ColorData { baseline_sharpness: Some(1.5), wb_estimated: true, ..Default::default() };
+    let raw = raw_of(RawFormat::Erf, "SEIKO EPSON CORP.", "R-D1", tags.clone());
+    let at = |gains: [f32; 3], xy: Xy, look: &CameraLook| {
+        let mut raw = raw.clone();
+        raw.wb_multipliers = Some(gains);
+        let mut t = camera_transform(&raw, xy);
+        t.baseline_exposure += f64::from(gains[0]) / 10.0;
+        dng_colour(&tags, &crate::files::DngWhite::At(xy), &t, Some(look)).unwrap()
+    };
+    let first = dro_test_look(&std::array::from_fn(|i| 0.006 * 1.13f32.powi(i as i32)), &|x| x.sqrt());
+    let mut second = dro_test_look(&std::array::from_fn(|i| 0.006 * 1.13f32.powi(i as i32)), &|x| x.powf(0.6));
+    second.matrix = Mat3([[1.4, -0.3, -0.1], [-0.1, 1.3, -0.2], [0.05, -0.25, 1.2]]);
+    second.hue_sat.as_mut().unwrap().data.fill([-3.0, 1.2, 0.95]);
+    let (a, b) = (at([2.0, 1.0, 1.5], D65, &first), at([1.6, 1.0, 1.9], Xy { x: 0.33, y: 0.35 }, &second));
+    // each listed field differs between the two, so the test sees each of them taken
+    assert_ne!(a.color_matrix, b.color_matrix);
+    assert_ne!(a.forward_matrix, b.forward_matrix);
+    assert_ne!(a.as_shot_neutral, b.as_shot_neutral);
+    assert_ne!(a.baseline_exposure, b.baseline_exposure);
+    assert_ne!(a.profile.hue_sat_map, b.profile.hue_sat_map);
+    assert_ne!(a.profile.tone_curve, b.profile.tone_curve);
+    assert_eq!(with_derived_colour_of(&a, &b, true, true), Some(b.clone()));
+    assert_eq!(with_derived_colour_of(&b, &a, true, true), Some(a.clone()));
+    assert_eq!(with_derived_colour_of(&a, &b, false, false), Some(a.clone()), "nothing derived: all ours");
+    let neutral_only = ColorData { as_shot_neutral: b.as_shot_neutral, ..a.clone() };
+    assert_eq!(with_derived_colour_of(&a, &b, true, false), Some(neutral_only), "a raw with matrices: only its white");
+    let fit_only = ColorData { as_shot_neutral: a.as_shot_neutral, ..b.clone() };
+    assert_eq!(with_derived_colour_of(&a, &b, false, true), Some(fit_only), "a recorded white stays ours");
+
+    // every field not on the list stays ours: `c` with each of them given a value of its own for `k` (dng_colour fixes
+    // or passes them through, so `a` and `b` agree on them). The destructuring makes a new field fail to compile here
+    // until it is given one, and a field moved to the taken side brings `theirs`'s value into the result.
+    let rest = |c: &ColorData, k: f64| {
+        let ColorData {
+            color_matrix,
+            forward_matrix,
+            as_shot_neutral,
+            baseline_exposure,
+            profile: ProfileLook { hue_sat_map, tone_curve, look_table: _, gain_table_map: _ },
+            illuminant: _,
+            camera_calibration: _,
+            analog_balance: _,
+            as_shot_white_xy: _,
+            baseline_sharpness: _,
+            kelvin_presets: _,
+            wb_estimated: _,
+            balanced_with: _,
+        } = c.clone();
+        let mut look_table = hue_sat_map[0].clone().unwrap();
+        look_table.data.fill([k as f32, 1.1, 0.9]);
+        ColorData {
+            color_matrix,
+            forward_matrix,
+            as_shot_neutral,
+            baseline_exposure,
+            profile: ProfileLook {
+                hue_sat_map,
+                tone_curve,
+                look_table: Some(look_table),
+                gain_table_map: Some(lightcraft_raw::gaintable::GainTableMap {
+                    points_v: 1,
+                    points_h: 1,
+                    points_n: 1,
+                    spacing_v: 1.0,
+                    spacing_h: 1.0,
+                    origin_v: 0.0,
+                    origin_h: 0.0,
+                    weights: [0.2; 5],
+                    gamma: 1.0,
+                    gains: vec![k as f32],
+                }),
+            },
+            illuminant: [17 + k as u16, 21],
+            camera_calibration: [Some(Mat3([[k, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])), None],
+            analog_balance: Some([k, 1.0, 0.9]),
+            as_shot_white_xy: Some(Xy { x: 0.3 + k / 100.0, y: 0.33 }),
+            baseline_sharpness: Some(k),
+            kelvin_presets: Some(
+                lightcraft_raw::kelvin_presets::KelvinPresets::new([2800.0, 5000.0, 7500.0].map(|t: f32| {
+                    let red = k as f32 * t / 4000.0;
+                    (t, [red, 1.0, 8000.0 / t])
+                }))
+                .unwrap(),
+            ),
+            wb_estimated: k > 1.5,
+            balanced_with: Some([k as f32, 1.0, 1.2]),
+        }
+    };
+    let (ours, theirs) = (rest(&a, 1.0), rest(&b, 2.0));
+    let (kept, other) = (rest(&b, 1.0), &theirs);
+    // each field off the list differs between ours and theirs, so the test sees each of them kept
+    assert_ne!(kept.illuminant, other.illuminant);
+    assert_ne!(kept.camera_calibration, other.camera_calibration);
+    assert_ne!(kept.analog_balance, other.analog_balance);
+    assert_ne!(kept.as_shot_white_xy, other.as_shot_white_xy);
+    assert_ne!(kept.baseline_sharpness, other.baseline_sharpness);
+    assert_ne!(kept.kelvin_presets, other.kelvin_presets);
+    assert_ne!(kept.wb_estimated, other.wb_estimated);
+    assert_ne!(kept.balanced_with, other.balanced_with);
+    assert_ne!(kept.profile.look_table, other.profile.look_table);
+    assert_ne!(kept.profile.gain_table_map, other.profile.gain_table_map);
+    assert_eq!(with_derived_colour_of(&ours, &theirs, true, true), Some(kept));
+    assert_eq!(with_derived_colour_of(&rest(&b, 2.0), &rest(&a, 1.0), true, true), Some(rest(&a, 2.0)));
+
+    // the taken fields must be well formed as dng_colour writes them; a look's table and curve may be there or not, as
+    // the fit of the version that wrote the copy found
+    let refused = |what: &str, change: &dyn Fn(&mut ColorData)| {
+        let mut theirs = b.clone();
+        change(&mut theirs);
+        assert_eq!(with_derived_colour_of(&a, &theirs, true, true), None, "{what}");
+    };
+    let taken = |what: &str, change: &dyn Fn(&mut ColorData)| {
+        let mut theirs = b.clone();
+        change(&mut theirs);
+        assert_eq!(with_derived_colour_of(&a, &theirs, true, true), Some(theirs), "{what}");
+    };
+    refused("no channel at 1", &|c| c.as_shot_neutral = Some([0.5, 0.999, 0.7]));
+    refused("a channel above 1", &|c| c.as_shot_neutral = Some([0.5, 1.0, 1.2]));
+    refused("a channel at 0", &|c| c.as_shot_neutral = Some([0.0, 1.0, 0.7]));
+    refused("a non-finite channel", &|c| c.as_shot_neutral = Some([f64::NAN, 1.0, 0.7]));
+    refused("no neutral", &|c| c.as_shot_neutral = None);
+    refused("no colour matrix", &|c| c.color_matrix = [None, None]);
+    refused("a second colour matrix", &|c| c.color_matrix[1] = c.color_matrix[0]);
+    refused("a non-finite forward matrix", &|c| c.forward_matrix[0].as_mut().unwrap().0[1][1] = f64::INFINITY);
+    refused("a non-finite baseline exposure", &|c| c.baseline_exposure = f64::NAN);
+    refused("a table whose size disagrees with its data", &|c| c.profile.hue_sat_map[0].as_mut().unwrap().hue_divisions = 8);
+    refused("a non-finite table value", &|c| c.profile.hue_sat_map[0].as_mut().unwrap().data[0][1] = f32::NAN);
+    refused("a one-point tone curve", &|c| c.profile.tone_curve.as_mut().unwrap().points.truncate(1));
+    refused("a non-finite tone curve", &|c| c.profile.tone_curve.as_mut().unwrap().points[0][1] = f32::NAN);
+    taken("no hue/saturation table", &|c| c.profile.hue_sat_map[0] = None);
+    taken("no tone curve", &|c| c.profile.tone_curve = None);
+    taken("a tone curve of another length", &|c| {
+        c.profile.tone_curve.as_mut().unwrap().points.pop();
+    });
+    // without `white` the neutral is not taken, so it isn't checked either; without `fitted` neither are the rest
+    let mut theirs = b.clone();
+    theirs.as_shot_neutral = None;
+    assert!(with_derived_colour_of(&a, &theirs, false, true).is_some());
+    theirs.color_matrix = [None, None];
+    assert_eq!(with_derived_colour_of(&a, &theirs, false, false), Some(a.clone()));
 }

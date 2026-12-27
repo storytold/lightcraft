@@ -427,7 +427,9 @@ const fn required_encode_version(measured: bool) -> u64 {
 /// the clip mask (#1328).
 /// 2: downsized lossless Sony ILCE-7M4, ILCE-7RM5 and ILCE-7CM2 ARWs carry their baked-in white balance in the colour model (#4078).
 /// 3: RX1RM3 raw sources carry the baseline exposure and separate baked-in and remaining YCbCr white-balance gains.
-pub const SOURCE_VERSION: u32 = 3;
+/// 4: a raw that records no as-shot white and has no colour matrix gets an estimated white balance, in any container
+/// (#1273). Which raws those are takes their original to tell, so every raw's proxy is rebuilt once.
+pub const SOURCE_VERSION: u32 = 4;
 
 /// The header field that records [`SOURCE_VERSION`].
 const SOURCE_FIELD: &str = "source_version";

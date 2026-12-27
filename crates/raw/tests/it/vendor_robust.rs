@@ -233,6 +233,11 @@ fn raf() -> Vec<u8> {
 /// A Canon CRW: CIFF header, a raw-data payload of pseudo-random bytes, and a nested properties
 /// heap with the records the decoder reads.
 fn crw() -> Vec<u8> {
+    crw_with_payload(514 + 256)
+}
+
+/// [`crw`] with a raw-data payload of `len` bytes (shorter than the frame needs: a damaged sensor stream).
+fn crw_with_payload(len: usize) -> Vec<u8> {
     let le16 = |v: u16| v.to_le_bytes();
     let le32 = |v: u32| v.to_le_bytes();
     let heap = |records: &[(u16, Vec<u8>)]| -> Vec<u8> {
@@ -258,7 +263,7 @@ fn crw() -> Vec<u8> {
     let sensor: Vec<u8> = [34u16, W as u16, H as u16, 0, 0, 2, 2, W as u16 - 3, H as u16 - 3].iter().flat_map(|&v| le16(v)).collect();
     let dtable: Vec<u8> = [0u32, 0, 514, 0].iter().flat_map(|&v| le32(v)).collect();
     let props = heap(&[(0x1031, sensor), (0x1835, dtable), (0x080a, b"Canon\0Canon EOS D60\0".to_vec())]);
-    let payload: Vec<u8> = (0..514 + 256).map(|i| (i * 41 % 253) as u8).collect();
+    let payload: Vec<u8> = (0..len).map(|i| (i * 41 % 253) as u8).collect();
     let root = heap(&[(0x2005, payload), (0x300a, props)]);
     let mut f = b"II".to_vec();
     f.extend_from_slice(&le32(26));
@@ -345,4 +350,54 @@ fn rw2_samples_decode_unmutated() {
         let r = lightcraft_raw::decode(s).unwrap();
         assert_eq!((r.width, r.height), (W as usize, H as usize));
     }
+}
+
+/// Review of #1273: a CRW records no white balance here, so its header probe decodes the samples to estimate one.
+/// When that sensor stream is damaged the probe still answers from the header (no gains, nothing marked estimated),
+/// as it did before the estimate; the full decode reports the damage.
+#[test]
+fn a_crw_without_gains_and_a_damaged_sensor_stream_still_probes() {
+    let bytes = crw_with_payload(520);
+    assert!(lightcraft_raw::decode(&bytes).is_err(), "the sensor stream is cut short");
+    let info = lightcraft_raw::probe_info(&bytes).unwrap();
+    assert_eq!(info.wb_multipliers, None);
+    assert!(!info.color.wb_estimated);
+    assert_eq!((info.width, info.height), (W as usize, H as usize));
+}
+
+/// Review of #5558: whether a raw's white balance is estimated is decided from what it records, not from its container.
+/// Each synthetic vendor raw that records no as-shot white (no gains, neutral or white point) and has no colour matrix
+/// gets an estimate marked as one (unless its samples give none), from its header probe as from its full decode; every
+/// other keeps exactly what the file records. The samples hold such raws of several containers besides the CRW.
+#[test]
+fn every_container_without_a_recorded_white_or_a_matrix_gets_an_estimate() {
+    let mut estimated = Vec::new();
+    for bytes in samples() {
+        let (Ok(recorded), Ok(img)) = (craft_raw::decode(&bytes), lightcraft_raw::decode(&bytes)) else { continue };
+        let c = &img.color;
+        let no_white = recorded.wb_multipliers.is_none() && c.as_shot_neutral.is_none() && c.as_shot_white_xy.is_none();
+        let three_colours = recorded.cfa.as_ref().is_some_and(|f| f.pattern.iter().all(|&k| k < 3) && (0..3).all(|k| f.pattern.contains(&k)));
+        let needs = no_white && !lightcraft_raw::color::has_matrix(c) && recorded.cpp == 1 && three_colours;
+        let format = img.format;
+        if needs {
+            // (an estimate can fail, on a frame without usable samples: then nothing is marked)
+            assert_eq!(c.wb_estimated, img.wb_multipliers.is_some(), "{format:?}");
+            if let Some(wb) = img.wb_multipliers {
+                assert!(wb.iter().all(|g| g.is_finite() && *g > 0.0), "{format:?}: {wb:?}");
+                estimated.push(format);
+            }
+        } else {
+            assert_eq!(img.wb_multipliers, recorded.wb_multipliers, "{format:?}: recorded gains changed");
+            assert!(!c.wb_estimated, "{format:?}");
+        }
+        assert_eq!(lightcraft_raw::probe_info(&bytes).unwrap(), img.info(), "{format:?}: the header probe agrees");
+        // the layout probe is the header probe without the estimate, which is all it leaves out
+        let mut without_estimate = img.info();
+        if c.wb_estimated {
+            without_estimate.wb_multipliers = None;
+            without_estimate.color.wb_estimated = false;
+        }
+        assert_eq!(lightcraft_raw::probe_layout(&bytes).unwrap(), without_estimate, "{format:?}: the layout probe");
+    }
+    assert!(estimated.iter().any(|f| *f != lightcraft_raw::RawFormat::Crw), "only CRWs were estimated: {estimated:?}");
 }

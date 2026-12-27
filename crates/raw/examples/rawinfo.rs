@@ -90,8 +90,9 @@ fn inspect_files(args: &[String]) -> usize {
                     r.orientation
                 );
                 println!(
-                    "  data min {mn} max {mx} mean {mean:.1}; wb {:?}; opcodes {}/{}/{}",
+                    "  data min {mn} max {mx} mean {mean:.1}; wb {:?}{}; opcodes {}/{}/{}",
                     r.wb_multipliers,
+                    if r.color.wb_estimated { " (estimated)" } else { "" },
                     r.opcodes.list1.len(),
                     r.opcodes.list2.len(),
                     r.opcodes.list3.len()

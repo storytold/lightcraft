@@ -5207,6 +5207,44 @@ fn smart_previews_of_raws_from_an_older_decode_are_refreshed() {
     assert!(crate::cmd::previews::refresh_stale_smart_previews(s).is_none(), "once per version");
 }
 
+/// Review of #5558: a change of the raw decode rebuilds the raws' proxies at the opening scan, and an original that is
+/// offline then keeps its proxy without holding the scan back: the folder is checked once, so the next opening reads
+/// neither the proxies nor the originals again.
+#[test]
+fn an_offline_original_does_not_make_every_opening_scan_for_a_raw_decode_change() {
+    let mut fixture = SmartFixture::new("smartoffline");
+    let lib = fixture._storage.join("lib");
+    let s = &mut fixture.s;
+    let dir = &fixture.dir;
+    let [arw, dng, png] = fixture.ids;
+    let [arw_file, dng_file, _] = &fixture.files;
+    let older = crate::smart::SOURCE_VERSION - 1;
+    for f in [arw_file, dng_file] {
+        edit_smart_header(f, |h| h["source_version"] = json!(older));
+    }
+    std::fs::write(dir.join("source-version"), format!("{older}\n")).unwrap();
+    assert!(!crate::smart::source_checked(dir));
+    // one original offline, the other there
+    let lightcraft_catalog::Source::File { path } = &s.catalog.photo(arw).unwrap().source else { panic!("not a file") };
+    let (original, away) = (PathBuf::from(path), PathBuf::from(format!("{path}.away")));
+    std::fs::rename(&original, &away).unwrap();
+    let kept = std::fs::read(arw_file).unwrap();
+    for id in [arw, dng, png] {
+        s.media.forget(id);
+    }
+    crate::cmd::previews::refresh_stale_smart_previews(s).expect("the first opening scans").join().unwrap();
+    assert!(!crate::smart::source_stale(dng_file), "the original there is rebuilt");
+    assert_eq!(std::fs::read(arw_file).unwrap(), kept, "the offline original's proxy is kept as it was");
+    assert!(crate::smart::source_checked(dir), "the folder is checked although an original was offline");
+    // the next opening, in another run: no scan
+    drop(std::mem::take(s));
+    let mut next = Session::new().with_fs();
+    next.open_library(lib, false).unwrap();
+    assert_eq!(next.media.smart_dir.as_deref(), Some(dir.as_path()));
+    assert!(crate::cmd::previews::refresh_stale_smart_previews(&mut next).is_none(), "the next opening doesn't scan");
+    std::fs::rename(&away, &original).unwrap();
+}
+
 /// Opening refresh used `origin_ref`, which hard-codes `outliers: false`. A raw with Remove Hot
 /// Pixels on would then get a proxy without the correction, stamped current. The refresh now
 /// carries the photo's setting.

@@ -348,12 +348,13 @@ fn calibrate(args: &[String]) -> Result<(), String> {
             Ok(profile) => {
                 let path = lightcraft_engine::camera_profiles::save(&profile, &dir)?;
                 println!(
-                    "{}: {} photos, {} colour pairs, hue/saturation table {}, tone curve {} → {}",
+                    "{}: {} photos, {} colour pairs, hue/saturation table {}, tone curve {}, balanced at {} → {}",
                     profile.model,
                     profile.files,
                     profile.samples,
                     profile.hue_sat.is_some(),
                     profile.tone.is_some(),
+                    profile.white.describe(),
                     path.display()
                 );
                 written += 1;

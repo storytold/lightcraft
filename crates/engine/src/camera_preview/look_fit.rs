@@ -15,7 +15,8 @@ pub(super) fn fit_preview(
     embedded: Option<&lightcraft_develop::EmbeddedLens>,
     policy: FitPolicy,
 ) -> (Option<CameraLook>, bool) {
-    let profile = raw.metadata.model.as_deref().and_then(crate::camera_profiles::get);
+    // a profile fitted on samples balanced at another white than this file's is as none ([`crate::camera_profiles::for_raw`])
+    let profile = crate::camera_profiles::for_raw(raw);
     fit_preview_with(raw, bytes, transform, lens, embedded, profile.as_deref(), policy)
 }
 

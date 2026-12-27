@@ -1,6 +1,93 @@
 # Sony ARW, Nikon NEF, Panasonic RW2, Fujifilm RAF, Canon CR3/CR2/CRW, Pentax PEF, Samsung SRW, Olympus ORF, Epson ERF and Minolta MRW starting look
 
-ARW, NEF, RW2, RAF, CR3, CR2, CRW, PEF, SRW, ORF, ERF and MRW decoding supply sensor data and camera white-balance multipliers (CRW only on the D60/10D/300D; on the other CRW bodies the fitted matrix absorbs the white balance), but currently no measured camera colour matrix — with one exception: the Canon EOS D60, whose matrices we measured on a ColorChecker (`crates/raw/src/chart_table.rs`). They give a D60 CRW its colour when its JPEG look cannot be fitted, and its white balance in Kelvin (below); an accepted fit still wins. Treating camera RGB as linear sRGB produces a dark, muted default rendering. The loader now estimates a file-local starting look from that file's embedded camera JPEG, only when a usable camera matrix is absent. All output pixels still come from the RAW sensor data; there is no JPEG replacement or uniform saturation boost.
+ARW, NEF, RW2, RAF, CR3, CR2, CRW, PEF, SRW, ORF, ERF and MRW decoding supply sensor data and camera white-balance multipliers (including estimates where indicated below), but currently no measured camera colour matrix — with one exception: the Canon EOS D60, whose matrices we measured on a ColorChecker (`crates/raw/src/chart_table.rs`). They give a D60 CRW its colour when its JPEG look cannot be fitted, and its white balance in Kelvin (below); an accepted fit still wins. Treating camera RGB as linear sRGB produces a dark, muted default rendering. The loader now estimates a file-local starting look from that file's embedded camera JPEG, only when a usable camera matrix is absent. All output pixels still come from the RAW sensor data; there is no JPEG replacement or uniform saturation boost.
+
+## Estimated white balance
+
+On the CC0 D30, G1 and G6 files (1307, 2073, 4226), ShotInfo says Auto
+and CIFF lacks the 0x10a9 ColorBalance record used by the D60, 10D and
+300D. The arrays in 0x0032 do not establish a selected Auto entry.
+WhiteSample (0x1030) contains a sample patch or filler. Treating a
+preset or patch as the applied gains would be speculative.
+
+A raw that records no as-shot white (no gains, neutral or white point)
+and has no colour matrix gets its white balance estimated from its
+preview, whatever its container: ERF and MEF always, a CRW of these
+bodies, and any other raw that lacks both (a CR2 without usable
+ColorData, a Kodak DCS without its vendor directory). Without it such a
+raw develops at unit gains, which render grey as green. The raw crate
+decides this once, from the decoded header (`needs_estimate`), with
+grey world for too few usable neutrals. ERF and MEF were estimated before as
+well, by an earlier estimator, so their colour may shift a little. The probe and full decode mark
+successful estimates with `ColorData::wb_estimated`. Files with recorded
+gains keep the fast header path. For large previews the estimator bins both images on a
+common grid so each bin spans at least a Bayer cell. A full-size G6
+JPEG pixel alone would correspond to a single colour. Every preview
+pixel in a candidate bin must be neutral and unclipped, since averaging
+complementary colours can create a false neutral. If fewer than 64 bins
+qualify, grey world stands in, also when the preview is strongly
+coloured. No gains at all would develop raw camera RGB as balanced,
+and the look fitted to the preview does not take that out: the fit
+keeps sensor grey neutral at the gains it trains on, so a CRW or ERF
+of a strongly coloured scene rendered grey green (a synthetic scene of
+saturated colours of every hue: a grey 1.79× greener than its weakest
+channel with no gains, neutral with grey world;
+`camera_preview::tests::a_coloured_scene_fitted_without_gains_renders_grey_green`).
+Grey world is exact when the scene's colours balance out; when one hue
+dominates and nothing in the preview is neutral it is off, as any
+estimate from channel ratios is. Without a usable colour preview, grey
+world likewise assumes an approximately neutral scene average. A grey
+preview counts as unusable also when it is stored as RGB, toned, or has
+a small accent in colour: nearly all its pixels (99 %) share one
+chroma, so its grey cells say nothing of what was neutral.
+
+A camera profile made by `lightcraft-cli calibrate` maps camera RGB
+balanced at the white its photos had when it was calibrated, and says
+which (`white`: the recorded white, an estimate with its version, or
+none). A raw balanced at another white does not use it: it is fitted as
+for a model without a profile, and a warning says to calibrate the
+model again. A profile file from before this field counts as calibrated
+at the recorded white: right for every body that records one (all the
+built-in profiles), and for a body that records none it was balanced at
+no gains, or for ERF and MEF at an earlier estimate, which today's
+estimate is not, so such a profile is no longer used until the model is
+calibrated again. `calibrate` fits a model on the white most of its
+photos have and names the photos it leaves out. A profile fitted at the
+recorded white is written as format version 1, as before, so older
+versions keep using it; one fitted at an estimate or at no white is
+version 2, which older versions skip (they read only version 1), so they
+don't apply it to raws they decode at unit gains or at their own
+estimate. A file whose version and `white` disagree is refused.
+
+White balance edits relative to As Shot (the Temp and Tint of a raw
+without colour matrices or white-balance presets, such as these CRWs)
+are offsets from the as-shot white. For a raw that records no white,
+As Shot is now the estimate rather than unit gains, so an edit saved
+before keeps its offset from the new As Shot, and the photo's white
+changes once. Edits are not rewritten: the catalog learns the as-shot
+white again only for raws edited in Kelvin. A white balance of As Shot
+gets the estimate, which is the intent. A film negative measured on
+such a raw is measured at the white it had then; Measure again takes the
+new one.
+
+The layout probe (`lightcraft_raw::probe_layout`) reads a raw's headers
+without the estimate, for callers that need only its size or
+orientation (Synchronize Folder, merge planning), so they never decode
+the samples for a white they don't read.
+
+Which raws record no white takes their original to tell, so every raw's
+smart preview from before this estimate is rebuilt once, at the opening
+scan or by Build Smart Previews (`smart::SOURCE_VERSION` 4); one whose
+original is offline is kept as it is and does not hold the scan back.
+
+Restore of an older Copy as DNG record checks that the DNG holds the
+original's samples and everything the original records, exactly. The
+colour Copy as DNG derives itself changes between versions, so it is
+taken from the copy: the as-shot neutral of a raw that records no white
+(an older estimate, none, or one today's estimator declines), and for a
+raw without colour matrices (its own or measured for its model) the
+matrices, baseline exposure and look fitted at that white
+(`camera_preview::with_derived_colour_of`).
 
 **Infrared conversions (issue #5533).** For a photo taken with a converted camera, turn on **Infrared camera look** under **Profile**. LightCraft tries the photo’s own embedded JPEG before a shared camera profile. It allows a channel to depend mostly on a different sensor channel and lets neutral colours carry a tint. The numeric and image-quality checks still apply, so the fit can still fail and use the usual fallback. The setting starts off and stays with the photo. Auto Sync leaves it alone. Undo or Reset restores the previous or import look. Rebuild the Smart Preview while the original is online to use the new look offline.
 

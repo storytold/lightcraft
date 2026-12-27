@@ -65,6 +65,8 @@ pub use lightcraft_geom::Orientation;
 pub use lightcraft_meta::Metadata;
 pub use lightcraft_raster::Rgb32f;
 pub use opcodes::{Opcode, OpcodeLists};
+/// Version of the white-balance estimate ([`ColorData::wb_estimated`]): it changes when an estimate does.
+pub use wb_estimate::VERSION as WB_ESTIMATE_VERSION;
 
 /// Compatibility identity for ORF support checks and cached sensor pixels. Change this when
 /// ORF support or its pixel interpretation changes, including within the same app version.
@@ -129,11 +131,19 @@ pub fn decode_reduced(bytes: &[u8], min_long: usize) -> Result<Option<RawImage>>
 ///
 /// A few formats derive part of this from the samples themselves (Nikon NEF: optically masked trailing columns;
 /// Olympus ORF: the bit depth of 16-bit files, and the CFA phase of files without an Exif `CFAPattern`; Pentax PEF
-/// without crop tags: dark borders; Epson ERF and Mamiya MEF: the white balance, estimated from the samples).
+/// without crop tags: dark borders; a raw with no as-shot white and no colour matrix: the white balance, estimated from
+/// the samples).
 /// Those read the samples they need and drop them; a compressed NEF reads only the rows its masked columns are
 /// judged from (issue #708).
 pub fn probe_info(bytes: &[u8]) -> Result<RawInfo> {
     decode_with(bytes, Mode::Header).map(RawImage::into_info)
+}
+
+/// [`probe_info`] without the white balance a raw that records none would have estimated from its samples: its gains
+/// are left unset. For callers that need the size, orientation or layout only, which never wait on the samples for a
+/// white they don't read.
+pub fn probe_layout(bytes: &[u8]) -> Result<RawInfo> {
+    decode_with(bytes, Mode::Layout).map(RawImage::into_info)
 }
 
 /// How much of a file a decoder reads.
@@ -144,6 +154,8 @@ pub(crate) enum Mode {
     /// Headers only: the returned image has no samples, and black/white levels measured from
     /// the samples are placeholders. Only [`RawImage::into_info`] may look at it.
     Header,
+    /// [`Mode::Header`] without a white-balance estimate, which would read the samples ([`probe_layout`]).
+    Layout,
 }
 
 fn decode_with(bytes: &[u8], mode: Mode) -> Result<RawImage> {
@@ -168,6 +180,7 @@ pub struct RawInfo {
     pub crop: Rect,
     pub orientation: Orientation,
     pub color: ColorData,
+    /// See [`ColorData::wb_estimated`] for estimates from image content.
     pub wb_multipliers: Option<[f32; 3]>,
     pub opcodes: OpcodeLists,
     pub metadata: Metadata,
@@ -227,6 +240,9 @@ pub struct ColorData {
     /// matrices a Kelvin scale ([`kelvin_presets`]). Not a DNG tag: nothing else reads it.
     #[serde(default)]
     pub kelvin_presets: Option<kelvin_presets::KelvinPresets>,
+    /// True when the application inferred the WB multipliers from image content.
+    #[serde(default)]
+    pub wb_estimated: bool,
     /// Optional recorded as-shot multipliers for already balanced samples in the application data model. The RAW
     /// converter represents supported Sony downsized lossless ARWs using [`Self::analog_balance`].
     /// For the RX1RM3, only the gains already applied to the samples belong there.
@@ -257,7 +273,7 @@ pub struct RawImage {
     pub crop: Rect,
     pub orientation: Orientation,
     pub color: ColorData,
-    /// As-shot white-balance multipliers from vendor maker notes (green = 1), when known (non-DNG).
+    /// White-balance gains (green = 1). See [`ColorData::wb_estimated`] for provenance.
     pub wb_multipliers: Option<[f32; 3]>,
     /// Whether a `LinearizationTable` was applied to `data`.
     pub linearized: bool,

@@ -1042,16 +1042,67 @@ fn probe_legacy_dng(path: &str, input: &str, hash: &str) -> Option<ProbeInfo> {
     }
     let source = lightcraft_raw::decode(&bytes).ok()?;
     let dng_bytes = read_regular(path, MAX_MEDIA_BYTES).ok()?;
-    let reference = restore_reference(source, bytes, &dng_bytes)?;
-    let dng = lightcraft_raw::decode(&dng_bytes).ok()?;
-    if dng.format != lightcraft_raw::RawFormat::Dng || !crate::cmd::convert::same_dng_image(&reference, &dng) {
+    if !legacy_dng_matches(source, bytes, &dng_bytes) {
         return None;
     }
-    drop((reference, dng));
     crate::files::probe_bytes(path, &dng_bytes).ok()
 }
 
-fn restore_reference(mut source: lightcraft_raw::RawImage, bytes: Vec<u8>, dng: &[u8]) -> Option<lightcraft_raw::RawImage> {
+/// Does the stored DNG hold what Copy as DNG makes of `source`? What identifies a copy is the original's samples and
+/// what the original records. The colour Copy as DNG derives itself changes between versions, so an older copy holds
+/// another: the white balance when the raw records none (this app's estimate, or none where an older version made
+/// none or today's estimator declines), and without colour matrices (its own or measured for its model) the colour
+/// fitted to that white and the camera JPEG. That colour is taken from the copy itself when well formed ([`crate::camera_preview::with_derived_colour_of`]);
+/// everything else is compared exactly: the samples, geometry, levels, CFA, linearisation, the recorded white and
+/// matrices, and every tag the raw passes through. The stored file's header is read first, and the raw and its file's
+/// bytes are dropped before the reference is decoded.
+fn legacy_dng_matches(mut source: lightcraft_raw::RawImage, bytes: Vec<u8>, dng_bytes: &[u8]) -> bool {
+    let Some(copy) = lightcraft_raw::probe_info(dng_bytes).ok().filter(|copy| copy.format == lightcraft_raw::RawFormat::Dng) else {
+        return false;
+    };
+    let recorded_white = !source.color.wb_estimated
+        && (source.wb_multipliers.is_some() || source.color.as_shot_neutral.is_some() || source.color.as_shot_white_xy.is_some());
+    if !recorded_white {
+        // the reference is built at the copy's white (a copy without one: none)
+        source.wb_multipliers = match copy.color.as_shot_neutral {
+            Some(neutral) => match gains_of(neutral) {
+                Some(gains) => Some(gains),
+                None => return false,
+            },
+            None => None,
+        };
+        source.color.wb_estimated = false;
+    }
+    // a model with measured matrices takes its colour from them, which this app keeps, so it is compared exactly
+    let measured =
+        source.metadata.model.as_deref().is_some_and(|model| lightcraft_raw::spectral::find(source.metadata.make.as_deref(), model).is_some());
+    let fitted = !lightcraft_raw::color::has_matrix(&source.color) && !measured;
+    drop(copy);
+    reference_colour(&mut source, &bytes, dng_bytes);
+    drop(bytes);
+    let written = lightcraft_raw::write_dng(&source, &Default::default()).ok();
+    drop(source);
+    let Some(mut reference) = written.and_then(|written| lightcraft_raw::decode(&written).ok()) else {
+        return false;
+    };
+    let Some(dng) = lightcraft_raw::decode(dng_bytes).ok().filter(|dng| dng.format == lightcraft_raw::RawFormat::Dng) else {
+        return false;
+    };
+    let Some(color) = crate::camera_preview::with_derived_colour_of(&reference.color, &dng.color, !recorded_white, fitted) else {
+        return false;
+    };
+    reference.color = color;
+    crate::cmd::convert::same_dng_image(&reference, &dng)
+}
+
+/// Green-normalised gains whose white is `neutral`; `None` unless both are finite and positive.
+fn gains_of(neutral: [f64; 3]) -> Option<[f32; 3]> {
+    let gains = neutral.map(|n| (neutral[1] / n) as f32);
+    (neutral.iter().all(|n| n.is_finite() && *n > 0.0) && gains.iter().all(|g| g.is_finite() && *g > 0.0)).then_some(gains)
+}
+
+/// Give `source` the colour Copy as DNG writes it with.
+fn reference_colour(source: &mut lightcraft_raw::RawImage, bytes: &[u8], dng: &[u8]) {
     // Older Copy as DNG fitted these already balanced samples without AnalogBalance.
     // The saved header only selects the converter. All tags and samples must still match its output.
     if lightcraft_raw::is_supported_downsized_sony_arw(source.format, source.cpp, source.metadata.model.as_deref(), source.wb_multipliers)
@@ -1060,11 +1111,7 @@ fn restore_reference(mut source: lightcraft_raw::RawImage, bytes: Vec<u8>, dng: 
     {
         source.color.analog_balance = None;
     }
-    crate::camera_preview::with_starting_colour(&mut source, &bytes);
-    drop(bytes);
-    let reference = lightcraft_raw::write_dng(&source, &Default::default()).ok()?;
-    drop(source);
-    lightcraft_raw::decode(&reference).ok()
+    crate::camera_preview::with_starting_colour(source, bytes);
 }
 
 fn import_sidecar(

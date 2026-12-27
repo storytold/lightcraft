@@ -600,3 +600,52 @@ fn probe_rejects_junk() {
     assert!(decode(b"FUJIFILMCCD-RAW 0201").is_err());
     assert_eq!(decode(b"junk"), Err(RawError::NotRaw));
 }
+
+/// Review of #5558: the white balance is estimated exactly when the raw records no as-shot white (gains, neutral or
+/// white point) and has no colour matrix, for a mosaic, whatever the container.
+#[test]
+fn an_estimate_needs_no_recorded_white_no_colour_matrix_and_a_mosaic() {
+    let (w, h) = (8usize, 6usize);
+    let base = RawImage {
+        format: RawFormat::Nef,
+        width: w,
+        height: h,
+        cpp: 1,
+        data: RawData::U16(vec![100; w * h]),
+        cfa: Cfa::bayer("RGGB"),
+        bits: 12,
+        black: BlackLevel::uniform(64.0),
+        white: vec![1023.0],
+        active_area: Rect::new(0, 0, w, h),
+        crop: Rect::new(0, 0, w, h),
+        orientation: Orientation::Normal,
+        color: ColorData::default(),
+        wb_multipliers: None,
+        linearized: false,
+        pixel_aspect: 1.0,
+        opcodes: OpcodeLists::default(),
+        metadata: Metadata::default(),
+        lens_metadata: Default::default(),
+    };
+    for format in [RawFormat::Nef, RawFormat::Cr2, RawFormat::Crw, RawFormat::Erf, RawFormat::Mef, RawFormat::Dng] {
+        assert!(crate::convert::needs_estimate(&RawImage { format, ..base.clone() }), "{format:?}");
+    }
+    assert!(crate::convert::needs_estimate(&RawImage { cfa: Some(Cfa::xtrans()), ..base.clone() }), "X-Trans: three colours");
+    let matrix = Mat3([[0.9, -0.3, -0.1], [-0.4, 1.2, 0.2], [-0.1, 0.2, 0.6]]);
+    let recorded: [(&str, &dyn Fn(&mut RawImage)); 8] = [
+        ("gains", &|r| r.wb_multipliers = Some([2.0, 1.0, 1.5])),
+        ("a neutral", &|r| r.color.as_shot_neutral = Some([0.5, 1.0, 0.7])),
+        ("a white point", &|r| r.color.as_shot_white_xy = Some(lightcraft_color::Xy { x: 0.33, y: 0.34 })),
+        ("a colour matrix", &|r| r.color.color_matrix = [Some(matrix), None]),
+        ("three samples a pixel", &|r| r.cpp = 3),
+        ("no mosaic", &|r| r.cfa = None),
+        // what the estimator can't read: a fourth filter colour (CYGM, an emerald green), or a colour missing
+        ("a four-colour mosaic", &|r| r.cfa = Some(Cfa { width: 2, height: 2, pattern: vec![0, 1, 3, 2], origin_x: 0, origin_y: 0 })),
+        ("a mosaic without blue", &|r| r.cfa = Some(Cfa { width: 2, height: 2, pattern: vec![0, 1, 1, 0], origin_x: 0, origin_y: 0 })),
+    ];
+    for (what, change) in recorded {
+        let mut raw = base.clone();
+        change(&mut raw);
+        assert!(!crate::convert::needs_estimate(&raw), "{what}");
+    }
+}
