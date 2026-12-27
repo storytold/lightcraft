@@ -4754,6 +4754,7 @@ fn a_remove_stroke_started_on_one_photo_lands_on_no_photo_after_the_photo_change
     h.events.push(key(egui::Key::ArrowRight));
     h.step();
     assert_eq!(h.app.session.active(), Some(ids[1]), "the next photo is active while the button is still down");
+    assert!(h.app.gesture.is_none(), "the stroke ended with the photo it began on");
     h.events.push(egui::Event::PointerMoved(at + egui::vec2(22.0, 10.0)));
     h.step();
     h.events.push(button(at + egui::vec2(22.0, 10.0), false));
@@ -4762,6 +4763,17 @@ fn a_remove_stroke_started_on_one_photo_lands_on_no_photo_after_the_photo_change
     for id in &ids[..2] {
         assert!(h.app.session.develop_of(*id).unwrap().spots.is_empty(), "a spot was added to photo {}", id.0);
     }
+    // the release left nothing behind: the next stroke on the photo now active lands on it
+    h.events.push(button(at, true));
+    h.step();
+    h.events.push(egui::Event::PointerMoved(at + egui::vec2(14.0, 6.0)));
+    h.step();
+    h.step();
+    h.events.push(button(at + egui::vec2(14.0, 6.0), false));
+    h.step();
+    h.step();
+    assert_eq!(h.app.session.develop_of(ids[1]).unwrap().spots.len(), 1, "the next stroke lands on the active photo");
+    assert!(h.app.session.develop_of(ids[0]).unwrap().spots.is_empty());
 }
 
 /// The hover targets of the frame that navigated still belong to the old photo; an Up in the very next frame (no repaint

@@ -434,6 +434,15 @@ impl LightcraftApp {
         }
     }
 
+    /// End a Remove stroke or a Red Eye ellipse being dragged, if one is: it belongs to the photo it
+    /// began on, and another photo now active (also by stepping with the arrow keys) or Undo ends it
+    /// first. The pointer still held paints nothing more until it is let go.
+    pub(crate) fn cancel_retouch_gesture(&mut self) {
+        if matches!(self.gesture, Some(crate::panels::detail::Gesture::Spot { .. } | crate::panels::detail::Gesture::Eye { .. })) {
+            self.gesture = None;
+        }
+    }
+
     /// Finish the drag in progress (a panel or tool that is left ends it first). It goes through the command, so an
     /// Auto white balance the commit kept for a photo that did not load is toasted as it is after a slider release.
     /// (`run_command`, not `run`: the command this is part of notes the panels and the selection once, at its end)
@@ -466,6 +475,7 @@ impl LightcraftApp {
         // otherwise replace the stroke before it)
         if brush_stroke_ends_before(id) {
             self.cancel_brush_gesture();
+            self.cancel_retouch_gesture();
         }
         // (seen before and after each command, so a selection changed and changed back between two
         // UI passes still counts as changed)

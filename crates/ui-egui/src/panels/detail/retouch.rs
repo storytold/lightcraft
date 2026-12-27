@@ -164,8 +164,6 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
     {
         let n = map.norm(q);
         match &mut app.gesture {
-            // the stroke belongs to the photo it began on: another photo now active takes no point of it
-            Some(Gesture::Spot { photo, .. }) if Some(*photo) != app.session.active() => {}
             // a point every r/4 of movement; a held pointer stores nothing, and the release adds where it ended
             Some(Gesture::Spot { points, .. }) => {
                 let last = points.last().map(|l| map.screen(*l));
@@ -173,6 +171,9 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
                     points.push(n);
                 }
             }
+            // a stroke starts with a press, not part-way through a drag: one ended for another photo
+            // ([`LightcraftApp::cancel_retouch_gesture`]) paints nothing more until the button is let go
+            _ if !(resp.drag_started() || resp.clicked()) => {}
             _ => {
                 if let Some(photo) = app.session.active() {
                     app.gesture = Some(Gesture::Spot { photo, points: vec![n] });
