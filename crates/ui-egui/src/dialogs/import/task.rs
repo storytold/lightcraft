@@ -75,9 +75,9 @@ pub struct ImportTask {
     not_converted: Vec<String>,
     /// Why each imported photo that converts a negative has no measurement of its scan.
     not_measured: Vec<String>,
-    /// Cumulative (added, restored) at each boundary in the current run. A full
-    /// history can drop any prefix between frames, including part of a batch.
-    undo_counts: std::collections::VecDeque<(usize, usize)>,
+    /// Cumulative (added, restored, commits without a report) at each history
+    /// boundary. Even a failed save can leave an undoable batch in memory.
+    undo_counts: std::collections::VecDeque<(usize, usize, usize)>,
     /// Only the last import entry carries the hidden tag. A temporary commit leaves it in place.
     undo_tail: Option<String>,
     /// Auto Import: marks its undo entries so the end folds only its own steps, even when another
@@ -457,7 +457,7 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
     }
     let total = queue.len();
     let mut task = ImportTask::new(queue, params, false);
-    task.record_batch(&mut app.session, before);
+    task.record_batch(&mut app.session, before, true);
     task.listed = app.review_listed.take();
     app.import = Some(task);
     app.renderer.forget_imports();
@@ -598,9 +598,10 @@ impl ImportTask {
                     // A switch kept above the group is now part of the gap, not
                     // the anchor. Switches below it contribute no photos.
                     let base = self.undo_counts.front().copied().unwrap_or_default();
+                    let total = self.undo_counts.back().copied().unwrap_or_default();
                     self.undo_counts.clear();
                     self.undo_counts.resize(at + 1, base);
-                    self.undo_counts.push_back((self.imported, self.restored));
+                    self.undo_counts.push_back(total);
                     let gap = newer + left - (at + 1);
                     if let Some(tag) = &self.undo_tail
                         && let Some(entry) = s.undo.iter_mut().rev().nth(gap)
@@ -615,7 +616,7 @@ impl ImportTask {
             _ => {
                 self.close_undo(s);
                 self.undo_counts.clear();
-                self.undo_counts.push_back((self.imported, self.restored));
+                self.undo_counts.push_back((self.imported, self.restored, 0));
                 self.undo_tail = None;
                 0
             }
@@ -623,7 +624,7 @@ impl ImportTask {
         (s.commits(), gap)
     }
 
-    fn record_batch(&mut self, s: &mut lightcraft_engine::Session, before: (u64, usize)) {
+    fn record_batch(&mut self, s: &mut lightcraft_engine::Session, before: (u64, usize), reported: bool) {
         // Count only this synchronous batch's commits. Between frames even a
         // temporary background commit can advance the counter without leaving a step.
         let added = usize::try_from(s.commits().wrapping_sub(before.0)).unwrap_or(0);
@@ -643,7 +644,10 @@ impl ImportTask {
         // membership, not the counts. The review can also create an album on its own.
         let prior = self.undo_counts.back().copied().unwrap_or_default();
         self.undo_counts.resize(self.undo_counts.len().max(1) + before.1, prior);
-        self.undo_counts.extend(std::iter::repeat_n((self.imported, self.restored), added));
+        // NotSaved leaves the photos and their history intact, but returns no
+        // counts. Keep that uncertainty only while the photo step survives.
+        let total = (self.imported, self.restored, prior.2 + usize::from(!reported));
+        self.undo_counts.extend(std::iter::repeat_n(total, added));
         self.trim_undo(s.undo.len());
     }
 
@@ -658,17 +662,12 @@ impl ImportTask {
             let end = s.undo.len() - newer;
             let steps = self.undo_counts.len().saturating_sub(1).min(end);
             let start = self.undo_counts.len().saturating_sub(steps + 1);
-            if let Some(&base) = self.undo_counts.get(start)
-                && base != (self.imported, self.restored)
+            // The marked steps, not the success totals, determine membership.
+            // A single surviving step already has its own command label.
+            if steps > 1
+                && let Some(&base) = self.undo_counts.get(start)
             {
-                if steps == 1
-                    && start > 0
-                    && let Some(entry) = s.undo.iter_mut().rev().nth(newer)
-                {
-                    entry.label = undo_label_from(self, base);
-                } else {
-                    let _ = s.fold_import_undo(steps, newer, 0, || undo_label_from(self, base));
-                }
+                let _ = s.fold_import_undo(steps, newer, 0, || undo_label_from(self, base));
             }
         }
         if let Some(entry) = s.undo.iter_mut().rev().chain(&mut s.redo).find(|entry| entry.label.ends_with(tag)) {
@@ -704,6 +703,7 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
             lightcraft_engine::cmd::library::import_batch_done(s, report, album, album_name.as_deref())
         })
     });
+    let reported = r.is_ok();
     match r {
         Ok(v) => {
             // a new album (named in the params) is created with the first photos; later batches join it
@@ -766,7 +766,7 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
             }
         }
     }
-    task.record_batch(&mut app.session, before);
+    task.record_batch(&mut app.session, before, reported);
 }
 
 /// Every XMP warning in the log with its photo (#3050): the toast counts photos without naming them
@@ -939,7 +939,10 @@ fn undo_label(task: &ImportTask) -> String {
     undo_label_from(task, task.undo_counts.front().copied().unwrap_or_default())
 }
 
-fn undo_label_from(task: &ImportTask, base: (usize, usize)) -> String {
+fn undo_label_from(task: &ImportTask, base: (usize, usize, usize)) -> String {
+    if task.undo_counts.back().is_some_and(|total| total.2 != base.2 || *total == base) {
+        return crate::i18n::tr("Import").to_string();
+    }
     let imported = task.imported - base.0;
     let restored = task.restored - base.1;
     if imported == 0 && restored > 0 {
@@ -1305,7 +1308,59 @@ mod undo_tests {
         let before = task.begin_batch(s);
         add_batch_photo(s);
         task.imported += 1;
-        task.record_batch(s, before);
+        task.record_batch(s, before, true);
+    }
+
+    #[test]
+    fn committed_batches_without_save_reports_undo_together_below_a_later_edit() {
+        let mut s = Session::new();
+        let mut task = ImportTask::default();
+        for _ in 0..2 {
+            let start = task.begin_batch(&mut s);
+            add_batch_photo(&mut s);
+            // A journal error follows the catalog commit, so there is no report.
+            task.failed += 1;
+            task.record_batch(&mut s, start, false);
+        }
+        assert_eq!((task.imported, task.restored), (0, 0));
+        s.execute("album.create", &json!({"name": "Independent"})).unwrap();
+        batch(&mut s, &mut task); // begin_batch must close the interrupted group
+        task.close_undo(&mut s);
+        assert_eq!(s.undo.len(), 3);
+        assert_eq!(s.undo_step().unwrap(), "Batch", "a single later step keeps its name");
+        assert_eq!(s.catalog.len(), 2);
+        s.undo_step().unwrap();
+        assert_eq!(s.catalog.len(), 2);
+        assert_eq!(s.catalog.albums().count(), 0);
+        assert_eq!(s.undo_step().unwrap(), crate::i18n::tr("Import"));
+        assert!(s.catalog.is_empty());
+        s.redo_step().unwrap();
+        assert_eq!(s.catalog.len(), 2);
+        s.redo_step().unwrap();
+        assert_eq!(s.catalog.albums().count(), 1);
+        s.redo_step().unwrap();
+        assert_eq!(s.catalog.len(), 3);
+    }
+
+    #[test]
+    fn a_missing_report_survives_an_early_fold_but_a_refused_batch_adds_nothing() {
+        let mut s = Session::new();
+        let mut task = ImportTask::default();
+        let refused = task.begin_batch(&mut s);
+        task.record_batch(&mut s, refused, false);
+        assert!(s.undo.is_empty());
+        let start = task.begin_batch(&mut s);
+        add_batch_photo(&mut s);
+        task.record_batch(&mut s, start, false);
+        for _ in 0..998 {
+            batch(&mut s, &mut task);
+        }
+        assert_eq!(lightcraft_engine::undo_label_text(&s.undo[0].label), crate::i18n::tr("Import"));
+        task.close_undo(&mut s);
+        assert_eq!(s.undo_step().unwrap(), crate::i18n::tr("Import"));
+        assert!(s.catalog.is_empty());
+        s.redo_step().unwrap();
+        assert_eq!(s.catalog.len(), 999);
     }
 
     #[test]
@@ -1337,7 +1392,7 @@ mod undo_tests {
             s.commit("Create destination", Op::Batch { ops: Vec::new() }).unwrap();
             s.commit("Join destination", Op::Batch { ops: Vec::new() }).unwrap();
             task.imported += 1;
-            task.record_batch(&mut s, start);
+            task.record_batch(&mut s, start, true);
             task.close_undo(&mut s);
             let end = s.catalog.to_snapshot();
             let expected = undo_label(&ImportTask { imported: batches + 1 - evicted, ..Default::default() });
@@ -1375,7 +1430,7 @@ mod undo_tests {
             let id = add_batch_photo(&mut s);
             s.execute("album.addPhotos", &json!({"id": album, "ids": [id.0]})).unwrap();
             task.imported += 1;
-            task.record_batch(&mut s, start);
+            task.record_batch(&mut s, start, true);
         }
         let end = s.catalog.to_snapshot();
         let history = s.undo.len();
