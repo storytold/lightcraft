@@ -423,6 +423,12 @@ impl Headless {
         self.frames
     }
 
+    /// The app's control channel, for a transport that queues requests on it as the desktop control server does
+    /// (its tests): each is run by the next [`Self::step`], as a window's frame runs it.
+    pub fn control_sender(&self) -> Sender<ControlRequest> {
+        self.control.clone()
+    }
+
     /// The simulated clock (seconds) the next frame runs at.
     pub fn time(&self) -> f64 {
         self.time
