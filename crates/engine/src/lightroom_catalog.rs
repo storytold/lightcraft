@@ -1746,6 +1746,8 @@ fn merge_catalog_xmp(
     if untouched {
         sc.develop = None;
     }
+    // (whether the packet asks for a profile: our own full settings always carry one, the profile included; a partial
+    // packet only when it has a profile group)
     let names_profile = match &sc.develop {
         Some(crate::sidecar::DevelopPatch::Full(_)) => true,
         Some(crate::sidecar::DevelopPatch::Partial(partial)) => crate::presets::carries_profile(partial),
@@ -1904,9 +1906,12 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         // (the profile the record's settings have from a look or an earlier row's fit, for a later row that composes
         // onto them: `None` when a row chose the profile they have)
         let mut staged_fitted = None;
+        // (whether the settings the record has came from an earlier row whose profile the camera rule left out: a
+        // later row that composes onto them still counts it, whatever its fit keeps)
+        let mut staged_rejected = false;
         let mut p = if let Some(staged) = added.staged(existing_id, &s.catalog, &planned, src, &mut kept) {
-            (offline, staged_look, staged_looked, staged_picked, staged_fitted) =
-                (staged.offline, staged.look, staged.looked, staged.picked, staged.fitted);
+            (offline, staged_look, staged_looked, staged_picked, staged_fitted, staged_rejected) =
+                (staged.offline, staged.look, staged.looked, staged.picked, staged.fitted, staged.rejected);
             staged_record = true;
             staged.photo
         } else if let Some(id) = existing_id.and_then(|id| s.catalog.photo(id)) {
@@ -2054,6 +2059,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         let mut read_xmp = false;
         let picked = staged_picked.as_ref().or(start_look.as_ref());
         let mut fitted_in_read = false;
+        // (this row's packet or settings text asked for a profile the camera rule left out)
+        let mut row_rejected = false;
         if !src.xmp.is_empty() {
             let stored_frame = s.xmp.region_frame;
             // a record kept from an earlier offline import (or a copy of one) still has the file's size as stored: it
@@ -2080,6 +2087,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                     // and what this row kept stays reported)
                     from_look = from_look.filter(|_| !took_profile);
                     fitted_in_read = true;
+                    row_rejected = merged.kept_own_profile;
                 }
                 Err(e) => warnings.push(format!("image {} XMP: {e}", src.source_id)),
             }
@@ -2088,6 +2096,9 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         from_look = still_on(from_look, &p);
         // (a row whose packet wasn't read: the look fitted to the camera the earlier rows gave the record)
         fit_offline_look(&s.lut_profiles, &mut p, picked, looked && !fitted_in_read, &mut from_look, &mut kept);
+        // (the settings are still those of an earlier row whose profile was left out: the fits above measure only the
+        // look, and what that row kept stays counted)
+        kept |= staged_rejected;
         // Lightroom's own caption, over the cached packet's (which can lack it or be older)
         apply_caption(&mut p, src);
         p.rating = number(&src.image, "rating").clamp(0, 5) as u8;
@@ -2123,6 +2134,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                     let mut next = lightcraft_develop::apply_partial(base.as_ref().unwrap_or(&p.develop), &partial, 1.0);
                     let fitted = crate::presets::fit_profile(&s.lut_profiles, crate::presets::photo_camera(&p.meta), &p.develop.profile, &mut next);
                     kept = crate::presets::still_kept(kept, &p.develop.profile, &next.profile, fitted);
+                    row_rejected |= fitted;
                     p.develop = Arc::new(next);
                     p.edited = Some(now.clone());
                     if !unknown.is_empty() {
@@ -2197,7 +2209,10 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         } else {
             // (a record an earlier row of this import added is replaced, not counted again)
             let start = repeated.then_some(start).flatten().map(|start| (start, start_look));
-            imported += usize::from(added.add(&mut ops, p, start, offline, offline && src.untouched, from_look));
+            // (a row that set the settings anew started with no earlier row's rejection: `staged` left it out)
+            let rejected = staged_rejected || row_rejected;
+            let from = SettingsFrom { fitted: from_look, rejected };
+            imported += usize::from(added.add(&mut ops, p, start, offline, offline && src.untouched, from));
         }
         by_path.entry(key(&src.path)).or_insert(photo_id);
     }
@@ -2236,7 +2251,8 @@ struct AddedRecords(HashMap<PhotoId, Added>);
 /// offline, the file import look picked for it as it was made, which goes on for this row (`look`), and whether an
 /// earlier untouched row gave it that look (`looked`). The look picked as it was made, whether or not it goes on for
 /// this row, is `picked`: a row that names the camera fits that look to it. For a row that composes onto what the
-/// earlier rows gave the record, `fitted` is the profile its settings have from a look or an earlier fit, if they do.
+/// earlier rows gave the record, `fitted` is the profile its settings have from a look or an earlier fit, if they do,
+/// and `rejected` whether they came from a row whose profile the camera rule left out.
 struct StagedRecord {
     photo: Photo,
     offline: bool,
@@ -2244,12 +2260,15 @@ struct StagedRecord {
     looked: bool,
     picked: Option<ImportLook>,
     fitted: Option<lightcraft_develop::Profile>,
+    rejected: bool,
 }
 
 /// One of [`AddedRecords`]: where its op is, whether it was made offline, the develop state it was made with, the file
 /// import look picked for it then when it was made offline ([`offline_start_look`]: `look`), and whether an untouched
 /// row has given it that look (`looked`), and the profile its settings have from a look or a fit after the last row
-/// (`fitted`; `None` when a row chose the profile they have).
+/// (`fitted`; `None` when a row chose the profile they have), and whether those settings came from a row whose profile
+/// the camera rule left out (`rejected`: a later row that only composes onto them keeps it, one that sets them anew
+/// starts without it).
 struct Added {
     at: usize,
     offline: bool,
@@ -2257,6 +2276,15 @@ struct Added {
     look: Option<ImportLook>,
     looked: bool,
     fitted: Option<lightcraft_develop::Profile>,
+    rejected: bool,
+}
+
+/// What the settings of a record this import adds offline are from, after a row: the profile a look or a fit put on
+/// them, while they still have it (`fitted`), and whether a row whose profile the camera rule left out set them
+/// (`rejected`).
+struct SettingsFrom {
+    fitted: Option<lightcraft_develop::Profile>,
+    rejected: bool,
 }
 
 /// The file import look of a record this import adds offline, picked once from the record as it is made
@@ -2414,14 +2442,16 @@ impl AddedRecords {
         }
         // (a row whose develop state is its own starts again from the start state: no earlier fit is on it)
         let fitted = added.fitted.clone().filter(|_| !src.untouched && !edited);
-        Some(StagedRecord { photo: p, offline: added.offline, look, looked: added.looked, picked: added.look.clone(), fitted })
+        let rejected = added.rejected && !src.untouched && !edited;
+        Some(StagedRecord { photo: p, offline: added.offline, look, looked: added.looked, picked: added.look.clone(), fitted, rejected })
     }
 
     /// Stage the new record `p`: replaces the op that added it when an earlier row did, else adds it (remembered, with
     /// the develop state it was made with and the file import look picked for it then, when a later row may name its
     /// file: `start`). Whether this row gave it that look (`looked`, an untouched row of a record made offline) is
     /// remembered, for a later edited row to keep it, and so is the profile its settings have from a look or a fit
-    /// (`fitted`), for a later row to fit again. Returns whether it is a record of its own.
+    /// (`fitted`), for a later row to fit again, with whether they came from a row whose profile was left out
+    /// (`rejected`). Returns whether it is a record of its own.
     fn add(
         &mut self,
         ops: &mut Vec<Op>,
@@ -2429,18 +2459,19 @@ impl AddedRecords {
         start: Option<(StartState, Option<ImportLook>)>,
         offline: bool,
         looked: bool,
-        fitted: Option<lightcraft_develop::Profile>,
+        SettingsFrom { fitted, rejected }: SettingsFrom,
     ) -> bool {
         if let Some(added) = self.0.get_mut(&p.id)
             && let Some(op) = ops.get_mut(added.at)
         {
             added.looked |= looked;
             added.fitted = fitted;
+            added.rejected = rejected;
             *op = Op::AddPhoto { photo: Box::new(p) };
             return false;
         }
         if let Some((start, look)) = start {
-            self.0.insert(p.id, Added { at: ops.len(), offline, start, look, looked, fitted });
+            self.0.insert(p.id, Added { at: ops.len(), offline, start, look, looked, fitted, rejected });
         }
         ops.push(Op::AddPhoto { photo: Box::new(p) });
         true
