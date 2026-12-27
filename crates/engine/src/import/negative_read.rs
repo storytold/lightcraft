@@ -228,7 +228,8 @@ impl ScanReader {
                     denoise: None,
                     camera_profile: profile.clone(),
                     outliers: d.removes_hot_pixels(),
-                    infrared: crate::media::decodes_infrared(&p, d, profile.is_some()),
+                    infrared: crate::media::uses_infrared(&p, d),
+                    infrared_photo: crate::media::infrared_photo(&p, d),
                     lens: crate::media::chosen_lens(&p),
                     reduced: None,
                 };

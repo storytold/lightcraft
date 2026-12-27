@@ -1136,12 +1136,9 @@ impl crate::Session {
                         let requested_profile = self.media.camera_profile_of(&q).map(|c| c.0);
                         profiled = current_profile != requested_profile && requested_profile.is_some();
                         learns = current_profile == requested_profile && uses_infrared(p, &p.develop) == uses_infrared(&q, d);
-                        // (under an imported camera profile the stored infrared choice still changes the decode, the
-                        // tone the profile keeps, though the infrared look is off on both sides)
                         stores = learns
                             && p.develop.removes_hot_pixels() == q.develop.removes_hot_pixels()
-                            && super::decodes_infrared(p, &p.develop, current_profile.is_some())
-                                == super::decodes_infrared(&q, d, requested_profile.is_some());
+                            && super::infrared_photo(p, &p.develop) == super::infrared_photo(&q, d);
                         Arc::new(q)
                     }
                     _ => p.clone(),

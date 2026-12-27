@@ -154,7 +154,7 @@ enum Work {
         /// The photo uses the Infrared camera look, which a DNG of the raw data can't hold.
         infrared: bool,
         /// The photo's infrared choice is stored, under an imported camera profile too: its DNG takes the neutral
-        /// fallback's colour, never a typical camera's ([`crate::media::decodes_infrared`]).
+        /// fallback's colour, never a typical camera's ([`crate::media::infrared_photo`]).
         neutral: bool,
         /// Lossy DNG: JPEG quality and the long edge to scale to (`None`: full size).
         quality: u8,
@@ -414,7 +414,7 @@ fn prepare_guarded(
             ),
             dng,
             infrared: crate::media::uses_infrared(p, &p.develop),
-            neutral: crate::media::decodes_infrared(p, &p.develop, true),
+            neutral: crate::media::infrared_photo(p, &p.develop),
             quality: o.quality,
             lossy_edge: o.resize.is_some().then(|| {
                 let (w, h) = output_size(p, o);

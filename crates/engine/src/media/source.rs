@@ -131,9 +131,12 @@ pub struct RawDecode<'a> {
     pub dcp: Option<&'a DcpProfile>,
     /// Replace a raw's single outlier photosites first ([`DevelopSettings`] `detail.nr_outliers`).
     pub outliers: bool,
-    /// The photo's infrared choice ([`crate::media::decodes_infrared`]): without `dcp`, fit the camera look for an
-    /// infrared photo; with it, fit the tone the profile keeps on the photo's own colour, never a typical camera's.
+    /// Fit the camera look for an infrared photo.
     pub infrared: bool,
+    /// The photo stores the infrared choice ([`crate::media::infrared_photo`]), also under `dcp`, which turns the
+    /// infrared look off: the tone the profile keeps is then fitted on the photo's own colour, never a typical camera's.
+    /// Read only with `dcp`.
+    pub infrared_photo: bool,
     /// The profile chosen by hand for the photo ([`lightcraft_develop::LensSource::Chosen`], issue #1049), which the
     /// render applies: the camera look is fitted with it, as with a profile the decode looks up itself, unless the file
     /// has its own correction (what its camera JPEG shows).
@@ -206,8 +209,10 @@ pub struct DecodedSource {
     pub camera_profile: Option<String>,
     /// Decoded with a raw's single outlier photosites replaced (`detail.nr_outliers`).
     pub outliers: bool,
-    /// Decoded or built as an infrared source: given the photo's infrared choice ([`RawDecode::infrared`]).
+    /// Decoded or built as an infrared source.
     pub infrared: bool,
+    /// Decoded or built for a photo that stores the infrared choice ([`RawDecode::infrared_photo`]).
+    pub infrared_photo: bool,
     /// The profile chosen by hand the raw was decoded with ([`RawDecode::lens`]): its camera look was fitted with it, so
     /// a cached source decoded with another one (or none) doesn't stand in for it.
     pub lens: Option<lightcraft_develop::EmbeddedLens>,
@@ -229,6 +234,7 @@ impl DecodedSource {
             camera_profile: None,
             outliers: false,
             infrared: false,
+            infrared_photo: false,
             lens: None,
             from_proxy: false,
             reduced: false,
@@ -367,8 +373,10 @@ pub enum SourceRef {
         camera_profile: Option<(String, Arc<DcpProfile>)>,
         /// Replace a raw's single outlier photosites before developing it (`detail.nr_outliers`).
         outliers: bool,
-        /// The photo's infrared choice ([`RawDecode::infrared`]).
+        /// Fit the camera look for an infrared photo.
         infrared: bool,
+        /// The photo stores the infrared choice ([`RawDecode::infrared_photo`]).
+        infrared_photo: bool,
         /// The profile chosen by hand for the photo ([`RawDecode::lens`]).
         lens: Option<Box<lightcraft_develop::EmbeddedLens>>,
         /// A thumbnail's loader, used instead of `loader` (see [`ReducedLoader`]); `None` for every other job.
@@ -409,11 +417,12 @@ impl SourceRef {
                 return Ok(DecodedSource { image: Arc::new(image), denoised: None, info, ..(**from).clone() });
             }
             SourceRef::Demo { scene, max_edge } => crate::demo::scene_pixels(scene, *max_edge)?,
-            SourceRef::File { path, max_edge, loader, fallback, denoise, camera_profile, outliers, infrared, lens, reduced } => {
+            SourceRef::File { path, max_edge, loader, fallback, denoise, camera_profile, outliers, infrared, infrared_photo, lens, reduced } => {
                 let with = RawDecode {
                     dcp: camera_profile.as_ref().map(|(_, p)| p.as_ref()),
                     outliers: *outliers,
                     infrared: *infrared,
+                    infrared_photo: *infrared_photo,
                     lens: lens.as_deref(),
                 };
                 let made_lens = lens.as_deref().copied();
@@ -424,6 +433,7 @@ impl SourceRef {
                         camera_profile: made_with.clone(),
                         outliers: *outliers,
                         infrared: *infrared,
+                        infrared_photo: *infrared_photo,
                         lens: made_lens,
                         ..DecodedSource::new(Arc::new(image), Some(info))
                     }),
@@ -431,6 +441,7 @@ impl SourceRef {
                         camera_profile: made_with.clone(),
                         outliers: *outliers,
                         infrared: *infrared,
+                        infrared_photo: *infrared_photo,
                         lens: made_lens,
                         ..DecodedSource::new(Arc::new(image), Some(info))
                     }),
@@ -459,6 +470,7 @@ impl SourceRef {
                                     camera_profile: made_with.clone(),
                                     outliers: *outliers,
                                     infrared: *infrared,
+                                    infrared_photo: *infrared_photo,
                                     lens: made_lens,
                                     from_proxy: false,
                                     reduced: false,
@@ -471,8 +483,7 @@ impl SourceRef {
                     None => plain(),
                 };
                 let r = r.and_then(|source| {
-                    // (under an imported camera profile the choice keeps only the profile's tone: no infrared look to refuse)
-                    if *infrared && camera_profile.is_none() && !source.info.as_ref().is_some_and(|info| info.raw) {
+                    if *infrared && !source.info.as_ref().is_some_and(|info| info.raw) {
                         return Err("infrared requires the original RAW sensor data".into());
                     }
                     Ok(source)

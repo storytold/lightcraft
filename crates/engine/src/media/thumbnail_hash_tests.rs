@@ -383,16 +383,19 @@ fn the_stored_infrared_choice_reaches_a_decode_under_an_imported_camera_profile(
     let profile = DcpProfile { name: "Test".into(), camera_model: "Test".into(), color: Default::default() };
     s.media.camera_profiles.insert("dcp:test-profile".into(), crate::media::LoadedCameraProfile { profile: Arc::new(profile), fingerprint: 7 });
     s.media.file_loader = Some(Arc::new(|_, _, with: crate::media::RawDecode<'_>| {
-        let value = if with.infrared && with.dcp.is_some() { [0.3; 3] } else { [0.2; 3] };
+        let value = if with.infrared_photo && with.dcp.is_some() { [0.3; 3] } else { [0.2; 3] };
         Ok((Rgb32f::filled(32, 24, value), SourceInfo { raw: true, relative_wb: true, ..Default::default() }))
     }));
     let p = (**s.catalog.photo(id).unwrap()).clone();
     assert!(!crate::media::uses_infrared(&p, &p.develop), "no infrared look under the profile");
 
     let job = s.render_job(id, 64, 64, false, true).unwrap();
-    assert!(matches!(&job.source, SourceRef::File { camera_profile: Some(_), infrared: true, .. }), "the stored choice is given to the decode");
+    assert!(
+        matches!(&job.source, SourceRef::File { camera_profile: Some(_), infrared: false, infrared_photo: true, .. }),
+        "the stored choice is given to the decode, the infrared look is not"
+    );
     let decoded = job.source.load_source().unwrap();
-    assert!(decoded.infrared && decoded.image.data[0][0] > 0.25, "the decode saw it with the profile");
+    assert!(!decoded.infrared && decoded.infrared_photo && decoded.image.data[0][0] > 0.25, "the decode saw it with the profile");
     let mut off = settings.clone();
     off.infrared = false;
     assert_ne!(quick::source_identity(&p, &settings), quick::source_identity(&p, &off), "in the source cache key");
@@ -401,7 +404,7 @@ fn the_stored_infrared_choice_reaches_a_decode_under_an_imported_camera_profile(
     let tag = s.media.camera_profile_of(&p).map(|c| c.0);
     assert!(tag.is_some());
     let img = Arc::new(Rgb32f::new(32, 24));
-    let source = |infrared| DecodedSource { camera_profile: tag.clone(), infrared, ..DecodedSource::new(img.clone(), None) };
+    let source = |infrared_photo| DecodedSource { camera_profile: tag.clone(), infrared_photo, ..DecodedSource::new(img.clone(), None) };
     s.media.insert_source(id, SourceLevel::Preview, source(false));
     assert!(!matches!(s.media.source_ref(&p, SourceLevel::Preview), SourceRef::Loaded(_)), "decoded without the choice");
     s.media.insert_source(id, SourceLevel::Preview, source(true));
@@ -430,7 +433,7 @@ fn infrared_photo_under_a_profile() -> (crate::Session, PhotoId, lightcraft_deve
     let profile = DcpProfile { name: "Test".into(), camera_model: "Test".into(), color: Default::default() };
     s.media.camera_profiles.insert("dcp:test-profile".into(), crate::media::LoadedCameraProfile { profile: Arc::new(profile), fingerprint: 7 });
     s.media.file_loader = Some(Arc::new(|_, _, with: crate::media::RawDecode<'_>| {
-        let lift = if with.infrared && with.dcp.is_some() { 2.0 } else { 1.0 };
+        let lift = if with.infrared_photo && with.dcp.is_some() { 2.0 } else { 1.0 };
         let tone = lightcraft_pipeline::tone::CameraTone::new(std::array::from_fn(|i| {
             let x = 0.03 * (i + 1) as f32;
             [x, (x * lift).min(0.95)]
@@ -455,6 +458,89 @@ fn a_read_with_another_infrared_choice_under_the_profile_leaves_the_photos_cache
     assert_eq!(read.0.data, other.0.data, "the same pixels");
     assert!(read.1.camera_tone.is_some() && read.1.camera_tone != other.1.camera_tone, "another kept tone");
     assert!(matches!(s.media.source_ref(&p, SourceLevel::Preview), SourceRef::Loaded(_)), "the photo's cached decode is still there");
+}
+
+/// Review of #6941: the infrared camera look and the stored infrared choice are two facts of a decode, each read by
+/// the reader that means it. For each camera profile (none, one with its own tone curve, one without) and stored
+/// choice: the infrared look reaches the decode only without a profile and changes the pixels; the stored choice
+/// changes the tone a profile without its own curve keeps; a decode of the photo stands in for it, one made for the
+/// other choice never does; and a read with the other choice (a preset's preview) leaves the photo's cached decode.
+/// The stub decoder follows the real one's rule (`files::load`): the look only without a profile, the stored choice
+/// only for the tone a profile without a curve keeps.
+#[test]
+fn the_infrared_look_and_the_stored_choice_reach_each_reader_as_their_own_facts() {
+    use lightcraft_raw::dcp::DcpProfile;
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Profile {
+        None,
+        OwnCurve,
+        NoCurve,
+    }
+    let tone = |lift: f32| {
+        lightcraft_pipeline::tone::CameraTone::new(std::array::from_fn(|i| {
+            let x = 0.03 * (i + 1) as f32;
+            [x, (x * lift).min(0.95)]
+        }))
+    };
+    assert!(tone(2.0).is_some() && tone(2.0) != tone(1.0));
+    for profile in [Profile::None, Profile::OwnCurve, Profile::NoCurve] {
+        for stored in [false, true] {
+            let case = format!("{profile:?}, stored choice {stored}");
+            let mut s = crate::Session::new();
+            let id = PhotoId(1);
+            let mut photo = Photo::new(id, Source::File { path: "infrared.arw".into() }, "infrared.arw", "ARW", 32, 24, "");
+            photo.kind = MediaKind::Raw;
+            let mut settings = photo.camera_defaults();
+            settings.infrared = stored;
+            if profile != Profile::None {
+                settings.profile.id = "dcp:test-profile".into();
+                let mut color = lightcraft_raw::ColorData::default();
+                if profile == Profile::OwnCurve {
+                    color.profile.tone_curve = lightcraft_raw::profile::ToneCurve::from_tag(&[0.0, 0.0, 0.5, 0.6, 1.0, 1.0]);
+                }
+                let dcp = DcpProfile { name: "Test".into(), camera_model: "Test".into(), color };
+                s.media
+                    .camera_profiles
+                    .insert("dcp:test-profile".into(), crate::media::LoadedCameraProfile { profile: Arc::new(dcp), fingerprint: 7 });
+            }
+            photo.develop = Arc::new(settings.clone());
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+            s.media.file_loader = Some(Arc::new(move |_, _, with: crate::media::RawDecode<'_>| {
+                assert!(!(with.infrared && with.dcp.is_some()), "no infrared look under a camera profile");
+                let pixels = if with.infrared && with.dcp.is_none() { [0.4, 0.2, 0.1] } else { [0.2; 3] };
+                let kept = with.dcp.is_some_and(|d| d.color.profile.tone_curve.is_none());
+                let camera_tone = tone(if kept && with.infrared_photo { 2.0 } else { 1.0 });
+                Ok((Rgb32f::filled(32, 24, pixels), SourceInfo { raw: true, relative_wb: true, camera_tone, ..Default::default() }))
+            }));
+            let p = (**s.catalog.photo(id).unwrap()).clone();
+            let mut other = settings.clone();
+            other.infrared = !stored;
+            let look = stored && profile == Profile::None;
+
+            // the decode: pixels follow the look, the reported tone the stored choice under a profile without a curve
+            let decoded = s.render_job(id, 64, 64, false, true).unwrap().source.load_source().unwrap();
+            assert_eq!(decoded.infrared, look, "{case}: the infrared look");
+            assert_eq!(decoded.infrared_photo, stored, "{case}: the stored choice");
+            assert_eq!(decoded.image.data[0][0] > 0.3, look, "{case}: infrared pixels only with the look");
+            let lifted = decoded.info.as_ref().is_some_and(|i| i.camera_tone == tone(2.0));
+            assert_eq!(lifted, stored && profile == Profile::NoCurve, "{case}: the kept tone");
+
+            // a read with the other choice: the pixels differ only with the look, and it doesn't take the photo's place
+            s.media.insert_source(id, SourceLevel::Preview, decoded.clone());
+            let read = s.sources_with(&[(id, Some(Arc::new(other.clone())))], SourceLevel::Preview).remove(0).1.unwrap();
+            assert_eq!(read.0.data != decoded.image.data, profile == Profile::None, "{case}: other pixels only without a profile");
+            let SourceRef::Loaded(kept) = s.media.source_ref(&p, SourceLevel::Preview) else { panic!("{case}: the photo's cached decode is gone") };
+            assert_eq!((kept.infrared, kept.infrared_photo), (look, stored), "{case}: the photo's cached decode is still there");
+
+            // a decode of the photo stands in for it; one for the other choice doesn't
+            assert!(s.media.decoded_fits(&decoded, &p, &settings), "{case}: its own decode fits");
+            assert!(!s.media.decoded_fits(&decoded, &p, &other), "{case}: not for the other choice");
+            let mut q = p.clone();
+            q.develop = Arc::new(other.clone());
+            assert!(!matches!(s.media.source_ref(&q, SourceLevel::Preview), SourceRef::Loaded(_)), "{case}: not reused for the other choice");
+            assert_ne!(quick::source_identity(&p, &settings), quick::source_identity(&p, &other), "{case}: another source identity");
+        }
+    }
 }
 
 #[test]

@@ -545,10 +545,9 @@ fn converted_source_group<'a>(photo: &'a Photo, copies: &'a [Arc<Photo>]) -> imp
 
 /// Whether the DNG of the raw that `group` ([`converted_source_group`]) develops keeps the neutral fallback's colour,
 /// never a typical camera's (issue #2307): one of them stores the infrared choice. The infrared look itself was
-/// refused before this; this is the stored choice under an imported camera profile, whose decode still gets it
-/// ([`crate::media::decodes_infrared`]).
+/// refused before this; this is the stored choice under an imported camera profile ([`crate::media::infrared_photo`]).
 fn neutral_dng_colour<'a>(mut group: impl Iterator<Item = &'a Photo>) -> bool {
-    group.any(|p| crate::media::decodes_infrared(p, &p.develop, true))
+    group.any(|p| crate::media::infrared_photo(p, &p.develop))
 }
 
 fn relink_converted_source<'a>(

@@ -338,7 +338,8 @@ judged by their layout whatever the format (three channels, no colour filter pat
 Nikon's small NEFs and the four-colour Coolpix NEFs. Their unit multipliers name no white of the sensor's own, so they
 keep the neutral fallback and their As Shot. An infrared
 photo developed with an imported camera profile also keeps the tone that profile takes from the JPEG fitted on its own
-colour: the decode is given the stored infrared choice under the profile (`media::decodes_infrared`), and a source
+colour: the decode is given the stored infrared choice beside the infrared look, which is off under the profile
+(`RawDecode::infrared_photo`, `media::infrared_photo`), and a source
 decoded without it does not stand in. Its DNG (Export as DNG, Convert to DNG, import Copy as DNG) keeps the neutral
 fallback's colour tags in the same way; the infrared look itself is still refused by Export and Convert to DNG. Such a photo used to render in the
 neutral fallback, which takes camera RGB as sRGB; it now takes a typical camera's matrices (`spectral::typical`): the

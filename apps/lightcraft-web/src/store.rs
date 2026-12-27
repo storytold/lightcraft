@@ -145,12 +145,10 @@ impl Originals {
     pub fn hooks(&self) -> (FileLoader, FileProbe) {
         let s = self.clone();
         // (an imported camera profile is not applied on the web, as in the render worker: a raw keeps its own colour,
-        // whether it decodes in a worker or inline when workers are unavailable; the infrared choice is then the one a
-        // decode without a profile gets, as the worker's)
+        // whether it decodes in a worker or inline when workers are unavailable)
         let loader: FileLoader = Arc::new(move |path: &str, max_edge: usize, with: lightcraft_engine::media::RawDecode<'_>| {
             let bytes = s.get(path).ok_or_else(|| format!("{path}: the original is still loading from browser storage"))?;
-            let infrared = with.infrared && with.dcp.is_none();
-            load_bytes_decoded(&bytes, max_edge, lightcraft_engine::media::RawDecode { dcp: None, infrared, ..with })
+            load_bytes_decoded(&bytes, max_edge, lightcraft_engine::media::RawDecode { dcp: None, ..with })
         });
         let s = self.clone();
         let probe: FileProbe = Arc::new(move |path: &str| {

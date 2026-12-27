@@ -505,7 +505,8 @@ impl MediaCache {
 
     fn source_ref_plain(&mut self, p: &Photo, level: SourceLevel, cached: bool, wanted: Option<(String, Arc<DcpProfile>)>) -> SourceRef {
         let outliers = p.develop.removes_hot_pixels();
-        let infrared = super::decodes_infrared(p, &p.develop, wanted.is_some());
+        let infrared = super::uses_infrared(p, &p.develop);
+        let infrared_photo = super::infrared_photo(p, &p.develop);
         let lens = chosen_lens(p);
         // (a source developed with another camera profile, or none, doesn't stand in; a smart preview
         // has no camera profile, so a cached proxy source only stands in while the original is offline —
@@ -549,20 +550,22 @@ impl MediaCache {
                 }
             }
             let mut r = self.origin_ref(&p.source, max_edge);
-            if let SourceRef::File { fallback, camera_profile, outliers: o, infrared: ir, lens: l, .. } = &mut r {
+            if let SourceRef::File { fallback, camera_profile, outliers: o, infrared: ir, infrared_photo: irp, lens: l, .. } = &mut r {
                 *fallback = Some(sp);
                 *camera_profile = wanted;
                 *o = outliers;
                 *ir = infrared;
+                *irp = infrared_photo;
                 *l = lens;
             }
             return r;
         }
         let mut r = self.origin_ref(&p.source, max_edge);
-        if let SourceRef::File { camera_profile, outliers: o, infrared: ir, lens: l, .. } = &mut r {
+        if let SourceRef::File { camera_profile, outliers: o, infrared: ir, infrared_photo: irp, lens: l, .. } = &mut r {
             *camera_profile = wanted;
             *o = outliers;
             *ir = infrared;
+            *irp = infrared_photo;
             *l = lens;
         }
         r
@@ -648,9 +651,10 @@ impl MediaCache {
     /// Pixels and infrared settings and its profile chosen by hand.
     pub fn origin_ref_of(&mut self, p: &Photo, max_edge: usize) -> SourceRef {
         let mut r = self.origin_ref(&p.source, max_edge);
-        if let SourceRef::File { outliers, infrared, lens, .. } = &mut r {
+        if let SourceRef::File { outliers, infrared, infrared_photo, lens, .. } = &mut r {
             *outliers = p.develop.removes_hot_pixels();
             *infrared = super::uses_infrared(p, &p.develop);
+            *infrared_photo = super::infrared_photo(p, &p.develop);
             *lens = chosen_lens(p);
         }
         r
@@ -675,6 +679,7 @@ impl MediaCache {
                         camera_profile: None,
                         outliers: false,
                         infrared: false,
+                        infrared_photo: false,
                         lens: None,
                         reduced: None,
                     },
@@ -689,6 +694,7 @@ impl MediaCache {
                 camera_profile: None,
                 outliers: false,
                 infrared: false,
+                infrared_photo: false,
                 lens: None,
                 reduced: None,
             },
@@ -696,11 +702,9 @@ impl MediaCache {
     }
 }
 
-/// Whether decoded source `a` follows `settings`' infrared choice for photo `p` ([`super::decodes_infrared`]): under the
-/// imported camera profile it was developed with, the stored choice, which sets the tone the profile keeps; otherwise
-/// (a smart preview too) the infrared look.
+/// Whether decoded source `a` was made with `settings`' infrared look and stored infrared choice for photo `p`.
 pub(super) fn infrared_fits(a: &DecodedSource, p: &Photo, settings: &DevelopSettings) -> bool {
-    a.infrared == super::decodes_infrared(p, settings, !a.from_proxy && a.camera_profile.is_some())
+    a.infrared == super::uses_infrared(p, settings) && a.infrared_photo == super::infrared_photo(p, settings)
 }
 
 /// The profile chosen by hand for photo `p` ([`lightcraft_develop::LensSource::Chosen`], issue #1049), which its raw is

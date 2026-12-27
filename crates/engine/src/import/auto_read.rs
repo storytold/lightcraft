@@ -277,10 +277,10 @@ impl AutoReader {
             return None;
         }
         let look = self.default_profile_of(&r.info).and_then(|id| self.profiles.get(id)).cloned();
-        let infrared = self.decode_infrared(&r.info, r.sidecar.as_ref(), false, look.is_some());
+        let infrared = self.infrared_decode(&r.info, r.sidecar.as_ref(), false);
         let settings = self.profile_of(r);
-        let settings_infrared = self.decode_infrared(&r.info, r.sidecar.as_ref(), true, settings.is_some());
-        (infrared != settings_infrared || look.as_ref().map(|p| &p.0) != settings.as_ref().map(|p| &p.0)).then(|| self.source_of(r, look, infrared))
+        (infrared != self.infrared_decode(&r.info, r.sidecar.as_ref(), true) || look.as_ref().map(|p| &p.0) != settings.as_ref().map(|p| &p.0))
+            .then(|| self.source_of(r, look, infrared))
     }
 
     /// Whether the settings of the new photo `r` may end on an Auto a read has to work out: the import's preset names
@@ -293,19 +293,19 @@ impl AutoReader {
     }
 
     /// Whether the settings of the new photo of `info` (with its `sidecar`) store the infrared choice, also when they
-    /// select an imported camera profile, which leaves the infrared look off: the decode under that profile still gets
-    /// the choice ([`crate::media::decodes_infrared`]). Copy as DNG then keeps the neutral fallback's colour.
+    /// select an imported camera profile, which leaves the infrared look off ([`crate::media::infrared_photo`]). Copy as
+    /// DNG then keeps the neutral fallback's colour.
     pub(super) fn stores_infrared(&self, info: &crate::media::ProbeInfo, sidecar: Option<&crate::sidecar::SidecarData>) -> bool {
-        self.decode_infrared(info, sidecar, true, true)
+        self.infrared_of(info, sidecar, true)
     }
 
-    /// The infrared choice the decode of the new photo of `info` is given for its settings (`settings`) or its import
-    /// look, as [`crate::media::decodes_infrared`] gives it; `profile`: an imported camera profile is developed with.
-    /// An imported camera profile replaces the fitted look, so without it in the decode infrared is off under one, also
-    /// when the profile is no longer imported; with it, the stored choice still sets the tone the profile keeps.
-    fn decode_infrared(&self, info: &crate::media::ProbeInfo, sidecar: Option<&crate::sidecar::SidecarData>, settings: bool, profile: bool) -> bool {
-        let on = self.infrared_of(info, sidecar, settings);
-        if profile { on } else { on && !self.selects_dcp(info, sidecar, settings) }
+    /// The infrared look and stored infrared choice the decode of the new photo of `info` is given for its settings
+    /// (`settings`) or its import look ([`crate::media::uses_infrared`], [`crate::media::infrared_photo`]). An imported
+    /// camera profile replaces the fitted look, so the look is off under one, also when the profile is no longer
+    /// imported.
+    fn infrared_decode(&self, info: &crate::media::ProbeInfo, sidecar: Option<&crate::sidecar::SidecarData>, settings: bool) -> (bool, bool) {
+        let stored = self.infrared_of(info, sidecar, settings);
+        (stored && !self.selects_dcp(info, sidecar, settings), stored)
     }
 
     /// The default preset supplies Before's infrared mode. The sidecar and import preset can override it for the settings.
@@ -325,7 +325,13 @@ impl AutoReader {
             .unwrap_or(default)
     }
 
-    fn source_of(&self, r: &super::job::ReadyFile, camera_profile: Option<(String, Arc<DcpProfile>)>, infrared: bool) -> SourceRef {
+    /// `(infrared, infrared_photo)`: as [`Self::infrared_decode`] gives them.
+    fn source_of(
+        &self,
+        r: &super::job::ReadyFile,
+        camera_profile: Option<(String, Arc<DcpProfile>)>,
+        (infrared, infrared_photo): (bool, bool),
+    ) -> SourceRef {
         SourceRef::File {
             path: r.stored.clone(),
             max_edge: SourceLevel::Thumb.max_edge(),
@@ -335,6 +341,7 @@ impl AutoReader {
             camera_profile,
             outliers: r.info.kind == lightcraft_catalog::MediaKind::Raw,
             infrared,
+            infrared_photo,
             lens: None,
             reduced: None,
         }
@@ -352,8 +359,7 @@ impl AutoReader {
             return None;
         }
         let profile = if settings { self.profile_of(r) } else { self.default_profile_of(&r.info).and_then(|id| self.profiles.get(id)).cloned() };
-        let infrared = self.decode_infrared(&r.info, r.sidecar.as_ref(), settings, profile.is_some());
-        Some(self.source_of(r, profile, infrared))
+        Some(self.source_of(r, profile, self.infrared_decode(&r.info, r.sidecar.as_ref(), settings)))
     }
 
     /// Whether a preset or sidecar may give this photo a negative conversion, sending it to the scan reader.
