@@ -457,6 +457,67 @@ pub(crate) fn dng_colour(tags: &ColorData, declared: &crate::files::DngWhite, t:
     })
 }
 
+/// `ours`, colour tags [`dng_colour`] wrote, with the fields it computes from the white balance it is given taken from
+/// `theirs`, tags it wrote for the same raw at another white balance; `None` unless those fields of `theirs` are well
+/// formed as [`dng_colour`] writes them: present where they are in `ours` (tables of the same size), finite, and a
+/// neutral in 0..=1 with one channel at 1. The fields are named here by where they come from, and every field is named,
+/// so a field added to [`ColorData`] has to be placed on one side. Restore takes the colour of an older copy whose white
+/// balance was this app's own estimate this way: the estimate has changed since, and isn't recorded in the raw.
+pub(crate) fn with_white_balance_colour_of(ours: &ColorData, theirs: &ColorData) -> Option<ColorData> {
+    let ColorData {
+        // From the white balance: the colour matrix declares it, the as-shot neutral is it, and the transform, the look
+        // (its matrix in the forward matrix and the baseline exposure, its tables) are fitted at it.
+        color_matrix,
+        forward_matrix,
+        as_shot_neutral,
+        baseline_exposure,
+        profile: ProfileLook { hue_sat_map, tone_curve, look_table: _, gain_table_map: _ },
+        // Fixed by dng_colour, or passed through from the raw's own colour: they stay ours.
+        illuminant: _,
+        camera_calibration: _,
+        analog_balance: _,
+        as_shot_white_xy: _,
+        baseline_sharpness: _,
+        kelvin_presets: _,
+        wb_estimated: _,
+        balanced_with: _,
+    } = theirs;
+    let matrices = |a: &[Option<Mat3>; 2], b: &[Option<Mat3>; 2]| {
+        a.iter().zip(b).all(|(a, b)| a.is_some() == b.is_some() && b.iter().all(|m| m.0.iter().flatten().all(|v| v.is_finite())))
+    };
+    let neutral = |a: &Option<[f64; 3]>, b: &Option<[f64; 3]>| {
+        a.is_some() == b.is_some() && b.iter().all(|n| n.iter().all(|v| *v > 0.0 && *v <= 1.0) && n.contains(&1.0))
+    };
+    let table = |a: &Option<lightcraft_raw::profile::HsvTable>, b: &Option<lightcraft_raw::profile::HsvTable>| match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            (a.hue_divisions, a.sat_divisions, a.val_divisions, a.srgb_value, a.data.len())
+                == (b.hue_divisions, b.sat_divisions, b.val_divisions, b.srgb_value, b.data.len())
+                && b.data.iter().flatten().all(|v| v.is_finite())
+        }
+        _ => false,
+    };
+    let curve = |a: &Option<ToneCurve>, b: &Option<ToneCurve>| match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.points.len() == b.points.len() && b.points.iter().flatten().all(|v| v.is_finite()),
+        _ => false,
+    };
+    let well_formed = matrices(&ours.color_matrix, color_matrix)
+        && matrices(&ours.forward_matrix, forward_matrix)
+        && neutral(&ours.as_shot_neutral, as_shot_neutral)
+        && baseline_exposure.is_finite()
+        && ours.profile.hue_sat_map.iter().zip(hue_sat_map).all(|(a, b)| table(a, b))
+        && curve(&ours.profile.tone_curve, tone_curve);
+    well_formed.then(|| ColorData {
+        color_matrix: *color_matrix,
+        forward_matrix: *forward_matrix,
+        as_shot_neutral: *as_shot_neutral,
+        baseline_exposure: *baseline_exposure,
+        profile: ProfileLook { hue_sat_map: hue_sat_map.clone(), tone_curve: tone_curve.clone(), ..ours.profile.clone() },
+        ..ours.clone()
+    })
+}
+
 /// An XYZ → camera colour matrix under which camera `neutral` is white `xy`: the generic camera model, scaled per
 /// channel. `None` when the model gives no positive neutral there.
 fn declaring(xy: Xy, neutral: [f64; 3]) -> Option<Mat3> {

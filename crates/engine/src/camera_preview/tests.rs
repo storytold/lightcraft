@@ -5810,3 +5810,62 @@ fn unprofiled_partial_look_checks_the_subject_colour_after_fitting_chroma() {
         }
     }
 }
+
+/// [`with_white_balance_colour_of`] names every field [`dng_colour`] computes from the white balance: the tags written
+/// for one raw at two white balances (another transform, look and declared white) differ only in those fields, so
+/// taking them from the second gives the second exactly. A field dng_colour came to compute from the white balance
+/// without being on the list would make the two differ after the swap.
+#[test]
+fn the_white_balance_colour_list_holds_every_field_dng_colour_derives_from_it() {
+    let tags = ColorData { baseline_sharpness: Some(1.5), wb_estimated: true, ..Default::default() };
+    let raw = raw_of(RawFormat::Erf, "SEIKO EPSON CORP.", "R-D1", tags.clone());
+    let at = |gains: [f32; 3], xy: Xy, look: &CameraLook| {
+        let mut raw = raw.clone();
+        raw.wb_multipliers = Some(gains);
+        let mut t = camera_transform(&raw, xy);
+        t.baseline_exposure += f64::from(gains[0]) / 10.0;
+        dng_colour(&tags, &crate::files::DngWhite::At(xy), &t, Some(look)).unwrap()
+    };
+    let first = dro_test_look(&std::array::from_fn(|i| 0.006 * 1.13f32.powi(i as i32)), &|x| x.sqrt());
+    let mut second = dro_test_look(&std::array::from_fn(|i| 0.006 * 1.13f32.powi(i as i32)), &|x| x.powf(0.6));
+    second.matrix = Mat3([[1.4, -0.3, -0.1], [-0.1, 1.3, -0.2], [0.05, -0.25, 1.2]]);
+    second.hue_sat.as_mut().unwrap().data.fill([-3.0, 1.2, 0.95]);
+    let (a, b) = (at([2.0, 1.0, 1.5], D65, &first), at([1.6, 1.0, 1.9], Xy { x: 0.33, y: 0.35 }, &second));
+    // each listed field differs between the two, so the test sees each of them taken
+    assert_ne!(a.color_matrix, b.color_matrix);
+    assert_ne!(a.forward_matrix, b.forward_matrix);
+    assert_ne!(a.as_shot_neutral, b.as_shot_neutral);
+    assert_ne!(a.baseline_exposure, b.baseline_exposure);
+    assert_ne!(a.profile.hue_sat_map, b.profile.hue_sat_map);
+    assert_ne!(a.profile.tone_curve, b.profile.tone_curve);
+    assert_eq!(with_white_balance_colour_of(&a, &b), Some(b.clone()));
+    assert_eq!(with_white_balance_colour_of(&b, &a), Some(a.clone()));
+
+    // the rest stays ours, and the taken fields must be well formed as dng_colour writes them
+    let mut other = b.clone();
+    other.baseline_sharpness = Some(2.0);
+    other.illuminant = [17, 0];
+    assert_eq!(with_white_balance_colour_of(&a, &other), Some(b.clone()));
+    let refused = |what: &str, change: &dyn Fn(&mut ColorData)| {
+        let mut theirs = b.clone();
+        change(&mut theirs);
+        assert_eq!(with_white_balance_colour_of(&a, &theirs), None, "{what}");
+    };
+    refused("no channel at 1", &|c| c.as_shot_neutral = Some([0.5, 0.999, 0.7]));
+    refused("a channel above 1", &|c| c.as_shot_neutral = Some([0.5, 1.0, 1.2]));
+    refused("a channel at 0", &|c| c.as_shot_neutral = Some([0.0, 1.0, 0.7]));
+    refused("a non-finite channel", &|c| c.as_shot_neutral = Some([f64::NAN, 1.0, 0.7]));
+    refused("no neutral", &|c| c.as_shot_neutral = None);
+    refused("no colour matrix", &|c| c.color_matrix = [None, None]);
+    refused("a second colour matrix", &|c| c.color_matrix[1] = c.color_matrix[0]);
+    refused("a non-finite forward matrix", &|c| c.forward_matrix[0].as_mut().unwrap().0[1][1] = f64::INFINITY);
+    refused("a non-finite baseline exposure", &|c| c.baseline_exposure = f64::NAN);
+    refused("no hue/saturation table", &|c| c.profile.hue_sat_map[0] = None);
+    refused("a second hue/saturation table", &|c| c.profile.hue_sat_map[1] = c.profile.hue_sat_map[0].clone());
+    refused("a table of another size", &|c| c.profile.hue_sat_map[0].as_mut().unwrap().hue_divisions = 8);
+    refused("a non-finite table value", &|c| c.profile.hue_sat_map[0].as_mut().unwrap().data[0][1] = f32::NAN);
+    refused("no tone curve", &|c| c.profile.tone_curve = None);
+    refused("a tone curve of another length", &|c| {
+        c.profile.tone_curve.as_mut().unwrap().points.pop();
+    });
+}
