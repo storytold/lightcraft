@@ -28,12 +28,65 @@ fn generated(name: &str) -> bool {
     hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && ASSETS.contains(&format!("{stem}.{ext}").as_str())
 }
 
-pub(super) fn clean(out: &Path) -> Result<(), String> {
-    for item in fs::read_dir(out).map_err(|e| format!("{}: {e}", out.display()))? {
-        let entry = item.map_err(|e| e.to_string())?;
-        if entry.file_name().to_str().is_some_and(generated) {
-            let path = entry.path();
-            fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+fn outputs(dir: &Path) -> std::io::Result<Vec<String>> {
+    let mut files = Vec::new();
+    for item in fs::read_dir(dir)? {
+        let entry = item?;
+        if let Some(name) = entry.file_name().to_str().filter(|name| generated(name)) {
+            if !entry.file_type()?.is_file() {
+                return Err(std::io::Error::other(format!("{}: expected a plain file", entry.path().display())));
+            }
+            files.push(name.to_owned());
+        }
+    }
+    Ok(files)
+}
+
+/// Generate beside the site so bindgen, rewriting and compression can fail without touching
+/// the previous build. Never reuse a directory from a failed or concurrent build.
+pub(super) fn rebuild<T>(out: &Path, build: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
+    super::validate_font_output(out)?;
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
+    let stage = out.with_file_name(format!(".web-site-{}-{nonce}", std::process::id()));
+    fs::create_dir(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
+    let result = build(&stage).and_then(|value| {
+        super::validate_font_output(out)?;
+        super::validate_font_output(&stage)?;
+        publish(&stage, out).map_err(|e| format!("publish {}: {e}", out.display()))?;
+        Ok(value)
+    });
+    // Only this invocation's private sibling, never the site or its parent.
+    let cleanup = fs::remove_dir_all(&stage);
+    let value = result?;
+    cleanup.map_err(|e| format!("{}: {e}", stage.display()))?;
+    Ok(value)
+}
+
+fn publish(stage: &Path, out: &Path) -> std::io::Result<()> {
+    let mut files = outputs(stage)?;
+    if !files.iter().any(|name| name == INDEX) {
+        return Err(std::io::Error::other("missing staged index.html"));
+    }
+    fs::create_dir_all(out)?;
+    let previous = outputs(out)?;
+    // The manifest owns fonts/ui, but not its siblings. Move the old tree out as a unit
+    // so a font-free build cannot ship stale faces or write through previous links.
+    let ui = out.join("fonts/ui");
+    if ui.try_exists()? {
+        fs::rename(&ui, stage.join("old-ui"))?;
+    }
+    if stage.join("fonts/ui").try_exists()? {
+        fs::create_dir_all(out.join("fonts"))?;
+        fs::rename(stage.join("fonts/ui"), ui)?;
+    }
+    // Put the page in place after its dependencies. Never open an old destination for writing.
+    files.sort_by_key(|name| name == INDEX);
+    for name in &files {
+        fs::rename(stage.join(name), out.join(name))?;
+    }
+    for name in previous {
+        if !files.contains(&name) {
+            fs::remove_file(out.join(name))?;
         }
     }
     Ok(())
@@ -93,14 +146,16 @@ mod tests {
     use super::*;
 
     fn stage(out: &Path, module: &[u8], dev: bool, font: bool) {
-        clean(out).unwrap();
-        fs::write(out.join(WASM), module).unwrap();
-        fs::write(out.join(GLUE), "new URL('lightcraft_web_bg.wasm', import.meta.url)").unwrap();
-        if font {
-            fs::write(out.join(CHINESE_FONT_FILE), b"font").unwrap();
-            fs::write(out.join(CHINESE_FONT_LICENSE_FILE), b"licence").unwrap();
-        }
-        super::super::finish_bundle(out, dev, font).unwrap();
+        rebuild(out, |dir| {
+            fs::write(dir.join(WASM), module).unwrap();
+            fs::write(dir.join(GLUE), "new URL('lightcraft_web_bg.wasm', import.meta.url)").unwrap();
+            if font {
+                fs::write(dir.join(CHINESE_FONT_FILE), b"font").unwrap();
+                fs::write(dir.join(CHINESE_FONT_LICENSE_FILE), b"licence").unwrap();
+            }
+            super::super::finish_bundle(dir, dev, font)
+        })
+        .unwrap();
     }
 
     fn asset(out: &Path, source: &str) -> String {
@@ -108,17 +163,41 @@ mod tests {
         let names: Vec<_> = fs::read_dir(out)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .filter(|name| name.starts_with(&format!("asset-{stem}.")) && name.ends_with(&format!(".{ext}")))
+            .filter(|name| generated(name) && name.starts_with(&format!("asset-{stem}.")) && name.ends_with(&format!(".{ext}")))
             .collect();
         assert_eq!(names.len(), 1, "{names:?}");
         let name = &names[0];
         let digest = crate::file_sha256(&out.join(name)).unwrap();
-        assert!(name.contains(&digest));
+        assert_eq!(name, &format!("asset-{stem}.{digest}.{ext}"));
         for ext in ["gz", "br"] {
             assert!(out.join(format!("{name}.{ext}")).is_file());
         }
         assert!(!out.join(source).exists());
         name.clone()
+    }
+
+    #[test]
+    fn failed_link_keeps_the_previous_page_assets_and_fonts() {
+        let out = std::env::temp_dir().join(format!("lightcraft-web-rebuild-{}", std::process::id()));
+        fs::create_dir(&out).unwrap();
+        fs::create_dir_all(out.join("fonts/ui")).unwrap();
+        let old = [INDEX, "index.html.br", WORKER, "fonts/ui/face.ttf", "fonts/custom.txt"];
+        for file in old {
+            fs::write(out.join(file), b"previous").unwrap();
+        }
+        let result = rebuild(&out, |dir| {
+            fs::write(dir.join(WASM), b"next").unwrap();
+            fs::write(dir.join(GLUE), b"missing the wasm reference").unwrap();
+            super::super::finish_bundle(dir, false, false)
+        });
+        assert!(result.unwrap_err().contains("missing reference"));
+        for file in old {
+            assert_eq!(fs::read(out.join(file)).unwrap(), b"previous");
+        }
+        stage(&out, b"next", true, false);
+        assert!(!out.join("fonts/ui").exists());
+        assert_eq!(fs::read(out.join("fonts/custom.txt")).unwrap(), b"previous");
+        fs::remove_dir_all(out).unwrap();
     }
 
     #[test]

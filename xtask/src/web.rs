@@ -82,8 +82,8 @@ fn resolve_served_file(dir: &Path, canonical_root: &Path, entry: &str, required:
     Ok(Some(src))
 }
 
-/// Check each component before descending, including dangling links. Staging removes the
-/// entire ui tree before creating any manifest-derived directories.
+/// Check each component before descending, including dangling links. The generated fonts/ui
+/// directory is replaced as a unit; other files in fonts/ belong to the host.
 fn validate_font_output(out: &Path) -> Result<(), String> {
     for path in [out.to_owned(), out.join("fonts"), out.join("fonts/ui")] {
         let metadata = match std::fs::symlink_metadata(&path) {
@@ -110,11 +110,6 @@ fn validate_font_output(out: &Path) -> Result<(), String> {
 fn copy_served_fonts(out: &Path) -> Result<usize, String> {
     validate_font_output(out)?;
     let served_dir = out.join("fonts/ui");
-    match std::fs::remove_dir_all(&served_dir) {
-        Ok(()) => (),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-        Err(e) => return Err(format!("{}: {e}", served_dir.display())),
-    }
     let Some(dir) = std::env::var_os("CRAFT_FONTS_DIR").filter(|d| !d.is_empty()) else {
         return Ok(0);
     };
@@ -203,11 +198,21 @@ pub fn run(args: &[&str]) -> Result<(), String> {
 
     let wasm = target_dir.join(TARGET).join(if dev { "debug" } else { profile }).join("lightcraft_web.wasm");
     let out = target_dir.join(SITE_DIR);
-    validate_font_output(&out)?;
-    std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    bundle::clean(&out)?;
+    let size = bundle::rebuild(&out, |stage| build_site(stage, &wasm, dev))?;
+    println!("\nweb build ready: {} ({:.1} MB wasm)", out.display(), size as f64 / 1e6);
+
+    match serve {
+        Some(port) => serve_dir(&out, port),
+        None => {
+            println!("serve it with `cargo xtask web --serve` (or any static HTTP server; see docs/web.md) and open http://127.0.0.1:8080/");
+            Ok(())
+        }
+    }
+}
+
+fn build_site(out: &Path, wasm: &Path, dev: bool) -> Result<u64, String> {
     let mut b = Command::new("wasm-bindgen");
-    b.arg(&wasm).args(["--target", "web", "--no-typescript", "--out-name", "lightcraft_web", "--out-dir"]).arg(&out);
+    b.arg(wasm).args(["--target", "web", "--no-typescript", "--out-name", "lightcraft_web", "--out-dir"]).arg(out);
     if dev {
         b.arg("--debug");
     }
@@ -225,19 +230,11 @@ pub fn run(args: &[&str]) -> Result<(), String> {
             eprintln!("(wasm-opt failed; keeping the unoptimized module)");
         }
     }
-    let size = std::fs::metadata(&bg).map(|m| m.len()).unwrap_or(0);
-    let chinese_font = copy_chinese_font(&out)?;
-    copy_served_fonts(&out)?;
-    finish_bundle(&out, dev, chinese_font)?;
-    println!("\nweb build ready: {} ({:.1} MB wasm)", out.display(), size as f64 / 1e6);
-
-    match serve {
-        Some(port) => serve_dir(&out, port),
-        None => {
-            println!("serve it with `cargo xtask web --serve` (or any static HTTP server; see docs/web.md) and open http://127.0.0.1:8080/");
-            Ok(())
-        }
-    }
+    let size = std::fs::metadata(&bg).map_err(|e| format!("{}: {e}", bg.display()))?.len();
+    let chinese_font = copy_chinese_font(out)?;
+    copy_served_fonts(out)?;
+    finish_bundle(out, dev, chinese_font)?;
+    Ok(size)
 }
 
 fn finish_bundle(out: &Path, dev: bool, chinese_font: bool) -> Result<(), String> {
@@ -474,6 +471,8 @@ mod tests {
                 assert!(status.success());
             }
             let error = copy_served_fonts(&base.join("site")).unwrap_err();
+            assert!(error.contains("expected a plain directory"), "{error}");
+            let error = bundle::rebuild(&base.join("site"), |_| Ok(())).unwrap_err();
             assert!(error.contains("expected a plain directory"), "{error}");
             assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep");
             assert!(std::fs::symlink_metadata(&link).is_ok());
