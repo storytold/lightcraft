@@ -109,6 +109,9 @@
   file in either folder that is not a smart preview of LightCraft (another name or other contents, a link, a
   folder). It stays where it is, and the change of folder lists it as not handled. A smart preview that an earlier
   version left cut short by a full drive or a crash, even an empty one, is still moved or deleted with the others.
+- A smart preview that a crash left set aside while previews were moved or deleted is counted with the folder's
+  previews, so the change of folder asks what to do with it. Move and Delete take it with the others even when its
+  name is taken; with Leave it goes back under its name when it can, or stays in the old folder.
 
 ### Imported virtual copies keep their own keywords and caption
 - File ▸ Import Lightroom Catalog… no longer gives a virtual copy its original's keywords or caption when the copy

@@ -145,7 +145,7 @@ fn migrate_to_the_same_folder_by_another_name_keeps_every_preview() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// A preview a crash left renamed aside is not counted, and the next change of folder puts it back
+/// A preview a crash left renamed aside is counted, and the next change of folder puts it back
 /// under its own name; a real second copy is still removed from the old folder.
 #[test]
 fn a_preview_left_aside_is_recovered_and_second_copies_still_go() {
@@ -155,7 +155,7 @@ fn a_preview_left_aside_is_recovered_and_second_copies_still_go() {
     std::fs::create_dir_all(&b).unwrap();
     let name = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp";
     std::fs::write(a.join("a1").join(format!("{name}{ASIDE}")), [MAGIC, b"kept"].concat()).unwrap();
-    assert_eq!(stats(&a).0, 0, "a preview set aside is not counted");
+    assert_eq!(stats(&a), (1, 10), "a preview set aside is counted");
     assert_eq!(migrate(&a, &b, Existing::Leave).0, 0);
     assert_eq!(std::fs::read(a.join("a1").join(name)).unwrap(), [MAGIC, b"kept"].concat(), "renamed back");
     assert_eq!(stats(&a).0, 1);
@@ -214,33 +214,42 @@ fn an_unreadable_destination_is_reported_not_taken_for_the_same_file() {
 }
 
 /// Only a file named like a preview of its shard, plus the aside suffix, is taken for a preview set
-/// aside; one whose name was taken again stays aside and is never overwritten by the next one.
+/// aside. One whose name was taken again by a damaged preview stays aside with Leave and is never
+/// overwritten by it; Move and Delete take it with the folder's other previews.
 #[test]
 fn only_our_set_aside_previews_are_recovered_and_none_is_overwritten() {
-    let base = temp("aside-names");
-    let (a, b) = (base.join("a"), base.join("b"));
-    std::fs::create_dir_all(a.join("a1")).unwrap();
-    std::fs::create_dir_all(a.join("b2")).unwrap();
-    std::fs::create_dir_all(b.join("a1")).unwrap();
-    let strangers = [a.join("a1").join("notes.lcsp.aside"), a.join("b2").join("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp.aside")];
-    for path in &strangers {
-        std::fs::write(path, b"not ours").unwrap();
-    }
     let name = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp";
-    let earlier = a.join("a1").join(format!("{name}{ASIDE}"));
-    std::fs::write(&earlier, ours(b"earlier")).unwrap();
-    std::fs::write(a.join("a1").join(name), ours(b"later")).unwrap();
-    std::fs::write(b.join("a1").join(name), ours(b"separate copy")).unwrap();
-    let (done, failed) = migrate(&a, &b, Existing::Discard);
-    // recovery: both damaged, neither replaces the other; Discard: the aside name is taken
-    assert_eq!((done, failed.len()), (0, 2), "the preview whose aside name is taken is kept and reported: {failed:?}");
-    assert_eq!(std::fs::read(&earlier).unwrap(), ours(b"earlier"), "the earlier preview set aside is not overwritten");
-    assert_eq!(std::fs::read(a.join("a1").join(name)).unwrap(), ours(b"later"));
-    for path in &strangers {
-        assert_eq!(std::fs::read(path).unwrap(), b"not ours", "{} left alone", path.display());
+    for existing in [Existing::Leave, Existing::Move, Existing::Discard] {
+        let base = temp(&format!("aside-names-{existing:?}"));
+        let (a, b) = (base.join("a"), base.join("b"));
+        std::fs::create_dir_all(a.join("a1")).unwrap();
+        std::fs::create_dir_all(a.join("b2")).unwrap();
+        std::fs::create_dir_all(b.join("a1")).unwrap();
+        let strangers = [a.join("a1").join("notes.lcsp.aside"), a.join("b2").join("a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp.aside")];
+        for path in &strangers {
+            std::fs::write(path, b"not ours").unwrap();
+        }
+        let earlier = a.join("a1").join(format!("{name}{ASIDE}"));
+        std::fs::write(&earlier, ours(b"earlier")).unwrap();
+        std::fs::write(a.join("a1").join(name), ours(b"later")).unwrap();
+        std::fs::write(b.join("a1").join(name), ours(b"separate copy")).unwrap();
+        let (done, failed) = migrate(&a, &b, existing);
+        if existing == Existing::Leave {
+            // both damaged: neither replaces the other, and the collision is reported
+            assert_eq!((done, failed.len()), (0, 1), "{failed:?}");
+            assert_eq!(std::fs::read(&earlier).unwrap(), ours(b"earlier"), "the earlier preview set aside is not overwritten");
+            assert_eq!(std::fs::read(a.join("a1").join(name)).unwrap(), ours(b"later"));
+            assert_eq!(scan(&a).1, vec![earlier]);
+        } else {
+            // the one set aside goes first, so it is not in the way of the other's proof
+            assert_eq!((done, failed.len()), (2, 0), "{existing:?}: {failed:?}");
+            assert_eq!(scan(&a), (Vec::new(), Vec::new()), "{existing:?}: nothing of ours is left in the old folder");
+        }
+        for path in &strangers {
+            assert_eq!(std::fs::read(path).unwrap(), b"not ours", "{existing:?}: {} left alone", path.display());
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
-    assert_eq!(scan(&a).1, vec![earlier]);
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// A preview set aside that can't be put back under its name is reported, not dropped in silence.
@@ -1432,30 +1441,67 @@ fn foreign_kinds() -> impl Iterator<Item = usize> {
 }
 
 /// Recovery finds a file that is not ours under the name of a complete preview set aside: it is
-/// never replaced, both stay, and the collision is reported each time (review of #6896).
+/// never replaced or touched, whatever is chosen, and it is reported. With Leave the preview stays
+/// aside; Move takes it to the new folder under its name, and Delete removes it (review of #6896).
 #[test]
 fn recovery_never_replaces_a_file_that_is_not_ours() {
     let good = encode(&lightcraft_scenes::demo_library()[0].render(64, 40), None).unwrap();
     let name = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp";
     for what in foreign_kinds() {
-        let base = temp(&format!("recover-foreign-{what}"));
-        let (a, b) = (base.join("a"), base.join("b"));
-        std::fs::create_dir_all(&b).unwrap();
-        let (aside, there) = (a.join("a1").join(format!("{name}{ASIDE}")), a.join("a1").join(name));
-        foreign(&there, what);
-        std::fs::write(&aside, &good).unwrap();
         for existing in [Existing::Leave, Existing::Move, Existing::Discard] {
+            let base = temp(&format!("recover-foreign-{what}-{existing:?}"));
+            let (a, b) = (base.join("a"), base.join("b"));
+            std::fs::create_dir_all(&b).unwrap();
+            let (aside, there) = (a.join("a1").join(format!("{name}{ASIDE}")), a.join("a1").join(name));
+            foreign(&there, what);
+            std::fs::write(&aside, &good).unwrap();
             let (done, failed) = migrate(&a, &b, existing);
-            // Move and Delete also find the file at the name as a preview when it is a regular file
-            let seen = if existing != Existing::Leave && what < 2 { 2 } else { 1 };
-            assert_eq!(failed.len(), seen, "{what} {existing:?}: {failed:?}");
-            assert!(failed[0].contains(&aside.display().to_string()), "{what}: the collision is reported: {failed:?}");
-            assert_eq!(done, 0, "{what} {existing:?}");
             assert!(foreign_kept(&there, what), "{what} {existing:?}: the file at the name is kept");
-            assert_eq!(std::fs::read(&aside).unwrap(), good, "{what} {existing:?}: the preview set aside is kept");
+            let moved = std::fs::read(b.join("a1").join(name)).ok();
+            if existing == Existing::Leave {
+                assert_eq!((done, failed.len()), (0, 1), "{what}: {failed:?}");
+                assert!(failed[0].contains(&aside.display().to_string()), "{what}: the collision is reported: {failed:?}");
+                assert_eq!(std::fs::read(&aside).unwrap(), good, "{what}: the preview set aside is kept");
+            } else {
+                // Move and Delete also find the file at the name as a preview when it is a regular file
+                let seen = usize::from(what < 2);
+                assert_eq!((done, failed.len()), (1, seen), "{what} {existing:?}: {failed:?}");
+                assert!(failed.iter().all(|f| f.contains(&there.display().to_string())), "{what}: {failed:?}");
+                assert!(scan(&a).1.is_empty(), "{what} {existing:?}: nothing of ours stays aside");
+            }
+            assert_eq!(moved, (existing == Existing::Move).then(|| good.clone()), "{what} {existing:?}");
+            let _ = std::fs::remove_dir_all(&base);
         }
-        let _ = std::fs::remove_dir_all(&base);
     }
+}
+
+/// A preview set aside that can't go back is proved a second copy like any other (it is set aside
+/// once more for that), and one a crash left set aside twice is found and put back under its name.
+#[test]
+fn a_preview_set_aside_twice_is_ours_and_goes_back() {
+    let good = encode(&lightcraft_scenes::demo_library()[0].render(64, 40), None).unwrap();
+    let name = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.lcsp";
+    let base = temp("aside-twice");
+    let (a, b) = (base.join("a"), base.join("b"));
+    let (aside, there) = (a.join("a1").join(format!("{name}{ASIDE}")), a.join("a1").join(name));
+    foreign(&there, 0);
+    std::fs::write(&aside, &good).unwrap();
+    std::fs::create_dir_all(b.join("a1")).unwrap();
+    std::fs::write(b.join("a1").join(name), &good).unwrap();
+    let (done, failed) = migrate(&a, &b, Existing::Move);
+    assert_eq!((done, failed.len()), (1, 1), "the complete copy there proves it; the file not ours is reported: {failed:?}");
+    assert!(foreign_kept(&there, 0));
+    assert_eq!(scan(&a).1, Vec::<PathBuf>::new(), "nothing of ours stays aside");
+    assert_eq!(std::fs::read(b.join("a1").join(name)).unwrap(), good);
+    // what a crash inside that proof leaves
+    std::fs::remove_file(&there).unwrap();
+    let twice = a.join("a1").join(format!("{name}{ASIDE}{ASIDE}"));
+    std::fs::write(&twice, &good).unwrap();
+    assert_eq!(stats(&a).0, 1, "counted");
+    assert_eq!(migrate(&a, &b, Existing::Leave), (0, Vec::new()));
+    assert_eq!(std::fs::read(&there).unwrap(), good, "put back under its name");
+    assert!(!twice.exists());
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// Move finds a file that is not ours where the preview goes: it is never replaced, the preview

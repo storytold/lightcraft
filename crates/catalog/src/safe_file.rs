@@ -1000,8 +1000,9 @@ pub fn publish_new(tmp: &Path, path: &Path) -> io::Result<()> {
 /// name is claimed by an exclusive create that holds `reservation`, and the complete temp file is
 /// then renamed over it. A crash or a failed rename leaves that reservation under the name and it is
 /// never removed here (by then the name may hold someone else's file): the caller recognises it by
-/// its content and may replace it. Only a reservation this call could not finish writing is removed
-/// at once, as it is not recognisable.
+/// its content and may replace it. A reservation this call could not finish writing is removed at
+/// once: it holds no data, so nothing is lost (a caller that recognises a part of `reservation`
+/// would take it for its own as well).
 pub fn publish_new_reserved(tmp: &Path, path: &Path, reservation: &[u8]) -> io::Result<()> {
     match hard_link(tmp, path) {
         Ok(()) => Ok(()),

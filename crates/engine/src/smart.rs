@@ -790,17 +790,21 @@ pub fn check_writable(dir: &Path) -> Result<(), String> {
 /// How many probe names [`check_writable`] tries before it gives up.
 const PROBE_NAMES: u32 = 16;
 
-/// The owned proxy files in both layouts. Do not follow symlinked directories or
-/// traverse unrelated folders inside a user-selected smart preview directory.
-fn files(dir: &Path) -> Vec<PathBuf> {
-    scan(dir).0
-}
-
 /// Suffix of a preview renamed aside by [`migrate`] while it proves that the destination is a second
-/// copy. Neither [`files`] nor any clean-up counts or removes such a file; [`migrate`] renames it back.
+/// copy. [`stats`] counts such a file with the folder's previews (so a change of folder asks what to
+/// do with it); [`migrate`] renames it back, or moves or deletes it with the others.
 const ASIDE: &str = ".aside";
 
-/// [`files`], and the previews left renamed aside (by a crash inside [`migrate`]).
+/// `name` without every [`ASIDE`] at its end, and whether there was one. A preview set aside while it
+/// was itself set aside ([`migrate`] moving or deleting one that could not go back) has it twice.
+fn without_aside(name: &str) -> (&str, bool) {
+    let base = name.trim_end_matches(ASIDE);
+    (base, base.len() != name.len())
+}
+
+/// The smart preview files in both layouts, and those left renamed aside (by a crash inside
+/// [`migrate`]). Do not follow symlinked directories or traverse unrelated folders inside a
+/// user-selected smart preview directory.
 fn scan(dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return (Vec::new(), Vec::new()) };
     let (mut found, mut aside) = (Vec::new(), Vec::new());
@@ -822,7 +826,7 @@ fn scan(dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
                 let name = child.file_name();
                 let Some(name) = name.to_str() else { continue };
                 // a preview set aside has the name of a preview here, plus ASIDE
-                let (name, set_aside) = name.strip_suffix(ASIDE).map_or((name, false), |n| (n, true));
+                let (name, set_aside) = without_aside(name);
                 let Some(stem) = name.strip_suffix(".lcsp") else { continue };
                 if preview_stem(stem) && stem.starts_with(shard) && child.file_type().is_ok_and(|kind| kind.is_file()) {
                     if set_aside { &mut aside } else { &mut found }.push(child.path());
@@ -841,8 +845,7 @@ fn preview_stem(stem: &str) -> bool {
 /// Whether `name` is the file name of a smart preview (`Some(false)`) or of one set aside
 /// (`Some(true)`, the name plus [`ASIDE`]): `<32 lowercase hex digits>.lcsp`.
 fn preview_name(name: &std::ffi::OsStr) -> Option<bool> {
-    let name = name.to_str()?;
-    let (name, set_aside) = name.strip_suffix(ASIDE).map_or((name, false), |n| (n, true));
+    let (name, set_aside) = without_aside(name.to_str()?);
     name.strip_suffix(".lcsp").is_some_and(preview_stem).then_some(set_aside)
 }
 
@@ -905,9 +908,11 @@ fn held(path: &Path) -> std::io::Result<Held> {
     }
 }
 
-/// The number of smart previews in `dir` and their total size in bytes.
+/// The number of smart previews in `dir` and their total size in bytes, those a crash left set aside
+/// included.
 pub fn stats(dir: &Path) -> (usize, u64) {
-    files(dir).into_iter().fold((0usize, 0u64), |(count, bytes), path| {
+    let (found, aside) = scan(dir);
+    found.into_iter().chain(aside).fold((0usize, 0u64), |(count, bytes), path| {
         let size = std::fs::metadata(path).map_or(0, |m| m.len());
         (count.saturating_add(1), bytes.saturating_add(size))
     })
@@ -942,9 +947,11 @@ impl Existing {
 pub fn migrate(from: &Path, to: &Path, what: Existing) -> (usize, Vec<String>) {
     let (mut done, mut failed) = (0, Vec::new());
     let (mut previews, aside) = scan(from);
+    // previews set aside that can't go back: handled first, as one is in the way of its name's proof
+    let mut stuck = Vec::new();
     // previews a crash left renamed aside go back under their name
     for a in aside {
-        let Some(name) = a.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(ASIDE)).map(|n| a.with_file_name(n)) else {
+        let Some(name) = a.file_name().and_then(|n| n.to_str()).map(|n| a.with_file_name(without_aside(n).0)) else {
             continue;
         };
         // a file that isn't ours stays, whatever its name, and is reported ([`held`])
@@ -956,15 +963,18 @@ pub fn migrate(from: &Path, to: &Path, what: Existing) -> (usize, Vec<String>) {
         match back {
             Ok(()) if !previews.contains(&name) => previews.push(name),
             Ok(()) => {}
-            // the preview stays aside, and the next change of folder tries again
-            Err(err) => failed.push(format!("{}: {err}", a.display())),
+            // With Leave it stays aside in the folder no longer used, and nothing tries again (it was
+            // counted, so Leave was chosen for it); Move and Delete take it as one more preview here.
+            Err(err) if what == Existing::Leave => failed.push(format!("{}: {err}", a.display())),
+            Err(_) => stuck.push(a),
         }
     }
     if what == Existing::Leave {
         return (done, failed);
     }
-    for src in previews {
-        let Some((name, shard)) = src.file_name().and_then(|n| Some((n, n.to_str()?.get(..2)?))) else { continue };
+    for src in stuck.into_iter().chain(previews) {
+        // a preview set aside goes to the destination under its own name
+        let Some((name, shard)) = src.file_name().and_then(|n| n.to_str()).and_then(|n| Some((without_aside(n).0, n.get(..2)?))) else { continue };
         let dst = to.join(shard).join(name);
         // where `to` would show this very file if it were `from` by another name
         let mirror = src.strip_prefix(from).map_or_else(|_| dst.clone(), |rel| to.join(rel));

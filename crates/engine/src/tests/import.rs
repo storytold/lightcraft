@@ -3988,6 +3988,50 @@ fn smart_previews_folder_chosen_again_by_another_name_keeps_its_previews() {
     }
 }
 
+/// A smart preview a crash left set aside is one of the folder's previews: changing the folder asks
+/// what to do with it even when it is the only one, and Move or Delete leave nothing of it behind,
+/// also when a file that is not ours holds its name (review of #6896).
+#[test]
+fn smart_previews_left_aside_are_counted_and_follow_the_choice() {
+    for existing in ["move", "discard"] {
+        for taken in [false, true] {
+            let tag = format!("smart-aside-{existing}-{taken}");
+            let (mut s, lib, src, held) = library_with_smart_previews(&tag);
+            let from = s.media.smart_dir.clone().unwrap();
+            let (id, bytes) = held[0].clone();
+            let name = crate::smart::sharded_file_path(&from, s.catalog.photo(id).unwrap());
+            let mut aside = name.clone().into_os_string();
+            aside.push(".aside");
+            let aside = PathBuf::from(aside);
+            std::fs::rename(&name, &aside).unwrap();
+            let other = crate::smart::sharded_file_path(&from, s.catalog.photo(held[1].0).unwrap());
+            std::fs::remove_file(&other).unwrap();
+            if taken {
+                std::fs::write(&name, b"theirs").unwrap();
+            }
+            let away = temp_dir(&format!("{tag}-away"));
+            let to = away.join("proxies");
+            let err = s.execute("library.smartPreviewsLocation", &json!({"path": to.to_string_lossy()})).unwrap_err().to_string();
+            assert!(err.contains("existing"), "{existing} {taken}: the user is asked: {err}");
+            let r = s.execute("library.smartPreviewsLocation", &json!({"path": to.to_string_lossy(), "existing": existing})).unwrap();
+            assert_eq!(r["handled"], json!(1), "{existing} {taken}: {r}");
+            assert!(!aside.exists(), "{existing} {taken}: nothing of ours stays set aside in the old folder");
+            let moved = std::fs::read(crate::smart::sharded_file_path(&to, s.catalog.photo(id).unwrap())).ok();
+            assert_eq!(moved, (existing == "move").then_some(bytes), "{existing} {taken}");
+            if taken {
+                assert_eq!(std::fs::read(&name).unwrap(), b"theirs", "{existing}: a file that is not ours is kept");
+                assert_eq!(r["failed"].as_array().map(Vec::len), Some(1), "{existing}: and reported: {r}");
+            } else {
+                assert!(!name.exists(), "{existing}");
+            }
+            drop(s);
+            for d in [&lib, &away, &src] {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+    }
+}
+
 /// A link to the folder in use, a link to the library, and a shard of the new folder linked to one of
 /// the folder in use: no smart preview is ever removed as "already at its destination" (issue #6896).
 #[cfg(unix)]
