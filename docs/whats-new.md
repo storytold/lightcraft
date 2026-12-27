@@ -14,6 +14,11 @@
   the system doesn't keep the window clear of can still cover the bottom of the window, and on a very small screen
   or at a large display scale the smallest size can be taller than the room left.
 
+### Preview Color Grading Blending at full saturation
+- Hold Alt (Option on macOS) while dragging **Blending** to see how the tonal ranges mix. The preview shows wheels
+  that already have a tint at saturation 100. Release Alt to see your actual colours again while you keep dragging
+  (#6526).
+
 ### Lightroom Upright comes across
 - Photos edited in Lightroom with Upright Auto, Full, Level or Vertical now keep the correction Lightroom saved
   with the edit instead of being analysed again (issue #205), so they open framed as they are in Lightroom. Upright
@@ -319,6 +324,11 @@
 - With tasks running and changes that can't be saved, LightCraft asks twice before it quits. **Quit Anyway** at the first
   question and **Cancel** at the second dropped the photos that still waited to be imported, for example ones opened from
   Finder, without a word. They are imported now (issue #6948).
+
+### Opening a library after an update leaves online-only originals in the cloud
+- An update that changes how raws are decoded or how camera looks are fitted renews the Smart Previews made before it
+  when the library opens. That downloaded originals a cloud folder keeps online only. Now their older Smart Previews
+  stay, and **Build Smart Previews** renews them when you ask for it (issue #7148).
 
 ## 0.24.0 (2026-12-24)
 
