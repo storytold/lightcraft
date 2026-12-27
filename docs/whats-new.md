@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Lens database profiles fill the frame
+- A lens database profile whose distortion correction stretches the frame past its edges (for example a zoom at its
+  long end) now zooms the corrected photo in to fill the frame, as the cameras' own corrections do. It used to leave
+  a curved empty border along the edges (issue #3547). Barrel corrections are unchanged. A photo whose profile was
+  looked up earlier gets the new correction after Photo ▸ Reload from Disk.
+
 ### Fujifilm X-T5 film simulation looks
 - Open the profile browser on an X-T5 raw and choose from eleven colour film simulations under **X-T5 looks, fitted**,
   including REALA ACE and Nostalgic Neg. On 18 photos held out of the fit, the median difference from the camera's
