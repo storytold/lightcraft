@@ -312,15 +312,20 @@ impl FileMark {
         (inode != 0).then_some((info.volume_serial_number(), inode))
     }
 
-    /// Delete only the marked file or link, through the same handle used to check its mark.
+    /// Open the marked entry itself. Omit FILE_SHARE_DELETE so the name cannot
+    /// be swapped between verification and the operation on this handle.
     #[cfg(windows)]
-    pub(crate) fn discard_verified(&self, path: &Path) -> std::io::Result<()> {
+    fn verified_entry(&self, path: &Path) -> std::io::Result<std::fs::File> {
         use std::os::windows::fs::OpenOptionsExt;
 
         const DELETE: u32 = 0x0001_0000;
         const FILE_READ_ATTRIBUTES: u32 = 0x0080;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        let file = std::fs::OpenOptions::new().access_mode(DELETE | FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+        let file = std::fs::OpenOptions::new()
+            .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(3)
+            .open(path)?;
         let meta = file.metadata()?;
         if !(meta.is_file() || meta.is_symlink())
             || self.entry_id.is_none()
@@ -331,7 +336,22 @@ impl FileMark {
         {
             return Err(std::io::Error::other("file changed during export"));
         }
-        lightcraft_catalog::safe_file::discard_delete_handle(&file)
+        Ok(file)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn discard_verified(&self, path: &Path) -> std::io::Result<()> {
+        lightcraft_catalog::safe_file::discard_delete_handle(&self.verified_entry(path)?)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn rename_verified(&self, from: &Path, to: &Path) -> std::io::Result<Self> {
+        let file = self.verified_entry(from)?;
+        lightcraft_catalog::safe_file::rename_exclusive(&file, to)?;
+        // FAT derives the ID from the directory entry. After a successful move
+        // trust only this handle for the new ID, never a fresh lookup of the name.
+        // An unavailable ID leaves an unverifiable mark, not an unrecorded move.
+        Ok(Self { entry_id: Self::handle_id(&file), ..self.clone() })
     }
 
     /// Whether the file at `path` is known to be another one than the one `was` marked: both
@@ -1357,6 +1377,28 @@ impl Drop for Scratch {
 mod windows_tests {
     use super::{FileMark, Scratch};
     use std::fs;
+
+    #[test]
+    fn verified_rename_pins_the_source_and_never_replaces_the_destination() {
+        let dir = Scratch::claim("verified-rename");
+        let staged = dir.0.join("staged");
+        fs::create_dir(&staged).unwrap();
+        let source = staged.join("slide.part");
+        let target = dir.0.join("slide.jpg");
+        fs::write(&source, b"slide").unwrap();
+        fs::write(&target, b"theirs").unwrap();
+        let mark = FileMark::of(&source).unwrap();
+        let file = mark.verified_entry(&source).unwrap();
+        assert!(fs::rename(&source, staged.join("moved")).is_err());
+        assert!(lightcraft_catalog::safe_file::rename_exclusive(&file, &target).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"theirs");
+        drop(file);
+        fs::remove_file(&target).unwrap();
+        let moved = mark.rename_verified(&source, &target).unwrap();
+        assert!(moved.verifies(&target));
+        assert_eq!(fs::read(&target).unwrap(), b"slide");
+        assert!(!source.exists());
+    }
 
     #[test]
     fn discard_verified_refuses_a_replacement_and_removes_the_marked_file() {

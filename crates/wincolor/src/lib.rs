@@ -69,7 +69,7 @@ pub fn open_file_change_time(file: &std::fs::File) -> Option<i64> {
     win32::open_file_change_time(file)
 }
 
-/// Move a directory entry on the same volume only if the destination is free.
+/// Move the entry opened with DELETE access on the same volume only if the destination is free.
 #[cfg(windows)]
 pub use win32::rename_exclusive;
 
@@ -156,7 +156,7 @@ mod win32 {
     const MAX_NAME_BYTES: u32 = 64 << 10;
 
     // Make ordinary paths absolute before adding a verbatim prefix. The destination
-    // need not exist and a source symlink must be moved as a directory entry.
+    // need not exist.
     pub(super) fn wide_path(path: &std::path::Path) -> std::io::Result<Vec<u16>> {
         use std::os::windows::ffi::OsStrExt;
         use std::path::{Component, Prefix};
@@ -178,13 +178,24 @@ mod win32 {
         Ok(name)
     }
 
-    pub fn rename_exclusive(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
-        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    pub fn rename_exclusive(file: &std::fs::File, to: &std::path::Path) -> std::io::Result<()> {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_RENAME_INFO, FileRenameInfo, SetFileInformationByHandle};
 
-        let (from, to) = (wide_path(from)?, wide_path(to)?);
-        // SAFETY: both NUL-terminated buffers live through the call. Zero flags allow
-        // neither replacing another entry nor copying to a different volume.
-        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        let name = wide_path(to)?;
+        let bytes = size_of_val(name.as_slice());
+        let size = u32::try_from(size_of::<FILE_RENAME_INFO>() + bytes).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+        // Zero flags refuse replacement. RootDirectory is null for our absolute path.
+        let mut buffer = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
+        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        // SAFETY: usize aligns the header (including HANDLE). The allocation includes
+        // the entire UTF-16 tail and NUL, which FileNameLength excludes. Both the
+        // buffer and the verified source handle live through the synchronous call.
+        let ok = unsafe {
+            (*info).FileNameLength = (bytes - size_of::<u16>()) as u32;
+            std::ptr::copy_nonoverlapping(name.as_ptr(), (&raw mut (*info).FileName).cast::<u16>(), name.len());
+            SetFileInformationByHandle(file.as_raw_handle(), FileRenameInfo, info.cast(), size)
+        };
+        if ok == 0 {
             return Err(std::io::Error::last_os_error());
         }
         Ok(())

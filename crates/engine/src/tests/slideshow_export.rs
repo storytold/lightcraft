@@ -223,6 +223,28 @@ fn check_retargeted_slide(slide: u64) {
 }
 
 #[test]
+fn jpeg_late_failure_never_leaves_a_slide_at_a_missing_originals_path() {
+    let dir = Scratch::new("jpeg-missing-original");
+    let (mut s, ids) = session(2);
+    let missing = dir.path("Trip/Trip-001.jpg");
+    let id = s.catalog.alloc_photo_id();
+    let photo = Photo::new(id, Source::File { path: missing.clone() }, "Trip-001.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    // Without preflight the first slide occupies the missing original's path,
+    // then this directory blocks the second slide and triggers rollback.
+    std::fs::create_dir_all(dir.path("Trip/Trip-002.jpg")).unwrap();
+    let request = json!({"format": "jpeg", "path": dir.path("Trip"), "size": 64, "ids": ids, "wait": true});
+    let error = s.execute("slideshow.export", &request).unwrap_err();
+    assert!(!Path::new(&missing).exists(), "{error}");
+    assert!(error.to_string().contains("original of Trip-001.jpg"), "{error}");
+    assert_eq!(dir.files("Trip"), ["Trip-002.jpg"]);
+
+    // The same name in a different folder is still available.
+    export(&mut s, json!({"format": "jpeg", "path": dir.path("Other"), "name": "Trip", "size": 64, "ids": ids}));
+    assert_eq!(dir.files("Other"), ["Trip-001.jpg", "Trip-002.jpg"]);
+}
+
+#[test]
 fn jpeg_publication_undoes_overwrites_and_new_files_on_a_late_error() {
     let dir = Scratch::new("jpeg-rollback");
     let (mut s, ids) = session(3);

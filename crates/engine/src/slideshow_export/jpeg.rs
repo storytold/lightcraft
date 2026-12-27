@@ -18,8 +18,9 @@ thread_local! {
 }
 
 /// Only capability errors allow a fallback. Permission and I/O errors stop the export.
+#[cfg(not(windows))]
 fn native_move(a: &Path, b: &Path) -> io::Result<bool> {
-    #[cfg(all(test, not(windows)))]
+    #[cfg(test)]
     if LINKS_ONLY.get() {
         return Ok(false);
     }
@@ -33,19 +34,16 @@ fn native_move(a: &Path, b: &Path) -> io::Result<bool> {
             Err(e) => Err(e.into()),
         }
     }
-    #[cfg(windows)]
-    {
-        safe_file::rename_exclusive(a, b).map(|()| true)
-    }
-    #[cfg(not(any(windows, target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
     {
         let _ = (a, b);
         Ok(false)
     }
 }
 
+#[cfg(not(windows))]
 fn link_entry(from: &Path, to: &Path) -> io::Result<()> {
-    #[cfg(all(test, not(windows)))]
+    #[cfg(test)]
     if DENY_LINK.with_borrow(|mark| mark.as_ref().is_some_and(|m| m.verifies(from))) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
@@ -71,13 +69,14 @@ fn link_entry(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Only a private source may be unlinked after linking. Never clean up the
 /// destination by name on an error: another writer may already have replaced it.
+#[cfg(not(windows))]
 fn from_staging(from: &Path, to: &Path, linked: impl FnOnce()) -> io::Result<()> {
     if native_move(from, to)? {
         return Ok(());
     }
     link_entry(from, to)?;
     linked();
-    #[cfg(all(test, not(windows)))]
+    #[cfg(test)]
     if from.parent() != to.parent() && FAIL_UNLINK.replace(false) {
         return Err(io::Error::other("private unlink failed"));
     }
@@ -87,11 +86,8 @@ fn from_staging(from: &Path, to: &Path, linked: impl FnOnce()) -> io::Result<()>
 /// On Unix, neither an exchange nor a rename into an empty slot prevents a
 /// directory arriving after the final check from moving with its contents.
 /// A directory cannot replace a regular file. Only replace our own reservation.
-fn into_staging(path: &Path, slot: &Path) -> io::Result<()> {
-    #[cfg(windows)]
-    if native_move(path, slot)? {
-        return Ok(());
-    }
+#[cfg(not(windows))]
+fn into_staging(path: &Path, slot: &Path, expected: &FileMark) -> io::Result<FileMark> {
     let reservation = fs::File::create_new(slot)?;
     let reserved = || safe_file::names_handle(slot, &reservation);
     if !reserved() {
@@ -101,7 +97,13 @@ fn into_staging(path: &Path, slot: &Path) -> io::Result<()> {
         if reserved() {
             let _ = fs::remove_file(slot);
         }
-    })
+    })?;
+    Ok(expected.clone())
+}
+
+#[cfg(windows)]
+fn into_staging(path: &Path, slot: &Path, expected: &FileMark) -> io::Result<FileMark> {
+    expected.rename_verified(path, slot)
 }
 
 fn is_slide_entry(path: &Path) -> bool {
@@ -109,6 +111,7 @@ fn is_slide_entry(path: &Path) -> bool {
 }
 
 /// Report whether a hard link was needed instead of an exclusive rename.
+#[cfg(not(windows))]
 fn move_entry(from: &Path, to: &Path) -> Result<bool, String> {
     let mut linked = false;
     from_staging(from, to, || linked = true).map_err(|e| format!("{} to {}: {e}", from.display(), to.display()))?;
@@ -135,21 +138,29 @@ fn identify(path: &Path) -> Result<FileMark, String> {
 
 /// Leave known replacements in place. Check again after moving in case a writer
 /// got there in between, and give their entry back without replacing anything.
-fn take(path: &Path, slot: &Path, expected: &FileMark) -> io::Result<()> {
+fn take(path: &Path, slot: &Path, expected: &FileMark) -> io::Result<FileMark> {
     take_with(path, slot, expected, into_staging)
 }
 
-fn take_with(path: &Path, slot: &Path, expected: &FileMark, move_file: impl FnOnce(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
+fn take_with(
+    path: &Path,
+    slot: &Path,
+    expected: &FileMark,
+    move_file: impl FnOnce(&Path, &Path, &FileMark) -> io::Result<FileMark>,
+) -> io::Result<FileMark> {
     if !expected.verifies(path) {
         fs::symlink_metadata(path)?; // Preserve NotFound so undo can restore a missing slide.
         return Err(io::Error::other("file changed during export"));
     }
-    move_file(path, slot)?;
-    if expected.verifies(slot) && is_slide_entry(slot) {
-        return Ok(());
+    let moved = move_file(path, slot, expected)?;
+    if moved.verifies(slot) && is_slide_entry(slot) {
+        return Ok(moved);
     }
+    // A Windows move selected the verified entry. A mismatch now means the
+    // private name changed or its new ID is unavailable. Do not move it again.
+    #[cfg(not(windows))]
     move_entry(slot, path).map_err(io::Error::other)?;
-    Err(io::Error::other("file changed during export"))
+    Err(io::Error::other(format!("{} or {} changed during export", path.display(), slot.display())))
 }
 
 struct Slide {
@@ -191,8 +202,7 @@ impl Slide {
                         check_restore_link(target, &backup, &old)?;
                     }
                 }
-                take(target, &backup, &old).map_err(|e| format!("{}: {e}", target.display()))?;
-                self.previous = Some(old);
+                self.previous = Some(take(target, &backup, &old).map_err(|e| format!("{}: {e}", target.display()))?);
             }
             Ok(_) => return Err(format!("{} is not a file", target.display())),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -202,6 +212,14 @@ impl Slide {
             return Err(CANCELLED.into());
         }
         self.check_output()?;
+        #[cfg(windows)]
+        {
+            self.output = self
+                .output
+                .rename_verified(&self.part.part, target)
+                .map_err(|e| format!("{} to {}: {e}", self.part.part.display(), target.display()))?;
+        }
+        #[cfg(not(windows))]
         from_staging(&self.part.part, target, || self.linked = true)
             .map_err(|e| format!("{} to {}: {e}", self.part.part.display(), target.display()))?;
         self.part.done = true;
@@ -223,7 +241,7 @@ impl Slide {
             guard.check_slideshow_commit(target)?;
             let slot = self.backup().with_extension("part");
             match take(target, &slot, &self.output) {
-                Ok(()) => cleanup = Self::discard(&slot, &self.output),
+                Ok(moved) => cleanup = Self::discard(&slot, &moved),
                 // A missing output is already gone. Still restore the old file exclusively.
                 Err(e) => {
                     let missing = |err: io::Error| err.kind() == io::ErrorKind::NotFound;
@@ -238,6 +256,9 @@ impl Slide {
             if !old.verifies(&backup) {
                 return Err(format!("{} changed during export", backup.display()));
             }
+            #[cfg(windows)]
+            old.rename_verified(&backup, target).map_err(|e| format!("{} to {}: {e}", backup.display(), target.display()))?;
+            #[cfg(not(windows))]
             move_entry(&backup, target)?;
             self.previous = None;
         }
@@ -246,9 +267,9 @@ impl Slide {
 
     fn discard(path: &Path, mark: &FileMark) -> Result<(), String> {
         let slot = path.with_extension("discard");
-        take(path, &slot, mark).map_err(|e| format!("{}: {e}", path.display()))?;
+        let _moved = take(path, &slot, mark).map_err(|e| format!("{}: {e}", path.display()))?;
         #[cfg(windows)]
-        let result = mark.discard_verified(&slot);
+        let result = _moved.discard_verified(&slot);
         #[cfg(not(windows))]
         let result = fs::remove_file(&slot);
         result.map_err(|e| format!("{}: {e}", slot.display()))
@@ -440,7 +461,7 @@ impl Sequence {
             if cancelled() {
                 return Err(CANCELLED.into());
             }
-            guard.check(&slide.part.target)?;
+            guard.check_jpeg_target(&slide.part.target)?;
         }
         self.save_names()?;
         let moved = std::cell::Cell::new(false);
@@ -679,13 +700,35 @@ mod tests {
         seq.stage(target.clone(), b"output").unwrap();
         let slide = &seq.slides[0];
         let old = identify(&target).unwrap();
-        let result = take_with(&target, &slide.backup(), &old, |from, to| {
+        let result = take_with(&target, &slide.backup(), &old, |from, to, expected| {
             replace(from);
-            into_staging(from, to)
+            into_staging(from, to, expected)
         });
         assert!(result.is_err());
         assert_eq!(fs::read(target).unwrap(), b"theirs");
         assert!(slide.output.verifies(&slide.part.part));
+    }
+
+    #[test]
+    fn rollback_uses_the_identity_returned_by_the_move() {
+        let root = Scratch::claim("jpeg-new-id");
+        let target = root.0.join("slide.jpg");
+        let seq = Sequence::new(&root.0).unwrap();
+        let slot = seq.dir.join("001.part");
+        fs::write(&target, b"output").unwrap();
+        let published = identify(&target).unwrap();
+        // Simulate a filesystem that assigns a different ID in the new directory.
+        let moved = take_with(&target, &slot, &published, |from, to, _| {
+            fs::copy(from, to)?;
+            fs::File::options().write(true).open(to)?.set_modified(fs::metadata(from)?.modified()?)?;
+            let mark = identify(to).unwrap();
+            assert!(!published.verifies(to));
+            fs::remove_file(from)?;
+            Ok(mark)
+        })
+        .unwrap();
+        Slide::discard(&slot, &moved).unwrap();
+        assert!(!target.exists() && !slot.exists());
     }
 
     #[test]
@@ -695,10 +738,12 @@ mod tests {
         fs::write(&target, b"output").unwrap();
         let incoming = identify(&target).unwrap();
         let slot = root.0.join("slide.prev");
-        let error = take_with(&target, &slot, &incoming, |from, to| {
+        let error = take_with(&target, &slot, &incoming, |from, to, expected| {
             fs::write(from, b"displaced")?;
-            into_staging(from, to)?;
-            fs::write(from, b"theirs")
+            // Inject a move that took the changed entry despite the initial check.
+            fs::rename(from, to)?;
+            fs::write(from, b"theirs")?;
+            Ok(expected.clone())
         })
         .unwrap_err()
         .to_string();
@@ -718,12 +763,12 @@ mod tests {
         let seq = Sequence::new(&root.0).unwrap();
         let slot = seq.dir.join("001.prev");
         // A directory arrived between the last check and the move.
-        assert!(into_staging(&target, &slot).is_err());
+        let mark = identify(&target).unwrap();
+        assert!(into_staging(&target, &slot, &mark).is_err());
         assert_eq!(fs::read(target.join("keep")).unwrap(), b"theirs");
         assert!(!slot.exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_directory_arriving_after_the_last_check_never_leaves_its_name() {
         let root = Scratch::claim("jpeg-folder");
@@ -733,13 +778,14 @@ mod tests {
         let mut seq = Sequence::new(&root.0).unwrap();
         seq.stage(target.clone(), b"output").unwrap();
         let slide = &seq.slides[0];
-        let result = take_with(&target, &slide.backup(), &old, |from, to| {
+        let result = take_with(&target, &slide.backup(), &old, |from, to, expected| {
             fs::remove_file(from)?;
             fs::create_dir(from)?;
             fs::write(from.join("keep"), b"theirs")?;
-            let result = into_staging(from, to);
+            let result = into_staging(from, to, expected);
             // Even an interruption here must leave the entire directory in place.
             assert_eq!(fs::read(from.join("keep")).unwrap(), b"theirs");
+            assert!(!to.exists());
             result
         });
         assert!(result.is_err());

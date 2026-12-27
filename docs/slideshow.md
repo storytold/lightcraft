@@ -52,7 +52,8 @@ video, and the slide being rendered; ✕ or `activity.cancel {id: taskId}` stops
 `<file>.part` file until the export is complete.
 
 For JPEGs, LightCraft prepares the sequence in a new hidden `.lc-slides-…` folder inside the destination.
-It checks all names before publishing the first slide and checks again before replacing each file. If you cancel
+It checks all names before publishing the first slide, including the names of missing originals in the
+destination folder. It checks again before replacing each file. If you cancel
 or the export fails, LightCraft tries to remove new slides and restore the previous files. If another program
 has changed a file, check the paths in the error message or `slideshow.exportStatus` before restoring anything
 by hand. Pass the original `taskId` to `slideshow.exportStatus` after starting another export. You can look up

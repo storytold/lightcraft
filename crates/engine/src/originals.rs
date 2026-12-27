@@ -234,12 +234,21 @@ impl OriginalGuard {
         self.slideshow = None;
     }
 
+    /// Once a new slide fills a missing original's path, rollback would have
+    /// to reject its own JPEG as a library original. Reserve that name up front.
+    pub(crate) fn check_jpeg_target(&self, target: &Path) -> Result<(), String> {
+        if std::fs::symlink_metadata(target).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            return self.check_new(target, true);
+        }
+        self.check(target)
+    }
+
     /// A plain original can become a link between slides. Re-list changed folders
     /// and follow all known links again, including previously dangling ones.
     pub(crate) fn check_slideshow_commit(&mut self, target: &Path) -> Result<(), String> {
         if let Err(e) = std::fs::symlink_metadata(target) {
             if e.kind() == std::io::ErrorKind::NotFound {
-                return self.check_new(target);
+                return self.check_new(target, false);
             }
             return Err(format!("{}: {e}", target.display()));
         }
@@ -282,7 +291,7 @@ impl OriginalGuard {
 
     fn check_target(&self, target: &Path, hard_links: bool) -> Result<(), String> {
         if std::fs::symlink_metadata(target).is_err() {
-            return self.check_new(target); // nothing there to replace
+            return self.check_new(target, false); // nothing there to replace
         }
         let mut names: Vec<String> = target.file_name().map(|n| n.to_string_lossy().to_lowercase()).into_iter().collect();
         if let Some(n) = std::fs::canonicalize(target).ok().and_then(|c| c.file_name().map(|n| n.to_string_lossy().to_lowercase())) {
@@ -391,8 +400,8 @@ impl OriginalGuard {
 
     /// A new file with a sidecar's name in that sidecar's folder would be read back as the
     /// photo's edits. The folders are compared by identity, so `sub/../` or a link counts.
-    fn check_new(&self, target: &Path) -> Result<(), String> {
-        if !is_xmp(target) {
+    fn check_new(&self, target: &Path, reserve_original: bool) -> Result<(), String> {
+        if !reserve_original && !is_xmp(target) {
             return Ok(());
         }
         let Some(name) = target.file_name().map(|n| n.to_string_lossy().to_lowercase()) else { return Ok(()) };
