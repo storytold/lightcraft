@@ -1256,7 +1256,12 @@ fn run_moves_holding(
             let _ = gate.recv_timeout(std::time::Duration::from_secs(60));
         }
     });
-    let worker = std::thread::spawn(move || moves.run(crate::import::MoveThread::Worker, &|| false));
+    // (the worker sees the file system as the calling thread's fault makes it look)
+    let fault = crate::import_move::injected_fault();
+    let worker = std::thread::spawn(move || {
+        inject(fault);
+        moves.run(crate::import::MoveThread::Worker, &|| false)
+    });
     at.recv_timeout(std::time::Duration::from_secs(60)).expect("the worker waits for the change under way");
     meanwhile();
     drop(reserved);
@@ -1267,7 +1272,13 @@ fn run_moves_holding(
 /// Run a Move's removals on another thread, as the desktop's import does.
 fn run_moves_elsewhere(cleanup: &mut crate::import::ImportCleanup, stop: bool) -> (usize, Vec<String>) {
     let moves = cleanup.take_moves().expect("the batch left originals to remove");
-    let done = std::thread::spawn(move || moves.run(crate::import::MoveThread::Worker, &|| stop)).join().unwrap();
+    let fault = crate::import_move::injected_fault();
+    let done = std::thread::spawn(move || {
+        inject(fault);
+        moves.run(crate::import::MoveThread::Worker, &|| stop)
+    })
+    .join()
+    .unwrap();
     assert!(cleanup.take_moves().is_none(), "taken once");
     (done.moved.len(), done.kept.into_iter().map(|k| k.reason).collect())
 }
@@ -1451,6 +1462,96 @@ fn a_move_worker_removing_an_original_does_not_block_the_next_batch() {
     assert_eq!(s.catalog.photos().count(), 0);
     assert_eq!((moved, kept.len()), (2, 0), "{kept:?}");
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Two files of one size and modification time (two pictures written in the same second, an original and its copy)
+/// are two files: which file a path holds is told by the number the file system gives it, never by size and time
+/// alone. Issue #5353 (on Windows every original stayed: each counted as another photo's file of the same size and
+/// time).
+#[test]
+fn two_files_of_one_size_and_time_are_told_apart() {
+    let base = temp_dir("identity");
+    let (a, b) = (base.join("a.png"), base.join("b.png"));
+    write_png(&a, 1);
+    std::fs::copy(&a, &b).unwrap();
+    let at = std::fs::metadata(&a).unwrap().modified().unwrap();
+    std::fs::File::options().write(true).open(&b).unwrap().set_modified(at).unwrap();
+    let (ia, ib) = (crate::import_move::FileId::of(&a).unwrap(), crate::import_move::FileId::of(&b).unwrap());
+    assert_eq!(ia.size_and_time(), ib.size_and_time(), "the two files have one size and time");
+    assert_ne!(ia, ib, "but are two files");
+    assert!(!ia.surely_same(&ib) && ia.surely_same(&crate::import_move::FileId::followed(&a).unwrap()));
+    let (sa, sb) = (crate::import_move::Stamp::of(&a).unwrap(), crate::import_move::Stamp::of(&b).unwrap());
+    assert_ne!(sa, sb);
+    // a file system that numbers no files can't tell them apart: they are not surely one either
+    inject(Fault::NoFileIds);
+    let (na, nb) = (crate::import_move::FileId::of(&a).unwrap(), crate::import_move::FileId::of(&b).unwrap());
+    inject(Fault::None);
+    assert_eq!(na, nb);
+    assert!(!na.surely_same(&nb));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Where the file system records no change time (some Windows volumes), a stamp can't tell a file rewritten in place
+/// with as many bytes and its dates set back: an original, or a backup, rewritten so after the comparison is compared
+/// byte for byte again before the original goes, and that original stays. Issue #5353 (on Windows a changed original
+/// was removed).
+#[test]
+fn a_rewrite_that_sets_the_dates_back_keeps_the_original_where_no_change_time_is_recorded() {
+    let rewrite = |path: &Path| {
+        let mut bytes = std::fs::read(path).unwrap();
+        let at = std::fs::metadata(path).unwrap().modified().unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0xff;
+        std::fs::write(path, &bytes).unwrap();
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(at).unwrap();
+    };
+    let id = |path: &Path| crate::import_move::FileId::of(path).unwrap();
+    // the original of a.png, then the backup of a.png's copy (a.png was compared and waits; b.png is compared later)
+    for (tag, backup) in [("blind-original", false), ("blind-backup", true)] {
+        let (base, s, mut cleanup) = committed_move(tag, backup);
+        let file = if backup {
+            base.join("bk").join(files_under(&base.join("bk")).into_iter().find(|f| f.ends_with("a.png")).unwrap())
+        } else {
+            base.join("card").join("a.png")
+        };
+        let before = id(&file);
+        inject(Fault::NoChangeTime);
+        let (moved, kept) = run_moves_with_claim_held(&s, &mut cleanup, || rewrite(&file));
+        inject(Fault::None);
+        assert_eq!(id(&file), before, "{tag}: the same file, size and time");
+        assert_eq!((moved, kept.len()), (1, 1), "{tag}: {kept:?}");
+        assert!(kept[0].contains("after it was compared"), "{tag}: {kept:?}");
+        assert_eq!(files_under(&base.join("card")), ["a.png"], "{tag}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    // unchanged, both go: the second read finds the same bytes
+    let (base, s, mut cleanup) = committed_move("blind-same", true);
+    inject(Fault::NoChangeTime);
+    let (moved, kept) = run_moves_with_claim_held(&s, &mut cleanup, || {});
+    inject(Fault::None);
+    assert_eq!((moved, kept.len()), (2, 0), "{kept:?}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Another photo given a waiting photo's own copy, through another spelling of its path, is no other user of the
+/// original: the copy is told by which file it is, not by how its path is written, and the original goes. Where the
+/// file system numbers no files the copy can't be told from either original (one size and time): both stay.
+#[test]
+fn another_photo_given_the_copy_under_another_spelling_lets_the_original_go() {
+    for (fault, moved_then) in [(Fault::None, 2), (Fault::NoFileIds, 0)] {
+        let (base, mut s, mut cleanup) = committed_move(&format!("own-spelling-{moved_then}"), false);
+        let other = another_photo(&mut s, &base);
+        std::fs::create_dir_all(base.join("out").join("sub")).unwrap();
+        let spelled = base.join("out").join("sub").join("..").join("a.png");
+        s.execute("photo.relink", &json!({"id": other, "path": spelled.to_string_lossy()})).unwrap();
+        assert!(photo_paths(&s).iter().any(|p| p.contains("..")), "the photo has the copy under another spelling");
+        inject(fault);
+        let (moved, kept) = run_moves_elsewhere(&mut cleanup, false);
+        inject(Fault::None);
+        assert_eq!((moved, kept.len()), (moved_then, 2 - moved_then), "{fault:?}: {kept:?}");
+        assert!(kept.iter().all(|k| k.contains("another photo")), "{kept:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 
 /// Each file the worker compared is looked at again, under the claim, right before the original goes: a copy removed
@@ -2110,6 +2211,8 @@ fn a_refused_copy_batch_leaves_no_copies_behind() {
 #[test]
 fn a_move_run_in_place_keeps_an_original_whose_name_a_change_under_way_reserved() {
     let (base, mut s, _waiting) = committed_move("in-place-reserved", false);
+    // (the system's Trash isn't there on every system; the plan is only held, never run)
+    s.trash = std::sync::Arc::new(PlanOnlyBin);
     let other = another_photo(&mut s, &base);
     let plan = crate::trash_job::TrashPlan::new(&s, &[lightcraft_catalog::PhotoId(other)], "photo.trashFiles").unwrap();
     let (release, released) = std::sync::mpsc::channel::<()>();
@@ -2132,6 +2235,15 @@ fn a_move_run_in_place_keeps_an_original_whose_name_a_change_under_way_reserved(
     assert_eq!(files_under(&card2), ["x.png"], "the reserved original stays, the other one is moved");
     assert_eq!(files_under(&base.join("out2")), ["x.png", "y.png"]);
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A Trash that takes nothing: a plan made with it holds its names on every system.
+struct PlanOnlyBin;
+
+impl crate::trash::Bin for PlanOnlyBin {
+    fn trash(&self, _path: &Path) -> Result<Option<PathBuf>, crate::trash::BinError> {
+        Err(crate::trash::BinError::Failed("this Trash takes nothing".into()))
+    }
 }
 
 /// A cancel that comes between two originals (set as the first one is unlinked) keeps the second: the worker reads the

@@ -1666,10 +1666,8 @@ struct Reported {
     path: String,
     /// Its file name, case-folded ([`move_key`]).
     key: String,
-    /// Which file it leads to (`None`: it could not be looked at).
+    /// Which file it leads to, with its size and modification time (`None`: it could not be looked at).
     id: Option<crate::import_move::FileId>,
-    /// Its size and modification time, through links (`None`: they could not be read).
-    look: Option<(u64, Option<std::time::SystemTime>)>,
     /// Nothing is there (it leads to no file, so to no original but, by name, one it names); `false` when it could be
     /// looked at, or the look failed another way (no permission, a drive not answering), when it might be any original.
     missing: bool,
@@ -1677,17 +1675,12 @@ struct Reported {
 
 impl Reported {
     fn look(path: &str) -> Reported {
-        let (id, look, missing) = match std::fs::metadata(path) {
-            Ok(m) => (Some(crate::import_move::FileId::from_meta(&m)), Some((m.len(), m.modified().ok())), false),
-            Err(e) => (None, None, e.kind() == std::io::ErrorKind::NotFound),
+        let (id, missing) = match crate::import_move::FileId::read(Path::new(path)) {
+            Ok(id) => (Some(id), false),
+            Err(e) => (None, e.kind() == std::io::ErrorKind::NotFound),
         };
-        Reported { path: normalize_import_path(path), key: move_key(path), id, look, missing }
+        Reported { path: normalize_import_path(path), key: move_key(path), id, missing }
     }
-}
-
-/// The size and modification time of the file `path` leads to (`None`: they could not be read).
-fn size_and_time(path: &Path) -> Option<(u64, Option<std::time::SystemTime>)> {
-    std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()))
 }
 
 /// At most this many rounds of resolving newly relinked paths before an original is kept (the library kept changing).
@@ -1763,8 +1756,9 @@ struct ComparedOriginal {
     /// Its file name, case-folded, with its size and modification time.
     key: String,
     look: Option<(u64, Option<std::time::SystemTime>)>,
-    /// Its photo's own copy (as named).
-    own: String,
+    /// Its photo's own copy, when it is known to be another file than the original: a file another photo was given
+    /// that is surely this one is no other user of the original, however its path is spelled.
+    own: Option<crate::import_move::FileId>,
 }
 
 /// The library's changes as a [`MoveFiles`] run heard of them.
@@ -1970,9 +1964,10 @@ fn compare_move(m: MovePlaced, stopped: &dyn Fn() -> bool) -> Result<ComparedOri
         return fail(m, "it could not be looked at again");
     }
     let from = p.src.to_string_lossy().to_string();
-    let (key, look) = (move_key(&from), size_and_time(&p.src));
-    // (unlinking the original never harms the photo's own copy: a virtual copy made of it since reports it)
-    let own = normalize_import_path(&p.dst.to_string_lossy());
+    let (key, look) = (move_key(&from), crate::import_move::FileId::followed(&p.src).map(|id| id.size_and_time()));
+    // (unlinking the original never harms the photo's own copy: another photo given it since reports it. A copy that is
+    // one file with the original, or whose identity can't be read, is not told apart from it: keep when in doubt)
+    let own = crate::import_move::FileId::followed(&p.dst).filter(|own| !original.iter().any(|o| o.surely_same(own)));
     Ok(ComparedOriginal { m, from, compared, names, original, key, look, own })
 }
 
@@ -2011,10 +2006,12 @@ fn remove_compared(
     if heard.changed.contains(&c.m.id) {
         return stays("the photo was undone, removed or relinked in the library");
     }
-    let others = || heard.reported.iter().filter(|r| r.path != c.own);
+    // (the photo's own copy is told by which file it is, never by how its path is spelled: one file has many spellings)
+    let own = |r: &Reported| r.id.as_ref().zip(c.own.as_ref()).is_some_and(|(id, own)| id.surely_same(own));
+    let others = || heard.reported.iter().filter(|r| !own(r));
     // the same file: by name, by identity, or (keep when in doubt: another mount of a share has other
     // identities) by its file name, unless it is readable and differs from the original in size or time
-    let same_name = |r: &Reported| r.key == c.key && !matches!((r.look, c.look), (Some(a), Some(b)) if a != b);
+    let same_name = |r: &Reported| r.key == c.key && !matches!((r.id.as_ref().map(|id| id.size_and_time()), c.look), (Some(a), Some(b)) if a != b);
     if others().any(|r| c.names.contains(&r.path) || r.id.as_ref().is_some_and(|id| c.original.contains(id)) || same_name(r)) {
         return stays("another photo in the library uses it now");
     }

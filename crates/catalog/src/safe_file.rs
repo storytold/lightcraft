@@ -1063,6 +1063,11 @@ pub fn open_file_id(file: &File) -> Option<(u64, [u8; 16])> {
 #[cfg(windows)]
 pub use lightcraft_wincolor::discard_open_output;
 
+/// When an opened file last changed in any way ([`lightcraft_wincolor::open_file_change_time`]): a write that sets the
+/// dates back still moves it.
+#[cfg(windows)]
+pub use lightcraft_wincolor::open_file_change_time;
+
 /// The full 128-bit ID only, without [`open_file_id`]'s fallback to the shorter index, which two files on ReFS can
 /// share: for a check where taking two files for one would lose one of them.
 #[cfg(windows)]
