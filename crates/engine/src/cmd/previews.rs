@@ -42,8 +42,9 @@ pub(crate) struct BuildSizes {
 
 impl BuildSizes {
     fn record(&self, photo: lightcraft_catalog::PhotoId, edge: usize, requested: usize) {
-        // A cache hit already used the size tolerance. Only a full view earns the whole step.
-        if self.minimum.is_some() && edge < requested {
+        // A cache hit already used the size tolerance. Only a full view earns the whole step
+        // (a small original's view within the tolerance of its own size is full).
+        if self.minimum.is_some() && self.falls_short(edge, requested) {
             self.smaller.store(true, Ordering::Relaxed);
         }
         if edge > STANDARD_EDGE
@@ -53,12 +54,17 @@ impl BuildSizes {
         }
     }
 
+    /// Whether a view of `edge` is short of `requested`. A small original's view at its own size
+    /// (within the tolerance) covers any larger request, so it is not short.
+    fn falls_short(&self, edge: usize, requested: usize) -> bool {
+        let small_original = self.step.is_some_and(|step| requested < step);
+        edge < requested && (!small_original || (edge as f64) < requested as f64 * 0.99)
+    }
+
     /// A reused view may be up to the size tolerance short of what was asked. Keep its real size,
     /// so a later size check doesn't allow that tolerance a second time.
     fn record_reused(&self, edge: usize, requested: usize) {
-        // A small original's view at its own size (within the tolerance) covers any larger request.
-        let small_original = self.step.is_some_and(|step| requested < step);
-        if edge < requested && (!small_original || (edge as f64) < requested as f64 * 0.99) {
+        if self.falls_short(edge, requested) {
             let mut smallest = self.smallest_reused.lock().unwrap_or_else(PoisonError::into_inner);
             *smallest = Some(smallest.map_or(edge, |smallest| smallest.min(edge)));
         }
@@ -2205,6 +2211,24 @@ mod tests {
         assert!(live.sizes.prepared_edge(640) < 640, "the current build recorded the smaller cached view");
         assert!(!super::built_for(&jobs, Some(&old.sizes)));
         assert_eq!(old.sizes.prepared_edge(640), 640, "the old build's accounting is frozen");
+    }
+
+    // A small original's cached view within the tolerance of its own size is a full view.
+    #[test]
+    fn a_small_original_within_tolerance_keeps_the_prepared_edge() {
+        let sizes = |step| super::BuildSizes { minimum: Some(2048), step, ..Default::default() };
+        let small = sizes(Some(3072));
+        small.record(lightcraft_catalog::PhotoId(1), 2975, 3000);
+        small.record_reused(2975, 3000);
+        assert_eq!(small.prepared_edge(3072), 3072);
+        assert_eq!(small.limit_to_reused(3072), 3072);
+        small.record(lightcraft_catalog::PhotoId(1), 2900, 3000);
+        small.record_reused(2900, 3000);
+        assert_eq!(small.prepared_edge(3072), 2048);
+        assert_eq!(small.limit_to_reused(3072), 2900);
+        let full = sizes(Some(3000));
+        full.record(lightcraft_catalog::PhotoId(1), 2975, 3000);
+        assert_eq!(full.prepared_edge(3000), 2048, "a view short of a full-sized request is short");
     }
 
     #[test]
