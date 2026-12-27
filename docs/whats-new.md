@@ -233,6 +233,11 @@
   library again. On desktop, LightCraft backs up the old catalog files in the library folder before upgrading.
   See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
 
+### Changing only the letter case of a file name in a folder that can't be listed (Windows)
+- In a folder whose files you may change but not list, renaming `img.jpg` to `IMG.jpg` gave `IMG-1.jpg`. It gives
+  `IMG.jpg` now, unless the file has more than one name on disk (hard links) or its drive gives no full 128-bit file
+  id: then LightCraft can't tell and still numbers the name (issue #6854).
+
 ### An import the library refuses says why
 - When the library could not take the photos of an import (for example an older library in a folder that can't be written
   to), the message counted them as "not readable". It now says that adding them failed, and why. Photos that were added
