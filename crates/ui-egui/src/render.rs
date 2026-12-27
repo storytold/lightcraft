@@ -740,6 +740,10 @@ pub struct Renderer {
     prefetched: HashMap<Slot, (u64, PhotoId)>,
     /// Thumbnail requests owned solely by loupe look-ahead, keyed by slot and request id.
     ahead_thumbnails: HashMap<Slot, u64>,
+    /// The photo view (grid, loupe, compare, people or map) has been drawn with part of it on
+    /// screen at least once, so it has asked for every picture it needs or needs none: see
+    /// [`Self::note_view_drawn`].
+    view_drawn: bool,
     /// Stand-ins asked for with permission to fall back to developing the original.
     ahead_fallback: std::collections::HashSet<Slot>,
     /// The working memory the look-ahead estimated for the job it asked for in a slot: a stand-in
@@ -750,12 +754,15 @@ pub struct Renderer {
     /// Look-ahead jobs no longer wanted while their worker was still running: request id → estimated
     /// working memory, held until that worker's result arrives (see [`Self::ahead_orphaned`]).
     ahead_orphans: HashMap<u64, u64>,
-    /// Variant key → frame it was last asked for (LRU of [`Slot::Variant`] textures).
+    /// Variant key → drawn frame it was last asked for (LRU of [`Slot::Variant`] textures).
     variant_used: HashMap<u64, u64>,
     /// How many variants the last frame's views showed at once (see [`Self::want_variants`]).
     variant_want: usize,
-    /// Frames polled so far.
-    frame: u64,
+    /// Frames drawn so far ([`Self::frame_drawn`]). Variant demand ages by these, not by polls: a
+    /// hidden window's logic ticks poll but draw no view, so they ask for nothing.
+    frames_drawn: u64,
+    /// [`Self::frames_drawn`] when variant demand was last aged ([`Self::evict_variants`]).
+    variants_aged: u64,
     /// Slideshow slides may be held ([`Self::release_slides`] has something to do).
     slides_live: bool,
     /// The [`Slot::SecondTile`] index each photo shown in the second window keeps while it stays.
@@ -938,13 +945,15 @@ impl Renderer {
             thumb_failed_at: HashMap::new(),
             prefetched: HashMap::new(),
             ahead_thumbnails: HashMap::new(),
+            view_drawn: false,
             ahead_fallback: std::collections::HashSet::new(),
             ahead_cost: HashMap::new(),
             fallback_deferred: HashMap::new(),
             ahead_orphans: HashMap::new(),
             variant_used: HashMap::new(),
             variant_want: 0,
-            frame: 0,
+            frames_drawn: 0,
+            variants_aged: 0,
             slides_live: false,
             second_tiles: HashMap::new(),
             second_grid: Default::default(),
@@ -1948,6 +1957,9 @@ impl Renderer {
         self.ahead_thumbnails.clear();
         self.ahead_fallback.clear();
         self.pending.clear();
+        // nothing is asked for now, and that is not nothing needed: the view asks again when it is
+        // next drawn (a screen profile that arrives after the first frame must not end startup)
+        self.view_drawn = false;
         self.queue.clear();
         self.free_natives();
     }
@@ -2048,6 +2060,59 @@ impl Renderer {
     /// Requests queued or running, excluding background preparation of neighbouring photos.
     pub fn in_flight_without_prefetch(&self) -> usize {
         self.pending.keys().filter(|slot| !matches!(slot, Slot::Prefetch(_))).count()
+    }
+
+    /// The photo view was drawn into `area` this frame, after the view's own code ran: it has asked
+    /// for every picture it shows, or needs none (an empty library, the map, people, photos whose
+    /// originals are offline). Called where the photo view is drawn (the docked workspace and full
+    /// screen), so no view has to remember it. A frame that draws no view (the first one, which
+    /// waits for its fonts, or a modal's shield pass) never gets here; a view with nothing of it on
+    /// screen (panels laid out past the edges of an empty screen) records nothing either: it has
+    /// not asked for what it shows (issue #260).
+    pub fn note_view_drawn(&mut self, ctx: &egui::Context, area: egui::Rect) {
+        if self.view_drawn {
+            return;
+        }
+        let shown = area.intersect(ctx.content_rect());
+        if shown.width() >= 1.0 && shown.height() >= 1.0 {
+            self.view_drawn = true;
+        }
+    }
+
+    /// Renders the view on screen still waits for before it shows its first pictures: the loupe's,
+    /// a compare pane's or the second window's frame, a thumbnail that has no picture yet (whoever
+    /// asked for it, at whatever priority: the cells near the view count too, which keeps the rule
+    /// simple), or a variant picture (the People view's faces, a preset browser's). Background
+    /// work is left out: neighbours' prefetch and look-ahead, a rendered thumbnail replacing one
+    /// already shown (such as a camera preview), scopes and histograms. A render that failed is no
+    /// longer waited for: the view shows the failure. `None` until the photo view has been drawn
+    /// ([`Self::note_view_drawn`]): before that, nothing asked for is not nothing needed. Startup
+    /// has restored the last view when this is `Some(0)` (issue #260).
+    pub fn first_view_waiting(&self) -> Option<usize> {
+        if !self.view_drawn {
+            return None;
+        }
+        let has_picture = |id: PhotoId| [Slot::Thumb(id), Slot::ThumbQuick(id)].iter().any(|s| self.textures.contains_key(s));
+        let ahead = |slot: &Slot| self.requests.get(slot).is_some_and(|r| self.ahead_thumbnails.get(slot) == Some(&r.id));
+        let waiting = self
+            .pending
+            .keys()
+            .filter(|slot| match slot {
+                Slot::Main
+                | Slot::Preview
+                | Slot::Region
+                | Slot::RegionBefore
+                | Slot::Before
+                | Slot::Compare(_)
+                | Slot::CompareRegion(_)
+                | Slot::Second
+                | Slot::SecondTile(_)
+                | Slot::Variant(_) => true,
+                Slot::Thumb(id) | Slot::ThumbQuick(id) => !ahead(slot) && !has_picture(*id),
+                _ => false,
+            })
+            .count();
+        Some(waiting)
     }
 
     /// Yield to native render workers until a result is ready or the timeout expires.
@@ -2269,7 +2334,7 @@ impl Renderer {
     pub fn variant(&mut self, job: RenderJob) -> Option<&Tex> {
         let key = job.key;
         let slot = Slot::Variant(key);
-        self.variant_used.insert(key, self.frame);
+        self.variant_used.insert(key, self.frames_drawn);
         if !self.textures.contains_key(&slot) {
             self.request(slot, job, VARIANT_PRIORITY);
         }
@@ -2294,10 +2359,16 @@ impl Renderer {
         self.textures.keys().filter(|s| matches!(s, Slot::Variant(_))).count()
     }
 
-    /// Drop variant jobs nobody asked for in the last frames, and the least recently used
-    /// variant textures beyond the budget.
+    /// Drop variant jobs nobody asked for in the last drawn frames, and the least recently used
+    /// variant textures beyond the budget. Only once a frame has been drawn since the last time:
+    /// a hidden window's logic ticks draw no view, so they neither age the views' asks away nor
+    /// reset the budget the views set (issue #260).
     fn evict_variants(&mut self) {
-        let now = self.frame;
+        if self.variants_aged == self.frames_drawn {
+            return;
+        }
+        self.variants_aged = self.frames_drawn;
+        let now = self.frames_drawn;
         let stale = |used: Option<&u64>| used.is_none_or(|f| now.saturating_sub(*f) > 2);
         let used = &self.variant_used;
         let dropped = self.pool.reprioritize(|s, p| match s {
@@ -2394,7 +2465,6 @@ impl Renderer {
         self.preview_generation = Some((Arc::downgrade(cache), generation));
         self.follow_catalog(&session.catalog, &session.media.availability);
         self.follow_profiles(&session.media.imported_profiles, &session.media.camera_profiles);
-        self.frame += 1;
         self.trim_stages();
         // before the results are collected: one that comes later wakes the window
         #[cfg(not(target_arch = "wasm32"))]
@@ -3219,6 +3289,7 @@ impl Renderer {
     /// ticks of a hidden window, where no view draws, and counting those would age the asks away
     /// before the first frame drawn after the window comes back.
     pub fn frame_drawn(&mut self) {
+        self.frames_drawn = self.frames_drawn.saturating_add(1);
         std::mem::swap(&mut self.thumbs_asked, &mut self.thumbs_asked_last);
         self.thumbs_asked.clear();
     }

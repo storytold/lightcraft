@@ -29,6 +29,15 @@
 - Guided Upright doesn't come across yet (Lightroom's guides aren't read), and the import report says so. The
   report no longer lists Lightroom's Upright analysis fields as adjustments that weren't imported.
 
+### The log says how far a start got
+- When LightCraft closes or stops responding while it is still starting, the log now says what it was doing: reading
+  the settings, starting the window, opening the library, drawing the first frame or restoring the last view. The next
+  start writes which step an unfinished start stopped at and how long into the start that step was last recorded (a
+  start that hangs is recorded again after 10, 30 and 120 s), and a start that takes unusually long notes its step in
+  the log while it waits (part of issue #260). The short wait for the photo view that every start has is only recorded
+  when it lasts. With `--memory`, `LIGHTCRAFT_NO_PREFS`, a settings folder that can't be written or one without file
+  locks (some network shares), the steps go to the log only and the next start can't report one that stopped.
+
 ### The import review keeps up with big scans
 - The import review no longer copies its whole list of files on every frame, and its counts and file type buttons
   no longer build a piece of text per file when the file's type is already in upper case (a lower-case extension,

@@ -7661,3 +7661,55 @@ fn desktop_host_asks_the_os_fallback_for_bengali() {
     assert!(h.painted_text().iter().any(|t| t.contains("নমস্কার")), "Bengali search text was painted");
     assert!(asked.asked("Beng"), "desktop host asked the OS fallback for a Bengali face");
 }
+
+/// Issue #260: the People view holds its unnamed faces back while they are put in order for the
+/// first time, so it has asked for none of their pictures yet: drawing it then is not a view that
+/// has said what it needs. Once the order is in, it is.
+#[test]
+fn the_people_view_has_not_said_what_it_needs_while_its_faces_wait_for_their_order() {
+    let mut h = demo([1600.0, 1000.0]);
+    h.app.ui.view = crate::state::ViewMode::People;
+    h.step();
+    h.step();
+    // a fresh start in the People view, with the unnamed faces still being put in order
+    h.app.renderer.forget_all();
+    let face = crate::panels::unnamed::UnnamedFace {
+        photo: 1,
+        index: 0,
+        view: lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.3, y1: 0.3 },
+        suggestion: None,
+    };
+    let waiting = crate::panels::unnamed::Unnamed { total: 1, faces: vec![face], ordered: false, ready: true, ordering: true };
+    let asked = |h: &mut Headless| crate::panels::unnamed::Asked::now(&mut h.app, 0.0);
+    let then = asked(&mut h);
+    h.app.caches.unnamed = Some((then, std::sync::Arc::new(waiting.clone())));
+    h.step();
+    assert!(h.app.caches.unnamed.as_ref().is_some_and(|(_, l)| l.is_waiting()), "the faces still wait for their order");
+    assert_eq!(h.app.renderer.first_view_waiting(), None, "faces held back are not faces needing nothing");
+
+    let then = asked(&mut h);
+    h.app.caches.unnamed = Some((then, std::sync::Arc::new(crate::panels::unnamed::Unnamed { ordered: true, ordering: false, ..waiting })));
+    h.step();
+    assert!(h.app.renderer.first_view_waiting().is_some(), "with the order in, the view has asked for what it shows");
+}
+
+/// Issue #260: startup ends once the photo view's own pictures are in, but a frame that drew no
+/// view must not pass for that. A start's first frame is one: it waits for its fonts and draws
+/// nothing, so the view has asked for nothing yet. Once drawn, it has said what it needs, and
+/// then its pictures are already asked for.
+#[test]
+fn the_first_view_has_not_said_what_it_needs_until_it_is_drawn() {
+    let mut h = demo([1600.0, 1000.0]);
+    h.step();
+    assert_eq!(h.app.renderer.first_view_waiting(), None, "the first frame drew no view: asking for nothing is not needing nothing");
+    let mut first = None;
+    for _ in 0..8 {
+        h.step();
+        if let Some(waiting) = h.app.renderer.first_view_waiting() {
+            first.get_or_insert(waiting);
+        }
+    }
+    assert!(first.is_some_and(|waiting| waiting > 0), "once drawn, the grid waits for its own thumbnails: {first:?}");
+    assert!(h.settle(SETTLE));
+    assert_eq!(h.app.renderer.first_view_waiting(), Some(0), "and its pictures come in");
+}

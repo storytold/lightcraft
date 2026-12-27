@@ -248,6 +248,15 @@ fn wanted_accelerator(accel: Option<Accelerator>, sc: &str, text_focus: bool, ca
     if capturing || (text_focus && yields_to_text(sc)) { None } else { accel }
 }
 
+/// What the user did through the menu bar in one frame ([`NativeMenu::update`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MenuFrame {
+    /// Quit was chosen.
+    pub quit: bool,
+    /// An item was chosen, by click or shortcut, whether or not it could run.
+    pub chosen: bool,
+}
+
 pub struct NativeMenu {
     menu: Menu,
     items: HashMap<String, Item>,
@@ -614,12 +623,14 @@ impl NativeMenu {
     }
 
     /// Per frame: run chosen items, then sync labels / enabled / checked and the text-focus
-    /// accelerators with the app state. Returns whether Quit was chosen: the caller saves
-    /// everything and exits the process itself (closing the viewport while AppKit terminates the
-    /// app can crash in winit's teardown, PR #444).
-    pub fn update(&mut self, app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
+    /// accelerators with the app state. Returns whether Quit was chosen (the caller saves
+    /// everything and exits the process itself: closing the viewport while AppKit terminates the
+    /// app can crash in winit's teardown, PR #444) and whether the user chose any item, by click
+    /// or shortcut: input that never passes through egui, so startup learns of it here (#260).
+    pub fn update(&mut self, app: &mut LightcraftApp, ctx: &egui::Context) -> MenuFrame {
         lightcraft_ui_egui::i18n::set_language(app.ui.language);
         let mut quit = false;
+        let mut chosen = false;
         while let Ok(key) = self.rx.try_recv() {
             // Resolve the native id to its command, then let the shared policy decide. Native menu
             // events never reach `shortcuts::handle`, so this is the one guard for AppKit's
@@ -632,6 +643,7 @@ impl NativeMenu {
             } else {
                 continue;
             };
+            chosen = true;
             if lightcraft_ui_egui::menubar::run_native_command(app, &cmd, params) == lightcraft_ui_egui::menubar::NativeCommand::Quit {
                 quit = true;
             }
@@ -640,7 +652,7 @@ impl NativeMenu {
         // syncing this one would take ⌘V and the like from the panel's text fields again.
         match crate::panel_menu::frame() {
             Bar::Own => {}
-            Bar::Panel => return quit,
+            Bar::Panel => return MenuFrame { quit, chosen },
             Bar::Restore(_panel_bar) => self.menu.init_for_nsapp(),
         }
         let bar = menu_bar(app);
@@ -672,7 +684,7 @@ impl NativeMenu {
             self.accelerators_pending = pending;
             self.publish_shortcuts(app);
         }
-        quit
+        MenuFrame { quit, chosen }
     }
 }
 

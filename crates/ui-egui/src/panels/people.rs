@@ -68,6 +68,15 @@ pub(super) fn fit(painter: &egui::Painter, text: &str, font: egui::FontId, max_w
     (1..chars.len()).rev().map(|n| chars[..n].iter().collect::<String>() + "…").find(|s| width(s) <= max_w).unwrap_or_else(|| "…".to_string())
 }
 
+/// The list of people was drawn, but its unnamed faces are held back while they are put in order
+/// for the first time ([`super::unnamed::Unnamed::is_waiting`]): their pictures have not been asked
+/// for yet, so the view has not said what it needs (issue #260).
+pub fn holds_back_faces(app: &LightcraftApp) -> bool {
+    app.ui.view == crate::state::ViewMode::People
+        && app.ui.person_page.is_none()
+        && app.caches.unnamed.as_ref().is_some_and(|(_, list)| list.is_waiting())
+}
+
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if let Some(name) = app.ui.person_page.clone() {
         return super::person::show(app, ui, &name);

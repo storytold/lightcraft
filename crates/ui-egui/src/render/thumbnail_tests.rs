@@ -3765,3 +3765,119 @@ fn the_grid_asks_again_only_when_its_photos_profile_content_changes() {
     let (_, job) = take_job(&work);
     assert_ne!(job.key, first, "under the new content's key");
 }
+
+/// Issue #260: startup has restored the last view once the view's own pictures are in. A rendered
+/// thumbnail replacing one already shown, or a neighbour's prefetch, is background work that a
+/// grid of raws (and every scroll through it) keeps queueing: it must not hold startup open.
+#[test]
+fn the_first_view_waits_for_its_own_pictures_not_background_work() {
+    let (mut app, work, ctx) = fixture();
+    let id = PhotoId(1);
+    app.renderer.note_view_drawn(&ctx, ctx.content_rect());
+    // a cell on screen with no picture yet: the view waits for it
+    request(&mut app);
+    assert!(app.renderer.first_view_waiting().is_some_and(|n| n > 0));
+    let (slot, j) = take_job(&work);
+    finish(&mut app, &work, &ctx, slot, j.run());
+    assert_eq!(app.renderer.first_view_waiting(), Some(0), "the cell has its picture");
+
+    // a background render replacing that picture, and a neighbour's prefetch: still in flight
+    let replacement = app.session.thumb_job(id, 512).unwrap();
+    app.renderer.request(Slot::Thumb(id), replacement, crate::panels::grid::BACKGROUND_THUMB_PRIORITY);
+    let prefetch = app.session.render_job(id, 48, 48, false, true).unwrap();
+    app.renderer.prefetch(Slot::Prefetch(0), prefetch, 4);
+    assert!(app.renderer.in_flight() >= 2, "background work is pending");
+    assert_eq!(app.renderer.first_view_waiting(), Some(0), "and the view is not waiting for it");
+
+    // the loupe's frame is the view's own picture, whatever else is in flight
+    let main = app.session.render_job(id, 64, 64, false, true).unwrap();
+    app.renderer.request(Slot::Main, main, 100);
+    assert!(app.renderer.first_view_waiting().is_some_and(|n| n > 0));
+    let (slot, j) = {
+        let mut work = work.borrow_mut();
+        let i = work.jobs.iter().position(|(s, _)| *s == Slot::Main).unwrap();
+        work.jobs.remove(i)
+    };
+    finish(&mut app, &work, &ctx, slot, j.run());
+    assert!(app.renderer.in_flight() > 0, "background work is still pending");
+    assert_eq!(app.renderer.first_view_waiting(), Some(0), "the view is restored");
+}
+
+/// Issue #260: a renderer that starts over (here a new screen profile, which arrives from a worker
+/// after the first frame) drops every request; until the view is drawn again and asks anew, it is
+/// not a view whose pictures are all in.
+#[test]
+fn a_renderer_reset_is_not_the_first_view_restored() {
+    let (mut app, work, ctx) = fixture();
+    app.renderer.note_view_drawn(&ctx, ctx.content_rect());
+    request(&mut app);
+    assert!(app.renderer.first_view_waiting().is_some_and(|n| n > 0), "a cell waits for its picture");
+    let p3 =
+        lightcraft_engine::display::Display::from_bytes("p3.icc", &lightcraft_codecs::icc::write_named(lightcraft_codecs::NamedSpace::DisplayP3))
+            .unwrap();
+    app.renderer.set_display(Some(Arc::new(p3)));
+    assert_eq!(app.renderer.first_view_waiting(), None, "nothing asked for since the reset is not nothing needed");
+
+    app.renderer.note_view_drawn(&ctx, ctx.content_rect());
+    request(&mut app);
+    assert!(app.renderer.first_view_waiting().is_some_and(|n| n > 0), "drawn again, the view waits for its picture");
+    let (slot, j) = take_job(&work);
+    finish(&mut app, &work, &ctx, slot, j.run());
+    assert_eq!(app.renderer.first_view_waiting(), Some(0), "and is restored once it comes in");
+}
+
+/// Issue #260: a thumbnail with no picture yet is waited for whoever asked for it and at whatever
+/// priority (a cell drawn by a second caller can leave a lower one recorded), and so are variant
+/// pictures, such as the People view's faces.
+#[test]
+fn the_first_view_waits_for_any_missing_thumbnail_and_its_faces() {
+    let (mut app, work, ctx) = fixture();
+    app.renderer.note_view_drawn(&ctx, ctx.content_rect());
+    crate::panels::grid::request_thumb(&mut app, PhotoId(1), 256, 5);
+    assert!(app.renderer.first_view_waiting().is_some_and(|n| n > 0), "a thumbnail asked for below the grid's priority");
+    let (slot, j) = take_job(&work);
+    finish(&mut app, &work, &ctx, slot, j.run());
+    assert_eq!(app.renderer.first_view_waiting(), Some(0), "it has its picture");
+
+    let face = app.session.thumb_job(PhotoId(1), 256).unwrap();
+    assert!(app.renderer.variant(face).is_none());
+    assert!(app.renderer.first_view_waiting().is_some_and(|n| n > 0), "a face the view shows");
+    let (slot, j) = take_job(&work);
+    finish(&mut app, &work, &ctx, slot, j.run());
+    assert_eq!(app.renderer.first_view_waiting(), Some(0), "the face is in");
+}
+
+/// Issue #260: a hidden window still runs the logic ticks, which poll the renderer but draw no view.
+/// A People face queued behind other work must stay asked for across those ticks: dropping it would
+/// let startup end while the face is still missing.
+#[test]
+fn a_queued_face_outlasts_hidden_ticks_and_holds_startup_open() {
+    struct Busy;
+    impl RenderOffload for Busy {
+        fn try_start(&mut self, _: Slot, job: RenderJob) -> Option<RenderJob> {
+            Some(job)
+        }
+        fn finished(&mut self) -> Vec<(Slot, RenderResult, f64)> {
+            Vec::new()
+        }
+    }
+    let (mut app, work, ctx) = fixture();
+    app.renderer.set_offload(Box::new(Busy));
+    app.renderer.note_view_drawn(&ctx, ctx.content_rect());
+    let face = app.session.thumb_job(PhotoId(1), 256).unwrap();
+    let key = face.key;
+    assert!(app.renderer.variant(face).is_none());
+    app.renderer.frame_drawn();
+    for _ in 0..6 {
+        app.renderer.poll(&ctx, &mut app.session);
+    }
+    assert!(app.renderer.is_pending(Slot::Variant(key)), "the face is still asked for after hidden ticks");
+    assert!(app.renderer.first_view_waiting().is_some_and(|n| n > 0), "startup waits for the face");
+
+    app.renderer.set_offload(Box::new(Manual(work.clone())));
+    app.renderer.poll(&ctx, &mut app.session);
+    let (slot, j) = take_job(&work);
+    assert_eq!(slot, Slot::Variant(key));
+    finish(&mut app, &work, &ctx, slot, j.run());
+    assert_eq!(app.renderer.first_view_waiting(), Some(0), "the face is in");
+}
