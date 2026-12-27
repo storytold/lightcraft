@@ -233,8 +233,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // another crop): a texture's whole-pixel size is a little off the exact aspect, and the crop
     // tool's overlays need the frame's own geometry.
     let display_aspect = visible_texture_aspect.filter(|a| !crop_tool && (a / aspect - 1.0).abs() > 0.02).unwrap_or(aspect);
-    let resp = ui.interact(canvas, egui::Id::unique("loupe"), Sense::click_and_drag());
+    let mut resp = ui.interact(canvas, egui::Id::unique("loupe"), Sense::click_and_drag());
     announce_photo(app, &resp, &photo);
+    leave_press_behind(app, ui, &mut resp, id);
     let mut target_rect = fit_rect(main_area, display_aspect, app.ui.zoom, native, ppp, app.ui.pan);
     let mut img_rect = animated_rect(ui.ctx(), &mut app.ui.zoom_anim, target_rect);
     let in_pane = |pane: Rect, image: Rect| image.translate(pane.center() - main_area.center());
@@ -472,6 +473,51 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         photo.preview_only.as_deref().inspect(|why| preview_only_pill(ui, canvas, why));
     }
     loupe_context_menu(app, ui, &resp, id);
+}
+
+/// A press belongs to the photo it went down on. Once another photo is active, the gesture it began is dropped
+/// (what a drag already did to its own photo stays, as one undo step) and it starts no other: neither its click
+/// nor its drag or release reaches the new photo. Crop and histogram drags know their own photo, and the hand
+/// goes on panning.
+fn leave_press_behind(app: &mut LightcraftApp, ui: &egui::Ui, resp: &mut egui::Response, id: PhotoId) {
+    let here = (app.session.library_generation(), id.0);
+    let (pressed, held) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.any_down() || i.pointer.any_released()));
+    if pressed {
+        app.press_photo = Some(here);
+    }
+    let Some(there) = app.press_photo else { return };
+    if there != here {
+        use egui::response::Flags;
+        resp.flags.remove(Flags::CLICKED | Flags::DRAG_STARTED | Flags::DRAG_STOPPED);
+        // a picked gradient draws nothing with this press either
+        ui.data_mut(|d| {
+            d.remove::<Pos2>(gradient_press());
+            if held {
+                d.insert_temp(gradient_wait_release(), true);
+            }
+        });
+        let drop = !matches!(
+            app.gesture,
+            None | Some(
+                Gesture::CropHandle { .. }
+                    | Gesture::CropPan { .. }
+                    | Gesture::CropNewBox { .. }
+                    | Gesture::CropRotate { .. }
+                    | Gesture::HistogramDrag { .. }
+            )
+        );
+        if drop {
+            app.gesture = None;
+            app.brush_live = None;
+            // (picking a photo ends the drag itself; any other way of getting here must not leave it open)
+            if app.session.interaction.as_ref().is_some_and(|i| (app.session.library_generation(), i.photo.0) == there) {
+                app.end_drag();
+            }
+        }
+    }
+    if !held {
+        app.press_photo = None;
+    }
 }
 
 /// Names the loupe for screen readers as the grid names the same photo (file, rating, flag, label), not

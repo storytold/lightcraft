@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### A stroke stays on the photo it began on
+- If the active photo changes while the mouse button is still down, for example with an arrow key, what you were
+  drawing or dragging on the photo is dropped instead of landing on the next one: a Remove or Red Eye stroke, a
+  spot, mask handle, guide or straighten line. What a drag had already changed on its own photo stays, as one undo
+  step (#7085).
+
 ### The import review keeps up with big scans
 - The import review no longer copies its whole list of files on every frame, and its counts and file type buttons
   no longer build a piece of text per file when the file's type is already in upper case (a lower-case extension,

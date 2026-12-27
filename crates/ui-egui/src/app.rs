@@ -281,6 +281,7 @@ impl LightcraftApp {
             next_widget_hits: vec![],
             gesture: None,
             crop_owner: None,
+            press_photo: None,
             wb_loupe: Default::default(),
             space_hand: None,
             brush_live: None,

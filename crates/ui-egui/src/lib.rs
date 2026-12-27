@@ -416,6 +416,9 @@ pub struct LightcraftApp {
     /// The photo and engine interaction a running crop gesture began (see
     /// `panels::detail::crop::drop_foreign_crop_gesture`).
     pub(crate) crop_owner: Option<panels::detail::CropOwner>,
+    /// The photo (library generation and id) the loupe showed when the primary button went down, while that
+    /// press or the gesture it began may still act.
+    pub(crate) press_photo: Option<(u64, u64)>,
     /// The White Balance Selector's loupe: whose point it shows, and the load it waits for.
     pub(crate) wb_loupe: panels::detail::WbLoupeState,
     /// Space is held over a tool on the photo: the view's hand has the pointer ([`space_hand`]).

@@ -171,6 +171,8 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
                     points.push(n);
                 }
             }
+            // a stroke starts with a press, not part-way through a drag begun on another photo
+            _ if !(resp.drag_started() || resp.clicked()) => {}
             _ => app.gesture = Some(Gesture::Spot { points: vec![n] }),
         }
     }
