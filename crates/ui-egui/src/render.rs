@@ -668,7 +668,7 @@ pub struct Renderer {
     texture_zoom: HashMap<Slot, crate::state::Zoom>,
     /// The last [`Slot::HdrHistogram`] result: (photo, job key, histogram).
     pub live_hdr_histogram: Option<(PhotoId, u64, Histogram)>,
-    /// For the slots that show the Blending preview ([`Slot::Main`], [`Slot::Scopes`], [`Slot::HdrHistogram`]):
+    /// For the slots that show the Blending preview ([`Slot::Main`], [`Slot::Region`], [`Slot::Scopes`], [`Slot::HdrHistogram`]):
     /// whether each recent job key was asked with its saturated grading, and whether the newest ask has it
     /// ([`Self::want_preview_state`]).
     preview_asks: HashMap<Slot, PreviewAsks>,
@@ -2651,7 +2651,7 @@ impl Renderer {
         true
     }
 
-    /// Say whether the job `key` of `slot` ([`Slot::Main`], [`Slot::Scopes`] or [`Slot::HdrHistogram`]), about to be
+    /// Say whether the job `key` of `slot` ([`Slot::Main`], [`Slot::Region`], [`Slot::Scopes`] or [`Slot::HdrHistogram`]), about to be
     /// asked for, carries the Blending preview's saturated grading (`saturated`), or `None`: nothing is asked for
     /// now. A superseded draft of the slot is still taken ([`Self::is_newer_draft`]), except one that was asked with
     /// the other answer: pressing or releasing Alt must not show the old colours again until the new render

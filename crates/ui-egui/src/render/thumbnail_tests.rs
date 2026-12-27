@@ -1543,6 +1543,17 @@ fn a_draft_asked_with_the_other_blending_preview_answer_is_not_kept() {
 }
 
 #[test]
+fn a_zoomed_tile_asked_with_the_other_blending_preview_answer_is_superseded() {
+    let (mut app, _work, _ctx) = fixture();
+    app.renderer.want_preview_state(Slot::Region, Some(7), true);
+    assert!(!app.renderer.preview_superseded(Slot::Region, 7), "asked with what is wanted");
+    app.renderer.want_preview_state(Slot::Region, Some(8), false);
+    assert!(app.renderer.preview_superseded(Slot::Region, 7), "Alt released: the saturated tile is out of date");
+    assert!(!app.renderer.preview_superseded(Slot::Region, 8));
+    assert!(!app.renderer.preview_superseded(Slot::Region, 9), "a key never asked for is not judged");
+}
+
+#[test]
 fn library_reset_rejects_old_job_even_when_photo_id_and_key_are_reused() {
     let (mut app, work, ctx) = fixture();
     request(&mut app);
