@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Import a duplicate on purpose
+- The import review now says what each duplicate matches: a library photo (in the library or in Recently Deleted)
+  or an earlier file of the same import, by its file or by its content. A file whose content another photo has can
+  be ticked to import it anyway, as a photo of its own (#1401).
+- A file the library already has, or that the import already met, under another path (`./`, a link to it or its
+  folder, a hard link) is the same file: it is never imported twice, and a Move never removes a file a photo uses.
+
 ### The import review keeps up with big scans
 - The import review no longer copies its whole list of files on every frame, and its counts and file type buttons
   no longer build a piece of text per file when the file's type is already in upper case (a lower-case extension,

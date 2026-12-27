@@ -1602,18 +1602,18 @@ fn finish_moves(
 /// Recently Deleted. A record this commit purged (a trashed photo the import replaced) is gone and keeps
 /// nothing; one pointed at another file since keeps nothing either. When a record's file can't be looked
 /// at, whether it is the source can't be told, so the source stays. `None`: nothing uses the source.
-/// (This runs on the session's thread: each file is resolved on its own, and no folder is listed.)
+/// The file is told as the preparation told it ([`super::known::one_file`]: also a hard link). (This runs on the
+/// session's thread: each file is resolved on its own, and no folder is listed.)
 fn source_user(catalog: &lightcraft_catalog::Catalog, src: &Path, ids: &[PhotoId]) -> Option<String> {
-    let src_key = crate::import_move::file_key(src);
     let mut found: Option<(u8, String)> = None;
     for id in ids {
         let Some(p) = catalog.photo(*id) else { continue };
         let Source::File { path } = &p.source else { continue };
-        let (rank, why) = match (&src_key, crate::import_move::file_key(Path::new(path))) {
-            (Some(a), Some(b)) if *a != b => continue,
-            (Some(_), Some(_)) if !p.deleted => (0, format!("it is also the file of {path} in the library")),
-            (Some(_), Some(_)) => (1, format!("it is also the file of {path}, a photo in Recently Deleted")),
-            _ => (2, format!("it may be the file of {path} (one of the two could not be looked at)")),
+        let (rank, why) = match super::known::one_file(src, Path::new(path)) {
+            Some(false) => continue,
+            Some(true) if !p.deleted => (0, format!("it is also the file of {path} in the library")),
+            Some(true) => (1, format!("it is also the file of {path}, a photo in Recently Deleted")),
+            None => (2, format!("it may be the file of {path} (one of the two could not be looked at)")),
         };
         if found.as_ref().is_none_or(|(r, _)| rank < *r) {
             found = Some((rank, why));

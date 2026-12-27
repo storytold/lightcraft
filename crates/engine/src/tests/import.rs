@@ -10166,22 +10166,85 @@ fn import_anyway_never_takes_a_library_file_under_another_spelling() {
 
 /// A Move never removes a source that a library photo has as its file under another spelling, even
 /// when the file changed since that photo was imported (so no content gives it away).
+/// A hard link of it (another name, in another folder) is that file too, and is kept as well.
 #[test]
 fn a_move_keeps_a_source_a_library_photo_uses_under_another_spelling() {
-    let src = temp_dir("move-alias-changed");
-    let dest = temp_dir("move-alias-changed-dest");
-    write_png(&src.join("a.png"), 1);
-    let mut s = Session::new().with_fs();
-    s.execute("library.import", &json!({"paths": [src.join("a.png").to_string_lossy()]})).unwrap();
-    write_png(&src.join("a.png"), 9);
-    let alias = format!("{}/./a.png", src.to_string_lossy());
-    let args = json!({"paths": [alias], "mode": "move", "destination": dest.to_string_lossy(), "organize": "flat"});
-    let r = s.execute("library.import", &args).unwrap();
-    assert!(src.join("a.png").is_file(), "the library photo's file stays: {r}");
-    assert_eq!(r.get("moved").map_or(0, |m| m.as_array().map_or(0, Vec::len)), 0, "{r}");
-    assert_eq!(ids(&r, "kept"), 1, "and the report says why: {r}");
-    let _ = std::fs::remove_dir_all(&src);
-    let _ = std::fs::remove_dir_all(&dest);
+    let mut spellings = vec!["dot"];
+    if cfg!(unix) {
+        spellings.push("hard");
+    }
+    for spelling in spellings {
+        let src = temp_dir(&format!("move-alias-changed-{spelling}"));
+        let dest = temp_dir(&format!("move-alias-changed-dest-{spelling}"));
+        let card = temp_dir(&format!("move-alias-changed-card-{spelling}"));
+        write_png(&src.join("a.png"), 1);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [src.join("a.png").to_string_lossy()]})).unwrap();
+        write_png(&src.join("a.png"), 9);
+        let alias = if spelling == "dot" {
+            format!("{}/./a.png", src.to_string_lossy())
+        } else {
+            std::fs::hard_link(src.join("a.png"), card.join("h.png")).unwrap();
+            card.join("h.png").to_string_lossy().into_owned()
+        };
+        let args = json!({"paths": [alias], "mode": "move", "destination": dest.to_string_lossy(), "organize": "flat"});
+        let r = s.execute("library.import", &args).unwrap();
+        assert!(src.join("a.png").is_file() && Path::new(&alias).is_file(), "{spelling}: the library photo's file stays: {r}");
+        assert_eq!(r.get("moved").map_or(0, |m| m.as_array().map_or(0, Vec::len)), 0, "{spelling}: {r}");
+        assert_eq!(ids(&r, "kept"), 1, "{spelling}: and the report says why: {r}");
+        for d in [&src, &dest, &card] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
+/// A hard link is the file it links under another name, in another folder (a backup tree of links, a deduplicated
+/// share): of a library photo it is a path duplicate of that photo, of an earlier file of the import a path duplicate
+/// of that file, in the review and in the import, ticked to import anyway or not, in every mode. A Move of both names
+/// of one new file moves it once and leaves the other name, so the file is never lost.
+#[cfg(unix)]
+#[test]
+fn a_hard_link_is_the_file_it_links() {
+    for mode in ["add", "copy", "move"] {
+        for ticked in [false, true] {
+            let case = format!("{mode}-{ticked}");
+            let (lib, card, dest) =
+                (temp_dir(&format!("hard-lib-{case}")), temp_dir(&format!("hard-card-{case}")), temp_dir(&format!("hard-dest-{case}")));
+            write_png(&lib.join("a.png"), 1);
+            let mut s = Session::new().with_fs();
+            let r = s.execute("library.import", &json!({"paths": [lib.join("a.png").to_string_lossy()]})).unwrap();
+            let photo = r["imported"][0].clone();
+            std::fs::hard_link(lib.join("a.png"), card.join("h.png")).unwrap();
+            write_png(&card.join("x.png"), 2);
+            std::fs::create_dir(card.join("more")).unwrap();
+            std::fs::hard_link(card.join("x.png"), card.join("more").join("y.png")).unwrap();
+            let [h, x, y] = [card.join("h.png"), card.join("x.png"), card.join("more").join("y.png")].map(|p| p.to_string_lossy().into_owned());
+            let scan = s.execute("library.importPreview", &json!({"paths": [h, x, y]})).unwrap();
+            let c = &scan["candidates"];
+            assert_eq!((&c[0]["duplicate"], &c[0]["existing"]), (&json!("path"), &photo), "{case}: {scan}");
+            assert_eq!(c[1]["duplicate"], Value::Null, "{case}: {scan}");
+            assert_eq!((&c[2]["duplicate"], &c[2]["earlier"]), (&json!("path"), &json!(x)), "{case}: {scan}");
+            let anyway = if ticked { json!([h, y]) } else { json!([]) };
+            let args = json!({"paths": [h, x, y], "importAnyway": anyway, "mode": mode, "destination": dest.to_string_lossy(), "organize": "flat"});
+            let r = s.execute("library.import", &args).unwrap();
+            assert_eq!((ids(&r, "imported"), r.get("importedAnyway")), (1, None), "{case}: {r}");
+            let dups: Vec<_> =
+                r["duplicates"].as_array().unwrap().iter().map(|d| (d["path"].clone(), d["reason"].clone(), d["existing"].clone())).collect();
+            assert!(dups.contains(&(json!(h), json!("path"), photo.clone())), "{case}: {r}");
+            assert!(dups.contains(&(json!(y), json!("path"), r["imported"][0].clone())), "{case}: {r}");
+            assert_eq!(s.catalog.len(), 2, "{case}: one record per file");
+            for p in s.catalog.photos() {
+                let lightcraft_catalog::Source::File { path } = &p.source else { continue };
+                assert!(Path::new(path).is_file(), "{case}: photo {} has its file {path}: {r}", p.id.0);
+            }
+            // (the duplicates' names stay; a Move removes the name it moved, and the file still has its other one)
+            assert!(Path::new(&h).is_file() && Path::new(&y).is_file() && lib.join("a.png").is_file(), "{case}: {r}");
+            assert_eq!(Path::new(&x).is_file(), mode != "move", "{case}: {r}");
+            for d in [&lib, &card, &dest] {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+    }
 }
 
 /// A Move set to "Import as new" over a photo in Recently Deleted whose file is the source purges that

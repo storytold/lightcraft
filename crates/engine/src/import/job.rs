@@ -1,6 +1,7 @@
 use super::claims::{ImportClaim, ImportClaims, ImportLibrary};
 use super::commit::{AsDng, How, Plan, Slot, Transfer, commit_prepared, name_family, presets_give_country_code, run_transfers, system_clock};
 use super::files::{BrowsedFile, Seen, browsed_files_changed, expand_report_knowing, probe_all, reusable_probes, sidecars_of};
+use super::known::FileIdentity;
 use super::scan::{ContentRanks, index_hash};
 use super::types::{FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, Kept, OnDeleted};
 use super::{HashMap, ListedFolders, MediaKind, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
@@ -148,38 +149,7 @@ pub(super) struct RestorePaths {
     directories: HashMap<PathBuf, Option<std::time::SystemTime>>,
     links: Vec<String>,
     paths: std::collections::HashSet<String>,
-    identities: std::collections::HashSet<RestoreIdentity>,
-}
-
-#[derive(Debug, Hash, Eq, PartialEq)]
-enum RestoreIdentity {
-    #[cfg(unix)]
-    Inode(u64, u64),
-    #[cfg(windows)]
-    FileId(u64, [u8; 16]),
-    #[cfg(not(unix))]
-    Resolved(String),
-}
-
-impl RestoreIdentity {
-    fn of(path: &str) -> Option<Self> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let meta = std::fs::metadata(path).ok()?;
-            Some(Self::Inode(meta.dev(), meta.ino()))
-        }
-        #[cfg(not(unix))]
-        {
-            #[cfg(windows)]
-            if let Ok(file) = crate::read_file::open_for_read(path)
-                && let Some((volume, id)) = lightcraft_catalog::safe_file::open_file_id(&file)
-            {
-                return Some(Self::FileId(volume, id));
-            }
-            Some(Self::Resolved(std::fs::canonicalize(path).ok()?.to_string_lossy().to_lowercase()))
-        }
-    }
+    identities: std::collections::HashSet<FileIdentity>,
 }
 
 impl RestorePaths {
@@ -194,7 +164,7 @@ impl RestorePaths {
         if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink()) {
             self.links.push(path.clone());
         }
-        self.identities.extend(RestoreIdentity::of(&path));
+        self.identities.extend(FileIdentity::of(&path));
         self.paths.insert(path);
     }
 
@@ -214,12 +184,12 @@ impl RestorePaths {
                 base.paths
                     .iter()
                     .filter(|path| Path::new(path).parent().is_some_and(|p| changed.contains(p)))
-                    .filter_map(|path| RestoreIdentity::of(path)),
+                    .filter_map(|path| FileIdentity::of(path)),
             );
         }
         // A link in another directory can change without disturbing this
         // directory's timestamp. Always refresh names that were themselves links.
-        batch.identities.extend(base.links.iter().filter_map(|path| RestoreIdentity::of(path)));
+        batch.identities.extend(base.links.iter().filter_map(|path| FileIdentity::of(path)));
         batch.base = Some(base);
         batch
     }
@@ -240,7 +210,7 @@ impl RestorePaths {
         if self.paths.contains(path) || self.base.as_ref().is_some_and(|base| base.paths.contains(path)) {
             return true;
         }
-        let Some(id) = RestoreIdentity::of(path) else { return true };
+        let Some(id) = FileIdentity::of(path) else { return true };
         if self.identities.contains(&id) || self.base.as_ref().is_some_and(|base| base.identities.contains(&id)) {
             return true;
         }
@@ -249,7 +219,7 @@ impl RestorePaths {
         if !self.checked_links && lightcraft_catalog::safe_file::has_multiple_links(Path::new(path)) {
             self.checked_links = true;
             let known = self.base.iter().flat_map(|base| &base.paths).chain(&self.paths);
-            self.identities.extend(known.filter_map(|name| RestoreIdentity::of(name)));
+            self.identities.extend(known.filter_map(|name| FileIdentity::of(name)));
         }
         self.identities.contains(&id)
     }
@@ -1276,11 +1246,12 @@ impl ImportJob {
     /// the first files (on the thread that prepares them), from the library as it was then. The
     /// snapshot comes back: the files the import is adding are ranked against it for the ownership
     /// of the shared stem sidecars they read ([`crate::sidecar::ImportStems`]).
-    fn look_up_library(&mut self) -> Option<lightcraft_catalog::Catalog> {
+    fn look_up_library(&mut self) -> Option<std::sync::Arc<lightcraft_catalog::Catalog>> {
         let (library, fresh) = self.library.take()?;
+        let library = std::sync::Arc::new(library);
         let mut trashed = std::collections::HashSet::new();
         let mut ranks = ContentRanks::default();
-        // (the snapshot shares the library's photos: listed only when a lookup needs them)
+        // (the snapshot is shared, not copied: its photos are listed only when a lookup needs them)
         self.known = super::known::KnownFiles::new(Some(library.clone()));
         for p in library.photos() {
             // a trashed photo is replaced by a fresh import, so it doesn't count as a duplicate
@@ -1405,24 +1376,19 @@ impl ImportJob {
         self.known.folders()
     }
 
-    /// A Move's sources that a library record has as its file, as written or under another spelling of its path, in
-    /// `out.in_use`, by record id: the commit looks each one up in the library as it is then (purged, still there, or
-    /// since pointed at another file). Worked out here, off the session's thread, through [`ImportJob::known`]. A file
-    /// of this import that the commit could point a record at (a Restore's relink) is never another spelling of a
-    /// source: that later spelling is a path duplicate of the source ([`super::known::KnownFiles::same_file`]).
-    fn note_sources_in_use(&mut self, out: &mut Prepared) {
-        let sources: Vec<PathBuf> = out
-            .items
-            .iter()
-            .filter_map(|it| match it {
-                PreparedItem::Ready(r) => r.placed.as_ref().map(|p| p.src.clone()),
-                _ => None,
-            })
-            .collect();
-        for src in sources {
-            let ids: Vec<PhotoId> = self.known.find(&src.to_string_lossy(), true).into_iter().filter_map(|f| f.record).collect();
+    /// The sources of a Move's `transfers` that a library record has as its file, as written or under another path (a
+    /// spelling, a link, a hard link), in `out.in_use`, by record id: the commit looks each one up in the library as it
+    /// is then (purged, still there, or since pointed at another file) and keeps a source one of them still has. Worked
+    /// out here, off the session's thread, through [`ImportJob::known`], before the transfers run: a placed file is a
+    /// second link of its source until the commit removes the source, and asked after it every source would look like a
+    /// hard link of something. (A failed transfer's entry is never asked.) A file of this import that the commit could
+    /// point a record at (a Restore's relink) is never another name of a source: it is a path duplicate of the source
+    /// ([`super::known::KnownFiles::same_file`]).
+    fn note_sources_in_use(&mut self, transfers: &[Transfer], out: &mut Prepared) {
+        for t in transfers.iter().filter(|t| matches!(t.how, How::Place { .. })) {
+            let ids: Vec<PhotoId> = self.known.find(&t.path, true).into_iter().filter_map(|f| f.record).collect();
             if !ids.is_empty() {
-                out.in_use.insert(src, ids);
+                out.in_use.insert(PathBuf::from(&t.path), ids);
             }
         }
     }
@@ -1848,7 +1814,6 @@ impl ImportJob {
         out.cut_short |= self.auto_reader.read(&mut out.items, cancel);
         // (and the measurement of the scans the import converts, which Auto white balance is worked out after)
         out.cut_short |= self.scan_reader.read(&self.auto_reader, &mut out.items, cancel);
-        self.note_sources_in_use(&mut out);
         // (`cut_short` says whether a Cancel stopped a file from being prepared: the flag itself may
         // have been set after the last one was)
         self.release_input_aliases(&out);
@@ -2041,6 +2006,7 @@ impl ImportJob {
         plan.pending_hashes.clear();
         plan.pending_families.clear();
         let mut paths = plan.transfers.iter().map(|t| t.path.clone()).collect::<Vec<_>>().into_iter();
+        self.note_sources_in_use(&plan.transfers, out);
         let mut done = run_transfers(std::mem::take(&mut plan.transfers), self.file_bytes.as_ref(), cancel, &self.done).into_iter();
         for slot in std::mem::take(&mut plan.slots) {
             let item = match slot {

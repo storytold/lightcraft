@@ -479,7 +479,7 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
     // (a content's browsed first copy: its path, until the first file of its own with that content stands in for it)
     let mut browsed_first: HashMap<String, String> = HashMap::new();
     // the files known so far by file, as the import tells them ([`super::known::KnownFiles::same_file`])
-    let mut known = super::known::KnownFiles::new(Some((*input.library).clone()));
+    let mut known = super::known::KnownFiles::new(Some(input.library.clone()));
     for f in files {
         if let Some((id, c, hash)) = by_path.get(Path::new(&f)) {
             let mut c = c.clone();

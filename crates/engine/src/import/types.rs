@@ -98,8 +98,8 @@ pub struct ImportOptions {
     /// folder (Local) is never touched, as the preset and keywords never are.
     pub recipe: Vec<(String, f64)>,
     /// Files to import although another photo has the same content (the review's hand-ticked
-    /// "Duplicate"s): each becomes a new photo. A file the library has (by any spelling of its path), or one named
-    /// earlier in this import under another spelling, is never one: it is a path duplicate.
+    /// "Duplicate"s): each becomes a new photo. A file the library has (by any spelling of its path, a link or a hard
+    /// link), or one named earlier in this import under another, is never one: it is a path duplicate.
     pub import_anyway: std::collections::HashSet<String>,
 }
 
