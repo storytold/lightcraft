@@ -22,7 +22,8 @@ const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
-/// The file [`Store::check_writes`] writes where a store has nothing better, and removes.
+/// What the name of the file [`Store::check_writes`] writes and removes starts with. It only takes a name that is free:
+/// a file that is there already isn't its own.
 const CHECK: &str = "catalog.check";
 /// How much of it a folder must have room for.
 #[cfg(not(target_arch = "wasm32"))]
@@ -65,20 +66,39 @@ impl WriteCheck {
     }
 }
 
-/// Write a file in the folder, sync and remove it: whether the drive takes writes there, on the caller's thread.
+/// Whether the catalog can be saved in the folder now, on the caller's thread: its `log` opens for writing (a missing one
+/// is made by the first append), and a new file can be written, synced and removed.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn try_write(folder: &OpenedFolder) -> io::Result<()> {
+pub(crate) fn try_write(folder: &OpenedFolder, log: &Path) -> io::Result<()> {
     use std::io::Write;
     folder.check()?;
     crate::fault::check(folder.path(), crate::fault::Step::Write)?;
-    let tmp = folder.path().join(format!("{CHECK}.tmp"));
-    let mut file = create_staging(&tmp)?;
+    // (as an append opens it; nothing is written)
+    crate::safe_file::open_regular(log, std::fs::OpenOptions::new().write(true))?;
+    let (tmp, mut file) = create_check_file(folder.path())?;
     let written = file
         .write_all(&vec![0; CHECK_BYTES])
         .and_then(|()| crate::fault::check(folder.path(), crate::fault::Step::Sync))
         .and_then(|()| file.sync_all());
     discard_staging(folder, &tmp, &file);
     written
+}
+
+/// A new file in `dir` under a name of its own: one that exists, whoever made it, is never opened or removed.
+#[cfg(not(target_arch = "wasm32"))]
+fn create_check_file(dir: &Path) -> io::Result<(PathBuf, std::fs::File)> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut taken = None;
+    for _ in 0..100 {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dir.join(format!("{CHECK}-{}-{n}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => taken = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(taken.unwrap_or_else(|| io::ErrorKind::AlreadyExists.into()))
 }
 
 /// A flat namespace of named files with the few operations the journal needs.
@@ -173,11 +193,19 @@ pub trait Store: Send {
     /// Ask whether the store takes writes now, after everything handed over before. No file of the catalog is touched.
     /// [`FsStore`] answers from another thread; the default writes a file and removes it before it returns.
     fn check_writes(&mut self) -> WriteCheck {
-        let written = self.flush().and_then(|()| self.write_atomic(CHECK, &[]));
-        if written.is_ok() {
-            let _ = self.remove(CHECK);
-        }
-        WriteCheck::answered(written)
+        let mut write = || {
+            self.flush()?;
+            let mut name = CHECK.to_string();
+            let mut n = 0u32;
+            while self.len(&name)?.is_some() {
+                n += 1;
+                name = format!("{CHECK}-{n}");
+            }
+            self.write_atomic(&name, &[])?;
+            let _ = self.remove(&name);
+            Ok(())
+        };
+        WriteCheck::answered(write())
     }
     /// Whether an append writes only the new bytes (a file, a network share). A store whose append rewrites the
     /// whole file (the browser's: IndexedDB keeps a file as one value, OPFS copies the file it extends) says
@@ -735,9 +763,9 @@ impl Store for FsStore {
             w.check(tx);
             return check;
         }
-        let folder = self.folder.clone();
+        let (folder, log) = (self.folder.clone(), self.path(crate::journal::LOG));
         let started = std::thread::Builder::new().name("catalog-check".into()).spawn(move || {
-            let _ = tx.send(try_write(&folder));
+            let _ = tx.send(try_write(&folder, &log));
         });
         match started {
             Ok(_) => check,

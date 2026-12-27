@@ -1576,9 +1576,8 @@ impl Session {
         result
     }
 
-    fn persist_changes(&mut self) -> Result<()> {
-        #[cfg(not(target_arch = "wasm32"))]
-        self.apply_smart_whites();
+    /// The queued ops, to the log (or a snapshot, when they need a format upgrade).
+    fn save_queued_ops(&mut self) -> Result<()> {
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         if !self.pending_log.is_empty() {
             lib.journal.omit_deferred_recipes(&mut self.pending_log);
@@ -1619,6 +1618,14 @@ impl Session {
             self.pending_log.clear();
             lib.last_error = None;
         }
+        Ok(())
+    }
+
+    fn persist_changes(&mut self) -> Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.apply_smart_whites();
+        self.save_queued_ops()?;
+        let Some(lib) = self.library.as_mut() else { return Ok(()) };
         poll_compaction(lib);
         // Never snapshot mid-interaction: the catalog then holds an uncommitted preview value.
         // The snapshot is written by a worker thread (natively); appends go on meanwhile.
@@ -1729,10 +1736,12 @@ impl Session {
     }
 
     /// Ask whether the open library's catalog can be saved now, before work that would leave files behind if its photos
-    /// then couldn't be. Changes waiting to be saved are written first; where that is known to fail, that is the error.
-    /// Otherwise the answer comes from the library's drive, in its own time (`None`: no library is open).
+    /// then couldn't be. Catalog changes waiting to be saved are handed over first; where that is known to fail, that is
+    /// the error. Otherwise the answer comes from the library's drive, in its own time (`None`: no library is open).
+    /// Nothing else that is due is retried here (preferences, presets, whose GPS is LightCraft's): the caller's window
+    /// would wait for each of them on a slow drive.
     pub fn check_catalog_saves(&mut self) -> Result<Option<lightcraft_catalog::WriteCheck>> {
-        self.persist_changes()?;
+        self.save_queued_ops()?;
         self.refresh_unsaved();
         let Some(lib) = self.library.as_mut() else { return Ok(None) };
         if let Some((_, why)) = &lib.log_held {

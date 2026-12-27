@@ -303,6 +303,32 @@ fn the_log_thread_never_reads_through_a_link_at_the_journal() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A folder that takes new files isn't enough: the log itself must open for writing. And no file that is there already
+/// is taken for the check's own.
+#[test]
+fn asking_whether_the_folder_takes_writes_opens_the_log_and_removes_no_other_file() {
+    let dir = temp_dir("check-log");
+    let mut store = FsStore::open(&dir).unwrap();
+    let mut ask = || {
+        let check = store.check_writes();
+        let mut answer = None;
+        wait_until("the answer", || {
+            answer = check.poll();
+            answer.is_some()
+        });
+        answer.unwrap()
+    };
+    std::fs::write(dir.join("catalog.check.tmp"), b"someone's").unwrap();
+    ask().unwrap();
+    assert_eq!(std::fs::read(dir.join("catalog.check.tmp")).unwrap(), b"someone's");
+    // (a folder at the log's name can't be written, also by a user no file mode holds back)
+    std::fs::create_dir(dir.join(LOG)).unwrap();
+    assert!(ask().is_err());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains("check-")).count(), 0);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Whether the folder takes writes is asked without waiting for a drive that stalls, and the answer, either way, leaves
 /// nothing behind: no record in the log, none held, no file.
 #[test]

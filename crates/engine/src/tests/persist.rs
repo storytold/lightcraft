@@ -85,6 +85,52 @@ fn open(store: &Flaky, seed: bool) -> Session {
     s
 }
 
+/// Library files (prefs.json, presets.json) that can't be written, and how often that was tried.
+#[derive(Clone, Default)]
+struct NoFiles(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Store for NoFiles {
+    fn read(&mut self, _: &str) -> std::io::Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+    fn write_atomic(&mut self, _: &str, _: &[u8]) -> std::io::Result<()> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err(std::io::Error::other("disk full"))
+    }
+    fn append(&mut self, _: &str, _: &[u8]) -> std::io::Result<()> {
+        Err(std::io::Error::other("disk full"))
+    }
+    fn truncate(&mut self, _: &str, _: u64) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn describe(&self) -> String {
+        "no files".into()
+    }
+}
+
+/// Asking whether the catalog can be saved, as a copy import does on the window's thread, hands over the queued catalog
+/// changes and tries nothing else that is due: each would be a wait for the drive.
+#[test]
+fn asking_whether_the_catalog_saves_retries_no_other_file() {
+    let (store, files) = (Flaky::default(), NoFiles::default());
+    let mut s = Session::new();
+    let stores = LibraryStores { dir: "flaky".into(), catalog: Box::new(store.clone()), files: Box::new(files.clone()), on_disk: false };
+    s.open_library_in(stores, true).unwrap();
+    let id = s.selection.active.unwrap();
+    assert!(s.save_prefs().is_err());
+    store.set_failing(true);
+    assert!(s.execute("photo.rate", &json!({"rating": 4})).is_err());
+    store.set_failing(false);
+    s.gps_unconfirmed.insert(id);
+    let tried = files.0.load(Ordering::SeqCst);
+    assert!(tried > 0);
+    let check = s.check_catalog_saves().unwrap().expect("a library is open");
+    assert!(matches!(check.poll(), Some(Ok(()))));
+    assert!(s.pending_log.is_empty(), "the queued change is handed over");
+    assert_eq!(files.0.load(Ordering::SeqCst), tried, "no other file was tried again");
+    assert!(s.gps_unconfirmed.contains(&id), "whose GPS it is waits for the next save");
+}
+
 #[test]
 fn failed_append_fails_the_command_and_is_retried() {
     let store = Flaky::default();

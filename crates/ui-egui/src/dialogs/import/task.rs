@@ -486,14 +486,16 @@ pub fn start_paths(app: &mut LightcraftApp, paths: Vec<String>) -> Result<Value,
 pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     let Some(mut task) = app.import.take() else { return };
     if let Some((check, review)) = task.check.take() {
+        // (before the answer: both can have come since the last frame)
+        if task.guard.as_ref().is_some_and(|g| g.is_cancelled()) {
+            task.cancelled = true;
+            finish(app, ctx, task);
+            return;
+        }
         match check.poll() {
             None => {
                 let start = || app.session.activity.start("import", "Importing", lightcraft_engine::activity::Cancel::Flag(Default::default()));
-                if task.guard.get_or_insert_with(start).is_cancelled() {
-                    task.cancelled = true;
-                    finish(app, ctx, task);
-                    return;
-                }
+                task.guard.get_or_insert_with(start);
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 task.check = Some((check, review));
                 app.import = Some(task);

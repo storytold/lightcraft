@@ -380,7 +380,7 @@ impl Writer {
                 let _ = r.send(written());
             }
             for r in checks {
-                let _ = r.send(written().and_then(|()| crate::store::try_write(&self.folder)));
+                let _ = r.send(written().and_then(|()| crate::store::try_write(&self.folder, &self.path)));
             }
         }
         // the store is closing: everything handed over gets one more try

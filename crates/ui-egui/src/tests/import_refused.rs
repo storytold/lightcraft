@@ -202,11 +202,12 @@ impl Store for Stalled {
     }
 }
 
-/// While the library's drive hasn't answered, the window goes on, no file is copied, and the import can be cancelled.
+/// While the library's drive hasn't answered, the window goes on, no file is copied, and the import can be cancelled, also
+/// when the answer comes in the same frame as the cancel.
 #[test]
 fn a_copy_waits_for_a_stalled_drive_without_holding_the_window() {
-    for cancel in [true, false] {
-        let dir = card(&format!("copy-stalled-{cancel}"), 2);
+    for (cancel, answered) in [(true, false), (true, true), (false, true)] {
+        let dir = card(&format!("copy-stalled-{cancel}-{answered}"), 2);
         let copies = dir.join("copies");
         let answer = Arc::new(Mutex::new(None));
         let mut h = review(&dir, Box::new(Stalled(MemStore::new(), answer.clone())), true);
@@ -224,11 +225,11 @@ fn a_copy_waits_for_a_stalled_drive_without_holding_the_window() {
         let row = rows.iter().find(|t| t.kind == "import").expect("the import is in the activity list");
         if cancel {
             h.app.session.activity.cancel(row.id).unwrap();
-            assert!(h.step_until(T, |h| h.app.import.is_none()), "the import ends");
-        } else {
-            answer.lock().unwrap().take().unwrap().send(Ok(())).unwrap();
-            assert!(h.step_until(SETTLE, |h| h.app.import.is_none()), "the import ends");
         }
+        if answered {
+            answer.lock().unwrap().take().unwrap().send(Ok(())).unwrap();
+        }
+        assert!(h.step_until(SETTLE, |h| h.app.import.is_none()), "the import ends");
         assert_eq!((copies.exists(), h.app.session.catalog.len()), if cancel { (false, 0) } else { (true, 2) });
         let _ = std::fs::remove_dir_all(&dir);
     }
