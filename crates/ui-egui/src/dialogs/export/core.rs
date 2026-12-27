@@ -8,7 +8,6 @@ use craft::ui::display::{Shade, Text};
 use craft::ui::pickers::Select;
 use craft::ui::text::{NumberField, TextField};
 use craft::ui::value_drag::Slider;
-use lightcraft_catalog::PhotoId;
 use lightcraft_engine::export::{ExportOptions, PreviewOnlyPhotos, Resize};
 use serde_json::json;
 
