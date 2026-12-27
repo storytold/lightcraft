@@ -1397,6 +1397,56 @@ fn reload(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(r::apply(s, items, results)?.to_json())
 }
 
+/// Copy `src` to a new file in `dir` named `<stem>-copy<ext>`, then `<stem>-copy-2<ext>`, …
+/// without ever replacing an existing file. Returns the destination path and its open handle;
+/// removes the created file if copying fails.
+fn copy_to_unique_new(src: &Path, dir: &Path, stem: &str, ext: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let mut input = std::fs::File::open(src)?;
+    if !input.metadata()?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let mut n = 1u64;
+    loop {
+        let dst = if n == 1 { dir.join(format!("{stem}-copy{ext}")) } else { dir.join(format!("{stem}-copy-{n}{ext}")) };
+        match std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&dst) {
+            Ok(mut out) => {
+                if let Err(e) = std::io::copy(&mut input, &mut out) {
+                    remove_if_ours(&dst, out);
+                    return Err(e);
+                }
+                return Ok((dst, out));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                n = n.checked_add(1).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free copy name"))?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn remove_if_ours(path: &Path, file: std::fs::File) {
+    let ours = lightcraft_catalog::safe_file::names_handle(path, &file);
+    drop(file);
+    if ours {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn duplicate_partial_error(s: &mut Session, made: &[lightcraft_catalog::PhotoId], err: crate::EngineError) -> crate::EngineError {
+    if made.is_empty() {
+        return err;
+    }
+    s.merge_undo(made.len(), "Duplicate");
+    if let Some(last) = made.last() {
+        s.selection = crate::Selection { ids: made.to_vec(), active: Some(*last) };
+    }
+    let list = made.iter().map(|i| i.0.to_string()).collect::<Vec<_>>().join(", ");
+    match err {
+        crate::EngineError::BadParams { cmd, msg } => crate::EngineError::BadParams { cmd, msg: format!("{msg} (duplicated: {list})") },
+        other => crate::EngineError::Other(format!("{other} (duplicated: {list})")),
+    }
+}
+
 /// Duplicate: copy the file next to itself (`<name>-copy`, never overwriting) and add it with the
 /// same settings, metadata, rating, flag, label and albums. → {ids}
 fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1405,19 +1455,19 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let mut made = Vec::new();
     for id in s.targets(p)? {
         let Some(ph) = s.catalog.photo(id).map(|p| (**p).clone()) else { continue };
-        let Source::File { path } = &ph.source else { return Err(bad(C, "a generated demo photo has no file to duplicate")) };
+        let Source::File { path } = &ph.source else {
+            return Err(duplicate_partial_error(s, &made, bad(C, "a generated demo photo has no file to duplicate")));
+        };
         let src = Path::new(path);
         let stem = src.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| "photo".into());
         let ext = src.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
         let dir = src.parent().unwrap_or(Path::new(""));
-        let mut dst = dir.join(format!("{stem}-copy{ext}"));
-        let mut n = 2;
-        while dst.exists() {
-            dst = dir.join(format!("{stem}-copy-{n}{ext}"));
-            n += 1;
-        }
-        std::fs::copy(src, &dst).map_err(|e| bad(C, format!("{path}: {e}")))?;
+        let (dst, out) = match copy_to_unique_new(src, dir, &stem, &ext) {
+            Ok(copied) => copied,
+            Err(e) => return Err(duplicate_partial_error(s, &made, bad(C, format!("{path}: {e}")))),
+        };
         let new = s.catalog.alloc_photo_id();
+        let existed = s.catalog.photo(new).is_some();
         let mut q = ph.clone();
         q.id = new;
         q.source = Source::File { path: dst.to_string_lossy().to_string() };
@@ -1436,7 +1486,17 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
             photos.push(new);
             ops.push(Op::SetAlbumPhotos { id: a.id, photos });
         }
-        s.commit("Duplicate", Op::Batch { ops })?;
+        if let Err(e) = s.commit("Duplicate", Op::Batch { ops }) {
+            let added = !existed && s.catalog.photo(new).is_some();
+            if added {
+                drop(out);
+                made.push(new);
+            } else {
+                remove_if_ours(&dst, out);
+            }
+            return Err(duplicate_partial_error(s, &made, e));
+        }
+        drop(out);
         made.push(new);
     }
     s.merge_undo(made.len(), "Duplicate");
@@ -2280,5 +2340,58 @@ mod tests {
         }
         let other = cat.photo(PhotoId(3)).unwrap();
         assert_eq!((other.kind, other.format.as_str()), (lightcraft_catalog::MediaKind::Raw, "DNG"));
+    }
+
+    #[test]
+    fn duplicate_removes_copied_file_when_commit_fails_and_keeps_existing() {
+        let dir = std::env::temp_dir().join(format!("lc-duplicate-cleanup-commit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("a.png");
+        let existing = dir.join("a-copy.png");
+        let created = dir.join("a-copy-2.png");
+        std::fs::write(&src, b"original").unwrap();
+        std::fs::write(&existing, b"existing").unwrap();
+
+        let mut s = Session::new().with_fs();
+        let first = Photo::new(PhotoId(1), Source::File { path: src.to_string_lossy().into_owned() }, "a.png", "PNG", 8, 8, "");
+        let blocker = Photo::new(PhotoId(u64::MAX), Source::File { path: existing.to_string_lossy().into_owned() }, "a-copy.png", "PNG", 8, 8, "");
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(first) }).unwrap();
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(blocker) }).unwrap();
+        s.selection = crate::Selection { ids: vec![PhotoId(1)], active: Some(PhotoId(1)) };
+
+        let err = s.execute("photo.duplicate", &json!({"ids": [1]})).unwrap_err();
+        assert!(!err.to_string().contains("duplicated:"), "{err}");
+        assert!(!created.exists(), "the copied file created by the failed duplicate must be removed");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"existing", "an existing copy must be left untouched");
+        assert_eq!(s.catalog.photos().count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_reports_already_duplicated_photos_on_later_failure() {
+        let dir = std::env::temp_dir().join(format!("lc-duplicate-partial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first_path = dir.join("a.png");
+        let missing_path = dir.join("missing.png");
+        std::fs::write(&first_path, b"first").unwrap();
+
+        let mut s = Session::new().with_fs();
+        let first = Photo::new(PhotoId(1), Source::File { path: first_path.to_string_lossy().into_owned() }, "a.png", "PNG", 8, 8, "");
+        let second = Photo::new(PhotoId(2), Source::File { path: missing_path.to_string_lossy().into_owned() }, "missing.png", "PNG", 8, 8, "");
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(first) }).unwrap();
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(second) }).unwrap();
+        s.selection = crate::Selection { ids: vec![PhotoId(1), PhotoId(2)], active: Some(PhotoId(1)) };
+
+        let err = s.execute("photo.duplicate", &json!({"ids": [1, 2]})).unwrap_err().to_string();
+        assert!(err.contains("duplicated: 3"), "expected error to name duplicated photo id 3: {err}");
+        assert!(dir.join("a-copy.png").exists());
+        assert!(!dir.join("missing-copy.png").exists());
+        assert_eq!(s.selection.ids, vec![PhotoId(3)]);
+        assert!(s.catalog.photo(PhotoId(3)).is_some());
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.catalog.photo(PhotoId(3)).is_none(), "already duplicated photo can be undone");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
