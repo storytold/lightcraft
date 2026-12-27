@@ -342,3 +342,39 @@ fn a_measuring_pass_does_not_finish_the_drag() {
     assert!(h.app.ui.dragging_control.is_none(), "and no control is left dragged");
     assert_eq!(h.app.session.undo.len() - undo, 1, "the whole drag is one undo step");
 }
+
+/// Another client beginning its own drag over a held histogram drag that took the photo out of the view: neither the
+/// further travel nor the release reaches that drag, so the photo stays open until the client ends it.
+#[test]
+fn a_drag_whose_interaction_was_replaced_leaves_the_new_one_open_on_its_photo() {
+    let mut h = edit_panel();
+    let r = h.request("engine.execute", json!({"command": "library.filter", "params": {"edited": false}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let photo = h.app.session.visible_cloned()[0];
+    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [photo.0]}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let hist = rect(&h, "histogram");
+    let at = |x: f32| egui::pos2(hist.left() + hist.width() * x, hist.top() + hist.height() * 0.5);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.app.synthetic.extend([egui::Event::PointerMoved(at(0.5)), button(at(0.5), true)]);
+    h.app.synthetic.extend((1..=6).map(|i| egui::Event::PointerMoved(at(0.5 + 0.1 * i as f32 / 6.0))));
+    for _ in 0..12 {
+        h.step();
+    }
+    assert!(h.app.gesture.is_some(), "the drag is held");
+    assert!(!h.app.session.visible_cloned().contains(&photo), "it took the photo out of Unedited");
+    let r = h.request("engine.execute", json!({"command": "develop.beginInteraction", "params": {"label": "Other"}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let other = h.app.session.interaction_serial();
+    let exposure = value(&h, "light.exposure");
+    h.app.synthetic.extend([egui::Event::PointerMoved(at(0.7)), button(at(0.7), false)]);
+    h.settle(SETTLE);
+    assert!(h.app.gesture.is_none() && h.app.ui.dragging_control.is_none(), "the histogram let go");
+    assert_eq!(h.app.session.active(), Some(photo), "the release did not move the selection on");
+    assert!(other.is_some() && h.app.session.interaction_serial() == other, "nor end the other client's drag");
+    assert_eq!(value(&h, "light.exposure"), exposure, "nor write into it");
+    let r = h.request("engine.execute", json!({"command": "develop.endInteraction", "params": {"interaction": other}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_ne!(h.app.session.active(), Some(photo), "its own end moves on");
+}

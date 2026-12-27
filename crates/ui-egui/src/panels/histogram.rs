@@ -142,6 +142,14 @@ pub fn interact(app: &mut LightcraftApp, ui: &egui::Ui, resp: &Response, plot: R
     // origin, so a drag is judged by where it started
     let hovered = resp.hover_pos().and_then(zone_of);
     let pressed = ui.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos()).and_then(zone_of);
+    // the drag's interaction was replaced (another client's `develop.beginInteraction`) or has ended: the drag lets go
+    // without a command, as what is open now is not its to change or end
+    if let Some(Gesture::HistogramDrag { interaction, .. }) = app.gesture
+        && interaction != app.session.interaction_serial()
+    {
+        app.gesture = None;
+        app.ui.dragging_control = None;
+    }
     let was_dragging = matches!(app.gesture, Some(Gesture::HistogramDrag { .. }));
     // a drag cut short — the release went elsewhere, the panel closed — leaves the interaction open:
     // with no button held the gesture is over, as the crop tool's gestures decide too
@@ -156,10 +164,11 @@ pub fn interact(app: &mut LightcraftApp, ui: &egui::Ui, resp: &Response, plot: R
         && app.run("develop.beginInteraction", json!({"label": spec.label})).is_ok()
     {
         app.ui.dragging_control = Some(spec.id.to_string());
-        app.gesture = Some(Gesture::HistogramDrag { control: zone.control, value: value_of(app, id, spec) });
+        let interaction = app.session.interaction_serial();
+        app.gesture = Some(Gesture::HistogramDrag { control: zone.control, value: value_of(app, id, spec), interaction });
     }
     // 2. the drag moves the locked zone's control, wherever the pointer has gone since
-    if let Some(Gesture::HistogramDrag { control, value }) = app.gesture.clone()
+    if let Some(Gesture::HistogramDrag { control, value, interaction }) = app.gesture.clone()
         && let Some(spec) = controls::find(control)
     {
         if resp.dragged() || resp.drag_stopped() {
@@ -176,7 +185,7 @@ pub fn interact(app: &mut LightcraftApp, ui: &egui::Ui, resp: &Response, plot: R
                 resp.drag_delta().x
             };
             let next = dragged(spec, value, dx, width, ui.input(|i| i.modifiers.shift));
-            app.gesture = Some(Gesture::HistogramDrag { control, value: next });
+            app.gesture = Some(Gesture::HistogramDrag { control, value: next, interaction });
             let v = quantized(spec, next);
             if value_of(app, id, spec) != v {
                 let _ = app.run("develop.set", json!({"control": control, "value": v}));

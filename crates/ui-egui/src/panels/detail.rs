@@ -175,6 +175,8 @@ pub enum Gesture {
     HistogramDrag {
         control: &'static str,
         value: f64,
+        /// The engine's number for the interaction the press began ([`lightcraft_engine::Session::interaction_serial`]).
+        interaction: Option<u64>,
     },
 }
 
