@@ -199,14 +199,17 @@ fn import_thumbnails_scrolled_away_keep_the_nearest_that_fit() {
         v
     };
     let shown = |review: &Review, i: u32| review.h.app.widgets.iter().any(|(w, _)| *w == format!("import:{i}"));
-    let seen = imports(&review);
-    assert!(seen.len() > 4, "{seen:?}");
     let tile = {
         let t = &review.h.app.renderer.textures[&Slot::Import(0)];
         t.size[0] * t.size[1] * 4
     };
-    assert!(seen.iter().all(|i| review.h.app.renderer.textures[&Slot::Import(*i)].size == review.h.app.renderer.textures[&Slot::Import(0)].size));
+    // room for three: loaded again with it, so that only tiles seen have thumbnails (no row is loaded ahead)
     review.h.app.renderer.import_kept_override = Some(3 * tile);
+    review.h.app.renderer.forget_imports();
+    assert!(review.h.settle(T));
+    let seen = imports(&review);
+    assert!(seen.len() > 4, "{seen:?}");
+    assert!(seen.iter().all(|i| review.h.app.renderer.textures[&Slot::Import(*i)].size == review.h.app.renderer.textures[&Slot::Import(0)].size));
     review.request("ui.hoverWidget", json!({"id": "import:0"}));
     review.request("ui.scroll", json!({"dy": -20000.0}));
     assert!(review.h.settle(T));

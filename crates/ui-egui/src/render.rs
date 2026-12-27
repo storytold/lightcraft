@@ -20,7 +20,7 @@ use lightcraft_catalog::PhotoId;
 use lightcraft_engine::Session;
 use lightcraft_engine::media::{QuickJob, QuickSource, RenderJob, RenderResult};
 use lightcraft_engine::pipeline::StageCache;
-use lightcraft_preview::JobPool;
+use lightcraft_preview::{Hash128, Hasher128, JobPool, PreviewCache};
 use lightcraft_raster::Histogram;
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
@@ -551,13 +551,38 @@ const FAILURE_WARN_INTERVAL_MS: f64 = 1000.0;
 /// The share of the memory budget that finished import review thumbnails scrolled out of view may
 /// hold, as [`STAGE_BUDGET_SHARE`] is the stage caches': an eighth, so 192 MiB (about fifty of the
 /// largest, 1024 pixels, thousands of the smallest) at the default budget's 1.5 GiB cap, and 8 MiB
-/// at the smallest budget (64 MiB).
+/// at the smallest budget (64 MiB). The pictures they are made from ([`run_import`]) may hold as much again.
 const IMPORT_KEPT_SHARE: usize = 8;
 
 /// Bytes of finished import review thumbnails scrolled out of view kept under a memory budget of
 /// `budget` bytes ([`IMPORT_KEPT_SHARE`]).
 pub fn import_kept_bytes(budget: usize) -> usize {
     budget / IMPORT_KEPT_SHARE
+}
+
+/// Priority of the import review's thumbnails in view.
+pub const IMPORT_PRIORITY: u32 = 4;
+/// Priority of those of the rows loaded ahead of the scrolling: below everything else the app renders.
+pub const IMPORT_AHEAD_PRIORITY: u32 = 1;
+
+/// Make an import tile's picture at `edge` from the one `kept` under `file` when that is large enough, else from the
+/// file, keeping what `job` made: the tile's other sizes then don't read the file again. Shrunk here rather than when
+/// drawn, because textures have no smaller copies and would shimmer.
+fn run_import(mut job: QuickJob, kept: &Arc<PreviewCache>, generation: u64, file: Hash128, edge: usize) -> RenderResult {
+    let least = job.minimum_embedded_edge.unwrap_or(0);
+    if kept.dims(file).is_some_and(|(w, h)| w.max(h) >= least) {
+        job.cached.push((kept.clone(), file));
+    }
+    let mut result = job.run();
+    if let Ok(rendered) = &mut result.rendered {
+        if result.quick != Some(QuickSource::Cached) {
+            kept.put_memory_at(generation, file, Arc::new(rendered.image.clone()));
+        }
+        if rendered.image.width.max(rendered.image.height) > edge {
+            rendered.image = lightcraft_engine::media::fit_for_display(&rendered.image, edge, edge);
+        }
+    }
+    result
 }
 
 /// Variant thumbnails kept as textures (LRU), when nothing asks for more.
@@ -795,6 +820,9 @@ pub struct Renderer {
     /// A budget other than the memory budget's share (tests).
     #[cfg(test)]
     pub(crate) stage_budget_override: Option<usize>,
+    /// The import review's pictures at the size its largest tile needs ([`run_import`]), in memory only and within
+    /// [`import_kept_bytes`]; emptied with the review (another card can have the same paths).
+    import_pictures: Arc<PreviewCache>,
     /// Bytes of scrolled-away import thumbnails kept other than [`import_kept_bytes`] (tests).
     #[cfg(test)]
     pub(crate) import_kept_override: Option<usize>,
@@ -980,6 +1008,7 @@ impl Renderer {
             stages_trimmed: 0,
             #[cfg(test)]
             stage_budget_override: None,
+            import_pictures: Arc::new(PreviewCache::memory(import_kept_bytes(lightcraft_engine::memory::budget()))),
             #[cfg(test)]
             import_kept_override: None,
             display: None,
@@ -1432,8 +1461,17 @@ impl Renderer {
         }
     }
 
-    /// Prepare a visible import preview at its size bucket, retaining a sharper existing texture.
-    pub fn import_preview(&mut self, session: &mut Session, candidate: &lightcraft_engine::import::ImportCandidate, index: u32, edge: usize) {
+    /// Prepare an import preview at its size bucket, retaining a sharper existing texture. The file is read once for
+    /// tiles up to `largest` pixels ([`run_import`]).
+    pub fn import_preview(
+        &mut self,
+        session: &mut Session,
+        candidate: &lightcraft_engine::import::ImportCandidate,
+        index: u32,
+        edge: usize,
+        largest: usize,
+        priority: u32,
+    ) {
         let slot = Slot::Import(index);
         let edge = edge.clamp(64, 1024);
         if candidate.error.is_some() || self.textures.get(&slot).is_some_and(|tex| tex.size.into_iter().max().unwrap_or(0) >= edge) {
@@ -1449,15 +1487,29 @@ impl Renderer {
         {
             self.import_jobs_built += 1;
         }
-        if let Some(job) = session.candidate_thumb_job(candidate, edge, u64::from(index)) {
-            self.request_quick(slot, job, 4);
+        let largest = largest.max(edge);
+        if let Some(mut job) = session.candidate_thumb_job(candidate, largest, u64::from(index)) {
+            job.key = key;
+            // (a camera JPEG that covers this tile is enough: no raw is decoded for a size not asked for yet)
+            job.minimum_embedded_edge = job.minimum_embedded_edge.map(|least| least.min(edge));
+            let file = Hasher128::new().str(&candidate.path).u64(candidate.file_size).u64(largest as u64).finish();
+            let (kept, generation) = (self.import_pictures.clone(), self.import_pictures.generation());
+            self.request_quick_with(slot, job, priority, move |job| {
+                let run = || run_import(job, &kept, generation, file, edge);
+                if priority < IMPORT_PRIORITY { lightcraft_engine::memory::in_background(run) } else { run() }
+            });
         }
     }
 
     /// Request a stand-in for `slot` (once per job key). The loupe's [`Slot::Preview`] takes over
     /// a stand-in already made ahead for the same photo ([`Slot::QuickAhead`]) instead of making it
     /// again: shown in this frame when it is ready, or as soon as that job finishes.
-    pub fn request_quick(&mut self, slot: Slot, mut job: QuickJob, priority: u32) {
+    pub fn request_quick(&mut self, slot: Slot, job: QuickJob, priority: u32) {
+        self.request_quick_with(slot, job, priority, QuickJob::run);
+    }
+
+    /// [`Self::request_quick`], the job run by `run_job`.
+    fn request_quick_with(&mut self, slot: Slot, mut job: QuickJob, priority: u32, run_job: impl FnOnce(QuickJob) -> RenderResult + Send + 'static) {
         if self.quick_tried.get(&slot) == Some(&job.key) {
             if self.pending.get(&slot).is_some_and(|p| p.0 == job.key && p.1 != priority) {
                 // Scrolling changes a stand-in's priority too. Keep the original closure and
@@ -1519,7 +1571,7 @@ impl Renderer {
             key,
             priority,
             Box::new(move || {
-                let run = || if background { lightcraft_engine::memory::in_background(|| job.run()) } else { job.run() };
+                let run = || if background { lightcraft_engine::memory::in_background(|| run_job(job)) } else { run_job(job) };
                 Self::run_for(run, &display)
             }),
         );
@@ -3277,6 +3329,27 @@ impl Renderer {
     /// Drop the import review thumbnails (a new review, or the dialog closed).
     pub fn forget_imports(&mut self) {
         self.retain_import_tiles(&Default::default(), 0);
+        self.import_pictures.clear();
+    }
+
+    /// Bytes of import thumbnails kept outside the view, and as many again of the pictures they are made from.
+    fn import_kept(&self) -> usize {
+        #[cfg(test)]
+        if let Some(kept) = self.import_kept_override {
+            return kept;
+        }
+        import_kept_bytes(lightcraft_engine::memory::budget())
+    }
+
+    /// How many import tiles' pictures at `largest` pixels are kept (4:3, the squarest usual frame).
+    pub fn import_tiles_kept(&self, largest: usize) -> usize {
+        self.import_kept() / largest.saturating_mul(largest).saturating_mul(3).max(1)
+    }
+
+    /// Load the import thumbnails still queued in this order; the first `in_view` are the tiles in view.
+    pub fn order_imports(&mut self, order: &[u32], in_view: usize) {
+        let priority = |at: usize| if at < in_view { IMPORT_PRIORITY } else { IMPORT_AHEAD_PRIORITY };
+        self.pool.arrange(order.iter().enumerate().map(|(at, i)| (Slot::Import(*i), priority(at))));
     }
 
     /// Keep the work for the import tiles near the viewport only, and the finished thumbnails of
@@ -3284,10 +3357,8 @@ impl Renderer {
     /// shows them again instead of reading every file again, and a whole card's large thumbnails
     /// still don't accumulate.
     pub fn retain_imports(&mut self, keep: &std::collections::HashSet<u32>) {
-        #[cfg(test)]
-        let kept = self.import_kept_override.unwrap_or_else(|| import_kept_bytes(lightcraft_engine::memory::budget()));
-        #[cfg(not(test))]
-        let kept = import_kept_bytes(lightcraft_engine::memory::budget());
+        let kept = self.import_kept();
+        self.import_pictures.set_mem_budget(kept);
         self.retain_import_tiles(keep, kept);
     }
 

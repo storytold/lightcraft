@@ -351,6 +351,13 @@
   when the library opens. That downloaded originals a cloud folder keeps online only. Now their older Smart Previews
   stay, and **Build Smart Previews** renews them when you ask for it (issue #7148).
 
+### Thumbnails load ahead while you review an import
+- The review before an import loads the thumbnails in view first, from the top, and then those of the next rows in the
+  direction you scroll, up to two screens of them, so they are mostly there when you get to them.
+- Changing the thumbnail size makes the thumbnails near the view from what was already read, instead of reading the files
+  from the card again. Only a raw whose camera preview is too small for larger thumbnails is still read for them
+  (issue #3786).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory

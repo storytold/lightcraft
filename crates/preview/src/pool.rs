@@ -286,6 +286,27 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
         dropped
     }
 
+    /// Take the queued jobs of these slots in this order: each gets its priority here, and goes before the other
+    /// jobs of that priority queued so far. Slots without a queued job are passed over.
+    pub fn arrange(&mut self, order: impl DoubleEndedIterator<Item = (S, u32)>) {
+        let mut queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let Queue { pending, ready, busy } = &mut *queue;
+        if pending.is_empty() {
+            return;
+        }
+        // (the newest goes first among equals, so the first in order is made the newest)
+        for (slot, priority) in order.rev() {
+            let Some(entry) = pending.get_mut(&slot) else { continue };
+            let old_order = entry.order();
+            self.seq += 1;
+            (entry.priority, entry.seq) = (priority, self.seq);
+            if !busy.contains(&slot) {
+                ready.remove(&old_order);
+                ready.insert(entry.order(), slot);
+            }
+        }
+    }
+
     /// Queued (not started) jobs.
     pub fn queued(&self) -> usize {
         self.shared.queue.lock().map(|q| q.pending.len()).unwrap_or(0)

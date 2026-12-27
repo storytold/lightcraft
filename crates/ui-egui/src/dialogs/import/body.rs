@@ -2,6 +2,8 @@ use craft::theme::TypeRole;
 use craft::ui::contract::{Props as _, Show as _};
 use serde_json::json;
 
+use crate::render::{IMPORT_AHEAD_PRIORITY, IMPORT_PRIORITY};
+
 use super::controls::{self, button, choice, register};
 use super::tags::{import_unknown_tags_warning, tag_field_width, tag_help_with, tag_toggle};
 use super::{Color32, ImportDialog, LightcraftApp, Rect, Sense, Slot, Stroke, StrokeKind, Tokens, Value, Vec2, pos2, vec2};
@@ -177,6 +179,46 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
     }
 }
 
+/// Load the thumbnails near the view, in the order they are looked at: the rows in view from the top, then up to two
+/// screens of the rows the scrolling comes to next, nearest first. `near` has the tiles drawn (the rows in view and
+/// one beside them), `viewport` the part of the grid in view. Work for tiles farther away is dropped.
+fn load_near(
+    app: &mut LightcraftApp,
+    ui: &egui::Ui,
+    d: &ImportDialog,
+    mut near: std::collections::HashSet<u32>,
+    viewport: Rect,
+    (cell, cols): (f32, usize),
+) {
+    let (n, row) = (d.candidates.len(), cell + 26.0);
+    let view = (viewport.top() / row) as usize * cols..((viewport.bottom() / row).ceil() as usize * cols).min(n);
+    let start = near.iter().min().map_or(view.start, |i| view.start.min(*i as usize));
+    let end = near.iter().max().map_or(view.end, |i| view.end.max(*i as usize + 1));
+    // the way the grid was last scrolled (nothing is above its top)
+    let scrolled = egui::Id::unique("import-grid-scrolled");
+    let (before, was_up) = ui.data(|m| m.get_temp::<(f32, bool)>(scrolled)).unwrap_or((0.0, false));
+    let up = start > 0 && (viewport.top() < before || viewport.top() <= before && was_up);
+    ui.data_mut(|m| m.insert_temp(scrolled, (viewport.top(), up)));
+    // only as many as are kept along with the tiles drawn: a row ahead never pushes out the picture of a tile in view
+    let ppp = ui.ctx().pixels_per_point();
+    let (edge, largest) = (thumb_edge(cell, ppp), thumb_edge(THUMB_SIZE_MAX, ppp));
+    let ahead = (2 * view.len()).min(app.renderer.import_tiles_kept(largest).saturating_sub(near.len()));
+    let (start, end) = if up { (start.saturating_sub(ahead), end) } else { (start, (end + ahead).min(n)) };
+    let (above, below) = ((start..view.start).rev(), view.end..end);
+    let beside: Vec<usize> = if up { above.chain(below).collect() } else { below.chain(above).collect() };
+    let in_view = view.len();
+    let order: Vec<u32> = view.chain(beside).filter_map(|i| u32::try_from(i).ok()).collect();
+    for &i in &order {
+        if near.insert(i)
+            && let Some(c) = d.candidates.get(i as usize)
+        {
+            app.renderer.import_preview(&mut app.session, c, i, edge, largest, IMPORT_AHEAD_PRIORITY);
+        }
+    }
+    app.renderer.retain_imports(&near);
+    app.renderer.order_imports(&order, in_view);
+}
+
 /// The import review's preset choices: None (""), then the presets under their group headings. Kept until the presets
 /// or the language change, since a library can hold thousands of presets.
 fn preset_entries(app: &LightcraftApp, ui: &egui::Ui) -> std::sync::Arc<Vec<craft::ui::contract::Entry<String>>> {
@@ -293,9 +335,10 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
                 let rect = local.translate(area.min.to_vec2());
                 candidate_cell(app, ui, d, i, rect);
             }
+            viewport
         });
     if !controls::measuring(ui) {
-        app.renderer.retain_imports(&visible);
+        load_near(app, ui, d, visible, grid.inner, (cell, cols));
     }
     // (in a measuring run too: see `note_dialog_bottom`)
     ui.ctx().data_mut(|m| m.insert_temp(egui::Id::unique((GRID_BOTTOM, controls::measuring(ui))), grid.inner_rect.bottom()));
@@ -769,7 +812,8 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
     let slot = Slot::Import(slot_index);
     let edge = thumb_edge(img.width(), ui.ctx().pixels_per_point());
     if !controls::measuring(ui) {
-        app.renderer.import_preview(&mut app.session, &c, slot_index, edge);
+        let largest = thumb_edge(THUMB_SIZE_MAX, ui.ctx().pixels_per_point());
+        app.renderer.import_preview(&mut app.session, &c, slot_index, edge, largest, IMPORT_PRIORITY);
     }
     if let Some(tex) = app.renderer.textures.get(&slot) {
         let [tw, th] = tex.size;
