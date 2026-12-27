@@ -737,8 +737,9 @@ fn by_holder(pixels: &[[f32; 3]], w: usize, h: usize, base: Option<[f32; 3]>, ma
 /// edges as a share of the scan's short side (0.01 = 1 %), clamped to `0..=0.1`. `format` is the
 /// film format when the user states it (the holder detector then reads only that format).
 ///
-/// `method` picks the detector: the holder detector reads the strip's geometry and declines when
-/// it is unsure, the picture detector reads the picture against the film base, and `Auto` tries
+/// `method` picks the detector: the holder detector reads the border around the picture, then the
+/// film's geometry, and declines when it is unsure (it leaves the result's `format` out when the
+/// scan does not show it), the picture detector reads the picture against the film base, and `Auto` tries
 /// the holder detector first and the picture detector when the scan shows no film structure.
 pub fn find_frame(
     pixels: &[[f32; 3]],
