@@ -879,6 +879,23 @@ fn the_ranking_of_one_face_lists_every_named_person_best_first_and_never_embeds(
 }
 
 #[test]
+fn a_face_is_ranked_only_with_the_model_in_use() {
+    let d = temp("rankmodel");
+    let (mut s, _) = fresh_library(&d, 64);
+    let (a, _, _) = import_three_photos(&mut s, &d);
+    set_regions(&mut s, a, vec![region(0.1, None), region(0.5, Some("Ann"))]);
+    s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
+    let ranked = |s: &mut Session| s.execute("faces.rank", &json!({"id": a.0, "index": 0})).unwrap()["ranking"].as_array().unwrap().len();
+    assert_eq!(ranked(&mut s), 1);
+    let model = s.execute("faces.models.list", &json!({})).unwrap()["embedder"].clone();
+    s.execute("faces.models.select", &json!({"id": null})).unwrap();
+    assert_eq!(ranked(&mut s), 0, "no model is chosen");
+    s.execute("faces.models.select", &json!({"id": model})).unwrap();
+    assert_eq!(ranked(&mut s), 1);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn the_ranking_query_refuses_hostile_arguments_without_panicking() {
     let d = temp("rankbad");
     let (mut s, _) = fresh_library(&d, 64);

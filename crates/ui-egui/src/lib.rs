@@ -722,6 +722,8 @@ pub struct Caches {
     /// Whether the background face indexer is running, how many faces it has embedded, how many photos are left, and
     /// when to ask it again.
     pub faces_active: bool,
+    /// The recognition model the scan last worked with.
+    pub faces_model: String,
     pub faces_indexed: u64,
     pub faces_pending: u64,
     pub faces_save_error: Option<String>,

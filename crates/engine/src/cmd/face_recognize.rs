@@ -746,6 +746,7 @@ mod imp {
         let peak = track(s, pending as u64);
         Ok(json!({
             "active": true,
+            "model": s.faces.index.tag,
             "inFlight": s.faces.in_flight.len(),
             "pendingPhotos": pending,
             "peak": peak,
@@ -758,10 +759,16 @@ mod imp {
     }
 
     /// Everyone named in the library, ranked against the face `index` of photo `id` (`rect`): (name, similarity, faces
-    /// compared), best first. Empty while recognition is off or the face is not embedded; nothing is embedded here.
+    /// compared), best first. Empty while recognition is off, or the face is not embedded with the model in use; nothing is
+    /// embedded here.
     pub fn ranking(s: &mut Session, id: PhotoId, index: usize, rect: &Rect) -> Vec<(String, f32, usize)> {
         let Some(dir) = s.face_models_dir.clone() else { return Vec::new() };
         if !enabled_cached(s, &dir) {
+            return Vec::new();
+        }
+        // the index can still be another model's, until the scan or a suggestion loads the one chosen now
+        let Some(chosen) = read_settings(&dir).embedder else { return Vec::new() };
+        if s.faces.index.tag.split('@').next() != Some(chosen.as_str()) {
             return Vec::new();
         }
         let Some(query) = s.faces.index.get(id.0, rect).cloned() else { return Vec::new() };
@@ -1284,7 +1291,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Index Faces in the Background",
             [],
             None,
-            "{pace?: pause | light | normal | full} → {active, inFlight, pendingPhotos, indexedFaces, searchedPhotos, workers, embedded, saveError} — cheap to call every frame: takes in what the background workers have finished and gives them the next photos, as many at once as the pace allows (none when paused, one when light, half the machine's threads when normal, four fifths when full); inactive (only `active` and `saveError`) until face recognition is on in Settings with a model chosen; `saveError` is why the embeddings could not be written to the cache file, or that the cache file could not be loaded (else null)",
+            "{pace?: pause | light | normal | full} → {active, model, inFlight, pendingPhotos, indexedFaces, searchedPhotos, workers, embedded, saveError} — cheap to call every frame: takes in what the background workers have finished and gives them the next photos, as many at once as the pace allows (none when paused, one when light, half the machine's threads when normal, four fifths when full); inactive (only `active` and `saveError`) until face recognition is on in Settings with a model chosen; `saveError` is why the embeddings could not be written to the cache file, or that the cache file could not be loaded (else null)",
             super::always,
             imp::pump
         ),

@@ -736,6 +736,13 @@ pub fn pump_background(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
     app.caches.faces_in_front = in_front;
     let Ok(v) = app.session.execute("faces.pump", &json!({"pace": pace})) else { return };
     app.caches.faces_active = v["active"] == true;
+    // another model can have as many faces indexed, so the count does not tell that its suggestions are others
+    if let Some(model) = v["model"].as_str()
+        && model != app.caches.faces_model
+    {
+        app.caches.faces_model = model.to_string();
+        app.caches.face_hints = None;
+    }
     app.caches.faces_indexed = v["indexedFaces"].as_u64().unwrap_or(0);
     app.caches.faces_pending = v["pendingPhotos"].as_u64().unwrap_or(0);
     let save_error = v["saveError"].as_str().map(str::to_string);

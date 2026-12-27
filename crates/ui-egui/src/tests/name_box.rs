@@ -387,6 +387,18 @@ fn a_face_is_ranked_when_its_box_opens_and_not_before() {
 }
 
 #[test]
+fn another_model_replaces_the_names_the_previous_one_gave() {
+    let (mut h, id) = loupe([None, None, None]);
+    let dir = tempfile::tempdir().unwrap();
+    recognise(&mut h, dir.path(), 64);
+    suggest(&mut h, id, &[(0, Some("Old Guess"), &[])]);
+    // (as many faces indexed as before, in the same photos)
+    recognise(&mut h, dir.path(), 32);
+    open(&mut h, 0);
+    assert_ne!(shown(&h), "Old Guess", "the box opens on what the model in use suggests");
+}
+
+#[test]
 fn opening_the_box_starts_no_embedding() {
     let (mut h, id) = loupe([None, None, None]);
     h.app.caches.faces_active = true;
