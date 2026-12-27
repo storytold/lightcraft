@@ -95,30 +95,64 @@ fn publish(stage: &Path, out: &Path, mut install: impl FnMut(&Path, &Path) -> st
     lock.lock()?;
     super::validate_font_output(out).map_err(std::io::Error::other)?;
     fs::create_dir_all(out)?;
-    let mut previous = outputs(out)?;
-    // The manifest owns fonts/ui, but not its siblings. Move the old tree out as a unit
-    // so a font-free build cannot ship stale faces or write through previous links.
-    let ui = out.join("fonts/ui");
-    if ui.try_exists()? {
-        fs::rename(&ui, stage.join("old-ui"))?;
-    }
-    if stage.join("fonts/ui").try_exists()? {
-        fs::create_dir_all(out.join("fonts"))?;
-        fs::rename(stage.join("fonts/ui"), ui)?;
-    }
-    // Put the page in place after its dependencies. Never open an old destination for writing.
+    let previous = outputs(out)?;
+    // Install the dependencies before disturbing any previous UI fonts or page.
     dependencies_first(&mut files);
-    for name in &files {
+    for name in files.iter().take_while(|name| identity(name) != INDEX) {
         install(&stage.join(name), &out.join(name))?;
     }
-    // When switching to --dev, retire the old compressed pages before their assets.
-    dependencies_first(&mut previous);
-    for name in previous.into_iter().rev() {
-        if !files.contains(&name) {
+    install_page(stage, out, &mut install)?;
+    for name in previous {
+        if identity(&name) != INDEX && !files.contains(&name) {
             fs::remove_file(out.join(name))?;
         }
     }
     Ok(())
+}
+
+// Keep mutable fonts and compressed pages recoverable until the final index rename. A failed
+// restore must survive rebuild's unconditional stage cleanup, so use a private sibling.
+fn install_page(stage: &Path, out: &Path, install: &mut impl FnMut(&Path, &Path) -> std::io::Result<()>) -> std::io::Result<()> {
+    let backup = stage.with_added_extension("previous");
+    fs::create_dir(&backup)?;
+    let mut moves = Vec::new();
+    let mut move_path = |from: &Path, to: &Path| -> std::io::Result<()> {
+        install(from, to)?;
+        moves.push((from.to_owned(), to.to_owned()));
+        Ok(())
+    };
+    let result = (|| {
+        // Retire obsolete compressed pages here too, before any of their dependencies.
+        for name in ["fonts/ui", "index.html.gz", "index.html.br"] {
+            let live = out.join(name);
+            let new = stage.join(name);
+            if live.try_exists()? {
+                let saved = backup.join(if name == "fonts/ui" { "ui" } else { name });
+                move_path(&live, &saved)?;
+            }
+            if new.try_exists()? {
+                if name == "fonts/ui" {
+                    fs::create_dir_all(out.join("fonts"))?;
+                }
+                move_path(&new, &live)?;
+            }
+        }
+        move_path(&stage.join(INDEX), &out.join(INDEX))
+    })();
+    if let Err(error) = result {
+        let mut failure = None;
+        for (from, to) in moves.into_iter().rev() {
+            if let Err(e) = install(&to, &from) {
+                failure.get_or_insert_with(|| format!("{} to {}: {e}", to.display(), from.display()));
+            }
+        }
+        if let Some(e) = failure {
+            return Err(std::io::Error::other(format!("{error}; restore failed: {e}; recover previous outputs from {}", backup.display())));
+        }
+        fs::remove_dir(&backup)?;
+        return Err(error);
+    }
+    fs::remove_dir_all(backup)
 }
 
 fn fingerprint(out: &Path, file: &str) -> Result<String, String> {
@@ -248,6 +282,74 @@ mod tests {
         let worker = fs::read_to_string(out.join(INDEX)).unwrap();
         assert_eq!(fs::read(out.join(worker)).unwrap(), b"second");
         assert!(!out.join(old).exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn failed_install_restores_the_previous_ui_fonts_and_pages() {
+        let base = std::env::temp_dir().join(format!("lightcraft-web-install-{}", std::process::id()));
+        fs::create_dir(&base).unwrap();
+        let out = base.join("site");
+        let stage = base.join("next");
+        let backup = stage.with_added_extension("previous");
+        let pages = [INDEX, "index.html.gz", "index.html.br"];
+        for (dir, face, bytes) in [(&out, "old.ttf", "old"), (&stage, "new.ttf", "new")] {
+            fs::create_dir_all(dir.join("fonts/ui")).unwrap();
+            fs::write(dir.join("fonts/ui").join(face), bytes).unwrap();
+            for page in pages {
+                fs::write(dir.join(page), bytes).unwrap();
+            }
+        }
+        fs::write(out.join("fonts/custom.txt"), b"keep").unwrap();
+        for fault in [WORKER, "fonts/ui", "index.html.gz", "index.html.br", INDEX] {
+            fs::write(stage.join(WORKER), b"worker").unwrap();
+            let error = publish(&stage, &out, |src, dst| {
+                if src == stage.join(fault) {
+                    return Err(std::io::Error::other("install fault"));
+                }
+                fs::rename(src, dst)
+            })
+            .unwrap_err();
+            assert_eq!(error.to_string(), "install fault", "{fault}");
+            for file in pages.into_iter().chain(["fonts/ui/old.ttf"]) {
+                assert_eq!(fs::read(out.join(file)).unwrap(), b"old", "{fault}: {file}");
+            }
+            assert!(!out.join("fonts/ui/new.ttf").exists());
+            assert!(!backup.exists());
+        }
+        publish(&stage, &out, |src, dst| fs::rename(src, dst)).unwrap();
+        for file in pages.into_iter().chain(["fonts/ui/new.ttf"]) {
+            assert_eq!(fs::read(out.join(file)).unwrap(), b"new");
+        }
+        assert!(!out.join("fonts/ui/old.ttf").exists());
+        assert_eq!(fs::read(out.join("fonts/custom.txt")).unwrap(), b"keep");
+        assert!(!backup.exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn failed_restore_keeps_the_previous_fonts_outside_stage_cleanup() {
+        let base = std::env::temp_dir().join(format!("lightcraft-web-restore-{}", std::process::id()));
+        fs::create_dir(&base).unwrap();
+        let out = base.join("site");
+        let stage = base.join("next");
+        let backup = stage.with_added_extension("previous");
+        fs::create_dir_all(out.join("fonts/ui")).unwrap();
+        fs::write(out.join("fonts/ui/old.ttf"), b"old").unwrap();
+        fs::write(out.join(INDEX), b"old page").unwrap();
+        fs::create_dir(&stage).unwrap();
+        fs::write(stage.join(INDEX), b"new page").unwrap();
+        let error = publish(&stage, &out, |src, dst| {
+            if src == stage.join(INDEX) || src == backup.join("ui") {
+                return Err(std::io::Error::other("rename fault"));
+            }
+            fs::rename(src, dst)
+        })
+        .unwrap_err();
+        fs::remove_dir_all(stage).unwrap();
+        assert!(error.to_string().contains(&backup.display().to_string()));
+        assert_eq!(fs::read(backup.join("ui/old.ttf")).unwrap(), b"old");
+        assert_eq!(fs::read(out.join(INDEX)).unwrap(), b"old page");
         fs::remove_dir_all(base).unwrap();
     }
 
