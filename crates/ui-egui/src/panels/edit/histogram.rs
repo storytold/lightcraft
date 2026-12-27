@@ -158,7 +158,7 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
     // double-click puts it back to its default, and Shift drags a tenth as far. Only the pass that draws
     // for real takes the pointer: a measuring run draws nothing, and the release it saw must not commit the
     // drag the live pass still holds (`panels::histogram::interact`).
-    let click = if live { left_click(app, ui.ctx(), &resp) } else { None };
+    let click = live.then(|| left_click(app, ui.ctx(), &resp)).flatten();
     let double = matches!(click, Some(PlotClick::Second { .. }));
     let zone = if live { crate::panels::histogram::interact(app, ui, &resp, plot, id, double) } else { None };
     if let Some(a) = &zone {
@@ -273,14 +273,7 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
         }
         paint(p, Rect::from_center_size(rect.center(), vec2(16.0, 16.0)), Icon::ChevronDown, mark);
     }
-    // a corner button switches its own warnings, a click elsewhere on the plot both
-    if let Some(which) = end_clicked {
-        // (two clicks on the plot with this one between them are no double-click)
-        forget_plot_click(ui.ctx());
-        let _ = app.run("view.clipping", json!({"which": which}));
-    } else if let Some(click) = click {
-        toggle_both(app, click);
-    }
+    switch_warnings(app, ui.ctx(), end_clicked, click);
     // the tonal zone the pointer is on replaces the EXIF strip while it is there
     if let Some(text) = zone.as_ref().and_then(|a| a.readout()) {
         register(ui, "histogramReadout", r);
@@ -313,6 +306,17 @@ fn left_click(app: &LightcraftApp, ctx: &egui::Context, resp: &egui::Response) -
         forget_plot_click(ctx);
     }
     (resp.clicked() && !resp.secondary_clicked()).then(|| crate::panels::histogram::plot_click(ctx, resp, app.ui.show_clipping))
+}
+
+/// A click on a corner button (`end`, its name) switches its own warnings, one elsewhere on the plot both.
+fn switch_warnings(app: &mut LightcraftApp, ctx: &egui::Context, end: Option<&str>, click: Option<PlotClick>) {
+    if let Some(which) = end {
+        // (two clicks on the plot with this one between them are no double-click)
+        forget_plot_click(ctx);
+        let _ = app.run("view.clipping", json!({"which": which}));
+    } else if let Some(click) = click {
+        toggle_both(app, click);
+    }
 }
 
 /// A click on the plot switches the clipping warnings of both ends. A double-click resets the zone's control and leaves
