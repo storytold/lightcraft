@@ -920,7 +920,9 @@ mod tests {
         // (without a look a render clips the colour before the tones, as for a plain decode)
         let clipped = decoded.map(|c| lift.apply(c.map(|v| v.max(0.0))));
         let signed = decoded.map(|c| lift.apply(c));
-        for (id, amount, lifted) in [("lc.color", 100.0, &clipped), ("look:test/blue_levels", 100.0, &signed)] {
+        for (id, amount, lifted) in
+            [("lc.color", 100.0, &clipped), ("look:test/blue_levels", 0.0, &clipped), ("look:test/blue_levels", 100.0, &signed)]
+        {
             let got = rgba(&decoded, &info, &edit(id, amount, 0.0, 100.0));
             let plain = edit(id, amount, 0.0, 0.0);
             assert!(worst(&got, &rgba(&decoded, &info, &plain)) > 5, "{id} {amount}: Blacks lifts");

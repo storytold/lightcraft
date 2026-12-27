@@ -660,12 +660,12 @@ pub(crate) fn frame_airlight(src: Src<'_>, info: &SourceInfo, s: &DevelopSetting
 /// `lin_cpu`). The light that Shadows reads is measured on the tones after Dehaze and Exposure's compression too.
 ///
 /// Cached on what it depends on (the source, frame and proxy size, the process, the base layer's detail settings, the
-/// white balance, the local tone map, Convert Negative and, where Shadows reads the light, the stages that move it), so the
+/// white balance, the local tone map, Convert Negative, whether Whites reads the tones and, where Shadows reads the light, the stages that move it), so the
 /// renders of one slider drag measure it once (review on #4100), but for a drag of Dehaze, or of Exposure on a rendered
 /// source, with Shadows set.
 ///
-/// `whole`: the frame is the whole photo. A crop takes its light from there ([`crate::hs_range::FrameRange::measured_on`]), so
-/// the stages that move only the light are left out for it. `haze` is this frame's map where the caller has built it. Those
+/// `whole`: the frame is the whole photo. A crop takes its light and its tones from there ([`crate::hs_range::FrameRange::measured_on`]), so
+/// the tones and the stages that move only the light are left out for it. `haze` is this frame's map where the caller has built it. Those
 /// of a borrowed source are not kept, so asking [`crate::haze::for_frame`] for it again would build it twice (review on
 /// #6877).
 pub(crate) fn frame_range(

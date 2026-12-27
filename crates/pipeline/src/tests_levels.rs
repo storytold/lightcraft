@@ -126,15 +126,16 @@ fn the_cameras_exposure_offset_counts_as_light() {
 #[test]
 fn a_crop_and_a_window_leave_whites_as_it_is() {
     // (the steps compared lie below Highlights' reach, so it changes them through Whites only)
-    for highlights in [0.0, -100.0] {
-        crop_and_window_keep_whites(highlights);
+    // Shadows takes the light of the same whole photo along
+    for (highlights, shadows) in [(0.0, 0.0), (-100.0, 0.0), (0.0, 60.0)] {
+        crop_and_window_keep_whites(highlights, shadows);
     }
 }
 
-fn crop_and_window_keep_whites(highlights: f64) {
+fn crop_and_window_keep_whites(highlights: f64, shadows: f64) {
     let (src, (_, info)) = (photo(1.0), raws()[0].clone());
     let mut s = on(Process::V43, 80.0, 0.0);
-    s.light.highlights = highlights;
+    (s.light.highlights, s.light.shadows) = (highlights, shadows);
     let whole = shot(&src, &info, &s);
     let window = PixelWindow { x: 300, y: 0, w: 300, h: H };
     let part = render(&src, &info, &s, &RenderRequest { window: Some(window), ..RenderRequest::fit(W, H) }).image;
@@ -144,7 +145,7 @@ fn crop_and_window_keep_whites(highlights: f64) {
         let want = level(&whole, i + 3);
         assert!(
             (level(&part, i) - want).abs() < 0.5 && (level(&cropped, i) - want).abs() < 0.5,
-            "Highlights {highlights}, step {i}: {want} {} {}",
+            "Highlights {highlights}, Shadows {shadows}, step {i}: {want} {} {}",
             level(&part, i),
             level(&cropped, i)
         );
