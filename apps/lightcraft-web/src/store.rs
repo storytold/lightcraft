@@ -48,6 +48,17 @@ pub fn content_hash(bytes: &[u8]) -> String {
     lightcraft_preview::hash_bytes(bytes).to_string()
 }
 
+#[cfg(any(test, target_arch = "wasm32"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Checkpoint {
+    library: u64,
+    revision: u64,
+    photos: usize,
+    undo: usize,
+    redo: usize,
+    commits: u64,
+}
+
 #[derive(Default)]
 struct Inner {
     /// hash → (bytes, last use).
@@ -59,7 +70,9 @@ struct Inner {
     #[cfg(any(test, target_arch = "wasm32"))]
     unverified: HashSet<String>,
     #[cfg(any(test, target_arch = "wasm32"))]
-    checked: Option<(u64, u64, usize, usize, usize)>,
+    checked: Option<Checkpoint>,
+    #[cfg(any(test, target_arch = "wasm32"))]
+    history_only: bool,
     /// Hashes to load from storage.
     wanted: Vec<String>,
     /// Hashes being loaded.
@@ -210,7 +223,14 @@ impl Originals {
             return;
         }
         let catalog = &session.catalog;
-        let stamp = (session.library_generation(), catalog.revision, catalog.len(), session.undo.len(), session.redo.len());
+        let stamp = Checkpoint {
+            library: session.library_generation(),
+            revision: catalog.revision,
+            photos: catalog.len(),
+            undo: session.undo.len(),
+            redo: session.redo.len(),
+            commits: session.commits(),
+        };
         let previous = g.checked.replace(stamp);
         if g.bytes.is_empty() || (previous == Some(stamp) && g.unverified.is_empty()) {
             return;
@@ -218,13 +238,17 @@ impl Originals {
         let mut unverified = std::mem::take(&mut g.unverified);
         // In the usual case the new photo paths account for the entire batch. Do not
         // walk a large library on each successful drop, a rating change or an idle frame.
-        if let Some((library, revision, count, undo, redo)) = previous
-            && library == stamp.0
-            && redo == 0
-            && session.redo.is_empty()
-            && session.undo.len() >= undo
-            && let Some(ids) = catalog.photos_changed_since(revision, Aspects::FILE.with(Aspects::PRESENCE))
-            && catalog.len().checked_sub(count) == Some(ids.len())
+        if let Some(old) = previous
+            && old.library == stamp.library
+            && old.redo == 0
+            && stamp.redo == 0
+            && stamp.undo >= old.undo
+            // A full stack can discard the last inverse that restores an original
+            // without changing length or touching any file. Only rescan for that
+            // possibility if history actually holds otherwise unreferenced bytes.
+            && (!g.history_only || stamp.commits.wrapping_sub(old.commits) == (stamp.undo - old.undo) as u64)
+            && let Some(ids) = catalog.photos_changed_since(old.revision, Aspects::FILE.with(Aspects::PRESENCE))
+            && stamp.photos.checked_sub(old.photos) == Some(ids.len())
         {
             for id in &ids {
                 if let Some(photo) = catalog.photo(*id)
@@ -243,9 +267,11 @@ impl Originals {
                 keep.insert(hash);
             }
         }
+        let catalog_hashes = keep.len();
         for step in session.undo.iter().chain(&session.redo) {
             keep_history(&step.op, &mut keep);
         }
+        g.history_only = keep.len() > catalog_hashes;
         g.bytes.retain(|hash, _| keep.contains(hash.as_str()));
         g.total = g.bytes.values().map(|(bytes, _)| bytes.len()).sum();
     }
@@ -400,6 +426,37 @@ mod tests {
         session.undo.clear();
         s.reclaim(&session, false);
         assert_eq!(s.usage(), (0, 0), "the last reference is gone");
+    }
+
+    #[test]
+    fn replacing_the_oldest_undo_at_capacity_frees_the_last_copy() {
+        let bytes = png_bytes(20, 30);
+        let hash = content_hash(&bytes);
+        let s = Originals { budget: bytes.len(), ..Originals::default() };
+        let mut session = lightcraft_engine::Session::new();
+        s.install(&mut session);
+        let path = s.added("only.png", &hash, bytes, false).unwrap();
+        let paths = s.take_pending();
+        let report = session.execute("library.import", &json!({"paths": paths})).unwrap();
+        let id = report["imported"][0].as_u64().unwrap();
+        session.execute("photo.delete", &json!({"ids": [id]})).unwrap();
+        session.undo.clear();
+        s.reclaim(&session, false);
+        assert!(s.contains(&path), "Recently Deleted still owns its original");
+        session.execute("photo.deletePermanently", &json!({"ids": [id]})).unwrap();
+        for _ in session.undo.len()..1000 {
+            session.commit("Unrelated", Op::Batch { ops: Vec::new() }).unwrap();
+        }
+        s.reclaim(&session, false);
+        assert!(s.contains(&path), "the oldest step can still restore this photo");
+        let full = session.undo.len();
+        session.commit("Replace oldest", Op::Batch { ops: Vec::new() }).unwrap();
+        assert_eq!(session.undo.len(), full);
+        s.reclaim(&session, true);
+        assert!(s.contains(&path), "defer reclamation while another import is active");
+        s.reclaim(&session, false);
+        assert_eq!(s.usage(), (0, 0));
+        assert!(s.added("new.jpg", "new", vec![0; s.budget], false).is_some());
     }
 
     #[test]

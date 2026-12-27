@@ -80,26 +80,63 @@ mod notices {
 
     // Async reads can finish in different frames. Keep the current group until its
     // toast expires or is dismissed, without retaining every refused filename.
+    type Toast = (String, f64, Option<lightcraft_engine::catalog::ColorLabel>);
+
     #[derive(Default)]
     pub(crate) struct VisibleNotices {
         batch: Notices,
         until: f64,
+        message: Option<(String, f64)>,
+        action: Option<Toast>,
+        shown: Option<Toast>,
     }
 
     impl VisibleNotices {
         pub fn show(&mut self, pending: Notices, ui: &mut UiState, now: f64) {
-            if pending.messages.is_empty() && pending.refused == 0 {
+            let empty = pending.messages.is_empty() && pending.refused == 0;
+            if self.shown.is_none() && empty {
                 return;
             }
-            if now > self.until || ui.toast.is_none() {
+            if ui.toast.is_none() {
+                // The app's close button dismisses everything currently displayed.
+                *self = Self::default();
+            } else if ui.toast != self.shown {
+                // The app can replace the toast on a later frame, even with no
+                // new refusals. Keep that action separately from our own text.
+                self.action = ui.toast.take();
+            } else if empty && self.shown.as_ref().is_some_and(|(_, end, _)| now <= *end) {
+                return;
+            }
+            if now > self.until {
                 self.batch = Notices::default();
+            }
+            if pending.refused > 0 && self.batch.refused == 0 {
+                self.until = now + NOTICE_SECS;
+            }
+            if !pending.messages.is_empty() {
+                self.message = Some((pending.messages.join("\n"), now + NOTICE_SECS));
+            }
+            self.message = self.message.take().filter(|(_, end)| now <= *end);
+            self.action = self.action.take().filter(|(_, end, _)| now <= *end);
+            if self.batch.refused == 0 && pending.refused == 0 && self.message.is_none() {
+                ui.toast = self.action.take();
+                self.shown = None;
+                return;
             }
             let batch = &mut self.batch;
             batch.refused = batch.refused.saturating_add(pending.refused);
             batch.names.extend(pending.names.into_iter().take(SAMPLE - batch.names.len()));
 
-            let mut lines = pending.messages;
+            // Repaint at the first expiry so the remaining lines keep their own
+            // deadlines. Never append the previous composed text back to itself.
+            let mut lines = Vec::new();
+            let mut end = f64::INFINITY;
+            if let Some((text, expires)) = &self.message {
+                lines.push(text.clone());
+                end = end.min(*expires);
+            }
             if batch.refused > 0 {
+                end = end.min(self.until);
                 let names = batch.names.join(", ");
                 if batch.refused == 1 {
                     lines.push(format!("{names}: {}", memory_reason()));
@@ -110,14 +147,51 @@ mod notices {
                     lines.push(format!("{reason}\n{names}{more}"));
                 }
             }
-            self.until = now + NOTICE_SECS;
-            ui.toast = Some((lines.join("\n"), self.until, None));
+            if let Some((text, expires, _)) = &self.action {
+                lines.push(text.clone());
+                end = end.min(*expires);
+            }
+            self.shown = Some((lines.join("\n"), end, self.action.as_ref().and_then(|a| a.2)));
+            ui.toast.clone_from(&self.shown);
         }
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn a_later_drop_keeps_the_refusals_until_their_original_deadline() {
+            let mut ui = UiState::default();
+            let mut visible = VisibleNotices::default();
+            let mut pending = Notices::default();
+            pending.refuse("first.jpg");
+            pending.refuse("second.jpg");
+            visible.show(pending, &mut ui, 1.0);
+            let deadline = ui.toast.as_ref().unwrap().1;
+
+            ui.toast = Some(("Added one".into(), 3.0, None));
+            visible.show(Notices::default(), &mut ui, 2.0);
+            visible.show(Notices::default(), &mut ui, 2.1);
+            let text = &ui.toast.as_ref().unwrap().0;
+            assert!(text.contains("first.jpg, second.jpg") && text.contains("Added one"));
+            assert_eq!(text.matches("first.jpg").count(), 1);
+            visible.show(Notices::default(), &mut ui, 3.1);
+            let (text, until, _) = ui.toast.as_ref().unwrap();
+            assert!(!text.contains("Added one") && text.contains("second.jpg"));
+            assert!(*until <= deadline);
+
+            let mut pending = Notices::default();
+            pending.refuse("third.jpg");
+            pending.messages.push("Backup failed".into());
+            ui.toast = Some(("Another drop".into(), deadline + 2.0, None));
+            visible.show(pending, &mut ui, deadline - 0.5);
+            let text = &ui.toast.as_ref().unwrap().0;
+            assert!(text.contains("first.jpg, second.jpg, third.jpg") && text.contains("Another drop") && text.contains("Backup failed"));
+            visible.show(Notices::default(), &mut ui, deadline + 0.1);
+            let text = &ui.toast.as_ref().unwrap().0;
+            assert!(!text.contains("first.jpg") && text.contains("Another drop") && text.contains("Backup failed"));
+        }
 
         #[test]
         fn refusals_share_one_toast_across_and_within_frames() {
