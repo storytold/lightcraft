@@ -395,9 +395,10 @@ impl StartPlace {
 
     /// The size the window was remembered at and built with (`size`, system points; `None` when nothing was
     /// remembered and it was built at [`DEFAULT_SIZE`]): a window built larger than its screen, or on a first launch
-    /// at least as large as all of it, is fitted to it even when it was clamped to the whole screen before it was
-    /// first seen (eframe clamps 1600 × 1000 to the full size of a 1366 × 768 screen, taskbar included, and a window
-    /// that covers its screen is never remembered, so without this every launch would open that way).
+    /// covering all of it, is fitted to it (a first window no larger on either side than it was built at) even when it
+    /// was clamped to the whole screen before it was first seen (eframe clamps 1600 × 1000 to the full size of a
+    /// 1366 × 768 screen, taskbar included, and a window that covers its screen is never remembered, so without this
+    /// every launch would open that way).
     pub fn remembered(mut self, size: Option<[f32; 2]>) -> StartPlace {
         self.first_launch = size.is_none();
         self.remembered = Some(size.unwrap_or(DEFAULT_SIZE)).filter(|s| s.iter().all(|v| v.is_finite()));
@@ -426,21 +427,27 @@ impl StartPlace {
         let shown = *self.shown.get_or_insert(now);
         if !self.maximize {
             self.done = true;
-            // remembered larger than this screen, or on a first launch at least as large as all of it (a screen of
-            // exactly the default size): fitted to it, and never larger than it (a screen smaller than the window's
-            // minimum lowers the minimum to the screen). A window that covers its screen is never remembered, so
-            // without the fit a first window would open that way at every launch. A size the person chose is kept
-            // when it is no larger than the screen, and so is the size seen, as a window the person made as large
-            // as the screen is theirs to keep; a screen even a point larger than the default size leaves the
-            // default as it is.
+            // remembered larger than this screen, or on a first launch covering all of it (a screen of exactly the
+            // default size, or within a point and a half of it, as [`covers`] has it): fitted to it, and never larger
+            // than it (a screen smaller than the window's minimum lowers the minimum to the screen). A window that
+            // covers its screen is never remembered, so without the fit a first window would open that way at every
+            // launch. A size the person chose is kept when it is no larger than the screen, and so is the size seen,
+            // as a window the person made as large as the screen is theirs to keep; a screen larger than the default
+            // size by more than that leaves the default as it is.
             let larger = |s: [f32; 2]| s[0] > screen[0] + SAME_WITHIN || s[1] > screen[1] + SAME_WITHIN;
             let first_launch = self.first_launch;
-            let built_too_large = |s: [f32; 2]| larger(s) || (first_launch && s[0] >= screen[0] && s[1] >= screen[1]);
+            let built_too_large = |s: [f32; 2]| larger(s) || (first_launch && covers(s, screen));
             if !seen.zoomed && (larger(size) || self.remembered.is_some_and(built_too_large)) {
                 // (`seen` is in the system's points, the commands in the interface's)
                 let zoom = interface_zoom(zoom);
                 let min = native_min(zoom);
-                let side = |i: usize| (screen[i] * FIT_TO_SCREEN).max(min[i]).min(screen[i]);
+                // a first window is no larger on either side than the default it was built at: a side the screen
+                // has room for (a wide but short screen) stays as it was built
+                let built = self.remembered.filter(|_| first_launch);
+                let side = |i: usize| {
+                    let fit = screen[i] * FIT_TO_SCREEN;
+                    built.map_or(fit, |b| fit.min(b[i])).max(min[i]).min(screen[i])
+                };
                 let fit = [side(0), side(1)];
                 // a minimum larger than the fitted size (a small screen, a zoomed interface) is lowered to it first
                 let mut told = min_within(fit, zoom);
