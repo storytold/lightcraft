@@ -1459,10 +1459,10 @@ fn loupe_request_job(
     job
 }
 
-fn preview_blending(app: &LightcraftApp) -> bool {
+fn preview_blending(app: &LightcraftApp, alt: bool) -> bool {
     !app.ui.fullscreen
         && app.ui.right == RightPanel::Edit
-        && app.ui.alt_held
+        && alt
         && app
             .ui
             .dragging_interaction
@@ -1471,8 +1471,14 @@ fn preview_blending(app: &LightcraftApp) -> bool {
 }
 
 /// Whether renders of photo `id` ([`view_edits`]) show the Blending preview's saturated grading now.
-pub(super) fn previews_saturated_grading(app: &LightcraftApp, id: PhotoId) -> bool {
-    Some(id) == app.session.active() && preview_blending(app)
+pub(crate) fn previews_saturated_grading(app: &LightcraftApp, id: PhotoId) -> bool {
+    Some(id) == app.session.active() && preview_blending(app, app.ui.alt_held)
+}
+
+/// Whether the active photo's renders show the Blending preview's saturated grading when Alt is `alt` (the frame's
+/// own reading of the modifier, before `alt_held` is refreshed).
+pub(crate) fn active_previews_saturated_grading(app: &LightcraftApp, alt: bool) -> bool {
+    app.session.active().is_some() && preview_blending(app, alt)
 }
 
 /// Apply temporary develop previews to the after image, its zoomed windows and the scopes.
@@ -1901,7 +1907,7 @@ pub(crate) fn view_overlay(app: &LightcraftApp, d: &DevelopSettings) -> lightcra
     use lightcraft_pipeline::{MaskView, Overlay};
     // Blending previews change the render itself. Like other Alt previews, they take priority
     // over diagnostics such as Visualize HDR, which would grey out the colours being previewed.
-    if app.ui.fullscreen || preview_blending(app) {
+    if app.ui.fullscreen || preview_blending(app, app.ui.alt_held) {
         return Overlay::None;
     }
     // Lightroom's temporary previews: clipping, greyscale, sharpening detail / mask

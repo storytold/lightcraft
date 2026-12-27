@@ -37,7 +37,9 @@ fn steady_hdr_histogram(ctx: &egui::Context, id: PhotoId, hdr_edit: bool, hist: 
             if hdr_edit { Some(h) } else { ctx.data(|d| d.get_temp::<Histogram>(sdr_key)) }
         }
         Some(h) => {
-            ctx.data_mut(|d| d.insert_temp(sdr_key, h.clone()));
+            if remember {
+                ctx.data_mut(|d| d.insert_temp(sdr_key, h.clone()));
+            }
             if hdr_edit { ctx.data(|d| d.get_temp::<Histogram>(hdr_key)).or(Some(h)) } else { Some(h) }
         }
         None if hdr_edit => ctx.data(|d| d.get_temp::<Histogram>(hdr_key)),
@@ -123,7 +125,10 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
     }
     let live = live_hdr_histogram(app.renderer.live_hdr_histogram.as_ref(), id, interacting && hdr_edit);
     // (a histogram of the saturated preview is shown while Alt is held, but never kept as the photo's last HDR one)
-    let remember = live.is_none() || !app.renderer.live_hdr_histogram_saturated();
+    // (so is the one of a loupe render made with it: the histogram follows what the loupe shows)
+    let from_loupe = live.is_none() && app.renderer.textures.get(&Slot::Main).is_some_and(|t| t.photo == id && t.histogram.is_some());
+    let remember =
+        if live.is_some() { !app.renderer.live_hdr_histogram_saturated() } else { !(from_loupe && app.renderer.texture_saturated(Slot::Main)) };
     // else the loupe render of this photo, else its thumbnail (grid view before the loupe has
     // rendered it)
     let hist = live.or_else(|| preview_histogram(app, id));

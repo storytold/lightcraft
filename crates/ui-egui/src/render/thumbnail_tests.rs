@@ -1543,6 +1543,40 @@ fn a_draft_asked_with_the_other_blending_preview_answer_is_not_kept() {
 }
 
 #[test]
+fn a_job_still_running_keeps_its_blending_preview_answer_however_many_keys_follow() {
+    let (mut app, _work, _ctx) = fixture();
+    app.renderer.want_preview_state(Slot::Main, Some(1), true);
+    app.renderer.want_preview_state(Slot::Main, Some(2), true);
+    app.renderer.preview_ask_done(Slot::Main, 2);
+    for key in 10..10 + 400u64 {
+        app.renderer.want_preview_state(Slot::Main, Some(key), false);
+        // (every later job but the first has come back)
+        app.renderer.preview_ask_done(Slot::Main, key);
+    }
+    assert!(app.renderer.preview_superseded(Slot::Main, 1), "its job has not come back: the answer is kept");
+    assert!(!app.renderer.preview_superseded(Slot::Main, 2), "a job that came back is forgotten when room is needed");
+    let kept = app.renderer.preview_asks[&Slot::Main].keys.len();
+    assert!(kept <= PREVIEW_ASKS_KEPT, "{kept} answers kept");
+}
+
+#[test]
+fn the_newest_request_asked_with_the_other_blending_preview_answer_is_not_shown_and_is_asked_again() {
+    let (mut app, work, ctx) = fixture();
+    let job = app.session.render_job(PhotoId(1), 32, 32, false, true).unwrap();
+    app.renderer.want_preview_state(Slot::Main, Some(job.key), true);
+    app.renderer.request(Slot::Main, job.clone(), 100);
+    let (slot, queued) = take_job(&work);
+    // Alt was released before the frame that collects the result
+    app.renderer.want_preview_states(false);
+    finish(&mut app, &work, &ctx, slot, queued.run());
+    assert!(!app.renderer.textures.contains_key(&Slot::Main), "the saturated render is not shown");
+    assert!(!app.renderer.is_pending(Slot::Main), "its request is over");
+    app.renderer.want_preview_state(Slot::Main, Some(job.key), false);
+    app.renderer.request(Slot::Main, job, 100);
+    assert!(app.renderer.is_pending(Slot::Main), "the view can ask again");
+}
+
+#[test]
 fn a_zoomed_tile_asked_with_the_other_blending_preview_answer_is_superseded() {
     let (mut app, _work, _ctx) = fixture();
     app.renderer.want_preview_state(Slot::Region, Some(7), true);

@@ -426,14 +426,27 @@ impl PhotoSampling {
     }
 }
 
-/// How many job keys of a slot [`Renderer::want_preview_state`] remembers.
+/// How many job keys of a slot [`Renderer::want_preview_state`] remembers once their jobs are done; a job still
+/// running or waiting is only forgotten past [`PREVIEW_ASKS_LIMIT`] keys.
 const PREVIEW_ASKS_KEPT: usize = 256;
 
-/// What one slot was asked for with the Blending preview: its recent job keys (oldest first) with whether each
-/// carried the saturated grading, and whether the newest ask does.
+/// The most job keys of a slot [`Renderer::want_preview_state`] remembers, whatever their jobs are doing (a job
+/// replaced while it waited never reports back).
+const PREVIEW_ASKS_LIMIT: usize = 1024;
+
+/// One job key a slot was asked for: whether it carried the Blending preview's saturated grading, and whether its
+/// result has come back.
+struct PreviewAsk {
+    key: u64,
+    saturated: bool,
+    done: bool,
+}
+
+/// What one slot was asked for with the Blending preview: its recent job keys (oldest first), and whether the newest
+/// ask has the saturated grading.
 #[derive(Default)]
 struct PreviewAsks {
-    keys: std::collections::VecDeque<(u64, bool)>,
+    keys: std::collections::VecDeque<PreviewAsk>,
     saturated: bool,
 }
 
@@ -2655,17 +2668,22 @@ impl Renderer {
     /// asked for, carries the Blending preview's saturated grading (`saturated`), or `None`: nothing is asked for
     /// now. A superseded draft of the slot is still taken ([`Self::is_newer_draft`]), except one that was asked with
     /// the other answer: pressing or releasing Alt must not show the old colours again until the new render
-    /// arrives. The oldest key is forgotten first, so a job still running keeps its answer; a stored HDR histogram
-    /// of the other answer is dropped.
+    /// arrives. Past [`PREVIEW_ASKS_KEPT`] keys the oldest one whose job is done is forgotten first, so a job still
+    /// running keeps its answer however many keys come after it; a stored HDR histogram of the other answer is
+    /// dropped.
     pub fn want_preview_state(&mut self, slot: Slot, key: Option<u64>, saturated: bool) {
         let asks = self.preview_asks.entry(slot).or_default();
         asks.saturated = saturated;
         if let Some(key) = key {
-            asks.keys.retain(|(k, _)| *k != key);
+            asks.keys.retain(|ask| ask.key != key);
             if asks.keys.len() >= PREVIEW_ASKS_KEPT {
-                asks.keys.pop_front();
+                if let Some(at) = asks.keys.iter().position(|ask| ask.done) {
+                    asks.keys.remove(at);
+                } else if asks.keys.len() >= PREVIEW_ASKS_LIMIT {
+                    asks.keys.pop_front();
+                }
             }
-            asks.keys.push_back((key, saturated));
+            asks.keys.push_back(PreviewAsk { key, saturated, done: false });
         }
         if slot == Slot::HdrHistogram && self.live_hdr_histogram.as_ref().is_some_and(|l| self.preview_superseded(slot, l.1)) {
             self.live_hdr_histogram = None;
@@ -2674,13 +2692,59 @@ impl Renderer {
 
     /// Whether the job `key` of `slot` was asked with the other saturated-grading answer than the one wanted now.
     fn preview_superseded(&self, slot: Slot, key: u64) -> bool {
-        self.preview_asks.get(&slot).is_some_and(|asks| asks.keys.iter().any(|(k, saturated)| *k == key && *saturated != asks.saturated))
+        self.preview_asks.get(&slot).is_some_and(|asks| asks.keys.iter().any(|ask| ask.key == key && ask.saturated != asks.saturated))
+    }
+
+    /// The result of the job `key` of `slot` has come back: its answer may be forgotten when room is needed.
+    fn preview_ask_done(&mut self, slot: Slot, key: u64) {
+        if let Some(ask) = self.preview_asks.get_mut(&slot).and_then(|asks| asks.keys.iter_mut().find(|ask| ask.key == key)) {
+            ask.done = true;
+        }
+    }
+
+    /// Say that Alt now wants (or no longer wants) the Blending preview's saturated grading, before the results of
+    /// the jobs asked for under the other answer are collected: they are then judged against it, not against the
+    /// answer of the previous frame.
+    pub fn want_preview_states(&mut self, saturated: bool) {
+        for slot in [Slot::Main, Slot::Region, Slot::Scopes] {
+            self.want_preview_state(slot, None, saturated);
+        }
+    }
+
+    /// Whether the texture `slot` shows was rendered with the saturated grading.
+    pub fn texture_saturated(&self, slot: Slot) -> bool {
+        let Some(tex) = self.textures.get(&slot) else { return false };
+        self.preview_asks.get(&slot).is_some_and(|asks| asks.keys.iter().any(|ask| ask.key == tex.key && ask.saturated))
+    }
+
+    /// Note that the job of `slot` whose result is `r` is done, and drop the result when it is the newest request of
+    /// the slot but was asked for with the other Blending preview answer than the one wanted now (Alt changed while
+    /// it ran): its colours are not shown, and the request is over so the view asks again for what it wants. Whether
+    /// the result was dropped.
+    fn settle_preview(&mut self, slot: Slot, r: &RenderResult, session: &Session) -> bool {
+        self.preview_ask_done(slot, r.key);
+        if self.requests.get(&slot).map(|request| request.id) != Some(r.request_id) || !self.preview_superseded(slot, r.key) {
+            return false;
+        }
+        self.completed += 1;
+        self.ahead_orphans.remove(&r.request_id);
+        self.requests.remove(&slot);
+        self.ahead_cost.remove(&slot);
+        if self.pending.get(&slot).is_some_and(|p| p.0 == r.key) {
+            self.pending.remove(&slot);
+        }
+        self.discarded += 1;
+        self.decided(|| {
+            let source = session.catalog.photo(r.photo).map(|p| &p.source);
+            format!("{}: abandoned, asked with the other Blending preview", render_subject(slot, r.photo, source))
+        });
+        true
     }
 
     /// Whether the stored [`Self::live_hdr_histogram`] was rendered with the saturated grading.
     pub fn live_hdr_histogram_saturated(&self) -> bool {
         let Some(live) = &self.live_hdr_histogram else { return false };
-        self.preview_asks.get(&Slot::HdrHistogram).is_some_and(|asks| asks.keys.iter().any(|(k, saturated)| *k == live.1 && *saturated))
+        self.preview_asks.get(&Slot::HdrHistogram).is_some_and(|asks| asks.keys.iter().any(|ask| ask.key == live.1 && ask.saturated))
     }
 
     /// Keep the result of a histogram-only slot ([`Slot::CurveHistogram`], [`Slot::HdrHistogram`]);
@@ -2832,12 +2896,13 @@ impl Renderer {
 
     /// Turn finished jobs into textures. Returns true if anything changed.
     fn collect(&mut self, ctx: &egui::Context, session: &mut Session, inline_ms: f64) -> bool {
-        let finished = self.take_finished(inline_ms);
+        let mut finished = self.take_finished(inline_ms);
         // A render can finish between polls, leaving no pending work once its result is collected.
         #[cfg(not(target_arch = "wasm32"))]
         if !finished.is_empty() {
             self.idle = None;
         }
+        finished.retain(|(slot, r, ..)| !self.settle_preview(*slot, r, session));
         self.dispatch();
         let mut changed = false;
         for (mut slot, mut r, mut color, completed_look, full_res, ms) in finished {
