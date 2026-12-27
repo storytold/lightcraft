@@ -83,7 +83,7 @@ fn ann_with(n: usize) -> (Headless, Vec<PhotoId>) {
     let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo(), services), [1400.0, 1100.0], 1.0);
     h.settle(T);
     let ids: Vec<PhotoId> = h.app.session.catalog.photos().map(|p| p.id).take(4).collect();
-    set_regions(&mut h, ids[0], (0..n).map(|i| region(i as f64 * 0.01, Some("Ann Lee"))).collect());
+    set_regions(&mut h, ids[0], (0..n).map(|i| region((i % 60) as f64 * 0.01, Some("Ann Lee"))).collect());
     run(&mut h, "view.person", json!({"name": "Ann Lee"}));
     (h, ids)
 }
@@ -102,6 +102,20 @@ fn many_confirmed_faces_show_three_rows_and_a_button_that_opens_the_rest_in_plac
     assert_eq!(first, (0..3 * per).map(|i| (ids[0].0, i)).collect::<Vec<_>>(), "the faces at the top stay where they were");
     click(&mut h, "person:showAll");
     assert_eq!(rows_on_screen(&mut h), 3, "and back to three rows");
+}
+
+/// The engine lists 5,000 confirmed faces unless it is asked for more: the page has them all, also the one just confirmed
+/// in a photo the catalog lists after those.
+#[test]
+fn faces_past_the_first_five_thousand_are_on_the_page() {
+    let (mut h, ids) = ann_with(5000);
+    set_regions(&mut h, ids[1], vec![region(0.3, None)]);
+    h.settle(T);
+    run(&mut h, "faces.nameFaces", json!({"faces": [{"photo": ids[1].0, "index": 0}], "name": "Ann Lee"}));
+    let first = tiles(&mut h)[0];
+    assert_eq!((first.0, first.1), (ids[1].0, 0), "the face just confirmed is first");
+    let page = h.app.caches.person_page.as_ref().unwrap().4.clone();
+    assert_eq!((page.total, page.confirmed.len()), (5001, 5001), "and Show all has every face the header counts");
 }
 
 #[test]

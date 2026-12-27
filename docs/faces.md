@@ -349,8 +349,9 @@ every face fits in three rows there is no button, and opening the page again sta
   page asks for as many as three rows of a 4,096-point window with the smallest tiles hold, so a change of the window's
   width never asks again: a narrower window shows the first of the same picks. It runs when the page asks for the
   person's confirmed faces, which is when the catalog changes, never per frame. A face whose embedding is missing, has
-  the wrong length or holds a number that is not finite is never picked. `confirmed` stays capped at 5,000 faces; the
-  picks are made among them.
+  the wrong length or holds a number that is not finite is never picked. The picks are made among
+  the person's first 5,000 faces. `faces.person` lists at most 5,000 confirmed faces unless `confirmed: N` asks for
+  another number; the page asks for all of them, so **Show all** reaches every face.
 
 How well it works: on 755 named faces of marble busts from one museum folder (each face hidden in turn and matched against
 shots taken more than five seconds apart), SFace named the right person first 95.5% of the time and AuraFace 94.7%; at
@@ -397,7 +398,7 @@ reuses the pictures of its step instead of rendering every face again.
 
 All of this is reachable from the control channel, the CLI and MCP: `faces.models.list`, `faces.models.inspect {path}`,
 `faces.models.install {path, acknowledged: true, activate?}`, `faces.models.download {id, acknowledged: true}` (then `faces.models.downloads`, which also installs what has arrived, and `faces.models.downloadCancel {id}`), `faces.models.remove {id}`, `faces.models.select {id}`,
-`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.person {name, more?, varied?, budgetMs?, moreOnly?}` (a person's faces and the unnamed faces that look like them; `varied: N` puts the N confirmed faces that look least alike first. Pass a matching budget of 1–20 ms to receive suggestions as candidates finish. Poll until `complete` is true. The `matching` counts show progress through the current set of candidates. Set `moreOnly` when the caller already holds the confirmed list), `faces.unnamed {limit?}` (every unnamed face, look-alikes together, with suggested names), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step) and `faces.evaluate`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
+`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.person {name, more?, varied?, confirmed?, budgetMs?, moreOnly?}` (a person's faces and the unnamed faces that look like them; `varied: N` puts the N confirmed faces that look least alike first; `confirmed: N` lists up to N confirmed faces instead of 5,000. Pass a matching budget of 1–20 ms to receive suggestions as candidates finish. Poll until `complete` is true. The `matching` counts show progress through the current set of candidates. Set `moreOnly` when the caller already holds the confirmed list), `faces.unnamed {limit?}` (every unnamed face, look-alikes together, with suggested names), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step) and `faces.evaluate`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
 
 ## Find Blemishes
 

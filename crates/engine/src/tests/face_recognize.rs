@@ -773,6 +773,9 @@ fn rename_person_covers_more_than_the_person_query_and_rejects_bad_input() {
     s.commit("delete", Op::SetDeleted { id: b, deleted: true }).unwrap();
     let listed = s.execute("faces.person", &json!({"name": "Ann"})).unwrap();
     assert_eq!((listed["total"].clone(), listed["confirmed"].as_array().unwrap().len()), (json!(5001), 5000));
+    let every = s.execute("faces.person", &json!({"name": "Ann", "confirmed": 6000, "varied": 3})).unwrap();
+    let every = every["confirmed"].as_array().unwrap();
+    assert_eq!((every.len(), every[5000]["index"].clone()), (5001, json!(5000)), "asked for more, the last face is listed too");
     let r = s.execute("faces.renamePerson", &json!({"from": "ann", "to": "Ada"})).unwrap();
     assert_eq!((r["faces"].clone(), r["photos"].clone()), (json!(5001), json!(1)), "the deleted photo is left alone");
     assert!(s.catalog.photo(a).unwrap().meta.regions.iter().all(|r| r.name.as_deref() == Some("Ada")));

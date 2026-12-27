@@ -72,6 +72,10 @@ pub struct ConfirmedRows {
     known: Option<std::collections::HashSet<(u64, usize)>>,
     /// Faces confirmed since, the latest first.
     fresh: Vec<(u64, usize)>,
+    /// The list [`Self::see`] was last given: the page asks every frame, and the same list needs no second look.
+    seen: Option<Arc<[Face]>>,
+    /// That list as it is shown.
+    ordered: Arc<[Face]>,
 }
 
 impl ConfirmedRows {
@@ -85,7 +89,11 @@ impl ConfirmedRows {
     }
 
     /// The engine's list of confirmed faces now: those not there before were confirmed during this visit.
-    pub fn see(&mut self, faces: &[Face]) {
+    pub fn see(&mut self, faces: &Arc<[Face]>) {
+        if self.seen.as_ref().is_some_and(|seen| Arc::ptr_eq(seen, faces)) {
+            return;
+        }
+        self.seen = Some(faces.clone());
         let present: std::collections::HashSet<(u64, usize)> = faces.iter().map(|f| (f.photo, f.index)).collect();
         if let Some(known) = self.known.as_mut() {
             let new: Vec<(u64, usize)> = faces.iter().map(|f| (f.photo, f.index)).filter(|k| !known.contains(k)).collect();
@@ -95,16 +103,20 @@ impl ConfirmedRows {
             self.known = Some(present.clone());
         }
         self.fresh.retain(|k| present.contains(k));
+        self.ordered = if self.fresh.is_empty() {
+            faces.clone()
+        } else {
+            let place: std::collections::HashMap<(u64, usize), usize> = self.fresh.iter().enumerate().map(|(i, k)| (*k, i)).collect();
+            let mut out: Vec<Face> = faces.to_vec();
+            // (a stable sort: the others keep their order)
+            out.sort_by_key(|f| place.get(&(f.photo, f.index)).copied().unwrap_or(usize::MAX));
+            out.into()
+        };
     }
 
-    /// `faces` with the ones confirmed during this visit first, the latest first, then the others as they were.
-    pub fn order<'a>(&self, faces: &'a [Face]) -> Vec<&'a Face> {
-        if self.fresh.is_empty() {
-            return faces.iter().collect();
-        }
-        let mut out: Vec<&Face> = self.fresh.iter().filter_map(|k| faces.iter().find(|f| (f.photo, f.index) == *k)).collect();
-        out.extend(faces.iter().filter(|f| !self.fresh.contains(&(f.photo, f.index))));
-        out
+    /// The faces last seen, with the ones confirmed during this visit first, the latest first, then the others as they were.
+    pub fn ordered(&self) -> Arc<[Face]> {
+        self.ordered.clone()
     }
 
     /// Whether `total` faces need the button: more than the rows hold.
@@ -163,7 +175,11 @@ fn page_for(app: &mut LightcraftApp, name: &str, now: f64) -> Arc<PersonPage> {
     let retained = previous.map(|(_, _, i, _, page)| (*i, page.clone()));
     let v = app
         .session
-        .execute("faces.person", &json!({"name": name, "budgetMs": 4, "moreOnly": retained.is_some(), "varied": varied_wanted()}))
+        .execute(
+            "faces.person",
+            // (every confirmed face: "Show all" reaches them all, and one just confirmed is found wherever its photo is)
+            &json!({"name": name, "budgetMs": 4, "moreOnly": retained.is_some(), "varied": varied_wanted(), "confirmed": usize::MAX}),
+        )
         .unwrap_or(Value::Null);
     let mut page = parse(&v);
     let confirmed_indexed = if let Some((i, previous)) = retained {
@@ -332,7 +348,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
     let edge = super::people::tile_edge(app.ui.thumb_size);
     let mut hit: Option<(Hit, Face)> = None;
     // the faces confirmed during this visit first, then the varied ones the engine put first, then the rest
-    let confirmed = app.ui.person_rows.order(&page.confirmed);
+    let confirmed = app.ui.person_rows.ordered();
     egui::ScrollArea::vertical().auto_shrink(false).show_viewport(ui, |ui, viewport| {
         let width = ui.available_width();
         let cols = super::people::columns(width, edge);
@@ -356,7 +372,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
         let mut shown = 0;
         for row in visible(PAD, confirmed_rows) {
             for col in 0..cols {
-                let Some(f) = confirmed.get(row * cols + col).copied().filter(|_| row * cols + col < on_screen) else { break };
+                let Some(f) = confirmed.get(row * cols + col).filter(|_| row * cols + col < on_screen) else { break };
                 shown += 1;
                 let min = area.min + vec2(PAD + col as f32 * (edge + super::people::TILE_GAP), PAD + row as f32 * row_h);
                 if let Hit::Open =
