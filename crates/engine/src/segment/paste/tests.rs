@@ -833,7 +833,7 @@ fn an_ai_mask_paste_commits_the_auto_white_balance_its_worker_worked_out() {
             let mut w = t.settings.clone();
             (w.wb.temp, w.wb.tint) = (7777.0, 13.0);
             differ(&mut w);
-            (t.id, w)
+            crate::WorkedWb { id: t.id, settings: w, failed: None }
         })
         .collect();
     complete(&mut pending);
@@ -1040,17 +1040,22 @@ fn a_change_of_the_camera_profiles_while_the_ai_masks_are_computed_writes_nothin
     }
 }
 
-/// A paste of a conversion with AI masks that read scans to measure it hands the camera profiles of its plan to the
-/// AI-mask paste it leaves pending, so the commit can check them; one that read no scan hands none (its Auto is read
-/// at commit, with the profiles there are then).
+/// A paste of a conversion with AI masks that read a raw to measure it hands the camera profiles of its plan to the
+/// AI-mask paste it leaves pending, so the commit can check them; one that read no scan, or only scans developed with
+/// no camera profile (the demo scene here, as a JPEG or TIFF), hands none.
 #[cfg(feature = "sam")]
 #[test]
 fn a_measuring_paste_with_ai_masks_records_the_camera_profiles_of_its_plan() {
     let model = DamagedModel::new();
-    for measures in [true, false] {
+    for (measures, raw) in [(true, true), (true, false), (false, false)] {
         let mut s = Session::with_demo();
         let source = s.active().unwrap();
         let target = s.catalog.photos().find(|p| p.id != source).unwrap().id;
+        if raw {
+            let scan = std::sync::Arc::new(lightcraft_raster::Rgb32f::from_fn(96, 64, |x, y| [0.2 + x as f32 / 200.0, 0.3, 0.1 + y as f32 / 200.0]));
+            let info = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
+            s.media.insert_with_info(target, crate::media::SourceLevel::Preview, scan, info);
+        }
         s.set_develop(source, settings(), "Source").unwrap();
         s.execute("develop.negative", &json!({"preset": "Gold 200"})).unwrap();
         let groups = if measures { json!(["light", "masks", "convertNegative"]) } else { json!(["light", "masks"]) };
@@ -1063,7 +1068,7 @@ fn a_measuring_paste_with_ai_masks_records_the_camera_profiles_of_its_plan() {
         let out = plan.run(&never, &|_, _| {}).unwrap().apply(&mut s).unwrap();
         assert_eq!(out["pending"], true, "{out}");
         let pending = s.segmenter.paste.as_ref().unwrap();
-        let expected = measures.then(crate::camera_profiles::profiles_key);
-        assert_eq!(pending.profiles, expected, "measures {measures}");
+        let expected = raw.then(crate::camera_profiles::profiles_key);
+        assert_eq!(pending.profiles, expected, "measures {measures}, raw {raw}");
     }
 }

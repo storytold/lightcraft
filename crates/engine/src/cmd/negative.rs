@@ -435,27 +435,33 @@ impl NotMeasured {
 /// when the paste `partial` named none (the conversion was copied without it). Each such photo is measured on its own
 /// scan. Split as [`ConvertPlan`] is, so that the app can read the scans on a worker thread: [`Self::new`] (the session),
 /// [`Self::run`] (no session) and [`Measured::fill`] (the session).
+///
+/// A paste that measures also reads, on the same worker, the Auto white balance of each target its commit will need
+/// one for: the commit then reads no file on the session's thread.
 pub(crate) struct MeasurePlan {
     /// The indexes in `items` of the photos to measure, each with the settings it will have.
     asked: Vec<(usize, std::sync::Arc<DevelopSettings>)>,
     reads: Vec<crate::media::FrameRead>,
-    /// For each photo asked that is on Auto white balance, the facts its read gives with the pixels: its Auto is worked
-    /// out on the worker too, from the scan it read, so that writing the paste reads no file on the session's thread.
-    auto_wb: Vec<Option<crate::media::ReadFacts>>,
+    /// The Auto white balance reads: the index in `items` of each photo on Auto that may need its own (measured here,
+    /// or its conversion changes otherwise), with the settings it will have, from where [`Session::auto_wb_reads`]
+    /// says, as the commit would read them.
+    auto: Vec<(usize, std::sync::Arc<DevelopSettings>, crate::media::AutoWbRead)>,
+    auto_reads: Vec<crate::media::FrameRead>,
 }
 
 /// What [`MeasurePlan::run`] found: one result per photo asked.
 pub(crate) struct Measured {
     asked: Vec<(usize, std::sync::Arc<DevelopSettings>)>,
     found: Vec<Found>,
-    /// Each photo's settings with its measurement and the Auto white balance worked out on its scan (`None`: not on
-    /// Auto, or not read).
-    wb: Vec<Option<DevelopSettings>>,
-    learned: Vec<LearnedFacts>,
+    /// One per Auto read of the plan: the index in `items`, the settings with the measurement found and the Auto read,
+    /// or why the pixels did not load.
+    wb: Vec<(usize, DevelopSettings, Option<String>)>,
+    reads: Reads,
 }
 
 impl MeasurePlan {
     pub(crate) fn new(s: &mut Session, items: &[(crate::PhotoId, DevelopSettings)], partial: &Value) -> MeasurePlan {
+        use lightcraft_develop::WbMode;
         if !Self::may_measure(partial) {
             return MeasurePlan::none();
         }
@@ -465,11 +471,26 @@ impl MeasurePlan {
             .filter(|(_, (_, d))| d.negative.enabled && d.negative.measured.is_none())
             .map(|(i, (_, d))| (i, std::sync::Arc::new(d.clone())))
             .collect();
+        if asked.is_empty() {
+            return MeasurePlan::none();
+        }
         let wanted: Vec<_> = asked.iter().filter_map(|(i, d)| Some((items.get(*i)?.0, Some(d.clone())))).collect();
         let reads = s.frame_reads(&wanted, SCAN);
-        let auto_wb =
-            asked.iter().zip(&reads).map(|((_, d), read)| (d.wb.mode == lightcraft_develop::WbMode::Auto).then(|| s.read_facts(read))).collect();
-        MeasurePlan { asked, reads, auto_wb }
+        // (a photo measured here gets a new conversion; another one too when the paste changes it otherwise: the
+        // commit's rule decides which of them take what is read)
+        let on_auto: Vec<_> = items
+            .iter()
+            .enumerate()
+            .filter(|(i, (id, d))| {
+                d.wb.mode == WbMode::Auto
+                    && (asked.iter().any(|(a, _)| a == i) || s.develop_of(*id).is_some_and(|before| crate::needs_own_auto(&before, d)))
+            })
+            .map(|(i, (id, d))| (i, *id, std::sync::Arc::new(d.clone())))
+            .collect();
+        let wanted: Vec<_> = on_auto.iter().map(|(_, id, d)| (*id, d.clone())).collect();
+        let auto_reads = s.auto_wb_reads(&wanted);
+        let auto = on_auto.into_iter().zip(&auto_reads).map(|((i, _, d), read)| (i, d, s.auto_wb_read(read))).collect();
+        MeasurePlan { asked, reads, auto, auto_reads }
     }
 
     /// Whether pasting `partial` can measure: only a paste that brings the conversion (a key of `negative` that is not
@@ -483,7 +504,7 @@ impl MeasurePlan {
 
     /// A plan that reads nothing.
     pub(crate) fn none() -> MeasurePlan {
-        MeasurePlan { asked: Vec::new(), reads: Vec::new(), auto_wb: Vec::new() }
+        MeasurePlan { asked: Vec::new(), reads: Vec::new(), auto: Vec::new(), auto_reads: Vec::new() }
     }
 
     /// How many scans are read.
@@ -491,61 +512,75 @@ impl MeasurePlan {
         self.reads.len()
     }
 
-    /// Reads and measures each scan, `progress(done, total)` after each. `None` when `cancel` was set.
+    /// Reads and measures each scan, then reads the Auto white balance of the photos on Auto, `progress(done, total)`
+    /// after each read. `None` when `cancel` was set.
     pub(crate) fn run(self, cancel: &std::sync::atomic::AtomicBool, progress: &(dyn Fn(u64, u64) + Sync)) -> Option<Measured> {
-        let MeasurePlan { asked, reads, auto_wb } = self;
+        let MeasurePlan { asked, reads, auto, auto_reads } = self;
+        let (scans, total) = (reads.len() as u64, (reads.len() + auto_reads.len()) as u64);
         let mut found = Vec::with_capacity(reads.len());
-        let mut wb = Vec::with_capacity(reads.len());
-        let learned = read_batches(
+        let mut made = read_batches(
             &reads,
             cancel,
-            progress,
-            |i, src| {
-                let Some((_, d)) = asked.get(i) else {
-                    return (Err(Unmeasured { why: "the photo is no longer part of the paste".into(), flat: None }), None);
-                };
-                let got = measure_read(&src.image, d, "paste");
-                // (its Auto on the positive the paste writes: with the measurement, or from the preset's levels when
-                // the frame could not be measured; on the scan fitted to the thumbnail level, the pixels the commit
-                // reads for Auto when the scan is in memory)
-                let auto = auto_wb.get(i).and_then(Option::as_ref).map(|facts| {
-                    let mut next = (**d).clone();
-                    next.negative.measured = got.as_ref().ok().cloned();
-                    let thumb = src.fit(crate::media::SourceLevel::Thumb.max_edge());
-                    crate::work_out_auto_wb(&thumb.image, &facts.of(&thumb), &mut next);
-                    next
-                });
-                (got, auto)
+            &|done, _| progress(done, total),
+            |i, src| match asked.get(i) {
+                Some((_, d)) => measure_read(&src.image, d, "paste"),
+                None => Err(Unmeasured { why: "the photo is no longer part of the paste".into(), flat: None }),
             },
-            |_, got| {
-                let (got, auto) = got.unwrap_or_else(|why| (Err(Unmeasured { why, flat: None }), None));
-                found.push(got);
-                wb.push(auto);
+            |_, got| found.push(got.unwrap_or_else(|why| Err(Unmeasured { why, flat: None }))),
+        )?;
+        // each photo's Auto on the positive the paste writes: with the measurement just found, or from the preset's
+        // levels when its frame could not be measured
+        let settings: Vec<DevelopSettings> = auto
+            .iter()
+            .map(|(i, d, _)| {
+                let mut next = (**d).clone();
+                if let Some(k) = asked.iter().position(|(a, _)| a == i) {
+                    next.negative.measured = found.get(k).and_then(|f| f.as_ref().ok()).cloned();
+                }
+                next
+            })
+            .collect();
+        let mut wb = Vec::with_capacity(auto.len());
+        let more = read_batches(
+            &auto_reads,
+            cancel,
+            &|done, _| progress(scans + done, total),
+            |i, src| {
+                let (Some((_, _, read)), Some(d)) = (auto.get(i), settings.get(i)) else { return None };
+                let mut next = d.clone();
+                read.work_out(src, &mut next);
+                Some(next)
+            },
+            |i, got| {
+                let (Some((at, _, _)), Some(d)) = (auto.get(i), settings.get(i)) else { return };
+                wb.push(match got {
+                    Ok(Some(next)) => (*at, next, None),
+                    Ok(None) => (*at, d.clone(), Some("the photo is no longer part of the paste".into())),
+                    Err(why) => (*at, d.clone(), Some(why)),
+                });
             },
         )?;
-        Some(Measured { asked, found, wb, learned })
+        made.add(more);
+        Some(Measured { asked, found, wb, reads: made })
     }
 }
 
 impl Measured {
-    /// Whether any scan was read: what was measured holds only with the camera profiles of the plan.
-    pub(crate) fn read_any(&self) -> bool {
-        !self.asked.is_empty()
+    /// Whether a read used a camera profile: what was measured and read holds only with the camera profiles of the
+    /// plan.
+    pub(crate) fn profiled(&self) -> bool {
+        self.reads.profiled
     }
 
     /// Puts each measurement on its photo in `items.settings` (the items the plan was made from). The Auto white balance
-    /// worked out on the same scan goes to `items.auto_wb`, for the commit to use where the photo needs its own Auto
-    /// ([`Session::commit_with_worked_out_wb`]). The photos that could not be
-    /// measured, with the reason, go to `items.failed`; they convert from the preset's levels.
+    /// read for the photos on Auto goes to `items.auto_wb`, for the commit to use where it needs a photo's own Auto
+    /// ([`Session::commit_with_worked_out_wb`]). The photos that could not be measured, with the reason, go to
+    /// `items.failed`; they convert from the preset's levels.
     pub(crate) fn fill(self, s: &mut Session, items: &mut super::PasteItems) {
-        s.learn_from_reads(&self.learned);
+        s.learn_from_reads(&self.reads.learned);
         let mut failed = NotMeasured::default();
-        let wb = self.wb.into_iter().chain(std::iter::repeat(None));
-        for (((i, _), found), wb) in self.asked.into_iter().zip(self.found).zip(wb) {
+        for ((i, _), found) in self.asked.into_iter().zip(self.found) {
             let Some((id, d)) = items.settings.get_mut(i) else { continue };
-            if let Some(worked) = wb {
-                items.auto_wb.push((*id, worked));
-            }
             match found {
                 Ok(m) => d.negative.measured = Some(m),
                 Err(u) => {
@@ -555,6 +590,11 @@ impl Measured {
             }
         }
         items.failed = failed;
+        items.auto_wb = self
+            .wb
+            .into_iter()
+            .filter_map(|(i, settings, failed)| Some(crate::WorkedWb { id: items.settings.get(i)?.0, settings, failed }))
+            .collect();
     }
 }
 
@@ -713,13 +753,14 @@ impl Unchanged {
     }
 
     /// An error that says what moved and that nothing was changed, when the library, the history or a target's
-    /// settings or file moved since the plan of `c`.
-    pub(crate) fn check(&self, s: &Session, c: &str) -> Result<()> {
+    /// settings or file moved since the plan of `c`, or the camera profiles did and a read was `profiled` (developed
+    /// with them: a JPEG or TIFF scan has none, and nothing made of it changes with them).
+    pub(crate) fn check(&self, s: &Session, c: &str, profiled: bool) -> Result<()> {
         let what = if s.library_generation() != self.library {
             "another library was opened"
         } else if s.rewinds() != self.rewinds {
             "an undo or a redo happened"
-        } else if Self::profiles_moved(self.profiles) {
+        } else if profiled && Self::profiles_moved(self.profiles) {
             "the camera profiles changed"
         } else if self.settings.iter().zip(&self.files).any(|((id, _), before)| Self::file_of(s, *id) != *before) {
             "one of its photos was removed, moved or relinked, or its file changed"
@@ -760,27 +801,27 @@ fn label_of(c: &str) -> &str {
 /// Reads the frames of `reads` a few at a time, `each(index, scan)` on every frame that loaded (the frames of a batch in
 /// parallel) and `sink(index, what each made, or why the frame has none)` on the calling thread in order. `progress(done,
 /// total)` follows each frame, a frame that failed to load too, from the calling thread, so the counts arrive in order
-/// (a batch's frames are counted when the batch ends). Stops between frames when `cancel` is set (`None`); else the photos' facts the decoders
-/// read, for [`Session::learn_from_reads`].
+/// (a batch's frames are counted when the batch ends). Stops between frames when `cancel` is set (`None`); else what the
+/// reads were ([`Reads`]).
 fn read_batches<T: Send>(
     reads: &[crate::media::FrameRead],
     cancel: &std::sync::atomic::AtomicBool,
     progress: &(dyn Fn(u64, u64) + Sync),
     each: impl Fn(usize, &crate::media::DecodedSource) -> T + Sync,
     mut sink: impl FnMut(usize, std::result::Result<T, String>),
-) -> Option<Vec<LearnedFacts>> {
+) -> Option<Reads> {
     use rayon::prelude::*;
     use std::sync::atomic::Ordering;
     let stopped = || cancel.load(Ordering::Relaxed);
     let total = reads.len() as u64;
     progress(0, total);
-    let mut learned = Vec::new();
+    let mut made = Reads::default();
     for (n, chunk) in reads.chunks(read_batch()).enumerate() {
         if stopped() {
             return None;
         }
         let first = n * read_batch();
-        let loaded: Vec<std::result::Result<(T, Option<LearnedFacts>), String>> = chunk
+        let loaded: Vec<std::result::Result<(T, Option<LearnedFacts>, bool), String>> = chunk
             .par_iter()
             .enumerate()
             .map(|(i, read)| {
@@ -794,7 +835,7 @@ fn read_batches<T: Send>(
                     return Err(crate::media::PROFILES_CHANGED.to_string());
                 }
                 let made = each(first + i, &source);
-                Ok((made, read.learned(&source)))
+                Ok((made, read.learned(&source), source.developed_with().is_some()))
             })
             .collect();
         if stopped() {
@@ -803,15 +844,32 @@ fn read_batches<T: Send>(
         for (i, got) in loaded.into_iter().enumerate() {
             sink(
                 first + i,
-                got.map(|(made, facts)| {
-                    learned.extend(facts);
-                    made
+                got.map(|(each_made, facts, profiled)| {
+                    made.learned.extend(facts);
+                    made.profiled |= profiled;
+                    each_made
                 }),
             );
             progress((first + i + 1) as u64, total);
         }
     }
-    Some(learned)
+    Some(made)
+}
+
+/// What the reads of [`read_batches`] were.
+#[derive(Default)]
+pub(crate) struct Reads {
+    /// The photos' facts the decoders read, for [`Session::learn_from_reads`].
+    learned: Vec<LearnedFacts>,
+    /// Whether a read was developed with the camera profiles (a raw): what was made of it holds only while they stay.
+    profiled: bool,
+}
+
+impl Reads {
+    fn add(&mut self, more: Reads) {
+        self.learned.extend(more.learned);
+        self.profiled |= more.profiled;
+    }
 }
 
 /// `develop.negative` for several photos: the same edit on each, the ones that have no measurement (or all, with
@@ -842,7 +900,7 @@ pub struct ConvertRun {
     plan: ConvertPlan,
     /// One result per read. An unchanged flat scan has no new result.
     found: Vec<Option<Found>>,
-    learned: Vec<LearnedFacts>,
+    reads: Reads,
 }
 
 impl ConvertPlan {
@@ -920,7 +978,7 @@ impl ConvertPlan {
         let reads = std::mem::take(&mut self.reads);
         let asked = &self.asked;
         let mut found = Vec::with_capacity(reads.len());
-        let learned = read_batches(
+        let made = read_batches(
             &reads,
             cancel,
             progress,
@@ -937,7 +995,7 @@ impl ConvertPlan {
             },
             |_, got| found.push(got.unwrap_or_else(|why| Some(Err(Unmeasured { why, flat: None })))),
         )?;
-        Some(ConvertRun { plan: self, found, learned })
+        Some(ConvertRun { plan: self, found, reads: made })
     }
 }
 
@@ -946,10 +1004,10 @@ impl ConvertRun {
     /// settings moved since the plan.
     pub fn apply(self, s: &mut Session) -> Result<Value> {
         let c = "develop.negative";
-        let ConvertRun { plan, found, learned } = self;
+        let ConvertRun { plan, found, reads } = self;
         let ConvertPlan { ids, edit, before, plans, unchanged, .. } = plan;
-        unchanged.check(s, c)?;
-        s.learn_from_reads(&learned);
+        unchanged.check(s, c, reads.profiled)?;
+        s.learn_from_reads(&reads.learned);
         let mut found = found.into_iter();
         let mut not_measured = Vec::new();
         let mut photos = Vec::new();
@@ -1029,7 +1087,7 @@ pub struct RollRun {
     used: Vec<crate::PhotoId>,
     skipped: Vec<(crate::PhotoId, String)>,
     measured: Result<lightcraft_develop::NegativeMeasurement>,
-    learned: Vec<LearnedFacts>,
+    reads: Reads,
 }
 
 impl RollPlan {
@@ -1070,7 +1128,7 @@ impl RollPlan {
         let mut roll = lightcraft_pipeline::negative::RollMeasure::new(self.neutral);
         let (mut used, mut skipped) = (Vec::new(), Vec::new());
         let before = &self.before;
-        let learned = read_batches(
+        let made = read_batches(
             &reads,
             cancel,
             progress,
@@ -1094,7 +1152,7 @@ impl RollPlan {
         } else {
             roll.finish().map_err(|e| bad(c, e))
         };
-        Some(RollRun { plan: self, used, skipped, measured, learned })
+        Some(RollRun { plan: self, used, skipped, measured, reads: made })
     }
 }
 
@@ -1103,10 +1161,10 @@ impl RollRun {
     /// library, the history or a frame's settings moved since the plan.
     pub fn apply(self, s: &mut Session) -> Result<Value> {
         let c = "develop.negativeRoll";
-        let RollRun { plan, used, skipped, measured, learned } = self;
+        let RollRun { plan, used, skipped, measured, reads } = self;
         let RollPlan { neutral, before, unchanged, .. } = plan;
-        unchanged.check(s, c)?;
-        s.learn_from_reads(&learned);
+        unchanged.check(s, c, reads.profiled)?;
+        s.learn_from_reads(&reads.learned);
         let m = measured?;
         let ops: Vec<_> = before
             .iter()
@@ -1387,7 +1445,7 @@ mod tests {
             let info = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
             let decoded = crate::media::DecodedSource { profiles, ..crate::media::DecodedSource::new(std::sync::Arc::new(scan(64, 48)), Some(info)) };
             let read = crate::media::FrameRead::of_decoded(crate::PhotoId(1), decoded);
-            MeasurePlan { asked: vec![(0, std::sync::Arc::new(d.clone()))], reads: vec![read], auto_wb: vec![None] }
+            MeasurePlan { asked: vec![(0, std::sync::Arc::new(d.clone()))], reads: vec![read], auto: Vec::new(), auto_reads: Vec::new() }
         };
         let never = std::sync::atomic::AtomicBool::new(false);
         let why = |profiles| plan(profiles).run(&never, &|_, _| {}).unwrap().found.remove(0).err().map(|u| u.why);

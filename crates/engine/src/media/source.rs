@@ -236,26 +236,6 @@ impl DecodedSource {
         }
     }
 
-    /// This source fitted inside `max_edge` pixels, as a smaller level is made from a larger one that is in memory
-    /// ([`SourceRef::Fit`]); itself when it fits already.
-    pub(crate) fn fit(&self, max_edge: usize) -> DecodedSource {
-        if self.image.width.max(self.image.height) <= max_edge {
-            return self.clone();
-        }
-        // Lanczos, not a box average: a box at 2-3:1 halves the contrast of detail near
-        // the output's resolution limit and aliases what is finer
-        let image = lightcraft_raster::resample::fit(&self.image, max_edge, max_edge, lightcraft_raster::resample::Filter::Lanczos3);
-        // the transparency is fitted with the pixels (the same size and filter)
-        let info = self.info.clone().map(|i| SourceInfo {
-            alpha: i.alpha.as_ref().map(|a| {
-                let a = lightcraft_raster::resample::resize(a, image.width, image.height, lightcraft_raster::resample::Filter::Lanczos3);
-                Arc::new(a)
-            }),
-            ..i
-        });
-        DecodedSource { image: Arc::new(image), denoised: None, info, ..self.clone() }
-    }
-
     /// Whether this source can stand for one decoded with the camera profiles `key` stands for: a raw decode must match
     /// them, nothing else is developed with one.
     pub fn fits_profiles(&self, key: u64) -> bool {
@@ -430,7 +410,23 @@ impl SourceRef {
     pub fn load_source(&self) -> Result<DecodedSource, String> {
         let image = match self {
             SourceRef::Loaded(a) => return Ok((**a).clone()),
-            SourceRef::Fit { from, max_edge } => return Ok(from.fit(*max_edge)),
+            SourceRef::Fit { from, max_edge } => {
+                if from.image.width.max(from.image.height) <= *max_edge {
+                    return Ok((**from).clone());
+                }
+                // Lanczos, not a box average: a box at 2-3:1 halves the contrast of detail near
+                // the output's resolution limit and aliases what is finer
+                let image = lightcraft_raster::resample::fit(&from.image, *max_edge, *max_edge, lightcraft_raster::resample::Filter::Lanczos3);
+                // the transparency is fitted with the pixels (the same size and filter)
+                let info = from.info.clone().map(|i| SourceInfo {
+                    alpha: i.alpha.as_ref().map(|a| {
+                        let a = lightcraft_raster::resample::resize(a, image.width, image.height, lightcraft_raster::resample::Filter::Lanczos3);
+                        Arc::new(a)
+                    }),
+                    ..i
+                });
+                return Ok(DecodedSource { image: Arc::new(image), denoised: None, info, ..(**from).clone() });
+            }
             SourceRef::Demo { scene, max_edge } => crate::demo::scene_pixels(scene, *max_edge)?,
             SourceRef::File { path, max_edge, loader, fallback, denoise, camera_profile, outliers, infrared, lens, reduced } => {
                 let with = RawDecode {

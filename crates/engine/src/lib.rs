@@ -591,7 +591,7 @@ pub(crate) fn store_auto_wb((t, tint): (f64, f64), info: &lightcraft_pipeline::S
 /// Whether `d` is on Auto and changes the infrared decode, the negative conversion, or the white balance from
 /// `before`. Auto needs numbers measured on the resulting pixels. A preset, paste or sync may bring another
 /// photo's numbers.
-fn needs_own_auto(before: &DevelopSettings, d: &DevelopSettings) -> bool {
+pub(crate) fn needs_own_auto(before: &DevelopSettings, d: &DevelopSettings) -> bool {
     d.wb.mode == lightcraft_develop::WbMode::Auto && (d.wb != before.wb || d.infrared != before.infrared || !cmd::converts_alike(before, d))
 }
 
@@ -614,12 +614,22 @@ fn keep_wb(before: &DevelopSettings, d: &mut DevelopSettings) {
 struct GivenWb<'a> {
     /// Photos whose Auto numbers in the op are stored as they are.
     kept: &'a [PhotoId],
-    /// Settings on Auto worked out already: a photo that needs its own Auto takes them for the same settings.
-    worked_out: &'a [(PhotoId, DevelopSettings)],
+    /// Auto read already: a photo that needs its own Auto takes it for the same settings.
+    worked_out: &'a [WorkedWb],
 }
 
 impl GivenWb<'_> {
     const NONE: GivenWb<'static> = GivenWb { kept: &[], worked_out: &[] };
+}
+
+/// A photo's own Auto white balance read ahead of the commit that needs it ([`Session::commit_with_worked_out_wb`]),
+/// from the source [`Session::auto_wb_reads`] chose, as the commit would read it.
+pub(crate) struct WorkedWb {
+    pub(crate) id: PhotoId,
+    /// The settings on Auto it was read for, with the numbers when the pixels loaded.
+    pub(crate) settings: DevelopSettings,
+    /// Why the pixels did not load: the commit keeps the photo's white balance, as when its own read fails.
+    pub(crate) failed: Option<String>,
 }
 
 /// Call `f` on every `SetDevelop` of `op`, through nested batches, in order.
@@ -1499,7 +1509,7 @@ impl Session {
     /// them). A photo that needs its own Auto takes those numbers, without a read, when its settings in `op` agree with
     /// them on everything Auto reads (an AI mask computed since may differ); the rule that decides which photos need one
     /// is the same as for `commit`.
-    pub(crate) fn commit_with_worked_out_wb(&mut self, label: &str, op: Op, worked_out: &[(PhotoId, DevelopSettings)]) -> Result<()> {
+    pub(crate) fn commit_with_worked_out_wb(&mut self, label: &str, op: Op, worked_out: &[WorkedWb]) -> Result<()> {
         self.commit_op(label, op, true, AutoWb::Refresh, GivenWb { kept: &[], worked_out }, None)
     }
 
@@ -2733,17 +2743,12 @@ impl Session {
         if !needs_own_auto(before, d) {
             return Ok(());
         }
-        // the pixels with the facts the decoder gave, read before the cache can evict the entry
-        // (a header's facts alone lack a raw's camera colour, and Auto would take the fallback calculation)
-        let read = self
-            .sources_with(&[(id, Some(Arc::new(d.clone())))], crate::media::SourceLevel::Thumb)
-            .into_iter()
-            .next()
-            .ok_or_else(|| EngineError::Other("no such photo".into()))?
-            .1;
+        // (the pixels with the facts the decoder gave: a header's facts alone lack a raw's camera colour, and Auto
+        // would take the fallback calculation)
+        let read = self.auto_wb_here(&[(id, Arc::new(d.clone()))]).into_iter().next().ok_or_else(|| EngineError::Other("no such photo".into()))?;
         match read {
-            Ok((src, info)) => {
-                work_out_auto_wb(&src, &info, d);
+            Ok(next) => {
+                *d = next;
                 Ok(())
             }
             Err(e) => {
@@ -2778,50 +2783,48 @@ impl Session {
             }
         });
         let mut changed: HashMap<usize, Arc<DevelopSettings>> = HashMap::new();
-        let worked_out: HashMap<PhotoId, &DevelopSettings> = worked_out.iter().map(|(id, d)| (*id, d)).collect();
-        needy.retain(|(at, id, d, _)| {
-            // (numbers worked out on the pixels this would read: only the white balance is taken, the rest of `d` stays)
-            let Some(worked) = worked_out.get(id).filter(|w| w.wb.mode == WbMode::Auto && auto_reads_alike(w, d)) else { return true };
-            self.auto_wb_kept.retain(|kept| kept != id);
-            let mut next = (**d).clone();
-            next.wb = worked.wb;
-            if next != **d {
-                changed.insert(*at, Arc::new(next));
+        // what a photo's own Auto read gave (its settings with the numbers, or why its pixels didn't load): the same
+        // for a read made here and one made ahead of the commit
+        let mut settle = |s: &mut Session,
+                          at: usize,
+                          id: PhotoId,
+                          d: &DevelopSettings,
+                          before: &DevelopSettings,
+                          read: std::result::Result<&DevelopSettings, &str>| {
+            let mut next = d.clone();
+            match read {
+                Ok(worked) => {
+                    // (a photo an Auto Sync read named as kept, read again here: it has its Auto after all)
+                    s.auto_wb_kept.retain(|kept| *kept != id);
+                    // (only the white balance is taken: what Auto doesn't read stays the op's)
+                    next.wb = worked.wb;
+                }
+                Err(e) => {
+                    log::warn!("Auto white balance on photo {}: {e}", id.0);
+                    s.auto_wb_kept.push(id);
+                    // what the edit brought is not this photo's Auto (the result says it was kept)
+                    keep_wb(before, &mut next);
+                }
             }
+            if next != *d {
+                changed.insert(at, Arc::new(next));
+            }
+        };
+        let worked_out: HashMap<PhotoId, &WorkedWb> = worked_out.iter().map(|w| (w.id, w)).collect();
+        needy.retain(|(at, id, d, before)| {
+            // (read ahead for the settings Auto reads here: no read of its own)
+            let Some(worked) = worked_out.get(id).filter(|w| w.settings.wb.mode == WbMode::Auto && auto_reads_alike(&w.settings, d)) else {
+                return true;
+            };
+            settle(self, *at, *id, d, before, worked.failed.as_deref().map_or(Ok(&worked.settings), Err));
             false
         });
-        if needy.is_empty() {
-            if !changed.is_empty() {
-                write_refreshed(op, &mut 0, &changed);
-            }
-            return;
-        }
         // a core's worth of thumbnails at a time (as [`Session::own_auto_wb`])
         let batch = rayon::current_num_threads().clamp(1, 16);
         for chunk in needy.chunks(batch) {
-            let asked: Vec<(PhotoId, Option<Arc<DevelopSettings>>)> = chunk.iter().map(|(_, id, d, _)| (*id, Some(d.clone()))).collect();
-            for ((at, id, d, before), (_, src)) in chunk.iter().zip(self.sources_with(&asked, crate::media::SourceLevel::Thumb)) {
-                match src {
-                    Ok((src, info)) => {
-                        // (a photo an Auto Sync read named as kept, read again here: it has its Auto after all)
-                        self.auto_wb_kept.retain(|kept| kept != id);
-                        let mut next = (**d).clone();
-                        work_out_auto_wb(&src, &info, &mut next);
-                        if next != **d {
-                            changed.insert(*at, Arc::new(next));
-                        }
-                    }
-                    Err(e) => {
-                        log::warn!("Auto white balance on photo {}: {e}", id.0);
-                        self.auto_wb_kept.push(*id);
-                        // what the edit brought is not this photo's Auto (the result says it was kept)
-                        let mut next = (**d).clone();
-                        keep_wb(before, &mut next);
-                        if next != **d {
-                            changed.insert(*at, Arc::new(next));
-                        }
-                    }
-                }
+            let asked: Vec<(PhotoId, Arc<DevelopSettings>)> = chunk.iter().map(|(_, id, d, _)| (*id, d.clone())).collect();
+            for ((at, id, d, before), read) in chunk.iter().zip(self.auto_wb_here(&asked)) {
+                settle(self, *at, *id, d, before, read.as_ref().map_err(String::as_str));
             }
         }
         if !changed.is_empty() {

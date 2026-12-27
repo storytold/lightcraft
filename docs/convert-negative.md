@@ -97,9 +97,12 @@ an activity row (**Measuring pasted negatives**, kind `pasteNegatives`) counts t
 is written as one undo step when the last scan is measured. Stopping writes nothing, and so does an edit of one of the
 targets, its removal or relinking, a change of its file, an undo, a redo, another library or a change of the camera profiles
 meanwhile (a toast says which: paste again), also while AI masks pasted with the conversion are computed; rating or
-editing other photos does not. A target on Auto white balance that needs a new Auto
-has it worked out in the background too, on the scan just measured and fitted to thumbnail size, as Auto is everywhere
-else; AI masks pasted with the conversion do not change that. Another paste or sync is refused until it is done, and says so.
+editing other photos does not. Each target on Auto white balance that may need a new Auto (one measured, or one
+whose conversion the paste changes) has it read in the background too, from the pixels Auto reads everywhere else
+(the thumbnail size: one in memory, else one fitted from a larger one in memory, else the file), so writing the paste
+reads no file; AI masks pasted with the conversion do not change that. A target whose pixels did not load keeps its
+white balance (`autoWbKept`). A change of the camera profiles refuses the paste only when a raw was read, as a TIFF or
+JPEG scan is developed with none. Another paste or sync is refused until it is done, and says so.
 
 With both ticked the targets convert with the source's measurement, as a lab scans a roll. A
 saved selection, preset or command that names the old group, `negative`, means both. A copy states the whole

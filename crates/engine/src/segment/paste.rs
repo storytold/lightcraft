@@ -268,7 +268,7 @@ pub(super) struct Pending {
     /// The photos a conversion could not be measured on, noted once the paste is committed.
     failed: crate::cmd::negative::NotMeasured,
     /// The photos whose Auto white balance the paste worked out already ([`crate::cmd::PasteItems::auto_wb`]).
-    auto_wb: Vec<(PhotoId, DevelopSettings)>,
+    auto_wb: Vec<crate::WorkedWb>,
     /// The undos and redos made when the paste was asked for ([`Session::rewinds`]): one made since would have its redo
     /// history dropped by the paste's commit.
     rewinds: u64,

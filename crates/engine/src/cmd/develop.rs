@@ -120,12 +120,11 @@ pub(crate) struct PasteItems {
     pub(crate) kept_profiles: HashSet<PhotoId>,
     /// The photos a conversion could not be measured on ([`super::negative::MeasurePlan`]), once it has run.
     pub(crate) failed: super::negative::NotMeasured,
-    /// The settings, with Auto white balance worked out, of the photos whose scan the paste read to measure them: the
-    /// commit takes those numbers where it needs a photo's own Auto ([`Session::commit_with_worked_out_wb`]) instead
-    /// of reading the file again.
-    pub(crate) auto_wb: Vec<(PhotoId, DevelopSettings)>,
-    /// The camera profiles the paste's scans were read with ([`crate::camera_profiles::profiles_key`]), when it read
-    /// any: a write after they changed would store a measurement and an Auto made in other colours
+    /// The Auto white balance a paste that measures read on its worker, for each target on Auto its commit may need
+    /// one for: the commit takes it ([`Session::commit_with_worked_out_wb`]) instead of reading the file.
+    pub(crate) auto_wb: Vec<crate::WorkedWb>,
+    /// The camera profiles the paste's reads were developed with ([`crate::camera_profiles::profiles_key`]), when any
+    /// was: a write after they changed would store a measurement and an Auto made in other colours
     /// ([`super::negative::Unchanged::profiles_moved`]).
     pub(crate) profiles: Option<u64>,
 }
