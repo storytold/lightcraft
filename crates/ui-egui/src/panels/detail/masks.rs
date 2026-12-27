@@ -1566,6 +1566,7 @@ fn brush_tool(
             per_radius: lightcraft_pipeline::masks::flow_per_radius(d),
             // (an Auto Mask stroke keeps V15's accumulation, as the committed one does)
             by_stroke: lightcraft_pipeline::masks::stroke_feather(d) && !app.ui.brush_auto_mask,
+            soft_rim: lightcraft_pipeline::masks::soft_dab_rim(d),
             color: app.ui.mask_overlay_color,
             opacity: opacity.clamp(0.0, 1.0),
         };

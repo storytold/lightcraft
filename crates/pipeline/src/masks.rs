@@ -932,6 +932,9 @@ pub struct BrushDabs {
     /// is an Auto Mask stroke: its edge follows the photo's, not the feather, and it keeps V15's
     /// accumulation, which its colour weighting stays stable under.
     pub feather_by_stroke: bool,
+    /// Under [`Self::feather_by_stroke`], a dab's Flow fades in across its rim ([`rim_reach`], process V39,
+    /// [`soft_dab_rim`]) instead of starting at it.
+    pub soft_rim: bool,
 }
 
 impl BrushDabs {
@@ -989,6 +992,47 @@ pub fn feather_dab(build: &mut f32, edge: &mut f32, falloff: f32, flow: f32) {
     }
     *build = accumulate(*build, 1.0, flow, 1.0);
     *edge = edge.max(falloff);
+}
+
+/// Whether a brush stroke's Flow build-up fades in across each dab's rim (process V39 on, issue #6719): under
+/// [`stroke_feather`] every dab adds its whole flow wherever it reaches, so below Flow 100 the build-up steps at each
+/// dab's rim, the first dab's (which adds a full radius of travel at once) the most, and the edge doesn't hide the
+/// steps inside a stroke. From V39 a dab adds its flow in proportion to [`rim_reach`].
+pub fn soft_dab_rim(s: &lightcraft_develop::DevelopSettings) -> bool {
+    s.process.process() >= lightcraft_develop::Process::V39
+}
+
+/// How much of its flow a dab of radius `r` and hard core `hard` adds to the build-up `dd` pixels from its centre
+/// under [`soft_dab_rim`]: all of it up to half the feather inside the rim, none from half the feather outside it,
+/// and a smooth step between, symmetric about the rim. A line through a stroke then still meets each dab for its
+/// diameter in all, so Flow per radius travelled ([`travel_flow`]) builds the centre up as before, and a click
+/// paints its flow. A hard brush (no feather) adds all of it inside the rim, as before. 0 past [`rim_reach_radius`].
+#[inline]
+pub fn rim_reach(dd: f64, r: f64, hard: f64) -> f32 {
+    let half = (r - hard).max(0.0) / 2.0;
+    if half <= 0.0 {
+        return if dd <= r { 1.0 } else { 0.0 };
+    }
+    1.0 - smooth((r - half) as f32, (r + half) as f32, dd as f32)
+}
+
+/// How far from its centre a dab adds to the build-up under [`soft_dab_rim`] ([`rim_reach`]): past its rim by half
+/// its feather. (Its edge, its falloff, still ends at the rim.)
+#[inline]
+pub fn rim_reach_radius(r: f64, hard: f64) -> f64 {
+    r + (r - hard).max(0.0) / 2.0
+}
+
+/// [`feather_dab`] for a dab that adds `reach` (0..1, [`rim_reach`]) of its `flow` to the build-up: the build-up
+/// keeps `(1 − flow)^reach` of what it lacked, so the dab's flow fades in across its rim (in full reach, exactly
+/// [`feather_dab`]). A dab with no Flow, or out of reach, paints nothing and shapes nothing.
+#[inline]
+pub fn feather_dab_reaching(build: &mut f32, edge: &mut f32, falloff: f32, flow: f32, reach: f32) {
+    if reach.is_nan() || reach <= 0.0 {
+        return;
+    }
+    let flow = if reach >= 1.0 || flow.is_nan() || flow <= 0.0 || flow >= 1.0 { flow } else { 1.0 - (1.0 - flow).powf(reach) };
+    feather_dab(build, edge, falloff, flow);
 }
 
 /// A stroke's coverage under [`stroke_feather`] from its Flow build-up and its edge
@@ -1112,6 +1156,7 @@ pub fn brush_dabs_within(s: &BrushStroke, frame: &Frame, w: usize, h: usize, max
         pressure,
         flows: Vec::new(),
         feather_by_stroke: frame.brush_stroke_feather && !s.auto_mask,
+        soft_rim: frame.brush_soft_rim,
     };
     if frame.brush_flow_per_radius { bd.flow_by_travel() } else { bd }
 }
@@ -1401,18 +1446,21 @@ fn stamp_stroke(bd: &BrushDabs, bounds: (usize, usize, usize, usize), origin: (u
         .filter(|_| bd.dabs.len() as f64 * bd.r * bd.r > (width * height) as f64)
         .map(|(img, _)| Rgb32f::from_fn(width, height, |x, y| chromaticity(img.get(left + x, top + y))));
     let mut edge = bd.feather_by_stroke.then(|| Plane::new(alpha.width, alpha.height));
+    let soft_rim = bd.feather_by_stroke && bd.soft_rim;
     for (k, d) in bd.dabs.iter().enumerate() {
         let (r, hard, flow) = bd.dab(k);
+        // (under V39 the build-up reaches past the rim by half the feather; the falloff still ends at it)
+        let reach = if soft_rim { rim_reach_radius(r, hard) } else { r };
         let refc = guide.map(|(img, log_l)| {
             let j = dab_pixel(*d, img.width, img.height);
             (img, log_l, log_l.data[j], chromaticity(img.data[j]))
         });
-        let x0 = ((d.x - r).floor() as usize).max(left);
-        let x1 = ((d.x + r).ceil() as usize).min(right);
-        let y0 = ((d.y - r).floor() as usize).max(top);
-        let y1 = ((d.y + r).ceil() as usize).min(bottom);
+        let x0 = ((d.x - reach).floor() as usize).max(left);
+        let x1 = ((d.x + reach).ceil() as usize).min(right);
+        let y0 = ((d.y - reach).floor() as usize).max(top);
+        let y1 = ((d.y + reach).ceil() as usize).min(bottom);
         // Reject the corners cheaply. Leave ties at the circle boundary to the original distance test.
-        let outer2 = r.next_up().powi(2);
+        let outer2 = reach.next_up().powi(2);
         for y in y0..y1 {
             for x in x0..x1 {
                 let delta = Point::new(x as f64 + 0.5, y as f64 + 0.5) - *d;
@@ -1420,13 +1468,17 @@ fn stamp_stroke(bd: &BrushDabs, bounds: (usize, usize, usize, usize), origin: (u
                     continue;
                 }
                 let dd = delta.len();
-                if dd > r {
+                if dd > reach {
                     continue;
                 }
                 let i = (y - origin.1) * alpha.width + (x - origin.0);
                 let falloff = dab_alpha(dd, r, hard);
                 if let Some(edge) = &mut edge {
-                    feather_dab(&mut alpha.data[i], &mut edge.data[i], falloff, flow);
+                    if soft_rim {
+                        feather_dab_reaching(&mut alpha.data[i], &mut edge.data[i], falloff, flow, rim_reach(dd, r, hard));
+                    } else {
+                        feather_dab(&mut alpha.data[i], &mut edge.data[i], falloff, flow);
+                    }
                 } else {
                     let sim = refc.map_or(1.0, |(img, log_l, rl, rch)| {
                         let ch = chroma.as_ref().map_or_else(|| chromaticity(img.get(x, y)), |c| c.get(x - left, y - top));

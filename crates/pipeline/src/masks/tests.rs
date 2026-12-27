@@ -900,9 +900,9 @@ fn a_stroke_is_feathered_as_one_dab_is() {
 #[test]
 fn below_full_flow_the_centre_builds_up_whatever_the_feather_and_the_edge_falls_off() {
     use lightcraft_develop::Process;
-    for flow in [25.0, 50.0] {
-        let new = feathered_stroke(Process::V16, flow, 100.0);
-        let hard = feathered_stroke(Process::V16, flow, 0.0);
+    for (process, flow) in [(Process::V16, 25.0), (Process::V16, 50.0), (Process::V39, 25.0), (Process::V39, 50.0)] {
+        let new = feathered_stroke(process, flow, 100.0);
+        let hard = feathered_stroke(process, flow, 0.0);
         let want = 1.0 - (1.0 - flow as f32 / 100.0).powi(2);
         let n = new.get(200, 50);
         assert!((n - want).abs() < 0.03, "Flow {flow}: centre {n}, {want} by Flow per radius travelled");
@@ -1122,4 +1122,37 @@ fn alpha_cache_is_tied_to_the_mattes() {
     assert!(c.clone().take(None).is_empty());
     assert_eq!(c.take(Some(&a)).len(), 1);
     assert!(c.is_empty());
+}
+
+/// The largest step between neighbouring pixels along the centre line of issue #6719's stroke (61 points from x 525
+/// to 750 of a 1500 × 1000 frame, radius 75 px) at `feather` and `flow` on `process`, between its first and last dab.
+fn centre_line_step(process: lightcraft_develop::Process, feather: f64, flow: f64) -> f32 {
+    let (w, h) = (1500, 1000);
+    let d = DevelopSettings { process: process.version(), ..Default::default() };
+    let f = Frame::new(w, h, &d, true);
+    let points = (0..61).map(|i| Point::new(0.35 + 0.15 * i as f64 / 60.0, 0.5)).collect();
+    let s = BrushStroke { points, size: 0.05, feather, flow, ..Default::default() };
+    let a = shape_alpha(&MaskShape::Brush { strokes: vec![s] }, &f, w, h, &Rgb32f::new(w, h), &Plane::new(w, h), 0.0, None);
+    (525..750).map(|x| (a.get(x + 1, 500) - a.get(x, 500)).abs()).fold(0.0, f32::max)
+}
+
+/// Process V39 (issue #6719): below Flow 100 a feathered stroke has no hard arc inside it. V16 to V37 add each dab's
+/// whole flow wherever it reaches, so the build-up steps at the first dab's rim, one radius into the stroke.
+#[test]
+fn a_feathered_stroke_below_full_flow_has_no_step_at_a_dabs_rim() {
+    use lightcraft_develop::Process;
+    for (feather, flow) in [(50.0, 20.0), (50.0, 60.0), (100.0, 25.0)] {
+        let (old, new) = (centre_line_step(Process::V37, feather, flow), centre_line_step(Process::V39, feather, flow));
+        assert!(new < 0.25 * old, "Feather {feather}, Flow {flow}: a step of {new}, where V37's is {old}");
+    }
+}
+
+/// Process V39 leaves a stroke at Flow 100, and a hard brush at any Flow, as V37 paints them.
+#[test]
+fn the_soft_dab_rim_leaves_full_flow_and_hard_brushes_alone() {
+    use lightcraft_develop::Process;
+    for (flow, feather) in [(100.0, 50.0), (100.0, 100.0), (25.0, 0.0)] {
+        let (old, new) = (feathered_stroke(Process::V37, flow, feather), feathered_stroke(Process::V39, flow, feather));
+        assert_eq!(new.data, old.data, "Flow {flow}, Feather {feather}");
+    }
 }

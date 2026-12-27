@@ -48,6 +48,8 @@ pub struct Frame {
     pub downscale: Filter,
     /// A brush stroke's edge is feathered as one dab's is (process V16, [`crate::masks::stroke_feather`]).
     pub brush_stroke_feather: bool,
+    /// A brush dab's Flow fades in across its rim (process V39, [`crate::masks::soft_dab_rim`]).
+    pub brush_soft_rim: bool,
 }
 
 /// Where a windowed [`Frame`]'s pixels sit in the full output: its offset and the full output's
@@ -97,6 +99,7 @@ impl Frame {
             brush_flow_per_radius: crate::masks::flow_per_radius(s),
             downscale: Filter::Mitchell,
             brush_stroke_feather: crate::masks::stroke_feather(s),
+            brush_soft_rim: crate::masks::soft_dab_rim(s),
         };
         if apply_crop {
             f.constrain_to_image(s.geometry.constrain_crop);

@@ -2245,7 +2245,8 @@ fn brush_aux(dabs: &[BrushDabs], erase: bool) -> (&'static str, Vec<f32>) {
             x1 as f32,
             y1 as f32,
             d.auto as u8 as f32,
-            d.feather_by_stroke as u8 as f32,
+            // (2: process V39's soft dab rim as well, `masks::soft_dab_rim`)
+            if d.feather_by_stroke { if d.soft_rim { 2.0 } else { 1.0 } } else { 0.0 },
         ]);
     }
     (kernel, aux)
@@ -2528,7 +2529,7 @@ mod tests {
         let mouse = BrushStroke { points: vec![Point::new(0.375, 0.6875), Point::new(0.75, 0.6875)], pressure: Vec::new(), ..paint.clone() };
         let auto = BrushStroke { auto_mask: true, ..paint.clone() };
         let fixed = BrushStroke { pressure: vec![0.6; 3], ..paint.clone() };
-        for process in [Process::V14, Process::V15, Process::V16] {
+        for process in [Process::V14, Process::V15, Process::V16, Process::V39] {
             let s = DevelopSettings {
                 process: process.version(),
                 masks: [
