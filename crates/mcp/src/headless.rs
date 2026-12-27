@@ -203,6 +203,11 @@ impl Backend for Headless {
         }
     }
 
+    fn pump(&mut self) -> bool {
+        self.session.start_waiting();
+        self.session.has_waiting()
+    }
+
     fn has_ui(&self) -> bool {
         false
     }

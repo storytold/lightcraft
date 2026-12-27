@@ -634,7 +634,7 @@ fn v13_analysis_loads_unarranged_and_is_upgraded() {
 }
 
 #[test]
-fn upgrades_from_v15_through_v35_preserve_denoiser_choices_and_prior_ignored_faces() {
+fn upgrades_from_v15_through_v36_preserve_denoiser_choices_and_prior_ignored_faces() {
     // Include an intentionally unpinned denoise edit: these earlier builds already migrated the
     // old global model, so opening their catalogs must not ask for it or pin the edit to it.
     let body = r#"{"photos":{
@@ -646,9 +646,9 @@ fn upgrades_from_v15_through_v35_preserve_denoiser_choices_and_prior_ignored_fac
     },"albums":{},"next_photo":3,"next_album":1}"#;
     // From format 16, a lens lookup stamp can appear alongside an earlier feature build's ignored region.
     let lens_record = r#"{"op":"setLensChecked","id":2,"checked":"1:00000000000000ff"}"#;
-    // The earlier Face Ignore build stamped 34 without defaults; its v35 snapshot stated them.
-    for version in 15..=35 {
-        let defaults = if version == 35 { format!("\"defaults\":{},", crate::stored::base().0) } else { String::new() };
+    // Earlier Face Ignore builds stamped 34 without defaults; snapshots from 35 on stated them.
+    for version in 15..=36 {
+        let defaults = if version >= 35 { format!("\"defaults\":{},", crate::stored::base().0) } else { String::new() };
         let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{version},\"seq\":0,{defaults}\"catalog\":{body}}}").into_bytes();
         let store = MemStore::new();
         store.set(SNAPSHOT, snapshot.clone());
@@ -1370,6 +1370,7 @@ fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
         8 => Some((include_str!("fixtures/v8-catalog.snap.json"), include_str!("fixtures/v8-catalog.log.jsonl"))),
         9 => Some((include_str!("fixtures/v9-catalog.snap.json"), include_str!("fixtures/v9-catalog.log.jsonl"))),
         36 => Some((include_str!("fixtures/v36-catalog.snap.json"), include_str!("fixtures/v36-catalog.log.jsonl"))),
+        37 => Some((include_str!("fixtures/v37-catalog.snap.json"), include_str!("fixtures/v37-catalog.log.jsonl"))),
         _ => None,
     }
 }
@@ -2001,7 +2002,7 @@ fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved()
     use lightcraft_develop::{EmbeddedLens, EmbeddedVignette, VignettePolynomial};
     use lightcraft_meta::RegionKind;
 
-    for version in 18..=35 {
+    for version in 18..=36 {
         let (base, log, _) = legacy_parts();
         let files = MemStore::new();
         let defaults = if version >= 34 { format!("\"defaults\":{},", crate::stored::base().0) } else { String::new() };
@@ -2064,7 +2065,7 @@ fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved()
         let toning = (version >= 24).then(|| {
             let mut settings = (*photo.develop).clone();
             settings.infrared = version >= 30;
-            if version == 35 {
+            if version >= 35 {
                 settings.lens_blur.bokeh = lightcraft_develop::Bokeh::Ring;
             }
             if version >= 33 {
@@ -3042,4 +3043,39 @@ fn film_search_tokens_wait_for_the_format_22_snapshot() {
             assert_eq!(journal.append(&[op]).is_ok(), accepted, "{search:?}");
         }
     }
+}
+
+/// Issue #2690: a library from before deletion dates opens with its Recently Deleted as it was, with no
+/// date made up for it, and keeps the dates of what is deleted from then on, in the log and the snapshot.
+#[test]
+fn a_library_from_before_deletion_dates_opens_undated_and_keeps_new_dates() {
+    let (mut base, _, _) = legacy_parts();
+    let ids: Vec<PhotoId> = base.photos().map(|p| p.id).collect();
+    base.apply(Op::SetDeleted { id: ids[0], deleted: true, deleted_at: None }).unwrap();
+    assert!(!base.to_snapshot().contains("deleted_at"), "what an older build wrote has no such field");
+    let m = MemStore::new();
+    m.set(SNAPSHOT, snap_at(34, &base, ""));
+    m.set(LOG, format!("{}\n", encode_record(3, &Op::SetDeleted { id: ids[1], deleted: true, deleted_at: None })).into_bytes());
+
+    let (mut j, mut c, r) = Journal::open(Box::new(m.clone())).unwrap();
+    assert_eq!(r.upgraded_from, Some(34));
+    assert!(ids.iter().all(|id| c.photo(*id).is_some_and(|p| p.deleted && p.deleted_at.is_none())));
+
+    let restore = Op::SetDeleted { id: ids[1], deleted: false, deleted_at: None };
+    c.apply(restore.clone()).unwrap();
+    let delete = c.delete_op(ids[1], "2026-03-01T10:00:00");
+    c.apply(delete.clone()).unwrap();
+    j.append(&[restore, delete]).unwrap();
+    drop(j);
+    let dates = |c: &Catalog| ids.iter().map(|id| c.photo(*id).unwrap().deleted_at.clone()).collect::<Vec<_>>();
+    let written = vec![None, Some("2026-03-01T10:00:00".to_string())];
+    let (mut j, c, r) = Journal::open(Box::new(m.clone())).unwrap();
+    assert_eq!((r.replayed, dates(&c)), (2, written.clone()), "from the log");
+    j.snapshot(&c).unwrap();
+    drop(j);
+    // the stored name, so that renaming the field can't silently drop the dates of saved libraries
+    let stored = String::from_utf8(m.get(SNAPSHOT).unwrap()).unwrap();
+    assert!(stored.contains(r#""deleted_at":"2026-03-01T10:00:00""#), "{stored}");
+    let (_, c, r) = Journal::open(Box::new(m)).unwrap();
+    assert_eq!((r.replayed, dates(&c)), (0, written), "from the snapshot");
 }

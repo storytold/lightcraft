@@ -209,7 +209,7 @@ fn kelvin_ops() -> Vec<Op> {
 }
 
 /// The changes a fixture's log holds: [`later_ops`], from format 7 on [`kelvin_ops`], from format 8 on a move of the
-/// History cursor and from format 9 on a preview-only recheck.
+/// History cursor, from format 9 on a preview-only recheck and from format 36 on a dated deletion.
 fn fixture_ops(version: u32) -> Vec<Op> {
     let mut ops = later_ops();
     if version >= 7 {
@@ -229,7 +229,10 @@ fn fixture_ops(version: u32) -> Vec<Op> {
             preview_checked: "0.2.0".into(),
         });
     }
-    if version >= 36 {
+    if version >= crate::journal::DELETION_DATE_FORMAT_VERSION {
+        ops.push(Op::SetDeleted { id: PhotoId(8), deleted: true, deleted_at: Some("2026-10-11T10:00:00".into()) });
+    }
+    if version >= crate::journal::IGNORED_FACES_FORMAT_VERSION {
         let photo = full();
         let mut meta = photo.meta;
         meta.regions[0].kind = lightcraft_meta::RegionKind::IgnoredFace;

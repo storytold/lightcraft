@@ -38,6 +38,7 @@ pub struct TrashRun {
     guard: TaskGuard,
     /// The library it was started in (`Session::library_generation`).
     library: u64,
+    local_folder: bool,
     /// Number of photos asked for.
     planned: usize,
     /// The files as they were while the question was up: one changed since stays with its photo.
@@ -62,6 +63,7 @@ pub(crate) struct EraseAsk {
     pub report: String,
     /// The library they are photos of (`Session::library_generation`).
     pub library: u64,
+    pub local_folder: bool,
 }
 
 /// The original entries read while the first question is open. The worker stops between
@@ -123,12 +125,13 @@ pub(crate) fn say(app: &mut LightcraftApp, text: impl Into<String>, secs: f64) {
 
 /// Survey the folders of the approved files, then move them. Refused when there is nothing to
 /// move or another run is at work.
-pub(crate) fn start(app: &mut LightcraftApp, ids: &[u64], marks: FileMarks) -> Result<(), String> {
+pub(crate) fn start(app: &mut LightcraftApp, ids: &[u64], marks: FileMarks, local_folder: bool) -> Result<(), String> {
     if app.trash_run.is_some() {
         return Err(tr("Files are already being moved to the Trash").to_string());
     }
     let photos: Vec<PhotoId> = ids.iter().map(|i| PhotoId(*i)).collect();
-    let plan = TrashPlan::new(&app.session, &photos, COMMAND).map_err(|e| e.to_string())?;
+    let plan = if local_folder { TrashPlan::including_local(&app.session, &photos, COMMAND) } else { TrashPlan::new(&app.session, &photos, COMMAND) }
+        .map_err(|e| e.to_string())?;
     let cancel = Arc::new(AtomicBool::new(false));
     let guard = app.session.activity.start("trash", "Moving files to the Trash", Cancel::Flag(cancel.clone()));
     guard.detail(tr("Checking disks"));
@@ -149,7 +152,7 @@ pub(crate) fn start(app: &mut LightcraftApp, ids: &[u64], marks: FileMarks) -> R
         return Err(tr("Could not start moving files to the Trash").to_string());
     }
     let library = app.session.library_generation();
-    app.trash_run = Some(TrashRun { rx, cancel, guard, library, planned: ids.len(), marks, stopping: false });
+    app.trash_run = Some(TrashRun { rx, cancel, guard, library, local_folder, planned: ids.len(), marks, stopping: false });
     Ok(())
 }
 
@@ -182,13 +185,13 @@ pub(crate) fn ask_erase_later(app: &mut LightcraftApp) {
     if app.ui.dialog.is_some() || app.trash_run.is_some() || app.session.trash_busy() || app.quit_waiting_for_trash.is_some() {
         return;
     }
-    while let Some(EraseAsk { mut ids, report, library }) = app.trash_erase_later.pop_front() {
+    while let Some(EraseAsk { mut ids, report, library, local_folder }) = app.trash_erase_later.pop_front() {
         ids.retain(|id| app.session.catalog.photo(PhotoId(*id)).is_some());
         if library != app.session.library_generation() || ids.is_empty() {
             continue;
         }
         let since = app.tick_now();
-        app.ui.dialog = Some(Dialog::TrashFiles(TrashAsk::Erase { ids, since, library, report }));
+        app.ui.dialog = Some(Dialog::TrashFiles(TrashAsk::Erase { ids, since, library, local_folder, report }));
         return;
     }
 }
@@ -237,9 +240,14 @@ fn received(app: &mut LightcraftApp, msg: Msg) {
             }
             // the row's ✕ before anything moved
             if run.cancel.load(Ordering::Relaxed) {
-                let n = run.planned;
+                let (n, local_folder) = (run.planned, run.local_folder);
                 app.trash_run = None;
-                say(app, tr_format!("Stopped: photos not reached stay in the library: {n}", n = n), 12.0);
+                let text = if local_folder {
+                    tr_format!("Stopped: files left in the folder: {n}", n = n)
+                } else {
+                    tr_format!("Stopped: photos not reached stay in the library: {n}", n = n)
+                };
+                say(app, text, 12.0);
                 return;
             }
             let (plan, survey) = *surveyed;
@@ -263,13 +271,7 @@ fn received(app: &mut LightcraftApp, msg: Msg) {
                 return;
             }
             match app.session.finish_trash(*work, COMMAND) {
-                Ok(r) => {
-                    // the report below already announces a save failure
-                    if r.get("notSaved").is_some_and(|v| !v.is_null()) {
-                        app.ui.unsaved_seen = app.session.unsaved().is_some();
-                    }
-                    crate::panels::trash_files::report(app, &r, run.library);
-                }
+                Ok(r) => crate::panels::trash_files::report(app, &r, run.library, run.local_folder),
                 Err(e) => say(app, e.to_string(), 12.0),
             }
         }
