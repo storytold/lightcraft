@@ -9,6 +9,12 @@
 - In the Keywords panel's Keyword List, a tick box says “Add … to the selected photos (3)” or “Take … off …”
   once all of them have the keyword. With no photo selected it says “Select photos to tick”.
 
+### Lens database profiles fill the frame
+- A lens database profile whose distortion correction stretches the frame past its edges (for example a zoom at its
+  long end) now zooms the corrected photo in to fill the frame, as the cameras' own corrections do. It used to leave
+  a curved empty border along the edges (issue #3547). Barrel corrections are unchanged. A photo whose profile was
+  looked up earlier gets the new correction after Photo ▸ Reload from Disk.
+
 ### Fujifilm X-T5 film simulation looks
 - Open the profile browser on an X-T5 raw and choose from eleven colour film simulations under **X-T5 looks, fitted**,
   including REALA ACE and Nostalgic Neg. On 18 photos held out of the fit, the median difference from the camera's
@@ -217,6 +223,12 @@
   reuses the photo list and sidebar counts when the edit cannot change them.
 - Filters such as **Edited** and **Unedited**, sorting by **Edit Date** and smart albums that depend on
   edits still update as you drag. Photo Grid adjusts its rows when cropping or rotating changes a photo's shape.
+
+### Faster Lightroom catalog imports
+- LightCraft reads only the parts it needs from supported raw files. In one test, a 38,500-photo catalog
+  with 1.1 TB of originals on a USB SSD imported in about two minutes, down from about half an hour.
+- Photos appear batch by batch while LightCraft prepares the rest in the background. Cancelling keeps
+  the photos already added. Importing the catalog again continues and adds its collections.
 
 ### Run face models on the CPU only, chosen during a check
 - When the switch was turned on while LightCraft was still checking the GPU for a face model, the model ran on the GPU

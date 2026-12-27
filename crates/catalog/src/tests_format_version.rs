@@ -1012,6 +1012,7 @@ fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
         8 => Some((include_str!("fixtures/v8-catalog.snap.json"), include_str!("fixtures/v8-catalog.log.jsonl"))),
         9 => Some((include_str!("fixtures/v9-catalog.snap.json"), include_str!("fixtures/v9-catalog.log.jsonl"))),
         36 => Some((include_str!("fixtures/v36-catalog.snap.json"), include_str!("fixtures/v36-catalog.log.jsonl"))),
+        37 => Some((include_str!("fixtures/v37-catalog.snap.json"), include_str!("fixtures/v37-catalog.log.jsonl"))),
         _ => None,
     }
 }
