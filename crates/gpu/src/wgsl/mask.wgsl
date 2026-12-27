@@ -88,7 +88,8 @@ fn shape_impl(g: vec3<u32>, varying_pressure: bool) {
         v = 1.0 - sstep(tol * 0.5, tol, best);
     } else if (kind == 4u) {
         // stroke record: dab offset, dab count, r, hard, density, erase, bbox x0 y0 x1 y1, auto,
-        // the edge feathered by stroke (process V16: build-up times the highest dab falloff)
+        // the edge feathered by stroke (process V16: build-up times the highest dab falloff; 2 from
+        // process V39: each dab's Flow also fades in across its rim, masks::rim_reach)
         let px = f32(g.x) + 0.5;
         let py = f32(g.y) + 0.5;
         let lp = log_l[i];
@@ -98,6 +99,7 @@ fn shape_impl(g: vec3<u32>, varying_pressure: bool) {
             let o = 12u * k;
             let auto_mask = aux[o + 10u] != 0.0;
             let by_stroke = aux[o + 11u] != 0.0;
+            let soft_rim = aux[o + 11u] > 1.5;
             if (px < aux[o + 6u] || py < aux[o + 7u] || px > aux[o + 8u] || py > aux[o + 9u]) {
                 continue;
             }
@@ -122,11 +124,19 @@ fn shape_impl(g: vec3<u32>, varying_pressure: bool) {
                     hard = aux[j + 4u];
                 }
                 let dd = sqrt(dx * dx + dy * dy);
-                if (dd > r) {
+                // masks::rim_reach_radius: under V39 the build-up reaches past the rim by half the feather
+                let half = max(r - hard, 0.0) * 0.5;
+                var reach_r = r;
+                if (soft_rim) {
+                    reach_r = r + half;
+                }
+                if (dd > reach_r) {
                     continue;
                 }
                 var a = 1.0;
-                if (dd > hard) {
+                if (dd > r) {
+                    a = 0.0;
+                } else if (dd > hard) {
                     a = 1.0 - sstep(hard, r, dd);
                 }
                 var sim = 1.0;
@@ -139,8 +149,18 @@ fn shape_impl(g: vec3<u32>, varying_pressure: bool) {
                 if (by_stroke) {
                     // masks::feather_dab (never an Auto Mask stroke): the build-up grows by the flow,
                     // the edge keeps the highest falloff; a dab with no Flow changes neither
-                    if (flow > 0.0) {
-                        keep *= 1.0 - flow;
+                    // (under V39, masks::feather_dab_reaching: the dab adds rim_reach of its flow)
+                    var reach = 1.0;
+                    // (a feather too small for f32 to tell r - half from r + half is a hard brush)
+                    if (soft_rim && r + half > r - half) {
+                        reach = 1.0 - sstep(r - half, r + half, dd);
+                    }
+                    if (flow > 0.0 && reach > 0.0) {
+                        var f = flow;
+                        if (reach < 1.0 && flow < 1.0) {
+                            f = 1.0 - pow(1.0 - flow, reach);
+                        }
+                        keep *= 1.0 - f;
                         edge = max(edge, a);
                     }
                 } else {

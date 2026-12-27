@@ -130,6 +130,7 @@ pub(super) fn lens_blur_brush_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui
             // except an Auto Mask stroke, which keeps V15's accumulation as the committed one does)
             per_radius: lightcraft_pipeline::masks::flow_per_radius(d),
             by_stroke: lightcraft_pipeline::masks::stroke_feather(d) && !app.ui.brush_auto_mask,
+            soft_rim: lightcraft_pipeline::masks::soft_dab_rim(d),
             color: if focus { [70, 200, 120] } else { [230, 70, 70] },
             opacity: 0.45,
         };

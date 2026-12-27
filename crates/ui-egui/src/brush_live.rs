@@ -10,7 +10,8 @@
 use egui::{Color32, ColorImage, Pos2, Rect, TextureHandle, TextureOptions, pos2};
 use lightcraft_geom::Point;
 use lightcraft_pipeline::masks::{
-    accumulate, dab_alpha, feather_dab, pressure_flow, pressure_radius, push_dabs_counted, push_pressures, stroke_coverage, travel_flow,
+    accumulate, dab_alpha, feather_dab, feather_dab_reaching, pressure_flow, pressure_radius, push_dabs_counted, push_pressures, rim_reach,
+    rim_reach_radius, stroke_coverage, travel_flow,
 };
 
 /// The largest live-stroke buffer edge (pixels); a bigger canvas is painted at a lower resolution.
@@ -36,6 +37,9 @@ pub struct LiveParams {
     /// The stroke's edge is feathered as one dab's is (process V16, `masks::stroke_feather`), as
     /// the committed stroke paints it.
     pub by_stroke: bool,
+    /// Under `by_stroke`, each dab's Flow fades in across its rim (process V39, `masks::soft_dab_rim`), as the committed
+    /// stroke paints it.
+    pub soft_rim: bool,
     /// Overlay colour and its opacity (0..1) at full coverage.
     pub color: [u8; 3],
     pub opacity: f32,
@@ -107,7 +111,8 @@ impl LiveStroke {
         if new.is_empty() {
             return false;
         }
-        let LiveParams { clip, scale, r, hard, flow, density, per_radius, by_stroke, .. } = self.params;
+        let LiveParams { clip, scale, r, hard, flow, density, per_radius, by_stroke, soft_rim, .. } = self.params;
+        let soft_rim = by_stroke && soft_rim;
         let (r, hard) = ((r * scale) as f64, (hard * scale) as f64);
         let mut dabs = Vec::new();
         let mut pressures = Vec::new();
@@ -136,10 +141,12 @@ impl LiveStroke {
             let travelled = self.last_dab.map_or(r, |a| a.dist(d));
             self.last_dab = Some(d);
             let flow = if per_radius { travel_flow(flow, travelled, r) } else { flow };
-            let x0 = (d.x - r).floor().clamp(0.0, self.w as f64) as usize;
-            let x1 = (d.x + r).ceil().clamp(0.0, self.w as f64) as usize;
-            let y0 = (d.y - r).floor().clamp(0.0, self.h as f64) as usize;
-            let y1 = (d.y + r).ceil().clamp(0.0, self.h as f64) as usize;
+            // (under V39 the build-up reaches past the rim by half the feather, `masks::rim_reach_radius`)
+            let reach = if soft_rim { rim_reach_radius(r, hard) } else { r };
+            let x0 = (d.x - reach).floor().clamp(0.0, self.w as f64) as usize;
+            let x1 = (d.x + reach).ceil().clamp(0.0, self.w as f64) as usize;
+            let y0 = (d.y - reach).floor().clamp(0.0, self.h as f64) as usize;
+            let y1 = (d.y + reach).ceil().clamp(0.0, self.h as f64) as usize;
             if x0 >= x1 || y0 >= y1 {
                 continue;
             }
@@ -151,10 +158,14 @@ impl LiveStroke {
                     (Some(build), Some(edge)) if by_stroke => {
                         for (x, ((v, b), e)) in (x0..x1).zip(row.iter_mut().zip(build.iter_mut()).zip(edge.iter_mut())) {
                             let dd = Point::new(x as f64 + 0.5, y as f64 + 0.5).dist(d);
-                            if dd > r {
+                            if dd > reach {
                                 continue;
                             }
-                            feather_dab(b, e, dab_alpha(dd, r, hard), flow);
+                            if soft_rim {
+                                feather_dab_reaching(b, e, dab_alpha(dd, r, hard), flow, rim_reach(dd, r, hard));
+                            } else {
+                                feather_dab(b, e, dab_alpha(dd, r, hard), flow);
+                            }
                             *v = stroke_coverage(*b, *e, density);
                         }
                     }
@@ -269,6 +280,7 @@ mod tests {
             density: 1.0,
             per_radius: true,
             by_stroke: false,
+            soft_rim: false,
             color: [230, 30, 40],
             opacity: 0.5,
         }
@@ -328,6 +340,28 @@ mod tests {
         assert!(old.coverage(200, 105) > s.coverage(200, 105) + 0.2, "{} vs {}", old.coverage(200, 105), s.coverage(200, 105));
         let pts = [pos2(30.0, 40.0), pos2(200.0, 150.0), pos2(390.0, 20.0)];
         let (mut once, mut steps) = (LiveStroke::new(LiveParams { flow: 0.4, ..soft }), LiveStroke::new(LiveParams { flow: 0.4, ..soft }));
+        once.stamp(&pts, &[]);
+        for n in 1..=pts.len() {
+            steps.stamp(&pts[..n], &[]);
+        }
+        assert_eq!(once.alpha, steps.alpha);
+    }
+
+    /// Process V39 (`soft_rim`, issue #6719): below Flow 100 the live stroke has no step at a dab's rim inside it, as the
+    /// committed stroke has none; under V16 to V37 the first dab's rim, one radius into the stroke, is a step. Stamped a
+    /// frame at a time it is the same.
+    #[test]
+    fn with_a_soft_rim_the_live_stroke_has_no_step_inside_it() {
+        let soft = LiveParams { r: 40.0, hard: 20.0, flow: 0.6, by_stroke: true, soft_rim: true, ..params() };
+        let pts: Vec<Pos2> = (0..=60).map(|i| pos2(60.0 + 3.0 * i as f32, 100.0)).collect();
+        let step = |p: LiveParams| {
+            let mut s = LiveStroke::new(p);
+            s.stamp(&pts, &[]);
+            (60..240).map(|x| (s.coverage(x + 1, 100) - s.coverage(x, 100)).abs()).fold(0.0, f32::max)
+        };
+        let (new, old) = (step(soft), step(LiveParams { soft_rim: false, ..soft }));
+        assert!(new < 0.25 * old, "a step of {new}, where V37's is {old}");
+        let (mut once, mut steps) = (LiveStroke::new(soft), LiveStroke::new(soft));
         once.stamp(&pts, &[]);
         for n in 1..=pts.len() {
             steps.stamp(&pts[..n], &[]);
