@@ -2560,10 +2560,10 @@ fn fitted_tone_steep_segment_is_smoothed() {
         stepped.windows(2).filter(|w| !(w[0] == [xs[16], stepped[16][1]] || w[0] == [xs[17], stepped[17][1]])).map(elasticity).fold(0.0f64, f64::max);
     assert!(smooth_peak < 4.0, "away from the jump the base curve is not steep: {smooth_peak}");
 
-    // 1. The render: `starting_colour_at` must not hand the fitted tone through unchanged.
+    // Assemble the render with the same final repair used for a fit without reliable JPEG evidence.
     let t = camera_transform_of(&ColorData::default(), Xy::new(0.36, 0.37));
     let mut raw = raw_of(RawFormat::Cr2, "Canon", "Canon EOS 600D", Default::default());
-    let fitted_for_render = fitted.clone();
+    let fitted_for_render = super::colour::repair_look(fitted.clone());
     let (xy, fitted_t, look) = starting_colour_at(
         false,
         &mut raw,
@@ -2572,8 +2572,6 @@ fn fitted_tone_steep_segment_is_smoothed() {
         |_, _| panic!("no dark tone fit after an accepted fit"),
     );
     let _ = (xy, fitted_t);
-    // The way this fix is verified may be `starting_colour_at` (module-internal) smoothing the look, or
-    // `dng_colour` smoothing it for the tags; the render path is pinned here, and the tags are pinned below.
     let rendered_look = look.expect("the fitted look reaches the render");
     let rendered = rendered_look.tone;
     let rendered_knots = rendered.knots();
@@ -2599,11 +2597,15 @@ fn fitted_tone_steep_segment_is_smoothed() {
 
 /// The look `starting_colour_at` hands the render for a fitted `tone`, and the tags' tone curve read back from it.
 fn rendered_and_tagged(tone: CameraTone) -> (CameraTone, lightcraft_raw::profile::ToneCurve) {
+    let fitted = CameraLook { matrix: Mat3::IDENTITY, tone, hue_sat: None };
+    final_look_and_tags(super::colour::repair_look(fitted))
+}
+
+fn final_look_and_tags(fitted: CameraLook) -> (CameraTone, lightcraft_raw::profile::ToneCurve) {
     use lightcraft_raw::color::camera_transform_of;
 
     let t = camera_transform_of(&ColorData::default(), Xy::new(0.36, 0.37));
     let mut raw = raw_of(RawFormat::Cr2, "Canon", "Canon EOS 600D", Default::default());
-    let fitted = CameraLook { matrix: Mat3::IDENTITY, tone, hue_sat: None };
     let (_, _, look) = starting_colour_at(
         false,
         &mut raw,
@@ -2707,9 +2709,31 @@ fn fitted_tone_softens_clustered_slope_rises_and_keeps_broad_contrast() {
     };
     let narrow = fitted_tone(false);
     assert!((0..31).all(|i| elasticity(&narrow, i, i + 1) < MAX_TONE_ELASTICITY));
-    let (rendered, _) = rendered_and_tagged(narrow);
+    let mut sensor = Rgb32f::new(96, 24);
+    let mut smooth_jpeg = sensor.clone();
+    let mut fitted_jpeg = sensor.clone();
+    let windows = [(0, 11), (18, 29)];
+    let [first, last] = [narrow.knots()[0][0].ln(), narrow.knots()[31][0].ln()];
+    for (i, ((scene, smooth), fitted)) in sensor.data.iter_mut().zip(&mut smooth_jpeg.data).zip(&mut fitted_jpeg.data).enumerate() {
+        let x = (first + (last - first) * (i % 96) as f32 / 95.0).exp();
+        *scene = [x; 3];
+        *fitted = [narrow.apply(x); 3];
+        let y = windows.iter().find_map(|&(lo, hi)| {
+            let [x0, y0] = narrow.knots()[lo].map(f64::from);
+            let [x1, _] = narrow.knots()[hi].map(f64::from);
+            let x = f64::from(x);
+            (x0..=x1).contains(&x).then(|| ((y0 + ELASTICITY_BLACK) * (x / x0).powf(elasticity(&narrow, lo, hi)) - ELASTICITY_BLACK) as f32)
+        });
+        *smooth = y.map_or(*fitted, |y| [y; 3]);
+    }
+    let look = CameraLook { matrix: Mat3::IDENTITY, tone: narrow, hue_sat: None };
+    let clipped = vec![false; sensor.data.len()];
+    let repair = |jpeg| super::look_fit::repair_against_preview(look.clone(), &sensor, jpeg, &clipped, None);
+    assert_eq!(repair(&fitted_jpeg).tone, narrow, "a camera JPEG with the fitted contrast rejects the wider correction");
+    assert_eq!(rendered_and_tagged(narrow).0, narrow, "the optional repair requires camera evidence");
+    let (rendered, tagged) = final_look_and_tags(repair(&smooth_jpeg));
     // Both spikes have a five-segment shoulder on each side in the wider repair window.
-    for (lo, hi) in [(0, 11), (18, 29)] {
+    for (lo, hi) in windows {
         let window_slope = elasticity(&narrow, lo, hi);
         for i in [lo + 2, lo + 5, lo + 8] {
             let before = elasticity(&narrow, i, i + 1);
@@ -2724,10 +2748,15 @@ fn fitted_tone_softens_clustered_slope_rises_and_keeps_broad_contrast() {
     assert_eq!(rendered.knots()[11..=18], narrow.knots()[11..=18]);
     assert_eq!(rendered.knots()[29..], narrow.knots()[29..]);
     assert_eq!(rendered.chroma(), narrow.chroma());
+    // At the largest correction, the serialized curve must carry the repaired value.
+    let change = |x| (rendered.apply(x) - narrow.apply(x)).abs();
+    let &[x, y] = tagged.points.iter().max_by(|a, b| change(a[0]).total_cmp(&change(b[0]))).unwrap();
+    assert!((y - rendered.apply(x)).abs() < 0.2 * change(x), "the DNG carries the rendered correction at {x}");
 
     let broad = fitted_tone(true);
-    let (rendered, _) = rendered_and_tagged(broad);
-    assert_eq!(rendered, broad, "the sustained contrast stays where it was fitted");
+    let broad = CameraLook { tone: broad, ..look };
+    let rendered = super::look_fit::repair_against_preview(broad.clone(), &sensor, &smooth_jpeg, &clipped, None).tone;
+    assert_eq!(rendered, broad.tone, "the sustained contrast stays where it was fitted");
 }
 
 /// A smooth camera curve, with no band steeper than its neighbours, keeps its knots in the render, and the tags
@@ -3450,7 +3479,7 @@ fn a_kept_tone_is_fitted_with_the_baseline_its_profiles_render_keeps() {
                 let gain = 2f32.powf(t.baseline_exposure as f32);
                 let mut scaled = sensor.clone();
                 scaled.map_in_place(|p| p.map(|v| v * gain));
-                (fit_look(&scaled, &reference, &clipped, None), false)
+                (fit_look(&scaled, &reference, &clipped, None).map(super::colour::repair_look), false)
             },
             |_, _| panic!("a colour JPEG never takes the black-and-white step"),
             |_, _| panic!("an accepted fit takes no dark tone fit"),
@@ -4673,15 +4702,15 @@ fn a_photo_no_look_fits_keeps_its_camera_profiles_colour() {
         dro_test_look(&std::array::from_fn(|i| 0.01 + i as f32 * 0.01), &|x| x).hue_sat,
     );
     // too dark for any look, no tone either: the profile's colour, the default raw tone curve
-    let look = with_profile_colour(None, Some(colour.clone()), None, |_| None).expect("the profile's colour");
+    let (look, _) = with_profile_colour(None, Some(colour.clone()), None, |_| None).expect("the profile's colour");
     assert_eq!((look.matrix, look.hue_sat.is_some()), (colour.0, true));
     assert_eq!(look.tone, lightcraft_pipeline::tone::default_raw_camera_tone().unwrap());
     // the JPEG's tone curve when it has one
     let toned = dro_test_look(&std::array::from_fn(|i| 0.01 + i as f32 * 0.01), &|x| 0.9 * x);
-    let look = with_profile_colour(None, Some(colour.clone()), None, |c| Some(CameraLook { matrix: c.0, ..toned.clone() })).unwrap();
+    let (look, _) = with_profile_colour(None, Some(colour.clone()), None, |c| Some(CameraLook { matrix: c.0, ..toned.clone() })).unwrap();
     assert_eq!((look.matrix, look.tone), (colour.0, toned.tone));
     // a photo's own look wins; without a profile there is nothing to keep (the neutral fallback follows)
-    let own = with_profile_colour(Some(toned.clone()), Some(colour), None, |_| panic!("the photo's own look is used")).unwrap();
+    let (own, _) = with_profile_colour(Some(toned.clone()), Some(colour), None, |_| panic!("the photo's own look is used")).unwrap();
     assert_eq!(own.matrix, toned.matrix);
     assert!(with_profile_colour(None, None, None, |_| panic!("no colour to fit")).is_none());
 }
@@ -4827,7 +4856,7 @@ fn only_a_look_with_the_profiles_colour_continues_along_its_pooled_curve() {
 fn a_photo_no_look_fits_takes_the_profiles_pooled_tone_curve() {
     let colour = (Mat3::IDENTITY, None);
     let pooled = sampled(camera_curve, 0.0005, 0.9);
-    let look = with_profile_colour(None, Some(colour), Some(pooled), |_| None).unwrap();
+    let (look, _) = with_profile_colour(None, Some(colour), Some(pooled), |_| None).unwrap();
     assert_eq!(look.tone, pooled);
 }
 

@@ -116,7 +116,7 @@ pub(super) fn starting_colour_for_with(
                 return None;
             }
             let (sensor, reference, clipped, _) = look_proxies(raw, bytes, t, lens, embedded)?;
-            fit_dark_tone(&sensor, &reference, &clipped)
+            fit_dark_tone(&sensor, &reference, &clipped).map(repair_look)
         },
     );
     if look.is_none() && dng_tone_eligible(raw, &t) {
@@ -133,7 +133,7 @@ pub(super) fn starting_colour_for_with(
         {
             return (xy, t, None, true);
         }
-        return (xy, t, look.map(smoothed_look), false);
+        return (xy, t, look, false);
     }
     (xy, t, look, false)
 }
@@ -167,11 +167,20 @@ pub(super) fn starting_colour_with(
     monochrome: impl FnOnce(&RawImage, &CameraTransform) -> Option<CameraLook>,
     dark: impl FnOnce(&RawImage, &CameraTransform) -> Option<CameraLook>,
 ) -> (Xy, CameraTransform, Option<CameraLook>) {
-    starting_colour_at(false, raw, fit, monochrome, dark)
+    starting_colour_at(
+        false,
+        raw,
+        |raw, t| {
+            let (look, mono) = fit(raw, t);
+            (look.map(repair_look), mono)
+        },
+        |raw, t| monochrome(raw, t).map(repair_look),
+        |raw, t| dark(raw, t).map(repair_look),
+    )
 }
 
-/// [`starting_colour_with`]; `keep_baseline` leaves the file's baseline exposure on the fit, for a render that keeps it
-/// ([`starting_colour_at_file_gain`]).
+/// Assemble the starting colour from finalized fits. Each final curve is repaired once, while
+/// the fitter still has its aligned reference and the look's matrix is in proxy space.
 pub(super) fn starting_colour_at(
     keep_baseline: bool,
     raw: &mut RawImage,
@@ -200,7 +209,7 @@ pub(super) fn starting_colour_at(
     if let Some(look) = look {
         let t = CameraTransform { matrix: look.matrix.mul(&fitted_at.matrix), ..fitted_at };
         let look = CameraLook { matrix: Mat3::IDENTITY, ..look };
-        return (xy, t, Some(smoothed_look(look)));
+        return (xy, t, Some(look));
     }
     let (xy, t) = match raw.metadata.model.as_deref().and_then(|model| lightcraft_raw::spectral::find(raw.metadata.make.as_deref(), model)) {
         Some(camera) => {
@@ -214,7 +223,7 @@ pub(super) fn starting_colour_at(
     };
     // A black-and-white JPEG first tries its existing tone fit on the chosen colour.
     let look = if black_and_white { monochrome(raw, &t) } else { None };
-    (xy, t, look.or_else(|| dark(raw, &t)).map(smoothed_look))
+    (xy, t, look.or_else(|| dark(raw, &t)))
 }
 
 /// Resolve the file or database correction before the pooled and DNG colour fits remove lens opcodes.
@@ -222,23 +231,19 @@ pub(crate) fn correspondence_correction(raw: &RawImage, bytes: &[u8]) -> Option<
     crate::lens_profiles::for_raw(&raw.info(), || lightcraft_meta::extract(bytes))
 }
 
-/// `look.tone` held to the same segment elasticity the fits use ([`limit_elasticity`]) with narrow
-/// elasticity spikes spread ([`flatten_spikes`]), chroma kept: a curve below that bound with no spike (a look assembled
-/// elsewhere, a pooled curve, a synthetic one) passes unchanged. With no pairs to weigh a window that reaches either end against leaving that end free, the pinned
-/// window is kept; when that window cannot bring a segment under the bound, the segment is spread over a wider
-/// window between its unchanged ends ([`spread_steep_segments`]) instead of reaching the render as a step.
-fn smoothed_tone(tone: &CameraTone) -> CameraTone {
+/// Bound segment elasticity as in [`limit_elasticity`], preserving chroma. Keep windows pinned,
+/// widening them when needed to bring a steep segment under the bound ([`spread_steep_segments`]).
+fn bound_tone(tone: &CameraTone) -> CameraTone {
     let smoothed = limit_elasticity(*tone.knots(), &[]).and_then(CameraTone::new).and_then(|t| t.with_chroma(*tone.chroma())).unwrap_or(*tone);
     let steep = smoothed.knots().windows(2).any(|w| {
         let du = f64::from(w[1][0]).ln() - f64::from(w[0][0]).ln();
         du > 0.0 && (f64::from(w[1][1]) + ELASTICITY_BLACK).ln() - (f64::from(w[0][1]) + ELASTICITY_BLACK).ln() > MAX_TONE_ELASTICITY * du
     });
-    let bounded = if steep {
+    if steep {
         CameraTone::new(spread_steep_segments(*smoothed.knots())).and_then(|t| t.with_chroma(*tone.chroma())).unwrap_or(smoothed)
     } else {
         smoothed
-    };
-    CameraTone::new(flatten_spikes(*bounded.knots())).and_then(|t| t.with_chroma(*tone.chroma())).unwrap_or(bounded)
+    }
 }
 
 /// How far the average elasticity of a narrow band of segments may rise above that of the segment on each side of it
@@ -268,11 +273,11 @@ const MIN_NEIGHBOURHOOD_RATIO: f64 = 1.5;
 /// Spread sharp rises of elasticity over the segment on either side, then soften rises that stand
 /// out only across a wider brightness neighbourhood. Each repair moves toward the log-log line
 /// between the window's existing endpoints, keeping monotonicity and total contrast across it.
-fn flatten_spikes(knots: [[f32; 2]; 32]) -> [[f32; 2]; 32] {
+fn flatten_spikes(knots: [[f32; 2]; 32], wider: bool) -> ([[f32; 2]; 32], [[f32; 2]; 32]) {
     let u: [f64; 32] = std::array::from_fn(|i| f64::from(knots[i][0]).ln());
     let mut v: [f64; 32] = std::array::from_fn(|i| (f64::from(knots[i][1]) + ELASTICITY_BLACK).ln());
     if u.iter().chain(v.iter()).any(|x| !x.is_finite()) || u.windows(2).any(|w| w[1] <= w[0]) {
-        return knots;
+        return (knots, knots);
     }
     let straighten = |outputs: &mut [f64; 32], lo: usize, hi: usize| {
         for k in lo + 1..hi {
@@ -292,6 +297,22 @@ fn flatten_spikes(knots: [[f32; 2]; 32]) -> [[f32; 2]; 32] {
         let Some((a, b, _, _)) = spike else { break };
         straighten(&mut v, a - 1, b + 1);
         moved[a..=b].fill(true);
+    }
+
+    let to_knots = |outputs: &[f64; 32]| {
+        let mut out = knots;
+        let mut previous = 0.0f32;
+        for i in 0..32 {
+            if moved[i] || outputs[i] != v[i] {
+                out[i][1] = ((outputs[i].exp() - ELASTICITY_BLACK) as f32).max(previous).max(0.0);
+            }
+            previous = out[i][1];
+        }
+        out
+    };
+    let legacy = to_knots(&v);
+    if !wider {
+        return (legacy, legacy);
     }
 
     // The nearest knots at least half a stop away keep the comparison on a brightness scale
@@ -321,16 +342,8 @@ fn flatten_spikes(knots: [[f32; 2]; 32]) -> [[f32; 2]; 32] {
     }
     // Keep two thirds of the fitted log contrast so a peak is softened without transferring
     // its full contrast to neighbouring tones. Mixing two monotone curves preserves their order.
-    let mut out = knots;
-    let mut previous = 0.0f32;
-    for i in 0..32 {
-        if moved[i] || target[i] != v[i] {
-            let blended = v[i] + (target[i] - v[i]) / 3.0;
-            out[i][1] = ((blended.exp() - ELASTICITY_BLACK) as f32).max(previous).max(0.0);
-        }
-        previous = out[i][1];
-    }
-    out
+    let blended = std::array::from_fn(|i| v[i] + (target[i] - v[i]) / 3.0);
+    (legacy, to_knots(&blended))
 }
 
 /// Spread each segment still steeper than [`MAX_TONE_ELASTICITY`] over a window widened until its average
@@ -384,9 +397,23 @@ fn spread_steep_segments(knots: [[f32; 2]; 32]) -> [[f32; 2]; 32] {
     out
 }
 
-/// `look` with [`smoothed_tone`] as its tone curve.
-fn smoothed_look(mut look: CameraLook) -> CameraLook {
-    look.tone = smoothed_tone(&look.tone);
+/// Final repairs available even when the JPEG cannot judge the wider correction.
+pub(super) fn repair_look(look: CameraLook) -> CameraLook {
+    repair_look_with(look, None::<fn(&CameraLook, &CameraTone) -> bool>)
+}
+
+/// Apply the mandatory repairs first. Compare the optional correction to that same baseline.
+pub(super) fn repair_look_with(mut look: CameraLook, supports: Option<impl FnOnce(&CameraLook, &CameraTone) -> bool>) -> CameraLook {
+    let bounded = bound_tone(&look.tone);
+    let (legacy, proposed) = flatten_spikes(*bounded.knots(), supports.is_some());
+    let tone = |knots| CameraTone::new(knots).and_then(|t| t.with_chroma(*bounded.chroma()));
+    look.tone = tone(legacy).unwrap_or(bounded);
+    if let Some(supports) = supports
+        && let Some(proposed) = tone(proposed).filter(|p| *p != look.tone)
+        && supports(&look, &proposed)
+    {
+        look.tone = proposed;
+    }
     look
 }
 
@@ -506,7 +533,7 @@ fn declaring(xy: Xy, neutral: [f64; 3]) -> Option<Mat3> {
 
 /// A camera tone curve as a DNG `ProfileToneCurve` (linear in, linear out, 1 = white): sampled densely over the
 /// 12 stops below white, the range the curve is read back over (`files::dng_tone_curve`). The look's tone is already
-/// the smoothed one ([`smoothed_tone`], in [`starting_colour_at`]), so the tags carry the curve the render uses.
+/// the repaired one, so the tags carry the curve the render uses.
 fn dng_tone_curve(tone: &CameraTone) -> Option<ToneCurve> {
     const N: usize = 256;
     let samples = (0..=N).map(|i| {
