@@ -23,8 +23,8 @@ pub struct VibranceStage {
 
 impl VibranceStage {
     /// The stage of `s` on `info`: a raw from process V41 with Vibrance set. `None` on Apple ProRAW's tone chain, for
-    /// a black & white photo and with a measured camera look, where the rule was not measured or has no tone curve to
-    /// come before: those keep the earlier Vibrance.
+    /// a black & white photo and with a measured camera look (`look`: the selected one fits this raw, at any amount), where the rule was not
+    /// measured or has no tone curve to come before: those keep the earlier Vibrance.
     pub fn new(s: &DevelopSettings, info: &SourceInfo, look: bool) -> Option<VibranceStage> {
         let on = info.raw && s.process.process() >= Process::V41 && crate::proraw::active(s, info).is_none() && !crate::is_bw(s) && !look;
         let ev = if crate::default_tone::for_source(s, info).is_some() { info.default_tone.unwrap_or(0.0) } else { 0.0 };
@@ -37,8 +37,7 @@ impl VibranceStage {
         if amount == 0.0 || !amount.is_finite() {
             return None;
         }
-        // Only −50 and −100 were measured: these are the simplest curves through 0 and both, and the one place that
-        // says what the slider does between them.
+        // Fitted at −50 and −100, and checked at −20 to −80 on other photos (`docs/vibrance-stage.md`).
         let a = (-amount).max(0.0);
         let fade = a * (1.0 + 0.22 * (1.0 - a));
         let darken = a * (1.0 - 0.14 * (1.0 - a));
@@ -76,9 +75,9 @@ impl VibranceStage {
     fn raise(&self, p: [f32; 3], hi: f32, lo: f32, s: f32) -> (f32, f32) {
         let v = self.amount;
         let dark = 1.0 - (hi / 0.075).min(1.0);
-        let fade = 1.0 - dark * dark;
+        let lit = 1.0 - dark * dark;
         let share = 1.0 - skin(hue(p, hi, hi - lo)) * (1.0 - s * s) * (1.0 - 0.52 * v);
-        let k = 0.85 * v * fade * share * (1.0 - lo).max(0.0);
+        let k = 0.85 * v * lit * share * (1.0 - lo).max(0.0);
         (s / (1.0 - k * (1.0 - s)), hi * (1.0 + 0.75 * k * s * (1.0 - s) * (1.0 - 0.75 * hi).max(0.0)))
     }
 

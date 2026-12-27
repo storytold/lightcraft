@@ -117,6 +117,24 @@ fn v41_changes_only_vibrance_on_raws() {
     assert!(VibranceStage::new(&on(Process::V41, 60.0), &raw(), true).is_none());
 }
 
+/// A raw saved on V37, the latest process before V41, or on a number between them, keeps its Vibrance until Update to
+/// Current Process: it renders as on V31, whose Vibrance V37 kept, and changes only once its process does.
+#[test]
+fn a_raw_saved_before_v41_keeps_its_vibrance_until_it_is_updated() {
+    let src = Rgb32f::from_fn(48, 32, |x, y| [0.01 + 0.012 * x as f32, 0.15, 0.02 + 0.015 * y as f32]);
+    let img = |s: &DevelopSettings| render(&src, &default_curve(0.0), s, &RenderRequest::fit(48, 32)).image.data;
+    for v in [-60.0, 60.0] {
+        let before = img(&on(Process::V31, v));
+        for saved in 37..=40 {
+            let mut s = DevelopSettings { process: lightcraft_develop::ProcessVersion(saved), ..on(Process::V37, v) };
+            assert!(img(&s) == before, "{v} saved on {saved}");
+            assert!(s.process.is_outdated(), "{saved} can be updated");
+            s.process = Process::V41.version();
+            assert!(img(&s) != before, "{v} updated from {saved}");
+        }
+    }
+}
+
 /// A raw's render with Vibrance is the plain render of the light the rule gives: the earlier Vibrance, after the tone map,
 /// doesn't act on top of it.
 #[test]
