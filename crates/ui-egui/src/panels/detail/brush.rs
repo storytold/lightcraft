@@ -70,9 +70,13 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
         ui.input_mut(|i| i.events.retain(|e| ours(e).is_none()));
         ui.data_mut(|d| d.insert_temp(id, true));
         let (k, df) = (1.1f32.powf(size.clamp(-10.0, 10.0)), 5.0 * feather.clamp(-10.0, 10.0));
-        // the spot drag under way, if any: its spot, or `None` once it lost that or its undo step
+        // the spot drag under way, if any: its spot, or `None` once it lost that or its undo step (one released
+        // where the overlay didn't see it, such as in the full-screen preview, is over)
+        let down = ui.input(|i| i.pointer.any_down());
         let drag = match &app.gesture {
-            Some(super::Gesture::SpotMove { spot, held, .. }) => Some(held.as_ref().filter(|h| h.holds(app, *spot)).map(|_| *spot)),
+            Some(super::Gesture::SpotMove { spot, held, .. }) => {
+                Some(held.as_ref().filter(|h| h.holds(app, *spot)).map(|_| *spot)).filter(|spot| down || spot.is_some())
+            }
             _ => None,
         };
         // while a spot is dragged the wheel is that spot's, also over another one

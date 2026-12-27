@@ -389,20 +389,48 @@ fn a_wheel_turn_as_a_pin_drag_begins_does_not_end_it() {
     assert_eq!(h.app.session.undo.len(), steps + 2, "the turn and the drag");
 }
 
+/// One notch of the wheel where the pointer is.
+fn turn(h: &mut Headless) {
+    h.app.synthetic.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, 1.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+        source: egui::MouseWheelSource::Unknown,
+    });
+    h.step();
+    h.step();
+}
+
+/// A drag let go of in the full-screen preview, where the Remove tool doesn't see the release, is over for the wheel.
+#[test]
+fn the_wheel_works_after_a_pin_drag_let_go_of_in_the_full_screen_preview() {
+    let mut h = remove_tool();
+    pointer(&mut h, "down", 0.4, 0.4);
+    pointer(&mut h, "up", 0.4, 0.4);
+    pointer(&mut h, "down", 0.4, 0.4);
+    pointer(&mut h, "drag", 0.4, 0.45);
+    pointer(&mut h, "drag", 0.4, 0.5);
+    h.app.run("view.fullScreenPreview", json!({})).expect("preview");
+    h.step();
+    h.app.synthetic.push(egui::Event::PointerButton {
+        pos: egui::Pos2::ZERO,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.step();
+    h.app.run("view.fullScreenPreview", json!({})).expect("preview");
+    h.settle(T);
+    let before = spots(&h);
+    pointer(&mut h, "move", 0.4, 0.5);
+    turn(&mut h);
+    assert!(spots(&h)[0].size > before[0].size, "{before:?}");
+}
+
 /// Once something else has ended a drag, the wheel leaves the spots and the brush alone until the button is up.
 #[test]
 fn the_wheel_waits_for_the_release_of_an_ended_drag() {
-    let turn = |h: &mut Headless| {
-        h.app.synthetic.push(egui::Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Line,
-            delta: egui::vec2(0.0, 1.0),
-            phase: egui::TouchPhase::Move,
-            modifiers: egui::Modifiers::NONE,
-            source: egui::MouseWheelSource::Unknown,
-        });
-        h.step();
-        h.step();
-    };
     let mut h = remove_tool();
     pointer(&mut h, "down", 0.4, 0.4);
     pointer(&mut h, "up", 0.4, 0.4);
