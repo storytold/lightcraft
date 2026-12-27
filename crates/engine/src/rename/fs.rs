@@ -742,6 +742,14 @@ pub(super) fn left_at(e: &std::io::Error) -> Option<&Path> {
 /// How many bytes of a file's own name its temporary name keeps.
 const TEMP_NAME_KEEPS: usize = 64;
 
+/// What each temporary name of a respelling starts with.
+const TEMP_NAME_START: &str = ".lc-respell-";
+
+/// Whether `p` has a temporary name of a respelling: a file left there ([`left_at`]), or a sidecar that followed one.
+pub(super) fn has_temp_name(p: &Path) -> bool {
+    p.file_name().is_some_and(|name| name.to_string_lossy().starts_with(TEMP_NAME_START))
+}
+
 /// Changes `a` to `b` (one entry under two spellings) by way of a free temporary name beside it,
 /// so each step is a real rename. When the second step fails, the file is put back under `a`; if
 /// that fails too, the error says where the file is ([`left_at`]). The temporary name keeps only the first
@@ -761,7 +769,8 @@ fn respell_through_temp(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<
     let most = TEMP_NAME_KEEPS - ext.len();
     let kept = name.char_indices().map(|(i, c)| i + c.len_utf8()).take_while(|&end| end <= most).last().unwrap_or(0);
     let hint = name.get(..kept).unwrap_or_default();
-    let numbered = |_| a.with_file_name(format!(".lc-respell-{}-{}-{hint}{ext}", std::process::id(), TEMP_NAMES.fetch_add(1, Ordering::Relaxed)));
+    let numbered =
+        |_| a.with_file_name(format!("{TEMP_NAME_START}{}-{}-{hint}{ext}", std::process::id(), TEMP_NAMES.fetch_add(1, Ordering::Relaxed)));
     let mut free = (0..1000u32).map(numbered).filter(|p| !fs.exists(p));
     let temp = loop {
         let Some(temp) = free.next() else {

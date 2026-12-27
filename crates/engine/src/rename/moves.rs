@@ -1,4 +1,4 @@
-use super::fs::{ListedSources, MoveFs, RealFs, folded_path, is_respelling, left_at, move_one, sidecars};
+use super::fs::{ListedSources, MoveFs, RealFs, folded_path, has_temp_name, is_respelling, left_at, move_one, sidecars};
 use super::sidecar::{RetainedPacket, SidecarMove, advance_packets, note_companions, packet_aliases};
 use super::{HashMap, HashSet, Op, Path, PathBuf, PhotoId, SidecarNaming, Source};
 
@@ -339,15 +339,24 @@ fn move_recorded(
         let message = format!("rename {from}: {e}");
         let Some(at) = left_at(&e) else { return Err(fail(message)) };
         let completed = CompletedSidecars { packets, ..CompletedSidecars::default() };
-        return Err(MoveError::stranded(message, at, completed, remaining.filter(|m| m.needed(fs)).collect()));
+        // (also one with nothing to do at the new name: it isn't beside the temporary one)
+        return Err(MoveError::stranded(message, at, completed, remaining.collect()));
     }
     // what went wrong, and the sidecar move that failed (none when removing a copy failed)
     let mut failure: Option<(String, Option<SidecarMove>)> = None;
     // that move as far as it got, when it left the sidecar under a temporary name
     let mut partway: Option<SidecarMove> = None;
+    let mut skipped: Vec<SidecarMove> = Vec::new();
     for m in remaining.by_ref() {
         if !m.needed(fs) {
-            continue; // never overwrite: the old sidecar stays where it was
+            // never overwrite: the old sidecar stays where it was, unless it is a copy nothing needs any more
+            if is_spare_copy(fs, &m) {
+                packets.retain(|p| p.path != m.from);
+                uncopy.push((m.from, m.to));
+            } else {
+                skipped.push(m);
+            }
+            continue;
         }
         let aliases = packet_aliases(&packets, fs, &m.from);
         if let Err(e) = m.apply(fs) {
@@ -376,7 +385,7 @@ fn move_recorded(
         }
     }
     let Some((mut message, failed)) = failure else {
-        return Ok(CompletedSidecars { done, packets, removed: uncopy, partway: None });
+        return Ok(CompletedSidecars { done, packets, removed: uncopy, partway: None, skipped });
     };
     // The file first: if it can't go back, sidecars that moved stay with it.
     let back = move_one(fs, t, f);
@@ -415,16 +424,26 @@ fn move_recorded(
     }
     // (a sidecar left under a temporary name is taken back from there, not moved again)
     let failed = failed.filter(|_| partway.is_none());
-    let completed = CompletedSidecars { done, packets, removed: removed.into_iter().cloned().collect(), partway };
+    let completed = CompletedSidecars { done, packets, removed: removed.into_iter().cloned().collect(), partway, skipped };
     if let Err(e) = &back
         && let Some(at) = left_at(e)
     {
         message.push_str(&format!("; {from} could not be moved back: {e}"));
-        let waiting = failed.into_iter().chain(remaining.filter(|m| m.needed(fs))).collect();
+        let waiting = failed.into_iter().chain(remaining).collect();
         return Err(MoveError::stranded(message, at, completed, waiting));
     }
     let pending_sidecars = completed.roll_back(fs, &mut message);
     Err(MoveError { message, moved: false, pending_sidecars, stranded: None })
+}
+
+/// Whether `m`, whose destination exists, would leave a copy of what is there under a temporary name: a photo left under
+/// one was given a copy of the stem sidecar it shares, and now it is beside that sidecar again (issue #5848). A copy that
+/// was changed since is no copy any more, and stays.
+fn is_spare_copy(fs: &dyn MoveFs, m: &SidecarMove) -> bool {
+    has_temp_name(&m.from)
+        && !fs.same_file(&m.from, &m.to)
+        && fs.stem_sibling(&m.from).is_none()
+        && matches!((fs.packet_version(&m.from), fs.packet_version(&m.to)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Sidecar operations that actually succeeded for one physical move.
@@ -435,6 +454,9 @@ struct CompletedSidecars {
     removed: Vec<(PathBuf, PathBuf)>,
     /// The operation that failed after these, as far as it got: its sidecar is under a temporary name (`to`).
     partway: Option<SidecarMove>,
+    /// Those not done because their destination exists. In a change of letter case that is the sidecar itself: another file
+    /// shares it (issue #92), or only the photo's extension changed. A photo left under a temporary name still needs it there.
+    skipped: Vec<SidecarMove>,
 }
 
 impl CompletedSidecars {
@@ -510,10 +532,12 @@ impl StrandedFile {
             return;
         };
         out.message.push_str(&format!("; {} could not be moved back to {}: {e}", self.at.display(), m.0));
-        let CompletedSidecars { done, packets, partway, .. } = self.completed;
+        let CompletedSidecars { done, packets, partway, skipped, .. } = self.completed;
         // (where each is now, and the name it had beside the file's old one)
         let moved = done.into_iter().chain(partway).map(|op| (op.to.clone(), SidecarMove { copied: false, ..op }));
-        let waiting = self.waiting.into_iter().map(|op| (op.from.clone(), op));
+        // (a photo whose stem didn't change was itself taken for the other file that shares its stem sidecar)
+        let skipped = skipped.into_iter().map(|op| SidecarMove { copied: op.copied && fs.stem_sibling(&op.from).is_some(), ..op });
+        let waiting = self.waiting.into_iter().chain(skipped).map(|op| (op.from.clone(), op));
         let mut pending: Vec<SidecarMove> = Vec::new();
         for (now, op) in moved.chain(waiting) {
             // (two spellings of one sidecar are one operation)
