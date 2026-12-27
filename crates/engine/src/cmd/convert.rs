@@ -1390,17 +1390,12 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         q.copy_name = None;
         // a duplicate of a photo in Recently Deleted is there too, from the moment it is made
         q.deleted_at = q.deleted.then(|| (s.clock)());
-        // (and says who made its settings as the original does)
-        match ph.settings_by() {
-            lightcraft_catalog::SettingsBy::Person => {
-                q.history = vec![lightcraft_catalog::HistoryStep { label: "Duplicate".into(), settings: q.develop.clone(), start: false }];
-                q.history_cursor = None;
-            }
-            lightcraft_catalog::SettingsBy::NoOne => q.start_history(),
-            lightcraft_catalog::SettingsBy::Unknown => {
-                q.history.clear();
-                q.history_cursor = None;
-            }
+        // (and says who made its settings as the original does: a person's edits with a step of the copy's own, the
+        // rest by the record's word or edit time, which it keeps)
+        q.history.clear();
+        q.history_cursor = None;
+        if ph.edited_here() {
+            q.history.push(lightcraft_catalog::HistoryStep { label: "Duplicate".into(), settings: q.develop.clone(), start: false });
         }
         q.versions.retain(|v| !v.auto);
         let mut ops = vec![Op::AddPhoto { photo: Box::new(q) }];
@@ -2024,6 +2019,33 @@ mod tests {
         assert!(!after.is_edited());
         assert_eq!(*after.develop, after.camera_defaults());
         assert!(lens_ops(after.id, after, &info).is_empty(), "nothing more to do the second time");
+    }
+
+    /// Review of #6885 (issue #3434): a photo nobody edited has no History while bookkeeping (a lens database refresh,
+    /// Reload, a relink) turns its lens correction on, so the first edit lists where it started from the settings it
+    /// has then: going back to Import keeps the correction on, as before. And the photo still says nobody edited it
+    /// until then.
+    #[test]
+    fn going_back_to_import_after_a_lens_refresh_keeps_the_correction() {
+        let mut s = crate::Session::new();
+        let mut ph = old_rw2();
+        ph.settings_by_no_one = true;
+        s.commit("Import", Op::AddPhoto { photo: Box::new(ph.clone()) }).unwrap();
+        let info = crate::media::ProbeInfo { embedded_lens: Some(lens()), ..Default::default() };
+        s.commit("Lens database", Op::Batch { ops: lens_ops(ph.id, &ph, &info) }).unwrap();
+        let p = s.catalog.photo(ph.id).unwrap();
+        assert!(p.develop.optics.lens_profile && p.history.is_empty(), "{:?}", p.history);
+        assert_eq!(p.settings_by(), lightcraft_catalog::SettingsBy::NoOne);
+        let mut d = (*p.develop).clone();
+        d.light.exposure = 0.5;
+        s.set_develop(ph.id, d, "Exposure").unwrap();
+        assert_eq!(s.catalog.photo(ph.id).unwrap().settings_by(), lightcraft_catalog::SettingsBy::Person);
+        s.selection = crate::Selection { ids: vec![ph.id], active: Some(ph.id) };
+        s.execute("history.restore", &serde_json::json!({"index": 0})).unwrap();
+        let p = s.catalog.photo(ph.id).unwrap();
+        let labels: Vec<_> = p.history.iter().map(|h| h.label.as_str()).collect();
+        assert_eq!(labels, [lightcraft_catalog::IMPORT_STEP, "Exposure"]);
+        assert!(p.develop.optics.lens_profile && p.develop.light.exposure == 0.0, "the photo as the refresh left it");
     }
 
     #[test]

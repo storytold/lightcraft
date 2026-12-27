@@ -679,33 +679,33 @@ fn merge_develop(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profil
     Merged { develop: true, kept_own_profile }
 }
 
-/// Starts the History of `p`, a new record an import or a browse just gave its file's settings (`merged` read from its
-/// XMP `sc`, on top of `before`), with what the record must say about who made them ([`Photo::settings_by`], #3434):
-/// - LightCraft's own settings (`lc:settings`) a person made, as the sidecar says (`lc:edited` true): the Import step
-///   holding `before`, and a "Settings from XMP" step holding the settings read;
-/// - LightCraft's own settings the sidecar doesn't say who made (a sidecar of an earlier version): no step, so the
+/// Records who made the settings of `p`, a new record an import or a browse just gave its file's settings (`merged`
+/// read from its XMP `sc`, on top of `before`), as [`Photo::settings_by`] reads it (#3434):
+/// - LightCraft's own settings (`lc:settings`) a person made, as the sidecar says (`lc:edited` true): History lists
+///   them as a first edit does, the Import step holding `before` and a "Settings from XMP" step holding the settings
+///   read;
+/// - LightCraft's own settings the sidecar doesn't say who made (a sidecar of an earlier version): nothing, so the
 ///   record says it doesn't know, as one an earlier version wrote, and a catalogue import keeps and counts them;
-/// - anything else (another app's settings, ours that nobody made, settings that are the import look):
-///   the Import step alone, holding the settings the photo has.
+/// - anything else (another app's settings, ours that nobody made, settings that are the import look): nobody made
+///   them ([`Photo::settings_by_no_one`]).
 ///
 /// Read Metadata from File adds a step of its own for any settings ([`Session::sidecar_op`]).
-pub(crate) fn start_history_after_read(p: &mut Photo, sc: &SidecarData, merged: Merged, before: Arc<DevelopSettings>) {
+pub(crate) fn settings_by_after_read(p: &mut Photo, sc: &SidecarData, merged: Merged, before: Arc<DevelopSettings>) {
     let own = (matches!(sc.develop, Some(DevelopPatch::Full(_))) && merged.develop && p.is_edited()).then_some(sc.settings_edited);
     match own {
         Some(Some(true)) => {
-            p.history =
-                vec![HistoryStep::import_start(before), HistoryStep { label: SETTINGS_FROM_XMP.into(), settings: p.develop.clone(), start: false }];
+            p.history = vec![
+                HistoryStep { label: lightcraft_catalog::IMPORT_STEP.into(), settings: before, start: true },
+                HistoryStep { label: SETTINGS_FROM_XMP.into(), settings: p.develop.clone(), start: false },
+            ];
             p.history_cursor = None;
         }
-        Some(None) => {
-            p.history.clear();
-            p.history_cursor = None;
-        }
-        Some(Some(false)) | None => p.start_history(),
+        Some(None) => {}
+        Some(Some(false)) | None => p.settings_by_no_one = true,
     }
 }
 
-/// The History step a read of LightCraft's own settings a person made, from a photo's XMP, adds ([`start_history_after_read`]).
+/// The History step a read of LightCraft's own settings a person made, from a photo's XMP, adds ([`settings_by_after_read`]).
 pub const SETTINGS_FROM_XMP: &str = "Settings from XMP";
 
 /// The develop settings of `sc` as this library reads them: our own settings (`lc:settings`) name a profile by the id

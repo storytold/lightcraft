@@ -368,8 +368,8 @@ pub(crate) fn start_from_file(
     *kept = apply_import_defaults_with(s, look, p, camera_detail.as_ref());
     auto.after_defaults(s, look, p);
     let Some(sc) = sidecar.map(|sc| sc.resolve_label(&s.catalog)).filter(|sc| !sc.says_nothing()) else {
-        // (History starts at the settings import gave it: nobody here made them, #3434)
-        p.start_history();
+        // (nobody here made the settings import gave it, #3434)
+        p.settings_by_no_one = true;
         return None;
     };
     // the photo is upright as the file's own orientation turns it, when the file states one
@@ -380,7 +380,7 @@ pub(crate) fn start_from_file(
     let before = p.develop.profile.clone();
     let start = p.develop.clone();
     let merged = auto.stage(s, p, WbNamed::by_sidecar(&sc), |p| crate::sidecar::merge_into(p, &sc, &s.lut_profiles, now));
-    crate::sidecar::start_history_after_read(p, &sc, merged, start);
+    crate::sidecar::settings_by_after_read(p, &sc, merged, start);
     *kept = crate::presets::still_kept(*kept, &before, &p.develop.profile, merged.kept_own_profile);
     Some(sc)
 }

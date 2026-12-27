@@ -385,26 +385,13 @@ pub struct HistoryStep {
     pub start: bool,
 }
 
-impl HistoryStep {
-    /// The [`IMPORT_STEP`](crate::IMPORT_STEP) holding `settings`, where a photo's History starts.
-    pub fn import_start(settings: Arc<DevelopSettings>) -> HistoryStep {
-        HistoryStep { label: crate::IMPORT_STEP.into(), settings, start: true }
-    }
-    /// Whether this is the [`IMPORT_STEP`](crate::IMPORT_STEP) at the bottom of History, which records where the photo
-    /// started and no change of anyone's. (The engine refuses the label for an edit, and a step an older version
-    /// labelled so is not marked [`HistoryStep::start`].)
-    pub fn is_import_start(&self) -> bool {
-        self.start && self.label == crate::IMPORT_STEP
-    }
-}
-
 /// Who made a photo's develop settings, as its record says ([`Photo::settings_by`], #3434).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsBy {
     /// A person changed them in LightCraft: History lists the change.
     Person,
     /// Nobody here: they are what an import or a browse gave the photo (its import look, its file's XMP, a
-    /// catalogue's), and History holds the Import step alone.
+    /// catalogue's), as [`Photo::settings_by_no_one`] says, and History has no step.
     NoOne,
     /// The record doesn't say: it was written by an earlier version, which didn't record it.
     Unknown,
@@ -507,6 +494,13 @@ pub struct Photo {
     /// sidecar was read, or a save has since written LightCraft's settings beside the reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidecar_read_profile: Option<String>,
+    /// The develop settings were not made by a person here: an import, a browse or a catalogue import gave them (the
+    /// import look, the file's XMP, the catalogue's), and nobody has changed them since ([`Photo::settings_by`],
+    /// #3434). Set by those writers and left out when not set. A person's change doesn't clear it: the History step
+    /// it adds outranks it. Format 37; a record an earlier version wrote, or rewrote, doesn't have it, and reads as
+    /// not knowing who made its settings.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub settings_by_no_one: bool,
     /// Assisted culling scores (`None` until analysed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis: Option<Analysis>,
@@ -667,6 +661,7 @@ impl Photo {
             copy_name: None,
             import_look: None,
             sidecar_read_profile: None,
+            settings_by_no_one: false,
             analysis: None,
             preview_only: None,
             preview_checked: String::new(),
@@ -846,24 +841,22 @@ impl Photo {
     }
     /// Who made the photo's develop settings, as the record says (#3434). Every change a person makes in LightCraft (a
     /// slider, Reset, a preset, Paste, Sync, a snapshot, a lens chosen, the import dialog's preset or adjustments, a
-    /// command, Read Metadata from File, Clear History) adds a History step, and History starts with the
-    /// [`IMPORT_STEP`](crate::IMPORT_STEP) as soon as an import, a browse or another app's catalogue puts settings on a
-    /// new record. So:
-    /// - a step other than that Import step, or a lens profile chosen by hand (versions before choosing one added a
-    ///   step have the choice without one): [`SettingsBy::Person`];
-    /// - the Import step alone, or no step and no edit time (the settings import gave it): [`SettingsBy::NoOne`];
-    /// - no step but an edit time: [`SettingsBy::Unknown`], a record an earlier version wrote, which set the edit time
-    ///   for a person's change and for settings read from a file alike. A record this version makes from a sidecar
-    ///   LightCraft saved without saying who made its settings stays so too.
+    /// command, Read Metadata from File, Clear History) adds a History step. So:
+    /// - a History step, or a lens profile chosen by hand (versions before choosing one added a step have the choice
+    ///   without one): [`SettingsBy::Person`];
+    /// - else [`Photo::settings_by_no_one`], which an import, a browse or a catalogue import sets on the record it gives
+    ///   settings: [`SettingsBy::NoOne`];
+    /// - else an edit time: [`SettingsBy::Unknown`], a record an earlier version wrote, which set the edit time for a
+    ///   person's change and for settings read from a file alike. A record this version makes from a sidecar
+    ///   LightCraft saved without saying who made its settings stays so too;
+    /// - else (no step, no edit time): [`SettingsBy::NoOne`], the settings import gave it.
     ///
     /// LightCraft's own settings read back from a photo's XMP sidecar are a person's when the sidecar says so
     /// (`lc:edited`), with a step of their own.
     pub fn settings_by(&self) -> SettingsBy {
-        if self.history.iter().any(|h| !h.is_import_start())
-            || self.embedded_lens.as_ref().is_some_and(|l| l.source == lightcraft_develop::LensSource::Chosen)
-        {
+        if !self.history.is_empty() || self.embedded_lens.as_ref().is_some_and(|l| l.source == lightcraft_develop::LensSource::Chosen) {
             SettingsBy::Person
-        } else if self.history.is_empty() && self.edited.is_some() {
+        } else if !self.settings_by_no_one && self.edited.is_some() {
             SettingsBy::Unknown
         } else {
             SettingsBy::NoOne
@@ -872,12 +865,6 @@ impl Photo {
     /// Whether a person changed the photo's develop settings in LightCraft ([`Photo::settings_by`]).
     pub fn edited_here(&self) -> bool {
         self.settings_by() == SettingsBy::Person
-    }
-    /// Start the photo's History at its current settings: the Import step alone, which says that nobody here made them
-    /// ([`SettingsBy::NoOne`]).
-    pub fn start_history(&mut self) {
-        self.history = vec![HistoryStep::import_start(self.develop.clone())];
-        self.history_cursor = None;
     }
     /// Edited by the user: settings differ from what import gave the photo, As Shot's stored numbers aside.
     /// Without an import look, Remove Hot Pixels is set aside too: such a photo doesn't record which default it had.

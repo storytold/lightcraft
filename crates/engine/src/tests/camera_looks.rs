@@ -90,10 +90,9 @@ fn an_imported_preset_gives_its_look_only_to_photos_that_render_it() {
             if !renders {
                 assert_eq!(p.develop.profile, own.profile, "{what}: the whole profile is its own");
             }
-            // what Reset returns to, and the History step, hold the same (the Import step holds where the photo started,
-            // before the import's preset)
+            // what Reset returns to, and the History step, hold the same
             assert_eq!(p.import_look.is_some(), default_preset && takes_preset, "{what}");
-            let kept = p.import_look.iter().map(|d| &**d).chain(p.history.iter().filter(|h| !h.is_import_start()).map(|h| &*h.settings));
+            let kept = p.import_look.iter().map(|d| &**d).chain(p.history.iter().map(|h| &*h.settings));
             assert!(kept.into_iter().all(|d| d.profile == p.develop.profile), "{what}");
         }
         let _ = std::fs::remove_dir_all(&src);

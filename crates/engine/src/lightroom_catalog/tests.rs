@@ -5922,6 +5922,14 @@ fn import_catalog(s: &mut crate::Session, source: &Path) -> Value {
 fn labels(p: &Photo) -> Vec<&str> {
     p.history.iter().map(|h| h.label.as_str()).collect()
 }
+/// Rewrites library photo `id` as an earlier version wrote it: no History and no word of who made its settings, after
+/// `edit`.
+fn as_an_earlier_version_wrote(s: &mut crate::Session, id: PhotoId, edit: impl FnOnce(&mut Photo)) {
+    let mut p = (**s.catalog.photo(id).unwrap()).clone();
+    (p.history, p.history_cursor, p.settings_by_no_one) = (Vec::new(), None, false);
+    edit(&mut p);
+    s.catalog.apply(Op::Batch { ops: vec![Op::RemovePhoto { id }, Op::AddPhoto { photo: Box::new(p) }] }).unwrap();
+}
 
 /// Where a photo's settings came from, for [`who_made_a_photos_settings_decides_what_a_catalog_import_keeps`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -5984,9 +5992,8 @@ fn who_made_a_photos_settings_decides_what_a_catalog_import_keeps() {
                 let p = s.catalog.photo(id).unwrap();
                 assert!(p.develop.light.exposure > 0.0 || matches!(origin, Catalog | ImportLook), "{case}: the settings before the import");
                 if !kept {
-                    // History starts as soon as the photo is imported, at the settings it was given
-                    assert_eq!(labels(p), [lightcraft_catalog::IMPORT_STEP], "{case}");
-                    assert_eq!(*p.history[0].settings, *p.develop, "{case}");
+                    // History is empty, as for any photo nobody edited, and the record says nobody made its settings
+                    assert!(p.history.is_empty() && p.settings_by_no_one, "{case}: {:?}", labels(p));
                 }
                 assert_eq!(p.settings_by() != lightcraft_catalog::SettingsBy::NoOne, kept, "{case}: {:?}", labels(p));
             }
@@ -5995,20 +6002,86 @@ fn who_made_a_photos_settings_decides_what_a_catalog_import_keeps() {
             assert_eq!(p.develop.light.exposure > 0.0, kept, "{case}: whose settings: {} {r}", p.develop.light.exposure);
             assert_eq!(r["preservedExistingEdits"], u64::from(kept), "{case}: counted: {r}");
             if !kept {
-                // the catalog's settings, where History starts: going back to the Import step gives them
-                assert_eq!(labels(p), [lightcraft_catalog::IMPORT_STEP], "{case}");
-                assert_eq!(*p.history[0].settings, *p.develop, "{case}");
+                // the catalog's settings, which nobody here made: History is empty, and a first edit lists them as Import
+                assert!(p.history.is_empty() && p.settings_by() == lightcraft_catalog::SettingsBy::NoOne, "{case}: {:?}", labels(p));
             }
             if matches!(origin, OurSidecarEdited) {
                 assert_eq!(labels(p), [lightcraft_catalog::IMPORT_STEP, crate::sidecar::SETTINGS_FROM_XMP], "{case}");
                 assert!(p.history[0].settings.light.exposure <= 0.0, "{case}: the Import step holds the import look");
             }
             if matches!(origin, OurSidecarUnsaid | OlderRecord) {
-                assert!(p.history.is_empty(), "{case}: still doesn't say: {:?}", labels(p));
+                assert_eq!(p.settings_by(), lightcraft_catalog::SettingsBy::Unknown, "{case}: still doesn't say: {:?}", labels(p));
             }
             std::fs::remove_dir_all(dir).unwrap();
         }
     }
+}
+
+/// Review of #6885: who made a photo's settings is a word on its record, not a step in its History. A photo imported
+/// without a sidecar has no History, as before ("No edits yet."): the first edit lists Import (the settings it had then)
+/// and the edit, undo takes both back and the photo is nobody's again, redo makes it the person's. Clear History keeps
+/// a photo nobody edited nobody's, and a person's the person's.
+#[test]
+fn a_new_photos_history_stays_empty_until_a_person_edits_it() {
+    use lightcraft_catalog::SettingsBy::{NoOne, Person};
+    let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-6885-history-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("test.ARW"), b"original").unwrap();
+    let mut s = arw_session();
+    let id = import_file(&mut s, dir.join("test.ARW").to_str().unwrap(), false);
+    s.selection = crate::Selection { ids: vec![id], active: Some(id) };
+    let state = |s: &crate::Session| {
+        let p = s.catalog.photo(id).unwrap();
+        (labels(p).into_iter().map(String::from).collect::<Vec<_>>(), p.settings_by())
+    };
+    let listed = |s: &mut crate::Session| s.execute("history.list", &json!({})).unwrap()["history"].clone();
+    assert_eq!(state(&s), (vec![], NoOne));
+    assert_eq!(listed(&mut s), json!([]));
+    assert_eq!(s.execute("photo.inspect", &json!({})).unwrap()["history"], json!([]));
+    let mut d = (*s.catalog.photo(id).unwrap().develop).clone();
+    d.light.exposure = 0.5;
+    s.set_develop(id, d, "Exposure").unwrap();
+    let edited = (vec![lightcraft_catalog::IMPORT_STEP.to_string(), "Exposure".to_string()], Person);
+    assert_eq!(state(&s), edited);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(state(&s), (vec![], NoOne));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(state(&s), edited);
+    s.execute("history.clear", &json!({})).unwrap();
+    assert_eq!(state(&s), (vec!["Cleared History".to_string()], Person));
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(state(&s), (vec![], NoOne));
+    s.execute("history.clear", &json!({})).unwrap();
+    assert_eq!(state(&s), (vec![], NoOne), "nothing to clear");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Review of #6885: a record an earlier version wrote, never edited (no History, no edit time, no word), is nobody's; a
+/// catalog import gives it the catalog's settings and an edit time, and the record then says nobody made them, so a
+/// later import gives it the catalog's newer settings again. Undo takes the word back with the import.
+#[test]
+fn an_older_unedited_record_says_who_made_a_catalogs_settings() {
+    let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-6885-older-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Photos")).unwrap();
+    std::fs::write(dir.join("Photos/test.ARW"), b"original").unwrap();
+    let mut s = arw_session();
+    let id = library_photo(&mut s, dir.join("Photos/test.ARW").to_str().unwrap(), |p| p.content_hash = None);
+    assert!(!s.catalog.photo(id).unwrap().settings_by_no_one);
+    let r = import_catalog(&mut s, &catalog_naming(&dir, "test.ARW", 1.0, None));
+    let p = s.catalog.photo(id).unwrap();
+    assert!(p.develop.light.exposure > 0.0 && p.edited.is_some() && p.settings_by_no_one, "{r}");
+    assert_eq!(r["preservedExistingEdits"], 0, "{r}");
+    let r = import_catalog(&mut s, &catalog_naming(&dir, "test.ARW", -0.5, None));
+    assert!(s.catalog.photo(id).unwrap().develop.light.exposure < 0.0, "the catalog's newer settings: {r}");
+    assert_eq!(r["preservedExistingEdits"], 0, "{r}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let p = s.catalog.photo(id).unwrap();
+    assert!(!p.settings_by_no_one && p.edited.is_none() && p.develop.light.exposure == 0.0, "as it was");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Writes the sidecar of `origin` beside the photo at `path` (to `xmp`), as the app that wrote it left it.
@@ -6053,18 +6126,10 @@ fn origin_record(s: &mut crate::Session, origin: Origin, id: Option<PhotoId>, di
             let r = import_catalog(s, &catalog_naming(dir, "test.ARW", 1.0, None));
             assert_eq!(r["preservedExistingEdits"], 0, "{case}: {r}");
         }
-        (OlderRecord, Some(id)) => {
-            let mut d = (*s.catalog.photo(id).unwrap().develop).clone();
-            d.light.exposure = 1.0;
-            s.catalog
-                .apply(Op::Batch {
-                    ops: vec![
-                        Op::SetDevelop { id, settings: Arc::new(d), label: "older".into(), edited: Some("before".into()) },
-                        Op::SetHistory { id, history: Vec::new() },
-                    ],
-                })
-                .unwrap();
-        }
+        (OlderRecord, Some(id)) => as_an_earlier_version_wrote(s, id, |p| {
+            Arc::make_mut(&mut p.develop).light.exposure = 1.0;
+            p.edited = Some("before".into());
+        }),
         (Person, Some(id)) => {
             let mut d = (*s.catalog.photo(id).unwrap().develop).clone();
             d.light.exposure = 1.0;
@@ -6114,7 +6179,7 @@ fn a_saved_sidecar_says_who_made_its_settings() {
     s.save_sidecar(id).unwrap();
     assert_eq!(mark(&s), Some((true, lightcraft_catalog::SettingsBy::Person)));
     // a record that doesn't say (as an earlier version wrote it) writes nothing about it
-    s.catalog.apply(Op::SetHistory { id, history: Vec::new() }).unwrap();
+    as_an_earlier_version_wrote(&mut s, id, |_| {});
     s.save_sidecar(id).unwrap();
     assert_eq!(mark(&s), None);
     // an earlier version's save (no mark among its own properties, `lc:*`) leaves none behind
@@ -6139,7 +6204,8 @@ fn a_saved_sidecar_says_who_made_its_settings() {
 
 /// Review of #6885: Duplicate makes a photo of its own with the original's settings. An edited original's settings stay
 /// a person's on the copy (a "Duplicate" step, as a virtual copy has one), so a catalog naming the new file doesn't
-/// replace them unannounced; a Duplicate of a photo nobody edited has no step and takes the catalog's.
+/// replace them unannounced; a Duplicate of a photo nobody edited has no step, says so as its original does, and takes
+/// the catalog's.
 #[test]
 fn a_duplicates_edits_stay_a_persons_at_a_catalog_import() {
     for edit in [true, false] {
@@ -6164,7 +6230,7 @@ fn a_duplicates_edits_stay_a_persons_at_a_catalog_import() {
         if edit {
             assert_eq!(labels(p), ["Duplicate"]);
         } else {
-            assert_eq!(labels(p), [lightcraft_catalog::IMPORT_STEP], "nothing to keep");
+            assert!(p.history.is_empty() && p.settings_by() == lightcraft_catalog::SettingsBy::NoOne, "nothing to keep: {:?}", labels(p));
         }
         let r = import_catalog(&mut s, &source);
         let p = s.catalog.photo(copy).unwrap();
@@ -6201,8 +6267,8 @@ fn a_catalog_copy_of_an_edited_master_takes_a_reimport() {
     let r = import_catalog(&mut s, &catalog_naming(&dir, "test.ARW", 0.3, Some(-0.5)));
     let copy = s.catalog.photos().find(|p| p.copy_of == Some(master)).unwrap_or_else(|| panic!("a virtual copy: {r}")).id;
     let p = s.catalog.photo(copy).unwrap();
-    assert!(labels(p) == [lightcraft_catalog::IMPORT_STEP] && p.history_cursor.is_none(), "not the master's steps: {:?}", labels(p));
-    assert_eq!(*p.history[0].settings, *p.develop, "its History starts at the catalog's settings");
+    assert!(p.history.is_empty() && p.history_cursor.is_none(), "not the master's steps: {:?}", labels(p));
+    assert_eq!(p.settings_by(), lightcraft_catalog::SettingsBy::NoOne, "nobody here made the catalog's settings");
     assert!(p.develop.light.exposure < 0.0, "{r}");
     assert_eq!(s.catalog.photo(master).unwrap().develop.light.contrast, 40.0, "{r}");
     // edited again in the other app

@@ -22,7 +22,7 @@
 //! rename or relink, culling scores, file content — keeps it. Records without a fingerprint
 //! (browsed before fingerprints existed) are judged by their data alone and kept unless every
 //! user-editable field is still empty / default: no rating, flag or label; develop settings equal
-//! to the import defaults (Remove Hot Pixels on or off, #4255) with no History step but the Import one, no versions or edit
+//! to the import defaults (Remove Hot Pixels on or off, #4255) with no history, versions or edit
 //! time; no title, caption, alt text, description, keywords, creator, copyright, rights, location
 //! or GPS; no culling scores; no lens profile chosen by hand. When in doubt a record is kept.
 //!
@@ -130,7 +130,7 @@ impl Photo {
             && self.flag == crate::Flag::None
             && self.label.is_none()
             && self.edited.is_none()
-            && self.history.iter().all(crate::HistoryStep::is_import_start)
+            && self.history.is_empty()
             && self.versions.is_empty()
             && develop_as_imported()
             && self.analysis.is_none()

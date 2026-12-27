@@ -1880,8 +1880,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             // a new copy of a master in Recently Deleted is imported, not trashed with it
             p.deleted = false;
             p.deleted_at = None;
-            // the master's History describes the master: no person edited this copy here (#3434). Its History starts
-            // below, with the settings this row gives it
+            // the master's History describes the master: no person edited this copy here (#3434), as the record says
+            // once this row gives it its settings
             p.history.clear();
             p.history_cursor = None;
             leave_masters_text(&mut p, &data);
@@ -2074,7 +2074,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             kept = from_file_step;
         }
         profile_after_catalog_read(&mut p, read_xmp && !keep_develop);
-        history_at_catalog_settings(&mut p, keep_develop);
+        no_one_made_catalog_settings(&mut p, keep_develop);
         kept_own_profile.insert(p.id, kept);
         s.pin_import_denoisers(&mut p, &mut default_denoiser);
         // Missing files bypass normal-file preparation, including its Local promotion.
@@ -2105,11 +2105,13 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             // through it, so a field an earlier row set and this row sets back is changed back. (Whether the library
             // keeps its own edits is decided above, from the stored record.)
             let before = earlier.map_or(stored, Arc::new);
-            if before.kind != p.kind {
+            if before.kind != p.kind || before.settings_by_no_one != p.settings_by_no_one {
                 // Repair older imports with existing reversible operations. Removing just the
                 // record leaves album/stack membership intact; the enclosing batch is atomic.
+                // (the record's word that nobody made its settings goes the same way: no op carries it, #3434)
                 let mut repaired = (*before).clone();
                 repaired.kind = p.kind;
+                repaired.settings_by_no_one = p.settings_by_no_one;
                 ops.extend([Op::RemovePhoto { id: p.id }, Op::AddPhoto { photo: Box::new(repaired) }]);
             }
             if was_local && promoted.insert(p.id) {
@@ -2124,7 +2126,6 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 Op::SetCaptured { id: p.id, captured: p.captured.clone() },
             ]);
             ops.push(Op::SetDevelop { id: p.id, settings: p.develop.clone(), label: "Lightroom catalog".into(), edited: p.edited.clone() });
-            ops.extend(history_ops(&before, &p));
             ops.extend(
                 (before.sidecar_read_profile != p.sidecar_read_profile)
                     .then(|| Op::SetSidecarReadProfile { id: p.id, profile: p.sidecar_read_profile.clone() }),
@@ -2207,21 +2208,13 @@ impl StartState {
     }
 }
 
-/// The catalogue's settings, put on a record `p` nobody here edited (or one the person asked to update that doesn't say
-/// who made its settings), are where its History starts: nobody here made them (#3434). Settings the library keeps
+/// The catalogue's settings, put on a record `p` with no History (nobody here edited it, or the person asked to update
+/// one that doesn't say who made its settings), were made by nobody here (#3434). Settings the library keeps
 /// (`keep_develop`) and a person's History stay as they are.
-fn history_at_catalog_settings(p: &mut Photo, keep_develop: bool) {
-    if !keep_develop && p.history.iter().all(lightcraft_catalog::HistoryStep::is_import_start) {
-        p.start_history();
+fn no_one_made_catalog_settings(p: &mut Photo, keep_develop: bool) {
+    if !keep_develop && p.history.is_empty() {
+        p.settings_by_no_one = true;
     }
-}
-
-/// The ops that give library photo `before` the History of `p`, when it changed.
-fn history_ops(before: &Photo, p: &Photo) -> Vec<Op> {
-    if before.history == p.history && before.history_cursor == p.history_cursor {
-        return Vec::new();
-    }
-    vec![Op::SetHistory { id: p.id, history: p.history.clone() }, Op::SetHistoryCursor { id: p.id, cursor: p.history_cursor }]
 }
 
 /// A packet that gives photo `p` a develop setting, over settings no person changed in LightCraft (its file's, its

@@ -163,8 +163,10 @@
   (one whose History lists a change, or with a lens profile you chose) still keeps your edits unless you choose to
   update existing photos. A photo you only imported, browsed, rated or labelled takes the catalog's settings, and so
   does one whose settings came from an earlier import of the same catalog: importing it again now gives it the
-  catalog's newer settings instead of keeping the old ones. To tell the two apart, History now starts with an Import
-  step as soon as a photo is imported, and choosing a lens profile in the Optics panel adds a step, as other edits do.
+  catalog's newer settings instead of keeping the old ones. To tell the two apart, the library now records that nobody
+  edited a photo's settings when an import, a browse or a catalog import gives them (catalog format 37: earlier
+  versions can't open a library once this one has upgraded it), and choosing a lens profile in the Optics panel adds a
+  History step, as other edits do.
   An XMP sidecar LightCraft saves now also says whether you edited the photo's settings in LightCraft: settings you
   edited, read back into a new or rebuilt library, are listed in History as "Settings from XMP" and stay your edits;
   settings you didn't edit take the catalog's. A Duplicate of an edited photo starts with a "Duplicate" step, and a

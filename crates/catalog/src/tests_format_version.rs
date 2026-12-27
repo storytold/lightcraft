@@ -1012,6 +1012,7 @@ fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
         8 => Some((include_str!("fixtures/v8-catalog.snap.json"), include_str!("fixtures/v8-catalog.log.jsonl"))),
         9 => Some((include_str!("fixtures/v9-catalog.snap.json"), include_str!("fixtures/v9-catalog.log.jsonl"))),
         36 => Some((include_str!("fixtures/v36-catalog.snap.json"), include_str!("fixtures/v36-catalog.log.jsonl"))),
+        37 => Some((include_str!("fixtures/v37-catalog.snap.json"), include_str!("fixtures/v37-catalog.log.jsonl"))),
         _ => None,
     }
 }
@@ -2497,4 +2498,48 @@ fn a_library_from_before_deletion_dates_opens_undated_and_keeps_new_dates() {
     assert!(stored.contains(r#""deleted_at":"2026-03-01T10:00:00""#), "{stored}");
     let (_, c, r) = Journal::open(Box::new(m)).unwrap();
     assert_eq!((r.replayed, dates(&c)), (0, written), "from the snapshot");
+}
+
+/// Issue #3434: a library from before format 37 opens with every record not saying who made its settings: one with an
+/// edit time and no History reads as unknown, as the build that wrote it couldn't tell. A record that says nobody made
+/// its settings keeps the word through the log, the snapshot, undo and redo; one that doesn't say has nothing stored.
+#[test]
+fn a_photos_word_that_nobody_made_its_settings_is_kept_and_older_records_dont_say() {
+    let (mut base, _, _) = legacy_parts();
+    let ids: Vec<PhotoId> = base.photos().map(|p| p.id).collect();
+    for id in &ids {
+        base.apply(Op::SetHistory { id: *id, history: Vec::new() }).unwrap();
+        base.apply(Op::SetDevelop { id: *id, settings: base.photo(*id).unwrap().develop.clone(), label: "x".into(), edited: Some("then".into()) })
+            .unwrap();
+    }
+    assert!(!base.to_snapshot().contains("settings_by_no_one"), "what an older build wrote has no such field");
+    let m = MemStore::new();
+    m.set(SNAPSHOT, snap_at(36, &base, ""));
+    let (mut j, mut c, r) = Journal::open(Box::new(m.clone())).unwrap();
+    assert_eq!(r.upgraded_from, Some(36));
+    assert!(ids.iter().all(|id| c.photo(*id).unwrap().settings_by() == SettingsBy::Unknown));
+
+    let mut p = (**c.photo(ids[1]).unwrap()).clone();
+    p.settings_by_no_one = true;
+    let ops = vec![Op::RemovePhoto { id: ids[1] }, Op::AddPhoto { photo: Box::new(p) }];
+    let undo = c.apply(Op::Batch { ops: ops.clone() }).unwrap();
+    assert_eq!(c.photo(ids[1]).unwrap().settings_by(), SettingsBy::NoOne);
+    c.apply(undo).unwrap();
+    assert_eq!(c.photo(ids[1]).unwrap().settings_by(), SettingsBy::Unknown, "undo");
+    c.apply(Op::Batch { ops: ops.clone() }).unwrap();
+    j.append(&[Op::Batch { ops }]).unwrap();
+    drop(j);
+    let said = |c: &Catalog| ids.iter().map(|id| c.photo(*id).unwrap().settings_by()).collect::<Vec<_>>();
+    let mut written = vec![SettingsBy::Unknown; ids.len()];
+    written[1] = SettingsBy::NoOne;
+    let (mut j, c, r) = Journal::open(Box::new(m.clone())).unwrap();
+    assert_eq!((r.replayed, said(&c)), (1, written.clone()), "from the log");
+    j.snapshot(&c).unwrap();
+    drop(j);
+    // the stored name, so that renaming the field can't silently drop the word of saved libraries; left out when unset
+    let stored = String::from_utf8(m.get(SNAPSHOT).unwrap()).unwrap();
+    assert_eq!(stored.matches(r#""settings_by_no_one":true"#).count(), 1, "{stored}");
+    assert!(!stored.contains(r#""settings_by_no_one":false"#));
+    let (_, c, r) = Journal::open(Box::new(m)).unwrap();
+    assert_eq!((r.replayed, said(&c)), (0, written), "from the snapshot");
 }

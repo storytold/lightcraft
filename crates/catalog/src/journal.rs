@@ -72,7 +72,9 @@
 //! infrared settings before v30, sensor promotion history before v31, country codes before v32 and mask effects (Grain,
 //! section eyes, Point Color) before v33. A deletion's date (v36) does not wait: an older build
 //! replays the deletion and drops only the date, and a tag it refused would lock it out of the log
-//! after one deletion.)
+//! after one deletion. Nor does a photo's word that nobody here made its settings (v37): an older
+//! build drops it, and the photo then reads as not knowing who made them, kept and counted by a
+//! catalogue import.)
 //!
 //! Every format, what it adds and which build wrote it first is one row of [`FORMATS`]: the
 //! newest row that is in this build ([`Format::here`]) is [`VERSION`], what this build writes.
@@ -242,6 +244,7 @@ pub const FORMATS: &[Format] = &[
     format(34, "a library states what its missing develop settings read as (#800)", FIELDS, "`catalog.snap` `defaults`"),
     format(35, "Lens Blur bokeh shapes", FIELDS, "`LensBlur.bokeh` (develop settings, left out while Circle)"),
     format(36, "when a photo moved to Recently Deleted (#2690)", FIELDS, "`Photo.deleted_at`, `Op::SetDeleted.deleted_at`"),
+    format(37, "a photo says when nobody here made its develop settings (#3434)", FIELDS, "`Photo.settings_by_no_one`"),
 ];
 
 /// The catalog format this build writes (and the newest it reads): the newest of [`FORMATS`]
@@ -298,6 +301,11 @@ const BOKEH_FORMAT_VERSION: u32 = 35;
 /// deletion.
 #[cfg(test)]
 pub(crate) const DELETION_DATE_FORMAT_VERSION: u32 = 36;
+/// The format that keeps a photo's word that nobody here made its develop settings (`Photo.settings_by_no_one`).
+/// Nothing waits for it: an older build that drops the word reads the photo as not knowing who made its settings, which
+/// a catalogue import keeps and counts, as for any record that build wrote.
+#[cfg(test)]
+pub(crate) const SETTINGS_BY_FORMAT_VERSION: u32 = 37;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
