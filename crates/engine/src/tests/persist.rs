@@ -79,8 +79,13 @@ impl Store for Flaky {
 }
 
 fn open(store: &Flaky, seed: bool) -> Session {
+    open_with(store, Box::new(MemStore::new()), seed)
+}
+
+/// `files`: where the preferences go.
+fn open_with(store: &Flaky, files: Box<dyn Store>, seed: bool) -> Session {
     let mut s = Session::new();
-    let stores = LibraryStores { dir: "flaky".into(), catalog: Box::new(store.clone()), files: Box::new(MemStore::new()), on_disk: false };
+    let stores = LibraryStores { dir: "flaky".into(), catalog: Box::new(store.clone()), files, on_disk: false };
     s.open_library_in(stores, seed).unwrap();
     s
 }
@@ -144,9 +149,9 @@ fn imported_effects_are_told_even_when_they_cannot_be_saved() {
         path.to_string_lossy().into_owned()
     };
     let (glow, haze) = (file("Glow"), file("Haze"));
-    let store = Flaky::default();
-    let mut s = open(&store, true).with_fs();
-    store.set_failing(true);
+    let (store, prefs) = (Flaky::default(), Flaky::default());
+    let mut s = open_with(&store, Box::new(prefs.clone()), true).with_fs();
+    prefs.set_failing(true);
 
     let direct = s.execute("mask.importEffects", &json!({"path": glow})).expect("the effect is told");
     assert_eq!(direct["imported"][0]["name"], "Glow", "{direct}");
@@ -157,11 +162,11 @@ fn imported_effects_are_told_even_when_they_cannot_be_saved() {
     }
     assert!(s.unsaved().is_some(), "still to be written");
 
-    store.set_failing(false);
+    prefs.set_failing(false);
     s.execute("library.info", &json!({})).unwrap();
     assert_eq!(s.unsaved(), None);
     drop(s); // no close: like a crash
-    let names: Vec<String> = open(&store, true).mask_effects.iter().map(|e| e.name.clone()).collect();
+    let names: Vec<String> = open_with(&store, Box::new(prefs), true).mask_effects.iter().map(|e| e.name.clone()).collect();
     assert_eq!(names, ["Glow", "Haze"]);
 }
 
