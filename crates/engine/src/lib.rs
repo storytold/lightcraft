@@ -1015,6 +1015,10 @@ pub struct Session {
     /// The builds of the open library that run on a worker, for the photos they set aside.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) follow_ups: Vec<cmd::previews::FollowUp>,
+    /// The builds whose follow-up waits in line, each with the id of its waiting task, so that taking that task out of
+    /// the line also says that nothing follows ([`Session::cancel_follow_up`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) queued_follow_ups: Vec<(u64, std::sync::Arc<cmd::previews::PreviewBuild>)>,
     /// Develop defaults applied on import (persisted in prefs.json).
     pub import_defaults: import::ImportDefaults,
     /// Disk budget of the library's thumbnail cache in MB (0 = default; persisted in prefs.json).
@@ -1230,6 +1234,8 @@ impl Session {
             unreported_builds: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             follow_ups: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            queued_follow_ups: Vec::new(),
             slideshow_export: None,
             import_defaults: import::ImportDefaults::default(),
             cache_mb: 0,
@@ -1366,10 +1372,18 @@ impl Session {
             #[cfg(target_arch = "wasm32")]
             let next = self.activity.take_ready();
             let Some(w) = next else { break };
+            // (it starts now: it is no longer a waiting follow-up that can be cancelled)
+            #[cfg(not(target_arch = "wasm32"))]
+            let follow_up = self.queued_follow_ups.iter().position(|(id, _)| *id == w.id).map(|at| self.queued_follow_ups.remove(at).1);
             let r = self.dispatch(&w.request.command, &w.request.params, false);
             self.activity.started();
             if let Err(e) = r {
                 log::warn!("{}: a task that waited could not start: {e}", w.request.command);
+                // (a follow-up that can't start is not coming: the build it follows stops saying that it does)
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(build) = follow_up {
+                    build.nothing_follows.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         }
         self.starting_waiting = false;

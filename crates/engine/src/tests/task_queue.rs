@@ -460,6 +460,57 @@ fn a_build_promises_no_follow_up_that_was_dropped_from_the_line() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Given an ended build whose follow-up waits in line, when the user takes that one row out of the line by its id, then
+/// that build no longer says that its photos follow, and the other build's follow-up is left alone.
+#[test]
+fn a_build_promises_no_follow_up_that_was_cancelled_in_the_line() {
+    let mut s = Session::new().with_fs();
+    let ended = |s: &mut Session| {
+        let build = Arc::new(PreviewBuild { total: 1, ..Default::default() });
+        build.outdated.lock().unwrap().push(1);
+        build.finished.store(true, Ordering::Release);
+        s.follow_ups.push(FollowUp { build: build.clone(), edge: Some(256), force: false });
+        build
+    };
+    let [first, second] = [(); 2].map(|()| ended(&mut s));
+    // (another task has the lane, so that both follow-ups wait in line)
+    let row = s.activity.start("previews", "Building previews", Cancel::Yes);
+    s.start_waiting();
+    let waiting = tasks(&mut s);
+    assert_eq!(waiting.len(), 1 + 2, "both follow-ups wait");
+    assert_eq!([first.again(), second.again()], [1, 1]);
+    // (the last in line, so that the id picks the build it belongs to)
+    let id = waiting.last().and_then(|t| t["id"].as_u64()).expect("a waiting row");
+    s.execute("activity.cancel", &json!({"id": id})).unwrap();
+    assert_eq!(tasks(&mut s).len(), 1 + 1);
+    assert_eq!([first.again(), second.again()], [1, 0], "only the build whose follow-up was cancelled stops promising it");
+    assert_eq!(s.queued_follow_ups.len(), 1);
+    // an id that is no waiting task any more changes nothing
+    assert!(s.execute("activity.cancel", &json!({"id": id})).is_err());
+    assert_eq!(first.again(), 1);
+    drop(row);
+}
+
+/// Given an ended build whose follow-up waits in line, when the follow-up's worker can't start, then the build no longer
+/// says that its photos follow.
+#[test]
+fn a_build_promises_no_follow_up_that_could_not_start() {
+    let mut s = Session::with_demo();
+    let build = Arc::new(PreviewBuild { total: 1, ..Default::default() });
+    build.outdated.lock().unwrap().extend(build_ids(&s, 1));
+    build.finished.store(true, Ordering::Release);
+    s.follow_ups.push(FollowUp { build: build.clone(), edge: Some(256), force: false });
+    let row = s.activity.start("previews", "Building previews", Cancel::Yes);
+    s.start_waiting();
+    assert_eq!(build.again(), 1);
+    drop(row);
+    crate::cmd::previews::test_gate::fail_next_spawn();
+    s.start_waiting();
+    assert!(s.queued_follow_ups.is_empty());
+    assert_eq!(build.again(), 0, "a follow-up that could not start is not announced");
+    settle(&mut s);
+}
+
 /// The photos a build set aside (a camera profile was saved meanwhile) are built again once it has ended, whatever its
 /// size; not when it was stopped, nor after every task was cancelled, nor in the library opened after it.
 #[test]

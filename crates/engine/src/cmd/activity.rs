@@ -32,6 +32,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 } else {
                     let id = p.get("id").and_then(Value::as_u64).ok_or_else(|| bad(C, "id or all"))?;
                     s.activity.cancel(id).map_err(|e| bad(C, e))?;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    s.cancel_follow_up(id);
                     (1, s.record_prep_cancellation() == Some(id))
                 };
                 let mut result = json!({"cancelled": cancelled});

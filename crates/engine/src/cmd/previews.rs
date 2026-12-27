@@ -84,7 +84,7 @@ pub struct PreviewBuild {
     /// Of those, the ones whose jobs were made before the camera profiles changed, set aside while the build runs: they
     /// are neither done nor failed, and are built again with new jobs ([`PreviewBuild::again`]).
     pub(crate) outdated: Mutex<Vec<u64>>,
-    /// Nothing follows for the photos set aside any more ([`Session::drop_follow_ups`]).
+    /// Nothing follows for the photos set aside any more ([`Session::drop_follow_ups`], [`Session::cancel_follow_up`]).
     pub(crate) nothing_follows: AtomicBool,
     /// Started by an automatic preparation plan. Explicit requests can also use background pacing.
     pub automatic: bool,
@@ -244,7 +244,8 @@ impl PreviewBuild {
 
     /// How many photos the build left out because the camera profiles changed after it was asked for. A build of them
     /// follows once this one has ended (`line_up_follow_ups`), or the background preparation starts over. 0 when
-    /// the build was stopped, its library closed or every task cancelled, as nothing follows then.
+    /// the build was stopped, its library closed, every task cancelled or its follow-up cancelled in the line, as
+    /// nothing follows then.
     pub fn again(&self) -> usize {
         if self.stopping() || self.nothing_follows.load(Ordering::Relaxed) {
             return 0;
@@ -909,20 +910,32 @@ pub(crate) fn line_up_follow_ups(s: &mut Session) {
     for f in ended.into_iter().filter(|f| f.build.again() > 0) {
         let (kind, label) = row_of(f.build.what, f.build.background);
         // (the line is full: it is asked again when it is looked at next)
-        if s.activity.enqueue(kind, label, f.request()).is_err() {
-            s.follow_ups.push(f);
+        match s.activity.enqueue(kind, label, f.request()) {
+            Ok((id, _)) => s.queued_follow_ups.push((id, f.build)),
+            Err(_) => s.follow_ups.push(f),
         }
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Session {
-    /// No build follows for the photos that builds have set aside so far: the library closes, or every task is cancelled.
+    /// No build follows for the photos that builds have set aside so far: the library closes, or every task is cancelled
+    /// (one waiting build of them cancelled by its id: [`Session::cancel_follow_up`]).
     /// Also of a build whose follow-up is in the line already, which is cleared next: the end of that build may not have
     /// been announced yet ([`Session::take_unreported_builds`]).
     pub(crate) fn drop_follow_ups(&mut self) {
         let follow_ups = self.follow_ups.drain(..).map(|f| f.build);
-        for build in follow_ups.chain(self.unreported_builds.iter().cloned()).chain(self.preview_build.clone()) {
+        let queued = self.queued_follow_ups.drain(..).map(|(_, build)| build);
+        for build in follow_ups.chain(queued).chain(self.unreported_builds.iter().cloned()).chain(self.preview_build.clone()) {
+            build.nothing_follows.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Task `id` was taken out of the line ([`crate::activity::Activity::cancel`]): when it was the follow-up of a build,
+    /// nothing follows that build's photos any more, and the build stops saying so.
+    pub(crate) fn cancel_follow_up(&mut self, id: u64) {
+        if let Some(at) = self.queued_follow_ups.iter().position(|(queued, _)| *queued == id) {
+            let (_, build) = self.queued_follow_ups.remove(at);
             build.nothing_follows.store(true, Ordering::Relaxed);
         }
     }
@@ -2442,7 +2455,7 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             build
         ),
-        cmd!(read "library.previewProgress", "Preview Build Progress", [], None, "{} → {total, done, failed, repaired, skipped, shared, again, background, held, deferred, running, cancelled, what, error} | null — `again`: photos left out because a camera profile changed after the build was asked for (not in `done`); a build of them follows by itself, unless this one is stopped or its library closed; `held`: the background build has finished its in-flight photos and is waiting for the face scan; `deferred`: the window is hidden, so the automatic build finishes its in-flight photos and stops; it resumes when the window is shown again", always, |s, _| {
+        cmd!(read "library.previewProgress", "Preview Build Progress", [], None, "{} → {total, done, failed, repaired, skipped, shared, again, background, held, deferred, running, cancelled, what, error} | null — `again`: photos left out because a camera profile changed after the build was asked for (not in `done`); a build of them follows by itself, unless this one is stopped, its library closed or the waiting build of them cancelled; `held`: the background build has finished its in-flight photos and is waiting for the face scan; `deferred`: the window is hidden, so the automatic build finishes its in-flight photos and stops; it resumes when the window is shown again", always, |s, _| {
             Ok(s.preview_build.as_ref().map_or(Value::Null, |b| b.json()))
         }),
         cmd!(read "prefs.backgroundPrep", "Background Preparation Settings", [], None, "{} → {app, library|null, settings (in use), own: bool (this library keeps its own), building} — what is prepared in the background per mode (culling | library: previews of every photo in view, ahead = maximum photos ahead rendered for the loupe, eyeAhead = photos ahead whose eye focus strip is worked out, scope all|marked|onScreen; develop: ahead = maximum photos kept decoded ready to edit, scope). Set ahead to 0 to turn off neighbour preparation. The loupe may prepare fewer photos when memory is tight.", always, |s, _| {
