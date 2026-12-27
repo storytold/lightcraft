@@ -1937,20 +1937,25 @@ impl Session {
     }
 
     /// Merge a run below `newer` independent edits, either to finish it or to reserve
-    /// room for the next batch. Return the run's remaining length, sort switches included.
-    pub fn fold_import_undo(&mut self, steps: usize, newer: usize, reserve: usize, label: impl FnOnce() -> String) -> usize {
-        let Some(end) = self.undo.len().checked_sub(newer) else { return 0 };
-        if steps > end {
-            return 0;
+    /// room for the next batch. Return the remaining step count and where
+    /// the merged import sits among the independent sort switches, if folded.
+    pub fn fold_import_undo(&mut self, steps: usize, newer: usize, reserve: usize, label: impl FnOnce() -> String) -> Option<(usize, usize)> {
+        let end = self.undo.len().checked_sub(newer)?;
+        if steps > end || steps < 2 || (reserve != 0 && steps.saturating_add(newer).saturating_add(reserve) <= UNDO_LIMIT) {
+            return None;
         }
-        if steps < 2 || (reserve != 0 && steps.saturating_add(newer).saturating_add(reserve) <= UNDO_LIMIT) {
-            return steps;
+        // Folding one import with only sort switches saves no room and would
+        // replace its marked entry even though the history length stays the same.
+        if reserve != 0 && self.undo.iter().skip(end - steps).take(steps).filter(|e| e.sort.is_none()).nth(1).is_none() {
+            return None;
         }
         let later = self.undo.split_off(end);
         self.merge_undo(steps, &label());
         let remaining = steps - (end - self.undo.len());
+        // The engine can put independent switches on either side of the group.
+        let merged = (remaining < steps).then(|| self.undo.iter().skip(end - steps).take_while(|e| e.sort.is_some()).count());
         self.undo.extend(later);
-        remaining
+        merged.map(|at| (remaining, at))
     }
 
     /// Fold the last `n` undo steps into one, labelled `label` (commands that commit step by step because each op

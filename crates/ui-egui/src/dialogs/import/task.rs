@@ -75,11 +75,11 @@ pub struct ImportTask {
     not_converted: Vec<String>,
     /// Why each imported photo that converts a negative has no measurement of its scan.
     not_measured: Vec<String>,
-    /// The current run of batches and the counts already covered by earlier runs.
-    undo_steps: usize,
-    /// Only the last entry has the hidden tag. Removing a temporary commit leaves it in place.
+    /// Cumulative (added, restored) at each boundary in the current run. A full
+    /// history can drop any prefix between frames, including part of a batch.
+    undo_counts: std::collections::VecDeque<(usize, usize)>,
+    /// Only the last import entry carries the hidden tag. A temporary commit leaves it in place.
     undo_tail: Option<String>,
-    undo_base: (usize, usize),
     /// Auto Import: marks its undo entries so the end folds only its own steps, even when another
     /// caller committed in between (and even when the history is at its cap).
     undo_group: Option<u64>,
@@ -589,24 +589,34 @@ impl ImportTask {
         // A sort switch can sit between batches: merge_undo keeps it apart and
         // checks conflicts. Close an interrupted run before its counts change.
         let gap = match self.undo_tail.as_deref().and_then(|tag| s.import_undo_gap(tag)) {
-            Some((newer, true)) if self.undo_steps + newer <= s.undo.len() => {
-                // The new photos, a new album and membership can commit three
-                // steps. Account for the intervening sort *before* those commits.
-                let left = s.fold_import_undo(self.undo_steps, newer, 3, || undo_label(self));
-                if left < self.undo_steps
-                    && let Some(tag) = &self.undo_tail
-                    && let Some(entry) = s.undo.iter_mut().rev().nth(newer)
-                {
-                    entry.label.push_str(tag);
+            Some((newer, true)) => {
+                // Keep the suffix that still ends at the marked step. The sort gap
+                // counts towards capacity but has no photos of its own.
+                self.trim_undo(s.undo.len() - newer);
+                let steps = self.undo_counts.len().saturating_sub(1);
+                if let Some((left, at)) = s.fold_import_undo(steps, newer, 3, || undo_label(self)) {
+                    // A switch kept above the group is now part of the gap, not
+                    // the anchor. Switches below it contribute no photos.
+                    let base = self.undo_counts.front().copied().unwrap_or_default();
+                    self.undo_counts.clear();
+                    self.undo_counts.resize(at + 1, base);
+                    self.undo_counts.push_back((self.imported, self.restored));
+                    let gap = newer + left - (at + 1);
+                    if let Some(tag) = &self.undo_tail
+                        && let Some(entry) = s.undo.iter_mut().rev().nth(gap)
+                    {
+                        entry.label.push_str(tag);
+                    }
+                    gap
+                } else {
+                    newer
                 }
-                self.undo_steps = left;
-                newer
             }
             _ => {
                 self.close_undo(s);
-                self.undo_steps = 0;
+                self.undo_counts.clear();
+                self.undo_counts.push_back((self.imported, self.restored));
                 self.undo_tail = None;
-                self.undo_base = (self.imported, self.restored);
                 0
             }
         };
@@ -629,13 +639,37 @@ impl ImportTask {
         if let Some(last) = s.undo.last_mut() {
             last.label.push_str(tag);
         }
-        self.undo_steps = self.undo_steps.saturating_add(before.1).saturating_add(added).min(s.undo.len());
+        // The photo commit comes first. The optional album commits change
+        // membership, not the counts. The review can also create an album on its own.
+        let prior = self.undo_counts.back().copied().unwrap_or_default();
+        self.undo_counts.resize(self.undo_counts.len().max(1) + before.1, prior);
+        self.undo_counts.extend(std::iter::repeat_n((self.imported, self.restored), added));
+        self.trim_undo(s.undo.len());
+    }
+
+    fn trim_undo(&mut self, available: usize) {
+        let lost = self.undo_counts.len().saturating_sub(available + 1);
+        self.undo_counts.drain(..lost);
     }
 
     fn close_undo(&self, s: &mut lightcraft_engine::Session) {
         let Some(tag) = self.undo_tail.as_deref() else { return };
         if let Some((newer, _)) = s.import_undo_gap(tag) {
-            s.fold_import_undo(self.undo_steps, newer, 0, || undo_label(self));
+            let end = s.undo.len() - newer;
+            let steps = self.undo_counts.len().saturating_sub(1).min(end);
+            let start = self.undo_counts.len().saturating_sub(steps + 1);
+            if let Some(&base) = self.undo_counts.get(start)
+                && base != (self.imported, self.restored)
+            {
+                if steps == 1
+                    && start > 0
+                    && let Some(entry) = s.undo.iter_mut().rev().nth(newer)
+                {
+                    entry.label = undo_label_from(self, base);
+                } else {
+                    let _ = s.fold_import_undo(steps, newer, 0, || undo_label_from(self, base));
+                }
+            }
         }
         if let Some(entry) = s.undo.iter_mut().rev().chain(&mut s.redo).find(|entry| entry.label.ends_with(tag)) {
             strip_auto_import_undo_tag(&mut entry.label);
@@ -902,8 +936,12 @@ fn xmp_warnings_text(warnings: &[ImportWarning]) -> String {
 
 /// The name of the import's one undo step.
 fn undo_label(task: &ImportTask) -> String {
-    let imported = task.imported - task.undo_base.0;
-    let restored = task.restored - task.undo_base.1;
+    undo_label_from(task, task.undo_counts.front().copied().unwrap_or_default())
+}
+
+fn undo_label_from(task: &ImportTask, base: (usize, usize)) -> String {
+    let imported = task.imported - base.0;
+    let restored = task.restored - base.1;
     if imported == 0 && restored > 0 {
         crate::i18n::tr_format!("Restore {} Photo{}", restored, crate::i18n::plural_s(restored))
     } else if restored > 0 {
@@ -1255,11 +1293,12 @@ mod undo_tests {
         }
     }
 
-    fn add_batch_photo(s: &mut Session) {
+    fn add_batch_photo(s: &mut Session) -> lightcraft_engine::catalog::PhotoId {
         use lightcraft_engine::catalog::{Photo, Source};
         let id = s.catalog.alloc_photo_id();
         let photo = Photo::new(id, Source::Demo { scene: 1 }, &format!("{}.jpg", id.0), "JPEG", 60, 40, "2026-01-01T00:00:00");
         assert!(s.commit("Batch", Op::AddPhoto { photo: Box::new(photo) }).is_ok());
+        id
     }
 
     fn batch(s: &mut Session, task: &mut ImportTask) {
@@ -1271,7 +1310,7 @@ mod undo_tests {
 
     #[test]
     fn a_reorder_between_batches_keeps_its_own_sort_and_undo() {
-        for at_capacity in [false, true] {
+        for (batches, reorders, evicted) in [(1, 1, 0), (997, 1, 0), (997, 4, 1)] {
             let mut s = Session::with_demo();
             let ids: Vec<_> = s.visible_cloned().iter().take(4).map(|p| p.0).collect();
             let album = s.execute("album.create", &json!({"name": "Story"})).unwrap()["id"].as_u64().unwrap();
@@ -1283,11 +1322,13 @@ mod undo_tests {
             let sort = s.sort;
             let count = s.catalog.len();
             let mut task = ImportTask::default();
-            let batches = if at_capacity { 997 } else { 1 };
             for _ in 0..batches {
                 batch(&mut s, &mut task);
             }
-            s.execute("album.orderPhotos", &json!({"ids": [before[0].0]})).unwrap();
+            for i in 0..reorders {
+                s.execute("library.sort", &json!({"key": "fileName", "ascending": true})).unwrap();
+                s.execute("album.orderPhotos", &json!({"ids": [before[i % 3].0]})).unwrap();
+            }
             let moved = s.visible_cloned();
             assert_ne!(before, moved);
             // The next delivery can commit the photos, album creation and membership.
@@ -1299,15 +1340,120 @@ mod undo_tests {
             task.record_batch(&mut s, start);
             task.close_undo(&mut s);
             let end = s.catalog.to_snapshot();
-            s.undo_step().unwrap();
-            assert_eq!(s.catalog.len(), count);
+            let expected = undo_label(&ImportTask { imported: batches + 1 - evicted, ..Default::default() });
+            assert_eq!(s.undo_step().unwrap(), expected);
+            assert_eq!(s.catalog.len(), count + evicted);
             assert_eq!(s.visible_cloned(), moved);
-            s.undo_step().unwrap();
+            for _ in 0..reorders {
+                s.undo_step().unwrap();
+            }
             assert_eq!((s.sort, s.visible_cloned()), (sort, before));
-            s.redo_step().unwrap();
-            s.redo_step().unwrap();
+            for _ in 0..=reorders {
+                s.redo_step().unwrap();
+            }
             assert_eq!(s.catalog.to_snapshot(), end);
         }
+    }
+
+    #[test]
+    fn a_move_that_changes_the_destination_album_stays_between_its_imports() {
+        let mut s = Session::with_demo();
+        let ids: Vec<_> = s.visible_cloned().iter().take(4).map(|p| p.0).collect();
+        let album = s.execute("album.create", &json!({"name": "Destination"})).unwrap()["id"].as_u64().unwrap();
+        s.selection = lightcraft_engine::Selection::single(lightcraft_engine::catalog::PhotoId(ids[0]));
+        s.execute("album.addPhotos", &json!({"id": album, "ids": ids})).unwrap();
+        s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+        s.execute("library.sort", &json!({"key": "fileName", "ascending": true})).unwrap();
+        let mut task = ImportTask::default();
+        let count = s.catalog.len();
+        for i in 0..2 {
+            if i == 1 {
+                let first = s.visible_cloned()[0].0;
+                s.execute("album.orderPhotos", &json!({"ids": [first]})).unwrap();
+            }
+            let start = task.begin_batch(&mut s);
+            let id = add_batch_photo(&mut s);
+            s.execute("album.addPhotos", &json!({"id": album, "ids": [id.0]})).unwrap();
+            task.imported += 1;
+            task.record_batch(&mut s, start);
+        }
+        let end = s.catalog.to_snapshot();
+        let history = s.undo.len();
+        task.close_undo(&mut s);
+        assert_eq!(s.undo.len(), history, "neither side can cross the order change");
+        s.undo_step().unwrap();
+        s.undo_step().unwrap();
+        assert_eq!(s.catalog.len(), count + 1);
+        s.undo_step().unwrap();
+        assert_eq!(s.catalog.len(), count + 1);
+        s.undo_step().unwrap();
+        s.undo_step().unwrap();
+        assert_eq!(s.catalog.len(), count);
+        for _ in 0..5 {
+            s.redo_step().unwrap();
+        }
+        assert_eq!(s.catalog.to_snapshot(), end);
+    }
+
+    #[test]
+    fn four_ratings_at_capacity_leave_one_undo_for_every_surviving_batch() {
+        for (edits, another_batch) in [(4usize, false), (4, true), (16, false)] {
+            let mut s = Session::new();
+            let mut task = ImportTask::default();
+            for _ in 0..997 {
+                batch(&mut s, &mut task);
+            }
+            let id = s.catalog.photos().next().unwrap().id;
+            s.selection = lightcraft_engine::Selection::single(id);
+            // The fourth rating evicts batch one. A longer pause can evict more.
+            let ratings: Vec<_> = (0..edits).map(|i| (i % 5 + 1) as u8).collect();
+            for rating in &ratings {
+                s.execute("photo.rate", &json!({"ids": [id.0], "rating": rating})).unwrap();
+            }
+            assert_eq!(s.undo.len(), 1000);
+            let expected = undo_label(&ImportTask { imported: 1000 - edits, ..Default::default() });
+            if another_batch {
+                batch(&mut s, &mut task);
+            }
+            task.close_undo(&mut s);
+            let end = s.catalog.to_snapshot();
+            if another_batch {
+                s.undo_step().unwrap();
+            }
+            for &rating in ratings.iter().rev() {
+                assert_eq!(s.catalog.photo(id).unwrap().rating, rating);
+                s.undo_step().unwrap();
+                assert_eq!(s.catalog.len(), 997, "the rating has its own step");
+            }
+            assert_eq!(s.catalog.photo(id).unwrap().rating, 0);
+            assert_eq!(s.undo_step().unwrap(), expected);
+            assert_eq!(s.catalog.len(), edits - 3, "only the evicted photos remain");
+            assert!(s.catalog.photo(id).is_some());
+            for _ in 0..=(edits + usize::from(another_batch)) {
+                s.redo_step().unwrap();
+            }
+            assert_eq!(s.catalog.to_snapshot(), end);
+        }
+    }
+
+    #[test]
+    fn an_evicted_tail_cannot_merge_the_replacement_history() {
+        let mut s = Session::new();
+        let mut task = ImportTask::default();
+        batch(&mut s, &mut task);
+        batch(&mut s, &mut task);
+        for _ in 0..1000 {
+            s.commit("Independent", Op::Batch { ops: Vec::new() }).unwrap();
+        }
+        task.close_undo(&mut s);
+        assert_eq!(s.undo.len(), 1000);
+        assert!(s.undo.iter().all(|entry| entry.label == "Independent"));
+        batch(&mut s, &mut task);
+        batch(&mut s, &mut task);
+        task.close_undo(&mut s);
+        s.undo_step().unwrap();
+        assert_eq!(s.catalog.len(), 2);
+        assert_eq!(s.undo_step().unwrap(), "Independent");
     }
 
     #[test]
