@@ -1882,6 +1882,17 @@ impl Session {
         self.commits
     }
 
+    /// Fold a command's last `steps` before its next batch could push the first of them out of history.
+    /// Return how many remain, including any that [`Session::merge_undo`] had to keep apart.
+    pub fn make_undo_room(&mut self, steps: usize, next: usize, label: impl FnOnce() -> String) -> usize {
+        if steps.saturating_add(next) <= UNDO_LIMIT {
+            return steps;
+        }
+        let before = self.undo.len();
+        self.merge_undo(steps, &label());
+        steps - (before - self.undo.len())
+    }
+
     /// Fold the last `n` undo steps into one, labelled `label` (commands that commit step by step because each op
     /// depends on the state the previous one left). They stay apart when one of them moved a folder or was applied in
     /// part, or when the files they moved can't each be moved back by one move as undoing them one by one would

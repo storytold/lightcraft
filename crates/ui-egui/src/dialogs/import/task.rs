@@ -71,7 +71,9 @@ pub struct ImportTask {
     not_converted: Vec<String>,
     /// Why each imported photo that converts a negative has no measurement of its scan.
     not_measured: Vec<String>,
-    undo0: usize,
+    /// Contiguous undo steps from the batches this import committed, and the history they left.
+    undo_steps: usize,
+    undo_tail: Option<(u64, u64, usize)>,
     first: Option<u64>,
     /// Reading a folder for the Local view: the photos stay out of the library, and nothing is
     /// selected or announced as added.
@@ -210,8 +212,8 @@ impl ImportTask {
     }
 
     /// An import of `paths` (files or folders) with `library.import` params (without `paths`).
-    pub fn new(paths: Vec<String>, params: Value, undo0: usize, browse: bool) -> Self {
-        ImportTask { total: paths.len(), queue: paths, params, undo0, browse, ..Default::default() }
+    pub fn new(paths: Vec<String>, params: Value, browse: bool) -> Self {
+        ImportTask { total: paths.len(), queue: paths, params, browse, ..Default::default() }
     }
 
     /// An Auto Import (see [`ImportTask::auto`]).
@@ -379,7 +381,6 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
     if queue.is_empty() {
         return Err("no photos selected".into());
     }
-    let undo0 = app.session.undo.len();
     let mode = match (d.copy, d.move_files) {
         (false, _) => "add",
         (true, false) => "copy",
@@ -436,6 +437,8 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
     let mut check = params.clone();
     check["paths"] = json!(queue);
     lightcraft_engine::cmd::library::import_params(&app.session, &check).map_err(|e| e.to_string())?;
+    // The review can create the destination album before the worker starts.
+    let before = undo_tail(&app.session);
     if let Some(name) = new_album {
         let r = app.session.execute("album.create", &json!({"name": name})).map_err(|e| e.to_string())?;
         if let Some(a) = r["id"].as_u64() {
@@ -443,7 +446,8 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
         }
     }
     let total = queue.len();
-    let mut task = ImportTask::new(queue, params, undo0, false);
+    let mut task = ImportTask::new(queue, params, false);
+    task.record_batch(&mut app.session, before);
     task.listed = app.review_listed.take();
     app.import = Some(task);
     app.renderer.forget_imports();
@@ -456,9 +460,8 @@ pub fn start_paths(app: &mut LightcraftApp, paths: Vec<String>) -> Result<Value,
     if running(app) {
         return Err(crate::i18n::tr("An import is running").to_string());
     }
-    let undo0 = app.session.undo.len();
     let total = paths.len();
-    app.import = Some(ImportTask::new(paths, json!({"mode": "add"}), undo0, false));
+    app.import = Some(ImportTask::new(paths, json!({"mode": "add"}), false));
     Ok(json!({"importing": total}))
 }
 
@@ -474,8 +477,6 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
                 app.import = Some(task);
                 return;
             }
-            // (what the synchronize did while this waited stays its own undo step)
-            task.undo0 = app.session.undo.len();
         }
         let mut p = task.params.clone();
         p["paths"] = json!(task.queue);
@@ -557,8 +558,7 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     if finished && !task.cleanup_started {
         // Close the import undo group before the user can edit during cleanup.
-        let steps = app.session.undo.len().saturating_sub(task.undo0);
-        app.session.merge_undo(steps, &undo_label(&task));
+        task.close_undo(&mut app.session);
         task.cleanup_started = true;
         if let Some(guard) = &task.guard {
             guard.set_cancellable(false);
@@ -571,11 +571,42 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     finish(app, ctx, task);
 }
 
-/// Add one readied batch to the catalog (an undo step merged into the import's at the end).
+fn undo_tail(s: &lightcraft_engine::Session) -> (u64, u64, usize) {
+    (s.library_generation(), s.commits(), s.undo.len())
+}
+
+impl ImportTask {
+    fn record_batch(&mut self, s: &mut lightcraft_engine::Session, before: (u64, u64, usize)) {
+        // A duplicate can commit nothing, and a save error can follow a successful commit.
+        let added = usize::try_from(s.commits().wrapping_sub(before.1)).unwrap_or(0);
+        if added == 0 {
+            return;
+        }
+        // An intervening edit or Undo ends the contiguous run. Count commits because a full stack
+        // loses a step from the bottom for each one added at the top.
+        if self.undo_tail != Some(before) {
+            self.undo_steps = 0;
+        }
+        self.undo_steps = self.undo_steps.saturating_add(added).min(s.undo.len());
+        // The next batch can commit the photos, a new album and album membership. Fold only
+        // when those could push out the first step of an import longer than the history.
+        self.undo_steps = s.make_undo_room(self.undo_steps, 3, || undo_label(self));
+        self.undo_tail = Some(undo_tail(s));
+    }
+
+    fn close_undo(&self, s: &mut lightcraft_engine::Session) {
+        if self.undo_tail == Some(undo_tail(s)) {
+            s.merge_undo(self.undo_steps, &undo_label(self));
+        }
+    }
+}
+
+/// Add one readied batch to the catalog.
 fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightcraft_engine::import::Prepared) {
     let Some(run) = task.run.as_ref() else { return };
     let n = prepared.len();
     let (opts, now, album, album_name) = (&run.opts, run.now.as_str(), run.album, run.album_name.clone());
+    let before = undo_tail(&app.session);
     let r = app.session.execute_fn("library.import", |s| {
         let report = lightcraft_engine::import::commit_batch(s, opts, now, prepared, &mut task.cleanup)?;
         lightcraft_engine::cmd::library::import_batch_done(s, report, album, album_name.as_deref())
@@ -642,6 +673,7 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
             }
         }
     }
+    task.record_batch(&mut app.session, before);
 }
 
 /// Every XMP warning in the log with its photo (#3050): the toast counts photos without naming them
@@ -1024,6 +1056,104 @@ fn show_existing(app: &mut LightcraftApp, ctx: &egui::Context, existing: &[u64])
     true
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod undo_tests {
+    use super::*;
+    use lightcraft_engine::{Session, catalog::Op, import::ImportJob};
+
+    #[test]
+    fn two_batches_take_one_undo_when_the_history_is_full_or_fills_mid_import() {
+        let dir = tempfile::tempdir().unwrap();
+        for history in [999, 1000] {
+            let mut s = Session::new();
+            // Fill the older history cheaply, then make an edit whose effect must survive the import's Undo.
+            for _ in 1..history {
+                s.commit("Older", Op::Batch { ops: Vec::new() }).unwrap();
+            }
+            s.execute("album.create", &json!({"name": "Before"})).unwrap();
+            assert_eq!(s.undo.len(), history);
+            let prior = s.catalog.albums().count();
+            s.media.file_probe = Some(std::sync::Arc::new(|p: &str| {
+                Ok(lightcraft_engine::media::ProbeInfo {
+                    width: 60,
+                    height: 40,
+                    format: "JPEG".into(),
+                    content_hash: Some(p.into()),
+                    ..Default::default()
+                })
+            }));
+            let mut job = ImportJob::new(&mut s, Default::default()).unwrap();
+            let mut app = LightcraftApp::new(s, crate::Services { png: None, ..Default::default() });
+            let mut task = ImportTask::new(vec![], json!({"mode": "add"}), false);
+            // Supply the batches in order without depending on the speed of the worker.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            for name in ["one.jpg", "two.jpg"] {
+                let path = dir.path().join(name);
+                std::fs::write(&path, name).unwrap();
+                tx.send(job.prepare_files(vec![path.to_string_lossy().into_owned()], &cancel)).unwrap();
+            }
+            tx.send(Default::default()).unwrap();
+            drop(tx);
+            task.run = Some(ImportRun {
+                runner: Runner::Thread(rx),
+                cancel,
+                total: job.total.clone(),
+                done: job.done.clone(),
+                now: job.now().to_string(),
+                opts: job.opts.clone(),
+                album: None,
+                album_name: None,
+            });
+            let (done, cleanup) = std::sync::mpsc::channel();
+            task.cleanup_result = Some(cleanup);
+            let ctx = egui::Context::default();
+            app.import = Some(task);
+            tick(&mut app, &ctx);
+            assert_eq!(app.session.catalog.len(), 2);
+            app.import.as_mut().unwrap().cancelled = history == 999;
+            tick(&mut app, &ctx);
+            assert!(app.import.as_ref().unwrap().cleanup_started);
+            app.session.execute("album.create", &json!({"name": "During cleanup"})).unwrap();
+            done.send(0).unwrap();
+            tick(&mut app, &ctx);
+            assert!(app.import.is_none());
+            let s = &mut app.session;
+            s.undo_step().unwrap();
+            assert_eq!(s.catalog.len(), 2, "the edit during cleanup has its own step");
+            s.undo_step().unwrap();
+            assert!(s.catalog.is_empty(), "both batches left together from {history} steps");
+            assert_eq!(s.catalog.albums().count(), prior, "the earlier edit stayed");
+            s.undo_step().unwrap();
+            assert_eq!(s.catalog.albums().count(), prior - 1, "the previous step was independent");
+            s.redo_step().unwrap();
+            s.redo_step().unwrap();
+            assert_eq!((s.catalog.len(), s.catalog.albums().count()), (2, prior));
+        }
+    }
+
+    #[test]
+    fn an_import_longer_than_history_keeps_its_first_batch() {
+        use lightcraft_engine::catalog::{Photo, Source};
+        let mut s = Session::new();
+        let mut task = ImportTask::default();
+        for i in 0..1001 {
+            let before = undo_tail(&s);
+            let id = s.catalog.alloc_photo_id();
+            let photo = Photo::new(id, Source::Demo { scene: 1 }, &format!("{i}.jpg"), "JPEG", 60, 40, "2026-01-01T00:00:00");
+            s.commit("Batch", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+            task.imported += 1;
+            task.record_batch(&mut s, before);
+        }
+        task.close_undo(&mut s);
+        assert_eq!(s.undo.len(), 1);
+        assert_eq!(s.undo_step().unwrap(), undo_label(&task));
+        assert!(s.catalog.is_empty());
+        s.redo_step().unwrap();
+        assert_eq!(s.catalog.len(), task.imported);
+    }
+}
+
 #[cfg(test)]
 mod kept_profile_tests {
     use super::*;
@@ -1034,7 +1164,7 @@ mod kept_profile_tests {
     fn an_auto_import_with_warnings_says_which_photos_kept_their_profile() {
         let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
         let ctx = egui::Context::default();
-        let mut task = ImportTask::new(Vec::new(), json!({"mode": "add"}), 0, false).auto();
+        let mut task = ImportTask::new(Vec::new(), json!({"mode": "add"}), false).auto();
         (task.imported, task.kept_own_profile) = (2, 1);
         task.warnings.push(ImportWarning {
             path: "/photos/a.jpg".into(),
@@ -1055,7 +1185,7 @@ mod kept_profile_tests {
         let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
         assert!(toast.contains(reason) && toast.contains("kept its own profile") && toast.contains("Import warnings"), "{toast}");
         // a sidecar or other non-photo that failed its probe is skipped on purpose: no failure toast
-        let mut skipped = ImportTask::new(Vec::new(), json!({"mode": "add"}), 0, false).auto();
+        let mut skipped = ImportTask::new(Vec::new(), json!({"mode": "add"}), false).auto();
         (skipped.imported, skipped.failed) = (1, 1);
         app.ui.toast = None;
         quiet_finish(&mut app, &ctx, &skipped);
@@ -1075,7 +1205,7 @@ mod kept_profile_tests {
             quiet_finish(app, &ctx, browse);
             app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default()
         };
-        let mut browse = ImportTask::new(Vec::new(), json!({"mode": "add"}), 0, true);
+        let mut browse = ImportTask::new(Vec::new(), json!({"mode": "add"}), true);
         (browse.imported, browse.kept_own_profile) = (3, 2);
         let toast = toast_of(&mut app, &browse);
         assert!(toast.contains("2 photos kept their own profile") && !toast.contains("dded") && !toast.contains("mported"), "{toast}");
@@ -1102,7 +1232,7 @@ mod kept_profile_tests {
     fn a_browse_with_warnings_still_says_which_photos_were_not_readable() {
         let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
         let ctx = egui::Context::default();
-        let mut browse = ImportTask::new(Vec::new(), json!({"mode": "add"}), 0, true);
+        let mut browse = ImportTask::new(Vec::new(), json!({"mode": "add"}), true);
         (browse.imported, browse.failed, browse.kept_own_profile) = (3, 2, 1);
         browse.warnings.push(ImportWarning {
             path: "/photos/a.jpg".into(),
