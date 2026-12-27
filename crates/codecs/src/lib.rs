@@ -181,14 +181,16 @@ pub fn decode(bytes: &[u8], opts: DecodeOptions) -> Result<Decoded> {
     std::panic::catch_unwind(|| decode_unguarded(bytes, format, &opts)).unwrap_or_else(|_| Err(Error::Malformed(format, "decoder panicked".into())))
 }
 
-/// Only a smaller copy of the picture kept in the file, which a small [`decode`] reads instead of the whole one
-/// (a HEIF's thumbnail), of at most `copy_pixels` (a larger copy is refused before it is decoded): `Ok(None)` when
-/// the file keeps none that serves `opts` (and for every format but HEIF).
-pub fn decode_copy(bytes: &[u8], opts: DecodeOptions, copy_pixels: u64) -> Result<Option<Decoded>> {
+/// [`decode`] of `bytes` with each picture it may pick held to what the caller priced, before that picture is decoded:
+/// a smaller copy of the picture kept in the file (a HEIF's thumbnail, which a small request reads first) only when it
+/// has at most `copy_pixels` (a larger one is refused before it is read, and the whole picture is taken instead), the
+/// whole picture only when `whole` (the caller can hold it). `Ok(None)`: no picture it may pick serves `opts`. Every
+/// format but HEIF keeps one picture only: the whole one.
+pub fn decode_within(bytes: &[u8], opts: DecodeOptions, copy_pixels: u64, whole: bool) -> Result<Option<Decoded>> {
     if sniff(bytes) != Some(Format::Heif) {
-        return Ok(None);
+        return if whole { decode(bytes, opts).map(Some) } else { Ok(None) };
     }
-    let decoded = std::panic::catch_unwind(|| heif::decode_from(bytes, &opts, copy_pixels, false))
+    let decoded = std::panic::catch_unwind(|| heif::decode_from(bytes, &opts, copy_pixels, whole))
         .unwrap_or_else(|_| Err(Error::Malformed(Format::Heif, "decoder panicked".into())))?;
     if let Some(d) = &decoded {
         check_has_pixels(Format::Heif, &d.image)?;
@@ -297,6 +299,7 @@ pub fn read_size_unguarded(bytes: &[u8], format: Format) -> Result<(u32, u32)> {
         Format::Jxl => jxl::size(bytes),
         Format::Gif | Format::Bmp => other::size(bytes, format),
         Format::Jpeg => jpeg::size(bytes),
+        Format::Tiff => tiff_codec::size(bytes),
         _ => read_header_unguarded(bytes, format).map(|h| (h.width, h.height)),
     }
 }

@@ -1428,6 +1428,38 @@ fn dng_with_preview(raw: &lightcraft_raw::RawImage, jpeg: &[u8], xmp: Option<Str
 
 const CONVERTER: Option<&str> = Some("Adobe DNG Converter");
 
+/// Issue #4790: the embedded preview a raw that can't be decoded shows instead is admitted as the picture it is, before
+/// it is decoded: past the ceiling it is a memory error, within it the preview is shown as before.
+#[test]
+fn the_preview_a_raw_falls_back_to_is_admitted_before_it_is_decoded() {
+    use crate::memory::admission::{Ceiling, admit_image};
+    let file = cr3_with_preview(48, 32);
+    assert!(lightcraft_raw::decode(&file).is_err(), "the raw can't be decoded");
+    let ceiling = |bytes: u64| Ceiling { ram: Some(bytes / 2), swap: Some(0), ..Default::default() };
+    let jpeg = lightcraft_raw::embedded_preview(&file).unwrap();
+    // the least an (even) ceiling must hold for the preview's decode, as an image file of its own is priced
+    let need = |edge| {
+        let (mut lo, mut hi) = (0u64, 1u64 << 40);
+        while hi - lo > 2 {
+            let mid = (lo + hi) / 4 * 2;
+            if admit_image(&jpeg, edge, ceiling(mid)).is_ok() { hi = mid } else { lo = mid }
+        }
+        hi
+    };
+    let (small, whole) = (need(24), need(usize::MAX));
+    assert!(small > 2 && whole > 2);
+    let display = |c| super::load::load_vec_reduced_within(file.clone(), 24, c).map(|(img, info, _)| (img, info));
+    let full = |c| super::load::load_vec_within(file.clone(), usize::MAX, c);
+    for (read, need, what) in [(&display as &dyn Fn(Ceiling) -> Result<_, String>, small, "display read"), (&full, whole, "full read")] {
+        let refused = read(ceiling(need - 2)).map(|_| ()).unwrap_err();
+        assert!(refused.contains("memory"), "{what}: refused before it is decoded: {refused}");
+        let (img, info) = read(ceiling(need)).unwrap();
+        assert!(!info.raw && img.width > 0, "{what}: within the ceiling, the preview");
+        let (img, info) = read(Default::default()).unwrap();
+        assert!(!info.raw && img.width > 0, "{what}: as before");
+    }
+}
+
 /// Issue #4790: a raw this computer could never hold is an error for a full read (export) and for a display read
 /// alike, although it holds an embedded JPEG: callers take what the loader returns as the photo, and a photo with a
 /// Smart Preview falls back to it only on an error.

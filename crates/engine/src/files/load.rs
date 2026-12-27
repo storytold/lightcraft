@@ -1,5 +1,5 @@
 use super::colour::bin_factor;
-use super::preview::{fit_box, load_embedded_preview};
+use super::preview::{fit_box, load_embedded_preview_within};
 use super::probe::preview_reason;
 use super::{Arc, CameraColourModel, DcpProfile, DenoiseSpec, Filter, HIGHLIGHT_CLIP, Orientation, Rgb32f, SourceInfo, fit, xy_to_temp_tint};
 use crate::media::RawDecode;
@@ -133,10 +133,12 @@ fn load_bytes_now(
         let mut raw = match decoded.map_err(|e| preview_reason(&bytes, e)) {
             Ok(r) => r,
             Err(Ok(why)) => {
-                // show the camera's embedded JPEG (rendered, not raw) until the variant is supported
-                return load_embedded_preview(&bytes, max_edge)
-                    .map(|(img, info)| (img, None, info, false))
-                    .ok_or_else(|| super::probe::no_preview_error(&why));
+                // show the camera's embedded JPEG (rendered, not raw) until the variant is supported, admitted as the
+                // picture it is before it is decoded
+                return match load_embedded_preview_within(&bytes, max_edge, ceiling) {
+                    Some(preview) => preview.map(|(img, info)| (img, None, info, false)),
+                    None => Err(super::probe::no_preview_error(&why)),
+                };
             }
             Err(Err(e)) => return Err(e),
         };
@@ -346,10 +348,15 @@ fn load_bytes_now(
             used_reduced,
         ));
     }
-    // (a HEIF's thumbnail serves a small request even when its primary image can't be held)
-    let d = match admit() {
-        Ok(()) => lightcraft_codecs::decode(&bytes, fit_box(max_edge)).map_err(|e| e.to_string())?,
-        Err(why) => lightcraft_codecs::decode_copy(&bytes, fit_box(max_edge), ceiling.image_copy_pixels()).ok().flatten().ok_or(why)?,
+    // Every picture the decoder may pick is priced before it is decoded: the whole one by its admission, a smaller copy
+    // kept in the file (a HEIF's thumbnail, which serves a small request even when the whole picture can't be held) by
+    // the decoder, against the ceiling, whichever way the whole one's admission went.
+    let whole = admit();
+    let d = match (lightcraft_codecs::decode_within(&bytes, fit_box(max_edge), ceiling.image_copy_pixels(), whole.is_ok()), whole) {
+        (Ok(Some(d)), _) => d,
+        (_, Err(why)) => return Err(why),
+        (Err(e), Ok(())) => return Err(e.to_string()),
+        (Ok(None), Ok(())) => return Err("no image decoded".into()),
     };
     drop(bytes);
     let orientation = Orientation::from_exif(d.orientation);

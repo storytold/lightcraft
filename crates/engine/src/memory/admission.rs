@@ -137,7 +137,8 @@ impl Ceiling {
     }
 
     /// The most pixels an image's embedded thumbnail may have to be decoded instead of the image: its
-    /// decoder refuses a larger one before reading it (`lightcraft_codecs::decode_copy`).
+    /// decoder refuses a larger one before reading it, whether or not the image itself is admitted
+    /// (`lightcraft_codecs::decode_within`).
     pub(crate) fn image_copy_pixels(self) -> u64 {
         self.holds(COPY_PIXEL_BYTES)
     }
@@ -235,7 +236,13 @@ fn header(bytes: &[u8], edge: usize) -> Option<(PhotoSize, Reads)> {
     if lightcraft_raw::probe(bytes).is_some() {
         return None;
     }
-    let size = PhotoSize::from_header(bytes)?;
+    image_header(bytes, edge)
+}
+
+/// [`header`] of `bytes` read as an image, also when they are a raw's (the stand-in its embedded preview is read from:
+/// [`admit_image`]).
+fn image_header(bytes: &[u8], edge: usize) -> Option<(PhotoSize, Reads)> {
+    let size = PhotoSize::of_image(bytes)?;
     let reads = match lightcraft_codecs::jpeg_decode_buffers(bytes, crate::files::fit_box(edge)) {
         Some(buffers) => Reads::Jpeg(buffers),
         None => lightcraft_codecs::decode_canvas_bytes(bytes).map_or(Reads::Whole, Reads::Coded),
@@ -293,6 +300,13 @@ pub(crate) fn admit_raw(info: &lightcraft_raw::RawInfo, file: u64, edge: usize, 
 /// decode reports what is wrong with the file. A raw is admitted here too: [`admit_raw`] prices it once decoded.
 pub(crate) fn admit_file(bytes: &[u8], edge: usize, ceiling: Ceiling) -> Result<(), String> {
     let Some((size, reads)) = header(bytes, edge) else { return Ok(()) };
+    admit_decode(size, reads, ceiling)
+}
+
+/// [`admit_file`] of `bytes` read as an image, also when they are a raw's: the picture a raw that can't be decoded shows
+/// instead (its embedded preview, or the file read as the TIFF it is), before that is decoded.
+pub(crate) fn admit_image(bytes: &[u8], edge: usize, ceiling: Ceiling) -> Result<(), String> {
+    let Some((size, reads)) = image_header(bytes, edge) else { return Ok(()) };
     admit_decode(size, reads, ceiling)
 }
 
@@ -762,6 +776,39 @@ mod tests {
         let smaller = holding(128 * 96 * COPY_PIXEL_BYTES - COPY_PIXEL_BYTES);
         assert!(load(&with, smaller).unwrap_err().contains("memory"), "a thumbnail past the ceiling is not decoded");
         assert!(load(&with, Ceiling::default()).is_ok_and(|img| is_flat(&img)), "as before");
+    }
+
+    /// A HEIC whose primary image is admitted still holds its thumbnail to the ceiling before it is decoded: a
+    /// thumbnail that costs more than the ceiling holds is not decoded, and the admitted primary is shown instead.
+    /// A file whose thumbnail fits is read as before, from the thumbnail alone.
+    #[test]
+    fn a_heic_thumbnail_is_held_to_the_ceiling_when_its_primary_is_admitted() {
+        use craft_heif::testdata::{Spec, TILE, build};
+        if !lightcraft_codecs::Format::Heif.can_decode() {
+            lightcraft_testkit::skip!(Feature, "HEIF decoding is off in this build");
+            return;
+        }
+        // the primary is light on its left, dark on its right; its thumbnail, a 4 × 4 grid of one tile of its top left
+        // corner (light), is flat and four times the primary's pixels: it costs more than the primary does
+        let photo = |x: u32, _: u32| if x < TILE { [200u16, 128, 128] } else { [40, 128, 128] };
+        let side = 2 * TILE;
+        let file = build(&Spec { thumbnail_tile_repeats: 4, ..Spec::new(side, side, &photo) });
+        let thumb_px = u64::from(4 * TILE).pow(2);
+        let primary = floor_of(&file, 40);
+        assert!(primary < thumb_px * COPY_PIXEL_BYTES, "the thumbnail costs more than the primary ({primary})");
+        let load = |ceiling| crate::files::load_vec_reduced_within(file.clone(), 40, ceiling).map(|(img, _, _)| img);
+        let is_flat = |img: &lightcraft_raster::Rgb32f| img.data.iter().all(|p| (0..3).all(|c| (p[c] - img.data[0][c]).abs() < 1e-3));
+        // just short of the thumbnail's price: the primary is admitted, the thumbnail refused before it is decoded
+        let short = holding(thumb_px * COPY_PIXEL_BYTES - 2);
+        assert!(admit_file(&file, 40, short).is_ok(), "the primary is admitted");
+        let img = load(short).unwrap();
+        assert!(!is_flat(&img) && img.width.max(img.height) <= 40, "the primary, not the thumbnail past the ceiling");
+        // at its price, and with memory unknown, the thumbnail is read as before
+        assert!(load(holding(thumb_px * COPY_PIXEL_BYTES)).is_ok_and(|img| is_flat(&img)), "a thumbnail within the ceiling");
+        assert!(load(Ceiling::default()).is_ok_and(|img| is_flat(&img)), "as before");
+        // a ceiling that holds neither refuses the primary, and decodes nothing
+        let neither = holding(primary - 2);
+        assert!(load(neither).unwrap_err().contains("memory"), "both refused");
     }
 
     /// A cropped HEIC is priced at least at the canvas it is decoded on at its coded size, not only at the smaller

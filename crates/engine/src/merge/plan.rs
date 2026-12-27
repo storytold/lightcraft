@@ -71,12 +71,19 @@ impl PhotoSize {
     /// From the file's header, as an import reads it, without decoding pixels: `None` when it
     /// can't be read, or the format has no header reader (its "header" would be a decode).
     pub(crate) fn from_header(bytes: &[u8]) -> Option<PhotoSize> {
-        use lightcraft_codecs::Format;
         let file = bytes.len() as u64;
         if lightcraft_raw::probe(bytes).is_some() {
             // the geometry alone: an ERF's or MEF's import probe decodes its samples for a white balance
             return PhotoSize::of_raw(&lightcraft_raw::probe_geometry(bytes).ok()?, file);
         }
+        PhotoSize::of_image(bytes)
+    }
+
+    /// [`PhotoSize::from_header`] of `bytes` read as an image, also when they are a raw's (a raw read as the TIFF it is,
+    /// or the JPEG it keeps as its preview): the picture its image decoder decodes.
+    pub(crate) fn of_image(bytes: &[u8]) -> Option<PhotoSize> {
+        use lightcraft_codecs::Format;
+        let file = bytes.len() as u64;
         match lightcraft_codecs::sniff(bytes)? {
             Format::Jpeg
             | Format::Png

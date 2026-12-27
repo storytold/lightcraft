@@ -67,10 +67,76 @@ pub(crate) fn header(bytes: &[u8]) -> Result<(u32, u32, u16)> {
     craft_image_codecs::tiff_probe::header(bytes, DecodeOptions::default().max_pixels).map_err(probe_error)
 }
 
+/// The stored size of the page [`decode`] opens, from the file's directories alone: the first full-resolution page,
+/// not a reduced copy or a mask stored before it (the first directory, which [`header`] reads).
+pub(crate) fn size(bytes: &[u8]) -> Result<(u32, u32)> {
+    let info = craft_image_codecs::tiff_info(bytes).map_err(err)?;
+    let page = info.default_page().and_then(|i| info.pages.get(i)).ok_or_else(|| err("no image directory"))?;
+    if page.width == 0 || page.height == 0 {
+        return Err(err("zero dimension"));
+    }
+    Ok((page.width, page.height))
+}
+
 fn probe_error(error: craft_image_codecs::tiff_probe::Error) -> Error {
     match error {
         craft_image_codecs::tiff_probe::Error::TooLarge { width, height } => Error::TooLarge(u64::from(width), u64::from(height)),
         craft_image_codecs::tiff_probe::Error::Unsupported(reason) => Error::Unsupported(F, reason),
         craft_image_codecs::tiff_probe::Error::Malformed(message) => err(message),
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    /// A little-endian TIFF of 8-bit grey directories, in file order: (width, height, NewSubfileType).
+    fn tiff(dirs: &[(u16, u16, u32)]) -> Vec<u8> {
+        let mut b = b"II*\0\0\0\0\0".to_vec();
+        let mut link = 4;
+        for &(w, h, kind) in dirs {
+            let strip = b.len() as u32;
+            b.extend((0..u32::from(w) * u32::from(h)).map(|i| (i * 7 % 256) as u8));
+            let ifd = b.len() as u32;
+            b[link..link + 4].copy_from_slice(&ifd.to_le_bytes());
+            let tags: [(u16, u16, u32); 9] = [
+                (254, 4, kind),
+                (256, 3, u32::from(w)),
+                (257, 3, u32::from(h)),
+                (258, 3, 8),
+                (259, 3, 1),
+                (262, 3, 1),
+                (273, 4, strip),
+                (277, 3, 1),
+                (279, 4, u32::from(w) * u32::from(h)),
+            ];
+            b.extend((tags.len() as u16).to_le_bytes());
+            for (tag, ty, value) in tags {
+                b.extend(tag.to_le_bytes());
+                b.extend(ty.to_le_bytes());
+                b.extend(1u32.to_le_bytes());
+                b.extend(if ty == 3 {
+                    (value as u16).to_le_bytes().into_iter().chain([0, 0]).collect::<Vec<_>>()
+                } else {
+                    value.to_le_bytes().to_vec()
+                });
+            }
+            link = b.len();
+            b.extend(0u32.to_le_bytes());
+        }
+        b
+    }
+
+    /// The size a decode is planned and priced by is that of the page it decodes: a reduced copy stored first is not
+    /// the picture.
+    #[test]
+    fn the_size_is_that_of_the_page_a_decode_opens() {
+        let reduced_first = tiff(&[(4, 3, 1), (32, 24, 0)]);
+        let d = crate::decode(&reduced_first, crate::DecodeOptions::default()).unwrap();
+        assert_eq!((d.source_width, d.source_height), (32, 24), "the decoder opens the full-resolution page");
+        assert_eq!(crate::read_size(&reduced_first).unwrap(), (d.source_width, d.source_height), "its size, not the first directory's");
+        let plain = tiff(&[(32, 24, 0), (4, 3, 1)]);
+        assert_eq!(crate::read_size(&plain).unwrap(), (32, 24), "a first directory that is the picture, as before");
+        let only_reduced = tiff(&[(4, 3, 1)]);
+        let d = crate::decode(&only_reduced, crate::DecodeOptions::default()).unwrap();
+        assert_eq!(crate::read_size(&only_reduced).unwrap(), (d.source_width, d.source_height), "a file of reduced copies alone");
     }
 }

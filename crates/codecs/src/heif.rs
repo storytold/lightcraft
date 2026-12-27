@@ -194,6 +194,32 @@ mod tests {
         assert!(matches!(&r, Err(crate::Error::Unsupported(Format::Heif, why)) if why.contains("sequence")), "{r:?}");
     }
 
+    /// Each picture a decode may pick is held to its own price: a thumbnail over `copy_pixels` is not decoded (the
+    /// whole picture is, when `whole`), and nothing is decoded when neither may be.
+    #[cfg(feature = "heif")]
+    #[test]
+    fn decode_within_holds_each_picture_it_may_pick_to_its_price() {
+        use craft_heif::testdata::{Spec, build};
+        let light = |_: u32, _: u32| [200u16, 128, 128];
+        let dark = |_: u32, _: u32| [40u16, 128, 128];
+        let file = build(&Spec { thumbnail: Some(&dark), ..Spec::new(256, 192, &light) });
+        let small = crate::DecodeOptions::fit(100, 100);
+        let thumb = 128 * 96;
+        // which picture was decoded: the dark thumbnail or the light primary
+        let pick = |d: Option<crate::Decoded>| d.map(|d| if d.image.data[0][1] < 0.2 { "thumbnail" } else { "primary" });
+        let within = |copy, whole| pick(crate::decode_within(&file, small, copy, whole).unwrap());
+        assert_eq!(within(thumb, true), Some("thumbnail"), "the thumbnail at its price");
+        assert_eq!(within(thumb, false), Some("thumbnail"), "the thumbnail alone");
+        assert_eq!(within(thumb - 1, true), Some("primary"), "a thumbnail past its price: the whole picture");
+        assert_eq!(within(thumb - 1, false), None, "neither");
+        assert_eq!(pick(crate::decode(&file, small).ok()), within(u64::MAX, true), "an ordinary decode");
+        let pixels = [10u8, 120, 230, 80, 40, 20];
+        let png =
+            crate::encode::encode_png(&crate::encode::EncodeImage::new(2, 1, 3, crate::encode::Samples::U8(&pixels)), &Default::default()).unwrap();
+        assert!(crate::decode_within(&png, small, 0, true).unwrap().is_some(), "another format: its one picture");
+        assert!(crate::decode_within(&png, small, u64::MAX, false).unwrap().is_none(), "nothing it may pick");
+    }
+
     /// The canvas a decode fills is the coded picture, before its crop: larger than the picture the size tells.
     #[cfg(feature = "heif")]
     #[test]
