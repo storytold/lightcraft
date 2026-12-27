@@ -2564,5 +2564,6 @@
   "Force Quit": "Вийти примусово",
   "Cancel Quit": "Скасувати вихід",
   "Waiting for Trash to finish": "Очікування завершення операції зі смітником",
-  "Wait for Move Files to Trash to finish before switching libraries": "Перш ніж змінити бібліотеку, дочекайтеся завершення переміщення файлів до смітника"
+  "Wait for Move Files to Trash to finish before switching libraries": "Перш ніж змінити бібліотеку, дочекайтеся завершення переміщення файлів до смітника",
+  "the craft-fonts families": "родини шрифтів craft-fonts"
 }

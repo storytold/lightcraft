@@ -56,7 +56,7 @@ impl DevelopSettings {
 
     /// [`Self::to_json`] with the defaults it leaves out stated explicitly, for JSON that is copied, merged, scaled
     /// or compared key by key (copy / paste, presets, Auto Sync): Remove Hot Pixels, AI Denoise, AI Defringe, Lens
-    /// Blur, and the channel mixer when it is the identity. A merge needs to see a default value when copying it must
+    /// Blur (its bokeh shape included), and the channel mixer when it is the identity. A merge needs to see a default value when copying it must
     /// clear the target's setting, and a partial `channel_mixer` would otherwise zero the coefficients it doesn't name,
     /// a mix returning to the identity would not sync, and a preset applied at an amount would not find its base value
     /// (issue #2158). The stored JSON leaves these defaults out so existing settings keep their hashes.
@@ -86,6 +86,8 @@ impl DevelopSettings {
             lens_blur.insert("blur_strokes".into(), serde_json::json!(b.blur_strokes));
             lens_blur.insert("shape".into(), serde_json::json!(b.shape));
             lens_blur.insert("area".into(), serde_json::json!(b.area));
+            // a Circle bokeh is left out too: copying it over another shape must turn that back into a circle
+            lens_blur.insert("bokeh".into(), serde_json::json!(b.bokeh));
         }
         if let (Some(o), Ok(m)) = (v.as_object_mut(), serde_json::to_value(self.channel_mixer)) {
             o.entry("channel_mixer").or_insert(m);
@@ -383,6 +385,7 @@ impl DevelopSettings {
                     || a.blur_strokes != b.blur_strokes
                     || a.shape != b.shape
                     || a.area != b.area
+                    || a.bokeh != b.bokeh
             }
             _ => false,
         }
@@ -590,6 +593,26 @@ mod tests {
         assert!(on.to_json().get("hdr").is_some());
         assert_ne!(on.hash64(), s.hash64());
         assert_eq!(DevelopSettings::from_json(&on.to_json()).unwrap(), on);
+    }
+
+    #[test]
+    fn a_circle_bokeh_is_not_serialized_so_existing_hashes_stay() {
+        let mut s = DevelopSettings::default();
+        s.lens_blur.enabled = true;
+        s.lens_blur.amount = 40.0;
+        assert!(s.to_json()["lens_blur"].get("bokeh").is_none(), "Circle must not change the settings JSON or hash64");
+        for b in Bokeh::ALL.into_iter().skip(1) {
+            let mut shaped = s.clone();
+            shaped.lens_blur.bokeh = b;
+            assert!(shaped.to_json()["lens_blur"].get("bokeh").is_some(), "{b:?}");
+            assert_ne!(shaped.hash64(), s.hash64(), "{b:?}");
+            assert_eq!(DevelopSettings::from_json(&shaped.to_json()).unwrap(), shaped);
+        }
+        let read = |v: &str| s.merged(&json!({"lens_blur": {"bokeh": v}})).unwrap().lens_blur.bokeh;
+        assert_eq!(read("blades5"), Bokeh::Blades5);
+        assert_eq!(read("catEye"), Bokeh::CatEye);
+        // a shape this build doesn't know is a circle
+        assert_eq!(read("heart"), Bokeh::Circle);
     }
 
     #[test]
@@ -806,6 +829,18 @@ mod tests {
     }
 
     #[test]
+    fn copying_a_circle_bokeh_over_a_ring_makes_it_a_circle() {
+        let mut target = DevelopSettings::default();
+        target.lens_blur.bokeh = Bokeh::Ring;
+        let source = DevelopSettings::default();
+        assert!(source.to_json()["lens_blur"].get("bokeh").is_none(), "the stored JSON still leaves a circle out");
+        let pasted = target.merged(&source.to_json_for_merge()).unwrap();
+        assert_eq!(pasted.lens_blur.bokeh, Bokeh::Circle);
+        let group = presets::extract_groups(&source, &[presets::SettingsGroup::LensBlur]);
+        assert_eq!(presets::apply_partial(&target, &group, 1.0).lens_blur.bokeh, Bokeh::Circle);
+    }
+
+    #[test]
     fn copying_lens_blur_brings_back_the_fields_left_out_at_their_defaults() {
         let mut source = DevelopSettings::default();
         source.lens_blur.enabled = true;
@@ -936,6 +971,13 @@ mod tests {
         straight.curve.master =
             vec![lightcraft_geom::Point::new(0.0, 0.0), lightcraft_geom::Point::new(0.5, 0.5), lightcraft_geom::Point::new(1.0, 1.0)];
         assert!(marked(&straight).is_empty());
+
+        // a bokeh shape alone is a Lens Blur edit, and going back to Circle clears it
+        let mut ringed = base.clone();
+        ringed.lens_blur.bokeh = Bokeh::Ring;
+        assert_eq!(marked(&ringed), ["lensBlur"]);
+        ringed.lens_blur.bokeh = Bokeh::Circle;
+        assert!(marked(&ringed).is_empty());
 
         // a switch left explicitly off at amount 0 renders as the unset one
         let mut switched = base.clone();
