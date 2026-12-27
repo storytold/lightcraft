@@ -49,6 +49,7 @@ pub mod lightroom_import;
 pub mod links;
 pub mod loupe_timing;
 pub mod menus;
+mod metadata_read;
 pub mod missing_count;
 mod missing_sweep;
 pub mod motion;

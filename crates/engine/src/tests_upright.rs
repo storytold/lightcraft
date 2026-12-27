@@ -1531,6 +1531,51 @@ fn a_paced_folder_read_probes_originals_on_a_worker() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// An edit made while the worker reads a photo's files stays: the pump that merges the worker's result doesn't put the
+/// sidecar's rating over it, and the photo is left unread.
+#[test]
+fn a_photo_edited_while_a_paced_folder_read_works_keeps_its_edit() {
+    use std::sync::{Arc, Mutex, mpsc};
+    let wait = std::time::Duration::from_secs(60);
+    let src = temp_dir("upright-folder-read-edit");
+    let mut s = Session::new().with_fs();
+    let packet = crop_packet(
+        r#"xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="3" crs:CropLeft="0.206655" crs:CropTop="0" crs:CropRight="1" crs:CropBottom="1" crs:CropAngle="0""#,
+    );
+    let id = import_jpeg(&mut s, &src, "portrait", 6, Some(&packet));
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 3, "the sidecar's rating was imported");
+    s.execute("library.xmpPreferences", &json!({"autoWrite": false})).unwrap();
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 1})).unwrap();
+    // (a session that hasn't seen the content probes the file in full, which is held on the worker)
+    s.decoded_orientations.lock().unwrap().clear();
+    let (_, fs_probe) = crate::files::fs_hooks();
+    let (started, probing) = mpsc::channel();
+    let (release, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    s.media.file_probe = Some(Arc::new(move |p: &str| {
+        let _ = started.send(());
+        let _ = gate.lock().unwrap().recv_timeout(wait);
+        fs_probe(p)
+    }));
+    s.execute("folder.readMetadata", &json!({"path": src.to_string_lossy(), "background": true})).unwrap();
+    let r = s.execute("folder.metadataPump", &json!({})).unwrap();
+    assert_eq!((&r["running"], &r["done"]), (&json!(true), &json!(0)), "the pump waited for the worker: {r}");
+    probing.recv_timeout(wait).unwrap();
+    s.execute("photo.rate", &json!({"ids": [id.0], "rating": 5})).unwrap();
+    release.send(()).unwrap();
+    let r = loop {
+        let r = s.execute("folder.metadataPump", &json!({})).unwrap();
+        if r["running"] == false {
+            break r["result"].clone();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert_eq!((r["read"].as_array().map(Vec::len), r["failed"].as_array().map(Vec::len)), (Some(0), Some(1)), "{r}");
+    assert!(r["failed"][0]["error"].as_str().is_some_and(|e| e.contains("changed")), "{r}");
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 5, "the edit was kept: {r}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// A raw container shown by its embedded 48 × 32 JPEG, with `xmp` embedded in it (TIFF tag 700): no sidecar beside it,
 /// so a read of its packet reads the whole file.
 fn write_embedded_raw(path: &Path, xmp: &str) {

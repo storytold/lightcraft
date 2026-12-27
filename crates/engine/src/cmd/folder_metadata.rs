@@ -37,7 +37,8 @@
 //!   `failed` with its photo id and the reason, and the rest go on. So does a photo that was
 //!   deleted, moved or edited while a paced job was between two pumps: a read never puts a
 //!   sidecar over an edit made after the file was read, and a save never writes a photo that has
-//!   left the folder. So does a photo whose file changed while a worker was reading it.
+//!   left the folder. So does a photo whose file changed, or that was edited, while a worker was
+//!   reading its files (the edit stays).
 //! - **A read** is one undo step ("Read Metadata from Files"), and never writes the sidecars it
 //!   has read, auto-write or not (`Session::skip_auto_write`, as `photo.readMetadataFromFile`
 //!   does, issue #934); [`FolderMetadataJob::finish`] must therefore run inside a command.
@@ -110,8 +111,12 @@ enum Step {
 /// The sidecar of a photo, read: the op, where it was read from and its warnings. `None`: there is none.
 type SidecarOp = Option<(Op, PathBuf, Vec<crate::import::ImportWarning>)>;
 
+/// Why a photo is left unread when it was edited, or updated in the background, after its sidecar was read.
+pub(crate) const CHANGED_WHILE_READ: &str =
+    "the photo changed while the folder was being read (an edit, or an update made in the background): read it again";
+
 /// Whether the catalog says the same of the photo's file in `a` and `b` (a reload in between changes this).
-fn same_file_facts(a: &Photo, b: &Photo) -> bool {
+pub(crate) fn same_file_facts(a: &Photo, b: &Photo) -> bool {
     a.content_hash == b.content_hash && a.file_size == b.file_size && (a.width, a.height) == (b.width, b.height) && a.preview_only == b.preview_only
 }
 
@@ -178,7 +183,7 @@ const IDLE_LIMIT: Duration = Duration::from_secs(60);
 /// Whether the photo is still as it was when its sidecar was read, as far as that read goes: the fields a read of a
 /// sidecar sets are as they were, and the photo is in the library and has the file it had. Any other change (the
 /// engine's own bookkeeping, such as a focus scan or an as-shot white balance read) leaves the read valid.
-fn unchanged_for_read(now: &Arc<Photo>, then: &Arc<Photo>) -> bool {
+pub(crate) fn unchanged_for_read(now: &Arc<Photo>, then: &Arc<Photo>) -> bool {
     Arc::ptr_eq(now, then)
         || (now.in_library()
             && now.source == then.source
@@ -406,6 +411,11 @@ impl FolderMetadataJob {
                     if stale {
                         return Poll::Ready(Err(EngineError::Other("the file changed while it was being read: read it again".into())));
                     }
+                    // an edit made while the worker read: the op is built on the photo as it is now, so the sidecar would
+                    // replace the edit, and the check at the end would see nothing changed since the read
+                    if photo.is_none_or(|now| !unchanged_for_read(now, &probing.photo)) {
+                        return Poll::Ready(Err(EngineError::Other(CHANGED_WHILE_READ.into())));
+                    }
                     // the packet was read from another place (the sidecar naming changed) or parsed for another photo
                     // (its kind or white balance scale): the files are read again
                     let outdated = photo.is_none_or(|now| {
@@ -473,7 +483,7 @@ impl FolderMetadataJob {
                         self.warnings.extend(r.warnings);
                         read.push(json!({"id": r.id.0, "from": r.from}));
                     } else {
-                        self.failed.push(json!({"id": r.id.0, "error": "the photo changed while the folder was being read (an edit, or an update made in the background): read it again"}));
+                        self.failed.push(json!({"id": r.id.0, "error": CHANGED_WHILE_READ}));
                     }
                 }
                 if !ops.is_empty() {

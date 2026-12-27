@@ -192,6 +192,12 @@ pub(crate) struct OriginalProbe {
 }
 
 impl OriginalProbe {
+    /// The whole file at `path`, read and hashed through `full` (nothing without one, or when it can't be read): what an
+    /// explicit reread looks at, whether or not the packet has a crop, since the file may have changed.
+    pub(crate) fn whole(path: &str, full: Option<&crate::media::FileProbe>) -> Self {
+        OriginalProbe { full: full.and_then(|probe| probe(path).ok()), frame: None }
+    }
+
     /// Probe the original of `read` (the packet [`acquire_packet`] read) where its crop or saved Upright needs the
     /// file's frame, through the session's probes: nothing is probed otherwise, or without a full probe.
     pub(crate) fn for_packet(
@@ -2208,8 +2214,8 @@ impl Session {
         let Some(read) = self.read_sidecar_packet(id, self.sidecar_lookup(id))? else { return Ok(None) };
         // An explicit reread can follow an external EXIF change even without a crop. Refresh
         // content through the normal reload operations so decoded pixels and render keys agree.
-        let full = self.media.file_probe.as_ref().and_then(|probe| probe(read.original()).ok());
-        self.sidecar_packet_op(id, read, OriginalProbe { full, frame: None }).map(Some)
+        let probe = OriginalProbe::whole(read.original(), self.media.file_probe.as_ref());
+        self.sidecar_packet_op(id, read, probe).map(Some)
     }
 
     /// The first half of [`Session::read_sidecar_op_with_warnings`]: the photo's packet, read and parsed, with the
