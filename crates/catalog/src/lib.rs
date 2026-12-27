@@ -545,6 +545,8 @@ struct Changes {
     /// The latest revision made by an op that changed more than photos of its own (an album, a stack…): what it
     /// changed for which photos is not known.
     broad: u64,
+    /// How many ops changed a stack ([`Catalog::stack_changes`]).
+    stacks: u64,
     /// The latest revision made by an op that changed the keyword list ([`Aspects::KEYWORD_LIST`]).
     keyword_list: u64,
     /// Changes up to this revision are no longer all in `touched`.
@@ -907,6 +909,12 @@ impl Catalog {
         }
     }
 
+    /// Moves on whenever an op makes, changes or removes a stack (expanding one included), so that a view can tell
+    /// its cells were rearranged. Not saved.
+    pub fn stack_changes(&self) -> u64 {
+        self.changes.stacks
+    }
+
     /// What of its photos the ops since `revision` changed, taken together ([`Aspects::NONE`] when there were
     /// none). `None` when that is not known ([`Catalog::touched_since`]). A tally of the library that reads only
     /// other things of a photo is still right.
@@ -1125,12 +1133,13 @@ impl Catalog {
             | Op::SetAlbumPhotoOrder { .. }
             | Op::SetAlbumCover { .. }
             | Op::SetAlbumRules { .. }
-            | Op::AddStack { .. }
-            | Op::RemoveStack { .. }
-            | Op::SetStack { .. }
             | Op::SetLabelName { .. }
             | Op::SetBrowsed { .. }
             | Op::SetFolderRecord { .. } => self.changes.broad = self.revision.saturating_add(1),
+            Op::AddStack { .. } | Op::RemoveStack { .. } | Op::SetStack { .. } => {
+                self.changes.broad = self.revision.saturating_add(1);
+                self.changes.stacks = self.changes.stacks.saturating_add(1);
+            }
             // A change to synonyms also affects searches, checked below.
             Op::SetKeyword { .. } => self.changes.keyword_list = self.revision.saturating_add(1),
         }

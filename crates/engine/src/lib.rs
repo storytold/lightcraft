@@ -690,6 +690,11 @@ pub struct Session {
     pub(crate) shelved_filter: Option<Filter>,
     pub sort: Sort,
     pub selection: Selection,
+    /// What a change of source or filter moved the selection off, while its choice still stands
+    /// ([`Session::keep_active_in_view`]).
+    displaced: Option<cmd::library::Displaced>,
+    /// [`Session::view_changes`].
+    view_changes: u64,
     /// The grid order for the current source/filter/sort (cached by catalog revision, and kept through an edit
     /// that changed nothing the view reads: see [`Session::visible`]).
     /// Shared, so frontends can hold it across frames without copying ([`Session::visible_shared`]).
@@ -1059,6 +1064,8 @@ impl Session {
             shelved_filter: None,
             sort: Sort::default(),
             selection: Selection::default(),
+            displaced: None,
+            view_changes: 0,
             visible: Vec::new().into(),
             visible_key: None,
             visible_clock_minute: None,
@@ -1415,6 +1422,10 @@ impl Session {
         if self.depth == 0 {
             // whatever the command changed, and however it ended: the view points at what is there
             self.reconcile_view();
+            // only a command someone ran: a frontend's own step (an import's batch) puts the selection back after
+            if journal.is_some() {
+                self.forget_displaced();
+            }
         }
         let in_result = self.depth == 0 && std::mem::take(&mut self.not_saved_in_result);
         if self.depth == 0 && self.library.is_some() {
@@ -3693,21 +3704,6 @@ impl Session {
     /// copies it each time shows here).
     pub fn visible_copies(&self) -> u64 {
         self.visible_copies
-    }
-
-    /// After the source changes, the active photo follows the rule every source shares: it stays
-    /// when the view shows it, else the view's first photo becomes the active (and only selected)
-    /// one, or nothing when the view is empty. A view never keeps an active photo it doesn't show
-    /// (issue #1447: a Local folder kept a library photo active, so Detail and the info showed a
-    /// photo the grid didn't).
-    pub fn keep_active_in_view(&mut self) {
-        let active = self.selection.active;
-        let vis = self.visible();
-        if active.is_some_and(|a| vis.contains(&a)) {
-            return;
-        }
-        let first = vis.first().copied();
-        self.selection = first.map(Selection::single).unwrap_or_default();
     }
 
     /// The visible photos without copying them, with their generation: equal generations mean

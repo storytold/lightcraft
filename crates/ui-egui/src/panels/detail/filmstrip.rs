@@ -132,10 +132,12 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
     crate::widgets::announce_region(&child, egui::accesskit::Role::Region, crate::i18n::tr("Filmstrip"));
     // a vertical mouse wheel scrolls the strip sideways (horizontal trackpad scrolls still work)
     child.style_mut().always_scroll_the_only_direction = true;
-    // a new active photo, the strip appearing or another order (sort, reshuffle) scrolls it; see
-    // `grid::follow_active`
-    let follow = crate::panels::grid::follow_active(child.ctx(), egui::Id::unique("film-follow-active"), crate::panels::grid::Seen::strip(app))
-        != crate::panels::grid::Follow::Stay;
+    // a new active photo, the strip appearing or another order (sort, reshuffle) scrolls it, and a filter or
+    // stack change does while the photo is on screen; see `grid::follow_active`
+    let follow = crate::panels::grid::follow_active(child.ctx(), egui::Id::unique("film-follow-active"), crate::panels::grid::Seen::strip(app));
+    let seen_key = egui::Id::unique("film-active-seen");
+    let was_in_view = child.ctx().data(|d| d.get_temp::<bool>(seen_key)).unwrap_or(false);
+    let follow = follow.scrolls(was_in_view);
     // a wheel notch scrolls a third of its width; see `grid::wheel_step`
     register(ui, "filmstrip", child.max_rect());
     let wheel = crate::panels::grid::wheel_step(&child, egui::Id::unique("film-wheel"), child.max_rect(), child.max_rect().width(), true);
@@ -186,11 +188,14 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
         // a pointer over a cell wins over the keyboard focus of another (whichever comes first)
         let mut pointer = false;
         let cell = |i: usize| Rect::from_min_size(pos2(area.left() + i as f32 * cell_w, area.top()), vec2(cell_w, area.height()));
-        if follow && let Some(i) = active.and_then(|id| app.look_ahead.position(&ids, visible_gen, id)) {
+        if let Some(i) = active.and_then(|id| app.look_ahead.position(&ids, visible_gen, id)) {
             let left = i as f32 * cell_w;
-            if left < vp.left() || left + cell_w > vp.right() {
+            if follow && (left < vp.left() || left + cell_w > vp.right()) {
                 ui.scroll_to_rect(cell(i), Some(egui::Align::Center));
             }
+            // on screen, or on its way there
+            let seen = follow || (left < vp.right() && left + cell_w > vp.left());
+            ui.ctx().data_mut(|d| d.insert_temp(seen_key, seen));
         }
         let padded = vp.expand2(vec2(cell_w * 4.0, 0.0));
         let start = ((padded.left() / cell_w).ceil() as usize).saturating_sub(1).min(ids.len());

@@ -1,0 +1,240 @@
+//! A filter or source change that hides the active photo goes on from its place: its nearest shown neighbour is
+//! active, and the photo comes back when the view shows it again, unless the user selected something else (#4837).
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+use serde_json::{Value, json};
+
+use crate::{Selection, Session};
+
+/// Photos 1 to 6 in file-name order, photo 3 rejected.
+fn six() -> Session {
+    let mut s = Session::new();
+    for id in 1..=6 {
+        let path = format!("/lightcraft-keep-place/{id}.jpg");
+        let photo = Photo::new(PhotoId(id), Source::File { path }, &format!("{id}.jpg"), "JPEG", 40, 30, "2026-10-19");
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    run(&mut s, "library.sort", json!({"key": "fileName", "ascending": true}));
+    run(&mut s, "photo.reject", json!({"ids": [3]}));
+    s
+}
+
+fn run(s: &mut Session, command: &str, params: Value) -> Value {
+    s.execute(command, &params).unwrap()
+}
+
+fn select(s: &mut Session, id: u64) {
+    run(s, "library.select", json!({"ids": [id]}));
+}
+
+fn hide_rejects(s: &mut Session) {
+    run(s, "library.filter", json!({"flags": ["pick", "none"]}));
+}
+
+fn album(s: &mut Session, ids: &[u64]) -> Value {
+    let id = run(s, "album.create", json!({"name": "Some"}))["id"].clone();
+    run(s, "album.addPhotos", json!({"id": id, "ids": ids}));
+    id
+}
+
+fn active(s: &Session) -> Option<u64> {
+    s.selection.active.map(|p| p.0)
+}
+
+#[test]
+fn a_filter_that_hides_the_active_photo_goes_to_its_neighbour_and_clearing_it_brings_it_back() {
+    let mut s = six();
+    select(&mut s, 3);
+    hide_rejects(&mut s);
+    assert_eq!(s.selection, Selection::single(PhotoId(4)), "the photo after it");
+    run(&mut s, "library.clearFilter", json!({}));
+    assert_eq!(s.selection, Selection::single(PhotoId(3)));
+    // at the end of the view, the photo before it
+    select(&mut s, 6);
+    run(&mut s, "photo.reject", json!({"ids": [6]}));
+    hide_rejects(&mut s);
+    assert_eq!(active(&s), Some(5));
+}
+
+#[test]
+fn a_photo_selected_in_the_meantime_stays_selected() {
+    let mut s = six();
+    select(&mut s, 3);
+    hide_rejects(&mut s);
+    run(&mut s, "library.next", json!({}));
+    run(&mut s, "library.clearFilter", json!({}));
+    assert_eq!(active(&s), Some(5));
+    // also when the user ends up back on the photo that stood in
+    select(&mut s, 3);
+    hide_rejects(&mut s);
+    run(&mut s, "library.next", json!({}));
+    run(&mut s, "library.previous", json!({}));
+    run(&mut s, "library.clearFilter", json!({}));
+    assert_eq!(active(&s), Some(4));
+}
+
+#[test]
+fn another_source_shows_the_neighbour_and_coming_back_restores_the_photo() {
+    let mut s = six();
+    let a = album(&mut s, &[1, 5, 6]);
+    select(&mut s, 3);
+    run(&mut s, "library.source", json!({"kind": "album", "id": a}));
+    assert_eq!(active(&s), Some(5), "the next photo the album has, not its first");
+    // through a source that shows nothing
+    run(&mut s, "library.source", json!({"kind": "picks"}));
+    assert_eq!(s.selection, Selection::default());
+    run(&mut s, "library.source", json!({"kind": "all"}));
+    assert_eq!(s.selection, Selection::single(PhotoId(3)));
+}
+
+#[test]
+fn a_search_that_empties_the_view_gives_the_selection_back() {
+    let mut s = six();
+    run(&mut s, "library.select", json!({"ids": [2, 3], "active": 3}));
+    run(&mut s, "library.filter", json!({"text": "no such photo"}));
+    assert_eq!(s.selection, Selection::default());
+    run(&mut s, "library.filter", json!({"text": ""}));
+    assert_eq!(s.selection, Selection { ids: vec![PhotoId(2), PhotoId(3)], active: Some(PhotoId(3)) });
+    // a filter chooses no photo for someone who had none
+    s.selection = Selection::default();
+    hide_rejects(&mut s);
+    assert_eq!(s.selection, Selection::default());
+}
+
+#[test]
+fn a_photo_inside_a_collapsed_stack_is_stood_in_for_by_the_stack() {
+    let mut s = six();
+    let a = album(&mut s, &[5]);
+    run(&mut s, "library.select", json!({"ids": [2, 5]}));
+    run(&mut s, "stack.group", json!({"ids": [2, 5], "top": 2, "collapsed": true}));
+    run(&mut s, "library.source", json!({"kind": "album", "id": a}));
+    select(&mut s, 5);
+    run(&mut s, "library.source", json!({"kind": "all"}));
+    assert_eq!(active(&s), Some(2));
+}
+
+#[test]
+fn arrows_go_on_from_a_photo_an_edit_hid() {
+    let mut s = six();
+    run(&mut s, "photo.unflag", json!({"ids": [3]}));
+    hide_rejects(&mut s);
+    for (command, expected) in [("library.next", 4), ("library.previous", 2)] {
+        select(&mut s, 3);
+        run(&mut s, "photo.reject", json!({"ids": [3]}));
+        run(&mut s, command, json!({}));
+        assert_eq!(active(&s), Some(expected), "{command}");
+        run(&mut s, "photo.unflag", json!({"ids": [3]}));
+    }
+}
+
+#[test]
+fn deleting_a_hidden_active_photo_selects_its_neighbour() {
+    let mut s = six();
+    run(&mut s, "photo.unflag", json!({"ids": [3]}));
+    hide_rejects(&mut s);
+    select(&mut s, 3);
+    run(&mut s, "photo.reject", json!({"ids": [3]}));
+    run(&mut s, "photo.delete", json!({}));
+    assert_eq!(s.selection, Selection::single(PhotoId(4)));
+}
+
+#[test]
+fn choosing_the_photo_that_stood_in_keeps_it() {
+    for (command, params) in
+        [("library.select", json!({"ids": [4]})), ("library.selectNone", json!({})), ("library.selectBy", json!({"flag": "none"}))]
+    {
+        let mut s = six();
+        select(&mut s, 3);
+        hide_rejects(&mut s);
+        run(&mut s, command, params);
+        run(&mut s, "photo.rate", json!({"rating": 2}));
+        run(&mut s, "library.clearFilter", json!({}));
+        assert_ne!(active(&s), Some(3), "{command}");
+    }
+    // an arrow at the end of the view, which stays on the photo that stood in
+    let mut s = six();
+    run(&mut s, "photo.reject", json!({"ids": [6]}));
+    select(&mut s, 6);
+    hide_rejects(&mut s);
+    run(&mut s, "library.next", json!({}));
+    run(&mut s, "library.clearFilter", json!({}));
+    assert_eq!(active(&s), Some(5));
+    // rating it without choosing it is no choice
+    let mut s = six();
+    select(&mut s, 3);
+    hide_rejects(&mut s);
+    run(&mut s, "photo.rate", json!({"rating": 2}));
+    run(&mut s, "library.clearFilter", json!({}));
+    assert_eq!(active(&s), Some(3));
+}
+
+#[test]
+fn a_photo_only_outside_the_views_narrowing_is_left_active() {
+    let mut s = six();
+    let a = album(&mut s, &[1, 2, 5]);
+    run(&mut s, "photo.rate", json!({"ids": [1, 2, 4], "rating": 3}));
+    run(&mut s, "photo.pick", json!({"ids": [1]}));
+    s.narrow = Some(serde_json::from_value(json!({"rules": [{"field": "rating", "op": "is", "value": 3}]})).unwrap());
+    select(&mut s, 5);
+    hide_rejects(&mut s);
+    assert_eq!(active(&s), Some(5), "the filter doesn't hide it");
+    run(&mut s, "library.source", json!({"kind": "album", "id": a}));
+    assert_eq!(active(&s), Some(5), "nor does the album");
+    // a filter that does hide it goes to a photo the narrowing shows, and gives it back
+    run(&mut s, "library.filter", json!({"flags": ["pick"]}));
+    assert_eq!(active(&s), Some(1));
+    run(&mut s, "library.clearFilter", json!({}));
+    assert_eq!(active(&s), Some(5));
+}
+
+#[test]
+fn a_photo_that_came_back_by_an_edit_is_not_returned_to_later() {
+    let mut s = six();
+    select(&mut s, 3);
+    hide_rejects(&mut s);
+    run(&mut s, "photo.unflag", json!({"ids": [3]}));
+    run(&mut s, "library.filter", json!({"rating": 0}));
+    assert_eq!(active(&s), Some(4), "photo 3 was back on screen before this filter change");
+}
+
+#[test]
+fn a_selection_that_comes_back_in_parts_comes_back_whole() {
+    let mut s = six();
+    for (id, rating) in [(2, 5), (3, 3), (4, 1)] {
+        run(&mut s, "photo.rate", json!({"ids": [id], "rating": rating}));
+    }
+    run(&mut s, "library.select", json!({"ids": [2, 3, 4], "active": 3}));
+    run(&mut s, "library.filter", json!({"rating": 4}));
+    assert_eq!(s.selection, Selection::single(PhotoId(2)));
+    run(&mut s, "library.filter", json!({"rating": 2}));
+    assert_eq!(s.selection, Selection { ids: vec![PhotoId(2), PhotoId(3)], active: Some(PhotoId(3)) });
+    run(&mut s, "library.clearFilter", json!({}));
+    assert_eq!(s.selection, Selection { ids: vec![PhotoId(2), PhotoId(3), PhotoId(4)], active: Some(PhotoId(3)) });
+}
+
+#[test]
+fn leaving_missing_photos_checks_no_file_again() {
+    let mut s = six();
+    let checks = Arc::new(AtomicUsize::new(0));
+    let count = checks.clone();
+    s.media.availability.set_probe(Arc::new(move |_| {
+        count.fetch_add(1, Ordering::Relaxed);
+        false
+    }));
+    let edit_and_count = |s: &mut Session, rating: u8, command: &str, params: Value| {
+        // an edit makes the listed view stale
+        run(s, "photo.rate", json!({"ids": [2], "rating": rating}));
+        checks.store(0, Ordering::Relaxed);
+        run(s, command, params);
+        checks.load(Ordering::Relaxed)
+    };
+    run(&mut s, "library.source", json!({"kind": "missing"}));
+    select(&mut s, 3);
+    // five of the six are not rejected
+    assert!(edit_and_count(&mut s, 1, "library.filter", json!({"flags": ["pick", "none"]})) <= 5, "only the new view's files are checked");
+    assert_eq!(edit_and_count(&mut s, 2, "library.source", json!({"kind": "all"})), 0);
+}

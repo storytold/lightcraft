@@ -95,8 +95,11 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "filter.applyPreset";
     let name = str_param(p, "name").ok_or_else(|| bad(C, "missing `name`"))?;
     let f = s.filter_presets.iter().find(|f| f.name.eq_ignore_ascii_case(name)).ok_or_else(|| bad(C, format!("no filter preset `{name}`")))?;
-    s.filter = f.filter.clone();
-    s.shelved_filter = None;
+    let filter = f.filter.clone();
+    s.change_filter(|s| {
+        s.filter = filter;
+        s.shelved_filter = None;
+    });
     Ok(json!({"photos": s.visible().len()}))
 }
 

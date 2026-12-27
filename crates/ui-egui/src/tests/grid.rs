@@ -554,3 +554,52 @@ fn the_empty_views_way_in_wraps_in_a_narrow_grid_and_keeps_its_shortcut() {
     let key = crate::menubar::shortcut_text("Cmd+Shift+I", cfg!(target_os = "macos"));
     assert!(h.painted_text().iter().any(|t| t.contains(&key)), "the shortcut stays visible: {:?}", h.painted_text());
 }
+
+fn run(h: &mut Headless, command: &str, params: serde_json::Value) {
+    let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+    assert_eq!(r["ok"], true, "{command}: {r}");
+    h.settle(SETTLE);
+}
+
+/// #4837: expanding stacks or clearing a filter moves the active photo's cell; the grid and the filmstrip go with it.
+/// A grid the user has scrolled away from the photo stays where they left it.
+#[test]
+fn the_grid_keeps_the_active_photo_in_view_when_stacks_or_the_filter_change() {
+    let mut h = grid(ViewMode::PhotoGrid);
+    run(&mut h, "stack.collapseAll", json!({}));
+    // far down, below 20 collapsed stacks
+    let target = PhotoId(2050);
+    select(&mut h, target);
+    let cell = format!("thumb:{}", target.0);
+    let in_viewport = |h: &Headless| {
+        let viewport = widget(h, "grid:scroll").expect("grid drawn");
+        widget(h, &cell).is_some_and(|r| viewport.contains_rect(r))
+    };
+    assert!(in_viewport(&h));
+    for (command, params) in [
+        ("stack.expandAll", json!({})),
+        ("stack.collapseAll", json!({})),
+        ("library.filter", json!({"text": "IMG_020"})),
+        ("library.clearFilter", json!({})),
+    ] {
+        run(&mut h, command, params);
+        assert_eq!(h.app.session.selection.active, Some(target), "{command}");
+        assert!(in_viewport(&h), "{command} moved the active photo off screen");
+    }
+    let r = h.request("ui.hoverWidget", json!({"id": "grid:scroll"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.request("ui.scroll", json!({"dy": 100_000.0}), T);
+    h.settle(SETTLE);
+    assert_eq!(h.app.grid_scroll, Some(0.0));
+    run(&mut h, "stack.expandAll", json!({}));
+    assert_eq!(h.app.grid_scroll, Some(0.0), "the photo was not on screen: the scroll position is the user's");
+
+    h.app.ui.view = ViewMode::Detail;
+    h.settle(SETTLE);
+    for command in ["stack.collapseAll", "stack.expandAll"] {
+        run(&mut h, command, json!({}));
+        let strip = widget(&h, "filmstrip").expect("filmstrip drawn");
+        let tile = widget(&h, &format!("film:{}", target.0));
+        assert!(tile.is_some_and(|r| strip.contains(r.center())), "{command} moved the active photo out of the filmstrip: {tile:?}");
+    }
+}

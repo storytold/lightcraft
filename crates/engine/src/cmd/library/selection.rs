@@ -1,6 +1,15 @@
 use std::{collections::HashSet, sync::Arc};
 
-use super::{AlbumId, Flag, Op, PhotoId, Result, Selection, Session, Value, bad, bool_or, json, ok};
+use lightcraft_catalog::{Photo, SortKey, query::cmp_name};
+
+use super::{AlbumId, Flag, LibrarySource, Op, PhotoId, Result, Selection, Session, Value, bad, bool_or, json, ok};
+
+/// A selection that a change of source or filter moved off a photo the view no longer showed, to give back once the
+/// view shows that photo again. It lasts while the selection is still the stand-in the change chose.
+pub(crate) struct Displaced {
+    original: Selection,
+    stand_in: Selection,
+}
 
 impl Session {
     /// Only membership edits of the album on screen can displace its
@@ -69,6 +78,165 @@ impl Session {
     }
 }
 
+impl Session {
+    /// How many times a command changed what the view shows (its source, folder or filter bar): a frontend keeps the
+    /// active photo on screen across one.
+    pub fn view_changes(&self) -> u64 {
+        self.view_changes
+    }
+
+    /// Run a change of the filter bar and have the selection follow it. Where nothing was active (and nothing waits
+    /// to be given back), a filter chooses no photo.
+    pub(crate) fn change_filter(&mut self, change: impl FnOnce(&mut Session)) {
+        let follow = self.selection.active.is_some() || self.displaced.is_some();
+        let before = follow.then(|| self.view_listing());
+        change(self);
+        self.view_changes += 1;
+        if let Some(before) = before {
+            self.keep_active_in_view(&before);
+        }
+    }
+
+    /// What the source, folder and filter bar list (the view's own narrowing aside), to take before one of them
+    /// changes and hand to [`Session::keep_active_in_view`]. Missing Photos checks each original as it lists it
+    /// (where no background checks run), so there this is the last listing, never a new one.
+    pub fn view_listing(&mut self) -> Arc<[PhotoId]> {
+        if self.source == LibrarySource::Missing && !self.media.availability.is_background() {
+            let listed = self.visible_key.as_ref().is_some_and(|k| k.is(self, true, None));
+            return if listed { self.visible.clone() } else { Vec::new().into() };
+        }
+        self.visible_base_shared().1
+    }
+
+    /// [`Session::keep_active_in_view`] after a change of view the user asked for, which also counts as one
+    /// ([`Session::view_changes`]).
+    pub fn follow_view_change(&mut self, before: &[PhotoId]) {
+        self.view_changes += 1;
+        self.keep_active_in_view(before);
+    }
+
+    /// Follow a change of the source, folder or filter bar, `before` being what they listed until then
+    /// ([`Session::view_listing`]). A view never keeps an active photo its source and filter don't list (issue
+    /// #1447: a Local folder kept a library photo active, so Detail and the info showed a photo the grid didn't).
+    /// The shown photo nearest to it stands in, and it is selected again by the change that lists it again, unless
+    /// the user selected something else meanwhile (#4837). A photo only outside the view's own narrowing (the
+    /// map's) is not hidden by such a change and stays, as [`step`] treats it.
+    pub fn keep_active_in_view(&mut self, before: &[PhotoId]) {
+        self.forget_displaced();
+        let listed: HashSet<_> = self.visible_base_shared().1.iter().copied().collect();
+        if let Some(d) = &self.displaced
+            && let Some(original) = d.original.active
+            && listed.contains(&original)
+        {
+            // given back by the change that lists it again; after that, only the rest of its selection follows
+            if self.selection.active == Some(original) || !before.contains(&original) {
+                let held: HashSet<_> = self.selection.ids.iter().copied().collect();
+                let mut selection = d.original.clone();
+                selection.ids.retain(|id| listed.contains(id) || held.contains(id));
+                let whole = selection.ids.len() == d.original.ids.len();
+                match &mut self.displaced {
+                    Some(d) if !whole => d.stand_in = selection.clone(),
+                    _ => self.displaced = None,
+                }
+                self.select_for_view(selection);
+                return;
+            }
+            // it came back some other way (an edit) before this change: what is selected now stays
+            self.displaced = None;
+        }
+        if self.selection.active.is_some_and(|a| listed.contains(&a)) {
+            return;
+        }
+        let visible = self.visible_shared().1;
+        let previous = self.selection.clone();
+        let shown: HashSet<_> = visible.iter().copied().collect();
+        let mut selection = previous.clone();
+        retain_visible(&mut selection, &shown);
+        if selection.active.is_none() {
+            // a collapsed stack stands in for its own photos; else the neighbour
+            let stack = previous.active.and_then(|a| self.catalog.stack_of(a));
+            let top = stack.and_then(|st| st.photos.iter().copied().find(|p| shown.contains(p)));
+            let near = top.or_else(|| self.nearest_shown(previous.active, before, &visible, &shown));
+            selection = near.map(Selection::single).unwrap_or_default();
+        }
+        if selection == previous {
+            return;
+        }
+        self.select_for_view(selection);
+        match &mut self.displaced {
+            Some(d) => d.stand_in = self.selection.clone(),
+            None if previous.active.is_some() => self.displaced = Some(Displaced { original: previous, stand_in: self.selection.clone() }),
+            None => {}
+        }
+    }
+
+    /// Whatever was selected in the meantime stays selected: a displaced selection is not given back over it.
+    pub(crate) fn forget_displaced(&mut self) {
+        if self.displaced.as_ref().is_some_and(|d| d.stand_in != self.selection) {
+            self.displaced = None;
+        }
+    }
+
+    /// The user chose the selection (a selection command, also one that chooses what is already selected, as a
+    /// click on the photo standing in): nothing is given back over it.
+    pub(crate) fn selection_chosen(&mut self) {
+        self.displaced = None;
+    }
+
+    fn select_for_view(&mut self, selection: Selection) {
+        if selection.active != self.selection.active {
+            // an open drag ends first, with the selection it started with
+            if let Err(e) = self.end_interaction() {
+                log::warn!("end the open edit before the view's selection moves: {e}");
+            }
+            self.active_mask = None;
+            self.active_spot = None;
+        }
+        self.selection = selection;
+    }
+
+    /// The shown photo nearest to `hidden`: the next one in `before` (the list it was last in) that is still shown,
+    /// else the previous one; for a photo that list didn't have, by the view's sort. Else the view's first photo.
+    fn nearest_shown(&self, hidden: Option<PhotoId>, before: &[PhotoId], visible: &[PhotoId], shown: &HashSet<PhotoId>) -> Option<PhotoId> {
+        let near = hidden.and_then(|hidden| match before.iter().position(|id| *id == hidden) {
+            Some(at) => before.iter().skip(at.saturating_add(1)).chain(before.iter().take(at).rev()).find(|id| shown.contains(id)).copied(),
+            None => {
+                let (previous, next) = self.beside_hidden(hidden, visible);
+                next.or(previous)
+            }
+        });
+        near.or_else(|| visible.first().copied())
+    }
+
+    /// The shown photos that come just before and just after `hidden` in the view's order.
+    fn beside_hidden(&self, hidden: PhotoId, visible: &[PhotoId]) -> (Option<PhotoId>, Option<PhotoId>) {
+        let Some(hidden) = self.catalog.photo(hidden) else { return (None, None) };
+        let sort = self.view_sort();
+        let custom = self.custom_order_album().filter(|_| sort.key == SortKey::Custom);
+        let custom: Option<std::collections::HashMap<PhotoId, usize>> =
+            custom.map(|a| self.catalog.album_photo_order(a).into_iter().zip(0..).collect());
+        let order = |a: &Photo, b: &Photo| {
+            if self.source == LibrarySource::RecentlyAdded {
+                return b.imported.cmp(&a.imported).then_with(|| cmp_name(&a.file_name, &b.file_name)).then(a.id.cmp(&b.id));
+            }
+            let Some(rank) = &custom else { return sort.order(a, b) };
+            let o = rank.get(&a.id).cmp(&rank.get(&b.id));
+            if sort.ascending { o } else { o.reverse() }
+        };
+        let (mut previous, mut next): (Option<&Photo>, Option<&Photo>) = (None, None);
+        for photo in visible.iter().filter_map(|id| self.catalog.photo(*id)) {
+            if order(photo, hidden).is_lt() {
+                if previous.is_none_or(|p| order(p, photo).is_lt()) {
+                    previous = Some(photo);
+                }
+            } else if next.is_none_or(|n| order(photo, n).is_lt()) {
+                next = Some(photo);
+            }
+        }
+        (previous.map(|p| p.id), next.map(|p| p.id))
+    }
+}
+
 fn retain_visible(selection: &mut Selection, visible: &HashSet<PhotoId>) {
     selection.ids.retain(|id| visible.contains(id));
     selection.active = selection.active.filter(|id| visible.contains(id)).or_else(|| selection.ids.first().copied());
@@ -78,17 +246,14 @@ fn retain_visible(selection: &mut Selection, visible: &HashSet<PhotoId>) {
 /// Its callers end an open edit (a slider drag) before their own change, as moving to the next
 /// photo does, so it is its own undo step and comes first.
 pub(crate) fn select_after_deletion(s: &mut Session, before: &[PhotoId]) {
-    let at = before.iter().position(|id| Some(*id) == s.selection.active);
+    let active = s.selection.active;
     let visible = s.visible_shared().1;
     let remaining: HashSet<_> = visible.iter().copied().collect();
     retain_visible(&mut s.selection, &remaining);
-    if s.selection.active.is_none()
-        && let Some(at) = at
-    {
+    if s.selection.active.is_none() && active.is_some() {
         // Keep culling near the deleted photo: next visible survivor, or the previous one at the end.
-        let neighbour = before.iter().skip(at.saturating_add(1)).chain(before.iter().take(at).rev()).find(|id| remaining.contains(id));
         // A collapsed stack may reveal a member absent from the old order.
-        s.selection = neighbour.or_else(|| visible.first()).copied().map(Selection::single).unwrap_or_default();
+        s.selection = s.nearest_shown(active, before, &visible, &remaining).map(Selection::single).unwrap_or_default();
     }
 }
 
@@ -232,6 +397,16 @@ fn advance_if(s: &mut Session, p: &Value) {
     }
 }
 
+/// `library.next` / `previous` / `up` / `down`: [`step`], as the user's choice of photo.
+pub(super) fn arrow(s: &mut Session, d: isize) -> Result<Value> {
+    let v = step(s, d)?;
+    // (an arrow in a view that shows nothing chooses nothing)
+    if !s.visible().is_empty() {
+        s.selection_chosen();
+    }
+    Ok(v)
+}
+
 pub(super) fn step(s: &mut Session, d: isize) -> Result<Value> {
     // Commit an open interaction first: its edit can change the view, and the step reads the view the user sees.
     s.end_interaction()?;
@@ -240,10 +415,18 @@ pub(super) fn step(s: &mut Session, d: isize) -> Result<Value> {
         return ok();
     }
     let cur = s.selection.active.and_then(|id| s.visible_position(generation, &vis, id));
-    let next = match cur {
-        Some(i) => (i as isize + d).clamp(0, vis.len() as isize - 1) as usize,
-        None => 0,
+    let next = match (cur, s.selection.active) {
+        (Some(i), _) => i as isize + d,
+        // an edit took the active photo out of the view: go on from its place, not from the first photo (which is
+        // where a photo only outside the view's narrowing, as the map's, goes)
+        (None, Some(hidden)) if s.narrow.is_none() || !s.visible_base_shared().1.contains(&hidden) => {
+            let (previous, next) = s.beside_hidden(hidden, &vis);
+            let near = if d > 0 { next.or(previous) } else { previous.or(next) };
+            near.and_then(|id| s.visible_position(generation, &vis, id)).map_or(0, |i| i as isize + d - d.signum())
+        }
+        (None, _) => 0,
     };
+    let next = next.clamp(0, vis.len() as isize - 1) as usize;
     let id = vis[next];
     // The next lookup already has the destination, even when a row step goes far.
     s.visible_position = Some((generation, id, next));

@@ -21,8 +21,11 @@ pub(super) fn grid(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let scroll = egui::ScrollArea::vertical().id_salt("second-grid").auto_shrink([false, false]);
     let active = app.session.active();
     let follow = thumbnails::follow_active(ui.ctx(), egui::Id::unique("second-grid-follow"), thumbnails::Seen::strip(app));
-    // this grid has no date headers, so a new order only brings the active photo into view
-    let scroll_to = active.filter(|_| follow != thumbnails::Follow::Stay).and_then(|id| app.session.visible_position(generation, &ids, id));
+    // this grid has no date headers, so a new order only brings the active photo into view; a filter or stack
+    // change does while it was on screen
+    let position = active.and_then(|id| app.session.visible_position(generation, &ids, id));
+    let seen_key = egui::Id::unique("second-grid-active-seen");
+    let follow = follow.scrolls(ui.ctx().data(|d| d.get_temp::<bool>(seen_key)).unwrap_or(false));
     scroll.show(ui, |ui| {
         let rows = ids.len().div_ceil(columns);
         let pitch = edge + ui.spacing().item_spacing.y;
@@ -30,9 +33,13 @@ pub(super) fn grid(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::hover());
         let step = (area.width() / columns as f32).min(edge);
         // as in the main grid: only as far as needed, so a clicked photo stays under the pointer
-        if let Some(index) = scroll_to {
-            let at = area.min + vec2((index % columns) as f32 * step, (index / columns) as f32 * pitch);
-            ui.scroll_to_rect(Rect::from_min_size(at, vec2(step, edge)), None);
+        if let Some(index) = position {
+            let at = Rect::from_min_size(area.min + vec2((index % columns) as f32 * step, (index / columns) as f32 * pitch), vec2(step, edge));
+            if follow {
+                ui.scroll_to_rect(at, None);
+            }
+            let seen = follow || ui.clip_rect().intersects(at);
+            ui.ctx().data_mut(|d| d.insert_temp(seen_key, seen));
         }
         let (first, end) = crate::widgets::visible_rows(area.top(), pitch, rows, ui.clip_rect().expand2(vec2(0.0, pitch)));
         for row in first..end {

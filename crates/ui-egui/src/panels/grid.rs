@@ -474,22 +474,25 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let active = app.session.selection.active;
     // bring the active photo into view when it changes (keyboard, click, command) or the grid
     // comes back on screen; a new order (sort, reshuffle, grouping) keeps it in view if it was, else
-    // starts at the top; otherwise the scroll position is the user's
+    // starts at the top; a filter or stack change keeps it in view if it was; otherwise the scroll
+    // position is the user's
     let seen_key = egui::Id::unique("grid-active-seen");
     let (was_seen, settle_until) = ui.ctx().data(|d| d.get_temp::<(bool, f64)>(seen_key)).unwrap_or((false, 0.0));
     let was_in_view = was_seen || ui.ctx().input(|i| i.time) < settle_until;
     let follow = follow_active(ui.ctx(), egui::Id::unique("grid-follow-active"), Seen::grid(app));
     let active_cell = match follow {
         Follow::Stay => None,
-        Follow::Active | Follow::NewOrder => {
+        Follow::Active | Follow::NewOrder | Follow::Rearranged => {
             active.and_then(|id| app.session.visible_position(generation, &ids, id)).and_then(|i| lay.cells.get(i).copied())
         }
     };
     let scroll_to: Option<Rect> = match follow {
         Follow::Active => active_cell,
         Follow::NewOrder if was_in_view => active_cell,
-        Follow::NewOrder | Follow::Stay => None,
+        Follow::NewOrder | Follow::Rearranged | Follow::Stay => None,
     };
+    // cells rearranged around an on-screen photo: the grid jumps to it (below), rather than glide past other photos
+    let keep = active_cell.filter(|_| follow == Follow::Rearranged && was_in_view);
     let to_top = follow == Follow::NewOrder && scroll_to.is_none();
     let mut active_seen = false;
     let mut prefetched_ids = HashSet::new();
@@ -498,7 +501,17 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let scroll_rect = ui.available_rect_before_wrap();
     crate::widgets::register(ui, "grid:scroll", scroll_rect);
     let wheel = wheel_step(ui, egui::Id::unique("grid-wheel"), scroll_rect, scroll_rect.height(), false);
-    egui::ScrollArea::vertical().id_salt("grid-scroll").auto_shrink([false, false]).scroll_source(WHEEL_OFF).show_viewport(ui, |ui, viewport| {
+    let mut area = egui::ScrollArea::vertical().id_salt("grid-scroll").auto_shrink([false, false]).scroll_source(WHEEL_OFF);
+    if let Some(r) = keep {
+        // the offset is set outright: that ends a glide still under way, during which `scroll_to_rect` aims off by
+        // the frame's step (and a filter typed letter by letter changes the view mid-glide)
+        let (height, gap) = (scroll_rect.height(), ui.spacing().item_spacing.y);
+        // below the pinned date header
+        let top = if lay.headers.is_empty() { gap } else { HEADER_H };
+        let offset = app.grid_scroll.unwrap_or(0.0).max(r.bottom() + gap - height).min(r.top() - top);
+        area = area.vertical_scroll_offset(offset.min(total_h - height).max(0.0));
+    }
+    area.show_viewport(ui, |ui, viewport| {
         let limit = (total_h - viewport.height()).max(0.0);
         let target = pages.iter().fold(viewport.top(), |y, step| (y + step * viewport.height()).clamp(0.0, limit));
         let delta = wheel + vec2(0.0, viewport.top() - target);
@@ -569,7 +582,9 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // remembered for a new order next pass: the active photo is on screen, or a scroll to it was just asked
     // for and may still be gliding (`SCROLL_SETTLE`)
     let now = ui.ctx().input(|i| i.time);
-    let settled = if scroll_to.is_some() {
+    let settled = if keep.is_some() {
+        (true, 0.0)
+    } else if scroll_to.is_some() {
         (true, now + SCROLL_SETTLE)
     } else if to_top {
         (false, 0.0)
@@ -597,24 +612,31 @@ pub(crate) struct Seen {
     /// The date grouping chosen, and what it comes to at the thumbnail size (`Auto` is days, months or years).
     pub group: GroupBy,
     pub shown: GroupBy,
+    /// What the person chose to show: the view commands run and the stack changes made (not the photos' places,
+    /// which edits and arriving photos move too). See [`Follow::Rearranged`].
+    pub view: (u64, u64),
 }
 
 impl Seen {
     /// What the grid shows: the order and the date headers that lay it out.
     pub(crate) fn grid(app: &LightcraftApp) -> Self {
-        Self::of(&app.session.sort, app.session.source, app.session.selection.active, Some(app.ui.thumb_size))
+        Seen { view: Self::view_of(app), ..Self::of(&app.session.sort, app.session.source, app.session.selection.active, Some(app.ui.thumb_size)) }
     }
 
     /// What the filmstrip shows: the order (it has no date headers).
     pub(crate) fn strip(app: &LightcraftApp) -> Self {
-        Self::of(&app.session.sort, app.session.source, app.session.selection.active, None)
+        Seen { view: Self::view_of(app), ..Self::of(&app.session.sort, app.session.source, app.session.selection.active, None) }
+    }
+
+    fn view_of(app: &LightcraftApp) -> (u64, u64) {
+        (app.session.view_changes(), app.session.catalog.stack_changes())
     }
 
     /// `thumb_size` is the grid's thumbnail size, which resolves its date grouping; `None` is the filmstrip.
     fn of(sort: &lightcraft_catalog::Sort, source: lightcraft_engine::LibrarySource, active: Option<PhotoId>, thumb_size: Option<f32>) -> Self {
         let (order, group) = arrangement(sort, source, thumb_size.is_some());
         let shown = thumb_size.map_or(group, |size| resolve_group(group, size));
-        Seen { active, source, order, group, shown }
+        Seen { active, source, order, group, shown, view: (0, 0) }
     }
 }
 
@@ -650,6 +672,21 @@ pub(crate) enum Follow {
     /// before, else it starts over at the top. The filmstrip has no start-over: it centres the active
     /// photo when it is outside the strip's view, and does nothing without an active photo.
     NewOrder,
+    /// The filter or the stacks changed and the active photo is the same one: the cells moved around it. A strip
+    /// that had it on screen keeps it there (#4837); one the user had scrolled elsewhere stays.
+    Rearranged,
+}
+
+impl Follow {
+    /// Whether a strip with no start-over (the filmstrip, the second window's grid) brings the active photo into
+    /// view, `was_in_view` saying whether it was on screen the pass before.
+    pub(crate) fn scrolls(self, was_in_view: bool) -> bool {
+        match self {
+            Follow::Stay => false,
+            Follow::Active | Follow::NewOrder => true,
+            Follow::Rearranged => was_in_view,
+        }
+    }
 }
 
 /// Should a scrolling photo strip (`key`: the grid, the filmstrip) bring the active photo into
@@ -657,7 +694,8 @@ pub(crate) enum Follow {
 /// the strip was not drawn on the previous pass (view switch, panel shown again), or when the
 /// person asked for another arrangement (sort key, direction, shuffle or date grouping; the grid
 /// then brings the photo into view only if it was on screen, else starts at the top, see
-/// [`Follow::NewOrder`]). Otherwise the scroll position
+/// [`Follow::NewOrder`]). A filter or stack change keeps an active
+/// photo that was on screen there ([`Follow::Rearranged`]). Otherwise the scroll position
 /// is the user's: time passing, finished renders, edits to the photo (even one that moves it in
 /// the order, a rating under a rating sort) or a released scroll bar never move it (issue #11).
 pub(crate) fn follow_active(ctx: &egui::Context, key: egui::Id, now: Seen) -> Follow {
@@ -681,6 +719,8 @@ pub(crate) fn follow_changed(was: Seen, drawn: u64, now: Seen, pass: u64) -> Fol
         Follow::Active
     } else if was.order != now.order || regrouped {
         Follow::NewOrder
+    } else if was.view != now.view {
+        Follow::Rearranged
     } else {
         Follow::Stay
     }

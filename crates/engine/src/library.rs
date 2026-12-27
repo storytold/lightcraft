@@ -1272,6 +1272,7 @@ impl Session {
         self.pending_log.clear();
         self.place_names.fill_job = None;
         self.selection = Selection::default();
+        self.displaced = None;
         self.source = LibrarySource::All;
         self.library_folder = None;
         // what names albums and photos by number means others in another library: no filter

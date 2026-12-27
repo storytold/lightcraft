@@ -90,7 +90,6 @@ impl RenderFixture {
             photo.file_size = self.files.sizes.get(i).copied().unwrap_or(0);
             session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).expect("add a render fixture photo");
         }
-        session.keep_active_in_view();
         let first = session.visible_cloned().first().copied().expect("the fixture has a visible photo");
         session.selection = Selection::single(first);
         session
