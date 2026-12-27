@@ -1,7 +1,7 @@
 use super::colour::{PROXY, file_local_look, repair_look, repair_look_with};
 use super::mono::{fit_tone_only_with, monochrome};
 use super::pairs::{
-    Attempt, EDGE_CONTRAST, FitPolicy, TONE_FITS, fit_attempt, fit_partial, jpeg_clipped, local_contrast, search_ordered, wider_repair_supported,
+    Attempt, EDGE_CONTRAST, FitPolicy, TONE_FITS, fit_attempt, fit_partial, jpeg_clipped, local_contrast, search_ordered, select_wider_repair,
 };
 use super::proxy::{CLIP_TOLERANCE, Cr3Framing, LensGeometry, MIN_PREVIEW_FRACTION, extend_tone, proxies, structure_agrees};
 use super::tone::FitContext;
@@ -208,7 +208,7 @@ pub(super) fn repair_against_preview(
                     && local_contrast(reference, i) <= EDGE_CONTRAST)
                     .then(|| (x.map(f64::from), y))
             });
-            wider_repair_supported(legacy, proposed, representative)
+            select_wider_repair(legacy, proposed, representative)
         }),
     )
 }

@@ -121,7 +121,8 @@ use tone::{FitContext, ToneFit, fit_tone, fit_tone_conditional, highlights};
 /// 43: locally steep fitted tone bands are spread using their brightness neighbourhood (#3865).
 /// 44: wider tone repairs make a partial correction to preserve fitted contrast (#3865).
 /// 45: wider tone repairs require support from the photo's camera JPEG (#3865).
-pub const LOOK_VERSION: u32 = 45;
+/// 46: wider tone repairs back off when a brightness band exceeds the camera JPEG error limit (#3865).
+pub const LOOK_VERSION: u32 = 46;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {

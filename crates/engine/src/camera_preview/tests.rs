@@ -2765,7 +2765,7 @@ fn fitted_tone_softens_clustered_slope_rises_and_keeps_broad_contrast() {
 
 #[test]
 fn wider_tone_repair_allows_small_losses_and_checks_material_changes_separately() {
-    use super::pairs::wider_repair_supported;
+    use super::pairs::select_wider_repair;
 
     let input = |i: usize| 0.01 * (i + 1) as f32;
     let code = |i: usize| (20 + 6 * i) as f64;
@@ -2785,12 +2785,45 @@ fn wider_tone_repair_allows_small_losses_and_checks_material_changes_separately(
     let proposed = tone(1.0, 0.4);
     let samples = |i, jpeg_offset, count| std::iter::repeat_n(([f64::from(input(i)); 3], [linear(code(i) + jpeg_offset); 3]), count);
     let supports = |material_offset, small_offset, small_count| {
-        wider_repair_supported(&look, &proposed, samples(13, material_offset, 64).chain(samples(15, small_offset, small_count)))
+        select_wider_repair(&look, &proposed, samples(13, material_offset, 64).chain(samples(15, small_offset, small_count))).is_some()
     };
 
     assert!(supports(0.45, 0.0, 0), "a tenth-code mean loss is within the allowance");
     assert!(!supports(0.30, 0.40, 256), "small improvements cannot hide a systematic loss on materially changed pixels");
     assert!(!supports(0.45, 0.0, 256), "enough small losses can still worsen the overall mean");
+}
+
+#[test]
+fn wider_tone_repair_backs_off_only_as_far_as_the_brightness_band_requires() {
+    use super::pairs::select_wider_repair;
+
+    let tone = |change| {
+        CameraTone::new(std::array::from_fn(|i| {
+            let code = (20 + 6 * i) as f64 + if i == 5 || i == 20 { change } else { 0.0 };
+            [0.01 * (i + 1) as f32, (code / 255.0).powf(2.2) as f32]
+        }))
+        .unwrap()
+    };
+    let look = CameraLook { matrix: Mat3::IDENTITY, tone: tone(0.0), hue_sat: None };
+    let select = |proposed: &CameraTone| {
+        let shadow = look.tone.knots()[5];
+        let midtone = proposed.knots()[20];
+        // The JPEG supports the midtone change and keeps the shadow at its original brightness.
+        let samples = [shadow, midtone].into_iter().flat_map(|[x, y]| std::iter::repeat_n(([f64::from(x); 3], [f64::from(y); 3]), 24));
+        select_wider_repair(&look, proposed, samples)
+    };
+    let shadow_code = |tone: &CameraTone| 255.0 * f64::from(tone.knots()[5][1]).powf(1.0 / 2.2);
+    for (change, expected_fraction) in [(0.8, 0.5), (1.4, 0.25)] {
+        let proposed = tone(change);
+        let selected = select(&proposed).expect("a smaller blend keeps the shadow within its limit");
+        let loss = shadow_code(&selected) - shadow_code(&look.tone);
+        assert!((0.0..=0.5).contains(&loss), "the actual shadow loss is {loss} codes");
+        assert!((loss / change - expected_fraction).abs() < 0.03, "the chosen fraction is {}", loss / change);
+        assert_eq!(selected.knots()[6..20], look.tone.knots()[6..20], "unaffected knots stay fixed");
+    }
+    assert!(select(&tone(3.0)).is_none(), "even a quarter-strength correction loses too much shadow detail");
+    assert!(select(&tone(0.4)).is_none(), "the original proposal never has enough material pairs");
+    assert!(select(&look.tone).is_none(), "an unchanged curve needs no correction");
 }
 
 /// A smooth camera curve, with no band steeper than its neighbours, keeps its knots in the render, and the tags

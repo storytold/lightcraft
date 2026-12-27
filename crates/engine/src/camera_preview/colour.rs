@@ -399,20 +399,20 @@ fn spread_steep_segments(knots: [[f32; 2]; 32]) -> [[f32; 2]; 32] {
 
 /// Final repairs available even when the JPEG cannot judge the wider correction.
 pub(super) fn repair_look(look: CameraLook) -> CameraLook {
-    repair_look_with(look, None::<fn(&CameraLook, &CameraTone) -> bool>)
+    repair_look_with(look, None::<fn(&CameraLook, &CameraTone) -> Option<CameraTone>>)
 }
 
 /// Apply the mandatory repairs first. Compare the optional correction to that same baseline.
-pub(super) fn repair_look_with(mut look: CameraLook, supports: Option<impl FnOnce(&CameraLook, &CameraTone) -> bool>) -> CameraLook {
+pub(super) fn repair_look_with(mut look: CameraLook, select: Option<impl FnOnce(&CameraLook, &CameraTone) -> Option<CameraTone>>) -> CameraLook {
     let bounded = bound_tone(&look.tone);
-    let (legacy, proposed) = flatten_spikes(*bounded.knots(), supports.is_some());
+    let (legacy, proposed) = flatten_spikes(*bounded.knots(), select.is_some());
     let tone = |knots| CameraTone::new(knots).and_then(|t| t.with_chroma(*bounded.chroma()));
     look.tone = tone(legacy).unwrap_or(bounded);
-    if let Some(supports) = supports
+    if let Some(select) = select
         && let Some(proposed) = tone(proposed).filter(|p| *p != look.tone)
-        && supports(&look, &proposed)
+        && let Some(repair) = select(&look, &proposed)
     {
-        look.tone = proposed;
+        look.tone = repair;
     }
     look
 }
