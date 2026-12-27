@@ -377,15 +377,10 @@ fn a_wheel_turn_as_a_pin_drag_begins_does_not_end_it() {
     pointer(&mut h, "up", 0.4, 0.4);
     let (before, steps) = (spots(&h)[0].clone(), h.app.session.undo.len());
     pointer(&mut h, "down", 0.4, 0.4);
-    // (the turn and the first movement in one frame)
-    h.events.push(egui::Event::MouseWheel {
-        unit: egui::MouseWheelUnit::Line,
-        delta: egui::vec2(0.0, 1.0),
-        phase: egui::TouchPhase::Move,
-        source: egui::MouseWheelSource::Unknown,
-        modifiers: egui::Modifiers::NONE,
-    });
-    pointer(&mut h, "drag", 0.4, 0.45);
+    // the turn and the first movement in one frame
+    let photo = h.app.image_rect.expect("the photo is shown");
+    h.events.push(egui::Event::PointerMoved(photo.lerp_inside(egui::vec2(0.4, 0.42))));
+    wheel(&mut h, 1.0, egui::Modifiers::NONE);
     assert!(spots(&h)[0].size > before.size, "the wheel turned in that frame");
     pointer(&mut h, "drag", 0.4, 0.6);
     pointer(&mut h, "drag", 0.4, 0.7);
