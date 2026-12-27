@@ -118,6 +118,9 @@ pub enum SortKey {
     /// Custom Order: the order set by hand in a regular album ([`Catalog::album_photo_order`]).
     /// Anywhere else (no album, a smart album) it sorts by capture date.
     Custom,
+    /// When the photo moved to Recently Deleted ([`Photo::deleted_at`]). One without a date counts as
+    /// older than every dated one; ties go by capture date.
+    DeleteDate,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +141,9 @@ impl Sort {
             // `Custom` only reaches here outside a Custom Order (see [`Catalog::query_keeping`]): capture date
             SortKey::CaptureDate | SortKey::Custom => a.captured.cmp(&b.captured).then_with(|| a.imported.cmp(&b.imported)),
             SortKey::ImportDate => a.imported.cmp(&b.imported),
+            SortKey::DeleteDate => {
+                a.deleted_at.cmp(&b.deleted_at).then_with(|| a.captured.cmp(&b.captured)).then_with(|| a.imported.cmp(&b.imported))
+            }
             SortKey::EditDate => a.edited.cmp(&b.edited),
             SortKey::FileName => cmp_name(&a.file_name, &b.file_name),
             SortKey::Rating => a.rating.cmp(&b.rating),
@@ -925,11 +931,13 @@ impl Catalog {
         let prepared = filter.prepare(self);
         // `within` only decides for the few kept photos: worked out per photo, not hashed
         let within_prepared = within.prepare_one(self);
-        let mut v: Vec<&Photo> = self
-            .photos()
-            .map(|p| p.as_ref())
-            .filter(|p| filter.matches_in(p, self, &prepared) || (keep.contains(&p.id) && within.matches_in(p, self, &within_prepared)))
-            .collect();
+        // one pass: a folder of albums it asks about is gathered once
+        let mut v: Vec<&Photo> = crate::gathering(|| {
+            self.photos()
+                .map(|p| p.as_ref())
+                .filter(|p| filter.matches_in(p, self, &prepared) || (keep.contains(&p.id) && within.matches_in(p, self, &within_prepared)))
+                .collect()
+        });
         if let Some(rank) = self.custom_rank(filter, sort) {
             let at = |p: &Photo| rank.get(&p.id).copied().unwrap_or(usize::MAX);
             v.sort_by(|a, b| {
@@ -976,22 +984,26 @@ impl Catalog {
         };
         let mut ids: Vec<PhotoId> = was.iter().copied().filter(|id| !listed.contains(id)).collect();
         let (prepared, within_prepared) = (filter.prepare_one(self), within.map(|w| w.prepare_one(self)));
-        for id in touched {
-            let Some(p) = self.photo(*id) else { continue };
-            let kept = within.zip(within_prepared.as_ref()).is_some_and(|(w, wp)| listed.contains(id) && w.matches_in(p, self, wp));
-            if filter.matches_in(p, self, &prepared) || kept {
-                // (the list is in order without the touched photos, and stays so as each is put back)
-                let at = ids.partition_point(|other| self.photo(*other).is_some_and(|o| before(o, p)));
-                ids.insert(at, *id);
+        // one pass: a folder of albums it asks about is gathered once
+        crate::gathering(|| {
+            for id in touched {
+                let Some(p) = self.photo(*id) else { continue };
+                let kept = within.zip(within_prepared.as_ref()).is_some_and(|(w, wp)| listed.contains(id) && w.matches_in(p, self, wp));
+                if filter.matches_in(p, self, &prepared) || kept {
+                    // (the list is in order without the touched photos, and stays so as each is put back)
+                    let at = ids.partition_point(|other| self.photo(*other).is_some_and(|o| before(o, p)));
+                    ids.insert(at, *id);
+                }
             }
-        }
+        });
         ids
     }
 
     /// How many photos match `filter`: [`Catalog::query`]'s length without its sorting.
     pub fn count(&self, filter: &Filter) -> usize {
         let prepared = filter.prepare(self);
-        self.photos().filter(|p| filter.matches_in(p, self, &prepared)).count()
+        // one pass: a folder of albums it asks about is gathered once
+        crate::gathering(|| self.photos().filter(|p| filter.matches_in(p, self, &prepared)).count())
     }
 
     /// Whether the album can have a Custom Order (a regular album, not a smart album or folder).
@@ -1059,24 +1071,26 @@ impl Catalog {
         let filter = Filter { person: None, ..filter.clone() };
         let mut m: std::collections::HashMap<String, (Person, f64)> = Default::default();
         let prepared = filter.prepare(self);
-        for p in self.photos().filter(|p| p.in_library() && filter.matches_in(p, self, &prepared)) {
-            let mut seen: Vec<String> = Vec::new();
-            for r in p.meta.regions.iter().filter(|r| r.kind == lightcraft_meta::RegionKind::Face) {
-                let Some(name) = r.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) else { continue };
-                let key = name.to_lowercase();
-                // the face's size in pixels of the photo
-                let area = (r.rect.x1 - r.rect.x0) * (r.rect.y1 - r.rect.y0) * p.width as f64 * p.height as f64;
-                let (person, best) =
-                    m.entry(key.clone()).or_insert_with(|| (Person { name: name.to_string(), count: 0, photo: p.id, face: r.rect }, area));
-                if !seen.contains(&key) {
-                    person.count += 1;
-                    seen.push(key);
-                }
-                if area > *best || (area == *best && p.id < person.photo) {
-                    (person.photo, person.face, *best) = (p.id, r.rect, area);
+        crate::gathering(|| {
+            for p in self.photos().filter(|p| p.in_library() && filter.matches_in(p, self, &prepared)) {
+                let mut seen: Vec<String> = Vec::new();
+                for r in p.meta.regions.iter().filter(|r| r.kind == lightcraft_meta::RegionKind::Face) {
+                    let Some(name) = r.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) else { continue };
+                    let key = name.to_lowercase();
+                    // the face's size in pixels of the photo
+                    let area = (r.rect.x1 - r.rect.x0) * (r.rect.y1 - r.rect.y0) * p.width as f64 * p.height as f64;
+                    let (person, best) =
+                        m.entry(key.clone()).or_insert_with(|| (Person { name: name.to_string(), count: 0, photo: p.id, face: r.rect }, area));
+                    if !seen.contains(&key) {
+                        person.count += 1;
+                        seen.push(key);
+                    }
+                    if area > *best || (area == *best && p.id < person.photo) {
+                        (person.photo, person.face, *best) = (p.id, r.rect, area);
+                    }
                 }
             }
-        }
+        });
         let mut v: Vec<Person> = m.into_values().map(|(p, _)| p).collect();
         v.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
         v

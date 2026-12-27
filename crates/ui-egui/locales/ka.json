@@ -3829,5 +3829,6 @@
   "Force Quit": "იძულებით გასვლა",
   "Cancel Quit": "გასვლის გაუქმება",
   "Waiting for Trash to finish": "ველოდებით ურნის ოპერაციის დასრულებას",
-  "Wait for Move Files to Trash to finish before switching libraries": "ბიბლიოთეკის შეცვლამდე დაელოდეთ ფაილების ურნაში გადატანის დასრულებას"
+  "Wait for Move Files to Trash to finish before switching libraries": "ბიბლიოთეკის შეცვლამდე დაელოდეთ ფაილების ურნაში გადატანის დასრულებას",
+  "the craft-fonts families": "craft-fonts-ის შრიფტების ოჯახები"
 }

@@ -515,11 +515,16 @@ fn shortcuts_wait_while_a_library_is_opening() {
     let mut frames = 0;
     while first_open(&h) {
         assert!(h.app.opening_library.is_some(), "the open is still waiting");
-        press(&mut h, egui::Key::Num5);
+        // (Tab and Right ahead of the rating key: a batch cut at the Tab must not keep the key for after the wait)
+        for key in [egui::Key::Tab, egui::Key::ArrowRight, egui::Key::Num5] {
+            press(&mut h, key);
+        }
         h.step();
         frames += 1;
         assert!(frames < 10, "the library never opened");
     }
+    h.step();
+    h.step();
     // the last of those keys came in the frame that opened the new library
     assert!(!first_open(&h), "the new library is open: {:?}", h.app.ui.toast.as_ref().map(|t| &t.0));
     assert!(h.app.opening_library.is_none());

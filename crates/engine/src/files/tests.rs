@@ -1641,6 +1641,28 @@ fn camera_look_in_lanes_matches_pixel_by_pixel() {
     }
 }
 
+/// A decode for a measured look keeps the channel a saturated colour has below 0, so the camera colour comes back out of
+/// the pixels. Clipping the channel would give another colour.
+#[test]
+fn a_decode_for_a_look_gives_back_saturated_camera_colours() {
+    let matrix = crate::camera_profiles::get("X-T4").expect("the bundled X-T4 profile").matrix();
+    let wb = [1.9, 1.0, 1.6];
+    let camera =
+        lightcraft_pipeline::looks::CameraRgb { model: "X-T4".into(), matrix: matrix.to_f32(), hue_sat: None, deferred: true, exposure: 1.0 };
+    let inverse = camera.inverse().unwrap();
+    let saturated = [[0.10f32, 0.35, 0.08], [0.50, 0.30, 0.05], [0.02, 0.30, 0.35]];
+    let mut kept = Rgb32f::from_fn(3, 1, |x, _| std::array::from_fn(|k| saturated[x][k] / wb[k]));
+    CameraColourModel { wb, matrix, gain: 1.0, tables: None, hue_sat: None }.apply(&mut kept);
+    let mut clipped = kept.clone();
+    clipped.map_in_place(|rgb| rgb.map(|v| v.max(0.0)));
+    let error = |img: &Rgb32f, x: usize| (0..3).map(|k| (inverse.camera_rgb(img.data[x])[k] - saturated[x][k]).abs()).fold(0.0f32, f32::max);
+    for x in 0..3 {
+        assert!(kept.data[x].iter().any(|v| *v < 0.0), "outside Rec.2020: {:?}", kept.data[x]);
+        assert!(error(&kept, x) < 1e-5, "{:?} comes back {:?}", saturated[x], inverse.camera_rgb(kept.data[x]));
+        assert!(clipped.data[x].iter().all(|v| *v >= 0.0) && error(&clipped, x) > 0.01, "clipped, it doesn't");
+    }
+}
+
 #[test]
 fn clipped_white_renders_neutral_through_the_colour_model() {
     use lightcraft_color::{LUMA_2020, Mat3};
@@ -2723,6 +2745,58 @@ fn existing_photo_settings_are_not_rewritten() {
     assert!(!s.catalog.photo(old).unwrap().is_edited(), "still as imported");
     drop(s);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn review_preview_only_probe_keeps_the_rendered_frame_orientation() {
+    let bytes = cr3_with_preview(48, 32);
+    let probe = probe_bytes("preview.cr3", &bytes).unwrap();
+    assert!(probe.preview_only.is_some());
+    let frame = probe.stored_frame().expect("the preview's decoder has a known frame");
+    assert_eq!(frame.orientation, lightcraft_geom::Orientation::Normal);
+    assert_eq!((frame.width, frame.height), (48.0, 32.0));
+}
+
+#[test]
+fn review_rotated_preview_orientation_wins_over_the_raw() {
+    let (w, h) = (48, 32);
+    let exif = lightcraft_codecs::exif::minimal_exif(8);
+    // dark, with a bright marker in the stored top-left: it shows which way the preview was turned
+    let pixels: Vec<u8> = (0..w * h * 3).map(|i| if i / 3 % w < 16 && i / 3 / w < 16 { 230 } else { 20 }).collect();
+    let jpeg = encode_jpeg(
+        &EncodeImage::new(w as u32, h as u32, 3, Samples::U8(&pixels)),
+        90,
+        ChromaSubsampling::S444,
+        &EncodeMeta { exif: Some(&exif), ..Default::default() },
+    )
+    .unwrap();
+    let bx = |kind: &[u8; 4], body: &[u8]| [&((body.len() + 8) as u32).to_be_bytes()[..], kind, body].concat();
+    let mut bytes = cr3_with_preview(w as u32, h as u32);
+    bytes.truncate(24);
+    let canon = [0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48];
+    let raw_exif = lightcraft_codecs::exif::minimal_exif(6);
+    bytes.extend(bx(b"moov", &bx(b"uuid", &[&canon[..], &bx(b"CMT1", &raw_exif)].concat())));
+    let body =
+        [b"\0\0\0\0\0\x01".as_slice(), &(w as u16).to_be_bytes(), &(h as u16).to_be_bytes(), b"\0\x01", &(jpeg.len() as u32).to_be_bytes(), &jpeg]
+            .concat();
+    bytes.extend(bx(b"PRVW", &body));
+    assert_eq!(lightcraft_meta::extract(&bytes).orientation, Some(Orientation::Rotate90));
+    let probe = probe_bytes("rotated.cr3", &bytes).unwrap();
+    assert!(probe.preview_only.is_some());
+    assert_eq!(probe.frame_orientation, Some(Orientation::Rotate270));
+    assert_eq!((probe.width, probe.height), (32, 48));
+    let (image, _) = load_bytes(&bytes, usize::MAX).unwrap();
+    assert_eq!((image.width, image.height), (32, 48));
+    // a quarter turn counterclockwise puts the stored top-left in the bottom-left corner
+    let brightness = |x0: usize, y0: usize| -> f32 {
+        (y0..y0 + 16).flat_map(|y| (x0..x0 + 16).map(move |x| (x, y))).map(|(x, y)| image.data[y * image.width + x].iter().sum::<f32>()).sum()
+    };
+    let marker = brightness(0, 32);
+    for (x, y) in [(0, 0), (16, 0), (16, 32)] {
+        assert!(marker > 3.0 * brightness(x, y), "corner ({x}, {y}): {} against {marker}", brightness(x, y));
+    }
+    let frame = probe.stored_frame().unwrap();
+    assert_eq!((frame.width, frame.height, frame.orientation), (48.0, 32.0, Orientation::Rotate270));
 }
 
 #[test]
