@@ -2621,6 +2621,120 @@ fn an_editor_lookup_leaves_the_previous_photo_alone() {
     h.settle(SETTLE);
 }
 
+/// What happens to x's file in [`open_original_takes_the_files_as_they_are_once_the_editor_is_found`].
+#[derive(Clone, Copy, Debug)]
+enum FileMeanwhile {
+    /// x renamed away, and y renamed to x's old name.
+    Swapped,
+    /// x's file deleted from the disk.
+    Missing,
+    /// x moved to another folder.
+    Moved,
+}
+
+/// Open Original that waits for its editor (#4609) opens each photo's file as the library has it once the editor is
+/// found, not the path the photo had when it was asked for: a photo renamed (and another given its old name), moved to
+/// another folder, or whose file went missing meanwhile is opened at its new path or skipped with why, and another
+/// photo's file is never opened in its place. Whether the photos were named or selected.
+#[test]
+fn open_original_takes_the_files_as_they_are_once_the_editor_is_found() {
+    for named in [false, true] {
+        for meanwhile in [FileMeanwhile::Swapped, FileMeanwhile::Missing, FileMeanwhile::Moved] {
+            open_original_file_case(named, meanwhile);
+        }
+    }
+}
+
+/// One case of [`open_original_takes_the_files_as_they_are_once_the_editor_is_found`].
+fn open_original_file_case(named: bool, meanwhile: FileMeanwhile) {
+    use lightcraft_catalog::{PhotoId, Source};
+    let case = format!("{meanwhile:?} named={named}");
+    let dir = std::env::temp_dir().join(format!("lc-ui-lookup-files-{}-{meanwhile:?}-{named}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("other")).unwrap();
+    let opened: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Arc::new(std::sync::Mutex::new(release_rx));
+    let o = opened.clone();
+    let services = Services {
+        png: None,
+        check_editor: Some(Box::new(move |_: &str| {
+            let (o, release) = (o.clone(), release_rx.clone());
+            Ok(crate::EditorCheck::Lookup(Box::new(move || {
+                let _ = release.lock().unwrap().recv();
+                Ok(Some(Box::new(RecordingEditor(o)) as Box<dyn crate::FoundEditor>))
+            })))
+        })),
+        ..Default::default()
+    };
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    let paths: Vec<String> = ["x.png", "y.png"]
+        .iter()
+        .zip(1u8..)
+        .map(|(name, seed)| {
+            let path = dir.join(name);
+            write_test_png(&path, seed);
+            path.to_string_lossy().into_owned()
+        })
+        .collect();
+    let r = session.execute("library.import", &json!({"paths": paths})).unwrap();
+    let ids: Vec<u64> = r["imported"].as_array().unwrap().iter().filter_map(serde_json::Value::as_u64).collect();
+    let (x, y) = (ids[0], ids[1]);
+    let mut h = Headless::new(LightcraftApp::new(session, services), [1200.0, 800.0], 1.0);
+    h.app.ui.settings.external_editor = "/opt/studio/retoucher".into();
+    let file_of = |h: &Headless, id: u64| match &h.app.session.catalog.photo(PhotoId(id)).unwrap().source {
+        Source::File { path } => std::path::absolute(path).unwrap().to_string_lossy().into_owned(),
+        other => panic!("{other:?}"),
+    };
+    // asked for x and y: y stays as it is, and is opened either way
+    exec(&mut h, "library.select", json!({"ids": [x, y]}));
+    let given = if named { json!({"ids": [x, y]}) } else { json!({}) };
+    let rx = h.send("engine.execute", json!({"command": "photo.openOriginalInExternal", "params": given})).unwrap();
+    assert!(h.step_until(T, |h| h.app.session.activity.list().iter().any(|row| row.kind == "editorLookup")), "{case}: looked for");
+    let asked_x = file_of(&h, x);
+    match meanwhile {
+        FileMeanwhile::Swapped => {
+            exec(&mut h, "photo.rename", json!({"ids": [x], "template": "q"}));
+            exec(&mut h, "photo.rename", json!({"ids": [y], "template": "x"}));
+            assert_eq!(file_of(&h, y), asked_x, "{case}: y now has x's old name");
+        }
+        FileMeanwhile::Missing => std::fs::remove_file(&asked_x).unwrap(),
+        FileMeanwhile::Moved => {
+            exec(&mut h, "photo.moveToFolder", json!({"folder": dir.join("other").to_string_lossy(), "ids": [x]}));
+            assert!(!std::path::Path::new(&asked_x).exists(), "{case}: x moved");
+        }
+    }
+    let (now_x, now_y) = (file_of(&h, x), file_of(&h, y));
+    release_tx.send(()).unwrap();
+    let r = answer(&mut h, &rx).expect("answered");
+    assert_eq!(r["ok"], true, "{case}: {r}");
+    let mut handed = opened.lock().unwrap().clone();
+    let reported: Vec<(u64, String)> =
+        r["result"]["opened"].as_array().unwrap().iter().map(|o| (o["id"].as_u64().unwrap(), o["path"].as_str().unwrap().to_string())).collect();
+    let skipped = r["result"]["skipped"].as_array().cloned().unwrap_or_default();
+    handed.sort();
+    match meanwhile {
+        FileMeanwhile::Missing => {
+            assert_eq!(handed, vec![now_y.clone()], "{case}: only y's file, x's is gone");
+            assert_eq!(reported, vec![(y, now_y)], "{case}: {r}");
+            assert!(
+                skipped.len() == 1 && skipped[0]["id"] == x && skipped[0]["reason"].as_str().is_some_and(|s| !s.is_empty()),
+                "{case}: x skipped with why: {r}"
+            );
+        }
+        FileMeanwhile::Swapped | FileMeanwhile::Moved => {
+            assert_ne!(now_x, asked_x, "{case}: x's file is elsewhere now");
+            let mut both = vec![now_x.clone(), now_y.clone()];
+            both.sort();
+            assert_eq!(handed, both, "{case}: each photo's own file as it is now");
+            assert!(reported.contains(&(x, now_x)) && reported.contains(&(y, now_y)), "{case}: {r}");
+            assert!(skipped.is_empty(), "{case}: {r}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    h.settle(SETTLE);
+}
+
 /// What the user does in [`meanwhile_case`], with x, y and z (`ids`).
 fn do_meanwhile(h: &mut Headless, ids: &[u64], meanwhile: Meanwhile) {
     match meanwhile {

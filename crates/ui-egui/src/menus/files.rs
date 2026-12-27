@@ -593,19 +593,25 @@ pub(super) fn open_original_in(app: &mut LightcraftApp, ctx: &egui::Context, p: 
 }
 
 fn open_original_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value) -> Result<Value, String> {
-    let (files, skipped) = originals(app, p)?;
+    let photos = pin_originals(app, p)?;
     let editor = requested_editor(p, app.ui.settings.external_editor.clone(), &app.ui.settings)?;
     // looked for once: the files open in what this found
     match app.services.check_editor.as_ref().map(|check| check(&editor)).transpose()? {
-        None => open_originals_with(app, ctx, files, skipped, editor, None),
-        Some(crate::EditorCheck::Found(found)) => open_originals_with(app, ctx, files, skipped, editor, found),
+        None => {
+            let (files, skipped) = originals(app, &photos)?;
+            open_originals_with(app, ctx, files, skipped, editor, None)
+        }
+        Some(crate::EditorCheck::Found(found)) => {
+            let (files, skipped) = originals(app, &photos)?;
+            open_originals_with(app, ctx, files, skipped, editor, found)
+        }
         Some(crate::EditorCheck::Lookup(lookup)) => {
+            // the photos are pinned now; their files are found once the editor is (a photo renamed, moved, gone
+            // offline or removed meanwhile is taken as it is then)
             let pending = json!({"app": editor});
-            let named = names_photos(p);
             look_up_then(app, lookup, pending, move |app, ctx, found| {
-                let mut skipped = skipped;
                 let r = found.and_then(|found| {
-                    let files = originals_still_there(app, files, &mut skipped, named)?;
+                    let (files, skipped) = originals(app, &photos)?;
                     open_originals_with(app, ctx, files, skipped, editor, found)
                 });
                 if let Err(e) = &r {
@@ -615,30 +621,6 @@ fn open_original_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value) 
             })
         }
     }
-}
-
-/// `files` without the originals of photos that left the library while the editor was looked
-/// for (an undo of their import, a removal); the others go on. Taken from the selection, they are
-/// left out as the selection leaves them out; `named` by the caller, each is added to `skipped` as
-/// "no such photo", as a photo named that isn't there is when nothing is looked for. When none is
-/// left, it is refused as with none.
-fn originals_still_there(
-    app: &LightcraftApp,
-    mut files: Vec<(lightcraft_engine::catalog::PhotoId, String)>,
-    skipped: &mut Vec<Value>,
-    named: bool,
-) -> Result<Vec<(lightcraft_engine::catalog::PhotoId, String)>, String> {
-    files.retain(|(id, _)| {
-        let there = app.session.catalog.photo(*id).is_some();
-        if !there && named {
-            skipped.push(json!({"id": id.0, "reason": NO_SUCH_PHOTO}));
-        }
-        there
-    });
-    if files.is_empty() {
-        return Err(if skipped.is_empty() { NO_PHOTO.to_string() } else { nothing_to_open(skipped) });
-    }
-    Ok(files)
 }
 
 /// Whether the call `p` names its photos (`ids` or `id`) rather than acting on the selection.
@@ -759,7 +741,11 @@ const NO_PHOTO: &str = "no photo selected";
 /// Why Open Original skips a photo named that isn't in the library.
 const NO_SUCH_PHOTO: &str = "no such photo";
 
-fn originals(app: &LightcraftApp, p: &Value) -> Result<Originals, String> {
+/// The photos Open Original (`p`) acts on: those it names, else those selected now (a call that
+/// goes on once its editor is found acts on what was selected when it was asked for). Refused
+/// now, before anything is looked for, with none, too many, or none in the library; their files are
+/// worked out later ([`originals`]).
+fn pin_originals(app: &LightcraftApp, p: &Value) -> Result<PinnedPhotos, String> {
     let mut ids = app.session.targets(p).map_err(|e| e.to_string())?;
     ids.dedup();
     if ids.is_empty() {
@@ -768,9 +754,28 @@ fn originals(app: &LightcraftApp, p: &Value) -> Result<Originals, String> {
     if ids.len() > MAX_ORIGINALS {
         return Err(format!("{} photos selected: open at most {MAX_ORIGINALS} originals at a time", ids.len()));
     }
+    let photos = PinnedPhotos { ids, named: names_photos(p) };
+    if !photos.ids.iter().any(|id| app.session.catalog.photo(*id).is_some()) {
+        // only photos the library doesn't have (named): refused now, as when nothing is looked for
+        return Err(originals(app, &photos).err().unwrap_or_else(|| NO_PHOTO.to_string()));
+    }
+    Ok(photos)
+}
+
+/// Photos an action was asked for ([`pin_originals`]): named by the caller, or taken from the selection.
+struct PinnedPhotos {
+    ids: Vec<lightcraft_engine::catalog::PhotoId>,
+    named: bool,
+}
+
+/// The original files of `photos` as the library has them now, with the photos skipped and why.
+/// A photo not in the library (it left while the editor was looked for: an undo of its import, a
+/// removal) is skipped as "no such photo" when the caller named it, and left out as the selection
+/// leaves it out when it was taken from the selection; with none left it is refused as with none.
+fn originals(app: &LightcraftApp, photos: &PinnedPhotos) -> Result<Originals, String> {
     let mut files = Vec::new();
     let mut skipped = Vec::new();
-    for id in ids {
+    for &id in &photos.ids {
         // the path may come from an imported catalog: only a photo file LightCraft reads is
         // handed to the opener, never a program (#2135)
         match app.session.catalog.photo(id).map(|ph| (ph.file_name.clone(), ph.source.clone())) {
@@ -779,11 +784,12 @@ fn originals(app: &LightcraftApp, p: &Value) -> Result<Originals, String> {
                 Err(reason) => skipped.push(json!({"id": id.0, "reason": reason})),
             },
             Some(_) => skipped.push(json!({"id": id.0, "reason": "a demo photo has no original file"})),
-            None => skipped.push(json!({"id": id.0, "reason": NO_SUCH_PHOTO})),
+            None if photos.named => skipped.push(json!({"id": id.0, "reason": NO_SUCH_PHOTO})),
+            None => {}
         }
     }
     if files.is_empty() {
-        return Err(nothing_to_open(&skipped));
+        return Err(if skipped.is_empty() { NO_PHOTO.to_string() } else { nothing_to_open(&skipped) });
     }
     Ok((files, skipped))
 }

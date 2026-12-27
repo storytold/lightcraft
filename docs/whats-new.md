@@ -11,7 +11,8 @@
   missing), is reported instead of counted as opened. An original only the sandbox can see is skipped with the reason,
   and the other selected originals still open.
 - Edit In and Open Original look for the editor once, however many photos they open, without holding up the window.
-  If the computer doesn't answer within 3 seconds, LightCraft says so instead of waiting. Open Original's message
+  If the computer doesn't answer within 3 seconds, LightCraft says so instead of waiting. Open Original opens each
+  photo's file where it is once the editor is found, also when the photo was renamed or moved meanwhile. Its message
   says how many originals were skipped, and why.
 - Agents: `photo.editExternal` makes copies of the photos named in `ids` even with nothing selected, and takes
   `select: false` to make them without changing the selection.
