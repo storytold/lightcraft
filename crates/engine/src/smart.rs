@@ -396,14 +396,19 @@ const FACTS_ENCODE_VERSION: u64 = 3;
 /// raises to [`JPEG_QUALITY`]); version 3 is the first to store the decoder facts in the tail;
 /// version 4 adds Apple ProRAW's profile curve for Lightroom's tone chain (process V17); version 5
 /// adds the source colour facts needed for measured camera looks, which only a camera with measured looks has
-/// (see [`ENCODE_VERSION_MEASURED`]). A stale proxy whose original is offline is kept as it is (see [`is_stale`]).
+/// (see [`ENCODE_VERSION_MEASURED`]); version 6 stores the same facts for the X-T5, whose looks came after version 5.
+/// A stale proxy whose original is offline is kept as it is (see [`is_stale`]).
 /// Crate-visible so the look-marker test pins the marker format to it instead of to a literal.
-pub(crate) const ENCODE_VERSION: u64 = 5;
+pub(crate) const ENCODE_VERSION: u64 = 6;
 
-/// The first [`ENCODE_VERSION`] whose proxy of a photo shot on a camera with measured looks is up to date: version 5 is
-/// the first to store the colour facts those looks render from. A photo of another camera gets nothing new from
-/// version 5, so its version 4 proxy stays current and is not rebuilt for it.
-const ENCODE_VERSION_MEASURED: u64 = 5;
+/// The first [`ENCODE_VERSION`] whose proxy of a photo shot on a camera with measured looks is up to date: it stores the
+/// colour facts those looks render from for every such camera (an X-T5 proxy from before 6 has none; an X-T4 one
+/// written as 5 is rebuilt too, as the check doesn't tell the cameras apart). A photo of another camera gets nothing
+/// new from versions 5 and 6, so its version 4 proxy stays current and is not rebuilt for them.
+///
+/// **Raise this, and [`ENCODE_VERSION`] with it, when looks are added for another camera**, or its proxies (and the
+/// folders already checked) pass for current.
+const ENCODE_VERSION_MEASURED: u64 = 6;
 
 /// The first [`ENCODE_VERSION`] whose proxy is up to date for every other photo (the last bump that changed the
 /// pixels or facts every photo has).
@@ -731,7 +736,8 @@ fn decode_proxy(bytes: &[u8], compatibility: Compatibility) -> Result<(Rgb32f, O
         lens: f.lens,
         camera_color: f.camera_color.map(Arc::new),
         camera_tone: tone,
-        // (missing from a preview made before version 5: a measured look can't render from it, `camera_looks::missing`)
+        // (missing from a preview made before its camera had looks: a measured look can't render from it,
+        // `camera_looks::missing`)
         camera_rgb: f.camera_rgb.filter(|c| !c.deferred && c.is_usable()).map(Arc::new),
         camera_tone_rgb: f.camera_tone_rgb,
         default_tone: f.default_tone,
