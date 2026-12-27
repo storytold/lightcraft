@@ -292,7 +292,7 @@ impl OriginalGuard {
         for (p, what) in self.by_name.get(&name).into_iter().flatten() {
             if same_file(folder_of(p), folder_of(target)) {
                 #[cfg(target_os = "macos")]
-                if separate_spellings(p, target, Path::try_exists) {
+                if separate_spellings(p, target, |path| std::fs::symlink_metadata(path)) {
                     continue;
                 }
                 return Err(format!("{} would become {what} in the library (choose another folder or file name)", target.display()));
@@ -303,10 +303,10 @@ impl OriginalGuard {
 }
 
 /// A share mounted on macOS may distinguish accents that the local disk equates.
-/// Only relax an NFC-only match when a real sibling (usually the photo) demonstrates
-/// that distinction in this folder. Never create probe files or relax a case match.
+/// Only relax an NFC-only stem match when a stable sibling entry demonstrates that
+/// distinction in this folder. A stem that also changes case stays reserved.
 #[cfg(target_os = "macos")]
-fn separate_spellings(sidecar: &Path, target: &Path, exists: impl Fn(&Path) -> std::io::Result<bool>) -> bool {
+fn separate_spellings(sidecar: &Path, target: &Path, lookup: impl Fn(&Path) -> std::io::Result<std::fs::Metadata>) -> bool {
     use unicode_normalization::UnicodeNormalization;
 
     let (Some(a), Some(b)) = (sidecar.file_stem().and_then(|s| s.to_str()), target.file_stem().and_then(|s| s.to_str())) else {
@@ -328,16 +328,20 @@ fn separate_spellings(sidecar: &Path, target: &Path, exists: impl Fn(&Path) -> s
             if let Some(suffix) = name.strip_prefix(from).filter(|s| s.starts_with('.')) {
                 let sibling = entry.path();
                 let other = sibling.with_file_name(format!("{to}{suffix}"));
-                // A rename away and back can make one lookup miss even on a volume
-                // that equates the names. Check both the file and its directory.
-                let snapshot = || Some((entry_stamp(folder_of(&sibling))?, entry_stamp(&sibling)?));
-                let Some(before) = snapshot() else { return false };
-                let distinct = match exists(&other) {
-                    Ok(false) => true,
-                    Ok(true) => lightcraft_catalog::safe_file::same_file_identity(&sibling, &other) == Some(false),
-                    Err(_) => false,
+                // Follow a link to the containing folder, but inspect the sibling entries
+                // themselves. Losing a photo symlink's referent says nothing about aliases.
+                // Check both stamps across the lookup in case a sibling was renamed or replaced.
+                let snapshot = || {
+                    let folder = std::fs::metadata(folder_of(&sibling)).ok()?;
+                    let entry = std::fs::symlink_metadata(&sibling).ok()?;
+                    Some((entry_stamp(&folder)?, entry_stamp(&entry)?))
                 };
-                return distinct && snapshot() == Some(before);
+                let Some((folder_before, sibling_before)) = snapshot() else { return false };
+                let distinct = match lookup(&other) {
+                    Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+                    Ok(metadata) => entry_stamp(&metadata).is_some_and(|(identity, ..)| identity != sibling_before.0),
+                };
+                return distinct && snapshot() == Some((folder_before, sibling_before));
             }
         }
     }
@@ -345,10 +349,9 @@ fn separate_spellings(sidecar: &Path, target: &Path, exists: impl Fn(&Path) -> s
 }
 
 #[cfg(target_os = "macos")]
-fn entry_stamp(path: &Path) -> Option<(u64, u64, i64, i64)> {
+fn entry_stamp(m: &std::fs::Metadata) -> Option<((u64, u64), i64, i64)> {
     use std::os::unix::fs::MetadataExt;
-    let m = std::fs::metadata(path).ok()?;
-    (m.ino() != 0).then_some((m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
+    (m.ino() != 0).then_some(((m.dev(), m.ino()), m.ctime(), m.ctime_nsec()))
 }
 
 fn is_xmp(path: &Path) -> bool {
@@ -749,7 +752,9 @@ mod tests {
         std::fs::write(&photo, b"photo").unwrap();
         // Simulate a byte-sensitive lookup even on a normalization-insensitive test disk.
         let listed = std::fs::read_dir(&d).unwrap().next().unwrap().unwrap().path();
-        let exact = |path: &Path| Ok(path == listed);
+        let exact = |path: &Path| {
+            if path == listed { std::fs::symlink_metadata(path) } else { Err(std::io::ErrorKind::NotFound.into()) }
+        };
         let mut g = OriginalGuard::default();
         g.add(&photo, "Café.jpg");
         for (reserved, requested) in [("Café.xmp", "Cafe\u{301}.xmp"), ("Café.jpg.xmp", "Cafe\u{301}.JPG.XMP")] {
@@ -766,14 +771,51 @@ mod tests {
         let during_replace = |path: &Path| {
             if path != listed {
                 std::fs::rename(&replacement, &listed)?;
-                return Ok(false);
+                return Err(std::io::ErrorKind::NotFound.into());
             }
-            path.try_exists()
+            std::fs::symlink_metadata(path)
         };
         assert!(!separate_spellings(&d.join("Café.xmp"), &d.join("Cafe\u{301}.xmp"), during_replace));
         assert_eq!(std::fs::read(&listed).unwrap(), b"other");
         assert!(!separate_spellings(&d.join("Café.xmp"), &d.join("CAFÉ.xmp"), exact));
+        for (reserved, requested) in [("Café.xmp", "CAFE\u{301}.xmp"), ("Café.jpg.xmp", "CAFE\u{301}.JPG.XMP")] {
+            // Even a byte-sensitive share keeps the reservation when the stem also changes case.
+            assert!(!separate_spellings(&d.join(reserved), &d.join(requested), exact));
+            assert!(g.check(&d.join(requested)).is_err_and(|e| e.contains("XMP sidecar")), "{requested}");
+        }
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn temporarily_missing_symlink_referent_does_not_prove_distinct_spellings() {
+        let d = crate::tests_xmp::temp_dir("sidecar-dangling-sibling");
+        let referents = d.join("referents");
+        let current = referents.join("current");
+        let moved = referents.join("moved");
+        std::fs::create_dir_all(&current).unwrap();
+        let referent = current.join("photo.jpg");
+        std::fs::write(&referent, b"photo").unwrap();
+        let link = d.join("Café.jpg");
+        std::os::unix::fs::symlink(&referent, &link).unwrap();
+        let other_link = referents.join("other.jpg");
+        std::os::unix::fs::symlink(&referent, &other_link).unwrap();
+        for (reserved, requested) in [("Café.xmp", "Cafe\u{301}.xmp"), ("Café.jpg.xmp", "Cafe\u{301}.jpg.xmp")] {
+            let during_lookup = |alternate: &Path| {
+                // Move only an ancestor of the referent, leaving the photo entry and its directory untouched.
+                std::fs::rename(&current, &moved)?;
+                // Simulate aliasing if this test disk distinguishes the two spellings.
+                let alias = if std::fs::symlink_metadata(alternate).is_ok() { alternate } else { &link };
+                let result = std::fs::symlink_metadata(alias);
+                std::fs::rename(&moved, &current)?;
+                result
+            };
+            assert!(!separate_spellings(&d.join(reserved), &d.join(requested), during_lookup), "{requested}");
+            // Separate symlink entries can share a referent. Simulate a share resolving the
+            // alternate spelling to that other entry.
+            assert!(separate_spellings(&d.join(reserved), &d.join(requested), |_| std::fs::symlink_metadata(&other_link)), "{requested}");
+        }
         let _ = std::fs::remove_dir_all(d);
     }
 
