@@ -232,15 +232,22 @@ fn settings_says_when_the_chosen_thumbnail_folder_is_away() {
 
 /// A request over the control channel that only asks where the thumbnail cache folder is runs its
 /// look at the folder (a sleeping share, say) on a worker, as a change does, and is answered when
-/// that ends: the window does no file system work for it (issue #903).
+/// that ends: the window does no file system work for it (issue #903). The folder is away while the
+/// frames run and back, with a thumbnail, only while the worker's look is held: an answer that says
+/// it is there and holds a thumbnail is the worker's, whatever a frame would have found of it, and a
+/// frame that looks through the cache waits on the held look.
 #[test]
 fn a_thumbnail_folder_status_request_looks_at_the_folder_on_a_worker() {
     let dir = tempfile::tempdir().unwrap();
-    let (lib, chosen) = (dir.path().join("lib"), dir.path().join("thumbs"));
+    let (lib, chosen, aside) = (dir.path().join("lib"), dir.path().join("thumbs"), dir.path().join("aside"));
     std::fs::create_dir_all(&chosen).unwrap();
     let mut s = lightcraft_engine::Session::new().with_fs();
     s.open_library(&lib, false).unwrap();
     s.execute(C, &json!({"path": chosen.to_string_lossy(), "existing": "leave"})).unwrap();
+    let img = lightcraft_raster::Rgba8 { width: 4, height: 4, data: vec![[1, 2, 3, 255]; 16] };
+    assert!(s.media.rendered.disk().unwrap().put(lightcraft_preview::hash_bytes(b"there"), &img));
+    assert!(s.media.rendered.disk().unwrap().known_size().is_some());
+    std::fs::rename(&chosen, &aside).unwrap();
     // the look at the folder does not end until it is let go (or 30 s pass): a sleeping share
     let open = Arc::new(AtomicBool::new(false));
     let (entered, inside) = std::sync::mpsc::channel();
@@ -268,12 +275,16 @@ fn a_thumbnail_folder_status_request_looks_at_the_folder_on_a_worker() {
     assert!(rx2.try_recv().is_err());
     assert_eq!(h.app.tasks.labels().iter().filter(|l| l.contains("Thumbnail Cache Status")).count(), 1, "{:?}", h.app.tasks.labels());
     assert!(inside.try_recv().is_err(), "the folder was looked at again while the first look ran");
+    // the size counted before the requests is no longer known: the answer says it as it is now
+    h.app.session.media.rendered.disk().unwrap().forget_size();
+    std::fs::rename(&aside, &chosen).unwrap();
     open.store(true, Ordering::SeqCst);
     let reply = answer(&mut h, &rx);
     assert_eq!(reply, answer(&mut h, &rx2), "one look answers both");
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["result"]["path"], chosen.to_string_lossy().as_ref(), "{reply}");
-    assert_eq!((reply["result"]["available"].clone(), reply["result"]["thumbnails"].clone()), (json!(true), json!(false)), "{reply}");
+    assert_eq!((reply["result"]["available"].clone(), reply["result"]["thumbnails"].clone()), (json!(true), json!(true)), "{reply}");
+    assert!(reply["result"]["bytes"].is_null(), "the status of when the first request came: {reply}");
     // and over the control channel
     let r = h.request("engine.execute", json!({"command": C, "params": {}}), T);
     assert_eq!(r["result"]["available"], true, "{r}");

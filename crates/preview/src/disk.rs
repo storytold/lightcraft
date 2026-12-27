@@ -119,10 +119,12 @@ pub struct DiskCache {
     /// A [`Self::chosen`] folder's rule ([`DiskCache::set_admit`]), asked once each time the folder
     /// appears ([`DiskCache::look`]).
     admit: OnceLock<Admit>,
-    /// What [`DiskCache::look`] found of a chosen folder since it last appeared.
+    /// What [`DiskCache::look`] found of a chosen folder since it last appeared. Its lock is held
+    /// only to read or store it, never across file system work or the rule: the window reads it
+    /// every frame ([`DiskCache::take_refusal`]).
     seen: Mutex<Seen>,
-    /// `seen` refused the folder: reads miss too (looked at without the lock and without the
-    /// file system).
+    /// The folder at the path has not been allowed by the rule: refused, or not asked about yet in
+    /// this appearance. Reads miss too (looked at without the lock and without the file system).
     shut: AtomicBool,
     /// Tests: called where a slow share holds the cache ([`DiskCache::set_hold`]).
     #[cfg(any(test, feature = "test-support"))]
@@ -142,15 +144,22 @@ pub enum Look {
     Away,
     /// A chosen folder that is there but the rule refuses ([`Admit`]): why.
     Refused(String),
+    /// A chosen folder that has just appeared, which another look is asking the rule about now (or
+    /// which changed while this one asked): not used until it has an answer.
+    Checking,
 }
 
 /// What [`DiskCache::look`] found of a chosen folder since it last appeared.
 #[derive(Default)]
 struct Seen {
-    /// The folder it was found to be (`None`: not seen since it was last away).
+    /// The folder last found at the path (`None`: not there, or not looked at yet).
     id: Option<FolderId>,
-    /// Why the rule refused that folder.
-    refused: Option<String>,
+    /// Counts the changes of `id`: an answer the rule gave for an earlier one is dropped.
+    appearance: u64,
+    /// The rule's answer for `id` (`Some(None)`: allowed), `None` until it has given one.
+    answer: Option<Option<String>>,
+    /// A look is asking the rule about `id` now: no other look asks too.
+    asking: bool,
     /// A refusal not yet taken ([`DiskCache::take_refusal`]).
     news: Option<String>,
 }
@@ -336,46 +345,75 @@ impl DiskCache {
     /// at); a [`Self::chosen`] one is looked at (one `stat`, as a write does anyway), and the rule
     /// ([`Self::set_admit`]) is asked once each time it appears: when first seen, after it was away
     /// and when its path leads to another folder than before. Its answer stands until then.
+    ///
+    /// The folder is looked at and the rule asked with no lock held, then the answer is stored: a
+    /// look stuck on a sleeping share holds up nobody but its caller. Until the rule has answered
+    /// for the folder now at the path, other looks get [`Look::Checking`] (no write goes into a
+    /// folder not asked about, and one look asks); an answer given for a folder that is no longer
+    /// the one at the path is dropped.
     pub fn look(&self) -> Look {
         if self.make_dir {
             return Look::Usable;
         }
         self.held("look");
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(id) = dir_id(&self.dir) else {
-            // (away: the next appearance is asked about again)
-            (seen.id, seen.refused) = (None, None);
-            self.shut.store(false, Ordering::Release);
-            return Look::Away;
-        };
-        if seen.id.as_ref() != Some(&id) {
-            // (asked with the lock held: once per appearance, whichever thread sees it first)
-            let why = self.admit.get().and_then(|admit| admit(&self.dir));
-            if why.is_some() {
-                seen.news.clone_from(&why);
+        let found = dir_id(&self.dir);
+        let appearance = {
+            let mut seen = self.seen();
+            if seen.id != found {
+                (seen.id, seen.answer, seen.asking) = (found.clone(), None, false);
+                seen.appearance = seen.appearance.wrapping_add(1);
+                // (a folder not asked about yet is not read; one that is not there can't be)
+                self.shut.store(found.is_some(), Ordering::Release);
             }
-            (seen.id, seen.refused) = (Some(id), why);
-            self.shut.store(seen.refused.is_some(), Ordering::Release);
+            if found.is_none() {
+                return Look::Away;
+            }
+            if let Some(answer) = &seen.answer {
+                return answer.clone().map_or(Look::Usable, Look::Refused);
+            }
+            if seen.asking {
+                return Look::Checking;
+            }
+            seen.asking = true;
+            seen.appearance
+        };
+        let why = self.admit.get().and_then(|admit| admit(&self.dir));
+        let now = dir_id(&self.dir);
+        let mut seen = self.seen();
+        // (the folder went or changed while the rule was asked: the next look asks about the one there)
+        if seen.appearance != appearance {
+            return Look::Checking;
         }
-        match &seen.refused {
-            Some(why) => Look::Refused(why.clone()),
-            None => Look::Usable,
+        seen.asking = false;
+        if now != found {
+            return Look::Checking;
         }
+        if why.is_some() {
+            seen.news.clone_from(&why);
+        }
+        seen.answer = Some(why.clone());
+        self.shut.store(why.is_some(), Ordering::Release);
+        why.map_or(Look::Usable, Look::Refused)
+    }
+
+    fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
+        self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Why the rule refused the folder at a [`Self::look`] since this was last asked (each refusal
-    /// is given once), or `None`: for the library to say so, as it does when it opens.
+    /// is given once), or `None`: for the library to say so, as it does when it opens. Never waits
+    /// on the folder.
     pub fn take_refusal(&self) -> Option<String> {
-        self.seen.lock().unwrap_or_else(|e| e.into_inner()).news.take()
+        self.seen().news.take()
     }
 
     /// Why the folder is not used, when the rule refused it at the last [`Self::look`] (nothing is
-    /// looked at here).
+    /// looked at here, and nothing waits on the folder).
     pub fn refused(&self) -> Option<String> {
         if !self.shut.load(Ordering::Acquire) {
             return None;
         }
-        self.seen.lock().unwrap_or_else(|e| e.into_inner()).refused.clone()
+        self.seen().answer.clone().flatten()
     }
 
     /// Whether the folder may be changed now: there is no gate, or it says so.
@@ -530,7 +568,7 @@ impl DiskCache {
             Some(used) => used,
             None => {
                 // (a chosen folder gone since its shard was made: the write is skipped)
-                let Some(listing) = self.listed() else { return false };
+                let Ok(listing) = self.listed() else { return false };
                 let used = listing.files.iter().map(|f| f.1).sum();
                 // (a listing that missed a shard is kept as what the cache knows of, not as the
                 // bytes on disk: later writes go by it without listing the folder again)
@@ -596,20 +634,21 @@ impl DiskCache {
     /// The listing every count, prune and clear goes by, with how many folders or entries could
     /// not be listed (the cache's folder itself among them: a share that answers a look but not a
     /// listing); `None` when the cache is [`Self::chosen`] and its folder is not there before or
-    /// after it is listed (a drive unplugged meanwhile), or the rule refuses it ([`Self::look`]:
-    /// it is not listed then). Neither is ever taken for an empty folder:
+    /// after it is listed (a drive unplugged meanwhile), or the rule refuses it or has not answered
+    /// yet ([`Self::look`]: it is not listed then; the error says which). Neither is ever taken for an empty folder:
     /// a missing chosen folder's bytes are never remembered as 0 and nothing is said to be cleared
     /// there, and a listing that missed anything ([`Listing::complete`]) is no total.
-    fn listed(&self) -> Option<Listing> {
-        if self.look() != Look::Usable {
-            return None;
+    fn listed(&self) -> Result<Listing, Look> {
+        match self.look() {
+            Look::Usable => {}
+            not => return Err(not),
         }
         let mut unlisted = 0usize;
-        let files = self.scan_noting(&|| false, &mut |_, _| unlisted = unlisted.saturating_add(1))?;
+        let files = self.scan_noting(&|| false, &mut |_, _| unlisted = unlisted.saturating_add(1)).ok_or(Look::Away)?;
         if self.away() {
-            return None;
+            return Err(Look::Away);
         }
-        Some(Listing { files, unlisted })
+        Ok(Listing { files, unlisted })
     }
 
     /// All cache files (only names of the cache's own shape, see [`is_cache_file`]): (path, size,
@@ -822,7 +861,7 @@ impl DiskCache {
         if !self.writable() {
             return;
         }
-        let Some(Listing { mut files, unlisted }) = self.listed() else { return };
+        let Ok(Listing { mut files, unlisted }) = self.listed() else { return };
         let mut total: u64 = files.iter().map(|f| f.1).sum();
         let target = self.budget() / 5 * 4;
         let read = self.read.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -866,7 +905,7 @@ impl DiskCache {
             return counted;
         }
         let before = self.changes.load(Ordering::Acquire);
-        let Some(listing) = self.listed() else { return 0 };
+        let Ok(listing) = self.listed() else { return 0 };
         let counted: u64 = listing.files.iter().map(|f| f.1).sum();
         let mut t = self.total.lock().unwrap_or_else(|e| e.into_inner());
         match *t {
@@ -905,15 +944,27 @@ impl DiskCache {
     /// nothing more.
     pub fn clear(&self) -> Cleared {
         const NOT_THERE: &str = "the folder is not available";
+        const CHECKING: &str = "the folder has just appeared and is being checked: try again";
         const GATE: &str = "the folder is not the one the library was opened with, or does not answer";
         let mut c = Cleared::default();
         if !self.writable() {
             c.stopped = Some(GATE.into());
             return c;
         }
-        let Some(listing) = self.listed() else {
-            c.stopped = Some(self.refused().unwrap_or_else(|| NOT_THERE.into()));
-            return c;
+        let listing = match self.listed() {
+            Ok(listing) => listing,
+            Err(Look::Refused(why)) => {
+                c.stopped = Some(why);
+                return c;
+            }
+            Err(Look::Checking) => {
+                c.stopped = Some(CHECKING.into());
+                return c;
+            }
+            Err(_) => {
+                c.stopped = Some(NOT_THERE.into());
+                return c;
+            }
         };
         c.unlisted = listing.unlisted;
         for (done, (p, _, _)) in listing.files.into_iter().enumerate() {
@@ -964,7 +1015,8 @@ fn is_real_dir(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
 }
 
-/// The identity of `p` ([`FolderId`]) when it is a folder (through links), else `None`: one look.
+/// The identity of `p` ([`FolderId`]) when it is a folder (through links), else `None`: one look
+/// (off Unix, and the path resolved).
 fn dir_id(p: &Path) -> Option<FolderId> {
     let m = std::fs::metadata(p).ok().filter(std::fs::Metadata::is_dir)?;
     #[cfg(unix)]
@@ -974,8 +1026,7 @@ fn dir_id(p: &Path) -> Option<FolderId> {
     }
     #[cfg(not(unix))]
     {
-        let _ = m;
-        std::fs::canonicalize(p).ok().map(FolderId::Path)
+        std::fs::canonicalize(p).ok().map(|resolved| FolderId::Path(resolved, m.created().ok()))
     }
 }
 
@@ -1093,13 +1144,16 @@ fn open() -> bool {
 }
 
 /// What identifies a folder ([`folder_id`]): on Unix its device and inode, which also sees
-/// through a bind mount; elsewhere its resolved path (through links and junctions).
+/// through a bind mount; elsewhere its resolved path (through links and junctions) and when the
+/// folder was made, so that another drive's folder at the same path (another drive given the same
+/// letter) is another folder. A file system that does not keep when a folder was made gives `None`
+/// there: the path alone tells its folders apart then.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FolderId {
     #[cfg_attr(not(unix), allow(dead_code))]
     Node(u64, u64),
     #[cfg_attr(unix, allow(dead_code))]
-    Path(PathBuf),
+    Path(PathBuf, Option<std::time::SystemTime>),
 }
 
 #[cfg(test)]
@@ -1124,7 +1178,10 @@ fn folder_id(p: &Path) -> Option<Option<FolderId>> {
         FolderId::Node(m.dev(), m.ino())
     });
     #[cfg(not(unix))]
-    let id = std::fs::canonicalize(p).map(FolderId::Path);
+    let id = std::fs::canonicalize(p).map(|resolved| {
+        let made = std::fs::metadata(&resolved).ok().and_then(|m| m.created().ok());
+        FolderId::Path(resolved, made)
+    });
     match id {
         Ok(id) => Some(Some(id)),
         Err(e) if gone(&e) => Some(None),

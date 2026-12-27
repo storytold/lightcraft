@@ -2204,6 +2204,8 @@ pub fn thumbs_status_job(s: &Session) -> (Value, impl FnOnce() -> Value + Send +
             (Some(chosen), _) => match cache.disk().filter(|d| d.dir() == chosen).map(lightcraft_preview::DiskCache::look) {
                 Some(Look::Usable) => (true, None),
                 Some(Look::Refused(why)) => (false, Some(why)),
+                // (another look is asking the rule about the folder that has just appeared)
+                Some(Look::Checking) => (false, Some(format!("{} has just appeared and is being checked: ask again", chosen.display()))),
                 Some(Look::Away) | None => {
                     let away = thumbs_unavailable(chosen);
                     (away.is_none(), away)
@@ -2267,14 +2269,11 @@ struct ThumbsFrom {
 #[cfg(not(target_arch = "wasm32"))]
 pub struct ThumbsChecked {
     from: ThumbsFrom,
-    /// The folder to use, and the setting that names it (`None`: the library's own `thumbs`).
-    new_dir: PathBuf,
+    /// The setting that names the folder to use (`None`: the library's own `thumbs`).
     custom: Option<PathBuf>,
     /// The folder in use, chosen again by another name: only the setting changes.
     same: bool,
     existing: crate::smart::Existing,
-    /// The check made `new_dir` (it is taken away again when the change is not made).
-    made: bool,
     /// The transfer's gate ([`lightcraft_preview::disk::Control::gate`]).
     gate: Box<dyn Fn() -> bool + Send + Sync>,
 }
@@ -2367,7 +2366,7 @@ fn thumbs_change_check(
             return Err(bad(C, format!("{} is not available — reconnect the drive or choose another folder", current.display())));
         }
         let gate: Box<dyn Fn() -> bool + Send + Sync> = Box::new(|| false);
-        return Ok(ThumbsChecked { from, new_dir, custom, same: true, existing: Existing::Leave, made: false, gate });
+        return Ok(ThumbsChecked { from, custom, same: true, existing: Existing::Leave, gate });
     }
     // a chosen folder inside the one in use could be listed, moved and pruned as part of it. Not the
     // library's own `thumbs`: going back to it always works (also from a folder that holds the
@@ -2407,16 +2406,12 @@ fn thumbs_change_check(
     // (an explicit Move or Delete is kept when the folder looked empty: a write in flight may
     // still land there before the cache in use is retired)
     // the new place must work before anything changes; there is no fallback to another drive. A
-    // folder made for a change that was refused, whose removal has not run yet, is this change's
-    // now: it is not removed under it, and is taken away when this one is refused too.
-    let made = claim_unmaking(&new_dir) || !new_dir.exists();
-    if let Err(e) = crate::smart::check_writable(&new_dir) {
-        // (a folder the check made for a place that can't be written is not left behind)
-        if made {
-            unmake_folder_now(&new_dir);
-        }
-        return Err(bad(C, e));
-    }
+    // folder made here stays when the change is then refused (it can't be written, the preferences
+    // can't be saved, the session changed): empty and tagged as a cache, and taken as it is by the
+    // next change that chooses it. Nothing removes it later, so nothing can take it from under a
+    // change that uses it by then.
+    let made = !new_dir.exists();
+    crate::smart::check_writable(&new_dir).map_err(|e| bad(C, e))?;
     if made {
         // made for the cache: backup programs may leave it out
         disk::tag(&new_dir);
@@ -2434,118 +2429,7 @@ fn thumbs_change_check(
             && to_gate.as_ref().is_none_or(|t| t.as_ref().is_ok_and(|f| f.check().is_ok()))
             && library_gate.as_ref().is_none_or(|g| g())
     });
-    Ok(ThumbsChecked { from, new_dir, custom, same: false, existing, made, gate })
-}
-
-/// Take away the folder `dir` a change of the thumbnail cache folder made: its cache tag, then the
-/// folder if that left it empty. Only while it is a folder itself: a link put in its place since
-/// (or a junction) is never followed, so nothing in the folder it leads to is touched.
-#[cfg(not(target_arch = "wasm32"))]
-fn unmake_folder_now(dir: &Path) {
-    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
-        return;
-    }
-    let _ = std::fs::remove_file(dir.join(lightcraft_preview::disk::TAG));
-    let _ = std::fs::remove_dir(dir);
-}
-
-/// A folder made for a change of the thumbnail cache folder that was refused, whose removal
-/// ([`unmake_thumbs_folder`]) has not ended yet.
-#[cfg(not(target_arch = "wasm32"))]
-struct Unmaking {
-    dir: PathBuf,
-    /// Its removal is working on it now (outside the list's lock): a claim waits for it to end.
-    removing: bool,
-}
-
-/// The folders whose removal is pending ([`Unmaking`]). A later change that takes one into use
-/// claims it first ([`claim_unmaking`]), so its removal does not take the folder from under that
-/// change. Its lock is never held during file system work: adding one (from the window's thread)
-/// never waits on a folder.
-#[cfg(not(target_arch = "wasm32"))]
-static UNMAKING: Mutex<Vec<Unmaking>> = Mutex::new(Vec::new());
-
-/// Told when a removal of [`UNMAKING`] ends.
-#[cfg(not(target_arch = "wasm32"))]
-static UNMADE: std::sync::Condvar = std::sync::Condvar::new();
-
-/// Take `dir` off the folders whose removal is pending ([`UNMAKING`]), also when it is named
-/// another way: whether it was there (then the caller owns it as a folder it made). A removal
-/// working on it now ends first (this waits for it: never called on the window's thread). The
-/// names are compared outside the list's lock.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn claim_unmaking(dir: &Path) -> bool {
-    let lock = || UNMAKING.lock().unwrap_or_else(PoisonError::into_inner);
-    // (bounded: each turn follows a removal that ended, or a new one in the list)
-    for _ in 0..64 {
-        let listed: Vec<PathBuf> = lock().iter().map(|u| u.dir.clone()).collect();
-        let ours: Vec<PathBuf> = listed.into_iter().filter(|d| d == dir || lightcraft_preview::folder::same_file(d, dir)).collect();
-        if ours.is_empty() {
-            return false;
-        }
-        let mut pending = lock();
-        if pending.iter().any(|u| u.removing && ours.contains(&u.dir)) {
-            let _ended = UNMADE.wait(pending).unwrap_or_else(PoisonError::into_inner);
-            continue;
-        }
-        let before = pending.len();
-        pending.retain(|u| !ours.contains(&u.dir));
-        return pending.len() != before;
-    }
-    false
-}
-
-/// Take away the folder a refused change of the thumbnail cache folder made (its cache tag, then
-/// the folder if that left it empty), on a thread of its own: the window does no file system work
-/// and never waits for another removal. Not when a later change has claimed it meanwhile
-/// ([`claim_unmaking`]). `hold` (tests): see [`UnmakeHold`].
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn unmake_thumbs_folder(dir: PathBuf, hold: Option<UnmakeHold>) {
-    UNMAKING.lock().unwrap_or_else(PoisonError::into_inner).push(Unmaking { dir: dir.clone(), removing: false });
-    let pending = dir.clone();
-    let work = move || {
-        if let Some(go) = hold.as_ref().and_then(|h| h.go.as_ref()) {
-            let _ = go.recv();
-        }
-        let ours = {
-            let mut pending = UNMAKING.lock().unwrap_or_else(PoisonError::into_inner);
-            // (claimed by a later change: that one uses it now, or takes it away itself)
-            pending.iter_mut().find(|u| u.dir == dir && !u.removing).map(|u| u.removing = true).is_some()
-        };
-        if ours {
-            if let Some((inside, release)) = hold.as_ref().and_then(|h| h.working.as_ref()) {
-                let _ = inside.send(());
-                let _ = release.recv();
-            }
-            unmake_folder_now(&dir);
-            let mut pending = UNMAKING.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(i) = pending.iter().position(|u| u.dir == dir && u.removing) {
-                pending.swap_remove(i);
-            }
-            UNMADE.notify_all();
-        }
-        if let Some(done) = hold.as_ref().and_then(|h| h.done.as_ref()) {
-            let _ = done.send(());
-        }
-    };
-    if std::thread::Builder::new().name("lc-thumbs-unmake".into()).spawn(work).is_err() {
-        log::warn!("thumbnail cache: could not start a thread to remove a folder made for a change that was not made");
-        let mut list = UNMAKING.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(i) = list.iter().position(|u| u.dir == pending && !u.removing) {
-            list.swap_remove(i);
-        }
-    }
-}
-
-/// Tests: what the removal of [`unmake_thumbs_folder`] waits for before it starts (`go`), tells
-/// and waits for while it works on the folder (`working`: a removal that hangs on a share), and
-/// tells when it ended (`done`). Always `None` outside tests.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Default)]
-pub(crate) struct UnmakeHold {
-    pub(crate) go: Option<std::sync::mpsc::Receiver<()>>,
-    pub(crate) working: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
-    pub(crate) done: Option<std::sync::mpsc::Sender<()>>,
+    Ok(ThumbsChecked { from, custom, same: false, existing, gate })
 }
 
 /// The last part of [`thumbs_change_job`]: make the change the check found can be made, unless
@@ -2636,29 +2520,19 @@ pub fn thumbs_change_make(s: &mut Session, checked: ThumbsChecked) -> Result<Thu
     use crate::smart::Existing;
     use lightcraft_preview::disk;
     const C: &str = "library.thumbnailCacheLocation";
-    let ThumbsChecked { from, new_dir, custom, same, existing, made, gate } = checked;
+    let ThumbsChecked { from, custom, same, existing, gate } = checked;
     let unchanged = s.library_generation() == from.library
         && s.thumb_cache_dir().as_ref() == Some(&from.current)
         && s.thumbs_dir == from.chosen
         && !s.thumbs_job.as_ref().is_some_and(|j| j.running());
-    #[cfg(test)]
-    let mut unmake_hold = s.thumbs_unmake_hold.take();
-    #[cfg(not(test))]
-    let mut unmake_hold: Option<UnmakeHold> = None;
-    let mut refused = |e: crate::EngineError| {
-        if made {
-            unmake_thumbs_folder(new_dir.clone(), unmake_hold.take());
-        }
-        e
-    };
     if !unchanged {
-        return Err(refused(bad(C, "the thumbnail cache folder changed while the new one was being checked: try again")));
+        return Err(bad(C, "the thumbnail cache folder changed while the new one was being checked: try again"));
     }
     // an earlier job that ended since the last command is taken in before a new one replaces it
     s.settle_thumbs_job();
     let before = (s.thumbs_dir.clone(), s.thumbs_refused.take());
     s.thumbs_dir = custom;
-    s.save_prefs_or_undo(|s| (s.thumbs_dir, s.thumbs_refused) = before).map_err(&mut refused)?;
+    s.save_prefs_or_undo(|s| (s.thumbs_dir, s.thumbs_refused) = before)?;
     // the cache in use is taken off the session before the new one is attached, so attaching it
     // does not wait for the old one's writes
     let old = s.media.unhook_rendered();

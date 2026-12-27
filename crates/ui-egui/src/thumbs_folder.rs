@@ -118,14 +118,21 @@ pub(crate) fn ask(app: &mut LightcraftApp, p: &Value, reply: Sender<Value>) -> O
     }
 }
 
-/// Answer a request that only asks where the thumbnail cache folder is: the status as it is now
-/// (no file system work), and what a worker finds of the folder, when it has looked. A look already
-/// running for the same status (the same library and folder) answers this request too: a caller
-/// that asks again and again while the folder does not answer (a sleeping share) starts one.
+/// Which folder of which library a status is of (what a look at the folder is shared by).
+fn status_key(app: &LightcraftApp, status: &Value) -> String {
+    format!("{}|{}|{}", app.session.library_generation(), status["custom"], status["path"])
+}
+
+/// Answer a request that only asks where the thumbnail cache folder is: the status (no file system
+/// work) and what a worker finds of the folder, when it has looked. A look already running for the
+/// same library and folder answers this request too: a caller that asks again and again while the
+/// folder does not answer (a sleeping share) starts one. The status is built again when the look
+/// ends (its job and size as they are then, for every request it answers), unless another library
+/// or folder is in use by then: the look was of the one in the status built here.
 fn status(app: &mut LightcraftApp, reply: Sender<Value>) -> Outcome {
     use lightcraft_engine::cmd::previews::{thumbs_status_job, with_thumbs_probe};
     let (mut status, probe) = thumbs_status_job(&app.session);
-    let key = format!("{}|{}|{}", app.session.library_generation(), status["custom"], status["path"]);
+    let key = status_key(app, &status);
     let running = app.thumbs_status_waiting.iter().any(|(k, _)| *k == key);
     app.thumbs_status_waiting.push((key.clone(), reply));
     if running {
@@ -140,6 +147,10 @@ fn status(app: &mut LightcraftApp, reply: Sender<Value>) -> Outcome {
         move |app, _, found| {
             let answer = match found {
                 Ok(found) => {
+                    let now = thumbs_status_job(&app.session).0;
+                    if status_key(app, &now) == ended {
+                        status = now;
+                    }
                     with_thumbs_probe(&mut status, &found);
                     control::success(status)
                 }

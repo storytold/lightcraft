@@ -1686,7 +1686,7 @@ fn a_shard_of_the_same_identity_is_kept_and_an_unknown_one_fails() {
                 if unknown.as_ref().is_some_and(|(n, under)| *n == name && p.parent() == Some(under.as_path())) {
                     return None;
                 }
-                Some(Some(if Some(&name) == same.as_ref() { FolderId::Path(name.into()) } else { FolderId::Path(p.to_path_buf()) }))
+                Some(Some(if Some(&name) == same.as_ref() { FolderId::Path(name.into(), None) } else { FolderId::Path(p.to_path_buf(), None) }))
             })
         };
     let none = super::disk::Control::none();
@@ -1829,6 +1829,102 @@ fn a_chosen_folder_is_asked_about_each_time_it_appears() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The rule asked about a chosen folder that has just appeared, held (a sleeping share): what the
+/// window reads of the cache answers at once, another write neither asks again nor writes into the
+/// folder before the rule has answered, and the refusal is told once it has.
+#[test]
+fn a_look_held_on_a_share_holds_nobody_else() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    let root = temp_dir("look-held");
+    let dir = root.join("thumbs");
+    std::fs::create_dir_all(&dir).unwrap();
+    // (another library's thumbnail, there before)
+    assert!(DiskCache::chosen(&dir, 1 << 30).put(hash_bytes(b"theirs"), &gradient(8, 8, 9)));
+    let d = Arc::new(DiskCache::chosen(&dir, 1 << 30));
+    let (asked, open) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+    let (entered, inside) = std::sync::mpsc::channel();
+    let entered = std::sync::Mutex::new(entered);
+    let (a, gate, until) = (asked.clone(), open.clone(), Instant::now() + Duration::from_secs(30));
+    d.set_admit(Arc::new(move |_| {
+        a.fetch_add(1, Ordering::SeqCst);
+        let _ = entered.lock().unwrap().send(());
+        while !gate.load(Ordering::SeqCst) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Some("it is in a library".to_string())
+    }));
+    let writer = {
+        let d = d.clone();
+        std::thread::spawn(move || d.put(hash_bytes(b"first"), &gradient(8, 8, 1)))
+    };
+    inside.recv_timeout(Duration::from_secs(20)).unwrap();
+    let t0 = Instant::now();
+    assert_eq!(d.take_refusal(), None);
+    assert_eq!(d.refused(), None);
+    assert_eq!(d.known_size(), None);
+    assert!(!d.put(hash_bytes(b"second"), &gradient(8, 8, 2)), "written before the rule answered");
+    assert_eq!(d.look(), disk::Look::Checking);
+    assert!(d.get(hash_bytes(b"theirs")).is_none() && d.dims(hash_bytes(b"theirs")).is_none(), "read before the rule answered");
+    assert!(t0.elapsed() < Duration::from_secs(5), "waited on the held look: {:?}", t0.elapsed());
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "asked again while it was asked");
+    open.store(true, Ordering::SeqCst);
+    assert!(!writer.join().unwrap(), "written into a refused folder");
+    assert_eq!(d.take_refusal().as_deref(), Some("it is in a library"));
+    assert!(d.refused().is_some());
+    assert_eq!(disk::stats(&dir, disk::Place::Chosen).0, 1, "nothing was written there");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A chosen folder that goes, and another that comes at its path, while the rule is asked about the
+/// first: the answer for the first is dropped (not used for the second, not told), and the next
+/// look asks about the one there now.
+#[test]
+fn an_answer_for_a_folder_that_changed_while_it_was_asked_is_dropped() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    let root = temp_dir("look-changed");
+    let dir = root.join("drive").join("thumbs");
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = Arc::new(DiskCache::chosen(&dir, 1 << 30));
+    let (asked, open) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+    let (entered, inside) = std::sync::mpsc::channel();
+    let entered = std::sync::Mutex::new(entered);
+    let (a, gate, until) = (asked.clone(), open.clone(), Instant::now() + Duration::from_secs(30));
+    // the first folder is allowed; the second too, once let go; any other is refused
+    d.set_admit(Arc::new(move |_| match a.fetch_add(1, Ordering::SeqCst) {
+        0 => None,
+        1 => {
+            let _ = entered.lock().unwrap().send(());
+            while !gate.load(Ordering::SeqCst) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            None
+        }
+        _ => Some("it is in a library".to_string()),
+    }));
+    // (written and counted: later writes do not list the folder)
+    assert!(d.put(hash_bytes(b"first"), &gradient(8, 8, 1)));
+    let swap = |to: &str| {
+        std::fs::rename(root.join("drive"), root.join(to)).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+    };
+    swap("drive-first");
+    let writer = {
+        let d = d.clone();
+        std::thread::spawn(move || d.put(hash_bytes(b"second"), &gradient(8, 8, 2)))
+    };
+    inside.recv_timeout(Duration::from_secs(20)).unwrap();
+    swap("drive-second");
+    open.store(true, Ordering::SeqCst);
+    assert!(!writer.join().unwrap(), "written with the answer given for the folder before");
+    assert!(!d.put(hash_bytes(b"third"), &gradient(8, 8, 3)), "the folder now there was not asked about");
+    assert_eq!(asked.load(Ordering::SeqCst), 3);
+    assert_eq!(d.take_refusal().as_deref(), Some("it is in a library"));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "something was made in the folder now there");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn a_clear_that_could_not_list_or_remove_everything_says_so() {
     let root = temp_dir("clear-partial");
@@ -1910,8 +2006,9 @@ fn a_temp_file_left_in_a_shard_of_unknown_identity_is_a_failure() {
     std::fs::write(&tmp, b"partial").unwrap();
     let unknown = shard.clone();
     super::disk::FOLDER_ID.with(|f| {
-        *f.borrow_mut() =
-            Some(Box::new(move |p: &std::path::Path| if p == unknown { None } else { Some(Some(super::disk::FolderId::Path(p.to_path_buf()))) }))
+        *f.borrow_mut() = Some(Box::new(
+            move |p: &std::path::Path| if p == unknown { None } else { Some(Some(super::disk::FolderId::Path(p.to_path_buf(), None))) },
+        ))
     });
     let seen = std::sync::Mutex::new(Vec::new());
     let progress = |done: usize, total: usize| seen.lock().unwrap().push((done, total));

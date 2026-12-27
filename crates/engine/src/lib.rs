@@ -1004,10 +1004,6 @@ pub struct Session {
     /// Tests: the next thumbnail move or delete waits for this before it starts.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) thumbs_job_hold: Option<std::sync::mpsc::Receiver<()>>,
-    /// Tests: the next removal of a folder made for a refused thumbnail folder change waits for
-    /// the first, and tells the second when it ended.
-    #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(crate) thumbs_unmake_hold: Option<crate::cmd::previews::UnmakeHold>,
     /// Untouched Local records of folders not browsed for this many days are forgotten when the
     /// library opens (0 = never; persisted in prefs.json). See `cmd/browse.rs`.
     pub forget_local_days: u32,
@@ -1203,8 +1199,6 @@ impl Session {
             thumbs_job: None,
             #[cfg(all(test, not(target_arch = "wasm32")))]
             thumbs_job_hold: None,
-            #[cfg(all(test, not(target_arch = "wasm32")))]
-            thumbs_unmake_hold: None,
             forget_local_days: lightcraft_catalog::DEFAULT_FORGET_DAYS,
             #[cfg(not(target_arch = "wasm32"))]
             apple_photos: None,

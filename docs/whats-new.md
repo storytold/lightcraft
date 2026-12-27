@@ -8,7 +8,8 @@
   on it. Use Library Folder goes back to `thumbs` in the library.
 - The new folder is used at once. Thumbnails already cached can be left where they are, or moved or deleted in the
   background, with a row in the activity stack that can stop it. A part of the old folder that is also part of the
-  new one (through a link or a mount) is left as it is. If the chosen folder is missing when the library
+  new one (through a link or a mount) is left as it is. A folder made for a change that then fails (the library's
+  settings can't be saved, say) stays, empty and marked as a cache. If the chosen folder is missing when the library
   opens, LightCraft says so and keeps thumbnails in memory only; nothing is written to the library's drive instead.
   While it is missing, Settings says so on its In use row, and Discard Preview Cache discards the previews in memory
   and says that the folder's thumbnails were not deleted. A folder saved for the library that could not be chosen

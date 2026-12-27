@@ -4143,12 +4143,6 @@ fn a_thumbnail_folder_change_that_cannot_be_saved_changes_nothing() {
     assert!(s.execute(C, &ask).is_err());
     assert_eq!(s.execute(C, &json!({})).unwrap()["custom"], false);
     assert_eq!(s.media.rendered.disk().map(|d| d.dir().to_path_buf()), Some(lib.join("thumbs")), "the folder in use stays");
-    // the folder made for the change is taken away again (off the caller's thread)
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while away.join("thumbs").exists() && std::time::Instant::now() < until {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    assert!(!away.join("thumbs").exists(), "the folder made for a change that was not saved is gone");
     std::fs::remove_dir(&blocked).unwrap();
     let r = s.execute(C, &ask).unwrap();
     assert_eq!((r["custom"].clone(), r["handled"].clone()), (json!(true), json!(1)), "{r}");
@@ -10114,6 +10108,55 @@ fn a_chosen_thumbnail_folder_is_asked_about_each_time_it_appears() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// While the rule is asked about a chosen thumbnail folder that has just appeared, on a share that
+/// does not answer, a write's look holds it: the window's notices of the library (taken every
+/// frame) do not wait for it, and the refusal is said once the rule has answered (issue #903).
+#[test]
+fn the_library_s_notices_do_not_wait_on_a_look_at_its_thumbnail_folder() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    const C: &str = "library.thumbnailCacheLocation";
+    let root = temp_dir("thumbnotice-held");
+    let (lib, chosen) = (root.join("lib"), root.join("drive").join("thumbs"));
+    std::fs::create_dir_all(&chosen).unwrap();
+    let (mut s, _) = thumbs_session(&lib);
+    s.execute(C, &json!({"path": chosen.to_string_lossy(), "existing": "leave"})).unwrap();
+    let _ = s.take_library_notices();
+    let open = std::sync::Arc::new(AtomicBool::new(false));
+    let (entered, inside) = std::sync::mpsc::channel();
+    let entered = std::sync::Mutex::new(entered);
+    let (gate, until) = (open.clone(), Instant::now() + Duration::from_secs(30));
+    s.media.attach_chosen_disk_cache(
+        &chosen,
+        1 << 30,
+        std::sync::Arc::new(move |_| {
+            let _ = entered.lock().unwrap().send(());
+            while !gate.load(Ordering::SeqCst) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Some("it is in a library".to_string())
+        }),
+    );
+    let cache = s.media.rendered.clone();
+    let img = lightcraft_raster::Rgba8 { width: 4, height: 4, data: vec![[7, 8, 9, 255]; 16] };
+    let writer = std::thread::spawn(move || cache.disk().unwrap().put(lightcraft_preview::hash_bytes(b"held"), &img));
+    inside.recv_timeout(Duration::from_secs(20)).unwrap();
+    let t0 = Instant::now();
+    let meanwhile = s.take_library_notices();
+    let waited = t0.elapsed();
+    open.store(true, Ordering::SeqCst);
+    assert!(waited < Duration::from_secs(5), "the notices waited on the look: {waited:?}");
+    assert!(meanwhile.iter().all(|w| w.kind != crate::library::LibraryWarningKind::ThumbnailFolder), "{meanwhile:?}");
+    assert!(!writer.join().unwrap());
+    let after = s.take_library_notices();
+    assert!(
+        after.iter().any(|w| w.kind == crate::library::LibraryWarningKind::ThumbnailFolder && w.text.contains("it is in a library")),
+        "{after:?}"
+    );
+    drop(s);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// The library's own `thumbs` folder written into prefs.json as an absolute path is its default
 /// when the library opens, as it is for the command that chooses it: used, and not reported.
 #[test]
@@ -10189,11 +10232,10 @@ fn a_waited_thumbnail_move_is_answered_for_its_own_library() {
     }
 }
 
-/// A folder made for a change that could not be saved is taken away later, off the caller's
-/// thread. A retry of the same change that takes it into use before that runs keeps it: the
-/// removal does not take its cache tag or the folder from under the cache now in use (issue #903).
+/// A folder made for a change that could not be saved stays, empty and tagged as a cache, and a
+/// retry of the same change takes it into use as it is (issue #903).
 #[test]
-fn a_retried_thumbnail_folder_is_not_removed_by_the_cleanup_of_the_failed_change() {
+fn a_folder_made_for_a_refused_thumbnail_folder_change_stays_and_a_retry_uses_it() {
     const C: &str = "library.thumbnailCacheLocation";
     let lib = temp_dir("thumbretry-lib");
     let away = temp_dir("thumbretry-away");
@@ -10203,64 +10245,16 @@ fn a_retried_thumbnail_folder_is_not_removed_by_the_cleanup_of_the_failed_change
     let ask = json!({"path": to.to_string_lossy(), "existing": "leave"});
     let blocked = lib.join("prefs.json.tmp");
     std::fs::create_dir(&blocked).unwrap();
-    let (go, wait) = std::sync::mpsc::channel();
-    let (ended, done) = std::sync::mpsc::channel();
-    s.thumbs_unmake_hold = Some(crate::cmd::previews::UnmakeHold { go: Some(wait), done: Some(ended), ..Default::default() });
     assert!(s.execute(C, &ask).is_err());
-    assert!(to.is_dir(), "the removal waits");
+    assert!(to.is_dir() && to.join(lightcraft_preview::disk::TAG).is_file(), "the folder made stays, tagged");
     std::fs::remove_dir(&blocked).unwrap();
     let r = s.execute(C, &ask).unwrap();
     assert_eq!(r["custom"], true, "{r}");
-    go.send(()).unwrap();
-    done.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
-    assert!(to.is_dir() && to.join(lightcraft_preview::disk::TAG).is_file(), "the folder in use and its tag are still there");
     let img = lightcraft_raster::Rgba8 { width: 4, height: 4, data: vec![[1, 2, 3, 255]; 16] };
     assert!(s.media.rendered.disk().unwrap().put(lightcraft_preview::hash_bytes(b"after"), &img));
     drop(s);
     let _ = std::fs::remove_dir_all(&lib);
     let _ = std::fs::remove_dir_all(&away);
-}
-
-/// A removal of a folder made for a refused thumbnail folder change that hangs on the folder (a
-/// sleeping share) holds nobody else: another refused change adds its folder at once (from the
-/// window's thread) and a change that takes another folder is not held; one that takes the folder
-/// being removed waits for the removal to end, and then finds it gone (issue #903).
-#[test]
-fn a_hanging_removal_of_a_made_thumbnail_folder_holds_no_other_change() {
-    use crate::cmd::previews::{UnmakeHold, claim_unmaking, unmake_thumbs_folder};
-    use std::sync::mpsc::channel;
-    use std::time::Duration;
-    let base = temp_dir("thumbunmake-hang");
-    let (a, b, c) = (base.join("a"), base.join("b"), base.join("c"));
-    for d in [&a, &b, &c] {
-        std::fs::create_dir_all(d).unwrap();
-    }
-    let ((inside, entered), (release, held)) = (channel(), channel());
-    let (ended, done) = channel();
-    unmake_thumbs_folder(a.clone(), Some(UnmakeHold { working: Some((inside, held)), done: Some(ended), ..Default::default() }));
-    entered.recv_timeout(Duration::from_secs(20)).unwrap();
-    // the claim of the folder being removed waits for the removal
-    let (claimed_tx, claimed) = channel();
-    let a2 = a.clone();
-    std::thread::spawn(move || claimed_tx.send(claim_unmaking(&a2)));
-    // another change's folder is added, and another is claimed, while the removal hangs
-    let (others_tx, others) = channel();
-    let (b2, c2) = (b.clone(), c.clone());
-    std::thread::spawn(move || {
-        let (b_done_tx, b_done) = channel();
-        unmake_thumbs_folder(b2, Some(UnmakeHold { done: Some(b_done_tx), ..Default::default() }));
-        let claimed_c = claim_unmaking(&c2);
-        others_tx.send((b_done.recv_timeout(Duration::from_secs(20)).is_ok(), claimed_c))
-    });
-    let meanwhile = others.recv_timeout(Duration::from_secs(20));
-    let claim_meanwhile = claimed.try_recv();
-    release.send(()).unwrap();
-    assert_eq!(meanwhile, Ok((true, false)), "another change waited for the removal that hangs");
-    assert!(claim_meanwhile.is_err(), "the folder being removed was claimed before its removal ended");
-    assert_eq!(claimed.recv_timeout(Duration::from_secs(20)), Ok(false), "a folder removed meanwhile is no longer pending");
-    done.recv_timeout(Duration::from_secs(20)).unwrap();
-    assert!(!a.exists() && !b.exists() && c.is_dir(), "each removal took its own folder only");
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// A move that kept thumbnails in a shard shared with the new folder (a link the new cache does not
