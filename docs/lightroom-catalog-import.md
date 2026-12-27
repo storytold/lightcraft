@@ -249,7 +249,8 @@ missing (the report counts these as `cloudOnly`). The bulk "Preparing photos in 
 and so do grid and filmstrip thumbnails: a thumbnail job for an online-only original (told on the
 worker, and only when no thumbnail is kept) only takes a thumbnail already in the cache
 (`RenderJob::cache_only`; a larger kept size, as Build Previews writes, is shrunk to the size asked for), and
-without one the cell shows a cloud ("Online only · no preview kept"). Preparing the neighbours of the photo
+without one the cell shows a cloud ("Online only · no preview kept"). The renewal of older Smart Previews when a
+library opens after an update leaves these originals alone as well. Preparing the neighbours of the photo
 open in the loupe (`prefetch_neighbours`) is not covered: it can still download an online-only neighbour.
 A photo's original is downloaded when it is opened, or when a preview build is asked for; the cells
 that showed the cloud are asked again when a build of previews ends, and a photo's own cell when it opens.

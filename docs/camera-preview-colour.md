@@ -481,6 +481,7 @@ A proxy older than the constant is brought up to date by the existing Build Smar
 - when the library is opened and its smart previews folder has not been checked at this `LOOK_VERSION` (the `look-version` marker file in the folder), a background thread looks at those proxies, rebuilds the stale ones from their originals and then writes the marker, so the scan runs once per version bump, not at every opening (no proxy is created, nothing is shown, the UI never waits on a drive);
 - Build Smart Previews does the same for the photos it is run on (`refreshed` in its result), whatever the marker says;
 - when the original can't be read (offline drive), the proxy and its curve are kept exactly as they are (`staleKept`). The old version in its header is the mark: the next Build Smart Previews with the original online rebuilds it. A rebuilt proxy carries the current version, so nothing is rebuilt twice. A proxy is only ever rebuilt from the original, never from another proxy;
+- the check when the library is opened treats an original that a cloud folder keeps online only like an offline one, since reading it would download it; Build Smart Previews reads it;
 - the two decode outside the write lock, then recheck the folder and proxy identities under that lock before writing.
 
 Older RAW Smart Previews may have a content-only name. LightCraft can still use them when their stored decoder
