@@ -49,6 +49,9 @@ pub struct ImportTask {
     pub(super) params: Value,
     /// What the review that started this import listed, for its job.
     listed: Option<lightcraft_engine::import::ListedFolders>,
+    /// A copy starts once the library's drive has said that it takes writes: until then the question, and the review,
+    /// which comes back if it doesn't.
+    check: Option<(lightcraft_catalog::WriteCheck, Box<ImportDialog>)>,
     pub imported: usize,
     /// Brought back from Recently Deleted (`onDeleted: restore`).
     pub restored: usize,
@@ -456,12 +459,11 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
     check["paths"] = json!(queue);
     lightcraft_engine::cmd::library::import_params(&app.session, &check).map_err(|e| e.to_string())?;
     // (nothing is copied or moved for a library that can't be saved: if the app ended, no library would know the files)
-    if d.copy {
-        app.session.check_catalog_saves().map_err(|e| e.to_string())?;
-    }
+    let check = if d.copy { app.session.check_catalog_saves().map_err(|e| e.to_string())? } else { None };
     let total = queue.len();
     let mut task = ImportTask::new(queue, params, undo0, false);
     task.listed = app.review_listed.take();
+    task.check = check.map(|check| (check, Box::new(d.clone())));
     app.import = Some(task);
     app.renderer.forget_imports();
     Ok(json!({"importing": total}))
@@ -483,6 +485,32 @@ pub fn start_paths(app: &mut LightcraftApp, paths: Vec<String>) -> Result<Value,
 /// has readied to the catalog.
 pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     let Some(mut task) = app.import.take() else { return };
+    if let Some((check, review)) = task.check.take() {
+        match check.poll() {
+            None => {
+                let start = || app.session.activity.start("import", "Importing", lightcraft_engine::activity::Cancel::Flag(Default::default()));
+                if task.guard.get_or_insert_with(start).is_cancelled() {
+                    task.cancelled = true;
+                    finish(app, ctx, task);
+                    return;
+                }
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                task.check = Some((check, review));
+                app.import = Some(task);
+                return;
+            }
+            Some(Err(e)) => {
+                log::warn!("import: the library can't be saved: {e}");
+                app.toast(ctx, crate::i18n::tr_format!("Import failed: {e}", e = e));
+                // (what was chosen in the review is still there for another try)
+                app.review_pending_listed = task.listed.take();
+                app.review_pending = Some(crate::state::Dialog::Import { opts: review });
+                return;
+            }
+            // (what was edited while this waited stays its own undo step)
+            Some(Ok(())) => task.undo0 = app.session.undo.len(),
+        }
+    }
     if task.run.is_none() {
         if task.browse {
             // A folder browsed meanwhile joins the view once the synchronize is over: each would ready its files

@@ -10,6 +10,7 @@ use std::io;
 #[cfg(windows)]
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 
 use crate::opened_folder::OpenedFolder;
@@ -20,6 +21,65 @@ const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+/// The file [`Store::check_writes`] writes where a store has nothing better, and removes.
+const CHECK: &str = "catalog.check";
+/// How much of it a folder must have room for.
+#[cfg(not(target_arch = "wasm32"))]
+const CHECK_BYTES: usize = 64 << 10;
+
+/// The answer to [`Store::check_writes`], which can take as long as the drive does.
+#[derive(Debug)]
+pub struct WriteCheck {
+    answer: Receiver<io::Result<()>>,
+    asked: web_time::Instant,
+}
+
+impl WriteCheck {
+    /// How long an answer may take: a drive that needs longer isn't one to start on.
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// A check, and where its answer goes.
+    pub fn new() -> (Sender<io::Result<()>>, WriteCheck) {
+        let (tx, answer) = channel();
+        (tx, WriteCheck { answer, asked: web_time::Instant::now() })
+    }
+
+    /// A check that is answered already.
+    fn answered(r: io::Result<()>) -> WriteCheck {
+        let (tx, check) = WriteCheck::new();
+        let _ = tx.send(r);
+        check
+    }
+
+    /// The answer, once there is one (never waits; ask no more once it came).
+    pub fn poll(&self) -> Option<io::Result<()>> {
+        match self.answer.try_recv() {
+            Ok(r) => Some(r),
+            Err(TryRecvError::Disconnected) => Some(Err(io::Error::other("the check of the library's folder stopped"))),
+            Err(TryRecvError::Empty) if self.asked.elapsed() > Self::WAIT => {
+                Some(Err(io::Error::new(io::ErrorKind::TimedOut, "the drive took over a minute to write to the library's folder")))
+            }
+            Err(TryRecvError::Empty) => None,
+        }
+    }
+}
+
+/// Write a file in the folder, sync and remove it: whether the drive takes writes there, on the caller's thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn try_write(folder: &OpenedFolder) -> io::Result<()> {
+    use std::io::Write;
+    folder.check()?;
+    crate::fault::check(folder.path(), crate::fault::Step::Write)?;
+    let tmp = folder.path().join(format!("{CHECK}.tmp"));
+    let mut file = create_staging(&tmp)?;
+    let written = file
+        .write_all(&vec![0; CHECK_BYTES])
+        .and_then(|()| crate::fault::check(folder.path(), crate::fault::Step::Sync))
+        .and_then(|()| file.sync_all());
+    discard_staging(folder, &tmp, &file);
+    written
+}
 
 /// A flat namespace of named files with the few operations the journal needs.
 pub trait Store: Send {
@@ -109,6 +169,15 @@ pub trait Store: Send {
     /// store's own thread failed: they are held and retried), and why. `None`: nothing held back.
     fn unwritten(&self) -> Option<(usize, String)> {
         None
+    }
+    /// Ask whether the store takes writes now, after everything handed over before. No file of the catalog is touched.
+    /// [`FsStore`] answers from another thread; the default writes a file and removes it before it returns.
+    fn check_writes(&mut self) -> WriteCheck {
+        let written = self.flush().and_then(|()| self.write_atomic(CHECK, &[]));
+        if written.is_ok() {
+            let _ = self.remove(CHECK);
+        }
+        WriteCheck::answered(written)
     }
     /// Whether an append writes only the new bytes (a file, a network share). A store whose append rewrites the
     /// whole file (the browser's: IndexedDB keeps a file as one value, OPFS copies the file it extends) says
@@ -656,6 +725,24 @@ impl Store for FsStore {
 
     fn flush(&mut self) -> io::Result<()> {
         self.flush_log()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn check_writes(&mut self) -> WriteCheck {
+        let (tx, check) = WriteCheck::new();
+        if let Some(w) = &self.log {
+            // (a thread that has stopped drops `tx`, which is an answer too)
+            w.check(tx);
+            return check;
+        }
+        let folder = self.folder.clone();
+        let started = std::thread::Builder::new().name("catalog-check".into()).spawn(move || {
+            let _ = tx.send(try_write(&folder));
+        });
+        match started {
+            Ok(_) => check,
+            Err(e) => WriteCheck::answered(Err(e)),
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]

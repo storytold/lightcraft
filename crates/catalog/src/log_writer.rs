@@ -52,6 +52,8 @@ enum Msg {
     Read(Sender<io::Result<Option<Vec<u8>>>>),
     /// Reply once everything before is written and synced (or why it isn't).
     Flush(Sender<io::Result<()>>),
+    /// The same, and whether the folder takes another file ([`crate::Store::check_writes`]).
+    Check(Sender<io::Result<()>>),
 }
 
 /// What the caller can see without waiting.
@@ -135,6 +137,11 @@ impl LogWriter {
     /// bytes are still held and retried).
     pub(crate) fn flush(&self) -> io::Result<()> {
         self.ask(Msg::Flush)
+    }
+
+    /// Have `reply` told whether everything handed over is written and the folder takes writes. Never waits.
+    pub(crate) fn check(&self, reply: Sender<io::Result<()>>) {
+        let _ = self.send(Msg::Check(reply));
     }
 
     /// Records handed over that can't be written yet, and why (`None`: nothing is held back by a
@@ -341,7 +348,7 @@ impl Writer {
             while let Ok(m) = rx.try_recv() {
                 batch.push(m);
             }
-            let mut flushes = Vec::new();
+            let (mut flushes, mut checks) = (Vec::new(), Vec::new());
             for m in batch {
                 match m {
                     Msg::Append(data) => self.held.extend_from_slice(&data),
@@ -360,15 +367,20 @@ impl Writer {
                         let _ = reply.send(self.read());
                     }
                     Msg::Flush(reply) => flushes.push(reply),
+                    Msg::Check(reply) => checks.push(reply),
                 }
             }
             self.step();
             self.publish(shared);
+            let written = || match &self.failed {
+                Some(why) if !self.held.is_empty() => Err(not_written(why)),
+                _ => Ok(()),
+            };
             for r in flushes {
-                let _ = r.send(match &self.failed {
-                    Some(why) if !self.held.is_empty() => Err(not_written(why)),
-                    _ => Ok(()),
-                });
+                let _ = r.send(written());
+            }
+            for r in checks {
+                let _ = r.send(written().and_then(|()| crate::store::try_write(&self.folder)));
             }
         }
         // the store is closing: everything handed over gets one more try

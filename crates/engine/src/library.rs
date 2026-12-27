@@ -1720,21 +1720,17 @@ impl Session {
         Ok(flushed?)
     }
 
-    /// Whether the open library's catalog can be saved now: writes what is queued, and a record that changes nothing.
-    /// Asked before work that would leave files behind if its photos then couldn't be saved.
-    pub fn check_catalog_saves(&mut self) -> Result<()> {
-        if self.library.is_none() {
-            return Ok(());
+    /// Ask whether the open library's catalog can be saved now, before work that would leave files behind if its photos
+    /// then couldn't be. Changes waiting to be saved are written first; where that is known to fail, that is the error.
+    /// Otherwise the answer comes from the library's drive, in its own time (`None`: no library is open).
+    pub fn check_catalog_saves(&mut self) -> Result<Option<lightcraft_catalog::WriteCheck>> {
+        self.persist_changes()?;
+        self.refresh_unsaved();
+        let Some(lib) = self.library.as_mut() else { return Ok(None) };
+        if let Some((_, why)) = &lib.log_held {
+            return Err(EngineError::NotSaved(why.clone()));
         }
-        let queued = self.pending_log.len();
-        self.pending_log.push(Op::Batch { ops: Vec::new() });
-        let saved = self.persist_changes();
-        // (refused: the changes stay queued, the trial doesn't)
-        if self.pending_log.len() > queued {
-            self.pending_log.truncate(queued);
-        }
-        saved?;
-        self.flush_log()
+        Ok(Some(lib.journal.check_writes()))
     }
 
     /// Changes applied in memory but not yet written to disk because saving failed: the number of

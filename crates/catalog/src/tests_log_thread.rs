@@ -302,3 +302,53 @@ fn the_log_thread_never_reads_through_a_link_at_the_journal() {
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Whether the folder takes writes is asked without waiting for a drive that stalls, and the answer, either way, leaves
+/// nothing behind: no record in the log, none held, no file.
+#[test]
+fn asking_whether_the_folder_takes_writes_waits_for_nothing_and_leaves_nothing() {
+    for appended in [false, true] {
+        let dir = temp_dir(&format!("check-{appended}"));
+        let mut store = FsStore::open(&dir).unwrap();
+        if appended {
+            store.append(LOG, b"0\n").unwrap();
+            store.flush().unwrap();
+        }
+        let files = || {
+            let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+            names.sort();
+            (names, std::fs::read(dir.join(LOG)).ok())
+        };
+        let before = files();
+        let (stalled, failing) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
+        let (s, f) = (stalled.clone(), failing.clone());
+        fault::install(
+            &dir,
+            Arc::new(move |_| {
+                while s.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if f.load(Ordering::SeqCst) { Err(std::io::Error::other("the drive is gone (test)")) } else { Ok(()) }
+            }),
+        );
+        for fails in [false, true] {
+            stalled.store(true, Ordering::SeqCst);
+            failing.store(fails, Ordering::SeqCst);
+            let check = store.check_writes();
+            assert!(check.poll().is_none(), "the drive hasn't answered");
+            stalled.store(false, Ordering::SeqCst);
+            let mut answer = None;
+            wait_until("the answer", || {
+                answer = check.poll();
+                answer.is_some()
+            });
+            let answer = answer.unwrap();
+            assert_eq!(answer.is_err(), fails, "{answer:?}");
+            assert_eq!(files(), before);
+            assert_eq!(store.unwritten(), None);
+        }
+        fault::remove(&dir);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

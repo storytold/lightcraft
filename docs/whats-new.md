@@ -244,6 +244,9 @@
   but could not be saved to disk yet are counted as added, with that reason.
 - A new album chosen for an import is made with its first photos. An import that adds none no longer leaves an empty
   album behind (issue #6873).
+- Copying or moving photos into the library first asks whether the library's folder can be written to, and copies nothing
+  if it can't. A slow drive no longer holds the window while it answers, and the import can be cancelled meanwhile
+  (issue #6873).
 
 ## 0.24.0 (2026-12-24)
 

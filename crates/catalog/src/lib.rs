@@ -56,7 +56,7 @@ pub use opened_folder::OpenedFolder;
 pub use query::{DateGroup, Filter, Person, RatingOp, Sort, SortKey, mix64};
 pub use rules::{Match, Rule, RuleSet};
 use serde::{Deserialize, Serialize};
-pub use store::{FsStore, MemStore, Store};
+pub use store::{FsStore, MemStore, Store, WriteCheck};
 
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum CatalogError {

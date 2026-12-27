@@ -3,11 +3,11 @@
 //! yet counts as added.
 
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use lightcraft_catalog::{Catalog, MemStore, Store};
+use lightcraft_catalog::{Catalog, MemStore, Store, WriteCheck};
 use lightcraft_engine::library::LibraryStores;
 use serde_json::json;
 
@@ -147,7 +147,8 @@ fn a_refused_import_says_why_and_leaves_no_album() {
     }
 }
 
-/// A copy into a library that can't be saved is refused before any file is copied, and goes through once it can.
+/// A copy into a library that can't be saved ends before any file is copied, with its review open again as it was, and
+/// goes through once the library can be saved.
 #[test]
 fn a_copy_into_a_library_that_cannot_be_saved_copies_nothing() {
     let dir = card("copy-unsaved", 2);
@@ -159,9 +160,12 @@ fn a_copy_into_a_library_that_cannot_be_saved_copies_nothing() {
         opts.destination = copies.to_string_lossy().into_owned();
     }
     full.store(true, Ordering::Relaxed);
-    let r = h.request("ui.dialog.confirm", json!({}), T);
-    assert!(r["ok"] == false && r["error"].as_str().is_some_and(|e| e.contains("disk full")), "{r}");
-    assert!(h.app.import.is_none() && !copies.exists());
+    let toast = import(&mut h);
+    assert!(toast.contains("disk full"), "{toast}");
+    assert!(!copies.exists());
+    assert!(h.step_until(SETTLE, |h| h.app.ui.dialog.is_some()), "the review is back");
+    let Some(Dialog::Import { opts }) = &h.app.ui.dialog else { panic!("the review is back") };
+    assert_eq!((opts.new_album.as_deref(), opts.copy), (Some("Holiday"), true));
     assert_eq!((h.app.session.catalog.len(), h.app.session.catalog.albums().count()), (0, 0));
     assert_eq!(h.app.session.unsaved(), None, "nothing is left to save");
     full.store(false, Ordering::Relaxed);
@@ -169,6 +173,65 @@ fn a_copy_into_a_library_that_cannot_be_saved_copies_nothing() {
     assert!(toast.contains("Imported 2 photos"), "{toast}");
     assert!(copies.exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A library folder on a drive that is slow to answer whether it takes writes: the answer is the test's.
+struct Stalled(MemStore, Arc<Mutex<Option<Answer>>>);
+type Answer = std::sync::mpsc::Sender<std::io::Result<()>>;
+
+impl Store for Stalled {
+    fn read(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+        self.0.read(name)
+    }
+    fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        self.0.write_atomic(name, data)
+    }
+    fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        self.0.append(name, data)
+    }
+    fn truncate(&mut self, name: &str, len: u64) -> std::io::Result<()> {
+        self.0.truncate(name, len)
+    }
+    fn check_writes(&mut self) -> WriteCheck {
+        let (answer, check) = WriteCheck::new();
+        *self.1.lock().unwrap() = Some(answer);
+        check
+    }
+    fn describe(&self) -> String {
+        "stalled".into()
+    }
+}
+
+/// While the library's drive hasn't answered, the window goes on, no file is copied, and the import can be cancelled.
+#[test]
+fn a_copy_waits_for_a_stalled_drive_without_holding_the_window() {
+    for cancel in [true, false] {
+        let dir = card(&format!("copy-stalled-{cancel}"), 2);
+        let copies = dir.join("copies");
+        let answer = Arc::new(Mutex::new(None));
+        let mut h = review(&dir, Box::new(Stalled(MemStore::new(), answer.clone())), true);
+        if let Some(Dialog::Import { opts }) = &mut h.app.ui.dialog {
+            opts.copy = true;
+            opts.destination = copies.to_string_lossy().into_owned();
+        }
+        let r = h.request("ui.dialog.confirm", json!({}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        for _ in 0..5 {
+            h.step();
+        }
+        assert!(h.app.import.is_some() && !copies.exists());
+        let rows = h.app.session.activity.list();
+        let row = rows.iter().find(|t| t.kind == "import").expect("the import is in the activity list");
+        if cancel {
+            h.app.session.activity.cancel(row.id).unwrap();
+            assert!(h.step_until(T, |h| h.app.import.is_none()), "the import ends");
+        } else {
+            answer.lock().unwrap().take().unwrap().send(Ok(())).unwrap();
+            assert!(h.step_until(SETTLE, |h| h.app.import.is_none()), "the import ends");
+        }
+        assert_eq!((copies.exists(), h.app.session.catalog.len()), if cancel { (false, 0) } else { (true, 2) });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Photos the library has taken but can't write to disk yet are added, and those after them join the same new album.

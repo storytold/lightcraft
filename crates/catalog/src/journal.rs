@@ -1881,6 +1881,11 @@ impl Journal {
         self.store.flush().map_err(io)
     }
 
+    /// Ask whether the library's folder takes writes now ([`Store::check_writes`]). The log gets no record of it.
+    pub fn check_writes(&mut self) -> crate::WriteCheck {
+        self.store.check_writes()
+    }
+
     /// Appended records the store holds because writing them failed (retried), and why; `None`
     /// when nothing is held back. Never waits for the drive.
     pub fn unwritten(&self) -> Option<(usize, String)> {
