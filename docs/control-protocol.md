@@ -244,6 +244,7 @@ between Fit and the most recent manual percentage, including pinch and wheel zoo
 If a gesture reaches Fit, Last Used keeps the percentage remembered before the gesture. With a
 wheel, or a trackpad pinch that reports no touches, there are two exceptions: zooming back in
 partway sets a new level, and a pause of 0.75 s or more starts a new gesture.
+Z goes to that percentage in Compare and Reference too, but zooming there doesn't change it.
 The mode is saved. The percentage is shared across photos for the session and defaults to 100%.
 Numeric ratios (1, 2, 3, 4 and 8) select a fixed target. An empty request reads the selection.
 
@@ -723,8 +724,9 @@ If the chosen album is deleted while the review is open, the destination returns
 confirmation instead of submitting the deleted ID.
 
 `importAlbum:none` clears the destination and any pending new album name. `importAlbum:new` keeps
-or initializes that name, edited through `field:importAlbumName`. Choosing an existing album clears
-the pending name. `ui.dialog.confirm` starts the same import into the selected album ID; engine
+or initializes that name, edited through `field:importAlbumName`. An emptied name keeps the choice,
+and `ui.dialog.confirm` fails until a name is given. Choosing an existing album clears the pending
+name. `ui.dialog.confirm` starts the same import into the selected album ID; engine
 `library.import` parameters `album` and `albumName` are unchanged.
 
 ## Add to Album menus

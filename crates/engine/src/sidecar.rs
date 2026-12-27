@@ -488,7 +488,7 @@ fn merge_develop(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profil
         None => return Merged::default(),
     };
     // a profile made for another camera than the photo's stays off it
-    let kept_own_profile = crate::presets::fit_profile(luts, crate::presets::photo_camera(&p.meta), &p.develop.profile, &mut develop);
+    let kept_own_profile = crate::presets::fit_profile(luts, &*p, &p.develop.profile, &mut develop);
     if develop == *p.develop {
         return Merged { develop: false, kept_own_profile };
     }
@@ -554,13 +554,23 @@ impl SidecarData {
     /// Whether the develop settings it carries state a white balance of their own: complete settings, or a partial that
     /// names numbers or a mode other than Auto. These are this photo's, whatever a preset brought before. A partial
     /// that names Auto alone (what a `crs:` Auto becomes) carries no numbers: Auto is then to be worked out.
-    pub(crate) fn names_wb(&self) -> bool {
+    fn names_wb(&self) -> bool {
         match &self.develop {
             Some(DevelopPatch::Full(_)) => true,
             Some(DevelopPatch::Partial(v)) => v
                 .get("wb")
                 .and_then(Value::as_object)
                 .is_some_and(|w| ["temp", "tint", "scale"].iter().any(|k| w.contains_key(*k)) || w.get("mode").is_some_and(|m| m != "auto")),
+            None => false,
+        }
+    }
+
+    /// Whether the develop settings it carries state both white balance numbers: nothing is left of what a preset
+    /// brought before.
+    pub(crate) fn states_wb_numbers(&self) -> bool {
+        match &self.develop {
+            Some(DevelopPatch::Full(_)) => true,
+            Some(DevelopPatch::Partial(v)) => ["temp", "tint"].iter().all(|k| v.get("wb").is_some_and(|w| w.get(k).is_some())),
             None => false,
         }
     }
