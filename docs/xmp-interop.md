@@ -634,11 +634,11 @@ after its content: `<slug>-<hash>.xmp` (and so for `.cube` and `.dcp`), the hash
 SHA-256 of the bytes written. Any preferences that name a copy, readable or not, saved by this session or another,
 find it missing or holding the very bytes they were saved with. A file already under the name with the same bytes is
 the copy; one with other bytes is never replaced, and that file's import fails, naming it. Copies of libraries made by
-earlier versions (`<slug>.xmp`, `.cube`, `.dcp`) keep their names. A copy no imported profile names any more (by
-its file name, as the library reads a saved path) is removed when a save of the preferences lands or the library
-opens with its preferences read, only while the library holds its lock and no damaged `prefs.json` set aside as
-`prefs.json.corrupt-<time>` is there, and only when its name is one given by content and its bytes still have that
-hash: any other file in `Profiles/` stays (a name an earlier version gave too). A preset
+earlier versions (`<slug>.xmp`, `.cube`, `.dcp`) keep their names. LightCraft never removes a file from `Profiles/`
+on its own; only deleting an imported profile removes its copy. So a profile imported again in a changed version
+leaves the earlier version's copy in place: the copies of one profile share its `<slug>-` start, and the one in use is
+the one the library's `prefs.json` names. An older copy can be deleted by hand while the library is closed, unless a
+backup of `prefs.json` that names it may be put back. A preset
 names its profile by name, group and UUID: when the library opens, that reference is resolved again against the
 profiles the preferences hold, so a preset saved while the preferences couldn't be applies no profile the library
 lacks, and takes it again once it is imported. Every imported profile's id (`.cube`, XMP

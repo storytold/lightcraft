@@ -74,14 +74,8 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) {
 /// keeps Windows paths, whose `\` isn't a separator to `Path` on macOS or Linux (the copies' own names hold neither).
 pub(super) fn library_copy(dir: &Path, file: &str) -> Option<PathBuf> {
     let saved = Path::new(file);
-    let here = dir.join(saved_name(file)?);
+    let here = dir.join(Path::new(file.rsplit(['/', '\\']).next()?).file_name()?);
     (here != saved && here.is_file()).then_some(here)
-}
-
-/// The name saved profile file `file` has in the library's profiles folder ([`library_copy`]): the part after the last
-/// `/` or `\`, whatever system wrote the path.
-pub(super) fn saved_name(file: &str) -> Option<&std::ffi::OsStr> {
-    Path::new(file.rsplit(['/', '\\']).next()?).file_name()
 }
 
 /// `.dcp` files under `paths` (folders searched), each once, as first given.

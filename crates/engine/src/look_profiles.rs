@@ -316,7 +316,7 @@ fn row(p: &LutProfile, existing: bool, updated: bool, unmapped: &[String]) -> Va
 /// `failed` row). A changed copy goes to a file of its own, named after its content
 /// ([`crate::cmd::lut_profiles::copy_name`]), and the one the profile had (`old`) is left as it is: the saved prefs
 /// still name it with the profile's old settings, and until a save names the new file the two must stay together.
-/// It goes once a save that no longer names it lands ([`crate::cmd::lut_profiles::remove_unnamed_copies`]).
+/// It stays after that too: the app never removes a file from the Profiles folder on its own.
 fn write_copy(dir: &Path, id: &str, old: &str, text: &str, dir_error: Option<&str>) -> Result<String, String> {
     // (the saved path comes from the library's prefs: only a file directly in `dir` is the library's copy, never a
     // path that merely starts with it, `Profiles/../elsewhere`, issue #2565)
@@ -617,8 +617,7 @@ fn with_targets(looks: Vec<LookFile>, lib: &[LutProfile]) -> (Vec<TargetedLook>,
 /// `existing`, so a pack read by both import commands is imported once, and as `updated` too when the
 /// file changed what the profile is or renders with (a new version, not the same file again). A file whose copy can't be
 /// written is a `failed` row ([`Added::failed`]): the others are still added. Nothing is saved: the caller saves the
-/// prefs after its whole batch, and a copy no profile names any more goes once a save lands
-/// ([`crate::cmd::lut_profiles::remove_unnamed_copies`]).
+/// prefs after its whole batch.
 pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> Added {
     let mut out = Added { rows: Vec::new(), provisional: Vec::new(), failed: Vec::new(), skipped: Vec::new(), changed: false };
     if looks.is_empty() {
@@ -791,7 +790,7 @@ mod tests {
         assert!(!root.join("escaped.xmp").exists(), "written outside the Profiles folder");
         assert_eq!(std::path::Path::new(&f).parent(), Some(dir.as_path()));
         // the library's own copy (directly in the folder) is kept as it is: the same text is the copy already, other
-        // text goes to a new file in the folder, and the old one stays (a save that no longer names it removes it)
+        // text goes to a new file in the folder, and the old one stays
         let own = dir.join("kept-name.xmp");
         std::fs::write(&own, "text").unwrap();
         assert_eq!(super::write_copy(&dir, "lut:x", &own.to_string_lossy(), "text", None).unwrap(), own.to_string_lossy());

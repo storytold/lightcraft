@@ -1293,10 +1293,7 @@ impl Session {
         }
         let mut settings = SettingsLoad::default();
         // preferences
-        let prefs = settings.read::<PrefsFile>(files.as_mut(), "prefs.json");
-        // (the profiles read here are the saved ones only when the file was there and read whole)
-        let prefs_read = prefs.is_some();
-        let prefs = prefs.unwrap_or_default();
+        let prefs = settings.read::<PrefsFile>(files.as_mut(), "prefs.json").unwrap_or_default();
         self.xmp = prefs.xmp;
         self.last_export = prefs.last_export;
         self.last_merge = prefs.last_merge;
@@ -1469,10 +1466,6 @@ impl Session {
             folder,
             lock: lock.take(),
         });
-        // the profiles are the saved ones: copies none of them names go (issue #5769)
-        if prefs_read {
-            self.remove_unnamed_profile_copies();
-        }
         // forget untouched Local records of folders not browsed for a while (journaled at once)
         if self.forget_local_days > 0 {
             let plan = self.forget_local(false, None);
@@ -2113,31 +2106,8 @@ impl Session {
         if written.is_ok() {
             self.prep.unfinished_save_at = None;
             lib.settings_warnings.extract_if(lib.warnings_reported.., |w| w.kind == LibraryWarningKind::SettingsNotSaved).for_each(drop);
-            // the saved prefs are the session's now: copies none of its profiles names go (issue #5769)
-            self.remove_unnamed_profile_copies();
         }
         written.map_err(EngineError::Other)
-    }
-
-    /// Remove the library copies of imported profiles that no profile names (issue #5769, by the one rule of
-    /// [`crate::cmd::lut_profiles::remove_unnamed_copies`]). The caller has just made the session's profiles the saved
-    /// ones: a save of the prefs landed, or the library opened and read its `prefs.json` whole. Only then does "no
-    /// profile names it" hold for the prefs on disk too; while saves fail nothing goes, and a copy imported meanwhile
-    /// waits for the next save that lands or the next open. Nor without the library's lock (one opened unlocked may be open in another
-    /// process, whose saved prefs name copies this one knows nothing of), nor while a damaged `prefs.json` set aside
-    /// at an open (`prefs.json.corrupt-<time>`) is there: it is the person's to put back, and it may name any copy.
-    fn remove_unnamed_profile_copies(&self) {
-        let Some(lib) = self.library.as_ref() else { return };
-        if !lib.on_disk || !lib.lock.as_ref().is_some_and(|k| k.held()) {
-            return;
-        }
-        // (a folder that can't be listed may hold one)
-        let set_aside = match std::fs::read_dir(&lib.dir) {
-            Ok(entries) => entries.flatten().any(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("prefs.json.corrupt-"))),
-            Err(_) => true,
-        };
-        let Some(dir) = crate::cmd::lut_profiles::profiles_dir(self).filter(|_| !set_aside) else { return };
-        crate::cmd::lut_profiles::remove_unnamed_copies(self, &dir);
     }
 
     /// Load the Immich servers (with their API keys) from the per-user settings file. A session

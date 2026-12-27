@@ -9,8 +9,8 @@
   camera profiles, presets and effects of the same batch were left out.
 - A profile imported again with new settings no longer overwrites its copy in the library before the list naming
   those settings is saved: if the save fails and the app is closed, the profile reopens as it was, with its own
-  colour table. A copy no profile uses any more is removed by the next save of the preferences that succeeds, or
-  when the library is next opened; nothing is removed while saves fail.
+  colour table. The earlier version's copy stays in the library's Profiles folder: LightCraft never removes a file
+  there on its own (deleting an imported profile still removes its copy).
 - A profile's copy in the library's Profiles folder is now named after its content, so a name never comes to hold
   another version: a library opened again never reads one version's colour table or camera profile with another
   version's settings, also when its copy was missing, when its preferences couldn't be read, or when another session
