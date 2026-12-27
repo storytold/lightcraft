@@ -2133,6 +2133,7 @@ mod tests {
             first_pixel: None,
             pixels: None,
             slide_photo: None,
+            decoded: None,
         };
         app.renderer.textures.insert(Slot::Main, tex);
         let photo = app.session.catalog.photo(PhotoId(1)).cloned().unwrap();

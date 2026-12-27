@@ -357,6 +357,7 @@ fn larger_texture_for_another_key_does_not_count_as_current() {
         pixels: None,
         native: None,
         slide_photo: None,
+        decoded: None,
     };
     let mut r = Renderer::default();
     // A completed larger bucket: the remembered request is bucket 512, key 77.

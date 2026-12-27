@@ -137,6 +137,9 @@ pub struct RenderResult {
     pub gpu_fallback: Option<String>,
     /// A source that was loaded by this job (to be inserted into the cache).
     pub loaded: Option<DecodedSource>,
+    /// The shape of the original a render worker decoded, whose pixels stay with the worker (`loaded` is `None`). It
+    /// counts while the photo's source is still the one `source_key` names ([`super::Session::accept`]).
+    pub decoded: Option<super::DecodedShape>,
     /// Set for a [`QuickJob`]'s stand-in: where the image came from.
     pub quick: Option<QuickSource>,
     /// The display profile (id) the image is encoded for; `None`: sRGB (see
@@ -395,6 +398,7 @@ impl RenderJob {
             display: None,
             frame: None,
             slide_photo: None,
+            decoded: None,
         }
     }
 
@@ -483,6 +487,7 @@ impl RenderJob {
                 display: None,
                 frame: None,
                 slide_photo: None,
+                decoded: None,
             };
         }
         let kept = self.cache_reads().find_map(|(cache, key)| {
@@ -514,6 +519,7 @@ impl RenderJob {
                 display: None,
                 frame: None,
                 slide_photo: None,
+                decoded: None,
             };
         }
         if let (Some(only), lightcraft_catalog::Source::File { path }) = (self.cache_only, &self.origin)
@@ -545,6 +551,7 @@ impl RenderJob {
                 display: None,
                 frame: None,
                 slide_photo: None,
+                decoded: None,
             };
         }
         let was_loaded = matches!(self.source, SourceRef::Loaded(_));
@@ -591,6 +598,7 @@ impl RenderJob {
                         display: None,
                         frame: None,
                         slide_photo: None,
+                        decoded: None,
                     };
                 }
                 let fits_alpha = |a: &lightcraft_raster::Plane, size| (a.width, a.height) == size && a.data.len() == a.width.saturating_mul(a.height);
@@ -613,6 +621,7 @@ impl RenderJob {
                         display: self.display.as_ref().map(|d| d.id()),
                         frame: None,
                         slide_photo: None,
+                        decoded: None,
                     };
                 }
                 // Views and exports use the GPU when there is one (waiting for the device if it is
@@ -644,6 +653,7 @@ impl RenderJob {
                         display: None,
                         frame: None,
                         slide_photo: None,
+                        decoded: None,
                     };
                 }
                 let pixels_needed = self.cache.is_some()
@@ -673,6 +683,7 @@ impl RenderJob {
                                 display: None,
                                 frame: None,
                                 slide_photo: None,
+                                decoded: None,
                             };
                         }
                     }
@@ -697,6 +708,7 @@ impl RenderJob {
                             display,
                             frame: Some(frame),
                             slide_photo: None,
+                            decoded: None,
                         };
                     }
                     Some(OnScreen::Pixels(r, fallback)) => (r, fallback),
@@ -782,6 +794,7 @@ impl RenderJob {
                     display,
                     frame: None,
                     slide_photo: None,
+                    decoded: None,
                 }
             }
             Err(e) => self.failed(e),

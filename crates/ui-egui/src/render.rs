@@ -3609,6 +3609,7 @@ mod stage_budget_tests {
             first_pixel: Some(egui::Color32::GRAY),
             pixels: None,
             slide_photo: None,
+            decoded: None,
         }
     }
 
@@ -3721,6 +3722,7 @@ mod stage_budget_tests {
             first_pixel: None,
             pixels: None,
             slide_photo: None,
+            decoded: None,
         };
         r.textures.insert(Slot::Before, view(tex("before"), Some(egui::TextureId::User(7))));
         r.textures.insert(Slot::Compare(0), view(tex("compare"), Some(egui::TextureId::User(8))));
@@ -3751,6 +3753,7 @@ mod stage_budget_tests {
             first_pixel: None,
             pixels: Some(RetainedPixels::Shared(image)),
             slide_photo: None,
+            decoded: None,
         };
         t.show_native(egui::TextureId::User(7));
         assert_eq!(t.tex.size(), [1, 1], "the pixel image is released");
@@ -3892,6 +3895,7 @@ mod color_image_tests {
             display: None,
             frame: None,
             slide_photo: None,
+            decoded: None,
         };
         let histogram = Histogram::of_srgb8(&image);
         let ok = Renderer::run_for(|| result(Ok(lightcraft_pipeline::Rendered { image: image.clone(), histogram, deep: None, alpha: None })), &None);

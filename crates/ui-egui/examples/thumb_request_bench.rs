@@ -127,6 +127,7 @@ fn micro(points: usize, pending: bool) {
                     pixels: None,
                     native: None,
                     slide_photo: None,
+                    decoded: None,
                 },
             );
         }

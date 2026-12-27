@@ -842,6 +842,13 @@ impl crate::Session {
     /// Accept a finished job's loaded source into the cache. What the decode learnt about the file that the catalog
     /// has wrong is corrected too ([`Self::learn_as_shot_wb`]).
     pub fn accept(&mut self, r: &RenderResult) {
+        // (a worker's decode of the file as it was before a reload says nothing about the photo now)
+        if let Some(shape) = r.decoded
+            && let Some(p) = self.catalog.photo(r.photo)
+            && r.source_key == Some(super::quick::source_identity(p, &p.develop))
+        {
+            self.media.shapes.insert(r.photo, shape);
+        }
         if let Some(info) = self.cache_source(r) {
             self.learn_as_shot_wb(r.photo, info);
         }

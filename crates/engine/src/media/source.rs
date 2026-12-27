@@ -192,17 +192,18 @@ impl Twin {
     }
 }
 
-/// The size a photo's original was decoded at, at any level, and whether it was developed from raw data.
-#[derive(Clone, Copy)]
-pub(super) struct DecodedShape {
+/// The size of the picture a photo's original decoded to, before it was made smaller for a preview or thumbnail, and
+/// whether it was developed from raw data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecodedShape {
     width: usize,
     height: usize,
     raw: bool,
 }
 
 impl DecodedShape {
-    /// Whether this can be a picture of `stored` size (the catalog's, upright) made smaller. A decode for a preview or
-    /// thumbnail averages whole blocks of the sensor and rounds, so a few pixels and a few percent don't count. Always
+    /// Whether this can be a picture of `stored` size (the catalog's, upright), at that size or made smaller. A loader
+    /// that reports no size of its own is judged by its fitted pixels, so a few pixels and a few percent don't count. Always
     /// `true` when the photo develops as a raw (`develops_raw`) and its file was shown from the embedded preview after
     /// all, which may be trimmed.
     pub(super) fn fits(self, stored: (usize, usize), develops_raw: bool) -> bool {
@@ -271,9 +272,10 @@ impl DecodedSource {
 
     /// The shape of the original's own picture; `None` for a smart preview or a demo scene. (A smaller copy the file
     /// keeps has it too: `lightcraft_raw::decode_reduced` takes no copy of another aspect ratio.)
-    pub(super) fn shape(&self) -> Option<DecodedShape> {
+    pub fn shape(&self) -> Option<DecodedShape> {
         let info = self.original_info()?;
-        Some(DecodedShape { width: self.image.width, height: self.image.height, raw: info.raw })
+        let (width, height) = info.decoded_size.unwrap_or((self.image.width, self.image.height));
+        Some(DecodedShape { width, height, raw: info.raw })
     }
 
     /// Whether a view rendered from this source may be kept for later sessions: not when the photo's stored size

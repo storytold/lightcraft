@@ -176,6 +176,10 @@ pub struct SourceInfo {
     /// Exact `(w, h)` (px) of the original photo when the source is a smaller copy (so mask
     /// limits match the original export without aspect-ratio rounding, #5527).
     pub native_size: Option<(usize, usize)>,
+    /// `(w, h)` (px, upright) of the picture the decoder found in the file, however small it made the source. `None`
+    /// when the source isn't a decode of a file's own picture. Unlike [`Self::native_size`] this never comes from the
+    /// catalog, whose size may be wrong. No render reads it.
+    pub decoded_size: Option<(usize, usize)>,
     /// The imported creative profiles a render can resolve a profile id to: the session's
     /// catalogue as it was when the render job was built ([`imported`]). The render reads an
     /// imported profile's LUT and look only from here, so what the session holds later (another
@@ -203,6 +207,7 @@ impl Default for SourceInfo {
             native_long: None,
             alpha: None,
             native_size: None,
+            decoded_size: None,
             profiles: Default::default(),
         }
     }

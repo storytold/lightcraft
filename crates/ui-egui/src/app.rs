@@ -1088,6 +1088,13 @@ impl LightcraftApp {
         if failed > 0 {
             msg.push_str(&crate::i18n::tr_format!(" · {failed} couldn't be rendered", failed = failed));
         }
+        let wrong = b.wrong_size.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
+        if wrong > 0 {
+            msg.push_str(&crate::i18n::tr_format!(
+                " · {wrong} without a large preview: the stored size doesn't match the file (use Reload from Disk)",
+                wrong = wrong
+            ));
+        }
         Some(msg)
     }
 

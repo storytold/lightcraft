@@ -34,9 +34,11 @@ fn cropping_a_photo_whose_file_has_another_shape_warns_until_it_is_reloaded() {
         s.media.rendered.clear();
         let r = s.execute("library.buildPreviews", &json!({"size": "standard", "edge": 800, "ids": [id.0], "wait": true, "force": true})).unwrap();
         assert_eq!(r["failed"], json!(0), "{r}");
-        // (a build keeps the cropped view)
+        // (a build keeps the cropped view, and says when it doesn't)
         let (cache, key) = s.loupe_job(id, 800, 800, true).unwrap().view_cache.unwrap();
-        cache.get(key).is_some()
+        let kept = cache.get(key).is_some();
+        assert_eq!(r["wrongSize"], if kept { json!([]) } else { json!([id.0]) }, "{r}");
+        kept
     };
     assert!(built(&mut s), "as stored");
     for edge in [64, 800] {
@@ -70,6 +72,30 @@ fn cropping_a_photo_whose_file_has_another_shape_warns_until_it_is_reloaded() {
     assert!(kept(&mut s) && built(&mut s));
     let shown = s.render_now(id, 300, 300).unwrap().image;
     assert!((shown.width as f64 / shown.height as f64 - 1.5).abs() < 0.03, "{} × {}", shown.width, shown.height);
+}
+
+/// A picture only a little off the stored shape is told by its own size: a thumbnail made after the preview, too small
+/// to show the difference, doesn't take the warning back, and one made first already gives it.
+#[test]
+fn a_small_thumbnail_does_not_hide_a_slightly_wrong_size() {
+    let dir = TestDir::new("crop-slightly-wrong-size");
+    let file = dir.join("DSC_0024.png");
+    std::fs::write(&file, png(1200, 800)).unwrap();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+    std::fs::write(&file, png(1200, 758)).unwrap();
+    for thumbnail_first in [false, true] {
+        s.media.forget(id);
+        s.media.rendered.clear();
+        for thumbnail in [thumbnail_first, !thumbnail_first] {
+            let job = if thumbnail { s.thumb_job(id, 64) } else { s.loupe_job(id, 800, 800, true) };
+            let r = job.unwrap().run();
+            assert!(r.rendered.is_ok());
+            s.accept(&r);
+            assert!(s.stored_shape_is_wrong(id), "thumbnail: {thumbnail}, made first: {thumbnail_first}");
+        }
+    }
 }
 
 /// A raw that turns out not to decode is shown from its embedded preview, which may be trimmed: that says nothing about

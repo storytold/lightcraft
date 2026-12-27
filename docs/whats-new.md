@@ -237,7 +237,8 @@
 - Crops are worked out from the size LightCraft stored when it added the photo. When that no longer matches the file,
   a 3:2 crop can come out as a long strip. That happens, for example, when a landscape picture takes the place of a
   portrait one with the same name on a memory card. The Crop panel now says so, with a button that reloads the photo
-  from disk. For agents, the crop commands return a `warning` (issue #7049).
+  from disk, and Build Previews says how many such photos it left without a large preview. For agents, the crop
+  commands return a `warning` and `library.buildPreviews` lists the photos as `wrongSize` (issue #7049).
 
 ## 0.24.0 (2026-12-24)
 
