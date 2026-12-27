@@ -1802,6 +1802,31 @@ fn a_photo_pointed_at_another_file_has_not_read_the_sidecar_there() {
     }
 }
 
+/// A photo pointed at its own file through a link to its folder still has the sidecar that was read: a title cleared
+/// since is cleared there.
+#[test]
+fn a_photo_pointed_at_its_file_through_a_linked_folder_has_read_its_sidecar() {
+    let dir = super::TestDir::new("read-through-link");
+    let (real, link) = (dir.join("real"), dir.join("link"));
+    std::fs::create_dir_all(&real).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).args([&link, &real]).output().unwrap().status.success());
+    let packet = |title: &str| lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { title: Some(title.into()), ..Default::default() }, None);
+    super::xmp::write_jpeg_xmp(&real.join("photo.jpg"), &lightcraft_meta::write_xmp(&lightcraft_meta::Metadata::default(), None));
+    std::fs::write(real.join("photo.xmp"), packet("Read")).unwrap();
+    let mut s = Session::new().with_fs();
+    let ids = s.execute("library.import", &json!({"paths": [real.join("photo.jpg").to_string_lossy()]})).unwrap()["imported"].clone();
+    s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
+    s.execute("photo.relink", &json!({"id": ids[0], "path": link.join("photo.jpg").to_string_lossy()})).unwrap();
+    assert_eq!(s.catalog.photos().next().unwrap().library_file(), Some(&*link.join("photo.jpg").to_string_lossy()));
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("photo.rate", &json!({"ids": ids, "rating": 4})).unwrap();
+    let saved = lightcraft_meta::parse_xmp(&std::fs::read_to_string(real.join("photo.xmp")).unwrap()).unwrap().metadata;
+    assert_eq!((saved.rating, saved.title), (Some(4), None), "cleared by the user");
+}
+
 /// A copy leaves the sidecar that was read at the source: one already at the destination keeps what the library has no
 /// value for. A move brings the sidecar along, so there a cleared title is cleared in the file, unless the save goes to
 /// another sidecar that was at the destination.
@@ -1885,8 +1910,10 @@ fn a_photo_moved_duplicated_or_converted_has_not_read_another_sidecar_there() {
         ("photo.moveToFolder", "photo.jpg", "photo.jpg.xmp", "out/photo.xmp"),
         ("photo.duplicate", "photo.jpg", "photo.xmp", "photo-copy.xmp"),
         ("photo.convertToDng", "photo.nef", "photo.nef.xmp", "photo.dng.xmp"),
+        // (the DNG's name is taken, by a file that isn't the photo's)
+        ("photo.convertToDng", "photo.nef", "photo.xmp", "photo-2.xmp"),
     ] {
-        let dir = super::TestDir::new(&format!("unread-after-{command}"));
+        let dir = super::TestDir::new(&format!("unread-after-{command}-{theirs}").replace('/', "-"));
         let packet = |title: &str| lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { title: Some(title.into()), ..Default::default() }, None);
         std::fs::create_dir_all(dir.join("out")).unwrap();
         let file = dir.join(name);
@@ -1900,6 +1927,9 @@ fn a_photo_moved_duplicated_or_converted_has_not_read_another_sidecar_there() {
         let ids = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap()["imported"].clone();
         assert_eq!(s.catalog.photos().next().unwrap().meta.title, "Read", "{command}");
         s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
+        if theirs == "photo-2.xmp" {
+            std::fs::write(dir.join("photo.dng"), b"another file").unwrap();
+        }
         let theirs = dir.join(theirs);
         std::fs::write(&theirs, packet("Teton dawn")).unwrap();
         let done = s.execute(command, &json!({"ids": ids, "folder": dir.join("out").to_string_lossy()})).unwrap();

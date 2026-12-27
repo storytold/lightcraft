@@ -782,7 +782,8 @@ fn restore_duplicate(
                 }
             } else {
                 ops.push(crate::cmd::missing::relink_op(photo.id, path));
-                ops.extend(crate::sidecar::sidecar_unread_at(photo, path));
+                let mut folders = crate::sidecar::SameFolders::default();
+                ops.extend(crate::sidecar::sidecar_unread_at(photo, path, &mut folders));
                 if photo.imported_raw_hash().is_some() {
                     // The replacement is byte-identical to this family's recorded DNG.
                     let siblings = s.catalog.photos().filter(|p| {
@@ -790,7 +791,7 @@ fn restore_duplicate(
                     });
                     for p in siblings {
                         ops.push(crate::cmd::missing::relink_op(p.id, path));
-                        ops.extend(crate::sidecar::sidecar_unread_at(p, path));
+                        ops.extend(crate::sidecar::sidecar_unread_at(p, path, &mut folders));
                     }
                 }
             }
@@ -894,9 +895,10 @@ fn restore_regenerated(
         return None;
     }
     ops.extend(crate::cmd::convert::clear_lens_stamps(&s.catalog, [id]));
+    let mut folders = crate::sidecar::SameFolders::default();
     for sibling in s.catalog.photos().filter(|p| crate::cmd::convert::shares_reload_source(p, photo)) {
         ops.push(crate::cmd::missing::relink_op(sibling.id, &ready.stored));
-        ops.extend(crate::sidecar::sidecar_unread_at(sibling, &ready.stored));
+        ops.extend(crate::sidecar::sidecar_unread_at(sibling, &ready.stored, &mut folders));
         repair_dng_facts(sibling, &ready.info, input, ops);
     }
     ops.push(Op::SetDeleted { id, deleted: false });

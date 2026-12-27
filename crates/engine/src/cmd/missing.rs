@@ -387,7 +387,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         stale_misses.extend(convert::file_family(&s.catalog, id));
     }
     ops.extend(convert::clear_lens_misses(&s.catalog, stale_misses));
-    ops.extend(crate::sidecar::sidecar_unread_at(ph, &abs));
+    ops.extend(crate::sidecar::sidecar_unread_at(ph, &abs, &mut Default::default()));
     let op = match <[Op; 1]>::try_from(ops) {
         Ok([op]) => op,
         Err(ops) => Op::Batch { ops },
@@ -1182,9 +1182,10 @@ fn commit_find(s: &mut Session, plan: FindPlan, verify_recipes: bool, c: &str) -
     missing = missing.saturating_sub(planned - ambiguous.len());
     if !found.is_empty() {
         let mut ops: Vec<Op> = Vec::new();
+        let mut folders = crate::sidecar::SameFolders::default();
         for f in &found {
             ops.push(relink_op(f.id, &f.to));
-            ops.extend(s.catalog.photo(f.id).and_then(|ph| crate::sidecar::sidecar_unread_at(ph, &f.to)));
+            ops.extend(s.catalog.photo(f.id).and_then(|ph| crate::sidecar::sidecar_unread_at(ph, &f.to, &mut folders)));
             // A submitted plan's verified flag is only a planning hint, not proof of current contents.
             // The Info panel reads invalidated recipes on its worker, and undo restores them.
             // A DNG a conversion wrote has no MakerNote to read the recipe back from: that one is kept.

@@ -1256,20 +1256,35 @@ pub(crate) fn read_record(p: &Photo, beside_file: Option<SidecarNaming>) -> Stri
     format!("{mark}{}", p.develop.profile.id)
 }
 
-/// The op for `p` when it is pointed at the file `path` in a place LightCraft did not move it to: the sidecar there need
-/// not be the one that was read, so what it says and the library has no value for counts as unread
-/// ([`unread_properties`]). The profile recorded at the read stays. `None` when there is nothing to change.
-pub(crate) fn sidecar_unread_at(p: &Photo, path: &str) -> Option<Op> {
+/// The op for `p` when it is pointed at the file `path`, which LightCraft did not move it to (or a conversion wrote): a
+/// sidecar beside that file which is not the one that was read, so what it says and the library has no value for counts
+/// as unread ([`unread_properties`]). The profile recorded at the read stays. `None` when there is nothing to change:
+/// `IMG_1.xmp` is also the sidecar of an `IMG_1.dng` made from `IMG_1.CR3`, but not of an `IMG_1-2.dng`.
+pub(crate) fn sidecar_unread_at(p: &Photo, path: &str, folders: &mut SameFolders) -> Option<Op> {
     let (profile, beside_file) = sidecar_read(p)?;
-    let moved = !matches!(&p.source, lightcraft_catalog::Source::File { path: old } if old == path);
-    (beside_file.is_some() && moved).then(|| Op::SetSidecarReadProfile { id: p.id, profile: Some(profile.to_string()) })
+    let naming = beside_file?;
+    let same = matches!(&p.source, lightcraft_catalog::Source::File { path: old }
+        if folders.same_entry(&sidecar_path(old, naming), &sidecar_path(path, naming)));
+    (!same).then(|| Op::SetSidecarReadProfile { id: p.id, profile: Some(profile.to_string()) })
 }
 
-/// The op for `p` when a conversion gives its file another extension in the same folder: `IMG_1.CR3.xmp` was read, and an
-/// `IMG_1.dng.xmp` there was not. `IMG_1.xmp` stays the photo's.
-pub(crate) fn full_name_unread(p: &Photo) -> Option<Op> {
-    let (profile, beside_file) = sidecar_read(p)?;
-    (beside_file == Some(SidecarNaming::Full)).then(|| Op::SetSidecarReadProfile { id: p.id, profile: Some(profile.to_string()) })
+/// Which folders are one folder under two paths (one of them through a link), each pair looked up once: a batch points
+/// many photos of a few folders elsewhere, and the old folder can be on a drive that is slow to answer.
+#[derive(Default)]
+pub(crate) struct SameFolders(HashMap<(PathBuf, PathBuf), bool>);
+
+impl SameFolders {
+    fn same_entry(&mut self, a: &Path, b: &Path) -> bool {
+        if a == b {
+            return true;
+        }
+        let (Some(folder_a), Some(folder_b)) = (a.parent(), b.parent()) else { return false };
+        a.file_name() == b.file_name()
+            && *self
+                .0
+                .entry((folder_a.to_path_buf(), folder_b.to_path_buf()))
+                .or_insert_with(|| matches!((std::fs::canonicalize(folder_a), std::fs::canonicalize(folder_b)), (Ok(a), Ok(b)) if a == b))
+    }
 }
 
 /// What a sidecar save knows of the photo's profile, to tell whether the profile reference (`crs:Look`) in the existing

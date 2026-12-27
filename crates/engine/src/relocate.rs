@@ -534,6 +534,7 @@ impl Located {
         let before = s.visible_cloned();
         let mut ops: Vec<Op> = Vec::new();
         let mut unread = Vec::new();
+        let mut folders = crate::sidecar::SameFolders::default();
         let mut moving: HashSet<PhotoId> = HashSet::new();
         let mut places: HashSet<String> = HashSet::new();
         for r in photos {
@@ -543,7 +544,7 @@ impl Located {
             }
             moving.insert(r.id);
             places.insert(r.to.clone());
-            unread.extend(crate::sidecar::sidecar_unread_at(p, &r.to));
+            unread.extend(crate::sidecar::sidecar_unread_at(p, &r.to, &mut folders));
             ops.push(Op::Relink { id: r.id, file_name: p.file_name.clone(), source: Source::File { path: r.to }, format: None, kind: None });
         }
         let relinked = ops.len();

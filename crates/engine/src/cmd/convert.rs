@@ -525,6 +525,7 @@ fn relink_converted_source<'a>(
     info: &crate::media::ProbeInfo,
     ops: &mut Vec<Op>,
 ) {
+    let mut folders = crate::sidecar::SameFolders::default();
     for copy in group.clone() {
         ops.push(Op::Relink {
             id: copy.id,
@@ -533,7 +534,7 @@ fn relink_converted_source<'a>(
             format: Some(info.format.clone()),
             kind: Some(info.kind),
         });
-        ops.extend(crate::sidecar::full_name_unread(copy));
+        ops.extend(crate::sidecar::sidecar_unread_at(copy, path, &mut folders));
         ops.extend(content_facts_op(copy.id, copy, &info.format, info));
         ops.extend(reload_wb_op(copy, info, &info.meta.camera, false));
         ops.extend(fuji_recipe_op(copy, &info.meta));
