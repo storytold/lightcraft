@@ -1388,6 +1388,8 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
         q.content_hash = q.content_hash.map(|h| format!("{h}:dup{}", new.0));
         q.copy_of = None;
         q.copy_name = None;
+        // a duplicate of a photo in Recently Deleted is there too, from the moment it is made
+        q.deleted_at = q.deleted.then(|| (s.clock)());
         q.history = if ph.edited_here() {
             vec![lightcraft_catalog::HistoryStep { label: "Duplicate".into(), settings: q.develop.clone(), start: false }]
         } else {

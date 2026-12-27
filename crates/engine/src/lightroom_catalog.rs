@@ -1844,6 +1844,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             p.copy_name = Some(text(&src.image, "copyName").to_string());
             // a new copy of a master in Recently Deleted is imported, not trashed with it
             p.deleted = false;
+            p.deleted_at = None;
             // the master's History describes the master: no person edited this copy here (#3434)
             p.history.clear();
             p.history_cursor = None;
