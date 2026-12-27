@@ -3247,6 +3247,32 @@ fn reload_preserves_a_header_probed_photo_until_the_file_changes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Read Metadata from File probes the whole original, hash included. A header-probed photo whose file is as imported
+/// stays without a hash, so its keys (and the smart preview's file name, derived from its content key) stay too.
+#[test]
+fn read_metadata_keeps_an_unchanged_header_probed_photo_unhashed() {
+    let dir = temp_dir("read-unhashed");
+    let f = dir.join("x.cr3");
+    std::fs::write(&f, crate::files::tests::sparse_cr3_with_preview()).unwrap();
+    let mut s = Session::new().with_fs();
+    let opts = crate::import::ImportOptions { headers_only: true, ..Default::default() };
+    let report = crate::import::import_with(&mut s, &[f.to_string_lossy().into_owned()], &opts).unwrap();
+    let id = lightcraft_catalog::PhotoId(report.imported[0]);
+    let ph = s.catalog.photo(id).unwrap();
+    assert!(ph.header_probe_source.is_some() && ph.content_hash.is_none(), "a real sparse import");
+    let (proxy0, packet) = (crate::smart::file_name(ph), s.sidecar_packet_of(ph));
+    let key0 = s.thumb_job(id, 128).unwrap().key;
+    std::fs::write(crate::sidecar::sidecar_path(&f.to_string_lossy(), crate::sidecar::SidecarNaming::Stem), packet).unwrap();
+
+    let r = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(r["read"].as_array().map(Vec::len), Some(1), "the sidecar was read: {r}");
+    let ph = s.catalog.photo(id).unwrap();
+    assert!(ph.content_hash.is_none(), "no hash adopted from the read");
+    assert_eq!(crate::smart::file_name(ph), proxy0, "the smart preview keeps its file name");
+    assert_eq!(s.thumb_job(id, 128).unwrap().key, key0, "previews keep their key");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn duplicate_copies_the_file_and_the_edits() {
     let dir = temp_dir("dup");

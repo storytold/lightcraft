@@ -498,11 +498,15 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
 
 /// Whether `info`, a fresh probe of photo `p`'s file, shows content that a reload would take: another hash or
 /// other dimensions than the catalog has. A physical Duplicate's stored hash is its original's plus `:dup<id>`, which its
-/// file's own hash doesn't carry: the two are compared without it.
+/// file's own hash doesn't carry: the two are compared without it. A header-probed original has no stored hash, so a
+/// whole-file probe's hash is never equal to it: such a photo whose file is as the import described it (same
+/// modification time, size, dimensions, kind, format and preview state) is unchanged, as Reload from Disk takes it, and
+/// keeps its path-based key (and with it its smart preview) instead of adopting the hash.
 pub(crate) fn content_changed(p: &Photo, info: &crate::media::ProbeInfo) -> bool {
     info.width > 0
         && info.height > 0
         && (info.content_hash.as_deref() != crate::cmd::missing::stored_hash(p) || (info.width, info.height) != (p.width, p.height))
+        && !crate::cmd::convert::unchanged_unhashed_source(p, info)
 }
 
 /// Photo `p` (`id`) with the reload ops in `ops` ([`crate::cmd::convert::reload_ops_held`]) applied:
