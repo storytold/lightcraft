@@ -83,8 +83,9 @@ Other cameras get 0. Without the offset the S9 renders 1.1 lighter in lightness 
 α7CR 4.8 darker, so a camera not measured can be off by about that much, either way.
 
 A new offset changes how photos already edited through such a profile render, so it needs a process of its own. The
-loader puts the α7CR's in `SourceInfo::default_tone_v44` (kept in a smart preview's stored facts too), apart from V18's,
-and `default_tone::for_source` adds it from V44 on. V18 to V37 render as before.
+loader puts the α7CR's in `SourceInfo::default_tone_v44`, apart from V18's, and `default_tone::for_source` adds it from
+V44 on. V18 to V37 render as before. A smart preview is built without the imported profile, so it shows neither this
+curve nor the offset; its stored facts have a field for the offset all the same.
 
 ## How it was measured
 
