@@ -25,13 +25,6 @@ const GRADING_TABS: [(&str, &str, Icon); 5] = [
 /// The wheels, in the order of `UiState::grading_hidden`.
 const GRADING_WHEELS: [(&str, &str); 4] = [("shadows", "Shadows"), ("midtones", "Midtones"), ("highlights", "Highlights"), ("global", "Global")];
 
-/// Whether a grading wheel has the keyboard focus. The dock is one focus arena, so a wheel shares its egui focus
-/// root with the sliders: [`crate::widgets::slider_has_focus`] asks here to tell them apart.
-pub(crate) fn wheel_focused(ctx: &egui::Context) -> bool {
-    craft::ui::runtime::focus::focused_rec(ctx)
-        .is_some_and(|rec| GRADING_WHEELS.iter().any(|(key, _)| rec.stop.id == egui::Id::unique(("wheel", *key))))
-}
-
 fn eye_measuring(ui: &egui::Ui) -> bool {
     ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())
 }
