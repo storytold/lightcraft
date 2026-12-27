@@ -265,3 +265,83 @@ fn a_spot_the_wheel_has_grown_is_grabbed_out_to_its_new_edge() {
     assert!((spots(&h)[0].size / grown - 1.1).abs() < 0.01, "the grown spot is still under the pointer: {}", spots(&h)[0].size);
     assert_eq!(h.app.session.active_spot, Some(0), "and stays selected (the brush isn't resized instead)");
 }
+
+/// An undo while a pin is dragged can put another spot in the dragged one's place in the list (issue #7122). The drag is
+/// over then: the rest of it moves nothing, paints no spot and adds no undo step. A script that deletes a spot does the same.
+#[test]
+fn a_pin_drag_ends_when_the_spots_change_under_it() {
+    for undo in [true, false] {
+        let mut h = remove_tool();
+        let run = |h: &mut Headless, command: &str, params: serde_json::Value| {
+            let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+            assert_eq!(r["ok"], true, "{command}: {r}");
+            h.step();
+        };
+        for x in [0.2, 0.4, 0.6] {
+            run(&mut h, "spot.add", json!({"mode": "heal", "points": [[x, 0.4]], "size": 0.03}));
+        }
+        let all = spots(&h);
+        if undo {
+            run(&mut h, "spot.delete", json!({"index": 0}));
+        }
+        // the second spot of the list, which is the last one after the deletion
+        let (second, x) = if undo { (&all[2], 0.6) } else { (&all[1], 0.4) };
+        pointer(&mut h, "down", x, 0.4);
+        pointer(&mut h, "drag", x, 0.5);
+        pointer(&mut h, "drag", x, 0.6);
+        let moved = spots(&h);
+        assert!(moved[1].points[0].y > second.points[0].y + 0.1, "the drag moves its spot: {:?}", moved[1]);
+        let expected = if undo {
+            // the move so far, then the deletion
+            run(&mut h, "edit.undo", json!({}));
+            run(&mut h, "edit.undo", json!({}));
+            all.clone()
+        } else {
+            run(&mut h, "spot.delete", json!({"index": 0}));
+            moved[1..].to_vec()
+        };
+        assert_eq!(spots(&h), expected, "undo: {undo}");
+        pointer(&mut h, "drag", x, 0.7);
+        let steps = h.app.session.undo.len();
+        pointer(&mut h, "drag", x, 0.8);
+        pointer(&mut h, "up", x, 0.8);
+        assert_eq!(spots(&h), expected, "undo: {undo}");
+        assert_eq!(h.app.session.undo.len(), steps, "undo: {undo}");
+        // the next press drags again
+        let q = expected[0].points[0];
+        pointer(&mut h, "down", q.x, q.y);
+        pointer(&mut h, "drag", q.x, q.y - 0.05);
+        pointer(&mut h, "drag", q.x, q.y - 0.1);
+        pointer(&mut h, "up", q.x, q.y - 0.1);
+        assert!(spots(&h)[0].points[0].y < q.y - 0.05, "undo: {undo}");
+    }
+}
+
+/// Turning the wheel while a pin is dragged resizes the spot, and the drag goes on, all as one undo step.
+#[test]
+fn the_wheel_resizes_a_dragged_spot_and_the_drag_goes_on() {
+    let mut h = remove_tool();
+    pointer(&mut h, "down", 0.4, 0.4);
+    pointer(&mut h, "up", 0.4, 0.4);
+    let (before, steps) = (spots(&h)[0].clone(), h.app.session.undo.len());
+    pointer(&mut h, "down", 0.4, 0.4);
+    pointer(&mut h, "drag", 0.4, 0.45);
+    pointer(&mut h, "drag", 0.4, 0.5);
+    h.app.synthetic.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, 1.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+        source: egui::MouseWheelSource::Unknown,
+    });
+    h.step();
+    h.step();
+    let turned = spots(&h)[0].clone();
+    assert!(turned.size > before.size, "{turned:?}");
+    pointer(&mut h, "drag", 0.4, 0.6);
+    pointer(&mut h, "drag", 0.4, 0.7);
+    pointer(&mut h, "up", 0.4, 0.7);
+    let after = spots(&h)[0].clone();
+    assert!(after.points[0].y > turned.points[0].y + 0.1, "{turned:?} {after:?}");
+    assert_eq!(h.app.session.undo.len(), steps + 1);
+}

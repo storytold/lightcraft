@@ -79,11 +79,14 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
                 if app.session.active_spot != Some(index) {
                     let _ = app.run("spot.select", json!({"index": index}));
                 }
-                if ui.data(|d| d.get_temp::<(usize, f64)>(egui::Id::unique(WHEEL_EDIT))).is_none() {
-                    let _ = app.run("develop.beginInteraction", json!({"label": "Edit Spot"}));
+                // while a spot is dragged, the turn is part of the drag's undo step
+                if !matches!(app.gesture, Some(super::Gesture::SpotMove { held: Some(_), .. })) {
+                    if ui.data(|d| d.get_temp::<(usize, f64)>(egui::Id::unique(WHEEL_EDIT))).is_none() {
+                        let _ = app.run("develop.beginInteraction", json!({"label": "Edit Spot"}));
+                    }
+                    ui.data_mut(|d| d.insert_temp(egui::Id::unique(WHEEL_EDIT), (index, now)));
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(WHEEL_EDIT_PAUSE));
                 }
-                ui.data_mut(|d| d.insert_temp(egui::Id::unique(WHEEL_EDIT), (index, now)));
-                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(WHEEL_EDIT_PAUSE));
                 let mut p = json!({"index": index});
                 if k != 1.0 {
                     p["size"] = json!((size * k as f64).clamp(0.001, 0.25));
