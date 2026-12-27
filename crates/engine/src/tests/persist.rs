@@ -24,6 +24,8 @@ struct Flaky {
     full_after_snapshot: bool,
     /// `flush` times out, with nothing held that `unwritten` could name.
     flush_times_out: Arc<AtomicBool>,
+    /// The next `write_atomic` fails, the ones after it don't.
+    fail_once: Arc<AtomicBool>,
 }
 
 impl Flaky {
@@ -49,7 +51,7 @@ impl Store for Flaky {
         self.files.read(name)
     }
     fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
-        if self.failing() && !self.appends_only {
+        if self.fail_once.swap(false, Ordering::SeqCst) || (self.failing() && !self.appends_only) {
             return Err(std::io::Error::other("disk full"));
         }
         self.files.write_atomic(name, data)?;
@@ -161,6 +163,15 @@ fn imported_effects_are_told_even_when_they_cannot_be_saved() {
         assert!(r["notSaved"].as_str().is_some_and(|e| e.contains("disk full")), "{r}");
     }
     assert!(s.unsaved().is_some(), "still to be written");
+
+    // a write that fails once is made again as the command ends: nothing is unsaved then
+    prefs.set_failing(false);
+    prefs.fail_once.store(true, Ordering::SeqCst);
+    let retried = s.execute("mask.importEffects", &json!({"path": glow})).unwrap();
+    assert!(!prefs.fail_once.load(Ordering::SeqCst) && s.unsaved().is_none(), "{retried}");
+    assert_eq!((&retried["imported"][0]["name"], retried.get("notSaved")), (&json!("Glow"), None), "{retried}");
+    prefs.set_failing(true);
+    s.execute("mask.importEffects", &json!({"path": haze})).unwrap();
 
     prefs.set_failing(false);
     s.execute("library.info", &json!({})).unwrap();

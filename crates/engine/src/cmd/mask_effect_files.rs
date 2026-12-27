@@ -404,8 +404,8 @@ pub fn assign_groups(found: Vec<Found>, group: Option<&str>) -> (Vec<Found>, Vec
 pub struct Added {
     pub imported: Vec<Value>,
     pub dividers: Vec<Value>,
-    /// Why the preferences that hold the effects could not be written. The effects are in the session all the
-    /// same, and the next save writes them.
+    /// Why the preferences that hold the effects could not be written, for the answer's `notSaved`. The effects are in
+    /// the session all the same, and the next save writes them (the one at the command's end takes `notSaved` out).
     pub not_saved: Option<String>,
 }
 
@@ -441,6 +441,7 @@ pub fn add_found(s: &mut Session, found: Vec<Found>, group: Option<&str>, dry: b
         }
     }
     let not_saved = s.save_prefs().err().map(|e| e.to_string());
+    s.prefs_not_saved_told |= not_saved.is_some();
     Added { imported: rows, dividers: div_rows, not_saved }
 }
 

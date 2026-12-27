@@ -3470,8 +3470,9 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
         // Lightroom local adjustment presets land in the Masking panel's Effect menu: part of the same toast
         if v["effects"].as_array().is_some_and(|e| !e.is_empty()) {
             news.parts.push(crate::panels::mask_effects::import_toast(v));
+            // (with only divider presets among the files there is nothing imported to say it of: the app's own notice does)
+            news.not_saved = v["notSaved"].as_str().map(str::to_string);
         }
-        news.not_saved = v["notSaved"].as_str().map(str::to_string);
         // profiles read from XMP among the files (a zip handed to both halves has them reported by the profile half:
         // said once, unless a later file of this half changed one; a profile file imported again on its own is
         // reported as already imported)
