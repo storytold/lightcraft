@@ -1025,7 +1025,7 @@ fn read_sidecar(path: &str, naming: SidecarLookup, target: crate::crs::Target) -
     }
     let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     crate::sidecar::parse_sidecar_with(&text, target, naming.region_frame)
-        .map(|sc| crate::sidecar::SidecarData { beside_file: Some(crate::sidecar::naming_of(&file, path)), ..sc.with_file_orientation(path) })
+        .map(|sc| crate::sidecar::SidecarData { beside_file: crate::sidecar::SidecarEnding::of(&file, path), ..sc.with_file_orientation(path) })
         .map_err(|e| format!("{}: {e}", file.display()))
 }
 

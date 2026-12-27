@@ -1089,14 +1089,14 @@ fn import_sidecar(
             sc.develop = None;
             sc.warnings.clear();
         }
-        let external = found_sidecar.and_then(|f| Some((crate::sidecar::read_import_sidecar(&f)?, crate::sidecar::naming_of(&f, path)))).and_then(
-            |(x, naming)| {
+        let external = found_sidecar
+            .and_then(|f| Some((crate::sidecar::read_import_sidecar(&f)?, crate::sidecar::SidecarEnding::of(&f, path))))
+            .and_then(|(x, ending)| {
                 let sc = crate::sidecar::parse_sidecar_with(&x, target, frame).inspect_err(|e| log::warn!("import {path}: XMP: {e}")).ok()?;
                 // (one that says nothing stays the default, which the import doesn't count as a sidecar)
-                let beside_file = (sc != crate::sidecar::SidecarData::default()).then_some(naming);
+                let beside_file = ending.filter(|_| sc != crate::sidecar::SidecarData::default());
                 Some(crate::sidecar::SidecarData { beside_file, ..sc })
-            },
-        );
+            });
         match (embedded, external) {
             (Some(mut embedded), Some(external)) => {
                 embedded.override_with(external);

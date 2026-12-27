@@ -255,7 +255,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
         }
     }
     let sidecar = sidecar.map(|sc| crate::sidecar::SidecarData {
-        beside_file: sc.beside_file.filter(|read| sidecars_came_along(&path, &stored, placed.as_ref(), *read)),
+        beside_file: sc.beside_file.filter(|read| sidecars_came_along(&path, &stored, placed.as_ref(), read.naming())),
         ..sc
     });
     // (without a hash from the probe: the transfer compared the two files, so a copy has the original's; a DNG does not)

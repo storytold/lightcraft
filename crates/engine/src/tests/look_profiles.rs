@@ -1322,7 +1322,7 @@ fn the_profile_at_a_sidecar_read_survives_a_restart() {
         let mut s = Session::new().with_fs();
         s.open_library(&lib, false).unwrap();
         let ours = s.develop_of(photo).unwrap().profile.id.clone();
-        let read = Some(crate::sidecar::SidecarNaming::Stem);
+        let read = crate::sidecar::SidecarEnding::of(std::path::Path::new("a.xmp"), "a.dng");
         assert_eq!(crate::sidecar::sidecar_read(s.catalog.photo(photo).unwrap()), Some((ours.as_str(), read)), "kept in the library");
         s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
         if change {

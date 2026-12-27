@@ -1705,7 +1705,7 @@ fn merge_catalog_xmp(
 /// settings are all in is the one a later sidecar save compares with.
 fn profile_after_catalog_read(p: &mut Photo, read: bool) {
     if read && let Some((_, beside_file)) = crate::sidecar::sidecar_read(p) {
-        p.sidecar_read_profile = Some(crate::sidecar::read_record(p, beside_file));
+        p.sidecar_read_profile = Some(crate::sidecar::read_record(p, beside_file.as_ref()));
     }
 }
 

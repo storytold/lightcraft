@@ -1941,6 +1941,65 @@ fn a_photo_moved_duplicated_or_converted_has_not_read_another_sidecar_there() {
     }
 }
 
+/// `photo.XMP` and `photo.xmp` are two sidecars where letter case counts, and one where it doesn't. `photo.XMP` is read
+/// and its title cleared. A `photo.xmp` added beside it was never read, so a save there keeps its caption; with no other
+/// one there, the save clears the title in the file that was read, whichever way its name is spelled.
+#[test]
+fn a_sidecar_that_differs_in_letter_case_is_read_when_it_is_the_same_file() {
+    let packet = |metadata| lightcraft_meta::write_xmp(&metadata, None);
+    for added in [false, true] {
+        let dir = super::TestDir::new(&format!("sidecar-case-{added}"));
+        let file = dir.join("photo.jpg");
+        super::xmp::write_jpeg_xmp(&file, &packet(Default::default()));
+        std::fs::write(dir.join("photo.XMP"), packet(lightcraft_meta::Metadata { title: Some("Read".into()), ..Default::default() })).unwrap();
+        if added && dir.join("photo.xmp").exists() {
+            lightcraft_testkit::skip!(System, "this folder can't hold photo.XMP and photo.xmp");
+            return;
+        }
+        let mut s = Session::new().with_fs();
+        let ids = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap()["imported"].clone();
+        assert_eq!(s.catalog.photos().next().unwrap().meta.title, "Read");
+        s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
+        if added {
+            let theirs = lightcraft_meta::Metadata { caption: Some("First light".into()), ..Default::default() };
+            std::fs::write(dir.join("photo.xmp"), packet(theirs)).unwrap();
+        }
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+        s.execute("photo.rate", &json!({"ids": ids, "rating": 4})).unwrap();
+        let saved = std::fs::read_to_string(dir.join(if added { "photo.xmp" } else { "photo.XMP" })).unwrap();
+        let saved = lightcraft_meta::parse_xmp(&saved).unwrap().metadata;
+        assert_eq!((saved.rating, saved.title, saved.caption.as_deref()), (Some(4), None, added.then_some("First light")));
+    }
+}
+
+/// A photo whose name changed only in letter case, along with its sidecar's, still has the sidecar that was read where
+/// letter case makes no difference: a title cleared since is cleared there.
+#[test]
+fn a_photo_relinked_to_its_name_in_other_letters_has_read_its_sidecar() {
+    let dir = super::TestDir::new("relink-case");
+    let (old, new) = (dir.join("img_1.jpg"), dir.join("IMG_1.jpg"));
+    let packet =
+        |title: Option<&str>| lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { title: title.map(Into::into), ..Default::default() }, None);
+    super::xmp::write_jpeg_xmp(&old, &packet(None));
+    std::fs::write(old.with_extension("xmp"), packet(Some("Read"))).unwrap();
+    if !new.exists() {
+        lightcraft_testkit::skip!(System, "letter case makes a difference in this folder");
+        return;
+    }
+    let mut s = Session::new().with_fs();
+    let ids = s.execute("library.import", &json!({"paths": [old.to_string_lossy()]})).unwrap()["imported"].clone();
+    s.execute("photo.setMeta", &json!({"ids": ids, "title": ""})).unwrap();
+    for ext in ["jpg", "xmp"] {
+        std::fs::rename(old.with_extension(ext), new.with_extension(ext)).unwrap();
+    }
+    s.execute("photo.relink", &json!({"id": ids[0], "path": new.to_string_lossy()})).unwrap();
+    assert_eq!(s.catalog.photos().next().unwrap().library_file(), Some(&*new.to_string_lossy()));
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("photo.rate", &json!({"ids": ids, "rating": 4})).unwrap();
+    let saved = lightcraft_meta::parse_xmp(&std::fs::read_to_string(new.with_extension("xmp")).unwrap()).unwrap().metadata;
+    assert_eq!((saved.rating, saved.title), (Some(4), None), "cleared by the user");
+}
+
 /// A photo with both sidecars: `photo.xmp` was read, and a save under the other naming goes to `photo.jpg.xmp`. Back
 /// under the first naming, `photo.xmp` is still the one that was read: a title cleared since is cleared there.
 #[test]
@@ -8483,7 +8542,8 @@ fn assert_regenerated_dng_copies(s: &mut Session, id: PhotoId, raw_path: String,
     std::fs::remove_file(&repaired_path).unwrap();
     s.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
     for id in [id, copy_id] {
-        let profile = Some(crate::sidecar::read_record(s.catalog.photo(id).unwrap(), Some(crate::sidecar::SidecarNaming::Stem)));
+        let read = crate::sidecar::SidecarEnding::of(&Path::new(&repaired_path).with_extension("xmp"), &repaired_path);
+        let profile = Some(crate::sidecar::read_record(s.catalog.photo(id).unwrap(), read.as_ref()));
         s.catalog.apply(Op::SetSidecarReadProfile { id, profile }).unwrap();
     }
     let recovered = crate::import::import_with(s, &[raw_path], &opts).unwrap();

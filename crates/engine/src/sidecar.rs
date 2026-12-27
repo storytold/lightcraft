@@ -89,10 +89,48 @@ pub fn sidecar_path(original: &str, naming: SidecarNaming) -> PathBuf {
     }
 }
 
-/// How `sidecar`, one beside `original`, is named.
-pub(crate) fn naming_of(sidecar: &Path, original: &str) -> SidecarNaming {
-    let full = sidecar.file_stem().zip(Path::new(original).file_name()).is_some_and(|(base, name)| base.eq_ignore_ascii_case(name));
-    if full { SidecarNaming::Full } else { SidecarNaming::Stem }
+/// Which of the sidecars a photo can have beside its file one is: its name after the photo's stem, as it is spelled
+/// (`.xmp`, `.XMP` or `.CR3.xmp`). A folder can hold `IMG_1.XMP` and `IMG_1.xmp` side by side, as two files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SidecarEnding(String);
+
+impl SidecarEnding {
+    /// That of `sidecar`, one beside `original`.
+    pub(crate) fn of(sidecar: &Path, original: &str) -> Option<Self> {
+        let (name, stem) = (sidecar.file_name()?.to_str()?, Path::new(original).file_stem()?.to_str()?);
+        let (start, ending) = name.split_at_checked(stem.len())?;
+        (start.to_lowercase() == stem.to_lowercase() && ending.starts_with('.')).then(|| Self(ending.to_string()))
+    }
+
+    /// The photo extension in it: none in `IMG_1.xmp`, `CR3` in `IMG_1.CR3.xmp`.
+    fn photo_extension(&self) -> Option<&str> {
+        Some(self.0.rsplit_once('.')?.0.trim_start_matches('.')).filter(|ext| !ext.is_empty())
+    }
+
+    pub(crate) fn naming(&self) -> SidecarNaming {
+        if self.photo_extension().is_some() { SidecarNaming::Full } else { SidecarNaming::Stem }
+    }
+
+    /// The sidecar with this ending beside `original`; `None` when it would be another photo's, as `IMG_1.CR3.xmp` is
+    /// beside `IMG_1.dng`.
+    fn beside(&self, original: &str) -> Option<PathBuf> {
+        let original = Path::new(original);
+        let extension = original.extension().unwrap_or_default();
+        let ours = self.photo_extension().is_none_or(|ext| extension.to_string_lossy().to_lowercase() == ext.to_lowercase());
+        ours.then(|| original.with_file_name(format!("{}{}", original.file_stem().unwrap_or_default().to_string_lossy(), self.0)))
+    }
+}
+
+/// Whether two paths in one folder name one file: spelled the same, or in letter case that the folder makes no
+/// difference of.
+fn one_file(a: &Path, b: &Path) -> bool {
+    use crate::rename::MoveFs;
+    let (Some(name_a), Some(name_b)) = (a.file_name(), b.file_name()) else { return false };
+    if name_a == name_b {
+        return true;
+    }
+    let listed = |p: &Path| crate::rename::RealFs.listed(p);
+    name_a.to_string_lossy().to_lowercase() == name_b.to_string_lossy().to_lowercase() && a.is_file() && b.is_file() && !(listed(a) && listed(b))
 }
 
 /// An existing sidecar for `original`: the preferred naming first, then the other one (also
@@ -223,9 +261,9 @@ pub struct SidecarData {
     /// doesn't have ([`UNREAD`]). Also set when a sidecar without develop settings of ours goes over a packet in the
     /// file that has them ([`SidecarData::override_with`]): this read has to be recorded too.
     pub unread: bool,
-    /// The sidecar beside the photo's file was read for it, and how that one is named: not only the packet in the file
+    /// The sidecar beside the photo's file was read for it, and which of those there can be: not only the packet in the file
     /// itself, nor the copy a catalog import has.
-    pub beside_file: Option<SidecarNaming>,
+    pub beside_file: Option<SidecarEnding>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -485,7 +523,7 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profi
     // the profile the photo has once another app's sidecar (no develop settings of ours) is read: its first save
     // beside that sidecar's profile reference keeps the reference while the photo still has it ([`ProfileAtSave`]).
     // A sidecar of ours with values no library had read is recorded too: they are read now, so the next save owns them.
-    p.sidecar_read_profile = sc.is_recorded().then(|| read_record(p, sc.beside_file));
+    p.sidecar_read_profile = sc.is_recorded().then(|| read_record(p, sc.beside_file.as_ref()));
     merged
 }
 
@@ -1236,24 +1274,19 @@ pub const GPS_OWNED: &[&str] = &["exif:GPSLatitude", "exif:GPSLongitude", "exif:
 /// capture time is removed from the sidecar, as [`GPS_OWNED`] does for the position.
 pub const CAPTURED_OWNED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateCreated"];
 
-/// Before the profile id in [`lightcraft_catalog::Photo::sidecar_read_profile`] when the packet read was the sidecar
-/// beside the file ([`SidecarData::beside_file`]): which of the two there can be, so a save to the other one doesn't take
-/// it for read. Records made before these marks existed have none: they don't say what was read, and what a sidecar holds
-/// is not removed on a guess.
-const READ_BESIDE_FILE: [(SidecarNaming, &str); 2] = [(SidecarNaming::Stem, "stem:"), (SidecarNaming::Full, "full:")];
-
-/// The profile `p` had when another app's packet was last read into it, and how the sidecar beside its file is named
-/// when that was the packet read.
-pub(crate) fn sidecar_read(p: &Photo) -> Option<(&str, Option<SidecarNaming>)> {
+/// The profile `p` had when another app's packet was last read into it, and which sidecar beside its file that was, when
+/// it was one: `.xmp/lc.color`. A save to another one then doesn't take it for read. Records made before that was kept
+/// have none: they don't say what was read, and what a sidecar holds is not removed on a guess.
+pub(crate) fn sidecar_read(p: &Photo) -> Option<(&str, Option<SidecarEnding>)> {
     let at_read = p.sidecar_read_profile.as_deref()?;
-    let marked = READ_BESIDE_FILE.iter().find_map(|(naming, mark)| Some((at_read.strip_prefix(mark)?, Some(*naming))));
-    Some(marked.unwrap_or((at_read, None)))
+    let marked = at_read.starts_with('.').then(|| at_read.split_once('/')).flatten();
+    Some(marked.map_or((at_read, None), |(ending, profile)| (profile, Some(SidecarEnding(ending.to_string())))))
 }
 
 /// What [`sidecar_read`] reads back for a packet read now into `p`, with the profile it has.
-pub(crate) fn read_record(p: &Photo, beside_file: Option<SidecarNaming>) -> String {
-    let mark = READ_BESIDE_FILE.iter().find(|(naming, _)| Some(*naming) == beside_file).map_or("", |(_, mark)| mark);
-    format!("{mark}{}", p.develop.profile.id)
+pub(crate) fn read_record(p: &Photo, beside_file: Option<&SidecarEnding>) -> String {
+    let profile = &p.develop.profile.id;
+    beside_file.map_or_else(|| profile.clone(), |ending| format!("{}/{profile}", ending.0))
 }
 
 /// The op for `p` when it is pointed at the file `path`, which LightCraft did not move it to (or a conversion wrote): a
@@ -1261,10 +1294,10 @@ pub(crate) fn read_record(p: &Photo, beside_file: Option<SidecarNaming>) -> Stri
 /// as unread ([`unread_properties`]). The profile recorded at the read stays. `None` when there is nothing to change:
 /// `IMG_1.xmp` is also the sidecar of an `IMG_1.dng` made from `IMG_1.CR3`, but not of an `IMG_1-2.dng`.
 pub(crate) fn sidecar_unread_at(p: &Photo, path: &str, folders: &mut SameFolders) -> Option<Op> {
-    let (profile, beside_file) = sidecar_read(p)?;
-    let naming = beside_file?;
+    let (profile, ending) = sidecar_read(p)?;
+    let ending = ending?;
     let same = matches!(&p.source, lightcraft_catalog::Source::File { path: old }
-        if folders.same_entry(&sidecar_path(old, naming), &sidecar_path(path, naming)));
+        if ending.beside(old).zip(ending.beside(path)).is_some_and(|(old, new)| folders.same_entry(&old, &new)));
     (!same).then(|| Op::SetSidecarReadProfile { id: p.id, profile: Some(profile.to_string()) })
 }
 
@@ -1279,11 +1312,12 @@ impl SameFolders {
             return true;
         }
         let (Some(folder_a), Some(folder_b)) = (a.parent(), b.parent()) else { return false };
-        a.file_name() == b.file_name()
-            && *self
+        let same_folder = folder_a == folder_b
+            || *self
                 .0
                 .entry((folder_a.to_path_buf(), folder_b.to_path_buf()))
-                .or_insert_with(|| matches!((std::fs::canonicalize(folder_a), std::fs::canonicalize(folder_b)), (Ok(a), Ok(b)) if a == b))
+                .or_insert_with(|| matches!((std::fs::canonicalize(folder_a), std::fs::canonicalize(folder_b)), (Ok(a), Ok(b)) if a == b));
+        same_folder && one_file(a, b)
     }
 }
 
@@ -1997,13 +2031,14 @@ impl Session {
         let err = |e: std::io::Error| EngineError::Other(format!("{}: {e}", path.display()));
         let (gps_owned, captured_owned) = (self.gps_edited.contains(&id), self.captured_edited.contains(&id));
         let read = sidecar_read(p);
-        let written = file_path(p).map(|original| naming_of(&path, original));
-        // (a save to the photo's other sidecar changes nothing about the one that was read)
-        let settled = read.is_some_and(|(_, beside_file)| beside_file.is_none() || beside_file == written);
+        let read_here = |ending: &SidecarEnding| file_path(p).and_then(|original| ending.beside(original)).is_some_and(|at| one_file(&at, &path));
+        let here = read.as_ref().is_some_and(|(_, ending)| ending.as_ref().is_some_and(read_here));
+        // (a save to another sidecar of the photo changes nothing about the one that was read)
+        let settled = here || matches!(read, Some((_, None)));
         let profile = ProfileAtSave {
             known: self.profile_reference_known(&p.develop),
             at_read: read.map(|(profile, _)| profile),
-            read: read.is_some_and(|(_, beside_file)| beside_file.is_some() && beside_file == written),
+            read: here,
             luts: &self.lut_profiles,
         };
         let (data, merged, backup) =
@@ -2060,7 +2095,7 @@ impl Session {
         let Some((packet, from)) = read_packet(orig, p.kind, lookup).map_err(EngineError::Other)? else { return Ok(None) };
         let mut sc = parse_sidecar_with(&packet, crate::crs::Target::for_photo(p), self.xmp.region_frame)
             .map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
-        sc.beside_file = (from != Path::new(orig)).then(|| naming_of(&from, orig));
+        sc.beside_file = (from != Path::new(orig)).then(|| SidecarEnding::of(&from, orig)).flatten();
         // A rendered file's own packet describes adjustments already baked into its pixels: as import does, only a raw
         // keeps the develop settings in its embedded XMP (a sidecar's are always read).
         if p.kind != MediaKind::Raw && sc.beside_file.is_none() {
