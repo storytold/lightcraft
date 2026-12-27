@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Whites shapes HDR highlights (process 40)
+- In an HDR edit, Whites now also brightens or darkens the highlights above SDR white, up to the HDR peak the
+  edit is set to, keeping their order and leaving SDR white and the peak where they are (#5507). SDR renders and
+  ProRAW photos are unchanged. This is rendering process 40: photos you already edited keep their look until you
+  choose Photo ▸ Update to Current Process.
+
 ### The import review keeps up with big scans
 - The import review no longer copies its whole list of files on every frame, and its counts and file type buttons
   no longer build a piece of text per file when the file's type is already in upper case (a lower-case extension,

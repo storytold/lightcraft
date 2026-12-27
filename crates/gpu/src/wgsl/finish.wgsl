@@ -155,14 +155,30 @@ fn hs_range_highlights(hh: f32, base: f32) -> f32 {
     return hh * amp * sstep(low, 2.8, base);
 }
 
+// finish::shape_headroom, process V40: Whites shapes luminance between SDR white and the peak.
+fn shape_headroom(o: f32) -> f32 {
+    let whites = pf(F_HDR_WHITES);
+    let peak = pf(F_PEAK);
+    if (whites == 0.0 || o <= 1.0 || o >= peak) {
+        return o;
+    }
+    let above = o - 1.0;
+    let below = peak - o;
+    let span = peak - 1.0;
+    if (whites > 0.0) {
+        return max(o, peak - below * (1.0 - whites * (above / span)));
+    }
+    return min(o, 1.0 + above * (1.0 + whites * (below / span)));
+}
+
 // `default_tone::rgb_tone`: the base tone on the largest and smallest linear ProPhoto channel, the middle
 // channel keeping its place between them (process V18 with the fitted default curve).
 fn rgb_tone(c: vec3<f32>) -> vec3<f32> {
     let p = max(mul3(PRO_FROM_2020, c), vec3<f32>(0.0));
     let a = max(p.x, max(p.y, p.z));
     let b = min(p.x, min(p.y, p.z));
-    let fa = tone_apply(a);
-    let fb = tone_apply(b);
+    let fa = shape_headroom(tone_apply(a));
+    let fb = shape_headroom(tone_apply(b));
     var o = vec3<f32>(fa);
     if (a > b) {
         o = vec3<f32>(fb) + vec3<f32>(fa - fb) * (p - vec3<f32>(b)) / (a - b);
@@ -1303,7 +1319,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         d = proraw_tone(c, base);
     } else {
         let yl = lum2020(c);
-        let o = tone_apply(yl);
+        let o = shape_headroom(tone_apply(yl));
         if (pu(F_MONOTONE_CHROMA) != 0u) {
             if (yl > 1e-9) {
                 d = monotone_chroma(c / yl - vec3<f32>(1.0), o, peak);

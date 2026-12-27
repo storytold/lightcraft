@@ -156,7 +156,7 @@ pub enum Process {
     /// `ProcessVersion(27)` names no process and renders as V26 in this build.
     V28,
     /// V28 with a guided patch dark channel and a gentler Dehaze response (#1237).
-    /// Process 29 is reserved by #5563 and renders as V28 in this build.
+    /// `ProcessVersion(29)` names no process and renders as V28 in this build.
     V30,
     /// V30, with global Blacks on a raw (outside the ProRAW chain, with its own camera curve, the fitted
     /// default curve or the generic curve) moving the shadows in even steps: one operator after the tone map and
@@ -168,13 +168,17 @@ pub enum Process {
     /// tint the shadows of a mask; V1 to V31 average every pixel's chromaticity alike.
     /// Processes 32 to 36 are taken by open work and render as V31 in this build.
     V37,
+    /// V37 with Whites also shaping HDR luminance between SDR white and the render peak (#5507).
+    /// `ProcessVersion(38)` and `ProcessVersion(39)` name no process in this build and render as V37.
+    V40,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10; 20 and 21 name none and render as V19; 25 names none and renders as V24; 27 names none and
-    /// renders as V26; 29 names none and renders as V28; 32 to 36 name none and render as V31).
-    pub const ALL: [Process; 24] = [
+    /// renders as V26; 29 names none and renders as V28; 32 to 36 name none and render as V31; 38 and 39 name none
+    /// and render as V37).
+    pub const ALL: [Process; 25] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -199,8 +203,9 @@ impl Process {
         Process::V30,
         Process::V31,
         Process::V37,
+        Process::V40,
     ];
-    pub const LATEST: Process = Process::V37;
+    pub const LATEST: Process = Process::V40;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -228,6 +233,7 @@ impl Process {
             Process::V30 => ProcessVersion(30),
             Process::V31 => ProcessVersion(31),
             Process::V37 => ProcessVersion(37),
+            Process::V40 => ProcessVersion(40),
         }
     }
 }
