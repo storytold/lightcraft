@@ -158,7 +158,7 @@ pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Ve
                 // copied before it stay imported, and nothing half-written is left behind. A file already under
                 // the name stays as it is ([`super::lut_profiles::write_profile_copy`])
                 match super::lut_profiles::write_profile_copy(d, &copy, "dcp", &bytes, dir_error.as_deref()) {
-                    Ok(to) => to.path.to_string_lossy().to_string(),
+                    Ok(to) => to.to_string_lossy().to_string(),
                     Err(e) => {
                         taken.remove(&id);
                         failed.push(json!([shown, e]));

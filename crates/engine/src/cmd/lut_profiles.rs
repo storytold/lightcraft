@@ -421,15 +421,6 @@ pub(crate) fn copy_name(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> Path
     dir.join(format!("{stem}-{}.{ext}", hash.get(..COPY_HASH_HEX).unwrap_or(&hash)))
 }
 
-/// A copy [`write_profile_copy`] gives a profile.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct ProfileCopy {
-    pub path: PathBuf,
-    /// This call put the file there. When it didn't, the file was there already with the same bytes, and other prefs
-    /// may name it ([`Session::remove_copies_after_prefs_save`]).
-    pub created: bool,
-}
-
 /// The library's copy of `bytes` for the profile whose copy stem ([`copy_stem`]) is `stem`, in the Profiles folder `dir`,
 /// at its content name ([`copy_name`]). A file there with the same bytes is that copy, and is left as it is; one with
 /// other bytes (edited or damaged by hand, or a 64-bit clash) is never replaced either: this file's copy fails, and the
@@ -439,13 +430,7 @@ pub(crate) struct ProfileCopy {
 /// half-written is left, and a link planted under the name is never written through. `dir_error`: the folder couldn't
 /// be made ([`ready_profiles_dir`]). The error is the file's `failed` row; the batch goes on. The one writer of
 /// `.cube`, XMP and `.dcp` copies.
-pub(crate) fn write_profile_copy(
-    dir: &Path,
-    stem: &str,
-    ext: &str,
-    bytes: &[u8],
-    dir_error: Option<&str>,
-) -> std::result::Result<ProfileCopy, String> {
+pub(crate) fn write_profile_copy(dir: &Path, stem: &str, ext: &str, bytes: &[u8], dir_error: Option<&str>) -> std::result::Result<PathBuf, String> {
     if let Some(e) = dir_error {
         return Err(e.to_string());
     }
@@ -457,7 +442,7 @@ pub(crate) fn write_profile_copy(
                 hook(&f);
             }
             match lightcraft_catalog::safe_file::write_new_group_durable(&[(&f, bytes)]) {
-                Ok(()) => return Ok(ProfileCopy { path: f, created: true }),
+                Ok(()) => return Ok(f),
                 // put there since it was looked at: compared below
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(format!("{}: {e}", f.display())),
@@ -467,7 +452,7 @@ pub(crate) fn write_profile_copy(
         Ok(_) => {}
     }
     match lightcraft_catalog::safe_file::read_regular(&f, (bytes.len() as u64).saturating_add(1)) {
-        Ok(there) if there == bytes => Ok(ProfileCopy { path: f, created: false }),
+        Ok(there) if there == bytes => Ok(f),
         Ok(_) => Err(format!("{}: another file already has the name of this profile's copy; it is left as it is", f.display())),
         Err(e) => Err(format!("{}: {e}; the file under the name of this profile's copy is left as it is", f.display())),
     }
@@ -726,7 +711,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
                 };
                 // a copy that can't be written (disk full, no access, no folder) fails this file only
                 match write_profile_copy(d, &stem, "cube", text.as_bytes(), dir_error.as_deref()) {
-                    Ok(f) => f.path.to_string_lossy().to_string(),
+                    Ok(f) => f.to_string_lossy().to_string(),
                     Err(e) => {
                         taken.remove(&id);
                         failed.push(json!([name, e]));
@@ -1307,17 +1292,16 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let v1 = super::write_profile_copy(&dir, "pack", ext, b"v1", None).unwrap();
-            assert!(v1.created, ".{ext}");
             let again = super::write_profile_copy(&dir, "pack", ext, b"v1", None).unwrap();
-            assert_eq!((&again.path, again.created), (&v1.path, false), ".{ext}: the same bytes are the copy there");
+            assert_eq!(again, v1, ".{ext}: the same bytes are the copy there");
             let v2 = super::write_profile_copy(&dir, "pack", ext, b"v2", None).unwrap();
-            assert_ne!(v2.path, v1.path, ".{ext}: other bytes have another name");
-            assert_eq!((std::fs::read(&v1.path).unwrap(), std::fs::read(&v2.path).unwrap()), (b"v1".to_vec(), b"v2".to_vec()), ".{ext}");
+            assert_ne!(v2, v1, ".{ext}: other bytes have another name");
+            assert_eq!((std::fs::read(&v1).unwrap(), std::fs::read(&v2).unwrap()), (b"v1".to_vec(), b"v2".to_vec()), ".{ext}");
             let other = super::write_profile_copy(&dir, "other", ext, b"v1", None).unwrap();
-            assert_ne!(other.path, v1.path, ".{ext}: another profile's copy of the same bytes is its own");
+            assert_ne!(other, v1, ".{ext}: another profile's copy of the same bytes is its own");
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, ".{ext}: no other file written");
             // (each name is the profile's stem, then the hash: one profile's names are never another's)
-            for f in [&v1.path, &v2.path] {
+            for f in [&v1, &v2] {
                 let name = f.file_name().unwrap().to_str().unwrap();
                 assert!(name.starts_with("pack-") && name.ends_with(&format!(".{ext}")), "{name}");
                 assert!(name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.'), "{name}");
@@ -1361,7 +1345,8 @@ mod tests {
                 std::fs::remove_file(&name).unwrap();
                 super::before_publish(same);
                 let ours = super::write_profile_copy(&dir, "pack", ext, b"ours", None).unwrap();
-                assert_eq!((ours.path, ours.created), (name, false), "{volume}, .{ext}: the same bytes are the copy");
+                assert_eq!(ours, name, "{volume}, .{ext}: the same bytes are the copy");
+                assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "{volume}, .{ext}");
             }
         }
         let _ = std::fs::remove_dir_all(&root);
