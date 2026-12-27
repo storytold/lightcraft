@@ -613,6 +613,37 @@ fn find_missing_waited_structured_results_and_background_mode() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A photo left missing because its file was rated while browsing in Local: the toast says so.
+#[test]
+fn find_missing_says_when_a_local_photo_keeps_the_file() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-missing-held-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("old")).unwrap();
+    let img = lightcraft_raster::Rgba8::from_fn(8, 8, |_, _| [10, 20, 30, 255]);
+    let o = lightcraft_engine::export::ExportOptions { format: lightcraft_engine::export::ExportFormat::Png, ..Default::default() };
+    std::fs::write(dir.join("old/pic.png"), lightcraft_engine::export::encode_image(&img, &o).unwrap()).unwrap();
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::new().with_fs(), Default::default());
+    app.session.execute("library.import", &json!({"paths": [dir.join("old").to_string_lossy()]})).unwrap();
+    std::fs::rename(dir.join("old"), dir.join("new")).unwrap();
+    let new = dir.join("new").to_string_lossy().to_string();
+    app.session.execute("library.browse", &json!({"path": new})).unwrap();
+    let local = app.session.catalog.photos().find(|p| p.local).unwrap().id;
+    app.session.execute("photo.rate", &json!({"ids": [local.0], "rating": 3})).unwrap();
+
+    let r = run_item(&mut app, "file.findMissing", json!({"folder": new, "wait": true})).unwrap();
+    assert_eq!((&r["missing"], &r["heldLocal"]), (&json!(1), &json!(1)), "{r}");
+    let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("in Local: 1"), "{toast}");
+
+    // rated no more: found, and nothing to explain
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    let r = run_item(&mut app, "file.findMissing", json!({"folder": new, "wait": true})).unwrap();
+    assert_eq!((r["found"].as_array().map(Vec::len), &r["heldLocal"]), (Some(1), &json!(0)), "{r}");
+    let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(!toast.contains("in Local"), "{toast}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #1528: `file.findMissing` with `wait: true` when timed out returns an actionable error
 /// indicating timeout and that the search continues in the background, rather than returning `Ok(null)`.
 #[test]
