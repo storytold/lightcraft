@@ -164,23 +164,32 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
     {
         let n = map.norm(q);
         match &mut app.gesture {
+            // the stroke belongs to the photo it began on: another photo now active takes no point of it
+            Some(Gesture::Spot { photo, .. }) if Some(*photo) != app.session.active() => {}
             // a point every r/4 of movement; a held pointer stores nothing, and the release adds where it ended
-            Some(Gesture::Spot { points }) => {
+            Some(Gesture::Spot { points, .. }) => {
                 let last = points.last().map(|l| map.screen(*l));
                 if last.is_none_or(|l| spot_outline::adds_point(l, q, r, resp.drag_stopped_by(egui::PointerButton::Primary))) {
                     points.push(n);
                 }
             }
-            _ => app.gesture = Some(Gesture::Spot { points: vec![n] }),
+            _ => {
+                if let Some(photo) = app.session.active() {
+                    app.gesture = Some(Gesture::Spot { photo, points: vec![n] });
+                }
+            }
         }
     }
-    if let Some(Gesture::Spot { points }) = &app.gesture {
+    if let Some(Gesture::Spot { photo, points }) = &app.gesture
+        && Some(*photo) == app.session.active()
+    {
         let screen: Vec<Pos2> = points.iter().map(|q| map.screen(*q)).collect();
         draw_spot(&p, &t, &screen, band, Stroke::new(1.25, t.mark(230)), false, true);
     }
     if (resp.drag_stopped() || resp.clicked())
-        && let Some(Gesture::Spot { points }) = app.gesture.take()
+        && let Some(Gesture::Spot { photo, points }) = app.gesture.take()
         && let Some(mode) = brush
+        && Some(photo) == app.session.active()
     {
         let pts: Vec<[f64; 2]> = points.iter().map(|q| [q.x, q.y]).collect();
         let _ = app.run(
@@ -324,17 +333,21 @@ pub(super) fn eye_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
         && let Some(q) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos())
     {
         // from where the button went down (a drag is recognized only after some movement)
-        app.gesture = Some(Gesture::Eye { a: map.norm(q) });
+        if let Some(photo) = app.session.active() {
+            app.gesture = Some(Gesture::Eye { photo, a: map.norm(q) });
+        }
     }
-    if let Some(Gesture::Eye { a }) = app.gesture
+    if let Some(Gesture::Eye { photo, a }) = app.gesture
+        && Some(photo) == app.session.active()
         && let Some(q) = resp.interact_pointer_pos()
     {
         let (a, b) = (map.screen(a), q);
         p.add(egui::Shape::ellipse_stroke(a.lerp(b, 0.5), ((b - a) / 2.0).abs(), Stroke::new(1.0, t.photo_mark)));
     }
     if resp.drag_stopped()
-        && let Some(Gesture::Eye { a }) = app.gesture.take()
+        && let Some(Gesture::Eye { photo, a }) = app.gesture.take()
         && let Some(q) = resp.interact_pointer_pos()
+        && Some(photo) == app.session.active()
     {
         let (sa, sb) = (map.screen(a), q);
         let half = ((sb - sa) / 2.0).abs() / per_long;
