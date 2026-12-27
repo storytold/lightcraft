@@ -11,6 +11,8 @@ pub struct PreviewOnlyPhotos {
     pub ids: Vec<PhotoId>,
     /// The file names of the first [`PreviewOnlyPhotos::NAMED`] of them.
     pub names: Vec<String>,
+    /// What tells each one's file from another put at its place and read since: its bytes' hash, where the catalog has it.
+    files: Vec<String>,
 }
 
 impl PreviewOnlyPhotos {
@@ -23,6 +25,7 @@ impl PreviewOnlyPhotos {
         let mut seen = std::collections::HashSet::new();
         for p in ids.iter().filter(|id| seen.insert(**id)).filter_map(|id| cat.photo(*id)).filter(|p| p.preview_only.is_some()) {
             found.ids.push(p.id);
+            found.files.push(p.content_hash.clone().unwrap_or_else(|| format!("{} {:?}", p.file_size, p.source)));
             if found.names.len() < Self::NAMED {
                 found.names.push(p.file_name.clone());
             }
@@ -37,6 +40,11 @@ impl PreviewOnlyPhotos {
             return None;
         }
         Some(Self::among(cat, ids)).filter(|found| !found.ids.is_empty())
+    }
+
+    /// Whether these are `other`'s photos with the same files, so that an answer given for `other` holds for them.
+    pub fn same_files(&self, other: &Self) -> bool {
+        self.ids == other.ids && self.files == other.files
     }
 
     /// How many of them [`PreviewOnlyPhotos::names`] leaves out.
