@@ -352,7 +352,10 @@ fn move_recorded(
             // never overwrite: the old sidecar stays where it was, unless it is a copy nothing needs any more
             if is_spare_copy(fs, &m) {
                 packets.retain(|p| p.path != m.from);
-                uncopy.push((m.from, m.to));
+                // (on a case-insensitive volume one copy can be present under both spellings: it is removed once)
+                if !uncopy.iter().any(|(copy, _)| fs.same_file(copy, &m.from)) {
+                    uncopy.push((m.from, m.to));
+                }
             } else {
                 skipped.push(m);
             }
@@ -502,6 +505,12 @@ impl CompletedSidecars {
         for (copy, stem) in &self.removed {
             if let Err(e) = fs.copy_no_replace(stem, copy) {
                 message.push_str(&format!("; the copy {} of the stem sidecar {} could not be made again ({e})", copy.display(), stem.display()));
+                // A repair makes it before the file moves on, from the stem sidecar as it is then: the file shares that one.
+                // (not when another file has the copy's name now, or the stem sidecar is gone)
+                let again = SidecarMove { from: stem.clone(), to: copy.clone(), copied: true, owned_stem: false, companions: Vec::new() };
+                if again.needed(fs) {
+                    pending_sidecars.push(again);
+                }
             }
         }
         note_companions(&mut pending_sidecars, self.packets);

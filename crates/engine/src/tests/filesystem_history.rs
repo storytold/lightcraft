@@ -1358,6 +1358,25 @@ fn undo_leaves_no_copy_of_a_shared_packet_under_a_temporary_name() {
     }
 }
 
+/// Issue #5848: on this volume a packet spelled `.XMP` answers to `.xmp` too, and so does its copy under a temporary name:
+/// that is one file, which undo removes once.
+#[test]
+fn undo_removes_a_copy_of_a_shared_packet_spelled_in_upper_case_once() {
+    for (case, faults, _) in first_photo_left() {
+        let (mut s, fs, store) = shared_packet_library();
+        for (path, _) in fs.fs.files.borrow_mut().iter_mut().filter(|(path, _)| path == "/p/IMG_1.xmp") {
+            *path = "/p/IMG_1.XMP".into();
+        }
+        let before = fs.fs.listing();
+        *fs.faults.borrow_mut() = faults;
+        rename_photos(&mut s, &fs, 3, "img_{seq}").unwrap_err();
+        fs.faults.borrow_mut().clear();
+        file_history_step(&mut s, &fs, false).unwrap();
+        assert_eq!(fs.fs.listing(), before, "{case}");
+        assert_library_follows_files(&s, &fs, &store, case);
+    }
+}
+
 /// Issue #5848: a copy that was changed since holds the photo's own edits: undo keeps it, and the packet it was made from.
 #[test]
 fn undo_keeps_a_changed_copy_of_a_shared_packet() {
@@ -1404,6 +1423,43 @@ fn an_undo_taken_back_makes_a_removed_copy_of_a_shared_packet_again() {
     file_history_step(&mut s, &fs, false).unwrap();
     assert_eq!(fs.fs.listing(), before);
     assert_library_follows_files(&s, &fs, &store, "undone");
+}
+
+/// Issue #5848: when that copy can't be made again right away, it is made before the photo moves on: another rename still
+/// takes it along, and undo leaves none behind.
+#[test]
+fn a_removed_copy_of_a_shared_packet_that_cannot_be_made_again_is_made_later() {
+    use crate::rename::tests::Fault;
+    let hop = |name| Fault { hop: true, name, times: usize::MAX };
+    for rename in [true, false] {
+        let (mut s, fs, store) = shared_packet_library();
+        let before = fs.fs.listing();
+        *fs.faults.borrow_mut() = vec![Fault { hop: false, name: "IMG_3.JPG", times: 1 }, hop("img_1.JPG"), hop("img_2.JPG")];
+        rename_photos(&mut s, &fs, 3, "img_{seq}").unwrap_err();
+        file_history_step(&mut s, &fs, false).unwrap_err();
+        // the undo puts the first photo back, stops at the second, and can't copy the first one's packet again
+        *fs.faults.borrow_mut() = vec![hop("img_2.JPG")];
+        fs.fs.fail.borrow_mut().push("/p/IMG_1.xmp".into());
+        file_history_step(&mut s, &fs, false).unwrap_err();
+        assert!(!fs.temporary().iter().any(|path| path.ends_with("img_1.xmp")), "the copy is missing: {:?}", fs.fs.listing());
+        assert_library_follows_files(&s, &fs, &store, "copy missing");
+        fs.faults.borrow_mut().clear();
+        fs.fs.fail.borrow_mut().clear();
+        if rename {
+            rename_photos(&mut s, &fs, 2, "Trip_{seq}").unwrap();
+            let files = fs.fs.listing();
+            let photo = [("/p/Trip_1.JPG", "One"), ("/p/Trip_1.xmp", "One edits"), ("/p/Trip_1.JPG.xmp", "One own edits")];
+            for (path, bytes) in photo.into_iter().chain([("/p/IMG_1.CR3", "Raw one"), ("/p/IMG_1.xmp", "One edits")]) {
+                assert!(files.contains(&(path.to_string(), bytes.to_string())), "{path}: {files:?}");
+            }
+            assert!(fs.temporary().is_empty(), "{files:?}");
+            assert_library_follows_files(&s, &fs, &store, "renamed again");
+            file_history_step(&mut s, &fs, false).unwrap();
+        }
+        file_history_step(&mut s, &fs, false).unwrap();
+        assert_eq!(fs.fs.listing(), before);
+        assert_library_follows_files(&s, &fs, &store, "undone");
+    }
 }
 
 /// Issue #5848: an undo that brings the photo back, but not its own sidecar, has still removed the copy, and the next try

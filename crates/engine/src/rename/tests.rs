@@ -1362,6 +1362,36 @@ fn a_failed_move_back_of_a_copied_stem_sidecar_keeps_the_copy_only_with_its_file
     assert!(!after.iter().any(|(path, _)| path == "/p/b.jpg.xmp"), "the copy is gone: {after:?}");
 }
 
+/// A batch that moves a photo back from beside a raw, and so removes the copy of the stem sidecar, and then fails: when the
+/// copy can't be made again at once, a retry makes it, once, and the stem sidecar stays.
+#[test]
+fn a_removed_stem_copy_that_cannot_be_made_again_is_left_to_a_retry() {
+    let files =
+        [("/p/b.jpg", "Jpeg"), ("/p/b.jpg.xmp", "shared"), ("/p/b.dng", "Raw"), ("/p/a.xmp", "shared"), ("/p/a.tif", "Tiff"), ("/p/x.jpg", "X")];
+    let fs = FakeFs::new(false, &files);
+    let before = fs.listing();
+    let moves: [(String, String); 2] = [("/p/b.jpg".into(), "/p/a.jpg".into()), ("/p/x.jpg".into(), "/p/y.jpg".into())];
+    let shares = StemShares::from([(share_key(&moves[0].0, &moves[0].1), StemShare::UncopiedAlone)]);
+    fs.fail.borrow_mut().extend(["/p/x.jpg".into(), "/p/a.xmp".into()]);
+    let mut error = move_all_shared(&fs, &moves, &shares).unwrap_err();
+    assert!(error.stuck.is_empty() && !fs.exists(Path::new("/p/b.jpg.xmp")), "{error:?}");
+    fs.fail.borrow_mut().clear();
+    retry_sidecars(&fs, &mut error.pending_sidecars).unwrap();
+    assert_eq!(fs.listing(), before);
+}
+
+/// Issue #5848: a photo that was given a copy of each sidecar it shares under its temporary name leaves none behind when it
+/// is beside them again. On this volume `.XMP` and `.xmp` are two files, alike as they are.
+#[test]
+fn a_photo_back_from_its_temporary_name_leaves_no_copy_in_either_spelling() {
+    let shared = [("/p/IMG_1.CR3", "Raw"), ("/p/IMG_1.XMP", "Edits"), ("/p/IMG_1.xmp", "Edits")];
+    let left = [("/p/.lc-respell-1-0-IMG_1.JPG", "Jpeg"), ("/p/.lc-respell-1-0-IMG_1.XMP", "Edits"), ("/p/.lc-respell-1-0-IMG_1.xmp", "Edits")];
+    let fs = FakeFs::new(false, &[shared, left].concat());
+    move_file_with(&fs, left[0].0, "/p/IMG_1.JPG").unwrap();
+    let expected = FakeFs::new(false, &[&shared[..], &[("/p/IMG_1.JPG", "Jpeg")]].concat());
+    assert_eq!(fs.listing(), expected.listing());
+}
+
 /// `a.jpg`, owner of `a.xmp` beside `a.tif`, renamed to `b.jpg` beside the raw `b.dng`: the packet goes to `b.jpg.xmp`, and
 /// undo takes it back to `a.xmp` only by the rename's own decision (the library now has the JPEG beside the raw).
 fn demoting_pair(tag: &str) -> (PathBuf, Session) {
