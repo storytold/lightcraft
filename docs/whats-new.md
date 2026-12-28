@@ -434,6 +434,10 @@
 - When a photo's denoised picture was deleted while Build Previews ran, the build kept the photo without the denoise as
   its preview and counted it as built. It now keeps nothing and counts the photo as failed (issue #7260).
 
+### Virtual copies from a Lightroom catalog
+- A new virtual copy of a photo you already have no longer lists that photo's **History** steps and **Versions** as its
+  own.
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory
