@@ -1570,7 +1570,7 @@ impl Session {
         self.apply_through(op, Catalog::apply, true, None)
     }
 
-    /// Track paths that can gain or lose an owner during duplicate cleanup.
+    /// Track paths that can gain or lose an owner while a worker manages files.
     fn track_cleanup_ownership(&self, op: &Op, ownership: &mut Vec<PhotoId>) {
         if !self.cleanup_changes.is_empty() {
             match op {
@@ -1720,7 +1720,7 @@ impl Session {
             Some(
                 self.cleanup_identity
                     .try_lock()
-                    .map_err(|_| EngineError::Other("Duplicate cleanup is in progress. Try again when it finishes.".into()))?,
+                    .map_err(|_| EngineError::Other("File cleanup or slideshow publication is in progress. Try again when it finishes.".into()))?,
             )
         };
         let applied = {

@@ -506,7 +506,7 @@ fn link_uses_entry(path: &Path, matches: impl Fn(&Path) -> bool) -> std::io::Res
                 path = folder_of(&path).join(fs::read_link(&path)?);
             }
             Ok(_) => return Ok(false),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(matches(&path)),
+            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => return Ok(matches(&path)),
             Err(e) => return Err(e),
         }
     }

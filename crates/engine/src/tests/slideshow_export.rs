@@ -181,6 +181,22 @@ fn jpeg_commit_protects_an_original_retargeted_during_rendering() {
     check_retargeted_slide(3);
 }
 
+#[test]
+fn jpeg_commit_protects_an_original_imported_after_preparation() {
+    let dir = Scratch::new("jpeg-import");
+    let (mut s, ids) = session(1);
+    let target = dir.0.join("Trip-001.jpg");
+    super::xmp::write_jpeg(&target, None);
+    let original = std::fs::read(&target).unwrap();
+    let request = json!({"format": "jpeg", "path": dir.0, "name": "Trip", "size": 64, "ids": ids});
+    let prepared = crate::slideshow_export::prepare(&mut s, &request).unwrap();
+    s.execute("library.import", &json!({"paths": [target], "mode": "add"})).unwrap();
+    let error = prepared.run(&|_, _, _| {}, &AtomicBool::new(false)).unwrap_err();
+    assert!(error.contains("original of Trip-001.jpg"), "{error}");
+    assert_eq!(std::fs::read(target).unwrap(), original);
+    assert_eq!(dir.files(""), ["Trip-001.jpg"]);
+}
+
 #[cfg(unix)]
 fn check_retargeted_slide(slide: u64) {
     use std::os::unix::fs::symlink;

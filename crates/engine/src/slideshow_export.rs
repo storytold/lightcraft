@@ -270,6 +270,7 @@ pub struct Prepared {
     pub height: usize,
     fade_color: Option<[u8; 3]>,
     guard: OriginalGuard,
+    owners: Option<jpeg::Owners>,
     /// Problems found while preparing (photos not in the library, or that can't be exported).
     pub warnings: Vec<String>,
     /// Photos left out while preparing; the result's `skipped` starts from it.
@@ -366,7 +367,8 @@ pub fn prepare(s: &mut Session, p: &Value) -> Result<Prepared, String> {
         }
     }
     s.check_write_target(&request.path)?;
-    Ok(Prepared { request, slides, width, height, fade_color: play.fade_color, guard: s.original_guard(), warnings, skipped })
+    let owners = (settings.format == Format::Jpeg).then(|| jpeg::Owners::watch(s));
+    Ok(Prepared { request, slides, width, height, fade_color: play.fade_color, guard: s.original_guard(), owners, warnings, skipped })
 }
 
 /// What an export wrote.
@@ -579,7 +581,8 @@ impl Prepared {
         if cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED.into());
         }
-        let parts = parts.ok_or("no slide could be rendered")?;
+        let mut parts = parts.ok_or("no slide could be rendered")?;
+        parts.owners = self.owners.take();
         let files = parts.publish(&mut self.guard, || cancel.load(Ordering::Relaxed), &mut warnings)?;
         progress(total, total, "");
         let mut out = self.summary(Format::Jpeg, files.len(), skipped, warnings);

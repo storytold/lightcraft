@@ -60,7 +60,10 @@ for an ordinary photo in an inaccessible folder. Restore access to the file or f
 
 For JPEGs, LightCraft prepares the sequence in a new hidden `.lc-slides-…` folder inside the destination.
 It also checks all names before publishing the first slide. If you cancel or the export fails, LightCraft
-tries to remove new slides and restore the previous files. If a library link now points to a slide
+tries to remove new slides and restore the previous files. If you have imported a slide in place,
+LightCraft leaves it in the library and keeps any previous version in the hidden folder.
+If you import or relink a photo while LightCraft is replacing or restoring a slide, you may need to retry that action.
+If a library link now points to a slide
 or LightCraft cannot check the link, it leaves the published file in place. If the name is vacant
 but now reserved or unverifiable, it stays vacant. In either case, check the error for the location
 of any previous file. Restore access and check which file the library should use before moving it.
