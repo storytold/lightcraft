@@ -2020,6 +2020,13 @@ impl Renderer {
     pub(crate) fn request_second_thumb(&mut self, session: &mut Session, id: PhotoId, size: usize) {
         let slot = Slot::SecondThumb(id);
         let Some(photo) = session.catalog.photo(id) else { return };
+        // The main grid's larger thumbnail may be the only cached size of an online-only photo.
+        // A pending request or an old edit does not prove that its picture is available.
+        let size = self
+            .thumb_inputs
+            .get(&id)
+            .filter(|(old, edge, key, ..)| *edge > size && old.as_ptr() == Arc::as_ptr(photo) && self.thumb(id).is_some_and(|t| t.key == *key))
+            .map_or(size, |t| t.1);
         if let Some((old, edge, key)) = self.second_thumbs.get(&id)
             && old.as_ptr() == Arc::as_ptr(photo)
             && *edge == size

@@ -3902,3 +3902,40 @@ fn the_grid_asks_again_only_when_its_photos_profile_content_changes() {
     let (_, job) = take_job(&work);
     assert_ne!(job.key, first, "under the new content's key");
 }
+
+#[test]
+fn a_profiled_second_grid_uses_the_larger_thumbnail_held_for_an_online_only_original() {
+    use lightcraft_codecs::{NamedSpace, icc};
+    use lightcraft_engine::display::Display;
+    let mut session = Session::new();
+    session.media.online_only = |_| true;
+    let id = PhotoId(1);
+    let photo = Photo::new(id, Source::File { path: "cloud/a.jpg".into() }, "a.jpg", "JPEG", 1200, 800, "");
+    session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let job = session.thumb_job(id, 384).unwrap();
+    let (cache, key) = job.cache.as_ref().unwrap();
+    let mut image = lightcraft_raster::Rgba8::from_fn(384, 256, |_, _| [245, 20, 50, 255]);
+    assert!(cache.put_at(job.cache_generation, *key, Arc::new(image.clone())));
+    let p3 = Display::from_bytes("p3.icc", &icc::write_named(NamedSpace::DisplayP3)).unwrap();
+    let mut renderer = Renderer::default();
+    renderer.keep_pixels = true;
+    renderer.set_scrgb_window(true);
+    p3.profile.from_srgb(&mut image).unwrap();
+    renderer.set_display(Some(Arc::new(p3)));
+    renderer.remember_thumb(session.catalog.photo(id).unwrap(), 384, job.key, false, 10);
+    renderer.request(Slot::Thumb(id), job, 10);
+    let ctx = egui::Context::default();
+    let wait = |r: &mut Renderer, s: &mut Session| {
+        while r.wait_for_worker(std::time::Duration::from_secs(10)) {
+            r.poll(&ctx, s);
+        }
+    };
+    wait(&mut renderer, &mut session);
+    assert!(renderer.thumb(id).is_some());
+    renderer.request_second_thumb(&mut session, id, 256);
+    wait(&mut renderer, &mut session);
+    let slot = Slot::SecondThumb(id);
+    assert_eq!(renderer.failure(slot), None);
+    let displayed = renderer.textures[&slot].cpu_image().unwrap();
+    assert_eq!(displayed.pixels[0], color_image(&image).pixels[0]);
+}
