@@ -3,7 +3,7 @@
 use lightcraft_color::luminance_2020;
 use lightcraft_color::spline::{Lut1, MonotoneCurve};
 use lightcraft_color::transfer::linear_to_srgb;
-use lightcraft_develop::{DevelopSettings, LocalAdjustments, Process, ToneCurve, VignetteStyle};
+use lightcraft_develop::{DevelopSettings, LocalAdjustments, PointCurves, Process, ToneCurve, VignetteStyle};
 use lightcraft_geom::Point;
 use lightcraft_raster::Rgba8;
 
@@ -25,6 +25,72 @@ fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Entries per tone-curve table ([`curve_luts`], [`local_curve_luts`]; the GPU kernel reads tables of this size).
+pub const CURVE_LUT_N: usize = crate::curve::PARAM_LUT;
+
+/// A point curve as a table over `0..1`.
+fn point_lut(p: &[Point]) -> Lut1 {
+    MonotoneCurve::new(&p.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>()).to_lut(CURVE_LUT_N)
+}
+
+/// A mask's local Curve as tables: red, green and blue, `None` for a channel it leaves as it is.
+pub type LocalCurve = [Option<Lut1>; 3];
+
+/// A mask's local Curve as per-channel tables on encoded values (the RGB curve, then each colour
+/// channel's own, as in the Tone Curve), or `None` while every channel is linear. A linear channel has
+/// no table: one would hold its values to the table's range. The CPU stage and the GPU kernel both
+/// take their tables from here.
+pub fn local_curve_luts(c: &PointCurves) -> Option<LocalCurve> {
+    let lut = |p: &[Point]| (!ToneCurve::point_curve_is_identity(p)).then(|| point_lut(p));
+    let master = lut(&c.master);
+    let luts = [&c.red, &c.green, &c.blue].map(|p| match (lut(p), &master) {
+        (Some(ch), Some(m)) => Some(ch.compose_len(m, CURVE_LUT_N)),
+        (ch, m) => ch.or_else(|| m.clone()),
+    });
+    luts.iter().any(Option::is_some).then_some(luts)
+}
+
+/// Curve table `l` on the encoded value `v`; for HDR renders (`hdr`) a value above SDR white continues with
+/// slope 1 from the curve's end point.
+#[inline]
+fn eval_curve(l: &Lut1, v: f32, hdr: bool) -> f32 {
+    if hdr && v > 1.0 { l.eval(1.0) + (v - 1.0) } else { l.eval(v) }
+}
+
+/// Curve tables `l` on encoded values `e` ([`eval_curve`]).
+#[inline]
+fn eval_curves(l: &[Lut1; 3], e: [f32; 3], hdr: bool) -> [f32; 3] {
+    std::array::from_fn(|k| eval_curve(&l[k], e[k], hdr))
+}
+
+/// One mask's local Curve `l` on encoded values `e`, `a` of the way (above 1 it extrapolates: the mask's Amount goes to
+/// 200 %). A channel without a table keeps its value, also one an earlier mask's Curve pushed past the range. One with
+/// a table starts from the range the table covers (an SDR render's 0..1), or the extrapolation would turn back what
+/// lies past it.
+#[inline]
+fn apply_local_curve(l: &LocalCurve, e: [f32; 3], a: f32, hdr: bool) -> [f32; 3] {
+    std::array::from_fn(|k| match &l[k] {
+        Some(l) => {
+            let from = if hdr { e[k].max(0.0) } else { e[k].clamp(0.0, 1.0) };
+            from + (eval_curve(l, from, hdr) - from) * a
+        }
+        None => e[k],
+    })
+}
+
+/// The masks' local Curves (`local`: each mask with its tables, in mask order) on encoded values `e` at pixel `i`,
+/// each weighted by its mask (feather, Amount, invert and combined components are all in the alpha).
+#[inline]
+fn apply_local_curves(local: &[(&crate::masks::Evaluated, &LocalCurve)], i: usize, mut e: [f32; 3], hdr: bool) -> [f32; 3] {
+    for (m, l) in local {
+        let a = m.alpha.data[i];
+        if a > 0.0 {
+            e = apply_local_curve(l, e, a, hdr);
+        }
+    }
+    e
+}
+
 /// Parametric region curve (encoded domain) composed with the master point curve.
 pub(crate) fn curve_luts(c: &ToneCurve) -> Option<[Lut1; 3]> {
     let parametric = c.highlights != 0.0 || c.lights != 0.0 || c.darks != 0.0 || c.shadows != 0.0;
@@ -33,7 +99,7 @@ pub(crate) fn curve_luts(c: &ToneCurve) -> Option<[Lut1; 3]> {
     if !parametric && !master && !chans.iter().any(|b| *b) {
         return None;
     }
-    const N: usize = 1024;
+    const N: usize = CURVE_LUT_N;
     let mut base = crate::curve::ParametricCurve::new(c).to_lut();
     let to_pts = |p: &[Point]| p.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>();
     if master {
@@ -1015,6 +1081,7 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
     });
     let FinishParams { light, curves, vig, to_out, out_luma, grain_local, grain_base, .. } = fp;
     let terms: Vec<[f32; MASK_TERMS]> = p.masks.iter().map(|m| mask_terms(&m.adjust)).collect();
+    let local_curves: Vec<_> = p.masks.iter().filter_map(|m| Some((m, m.curve.as_ref()?))).collect();
     // each evaluated mask's own Point Color samples (empty slice: none), in mask order; no list at all for a photo
     // without any, which then costs the per-pixel stage nothing
     let mut mask_points: Vec<&[PointK]> =
@@ -1167,12 +1234,7 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
             };
             if let Some(l) = curves {
                 let e0 = e;
-                e = if hdr {
-                    // above SDR white the curves continue with slope 1 from their end point
-                    std::array::from_fn(|k| if e[k] > 1.0 { l[k].eval(1.0) + (e[k] - 1.0) } else { l[k].eval(e[k]) })
-                } else {
-                    [l[0].eval(e[0]), l[1].eval(e[1]), l[2].eval(e[2])]
-                };
+                e = eval_curves(l, e, hdr);
                 if fp.refine_sat < 1.0 {
                     e = refine_saturation(e0, e, fp.refine_sat);
                 }
@@ -1183,6 +1245,8 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
                 *px = store(vx_u + x, vy_u + y, e);
                 continue;
             }
+            // --- the masks' local Curves, in mask order, each weighted by its mask
+            e = apply_local_curves(&local_curves, i, e, hdr);
             if !GLOBAL_ONLY {
                 // 1 with the photo's own Amount; with local grain the per-pixel amount (the model is at 100)
                 let grain_scale = if *grain_local { (*grain_base + local.values[17]).clamp(0.0, 1.0) } else { 1.0 };

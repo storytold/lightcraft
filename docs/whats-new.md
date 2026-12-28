@@ -7,7 +7,7 @@
   settings). A synthetic test photo with no metadata went from 3.2 kB to 0.2 kB. The saving depends on your photos:
   camera metadata and edits are still stored, and settings with an AI mask are still stored whole in the main catalog
   file. Edits, history steps and versions are stored as what differs from the defaults.
-- Libraries are upgraded when first opened (catalog format 38) and can't be opened by earlier versions afterwards.
+- Libraries are upgraded when first opened (catalog format 39) and can't be opened by earlier versions afterwards.
   Most libraries that can't be upgraded yet (a full disk, a read-only folder) still open, and most changes are written
   in the full form until the upgrade can be. Changes that need a newer format than the library's (for example an
   infrared edit in an older library) are not saved until the upgrade succeeds. Writing the full form doesn't make
@@ -278,6 +278,18 @@
   Classic's mask Point Color, and are rendered on the GPU. Lightroom's `LocalPointColors` is reported when a sidecar has
   it, not imported. Photos without mask Point Color render as before.
 
+### A Curve in every mask
+- Masks have a Curve of their own (issue #1932): open the Curve group under Light in a mask's adjustments. It is the
+  Tone Curve's editor with the RGB, Red, Green and Blue point curves (click to add a point, drag it, double-click to
+  remove it, double-click a channel to reset it) and the same Point Curve presets, so a curve saved from the Tone
+  Curve can be used in a mask and the other way round. It works inside the mask only, faded by its feather and
+  Amount, on the rendered tones after the photo's own curves. The group's eye switches it off without losing its
+  points. Local adjustment presets don't keep it yet.
+- The catalog format is now version 38 (`Mask.curve`). Once this version has opened a library, older LightCraft
+  versions refuse it ("written by a newer version") instead of dropping the masks' curves. While a library can't be
+  upgraded, a mask's curve is refused rather than saved where an older version would lose it. XMP sidecars keep a second
+  copy of the curves, so they come back after an older version has saved the file.
+
 ### A folder's menu has one order, in Folders and in Local
 - Right-clicking a folder in Folders or in Local opens a menu in the same order, in groups: what it does with the
   library's photos (Synchronize Folder…, Locate Missing Files…, Find Missing Photos Here), then reorganizing the disk
@@ -404,6 +416,11 @@
   when the library opens. That downloaded originals a cloud folder keeps online only. Now their older Smart Previews
   stay, and **Build Smart Previews** renews them when you ask for it (issue #7148).
 
+### A Photo Server without encryption says so
+- **Settings → Integrations** now says when a Photo Server's `http://` address sends its API key unencrypted, for the
+  servers you have added and while you type an address. An `https://` server, or one at `localhost` or a
+  loopback address such as `127.0.0.1` or `[::1]`, gets no note (issue #7216).
+
 ### Dropping an import looks at its copies again before removing them
 - When an import from the Photo Server is dropped, the copies it had made are cleaned up. If another program put its own
   file in a copy's place while the copy was being read, that file was removed. Each copy is now looked at once more
@@ -436,6 +453,23 @@
 - **Convert to DNG** refused a photo when one of its virtual copies used a measured camera look, even if that copy had
   been relinked to another raw and would have stayed as it was. Only copies on the photo's own file count now
   (issue #7207).
+
+### Read Metadata from Files
+
+- Read Metadata from Files for a folder no longer runs forever when reading one of the photos fails unexpectedly: that
+  photo is listed as failed, with the reason, and the others are read (issue #7259).
+
+### Build Previews no longer keeps the plain picture of a denoised photo
+- When a photo's denoised picture was deleted while Build Previews ran, the build kept the photo without the denoise as
+  its preview and counted it as built. It now keeps nothing and counts the photo as failed (issue #7260).
+
+### Virtual copies from a Lightroom catalog
+- A new virtual copy of a photo you already have no longer lists that photo's **History** steps and **Versions** as its
+  own.
+
+### Soft proofing uses exactly the profile you picked
+- When a profile's file name ended in a space, such as a non-breaking one, soft proofing looked for the name without it:
+  it used another profile of that name, or said the file was missing. The name is now used as it is (issue #7227).
 
 ## 0.24.0 (2026-12-24)
 

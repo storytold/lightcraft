@@ -1,9 +1,10 @@
 //! Issue #102: catalog format versions. Older formats load and are upgraded; a newer format is
 //! refused with a clear error and left untouched (never read in part, truncated or set aside).
 
-use crate::journal::{COMPACT_RECORDS_FORMAT_VERSION, FORMATS, LOG, SNAPSHOT, VERSION, encode_record};
+use crate::journal::{COMPACT_RECORDS_FORMAT_VERSION, FORMATS, LOG, MASK_CURVE_FORMAT_VERSION, SNAPSHOT, VERSION, encode_record};
 use crate::*;
 use lightcraft_develop::{Mask, PointColor};
+use lightcraft_geom::Point;
 
 fn photo(c: &mut Catalog) -> Op {
     let id = c.alloc_photo_id();
@@ -96,6 +97,59 @@ fn v6_preview_only_photo_loads_unstamped_and_is_upgraded() {
     assert_eq!(p.preview_checked, "");
     assert_eq!(r.upgraded_from, Some(6));
     assert_eq!(snapshot_version(&m), u64::from(VERSION));
+}
+
+/// A local Curve with RGB and blue points.
+fn mask_curve() -> lightcraft_develop::PointCurves {
+    lightcraft_develop::PointCurves {
+        master: vec![Point::new(0.0, 0.0), Point::new(0.5, 0.62), Point::new(1.0, 1.0)],
+        blue: vec![Point::new(0.0, 0.1), Point::new(1.0, 1.0)],
+        ..Default::default()
+    }
+}
+
+/// A library from before `Mask.curve` (its masks have none) opens as it was and is rewritten in this build's format;
+/// a library with a mask curve keeps the curve across an unrelated op and the next snapshot.
+#[test]
+fn mask_curve_survives_open_op_and_snapshot() {
+    let mut c = Catalog::new();
+    let op = photo(&mut c);
+    c.apply(op).unwrap();
+    let id = c.photos().next().unwrap().id;
+    let mut plain = DevelopSettings::default();
+    plain.masks.push(Mask { id: 1, ..Mask::default() });
+    c.apply(Op::SetDevelop { id, settings: Arc::new(plain), label: "Mask".into(), edited: None }).unwrap();
+
+    // a mask without a curve is upgraded to the current format
+    assert!(!serde_json::to_string(&c.photo(id).unwrap().develop.masks[0]).unwrap().contains("curve"), "an empty curve isn't written");
+    let m = MemStore::new();
+    let previous = MASK_CURVE_FORMAT_VERSION - 1;
+    m.set(SNAPSHOT, snap_at(previous, &c, ""));
+    let (_, loaded, r) = Journal::open(Box::new(m.clone())).unwrap();
+    assert_eq!(r.upgraded_from, Some(previous));
+    assert_eq!(snapshot_version(&m), u64::from(VERSION));
+    assert_eq!(loaded.to_snapshot(), c.to_snapshot());
+
+    // the current format: a mask curve is kept across an unrelated op and a snapshot
+    let want = mask_curve();
+    let curved = DevelopSettings { masks: vec![Mask { id: 1, curve: want.clone(), ..Default::default() }], ..Default::default() };
+    c.apply(Op::SetDevelop { id, settings: Arc::new(curved), label: "Curve".into(), edited: None }).unwrap();
+    let m = MemStore::new();
+    m.set(SNAPSHOT, snap_at(VERSION, &c, ""));
+    let (mut j, loaded, r) = Journal::open(Box::new(m.clone())).unwrap();
+    assert_eq!(r.upgraded_from, None);
+    assert_eq!(loaded.photo(id).unwrap().develop.masks[0].curve, want);
+    let mut loaded = loaded;
+    let op = Op::SetRating { id, rating: 5 };
+    j.append(std::slice::from_ref(&op)).unwrap();
+    loaded.apply(op).unwrap();
+    j.snapshot(&loaded).unwrap();
+    drop(j);
+    assert_eq!(snapshot_version(&m), u64::from(VERSION));
+    let (_, reread, r) = Journal::open(Box::new(m)).unwrap();
+    assert_eq!((r.replayed, r.upgraded_from), (0, None));
+    assert_eq!(reread.photo(id).unwrap().rating, 5);
+    assert_eq!(reread.photo(id).unwrap().develop.masks[0].curve, want);
 }
 
 #[test]
@@ -1019,6 +1073,7 @@ fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
         36 => Some((include_str!("fixtures/v36-catalog.snap.json"), include_str!("fixtures/v36-catalog.log.jsonl"))),
         37 => Some((include_str!("fixtures/v37-catalog.snap.json"), include_str!("fixtures/v37-catalog.log.jsonl"))),
         38 => Some((include_str!("fixtures/v38-catalog.snap.json"), include_str!("fixtures/v38-catalog.log.jsonl"))),
+        39 => Some((include_str!("fixtures/v39-catalog.snap.json"), include_str!("fixtures/v39-catalog.log.jsonl"))),
         _ => None,
     }
 }
@@ -1298,6 +1353,73 @@ fn older_catalogs_already_carrying_mask_effects_require_an_upgrade() {
                 assert!(!catalog.photo(id).unwrap().history.last().unwrap().settings.masks.is_empty());
             }
         }
+    }
+}
+
+#[test]
+fn mask_curves_wait_for_the_snapshot_upgrade_and_replay() {
+    let (base, log, _) = legacy_parts();
+    let id = base.photos().next().unwrap().id;
+    let previous = MASK_CURVE_FORMAT_VERSION - 1;
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(previous, &base, ""));
+    files.set(LOG, log.into_bytes());
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, _, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+
+    let plain = DevelopSettings { masks: vec![Mask { id: 1, ..Default::default() }], ..Default::default() };
+    let mut curved = plain.clone();
+    curved.masks[0].curve = mask_curve();
+    let edit = |settings| Op::SetDevelop { id, settings: Arc::new(settings), label: "Curve".into(), edited: None };
+    let step = HistoryStep { label: "Curve".into(), settings: Arc::new(curved.clone()), start: false };
+    let change = Op::Batch { ops: vec![edit(curved), Op::PushHistory { id, step }] };
+
+    let before = files.get(LOG);
+    assert!(journal.needs_snapshot_for(std::slice::from_ref(&change)));
+    assert!(journal.append(std::slice::from_ref(&change)).is_err());
+    assert_eq!(files.get(LOG), before);
+    journal.append(&[edit(plain)]).unwrap();
+    drop(journal);
+
+    let (mut journal, catalog, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(report.upgraded_from, Some(previous));
+    assert!(catalog.photo(id).unwrap().develop.masks[0].curve.is_empty());
+    assert!(!journal.needs_snapshot_for(std::slice::from_ref(&change)));
+    journal.append(&[change]).unwrap();
+    drop(journal);
+    let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+    let photo = reopened.photo(id).unwrap();
+    assert_eq!(photo.develop.masks[0].curve, mask_curve());
+    assert_eq!(photo.history.last().unwrap().settings.masks[0].curve, mask_curve());
+}
+
+#[test]
+fn older_catalogs_already_carrying_a_mask_curve_require_an_upgrade() {
+    let (base, _, _) = legacy_parts();
+    let id = base.photos().next().unwrap().id;
+    let previous = MASK_CURVE_FORMAT_VERSION - 1;
+    let mask = Mask { id: 1, curve: mask_curve(), ..Default::default() };
+    let settings = Arc::new(DevelopSettings { masks: vec![mask], ..Default::default() });
+    let op = Op::PushHistory { id, step: HistoryStep { label: "Curve".into(), settings, start: false } };
+    let mut edited = base.clone();
+    edited.apply(op.clone()).unwrap();
+
+    for (snapshot, log) in
+        [(snap_at(previous, &base, ""), format!("{}\n", encode_record(3, &op)).into_bytes()), (snap_at(previous, &edited, ""), vec![])]
+    {
+        let files = MemStore::new();
+        files.set(SNAPSHOT, snapshot.clone());
+        files.set(LOG, log.clone());
+        let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+        let error = Journal::open(Box::new(blocked)).err().expect("a mask curve requires the upgrade");
+        assert!(matches!(error, CatalogError::Io(message) if message.contains("can't be upgraded")));
+        assert_eq!((files.get(SNAPSHOT), files.get(LOG)), (Some(snapshot), Some(log)));
+
+        let (_, _, report) = Journal::open(Box::new(files.clone())).unwrap();
+        assert_eq!(report.upgraded_from, Some(previous));
+        let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+        assert_eq!(reopened.photo(id).unwrap().history.last().unwrap().settings.masks[0].curve, mask_curve());
     }
 }
 

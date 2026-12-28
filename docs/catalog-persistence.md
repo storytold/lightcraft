@@ -57,7 +57,7 @@ still takes as long as the snapshot is large (1.5 s on a worker thread at 100,00
 
 ## The stored form
 
-From catalog format 38 on, a photo's record states only what was set (`crates/catalog/src/stored.rs`):
+From catalog format 39 on, a photo's record states only what was set (`crates/catalog/src/stored.rs`):
 
 - fields of the photo and of its metadata that are empty, zero or unset are left out;
 - develop settings (the photo's, and those of its history steps, versions and import look) are stored as their
@@ -69,16 +69,16 @@ photos, history steps and versions hold the same one. A difference from the defa
 reference, so settings that hold such a mask are written whole in a snapshot; the log's records state them as a
 difference, with the grid inline.
 
-Reading needs nothing of its own: a missing field reads as its default, so libraries of formats up to 37, which hold
-whole records, load as they are and are rewritten in format 38 when first opened. Builds before format 38 refuse a
-format 38 library. `catalog.query` and the other commands still return every field. That public form of a photo is
+Reading needs nothing of its own: a missing field reads as its default, so libraries of formats up to 38, which hold
+whole records, load as they are and are rewritten in format 39 when first opened. Builds before format 39 refuse a
+format 39 library. `catalog.query` and the other commands still return every field. That public form of a photo is
 also what a Local record's fingerprint and the preview-cache key are made from, so neither changed.
 
 **Whole records.** A library that can't be upgraded at open (a full disk, a folder that can't be written to) still
 opens and stays in its old format, and a new library whose first `catalog.snap` can't be written opens too. Until a
 snapshot is written, their log gets whole records, as earlier formats wrote them, so nothing is left out that the
 files don't state and earlier versions can still read what was added (except where the rules below log a change under
-a tag they refuse). The same goes for a format 38 library whose `"defaults"` lack a setting this version has (next
+a tag they refuse). The same goes for a format 39 library whose `"defaults"` lack a setting this version has (next
 section) while they can't be restated. The exception is a library that must be rewritten before it is used, which is
 refused until that can be written: one holding settings or sensor promotion history its old format doesn't protect,
 one with a damaged log, or one that states other develop defaults than this version's.
@@ -165,9 +165,10 @@ copies of the files beside the library, byte for byte:
   Grain, section eyes or Point Color require a format 33 snapshot first. Changes carrying a Lens Blur bokeh shape other
   than Circle don't wait for a format 35 snapshot: they are logged under a tag that older versions refuse. The date a
   photo moved to Recently Deleted (format 36) doesn't wait either, and has no such tag: an older version replays the
-  deletion and drops only the date, while a tag it refused would lock it out of the log after one deletion. If an older
-  snapshot or a replayed log record already contains enabled infrared settings or any of those mask effects, or the
-  snapshot states other develop defaults than this version's, the library requires a successful upgrade to open. (If the
+  deletion and drops only the date, while a tag it refused would lock it out of the log after one deletion. Changes
+  carrying a mask's Curve require a format 38 snapshot first. If an older snapshot or a replayed log
+  record already contains enabled infrared settings, mask effects or mask Curves, or the snapshot
+  states other develop defaults than this version's, the library requires a successful upgrade to open. (If the
   session ends without that snapshot, the next open keeps the log as it is then, which holds those changes, and tells
   so; the files kept earlier stay beside it.)
 - A library whose log was damaged is upgraded like any other. The upgrade notice names its kept snapshot and its kept
