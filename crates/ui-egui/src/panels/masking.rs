@@ -2420,7 +2420,7 @@ pub(crate) fn color_range_target_after(app: &mut LightcraftApp, id: &str, params
 
 /// Command `id`, or the step it took back or did again, changes the masks that are there. Any other (a paste, a History
 /// step, a preset, or no `id`: what the background finished) can put others in their place under the same ids.
-fn edits_masks_in_place(app: &LightcraftApp, id: &str, mask: u64) -> bool {
+fn edits_masks_in_place(app: &LightcraftApp, id: &str, mask: u32) -> bool {
     let step = match id {
         "edit.undo" => app.session.redo.last(),
         "edit.redo" => app.session.undo.last(),

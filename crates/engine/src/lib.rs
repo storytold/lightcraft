@@ -591,11 +591,11 @@ pub struct Interaction {
     pub auto_failed_at: Option<web_time::Instant>,
     /// Mask IDs added, deleted, duplicated, or given a different component count during this interaction
     /// (so cancelling it may restore a different range under the same ID or index; see #7165).
-    pub replaced_masks: Vec<u64>,
+    pub replaced_masks: Vec<u32>,
 }
 
-fn mark_replaced_masks(before: &[lightcraft_develop::Mask], after: &[lightcraft_develop::Mask], replaced: &mut Vec<u64>) {
-    let mut mark = |id: u64| {
+fn mark_replaced_masks(before: &[lightcraft_develop::Mask], after: &[lightcraft_develop::Mask], replaced: &mut Vec<u32>) {
+    let mut mark = |id: u32| {
         if !replaced.contains(&id) {
             replaced.push(id);
         }
@@ -814,7 +814,7 @@ pub struct Session {
     /// The number the last begun interaction was given ([`Interaction::serial`]).
     interaction_serial: u64,
     /// Mask IDs whose slots were replaced during the last cancelled interaction (#7165).
-    pub last_cancel_replaced_masks: Vec<u64>,
+    pub last_cancel_replaced_masks: Vec<u32>,
     /// Set by a command whose change must not rewrite the photo's XMP sidecar even with auto-write on
     /// (a catalog-only edit of data the sidecar writer does not emit); consumed when the command ends.
     pub(crate) skip_auto_write: bool,
