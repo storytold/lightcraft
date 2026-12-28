@@ -333,6 +333,7 @@ impl eframe::App for App {
         }
         self.0.finish_background_file_work_at_exit();
         self.save_settings_at_exit();
+        lightcraft_ui_egui::lightroom_import::drain_index_before_close(&mut self.0);
         let closed = self.0.session.close_library();
         if let Err(e) = &closed {
             log::error!("saving the library failed: {e}");

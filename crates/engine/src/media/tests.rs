@@ -344,6 +344,44 @@ fn hidden_grading_wheels_render_neutral_without_touching_the_photo() {
 }
 
 #[test]
+fn blending_preview_saturates_only_visible_coloured_wheels_and_bypasses_the_photo_caches() {
+    let mut s = crate::Session::with_demo();
+    let id = s.active().unwrap();
+    s.execute(
+        "develop.set",
+        &serde_json::json!({"values": {
+            "grading.shadows.hue": 220, "grading.shadows.lum": -10, "grading.shadows.sat": 20,
+            "grading.midtones.hue": 60, "grading.midtones.lum": 5,
+            "grading.highlights.hue": 30, "grading.highlights.sat": 35,
+            "grading.global.hue": 150, "grading.global.sat": 15,
+            "grading.blending": 75, "grading.balance": -20,
+        }}),
+    )
+    .unwrap();
+    let job = s.loupe_job(id, 64, 64, true).unwrap();
+    let thumb = s.thumb_job(id, 64).unwrap();
+    let mut expected = (*job.settings).clone();
+    expected.grading.shadows.sat = 100.0;
+    expected.grading.highlights.sat = 100.0;
+    expected.grading.global.sat = 100.0;
+
+    let preview = job.clone().with_saturated_grading();
+    assert_eq!(*preview.settings, expected, "keep hue, luminance, Blending, Balance and the zero-saturation wheel");
+    assert_ne!(preview.key, job.key);
+    assert!(job.view_cache.is_some() && preview.view_cache.is_none());
+    assert!(thumb.cache.is_some() && thumb.with_saturated_grading().cache.is_none());
+    assert_eq!(s.catalog.photo(id).unwrap().develop, job.settings);
+
+    let hidden = job.clone().with_hidden_grading([true, false, false, false]).with_saturated_grading();
+    expected.grading.shadows = Default::default();
+    assert_eq!(*hidden.settings, expected, "the preview respects wheel visibility");
+    assert_ne!(hidden.key, preview.key);
+
+    let no_tints = job.with_hidden_grading([true, false, true, true]);
+    assert_eq!(no_tints.clone().with_saturated_grading().key, no_tints.key);
+}
+
+#[test]
 fn a_measurement_can_leave_out_the_edit_an_overlay_preview_leaves_out() {
     use lightcraft_pipeline::Overlay;
     let mut s = crate::Session::with_demo();
@@ -442,6 +480,52 @@ fn a_read_leaves_the_as_shot_white_to_the_next_render() {
     s.cache_source_read_only(&again);
     let (decoded_again, _) = render(&mut s);
     assert!(!decoded_again, "with nothing left to learn, a read keeps its source and the next render reuses it");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_offline_smart_preview_cannot_overwrite_the_originals_as_shot_white() {
+    let dir = crate::tests::TestDir::new("proxy-as-shot-white");
+    let mut s = crate::Session::new();
+    let id = s.catalog.alloc_photo_id();
+    let original = dir.join("offline.ARW");
+    let mut p = Photo::new(id, Source::File { path: original.to_string_lossy().into_owned() }, "offline.ARW", "ARW", 64, 64, "");
+    let corrected = (4986.0, -2.0);
+    p.kind = MediaKind::Raw;
+    p.meta.camera = "SONY ILCE-7M3".into();
+    p.as_shot_wb = Some(corrected);
+    p.develop = Arc::new(DevelopSettings::for_raw(corrected.0, corrected.1));
+    let smart_dir = dir.join("smart");
+    let path = crate::smart::sharded_file_path(&smart_dir, &p);
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    s.media.smart_dir = Some(smart_dir);
+    let stale = SourceInfo { raw: true, ..Default::default() };
+    let pixels = Rgb32f::from_fn(64, 64, |x, _| [0.1 + 0.7 * x as f32 / 63.0; 3]);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, crate::smart::encode(&pixels, Some(&stale)).unwrap()).unwrap();
+
+    let render = s.render_job(id, 64, 64, false, true).unwrap().run();
+    assert!(render.rendered.is_ok());
+    assert!(render.loaded.as_ref().is_some_and(|src| src.from_proxy));
+    s.cache_source_read_only(&render);
+    assert!(s.media.has_source(id, render.level), "a read-only render keeps the proxy");
+    s.accept(&render);
+
+    s.media.clear_sources();
+    let (_, facts) = s.wb_source_now(id, false).unwrap();
+    assert_eq!(facts.as_shot_temp, stale.as_shot_temp, "the selector reads the proxy's stored white balance");
+    assert!(s.media.has_source(id, SourceLevel::Preview), "a read-only selector load keeps the proxy");
+    s.wb_source_now(id, true).unwrap();
+    s.media.clear_sources();
+    let loaded = s.wb_load_job(id).unwrap().load();
+    s.wb_finish_load(loaded).unwrap();
+    assert!(s.wb_source_cached(id).is_some());
+
+    s.source_now(id, SourceLevel::Preview).unwrap();
+    assert!(s.sources_with(&[(id, None)], SourceLevel::Preview)[0].1.is_ok());
+    s.execute("develop.negative", &serde_json::json!({"photos": [id.0], "measure": true})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, Some(corrected));
+    assert!(!s.pending_log.iter().any(|op| matches!(op, Op::SetAsShotWb { .. })));
 }
 
 /// Issue #730: an ILCE-7M3 ARW from an older catalog (white balance relative to the as-shot look, 6500 / 0 as

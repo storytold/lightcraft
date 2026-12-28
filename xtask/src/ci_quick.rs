@@ -33,6 +33,7 @@ const HEIF_PACKAGES: &[&str] = &["lightcraft-codecs"];
 /// and vendored dependencies. An entry ending in `/` covers the directory.
 const EMBEDDED: &[(&str, &[&str])] = &[
     ("assets/app-icon/", &["lightcraft", "lightcraft-ui-egui"]),
+    ("assets/camera-looks/", &["lightcraft-engine"]),
     ("assets/camera-profiles/", &["lightcraft-engine"]),
     ("assets/camera-tone/", &["lightcraft-engine"]),
     ("assets/fonts/", &["lightcraft-engine", "lightcraft-ui-egui"]),

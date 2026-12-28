@@ -1,11 +1,21 @@
 //! XMP sidecar commands: save/read metadata to/from files, sidecar preferences.
 
-use lightcraft_catalog::Op;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use lightcraft_catalog::{Op, Photo, PhotoId, Source};
 use serde_json::{Value, json};
 
+use super::folder_metadata::{same_file_facts, unchanged_for_read};
 use super::{CommandSpec, always, bad, cmd, has_selection};
-use crate::sidecar::SidecarNaming;
+use crate::media::FileProbe;
+use crate::sidecar::{OriginalProbe, PacketRead, SidecarLookup, SidecarNaming, acquire_packet};
+use crate::sync::FileStamp;
 use crate::{Result, Session};
+
+/// Why a photo is left unread when it was edited, or its file changed, while its files were read.
+const CHANGED_WHILE_READ_FILES: &str =
+    "the photo changed while its metadata was being read (an edit, or an update made in the background): read it again";
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let mut written = Vec::new();
@@ -33,19 +43,113 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn read(s: &mut Session, p: &Value) -> Result<Value> {
+    let items = read_plan(s, p)?;
+    let files = read_files(read_probe(s).as_ref(), &items, &AtomicBool::new(false), &|_| {});
+    read_apply(s, files)
+}
+
+/// A photo whose metadata `photo.readMetadataFromFile` reads: the photo as it was when the read was planned, and where to
+/// look for its sidecar.
+#[derive(Clone)]
+pub struct ReadItem {
+    id: PhotoId,
+    photo: Option<Arc<Photo>>,
+    lookup: SidecarLookup,
+}
+
+/// What [`read_files`] found for one photo: its packet and the probe of its original, to be merged by [`read_apply`].
+pub struct ReadFiles {
+    id: PhotoId,
+    /// The photo as it was when the read was planned: the read is dropped if it is not that photo any more.
+    photo: Option<Arc<Photo>>,
+    lookup: SidecarLookup,
+    /// The original's stamp from before anything was read.
+    stamp: Option<FileStamp>,
+    read: std::result::Result<Option<PacketRead>, String>,
+    probe: OriginalProbe,
+}
+
+/// The photos `p` targets (`ids`, else the selection) as `photo.readMetadataFromFile` reads them, each with where to look
+/// for its sidecar. No file-system calls. [`read_files`] reads their files without the session, and [`read_apply`]
+/// commits what came of it: the app does the first on a worker, and the command does all three at once.
+pub fn read_plan(s: &Session, p: &Value) -> Result<Vec<ReadItem>> {
+    let ids = s.targets(p)?;
+    let lookups = s.sidecar_lookups(&ids);
+    Ok(ids.into_iter().zip(lookups).map(|(id, lookup)| ReadItem { id, photo: s.catalog.photo(id).cloned(), lookup }).collect())
+}
+
+/// The session's file probe, to [`read_files`] with on a worker thread (`None` without file access).
+pub fn read_probe(s: &Session) -> Option<FileProbe> {
+    s.media.file_probe.clone()
+}
+
+/// Read each planned photo's packet (its sidecar, or the packet embedded in its original) and probe its original in full,
+/// as a reread does: the file may have changed since it was catalogued. Doesn't touch the session. `progress(done)` is
+/// called after each photo; once `cancel` is set no further file is read, and the photos not reached come back as errors
+/// (left unchanged by [`read_apply`]).
+pub fn read_files(probe: Option<&FileProbe>, items: &[ReadItem], cancel: &AtomicBool, progress: &dyn Fn(usize)) -> Vec<ReadFiles> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(done, item)| {
+            let mut found =
+                ReadFiles { id: item.id, photo: item.photo.clone(), lookup: item.lookup, stamp: None, read: Ok(None), probe: Default::default() };
+            match &item.photo {
+                _ if cancel.load(Ordering::Relaxed) => found.read = Err("stopped before its files were read".into()),
+                None => found.read = Err(lightcraft_catalog::CatalogError::NoPhoto(item.id).to_string()),
+                Some(photo) => {
+                    if let Source::File { path } = &photo.source {
+                        found.stamp = FileStamp::read(path);
+                    }
+                    found.read = acquire_packet(photo, item.lookup, item.lookup.region_frame);
+                    if let Ok(Some(read)) = &found.read {
+                        found.probe = OriginalProbe::whole(read.original(), probe);
+                    }
+                }
+            }
+            progress(done + 1);
+            found
+        })
+        .collect()
+}
+
+/// Commit what [`read_files`] read, as `photo.readMetadataFromFile` does: one undo step. A photo that was deleted, edited
+/// or updated meanwhile, whose file changed, or that is read for other preferences than the library has now, is left as it
+/// is and listed in `failed`: the read would put the sidecar over the edit.
+pub fn read_apply(s: &mut Session, files: Vec<ReadFiles>) -> Result<Value> {
     let mut ops = Vec::new();
     let mut read = Vec::new();
     let mut failed = Vec::new();
     let mut warnings = Vec::new();
-    for id in s.targets(p)? {
-        match s.read_sidecar_op_with_warnings(id) {
+    for ReadFiles { id, photo, lookup, stamp, read: packet, probe } in files {
+        let result = match packet {
+            Err(e) => Err(e),
+            Ok(None) => Ok(None),
+            Ok(Some(packet)) => {
+                let changed = match (s.catalog.photo(id), &photo) {
+                    (Some(now), Some(then)) => {
+                        !unchanged_for_read(now, then)
+                            || !same_file_facts(now, then)
+                            || lookup.region_frame != s.xmp.region_frame
+                            || matches!(&now.source, Source::File { path } if FileStamp::read(path) != stamp)
+                    }
+                    _ => true,
+                };
+                if changed {
+                    Err(CHANGED_WHILE_READ_FILES.to_string())
+                } else {
+                    s.sidecar_packet_op(id, packet, probe).map(Some).map_err(|e| e.to_string())
+                }
+            }
+        };
+        match result {
             Ok(Some((op, from, mut photo_warnings))) => {
                 ops.push(op);
                 read.push(json!({"id": id.0, "from": from.display().to_string()}));
                 warnings.append(&mut photo_warnings);
             }
             Ok(None) => failed.push(json!({"id": id.0, "error": "no XMP sidecar or embedded XMP"})),
-            Err(e) => failed.push(json!({"id": id.0, "error": e.to_string()})),
+            Err(e) => failed.push(json!({"id": id.0, "error": e})),
         }
     }
     if !ops.is_empty() {
@@ -119,7 +223,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Read Metadata from File",
                 ["Photo", "Metadata"],
                 None,
-                "{ids?} — reads each photo's XMP sidecar, or when there is none the packet import takes from the original (the XMP embedded in a raw, DNG, HEIF, PSD, JPEG XL, PNG, TIFF, WebP or JPEG, else, except for a JPEG, one written from a rating its Exif states; a JPEG's packet is read from its header alone): metadata, and develop settings only from a sidecar or a raw's embedded packet (the settings in a rendered file's packet are already in its pixels and are not applied), one undo step; never writes the sidecar, even with auto-write on; JPEG uses the first complete standard XMP APP1 before SOS/EOI, within 16 MiB of headers and 4096 marker/fill steps; an unreadable sidecar fails without embedded fallback; a virtual copy is not read (its settings live only in the library) and lands in `failed`, the rest are read → {read, failed, warnings?: [{path, code, profile?, mode?, fields?}]}",
+                "{ids?} — reads each photo's XMP sidecar, or when there is none the packet import takes from the original (the XMP embedded in a raw, DNG, HEIF, PSD, JPEG XL, PNG, TIFF, WebP or JPEG, else, except for a JPEG, one written from a rating its Exif states; a JPEG's packet is read from its header alone): metadata, and develop settings only from a sidecar or a raw's embedded packet (the settings in a rendered file's packet are already in its pixels and are not applied), one undo step; never writes the sidecar, even with auto-write on; JPEG uses the first complete standard XMP APP1 before SOS/EOI, within 16 MiB of headers and 4096 marker/fill steps; an unreadable sidecar fails without embedded fallback; a virtual copy is not read (its settings live only in the library) and lands in `failed`, the rest are read; the app reads the files in the background and answers {background: true, count} at once (`wait: true` reads in place), leaving a photo edited meanwhile in `failed` → {read, failed, warnings?: [{path, code, profile?, mode?, fields?}]}",
                 has_selection,
                 read
             )

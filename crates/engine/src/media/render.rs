@@ -43,6 +43,9 @@ pub struct RenderJob {
     /// Shown on screen at once and not kept: the result may stay on the GPU as a texture
     /// ([`Self::on_screen`]).
     pub on_screen: bool,
+    /// An export: it fails when its source can't render the measured look its settings name, rather than come out with
+    /// the starting look ([`crate::camera_looks::missing`]).
+    pub needs_look: bool,
     /// Compose the render into a slideshow slide ([`Self::with_slide`]).
     pub slide: Option<Arc<crate::slide::SlideCompose>>,
     /// A face tile that can be cut from the raw's embedded preview, tried before `source`
@@ -302,6 +305,22 @@ impl RenderJob {
         self.view_settings(s, bits)
     }
 
+    /// Preview Blending at full saturation for wheels that already have a tint.
+    /// Like the wheel eyes, this affects only the view render and skips its persistent caches.
+    pub fn with_saturated_grading(self) -> Self {
+        let mut grading = self.settings.grading;
+        for wheel in [&mut grading.shadows, &mut grading.midtones, &mut grading.highlights, &mut grading.global] {
+            if wheel.sat > 0.0 {
+                wheel.sat = 100.0;
+            }
+        }
+        if grading == self.settings.grading {
+            return self;
+        }
+        let s = DevelopSettings { grading, ..(*self.settings).clone() };
+        self.view_settings(s, 1 << 5)
+    }
+
     /// Preview the global edits alone. The masks and their individual visibility stay on the
     /// photo, and exporting or building a thumbnail still uses those original settings.
     pub fn without_masks(self) -> Self {
@@ -450,6 +469,16 @@ impl RenderJob {
         })
     }
 
+    /// Shrink a full view only after the histogram and caches have the original size.
+    fn fit_full_view(&self, image: &mut Rgba8) {
+        if self.request.quality == Quality::Full
+            && let Some((fw, fh)) = self.display_fit
+            && (image.width > fw.max(1) || image.height > fh.max(1))
+        {
+            *image = fit_for_display(image, fw, fh);
+        }
+    }
+
     /// The photo's render (without slide composition).
     fn run_photo(mut self, require_thumbnail: bool, mut before_develop: Option<&mut dyn FnMut(bool) -> Result<bool, String>>) -> RenderResult {
         let keep_thumbnail = |cache: &PreviewCache, key, image| {
@@ -465,11 +494,7 @@ impl RenderJob {
         if let Some(mut image) = self.cached_view() {
             // as for a render: the histogram of the full picture, then the display fit
             let histogram = Histogram::of_srgb8(&image);
-            if let Some((fw, fh)) = self.display_fit
-                && (image.width > fw.max(1) || image.height > fh.max(1))
-            {
-                image = fit_for_display(&image, fw, fh);
-            }
+            self.fit_full_view(&mut image);
             return RenderResult {
                 request_id: self.request_id,
                 source_key: self.source_key,
@@ -575,6 +600,23 @@ impl RenderJob {
                 }
                 let src = corrected.as_ref().unwrap_or(src);
                 let info = source.info_or(std::mem::take(&mut self.info));
+                let missing_look = crate::camera_looks::missing(&self.settings, &info, source.from_proxy);
+                if let Some(why) = missing_look.as_ref().filter(|_| self.needs_look) {
+                    return RenderResult {
+                        request_id: self.request_id,
+                        source_key: self.source_key,
+                        photo: self.photo,
+                        level: self.level,
+                        key: self.key,
+                        rendered: Err(why.to_string()),
+                        gpu_fallback: None,
+                        loaded: None,
+                        quick: None,
+                        display: None,
+                        frame: None,
+                        slide_photo: None,
+                    };
+                }
                 let fits_alpha = |a: &lightcraft_raster::Plane, size| (a.width, a.height) == size && a.data.len() == a.width.saturating_mul(a.height);
                 if self.request.alpha && info.alpha.as_ref().is_some_and(|a| !fits_alpha(a, (src.width, src.height))) {
                     return self.failed("the source transparency does not match the image".into());
@@ -745,7 +787,7 @@ impl RenderJob {
                 let proxy_fallback = source.from_proxy && matches!(self.source, SourceRef::File { .. });
                 // The camera profiles can change between making the job and reading the file.
                 let same_profiles = self.profiles.is_some_and(|profiles| source.fits_profiles(profiles));
-                let can_keep = !missing_denoise && !proxy_fallback && same_profiles;
+                let can_keep = !missing_denoise && !proxy_fallback && same_profiles && missing_look.is_none();
                 let saved = if require_thumbnail && !same_profiles {
                     // (a preview build keeps the picture itself, and must not count this one as built)
                     Err("the camera profiles changed while the preview was built: build it again".into())
@@ -763,15 +805,7 @@ impl RenderJob {
                 {
                     cache.put_deferred_at(self.cache_generation, *key, Arc::new(srgb.unwrap_or_else(|| rendered.image.clone())));
                 }
-                // the display fit, after the caches have the full render
-                if let Some((fw, fh)) = self.display_fit
-                    && self.request.quality == Quality::Full
-                {
-                    let (w, h) = (rendered.image.width, rendered.image.height);
-                    if w > fw.max(1) || h > fh.max(1) {
-                        rendered.image = fit_for_display(&rendered.image, fw, fh);
-                    }
-                }
+                self.fit_full_view(&mut rendered.image);
                 RenderResult {
                     request_id: self.request_id,
                     source_key: self.source_key,
@@ -873,6 +907,7 @@ pub fn develop_reporting(
     (rendered, fallback)
 }
 
+/// Render `src` with `s`: on the GPU when it handles the render, else on the CPU (with the reason the GPU fell back).
 fn develop_image(
     src: &Arc<Rgb32f>,
     info: &SourceInfo,
