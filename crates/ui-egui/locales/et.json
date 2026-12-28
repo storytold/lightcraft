@@ -3709,5 +3709,15 @@
   "Delete Location Folder": "Kustuta asukohakaust",
   "Set GPS Coordinates": "Määra GPS-koordinaadid",
   "Clear Photo GPS Coordinates": "Eemalda foto GPS-koordinaadid",
-  "Retry Restoring Files from Trash": "Proovi faile prügikastist uuesti taastada"
+  "Retry Restoring Files from Trash": "Proovi faile prügikastist uuesti taastada",
+  "Photos added to My Photos are removed from it too, and do not go to Recently Deleted.": "Jaotisse „Minu fotod“ lisatud fotod eemaldatakse ka sealt ega lähe jaotisse „Hiljuti kustutatud“.",
+  "No photos in this folder are selected": "Selles kaustas pole ühtegi fotot valitud",
+  "The files move out of this folder and into the system Trash, with their XMP sidecars.": "Failid teisaldatakse sellest kaustast koos XMP-kaasfailidega süsteemi prügikasti.",
+  "Cancel leaves the files in their folder.": "Loobumisel jäävad failid oma kausta.",
+  "To review a changed file, open its folder in Local and use Delete again.": "Muudetud faili ülevaatamiseks ava selle kaust jaotises „Kohalikud failid“ ja vali uuesti „Kustuta“.",
+  "Date Deleted": "Kustutamiskuupäev",
+  "Not recorded": "Pole salvestatud",
+  "Deletion date not recorded": "Kustutamiskuupäeva pole salvestatud",
+  "Listing folders…": "Kaustade loendi koostamine…",
+  "Looking for sidecar files…": "Kaasfailide otsimine…"
 }

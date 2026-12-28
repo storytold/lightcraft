@@ -544,5 +544,13 @@
   "Deleted, but a copy could not be removed from the library: {}{}": "Kustutatud, kuid koopiat ei õnnestunud fotokogust eemaldada: {}{}",
   "At its size, this photo has room for the adjustments of {max} mask{plural}. Those of masks further down are not applied.": "Selle suurusega fotol saab rakendada {max} maski seadistusi{plural:.0}. Loendis allpool olevate maskide seadistusi ei rakendata.",
   "{name} (adjustments not applied)": "{name} (seadistusi ei rakendata)",
-  "Reloaded, but not yet developed from the raw data. {why}": "Uuesti laaditud, kuid RAW-andmetest pole fotot veel töödeldud. {why}"
+  "Reloaded, but not yet developed from the raw data. {why}": "Uuesti laaditud, kuid RAW-andmetest pole fotot veel töödeldud. {why}",
+  "Files moved to the Trash: {files}": "Prügikasti teisaldatud faile: {files}",
+  "Files erased: {files}": "Jäädavalt kustutatud faile: {files}",
+  "Photos removed from My Photos: {photos}": "Jaotisest „Minu fotod“ eemaldatud fotosid: {photos}",
+  "Files that could not be moved ({n}): {why}": "Faile, mida ei õnnestunud teisaldada: {n}. Põhjus: {why}",
+  "Stopped: files left in the folder: {n}": "Teisaldamine peatati. Kausta jäänud faile: {n}",
+  "Deleted {date}": "Kustutatud {date}",
+  "Lightroom import cancelled · {imported} photos added": "Lightroomi import tühistati · lisatud {imported} fotot",
+  "{message} · Import index warning: {warning}": "{message} · Impordiindeksi hoiatus: {warning}"
 }
