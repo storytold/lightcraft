@@ -233,9 +233,10 @@ pub struct Segmenter {
     /// Selections pastes computed, reused by identical ones.
     #[cfg(feature = "sam")]
     memo: paste::Memo,
-    /// Whether the weights at a stamp ([`worker::stamp`]) are the text detector alone: read from the file once.
+    /// Whether the weights at a stamp ([`worker::stamp`]) have the click decoder (`None`: they can't be read): read from
+    /// the file once.
     #[cfg(feature = "sam")]
-    detector_alone: std::sync::Mutex<Option<(worker::Stamp, bool)>>,
+    click_decoder: std::sync::Mutex<Option<(worker::Stamp, Option<bool>)>>,
     #[cfg(feature = "sam")]
     worker: worker::Worker,
     #[cfg(feature = "sam")]
@@ -268,7 +269,7 @@ impl Default for Segmenter {
             #[cfg(feature = "sam")]
             memo: paste::Memo::default(),
             #[cfg(feature = "sam")]
-            detector_alone: std::sync::Mutex::new(None),
+            click_decoder: std::sync::Mutex::new(None),
             #[cfg(feature = "sam")]
             worker: worker::Worker::default(),
             #[cfg(feature = "sam")]
@@ -330,16 +331,25 @@ impl Segmenter {
     /// the object at a point does not. Told by what the weights hold, whatever file they came from. What a remote
     /// worker has is not known here.
     pub fn only_descriptions(&self) -> bool {
+        self.installed() && self.objects() == Some(false)
+    }
+
+    /// Whether the model selects the object at a point (`false` without a model). `None` when that is not known: a remote
+    /// worker's model, or weights that can't be read.
+    pub fn objects(&self) -> Option<bool> {
+        if self.remote_endpoint().is_some() {
+            return None;
+        }
         #[cfg(feature = "sam")]
-        if let Some(dir) = self.dir.as_ref().filter(|_| self.remote_endpoint().is_none() && self.installed()) {
+        if let Some(dir) = self.dir.as_ref().filter(|_| self.installed()) {
             let stamp = worker::stamp(dir);
-            let mut known = self.detector_alone.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut known = self.click_decoder.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             return match *known {
-                Some((of, alone)) if of == stamp => alone,
-                _ => known.insert((stamp, lightcraft_segment::is_detector_alone(dir))).1,
+                Some((of, has)) if of == stamp => has,
+                _ => known.insert((stamp, lightcraft_segment::has_click_decoder(dir))).1,
             };
         }
-        false
+        Some(false)
     }
 
     /// The model can do what is asked: it is there, and selects at a point when `objects` is wanted.
@@ -1101,7 +1111,8 @@ impl Session {
             // clicks a result just queued, the fallback of a Subject: the worker is busy again)
             // (a paste waiting on its own reply is not one of these clicks' replies)
             if idle && self.segmenter.worker.pending() == 0 {
-                for lost in std::mem::take(&mut self.segmenter.pending) {
+                // (one at a time: dropping a component moves the clicks still in the list with theirs)
+                while let Some(lost) = self.segmenter.pending.pop() {
                     // (one that was a Subject's fallback ends the Subject with it)
                     let slot = (lost.photo, lost.mask, lost.comp);
                     if let Some(fill) = self.segmenter.subjects.remove(&slot) {
@@ -1777,6 +1788,34 @@ mod tests {
         assert!(s.develop_of(id).unwrap().masks.is_empty(), "the half-made mask went with it");
         assert!(s.segmenter.remove_files().is_ok());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Two lost clicks of one mask both end their Subject, in whichever order they are waiting: the first component to go
+    /// moves the other one.
+    #[cfg(feature = "sam")]
+    #[test]
+    fn lost_clicks_for_two_subjects_of_a_mask_end_both() {
+        use lightcraft_develop::{Mask, MaskComponent, MaskOp};
+        for order in [[0, 1], [1, 0]] {
+            let mut s = Session::with_demo();
+            s.segmenter.background = true;
+            let id = s.active().unwrap();
+            let waiting = MaskShape::Object { hint: vec![], exclude: vec![], seg: None, detail: vec![], edge: 0.0 };
+            let brush = MaskShape::Brush { strokes: vec![] };
+            let comp = |shape: &MaskShape| MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone() };
+            let mut d = (*s.develop_of(id).unwrap()).clone();
+            d.masks.push(Mask { id: 4, components: vec![comp(&waiting), comp(&waiting), comp(&brush)], ..Default::default() });
+            s.set_develop(id, d, "test").unwrap();
+            let at = Point::new(0.5, 0.5);
+            for comp in order {
+                s.segmenter.subjects.insert((id, 4, comp), SubjectFill { request: 10 + comp as u64, invert: Some(true), at: Some(at) });
+                s.segmenter.pending.push(PendingClicks { photo: id, mask: 4, comp, hint: vec![at], exclude: vec![], sent_as: comp });
+            }
+            s.segment_poll();
+            assert!(s.segmenter.subjects.is_empty() && s.segmenter.pending.is_empty(), "{order:?}");
+            let left: Vec<_> = s.develop_of(id).unwrap().masks[0].components.iter().map(|c| c.shape.clone()).collect();
+            assert_eq!(left, [brush], "{order:?}: only the waiting components go");
+        }
     }
 
     /// Nobody in the photo and no click decoder: Subject becomes the estimate made without a model, Background its

@@ -777,7 +777,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "AI Mask Model Status",
             [],
             None,
-            "{} — whether this build has AI masks, whether the SAM 3 model is installed (and where), loaded, busy, where it runs and how long the last photo took, and the download's progress → {available, installed, dir, loaded, busy, detailBusy (a zoomed-in detail pass is queued or running), analyzing, objects (the installed model also selects the object at a point; the public download selects from descriptions only), runOn (auto | cpu: segment.settings), backend: {device (what runs the backbone: a GPU's name, Metal GPU or CPU; null until loaded), runtime (wgpu|candle), heads (CPU|Metal GPU, and which of the parts after the backbone the GPU accelerator runs, e.g. `CPU; the necks on the GPU`), fallback (why the backbone is not on the GPU), encodeMs (last backbone run), analyzeMs (last photo's analysis before the first click)}, sizeBytes (of the download), diskBytes (what the model's files and partial downloads take now), license, licenseUrl, mirrors, download: {running, done, total, file, error, finished}}",
+            "{} — whether this build has AI masks, whether the SAM 3 model is installed (and where), loaded, busy, where it runs and how long the last photo took, and the download's progress → {available, installed, dir, loaded, busy, detailBusy (a zoomed-in detail pass is queued or running), analyzing, objects (the installed model also selects the object at a point; the public download selects from descriptions only; null when not known: a remote worker, or weights that can't be read), runOn (auto | cpu: segment.settings), backend: {device (what runs the backbone: a GPU's name, Metal GPU or CPU; null until loaded), runtime (wgpu|candle), heads (CPU|Metal GPU, and which of the parts after the backbone the GPU accelerator runs, e.g. `CPU; the necks on the GPU`), fallback (why the backbone is not on the GPU), encodeMs (last backbone run), analyzeMs (last photo's analysis before the first click)}, sizeBytes (of the download), diskBytes (what the model's files and partial downloads take now), license, licenseUrl, mirrors, download: {running, done, total, file, error, finished}}",
             super::always,
             |s, _| {
                 let g = &s.segmenter;
@@ -792,8 +792,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "analyzing": g.analyzing(),
                     "runOn": g.run_on().name(),
                     "backend": g.backend(),
-                    // (what a remote worker's model can do shows only when it is asked)
-                    "objects": g.remote_endpoint().is_none().then(|| g.installed() && !g.only_descriptions()),
+                    "objects": g.objects(),
                     "sizeBytes": g.download_bytes(),
                     "diskBytes": g.disk_bytes(),
                     "license": crate::segment::LICENSE_NAME,

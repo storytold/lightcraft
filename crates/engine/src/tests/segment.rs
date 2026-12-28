@@ -609,6 +609,7 @@ fn the_choice_of_where_ai_masks_run_is_kept() {
 }
 
 /// A model folder that looks like the public download (the text detector alone).
+#[cfg(feature = "sam")]
 fn detector_only(name: &str) -> std::path::PathBuf {
     let d = damaged_model(name);
     std::fs::write(d.join("model.safetensors"), crate::segment::detector_stand_in()).unwrap();
@@ -645,6 +646,9 @@ fn a_model_without_the_click_decoder_refuses_object_masks_and_takes_descriptions
     assert!(matches!(e, crate::EngineError::ModelMissing { model: crate::AiModel::Sam3, .. }), "{e}");
     // with no mirror for the whole model there is nothing to fetch over it
     assert_eq!(s.execute("segment.model.download", &json!({"acknowledged": true})).unwrap()["started"], false);
+    // weights that can't be read (a copy still under way) are not said to select at a point
+    std::fs::write(dir.join("model.safetensors"), b"\x10\x00\x00\x00\x00\x00\x00\x00{not json at all}").unwrap();
+    assert_eq!(s.execute("segment.model.status", &json!({})).unwrap()["objects"], json!(null));
     let _ = std::fs::remove_dir_all(dir);
 }
 

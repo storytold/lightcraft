@@ -103,10 +103,11 @@ pub fn is_model_dir(dir: &Path) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// Whether the checkpoint in `dir` is the text detector without the click decoder, told by the names in its header. `false`
-/// for one that can't be read: loading it says why.
-pub fn is_detector_alone(dir: &Path) -> bool {
-    weights::Weights::open(&dir.join(WEIGHTS_FILE)).is_ok_and(|w| w.has_prefix(BACKBONE_PREFIX) && !w.has_prefix(CLICK_DECODER))
+/// Whether the checkpoint in `dir` has the click decoder, told by the names in its header: `Some(false)` for the text
+/// detector alone, `None` for one that can't be read or isn't SAM 3 (loading it says why).
+pub fn has_click_decoder(dir: &Path) -> Option<bool> {
+    let w = weights::Weights::open(&dir.join(WEIGHTS_FILE)).ok()?;
+    w.has_prefix(BACKBONE_PREFIX).then(|| w.has_prefix(CLICK_DECODER))
 }
 
 #[cfg(not(target_arch = "wasm32"))]

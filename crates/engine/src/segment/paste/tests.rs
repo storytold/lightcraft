@@ -893,7 +893,8 @@ fn identical_selections_on_the_same_look_ask_the_model_once() {
             pending.submit_next(s).unwrap();
             let Some(flight) = pending.flight.take() else { break };
             asked += 1;
-            pending.answer(s, flight, outcome(Ok(Some(SegMask::from_logits(1, &[asked as f32]))))).unwrap();
+            let answer = outcome(Ok(Some(SegMask::from_logits(1, &[asked as f32]))));
+            pending.answer(s, flight, worker::Outcome { weights: worker::stamp(&model.0), ..answer }).unwrap();
         }
         assert!(pending.queue.is_empty());
         assert_eq!(pending.done, pending.total);
@@ -953,7 +954,8 @@ fn a_profile_imported_between_two_selections_gets_its_own_answers() {
             pending.submit_next(s).unwrap();
             let Some(flight) = pending.flight.take() else { break asked };
             asked += 1;
-            pending.answer(s, flight, outcome(Ok(Some(SegMask::from_logits(1, &[asked as f32]))))).unwrap();
+            let answer = outcome(Ok(Some(SegMask::from_logits(1, &[asked as f32]))));
+            pending.answer(s, flight, worker::Outcome { weights: worker::stamp(&model.0), ..answer }).unwrap();
             if let Some(path) = between {
                 import(s, path);
             }
