@@ -88,6 +88,117 @@ fn model(app: &LightcraftApp) -> (serde_json::Value, usize, usize, u64) {
     (serde_json::to_value(&*settings(app)).unwrap(), app.session.undo.len(), app.session.redo.len(), app.session.commits())
 }
 
+fn range_preview(app: &LightcraftApp) -> Option<u8> {
+    match crate::panels::detail::view_overlay(app, &settings(app)) {
+        lightcraft_pipeline::Overlay::PointColorRange(index) => Some(index),
+        _ => None,
+    }
+}
+
+fn point_drag(field: &str, checked: bool) -> (egui::Context, LightcraftApp, egui::Pos2) {
+    let (ctx, mut app) = fixture(vec![PointColor::default(); 2]);
+    app.ui.open_flyouts = vec!["mixer".into()];
+    app.ui.mixer_tab = "point".into();
+    app.ui.point_color = 1;
+    app.ui.point_color_visualize = checked;
+    app.ui.alt_held = true;
+    let reg = settle(&ctx, &mut app);
+    let from = hit(&reg, &format!("slider:pointColor.{field}")).interact_rect.center();
+    assert_eq!(range_preview(&app), checked.then_some(1), "Alt alone: {field}");
+    panel(&ctx, &mut app, vec![Event::PointerMoved(from)]);
+    panel(&ctx, &mut app, vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::ALT }]);
+    let to = from + vec2(32.0, 0.0);
+    panel(&ctx, &mut app, vec![Event::PointerMoved(to)]);
+    assert!(app.session.interaction.is_some(), "{field} must be dragging");
+    (ctx, app, to)
+}
+
+#[test]
+fn every_global_point_slider_previews_only_its_own_live_sample() {
+    for field in ["hueShift", "satShift", "lumShift", "variance", "range", "hueRange", "satRange", "lumRange"] {
+        let (ctx, mut app, to) = point_drag(field, false);
+        assert_eq!(range_preview(&app), Some(1), "{field}");
+        app.ui.point_color = 0;
+        assert_eq!(range_preview(&app), None, "a different swatch: {field}");
+        app.ui.point_color = 1;
+        panel(&ctx, &mut app, vec![Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::ALT }]);
+        assert_eq!(range_preview(&app), None, "release with Alt held: {field}");
+        assert!(!app.ui.point_color_visualize);
+    }
+}
+
+#[test]
+fn editing_the_number_with_alt_held_does_not_start_a_range_preview() {
+    let (ctx, mut app) = fixture(vec![PointColor::default()]);
+    app.ui.open_flyouts = vec!["mixer".into()];
+    app.ui.mixer_tab = "point".into();
+    let reg = settle(&ctx, &mut app);
+    click(&ctx, &mut app, &reg, "sliderValue:pointColor.hueShift");
+    let owner = hit(&settle(&ctx, &mut app), "sliderField:pointColor.hueShift").id;
+    let before = model(&app);
+    app.ui.alt_held = true;
+    panel(&ctx, &mut app, vec![Event::ModifiersChanged(Modifiers::ALT)]);
+    assert_eq!(focus(&ctx), Some(owner));
+    assert_eq!(range_preview(&app), None);
+    assert_eq!(model(&app), before);
+}
+
+#[test]
+fn replacing_a_point_drag_ends_its_preview_even_with_the_same_label() {
+    let (_ctx, mut app, _) = point_drag("hueShift", false);
+    assert_eq!(range_preview(&app), Some(1));
+    let old = app.session.interaction.clone().unwrap();
+    app.run("develop.beginInteraction", json!({"label": old.label})).unwrap();
+    assert_ne!(app.session.interaction_serial(), Some(old.serial));
+    assert_eq!(range_preview(&app), None);
+}
+
+#[test]
+fn a_mask_drag_with_the_same_slider_id_cannot_preview_a_global_sample() {
+    let (ctx, mut app) = fixture(vec![PointColor::default()]);
+    let id = app.session.active().unwrap();
+    let mut d = (*settings(&app)).clone();
+    d.masks.push(lightcraft_develop::Mask { id: 1, point_colors: d.point_colors.clone(), ..Default::default() });
+    app.session.set_develop(id, d, "Mask sample").unwrap();
+    // Leave the global view gates open to exercise the owner check even across a panel switch.
+    app.ui.open_flyouts = vec!["mixer".into()];
+    app.ui.mixer_tab = "point".into();
+    app.ui.alt_held = true;
+    let mut draw = |events| {
+        frame(&ctx, events, |ui| {
+            let d = settings(&app);
+            mask_point_color(&mut app, ui, 1, &d.masks[0].point_colors);
+        })
+    };
+    let mut reg = draw(vec![]);
+    for _ in 0..3 {
+        reg = draw(vec![]);
+    }
+    let from = hit(&reg, "slider:pointColor.hueShift").interact_rect.center();
+    draw(vec![Event::PointerMoved(from)]);
+    draw(vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::ALT }]);
+    draw(vec![Event::PointerMoved(from + vec2(32.0, 0.0))]);
+    assert!(app.session.interaction.is_some());
+    assert_eq!(range_preview(&app), None);
+}
+
+#[test]
+fn cancelling_a_point_slider_restores_the_original_checkbox_and_edit() {
+    for checked in [false, true] {
+        let (ctx, mut app, to) = point_drag("hueShift", checked);
+        assert_eq!(range_preview(&app), Some(1));
+        app.ui.alt_held = false;
+        assert_eq!(range_preview(&app), checked.then_some(1));
+        app.ui.alt_held = true;
+        panel(&ctx, &mut app, vec![key(true, Key::Escape), key(false, Key::Escape)]);
+        panel(&ctx, &mut app, vec![Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::ALT }]);
+        assert!(app.session.interaction.is_none());
+        assert_eq!(settings(&app).point_colors[1].hue_shift, 0.0);
+        assert_eq!(app.ui.point_color_visualize, checked);
+        assert_eq!(range_preview(&app), checked.then_some(1));
+    }
+}
+
 #[test]
 fn point_controls_equal_colors_have_distinct_sdk_ids_and_real_response_owners() {
     let p = PointColor::default();
