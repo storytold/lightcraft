@@ -212,22 +212,24 @@ pub fn software_not_run(gpu: &Value) -> (&'static str, bool) {
     }
 }
 
-/// The GPU tests that skip on a software adapter even with the opt-in, by their skip-log `test`
-/// name (`lightcraft_testkit::skip!` records the test's thread name), and why. Every other GPU
-/// skip fails the `gpu-software` step: a test that can't run on lavapipe or WARP goes here, with
-/// its reason, rather than turning the check off.
-pub const SOFTWARE_ADAPTER_SKIPS: &[(&str, &str)] = &[
-    // crates/gpu/src/ctx.rs
-    ("ctx::tests::a_really_lost_device_is_not_polled_again", "only a Metal device can be lost on purpose"),
-    ("ctx::tests::running_out_of_device_memory_falls_back_without_stopping_the_gpu", "lavapipe's allocations never run out"),
+/// The GPU tests that skip on a software adapter even with the opt-in: their skip-log `test` name
+/// (`lightcraft_testkit::skip!` records the test's thread name) and the reasons they give there.
+/// Every other GPU skip fails the `gpu-software` step, one of these tests skipping for another
+/// reason ("no GPU device") among them: a test that can't run on lavapipe or WARP goes here, with
+/// a comment on why, rather than turning the check off.
+pub const SOFTWARE_ADAPTER_SKIPS: &[(&str, &[&str])] = &[
+    // crates/gpu/src/ctx.rs: only a Metal device can be lost on purpose
+    ("ctx::tests::a_really_lost_device_is_not_polled_again", &["not a Metal device"]),
+    // lavapipe's allocations never run out
+    ("ctx::tests::running_out_of_device_memory_falls_back_without_stopping_the_gpu", &["its memory never ran out", "the renders found room anyway"]),
     // the window's device is never a software one: `adopt_window_device` declines it (the CPU
-    // pipeline is faster), with or without the opt-in
-    ("ctx::tests::the_limits_override_caps_an_adopted_device", "the window's device is never a software adapter"),
-    // crates/gpu/tests/display.rs
-    ("display_renders_match_readback_renders", "the window's device is never a software adapter"),
+    // pipeline is faster), with or without the opt-in, and the test's `test_device` does the same
+    ("ctx::tests::the_limits_override_caps_an_adopted_device", &["no GPU adapter"]),
+    // crates/gpu/tests/display.rs: the window's device again
+    ("display_renders_match_readback_renders", &["software adapter"]),
     // crates/gpu/src/faces.rs: the face kernels' device refuses a software adapter, with or without
     // the opt-in (`faces::make_device`), and this test's skip doesn't say why
-    ("faces::tests::a_failed_mapped_upload_can_return_through_error_scopes", "the face kernels refuse a software adapter"),
+    ("faces::tests::a_failed_mapped_upload_can_return_through_error_scopes", &["no face GPU device"]),
 ];
 
 /// The end of the reason a model runner's device gives for refusing a software adapter
@@ -255,10 +257,10 @@ pub const SOFTWARE_ADAPTER_SKIP_MODULES: &[&str] = &[
 ];
 
 /// Whether a GPU skip of `test` for `reason` is one the `gpu-software` step expects: a listed test
-/// ([`SOFTWARE_ADAPTER_SKIPS`], by name, whatever the reason), or a model runner's test refusing the
-/// software adapter ([`SOFTWARE_ADAPTER_SKIP_MODULES`], by module and reason).
+/// ([`SOFTWARE_ADAPTER_SKIPS`], by name and reason), or a model runner's test refusing the software
+/// adapter ([`SOFTWARE_ADAPTER_SKIP_MODULES`], by module and reason).
 fn expected_software_skip(test: &str, reason: &str) -> bool {
-    SOFTWARE_ADAPTER_SKIPS.iter().any(|(t, _)| *t == test)
+    SOFTWARE_ADAPTER_SKIPS.iter().any(|(t, reasons)| *t == test && reasons.contains(&reason))
         || (reason.ends_with(RUNNER_REFUSES_SOFTWARE) && SOFTWARE_ADAPTER_SKIP_MODULES.iter().any(|m| test.starts_with(m)))
 }
 
@@ -925,9 +927,8 @@ mod tests {
     fn only_the_listed_tests_may_skip_on_the_software_adapter() {
         let line =
             |need: &str, test: &str, reason: &str| json!({"need": need, "reason": reason, "test": test, "binary": "lightcraft_gpu"}).to_string();
-        let lost = line("gpu", "ctx::tests::a_really_lost_device_is_not_polled_again", "no GPU device, or one that can't be lost on purpose here");
-        let memory =
-            line("gpu", "ctx::tests::running_out_of_device_memory_falls_back_without_stopping_the_gpu", "no GPU device, or its memory never ran out");
+        let lost = line("gpu", "ctx::tests::a_really_lost_device_is_not_polled_again", "not a Metal device");
+        let memory = line("gpu", "ctx::tests::running_out_of_device_memory_falls_back_without_stopping_the_gpu", "its memory never ran out");
         let corpus = line("corpus", "corpus::decodes", "no corpus");
         assert!(unexpected_gpu_skips("").is_empty(), "no log: nothing skipped");
         assert!(unexpected_gpu_skips(&format!("{lost}\n{memory}\n{corpus}\n\n")).is_empty());
@@ -948,9 +949,13 @@ mod tests {
 
         let missed = line("gpu", "equivalence::camera_tone", "no GPU adapter");
         assert_eq!(unexpected_gpu_skips(&format!("{lost}\n{missed}\n")), ["equivalence::camera_tone: no GPU adapter"]);
-        // the name decides, not the reason: a new test can't slip through with a familiar reason
-        let reused = line("gpu", "ctx::tests::a_new_test", "no GPU device, or one that can't be lost on purpose here");
-        assert_eq!(unexpected_gpu_skips(&reused).len(), 1);
+        // name and reason decide: a new test can't slip through with a familiar reason, nor a
+        // listed one that didn't get the device at all
+        for (test, reason) in
+            [("ctx::tests::a_new_test", "not a Metal device"), ("ctx::tests::a_really_lost_device_is_not_polled_again", "no GPU device")]
+        {
+            assert_eq!(unexpected_gpu_skips(&line("gpu", test, reason)).len(), 1, "{test}: {reason}");
+        }
         // anything that isn't a skip record is reported, raw: it could be a GPU skip torn apart
         for bad in [
             r#"{"need":"gp"#,
@@ -965,7 +970,7 @@ mod tests {
         }
         // valid JSON with a tab after the colon is a record like any other
         assert_eq!(unexpected_gpu_skips("{\"need\":\t\"gpu\",\"test\":\"memory\",\"reason\":\"no GPU adapter\"}"), ["memory: no GPU adapter"]);
-        let listed = "{\"need\":\t\"gpu\",\"test\":\"ctx::tests::a_really_lost_device_is_not_polled_again\"}";
+        let listed = "{\"need\":\t\"gpu\",\"test\":\"ctx::tests::a_really_lost_device_is_not_polled_again\",\"reason\":\"not a Metal device\"}";
         assert!(unexpected_gpu_skips(listed).is_empty());
         assert!(unexpected_gpu_skips(&corpus).is_empty(), "other needs are the report's business");
         // a long line is cut at a char boundary
@@ -974,8 +979,9 @@ mod tests {
         assert!(shown.ends_with('…') && shown.chars().count() == "not a skip record: ".len() + 201, "{shown}");
     }
 
-    /// Each listed test still exists and still skips for want of a GPU, and each listed module still
-    /// has GPU skips, so a renamed or removed test or module doesn't leave a stale entry behind.
+    /// Each listed test still exists and skips for want of a GPU, its reasons are still in its source
+    /// file (a child process may print them for it), and each listed module still has GPU skips, so a
+    /// renamed or removed test, reason or module doesn't leave a stale entry behind.
     #[test]
     fn the_software_adapter_skips_name_real_gpu_tests() {
         // the runtime root: a test binary cross-built for Windows runs in another checkout
@@ -989,8 +995,7 @@ mod tests {
             .filter(|p| p.extension().is_some_and(|x| x == "rs"))
             .map(|p| std::fs::read_to_string(p).unwrap())
             .collect();
-        for (test, why) in SOFTWARE_ADAPTER_SKIPS {
-            assert!(!why.is_empty(), "{test}: say why");
+        for (test, reasons) in SOFTWARE_ADAPTER_SKIPS {
             // (where the test's body ends: a method of `mod tests` is indented, a test file's fn isn't)
             let (name, sources, end) = match test.rsplit_once("::") {
                 Some((module, name)) => match module.strip_suffix("::tests") {
@@ -999,10 +1004,11 @@ mod tests {
                 },
                 None => (*test, top_level.clone(), "\n}\n"),
             };
-            let mut found = sources.iter().filter_map(|src| src.split(&format!("fn {name}()")).nth(1));
-            let body = found.next().unwrap_or_else(|| panic!("{test} is gone from lightcraft-gpu's tests"));
+            let mut found = sources.iter().filter_map(|src| Some((src, src.split(&format!("fn {name}()")).nth(1)?)));
+            let (src, body) = found.next().unwrap_or_else(|| panic!("{test} is gone from lightcraft-gpu's tests"));
             let body = body.split(end).next().unwrap_or_default();
             assert!(body.contains("skip!(Gpu"), "{test} no longer skips for a GPU");
+            assert!(!reasons.is_empty() && reasons.iter().all(|r| src.contains(&format!("{r}\""))), "{test}: {reasons:?} not in its source");
         }
         for module in SOFTWARE_ADAPTER_SKIP_MODULES {
             // `module::`: src/module.rs and src/module/**, or tests/it/module.rs

@@ -495,7 +495,7 @@ under `--quick` when `lightcraft-gpu` changed; never on the lint leg, and not wh
 failed, as that backend may have the hardware adapter. It reruns the workspace build's
 `lightcraft-gpu` test binaries, so the model runners (`denoise`, `sam`) are in them. It fails if a
 GPU test records a skip (`lightcraft_testkit::skip!`) other than those that can't run on a software
-adapter, listed in `xtask/src/ci_report.rs`: `SOFTWARE_ADAPTER_SKIPS` by name, with why (a device
+adapter, listed in `xtask/src/ci_report.rs`: `SOFTWARE_ADAPTER_SKIPS` by name and reason (a device
 lost on purpose, running out of device memory, the window's device, the face kernels), and
 `SOFTWARE_ADAPTER_SKIP_MODULES`, the model runners' modules (`nn`, `bm3d`, `sam3`), whose own
 devices refuse a software adapter whatever the opt-in: a skip there passes only with that refusal as

@@ -518,12 +518,12 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
 /// software adapter whatever the opt-in ([`ci_report::SOFTWARE_ADAPTER_SKIP_MODULES`]). Fails if
 /// any other GPU test records a skip (but [`ci_report::SOFTWARE_ADAPTER_SKIPS`]), so a test that
 /// stops getting the adapter can't pass silently (one that returns early without `skip!` is not
-/// seen). The skip log is created empty first and must still be there; the
-/// tests run with [`ci_report::SKIP_LOG_REQUIRED_ENV`], so a skip that can't be logged fails its
-/// test, and a line of the log that isn't a skip record fails the step. Nothing to run (a hardware
-/// adapter, none, a failed probe, even of one backend) is not a failure, but the report and summary
-/// say why, and on GitHub Actions it is a warning unless the pipeline had a GPU: the GPU tests then
-/// ran nowhere.
+/// seen). The skip log is this run's own ([`ci_report::run_skip_log`]), so another CI run can't
+/// empty it, and must still be there afterwards. The tests run with
+/// [`ci_report::SKIP_LOG_REQUIRED_ENV`], so a skip that can't be logged fails its test, and a line
+/// of the log that isn't a skip record fails the step. Nothing to run (a hardware adapter, none, a
+/// failed probe, even of one backend) is not a failure, but the report and summary say why, and on
+/// GitHub Actions it is a warning unless the pipeline had a GPU: the GPU tests then ran nowhere.
 fn gpu_software(
     root: &std::path::Path,
     probe: &dyn Fn(),
@@ -548,9 +548,6 @@ fn gpu_software(
         *run_record.borrow_mut() = serde_json::json!({"status": "not run", "reason": why});
         return Ok(());
     };
-    let log = ci_report::skip_log(root, "gpu-software");
-    // an empty log now, so a missing one afterwards means the skips went elsewhere
-    std::fs::write(&log, "").map_err(|e| format!("can't create the skip log {}: {e}", log.display()))?;
     let opt_in = ci_report::ALLOW_SOFTWARE_ENV;
     let packages = test::packages(&metadata()?, &std::collections::BTreeSet::from([ci_quick::GPU_PACKAGE.to_owned()]))?;
     let binaries =
@@ -559,6 +556,7 @@ fn gpu_software(
         return Err(format!("no test binaries of {} in the workspace build", ci_quick::GPU_PACKAGE));
     }
     eprintln!("only a software adapter: {adapter} ({backend})");
+    let log = ci_report::run_skip_log(root, "gpu-software")?;
     let t = std::time::Instant::now();
     let outcome = test::run_all(&binaries, true, |binary| {
         let mut c = test::binary_command(root, binary, Some(&log));
@@ -575,10 +573,10 @@ fn gpu_software(
     } else {
         Err(format!("tests failed in {}", outcome.failed.iter().map(|(label, how)| format!("{label} ({how})")).collect::<Vec<_>>().join(", ")))
     };
-    let skips = std::fs::read_to_string(&log).map(|text| ci_report::unexpected_gpu_skips(&text)).map_err(|e| format!("{}: {e}", log.display()));
+    let skips = ci_report::finish_run_skip_log(root, "gpu-software", &log).map(|text| ci_report::unexpected_gpu_skips(&text));
     let result = match (ran, &skips) {
         (Err(e), _) => Err(e),
-        (Ok(()), Err(e)) => Err(format!("can't read the skip log: {e}")),
+        (Ok(()), Err(e)) => Err(e.clone()),
         (Ok(()), Ok(left)) if !left.is_empty() => Err(format!("{} unexpected GPU skip(s) on {adapter}: {}", left.len(), left.join("; "))),
         (Ok(()), Ok(_)) => Ok(()),
     };
@@ -587,7 +585,7 @@ fn gpu_software(
             eprintln!("skip log: no unexpected GPU skip (only tests that can't run on a software adapter skipped)")
         }
         Ok(left) => eprintln!("skip log: {} unexpected GPU skip(s):\n  {}", left.len(), left.join("\n  ")),
-        Err(e) => eprintln!("skip log: {e}"),
+        Err(e) => eprintln!("{e}"),
     }
     *run_record.borrow_mut() = serde_json::json!({
         "backend": backend,
