@@ -788,19 +788,95 @@ fn undo_restores_the_other_photo_from_a_mixed_permanent_deletion() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn only_the_approved_originals_can_pass_the_final_ownership_check() {
+fn only_the_approved_originals_can_pass_the_approval_check() {
     let dir = TestDir::new("erase-approval-scope");
     let mut s = Session::new();
     let a = add_history_original(&mut s, &dir, "a.jpg");
     let b = add_history_original(&mut s, &dir, "b.jpg");
-    let approved = s.disk_deletion_check().verify(vec![a.clone()].into(), || false).unwrap();
-    let check = s.recheck_disk_deletion(&approved).unwrap();
-    assert!(s.delete_checked_originals(approved).is_err());
+    let preview = s.disk_deletion_check().verify(vec![a.clone()].into(), || false).unwrap();
+    let check = s.disk_deletion_approval(vec![a.clone()].into());
+    assert!(s.delete_checked_originals(preview).is_err());
     assert!(check.verify(vec![b.clone()].into(), || false).is_err());
     for original in [a, b] {
         assert!(s.catalog.photo(original.id).is_some());
         assert!(std::path::Path::new(&original.path).exists());
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn undo_skips_the_copy_at_a_lost_rename_destination_unless_the_path_was_reused() {
+    use lightcraft_catalog::{PhotoId, Source};
+
+    for reused in [false, true] {
+        let dir = TestDir::new("erase-renamed-history");
+        let mut s = Session::new();
+        let master = add_history_original(&mut s, &dir, "original.jpg");
+        let kept = add_history_original(&mut s, &dir, "kept.jpg").id;
+        let rating = s.catalog.photo(kept).unwrap().rating;
+        s.execute("photo.rate", &json!({"ids": [kept], "rating": 3})).unwrap();
+        s.execute("library.select", &json!({"ids": [master.id]})).unwrap();
+        let copies = s.execute("photo.virtualCopy", &json!({})).unwrap();
+        let copy = PhotoId(copies["ids"][0].as_u64().unwrap());
+        s.execute("photo.deletePermanently", &json!({"ids": [copy]})).unwrap();
+        s.execute("library.select", &json!({"ids": [master.id]})).unwrap();
+        assert_eq!(s.execute("photo.rename", &json!({"template": "renamed"})).unwrap()["renamed"], 1);
+        assert!(!std::path::Path::new(&master.path).exists());
+        let Source::File { path } = &s.catalog.photo(master.id).unwrap().source else { panic!("expected a renamed original") };
+        let renamed = crate::DiskOriginal::capture(master.id, path.clone());
+        if reused {
+            std::fs::write(&master.path, b"replacement").unwrap();
+        }
+
+        assert_eq!(s.delete_originals(&[renamed]).unwrap().deleted, 1);
+        if reused {
+            s.execute("edit.undo", &json!({})).unwrap();
+            let restored = s.catalog.photo(copy).unwrap();
+            assert_eq!(restored.source, Source::File { path: master.path.clone() });
+            assert_eq!(std::fs::read(&master.path).unwrap(), b"replacement");
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.catalog.photo(kept).unwrap().rating, rating);
+        assert_eq!(s.catalog.photo(copy).is_some(), reused);
+        assert!(s.catalog.photo(master.id).is_none());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn record_only_removal_skips_a_missing_parent_alias_and_keeps_a_distinct_hard_link() {
+    use lightcraft_catalog::{Op, Photo, Source};
+
+    let dir = TestDir::new("externally-erased-history");
+    let mut s = Session::new();
+    let original = add_history_original(&mut s, &dir, "original.jpg");
+    let other_dir = dir.join("other");
+    std::fs::create_dir(&other_dir).unwrap();
+    let hard_link = other_dir.join("original.jpg");
+    std::fs::hard_link(&original.path, &hard_link).unwrap();
+    let alias_dir = dir.join("alias");
+    std::os::unix::fs::symlink(&*dir, &alias_dir).unwrap();
+
+    let mut remove_record = |path: &std::path::Path| {
+        let id = s.catalog.alloc_photo_id();
+        let source = Source::File { path: path.to_string_lossy().into_owned() };
+        let photo = Photo::new(id, source, "original.jpg", "JPG", 8, 8, "");
+        s.apply_system(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        s.execute("photo.deletePermanently", &json!({"ids": [id]})).unwrap();
+        id
+    };
+    let linked = remove_record(&hard_link);
+    let alias = remove_record(&alias_dir.join("original.jpg"));
+
+    std::fs::remove_file(&original.path).unwrap();
+    s.execute("photo.deletePermanently", &json!({"ids": [original.id], "undo": false})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    assert!(s.catalog.photo(original.id).is_none());
+    assert!(s.catalog.photo(alias).is_none());
+    let restored = s.catalog.photo(linked).unwrap();
+    assert_eq!(restored.source, Source::File { path: hard_link.to_string_lossy().into_owned() });
+    assert_eq!(std::fs::read(&hard_link).unwrap(), b"original");
 }
 
 #[cfg(unix)]

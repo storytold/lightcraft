@@ -78,8 +78,7 @@ pub(crate) fn request_delete_from_disk(app: &mut LightcraftApp, reply: Option<Se
     Ok(json!({"pending": true}))
 }
 
-/// Check aliases off the UI thread, then accept that result on the session thread before
-/// doing a fresh scan of all owners. Each phase can fail or be cancelled without unlinking.
+/// Scan aliases and history on a worker, then apply the approved deletion on the session thread.
 pub(crate) fn delete_from_disk(
     app: &mut LightcraftApp,
     originals: Arc<[DiskOriginal]>,
@@ -95,31 +94,15 @@ pub(crate) fn delete_from_disk(
     if originals.is_empty() {
         return Err(tr("There are no valid original files to delete").into());
     }
-    let check = app.session.disk_deletion_check();
+    let check = app.session.disk_deletion_approval(originals.clone());
     check_originals_in_background(
         app,
         check,
         move |check, cancel| check.verify(originals, || cancel.load(Ordering::Relaxed)),
         move |app, ctx, result| {
-            let started = result.and_then(|approved| {
-                let check = app.session.recheck_disk_deletion(&approved).map_err(|e| e.to_string())?;
-                let originals = approved.into_originals();
-                let final_reply = reply.clone();
-                check_originals_in_background(
-                    app,
-                    check,
-                    move |check, cancel| check.verify(originals, || cancel.load(Ordering::Relaxed)),
-                    move |app, ctx, result| {
-                        let result = result.and_then(|checked| finish_delete_from_disk(app, checked));
-                        crate::dialogs::toast_disk_deletion(app, ctx, &result);
-                        reply_with_deletion_result(final_reply, result);
-                    },
-                )
-            });
-            if let Err(error) = started {
-                app.toast_error(ctx, error.clone());
-                reply_with_deletion_result(reply, Err(error));
-            }
+            let result = result.and_then(|checked| finish_delete_from_disk(app, checked));
+            crate::dialogs::toast_disk_deletion(app, ctx, &result);
+            reply_with_deletion_result(reply, result);
         },
     )?;
     Ok(json!({"pending": true}))

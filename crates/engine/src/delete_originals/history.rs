@@ -1,4 +1,9 @@
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    ffi::OsString,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 use lightcraft_catalog::{Op, PhotoId, Source, StackId};
 
@@ -69,22 +74,39 @@ impl Session {
     }
 
     pub(super) fn forget_removed_history(&mut self, op: &Op, gone: &HashSet<PhotoId>, erased_paths: &HashSet<String>) {
-        let erased: HashSet<_> = erased_paths.iter().map(Path::new).collect();
         let mut unavailable = gone.clone();
-        let mut affected_stacks = HistoryReferences::of(std::iter::once(op), &erased).stacks;
+        let mut affected_stacks = HistoryReferences::of(std::iter::once(op)).stacks;
         let undo = std::mem::take(&mut self.undo);
-        let references: Vec<_> =
-            undo.iter().map(|entry| HistoryReferences::of(std::iter::once(&entry.op).chain(&entry.retry_inverse), &erased)).collect();
+        let references: Vec<_> = undo.iter().map(|entry| HistoryReferences::of(std::iter::once(&entry.op).chain(&entry.retry_inverse))).collect();
+        let names: HashSet<_> = references.iter().flat_map(|refs| &refs.sources).filter_map(|(_, path)| path.file_name()).collect();
+        let relevant = |path: &Path| path.file_name().is_some_and(|name| names.contains(name));
+        let mut missing = MissingOriginals::default();
+        for path in erased_paths.iter().map(Path::new).filter(|path| relevant(path)) {
+            missing.add(path);
+        }
         let split_restores: Vec<_> = undo.iter().zip(&references).map(|(entry, refs)| can_split_restores(entry, refs)).collect();
         let mut affected = vec![false; undo.len()];
-        unavailable.extend(references.iter().flat_map(|refs| refs.erased_restores.iter().copied()).filter(|id| self.catalog.photo(*id).is_none()));
 
         // When a whole step must be dropped, it may take away the only way to restore
         // another absent photo or stack. Follow those dependencies to older history.
         loop {
-            let count = unavailable.len() + affected_stacks.len();
+            let count = (unavailable.len(), affected_stacks.len(), missing.paths.len());
             for ((refs, &split), affected) in references.iter().zip(&split_restores).zip(&mut affected) {
-                if refs.erased_source || !refs.photos.is_disjoint(&unavailable) || !refs.stacks.is_disjoint(&affected_stacks) {
+                // An inverse for an unavailable photo cannot move its file back.
+                // Its old location is relevant only while no other file occupies it.
+                for &(id, path) in &refs.rename_targets {
+                    if unavailable.contains(&id) && relevant(path) {
+                        missing.add(path);
+                    }
+                }
+                let mut erased_source = false;
+                for &(restored, path) in &refs.sources {
+                    if missing.contains(path) {
+                        erased_source = true;
+                        unavailable.extend(restored.filter(|id| self.catalog.photo(*id).is_none()));
+                    }
+                }
+                if erased_source || !refs.photos.is_disjoint(&unavailable) || !refs.stacks.is_disjoint(&affected_stacks) {
                     if split {
                         affected_stacks.extend(
                             refs.stack_snapshots.iter().filter(|(_, photos)| photos.iter().any(|id| unavailable.contains(id))).map(|(id, _)| *id),
@@ -96,14 +118,14 @@ impl Session {
                     *affected = true;
                 }
             }
-            if count == unavailable.len() + affected_stacks.len() {
+            if count == (unavailable.len(), affected_stacks.len(), missing.paths.len()) {
                 break;
             }
         }
 
         let mut recovery = Vec::new();
         for ((mut entry, affected), split) in undo.into_iter().zip(affected).zip(split_restores) {
-            if affected && !retain_surviving_photo_edits(&mut entry, &unavailable, &affected_stacks, &erased, split) {
+            if affected && !retain_surviving_photo_edits(&mut entry, &unavailable, &affected_stacks, &mut missing, split) {
                 self.pending_sidecar_repairs.append(&mut entry.retry_sidecars);
                 if let Some(step) = entry.trash {
                     recovery.extend(step.into_recovery_groups());
@@ -122,29 +144,63 @@ impl Session {
     }
 }
 
+/// Missing leaf entries, keyed both by their recorded paths and by the
+/// resolved parent directory with the same leaf name. Resolve only parents
+/// of historical paths with a matching name, and cache them for this pass.
+#[derive(Default)]
+struct MissingOriginals {
+    paths: HashSet<PathBuf>,
+    checked: HashSet<PathBuf>,
+    folders: HashMap<OsString, HashSet<PathBuf>>,
+    resolved: HashMap<PathBuf, Option<PathBuf>>,
+}
+
+impl MissingOriginals {
+    fn add(&mut self, path: &Path) {
+        if !self.checked.insert(path.to_owned()) || !path.metadata().is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+            return;
+        }
+        self.paths.insert(path.to_owned());
+        if let Some((name, parent)) = path.file_name().zip(path.parent())
+            && let Some(parent) = self.resolved.entry(parent.to_owned()).or_insert_with(|| parent.canonicalize().ok())
+        {
+            self.folders.entry(name.to_owned()).or_default().insert(parent.clone());
+        }
+    }
+
+    fn contains(&mut self, path: &Path) -> bool {
+        if self.paths.contains(path) {
+            return true;
+        }
+        let Some((name, parent)) = path.file_name().zip(path.parent()) else { return false };
+        let Some(folders) = self.folders.get(name) else { return false };
+        self.resolved.entry(parent.to_owned()).or_insert_with(|| parent.canonicalize().ok()).as_ref().is_some_and(|p| folders.contains(p))
+    }
+}
+
 #[derive(Default)]
 struct HistoryReferences<'a> {
     photos: HashSet<PhotoId>,
     stacks: HashSet<StackId>,
     restores: Vec<PhotoId>,
-    erased_restores: Vec<PhotoId>,
+    sources: Vec<(Option<PhotoId>, &'a Path)>,
+    rename_targets: Vec<(PhotoId, &'a Path)>,
     stack_snapshots: Vec<(StackId, &'a [PhotoId])>,
-    erased_source: bool,
 }
 
 impl<'a> HistoryReferences<'a> {
-    fn of(ops: impl Iterator<Item = &'a Op>, erased: &HashSet<&Path>) -> Self {
+    fn of(ops: impl Iterator<Item = &'a Op>) -> Self {
         let mut references = Self::default();
         for op in ops {
             references.photos.extend(changed_photos(op));
             for step in steps(op) {
-                let was_erased = original_path(step).is_some_and(|path| erased.contains(Path::new(path)));
-                references.erased_source |= was_erased;
+                if let Some(path) = original_path(step) {
+                    let restored = if let Op::AddPhoto { photo } = step { Some(photo.id) } else { None };
+                    references.sources.push((restored, Path::new(path)));
+                }
                 match step {
-                    Op::AddPhoto { photo } => {
-                        references.restores.push(photo.id);
-                        references.erased_restores.extend(was_erased.then_some(photo.id));
-                    }
+                    Op::AddPhoto { photo } => references.restores.push(photo.id),
+                    Op::SetFile { id, source: Source::File { path }, .. } => references.rename_targets.push((*id, Path::new(path))),
                     Op::AddStack { stack } => references.add_stack(stack.id, &stack.photos),
                     Op::SetStack { id, photos, .. } => references.add_stack(*id, photos),
                     Op::RemoveStack { id } => {
@@ -227,7 +283,7 @@ fn retain_surviving_photo_edits(
     entry: &mut UndoEntry,
     unavailable: &HashSet<PhotoId>,
     stacks: &HashSet<StackId>,
-    erased: &HashSet<&Path>,
+    missing: &mut MissingOriginals,
     split: bool,
 ) -> bool {
     if !split
@@ -240,14 +296,14 @@ fn retain_surviving_photo_edits(
         return false;
     }
 
-    fn retain(op: &mut Op, unavailable: &HashSet<PhotoId>, stacks: &HashSet<StackId>, erased: &HashSet<&Path>) -> bool {
+    fn retain(op: &mut Op, unavailable: &HashSet<PhotoId>, stacks: &HashSet<StackId>, missing: &mut MissingOriginals) -> bool {
         match op {
             Op::Batch { ops } => {
-                ops.retain_mut(|op| retain(op, unavailable, stacks, erased));
+                ops.retain_mut(|op| retain(op, unavailable, stacks, missing));
                 !ops.is_empty()
             }
             Op::AddPhoto { photo } => {
-                !unavailable.contains(&photo.id) && !matches!(&photo.source, Source::File { path } if erased.contains(Path::new(path)))
+                !unavailable.contains(&photo.id) && !matches!(&photo.source, Source::File { path } if missing.contains(Path::new(path)))
             }
             Op::SetDeleted { id, .. } => !unavailable.contains(id),
             Op::AddStack { stack } => !stacks.contains(&stack.id),
@@ -256,7 +312,7 @@ fn retain_surviving_photo_edits(
         }
     }
 
-    retain(&mut entry.op, unavailable, stacks, erased) && (!split || steps(&entry.op).any(|op| matches!(op, Op::AddPhoto { .. })))
+    retain(&mut entry.op, unavailable, stacks, missing) && (!split || steps(&entry.op).any(|op| matches!(op, Op::AddPhoto { .. })))
 }
 
 fn remove_album_references(op: &mut Op, gone: &HashSet<PhotoId>) {

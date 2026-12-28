@@ -5,7 +5,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use lightcraft_catalog::{Aspects, Catalog, Op, PhotoId, Source};
+use lightcraft_catalog::{Aspects, Catalog, CatalogError, Op, PhotoId, Source};
 
 use crate::trash_job::EraseIdentity;
 use crate::{EngineError, Result, Session, cmd};
@@ -93,7 +93,7 @@ pub struct DiskDeletionCheck {
     library: u64,
     revision: u64,
     paths: Vec<(PhotoId, String)>,
-    /// Only the final scan can authorize removal, and only for these approved files.
+    /// Only an approval scan can authorize removal, and only for these originals.
     approval: Option<(Arc<[DiskOriginal]>, HashSet<String>)>,
 }
 
@@ -102,7 +102,7 @@ pub struct CheckedDiskDeletion {
     library: u64,
     revision: u64,
     originals: Arc<[DiskOriginal]>,
-    final_scan: Option<ScannedOriginals>,
+    approval_scan: Option<ScannedOriginals>,
 }
 
 impl CheckedDiskDeletion {
@@ -131,9 +131,9 @@ impl DiskDeletionCheck {
             Some(_) => return Err(cmd::bad(COMMAND, "The originals differ from the approved deletion")),
             None => None,
         };
-        let final_check = history.is_some();
+        let approved = history.is_some();
         let scanned = scan_originals(&originals, self.paths.iter().map(|(id, path)| (*id, path.as_str())), history.unwrap_or_default(), &cancelled)?;
-        Ok(CheckedDiskDeletion { library: self.library, revision: self.revision, originals, final_scan: final_check.then_some(scanned) })
+        Ok(CheckedDiskDeletion { library: self.library, revision: self.revision, originals, approval_scan: approved.then_some(scanned) })
     }
 }
 
@@ -192,21 +192,25 @@ fn scan_originals<'a>(
 
     for (_, path) in paths.filter(|(id, _)| !selected_ids.contains(id)) {
         check_cancelled(cancelled)?;
-        if selected_paths.contains(path) {
-            return Err(shared(path));
-        }
-        if selected_keys.is_empty() {
-            continue;
-        }
-        match file_key(Path::new(path)) {
-            Ok(key) if selected_keys.contains_key(&key) => return Err(shared(path)),
-            Ok(_) => {}
-            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {}
-            Err(e) => return Err(cmd::bad(COMMAND, format!("Could not check whether {path} shares an original: {e}"))),
-        }
+        check_owner(path, &selected_paths, &selected_keys)?;
     }
     check_cancelled(cancelled)?;
     Ok(ScannedOriginals { keys, historical_aliases })
+}
+
+fn check_owner(path: &str, selected_paths: &HashSet<&str>, selected_keys: &HashMap<&FileKey, &DiskOriginal>) -> lightcraft_catalog::Result<()> {
+    if selected_paths.contains(path) {
+        return Err(CatalogError::Invalid(shared_original(path)));
+    }
+    if selected_keys.is_empty() {
+        return Ok(());
+    }
+    match file_key(Path::new(path)) {
+        Ok(key) if selected_keys.contains_key(&key) => Err(CatalogError::Invalid(shared_original(path))),
+        Ok(_) => Ok(()),
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => Ok(()),
+        Err(e) => Err(CatalogError::Invalid(format!("Could not check whether {path} shares an original: {e}"))),
+    }
 }
 
 impl Session {
@@ -219,12 +223,11 @@ impl Session {
         }
     }
 
-    /// Accept the approval scan and take a fresh snapshot for the final owner scan.
-    pub fn recheck_disk_deletion(&self, checked: &CheckedDiskDeletion) -> Result<DiskDeletionCheck> {
-        self.validate_checked_deletion(checked)?;
+    /// Snapshot ownership and history for the background check of these approved originals.
+    pub fn disk_deletion_approval(&self, originals: Arc<[DiskOriginal]>) -> DiskDeletionCheck {
         let mut check = self.disk_deletion_check();
-        check.approval = Some((checked.originals.clone(), self.historical_original_paths()));
-        Ok(check)
+        check.approval = Some((originals, self.historical_original_paths()));
+        check
     }
 
     /// Compare live catalog references with the check made off the session thread.
@@ -264,7 +267,8 @@ impl Session {
     pub fn delete_originals(&mut self, originals: &[DiskOriginal]) -> Result<DeletionReport> {
         self.delete_originals_with(originals, |s| {
             s.check_original_records(originals)?;
-            scan_originals(originals, file_paths(&s.catalog), s.historical_original_paths(), &|| false)
+            // The guarded apply checks ownership on this same thread.
+            scan_originals(originals, std::iter::empty(), s.historical_original_paths(), &|| false)
         })
     }
 
@@ -273,7 +277,7 @@ impl Session {
         let originals = checked.originals.clone();
         self.delete_originals_with(&originals, |s| {
             s.validate_checked_deletion(&checked)?;
-            checked.final_scan.ok_or_else(|| cmd::bad(COMMAND, "A final ownership check is required before deletion"))
+            checked.approval_scan.ok_or_else(|| cmd::bad(COMMAND, "An approval check is required before deletion"))
         })
     }
 
@@ -294,9 +298,16 @@ impl Session {
             s.end_interaction()?;
             let ids: Vec<_> = originals.iter().map(|o| o.id).collect();
             let availability = s.media.availability.clone();
-            // Keep each identity check and unlink in the guarded catalog change. The
-            // full owner scan is complete before this point, so it holds neither guard.
-            s.remove_irreversibly_with(&ids, &scanned.historical_aliases, || {
+            s.remove_irreversibly_with(&ids, &scanned.historical_aliases, |catalog| {
+                let selected_ids: HashSet<_> = ids.iter().copied().collect();
+                let selected_paths = originals.iter().map(|original| original.path.as_str()).collect();
+                let selected_keys = originals.iter().zip(&scanned.keys).filter_map(|(original, key)| Some((key.as_ref().ok()?, original))).collect();
+                // The filesystem can change after the worker completes without a catalog edit.
+                // Check every other owner before the first unlink with both guards held.
+                for (_, path) in file_paths(catalog).filter(|(id, _)| !selected_ids.contains(id)) {
+                    check_owner(path, &selected_paths, &selected_keys)?;
+                }
+
                 let mut gone = Vec::new();
                 for (original, key) in originals.iter().zip(&scanned.keys) {
                     match key.as_ref().map_err(Clone::clone).and_then(|key| original.unlink(key)) {
@@ -308,7 +319,7 @@ impl Session {
                     }
                 }
                 removed = gone.len();
-                gone
+                Ok(gone)
             })?;
             if removed > 0 {
                 cmd::library::select_after_deletion(s, &before);
@@ -327,14 +338,14 @@ impl Session {
     /// Obtain the normal file coordination guards for all candidates before deciding which
     /// records can leave. The apply callback runs with both guards held.
     pub(crate) fn remove_irreversibly(&mut self, ids: &[PhotoId], remove_files: impl FnOnce() -> Vec<PhotoId>) -> Result<()> {
-        self.remove_irreversibly_with(ids, &HashMap::new(), remove_files)
+        self.remove_irreversibly_with(ids, &HashMap::new(), |_| Ok(remove_files()))
     }
 
     fn remove_irreversibly_with(
         &mut self,
         ids: &[PhotoId],
         historical_aliases: &HashMap<PhotoId, Vec<String>>,
-        remove_files: impl FnOnce() -> Vec<PhotoId>,
+        remove_files: impl FnOnce(&Catalog) -> lightcraft_catalog::Result<Vec<PhotoId>>,
     ) -> Result<()> {
         if ids.is_empty() {
             return Ok(());
@@ -344,7 +355,7 @@ impl Session {
         let applied = self.apply_through(
             candidates,
             |catalog, _| {
-                let removed = remove_files();
+                let removed = remove_files(catalog)?;
                 if removed.is_empty() {
                     return Ok(Op::Batch { ops: Vec::new() });
                 }

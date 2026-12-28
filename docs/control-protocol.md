@@ -356,10 +356,11 @@ before opening the dialog to see the full set. The command counts demo scenes in
 The request captures the selected photos, library, paths and file identities. Changing the current
 selection after the dialog opens still targets the captured photos. Before opening the confirmation
 and again after approval, LightCraft scans for shared originals, including aliases such as symlinked
-parent folders. Once the session accepts the approval scan, a worker checks all catalog paths again.
-It compares file identities even when folder timestamps are unchanged. If it finds a shared
-original, the request stops before any erasure. Other applications can still change links after
-the final scan, so avoid reorganizing files until the request finishes.
+parent folders. After the approval scan, the session checks every unselected original again
+inside the guarded catalog operation, immediately before the first unlink. A shared original or
+an ownership check error stops the entire request before erasure. The final check uses live
+file identities and may take longer on a slow drive. Other applications can still change links
+after that check.
 
 The scans run in the activity stack as `deleteFromDiskCheck`. Cancel that activity to
 stop the check. `engine.execute`, `ui.menu.invoke` and `ui.dialog.confirm` reply when their work

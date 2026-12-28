@@ -427,12 +427,12 @@ fn assert_late_alias_is_refused(h: &mut Headless, ids: &[u64], paths: &[String],
     assert!(matches!(crate::control::handle(&mut h.app, &ctx, &request), crate::control::Outcome::Later));
     crate::tasks::wait_until_ready(&mut h.app, "Checking originals for deletion");
 
-    // Change only the filesystem after the first approval scan has completed.
+    // Change only the filesystem after the approval worker finishes, just before apply.
     let revision = h.app.session.catalog.revision;
     change_files();
     assert_eq!(h.app.session.catalog.revision, revision);
     assert!(response.try_recv().is_err());
-    assert!(crate::tasks::wait(&mut h.app, &ctx, T), "both approval checks finished");
+    crate::tasks::poll(&mut h.app, &ctx);
 
     let reply = response.try_recv().expect("approval was refused through the original request");
     assert_eq!(reply["ok"], false, "{reply}");
@@ -502,11 +502,34 @@ fn unrelated_folder_content_changed_after_approval_scan_does_not_refuse_deletion
     assert!(matches!(crate::control::handle(&mut h.app, &ctx, &request), crate::control::Outcome::Later));
     crate::tasks::wait_until_ready(&mut h.app, "Checking originals for deletion");
     let unrelated = dir.file("unrelated.jpg");
-    assert!(crate::tasks::wait(&mut h.app, &ctx, T), "both approval checks finished");
+    crate::tasks::poll(&mut h.app, &ctx);
 
     let reply = response.try_recv().expect("erasure replied through the original approval request");
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["result"]["deletedFromDisk"], 1);
     assert!(!exists(&paths[0]) && !in_library(&h, ids[0]));
     assert!(exists(&unrelated) && exists(&paths[1]) && in_library(&h, ids[1]));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unverifiable_owner_after_approval_blocks_the_entire_batch() {
+    let dir = Scratch::new("late-owner-error");
+    let (mut h, ids, paths) = app(&dir, &["first.jpg", "second.jpg", "other.jpg"]);
+    run(&mut h, "library.select", json!({"ids": &ids[..2]}));
+    let asked = invoke(&mut h, "photo.deleteFromDisk");
+    let ctx = h.view.ctx.clone();
+    let (request, response) = crate::control::ControlRequest::new("ui.dialog.confirm", approve(&asked));
+    assert!(matches!(crate::control::handle(&mut h.app, &ctx, &request), crate::control::Outcome::Later));
+    crate::tasks::wait_until_ready(&mut h.app, "Checking originals for deletion");
+    let owner = Path::new(&paths[2]);
+    replace_with_symlink(owner, owner);
+    crate::tasks::poll(&mut h.app, &ctx);
+
+    let reply = response.try_recv().expect("guarded ownership error replied through the approval request");
+    assert_eq!(reply["ok"], false, "{reply}");
+    let error = reply["error"].as_str().unwrap_or_default();
+    assert!(error.contains("Could not check whether") && error.contains(&paths[2]), "{reply}");
+    assert!(paths[..2].iter().all(|path| exists(path)));
+    assert!(ids.iter().all(|&id| in_library(&h, id)));
 }
