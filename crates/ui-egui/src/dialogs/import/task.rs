@@ -1,10 +1,40 @@
-use super::scan::{busy_synchronizing, running};
+use super::scan::{busy_importing, running};
 use super::{ImportDialog, ImportUprightMode, ImportWarning, ImportWarningCode, LightcraftApp, Ordering, Value, json, recipe_items};
+use crate::{auto_import_undo_tag, strip_auto_import_undo_tag};
 
-/// Files per batch in the browser build (each batch joins the catalog as it is ready, so the
-/// progress window updates); the desktop's worker uses [`lightcraft_engine::import::batch_size`].
+/// Most files prepared in one frame in the browser build, the size of [`lightcraft_engine::import::batch_size`] there.
+/// The build has no worker, so [`lightcraft_engine::import::ImportJob::prepare_files`] runs on the UI thread, and a
+/// file may end with a thumbnail decode for Auto white balance. A frame prepares files one at a time (files that share
+/// a stem together, [`stem_groups`]) until [`FRAME_BUDGET`] is spent or this many are done, and the files of one frame
+/// join the catalog together.
 #[cfg(target_arch = "wasm32")]
 const BATCH: usize = 8;
+
+/// Identifies one Auto Import while it tags its own undo steps (see [`ImportTask::undo_group`]).
+static NEXT_UNDO_GROUP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// `files` in groups that share a stem (the path without its extension, case-insensitive), in the order each group first
+/// appears. A group is prepared in one call, so a TIFF listed before its raw does not take the raw's stem sidecar: a
+/// later call can't take it back ([`lightcraft_engine::import::ImportJob::prepare_files`]).
+#[cfg(any(target_arch = "wasm32", test))]
+pub(super) fn stem_groups(files: Vec<String>) -> std::collections::VecDeque<Vec<String>> {
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for f in files {
+        let key = std::path::Path::new(&f).with_extension("").to_string_lossy().to_lowercase();
+        let g = *at.entry(key).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[g].push(f);
+    }
+    groups.into()
+}
+
+/// Time a frame may spend preparing files in the browser: under a 16.7 ms frame at 60 Hz, leaving room for drawing.
+/// A frame overruns it by at most one group of files; files that decode nothing take 8 per frame.
+#[cfg(target_arch = "wasm32")]
+const FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
 
 /// A running import (see the module docs). The file-system work — expanding folders, probing,
 /// reading sidecars, copying or placing files — runs on a worker thread
@@ -41,9 +71,14 @@ pub struct ImportTask {
     pub kept_own_profile: usize,
     /// Structured diagnostics from foreign XMP develop settings.
     pub warnings: Vec<ImportWarning>,
+    /// Copy as DNG: why each raw was copied as it is instead.
+    not_converted: Vec<String>,
     /// Why each imported photo that converts a negative has no measurement of its scan.
     not_measured: Vec<String>,
     undo0: usize,
+    /// Auto Import: marks its undo entries so the end folds only its own steps, even when another
+    /// caller committed in between (and even when the history is at its cap).
+    undo_group: Option<u64>,
     first: Option<u64>,
     /// Reading a folder for the Local view: the photos stay out of the library, and nothing is
     /// selected or announced as added.
@@ -189,6 +224,7 @@ impl ImportTask {
     /// An Auto Import (see [`ImportTask::auto`]).
     pub fn auto(mut self) -> Self {
         self.auto = true;
+        self.undo_group = Some(NEXT_UNDO_GROUP.fetch_add(1, Ordering::Relaxed));
         self
     }
 
@@ -204,7 +240,7 @@ enum Runner {
     #[cfg(not(target_arch = "wasm32"))]
     Thread(std::sync::mpsc::Receiver<lightcraft_engine::import::Prepared>),
     #[cfg(target_arch = "wasm32")]
-    Inline { job: Box<lightcraft_engine::import::ImportJob>, queue: Vec<String>, files: Option<std::collections::VecDeque<String>> },
+    Inline { job: Box<lightcraft_engine::import::ImportJob>, queue: Vec<String>, files: Option<std::collections::VecDeque<Vec<String>>> },
 }
 
 struct ImportRun {
@@ -309,16 +345,24 @@ impl ImportRun {
                     return None;
                 }
                 if files.is_none() {
-                    *files = Some(job.expand(queue).into());
+                    *files = Some(stem_groups(job.expand(queue)));
                     return Some(Vec::new());
                 }
                 let Some(files) = files.as_mut() else { return None };
                 if files.is_empty() {
                     return None;
                 }
-                let n = files.len().min(BATCH);
-                let batch: Vec<String> = files.drain(..n).collect();
-                Some(vec![job.prepare_files(batch, &self.cancel)])
+                let start = web_time::Instant::now();
+                // one commit per frame: the files prepared in it join the catalog together
+                let mut out = lightcraft_engine::import::Prepared::default();
+                let mut n = 0;
+                while n < BATCH && (n == 0 || start.elapsed() < FRAME_BUDGET) {
+                    let Some(group) = files.pop_front() else { break };
+                    n += group.len();
+                    // (files that share a stem go in one call, so a raw keeps its stem sidecar from a TIFF listed before it)
+                    out.absorb(job.prepare_files(group, &self.cancel));
+                }
+                Some(vec![out])
             }
         }
     }
@@ -327,7 +371,7 @@ impl ImportRun {
 /// Start importing the dialog's checked files (the dialog's OK / `ui.dialog.confirm`). Refused while another
 /// import runs: replacing `app.import` would stop its worker.
 pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String> {
-    busy_synchronizing(app)?;
+    busy_importing(app)?;
     // a Lightroom catalog import owns the catalog until it ends (its photos may share a file's content), as for a drop
     if app.lightroom.is_some() {
         return Err(crate::i18n::tr("Finish Lightroom catalog import before adding photos").to_string());
@@ -392,12 +436,16 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
             params["backup"] = json!(d.backup.trim());
         }
     }
+    let new_album = d.new_album.as_deref().map(str::trim).filter(|_| d.album.is_none());
+    if new_album == Some("") {
+        return Err(crate::i18n::tr("Enter a name for the new album.").to_owned());
+    }
     // the params are checked before a new album is created, so a refused import leaves no album
     let mut check = params.clone();
     check["paths"] = json!(queue);
     lightcraft_engine::cmd::library::import_params(&app.session, &check).map_err(|e| e.to_string())?;
-    if d.album.is_none() && !d.new_album.trim().is_empty() {
-        let r = app.session.execute("album.create", &json!({"name": d.new_album.trim()})).map_err(|e| e.to_string())?;
+    if let Some(name) = new_album {
+        let r = app.session.execute("album.create", &json!({"name": name})).map_err(|e| e.to_string())?;
         if let Some(a) = r["id"].as_u64() {
             params["album"] = json!(a);
         }
@@ -412,7 +460,7 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
 
 /// Start importing `paths` (files or folders) in the background, e.g. dropped on the window.
 pub fn start_paths(app: &mut LightcraftApp, paths: Vec<String>) -> Result<Value, String> {
-    busy_synchronizing(app)?;
+    busy_importing(app)?;
     if running(app) {
         return Err(crate::i18n::tr("An import is running").to_string());
     }
@@ -430,7 +478,7 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
         if task.browse {
             // A folder browsed meanwhile joins the view once the synchronize is over: each would ready its files
             // against the library as it was, so both could add the same file.
-            if busy_synchronizing(app).is_err() {
+            if busy_importing(app).is_err() {
                 app.import = Some(task);
                 return;
             }
@@ -484,6 +532,11 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     // batch may restore a photo whose file is leaving.
     let batches = if app.trash_run.is_some() { Some(Vec::new()) } else { run.next_batches() };
     let finished = batches.is_none();
+    // (here the frames do the work, so the next one follows at once)
+    #[cfg(target_arch = "wasm32")]
+    if !finished {
+        ctx.request_repaint();
+    }
     if task.left.as_ref().is_some_and(|(sel, source)| *sel != app.session.selection || *source != app.session.source) {
         task.moved_on = true;
     }
@@ -512,8 +565,7 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     if finished && !task.cleanup_started {
         // Close the import undo group before the user can edit during cleanup.
-        let steps = app.session.undo.len().saturating_sub(task.undo0);
-        app.session.merge_undo(steps, &undo_label(&task));
+        close_undo_group(app, &task);
         task.cleanup_started = true;
         if let Some(guard) = &task.guard {
             guard.set_cancellable(false);
@@ -526,14 +578,31 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     finish(app, ctx, task);
 }
 
+/// Run one import's catalog commits, marking its new undo entries when it is an Auto Import.
+/// `Session::commits` counts every commit, including those the full history drops, so the new
+/// entries are exactly the last `commits - before` entries.
+fn commit_tracked<T>(app: &mut LightcraftApp, group: Option<u64>, f: impl FnOnce(&mut lightcraft_engine::Session) -> T) -> T {
+    let before = app.session.commits();
+    let result = f(&mut app.session);
+    let Some(group) = group else { return result };
+    let new = app.session.commits().wrapping_sub(before) as usize;
+    let tag = auto_import_undo_tag(group);
+    for entry in app.session.undo.iter_mut().rev().take(new) {
+        entry.label.push_str(&tag);
+    }
+    result
+}
+
 /// Add one readied batch to the catalog (an undo step merged into the import's at the end).
 fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightcraft_engine::import::Prepared) {
     let Some(run) = task.run.as_ref() else { return };
     let n = prepared.len();
     let (opts, now, album, album_name) = (&run.opts, run.now.as_str(), run.album, run.album_name.clone());
-    let r = app.session.execute_fn("library.import", |s| {
-        let report = lightcraft_engine::import::commit_batch(s, opts, now, prepared, &mut task.cleanup)?;
-        lightcraft_engine::cmd::library::import_batch_done(s, report, album, album_name.as_deref())
+    let r = commit_tracked(app, task.undo_group, |s| {
+        s.execute_fn("library.import", |s| {
+            let report = lightcraft_engine::import::commit_batch(s, opts, now, prepared, &mut task.cleanup)?;
+            lightcraft_engine::cmd::library::import_batch_done(s, report, album, album_name.as_deref())
+        })
     });
     match r {
         Ok(v) => {
@@ -572,6 +641,11 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
                 v["warnings"].as_array().into_iter().flatten().filter_map(|warning| serde_json::from_value(warning.clone()).ok()).collect();
             log_warnings(&warnings);
             task.warnings.extend(warnings);
+            for k in v["notConverted"].as_array().into_iter().flatten() {
+                let reason = k["reason"].as_str().unwrap_or_default();
+                log::warn!("import: {} is not a DNG: {reason}", k["path"].as_str().unwrap_or(""));
+                task.not_converted.push(reason.to_string());
+            }
             for n in v["notMeasured"].as_array().into_iter().flatten() {
                 let reason = n["reason"].as_str().unwrap_or_default();
                 log::warn!("import: the scan of photo {} was not measured: {reason}", n["id"]);
@@ -770,6 +844,62 @@ fn undo_label(task: &ImportTask) -> String {
     }
 }
 
+/// Fold Auto Import's tagged undo entries into one, leaving every other caller's entries alone.
+/// The entries can be interleaved and the history can be at its cap, so they are moved together
+/// for [`Session::merge_undo`] and the merged step goes back where the first one was.
+fn merge_auto_undo(app: &mut LightcraftApp, task: &ImportTask, label: &str) {
+    let Some(group) = task.undo_group else { return };
+    let tag = auto_import_undo_tag(group);
+    let is_own = |entry: &lightcraft_engine::UndoEntry| entry.label.ends_with(&tag);
+    let first = app.session.undo.iter().position(&is_own);
+    let n = app.session.undo.iter().filter(|entry| is_own(entry)).count();
+    if n >= 2 {
+        let old_len = app.session.undo.len();
+        let mut was_own = Vec::with_capacity(old_len);
+        let mut rest = Vec::with_capacity(old_len - n);
+        let mut own = Vec::with_capacity(n);
+        for entry in std::mem::take(&mut app.session.undo) {
+            let mine = is_own(&entry);
+            was_own.push(mine);
+            if mine { own.push(entry) } else { rest.push(entry) }
+        }
+        app.session.undo = rest;
+        app.session.undo.extend(own);
+        app.session.merge_undo(n, label);
+        let merged = app.session.undo.len() == old_len - n + 1 && app.session.undo.last().is_some_and(|entry| entry.label == label);
+        if merged {
+            // `first` is the number of other steps that were below the first own step; the
+            // partition kept their order, so the merged step belongs at that index.
+            if let Some(entry) = app.session.undo.pop() {
+                app.session.undo.insert(first.unwrap_or(0).min(app.session.undo.len()), entry);
+            }
+        } else {
+            // merge_undo refuses folder moves and partly applied file steps: put the original
+            // order back, without the tags.
+            let own = app.session.undo.split_off(old_len - n);
+            let mut rest = std::mem::take(&mut app.session.undo).into_iter();
+            let mut own = own.into_iter();
+            app.session.undo = was_own.into_iter().filter_map(|mine| if mine { own.next() } else { rest.next() }).collect();
+        }
+    }
+    for entry in app.session.undo.iter_mut().chain(app.session.redo.iter_mut()) {
+        strip_auto_import_undo_tag(&mut entry.label);
+    }
+}
+
+/// Fold the import's catalog commits into one undo step.
+fn close_undo_group(app: &mut LightcraftApp, task: &ImportTask) {
+    let label = undo_label(task);
+    if task.undo_group.is_some() {
+        // Auto Import commits on several frames, so other callers may have committed in between:
+        // merge only its own steps, including when the history is at its cap.
+        merge_auto_undo(app, task, &label);
+    } else {
+        let steps = app.session.undo.len().saturating_sub(task.undo0);
+        app.session.merge_undo(steps, &label);
+    }
+}
+
 /// The import is done (or cancelled): one undo step, show and select the first photo (unless the
 /// user chose another meanwhile), say what happened.
 fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
@@ -816,11 +946,23 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
     }
 }
 
-/// What an import has to warn about, one paragraph each: XMP settings that were not carried over, and scans that were
-/// converted without a measurement. Empty when there is nothing.
+/// What an import has to warn about, one paragraph each: XMP settings that were not carried over, raws that were not
+/// copied as DNG, and scans that were converted without a measurement. Empty when there is nothing.
 fn import_notes(task: &ImportTask) -> String {
     let warnings = (!task.warnings.is_empty()).then(|| xmp_warnings_text(&task.warnings));
-    warnings.into_iter().chain(not_measured_text(&task.not_measured)).collect::<Vec<_>>().join("\n\n")
+    warnings.into_iter().chain(not_converted_text(&task.not_converted)).chain(not_measured_text(&task.not_measured)).collect::<Vec<_>>().join("\n\n")
+}
+
+/// The toast for the raws Copy as DNG copied as they are: how many, and why when that is the same for all.
+fn not_converted_text(reasons: &[String]) -> Option<String> {
+    let why = reasons.first()?;
+    let count = reasons.len();
+    let s = crate::i18n::plural_s(count);
+    Some(if reasons.iter().all(|r| r == why) {
+        crate::i18n::tr_format!("{count} raw photo{} copied without converting to DNG: {why}", s, count = count, why = why)
+    } else {
+        crate::i18n::tr_format!("{count} raw photo{} copied without converting to DNG. See the log for details.", s, count = count)
+    })
 }
 
 /// The toast for the photos an import converted without a measurement: the reason for one, the count for several.
@@ -963,6 +1105,94 @@ fn show_existing(app: &mut LightcraftApp, ctx: &egui::Context, existing: &[u64])
 }
 
 #[cfg(test)]
+mod tests {
+    use super::*;
+    use lightcraft_catalog::{AlbumId, Op, Photo, PhotoId, Source};
+    use lightcraft_engine::Session;
+
+    // `lightcraft_engine::UNDO_LIMIT` is private; this is its value.
+    const UNDO_CAP: usize = 1000;
+
+    fn photo(id: u64, name: &str) -> Photo {
+        Photo::new(PhotoId(id), Source::File { path: format!("/{name}") }, name, "JPEG", 48, 32, "2026-01-02T03:04:05")
+    }
+
+    fn auto_task() -> ImportTask {
+        let mut task = ImportTask::new(Vec::new(), json!({}), 0, false).auto();
+        task.imported = 1;
+        task
+    }
+
+    fn add_photo(session: &mut Session, id: u64, name: &str, label: &str) {
+        session.commit(label, Op::AddPhoto { photo: Box::new(photo(id, name)) }).unwrap();
+    }
+
+    /// Auto Import adds a photo, creates an album, and adds the photo to it in several commits.
+    /// An unrelated commit lands between them. Only Auto Import's commits become one undo step.
+    #[test]
+    fn auto_import_merges_only_its_own_undo_entries() {
+        let mut app = LightcraftApp::new(Session::new(), crate::Services::default());
+        let task = auto_task();
+        commit_tracked(&mut app, task.undo_group, |s| {
+            add_photo(s, 1, "auto.jpg", "Add 1 Photo");
+            s.execute("album.create", &json!({"name": "Auto Album"})).unwrap();
+        });
+        add_photo(&mut app.session, 2, "other.jpg", "Unrelated");
+        let album = app.session.catalog.albums().find(|a| a.name == "Auto Album").unwrap().id;
+        commit_tracked(&mut app, task.undo_group, |s| {
+            s.selection = lightcraft_engine::Selection::single(PhotoId(1));
+            s.execute("album.addPhotos", &json!({"id": album.0, "ids": [1]})).unwrap();
+        });
+        close_undo_group(&mut app, &task);
+
+        let labels = app.session.undo.iter().map(|e| e.label.as_str()).collect::<Vec<_>>();
+        assert_eq!(labels, ["Add 1 Photo", "Unrelated"], "the interleaved commit stays separate");
+        assert!(app.session.catalog.album(album).unwrap().photos.contains(&PhotoId(1)));
+
+        app.session.undo_step().unwrap();
+        assert!(app.session.catalog.photo(PhotoId(2)).is_none(), "the unrelated step undoes first");
+        assert!(app.session.catalog.photo(PhotoId(1)).is_some());
+        app.session.undo_step().unwrap();
+        assert!(app.session.catalog.photo(PhotoId(1)).is_none(), "one undo removes the imported photo");
+        assert!(app.session.catalog.album(album).is_none(), "and the album it created");
+    }
+
+    /// At the undo cap, committing does not grow `undo.len()`, so the old length-based merge
+    /// found zero steps. The tagged steps still merge, with their album membership, while the
+    /// unrelated commit after them stays a separate step.
+    #[test]
+    fn auto_import_merges_its_own_undo_entries_at_the_history_cap() {
+        let mut app = LightcraftApp::new(Session::new(), crate::Services::default());
+        let album = app.session.execute("album.create", &json!({"name": "Destination"})).unwrap()["id"].as_u64().unwrap();
+        for i in 0..UNDO_CAP {
+            add_photo(&mut app.session, 10_000 + i as u64, &format!("old-{i}.jpg"), "Old");
+        }
+        assert_eq!(app.session.undo.len(), UNDO_CAP, "the history is at its cap");
+        let task = auto_task();
+        commit_tracked(&mut app, task.undo_group, |s| add_photo(s, 1, "auto.jpg", "Add 1 Photo"));
+        add_photo(&mut app.session, 2, "other.jpg", "Unrelated");
+        commit_tracked(&mut app, task.undo_group, |s| {
+            s.selection = lightcraft_engine::Selection::single(PhotoId(1));
+            s.execute("album.addPhotos", &json!({"id": album, "ids": [1]})).unwrap();
+        });
+        assert_eq!(app.session.undo.len(), UNDO_CAP, "commits at the cap do not grow the history");
+        close_undo_group(&mut app, &task);
+
+        let labels = app.session.undo.iter().map(|e| e.label.as_str()).collect::<Vec<_>>();
+        assert_eq!(labels.len(), UNDO_CAP - 1, "two Auto Import steps became one");
+        assert_eq!(&labels[labels.len() - 2..], ["Add 1 Photo", "Unrelated"]);
+        assert!(app.session.catalog.album(AlbumId(album)).unwrap().photos.contains(&PhotoId(1)));
+
+        app.session.undo_step().unwrap();
+        assert!(app.session.catalog.photo(PhotoId(2)).is_none(), "the unrelated step undoes first");
+        assert!(app.session.catalog.photo(PhotoId(1)).is_some());
+        app.session.undo_step().unwrap();
+        assert!(app.session.catalog.photo(PhotoId(1)).is_none(), "one undo removes the imported photo");
+        assert!(!app.session.catalog.album(AlbumId(album)).unwrap().photos.contains(&PhotoId(1)), "and its album membership");
+    }
+}
+
+#[cfg(test)]
 mod kept_profile_tests {
     use super::*;
 
@@ -1049,11 +1279,13 @@ mod kept_profile_tests {
             mode: None,
             fields: vec!["Foo".into()],
         });
+        browse.not_converted.push("no infrared in a DNG".into());
         browse.not_measured.push("too dark".into());
         quiet_finish(&mut app, &ctx, &browse);
         let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
         let at = |text: &str| toast.find(text).unwrap_or_else(|| panic!("no “{text}” in {toast}"));
-        let order = [at("2 photos not readable"), at("kept its own profile"), at("Import warnings"), at("could not be measured")];
-        assert!(order.is_sorted(), "the count, then the kept profile, the warnings and the scan note: {toast}");
+        let order =
+            [at("2 photos not readable"), at("kept its own profile"), at("Import warnings"), at("no infrared in a DNG"), at("could not be measured")];
+        assert!(order.is_sorted(), "the count, then the kept profile, the warnings, the DNG note and the scan note: {toast}");
     }
 }

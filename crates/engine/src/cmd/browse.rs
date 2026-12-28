@@ -252,6 +252,11 @@ fn add_to_library(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Ok(json!({"added": 0}));
     }
+    // joining the library where it is, is adding in place
+    let staged = |id: &PhotoId| matches!(s.catalog.photo(*id).map(|p| &p.source), Some(Source::File { path }) if crate::camera_import::holds_staged(Path::new(path)));
+    if ids.iter().any(staged) {
+        return Err(bad("photo.addToLibrary", crate::camera_import::ADD_REFUSED));
+    }
     let n = ids.len();
     let ops = ids.into_iter().map(|id| Op::SetLocal { id, local: false }).collect();
     s.commit("Add to My Photos", Op::Batch { ops })?;

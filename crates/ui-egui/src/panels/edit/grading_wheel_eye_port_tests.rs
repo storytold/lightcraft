@@ -147,11 +147,14 @@ impl Frames {
         panic!("eye {key} was not naturally Tab reachable");
     }
 
-    fn eye_paths(&self, key: &str) -> usize {
+    /// The eye glyph's shapes on screen: its outline is a path, its pupil a circle.
+    fn eye_shapes(&self, key: &str) -> usize {
         let rect = self.rect(key).expand(1.0);
         self.shapes
             .iter()
-            .filter(|shape| matches!(&shape.shape, egui::Shape::Path(_)) && rect.contains_rect(shape.shape.visual_bounding_rect()))
+            .filter(|shape| {
+                matches!(&shape.shape, egui::Shape::Path(_) | egui::Shape::Circle(_)) && rect.contains_rect(shape.shape.visual_bounding_rect())
+            })
             .count()
     }
 
@@ -183,10 +186,10 @@ fn grading_eye_public_owner_geometry_and_focus_only_face_in_both_layouts() {
             assert!(element.stop.is_some(), "rest-hidden eye must still have a Tab stop");
             assert!(!h.ctx.memory(|m| m.has_focus(hit.id)), "{mode}/{key}: initial owner is focused");
             assert!(h.ctx.input(|i| i.pointer.hover_pos().is_none()));
-            assert_eq!(h.eye_paths(key), 0, "{mode}/{key}: unfocused, unhovered eye must be invisible");
+            assert_eq!(h.eye_shapes(key), 0, "{mode}/{key}: unfocused, unhovered eye must be invisible");
             h.tab_to(key);
             assert!(h.ctx.input(|input| input.pointer.hover_pos().is_none()));
-            assert!(h.eye_paths(key) >= 2, "keyboard focus alone reveals the eye glyph");
+            assert!(h.eye_shapes(key) >= 2, "keyboard focus alone reveals the eye glyph");
             assert!(
                 h.shapes.iter().any(|shape| matches!(&shape.shape,
                     egui::Shape::Rect(outline) if outline.stroke.width > 0.0 && rect.expand(4.0).contains_rect(outline.rect)
@@ -195,7 +198,7 @@ fn grading_eye_public_owner_geometry_and_focus_only_face_in_both_layouts() {
             );
             h.tap(Key::Tab);
             assert!(!h.ctx.memory(|m| m.has_focus(hit.id)), "{mode}/{key}: Tab did not leave owner");
-            assert_eq!(h.eye_paths(key), 0, "{mode}/{key}: ordinary blur must hide eye again");
+            assert_eq!(h.eye_shapes(key), 0, "{mode}/{key}: ordinary blur must hide eye again");
         }
         let h = Frames::new(mode);
         let node = &h.nodes[&h.hit("shadows").id];

@@ -656,6 +656,10 @@ pub fn defringe_params(s: &DevelopSettings, scale: f64) -> Option<DefringeParams
 /// pixels per reference pixel (output long edge / [`DEFRINGE_REF_LONG`]) so the fringe width is the same
 /// fraction of the image at any size.
 pub fn defringe(img: &mut Rgb32f, s: &DevelopSettings, scale: f64) {
+    defringe_for_source(img, s, scale, false);
+}
+
+pub(crate) fn defringe_for_source(img: &mut Rgb32f, s: &DevelopSettings, scale: f64, measured: bool) {
     let Some(DefringeParams { radius, purple: pr, green: gr, purple_strength: ps, green_strength: gs }) = defringe_params(s, scale) else {
         return;
     };
@@ -685,7 +689,13 @@ pub fn defringe(img: &mut Rgb32f, s: &DevelopSettings, scale: f64) {
                 continue;
             }
             let f = 1.0 - k.min(1.0);
-            *px = oklab_to_2020([ll, a * f, b * f]).map(|v| v.max(0.0));
+            // a colour with a channel below 0 (a source decoded for a look) fades to grey from where it is
+            *px = if measured && px.iter().any(|v| *v < 0.0) {
+                let [ll, a, b] = oklab_from_2020(*px);
+                oklab_to_2020([ll, a * f, b * f])
+            } else {
+                oklab_to_2020([ll, a * f, b * f]).map(|v| v.max(0.0))
+            };
         }
     });
 }

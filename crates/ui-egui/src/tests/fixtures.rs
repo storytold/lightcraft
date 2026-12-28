@@ -112,3 +112,50 @@ fn write_png(path: &std::path::Path, [w, h]: [usize; 2], pixel: impl Fn(usize, u
     let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
     std::fs::write(path, png).unwrap();
 }
+
+/// The lock on the library at `dir`, held by another process (a child running
+/// [`lock_holder_child`] as `program`) until this is dropped. A lock this process held itself would
+/// be refused as this process's own (issue #2683).
+pub(crate) struct LockInAnotherProcess(std::process::Child);
+
+pub(crate) fn lock_as_another_process(dir: &std::path::Path, program: &str) -> LockInAnotherProcess {
+    let locked = dir.join("child-locked");
+    let _ = std::fs::remove_file(&locked);
+    let exe = std::env::current_exe().unwrap();
+    let child = std::process::Command::new(exe)
+        .args(["--exact", "tests::fixtures::lock_holder_child", "--ignored", "--test-threads=1"])
+        .env("LC_LOCK_CHILD_DIR", dir)
+        .env("LC_LOCK_CHILD_PROGRAM", program)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut holder = LockInAnotherProcess(child);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !locked.exists() {
+        assert!(holder.0.try_wait().unwrap().is_none(), "child exited before locking");
+        assert!(std::time::Instant::now() < deadline, "child never locked");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let _ = std::fs::remove_file(&locked);
+    holder
+}
+
+impl Drop for LockInAnotherProcess {
+    /// The child is killed, and its lock is gone once this returns.
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Run by [`lock_as_another_process`] in a child process: take the lock, say so, and wait to be killed.
+#[test]
+#[ignore = "helper process for lock_as_another_process"]
+fn lock_holder_child() {
+    let (Some(dir), Some(program)) = (std::env::var_os("LC_LOCK_CHILD_DIR"), std::env::var("LC_LOCK_CHILD_PROGRAM").ok()) else { return };
+    let dir = std::path::Path::new(&dir);
+    let _l = lightcraft_catalog::LibraryLock::acquire(dir, &program).unwrap();
+    std::fs::write(dir.join("child-locked"), b"").unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(120));
+}
