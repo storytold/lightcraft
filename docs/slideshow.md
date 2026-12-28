@@ -64,6 +64,11 @@ tries to remove new slides and restore the previous files. If a library link now
 or LightCraft cannot check the link, it leaves the published file in place. If the name is vacant
 but now reserved or unverifiable, it stays vacant. In either case, check the error for the location
 of any previous file. Restore access and check which file the library should use before moving it.
+A link can change while a slide moves into the hidden folder. If LightCraft then detects a new
+reservation or cannot verify the name, it keeps the moved file for recovery. The link may temporarily
+point to a missing file. Check the numbered `001.part` (published slide) or `001.prev` (previous entry)
+for the first slide and the corresponding number for later slides. Another program may have replaced
+the file during the move, so check its contents before restoring it.
 If another program has changed a file, check the paths in the error message or `slideshow.exportStatus` before restoring anything
 by hand. Pass the original `taskId` to `slideshow.exportStatus` after starting another export. You can look up
 the last eight exports in this session. A successful export warns if a backup could not be removed.
