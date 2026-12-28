@@ -270,11 +270,16 @@ pub fn scan_body(app: &LightcraftApp, ui: &mut egui::Ui, path: &str) {
         crate::progress::spinner(ui, 14.0);
         let Some(p) = app.scan.as_ref().map(|t| &t.progress) else { return };
         let (done, total) = (p.done.load(Ordering::Relaxed), p.total.load(Ordering::Relaxed));
-        ui.label(if total == 0 {
+        let line = if total == 0 {
             crate::sync::listing_text(p.folders_listed.load(Ordering::Relaxed), p.files_listed.load(Ordering::Relaxed))
         } else {
             format!("{} {done} / {total}", crate::i18n::tr("Scanning…"))
-        });
+        };
+        // (one live node whichever line it shows: a screen reader hears it change while the focus stays)
+        let status = ui.push_id("importScanStatus", |ui| ui.label(line)).inner;
+        if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
+            crate::widgets::announce_live(&status);
+        }
     });
     ui.add_space(gap.stack);
     if let Some(album) = app.scan.as_ref().and_then(|t| offered_album(app, t.album)).and_then(|id| app.session.catalog.album(id)) {

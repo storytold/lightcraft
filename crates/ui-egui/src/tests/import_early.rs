@@ -245,3 +245,23 @@ fn a_camera_staging_folder_waits_for_the_review() {
     folder.drive.allow(usize::MAX);
     assert!(h.step_until(T, |h| matches!(h.app.ui.dialog, Some(Dialog::Import { .. }))), "its review opens");
 }
+
+/// The polite live region that says how far the scan is, with its node.
+fn scan_status(h: &Headless) -> Option<(egui::accesskit::NodeId, String)> {
+    h.view.accesskit.as_ref()?.nodes.iter().filter(|(_, n)| n.live() == Some(egui::accesskit::Live::Polite)).find_map(|(id, n)| {
+        let text = n.value().or_else(|| n.label())?;
+        text.starts_with("Scanning…").then(|| (*id, text.to_string()))
+    })
+}
+
+/// The scan's count changes away from the focus, so a screen reader is told of it, on one node.
+#[test]
+fn the_scans_progress_is_announced() {
+    let (mut h, folder, _) = scanning("announced", 40, false);
+    h.view.ctx.enable_accesskit();
+    assert!(h.step_until(T, |h| scan_status(h).is_some_and(|(_, text)| text.ends_with(" 0 / 40"))), "{:?}", scan_status(&h));
+    let node = scan_status(&h).map(|(id, _)| id);
+    folder.drive.allow(3);
+    assert!(h.step_until(T, |h| scan_status(h).is_some_and(|(_, text)| text.ends_with(" 3 / 40"))), "{:?}", scan_status(&h));
+    assert_eq!(scan_status(&h).map(|(id, _)| id), node, "the same live node");
+}
