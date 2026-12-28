@@ -1963,6 +1963,11 @@ impl Catalog {
         changed
     }
 
+    /// Whether any virtual copy points at a missing original (without mutating the catalog).
+    pub(crate) fn has_orphaned_copies(&self) -> bool {
+        self.photos.values().any(|p| p.copy_of.is_some_and(|orig| !self.photos.contains_key(&orig)))
+    }
+
     /// Promote the oldest surviving virtual copy (preferring a live copy over one in Recently
     /// Deleted) of any photo missing from the catalog, and point the remaining copies at it.
     /// Called after journal replay in [`Journal::open`] so replayed `AddPhoto` / legacy

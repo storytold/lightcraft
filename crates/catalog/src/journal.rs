@@ -1251,10 +1251,6 @@ impl Journal {
 
         drop(reading);
 
-        // Promote orphaned virtual copies after replay so a replayed AddPhoto restores an
-        // original before its copy is detached, and a replayed legacy RemovePhoto still promotes
-        // its surviving copies (#6868).
-        let repaired_copies = j.repair_orphaned_copies_after_replay(&mut catalog, &mut report);
         // An older (or snapshot-less) library is brought to this build's format before anything
         // is appended: a snapshot in this format makes older builds refuse the library instead
         // of misreading ops or dropping fields they don't know.
@@ -1262,6 +1258,13 @@ impl Journal {
         if older.is_some_and(|version| version < DENOISER_FORMAT_VERSION) {
             catalog.pin_legacy_denoise(resolve)?;
         }
+        // Promote orphaned virtual copies after replay so a replayed AddPhoto restores an
+        // original before its copy is detached, and a replayed legacy RemovePhoto still promotes
+        // its surviving copies (#6868). When an older library's upgrade may be deferred, wait to
+        // apply the repair until the upgrade snapshot is written so a deferred open never exposes
+        // an unpersisted promoted owner in memory.
+        let may_defer = older.is_some() && damaged_at.is_none() && !requires_upgrade && !report.other_defaults;
+        let repaired_copies = !may_defer && j.repair_orphaned_copies_after_replay(&mut catalog, &mut report);
         // (what this open has written the library anew with: this build's format and defaults)
         let mut rewritten = false;
         // (why a library with other defaults is refused when it can't be written anew)
@@ -1288,17 +1291,17 @@ impl Journal {
         } else if let (Some(from), false) = (older, rewritten) {
             // The library may go on as it is when it can't be upgraded now (the next open tries
             // again), unless it already contains settings or promotion history an older build would drop,
-            // repaired orphaned virtual copies whose promoted owner must be persisted before further edits,
             // or states other defaults than this build's: what is appended would leave out values
             // that mean something else there.
             // New changes that an older reader cannot replay wait for an upgrade (see `needs_snapshot_for`).
             // What is appended is this build's ops; the files kept when a later snapshot upgrades it are
             // the library as it is here (`behind_at`), which an older build reads.
-            let how = if requires_upgrade || report.other_defaults || repaired_copies { Upgrade::Required } else { Upgrade::May };
-            if let Some(kept) = j.upgrade(&catalog, from, snap.as_deref(), &log, how)? {
+            let how = if requires_upgrade || report.other_defaults { Upgrade::Required } else { Upgrade::May };
+            if let Some((kept, copy_repairs)) = j.try_upgrade_with_copy_repair(&mut catalog, from, snap.as_deref(), &log, how)? {
                 rewritten = true;
                 report.upgraded_from = Some(from);
                 report.kept = kept;
+                Journal::record_copy_repairs(copy_repairs, &mut report);
             } else {
                 j.behind = Some(from);
                 j.behind_at = (j.seq, j.log_bytes);
@@ -1318,17 +1321,47 @@ impl Journal {
         Ok((j, catalog, report))
     }
 
-    fn repair_orphaned_copies_after_replay(&mut self, catalog: &mut Catalog, report: &mut LoadReport) -> bool {
-        let copy_repairs = catalog.repair_orphaned_copies();
+    fn record_copy_repairs(copy_repairs: Vec<String>, report: &mut LoadReport) {
         for r in &copy_repairs {
             log::warn!("{LOG}: {r}");
         }
+        report.repaired.extend(copy_repairs);
+    }
+
+    fn repair_orphaned_copies_after_replay(&mut self, catalog: &mut Catalog, report: &mut LoadReport) -> bool {
+        let copy_repairs = catalog.repair_orphaned_copies();
         let repaired = !copy_repairs.is_empty();
         if repaired {
-            report.repaired.extend(copy_repairs);
+            Self::record_copy_repairs(copy_repairs, report);
             self.snapshot_due = true;
         }
         repaired
+    }
+
+    fn try_upgrade_with_copy_repair(
+        &mut self,
+        catalog: &mut Catalog,
+        from: u32,
+        snap: Option<&[u8]>,
+        log: &[u8],
+        how: Upgrade<'_>,
+    ) -> Result<Option<(Vec<String>, Vec<String>)>> {
+        let staged = (how == Upgrade::May && catalog.has_orphaned_copies()).then(|| {
+            let mut next = catalog.clone();
+            let copy_repairs = next.repair_orphaned_copies();
+            (next, copy_repairs)
+        });
+        let target = staged.as_ref().map_or(&*catalog, |(next, _)| next);
+        let Some(kept) = self.upgrade(target, from, snap, log, how)? else {
+            return Ok(None);
+        };
+        let copy_repairs = if let Some((next, copy_repairs)) = staged {
+            *catalog = next;
+            copy_repairs
+        } else {
+            Vec::new()
+        };
+        Ok(Some((kept, copy_repairs)))
     }
 
     fn reconcile_log_tail(&mut self, log: &[u8], good_end: usize, needs_newline: bool, report: &mut LoadReport) -> Result<()> {
