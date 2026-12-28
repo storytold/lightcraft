@@ -564,15 +564,16 @@ impl Segmenter {
         }
         #[cfg(feature = "sam")]
         {
-            let mirrors = self.mirrors();
-            if mirrors.is_empty() {
-                return Err(lightcraft_segment::fetch::no_mirrors_message());
-            }
-            // (the user's token is for their own mirror, never for the public repository)
-            let (files, options) = if self.downloadable(true) {
-                (lightcraft_segment::fetch::SAM3_FILES, lightcraft_segment::fetch::options())
+            // the place, the files and the token are chosen together, from one look at the user's mirrors: their token is
+            // for their own mirror, never for the public repository
+            let whole = self.whole_mirrors();
+            let (mirrors, files, options) = if !whole.is_empty() {
+                (whole, lightcraft_segment::fetch::SAM3_FILES, lightcraft_segment::fetch::options())
+            } else if self.public_download {
+                let public = lightcraft_segment::fetch::DETECTOR_MIRRORS.iter().map(|m| (*m).to_string()).collect();
+                (public, lightcraft_segment::fetch::DETECTOR_FILES, lightcraft_segment::fetch::Options::default())
             } else {
-                (lightcraft_segment::fetch::DETECTOR_FILES, lightcraft_segment::fetch::Options::default())
+                return Err(lightcraft_segment::fetch::no_mirrors_message());
             };
             self.download.start(files, mirrors, dir, options, activity, "SAM 3")
         }

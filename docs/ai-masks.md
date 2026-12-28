@@ -231,6 +231,9 @@ cargo build --release --locked -p lightcraft-segment --bin lightcraft-sam3-worke
 target/release/lightcraft-sam3-worker "$HOME/Library/Application Support/LightCraft/models/sam3" 127.0.0.1:8793
 ```
 
+The worker's folder needs the whole model for Object masks. With the text detector alone (the in-app download) the
+worker makes Describe, Sky and people and animal selections, and refuses a click.
+
 On the editing computer, start an SSH tunnel in one terminal and LightCraft in another:
 
 ```sh
