@@ -1337,12 +1337,9 @@ impl Finish {
         if let Some(d) = req.display.as_ref().filter(|_| !deep) {
             fp.for_display(d, req.proof);
         }
-        // each evaluated mask's own Point Color samples, in the order of `terms`
-        let mask_points: Vec<&[lightcraft_pipeline::colorops::PointK]> =
-            lightcraft_pipeline::masks::evaluated(&plan.settings.masks, &plan.frame, plan.w, plan.h)
-                .map(|m| fp.mask_points.iter().find(|(id, _)| *id == m.id).map_or(&[][..], |(_, k)| k.as_slice()))
-                .collect();
-        let (p, aux) = finish_block(&fp, terms, &mask_points, present, req.depth, cx.grid_groups, plan.haze.as_deref());
+        // IDs in the order of `terms`, to look up each mask's Point Color and color grade.
+        let mask_ids: Vec<u32> = lightcraft_pipeline::masks::evaluated(&plan.settings.masks, &plan.frame, plan.w, plan.h).map(|m| m.id).collect();
+        let (p, aux) = finish_block(&fp, terms, &mask_ids, present, req.depth, cx.grid_groups, plan.haze.as_deref());
         if crate::ctx::failed() {
             return None; // a malformed parameter block failed the render: the CPU fallback redoes it
         }

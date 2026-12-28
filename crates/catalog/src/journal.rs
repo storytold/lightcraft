@@ -243,6 +243,7 @@ pub const FORMATS: &[Format] = &[
     format(35, "Lens Blur bokeh shapes", FIELDS, "`LensBlur.bokeh` (develop settings, left out while Circle)"),
     format(36, "when a photo moved to Recently Deleted (#2690)", FIELDS, "`Photo.deleted_at`, `Op::SetDeleted.deleted_at`"),
     format(37, "Reload recognizes the unchanged file described by a header import", FIELDS, "`Photo.header_probe_source`"),
+    format(38, "independent color grading on masks", FIELDS, "`Mask.grading` and the grading section eye"),
 ];
 
 /// The catalog format this build writes (and the newest it reads): the newest of [`FORMATS`]
@@ -302,6 +303,8 @@ pub(crate) const DELETION_DATE_FORMAT_VERSION: u32 = 36;
 /// The format that keeps the original file's identity from a native header import.
 #[cfg(test)]
 pub(crate) const HEADER_PROBE_FORMAT_VERSION: u32 = 37;
+/// Older readers silently drop a mask's grade.
+pub(crate) const MASK_GRADING_FORMAT_VERSION: u32 = 38;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -620,6 +623,10 @@ fn settings_have_mask_effects(s: &lightcraft_develop::DevelopSettings) -> bool {
 
 fn has_mask_effects(op: &Op) -> bool {
     any_settings(op, settings_have_mask_effects)
+}
+
+fn settings_have_mask_grading(s: &lightcraft_develop::DevelopSettings) -> bool {
+    s.masks.iter().any(|m| !m.grading.is_default() || !m.section_enabled("grading"))
 }
 
 fn has_sensor_promotion(op: &Op) -> bool {
@@ -1172,9 +1179,11 @@ impl Journal {
         let predates_infrared = snapshot_version.unwrap_or(0) < INFRARED_FORMAT_VERSION;
         let predates_sensor_promotion = snapshot_version.unwrap_or(0) < SENSOR_PROMOTION_FORMAT_VERSION;
         let predates_mask_effects = snapshot_version.unwrap_or(0) < MASK_EFFECTS_FORMAT_VERSION;
+        let predates_mask_grading = snapshot_version.unwrap_or(0) < MASK_GRADING_FORMAT_VERSION;
         let mut requires_upgrade = (predates_infrared && catalog.photos().any(|photo| photo.settings_holders().any(|s| s.infrared)))
             || (predates_sensor_promotion && catalog.photos().any(|photo| photo.sensor_promoted))
-            || (predates_mask_effects && catalog.photos().any(|photo| photo.settings_holders().any(|s| settings_have_mask_effects(s))));
+            || (predates_mask_effects && catalog.photos().any(|photo| photo.settings_holders().any(|s| settings_have_mask_effects(s))))
+            || (predates_mask_grading && catalog.photos().any(|photo| photo.settings_holders().any(|s| settings_have_mask_grading(s))));
 
         // Scan records; `good_end` is the byte offset just past the last good record.
         let mut pos = 0usize;
@@ -1219,7 +1228,8 @@ impl Journal {
                     requires_upgrade = requires_upgrade
                         || (predates_infrared && has_infrared(&op))
                         || (predates_sensor_promotion && has_sensor_promotion(&op))
-                        || (predates_mask_effects && has_mask_effects(&op));
+                        || (predates_mask_effects && has_mask_effects(&op))
+                        || (predates_mask_grading && any_settings(&op, settings_have_mask_grading));
                     // (a batch that was only partly taken back when it was applied is logged as it was: replaying it is
                     // not damage, see `Catalog::replay_op`)
                     if catalog.replay_op(op).is_err() {
@@ -1607,7 +1617,8 @@ impl Journal {
     /// must upgrade it first: source facts before v18, measured lens shading before v20, smart album
     /// filters on missing metadata before v21, film notes and film rules before v25, DNG origins before v27,
     /// Fujifilm recipes before v28, enabled infrared settings before v30, sensor promotion history before v31,
-    /// country codes before v32, and mask effects (Grain, section eyes, Point Color) before v33. Check each change
+    /// country codes before v32, mask effects (Grain, section eyes, Point Color) before v33, and mask grading
+    /// before v38. Check each change
     /// against its own minimum version. In this build's format, this always returns false. Other format changes can
     /// still be written when an upgrade is deferred.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
@@ -1621,6 +1632,7 @@ impl Journal {
         let code = self.needs_snapshot_for_country_code();
         let sensor_promotion = behind < SENSOR_PROMOTION_FORMAT_VERSION;
         let mask_effects = behind < MASK_EFFECTS_FORMAT_VERSION;
+        let mask_grading = behind < MASK_GRADING_FORMAT_VERSION;
         let mut pending: Vec<_> = ops.iter().collect();
         while let Some(op) = pending.pop() {
             match op {
@@ -1643,6 +1655,7 @@ impl Journal {
                 _ if infrared && has_infrared(op) => return true,
                 _ if sensor_promotion && has_sensor_promotion(op) => return true,
                 _ if mask_effects && has_mask_effects(op) => return true,
+                _ if mask_grading && any_settings(op, settings_have_mask_grading) => return true,
                 _ => {}
             }
         }

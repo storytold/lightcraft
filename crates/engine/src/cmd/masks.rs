@@ -851,7 +851,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Show/Hide Mask Section",
             [],
             None,
-            "{id?, section: tone|color|pointColor|effects|detail, enabled?: bool (default: toggle)} — the section's eye: off, its adjustments in this mask are kept but not applied",
+            "{id?, section: tone|color|pointColor|grading|effects|detail, enabled?: bool (default: toggle)} — the section's eye: off, its adjustments in this mask are kept but not applied",
             has_active,
             |s, p| {
                 let section = str_param(p, "section").ok_or_else(|| bad("mask.sectionEnabled", "missing section"))?.to_string();
@@ -868,6 +868,34 @@ pub fn specs() -> Vec<CommandSpec> {
                     let i = find(masks, mid, "mask.sectionEnabled")?;
                     let on = wanted.unwrap_or_else(|| !masks[i].section_enabled(&section));
                     masks[i].set_section_enabled(&section, on);
+                    Ok(())
+                })
+            }
+        ),
+        cmd!(
+            "mask.grading.set",
+            "Set Mask Color Grading",
+            [],
+            None,
+            "{id?, values: {control: number, ...}} — sets this mask's grading.* controls using the same IDs and ranges as develop.set",
+            has_active,
+            |s, p| {
+                use lightcraft_develop::{DevelopSettings, Section, controls};
+
+                const C: &str = "mask.grading.set";
+                let values = p.get("values").and_then(Value::as_object).ok_or_else(|| bad(C, "values must be an object"))?;
+                let mid = mask_id(p, s.active_mask, C)?;
+                masks_edit(s, C, "Mask Color Grading", |masks, _| {
+                    let i = find(masks, mid, C)?;
+                    let mut local = DevelopSettings { grading: masks[i].grading, ..Default::default() };
+                    for (key, value) in values {
+                        if !controls::find(key).is_some_and(|spec| spec.section == Section::Grading) {
+                            return Err(bad(C, format!("unknown grading control {key:?}")));
+                        }
+                        let value = value.as_f64().ok_or_else(|| bad(C, format!("{key} must be a number")))?;
+                        controls::set(&mut local, key, value);
+                    }
+                    masks[i].grading = local.grading;
                     Ok(())
                 })
             }

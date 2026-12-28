@@ -36,6 +36,7 @@ const FIELDS: &[(&str, usize)] = &[
     ("MSTAGE_OFF", 1),
     ("MGRADE", 1),
     ("MGRADE_OFF", 1),
+    ("MASK_GRADE_OFF", 1),
     ("RGB_TONE", 1),
     // process V41's Vibrance before the tone map (0 = off)
     ("VSTAGE", 1),
@@ -345,6 +346,37 @@ fn mask_point_table(aux: &mut Vec<f32>, masks: usize, mask_points: &[&[PointK]])
     Some(total > 0)
 }
 
+fn append_grade(aux: &mut Vec<f32>, g: &lightcraft_pipeline::grading_stage::GradingStage) {
+    aux.extend_from_slice(&g.lum);
+    for w in &g.wheels {
+        aux.extend_from_slice(&w.tint);
+        aux.extend(w.damping.iter().flatten());
+        aux.extend_from_slice(&w.profile);
+    }
+}
+
+/// One offset per evaluated mask, then each active grade's wheel count and shared grading tables.
+fn mask_grade_table(aux: &mut Vec<f32>, fp: &FinishParams, mask_ids: &[u32]) -> Option<u32> {
+    let mut head = None;
+    for (i, &id) in mask_ids.iter().enumerate() {
+        let Some(g) = fp.mask_grade(id) else { continue };
+        let start = *head.get_or_insert_with(|| {
+            let start = aux.len();
+            aux.resize(start + mask_ids.len(), 0.0);
+            start
+        });
+        let off = aux.len();
+        if off > 1 << f32::MANTISSA_DIGITS {
+            fail(FailKind::Fatal, "mask grading tables exceed the GPU offset range".into());
+            return None;
+        }
+        aux[start + i] = off as f32;
+        aux.push(g.wheels.len() as f32);
+        append_grade(aux, g);
+    }
+    Some(head.map_or(0, |off| off as u32))
+}
+
 fn haze_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams, haze: Option<&HazeMap>) {
     if let Some(map) = haze {
         let (w, h) = map.size();
@@ -360,8 +392,7 @@ fn haze_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams, haze: Optio
 
 /// The `finish` kernel's parameter block and auxiliary table (tone LUT | chroma curve | sRGB LUT | curve LUTs |
 /// mask terms | mask Point Color | light operator tables | ProRAW tone tables | LUT profile | haze compensation) for
-/// `fp` with `masks` (their local adjustments' terms) and `mask_points` (each mask's Point Color samples, in the same
-/// order). The crystal
+/// `fp` with `masks` (their local adjustments' terms) and `mask_ids` (in the same order). The crystal
 /// grain's tables go after `aux` in the kernel's buffer ([`crate::render`] copies them there).
 ///
 /// A curve whose length is not [`CURVE_N`] fails the render ([`FailKind::Fatal`]) and returns an
@@ -369,7 +400,7 @@ fn haze_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams, haze: Optio
 pub fn finish_block(
     fp: &FinishParams,
     masks: &[[f32; MASK_TERMS]],
-    mask_points: &[&[PointK]],
+    mask_ids: &[u32],
     present: &Present,
     depth: OutputDepth,
     grid_groups: u32,
@@ -413,12 +444,7 @@ pub fn finish_block(
     let mgrade_off = aux.len();
     let mgrade = fp.ops.measured_grading.as_ref();
     if let Some(g) = mgrade {
-        aux.extend_from_slice(&g.lum);
-        for w in &g.wheels {
-            aux.extend_from_slice(&w.tint);
-            aux.extend(w.damping.iter().flatten());
-            aux.extend_from_slice(&w.profile);
-        }
+        append_grade(&mut aux, g);
     }
     let mask_off = aux.len();
     for m in masks {
@@ -426,7 +452,12 @@ pub fn finish_block(
     }
     // the masks' own Point Color: one sample count per mask, then every mask's samples in mask order
     let mpc_off = aux.len();
-    let Some(has_mpc) = mask_point_table(&mut aux, masks.len(), mask_points) else {
+    let mask_points: Vec<_> =
+        mask_ids.iter().map(|id| fp.mask_points.iter().find(|(mask, _)| mask == id).map_or(&[][..], |(_, k)| k.as_slice())).collect();
+    let Some(has_mpc) = mask_point_table(&mut aux, masks.len(), &mask_points) else {
+        return (Vec::new(), aux);
+    };
+    let Some(mask_grade_off) = mask_grade_table(&mut aux, fp, mask_ids) else {
         return (Vec::new(), aux);
     };
     let light_off = aux.len();
@@ -495,6 +526,7 @@ pub fn finish_block(
     // 0: off, else 1 + the number of wheels with a tint
     p.u("MGRADE", mgrade.map_or(0, |g| 1 + g.wheels.len() as u32));
     p.u("MGRADE_OFF", mgrade_off as u32);
+    p.u("MASK_GRADE_OFF", mask_grade_off);
     p.b("RGB_TONE", fp.rgb_tone);
     if let Some(v) = &fp.vibrance {
         p.f("VSTAGE", v.amount);

@@ -1013,6 +1013,7 @@ fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
         9 => Some((include_str!("fixtures/v9-catalog.snap.json"), include_str!("fixtures/v9-catalog.log.jsonl"))),
         36 => Some((include_str!("fixtures/v36-catalog.snap.json"), include_str!("fixtures/v36-catalog.log.jsonl"))),
         37 => Some((include_str!("fixtures/v37-catalog.snap.json"), include_str!("fixtures/v37-catalog.log.jsonl"))),
+        38 => Some((include_str!("fixtures/v38-catalog.snap.json"), include_str!("fixtures/v38-catalog.log.jsonl"))),
         _ => None,
     }
 }
@@ -1175,6 +1176,39 @@ fn mask_effect_settings() -> [Arc<DevelopSettings>; 3] {
         Arc::new(DevelopSettings { masks: vec![mask], ..DevelopSettings::default() })
     };
     [with(|m| m.adjust.grain = 20.0), with(|m| m.set_section_enabled("tone", false)), with(|m| m.point_colors = vec![PointColor::default()])]
+}
+
+#[test]
+fn mask_grading_waits_for_a_durable_upgrade() {
+    let (base, log, _) = legacy_parts();
+    let id = base.photos().next().unwrap().id;
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(37, &base, ""));
+    files.set(LOG, log.into_bytes());
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, _, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    let before = files.get(LOG);
+    let with = |mask| Arc::new(DevelopSettings { masks: vec![mask], ..Default::default() });
+    let op = |settings| Op::SetDevelop { id, settings, label: "Mask Color Grading".into(), edited: None };
+    let mut mask = Mask::default();
+    assert!(!journal.needs_snapshot_for(&[op(with(mask.clone()))]));
+    mask.set_section_enabled("grading", false);
+    assert!(journal.needs_snapshot_for(&[op(with(mask.clone()))]), "a disabled eye is kept on its own");
+    mask.set_section_enabled("grading", true);
+    mask.grading.shadows.hue = 220.0;
+    let edited = op(with(mask));
+    assert!(journal.needs_snapshot_for(std::slice::from_ref(&edited)), "hue with no saturation is still saved");
+    assert!(journal.append(std::slice::from_ref(&edited)).is_err());
+    assert_eq!(files.get(LOG), before);
+    drop(journal);
+
+    let (mut journal, _, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(report.upgraded_from, Some(37));
+    journal.append(&[edited]).unwrap();
+    drop(journal);
+    let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!(reopened.photo(id).unwrap().develop.masks[0].grading.shadows.hue, 220.0);
 }
 
 #[test]

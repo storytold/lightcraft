@@ -38,6 +38,7 @@ pub(super) fn group_specs(group: &Group) -> impl Iterator<Item = &'static Contro
 
 /// The group of the mask's Point Color, after the sliders' groups; closed at first.
 pub(super) const POINT_COLOR_GROUP: &str = "maskPointColor";
+pub(super) const GRADING_GROUP: &str = "maskGrading";
 
 /// The groups of sliders, each open one with its sliders, then the Point Color group.
 pub(super) fn groups(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, m: &Mask) {
@@ -55,6 +56,9 @@ pub(super) fn groups(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId,
     } else if app.ui.tool == "maskPointColor" {
         // the eyedropper only lives while its block is shown
         app.ui.tool.clear();
+    }
+    if group_header(app, ui, m, (GRADING_GROUP, "Color Grading", "grading"), !m.grading.is_default()) {
+        super::super::edit::mask_grading(app, ui, photo, m);
     }
 }
 
