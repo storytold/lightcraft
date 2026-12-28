@@ -262,6 +262,8 @@ impl Known {
     /// A library photo uses the file at `path` (as given or with links resolved, on either side), or may use it when
     /// `cancel` ended the search.
     fn in_use(&self, path: &Path, cancel: &AtomicBool) -> bool {
+        #[cfg(test)]
+        tests::looked_up(cancel);
         self.named(path) || path.canonicalize().is_ok_and(|real| self.linked.reaches(&real, cancel))
     }
 
@@ -477,6 +479,10 @@ fn place(dir: &Path, camera: &str, files: Vec<CameraFile>, known: &Known, used: 
     let mut shots: HashMap<_, usize> = HashMap::new();
     let mut next: HashMap<String, u32> = HashMap::new();
     for f in files {
+        // (the caller asks too, and drops what there is)
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let base = staged_path(dir, &f);
         let shot = f.size.zip(f.created.clone()).map(|(size, created)| (path_key(&base), f.name.to_lowercase(), size, created));
         if let Some(shot) = shot {
@@ -510,12 +516,11 @@ fn place(dir: &Path, camera: &str, files: Vec<CameraFile>, known: &Known, used: 
 /// docs).
 pub fn fetch(source: &dyn Source, camera: &str, known: &Known, dir: &Path, progress: &Progress) -> Result<Fetched, Error> {
     let cancel = progress.cancel.clone();
+    let go_on = || if cancel.load(Ordering::Relaxed) { Err(Error::Cancelled) } else { Ok(()) };
     own_staging(dir)?;
     let files = source.files(&cancel, &mut |n| progress.listed.store(n as u64, Ordering::Relaxed))?;
     // a ✕ that came as the listing ended: nothing is cleaned away
-    if cancel.load(Ordering::Relaxed) {
-        return Err(Error::Cancelled);
-    }
+    go_on()?;
     let mut out = Fetched { folder: dir.to_string_lossy().to_string(), ..Default::default() };
     let mut new = Vec::new();
     for f in files {
@@ -528,32 +533,28 @@ pub fn fetch(source: &dyn Source, camera: &str, known: &Known, dir: &Path, progr
         }
     }
     let manifest = read_manifest(dir);
-    let used: Vec<&StagedFile> =
-        manifest.values().take_while(|_| !cancel.load(Ordering::Relaxed)).filter(|e| known.in_use(&joined(dir, &e.path), &cancel)).collect();
+    let used: Vec<&StagedFile> = manifest.values().take_while(|_| go_on().is_ok()).filter(|e| known.in_use(&joined(dir, &e.path), &cancel)).collect();
     let (mut wanted, copies) = place(dir, camera, new, known, &used, &cancel);
     out.copies = copies;
     // a ✕ while a slow drive was asked about the library's photos: not every answer is in
-    if cancel.load(Ordering::Relaxed) {
-        return Err(Error::Cancelled);
-    }
+    go_on()?;
     clean_staging(dir, &wanted.iter().map(|w| w.path.clone()).collect(), known, &cancel);
-    if cancel.load(Ordering::Relaxed) {
-        return Err(Error::Cancelled);
-    }
     // what can be reused: staged, complete, and recorded as this very file from this camera; not one a photo turns out to
     // reach through a link, now that the cleanup asked the disk again (see `place`)
     let reusable: Vec<bool> = wanted
         .iter()
         .map(|w| {
-            identity(camera, dir, &w.file, &w.path).is_some_and(|id| manifest.get(&id.path) == Some(&id))
+            go_on()?;
+            Ok(identity(camera, dir, &w.file, &w.path).is_some_and(|id| manifest.get(&id.path) == Some(&id))
                 && already_staged(&w.file, &w.path)
-                && (known.named(&w.path) || !known.in_use(&w.path, &cancel))
+                && (known.named(&w.path) || !known.in_use(&w.path, &cancel)))
         })
-        .collect();
+        .collect::<Result<_, Error>>()?;
     // a place that turns out to hold a library photo's file is not written over either
     let mut taken: HashSet<String> = wanted.iter().map(|w| path_key(&w.path)).collect();
     let mut next = HashMap::new();
     for (w, _) in wanted.iter_mut().zip(&reusable).filter(|(_, reuse)| !**reuse) {
+        go_on()?;
         if known.in_use(&w.path, &cancel) {
             w.path = free_place(dir, &w.file, &taken, known, &mut next, &cancel);
             taken.insert(path_key(&w.path));
@@ -566,8 +567,12 @@ pub fn fetch(source: &dyn Source, camera: &str, known: &Known, dir: &Path, progr
             wanted.iter().zip(&reusable).filter(|(_, r)| **r).filter_map(|(w, _)| rel(dir, &w.path).and_then(|r| manifest.get(&r))).collect();
         let listed: HashSet<&str> = keep.iter().map(|e| e.path.as_str()).collect();
         // (asked again: a photo reached through a link may have turned up since the places were chosen)
-        let others: Vec<&StagedFile> =
-            manifest.values().filter(|e| !listed.contains(e.path.as_str()) && known.in_use(&joined(dir, &e.path), &cancel)).collect();
+        let others: Vec<&StagedFile> = manifest
+            .values()
+            .take_while(|_| go_on().is_ok())
+            .filter(|e| !listed.contains(e.path.as_str()) && known.in_use(&joined(dir, &e.path), &cancel))
+            .collect();
+        go_on()?;
         keep.extend(others);
         write_manifest(dir, &keep);
     }
@@ -576,9 +581,7 @@ pub fn fetch(source: &dyn Source, camera: &str, known: &Known, dir: &Path, progr
     progress.bytes_total.store(to_fetch.iter().filter_map(|w| w.file.size).fold(0u64, u64::saturating_add), Ordering::Relaxed);
     for (w, reuse) in wanted.iter().zip(reusable) {
         let (f, path) = (&w.file, &w.path);
-        if cancel.load(Ordering::Relaxed) {
-            return Err(Error::Cancelled);
-        }
+        go_on()?;
         if reuse {
             out.reused += 1;
             out.staged.push(path.to_string_lossy().to_string());
@@ -1311,6 +1314,45 @@ mod tests {
         assert!(r.failed.iter().all(|f| f.write && f.error.contains("No space left on device")), "{r:?}");
         let v = serde_json::to_value(&r.failed[0]).unwrap();
         assert!(v.get("write").is_none(), "the automation result keeps {{name, error}}: {v}");
+    }
+
+    thread_local! {
+        /// How often [`Known::in_use`] was asked, and the time it is to set `cancel` at.
+        static LOOKUPS: std::cell::Cell<(usize, Option<usize>)> = const { std::cell::Cell::new((0, None)) };
+    }
+
+    pub(super) fn looked_up(cancel: &AtomicBool) {
+        let (n, cancel_at) = LOOKUPS.get();
+        LOOKUPS.set((n + 1, cancel_at));
+        if cancel_at == Some(n + 1) {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Each question whether a library photo uses a file can wait for a slow drive.
+    #[test]
+    fn a_cancel_before_the_reading_asks_about_no_further_file() {
+        let dir = temp("cancel-lookups");
+        let shot = |name: &str| file("DCIM/100", name, 1000, Some("2026-10-11T09:00:00"));
+        fetch(&fake(vec![shot("A.RAF"), shot("B.RAF"), shot("C.RAF")]), "cam-1", &Known::default(), &dir, &Progress::default()).unwrap();
+        // A was deleted from the staging folder: its record is one the rebuild asks about
+        std::fs::remove_file(staged_path(&dir, &shot("A.RAF").0)).unwrap();
+        let cam = fake(vec![shot("B.RAF"), shot("C.RAF"), shot("D.RAF"), shot("E.RAF")]);
+        let mut at = 1;
+        loop {
+            LOOKUPS.set((0, Some(at)));
+            let r = fetch(&cam, "cam-1", &Known::default(), &dir, &Progress::default());
+            let (asked, _) = LOOKUPS.replace((0, None));
+            if asked < at {
+                r.unwrap();
+                break;
+            }
+            assert_eq!(r, Err(Error::Cancelled));
+            assert_eq!(asked, at, "asked on after the cancel");
+            assert!(cam.reads.lock().unwrap().is_empty());
+            at += 1;
+        }
+        assert!(at > 10, "every pass was cancelled in: {at}");
     }
 
     #[test]
