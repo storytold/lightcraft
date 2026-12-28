@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Apple Photos sync (macOS)
+- Keep a copy of your photos in the Photos library of your Mac, as they look in LightCraft: select photos and choose
+  **Photo → Apple Photos → Keep a Copy in Apple Photos**, or let a rule choose them in **Settings → Integrations →
+  Apple Photos** (edited, picked or rated photos). When you edit a photo again, its copy in Photos is replaced.
+- **File → Sync with Apple Photos Now** sends what has changed. With **Sync automatically**, LightCraft does it two
+  minutes after a photo's last edit. The first sync asks, through macOS, to use your Photos library.
+- A cloud on the thumbnail says where a photo stands: filled when its copy is up to date, an outline with an arrow
+  when a copy is still to be sent, an outline with an exclamation mark when the last try failed.
+- **Remove the Copy from Apple Photos** deletes a copy, which macOS asks you to confirm, and keeps the photo out of
+  the sync. Details: [docs/apple-photos-sync.md](apple-photos-sync.md).
+
 ### Lens database profiles fill the frame
 - A lens database profile whose distortion correction stretches the frame past its edges (for example a zoom at its
   long end) now zooms the corrected photo in to fill the frame, as the cameras' own corrections do. It used to leave
