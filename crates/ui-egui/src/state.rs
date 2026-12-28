@@ -19,8 +19,9 @@ pub use settings::{
 };
 pub use view::{
     BRIEF_INFO_SECS, BeforeAfter, BriefInfo, CLICK_ZOOMS, ClickZoom, CropOverlay, FILM_HEIGHT_MAX, FILM_HEIGHT_MIN, FILM_HEIGHT_STEP,
-    FOCUS_KEYWORDS_PASSES, InfoOverlay, KeywordingView, LEFT_WIDTH, LayoutImage, LightsOut, LoupeInfo, LoupeInfoField, MAX_ZOOM, MIN_PHOTO_WIDTH,
-    PanelWidth, RIGHT_WIDTH, RightPanel, SecondView, THUMB_SIZE_MAX, THUMB_SIZE_MIN, THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom, film_height,
+    FOCUS_KEYWORDS_PASSES, InfoOverlay, KeywordingView, LEFT_WIDTH, LayoutImage, LightsOut, LoupeBackground, LoupeInfo, LoupeInfoField, MAX_ZOOM,
+    MIN_PHOTO_WIDTH, PanelWidth, RIGHT_WIDTH, RightPanel, SecondView, THUMB_SIZE_MAX, THUMB_SIZE_MIN, THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom,
+    film_height,
 };
 
 /// Distribution shown in the Edit panel's histogram.
@@ -672,8 +673,7 @@ pub struct UiState {
     /// The shared slider's control and engine interaction. Other controls can show a drag without owning this.
     #[serde(skip)]
     pub dragging_interaction: Option<SliderInteraction>,
-    /// Alt (Option on macOS) is held this frame: a dragged Edit slider shows its temporary
-    /// preview ([`lightcraft_pipeline::Overlay::for_control`]).
+    /// Alt (Option on macOS) is held this frame: a dragged Edit slider can show a temporary preview.
     #[serde(skip)]
     pub alt_held: bool,
     /// The crop as it stood when a Straighten slider or Angle field drag began, so every step of

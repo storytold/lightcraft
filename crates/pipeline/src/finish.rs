@@ -212,6 +212,7 @@ impl GrainModel {
             | Process::V30
             | Process::V31
             | Process::V37
+            | Process::V41
                 if draft =>
             {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
@@ -233,7 +234,8 @@ impl GrainModel {
             | Process::V28
             | Process::V30
             | Process::V31
-            | Process::V37 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
+            | Process::V37
+            | Process::V41 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
 }
@@ -378,6 +380,8 @@ pub struct FinishParams {
     /// of scaling by luminance: process V18 with the fitted default curve ([`crate::default_tone`]), or process V23
     /// with an imported profile's own curve ([`SourceInfo::camera_tone_rgb`]), which Adobe applies that way (#5147).
     pub rgb_tone: bool,
+    /// Process V41's Vibrance on a raw, on the scene's light right before the tone map (`ops.vibrance` is then 0).
+    pub vibrance: Option<crate::vibrance_stage::VibranceStage>,
     /// Process V4's calibrated Contrast and Blacks on the camera-look path (from V31 with even Blacks, also on a
     /// generic raw), applied after the tone map (`None`: another process or path, or both at 0; see
     /// [`crate::light_v3`]).
@@ -532,6 +536,11 @@ impl FinishParams {
         // from V23; `base_tone` takes the camera curve exactly when the source is a raw with one
         let profile_rgb = s.process.process() >= Process::V23 && info.raw && info.camera_tone.is_some() && info.camera_tone_rgb;
         let rgb_tone = profile_rgb || crate::default_tone::for_source(s, info).is_some();
+        let vibrance = crate::vibrance_stage::VibranceStage::new(s, info, look.is_some());
+        let mut ops = ColorOps::new(s);
+        if vibrance.is_some() {
+            ops.ops.vibrance = 0.0;
+        }
         FinishParams {
             peak,
             chroma_bound: (s.process.process() >= Process::V28 && !rgb_tone && tone.chroma_lut().iter().any(|&k| k != 1.0))
@@ -541,6 +550,7 @@ impl FinishParams {
             shadow_tint: if calibration { (s.calibration.shadows_tint / 100.0) as f32 } else { 0.0 },
             tone,
             rgb_tone,
+            vibrance,
             light: crate::light_v3::LightOps::new(s, info),
             cube,
             table,
@@ -548,7 +558,7 @@ impl FinishParams {
             look,
             deferred: info.camera_rgb.clone().filter(|c| c.deferred),
             rebalance: info.camera_rgb.as_ref().and_then(|_| crate::looks::Rebalance::new(s, info)),
-            ops: ColorOps::new(s),
+            ops,
             curves: if s.process.process() < Process::V18 { curve_luts(&s.curve) } else { None },
             mixer_stage: crate::mixer_stage::MixerStage::new(s),
             sample_at_curve_stage: false,
@@ -827,7 +837,8 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         | Process::V28
         | Process::V30
         | Process::V31
-        | Process::V37 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
+        | Process::V37
+        | Process::V41 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
             Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
             None if crate::light_v3::even_blacks(s, info) => ToneMap::rolloff_hdr(l.contrast, 0.0, 0.0, peak),
             None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
@@ -1680,10 +1691,12 @@ fn chroma_envelope(knots: &[f32], fit: f32, x: f32, p: f32, rise: f32, fall: f32
     q
 }
 
-/// The tone map on luminance, with the curve's chroma scale and desaturation above `peak`.
+/// Process V41's Vibrance on the scene's light, then the tone map on luminance, with the curve's chroma scale and
+/// desaturation above `peak`.
 #[inline]
 fn luminance_tone(fp: &FinishParams, c: [f32; 3], neutral_chroma: bool) -> [f32; 3] {
     let (tone, peak) = (&fp.tone, fp.peak);
+    let c = fp.vibrance.as_ref().map_or(c, |v| v.apply(c));
     let yl = luminance_2020(c);
     if let Some(bound) = &fp.chroma_bound {
         return if yl > 1e-9 { monotone_chroma(tone, bound, c.map(|v| v / yl - 1.0), tone.apply(yl), peak) } else { [0.0; 3] };

@@ -18,9 +18,12 @@ The standard-library-only `display_names` integration tests scan production Rust
 
 The looks measured from a camera's own picture styles have plain descriptive names: Standard, Vivid, Soft, Muted, Portrait Hi, Portrait, Cinema, Negative and Bleach Bypass for the Fujifilm X-T4. The names Fujifilm gives its film simulations appear only in each look's description, shown as a tooltip, where they say what was measured; every description also says the look isn't made or endorsed by Fujifilm.
 
+The Fujifilm X-T5's fitted looks use the same names for the same film simulations, plus **Natural** and **Nostalgic** for the two the X-T4 doesn't have (REALA ACE and NOSTALGIC Neg.).
+
 The profile ids (`look:x-t4/velvia` and so on) are saved in catalogs, presets and sidecars and stay stable. "Vivid" and "Portrait" are also built-in profiles, so wherever a look stands apart from its group (the applied profile, favourites and recent ones) the app adds its camera: "Vivid (X-T4)".
 
-Checked on 22 December 2026 against other camera makers' own names for their colour modes, which use the same words descriptively: Standard, Vivid and Portrait (Nikon Picture Controls, Sigma colour modes), Muted (OM System picture modes, Pentax Custom Images), Cinema (Sigma) and Bleach Bypass (Pentax). Negative was found only as Ricoh's "Negative Film" and Soft only as its "Soft Monotone". Trademark registers haven't been searched.
+Checked on 22 December 2026 against other camera makers' own names for their colour modes, which use the same words descriptively: Standard, Vivid and Portrait (Nikon Picture Controls, Sigma colour modes), Muted (OM System picture modes, Pentax Custom Images), Cinema (Sigma) and Bleach Bypass (Pentax). Negative was found only as Ricoh's "Negative Film" and Soft only as its "Soft Monotone". Natural and Nostalgic were checked the same way on 27 December 2026: Natural is a mode in Panasonic Photo Styles, Pentax Custom Images and Olympus picture modes, and Canon has used Nostalgic for a faded-colour effect and Nostalgia for a Picture Style. Trademark registers haven't been searched.
+
 ## Import backup copy
 
 The import dialog's option to copy each imported file to a second folder is labelled **Backup to**, and its parameter is `backup`. Both are ordinary descriptive words for what the option does: it keeps a backup copy. The label does not use another photo library's name for its version of this option. Checked 2026-11-27 against the naming standard's names list; no trademark search was run, since the label is plain descriptive wording.
@@ -32,6 +35,14 @@ The setting that spreads the Kelvin Temp slider is labelled **Temp slider scale*
 ## Scope colour spaces
 
 The scopes' colour space choice (#5362) labels its spaces **sRGB**, **Display P3**, **Adobe RGB (1998) compatible** and **Rec. 2020**, the labels the export dialog's colour spaces already use; a scope's header names the space shortly as **Adobe RGB (1998)**, never the bare "Adobe RGB". These are names of colour spaces we render into, not names of our feature: `standards/naming.md` lists Adobe RGB (1998) as a compatibility name that may stay, and Display P3 and Rec. 2020 are the interchange names of those spaces (ICC profiles, CSS `display-p3`, ITU-R BT.2020). The feature itself is called **Color Space**, plain descriptive wording. Checked 2026-12-12 against the naming standard's rules and names list; no trademark search was run, since no new feature name is introduced.
+
+## Photo Server import
+
+The feature for browsing and importing a self-hosted photo library is labelled **Photo Server** (for example, **Import from Photo Server**). Those are ordinary descriptive words for a server that supplies photos, not the name of the compatible server product.
+
+The `immich.*` command ids, `file.importImmich`, stored server settings and Rust types keep their stable names. Descriptions may name Immich to explain compatibility, API-key setup, connection results and the source of an imported photo; those statements describe the external server, not LightCraft's feature name. Keyboard Shortcuts keeps the former label **Import from Immich…** as a non-displayed search alias, so searching for the old name still finds the command.
+
+Checked 2026-12-10 against the naming rules above. No trademark-register search was completed for this label; the name is recorded here as the feature's descriptive wording, not as a clearance finding.
 
 ## Find Film Defects
 

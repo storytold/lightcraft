@@ -25,6 +25,11 @@ pub trait Backend {
     fn describe(&self) -> String;
     /// Progress/cancellation for the next headless batch export. Other backends ignore it.
     fn set_progress(&mut self, _hook: Option<ProgressHook>) {}
+    /// Start what waited for a task that has ended since. True while something still waits: the server asks again in a
+    /// moment, as the next call may be long in coming. Only a session in this process needs it.
+    fn pump(&mut self) -> bool {
+        false
+    }
     /// Whether a long export may run in this process, so the server gives it a progress hook
     /// ([`Self::set_progress`]): a session without a window does, an app's window reports its own.
     fn runs_exports_here(&self) -> bool {

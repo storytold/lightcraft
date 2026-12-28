@@ -345,6 +345,8 @@ fn can_run(app: &LightcraftApp) -> Result<(), String> {
     if app.import.is_some() || crate::lightroom_import::is_importing(app) {
         return Err(crate::i18n::tr("Wait for the import to finish").to_string());
     }
+    // (a Photo Server import readies and commits its files the same way)
+    crate::import::busy_photo_server(app)?;
     Ok(())
 }
 

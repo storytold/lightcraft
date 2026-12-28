@@ -26,15 +26,20 @@ pub(super) fn preview_histogram(app: &LightcraftApp, id: PhotoId) -> Option<ligh
 /// the SDR layout and back while a slider moves. Every render with HDR bins replaces the one kept for the photo, so
 /// the histogram still follows the edit live. An SDR edit likewise never shows an HDR histogram
 /// (one rendered before HDR was turned off, or a stale thumbnail's): it keeps its last SDR one.
-fn steady_hdr_histogram(ctx: &egui::Context, id: PhotoId, hdr_edit: bool, hist: Option<Histogram>) -> Option<Histogram> {
+fn steady_hdr_histogram(ctx: &egui::Context, id: PhotoId, hdr_edit: bool, hist: Option<Histogram>, remember: bool) -> Option<Histogram> {
     let (hdr_key, sdr_key) = (hdr_histogram_key(id), sdr_histogram_key(id));
     match hist {
         Some(h) if h.hdr.is_some() => {
-            ctx.data_mut(|d| d.insert_temp(hdr_key, h.clone()));
+            // (`remember`: false for the Blending preview's saturated bins, which the photo's own colours must not fall back to)
+            if remember {
+                ctx.data_mut(|d| d.insert_temp(hdr_key, h.clone()));
+            }
             if hdr_edit { Some(h) } else { ctx.data(|d| d.get_temp::<Histogram>(sdr_key)) }
         }
         Some(h) => {
-            ctx.data_mut(|d| d.insert_temp(sdr_key, h.clone()));
+            if remember {
+                ctx.data_mut(|d| d.insert_temp(sdr_key, h.clone()));
+            }
             if hdr_edit { ctx.data(|d| d.get_temp::<Histogram>(hdr_key)).or(Some(h)) } else { Some(h) }
         }
         None if hdr_edit => ctx.data(|d| d.get_temp::<Histogram>(hdr_key)),
@@ -106,17 +111,28 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
         if let Some(job) = app.session.render_job(id, edge, edge, false, app.ui.right != RightPanel::Crop) {
             // Include the preview in the job key so pressing or releasing Alt refreshes the histogram.
             let overlay = crate::panels::detail::view_overlay(app, &job.settings).for_hdr_histogram();
-            let job = job.with_overlay(overlay);
+            let job = crate::panels::detail::view_edits(app, job.with_overlay(overlay));
+            // a draft still running from before Alt changed is not shown over the render asked for now
+            let saturated = crate::panels::detail::previews_saturated_grading(app, id);
+            app.renderer.want_preview_state(Slot::HdrHistogram, Some(job.key), saturated);
             if app.renderer.live_hdr_histogram.as_ref().is_none_or(|l| l.1 != job.key) {
                 app.renderer.request(Slot::HdrHistogram, job, 95);
             }
         }
+    } else {
+        // no drag: nothing saturated is wanted, so a draft of the drag that just ended is not kept
+        app.renderer.want_preview_state(Slot::HdrHistogram, None, false);
     }
     let live = live_hdr_histogram(app.renderer.live_hdr_histogram.as_ref(), id, interacting && hdr_edit);
+    // (a histogram of the saturated preview is shown while Alt is held, but never kept as the photo's last HDR one)
+    // (so is the one of a loupe render made with it: the histogram follows what the loupe shows)
+    let from_loupe = live.is_none() && app.renderer.textures.get(&Slot::Main).is_some_and(|t| t.photo == id && t.histogram.is_some());
+    let remember =
+        if live.is_some() { !app.renderer.live_hdr_histogram_saturated() } else { !(from_loupe && app.renderer.texture_saturated(Slot::Main)) };
     // else the loupe render of this photo, else its thumbnail (grid view before the loupe has
     // rendered it)
     let hist = live.or_else(|| preview_histogram(app, id));
-    let hist = steady_hdr_histogram(ui.ctx(), id, hdr_edit, hist);
+    let hist = steady_hdr_histogram(ui.ctx(), id, hdr_edit, hist, remember);
     // the SDR ⇄ HDR layout change flows instead of cutting
     let flow = LayoutFlow::of(ui.ctx(), id, hist.as_ref());
     // an HDR edit's histogram (`pipeline::hdr_histogram`) gets a colour bar and an SDR / HDR label
@@ -501,21 +517,24 @@ mod tests {
         let sdr = Histogram { hdr: None, ..sdr };
         let hdr = |v: f32| Histogram::of_hdr(&[[v, v, v]], 5.0);
         // nothing kept yet: what arrives
-        assert_eq!(steady_hdr_histogram(&ctx, id, true, Some(sdr.clone())), Some(sdr.clone()));
-        assert_eq!(steady_hdr_histogram(&ctx, id, true, Some(hdr(2.0))), Some(hdr(2.0)));
+        assert_eq!(steady_hdr_histogram(&ctx, id, true, Some(sdr.clone()), true), Some(sdr.clone()));
+        assert_eq!(steady_hdr_histogram(&ctx, id, true, Some(hdr(2.0)), true), Some(hdr(2.0)));
         // a cached thumbnail's 8-bit histogram (or none) doesn't swap the panel to SDR
-        assert_eq!(steady_hdr_histogram(&ctx, id, true, Some(sdr.clone())), Some(hdr(2.0)));
-        assert_eq!(steady_hdr_histogram(&ctx, id, true, None), Some(hdr(2.0)));
+        assert_eq!(steady_hdr_histogram(&ctx, id, true, Some(sdr.clone()), true), Some(hdr(2.0)));
+        assert_eq!(steady_hdr_histogram(&ctx, id, true, None, true), Some(hdr(2.0)));
         // the next HDR render replaces it: the histogram follows the slider
-        assert_eq!(steady_hdr_histogram(&ctx, id, true, Some(hdr(4.0))), Some(hdr(4.0)));
-        assert_eq!(steady_hdr_histogram(&ctx, id, true, Some(sdr.clone())), Some(hdr(4.0)));
+        assert_eq!(steady_hdr_histogram(&ctx, id, true, Some(hdr(4.0)), true), Some(hdr(4.0)));
+        assert_eq!(steady_hdr_histogram(&ctx, id, true, Some(sdr.clone()), true), Some(hdr(4.0)));
         // HDR turned off: the SDR histogram at once; other photos keep their own
-        assert_eq!(steady_hdr_histogram(&ctx, id, false, Some(sdr.clone())), Some(sdr.clone()));
+        assert_eq!(steady_hdr_histogram(&ctx, id, false, Some(sdr.clone()), true), Some(sdr.clone()));
         // an SDR edit never shows an HDR histogram (a stale thumbnail's): its last SDR one instead,
         // or none yet
-        assert_eq!(steady_hdr_histogram(&ctx, id, false, Some(hdr(4.0))), Some(sdr.clone()));
-        assert_eq!(steady_hdr_histogram(&ctx, PhotoId(9), false, Some(hdr(4.0))), None);
-        assert_eq!(steady_hdr_histogram(&ctx, PhotoId(8), true, Some(sdr.clone())), Some(sdr));
+        assert_eq!(steady_hdr_histogram(&ctx, id, false, Some(hdr(4.0)), true), Some(sdr.clone()));
+        assert_eq!(steady_hdr_histogram(&ctx, PhotoId(9), false, Some(hdr(4.0)), true), None);
+        assert_eq!(steady_hdr_histogram(&ctx, PhotoId(8), true, Some(sdr.clone()), true), Some(sdr.clone()));
+        // the Blending preview's saturated bins show, but are not what the photo falls back to
+        assert_eq!(steady_hdr_histogram(&ctx, id, true, Some(hdr(9.0)), false), Some(hdr(9.0)));
+        assert_eq!(steady_hdr_histogram(&ctx, id, true, None, true), Some(hdr(4.0)));
     }
 
     /// Issue #2819: the last HDR drag's histogram is kept in `Renderer`; with HDR switched off, a drag must not read it.
