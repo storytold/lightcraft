@@ -207,6 +207,14 @@ impl ImportLeftovers {
         self.library.as_ref().is_some_and(|l| matches!(l.is, Identity::Asked(_)))
     }
 
+    /// How long until the open library's folder is looked up again, when that didn't work and files wait to know it.
+    pub(crate) fn asks_again_in(&self) -> Option<Duration> {
+        match &self.library.as_ref()?.is {
+            Identity::Known { unresolved: Some(since), .. } if !self.waiting.is_empty() => Some(ASK_AGAIN.saturating_sub(since.elapsed())),
+            _ => None,
+        }
+    }
+
     /// The library that is open, once a thread looked its folder up. `None`: not yet.
     fn open_library(&mut self, s: &Session) -> Option<ImportLibrary> {
         let generation = s.library_generation();
@@ -570,6 +578,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// Files that wait for a library opened by another path, whose disk was away when it was looked up, ask for another
+    /// poll themselves: nothing else may happen in the window by then.
+    #[test]
+    fn files_that_wait_for_a_folder_that_was_away_ask_to_be_polled_again() {
+        let (base, mut s, batch, copies) = dropped_import("away-again");
+        s.open_library(base.join("other"), false).unwrap();
+        s.open_library(base.join("lib"), false).unwrap();
+        let link = base.join("link");
+        s.library.as_mut().unwrap().dir = link.clone();
+        batch.discard_uncommitted(&mut s);
+        drop(batch);
+        s.finish_import_cleanup();
+        assert!(copies.iter().all(|c| c.is_file()), "it isn't known yet that they are this library's");
+        assert!(s.import_cleanup_due().is_some());
+        if let Err(e) = link_folder(&base.join("lib"), &link) {
+            lightcraft_testkit::skip!(System, "can't make a folder link here: {e}");
+        } else {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while let Some(due) = s.import_cleanup_due() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(due.min(Duration::from_millis(2)));
+                s.poll_import_cleanup();
+            }
+            assert!(copies.iter().all(|c| !c.exists()), "they go once its folder is there");
+        }
+        drop(s);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A link to the folder `to`, at `at`.
+    fn link_folder(to: &Path, at: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        return std::os::unix::fs::symlink(to, at);
+        #[cfg(windows)]
+        return std::os::windows::fs::symlink_dir(to, at);
+    }
+
     /// An import began while the library's disk was away. The path the library was opened by leads elsewhere once the
     /// disk is back (a link here, a mapped network drive), and it is the same library all the same.
     #[test]
@@ -579,11 +624,7 @@ mod tests {
         std::fs::create_dir_all(base.join("disk")).unwrap();
         let folder = base.join("lib");
         let began = ImportLibrary::at(Some(folder.clone()), 1);
-        #[cfg(unix)]
-        let made = std::os::unix::fs::symlink(base.join("disk"), &folder);
-        #[cfg(windows)]
-        let made = std::os::windows::fs::symlink_dir(base.join("disk"), &folder);
-        if let Err(e) = made {
+        if let Err(e) = link_folder(&base.join("disk"), &folder) {
             lightcraft_testkit::skip!(System, "can't make a folder link here: {e}");
         } else {
             let back = ImportLibrary::at(Some(folder), 2);

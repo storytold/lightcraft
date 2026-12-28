@@ -2146,10 +2146,12 @@ impl Session {
         self.poll_import_cleanup();
     }
 
-    /// Whether a dropped Immich import is still being cleaned up, which [`Session::poll_immich_import`] goes on with.
+    /// When [`Session::poll_immich_import`] should be called again to go on cleaning up after dropped imports. `None`:
+    /// nothing is left to do for now.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn cleaning_up_immich_import(&self) -> bool {
-        !self.retired_immich.is_empty() || self.import_leftovers.busy()
+    pub fn import_cleanup_due(&self) -> Option<std::time::Duration> {
+        let working = !self.retired_immich.is_empty() || self.import_leftovers.busy();
+        if working { Some(std::time::Duration::from_millis(80)) } else { self.import_leftovers.asks_again_in() }
     }
 
     /// Take in what the background Immich import's workers brought back: the engine's worker

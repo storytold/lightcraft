@@ -939,8 +939,8 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     // the import runs in the engine (its worker downloads, the session commits): take in what it
     // brought back whether or not the dialog is open
     app.session.poll_immich_import();
-    if app.session.cleaning_up_immich_import() {
-        ctx.request_repaint_after(std::time::Duration::from_millis(80));
+    if let Some(due) = app.session.import_cleanup_due() {
+        ctx.request_repaint_after(due);
     }
     answer_waiting(app);
     let Some(mut task) = app.immich_task.take() else {
