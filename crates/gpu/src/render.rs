@@ -2690,6 +2690,8 @@ mod tests {
 
     #[test]
     fn failed_band_upload_drops_staged_copies() {
+        // (the injected out-of-memory failure trims the shared buffer pool)
+        let _serial = crate::DEVICE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if !crate::available() {
             lightcraft_testkit::skip!(Gpu, "no GPU adapter");
             return;
