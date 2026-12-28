@@ -77,9 +77,11 @@ fn the_photos_and_the_options_scroll_apart_in_every_window() {
         scroll_at(&mut h, grid.center());
         assert!(crate::control::widget_rect(&h.app, "import:0").is_none_or(|now| now.top() < first.top()), "{size:?}: the photos moved");
         assert_eq!(all(&h), [grid, options, slider, keywords], "{size:?}: only the photos moved");
+        let tile = crate::control::widget_rect(&h.app, "import:0");
         scroll_at(&mut h, options.center());
         let [grid2, options2, slider2, keywords2] = all(&h);
         assert_eq!([grid2, options2, slider2], [grid, options, slider], "{size:?}: the panes stay");
+        assert_eq!(crate::control::widget_rect(&h.app, "import:0"), tile, "{size:?}: the photos stay");
         assert!(keywords2.top() < keywords.top(), "{size:?}: the options moved");
     }
 }
