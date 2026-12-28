@@ -567,6 +567,8 @@ pub struct Interaction {
     pub original_edited: Option<String>,
     /// A committed edit to this photo needs XMP once its live preview is gone.
     pub deferred_sidecar: bool,
+    /// The deferred write includes a committed develop edit.
+    pub(crate) deferred_sidecar_develop: bool,
     /// Whether an edit during the interaction changed the crop itself. If none did, the crop the
     /// photo shows was fitted by Constrain Crop, and the final commit starts again from the original
     /// crop, so Auto Sync carries the edit and not the active photo's fitted crop.
@@ -598,6 +600,33 @@ fn sets_develop(op: &Op, id: PhotoId) -> bool {
         Op::Batch { ops } => ops.iter().any(|op| sets_develop(op, id)),
         _ => false,
     }
+}
+
+/// Drop catalog ownership of removed masks while keeping the source fingerprints used on reread.
+fn removed_sidecar_mask_meta(photo: &Photo, settings: &DevelopSettings) -> Option<Op> {
+    let previous = &photo.meta.sidecar_additive_masks;
+    if previous.is_empty() {
+        return None;
+    }
+    let ids: HashSet<_> = settings.masks.iter().map(|mask| mask.id).collect();
+    if photo.develop.masks.iter().all(|mask| ids.contains(&mask.id)) {
+        return None;
+    }
+    let retained: HashSet<_> = photo.develop.masks.iter().filter(|mask| ids.contains(&mask.id)).filter_map(sidecar::mask_fingerprint).collect();
+    let mut meta = photo.meta.clone();
+    meta.sidecar_additive_masks.retain_mut(|record| {
+        if retained.contains(record.catalog()) {
+            return true;
+        }
+        if let lightcraft_catalog::SidecarMaskFingerprint::Tracked { catalog, .. } = record {
+            // A locally edited mask may no longer match its old fingerprint. Keep the source
+            // record for deduplication, but a later paste must not revive a stale catalog match.
+            catalog.clear();
+            return true;
+        }
+        false
+    });
+    (meta.sidecar_additive_masks != *previous).then(|| Op::SetMeta { id: photo.id, meta: Box::new(meta) })
 }
 
 /// The most photos an edit may touch for the view to follow it photo by photo; a larger edit is worked out whole.
@@ -822,8 +851,8 @@ pub struct Session {
     /// The order of Reload from Disk runs, so an older one finishing late is dropped ([`cmd::reload`]).
     pub(crate) reload_tickets: cmd::reload::Tickets,
     /// Photos whose automatic XMP sidecar write failed (their folder offline, read-only or full), written again by
-    /// [`Session::retry_unsaved_sidecars`] once their file is reachable.
-    pub(crate) unsaved_sidecars: std::collections::BTreeSet<PhotoId>,
+    /// [`Session::retry_unsaved_sidecars`] once their file is reachable. The value marks a develop edit.
+    pub(crate) unsaved_sidecars: std::collections::BTreeMap<PhotoId, bool>,
     /// AI denoise: the model in use, the photos that have their picture and the work in progress.
     pub(crate) denoise: denoise::State,
     /// AI Defringe: the installed model, the corrections in memory and the one being made.
@@ -3291,9 +3320,12 @@ impl Session {
         if carried.is_some_and(|kept| kept || fit_kept) && self.catalog.photo(id).is_some_and(|p| *p.develop == settings) {
             return None;
         }
+        // A sidecar read supplies its own SetMeta with the reconciled ownership records.
+        let mask_meta = if onto.is_none() { removed_sidecar_mask_meta(photo, &settings) } else { None };
         let settings = Arc::new(settings);
         let step = lightcraft_catalog::HistoryStep { label: label.into(), settings: settings.clone(), start: false };
         let mut ops = vec![Op::SetDevelop { id, settings, label: label.into(), edited: Some((self.clock)()) }];
+        ops.extend(mask_meta);
         // a photo's first edit also lists where it started, as Lightroom's "Import" step: there to go back to (#4203)
         if let Some(start) = before.filter(|_| self.catalog.photo(id).is_some_and(|p| p.history.is_empty())) {
             ops.push(Op::PushHistory {
@@ -3352,6 +3384,7 @@ impl Session {
             original,
             original_edited,
             deferred_sidecar: false,
+            deferred_sidecar_develop: false,
             crop_edited: false,
             superseded: None,
         });
@@ -3407,7 +3440,7 @@ impl Session {
             if self.catalog.photo(i.photo).is_some_and(|photo| photo.edited != start_edited) || *cur != *start {
                 self.apply_silent(Op::SetDevelop { id: i.photo, settings: start, label: i.label, edited: start_edited })?;
             }
-            self.write_deferred_sidecar(i.photo, i.deferred_sidecar);
+            self.write_deferred_sidecar(i.photo, i.deferred_sidecar, i.deferred_sidecar_develop);
             return Ok(());
         }
         // Restoring the start may momentarily turn conversion off or revert
@@ -3429,7 +3462,7 @@ impl Session {
         }
         // Inside a command, its ordinary auto-write already covers this commit.
         if self.depth == 0 {
-            self.write_deferred_sidecar(i.photo, i.deferred_sidecar);
+            self.write_deferred_sidecar(i.photo, i.deferred_sidecar, true);
         }
         Ok(())
     }
@@ -3443,7 +3476,7 @@ impl Session {
                 None => (i.original, i.original_edited),
             };
             self.apply_silent(Op::SetDevelop { id: i.photo, settings, label: i.label, edited })?;
-            self.write_deferred_sidecar(i.photo, i.deferred_sidecar);
+            self.write_deferred_sidecar(i.photo, i.deferred_sidecar, i.deferred_sidecar_develop);
         }
         Ok(())
     }

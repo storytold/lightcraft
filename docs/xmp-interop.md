@@ -276,19 +276,29 @@ included in the import report; an invalid crop leaves existing geometry unchange
 Without `HasCrop`, sidecars follow the same rule as catalog import: any valid crop edge or angle
 supplies a crop, a missing edge is the frame's own edge and a missing angle is zero. `0/0/1/1` at
 angle zero is the full image, and an explicit `HasCrop="False"` always clears the crop.
+Neither form of a full-image crop needs a frame probe by itself.
 
 Synchronize Folder probes sidecar geometry without hashing the source. Supported raw layouts read only
 header ranges; layouts whose dimensions depend on samples and other image formats retain a whole-file
 fallback. The session reuses a frame while the source size and modification time match.
+Before applying a prepared frame or reload, Synchronize Folder checks both values again. The app
+runs this check on a worker thread. If either value changed or cannot be verified, the app skips
+that photo and reports that you can synchronize again.
 
-After an explicit synchronize reports a held crop, the same crop is not reported again in that session
-unless its coordinates or source change. Other metadata in the packet is still compared. Reopening the
-library reports a held crop again.
+Read Metadata from File and Synchronize Folder can apply exposure even when they skip a crop or
+mask. Both preserve the previous edit time on a partial read. A later full scan can retry the unchanged
+sidecar once the original is readable, provided the sidecar is newer than the import and the last
+local develop edit. Neither command automatically writes the partial settings back to the sidecar.
+With automatic XMP writing enabled, changing a rating still saves the rating without hiding the
+settings that need the original.
+
+Within a session, Synchronize Folder reports the same skipped settings only once for an unchanged source. A change to the
+source or skipped settings, or reopening the library, allows the warning to appear again.
 
 Read Metadata from File refreshes changed source content and its cached pixels through the normal
 reload operations, as part of the same undo step. Virtual copies of the file are refreshed too, although a virtual
-copy itself is never read. Synchronize Folder does the same for the sidecars it reads whose geometry (a crop or a
-saved Upright) needs the file's frame; other sidecars are read without looking at the file's content.
+copy itself is never read. Synchronize Folder does the same for sidecars with a crop, masks or saved
+Upright that need the file's frame. It can read other sidecars without looking at the file's content.
 
 `crs:CameraProfile` is kept as the selected name in the photo's import warning and the active profile is left as it is: the name carries no rendering data and never selects an Adobe profile. Import reports such a profile as not applied (colours may differ from Lightroom), except Lightroom's default profiles (`Adobe Standard`, `Adobe Color`), which every sidecar names and which LightCraft's own starting look stands in for.
 
@@ -377,6 +387,10 @@ References are resolved again whenever profiles are imported or deleted, so a pa
 either order. The look's embedded `Parameters` are not read. A preset whose profile was read from XMP with a colour table that
 can't be used says so in `unmapped` (`Profile “Name” (its colour table can't be used: <reason>)`).
 
+A photo's foreign develop settings can select the same basic profiles through `crs:Look`.
+For example, Adobe Monochrome selects LightCraft's Monochrome. Other looks appear in the
+import report as `Look`.
+
 **Not mapped:** camera profiles (`CameraProfile`; we have our own profile set), red eye, lens blur,
 process-version 2010 field names, AI features, and the RGB channel mixer (Lightroom has none; it is kept in LightCraft's
 own settings). Local adjustments and spot removal are read as described below.
@@ -443,15 +457,28 @@ mask: `CorrectionName` → name, `CorrectionAmount` → Amount, inactive correct
 | `LocalPointColors`, `LocalColorVariance` (child `rdf:Seq` of the correction: 19 comma-separated numbers per Point Color sample, and the variance) | — | the mask's `point_colors` exist (`mask.pointColor.*`) but the numbers aren't mapped: the photo's own `crs:PointColors` isn't imported either and there is no verified layout to follow. Reported as `Mask: LocalPointColors` / `Mask: LocalColorVariance` when a sample is set (slots of -1 and a variance of 0 are what Lightroom writes for none) |
 | other `Local*` sliders (`LocalBrightness`…) | — | no counterpart in our masks: reported as `Mask: LocalBrightness` when set (`LocalCurveRefineSaturation` 100 is neutral) |
 | `Mask/Gradient` (`FullX/Y`, `ZeroX/Y`) | linear gradient | full effect at the Full point |
-| `Mask/CircularGradient` (`Top/Left/Bottom/Right`, `Angle`, `Feather`, `Flipped`) | radial gradient | box fractions → long-edge radii (presets assume 3:2; sidecars use the photo's shape). `Flipped="true"` means effect inside: in `MaskGroupBasedCorrections` with `Version` 2 (what Lightroom writes for an ordinary radial) and in the legacy `CircularGradientBasedCorrections` Radial Filter, whose default (no `Flipped`) is outside. A `MaskGroupBasedCorrections` radial without `Version` is inside whatever `Flipped` says, and its `Feather` is halved (Lightroom rescales it that way when it upgrades one). Inverting is `MaskInverted` |
+| `Mask/CircularGradient` (`Top/Left/Bottom/Right`, `Angle`, `Feather`, `Flipped`) | radial gradient | box fractions → long-edge radii (presets assume 3:2 and photo sidecars use the stored image's aspect). `Flipped="true"` means effect inside: in `MaskGroupBasedCorrections` with `Version` 2 (what Lightroom writes for an ordinary radial) and in the legacy `CircularGradientBasedCorrections` Radial Filter, whose default (no `Flipped`) is outside. A `MaskGroupBasedCorrections` radial without `Version` is inside whatever `Flipped` says, and its `Feather` is halved (Lightroom rescales it that way when it upgrades one). Inverting is `MaskInverted` |
 | `Mask/Paint` (`Dabs` "d x y", `Radius`, `Flow`, `CenterWeight`, `MaskValue`) | brush | one brush component per correction; `MaskValue` ≤ 0 erases |
 | `Mask/Image` `MaskSubType` 1 / 2 | Subject / Sky | other AI selections are reported, not guessed |
 | `Mask/RangeMask` `Type` 2 / 3 (`LumRange`, `DepthRange`) | luminance / depth range | lightness converted to our range scale; a range at full strength at white (third `LumRange` value 1) stays open above our scene white; colour ranges are reported |
 | `MaskBlendMode` 0 / 1 / 2, `MaskInverted` | add / subtract / intersect, invert | |
 
 Applying a preset adds its masks to the photo's own (masks the photo already has are not added twice), and the Amount
-slider scales them. A sidecar's masks replace the photo's, because a sidecar holds the whole edit. Components we can't
-carry over are listed in `preset.import`'s `unmapped` as `Mask: <kind>`.
+slider scales them. Components we can't carry over are listed in `preset.import`'s `unmapped` as `Mask: <kind>`.
+
+Lightroom's mask coordinates in a sidecar or a raw's embedded packet are on the stored image. On import,
+Read Metadata from File and Synchronize Folder, LightCraft applies the orientation the decoder uses, then
+the photo's own Rotate Left, Rotate Right or Flip. Gradients, radial masks and brush strokes follow the
+image, including when a preview-only raw is shown through its embedded preview. When the stored frame is
+available, these masks replace the photo's masks. A mask made entirely of range selections needs no
+frame. If the original is unreadable, LightCraft skips each mask that depends on coordinates, including
+any range selections combined with a gradient or brush in that mask. It keeps the photo's existing
+masks and applies independent range masks from the same packet. While the original remains
+unreadable, a reread updates imported ranges in place so overlapping masks keep their order.
+Emptying the correction list or disabling every correction removes unchanged imported ranges.
+A packet that omits corrections leaves them alone.
+If you edit an imported range in LightCraft, rereading the unchanged sidecar keeps your edit
+without adding another copy. Local duplicates and masks pasted back after deletion remain independent.
 
 ## Local adjustment presets (mask effects)
 

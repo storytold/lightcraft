@@ -254,6 +254,26 @@ pub struct Meta {
     /// to different bytes. Allow a bounded recipe read despite that camera.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fuji_recipe_recheck: bool,
+    /// Fingerprints of masks added on a partial sidecar read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sidecar_additive_masks: Vec<SidecarMaskFingerprint>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SidecarMaskFingerprint {
+    /// A catalog fingerprint includes the mask ID. Older records stored it alone.
+    CatalogOnly(String),
+    /// Keep the sidecar fingerprint even after a local edit changes the catalog fingerprint.
+    Tracked { sidecar: String, catalog: String },
+}
+
+impl SidecarMaskFingerprint {
+    pub fn catalog(&self) -> &str {
+        match self {
+            Self::CatalogOnly(catalog) | Self::Tracked { catalog, .. } => catalog,
+        }
+    }
 }
 
 impl Meta {

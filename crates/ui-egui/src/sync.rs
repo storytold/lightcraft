@@ -7,12 +7,13 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 
 use lightcraft_engine::activity::{Cancel, TaskGuard};
 use lightcraft_engine::cmd::sync as commands;
 use lightcraft_engine::sync::{
-    FolderChanges, PhotosAsked, SyncChoice, SyncCommit, SyncInput, SyncJob, SyncMode, SyncProgress, SyncReport, SyncStep, scan_with_mode,
+    FolderChanges, PhotosAsked, SyncChoice, SyncCommit, SyncInput, SyncJob, SyncMode, SyncProgress, SyncReport, SyncStep, VerifiedSyncStep,
+    scan_with_mode,
 };
 use serde_json::{Value, json};
 
@@ -290,8 +291,8 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dlg: &mut Dialog) {
 }
 
 /// Synchronize with the dialog's choices: the scan the dialog showed is handed to a worker
-/// thread at once ([`SyncRun`]); nothing is read from disk on the UI thread. A scan that went
-/// stale (the folder's photos changed meanwhile) is refused and made again, keeping the choices.
+/// thread at once ([`SyncRun`]). A scan that went stale because the folder's photos changed
+/// meanwhile is refused and made again, keeping the choices.
 /// A folder that is up to date has nothing to hand over: confirming it only closes the dialog.
 pub fn confirm(app: &mut LightcraftApp, dlg: &Dialog) -> Result<Value, String> {
     let Dialog::SynchronizeFolder { path, name, disk, counts: Some(counts), import_new, relink_moved, remove_missing, read_metadata, .. } = dlg
@@ -376,6 +377,8 @@ fn start_run(app: &mut LightcraftApp, name: &str, changes: FolderChanges, choice
         progress,
         crashed,
         rx,
+        verifying: None,
+        recheck: false,
         commit: Some(commit),
         stopping: false,
         not_saved: Vec::new(),
@@ -543,7 +546,11 @@ pub struct SyncRun {
     progress: Arc<SyncProgress>,
     /// The work ended in a panic (logged).
     crashed: Arc<std::sync::atomic::AtomicBool>,
-    rx: std::sync::mpsc::Receiver<SyncStep>,
+    rx: Receiver<SyncStep>,
+    /// At most one step can await verification, preserving the order of catalog commits.
+    verifying: Option<Receiver<VerifiedSyncStep>>,
+    /// Move Files to Trash held up the commit while verification was in flight.
+    recheck: bool,
     /// Steps that went into the catalog but could not be saved (a full disk…), and why.
     not_saved: Vec<String>,
     commit: Option<SyncCommit>,
@@ -571,6 +578,44 @@ impl SyncRun {
         self.stopping = true;
         self.progress.files.cancel.store(true, Ordering::Relaxed);
     }
+
+    fn next_step(&mut self, commit: &SyncCommit, ctx: &egui::Context) -> Result<VerifiedSyncStep, TryRecvError> {
+        let step = if let Some(rx) = &self.verifying {
+            let verified = rx.try_recv().inspect_err(|err| {
+                if *err == TryRecvError::Disconnected {
+                    self.crashed.store(true, Ordering::Relaxed);
+                }
+            })?;
+            self.verifying = None;
+            if !std::mem::take(&mut self.recheck) {
+                return Ok(verified);
+            }
+            verified.into_step()
+        } else {
+            self.rx.try_recv()?
+        };
+        let pending = commit.prepare_step(step);
+        if !pending.needs_verification() {
+            return Ok(pending.verify());
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        let verify = move || {
+            let result = lightcraft_engine::guard::catch("verify synchronize sources", || pending.verify());
+            if let Ok(step) = result {
+                let _ = tx.send(step);
+            }
+            drop(tx);
+            ctx.request_repaint();
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        std::thread::spawn(verify);
+        #[cfg(target_arch = "wasm32")]
+        verify();
+        self.verifying = Some(rx);
+        Err(TryRecvError::Empty)
+    }
 }
 
 impl Drop for SyncRun {
@@ -595,6 +640,8 @@ pub(crate) fn stall_run(app: &mut LightcraftApp, name: &str) -> Box<dyn std::any
         progress,
         crashed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         rx,
+        verifying: None,
+        recheck: false,
         commit: None,
         stopping: false,
         not_saved: Vec::new(),
@@ -623,6 +670,8 @@ pub(crate) fn ending_run(app: &mut LightcraftApp, name: &str, (done, total): (us
         progress,
         crashed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         rx,
+        verifying: None,
+        recheck: false,
         commit: Some(commit),
         stopping: false,
         not_saved: Vec::new(),
@@ -668,36 +717,36 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
     let (done, total) = run.counts();
     run.guard.progress(done as u64, total as u64);
     if trashing && !closed {
+        run.recheck |= run.verifying.is_some();
         return;
     }
-    let mut steps = Vec::new();
-    let finished = loop {
-        match run.rx.try_recv() {
-            Ok(step) => steps.push(step),
-            Err(std::sync::mpsc::TryRecvError::Empty) => break false,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => break true,
-        }
-    };
     let Some(mut commit) = run.commit.take() else { return };
-    let committed = !steps.is_empty();
-    let mut not_saved = Vec::new();
-    for step in steps {
+    let mut committed = false;
+    let finished = loop {
+        if closed {
+            break true;
+        }
+        let step = match run.next_step(&commit, ctx) {
+            Ok(step) => step,
+            Err(TryRecvError::Empty) => break false,
+            Err(TryRecvError::Disconnected) => break true,
+        };
+        committed = true;
         // (a step that went in but couldn't be saved — a full disk — is said at the end)
         if let Err(e) = app.session.execute_fn("folder.synchronize", |s| {
-            commit.apply(s, step);
+            commit.apply_verified(s, step);
             Ok(Value::Null)
         }) {
-            not_saved.push(e.to_string());
+            run.not_saved.push(e.to_string());
         }
-    }
+    };
     // a sidecar can take a mask away, whose id the next new mask gets: whether O hid its overlay goes with it, as
     // after every command (`LightcraftApp::after_command`)
     if committed && !app.ui.mask_overlay_hidden.is_empty() {
         crate::panels::masking::forget_missing_overlays(app);
     }
     let Some(run) = app.sync_run.as_mut() else { return };
-    run.not_saved.extend(not_saved);
-    if !finished && !closed {
+    if !finished {
         run.commit = Some(commit);
         return;
     }
@@ -746,11 +795,14 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
     } else if stopped || r.library_changed {
         parts.insert(0, crate::i18n::tr("Stopped").to_string());
     }
+    if r.skipped_masks {
+        parts.push(crate::i18n::tr("XMP masks skipped. Check the originals and synchronize again.").to_string());
+    }
     if let Some(e) = not_saved.first() {
         parts.push(format!("{}: {e}", crate::i18n::tr("Not saved")));
     }
     let text = if parts.is_empty() { crate::i18n::tr("The library is up to date with this folder.").to_string() } else { parts.join(" · ") };
-    if not_saved.is_empty() && !crashed {
+    if not_saved.is_empty() && !crashed && !r.skipped_masks {
         app.toast(ctx, format!("{name}: {text}"));
     } else {
         app.toast_for(ctx, format!("{name}: {text}"), 12.0);

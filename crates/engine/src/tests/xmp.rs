@@ -9,6 +9,8 @@ use serde_json::json;
 use crate::Session;
 use crate::rename::{MoveFs, RealFs};
 
+mod positioned;
+
 /// Whether `dir` is on a case-insensitive volume (the default on macOS and Windows): its path in upper case still resolves.
 pub(crate) fn case_insensitive(dir: &Path) -> bool {
     Path::new(&dir.to_string_lossy().to_uppercase()).exists()

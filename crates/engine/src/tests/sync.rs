@@ -1281,6 +1281,43 @@ fn review_synchronize_reuses_only_unchanged_photo_frame_probes() {
 }
 
 #[test]
+fn a_framed_sidecar_can_be_retried_if_its_original_changed_after_the_read() {
+    let dir = Scratch::new("stale-sidecar-frame");
+    let mut s = library(&dir);
+    let folder = dir.path("trip");
+    let path = dir.path("trip/a.png");
+    let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+    xmp:Rating="5" crs:HasCrop="True" crs:CropLeft="0.1" crs:CropRight="0.6" crs:CropTop="0.2" crs:CropBottom="0.9"/>
+</rdf:RDF></x:xmpmeta>"#;
+    let packet = Path::new(&path).with_extension("xmp");
+    std::fs::write(&packet, xmp).unwrap();
+    let saved = std::time::SystemTime::now() + Duration::from_secs(60);
+    std::fs::File::options().write(true).open(packet).unwrap().set_modified(saved).unwrap();
+    let choice = crate::sync::SyncChoice { read_metadata: true, ..Default::default() };
+    let (steps, mut commit) = readied(&mut s, &dir, choice);
+    let before = s.catalog.to_snapshot();
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    write_png(&path, 3);
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified + Duration::from_secs(2)).unwrap();
+
+    for step in steps {
+        commit.apply(&mut s, step);
+    }
+    let report = commit.finish(&mut s);
+    assert_eq!(s.catalog.to_snapshot(), before);
+    assert_eq!((report.read, report.failed.len()), (0, 1), "{report:?}");
+    let (failed_path, reason) = &report.failed[0];
+    assert_eq!(failed_path, &path);
+    assert!(reason.contains("original changed") && reason.contains("again"), "{report:?}");
+
+    let retry = sync_in_halves(&mut s, &folder, choice);
+    assert_eq!(retry.read, 1, "{retry:?}");
+    assert!(retry.failed.is_empty(), "{retry:?}");
+    assert_eq!(s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().rating, 5);
+}
+
+#[test]
 fn review_pending_crop_scans_reuse_the_unchanged_file_frame() {
     use std::sync::{
         Arc,
@@ -1383,4 +1420,152 @@ fn a_photo_that_joins_the_folder_while_it_is_synchronized_keeps_its_edits() {
     let r = crate::sync::synchronize(&mut s, changes, choice).unwrap();
     assert_eq!(s.catalog.photo(c).unwrap().rating, 2, "{r:?}");
     assert_eq!((r.read, r.failed.len()), (0, 1), "and the report says so: {r:?}");
+}
+
+/// An external packet dated between the older and newer local edits in the retry test.
+fn write_external_crop_sidecar(path: &str) -> &'static str {
+    let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+    xmp:Rating="5" crs:Version="15.0" crs:Exposure2012="1.0"
+    crs:HasCrop="True" crs:CropLeft="0.1" crs:CropRight="0.6" crs:CropTop="0.2" crs:CropBottom="0.9"/>
+</rdf:RDF></x:xmpmeta>"#;
+    std::fs::write(path, xmp).unwrap();
+    let saved = lightcraft_catalog::stacks::iso_seconds("2030-01-01T00:00:00").unwrap() as u64;
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(saved)).unwrap();
+    xmp
+}
+
+#[test]
+fn a_partial_manual_read_can_be_retried_by_sync_if_the_sidecar_is_newer() {
+    for local_edit_is_newer in [false, true] {
+        let dir = Scratch::new(if local_edit_is_newer { "manual-crop-local-newer" } else { "manual-crop-retry" });
+        let mut s = library(&dir);
+        let id = s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id;
+        s.execute("library.xmpPreferences", &json!({"autoWrite": false})).unwrap();
+        s.selection = crate::Selection::single(id);
+        let local_edit = if local_edit_is_newer { "2031-01-01T00:00:00" } else { "2029-01-01T00:00:00" };
+        s.clock = Box::new(move || local_edit.to_string());
+        s.execute("develop.set", &json!({"ids": [id.0], "control": "light.contrast", "value": 25})).unwrap();
+        let before = s.catalog.photo(id).unwrap().clone();
+        write_external_crop_sidecar(&dir.path("trip/a.xmp"));
+
+        s.clock = Box::new(|| "2032-01-01T00:00:00".to_string());
+        let probe = s.media.file_probe.take().unwrap();
+        let manual = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(manual["read"].as_array().unwrap().len(), 1, "{manual}");
+        let partial = s.catalog.photo(id).unwrap();
+        assert_eq!(partial.develop.light.exposure, 1.0);
+        assert_eq!(partial.develop.crop, before.develop.crop);
+        assert_eq!(partial.edited, before.edited);
+
+        s.media.file_probe = Some(probe);
+        let synced = s.execute("folder.synchronize", &json!({"path": dir.path("trip"), "readMetadata": true})).unwrap();
+        let after = s.catalog.photo(id).unwrap();
+        if local_edit_is_newer {
+            assert_eq!(synced["read"], 0, "{synced}");
+            assert_eq!(after.develop.crop, before.develop.crop);
+        } else {
+            assert_eq!(synced["read"], 1, "{synced}");
+            assert_ne!(after.develop.crop, before.develop.crop);
+        }
+        assert_eq!(after.develop.light.contrast, before.develop.light.contrast);
+    }
+}
+
+#[test]
+fn a_rating_auto_write_preserves_foreign_crop_for_a_read_after_reopening() {
+    for retry_write in [false, true] {
+        let dir = Scratch::new(if retry_write { "rating-sidecar-retry" } else { "rating-sidecar-reopen" });
+        let library = dir.path("library");
+        let folder = dir.path("trip");
+        let original = dir.path("trip/a.png");
+        let packet = dir.path("trip/a.Xmp");
+        write_png(&original, 1);
+        let mut s = Session::new().with_fs();
+        s.open_library(&library, false).unwrap();
+        s.clock = Box::new(|| "2001-01-01T00:00:00".to_string());
+        s.execute("library.import", &json!({"paths": [&original]})).unwrap();
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        let crop = s.catalog.photo(id).unwrap().develop.crop;
+        let external = write_external_crop_sidecar(&packet);
+
+        s.media.file_probe = None;
+        let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(read["read"].as_array().unwrap().len(), 1, "{read}");
+        let photo = s.catalog.photo(id).unwrap();
+        assert_eq!(photo.develop.light.exposure, 1.0);
+        assert_eq!(photo.develop.crop, crop);
+
+        let unavailable = dir.path("held.png");
+        if retry_write {
+            std::fs::rename(&original, &unavailable).unwrap();
+        }
+        s.execute("photo.rate", &json!({"ids": [id.0], "rating": 2})).unwrap();
+        if retry_write {
+            assert_eq!(s.unsaved_sidecars(), 1);
+            assert_eq!(std::fs::read_to_string(&packet).unwrap(), external);
+            std::fs::rename(&unavailable, &original).unwrap();
+            let retry = s.execute("library.retrySidecars", &json!({})).unwrap();
+            assert_eq!(retry, json!({"written": 1, "waiting": 0}));
+        }
+        let saved = lightcraft_meta::parse_xmp(&std::fs::read_to_string(&packet).unwrap()).unwrap();
+        assert_eq!(saved.metadata.rating, Some(2));
+        assert!(saved.lc_settings.is_none());
+        s.close_library().unwrap();
+        drop(s);
+
+        let mut s = Session::new().with_fs();
+        s.open_library(&library, false).unwrap();
+        let synced = s.execute("folder.synchronize", &json!({"path": folder, "readMetadata": true})).unwrap();
+        assert_eq!(synced["read"], 1, "{synced}");
+        let photo = s.catalog.photo(id).unwrap();
+        assert_eq!(photo.rating, 2);
+        assert_ne!(photo.develop.crop, crop);
+        s.selection = crate::Selection::single(id);
+
+        s.execute("develop.set", &json!({"ids": [id.0], "control": "light.contrast", "value": 25})).unwrap();
+        let saved = lightcraft_meta::parse_xmp(&std::fs::read_to_string(&packet).unwrap()).unwrap();
+        assert!(saved.lc_settings.is_some(), "a develop edit writes the native settings");
+    }
+}
+
+#[test]
+fn synchronizing_reads_the_external_sidecar_without_auto_writing_it() {
+    for mode in ["command", "ui", "direct"] {
+        let dir = Scratch::new(&format!("sync-no-write-{mode}"));
+        let mut s = library(&dir);
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+        let packet = dir.path("trip/a.xmp");
+        let xmp = write_external_crop_sidecar(&packet);
+        if mode == "ui" {
+            std::fs::write(dir.path("trip/a.png"), b"unreadable original").unwrap();
+        }
+        let id = s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id;
+        let undo = s.undo.len();
+        if mode == "command" {
+            let result = s.execute("folder.synchronize", &json!({"path": dir.path("trip"), "readMetadata": true})).unwrap();
+            assert_eq!(result["read"], 1, "{result}");
+        } else {
+            let (steps, mut commit) = readied(&mut s, &dir, crate::sync::SyncChoice { read_metadata: true, ..Default::default() });
+            for step in steps {
+                if mode == "ui" {
+                    s.execute_fn("folder.synchronize", |s| {
+                        commit.apply(s, step);
+                        Ok(Value::Null)
+                    })
+                    .unwrap();
+                } else {
+                    commit.apply(&mut s, step);
+                }
+            }
+            let report = commit.finish(&mut s);
+            assert_eq!(report.read, 1, "{report:?}");
+        }
+        assert_eq!(s.catalog.photo(id).unwrap().rating, 5);
+        assert_eq!(s.undo.len(), undo + 1);
+        assert_eq!(std::fs::read_to_string(&packet).unwrap(), xmp, "{mode}");
+        s.execute("photo.rate", &json!({"ids": [id.0], "rating": 2})).unwrap();
+        assert_ne!(std::fs::read_to_string(&packet).unwrap(), xmp, "the next edit still auto-writes after {mode} sync");
+    }
 }

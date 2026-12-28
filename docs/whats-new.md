@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Lightroom sidecar masks follow the photo's orientation
+- Lightroom gradients, radial masks and brush strokes now follow the photo's orientation on import,
+  Read Metadata from File and Synchronize Folder, including on portrait raws and photos you turned in
+  LightCraft (#2239). If the original is unreadable, Synchronize Folder tells you when it skips masks
+  and can retry them once the original is readable. Independent range masks still apply.
+- A Lightroom sidecar that names a basic profile now selects its LightCraft equivalent. Adobe Monochrome, for
+  example, selects Monochrome. Creative profiles such as Vintage 07 still appear in the import report.
+
 ### The two keyword lists say what they do
 - The left sidebar's By Keyword section browses photos by keyword. Pointing at a row says “Show photos with …”
   and tells you when child keywords are included. The chosen row says “Stop showing only photos with …”

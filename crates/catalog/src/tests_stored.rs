@@ -146,6 +146,7 @@ fn full() -> Photo {
         fuji_recipe: None,
         fuji_recipe_known: false,
         fuji_recipe_recheck: false,
+        sidecar_additive_masks: Vec::new(),
         exposure_time: None,
         make: String::new(),
         lens_make: String::new(),

@@ -954,16 +954,17 @@ fn merging_settings_json_keeps_upright_in_the_photo_frame() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
-/// Masks a reread brings go onto the photo with the lens the reload reads from the changed file,
-/// as on a photo that had that lens before (they used to be placed with the old, lensless frame).
-#[test]
-fn reread_masks_go_onto_the_frame_the_reload_leaves() {
-    let gradient = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+const GRADIENT_PACKET: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
       <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="0.2">
        <crs:GradientBasedCorrections><rdf:Seq><rdf:li><rdf:Description crs:What="Correction" crs:CorrectionAmount="1" crs:CorrectionActive="true" crs:LocalExposure2012="0.25">
         <crs:CorrectionMasks><rdf:Seq><rdf:li crs:What="Mask/Gradient" crs:ZeroX="0.2" crs:ZeroY="0.1" crs:FullX="0.3" crs:FullY="0.4"/></rdf:Seq></crs:CorrectionMasks>
        </rdf:Description></rdf:li></rdf:Seq></crs:GradientBasedCorrections>
       </rdf:Description></rdf:RDF></x:xmpmeta>"#;
+
+/// Masks a reread brings go onto the photo with the lens the reload reads from the changed file,
+/// as on a photo that had that lens before (they used to be placed with the old, lensless frame).
+#[test]
+fn reread_masks_go_onto_the_frame_the_reload_leaves() {
     let lens = lightcraft_develop::EmbeddedLens {
         warp: Some(lightcraft_develop::EmbeddedWarp { planes: [[1.0, -0.08, 0.0, 0.0, 0.0, 0.0]; 3], radius: 0.6, ..Default::default() }),
         ..Default::default()
@@ -988,7 +989,7 @@ fn reread_masks_go_onto_the_frame_the_reload_leaves() {
                 Ok(info)
             }));
         }
-        std::fs::write(dir.join("warped.xmp"), gradient).unwrap();
+        std::fs::write(dir.join("warped.xmp"), GRADIENT_PACKET).unwrap();
         let r = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
         assert!(r["failed"].as_array().unwrap().is_empty(), "{r}");
         let p = s.catalog.photo(id).unwrap();
@@ -1004,6 +1005,31 @@ fn reread_masks_go_onto_the_frame_the_reload_leaves() {
         other => panic!("{other:?}"),
     };
     assert!((start.x - 0.3).hypot(start.y - 0.4) > 1e-4, "the lens warps the gradient: {start:?}");
+}
+
+#[test]
+fn reread_gradient_stays_on_the_same_photo_points_under_perspective() {
+    let dir = temp_dir("review-reread-mask-perspective");
+    let mut s = Session::new().with_fs();
+    let [unwarped, warped] = [("unwarped", 0.0), ("warped", 40.0)].map(|(name, vertical)| {
+        let id = import_jpeg(&mut s, &dir, name, 1, None);
+        s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+        s.execute("develop.merge", &json!({"settings": {"geometry": {"vertical": vertical}}})).unwrap();
+        std::fs::write(dir.join(format!("{name}.xmp")), GRADIENT_PACKET).unwrap();
+
+        let r = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(r["failed"], json!([]), "{r}");
+        let d = dev(&s, id);
+        let perspective = lightcraft_pipeline::geometry::perspective(&d, 60.0, 40.0);
+        assert_eq!(perspective == Homography::IDENTITY, vertical == 0.0, "{name}");
+        let [mask] = d.masks.as_slice() else { panic!("expected one mask: {name}") };
+        assert!(mask.on_photo, "{name}");
+        let [component] = mask.components.as_slice() else { panic!("expected one mask component: {name}") };
+        let lightcraft_develop::MaskShape::Linear { start, end } = &component.shape else { panic!("expected a gradient: {name}") };
+        (*start, *end)
+    });
+    assert_eq!(warped, unwarped);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A sidecar whose only change is a crop the photo's file can't be read to place is still reported

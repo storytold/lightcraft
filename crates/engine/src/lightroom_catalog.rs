@@ -1053,7 +1053,7 @@ fn mapped_settings(
     }
     // a crop in an unknown stored frame is held and reported, never read as if the photo were upright
     let mut sc = crate::sidecar::SidecarData { develop: Some(crate::sidecar::DevelopPatch::Partial(partial)), ..Default::default() };
-    sc.prepare_frame(frame);
+    sc.prepare_crop_frame(frame);
     unknown.extend(catalog_notes(&sc.warnings));
     let Some(crate::sidecar::DevelopPatch::Partial(mut partial)) = sc.develop else {
         return Err("catalog develop settings unavailable".into());
@@ -1344,11 +1344,11 @@ fn catalog_masks(partial: &mut Value, orientation: Orientation) {
     }
 }
 
-/// The catalog's XMP masks use the same stored image as the develop row's masks in [`catalog_masks`].
-/// The packet's radials come fitted to the sidecar default aspect and `sidecar::merge_into` re-fits them to the
+/// XMP masks refer to the stored image, as the catalog's develop row masks do in [`catalog_masks`].
+/// The packet's radials come fitted to the sidecar default aspect and [`crate::sidecar::merge_into`] re-fits them to the
 /// photo's size, so they are fitted to the stored image to be turned (a quarter turn swaps the
 /// radii) and handed back in the default aspect, for that re-fit to undo.
-fn catalog_xmp_masks(partial: &mut Value, orientation: Orientation, stored_aspect: f64, photo: &Photo) {
+pub(crate) fn catalog_xmp_masks(partial: &mut Value, orientation: Orientation, stored_aspect: f64, photo: &Photo) {
     use crate::crs_masks::{DEFAULT_ASPECT, refit_radials};
     let merged = if photo.width > 0 && photo.height > 0 { photo.width as f64 / photo.height as f64 } else { DEFAULT_ASPECT };
     let fit = if stored_aspect.is_finite() && stored_aspect > 0.0 { stored_aspect } else { merged };
@@ -1645,7 +1645,7 @@ struct XmpShape {
     offline: bool,
     /// Lightroom marks the photo untouched: its packet states Lightroom's defaults, and only its metadata applies
     untouched: bool,
-    /// the stored image the packet's crop refers to, when the catalog states it
+    /// the stored image the packet's crop and masks refer to, when the catalog states it
     crop_frame: Option<crate::sidecar::StoredFrame>,
 }
 
@@ -1676,13 +1676,17 @@ fn merge_catalog_xmp(
     }
     if let Some(crate::sidecar::DevelopPatch::Partial(partial)) = &mut sc.develop {
         strip_xmp_sentinels(partial);
-        catalog_xmp_masks(partial, in_photo_frame(orientation, p.develop.orientation), stored_aspect, p);
+        // With a sized frame, merge_into places the masks. Otherwise keep the catalog's fallback
+        // from its recorded orientation and aspect, which can be present independently.
+        if crop_frame.is_none_or(|frame| !frame.sized()) {
+            catalog_xmp_masks(partial, in_photo_frame(orientation, p.develop.orientation), stored_aspect, p);
+        }
     }
     // Catalog XMP crops use the same stored frame as the develop row, even when that row is missing,
     // invalid or contains no crop fields. Catalog Upright encoding remains unverified: keep its
     // warning and solve the mode again rather than accepting a sidecar transform.
     sc.upright = None;
-    sc.prepare_frame(crop_frame);
+    sc.prepare_crop_frame(crop_frame);
     // (an untouched photo takes none of its packet's develop settings, so none are lost)
     let notes = if untouched { Vec::new() } else { catalog_notes(&sc.warnings) };
     let merged = crate::sidecar::merge_into(p, &sc, luts, now);
