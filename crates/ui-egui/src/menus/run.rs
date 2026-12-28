@@ -3104,16 +3104,17 @@ fn spawn_folder_search(app: &mut LightcraftApp, folder: String, within: Option<S
         if let Some(d) = test_delay {
             std::thread::sleep(d);
         }
-        if let Some(gone) = gone {
-            use std::io::ErrorKind::{NotADirectory, NotFound};
-            match std::fs::read_dir(&folder) {
-                Ok(_) => {}
-                Err(e) if matches!(e.kind(), NotFound | NotADirectory) => return Err(gone),
-                // such as a share that timed out, or no permission to list the folder: it may well be there
-                Err(e) => return Err(format!("{unchecked} {e}")),
-            }
+        let plan = lightcraft_engine::cmd::missing::plan_find_missing(&candidates, &folder);
+        // Only a search that failed looks again, to tell a folder that is gone from one that couldn't be
+        // checked: a search that has nothing to look for never opens the folder for listing.
+        let (Some(gone), Err(failed)) = (gone, &plan) else { return plan };
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        match std::fs::read_dir(&folder) {
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Err(gone),
+            // such as a share that timed out, or no permission to list the folder: it may well be there
+            Err(e) => Err(format!("{unchecked} {e}")),
+            Ok(_) => Err(failed.clone()),
         }
-        lightcraft_engine::cmd::missing::plan_find_missing(&candidates, &folder)
     };
     app.ui.last_find_missing = None;
     app.ui.last_find_missing_result = None;
