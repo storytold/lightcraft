@@ -351,11 +351,14 @@ pub fn gpu_status(wait: bool) -> Value {
         lightcraft_gpu::warm_up();
         let settled = wait && lightcraft_gpu::wait_warm_up(std::time::Duration::from_secs(15));
         if !settled && !lightcraft_gpu::ready() {
+            // turned away while another device's creation, given up on, is still in the driver: not
+            // starting, and the reason is known
+            let refused = lightcraft_gpu::creation_refused();
             return json!({
                 "enabled": on,
-                "available": null,
+                "available": refused.as_ref().map(|_| false),
                 "adapter": null,
-                "reason": null,
+                "reason": refused,
                 "lastFallback": lightcraft_gpu::last_fallback(),
             });
         }
