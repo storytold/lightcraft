@@ -589,28 +589,88 @@ pub struct Interaction {
     /// When a preview last failed to read the photo for `requested_wb`: the pending Auto is tried again only after
     /// [`presets::AUTO_WB_RETRY`], not on every step.
     pub auto_failed_at: Option<web_time::Instant>,
-    /// Mask IDs added, deleted, duplicated, or given a different component count during this interaction
-    /// (so cancelling it may restore a different range under the same ID or index; see #7165).
+    /// Mask IDs added or deleted during this interaction, or replaced by another one under the same ID (a settings
+    /// merge that gives a mask other components, or a step that changes its components in a way
+    /// [`track_component_slots`] cannot follow), so cancelling it may restore a different range under the same ID (see #7165).
     pub replaced_masks: Vec<u32>,
+    /// For each mask whose components were added, duplicated or removed during this interaction, where each of its
+    /// components now is at the start of the interaction (`None`: one that was added since). A mask that is not listed
+    /// has the components it started with, in their places. Cleared with [`Self::replaced_masks`].
+    pub component_slots: Vec<(u32, Vec<Option<usize>>)>,
 }
 
-fn mark_replaced_masks(before: &[lightcraft_develop::Mask], after: &[lightcraft_develop::Mask], replaced: &mut Vec<u32>) {
-    let mut mark = |id: u32| {
-        if !replaced.contains(&id) {
-            replaced.push(id);
+impl Interaction {
+    /// Mask `id` is no longer the one the interaction started with.
+    fn mark_replaced(&mut self, id: u32) {
+        if !self.replaced_masks.contains(&id) {
+            self.replaced_masks.push(id);
         }
-    };
-    for m in before {
-        match after.iter().find(|n| n.id == m.id) {
-            Some(n) if n.components.len() == m.components.len() => {}
-            _ => mark(m.id),
+        self.component_slots.retain(|(m, _)| *m != id);
+    }
+
+    /// The edit that took the masks from `before` to `after`: masks that were added or deleted are replaced, and the
+    /// components of those that gained or lost one are followed.
+    fn follow_mask_edit(&mut self, before: &[lightcraft_develop::Mask], after: &[lightcraft_develop::Mask]) {
+        for m in before {
+            let Some(n) = after.iter().find(|n| n.id == m.id) else {
+                self.mark_replaced(m.id);
+                continue;
+            };
+            if n.components.len() == m.components.len() || self.replaced_masks.contains(&m.id) {
+                continue;
+            }
+            let at = self.component_slots.iter().position(|(id, _)| *id == m.id);
+            let slots = at.map_or_else(|| (0..m.components.len()).map(Some).collect(), |k| self.component_slots[k].1.clone());
+            match track_component_slots(&m.components, &n.components, &slots) {
+                Some(slots) => match at {
+                    Some(k) => self.component_slots[k].1 = slots,
+                    None => self.component_slots.push((m.id, slots)),
+                },
+                None => self.mark_replaced(m.id),
+            }
+        }
+        for n in after {
+            if !before.iter().any(|m| m.id == n.id) {
+                self.mark_replaced(n.id);
+            }
         }
     }
-    for n in after {
-        if !before.iter().any(|m| m.id == n.id) {
-            mark(n.id);
+
+    /// A settings merge that named `masks` put `after` in place of the masks `before`: the ones it gave other components
+    /// are replaced, also when they have as many as before.
+    fn follow_mask_merge(&mut self, before: &[lightcraft_develop::Mask], after: &[lightcraft_develop::Mask]) {
+        for m in before {
+            if after.iter().any(|n| n.id == m.id && n.components != m.components) {
+                self.mark_replaced(m.id);
+            }
         }
     }
+}
+
+/// Where the components `after` of a mask are at the start of the interaction, given where `before` were (`slots`, one
+/// for each): one component added (also a copy of one) or removed leaves the others where they were. `None`: the step
+/// did something else (two came or went, or the others changed or moved), which cannot be followed.
+fn track_component_slots<T: PartialEq>(before: &[T], after: &[T], slots: &[Option<usize>]) -> Option<Vec<Option<usize>>> {
+    if slots.len() != before.len() {
+        return None;
+    }
+    let mut out = slots.to_vec();
+    if after.len() == before.len() + 1 {
+        let at = before.iter().zip(after).take_while(|(a, b)| a == b).count();
+        if before[at..] != after[at + 1..] {
+            return None;
+        }
+        out.insert(at, None);
+    } else if before.len() == after.len() + 1 {
+        let at = after.iter().zip(before).take_while(|(a, b)| a == b).count();
+        if after[at..] != before[at + 1..] {
+            return None;
+        }
+        out.remove(at);
+    } else {
+        return None;
+    }
+    Some(out)
 }
 
 /// Whether `op` sets photo `id`'s develop settings, itself or inside a batch.
@@ -815,6 +875,8 @@ pub struct Session {
     interaction_serial: u64,
     /// Mask IDs whose slots were replaced during the last cancelled interaction (#7165).
     pub last_cancel_replaced_masks: Vec<u32>,
+    /// [`Interaction::component_slots`] of the last cancelled interaction.
+    last_cancel_component_slots: Vec<(u32, Vec<Option<usize>>)>,
     /// Set by a command whose change must not rewrite the photo's XMP sidecar even with auto-write on
     /// (a catalog-only edit of data the sidecar writer does not emit); consumed when the command ends.
     pub(crate) skip_auto_write: bool,
@@ -1182,6 +1244,7 @@ impl Session {
             interaction: None,
             interaction_serial: 0,
             last_cancel_replaced_masks: Vec::new(),
+            last_cancel_component_slots: Vec::new(),
             skip_auto_write: false,
             not_saved_in_result: false,
             folder_metadata: None,
@@ -1622,6 +1685,7 @@ impl Session {
                 i.numbers_wb = false;
                 i.superseded = Some((after, edited));
                 i.replaced_masks.clear();
+                i.component_slots.clear();
             }
         }
     }
@@ -2742,6 +2806,27 @@ impl Session {
         lightcraft_pipeline::masks::past_limit(&p.develop.masks, max).map(|m| m.id).collect()
     }
 
+    /// Where component `component` of mask `mask` is in the photo that the last cancelled interaction brought back
+    /// (`None`: it was added during the interaction, or its mask was replaced, so what comes back there is another).
+    pub fn cancelled_component_slot(&self, mask: u32, component: usize) -> Option<usize> {
+        if self.last_cancel_replaced_masks.contains(&mask) {
+            return None;
+        }
+        match self.last_cancel_component_slots.iter().find(|(m, _)| *m == mask) {
+            Some((_, slots)) => slots.get(component).copied().flatten(),
+            None => Some(component),
+        }
+    }
+
+    /// A settings merge that named `masks` has put `after` in place of the masks `before` of photo `id`: when an
+    /// interaction is previewing that photo, the masks it gave other components are replaced (also when they have as many
+    /// as before), so cancelling it does not bring back the same ones.
+    pub(crate) fn note_masks_merged(&mut self, id: PhotoId, before: &[lightcraft_develop::Mask], after: &[lightcraft_develop::Mask]) {
+        if let Some(i) = self.interaction.as_mut().filter(|i| i.photo == id) {
+            i.follow_mask_merge(before, after);
+        }
+    }
+
     /// Change a photo's develop settings. During an interaction the change is previewed without an
     /// undo step; otherwise it is committed with a history entry.
     pub fn set_develop(&mut self, id: PhotoId, settings: DevelopSettings, label: &str) -> Result<()> {
@@ -2782,7 +2867,7 @@ impl Session {
             // it is compared with the preview shown now, whose stored white balance is the one `settings` carries
             let shown_now = self.develop_of(id).unwrap_or_default();
             if let Some(i) = &mut self.interaction {
-                mark_replaced_masks(&shown_now.masks, &requested.masks, &mut i.replaced_masks);
+                i.follow_mask_edit(&shown_now.masks, &requested.masks);
             }
             // an edit that leaves the white balance shown as it is doesn't ask for another one, unless it names it
             if let Some(i) = &mut self.interaction
@@ -3372,6 +3457,7 @@ impl Session {
             crop_edited: false,
             superseded: None,
             replaced_masks: Vec::new(),
+            component_slots: Vec::new(),
         });
         Ok(())
     }
@@ -3457,6 +3543,7 @@ impl Session {
         // edit are given up and the photo comes back to what it left (CodeRabbit #4750).
         if let Some(i) = self.interaction.take() {
             self.last_cancel_replaced_masks = i.replaced_masks;
+            self.last_cancel_component_slots = i.component_slots;
             let (settings, edited) = match i.superseded {
                 Some((settings, edited)) => (settings, edited),
                 None => (i.original, i.original_edited),
@@ -3465,6 +3552,7 @@ impl Session {
             self.write_deferred_sidecar(i.photo, i.deferred_sidecar);
         } else {
             self.last_cancel_replaced_masks.clear();
+            self.last_cancel_component_slots.clear();
         }
         Ok(())
     }
