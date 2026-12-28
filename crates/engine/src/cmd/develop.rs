@@ -700,18 +700,23 @@ pub fn specs() -> Vec<CommandSpec> {
             {
                 return Err(bad("develop.merge", why));
             }
-            if wb_partial_names_one_field(&partial) {
-                s.recheck_as_shot_wb(&[id]);
-            }
-            let info = s.source_info(id);
             let before = s.develop_of(id).unwrap_or_default();
-            let mut d = merge_settings_for_photo(&before, &partial, &info).map_err(|e| bad("develop.merge", e.to_string()))?;
-            crate::upright_transfer::settle_json(&before, &mut d, &partial);
-            if partial.get("infrared").is_some() && d.infrared {
-                check_infrared(s, id, &d.profile.id, "develop.merge")?;
+            let merged = |s: &mut Session| -> Result<DevelopSettings> {
+                let info = s.source_info(id);
+                let mut d = merge_settings_for_photo(&before, &partial, &info).map_err(|e| bad("develop.merge", e.to_string()))?;
+                crate::upright_transfer::settle_json(&before, &mut d, &partial);
+                if partial.get("infrared").is_some() && d.infrared {
+                    check_infrared(s, id, &d.profile.id, "develop.merge")?;
+                }
+                // (a changed balance choice without a measurement of its own measures the scan again)
+                super::negative::measure_for_choice(s, id, &before, &mut d, &partial, "develop.merge")?;
+                Ok(d)
+            };
+            // (settings that are refused leave the photo's as-shot white as it is too)
+            let mut d = merged(s)?;
+            if wb_partial_names_one_field(&partial) && s.recheck_as_shot_wb(&[id]) {
+                d = merged(s)?;
             }
-            // (a changed balance choice without a measurement of its own measures the scan again)
-            super::negative::measure_for_choice(s, id, &before, &mut d, &partial, "develop.merge")?;
             // (a white balance the merge names is asked for, also during a drag: see `edit_naming_wb`)
             s.names_wb = wb_named_by_partial(&partial);
             // a partial that names white balance numbers but no mode on a photo already on Auto sets those numbers
@@ -2020,7 +2025,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 let amount = f64_or(p, "amount", 100.0).clamp(0.0, 200.0) / 100.0;
                 // `id` names the preset here: the photos are `ids`, else the selection
                 let ids = s.targets(&json!({"ids": p.get("ids")}))?;
-                if wb_partial_names_one_field(&preset.settings) {
+                // (one whose settings can't be merged changes nothing, the photos' as-shot white included)
+                if wb_partial_names_one_field(&preset.settings) && DevelopSettings::default().merged(&preset.settings).is_ok() {
                     s.recheck_as_shot_wb(&ids);
                 }
                 let (mut ops, mut kept_noop) = (Vec::new(), false);

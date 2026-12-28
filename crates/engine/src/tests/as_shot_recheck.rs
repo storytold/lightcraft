@@ -15,9 +15,11 @@ const RIGHT: (f64, f64) = (4500.0, 20.0);
 /// A session whose files probe as raws edited in Kelvin and shot at `white`; `reads` counts the probes.
 fn probing(s: &mut Session, white: (f64, f64), reads: &Arc<AtomicUsize>) {
     let reads = reads.clone();
-    s.media.file_probe = Some(Arc::new(move |_| {
+    s.media.file_probe = Some(Arc::new(move |path| {
         reads.fetch_add(1, Ordering::Relaxed);
         Ok(crate::media::ProbeInfo {
+            // (each file has content of its own)
+            content_hash: std::path::Path::new(path).file_name().map(|name| name.to_string_lossy().into_owned()),
             kind: MediaKind::Raw,
             format: "DNG".into(),
             width: 60,
@@ -183,29 +185,70 @@ fn auto_sync_reads_the_white_of_an_active_photo_outside_the_selection() {
     assert_eq!(ids.iter().map(|&id| wb(&s, id)).collect::<Vec<_>>(), [(5500.0, RIGHT.1), (5500.0, 42.0), (5500.0, 7.0)]);
 }
 
-/// Another raw at the photo's path now isn't the photo: its white isn't recorded, nor is it read at every edit.
+/// Another raw at the photo's path now isn't the photo: its white isn't recorded, nor is it read at every edit. The same
+/// where the catalog or the read has no content hash: the path and the size don't tell that it is the photo's file.
 #[test]
-fn the_white_of_a_replaced_file_is_not_taken() {
-    for (found, white) in [("photo", RIGHT), ("another", WRONG)] {
-        let (mut s, ids, reads) = imported(found, WRONG);
+fn only_the_white_of_the_photos_own_file_is_taken() {
+    let cases = [
+        (Some("photo:dup2"), Some("photo"), RIGHT),
+        (Some("photo:dup2"), Some("another"), WRONG),
+        (None, Some("photo"), WRONG),
+        (Some("photo"), None, WRONG),
+        (None, None, WRONG),
+        (Some(""), Some(""), WRONG),
+    ];
+    for (i, (stored, found, white)) in cases.into_iter().enumerate() {
+        let (mut s, ids, reads) = imported(&format!("content{i}"), WRONG);
         let p = s.catalog.photo(ids[0]).unwrap().clone();
         let op = lightcraft_catalog::Op::SetContent {
             id: ids[0],
             width: p.width,
             height: p.height,
             file_size: p.file_size,
-            content_hash: Some("photo:dup2".into()),
+            content_hash: stored.map(str::to_owned),
             preview_only: None,
             preview_checked: p.preview_checked.clone(),
         };
         s.catalog.apply(op).unwrap();
         let probe = s.media.file_probe.clone().unwrap();
-        s.media.file_probe = Some(Arc::new(move |path| probe(path).map(|info| crate::media::ProbeInfo { content_hash: Some(found.into()), ..info })));
+        s.media.file_probe =
+            Some(Arc::new(move |path| probe(path).map(|info| crate::media::ProbeInfo { content_hash: found.map(str::to_owned), ..info })));
         for temp in [5500, 5600] {
             s.execute("develop.set", &json!({"control": "wb.temp", "value": temp})).unwrap();
         }
-        assert_eq!((s.catalog.photo(ids[0]).unwrap().as_shot_wb, reads.load(Ordering::Relaxed)), (Some(white), 1), "{found}");
+        assert_eq!((s.catalog.photo(ids[0]).unwrap().as_shot_wb, reads.load(Ordering::Relaxed)), (Some(white), 1), "{stored:?}, {found:?}");
+        assert_eq!(wb(&s, ids[0]).0, 5600.0, "{stored:?}, {found:?}: the edit is made");
     }
+}
+
+/// Settings that are refused leave the photo's stored white as it was, and its file unread; the next ones that are taken
+/// start from the file's.
+#[test]
+fn refused_settings_record_no_white() {
+    let refused = json!({"wb": {"temp": 5500.0, "scale": "kelvin"}, "light": {"exposure": "bright"}});
+    let preset = lightcraft_develop::Preset {
+        id: "user.refused".into(),
+        name: "Refused".into(),
+        group: "User".into(),
+        settings: refused.clone(),
+        builtin: false,
+        favorite: false,
+    };
+    let (mut s, ids, reads) = imported("refused", WRONG);
+    let before = s.develop_of(ids[0]).unwrap();
+    let logged = s.pending_log.len();
+    assert!(s.execute("develop.merge", &json!({"settings": refused})).is_err());
+    assert_eq!(s.pending_log.len(), logged, "nothing is written");
+    assert_eq!(s.develop_of(ids[0]).unwrap(), before);
+    assert_eq!((s.catalog.photo(ids[0]).unwrap().as_shot_wb, reads.load(Ordering::Relaxed)), (Some(WRONG), 0));
+
+    s.execute("develop.merge", &json!({"settings": {"wb": {"temp": 5500.0, "scale": "kelvin"}}})).unwrap();
+    assert_eq!((wb(&s, ids[0]), reads.load(Ordering::Relaxed)), ((5500.0, RIGHT.1), 1));
+
+    let (mut s, ids, reads) = imported("refused preset", WRONG);
+    s.presets.push(preset);
+    s.execute("preset.apply", &json!({"id": "user.refused"})).unwrap();
+    assert_eq!((s.catalog.photo(ids[0]).unwrap().as_shot_wb, reads.load(Ordering::Relaxed)), (Some(WRONG), 0));
 }
 
 /// A file that can't be read is tried once in a drag, not at every step, and again by the next edit. So is each of two.

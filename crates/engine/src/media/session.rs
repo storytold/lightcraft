@@ -1024,11 +1024,14 @@ impl crate::Session {
     /// Read the headers of `ids` again where the catalog's as-shot white balance can't be right: an earlier build
     /// stored about 1691 K / −190 for some raws (issue #6754), and an edit of one white balance number made before
     /// the photo is decoded would start from it. Such a value lies outside the sliders' range, so no other photo's
-    /// file is read. Each photo is read once. Another file that is at its path now says nothing about it. One that can't
+    /// file is read. Each photo is read once. Only a file with the content hash the catalog has says something about the
+    /// photo: another one can be at its path now, and without either hash nothing rules that out. One that can't
     /// be read now (offline, or online-only: reading it would download it) keeps its value; a later edit tries again,
     /// but not the rest of the same command or drag. Bookkeeping, not an undo step.
-    pub(crate) fn recheck_as_shot_wb(&mut self, ids: &[PhotoId]) {
-        let Some(probe) = self.media.file_probe.clone() else { return };
+    /// Returns whether a value was recorded.
+    pub(crate) fn recheck_as_shot_wb(&mut self, ids: &[PhotoId]) -> bool {
+        let mut recorded = false;
+        let Some(probe) = self.media.file_probe.clone() else { return recorded };
         let fits = |control: &str, v: f64| lightcraft_develop::controls::find(control).is_none_or(|c| (c.min..=c.max).contains(&v));
         for &id in ids {
             let Some(p) = self.catalog.photo(id) else { continue };
@@ -1050,9 +1053,8 @@ impl crate::Session {
                 continue;
             };
             self.media.as_shot_rechecked.insert(id);
-            if let (Some(known), Some(read)) = (crate::cmd::missing::stored_hash(p), info.content_hash.as_deref())
-                && known != read
-            {
+            let same_file = crate::cmd::missing::stored_hash(p).is_some_and(|known| info.content_hash.as_deref() == Some(known));
+            if !same_file {
                 continue;
             }
             // (only the value: a file now read on another scale, which gives none here, is for Reload from Disk)
@@ -1061,10 +1063,12 @@ impl crate::Session {
             else {
                 continue;
             };
-            if let Err(e) = self.apply_system(Op::SetAsShotWb { id, wb: Some(wb) }) {
-                log::warn!("photo {}: as-shot white balance not recorded: {e}", id.0);
+            match self.apply_system(Op::SetAsShotWb { id, wb: Some(wb) }) {
+                Ok(_) => recorded = true,
+                Err(e) => log::warn!("photo {}: as-shot white balance not recorded: {e}", id.0),
             }
         }
+        recorded
     }
 
     /// Synchronous render (CLI, MCP, tests).
