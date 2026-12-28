@@ -270,6 +270,23 @@ fn an_export_makes_the_correction_when_it_is_missing_and_never_comes_out_without
     let _ = std::fs::remove_dir_all(&x.dir);
 }
 
+/// The size in the Export dialog is worked out without being asked for: it runs no model and keeps nothing.
+#[test]
+fn a_size_estimate_makes_no_correction() {
+    let mut x = setup("adf-size");
+    let id = photo(&x.s);
+    let o = ExportOptions::default();
+    install(&mut x);
+    x.s.execute("aiDefringe.toggle", &json!({"enabled": true})).unwrap();
+    let kept = |x: &Setup| std::fs::read_dir(x.dir.join("library").join("ai-defringe")).map_or(0, |files| files.flatten().count());
+    let e = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).err().unwrap();
+    assert!(e.contains("AI Defringe") && kept(&x) == 0, "{e}");
+    let file = export_photo(&mut x.s, id, &o, 1).unwrap();
+    let size = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap().run(&Default::default()).unwrap().unwrap();
+    assert_eq!((size.bytes, kept(&x)), (file.bytes.len() as u64, 1), "made by the export, the correction is used");
+    let _ = std::fs::remove_dir_all(&x.dir);
+}
+
 #[test]
 fn any_defringe_shaped_onnx_installs_without_a_manifest_and_anything_else_is_refused() {
     let mut x = setup("adf-bare");

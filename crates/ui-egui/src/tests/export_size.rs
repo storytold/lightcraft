@@ -75,4 +75,5 @@ fn sorting_the_grid_starts_a_batch_over() {
     h.app.run("library.sort", json!({"key": "fileName", "ascending": false})).unwrap();
     h.step();
     assert!(h.app.export_size.shown().is_none(), "the size projected from the old first photo is gone");
+    bytes(&mut h);
 }

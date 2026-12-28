@@ -6,13 +6,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use lightcraft_catalog::PhotoId;
-use lightcraft_engine::export::{ExportOptions, SizeBasis, SizeEstimate, prepare_size_estimate};
+use lightcraft_engine::export::{ExportOptions, NO_MEMORY, SizeBasis, SizeEstimate, prepare_size_estimate};
 use serde_json::Value;
 
 use super::{LightcraftApp, Tokens};
 
 /// How long the settings stay as they are before the photo is rendered (seconds): a slider drag asks once, at its end.
 const SETTLE: f64 = 0.6;
+
+/// How long an estimate there was no memory for waits before it is tried again (seconds).
+const RETRY: f64 = 5.0;
 
 /// The params that name and place files, and so don't change their size.
 const NOT_SIZE: [&str; 7] = ["naming", "startNumber", "destinationMode", "subfolder", "conflict", "addToPhotos", "photosAlbum"];
@@ -35,6 +38,8 @@ pub(crate) struct Sizing {
     of: Option<(u64, f64)>,
     run: Option<Run>,
     done: Option<Result<SizeEstimate, String>>,
+    /// When to try again (seconds of app time), after there was no memory for it.
+    again: Option<f64>,
 }
 
 impl Sizing {
@@ -45,7 +50,7 @@ impl Sizing {
 }
 
 /// Which photos, in the export's order, and settings an estimate is for.
-fn key(app: &LightcraftApp, params: &Value, ids: &[PhotoId]) -> u64 {
+fn key(app: &mut LightcraftApp, params: &Value, ids: &[PhotoId]) -> u64 {
     use std::hash::{Hash as _, Hasher as _};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let mut params = params.clone();
@@ -56,8 +61,10 @@ fn key(app: &LightcraftApp, params: &Value, ids: &[PhotoId]) -> u64 {
     // (a private saved location takes a photo's location out of its file)
     (app.session.catalog.revision, app.session.map.locations.revision()).hash(&mut h);
     ids.hash(&mut h);
-    // (the first photo is not rendered before its denoised picture is made)
+    // (the first photo is not rendered before its denoised picture and its AI Defringe correction are made)
     ids.first().map(|id| app.session.denoise_photo_state(*id) == lightcraft_engine::denoise::PhotoState::Ready).hash(&mut h);
+    let defringed = ids.first().map(|id| matches!(app.session.aidefringe_state(*id), lightcraft_engine::aidefringe::PhotoState::Ready { .. }));
+    defringed.hash(&mut h);
     h.finish()
 }
 
@@ -128,7 +135,12 @@ fn update(app: &mut LightcraftApp, ctx: &egui::Context, params: &Value, photos: 
         app.export_size = Sizing { of: Some((key, now)), ..Default::default() };
     }
     if app.export_size.done.is_some() {
-        return;
+        match app.export_size.again.map(|at| at - now) {
+            None => return,
+            Some(left) if left > 0.0 => return ctx.request_repaint_after(std::time::Duration::from_secs_f64(left)),
+            // (what it said stays until there is an answer)
+            Some(_) => app.export_size.again = None,
+        }
     }
     let result = match app.export_size.run.as_ref().map(|run| run.rx.try_recv()) {
         Some(Err(TryRecvError::Empty)) => return,
@@ -138,6 +150,7 @@ fn update(app: &mut LightcraftApp, ctx: &egui::Context, params: &Value, photos: 
         None => None,
     };
     if result.is_some() {
+        app.export_size.again = matches!(&result, Some(Err(e)) if e == NO_MEMORY).then_some(now + RETRY);
         (app.export_size.done, app.export_size.run) = (result, None);
         return;
     }

@@ -50,7 +50,7 @@ fn pixels(photo: &Photo, o: &ExportOptions) -> f64 {
 }
 
 /// Set up the estimate of exporting `ids` with `o`. An error when there is nothing to export, when the first photo's own
-/// export would be refused, or when it would first denoise the photo: that is work for an export the user asked for.
+/// export would be refused, or when it would first run AI Denoise or AI Defringe: that is work for an export the user asked for.
 pub fn prepare_size_estimate(session: &mut crate::Session, ids: &[PhotoId], o: &ExportOptions) -> Result<SizeJob, String> {
     let photos: Vec<&Photo> = ids.iter().filter_map(|id| session.catalog.photo(*id)).map(|p| &**p).collect();
     let first = photos.first().ok_or("no photos to export")?.id;
@@ -69,17 +69,17 @@ pub fn prepare_size_estimate(session: &mut crate::Session, ids: &[PhotoId], o: &
         job.known = photos.iter().map(|p| p.file_size).fold(0, u64::saturating_add);
         return Ok(job);
     }
-    let sample = prepare_in_memory(session, first, o)?;
-    if sample.makes_denoised_picture() {
-        return Err("the first photo is not denoised yet".into());
-    }
-    job.sample = Some(Box::new(sample));
+    job.sample = Some(Box::new(prepare_in_memory(session, first, o)?));
     Ok(job)
 }
 
-/// A render of `weight` bytes fits the memory `available` (one that isn't known is no reason to refuse).
-fn fits(weight: usize, available: Option<u64>) -> bool {
-    available.is_none_or(|a| weight as u64 <= a)
+/// Why [`SizeJob::run`] did not render: memory can be free again a moment later, so it is worth another try then.
+pub const NO_MEMORY: &str = "there is not enough free memory to work it out";
+
+/// A render of `weight` bytes fits the memory `available`. Where that isn't known (Windows), it has to fit what exports
+/// running side by side may take (`shared`).
+fn fits(weight: usize, available: Option<u64>, shared: usize) -> bool {
+    available.map_or(weight <= shared, |a| weight as u64 <= a)
 }
 
 impl SizeJob {
@@ -93,8 +93,8 @@ impl SizeJob {
         if cancel.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        if !fits(sample.weight, crate::memory::available_ram()) {
-            return Err("there is not enough free memory to work it out".into());
+        if !fits(sample.weight, crate::memory::available_ram(), crate::memory::export_gate().usage().1) {
+            return Err(NO_MEMORY.into());
         }
         let file = crate::guard::catch("estimating an export's size", || sample.run())??;
         let one = file.bytes.len() as u64;
@@ -161,6 +161,14 @@ mod tests {
             .collect();
         assert!(prepare_size_estimate(&mut s, &ids, &o).is_err());
         assert_eq!(estimate(&mut s, &ids[..2], &o), SizeEstimate { bytes: 12_000_000, photos: 2, basis: SizeBasis::Originals });
+    }
+
+    /// A render nobody asked for never takes more memory than there is, nor, where that isn't known, more than exports share.
+    #[test]
+    fn a_render_too_large_for_the_memory_is_refused() {
+        for (weight, available, shared, ok) in [(5, Some(4), 9, false), (4, Some(4), 1, true), (5, None, 4, false), (4, None, 4, true)] {
+            assert_eq!(fits(weight, available, shared), ok, "{weight} {available:?} {shared}");
+        }
     }
 
     /// Stopped before it begins, an estimate renders nothing.

@@ -906,6 +906,15 @@ fn a_size_estimate_makes_no_denoised_picture() {
     let file = export_photo(&mut x.s, id, &o, 1).unwrap();
     let size = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap().run(&Default::default()).unwrap().unwrap();
     assert_eq!(size.bytes, file.bytes.len() as u64, "made by the export, the picture is used");
+    // a damaged picture is not made again for a size, nor one that goes before the estimate runs
+    let job = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap();
+    let runs = x.runs.load(Ordering::Relaxed);
+    for file in std::fs::read_dir(x.dir.join("library").join("denoise")).unwrap().flatten() {
+        std::fs::write(file.path(), b"damaged").unwrap();
+    }
+    assert!(job.run(&Default::default()).is_err());
+    assert!(crate::export::prepare_size_estimate(&mut x.s, &[id], &o).is_err());
+    assert_eq!(x.runs.load(Ordering::Relaxed), runs);
     x.s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(x.dir);
 }

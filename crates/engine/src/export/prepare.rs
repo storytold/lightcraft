@@ -297,18 +297,34 @@ pub fn prepare_export(
     prepare_guarded(session, id, o, seq, guard, None, album_name.as_deref())
 }
 
-/// [`prepare_export`] for an export that stays in memory: without the list of the library's originals, which only a file
-/// written to disk is checked against.
+/// [`prepare_export`] for an export that stays in memory and that nobody asked for: without the list of the library's
+/// originals, which only a file written to disk is checked against, and refused when it would run a model and keep what
+/// that makes in the library (a denoised picture, an AI Defringe correction).
 pub(super) fn prepare_in_memory(session: &mut crate::Session, id: lightcraft_catalog::PhotoId, o: &ExportOptions) -> Result<PreparedExport, String> {
-    prepare_guarded(session, id, o, 1, Default::default(), None, None)
+    let mut export = prepare_guarded(session, id, o, 1, Default::default(), None, None)?;
+    if let Work::Render(r) = &mut export.work {
+        std::iter::once(&mut r.job).chain(&mut r.hdr_job).try_for_each(makes_nothing)?;
+    }
+    Ok(export)
 }
 
-impl PreparedExport {
-    /// The export would first make the photo's denoised picture, which the library keeps.
-    pub(super) fn makes_denoised_picture(&self) -> bool {
-        let Work::Render(r) = &self.work else { return false };
-        matches!(&r.job.source, crate::media::SourceRef::File { denoise: Some((spec, _)), .. } if spec.make.is_some() && !spec.product.exists())
+/// `job` with what it needs there already, and unable to make it should it go before the job runs.
+fn makes_nothing(job: &mut crate::media::RenderJob) -> Result<(), String> {
+    if matches!(job.ai_defringe, Some(crate::aidefringe::ForRender::Make(..))) {
+        return Err("AI Defringe has not run on the first photo yet".into());
     }
+    if let crate::media::SourceRef::File { denoise: Some((spec, _)), .. } = &mut job.source
+        && spec.make.is_some()
+    {
+        let (product, key) = (spec.product.clone(), spec.key.clone());
+        let there = move || {
+            let there = lightcraft_denoise::product::is_current(&product, &key);
+            there.then_some(true).ok_or_else(|| "the first photo is not denoised yet".to_string())
+        };
+        there()?;
+        spec.make = Some(std::sync::Arc::new(there));
+    }
+    Ok(())
 }
 
 /// [`prepare_export`] for each of `ids` in order (`{seq}` = position, from 1).
