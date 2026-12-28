@@ -31,8 +31,8 @@ pub fn preview_only_damaged(reason: &str) -> bool {
     reason.strip_prefix(DAMAGED_PREFIX).is_some_and(|detail| !is_non_damage_corrupt(detail))
 }
 
-/// What a damaged file's reason says is wrong, without the internal [`DAMAGED_PREFIX`]; `reason` itself when it
-/// isn't a damaged one (see [`preview_only_damaged`]).
+/// What a reason says is wrong, without the internal [`DAMAGED_PREFIX`]; `reason` itself when it doesn't start with
+/// one. That includes the `RawError::Corrupt` messages [`preview_only_damaged`] doesn't count as damage.
 pub fn preview_only_damage(reason: &str) -> &str {
     reason.strip_prefix(DAMAGED_PREFIX).unwrap_or(reason)
 }
@@ -42,7 +42,8 @@ pub(super) fn no_preview_error(why: &str) -> String {
     if preview_only_damaged(why) {
         format!("damaged or incomplete raw ({}) without an embedded preview", preview_only_damage(why))
     } else {
-        format!("unsupported raw ({why}) without an embedded preview")
+        // (a reason that merely isn't classed as damage, like an excluded limit message, still carries the prefix)
+        format!("unsupported raw ({}) without an embedded preview", preview_only_damage(why))
     }
 }
 

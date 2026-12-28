@@ -2407,6 +2407,11 @@ fn non_damage_corrupt_messages_are_not_classified_as_damaged() {
     assert!(damaged(b"x", RawError::Corrupt("lossy JPEG tile: invalid marker".into())));
     assert!(damaged(b"x", RawError::Corrupt("ARW6: truncated tile table".into())));
     assert!(damaged(b"x", RawError::Tiff(craft_tiff::TiffError::Truncated(8))));
+    // the import error for such a reason is "unsupported" without the internal prefix
+    let err = |e| super::probe::no_preview_error(&preview_reason(b"x", e).unwrap_or_default());
+    let overlap = err(RawError::Corrupt("ARW6: tiles overlap".into()));
+    assert_eq!(overlap, "unsupported raw (ARW6: tiles overlap) without an embedded preview");
+    assert!(err(RawError::Limit("too big")).starts_with("unsupported raw (") && !err(RawError::Limit("too big")).contains("corrupt raw data"));
 }
 
 /// A sample file is asked for only where one helps: the stored reason of an unsupported variant (CR3 too) reads
