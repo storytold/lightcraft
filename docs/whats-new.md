@@ -385,6 +385,11 @@
   **Synchronize Folder** only said that the metadata was read. The message at the end now lists what was left out, as
   it does after an import (issue #7232).
 
+### Converting to DNG beside a virtual copy with a file of its own
+- **Convert to DNG** refused a photo when one of its virtual copies used a measured camera look, even if that copy had
+  been relinked to another raw and would have stayed as it was. Only copies on the photo's own file count now
+  (issue #7207).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory
