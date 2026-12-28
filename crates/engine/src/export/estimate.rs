@@ -1,0 +1,126 @@
+//! How large an export will be, before anything is written: one photo is exported in memory with the very settings, and a
+//! batch is projected from it by pixels.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use lightcraft_catalog::{Photo, PhotoId};
+
+use super::{ExportFormat, ExportOptions, PreparedExport, output_size, prepare_export};
+
+/// The size of an export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SizeEstimate {
+    pub bytes: u64,
+    pub photos: usize,
+    /// Every file was measured, not projected from another photo's.
+    pub measured: bool,
+}
+
+/// What is left of an estimate once it is set up from the session ([`prepare_size_estimate`]): [`SizeJob::run`] renders
+/// and encodes, so it belongs on a worker thread.
+pub struct SizeJob {
+    /// The first photo's export; `None` when the files' sizes are known already (copies of the originals).
+    sample: Option<Box<PreparedExport>>,
+    /// Bytes known without rendering.
+    known: u64,
+    /// Pixels written for the sample, and for every photo.
+    sample_pixels: f64,
+    pixels: f64,
+    photos: usize,
+    /// The most one file may take ([`ExportOptions::limit_kb`]).
+    limit: Option<u64>,
+}
+
+/// Pixels `photo`'s file holds: the output's, or for a DNG of the raw data the photo's own.
+fn pixels(photo: &Photo, o: &ExportOptions) -> f64 {
+    let (w, h) = if o.format.is_rendered() { output_size(photo, o) } else { (photo.width as usize, photo.height as usize) };
+    w.max(1) as f64 * h.max(1) as f64
+}
+
+/// Set up the estimate of exporting `ids` with `o`. An error when there is nothing to export, or when the first photo's
+/// own export would be refused.
+pub fn prepare_size_estimate(session: &mut crate::Session, ids: &[PhotoId], o: &ExportOptions) -> Result<SizeJob, String> {
+    let photos: Vec<&Photo> = ids.iter().filter_map(|id| session.catalog.photo(*id)).map(|p| &**p).collect();
+    let first = photos.first().ok_or("no photos to export")?.id;
+    let mut job = SizeJob {
+        sample: None,
+        known: 0,
+        sample_pixels: photos.first().map_or(1.0, |p| pixels(p, o)),
+        pixels: photos.iter().map(|p| pixels(p, o)).sum(),
+        photos: photos.len(),
+        limit: o.limit_kb.filter(|_| o.format == ExportFormat::Jpeg).map(|kb| u64::from(kb) * 1024),
+    };
+    if o.format == ExportFormat::Original && photos.iter().all(|p| p.file_size > 0) {
+        job.known = photos.iter().map(|p| p.file_size).fold(0, u64::saturating_add);
+        return Ok(job);
+    }
+    job.sample = Some(Box::new(prepare_export(session, first, o, 1)?));
+    Ok(job)
+}
+
+impl SizeJob {
+    /// Export the sample in memory, holding its share of the export memory limit, and project the rest. `None` when
+    /// `cancel` was set before the render began (one under way finishes).
+    pub fn run(self, cancel: &AtomicBool) -> Result<Option<SizeEstimate>, String> {
+        let SizeJob { sample, known, sample_pixels, pixels, photos, limit } = self;
+        let Some(sample) = sample else { return Ok(Some(SizeEstimate { bytes: known, photos, measured: true })) };
+        let Some(_held) = crate::memory::export_gate().acquire_unless(sample.weight, cancel) else { return Ok(None) };
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let file = crate::guard::catch("estimating an export's size", || sample.run())??;
+        let one = file.sidecars.iter().fold(file.bytes.len() as u64, |sum, (_, bytes)| sum.saturating_add(bytes.len() as u64));
+        let mut bytes = if photos == 1 { one } else { (one as f64 * pixels / sample_pixels) as u64 };
+        if let Some(limit) = limit.filter(|_| photos > 1) {
+            bytes = bytes.min(limit.saturating_mul(photos as u64));
+        }
+        Ok(Some(SizeEstimate { bytes, photos, measured: photos == 1 }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::export::{Resize, export_photo};
+
+    fn estimate(s: &mut crate::Session, ids: &[PhotoId], o: &ExportOptions) -> SizeEstimate {
+        prepare_size_estimate(s, ids, o).unwrap().run(&AtomicBool::new(false)).unwrap().unwrap()
+    }
+
+    /// One photo's estimate is the size of the file its export writes, in every rendered format.
+    #[test]
+    fn one_photo_is_measured_exactly() {
+        let mut s = crate::Session::with_demo();
+        let id = s.active().unwrap();
+        for format in [ExportFormat::Jpeg, ExportFormat::Png, ExportFormat::Tiff, ExportFormat::Webp, ExportFormat::Avif, ExportFormat::Jxl] {
+            let o = ExportOptions { format, resize: Some(Resize::long_edge(300)), ..Default::default() };
+            let file = export_photo(&mut s, id, &o, 1).unwrap();
+            let size = estimate(&mut s, &[id], &o);
+            assert_eq!((size.bytes, size.photos, size.measured), (file.bytes.len() as u64, 1, true), "{format:?}");
+        }
+    }
+
+    /// A batch grows with its pixels, says it is a projection, and stays under a size limit's total.
+    #[test]
+    fn a_batch_is_projected_by_pixels_and_held_to_the_limit() {
+        let mut s = crate::Session::with_demo();
+        let ids: Vec<PhotoId> = s.visible().iter().copied().take(4).collect();
+        let o = ExportOptions { resize: Some(Resize::long_edge(300)), ..Default::default() };
+        let one = estimate(&mut s, &ids[..1], &o);
+        let all = estimate(&mut s, &ids, &o);
+        assert!(!all.measured && all.photos == 4);
+        assert!(all.bytes > 2 * one.bytes && all.bytes < 8 * one.bytes, "{all:?} from {one:?}");
+        let limit = u64::from((one.bytes / 2048) as u32) * 1024;
+        let limited = estimate(&mut s, &ids, &ExportOptions { limit_kb: Some((limit / 1024) as u32), ..o });
+        assert!(limited.bytes <= 4 * limit, "{limited:?}, at most {limit} a file");
+    }
+
+    /// Stopped before it begins, an estimate renders nothing.
+    #[test]
+    fn a_stopped_estimate_has_no_result() {
+        let mut s = crate::Session::with_demo();
+        let id = s.active().unwrap();
+        let job = prepare_size_estimate(&mut s, &[id], &ExportOptions::default()).unwrap();
+        assert_eq!(job.run(&AtomicBool::new(true)), Ok(None));
+    }
+}

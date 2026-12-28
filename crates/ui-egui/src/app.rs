@@ -252,6 +252,7 @@ impl LightcraftApp {
             drop_pending: vec![],
             copied: None,
             clipboard_photo: None,
+            export_size: Default::default(),
             pending_picks: vec![],
             opening_library: None,
             missing: Default::default(),

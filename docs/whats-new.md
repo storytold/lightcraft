@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Export shows the file size before you export
+- The Export dialog says how large the export will be, next to the number of photos, in every format. For one photo it is the size the file will have with the
+  settings chosen. For several it is projected from the first photo. It is worked out in the background a moment after
+  the settings change, and nothing is written.
+- Agents ask with `export.estimateSize`, which takes the `app.export` params.
+
 ### Lens database profiles fill the frame
 - A lens database profile whose distortion correction stretches the frame past its edges (for example a zoom at its
   long end) now zooms the corrected photo in to fill the frame, as the cameras' own corrections do. It used to leave
