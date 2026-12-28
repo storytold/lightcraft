@@ -416,29 +416,33 @@ fn a_move_from_a_folder_that_is_gone_says_so() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// A move or delete whose gate closes stops at its next look at the gate (before the first file,
-/// then every `TIDY_GATE_EVERY` files, not at every file: on a share each look is a round trip):
-/// what is left stays where it was.
+/// A move or delete whose gate closes stops right there: the gate is asked before every change to
+/// a folder, so nothing more is moved after it says no, and what is left stays where it was.
 #[test]
 fn a_closed_gate_stops_a_move_or_a_delete() {
-    use super::disk::{Control, Place, TIDY_GATE_EVERY, move_all, remove_all, stats};
+    use super::disk::{Control, Place, move_all, remove_all, stats};
+    use std::sync::atomic::{AtomicBool, Ordering};
     let root = temp_dir("movegate");
     let (from, to) = (root.join("from"), root.join("to"));
     std::fs::create_dir_all(&to).unwrap();
     let c = DiskCache::new(&from, 1 << 30);
-    let n = TIDY_GATE_EVERY * 2 + 3;
+    let n = 7;
     for i in 0..n as u32 {
         assert!(c.put(hash_bytes(&i.to_le_bytes()), &gradient(4, 4, i as u8)));
     }
-    let asked = std::sync::atomic::AtomicUsize::new(0);
-    // open at its first look, then closed
-    let gate = || asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 1;
-    let ctl = Control { gate: &gate, ..Control::none() };
+    // open until the first thumbnail is moved, then closed
+    let open = AtomicBool::new(true);
+    let gate = || open.load(Ordering::SeqCst);
+    let progress = |done: usize, _: usize| {
+        if done == 1 {
+            open.store(false, Ordering::SeqCst);
+        }
+    };
+    let ctl = Control { gate: &gate, progress: &progress, ..Control::none() };
     let h = move_all(&from, Place::Library, &to, &ctl);
-    assert!(h.stopped.is_some(), "{h:?}");
-    assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 2, "the gate is looked at once per {TIDY_GATE_EVERY} files");
+    assert!(h.stopped.is_some() && h.failed_count == 0, "{h:?}");
     let (left, moved) = (stats(&from, Place::Library).0, stats(&to, Place::Library).0);
-    assert!(moved == h.done && moved == TIDY_GATE_EVERY && left + moved == n, "{h:?}");
+    assert!(moved == h.done && moved == 1 && left + moved == n, "{h:?}");
     let ctl = Control { gate: &|| false, ..Control::none() };
     let h = remove_all(&from, Place::Library, &to, &ctl);
     assert!(h.stopped.is_some() && h.done == 0, "{h:?}");
@@ -2119,13 +2123,111 @@ fn a_move_across_drives_leaves_an_entry_past_the_bound_in_place() {
     // (sparse: no disk space used)
     std::fs::File::create(&src).unwrap().set_len((2u64 << 30) + 1).unwrap();
     let dst = to.join("big.lcthumb");
-    assert!(super::disk::copy_across(&src, &dst).is_err());
+    let open = super::disk::Guarded::new(&|| true);
+    assert!(super::disk::copy_across(&open, &src, &dst).is_err());
     assert!(src.is_file() && !dst.exists(), "the source stays and nothing is written");
     assert_eq!(std::fs::read_dir(&to).unwrap().count(), 0, "no temp file left");
     // an entry within the bound is moved
     let small = from.join("small.lcthumb");
     std::fs::write(&small, b"\xFF\xD8ok\xFF\xD9").unwrap();
-    super::disk::copy_across(&small, &to.join("small.lcthumb")).unwrap();
+    super::disk::copy_across(&open, &small, &to.join("small.lcthumb")).unwrap();
     assert!(!small.exists() && to.join("small.lcthumb").is_file());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A chosen folder replaced at its path between two files of a Move, a Delete or a Discard (another
+/// drive mounted there, holding files of the same names but not the library's mark) has none of
+/// its files moved, deleted or written: ownership is proven before every change, not once per
+/// pass (issue #903). The same for a destination replaced during a Move, and for the last steps of
+/// a copy across drives (publishing the copy, removing the source).
+#[test]
+fn a_folder_replaced_between_two_files_is_not_touched() {
+    use super::disk::{Control, Guarded, Place, is_ours, move_all, remove_all, stats};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let n = 5;
+    // `dir` with `n` thumbnails, marked as the library's
+    let filled = |dir: &std::path::Path| {
+        std::fs::create_dir_all(dir).unwrap();
+        let c = ours(dir, 1 << 30);
+        for i in 0..n as u32 {
+            assert!(c.put(hash_bytes(&i.to_le_bytes()), &gradient(4, 4, i as u8)));
+        }
+    };
+    // `dir` moved aside and another folder put at its path: a copy of what it holds, without the mark
+    let replace = |dir: &std::path::Path, aside: &std::path::Path| {
+        std::fs::rename(dir, aside).unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        for e in std::fs::read_dir(aside).unwrap().flatten().filter(|e| e.path().is_dir()) {
+            let shard = dir.join(e.file_name());
+            std::fs::create_dir_all(&shard).unwrap();
+            for f in std::fs::read_dir(e.path()).unwrap().flatten() {
+                std::fs::copy(f.path(), shard.join(f.file_name())).unwrap();
+            }
+        }
+    };
+    let ours_now = |d: &std::path::Path| is_ours(d, WORD) == disk::Look::Usable;
+    for (what, swap_to) in [("move, old folder replaced", false), ("move, new folder replaced", true), ("delete", false)] {
+        let root = temp_dir("replaced");
+        let (old, new, aside) = (root.join("old"), root.join("new"), root.join("aside"));
+        filled(&old);
+        std::fs::create_dir_all(&new).unwrap();
+        disk::mark(&new, WORD).unwrap();
+        let gate = || ours_now(&old) && (what == "delete" || ours_now(&new));
+        let swapped = std::sync::atomic::AtomicBool::new(false);
+        let progress = |done: usize, _: usize| {
+            if done == 1 && !swapped.swap(true, Ordering::SeqCst) {
+                replace(if swap_to { &new } else { &old }, &aside);
+            }
+        };
+        let ctl = Control { gate: &gate, progress: &progress, ..Control::none() };
+        let h = if what == "delete" { remove_all(&old, Place::Chosen, &new, &ctl) } else { move_all(&old, Place::Chosen, &new, &ctl) };
+        assert!(h.done == 1 && h.stopped.is_some(), "{what}: stopped at the next file: {h:?}");
+        let there = if swap_to { &new } else { &old };
+        let expect = if swap_to { 1 } else { n - 1 };
+        assert_eq!(stats(there, Place::Chosen).0, expect, "{what}: the folder now at the path is as it was put there");
+        if swap_to {
+            assert_eq!(stats(&old, Place::Chosen).0, n - 1, "{what}: the rest stays in the old folder");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Discard Preview Cache of a chosen folder: replaced before its second file is removed
+    let root = temp_dir("replaced-clear");
+    let (dir, aside) = (root.join("chosen"), root.join("aside"));
+    filled(&dir);
+    let d = DiskCache::chosen(&dir, 1 << 30, WORD);
+    d.look();
+    let files = AtomicUsize::new(0);
+    let (at, away) = (dir.clone(), aside.clone());
+    d.set_hold(Arc::new(move |step| {
+        if step == "clear" && files.fetch_add(1, Ordering::SeqCst) == 1 {
+            replace(&at, &away);
+        }
+    }));
+    let c = d.clear();
+    assert!(c.removed == 1 && c.stopped.is_some(), "{c:?}");
+    assert_eq!(stats(&dir, Place::Chosen).0, n - 1, "the folder now at the path is as it was put there");
+    let _ = std::fs::remove_dir_all(&root);
+
+    // a copy across drives: a gate that says no before the copy is published publishes nothing and keeps the source
+    let root = temp_dir("replaced-copy");
+    let (from, to) = (root.join("from"), root.join("to"));
+    std::fs::create_dir_all(&from).unwrap();
+    std::fs::create_dir_all(&to).unwrap();
+    let src = from.join("a.lcthumb");
+    std::fs::write(&src, b"\xFF\xD8ok\xFF\xD9").unwrap();
+    let dst = to.join("a.lcthumb");
+    // open for the temp file's steps (the stale one's removal, its creation), closed from the publishing on
+    let asked = AtomicUsize::new(0);
+    let gate = || asked.fetch_add(1, Ordering::SeqCst) < 2;
+    let g = Guarded::new(&gate);
+    assert!(super::disk::copy_across(&g, &src, &dst).is_err() && g.closed());
+    assert!(src.is_file() && !dst.exists(), "the source stays and nothing is published");
+    // open until the copy is published, closed before the source is removed
+    let asked = AtomicUsize::new(0);
+    let gate = || asked.fetch_add(1, Ordering::SeqCst) < 3;
+    let g = Guarded::new(&gate);
+    assert!(super::disk::copy_across(&g, &src, &dst).is_err() && g.closed());
+    assert!(src.is_file(), "the source is not removed once the gate says no");
     let _ = std::fs::remove_dir_all(&root);
 }

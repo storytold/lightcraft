@@ -491,10 +491,15 @@ impl DiskCache {
         self.gate.get().is_none_or(|g| g())
     }
 
-    /// Whether a pass over many files may go on at file number `done`: the gate is looked at every
-    /// [`TIDY_GATE_EVERY`] files, and the pass stops at the first look that says no.
+    /// Whether a pass over many files may change file number `done`: the gate is looked at every
+    /// [`TIDY_GATE_EVERY`] files, and the pass stops at the first look that says no. A
+    /// [`Self::chosen`] folder is proven the library's before every file (issue #903): a drive
+    /// mounted at its path between two files has none of its files removed.
     fn may_go_on(&self, done: usize) -> bool {
-        done == 0 || !done.is_multiple_of(TIDY_GATE_EVERY) || self.writable()
+        match self.owner {
+            Some(_) => self.writable(),
+            None => done == 0 || !done.is_multiple_of(TIDY_GATE_EVERY) || self.writable(),
+        }
     }
 
     fn path(&self, key: Hash128) -> PathBuf {
@@ -1025,11 +1030,11 @@ impl DiskCache {
                 c.stopped = Some(STOPPED.into());
                 break;
             }
+            self.held("clear");
             if !self.may_go_on(done) {
                 c.stopped = Some(GATE.into());
                 break;
             }
-            self.held("clear");
             match std::fs::remove_file(p) {
                 Ok(()) => c.removed = c.removed.saturating_add(1),
                 // (gone meanwhile: not left behind)
@@ -1261,10 +1266,9 @@ impl Handled {
 }
 
 /// How a long [`move_all`] or [`remove_all`] is stopped and followed: `stop` is asked before each
-/// file, `progress` told (done, of) after each. `gate` is asked before the first file and then
-/// every [`TIDY_GATE_EVERY`] files, as a cache's [`WriteGate`] is by a tidy or a prune (on a share
-/// each ask is a round trip): a `false` ends it there, so a folder that took the place of the one
-/// the transfer was started on has at most that many files moved out of or into it.
+/// file, `progress` told (done, of) after each. `gate` is asked right before every change either
+/// makes to a folder ([`Guarded`]): a `false` ends it there, so a folder that took the place of the
+/// one the transfer was started on has nothing moved out of, into or deleted from it.
 pub struct Control<'a> {
     pub stop: &'a dyn Fn() -> bool,
     pub progress: &'a dyn Fn(usize, usize),
@@ -1378,6 +1382,52 @@ impl<'a> ShardCheck<'a> {
 /// Why a transfer ends when its [`Control::gate`] says no.
 const GATE_CLOSED: &str = "a folder of this transfer is not the one it was started on, or does not answer: stopped, nothing more is moved or deleted";
 
+/// The one way [`move_all`] and [`remove_all`] change a folder: each step asks the gate right before
+/// it is made, and is not made when it says no (an error, and [`Self::closed`] says so from then on).
+pub(crate) struct Guarded<'a> {
+    gate: &'a dyn Fn() -> bool,
+    closed: std::cell::Cell<bool>,
+}
+
+impl<'a> Guarded<'a> {
+    pub(crate) fn new(gate: &'a dyn Fn() -> bool) -> Self {
+        Guarded { gate, closed: std::cell::Cell::new(false) }
+    }
+
+    /// Whether a step was refused because the gate said no.
+    pub(crate) fn closed(&self) -> bool {
+        self.closed.get()
+    }
+
+    fn ask(&self) -> std::io::Result<()> {
+        if !self.closed.get() && (self.gate)() {
+            return Ok(());
+        }
+        self.closed.set(true);
+        Err(std::io::Error::other(GATE_CLOSED))
+    }
+
+    fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+        self.ask()?;
+        std::fs::remove_file(p)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        self.ask()?;
+        std::fs::rename(from, to)
+    }
+
+    fn create_dir(&self, p: &Path) -> std::io::Result<()> {
+        self.ask()?;
+        std::fs::create_dir(p)
+    }
+
+    fn create_new(&self, p: &Path) -> std::io::Result<std::fs::File> {
+        self.ask()?;
+        std::fs::OpenOptions::new().write(true).create_new(true).open(p)
+    }
+}
+
 fn unwatched(_: usize, _: usize) {}
 
 impl Control<'_> {
@@ -1423,13 +1473,10 @@ pub fn move_all(from: &Path, place: Place, to: &Path, ctl: &Control) -> Handled 
     h.total = listed.len();
     (ctl.progress)(0, h.total);
     let mut shards = ShardCheck::new(to);
-    for (n, (src, _)) in listed.into_iter().enumerate() {
+    let guarded = Guarded::new(ctl.gate);
+    for (src, _) in listed {
         if (ctl.stop)() {
             h.stopped = Some("stopped".into());
-            break;
-        }
-        if n.is_multiple_of(TIDY_GATE_EVERY) && !(ctl.gate)() {
-            h.stopped = Some(GATE_CLOSED.into());
             break;
         }
         match shards.check(&src) {
@@ -1443,8 +1490,13 @@ pub fn move_all(from: &Path, place: Place, to: &Path, ctl: &Control) -> Handled 
         let (Some(shard), Some(stem)) = (src.parent().and_then(Path::file_name), src.file_stem()) else { continue };
         let dir = to.join(shard);
         let dst = dir.join(stem).with_extension(EXT);
-        match move_one(&src, &dir, &dst) {
+        match move_one(&guarded, &src, &dir, &dst) {
             Ok(()) => h.done = h.done.saturating_add(1),
+            // (what is not moved stays where it is: no failure)
+            Err(_) if guarded.closed() => {
+                h.stopped = Some(GATE_CLOSED.into());
+                break;
+            }
             Err(e) => {
                 h.fail(format!("{}: {e}", src.display()));
                 if let Some(gone) = [from, to].into_iter().find(|d| !d.is_dir()) {
@@ -1476,10 +1528,10 @@ fn reads_whole(path: &Path) -> bool {
         && tail == [0xFF, 0xD9]
 }
 
-/// One thumbnail of [`move_all`].
-fn move_one(src: &Path, dir: &Path, dst: &Path) -> std::io::Result<()> {
+/// One thumbnail of [`move_all`]; every change it makes goes through `g`.
+fn move_one(g: &Guarded, src: &Path, dir: &Path, dst: &Path) -> std::io::Result<()> {
     if !is_real_dir(dir) {
-        std::fs::create_dir(dir)?;
+        g.create_dir(dir)?;
     }
     if std::fs::symlink_metadata(dst).is_ok_and(|m| m.is_file()) {
         // (the file there may be `src` itself, reached another way: then it stays)
@@ -1489,19 +1541,21 @@ fn move_one(src: &Path, dir: &Path, dst: &Path) -> std::io::Result<()> {
         // the same thumbnail, when it reads as one: a cut-short or damaged file there would miss,
         // so it is replaced by this one (in one step) and the usable copy is never lost
         if reads_whole(dst) {
-            return std::fs::remove_file(src);
+            return g.remove_file(src);
         }
     }
-    if std::fs::rename(src, dst).is_ok() {
-        return Ok(());
+    match g.rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(e) if g.closed() => Err(e),
+        Err(_) => copy_across(g, src, dst),
     }
-    copy_across(src, dst)
 }
 
 /// The step of [`move_one`] across drives, where a rename cannot move `src` to `dst`. The source is opened as the
 /// cache opens an entry ([`open_entry`]: a regular file within [`MAX_ENTRY_BYTES`], else a failure and it stays) and
-/// streamed into a temp file, never held whole in memory.
-pub(crate) fn copy_across(src: &Path, dst: &Path) -> std::io::Result<()> {
+/// streamed into a temp file, never held whole in memory. Every change goes through `g`: the temp
+/// file is published, and the source removed, only when the gate still says yes right before.
+pub(crate) fn copy_across(g: &Guarded, src: &Path, dst: &Path) -> std::io::Result<()> {
     use std::io::Read;
     let file = open_entry(src)?;
     let meta = file.metadata()?;
@@ -1513,18 +1567,19 @@ pub(crate) fn copy_across(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
     // (a temp name of the cache's own shape: one left by a crash is the cache's)
     let tmp = temp_of(dst, "move");
-    let _ = std::fs::remove_file(&tmp);
-    let copied = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).and_then(|mut out| {
+    let _ = g.remove_file(&tmp);
+    let copied = g.create_new(&tmp).and_then(|mut out| {
         let n = std::io::copy(&mut (&file).take(MAX_ENTRY_BYTES + 1), &mut out)?;
         if n > MAX_ENTRY_BYTES {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "cache entry too large"));
         }
         Ok(())
     });
-    match copied.and_then(|()| std::fs::rename(&tmp, dst)) {
-        Ok(()) => std::fs::remove_file(src),
+    match copied.and_then(|()| g.rename(&tmp, dst)) {
+        Ok(()) => g.remove_file(src),
         Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
+            // (a temp file of the cache's own shape left behind is the cache's: tidied later)
+            let _ = g.remove_file(&tmp);
             Err(e)
         }
     }
@@ -1567,13 +1622,10 @@ pub fn remove_all(from: &Path, place: Place, in_use: &Path, ctl: &Control) -> Ha
         let seen = h.done.saturating_add(h.kept).saturating_add(h.failed_count.saturating_sub(unlisted).saturating_sub(others));
         (ctl.progress)(seen, h.total);
     };
-    for (n, (path, _, _)) in listed.into_iter().enumerate() {
+    let guarded = Guarded::new(ctl.gate);
+    for (path, _, _) in listed {
         if (ctl.stop)() {
             h.stopped = Some("stopped".into());
-            break;
-        }
-        if n.is_multiple_of(TIDY_GATE_EVERY) && !(ctl.gate)() {
-            h.stopped = Some(GATE_CLOSED.into());
             break;
         }
         let thumbnail = is_thumbnail(&path);
@@ -1592,9 +1644,13 @@ pub fn remove_all(from: &Path, place: Place, in_use: &Path, ctl: &Control) -> Ha
                 continue;
             }
         }
-        match std::fs::remove_file(&path) {
+        match guarded.remove_file(&path) {
             Ok(()) if thumbnail => h.done = h.done.saturating_add(1),
             Ok(()) => {}
+            Err(_) if guarded.closed() => {
+                h.stopped = Some(GATE_CLOSED.into());
+                break;
+            }
             Err(e) if thumbnail => {
                 h.fail(format!("{}: {e}", path.display()));
                 if !from.is_dir() {

@@ -11,7 +11,7 @@
   new one (through a link or a mount) is left as it is.
 - Choosing a folder marks it as the library's: a small file in it (`.lightcraft-thumbs-owner`) holds a word that is
   also saved with the library. LightCraft reads, writes, prunes, moves or deletes thumbnails in a chosen folder only
-  while that file is there with that word, so another drive at the same path or another library's folder never has
+  while that file is there with that word (looked at again right before each file is moved or deleted), so another drive at the same path or another library's folder never has
   its files touched. Two libraries share a folder only when one's settings were copied from the other's; a Delete
   or Discard in one then empties it for both, and each renders what it needs again. A folder without the mark (a
   backup restored without it, say) is reported and not used until you choose it again in Settings; a folder marked
