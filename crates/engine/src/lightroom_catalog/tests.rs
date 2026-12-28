@@ -6342,9 +6342,9 @@ fn a_reset_saved_to_the_sidecar_is_a_persons_settings_on_import() {
         let id = import_file(&mut s, path, false);
         let p = s.catalog.photo(id).unwrap();
         assert!(!p.is_edited(), "{said:?}: the settings are the import look");
-        assert_eq!(p.settings_by(), want, "{said:?}: {:?}", labels(&p));
+        assert_eq!(p.settings_by(), want, "{said:?}: {:?}", labels(p));
         if want == SettingsBy::Person {
-            assert_eq!(labels(&p).last().copied(), Some(crate::sidecar::SETTINGS_FROM_XMP));
+            assert_eq!(labels(p).last().copied(), Some(crate::sidecar::SETTINGS_FROM_XMP));
         }
     }
     std::fs::remove_dir_all(dir).unwrap();

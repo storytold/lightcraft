@@ -87,7 +87,7 @@ browse or a catalog import puts settings on a photo, the library records that no
 (catalog format 37); History stays empty until the first edit, as before. An XMP sidecar LightCraft saves says beside its settings
 whether a person edited them (`lc:edited`, True or False). LightCraft's settings a person edited, read
 back from a photo's XMP (an import, a browse in Local or Synchronize Folder), are listed as "Settings
-from XMP" when they are more than the import look, and a Duplicate of an edited photo starts with a
+from XMP", also when they are the import look (a Reset), and a Duplicate of an edited photo starts with a
 "Duplicate" step, so both count. Another app's settings a photo has only from its own file (its
 embedded XMP or XMP sidecar), LightCraft's settings nobody edited, and those an earlier catalog import
 gave are not such edits, whatever else (a rating, a label) changed since: the catalog's settings
@@ -97,7 +97,7 @@ with settings and no History, or one read from a sidecar an earlier version save
 Run the import again with `updateExisting=true` to give it the catalog's. A virtual copy the import
 adds doesn't take its master's History. A cached XMP packet that gives such a photo a develop
 setting goes on its import look, so a slider its file set and the packet leaves out doesn't stay; a
-packet with no usable setting leaves the file's look. Persistent import
+packet with no usable setting (a saved Upright matrix alone included) leaves the file's look. Persistent import
 identity prevents reimport from duplicating virtual copies and collections. One undo step reverses
 catalog changes; any saved recovery archives remain available. When the catalog's data can't be
 applied (for example collections it can't match safely, from a catalog with no identity at a
