@@ -45,6 +45,17 @@ fn the_size_follows_the_settings_that_change_it() {
     assert!(bytes(&mut h) < first);
 }
 
+/// An estimate there was no memory for is tried again, and its size takes the place of the refusal.
+#[test]
+fn a_retry_replaces_the_refusal_with_a_size() {
+    let mut h = dialog();
+    let first = bytes(&mut h);
+    h.app.export_size.refuse();
+    h.step();
+    assert!(h.step_until(T, |h| h.app.export_size.shown().is_some_and(Result::is_ok)), "the refusal stays");
+    assert_eq!(bytes(&mut h), first);
+}
+
 /// Closing the dialog drops the estimate with its render, in the full-screen preview too.
 #[test]
 fn closing_the_dialog_drops_the_estimate() {

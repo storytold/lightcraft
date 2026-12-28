@@ -47,6 +47,12 @@ impl Sizing {
     pub(crate) fn shown(&self) -> Option<&Result<SizeEstimate, String>> {
         self.done.as_ref()
     }
+
+    /// As if there had been no memory for the estimate shown, and it was time to try again.
+    #[cfg(test)]
+    pub(crate) fn refuse(&mut self) {
+        (self.done, self.again) = (Some(Err(NO_MEMORY.to_owned())), Some(0.0));
+    }
 }
 
 /// Which photos, in the export's order, and settings an estimate is for.
@@ -134,11 +140,11 @@ fn update(app: &mut LightcraftApp, ctx: &egui::Context, params: &Value, photos: 
     if app.export_size.of.is_none_or(|(of, _)| of != key) {
         app.export_size = Sizing { of: Some((key, now)), ..Default::default() };
     }
-    if app.export_size.done.is_some() {
+    // (what it said stays while another try is under way)
+    if app.export_size.done.is_some() && app.export_size.run.is_none() {
         match app.export_size.again.map(|at| at - now) {
             None => return,
             Some(left) if left > 0.0 => return ctx.request_repaint_after(std::time::Duration::from_secs_f64(left)),
-            // (what it said stays until there is an answer)
             Some(_) => app.export_size.again = None,
         }
     }
@@ -152,6 +158,9 @@ fn update(app: &mut LightcraftApp, ctx: &egui::Context, params: &Value, photos: 
     if result.is_some() {
         app.export_size.again = matches!(&result, Some(Err(e)) if e == NO_MEMORY).then_some(now + RETRY);
         (app.export_size.done, app.export_size.run) = (result, None);
+        if app.export_size.again.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(RETRY));
+        }
         return;
     }
     let left = app.export_size.of.map_or(0.0, |(_, since)| since + SETTLE - now);
