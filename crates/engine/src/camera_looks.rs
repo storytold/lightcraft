@@ -1,5 +1,5 @@
-//! Measured camera looks built into LightCraft (`assets/camera-looks/`, see `assets/ATTRIBUTION.md`): a camera's own
-//! renderings of its picture styles, measured by having the camera convert charts of known colour, each a 3D lookup
+//! Camera looks built into LightCraft (`assets/camera-looks/`, see `assets/ATTRIBUTION.md`): a camera's own
+//! renderings of its picture styles, measured from its conversions of charts or photos, each a 3D lookup
 //! from white-balanced camera RGB to the camera's output (`lightcraft_pipeline::looks`,
 //! `docs/camera-preview-colour.md`). A camera model's looks are profiles (`look:<model>/<look>`) that the profile
 //! browser lists for that camera's raws. One JSON file per model holds its looks; they are parsed and registered with
@@ -14,7 +14,8 @@ use serde::Deserialize;
 const VERSION: u32 = 2;
 
 /// Looks built into LightCraft: `(model, JSON)`.
-pub const BUNDLED: &[(&str, &str)] = &[("X-T4", include_str!("../../../assets/camera-looks/X-T4.json"))];
+pub const BUNDLED: &[(&str, &str)] =
+    &[("X-T4", include_str!("../../../assets/camera-looks/X-T4.json")), ("X-T5", include_str!("../../../assets/camera-looks/X-T5.json"))];
 
 #[derive(Deserialize)]
 struct LookFile {
@@ -108,6 +109,40 @@ fn packed_codes(packed: &str, lightness: usize, ab: usize) -> Result<Vec<u16>, S
     Ok((0..values).map(|i| grid[(i % 3) * n + i / 3]).collect())
 }
 
+/// Encode interleaved RGB node codes for the version 2 `packed` field. The grid has `lightness` × `ab` × `ab` nodes.
+pub fn pack_nodes(codes: &[u16], lightness: usize, ab: usize) -> Result<String, String> {
+    let values = lightness.checked_mul(ab).and_then(|v| v.checked_mul(ab)).and_then(|v| v.checked_mul(3));
+    if codes.is_empty() || values != Some(codes.len()) {
+        return Err("node codes do not match the grid dimensions".into());
+    }
+    let get = |c: usize, l: Option<usize>, a: Option<usize>, b: Option<usize>| match (l, a, b) {
+        (Some(l), Some(a), Some(b)) => codes[((l * ab + a) * ab + b) * 3 + c],
+        _ => 0,
+    };
+    let mut z = Vec::with_capacity(codes.len());
+    for c in 0..3 {
+        for l in 0..lightness {
+            for a in 0..ab {
+                for b in 0..ab {
+                    let (l0, l1, a0, a1, b0, b1) = (Some(l), l.checked_sub(1), Some(a), a.checked_sub(1), Some(b), b.checked_sub(1));
+                    let p = get(c, l0, a0, b1)
+                        .wrapping_add(get(c, l0, a1, b0))
+                        .wrapping_add(get(c, l1, a0, b0))
+                        .wrapping_sub(get(c, l0, a1, b1))
+                        .wrapping_sub(get(c, l1, a0, b1))
+                        .wrapping_sub(get(c, l1, a1, b0))
+                        .wrapping_add(get(c, l1, a1, b1));
+                    let d = get(c, l0, a0, b0).wrapping_sub(p).cast_signed();
+                    z.push(((d << 1) ^ (d >> 15)).cast_unsigned());
+                }
+            }
+        }
+    }
+    let mut bytes: Vec<u8> = z.iter().map(|v| v.to_be_bytes()[0]).collect();
+    bytes.extend(z.iter().map(|v| v.to_be_bytes()[1]));
+    Ok(craft_mime::transfer::base64(&miniz_oxide::deflate::compress_to_vec_zlib(&bytes, 9)))
+}
+
 /// The grid nodes of 16-bit `codes`, three per node.
 fn decode_nodes(codes: &[u16], offset: f64, step: f64) -> Result<Vec<[f32; 3]>, String> {
     if !(offset.is_finite() && step.is_finite() && step > 0.0) {
@@ -155,6 +190,40 @@ pub fn all() -> &'static [Arc<Look>] {
         }
         out
     })
+}
+
+/// The RAF exposure bias (EV) the built-in looks for `model` were measured at, when their file records it.
+fn reference_bias(model: &str) -> Option<f64> {
+    #[derive(Deserialize)]
+    struct Reference {
+        raw_exposure_bias: Option<f64>,
+    }
+
+    static BIASES: OnceLock<Vec<(&'static str, f64)>> = OnceLock::new();
+    let biases = BIASES.get_or_init(|| {
+        BUNDLED
+            .iter()
+            .filter_map(|&(model, json)| {
+                let reference: Reference = serde_json::from_str(json).ok()?;
+                Some((model, valid_bias(reference.raw_exposure_bias)?))
+            })
+            .collect()
+    });
+    biases.iter().find(|(name, _)| name.eq_ignore_ascii_case(model.trim())).map(|(_, bias)| *bias)
+}
+
+fn valid_bias(bias: Option<f64>) -> Option<f64> {
+    bias.filter(|b| b.is_finite() && b.abs() <= 16.0)
+}
+
+/// Gain applied to camera RGB before looking up a measured look. For an X-T5, the difference between the look's
+/// reference and the shot's raw exposure bias accounts for both dynamic range and ISO. Without either bias, use
+/// the dynamic range setting (DR200 brightens a stop).
+pub fn exposure(model: &str, bias: Option<f64>, dynamic_range: Option<u32>) -> f32 {
+    match (reference_bias(model), valid_bias(bias)) {
+        (Some(reference), Some(bias)) => (reference - bias).exp2() as f32,
+        _ => dynamic_range.map_or(1.0, |dr| dr as f32 / 100.0),
+    }
 }
 
 /// The built-in looks of camera `model` (as its files report it), in the order the file lists them.
@@ -236,6 +305,14 @@ pub fn find(id: &str) -> Option<&'static Look> {
 mod tests {
     use super::*;
 
+    /// A look's name is plain words; which of the camera's film simulations it renders is in the description.
+    fn assert_plainly_named(l: &Look) {
+        let films = ["velvia", "provia", "astia", "chrome", "neg.", "eterna", "reala", "fuji"];
+        let names_a_film = films.iter().any(|w| l.name.to_lowercase().contains(w));
+        assert!(!names_a_film && !l.name.contains('('), "“{}” is a plain name", l.name);
+        assert!(l.description.contains("film simulation") && l.description.contains(&l.model), "{}: {}", l.name, l.description);
+    }
+
     /// The nine bundled X-T4 looks parse, register, match the camera and render white and grey sensibly.
     #[test]
     fn the_bundled_x_t4_looks_parse_and_register() {
@@ -244,10 +321,7 @@ mod tests {
         let mut ids = std::collections::HashSet::new();
         for l in &list {
             assert!(ids.insert(l.id.clone()), "{} twice", l.id);
-            // the names are plain words; which of the camera's film simulations was measured is in the description
-            let names_a_film = ["velvia", "provia", "astia", "chrome", "neg.", "eterna", "fuji"].iter().any(|w| l.name.to_lowercase().contains(w));
-            assert!(!names_a_film && !l.name.contains('('), "“{}” is a plain name", l.name);
-            assert!(l.description.contains("film simulation") && l.description.contains("X-T4"), "{}: {}", l.name, l.description);
+            assert_plainly_named(l);
             assert!(l.id.starts_with("look:x-t4/"), "{}", l.id);
             assert!(lightcraft_pipeline::looks::get(&l.id).is_some(), "{} registered", l.id);
             assert!(find(&l.id).is_some());
@@ -464,35 +538,29 @@ mod tests {
         }
     }
 
-    /// The `packed` encoding of `codes` (three per node) on a grid of `lightness` × `ab` × `ab` nodes, as
-    /// [`packed_codes`] reads it.
-    fn pack(codes: &[u16], lightness: usize, ab: usize) -> String {
-        let get = |c: usize, l: Option<usize>, a: Option<usize>, b: Option<usize>| match (l, a, b) {
-            (Some(l), Some(a), Some(b)) => codes[((l * ab + a) * ab + b) * 3 + c],
-            _ => 0,
-        };
-        let mut z = Vec::with_capacity(codes.len());
-        for c in 0..3 {
-            for l in 0..lightness {
-                for a in 0..ab {
-                    for b in 0..ab {
-                        let (l0, l1, a0, a1, b0, b1) = (Some(l), l.checked_sub(1), Some(a), a.checked_sub(1), Some(b), b.checked_sub(1));
-                        let p = get(c, l0, a0, b1)
-                            .wrapping_add(get(c, l0, a1, b0))
-                            .wrapping_add(get(c, l1, a0, b0))
-                            .wrapping_sub(get(c, l0, a1, b1))
-                            .wrapping_sub(get(c, l1, a0, b1))
-                            .wrapping_sub(get(c, l1, a1, b0))
-                            .wrapping_add(get(c, l1, a1, b1));
-                        let d = get(c, l0, a0, b0).wrapping_sub(p).cast_signed();
-                        z.push(((d << 1) ^ (d >> 15)).cast_unsigned());
-                    }
-                }
-            }
+    #[test]
+    fn the_bundled_x_t5_looks_parse_and_register() {
+        let looks = for_camera("FUJIFILM X-T5");
+        assert_eq!(looks.len(), 11, "the eleven colour film simulations");
+        let mut ids = std::collections::HashSet::new();
+        for look in looks {
+            assert!(look.id.starts_with("look:x-t5/") && ids.insert(&look.id), "{}", look.id);
+            assert_plainly_named(look);
+            assert!(lightcraft_pipeline::looks::get(&look.id).is_some(), "{} registered", look.id);
         }
-        let mut bytes: Vec<u8> = z.iter().map(|v| v.to_be_bytes()[0]).collect();
-        bytes.extend(z.iter().map(|v| v.to_be_bytes()[1]));
-        craft_mime::transfer::base64(&miniz_oxide::deflate::compress_to_vec_zlib(&bytes, 9))
+    }
+
+    #[test]
+    fn a_reference_bias_matches_the_look_to_the_raw_exposure() {
+        // At DR100, X-T5 shots at ISO 125 and 200 are a stop brighter than the looks' ISO 250 reference.
+        assert!((exposure("X-T5", Some(-0.72), Some(100)) - 0.5).abs() < 1e-6);
+        assert!((exposure("x-t5", Some(-2.72), Some(100)) - 2.0).abs() < 1e-6);
+        assert!((exposure("X-T5", Some(-1.72), Some(100)) - 1.0).abs() < 1e-6);
+
+        assert_eq!(exposure("X-T5", None, Some(200)), 2.0);
+        assert_eq!(exposure("X-T5", Some(f64::NAN), Some(200)), 2.0);
+        assert_eq!(exposure("X-T4", Some(-0.72), Some(200)), 2.0);
+        assert_eq!(exposure("X-T4", Some(-0.72), None), 1.0);
     }
 
     /// Packing gives back every 16-bit number exactly, the extremes and steps that wrap around included.
@@ -507,13 +575,13 @@ mod tests {
                 _ => (i as u16).wrapping_mul(40_503),
             })
             .collect();
-        assert_eq!(packed_codes(&pack(&codes, lightness, ab), lightness, ab).unwrap(), codes);
+        assert_eq!(packed_codes(&pack_nodes(&codes, lightness, ab).unwrap(), lightness, ab).unwrap(), codes);
         let smooth: Vec<u16> = (0..lightness * ab * ab * 3).map(|i| 30_000 + (i / 3) as u16 * 7 + (i % 3) as u16).collect();
-        assert_eq!(packed_codes(&pack(&smooth, lightness, ab), lightness, ab).unwrap(), smooth);
+        assert_eq!(packed_codes(&pack_nodes(&smooth, lightness, ab).unwrap(), lightness, ab).unwrap(), smooth);
     }
 
     /// A look reads the same from its bundled packed nodes as from the same numbers packed again by another zlib
-    /// encoder ([`pack`], miniz), whose stream differs: the loader depends on the numbers, not on how they were
+    /// encoder ([`pack_nodes`], miniz), whose stream differs: the loader depends on the numbers, not on how they were
     /// compressed.
     #[test]
     fn a_look_reads_the_same_from_either_encoding() {
@@ -522,7 +590,7 @@ mod tests {
         let (lightness, ab) = (f.input.lightness.2, f.input.ab.2);
         for e in &f.looks {
             let codes = packed_codes(&e.packed, lightness, ab).unwrap();
-            let again = pack(&codes, lightness, ab);
+            let again = pack_nodes(&codes, lightness, ab).unwrap();
             assert_ne!(again, e.packed, "{}: another stream", e.id);
             assert_eq!(packed_codes(&again, lightness, ab).unwrap(), codes, "{}", e.id);
             let repacked = json.replacen(&format!("\"packed\": \"{}\"", e.packed), &format!("\"packed\": \"{again}\""), 1);
@@ -559,8 +627,8 @@ mod tests {
         assert!(parse(&with(&format!("{}{flipped}{}", &packed[..middle], &packed[middle + 1..])), "test").is_err(), "packed nodes altered");
         assert!(parse(&with(&format!("{}!{}", &packed[..middle], &packed[middle + 1..])), "test").is_err(), "not base64");
         assert!(parse(&with(""), "test").is_err(), "no packed nodes");
-        assert!(packed_codes(&pack(&[7; 2 * 2 * 2 * 3], 2, 2), 3, 2).is_err(), "another grid");
-        assert!(packed_codes(&pack(&[], 0, 0), 0, 0).is_err(), "no nodes");
+        assert!(packed_codes(&pack_nodes(&[7; 2 * 2 * 2 * 3], 2, 2).unwrap(), 3, 2).is_err(), "another grid");
+        assert!(packed_codes("", 0, 0).is_err(), "no nodes");
         // version 1's hexadecimal nodes, the same numbers as the packed ones, are no longer read
         let f: LookFile = serde_json::from_str(json).unwrap();
         let hex: String = packed_codes(packed, f.input.lightness.2, f.input.ab.2).unwrap().iter().map(|c| format!("{c:04x}")).collect();

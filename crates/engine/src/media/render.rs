@@ -592,7 +592,8 @@ impl RenderJob {
                 let src = corrected.as_ref().unwrap_or(src);
                 let info = source.info_or(std::mem::take(&mut self.info));
                 let missing_look = crate::camera_looks::missing(&self.settings, &info, source.from_proxy);
-                if let Some(why) = missing_look.as_ref().filter(|_| self.needs_look) {
+                // (a preview build keeps the picture itself, and must not keep one without the look as the photo's)
+                if let Some(why) = missing_look.as_ref().filter(|_| self.needs_look || require_thumbnail) {
                     return RenderResult {
                         request_id: self.request_id,
                         source_key: self.source_key,
@@ -601,7 +602,7 @@ impl RenderJob {
                         key: self.key,
                         rendered: Err(why.to_string()),
                         gpu_fallback: None,
-                        loaded: None,
+                        loaded: (!was_loaded).then_some(source),
                         quick: None,
                         display: None,
                         frame: None,
