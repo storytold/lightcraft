@@ -101,7 +101,10 @@ const FIELDS: &[(&str, usize)] = &[
     ("VIG_STYLE", 1),
     // darken only up to SDR white, keeping the excess (`Vig::keep_headroom`: an HDR render with an SDR-only profile)
     ("VIG_KEEP", 1),
-    // the window's offset in the whole output and the whole output's size (pixels), shared with Dehaze
+    // the vignette's frame (`FinishParams::vig_aff`): render pixel → frame pixel, and the frame's size
+    ("VIG_AFF", 6),
+    ("VIG_SIZE", 2),
+    // Full-output window offset and size for dithering and Dehaze.
     ("VIG_VIEW", 4),
     ("GRAIN", 1),
     // 0 = value noise (processes V1 to V6: GRAIN_AMT, GRAIN_SC, GRAIN_ROUGH), 1 = crystal layers (V7)
@@ -562,6 +565,8 @@ pub fn finish_block(
         p.f("VIG_POWER", v.power);
         p.f("VIG_HL", v.highlights);
         p.b("VIG_KEEP", v.keep_headroom);
+        p.fs("VIG_AFF", &fp.vig_aff);
+        p.fs("VIG_SIZE", &fp.vig_size);
         p.u(
             "VIG_STYLE",
             match v.style {
