@@ -487,6 +487,11 @@
   Photos ran in the app although the call named an `interaction` that had ended or never was. They are refused now, as
   every other command is (issue #7190).
 
+### Portrait iPhone ProRAW photos and Camera Local Tone Mapping
+- An Apple ProRAW photo taken upright got its **Camera Local Tone Mapping** in the wrong places since 0.22.0: one side
+  too bright, the other too dark. The camera's gains are on the right parts of the picture again, also for a DNG with a
+  crop of its own. The previews of photos that use it are made again (issue #7278).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory
