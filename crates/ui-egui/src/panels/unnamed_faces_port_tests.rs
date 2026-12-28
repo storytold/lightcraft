@@ -40,6 +40,7 @@ impl Panel {
             ready: true,
             ordered: true,
             ordering: false,
+            outdated: false,
             faces: (0..3)
                 .map(|index| UnnamedFace {
                     photo: photo.0,
@@ -240,6 +241,24 @@ fn until_the_first_order_is_ready_the_section_says_so_and_offers_nothing_to_sele
     p.frame(vec![], Pass::Real);
     assert!(p.view.painted_text().join(" ").contains("Faces that look alike are next to each other"));
     p.target("unnamed:selectAll");
+}
+
+#[test]
+fn a_failed_order_is_said_until_one_succeeds() {
+    let mut p = Panel::new();
+    let failed = "could not be put in order";
+    // an earlier order is shown, or there never was one
+    for ordered in [true, false] {
+        p.list = parse(&json!({"total": 3, "ready": true, "ordered": ordered, "ordering": false, "outdated": true,
+            "faces": (0..3).map(|i| json!({"photo": 1, "index": i, "rect": meta_rect(i)})).collect::<Vec<_>>()}));
+        assert_eq!(p.list.faces.len(), 3);
+        p.frame(vec![], Pass::Real);
+        assert!(p.view.painted_text().join(" ").contains(failed), "ordered: {ordered}");
+    }
+    p.list.ordered = true;
+    p.list.outdated = false;
+    p.frame(vec![], Pass::Real);
+    assert!(!p.view.painted_text().join(" ").contains(failed));
 }
 
 #[test]

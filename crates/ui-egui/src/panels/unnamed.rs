@@ -40,6 +40,8 @@ pub struct Unnamed {
     pub ready: bool,
     /// The faces are being put in order; until that is done they are in the last finished order.
     pub ordering: bool,
+    /// Putting them in order failed: this is an earlier order, or none.
+    pub outdated: bool,
 }
 
 impl Unnamed {
@@ -78,6 +80,7 @@ pub fn parse(v: &Value) -> Unnamed {
         ordered: v["ordered"] == true,
         ready: v["ready"] == true,
         ordering: v["ordering"] == true,
+        outdated: v["outdated"] == true,
     }
 }
 
@@ -294,6 +297,8 @@ pub fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed
         "No unnamed faces. Faces found in your photos appear here until you name them.".to_string()
     } else if waiting {
         crate::i18n::tr("Putting the faces in order…").to_string()
+    } else if list.outdated {
+        crate::i18n::tr("The faces could not be put in order, so look-alikes may be apart. The next change starts another try.").to_string()
     } else if list.ordered {
         "Faces that look alike are next to each other. Click to select, Shift-click for a range, then type a name.".to_string()
     } else {
@@ -421,7 +426,7 @@ mod tests {
             view: lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.3, y1: 0.4 },
             suggestion: None,
         };
-        let list = Unnamed { total: 1, faces: vec![face], ordered: true, ready: true, ordering: true };
+        let list = Unnamed { total: 1, faces: vec![face], ordered: true, ready: true, ordering: true, outdated: false };
         let then = Asked { revision: 5, edits: 5, indexed: 10, scanning: true, orders_done: 1, at: 100.0 };
         let soon = Asked { at: 100.1, ..then };
         assert!(!then.is_out_of_date(&list, &soon), "nothing changed");
