@@ -380,6 +380,12 @@
   when the library opens. That downloaded originals a cloud folder keeps online only. Now their older Smart Previews
   stay, and **Build Smart Previews** renews them when you ask for it (issue #7148).
 
+### Soft proofing with a printer profile whose file is gone
+- When the file of the printer profile you proof with was moved, deleted or on a drive that is no longer connected, soft
+  proofing couldn't be switched off, and its warnings couldn't be switched. Both work now, with the profile as it was
+  read before. A choice that needs the file is refused with the reason, and the controls keep showing what is in use
+  (issue #7245).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory
