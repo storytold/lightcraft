@@ -465,6 +465,11 @@
 - When a profile's file name ended in a space, such as a non-breaking one, soft proofing looked for the name without it:
   it used another profile of that name, or said the file was missing. The name is now used as it is (issue #7227).
 
+### A call that names an ended interaction starts nothing
+- Read Metadata from File, Reload from Disk, Auto, Auto Fix, converting negatives, measuring a roll and Find Similar
+  Photos ran in the app although the call named an `interaction` that had ended or never was. They are refused now, as
+  every other command is (issue #7190).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory
