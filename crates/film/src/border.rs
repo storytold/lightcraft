@@ -620,7 +620,7 @@ fn tint(img: &Img, win: Window, s: usize, holes: Holes, light: f32) -> Option<f3
     };
     let (red, blue) = sum(0.005 * light, 0.2 * light);
     let (lamp_red, lamp_blue) = sum(0.4 * light, f32::INFINITY);
-    (red > 0.0 && blue > 0.0 && lamp_red > 0.0).then(|| (red / blue) * (lamp_blue / lamp_red))
+    (red > 0.0 && blue > 0.0 && lamp_red > 0.0).then_some((red / blue) * (lamp_blue / lamp_red))
 }
 
 /// A slide: the film beside its holes is as dark as the holder, so there is no rebate to read. The
