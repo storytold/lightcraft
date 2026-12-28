@@ -853,7 +853,7 @@ fn auto_undo_target(undo: &[lightcraft_engine::UndoEntry], is_own: impl Fn(&ligh
     let first = undo.iter().position(&is_own)?;
     let last = undo.iter().rposition(&is_own)?;
     let n = undo.iter().filter(|entry| is_own(entry)).count();
-    let range = (first + 1)..last;
+    let mut range = (first + 1)..last;
     let overlaps = |a: &lightcraft_engine::UndoEntry, b: &lightcraft_engine::UndoEntry| lightcraft_engine::undo_ops_overlap(&a.op, &b.op);
     let can_place_at_first =
         range.clone().all(|i| is_own(&undo[i]) || undo[i + 1..=last].iter().all(|later| !is_own(later) || !overlaps(&undo[i], later)));
