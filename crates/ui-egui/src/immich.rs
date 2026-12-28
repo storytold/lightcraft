@@ -1615,7 +1615,8 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             .width(300.0)
             .show(ui);
     });
-    if lightcraft_immich::sends_key_unencrypted(add_url.trim()) {
+    // (a colon whose port isn't typed yet makes the address unusable for a moment: the note stays)
+    if lightcraft_immich::sends_key_unencrypted(add_url.trim().trim_end_matches(':')) {
         let r = ui.label(unencrypted_note(ui, t));
         crate::widgets::announce_live(&r);
         register(ui, "label:immichSettingsUnencrypted", r.rect);
@@ -1937,8 +1938,10 @@ mod tests {
         };
         assert_eq!(notes(&mut h), ["-Home"]);
         assert_eq!(h.request("ui.clickWidget", json!({"id": "field:immichSettingsUrl"}), wait)["ok"], true);
-        assert_eq!(h.request("ui.text", json!({"text": "http://10.0.0.5:2283"}), wait)["ok"], true);
-        assert_eq!(notes(&mut h), ["-Home", ""], "the server's note and the typed address's");
+        for typed in ["http://10.0.0.5", ":", "2283"] {
+            assert_eq!(h.request("ui.text", json!({"text": typed}), wait)["ok"], true);
+            assert_eq!(notes(&mut h), ["-Home", ""], "the server's note and the typed address's, after {typed:?}");
+        }
     }
 
     #[test]
