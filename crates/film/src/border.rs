@@ -201,9 +201,9 @@ fn window_angle(mask: &[bool], w: usize, h: usize, win: Window, holder: [bool; 4
 // ---- film base ---------------------------------------------------------------------------------
 
 /// The film base: the brightest flat band, running along a side just inside the window, that more
-/// than a line or two agree on. Bare light beside the film (as bright as the scan gets, without a
-/// colour and along one side only) is passed over when a darker band shows too. A coloured band is
-/// the film's own.
+/// than a line or two agree on. Light beside the film can be tinted: a brighter band on just one
+/// side can be passed over when a darker band agrees across sides. A neutral bright band can also
+/// be passed over when a much darker band shows on only one side.
 fn film_base(img: &Img, win: Window) -> Option<[f32; 3]> {
     let light = quantile(&img.luma.iter().copied().filter(|l| l.is_finite()).collect::<Vec<_>>(), 0.999);
     let mut rows: Vec<(f32, [f32; 3], usize)> = Vec::new();
@@ -235,11 +235,11 @@ fn film_base(img: &Img, win: Window) -> Option<[f32; 3]> {
     let sides = |v: f32| (0..4).filter(|&s| near(v).filter(|r| r.2 == s).count() >= 3).count();
     let best = rows.iter().find(|r| supported(r.0))?;
     let [red, green, blue] = best.1;
+    let neutral = red.max(green).max(blue) < NEUTRAL * red.min(green).min(blue);
     if best.0 > 0.9 * light
-        && red.max(green).max(blue) < NEUTRAL * red.min(green).min(blue)
         && sides(best.0) < 2
         && let Some(film) =
-            rows.iter().find(|r| r.0 > 0.2 * light && supported(r.0) && (r.0 < 0.5 * light || (r.0 < 0.92 * best.0 && sides(r.0) >= 2)))
+            rows.iter().find(|r| r.0 > 0.2 * light && r.0 < 0.92 * best.0 && supported(r.0) && (sides(r.0) >= 2 || (neutral && r.0 < 0.5 * light)))
     {
         return Some(film.1);
     }
@@ -597,6 +597,7 @@ fn over_holes(img: &Img, dens: &[f32], win: Window, holder: [bool; 4], rows: &[O
 struct Slide {
     rect: [usize; 4],
     rows: Vec<Option<Holes>>,
+    length_mm: f32,
 }
 
 /// The rows of holes of a slide, read over the whole scan: the rebate can separate them from the
@@ -692,7 +693,7 @@ fn slide(img: &Img, light: f32, hint: Option<Format>, (win, rows): (Window, Vec<
         start = ((middle - length / 2.0).max(a as f32)) as usize;
         end = ((middle + length / 2.0).min(b as f32)) as usize;
     }
-    Some(Some(Slide { rect: if flat { [start, lo, end, hi] } else { [lo, start, hi, end] }, rows }))
+    Some(Some(Slide { rect: if flat { [start, lo, end, hi] } else { [lo, start, hi, end] }, rows, length_mm: (end - start) as f32 / mm }))
 }
 
 // ---- more than one frame -----------------------------------------------------------------------
@@ -769,6 +770,9 @@ fn read(img: &Img, mask: &[bool], light: f32, given_base: Option<[f32; 3]>, hint
         return None;
     }
     if let Some(rect) = over_holes(img, &dens, win, holder, &rows, hole_from(base_luma, light)) {
+        if !has_picture(img, &dens, rect) {
+            return None;
+        }
         // a stated format can only be checked by its length along the holes
         if let Some(hint) = hint {
             let along = |s: usize| if s == TOP || s == BOTTOM { rect[2] - rect[0] } else { rect[3] - rect[1] };
@@ -828,8 +832,11 @@ pub(crate) fn locate(pixels: &[[f32; 3]], w: usize, h: usize, given_base: Option
         .or_else(|| Some((0.0, slide(&flat, light, hint, (whole, rows))?)));
     // (the holder is darker still than the dense picture of such a negative)
     let floor = if matches!(found, Some((_, None))) { FILM / 8.0 } else { FILM };
-    if let Some((angle, Some(Slide { rect, rows }))) = found {
-        // (a slide that does not fit is declined here: it has no rebate to be read as a negative)
+    if let Some((angle, Some(Slide { rect, rows, length_mm }))) = found {
+        // The sprocket rows establish the length independently of the rectangle's aspect ratio.
+        if hint.is_some_and(|format| format.is_120() || (length_mm / format.length() - 1.0).abs() > 0.08) {
+            return None;
+        }
         return finish(angle, Reading { rect, rows, confidence: 0.5, lean: 0.0, over_holes: false }, (w, h), hint);
     }
     let lit = |luma: &[f32]| largest_group(&luma.iter().map(|&l| l > floor * light).collect::<Vec<_>>(), w, h);
@@ -1096,6 +1103,11 @@ mod tests {
         let scan = render(|x, u, v| slide_sample(x, u, v, &[SLIDE]));
         assert!(locate(&scan, W, H, None, Some(Format::Mm35)).is_some());
         assert!(locate(&scan, W, H, None, Some(Format::Pano)).is_none());
+        // A 34 mm run still fits a standard frame, although its aspect alone can also fit Half.
+        let short = [0.255, 0.24, 0.745, 0.76];
+        let scan = render(|x, u, v| slide_sample(x, u, v, &[short]));
+        assert!(locate(&scan, W, H, None, Some(Format::Mm35)).is_some());
+        assert!(locate(&scan, W, H, None, Some(Format::Half)).is_none());
     }
 
     #[test]
@@ -1154,6 +1166,12 @@ mod tests {
         assert!(locate(&over_holes(&[[0.0, 0.11, 0.45, 0.89], [0.55, 0.11, 1.0, 0.89]]), W, H, None, None).is_none());
     }
 
+    #[test]
+    fn film_exposed_only_beside_the_holes_has_no_picture() {
+        let scan = over_holes(&[[0.0, 0.1, 1.0, 0.19], [0.0, 0.81, 1.0, 0.9]]);
+        assert!(locate(&scan, W, H, None, None).is_none());
+    }
+
     /// A colour negative so dense that its picture is as dark as a slide's rebate, exposed over the
     /// holes: it keeps the colour of its mask, so it is not cut to a slide's 24 mm.
     #[test]
@@ -1187,6 +1205,25 @@ mod tests {
             } else {
                 [0.002; 3]
             }
+        });
+        assert_finds(&scan, frame);
+    }
+
+    #[test]
+    fn tinted_bare_light_beside_the_film_does_not_set_the_base() {
+        let frame = [0.2, 0.1, 0.89, 0.9];
+        let scan = render(|_, u, v| {
+            let rgb = if inside([0.08, 0.05, 0.16, 0.95], u, v) {
+                [1.5; 3]
+            } else if inside(frame, u, v) {
+                BASE.map(|b| b * 0.25)
+            } else if inside(WINDOW, u, v) {
+                BASE
+            } else {
+                [0.002; 3]
+            };
+            let [r, g, b] = rgb;
+            [r / 1.5, g * 0.7 / 1.5, b * 0.4 / 1.5]
         });
         assert_finds(&scan, frame);
     }

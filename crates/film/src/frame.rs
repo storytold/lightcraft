@@ -725,6 +725,11 @@ fn by_holder(pixels: &[[f32; 3]], w: usize, h: usize, base: Option<[f32; 3]>, ma
             let rect = inset(f.angle, f.rect, margin, (cells.w, cells.h), 0.04)?;
             Ok(FilmFrame { angle: f.angle, rect, method: Method::Holder, format: Some(f.format), confidence: Some(f.confidence) })
         }
+        (strip::Outcome::Declined(NoFrame::FormatMismatch), _) => Err(NoFrame::FormatMismatch),
+        (strip::Outcome::Found(strip), Some(mut border)) => {
+            border.format = border.format.or(Some(strip.format));
+            by_border(border)
+        }
         (_, Some(f)) => by_border(f),
         (strip::Outcome::Declined(e), None) => Err(e),
         (_, None) => Err(NoFrame::NoStructure),
