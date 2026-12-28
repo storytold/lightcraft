@@ -1474,6 +1474,35 @@ fn folder_read_hashes_a_file_only_when_its_size_changed() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// A photo whose read panics on the worker fails with the reason, and the photos after it are read.
+#[test]
+fn a_paced_folder_read_goes_on_after_a_photo_whose_read_panics() {
+    let src = temp_dir("upright-folder-read-panic");
+    let mut s = Session::new().with_fs();
+    let packet = crop_packet(r#"crs:CropLeft="0.206655" crs:CropTop="0" crs:CropRight="1" crs:CropBottom="1" crs:CropAngle="0""#);
+    let bad = import_jpeg(&mut s, &src, "a", 6, Some(&packet));
+    let good = import_jpeg(&mut s, &src, "b", 6, Some(&packet));
+    let (_, fs_probe) = crate::files::fs_hooks();
+    let probe: crate::media::FileProbe = std::sync::Arc::new(move |p: &str| {
+        assert!(!p.ends_with("a.jpg"), "a file that can't be read");
+        fs_probe(p)
+    });
+    (s.media.frame_probe, s.media.file_probe) = (Some(probe.clone()), Some(probe));
+    s.execute("folder.readMetadata", &json!({"path": src.to_string_lossy(), "background": true})).unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let r = loop {
+        let r = s.execute("folder.metadataPump", &json!({})).unwrap();
+        if r["running"] == false {
+            break r["result"].clone();
+        }
+        assert!(std::time::Instant::now() < until, "the read never ended: {r}");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert_eq!((&r["read"][0]["id"], &r["failed"][0]["id"]), (&json!(good.0), &json!(bad.0)), "{r}");
+    assert!(r["failed"][0]["error"].as_str().is_some_and(|e| e.contains("a file that can't be read")), "{r}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 /// Read Metadata from Files for a folder is pumped once a frame: the original that a sidecar's crop needs is read and
 /// hashed on a worker, which holds up no pump beyond its budget. An orientation changed outside LightCraft (the same
 /// shown size) reloads the file, so that the crop lands on the pixels it was placed in; a file written again while the
