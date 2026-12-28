@@ -132,7 +132,7 @@ pub(super) fn delete_asked(app: &LightcraftApp) -> Result<(&'static str, Vec<u64
     }
     let photo = |id: &u64| app.session.catalog.photo(lightcraft_catalog::PhotoId(*id));
     if files.iter().any(|(id, source, kind)| photo(id).is_some_and(|p| &p.source != source || p.kind != *kind)) {
-        return Err(crate::i18n::tr("The files changed since you were asked: nothing was deleted").to_string());
+        return Err(crate::i18n::tr("The files changed since you were asked: nothing was deleted. Choose Delete again").to_string());
     }
     let there = |id: &u64| photo(id).is_some();
     Ok((*command, ids.iter().copied().filter(there).collect()))

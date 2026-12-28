@@ -1247,7 +1247,12 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
         Err(e) if matches!(dlg, Dialog::TextPrompt { .. }) => app.toast_error(ctx, e),
         // (nor is a refusal to empty Recently Deleted, or to delete a preset group, dropped in silence: another
         // library opened, the group changed)
-        Err(e) if matches!(dlg, Dialog::MovePhotos { .. } | Dialog::EmptyRecentlyDeleted { .. } | Dialog::DeletePresetGroup { .. }) => {
+        Err(e)
+            if matches!(
+                dlg,
+                Dialog::MovePhotos { .. } | Dialog::EmptyRecentlyDeleted { .. } | Dialog::DeletePresetGroup { .. } | Dialog::ConfirmDelete { .. }
+            ) =>
+        {
             app.toast(ctx, e);
             closed = !dlg.waits_for_path_copy();
         }

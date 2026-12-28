@@ -4023,7 +4023,8 @@ impl Session {
     /// [`Self::pairs_that_keep_their_raw`] by what the library knows, without looking at the files.
     fn pairs_with_a_usable_raw(&self, ids: &[PhotoId]) -> (Vec<lightcraft_catalog::raw_jpeg::RawJpegPair>, usize) {
         let pairs = self.catalog.raw_jpeg_pairs_stacked_or_not(ids);
-        let missing = |raw: &Photo| cmd::missing::is_missing(&self.catalog, &self.media.availability, raw.id);
+        // (only what is already known: a session without background checks would look at the file here, with no time limit)
+        let missing = |raw: &Photo| raw.library_file().is_some_and(|f| self.media.availability.known(f) == Some(false));
         let opens = |raw: &Photo| raw.develops_raw() && !raw.preview_only_stale() && !missing(raw);
         let (delete, kept): (Vec<_>, Vec<_>) = pairs.into_iter().partition(|pair| self.catalog.photo(pair.raw).is_some_and(|raw| opens(raw)));
         (delete, kept.len())
@@ -4065,11 +4066,11 @@ impl Session {
 /// The undo step of Delete JPEGs, Keep Raws, also when its JPEGs went to the Trash.
 pub(crate) const KEEP_RAWS_LABEL: &str = "Delete JPEGs of RAW+JPEG Pairs";
 
-/// How long a look at one raw may take before it counts as not there.
-const RAW_LOOK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long one command may spend looking at raws; those not answered by then count as not there.
+const RAW_LOOK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// `open` of each path (`true` for no file), asked on another thread, so that a disk that does not answer holds the
-/// caller up for `wait` and no longer. That path and those after it count as not open.
+/// `open` of each path (`true` for no file), asked on another thread, so that a disk that is slow or does not answer
+/// holds the caller up for `wait` in all and no longer. A path not answered by then counts as not open.
 fn files_open_in_time(paths: Vec<Option<String>>, wait: std::time::Duration, open: impl Fn(&str) -> bool + Send + 'static) -> Vec<bool> {
     let look = move |path: &Option<String>| path.as_deref().is_none_or(&open);
     #[cfg(target_arch = "wasm32")]
@@ -4089,8 +4090,9 @@ fn files_open_in_time(paths: Vec<Option<String>>, wait: std::time::Duration, ope
             }
         };
         if !answers.is_empty() && std::thread::Builder::new().name("lc-raw-check".into()).spawn(job).is_ok() {
+            let start = web_time::Instant::now();
             for answer in &mut answers {
-                match rx.recv_timeout(wait) {
+                match rx.recv_timeout(wait.saturating_sub(start.elapsed())) {
                     Ok(open) => *answer = open,
                     Err(_) => break,
                 }
@@ -4102,6 +4104,18 @@ fn files_open_in_time(paths: Vec<Option<String>>, wait: std::time::Duration, ope
 
 #[cfg(test)]
 mod raw_look_tests {
+    /// Answers that each come in time do not add up to more than the one wait.
+    #[test]
+    fn slow_looks_share_one_wait() {
+        let wait = std::time::Duration::from_millis(200);
+        let open = |_: &str| {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            true
+        };
+        let answers = super::files_open_in_time(vec![Some("a".to_string()); 8], wait, open);
+        assert_eq!(answers.last(), Some(&false), "{answers:?}");
+    }
+
     /// A disk that does not answer counts as a raw that is not there, and does not hold the caller.
     #[test]
     fn a_look_that_does_not_come_back_counts_as_not_open() {

@@ -144,8 +144,12 @@ fn a_photo_relinked_during_the_delete_question_is_not_deleted() {
         std::fs::write(&other, "x").unwrap();
         let source = Source::File { path: other.to_string_lossy().to_string() };
         h.app.session.catalog.apply(Op::SetFile { id: jpg, file_name: "OTHER.JPG".into(), source }).unwrap();
-        h.request("ui.dialog.confirm", json!({}), T);
+        h.settle(T);
+        h.request("ui.clickWidget", json!({"id": "button:dialogOk"}), T);
+        h.settle(T);
         assert!(!gone(&h, jpg) && !gone(&h, raw), "{command}");
+        let said = h.app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(said.contains("nothing was deleted"), "{command}: it says why, got {said:?}");
     }
 }
 
