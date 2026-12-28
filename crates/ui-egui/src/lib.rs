@@ -429,9 +429,8 @@ pub struct LightcraftApp {
     /// The photo and engine interaction a running crop gesture began (see
     /// `panels::detail::crop::drop_foreign_crop_gesture`).
     pub(crate) crop_owner: Option<panels::detail::CropOwner>,
-    /// The photo (library generation and id) a mouse button went down on, while that press or the gesture it
-    /// began may still act.
-    pub(crate) press_photo: Option<(u64, u64)>,
+    /// The mouse press the loupe is following, while it or the gesture it began may still act.
+    pub(crate) press: Option<panels::detail::Press>,
     /// The active photo as this UI pass began, before its shortcuts ran.
     pub(crate) frame_photo: Option<(u64, u64)>,
     /// The White Balance Selector's loupe: whose point it shows, and the load it waits for.

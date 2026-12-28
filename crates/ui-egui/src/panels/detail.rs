@@ -238,6 +238,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let mut resp = ui.interact(canvas, egui::Id::unique("loupe"), Sense::click_and_drag());
     announce_photo(app, &resp, &photo);
     leave_press_behind(app, ui, &mut resp, id);
+    let open_before = app.session.interaction_serial();
     let mut target_rect = fit_rect(main_area, display_aspect, app.ui.zoom, native, ppp, app.ui.pan);
     let mut img_rect = animated_rect(ui.ctx(), &mut app.ui.zoom_anim, target_rect);
     let in_pane = |pane: Rect, image: Rect| image.translate(pane.center() - main_area.center());
@@ -485,6 +486,32 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         photo.preview_only.as_deref().inspect(|why| preview_only_pill(ui, canvas, why));
     }
     loupe_context_menu(app, ui, &resp, id, &painted_at);
+    note_press_step(app, open_before);
+}
+
+/// An edit opened in this pass (before it, `open_before` was) is the press's own: the loupe's tools opened it, as other
+/// clients' commands run between passes.
+fn note_press_step(app: &mut LightcraftApp, open_before: Option<u64>) {
+    let open = app.session.interaction_serial();
+    if !app.drawing_offscreen
+        && open.is_some()
+        && open != open_before
+        && let Some(press) = &mut app.press
+    {
+        press.step = open;
+    }
+}
+
+/// A mouse press the loupe follows ([`leave_press_behind`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Press {
+    /// The photo (library generation and id) it was made on.
+    photo: (u64, u64),
+    button: egui::PointerButton,
+    /// The button was let go in an earlier pass: only the gesture it began can be left.
+    over: bool,
+    /// The interaction (its serial) its gesture opened last.
+    step: Option<u64>,
 }
 
 /// A press belongs to the photo it went down on. Once another photo is active, the gesture it began is dropped
@@ -497,30 +524,34 @@ fn leave_press_behind(app: &mut LightcraftApp, ui: &egui::Ui, resp: &mut egui::R
         return;
     }
     let here = (app.session.library_generation(), id.0);
-    let (pressed, released, down, held) = ui.input(|i| {
+    let last = app.press;
+    let (pressed, released, down, holding) = ui.input(|i| {
         use egui::PointerButton::{Middle, Primary, Secondary};
-        let buttons = [Primary, Secondary, Middle];
         let p = &i.pointer;
-        let pressed = buttons.iter().any(|b| p.button_pressed(*b));
-        (pressed, p.any_released(), buttons.iter().filter(|b| p.button_down(**b)).count(), p.any_down() || p.any_released())
+        let pressed = [Primary, Secondary, Middle].into_iter().find(|b| p.button_pressed(*b));
+        let holding = last.is_some_and(|l| !l.over && p.button_down(l.button) && !p.button_pressed(l.button));
+        (pressed, p.any_released(), p.any_down(), holding)
     });
-    // a second button pressed while one is held belongs to the first one's press
-    let fresh = pressed && down <= 1;
-    // the photo as the frame began: a keyboard step in this same frame has run since the button went down
-    let pressed_on = app.frame_photo.unwrap_or(here);
+    let held = down || released;
+    // another button pressed while the first is held belongs to the first one's press. (the photo as the frame began: a
+    // keyboard step in this same frame has run since the button went down)
+    let fresh = pressed.filter(|_| !holding).map(|button| Press { photo: app.frame_photo.unwrap_or(here), button, over: false, step: None });
     // a stroke whose tool was put away before the release never saw it: once its press has ended, or another begins,
-    // it is over
-    let ended = !held && app.press_photo.is_some();
-    if (ended || (fresh && !released)) && matches!(app.gesture, Some(Gesture::Spot { .. } | Gesture::Eye { .. } | Gesture::Brush { .. })) {
-        // (a brush stroke that shows on the photo stays there: its undo step is closed)
+    // it is over. (a brush stroke that shows on the photo stays there: its undo step is closed)
+    let ended = last.is_some_and(|l| l.over || !held);
+    if ended || (fresh.is_some() && !released) {
+        app.drop_stroke();
+    }
+    // so is a live brush stroke whose undo step was ended, or replaced by another client's edit
+    if matches!(app.gesture, Some(Gesture::Brush { live: Some(_), step, .. }) if step != app.session.interaction_serial()) {
         app.cancel_brush_gesture();
-        app.gesture = None;
     }
     // a release in the same frame as a new press ends the older one, which is judged first
-    if fresh && (!released || app.press_photo.is_none()) {
-        app.press_photo = Some(pressed_on);
+    let judged_first = released && last.is_some_and(|l| !l.over);
+    if fresh.is_some() && !judged_first {
+        app.press = fresh;
     }
-    if let Some(there) = app.press_photo.filter(|there| *there != here) {
+    if let Some(left) = app.press.filter(|p| p.photo != here) {
         use egui::response::Flags;
         resp.flags.remove(Flags::CLICKED | Flags::DRAG_STARTED | Flags::DRAG_STOPPED);
         // a picked gradient draws nothing with this press either
@@ -543,17 +574,21 @@ fn leave_press_behind(app: &mut LightcraftApp, ui: &egui::Ui, resp: &mut egui::R
         if drop {
             app.gesture = None;
             app.brush_live = None;
-            // (picking a photo ends the drag itself; any other way of getting here must not leave it open)
-            if app.session.interaction.as_ref().is_some_and(|i| (app.session.library_generation(), i.photo.0) == there) {
+            // (picking a photo ends the drag itself; any other way of getting here must not leave it open. An edit
+            // another client opened is that client's to end)
+            if left.step.is_some() && left.step == app.session.interaction_serial() {
                 app.end_drag();
             }
         }
     }
-    if fresh && released {
-        app.press_photo = Some(pressed_on);
+    if fresh.is_some() && judged_first {
+        app.press = fresh;
     }
     if !held {
-        app.press_photo = None;
+        app.press = None;
+    } else if !down && let Some(press) = &mut app.press {
+        // (its tool sees the release later in this pass)
+        press.over = true;
     }
 }
 

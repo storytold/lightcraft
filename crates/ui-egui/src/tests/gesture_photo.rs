@@ -312,3 +312,102 @@ fn a_live_brush_stroke_released_in_the_grid_closes_its_undo_step() {
     assert_eq!(h.app.session.undo.len(), undo + 1);
     assert_eq!(develop(&h, id).masks, painted, "what was painted stays");
 }
+
+/// A press on the photo that has opened no edit of its own leaves alone the one another client opened there.
+#[test]
+fn a_press_left_behind_does_not_end_another_clients_edit() {
+    let mut h = loupe("panel.remove");
+    let first = h.app.session.active().expect("a photo");
+    exec(&mut h, "library.next", json!({}));
+    let second = h.app.session.active().expect("a photo");
+    exec(&mut h, "library.previous", json!({}));
+    h.step();
+    for (kind, at) in [("down", 0.4), ("drag", 0.45), ("drag", 0.5)] {
+        pointer(&mut h, kind, at, at);
+    }
+    assert!(h.app.gesture.is_some() && h.app.session.interaction.is_none(), "a stroke with no edit yet");
+    exec(&mut h, "develop.beginInteraction", json!({"label": "Other"}));
+    exec(&mut h, "develop.set", json!({"control": "light.exposure", "value": 1.0}));
+    let other = h.app.session.interaction_serial();
+    // (a change of the active photo that ends no interaction itself)
+    h.app.session.selection = lightcraft_engine::Selection::single(second);
+    h.step();
+    assert!(h.app.gesture.is_none(), "the stroke stays off the next photo");
+    assert!(other.is_some() && h.app.session.interaction_serial() == other, "the other edit is still open");
+    exec(&mut h, "develop.cancelInteraction", json!({"interaction": other}));
+    assert_eq!(develop(&h, first).light.exposure, 0.0, "and its client can still take it back");
+}
+
+/// Another client's edit that begins during a live stroke is not ended by the stroke's release over the photo.
+#[test]
+fn a_brush_release_does_not_end_an_edit_begun_during_the_stroke() {
+    let mut h = live_brush_stroke();
+    exec(&mut h, "develop.beginInteraction", json!({"label": "Other"}));
+    let other = h.app.session.interaction_serial();
+    pointer(&mut h, "drag", 0.45, 0.6);
+    pointer(&mut h, "up", 0.45, 0.6);
+    assert!(h.app.gesture.is_none());
+    assert!(other.is_some() && h.app.session.interaction_serial() == other, "the other edit is still open");
+}
+
+/// A click whose press and release share a frame counts, also right after the frame the last press ended in.
+#[test]
+fn a_click_right_after_a_release_on_the_photo_before_it_counts() {
+    for idle in [0, 1] {
+        let mut h = loupe("panel.remove");
+        let left = egui::PointerButton::Primary;
+        let (a, b) = (on_photo(&h, 0.4), on_photo(&h, 0.7));
+        frame(&mut h, vec![egui::Event::PointerMoved(a), button(a, left, true)]);
+        frame(&mut h, vec![button(a, left, false)]);
+        let before = spot_count(&h);
+        h.app.run("library.next", json!({})).unwrap();
+        let second = h.app.session.active().expect("a photo");
+        for _ in 0..idle {
+            h.step();
+        }
+        frame(&mut h, vec![egui::Event::PointerMoved(b), button(b, left, true), button(b, left, false)]);
+        h.step();
+        assert_eq!((spot_count(&h), develop(&h, second).spots.len()), (before + 1, 1), "idle {idle}");
+    }
+}
+
+/// Another button clicked while the first is still down does not hand the first one's press to the new photo.
+#[test]
+fn a_second_button_clicked_mid_press_leaves_the_press_on_its_photo() {
+    let mut h = loupe("panel.remove");
+    let (left, right) = (egui::PointerButton::Primary, egui::PointerButton::Secondary);
+    let (a, b) = (on_photo(&h, 0.4), on_photo(&h, 0.6));
+    frame(&mut h, vec![egui::Event::PointerMoved(a), button(a, left, true)]);
+    next_photo(&mut h);
+    frame(&mut h, vec![button(a, right, true), button(a, right, false)]);
+    frame(&mut h, vec![egui::Event::PointerMoved(b)]);
+    frame(&mut h, vec![button(b, left, false)]);
+    h.step();
+    assert_eq!(spot_count(&h), 0);
+}
+
+/// Closing the panel ends the stroke: opened again with the button still down, it does not carry on.
+#[test]
+fn a_stroke_does_not_carry_on_when_its_panel_is_closed_and_opened_again() {
+    for panel in ["panel.masking", "panel.remove"] {
+        let mut h = if panel == "panel.masking" { live_brush_stroke() } else { loupe(panel) };
+        if panel == "panel.remove" {
+            for (kind, at) in [("down", 0.3), ("drag", 0.35), ("drag", 0.4)] {
+                pointer(&mut h, kind, at, 0.6);
+            }
+        }
+        assert!(h.app.gesture.is_some(), "{panel}: a stroke");
+        let id = h.app.session.active().expect("a photo");
+        exec(&mut h, panel, json!({}));
+        h.step();
+        exec(&mut h, panel, json!({}));
+        h.step();
+        let painted = develop(&h, id);
+        for (kind, at) in [("drag", 0.5), ("drag", 0.6), ("up", 0.6)] {
+            pointer(&mut h, kind, at, 0.6);
+        }
+        h.step();
+        assert_eq!(develop(&h, id), painted, "{panel}: nothing more is painted");
+        assert!(h.app.gesture.is_none() && h.app.session.interaction.is_none(), "{panel}");
+    }
+}

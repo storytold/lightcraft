@@ -42,6 +42,8 @@ fn panel(app: &mut LightcraftApp, ctx: &egui::Context, p: RightPanel, name: &str
         app.ui.tool.clear();
     }
     app.ui.note_right();
+    // (the panel opened again must not carry on a stroke whose button is still down)
+    app.drop_stroke();
     app.end_drag();
     Ok(Value::Null)
 }

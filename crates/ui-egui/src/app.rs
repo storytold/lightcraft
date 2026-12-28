@@ -283,7 +283,7 @@ impl LightcraftApp {
             next_widget_hits: vec![],
             gesture: None,
             crop_owner: None,
-            press_photo: None,
+            press: None,
             frame_photo: None,
             wb_loupe: Default::default(),
             space_hand: None,
@@ -441,6 +441,16 @@ impl LightcraftApp {
         self.brush_live = None;
         if still_open {
             self.end_drag();
+        }
+    }
+
+    /// End the stroke being drawn, if one is: a Brush one as [`LightcraftApp::cancel_brush_gesture`] does, a Remove or
+    /// Red Eye one adds nothing.
+    pub(crate) fn drop_stroke(&mut self) {
+        use crate::panels::detail::Gesture;
+        self.cancel_brush_gesture();
+        if matches!(self.gesture, Some(Gesture::Spot { .. } | Gesture::Eye { .. })) {
+            self.gesture = None;
         }
     }
 

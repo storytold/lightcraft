@@ -1575,7 +1575,7 @@ fn brush_tool(
         app.brush_live = None;
     }
     if (resp.drag_stopped() || resp.clicked())
-        && let Some(Gesture::Brush { points, pressure, live, .. }) = app.gesture.take()
+        && let Some(Gesture::Brush { points, pressure, live, step }) = app.gesture.take()
     {
         app.brush_live = None;
         let pts: Vec<[f64; 2]> = points.iter().map(|q| [q.x, q.y]).collect();
@@ -1591,7 +1591,7 @@ fn brush_tool(
                    "continue": live.is_some()}),
         );
         if live.is_some() {
-            let _ = app.run("develop.endInteraction", json!({}));
+            let _ = app.run("develop.endInteraction", json!({"interaction": step}));
         }
     }
 }
