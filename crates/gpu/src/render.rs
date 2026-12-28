@@ -2255,15 +2255,20 @@ const MAX_BRUSH_DABS: usize = 64 * MAX_DABS;
 /// what [`MAX_DABS`] over a 4K frame costs.
 const MAX_BRUSH_WORK: f64 = (1u64 << 35) as f64;
 
-/// The pixel tests stroke `d` costs the mask kernel: its dabs × the pixels of the frame inside its
-/// bounding box, and the box test of every pixel in each dispatch it takes part in (a split stroke
-/// repeats it in every part).
+/// The pixel tests stroke `d` costs the mask kernel: its dabs × the pixels of the frame the kernel
+/// tests against its bounding box (at most the box's length plus one pixel centre per axis), and
+/// the box test of every pixel in each dispatch it takes part in (a split stroke repeats it in
+/// every part).
 fn stroke_work(d: &BrushDabs, w: usize, h: usize) -> f64 {
     let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
     for q in &d.dabs {
         (x0, y0, x1, y1) = (x0.min(q.x - d.r), y0.min(q.y - d.r), x1.max(q.x + d.r), y1.max(q.y + d.r));
     }
-    let side = |lo: f64, hi: f64, n: usize| (hi.min(n as f64) - lo.max(0.0)).max(0.0);
+    // pixel centres in the closed span `lo..=hi` clipped to the frame: a span of length L holds up to L + 1
+    let side = |lo: f64, hi: f64, n: usize| {
+        let len = hi.min(n as f64) - lo.max(0.0);
+        if len < 0.0 { 0.0 } else { (len.floor() + 1.0).min(n as f64) }
+    };
     let parts = d.dabs.len().div_ceil(MAX_DABS).max(1);
     d.dabs.len() as f64 * side(x0, x1, w) * side(y0, y1, h) + parts as f64 * (w * h) as f64
 }
