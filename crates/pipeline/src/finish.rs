@@ -777,7 +777,7 @@ impl FinishParams {
         let make = || {
             if let Some((l, k)) = &self.cube {
                 let table = crate::color_table::ColorTable::of_cube(l.clone(), self.peak <= 1.0);
-                return table.bake(&self.to_out, f64::from(*k), 1.0).map(|l| (l, 1.0));
+                return table.bake(&self.to_out, f64::from(*k), 1.0).map(|l| at_amount(l, *k));
             }
             let t = self.table.as_ref()?;
             if self.lut_extends() {
@@ -1377,6 +1377,25 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
         }
     });
     out
+}
+
+/// `baked`, a LUT with Amount `k` in it, as one that gives the same colours when it is blended at `k`. The part of a
+/// colour outside 0–1 (grain near white) then counts as much as it does where the LUT isn't baked, in sRGB.
+fn at_amount(baked: std::sync::Arc<crate::lut::Lut3d>, k: f32) -> (std::sync::Arc<crate::lut::Lut3d>, f32) {
+    // (at next to no Amount the division would only magnify rounding)
+    if k == 1.0 || k < 1e-3 {
+        return (baked, 1.0);
+    }
+    let (n, lo, hi) = (baked.size.max(2), baked.domain_min, baked.domain_max);
+    let mut lut = (*baked).clone();
+    for (i, out) in lut.data.iter_mut().enumerate() {
+        let at = [i % n, i / n % n, i / (n * n)];
+        *out = std::array::from_fn(|c| {
+            let v = lo[c] + (hi[c] - lo[c]) * at[c] as f32 / (n - 1) as f32;
+            v + (out[c] - v) / k
+        });
+    }
+    (std::sync::Arc::new(lut), k)
 }
 
 /// LUT `l` at `k` on an HDR render's encoded colour `e` (above 1: above SDR white). A `.cube` LUT

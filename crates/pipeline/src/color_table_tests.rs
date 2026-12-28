@@ -180,6 +180,32 @@ fn a_cube_lut_goes_on_outside_srgb() {
     }
 }
 
+/// Grain takes a white past 1, and at half the Amount half of that shows above what the LUT makes of white. A bake
+/// looked up at the colour cut to 0–1 lost it, so the grain of a P3 export was cut flat where an sRGB one's was not.
+#[test]
+fn grain_past_white_shows_through_a_cube_lut_as_in_srgb() {
+    let id = "lut:test-cube-grain";
+    let white = Arc::new(Rgb32f::from_fn(64, 64, |_, _| [4.0; 3]));
+    register_cube(id, |c| c.map(|v| v * 0.6));
+    let of = |space| {
+        let mut s = DevelopSettings::default();
+        s.profile.id = id.into();
+        s.profile.amount = 50.0;
+        s.grain.amount = 100.0;
+        let mut req = RenderRequest::fit(64, 64);
+        req.depth = OutputDepth::F32Linear;
+        req.space = space;
+        let Some(DeepSamples::F32(v)) = crate::render(&white, &info(), &s, &req).deep.map(|d| d.samples) else { panic!("no float render") };
+        v.into_iter().map(|v| TableTransfer::Srgb.encode(f64::from(v))).collect::<Vec<_>>()
+    };
+    // (a neutral colour has the same encoded values in both)
+    let (srgb, p3) = (of(OutputSpace::Srgb), of(OutputSpace::DisplayP3));
+    assert!(srgb.iter().any(|v| *v > 0.81), "the grain goes past what the LUT makes of white");
+    let off = srgb.iter().zip(&p3).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+    assert!(off < 4e-3, "off by {off}");
+    unregister(id);
+}
+
 #[test]
 fn a_black_and_white_table_makes_red_green_and_blue_equal() {
     let id = "lut:test-table-bw";
