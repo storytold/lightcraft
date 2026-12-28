@@ -790,6 +790,7 @@ fn plan_with<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &
     ));
     let noise_key = hash_of((pre_nr_key, [d.nr_luminance, d.nr_detail, d.nr_contrast].map(f64::to_bits), detail_scale.to_bits()));
     let black_key = hash_of((pre_nr_key, detail_scale.to_bits()));
+    let mattes = masks::with_depth(info.mattes.as_ref(), s);
     Plan {
         settings,
         profile_look_applied,
@@ -811,7 +812,7 @@ fn plan_with<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &
         haze,
         hs_range,
         keep,
-        mattes: info.mattes.clone(),
+        mattes,
         full,
         lr_tone,
         frame_context,

@@ -1140,3 +1140,60 @@ fn an_inverted_depth_range_never_widens_a_mask() {
     assert_eq!(alpha(vec![linear(), depth(MaskOp::Add)]), alpha(vec![linear()]), "added");
     assert!(nothing(alpha(vec![linear(), depth(MaskOp::Subtract)])), "subtracted");
 }
+
+/// Settings with one depth range mask over a map that runs from near (left) to far (right).
+fn depth_settings(invert: bool) -> DevelopSettings {
+    let side = 32;
+    let ramp: Vec<f32> = (0..side * side).map(|i| (i % side) as f32 / (side - 1) as f32).collect();
+    let shape = MaskShape::DepthRange { lo: 0.0, hi: 0.7, feather: 0.02 };
+    DevelopSettings {
+        depth_map: Some(SegMask::from_depth(side, &ramp)),
+        masks: vec![Mask { components: vec![MaskComponent { name: None, op: MaskOp::Add, invert, shape }], ..Default::default() }],
+        ..Default::default()
+    }
+}
+
+/// The alpha of `s`'s first mask over a 64×32 photo, as a `w` × `h` render with `s`'s geometry shows it.
+fn depth_alpha(s: &DevelopSettings, w: usize, h: usize) -> Plane {
+    let mattes = with_depth(None, s);
+    evaluate_one(&s.masks[0], &Frame::new(64, 32, s, true), w, h, &Rgb32f::new(w, h), &Plane::new(w, h), 0.0, mattes.as_deref())
+}
+
+#[test]
+fn a_depth_range_selects_by_distance_and_stays_on_the_photo() {
+    let s = depth_settings(false);
+    let full = depth_alpha(&s, 64, 32);
+    assert!(full.get(2, 16) > 0.99 && full.get(61, 16) < 0.01, "the near part");
+    let far = depth_alpha(&depth_settings(true), 64, 32);
+    assert!(far.get(2, 16) < 0.01 && far.get(61, 16) > 0.99, "inverted: the far part");
+
+    let mut turned = s.clone();
+    turned.orientation = Orientation::Rotate90;
+    let got = depth_alpha(&turned, 32, 64);
+    let want = full.oriented(Orientation::Rotate90);
+    assert!(got.data.iter().zip(&want.data).all(|(a, b)| (a - b).abs() < 0.02), "turned with the photo");
+
+    let mut cropped = s.clone();
+    cropped.crop.geometry.rect = lightcraft_geom::Rect::from_center(Point::new(0.75, 0.5), 0.5, 1.0);
+    let got = depth_alpha(&cropped, 32, 32);
+    assert!((0..32).all(|x| (got.get(x, 16) - full.get(x + 32, 16)).abs() < 0.02), "cropped with the photo");
+
+    let mut none = depth_settings(true);
+    none.depth_map = None;
+    assert!(depth_alpha(&none, 64, 32).data.iter().all(|a| *a == 0.0), "no map: nothing, also inverted");
+}
+
+#[test]
+fn the_same_depth_map_gives_the_same_mattes() {
+    let mut mattes = Mattes::default();
+    mattes.push(MatteKind::Sky, Image::from_fn(4, 4, |_, _| 255));
+    let source = Arc::new(mattes);
+    let mut s = depth_settings(false);
+    let a = with_depth(Some(&source), &s).unwrap();
+    assert!(a.depth().is_some() && a.iter().count() == 1, "the source's mattes, and the map beside them");
+    assert!(Arc::ptr_eq(&a, &with_depth(Some(&source), &s).unwrap()));
+    s.depth_map = Some(SegMask::from_depth(4, &[0.5; 16]));
+    assert!(!Arc::ptr_eq(&a, &with_depth(Some(&source), &s).unwrap()), "another map");
+    s.masks.clear();
+    assert!(Arc::ptr_eq(&source, &with_depth(Some(&source), &s).unwrap()), "nothing selects by depth");
+}

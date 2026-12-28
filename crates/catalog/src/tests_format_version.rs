@@ -701,6 +701,46 @@ fn a_bokeh_shape_beside_older_protected_fields_is_refused_by_format_33() {
     }
 }
 
+#[test]
+fn a_depth_map_is_protected_while_the_library_is_in_its_old_format() {
+    use lightcraft_develop::SegMask;
+    let files = MemStore::new();
+    let (base, old_log, _) = legacy_parts();
+    let old_snap = format!("{{\"format\":\"lightcraft-catalog\",\"version\":37,\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot());
+    files.set(SNAPSHOT, old_snap.into_bytes());
+    files.set(LOG, old_log.into_bytes());
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut catalog, report) = Journal::open(Box::new(store)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    let seq = journal.seq();
+    let id = catalog.photos().next().unwrap().id;
+    let map = SegMask::from_depth(4, &[0.25; 16]);
+    let settings = Arc::new(DevelopSettings { depth_map: Some(map.clone()), ..DevelopSettings::default() });
+    let plain = Op::SetDevelop { id, settings: Arc::new(DevelopSettings::default()), label: "Plain".into(), edited: None };
+    let set = Op::SetDevelop { id, settings: settings.clone(), label: "Depth".into(), edited: None };
+    let batch = Op::Batch { ops: vec![Op::PushHistory { id, step: HistoryStep { label: "Depth".into(), settings, start: false } }] };
+    for op in [&plain, &set, &batch] {
+        catalog.apply(op.clone()).unwrap();
+    }
+    journal.append(&[plain.clone(), set.clone(), batch.clone()]).unwrap();
+    let log = String::from_utf8(files.get(LOG).unwrap()).unwrap();
+    let mut tail = log.lines().rev();
+    let (protected_batch, protected_set) = (tail.next().unwrap(), tail.next().unwrap());
+    assert_eq!(tail.next().unwrap(), encode_record(seq + 1, &plain), "settings without a map stay readable");
+    for (line, op) in [(protected_set, &set), (protected_batch, &batch)] {
+        assert_eq!(journal::decode_record(line).map(|(_, op)| op), Some(op.clone()));
+        let body = line.split_once(",\"op\":").unwrap().1.strip_suffix('}').unwrap();
+        assert!(serde_json::from_str::<Op>(body).is_err(), "an older build refuses it");
+    }
+
+    // a crash before the upgrade replays the tagged records
+    let crashed = MemStore::new();
+    crashed.set(SNAPSHOT, files.get(SNAPSHOT).unwrap());
+    crashed.set(LOG, log.into_bytes());
+    let (_, reopened, _) = Journal::open(Box::new(crashed)).unwrap();
+    assert_eq!(reopened.photo(id).unwrap().develop.depth_map, Some(map));
+}
+
 /// Both automatic and hand-picked profiles used five gain coefficients before v20. A library whose upgrade
 /// is deferred must not journal measured attenuation, which an older reader would refuse the whole library for;
 /// it is journaled once a snapshot has upgraded the library.
@@ -1013,6 +1053,7 @@ fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
         9 => Some((include_str!("fixtures/v9-catalog.snap.json"), include_str!("fixtures/v9-catalog.log.jsonl"))),
         36 => Some((include_str!("fixtures/v36-catalog.snap.json"), include_str!("fixtures/v36-catalog.log.jsonl"))),
         37 => Some((include_str!("fixtures/v37-catalog.snap.json"), include_str!("fixtures/v37-catalog.log.jsonl"))),
+        38 => Some((include_str!("fixtures/v38-catalog.snap.json"), include_str!("fixtures/v38-catalog.log.jsonl"))),
         _ => None,
     }
 }

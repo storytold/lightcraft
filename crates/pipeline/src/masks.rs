@@ -6,10 +6,10 @@
 //! AI shapes (Sky, Subject, Background, People) use the segmentation [`Mattes`] the source carries
 //! (DNG semantic masks, e.g. iPhone ProRAW's) when it has a matching one, else a heuristic.
 
-use lightcraft_develop::{BrushStroke, LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape, SegMask};
+use lightcraft_develop::{BrushStroke, DevelopSettings, LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape, SegMask};
 use lightcraft_geom::{Orientation, Point};
 use lightcraft_raster::{Image, Plane, Rgb32f};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use crate::for_rows;
 use crate::geometry::Frame;
@@ -55,10 +55,14 @@ impl MatteKind {
 
 /// Segmentation mattes that came with the source: 0..255 alpha planes, each covering the whole
 /// (EXIF-oriented) source image at its own resolution. Several mattes of one kind (e.g. one per
-/// person) are combined with max.
+/// person) are combined with max. A render may add the photo's depth map ([`with_depth`]).
 #[derive(Clone, Default, PartialEq)]
 pub struct Mattes {
-    mattes: Vec<(MatteKind, Image<u8>)>,
+    // (shared planes: a copy with a depth map added is cheap)
+    mattes: Vec<(MatteKind, Arc<Image<u8>>)>,
+    /// The photo's depth map, 0 the nearest and 255 the farthest, over the same frame as the mattes. Not a matte of
+    /// any [`MatteKind`]: it comes from the develop settings, so it is never stored with a smart preview.
+    depth: Option<Arc<Image<u8>>>,
 }
 
 impl std::fmt::Debug for Mattes {
@@ -71,27 +75,32 @@ impl Mattes {
     /// Add a matte (empty ones are ignored).
     pub fn push(&mut self, kind: MatteKind, matte: Image<u8>) {
         if matte.width > 0 && matte.height > 0 && matte.data.len() == matte.width * matte.height {
-            self.mattes.push((kind, matte));
+            self.mattes.push((kind, Arc::new(matte)));
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.mattes.is_empty()
+        self.mattes.is_empty() && self.depth.is_none()
     }
 
     /// Memory held (bytes).
     pub fn bytes(&self) -> usize {
-        self.mattes.iter().map(|(_, m)| m.data.len()).sum()
+        self.mattes.iter().map(|(_, m)| m.data.len()).sum::<usize>() + self.depth.as_ref().map_or(0, |d| d.data.len())
+    }
+
+    /// The photo's depth map, when [`with_depth`] added it.
+    pub fn depth(&self) -> Option<&Image<u8>> {
+        self.depth.as_deref()
     }
 
     /// The stored mattes, in insertion order (kind and plane), e.g. for storing them with a
     /// photo's proxy source.
     pub fn iter(&self) -> impl Iterator<Item = (MatteKind, &Image<u8>)> {
-        self.mattes.iter().map(|(k, m)| (*k, m))
+        self.mattes.iter().map(|(k, m)| (*k, m.as_ref()))
     }
 
     fn of(&self, kinds: &[MatteKind]) -> Vec<&Image<u8>> {
-        self.mattes.iter().filter(|(k, _)| kinds.contains(k)).map(|(_, m)| m).collect()
+        self.mattes.iter().filter(|(k, _)| kinds.contains(k)).map(|(_, m)| m.as_ref()).collect()
     }
 
     /// Whether a mask of the photo's Subject comes from these mattes (a person, or a person's
@@ -130,6 +139,59 @@ impl Mattes {
             _ => Vec::new(),
         }
     }
+}
+
+/// Most photos' source mattes with a depth map added that [`with_depth`] remembers.
+const DEPTH_MEMO: usize = 4;
+
+/// One result of [`with_depth`], and what it was made from.
+struct WithDepth {
+    /// Identifies the source's mattes without keeping them alive (`None`: it has none).
+    source: Option<Weak<Mattes>>,
+    side: u32,
+    data: Arc<str>,
+    out: Arc<Mattes>,
+}
+
+static WITH_DEPTH: Mutex<Vec<WithDepth>> = Mutex::new(Vec::new());
+
+fn selects_by_depth(m: &Mask) -> bool {
+    m.components.iter().any(|c| matches!(c.shape, MaskShape::DepthRange { .. }))
+}
+
+/// The mattes a render of `s` evaluates its masks against: the source's `mattes`, with the photo's depth map
+/// ([`DevelopSettings::depth_map`]) added when a mask selects by depth and the map is sound.
+///
+/// An [`AlphaCache`] is tied to the returned value's identity, so the same source and map give the same [`Arc`].
+pub fn with_depth(mattes: Option<&Arc<Mattes>>, s: &DevelopSettings) -> Option<Arc<Mattes>> {
+    let Some(map) = s.depth_map.as_ref().filter(|m| m.rect.is_none() && s.masks.iter().any(selects_by_depth)) else {
+        return mattes.cloned();
+    };
+    let mut memo = WITH_DEPTH.lock().unwrap_or_else(PoisonError::into_inner);
+    // (a source that is gone takes its planes with it)
+    memo.retain(|e| e.source.as_ref().is_none_or(|w| w.strong_count() > 0));
+    let same = |e: &&WithDepth| {
+        let source = match (&e.source, mattes) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::ptr::eq(a.as_ptr(), Arc::as_ptr(b)),
+            _ => false,
+        };
+        source && e.side == map.side && e.data == map.data
+    };
+    if let Some(e) = memo.iter().find(same) {
+        return Some(e.out.clone());
+    }
+    let Some(depth) = map.depth() else { return mattes.cloned() };
+    let side = map.side as usize;
+    let data = depth.iter().map(|d| (d * 255.0).round() as u8).collect();
+    let mut out = mattes.map_or_else(Mattes::default, |m| (**m).clone());
+    out.depth = Some(Arc::new(Image { width: side, height: side, data }));
+    let out = Arc::new(out);
+    if memo.len() >= DEPTH_MEMO {
+        memo.remove(0);
+    }
+    memo.push(WithDepth { source: mattes.map(Arc::downgrade), side: map.side, data: map.data.clone(), out: out.clone() });
+    Some(out)
 }
 
 pub struct Evaluated {
@@ -275,7 +337,9 @@ fn reads(m: &Mask) -> (bool, bool) {
     let (mut image, mut exposure) = (m.refine > 0.0, false);
     for c in &m.components {
         let (i, e) = match &c.shape {
-            MaskShape::Linear { .. } | MaskShape::Radial { .. } | MaskShape::DepthRange { .. } | MaskShape::Landscape { .. } => (false, false),
+            MaskShape::Linear { .. } | MaskShape::Radial { .. } | MaskShape::Landscape { .. } => (false, false),
+            // the depth map's edges are snapped to the photo's where it is coarser than the output
+            MaskShape::DepthRange { .. } => (true, false),
             // a stored segmentation is guided-filtered by the photo's log luminance (`sample_seg`,
             // #3272); an Object with clicks but no segmentation uses the heuristic
             MaskShape::Prompt { seg, detail, .. } => (seg.is_some() || !detail.is_empty(), false),
@@ -489,15 +553,16 @@ pub fn evaluate_one_without_guide(m: &Mask, frame: &Frame, w: usize, h: usize, e
     evaluate_one_with(m, frame, w, h, None, ev, mattes)
 }
 
-/// Whether `comp`'s alpha is inverted before it is combined; `first`: it is its mask's first component.
+/// Whether `comp`'s alpha is inverted before it is combined; `first`: it is its mask's first component;
+/// `has_depth`: the render has the photo's depth map ([`Mattes::depth`]).
 ///
-/// There is no depth data, so a [`MaskShape::DepthRange`] is empty: nothing is known to be in range, and its
+/// Without a depth map a [`MaskShape::DepthRange`] is empty: nothing is known to be in range, and its
 /// inverse must not select everything. An inverted one that adds to the selection (the first, or an added
 /// one) is therefore left empty. One that is subtracted or intersected can only shrink the mask, so it keeps
 /// its inversion.
-pub fn component_inverts(comp: &MaskComponent, first: bool) -> bool {
+pub fn component_inverts(comp: &MaskComponent, first: bool, has_depth: bool) -> bool {
     let adds = first || comp.op == MaskOp::Add;
-    comp.invert && !(adds && matches!(comp.shape, MaskShape::DepthRange { .. }))
+    comp.invert && !(!has_depth && adds && matches!(comp.shape, MaskShape::DepthRange { .. }))
 }
 
 /// Evaluate the mask with an optional image guide. Returns `None` if the mask needs the guide.
@@ -514,9 +579,10 @@ pub(crate) fn evaluate_one_with(
     let frame = &*frame.for_mask(m.on_photo);
     let mut alpha = Plane::new(w, h);
     let mut first = true;
+    let has_depth = mattes.is_some_and(|m| m.depth().is_some());
     for comp in &m.components {
         let mut c = shape_alpha_with(&comp.shape, frame, w, h, guide, ev, mattes)?;
-        if component_inverts(comp, first) {
+        if component_inverts(comp, first, has_depth) {
             map_rows(&mut c, |v| *v = 1.0 - *v);
         }
         if first {
@@ -565,7 +631,10 @@ pub(crate) fn shape_needs_image(shape: &MaskShape, frame: &Frame, w: usize, matt
         return false;
     }
     match shape {
-        MaskShape::Linear { .. } | MaskShape::Radial { .. } | MaskShape::DepthRange { .. } | MaskShape::Landscape { .. } => false,
+        MaskShape::Linear { .. } | MaskShape::Radial { .. } | MaskShape::Landscape { .. } => false,
+        MaskShape::DepthRange { lo, hi, .. } => {
+            lo.is_finite() && hi.is_finite() && mattes.and_then(Mattes::depth).is_some_and(|d| depth_cell_px(d, frame, w) >= 1.0)
+        }
         MaskShape::Brush { strokes } => strokes.iter().any(|s| s.auto_mask),
         MaskShape::LuminanceRange { .. } | MaskShape::ColorRange { .. } | MaskShape::Sky => true,
         MaskShape::Object { seg, detail, .. } | MaskShape::Prompt { seg, detail, .. } if seg.is_some() || !detail.is_empty() => {
@@ -727,7 +796,28 @@ pub(crate) fn shape_alpha_with(
             map_rows(&mut s, |v| *v = 1.0 - *v);
             out = s;
         }
-        MaskShape::DepthRange { .. } | MaskShape::Landscape { .. } => {}
+        MaskShape::DepthRange { lo, hi, feather } => {
+            if let Some(depth) = mattes.and_then(Mattes::depth)
+                && lo.is_finite()
+                && hi.is_finite()
+            {
+                out = matte_alpha(&[depth], frame, w, h);
+                let cell = depth_cell_px(depth, frame, w);
+                if cell >= 1.0 {
+                    let (_, log_l) = guide?;
+                    guided_cross_fast(log_l, &mut out, (SEG_WINDOW * cell) as f32, SEG_EPS, |_| 1.0);
+                }
+                // (bounded, so a hostile value can't turn the transitions into NaN)
+                let (lo, hi) = ((*lo as f32).clamp(-10.0, 10.0), (*hi as f32).clamp(-10.0, 10.0));
+                let f = if feather.is_nan() { 1e-3 } else { (*feather as f32).clamp(1e-3, 10.0) };
+                map_rows(&mut out, |v| {
+                    // (the guided filter can overshoot the map's range)
+                    let d = v.clamp(0.0, 1.0);
+                    *v = smooth(lo - f, lo, d) * (1.0 - smooth(hi, hi + f, d));
+                });
+            }
+        }
+        MaskShape::Landscape { .. } => {}
     }
     Some(out)
 }
@@ -827,6 +917,11 @@ fn frame_px(frame: &Frame, w: usize) -> f32 {
 
 fn smooth_plane(p: &mut Plane, sigma: f32) {
     *p = lightcraft_raster::blur::gaussian(p, sigma.max(0.5));
+}
+
+/// Output pixels per cell of the depth map `depth`, along the photo's long edge.
+fn depth_cell_px(depth: &Image<u8>, frame: &Frame, w: usize) -> f64 {
+    frame.px_per_long(w) / depth.width.max(1) as f64
 }
 
 /// The union (max) of `mattes` (0..255, over the EXIF-oriented source) at output resolution,

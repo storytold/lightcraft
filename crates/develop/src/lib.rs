@@ -214,14 +214,18 @@ impl DevelopSettings {
         a.wb = d.wb;
         a.process = d.process;
         a.enhance.denoise_model = None;
+        // (what is known about the photo, not an edit of it)
+        a.depth_map = None;
         a == d
     }
 
-    /// Compare to a photo's default look, ignoring only the remembered model when AI Denoise contributes nothing.
+    /// Compare to a photo's default look, ignoring the depth map (it changes no pixel without a mask that uses it) and
+    /// the remembered model when AI Denoise contributes nothing.
     pub fn matches_default_look(&self, mut defaults: Self) -> bool {
         if self.enhance.denoise_model != defaults.enhance.denoise_model && self.denoise_amount() == 0.0 {
             defaults.enhance.denoise_model.clone_from(&self.enhance.denoise_model);
         }
+        defaults.depth_map.clone_from(&self.depth_map);
         self == &defaults
     }
 

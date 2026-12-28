@@ -259,6 +259,13 @@ pub struct DevelopSettings {
     /// Fit this RAW's colour to its infrared preview. This belongs to the photo, not a creative profile.
     #[serde(skip_serializing_if = "is_false")]
     pub infrared: bool,
+    /// How far each part of the photo is from the camera ([`crate::SegMask::depth`]: 0 nearest, 1 farthest), which
+    /// [`MaskShape::DepthRange`] masks select from. It belongs to the photo, not a look. Unlike a mask's `seg`, the grid
+    /// covers the whole uncropped photo in the source's orientation (as embedded mattes do: EXIF-oriented, before the
+    /// user's rotate and flip), stretched to a square, so rotating, flipping, cropping or warping the photo never
+    /// touches it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depth_map: Option<crate::SegMask>,
     pub profile: Profile,
     pub treatment: Treatment,
     pub wb: WhiteBalance,
@@ -305,6 +312,7 @@ impl Default for DevelopSettings {
             process: ProcessVersion::LATEST,
             negative: Negative::default(),
             infrared: false,
+            depth_map: None,
             profile: Profile::default(),
             treatment: Treatment::Color,
             wb: WhiteBalance::default(),
@@ -1686,6 +1694,8 @@ pub enum MaskShape {
         lo_feather: f64,
         hi_feather: f64,
     },
+    /// What lies within a range of distances, from the photo's [`DevelopSettings::depth_map`] (nothing without
+    /// one). `lo`, `hi` and `feather` are 0..1 of relative depth, 0 the nearest.
     DepthRange {
         lo: f64,
         hi: f64,
@@ -1860,12 +1870,15 @@ impl Default for Mask {
 
 impl DevelopSettings {
     /// Calls `f` for every segmentation grid stored in these settings (the `seg` and `detail`
-    /// of Object and Prompt mask shapes).
+    /// of Object and Prompt mask shapes, and the [`DevelopSettings::depth_map`]).
     pub fn visit_seg_masks(&self, f: &mut impl FnMut(&crate::SegMask)) {
         for mask in &self.masks {
             for component in &mask.components {
                 visit_shape(&component.shape, f);
             }
+        }
+        if let Some(map) = &self.depth_map {
+            f(map);
         }
     }
 
@@ -1876,6 +1889,9 @@ impl DevelopSettings {
             for component in &mut mask.components {
                 visit_shape_mut(&mut component.shape, f);
             }
+        }
+        if let Some(map) = &mut self.depth_map {
+            f(map);
         }
     }
 }

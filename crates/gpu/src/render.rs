@@ -2305,6 +2305,7 @@ fn masks(
     let n = w * h;
     let frame = &plan.frame;
     let ev = s.light.exposure as f32;
+    let has_depth = plan.mattes.as_ref().is_some_and(|m| m.depth().is_some());
     let long = frame.ow.max(frame.oh);
     let [a, b, c, d, e, f] = frame.out_to_norm(w, h).0;
     let (kx, ky) = (frame.ow / long, frame.oh / long);
@@ -2336,7 +2337,7 @@ fn masks(
                 MaskOp::Subtract => 2,
                 MaskOp::Intersect => 3,
             };
-            let invert = cpu_masks::component_inverts(comp, first);
+            let invert = cpu_masks::component_inverts(comp, first, has_depth);
             first = false;
             let mut p = vec![w as u32, h as u32, 0, invert as u32];
             p.extend_from_slice(&aff);
@@ -2596,6 +2597,8 @@ mod tests {
             ("person parts", people(&["Face Skin", "Hair"]), false, true, false),
             ("missing part", people(&["Teeth"]), false, false, true),
             ("inverted depth range", MaskShape::DepthRange { lo: 0.2, hi: 0.8, feather: 0.1 }, true, false, false),
+            ("depth range over a map", MaskShape::DepthRange { lo: 0.2, hi: 0.6, feather: 0.1 }, false, false, true),
+            ("inverted depth range over a map", MaskShape::DepthRange { lo: 0.2, hi: 0.6, feather: 0.1 }, true, false, true),
         ];
         for (label, shape, invert_component, invert_mask, needs_guide) in cases {
             let refine = if matches!(shape, MaskShape::Sky) { 35.0 } else { 0.0 };
@@ -2610,6 +2613,10 @@ mod tests {
             s.crop.geometry.rect = Rect::new(0.08, 0.13, 0.86, 0.9);
             s.crop.geometry.angle = 4.0;
             s.geometry.horizontal = 12.0;
+            if label.ends_with("over a map") {
+                let ramp: Vec<f32> = (0..256).map(|i| (i % 16) as f32 / 15.0).collect();
+                s.depth_map = Some(lightcraft_develop::SegMask::from_depth(16, &ramp));
+            }
             let mut req = RenderRequest::fit(48, 64);
             req.overlay = Overlay::Mask { id: 2, view: MaskView::WhiteOnBlack, color: [0; 3], opacity: 100 };
             let plan = lightcraft_pipeline::plan(&src, &info, &s, &req);
@@ -2631,7 +2638,7 @@ mod tests {
             let needs_guide = needs_guide || refine > 0.0;
             assert_eq!((host.lin.is_some(), host.log_l.is_some()), (needs_guide, needs_guide), "{label}, overlay");
             for (m, got) in [(&plan.settings.masks[0], &visible_alpha), (hidden, &hidden_alpha.data)] {
-                let want = cpu_masks::evaluate_one(m, &plan.frame, w, h, &img, &log_l, 0.0, info.mattes.as_deref());
+                let want = cpu_masks::evaluate_one(m, &plan.frame, w, h, &img, &log_l, 0.0, plan.mattes.as_deref());
                 for (i, (&g, &c)) in got.iter().zip(&want.data).enumerate() {
                     assert!((g - c).abs() < 2e-4, "{label}, mask {}, pixel {i}: GPU {g}, CPU {c}", m.id);
                 }
