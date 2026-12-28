@@ -60,7 +60,8 @@ pub(crate) fn guard_value_nudge(app: &LightcraftApp, ctx: &egui::Context) {
     value_keys::guard(app, ctx);
 }
 
-use curve::curve_editor;
+pub use curve::MaskCurveDrag;
+pub(crate) use curve::{CurveTarget, curve_editor, frame_begin as curve_frame_begin};
 use grading::grading;
 pub(crate) use grading::wheel_pointer_frame_end;
 #[cfg(test)]
@@ -480,7 +481,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             app.ui.toggle_flyout("curve");
         }
         if open {
-            curve_editor(app, ui, id, d);
+            curve_editor(app, ui, id, d, CurveTarget::Photo);
         }
         ui.add_space(gap.section);
     });

@@ -37,8 +37,9 @@ What we write (standard namespaces, so other tools can read the metadata):
 | Location | `Iptc4xmpCore:Location`, and `lc:location` (read only when the IPTC property is absent or blank) |
 | Film stock / film camera / film lens | `lc:filmStock` / `lc:filmCamera` / `lc:filmLens` (free text, written only when set) |
 | Develop settings | `lc:settings` — our complete `DevelopSettings` as JSON (exact round trip, incl. masks, spots, crop and the rendering process; settings without `process` are V1, see [process-versions.md](process-versions.md)) |
+| Masks' local Curves, a second copy | `lcKeep:maskCurves` (JSON, written only when a mask has a Curve; see *Older LightCraft versions* below) |
 
-`lc:` is `http://ns.lightcraft.app/lc/1.0/`.
+`lc:` is `http://ns.lightcraft.app/lc/1.0/`, `lcKeep:` is `http://ns.lightcraft.app/lc-keep/1.0/`.
 
 The film fields record what exposed a scanned negative. No XMP, Exif or IPTC property for a film stock, or for the
 film camera and lens, is documented by the Exif specification or by ExifTool's tag lists, so they live in `lc:`
@@ -104,6 +105,18 @@ truncated APP1 without an XMP signature. Separate reader cases in `sidecar::jpeg
 counted readers and injected limits for span/step boundaries, complete versus truncated APP1, early stopping,
 short reads and I/O errors.
 
+## Older LightCraft versions
+
+A LightCraft version older than a develop setting reads `lc:settings` without it, and its next save of that sidecar
+replaces everything in `lc:`. The catalog format keeps such a version out of a newer library, but not away from the
+sidecars. Masks' local Curves (catalog format 38) are therefore also written as `lcKeep:maskCurves`, in a namespace of
+its own: versions that merge into an existing sidecar (0.2.1 and newer) don't know it and leave it as it is. When this
+version reads the sidecar again, each curve goes back to the mask with the same id that still has one of the shapes it
+was made for. A mask deleted in the older version stays deleted, and so does its curve. When a mask has the id but none
+of the shapes (its only gradient was moved there, or it is a new mask), it gets no curve and the import or read reports
+"Mask Curve" as not imported. A mask replaced there by one with the same id and the same shape (Sky for Sky) does get
+the curve. The older version itself still shows and exports the photo without the curves.
+
 ## Saving into an existing sidecar
 
 A sidecar may already hold another application's data — e.g. its `crs:` develop settings and `xmpMM:History` — often
@@ -112,9 +125,9 @@ the only copy of those edits outside that application's catalog. Saving never dr
 - LightCraft **owns** the properties in the table above: `xmp:Rating`, `xmp:Label`, `dc:title`, `dc:description`,
   `dc:rights`, `dc:creator`, `dc:subject`, `lr:hierarchicalSubject`, `Iptc4xmpCore:Location`, `Iptc4xmpCore:AltTextAccessibility`,
   `Iptc4xmpCore:ExtDescrAccessibility`, `photoshop:City`/`State`/`Country`, `xmpRights:Marked`/`UsageTerms`/
-  `WebStatement` and everything in `lc:`. They are replaced on every save, and removed when LightCraft has no value
-  (clearing a title in LightCraft clears it in the file). All of them are read back on import, so the library starts
-  from what the sidecar said.
+  `WebStatement`, everything in `lc:` and `lcKeep:maskCurves`. They are replaced on every save, and removed when
+  LightCraft has no value (clearing a title in LightCraft clears it in the file). All of them are read back on import,
+  so the library starts from what the sidecar said.
 - The **capture time** (`exif:DateTimeOriginal`, `photoshop:DateCreated`) and **GPS** (`exif:GPSLatitude`,
   `exif:GPSLongitude`) are replaced only when LightCraft has a value; otherwise the file's stay.
 - **Everything else is kept byte for byte**: other namespaces (`crs:`, `xmpMM:`, the rest of `lr:`, unknown
