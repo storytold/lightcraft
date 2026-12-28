@@ -114,7 +114,8 @@ impl Region {
 /// region of `new` that is the same box as one of `old` (intersection over union of at least a half) takes that region's
 /// rejections, when it has none of its own. Boxes are paired over all regions, the most alike first, so an unchanged box
 /// is its old self before a box beside it can be, whether or not anything was rejected for it. Rejections live in the
-/// catalog only, so neither a file nor the detector states them.
+/// catalog only, so neither a file nor the detector states them. The name a region of `new` has is not carried as a
+/// rejection, as naming a face drops it: no face is both named and rejected as the same person.
 pub fn carry_rejections(old: &[Region], new: &mut [Region]) {
     if old.iter().all(|o| o.rejected.is_empty()) {
         return;
@@ -162,6 +163,9 @@ pub fn carry_rejections(old: &[Region], new: &mut [Region]) {
     for (i, j) in pairs {
         if new[j].rejected.is_empty() {
             new[j].rejected = old[i].rejected.clone();
+            if let Some(name) = new[j].name.as_deref().map(|n| n.trim().to_lowercase()) {
+                new[j].rejected.retain(|r| r.trim().to_lowercase() != name);
+            }
         }
     }
 }
@@ -624,6 +628,15 @@ mod tests {
         carry_rejections(&old, &mut new);
         assert_eq!(new[0].rejected, ["Bob"]);
         assert_eq!(new[1].rejected, ["Ann"]);
+    }
+
+    #[test]
+    fn a_re_read_name_is_no_longer_rejected_for_the_face() {
+        let old = [face_at(0.1, &["Ann", "Bob"]), face_at(0.6, &["Ann"])];
+        let mut new = [Region { name: Some(" ANN".into()), ..face_at(0.1, &[]) }, face_at(0.6, &[])];
+        carry_rejections(&old, &mut new);
+        assert_eq!(new[0].rejected, ["Bob"], "the other rejections stay");
+        assert_eq!(new[1].rejected, ["Ann"], "and so do those of a face the file does not name");
     }
 
     #[test]

@@ -384,7 +384,7 @@ another file, and a box that another app's sidecar brings back in the same place
 suggested for that face anywhere (Unnamed faces, the loupe, the person's More), while another person still can be. In
 that person's More, a face that looks more like one of the faces said not to be them than like them comes after the
 others (up to 200 such faces are compared). Renaming or combining people carries the names along; naming the face that
-name after all drops it. Undo takes a rejection back, and **Bring Back Rejected Faces (N)** on the person's page does so
+name after all drops it, and so does reading that name for the face from a file. Undo takes a rejection back, and **Bring Back Rejected Faces (N)** on the person's page does so
 for all of that person's faces at once (`faces.unreject`), also as one undo step. The names came with catalog format 26.
 
 ## Face pictures in the People view
