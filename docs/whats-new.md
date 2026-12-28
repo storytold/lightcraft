@@ -392,6 +392,11 @@
   when the library opens. That downloaded originals a cloud folder keeps online only. Now their older Smart Previews
   stay, and **Build Smart Previews** renews them when you ask for it (issue #7148).
 
+### A Photo Server without encryption says so
+- **Settings → Integrations** now says when a Photo Server's `http://` address sends its API key unencrypted, for the
+  servers you have added and while you type an address. An `https://` server, or one at `localhost` or a
+  loopback address such as `127.0.0.1` or `[::1]`, gets no note (issue #7216).
+
 ### Dropping an import looks at its copies again before removing them
 - When an import from the Photo Server is dropped, the copies it had made are cleaned up. If another program put its own
   file in a copy's place while the copy was being read, that file was removed. Each copy is now looked at once more
