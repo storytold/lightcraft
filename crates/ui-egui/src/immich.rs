@@ -1947,9 +1947,23 @@ mod tests {
         h.settle(wait);
         let said = "This http:// address sends the API key unencrypted: others on the network can read it.";
         let tree = h.view.accesskit.as_ref().expect("AccessKit is on");
-        let lives: Vec<_> = tree.nodes.iter().filter(|(_, n)| n.value() == Some(said)).map(|(_, n)| n.live()).collect();
-        assert_eq!(lives.len(), 2, "the server's note and the typed address's: {lives:?}");
-        assert_eq!(lives.iter().filter(|l| **l == Some(egui::accesskit::Live::Polite)).count(), 1, "only the typed note is announced: {lives:?}");
+        let live_of = |widget: &str| {
+            let rect = h.app.widgets.iter().find(|(id, _)| id == widget).unwrap_or_else(|| panic!("{widget} is shown")).1;
+            let at = rect.center();
+            let found: Vec<_> = tree
+                .nodes
+                .iter()
+                .filter(|(_, n)| {
+                    n.value() == Some(said)
+                        && n.bounds().is_some_and(|b| b.x0 <= at.x as f64 && at.x as f64 <= b.x1 && b.y0 <= at.y as f64 && at.y as f64 <= b.y1)
+                })
+                .map(|(_, n)| n.live())
+                .collect();
+            assert_eq!(found.len(), 1, "one accessibility node for {widget}: {found:?}");
+            found[0]
+        };
+        assert_eq!(live_of("label:immichSettingsUnencrypted-Home"), None, "the configured server's note is not a live region");
+        assert_eq!(live_of("label:immichSettingsUnencrypted"), Some(egui::accesskit::Live::Polite), "the typed address's note is announced politely");
     }
 
     #[test]
