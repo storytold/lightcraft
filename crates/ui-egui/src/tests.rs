@@ -108,6 +108,7 @@ mod mask_effects;
 mod mask_sections;
 mod masking;
 mod masking_layout;
+mod menu_arrows;
 mod menubar;
 mod merge_preview;
 mod missing_count;
