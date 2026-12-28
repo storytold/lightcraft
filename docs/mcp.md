@@ -550,10 +550,11 @@ an export whose library was closed or switched before it finished records none. 
 boundaries for the photos whose files were written; an Original + Settings export whose XMP sidecar could not be
 written establishes none for that photo, as the sidecar holds the look. When the boundaries cannot be saved (the
 library cannot be written), the files are still written and reported, with the error as `notSaved` beside them in the
-result of `app.export` and `export.contactSheet`; the change stays queued and is retried like any other. With
-`--connect`, the desktop app answers `app.export {background: true}` before the files are written: that reply has no
-`notSaved`, and the finished export's is in `ui.inspect` → `export` → `last`, beside its `files`. Compression
-treats older History steps without control IDs as boundaries too. The standalone
+result of `app.export` and `export.contactSheet`; the change stays queued and is retried like any other. An export
+that leaves no boundary, and no committed edit in progress, unsaved does not report an older unrelated change that is
+still unwritten: `library.info` does. With `--connect`, the desktop app answers `app.export {background: true}` before
+the files are written: that reply has no `notSaved`, and the finished export's is in `ui.inspect` → `export` → `last`,
+beside its `files`. Compression treats older History steps without control IDs as boundaries too. The standalone
 `lightcraft-cli render INPUT -o OUTPUT` command has no persistent catalog. Print PDFs, slideshows, clipboard copies,
 and calls that return encoded image bytes without publishing a photo export do not mark the catalog's History.
 

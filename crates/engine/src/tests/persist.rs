@@ -145,6 +145,41 @@ fn an_export_saves_the_drag_it_committed_even_without_a_history_look() {
     assert_eq!(s.unsaved(), None);
 }
 
+/// An export that leaves no History boundary unsaved is not failed by an older change that could not be written.
+#[test]
+fn an_export_without_a_history_boundary_does_not_report_an_older_unsaved_change() {
+    use crate::export::{Destination, Disk, ExportOptions, PublishedBatch, prepare_batch, run_batch_with_history, write_file};
+
+    let store = Flaky::default();
+    let mut s = open(&store, true);
+    let id = s.selection.active.unwrap();
+    let dir = super::TestDir::new("history-export-older-unsaved");
+    let to = Destination { dir: String::new(), exact: Some(dir.join("plain.png").to_string_lossy().into_owned()) };
+    let options = ExportOptions::from_json(&json!({"format": "png", "longEdge": 32, "conflict": "overwrite"}));
+    // a boundary that was saved since does not count against the changes that fail later
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1})).unwrap();
+    store.set_failing(true);
+    let items = prepare_batch(&mut s, &[id], &options).unwrap();
+    let PublishedBatch { files, history } = run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), true, &mut |_, _| true);
+    files.unwrap();
+    assert!(s.record_history_exports(history).is_err());
+    store.set_failing(false);
+    s.persist().unwrap();
+
+    let other = s.catalog.photos().find(|p| p.id != id).unwrap().id;
+    store.set_failing(true);
+    assert!(s.execute("photo.rate", &json!({"rating": 4})).is_err());
+    let items = prepare_batch(&mut s, &[other], &options).unwrap();
+    let PublishedBatch { files, history } = run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), true, &mut |_, _| true);
+    files.unwrap();
+    assert!(history.is_empty(), "an unedited photo reserves no look");
+    s.record_history_exports(history).unwrap();
+    let path = dir.join("sheet.pdf").to_string_lossy().into_owned();
+    let reply = s.execute("export.contactSheet", &json!({"path": path, "ids": [other.0]})).unwrap();
+    assert!(reply.get("notSaved").is_none(), "{reply}");
+    assert!(s.unsaved().is_some(), "the older change stays queued");
+}
+
 /// The sheet is on disk: a library that can't save its History boundary says so beside the reply, not as an error.
 #[test]
 fn a_contact_sheet_that_cannot_save_its_boundary_still_replies() {

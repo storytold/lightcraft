@@ -806,6 +806,9 @@ pub struct Session {
     /// The running command published files whose History boundaries are still queued, perhaps from an earlier export:
     /// a failed save is that command's too, though it added no record of its own. Consumed when the command ends.
     pub(crate) boundary_to_save: bool,
+    /// The queued changes hold what an export has to see saved: the History boundaries of files written, or the drag
+    /// preparing an export committed. Cleared when the queue is written or dropped.
+    pub(crate) boundary_unsaved: bool,
     /// The running command's result says, as `notSaved`, that the preferences could not be written: taken out again
     /// when the save at its end writes them.
     pub(crate) prefs_not_saved_told: bool,
@@ -1174,6 +1177,7 @@ impl Session {
             skip_auto_write: false,
             not_saved_in_result: false,
             boundary_to_save: false,
+            boundary_unsaved: false,
             prefs_not_saved_told: false,
             folder_metadata: None,
             auto_wb_kept: Vec::new(),
@@ -1549,8 +1553,9 @@ impl Session {
             // and answers with an object succeeds with the save's error as `notSaved` in its result. Either way the
             // change stays applied in memory and queued, and the next save (any later command, or the frame loop)
             // retries it. Other persistence trouble (a failed compaction, an older queued change still unwritten by
-            // a command that changed nothing) doesn't fail the command; `library.info` reports it. A queued History
-            // boundary of files this command published counts as its own record.
+            // a command that changed nothing) doesn't fail the command; `library.info` reports it. When this command
+            // published files, a History boundary still unsaved (this export's or an earlier one's) counts as its own
+            // record.
             let produced = boundary_to_save || self.pending_log.len() > log_start;
             let saved = self.persist();
             if prefs_told
@@ -2712,6 +2717,7 @@ impl Session {
 
     /// Ops applied since the last call, for the op-log store.
     pub fn drain_log(&mut self) -> Vec<Op> {
+        self.boundary_unsaved = false;
         std::mem::take(&mut self.pending_log)
     }
 
