@@ -198,7 +198,7 @@ fn the_real_model_denoises_real_mosaics() {
         gain: Gain::MatchMean { nominal: 1.0e6, max_deviation: 0.05 },
     };
     let runner = CpuRunner::load(Path::new(&model), &manifest).unwrap();
-    let params = Params { tile: 512, overlap: 64, gain: manifest.gain, clip: Some(1.0), parallel };
+    let params = Params { tile: 512, overlap: 64, gain: manifest.gain, clip: Some(1.0), protect_saturated: true, parallel };
     for name in names {
         let d = load(&dir, &name);
         // a crop of about 2 × 1.5 tiles, away from the edges, even origin
