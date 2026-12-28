@@ -2336,8 +2336,9 @@ fn masks(
                 MaskOp::Subtract => 2,
                 MaskOp::Intersect => 3,
             };
+            let invert = cpu_masks::component_inverts(comp, first);
             first = false;
-            let mut p = vec![w as u32, h as u32, 0, comp.invert as u32];
+            let mut p = vec![w as u32, h as u32, 0, invert as u32];
             p.extend_from_slice(&aff);
             let f32s = |v: &[f64]| v.iter().map(|x| (*x as f32).to_bits()).collect::<Vec<u32>>();
             let mut aux: Vec<f32> = Vec::new();
@@ -2411,7 +2412,7 @@ fn masks(
                                 groups1(n),
                             );
                         }
-                        if comp.invert {
+                        if invert {
                             cx.run("finalize", &[n as u32, 0, 0, 1, 1f32.to_bits()], &[None, None, None, Some(&stroke), Some(&brush)], groups1(n));
                         }
                         own = Some(brush);
@@ -2439,7 +2440,7 @@ fn masks(
                         let (img, l) = host.mask_guide(cx, lin, &prep.log_l, w, h);
                         cpu_masks::shape_alpha(&comp.shape, frame, w, h, img, l, ev, mattes)
                     });
-                    if comp.invert {
+                    if invert {
                         v.data.iter_mut().for_each(|x| *x = 1.0 - *x);
                     }
                     Some(cx.gpu.upload(&v.data))
@@ -2594,6 +2595,7 @@ mod tests {
             ("background", MaskShape::Background, true, false, false),
             ("person parts", people(&["Face Skin", "Hair"]), false, true, false),
             ("missing part", people(&["Teeth"]), false, false, true),
+            ("inverted depth range", MaskShape::DepthRange { lo: 0.2, hi: 0.8, feather: 0.1 }, true, false, false),
         ];
         for (label, shape, invert_component, invert_mask, needs_guide) in cases {
             let refine = if matches!(shape, MaskShape::Sky) { 35.0 } else { 0.0 };
