@@ -591,6 +591,14 @@ pub struct Interaction {
     pub auto_failed_at: Option<web_time::Instant>,
 }
 
+impl Interaction {
+    /// The photo's settings without the drag's preview, and their timestamp: those from before the drag, or what an
+    /// edit committed during it left.
+    pub(crate) fn committed(&self) -> (&Arc<DevelopSettings>, &Option<String>) {
+        self.superseded.as_ref().map_or((&self.original, &self.original_edited), |(settings, edited)| (settings, edited))
+    }
+}
+
 /// Whether `op` sets photo `id`'s develop settings, itself or inside a batch.
 fn sets_develop(op: &Op, id: PhotoId) -> bool {
     match op {
@@ -1588,6 +1596,26 @@ impl Session {
     /// Auto as with `commit`.
     pub(crate) fn commit_keeping_wb_of(&mut self, label: &str, op: Op, kept: &[PhotoId]) -> Result<()> {
         self.commit_op(label, op, true, AutoWb::Refresh, kept, None)
+    }
+
+    /// [`Session::commit_keeping_wb`] for a batch that can land while a slider is dragged on one of its photos. Undo goes
+    /// back to what the catalog held, so that photo first gets back the settings from before the drag: its preview was
+    /// never committed. A batch that fails leaves the drag as it was.
+    pub(crate) fn commit_keeping_wb_in_a_drag(&mut self, label: &str, op: Op) -> Result<()> {
+        let dragged = self.interaction.as_ref().filter(|i| sets_develop(&op, i.photo) && self.catalog.photo(i.photo).is_some());
+        let committed = dragged.map(|i| {
+            let (settings, edited) = i.committed();
+            Op::SetDevelop { id: i.photo, settings: settings.clone(), label: i.label.clone(), edited: edited.clone() }
+        });
+        let preview = committed.map(|op| self.apply_catalog(op)).transpose()?;
+        let result = self.commit_keeping_wb(label, op);
+        if let (Err(e), Some(preview)) = (&result, preview)
+            && !matches!(e, EngineError::Catalog(CatalogError::PartlyApplied { .. }))
+            && let Err(e) = self.apply_silent(preview)
+        {
+            log::warn!("{label}: the preview of the drag was not put back: {e}");
+        }
+        result
     }
 
     /// A completed source read must leave newer pending reads usable.

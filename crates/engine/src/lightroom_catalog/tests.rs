@@ -467,8 +467,8 @@ fn update_existing_adds_the_new_settings_to_history() {
     assert_eq!(s.catalog.photo(id).unwrap().history, updated.history, "the same settings again add no step");
 }
 
-/// The app can commit a batch while a slider is dragged on one of its photos: the settings the photo had are the ones
-/// from before the drag, not a value the drag passed through (review of #7274).
+/// The app can commit a batch while a slider is dragged on one of its photos: the settings the photo had, which History
+/// lists and Undo goes back to, are the ones from before the drag, not a value the drag passed through (review of #7274).
 #[test]
 fn update_existing_in_a_drag_lists_the_settings_from_before_it() {
     let mut s = crate::Session::new();
@@ -494,12 +494,24 @@ fn update_existing_in_a_drag_lists_the_settings_from_before_it() {
     own.light.exposure = -2.0;
     s.catalog.apply(Op::SetDevelop { id, settings: Arc::new(own), label: "Exposure".into(), edited: None }).unwrap();
     let before = s.develop_of(id).unwrap();
+    let state = |s: &crate::Session| {
+        let photo = s.catalog.photo(id).unwrap();
+        (photo.develop.clone(), photo.edited.clone(), photo.history.clone())
+    };
+    let before_drag = state(&s);
     s.begin_interaction("Exposure").unwrap();
     let preview = dragged(&mut s, -1.0);
     apply(&mut s, sample(), true).unwrap();
     let steps: Vec<_> = s.catalog.photo(id).unwrap().history.iter().map(|step| step.settings.clone()).collect();
     assert!(!steps.contains(&preview), "no step holds a value the drag passed through");
     assert_eq!(steps, [before, imported]);
+
+    s.end_interaction().unwrap();
+    let updated = state(&s);
+    s.undo_step().unwrap();
+    assert_eq!(state(&s), before_drag, "Undo goes back to the photo from before the drag");
+    s.redo_step().unwrap();
+    assert_eq!(state(&s), updated, "Redo brings the import's settings and History back");
 }
 
 /// The look `updateExisting` gives an untouched photo already in the library keeps the photo's own

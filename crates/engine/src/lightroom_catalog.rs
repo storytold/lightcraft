@@ -1999,7 +1999,7 @@ fn stage_history(
 ) {
     for (id, settings) in updated {
         let Some(stored) = catalog.photo(id) else { continue };
-        let had = drag.filter(|i| i.photo == id).map_or(&stored.develop, |i| i.superseded.as_ref().map_or(&i.original, |(committed, _)| committed));
+        let had = drag.filter(|i| i.photo == id).map_or(&stored.develop, |i| i.committed().0);
         if *had == settings {
             continue;
         }
@@ -2368,7 +2368,7 @@ impl LightroomApply {
         stage_history(&mut ops, &s.catalog, s.interaction.as_ref(), updated);
         if !ops.is_empty() {
             s.prepare_additions(&ops)?;
-            s.commit_keeping_wb("Import Lightroom Catalog", Op::Batch { ops })?;
+            s.commit_keeping_wb_in_a_drag("Import Lightroom Catalog", Op::Batch { ops })?;
         }
         self.index.photos.extend(indexed_photos);
         self.data.warnings.extend(warnings);
