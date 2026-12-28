@@ -150,7 +150,7 @@ impl ReadWatch {
     }
 
     /// The job starts to read the file only now: the reads until now don't make it outdated. Returns the last of them.
-    pub(crate) fn from_now(&mut self) -> u64 {
+    pub(crate) fn starts_now(&mut self) -> u64 {
         let last = self.last(&self.files());
         self.read = last;
         last
@@ -182,7 +182,7 @@ impl Tickets {
     pub(crate) fn watch(&self, p: &Photo) -> ReadWatch {
         let file = if let Source::File { path } = &p.source { Some((p.copy_of.unwrap_or(p.id), path.clone())) } else { None };
         let mut watch = ReadWatch { files: self.files.clone(), file, read: 0 };
-        watch.from_now();
+        watch.starts_now();
         watch
     }
 

@@ -263,7 +263,7 @@ impl ShapeWatch {
 
     /// The job reads the photo's file only now. Returns the last read of it before ([`super::RenderJob::last_read`]).
     pub(crate) fn reads_now(&mut self) -> u64 {
-        self.read.from_now()
+        self.read.starts_now()
     }
 
     /// Whether the photo's file is known to be another by now.
