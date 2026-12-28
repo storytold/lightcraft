@@ -1,5 +1,6 @@
-//! Masking and Remove (spot) commands on the active photo.
+//! Masking and Remove (spot) commands on the active photo; a spot command can name another photo with `id`.
 
+use lightcraft_catalog::PhotoId;
 use lightcraft_develop::{
     BrushStroke, LocalAdjustments, MAX_COLOR_RANGE_SAMPLES, MAX_POINT_COLORS, MAX_RED_EYES, Mask, MaskComponent, MaskOp, MaskShape, PointColor,
     RedEye, Spot, SpotMode,
@@ -256,15 +257,25 @@ pub(crate) fn clicks_of(include: &[Point], exclude: &[Point]) -> Vec<Click> {
 }
 
 fn masks_edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut Vec<Mask>, &mut Option<u32>) -> Result<()>) -> Result<Value> {
+    masks_edit_or_replace(s, c, label, |masks, active| f(masks, active).map(|()| true))
+}
+
+/// [`masks_edit`] whose `f` says whether it edited the masks in place (`true`), or put a new component in the place of
+/// one (`false`: [`Session::set_develop`], not [`Session::set_develop_of_masks`]).
+fn masks_edit_or_replace(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut Vec<Mask>, &mut Option<u32>) -> Result<bool>) -> Result<Value> {
     let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
     let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
     let mut active = s.active_mask;
     // the Lens Blur focus follows its mask: a deleted one stops being the focus, so a new mask
     // that gets its id (the next id is the highest + 1) doesn't turn into it
     let focus = d.lens_blur.focus_mask.filter(|f| d.masks.iter().any(|m| m.id == *f));
-    f(&mut d.masks, &mut active)?;
+    let in_place = f(&mut d.masks, &mut active)?;
     d.lens_blur.focus_mask = focus.filter(|f| d.masks.iter().any(|m| m.id == *f));
-    s.set_develop(id, d, label)?;
+    if in_place {
+        s.set_develop_of_masks(id, d, label)?;
+    } else {
+        s.set_develop(id, d, label)?;
+    }
     s.active_mask = active;
     // (a deleted mask's Find Subject request must not fill a later mask that takes its id)
     s.forget_stale_subject_requests();
@@ -545,11 +556,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 cap_color_range_samples(&mut shape);
                 let comp = optional_index(p, "component", "mask.update")?.unwrap_or(0);
                 let mid = mask_id(p, s.active_mask, "mask.update")?;
-                masks_edit(s, "mask.update", "Edit Mask", |masks, _| {
+                masks_edit_or_replace(s, "mask.update", "Edit Mask", |masks, _| {
                     let i = find(masks, mid, "mask.update")?;
                     let c = masks[i].components.get_mut(comp).ok_or_else(|| bad("mask.update", "no such component"))?;
+                    // a shape of another kind is a new component in its place (a Color Range made again is another one)
+                    let same_kind = std::mem::discriminant(&c.shape) == std::mem::discriminant(&shape);
                     c.shape = shape;
-                    Ok(())
+                    Ok(same_kind)
                 })
             }
         ),
@@ -785,7 +798,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "AI Mask Settings",
             [],
             None,
-            "{runOn?: auto | cpu} → {runOn} — where SAM 3 runs (Settings → Performance → AI masks): `auto` (the default) the GPU when there is one (Metal on macOS; elsewhere the parts LightCraft's wgpu kernels run, while GPU rendering is allowed, and the rest on the CPU: `segment.model.status` → `backend` says which), `cpu` all of it on the CPU on every platform (for a GPU that can't run it). Local inference only: a remote worker (`LIGHTCRAFT_SAM3_REMOTE`) runs on its Mac's Metal device either way. Kept with the app's settings; a loaded model moves at its next request",
+            "{runOn?: auto | cpu} → {runOn} — where SAM 3 runs (Settings → Performance → AI masks): `auto` (the default) the GPU when there is one (Metal on an Apple silicon Mac with macOS 15 or later; elsewhere the parts LightCraft's wgpu kernels run, while GPU rendering is allowed, and the rest on the CPU: `segment.model.status` → `backend` says which), `cpu` all of it on the CPU on every platform (for a GPU that can't run it). Local inference only: a remote worker (`LIGHTCRAFT_SAM3_REMOTE`) runs on its Mac's Metal device either way. Kept with the app's settings; a loaded model moves at its next request",
             super::always,
             |s, p| {
                 let c = "segment.settings";
@@ -851,7 +864,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Show/Hide Mask Section",
             [],
             None,
-            "{id?, section: tone|color|pointColor|effects|detail, enabled?: bool (default: toggle)} — the section's eye: off, its adjustments in this mask are kept but not applied",
+            "{id?, section: tone|curve|color|pointColor|effects|detail, enabled?: bool (default: toggle)} — the section's eye: off, its adjustments in this mask are kept but not applied",
             has_active,
             |s, p| {
                 let section = str_param(p, "section").ok_or_else(|| bad("mask.sectionEnabled", "missing section"))?.to_string();
@@ -1246,140 +1259,182 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"faces": boxes.len(), "spots": out, "added": found.len()}))
             }
         ),
-        cmd!(
-            "spot.add",
-            "Add Remove Spot",
-            [],
-            None,
-            "{mode?: remove|heal|clone|fill (content-aware), points: [[x,y],…], size?: fraction of long edge, feather?, opacity?, source?: [dx,dy] (default: the best match nearby)} — selects the new spot and returns {index, sourceResolved?}. For remove, heal and clone, sourceResolved is false when the spot was saved without a fixed source offset. Fill omits the field.",
-            has_active,
-            |s, p| {
-                let mode: SpotMode =
-                    serde_json::from_value(p.get("mode").cloned().unwrap_or(json!("remove"))).map_err(|e| bad("spot.add", e.to_string()))?;
-                let pts: Vec<Point> = p
-                    .get("points")
-                    .and_then(Value::as_array)
-                    .map(|a| a.iter().filter_map(|q| Some(Point::new(q.get(0)?.as_f64()?, q.get(1)?.as_f64()?))).collect())
-                    .unwrap_or_default();
-                if pts.is_empty() {
-                    return Err(bad("spot.add", "missing points"));
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "spot.add",
+                "Add Remove Spot",
+                [],
+                None,
+                "{id?: photo (default: the active photo), mode?: remove|heal|clone|fill (content-aware), points: [[x,y],…], size?: radius (a fraction of the long edge), feather?, opacity?, source?: [dx,dy] (default: the best match nearby)} — selects the new spot when it is on the active photo; returns {index, sourceResolved?}. For remove, heal and clone, sourceResolved is false when the spot was saved without a fixed source offset. Fill omits the field.",
+                has_active,
+                |s, p| {
+                    let mode: SpotMode =
+                        serde_json::from_value(p.get("mode").cloned().unwrap_or(json!("remove"))).map_err(|e| bad("spot.add", e.to_string()))?;
+                    let pts: Vec<Point> = p
+                        .get("points")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(|q| Some(Point::new(q.get(0)?.as_f64()?, q.get(1)?.as_f64()?))).collect())
+                        .unwrap_or_default();
+                    if pts.is_empty() {
+                        return Err(bad("spot.add", "missing points"));
+                    }
+                    let d = Spot::default();
+                    let size = f64_or(p, "size", d.size).clamp(SPOT_SIZE.0, SPOT_SIZE.1);
+                    let id = spot_photo(s, p, "spot.add")?;
+                    let mut spot = Spot {
+                        mode,
+                        points: thin_spot_points(&pts, size, super::develop::crop_dims(s, id)),
+                        size,
+                        feather: f64_or(p, "feather", d.feather).clamp(0.0, 100.0),
+                        opacity: f64_or(p, "opacity", d.opacity).clamp(0.0, 100.0),
+                        source_offset: point(p, "source"),
+                    };
+                    let mut dd = (*s.develop_of(id).unwrap_or_default()).clone();
+                    let uses_source = mode != SpotMode::Fill;
+                    if uses_source && spot.source_offset.is_none() {
+                        // resolve the automatic source now: it gets a pin and stays put at every size
+                        spot.source_offset = pick_source(s, id, &dd, &spot, None);
+                    }
+                    let index = dd.spots.len();
+                    let mut result = json!({"index": index});
+                    if uses_source {
+                        result["sourceResolved"] = json!(spot.source_offset.is_some());
+                    }
+                    dd.spots.push(spot);
+                    s.set_develop(id, dd, "Remove")?;
+                    if s.active() == Some(id) {
+                        s.active_spot = Some(index);
+                    }
+                    Ok(result)
                 }
-                let d = Spot::default();
-                let size = f64_or(p, "size", d.size).clamp(SPOT_SIZE.0, SPOT_SIZE.1);
-                let id = s.active().ok_or_else(|| bad("spot.add", "no active photo"))?;
-                let mut spot = Spot {
-                    mode,
-                    points: thin_spot_points(&pts, size, super::develop::crop_dims(s, id)),
-                    size,
-                    feather: f64_or(p, "feather", d.feather).clamp(0.0, 100.0),
-                    opacity: f64_or(p, "opacity", d.opacity).clamp(0.0, 100.0),
-                    source_offset: point(p, "source"),
-                };
-                let mut dd = (*s.develop_of(id).unwrap_or_default()).clone();
-                let uses_source = mode != SpotMode::Fill;
-                if uses_source && spot.source_offset.is_none() {
-                    // resolve the automatic source now: it gets a pin and stays put at every size
-                    spot.source_offset = pick_source(s, id, &dd, &spot, None);
+            )
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "spot.select",
+                "Select Spot",
+                [],
+                None,
+                "{index|null, id?: photo (refused unless it is the active photo: a script's check that the window still shows the photo it means)}",
+                has_active,
+                |s, p| {
+                    let c = "spot.select";
+                    let id = spot_photo(s, p, c)?;
+                    if s.active() != Some(id) {
+                        return Err(bad(c, format!("photo {} isn't the active photo: only the active photo's spots can be selected", id.0)));
+                    }
+                    let n = spots_len(s, id);
+                    s.active_spot = match optional_index(p, "index", c)? {
+                        Some(i) if i < n => Some(i),
+                        Some(_) => return Err(bad(c, "no such spot")),
+                        None => None,
+                    };
+                    Ok(json!({"activeSpot": s.active_spot}))
                 }
-                let index = dd.spots.len();
-                let mut result = json!({"index": index});
-                if uses_source {
-                    result["sourceResolved"] = json!(spot.source_offset.is_some());
+            )
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "spot.update",
+                "Edit Spot",
+                [],
+                None,
+                "{id?: photo (default: the active photo), index? (the selected spot; required on another photo), move?: [dx,dy] (the target, normalized), source?: [dx,dy] (offset from the target), moveSource?: [dx,dy], size?, feather?, opacity?, mode?}",
+                has_active,
+                |s, p| {
+                    let c = "spot.update";
+                    let id = spot_photo(s, p, c)?;
+                    let i = spot_index(s, p, c, id)?;
+                    let mode: Option<SpotMode> = match p.get("mode") {
+                        Some(m) => Some(serde_json::from_value(m.clone()).map_err(|e| bad(c, e.to_string()))?),
+                        None => None,
+                    };
+                    spots_edit(s, id, "Edit Spot", |spots| {
+                        let sp = &mut spots[i];
+                        if let Some(d) = point(p, "move") {
+                            sp.points.iter_mut().for_each(|q| *q = Point::new(q.x + d.x, q.y + d.y));
+                            // the source moves along (its offset is relative to the target)
+                        }
+                        if let Some(o) = point(p, "source") {
+                            sp.source_offset = Some(o);
+                        }
+                        if let Some(d) = point(p, "moveSource") {
+                            let o = sp.source_offset.unwrap_or(Point::new(0.0, 0.0));
+                            sp.source_offset = Some(Point::new(o.x + d.x, o.y + d.y));
+                        }
+                        if let Some(v) = p.get("size").and_then(Value::as_f64) {
+                            sp.size = v.clamp(SPOT_SIZE.0, SPOT_SIZE.1);
+                        }
+                        if let Some(v) = p.get("feather").and_then(Value::as_f64) {
+                            sp.feather = v.clamp(0.0, 100.0);
+                        }
+                        if let Some(v) = p.get("opacity").and_then(Value::as_f64) {
+                            sp.opacity = v.clamp(0.0, 100.0);
+                        }
+                        if let Some(m) = mode {
+                            sp.mode = m;
+                        }
+                        Ok(())
+                    })?;
+                    Ok(json!({"index": i}))
                 }
-                dd.spots.push(spot);
-                s.set_develop(id, dd, "Remove")?;
-                s.active_spot = Some(index);
-                Ok(result)
-            }
-        ),
-        cmd!("spot.select", "Select Spot", [], None, "{index|null}", has_active, |s, p| {
-            let n = spots_len(s);
-            s.active_spot = match optional_index(p, "index", "spot.select")? {
-                Some(i) if i < n => Some(i),
-                Some(_) => return Err(bad("spot.select", "no such spot")),
-                None => None,
-            };
-            Ok(json!({"activeSpot": s.active_spot}))
-        }),
-        cmd!(
-            "spot.update",
-            "Edit Spot",
-            [],
-            None,
-            "{index? (the selected spot), move?: [dx,dy] (the target, normalized), source?: [dx,dy] (offset from the target), moveSource?: [dx,dy], size?, feather?, opacity?, mode?}",
-            has_active,
-            |s, p| {
-                let c = "spot.update";
-                let i = spot_index(s, p, c)?;
-                let mode: Option<SpotMode> = match p.get("mode") {
-                    Some(m) => Some(serde_json::from_value(m.clone()).map_err(|e| bad(c, e.to_string()))?),
-                    None => None,
-                };
-                spots_edit(s, c, "Edit Spot", |spots| {
-                    let sp = &mut spots[i];
-                    if let Some(d) = point(p, "move") {
-                        sp.points.iter_mut().for_each(|q| *q = Point::new(q.x + d.x, q.y + d.y));
-                        // the source moves along (its offset is relative to the target)
+            )
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "spot.refreshSource",
+                "Refresh Source",
+                [],
+                None,
+                "{id?: photo (default: the active photo), index? (the selected spot; required on another photo)} — picks the next-best source away from the current one",
+                has_active,
+                |s, p| {
+                    let c = "spot.refreshSource";
+                    let id = spot_photo(s, p, c)?;
+                    let i = spot_index(s, p, c, id)?;
+                    let dd = (*s.develop_of(id).unwrap_or_default()).clone();
+                    let spot = dd.spots[i].clone();
+                    let next = pick_source(s, id, &dd, &spot, spot.source_offset).ok_or_else(|| bad(c, "no other source fits in the photo"))?;
+                    spots_edit(s, id, "Refresh Source", |spots| {
+                        spots[i].source_offset = Some(next);
+                        Ok(())
+                    })?;
+                    Ok(json!({"index": i, "source": [next.x, next.y]}))
+                }
+            )
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "spot.delete",
+                "Delete Spot",
+                [],
+                None,
+                "{id?: photo (default: the active photo), index? (the selected spot; required on another photo)}",
+                has_active,
+                |s, p| {
+                    let c = "spot.delete";
+                    let id = spot_photo(s, p, c)?;
+                    let i = spot_index(s, p, c, id)?;
+                    spots_edit(s, id, "Delete Spot", |spots| {
+                        spots.remove(i);
+                        Ok(())
+                    })?;
+                    if s.active() == Some(id) {
+                        s.active_spot = match s.active_spot {
+                            Some(a) if a == i => None,
+                            Some(a) if a > i => Some(a - 1),
+                            a => a,
+                        };
                     }
-                    if let Some(o) = point(p, "source") {
-                        sp.source_offset = Some(o);
-                    }
-                    if let Some(d) = point(p, "moveSource") {
-                        let o = sp.source_offset.unwrap_or(Point::new(0.0, 0.0));
-                        sp.source_offset = Some(Point::new(o.x + d.x, o.y + d.y));
-                    }
-                    if let Some(v) = p.get("size").and_then(Value::as_f64) {
-                        sp.size = v.clamp(SPOT_SIZE.0, SPOT_SIZE.1);
-                    }
-                    if let Some(v) = p.get("feather").and_then(Value::as_f64) {
-                        sp.feather = v.clamp(0.0, 100.0);
-                    }
-                    if let Some(v) = p.get("opacity").and_then(Value::as_f64) {
-                        sp.opacity = v.clamp(0.0, 100.0);
-                    }
-                    if let Some(m) = mode {
-                        sp.mode = m;
-                    }
-                    Ok(())
-                })?;
-                Ok(json!({"index": i}))
-            }
-        ),
-        cmd!(
-            "spot.refreshSource",
-            "Refresh Source",
-            [],
-            None,
-            "{index? (the selected spot)} — picks the next-best source away from the current one",
-            has_active,
-            |s, p| {
-                let c = "spot.refreshSource";
-                let i = spot_index(s, p, c)?;
-                let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
-                let dd = (*s.develop_of(id).unwrap_or_default()).clone();
-                let spot = dd.spots[i].clone();
-                let next = pick_source(s, id, &dd, &spot, spot.source_offset).ok_or_else(|| bad(c, "no other source fits in the photo"))?;
-                spots_edit(s, c, "Refresh Source", |spots| {
-                    spots[i].source_offset = Some(next);
-                    Ok(())
-                })?;
-                Ok(json!({"index": i, "source": [next.x, next.y]}))
-            }
-        ),
-        cmd!("spot.delete", "Delete Spot", [], None, "{index? (the selected spot)}", has_active, |s, p| {
-            let c = "spot.delete";
-            let i = spot_index(s, p, c)?;
-            spots_edit(s, c, "Delete Spot", |spots| {
-                spots.remove(i);
-                Ok(())
-            })?;
-            s.active_spot = match s.active_spot {
-                Some(a) if a == i => None,
-                Some(a) if a > i => Some(a - 1),
-                a => a,
-            };
-            ok()
-        }),
+                    ok()
+                }
+            )
+        },
         // ---- Red eye / pet eye
         cmd!(
             "redeye.add",
@@ -1452,21 +1507,35 @@ pub fn specs() -> Vec<CommandSpec> {
 /// Spot radius limits (fraction of the long edge).
 pub const SPOT_SIZE: (f64, f64) = (0.001, 0.25);
 
-fn spots_len(s: &Session) -> usize {
-    s.active().and_then(|id| s.develop_of(id)).map(|d| d.spots.len()).unwrap_or(0)
+/// The photo a spot command edits: the one `id` names, whatever is active (so a script's edit can't land on a photo
+/// the user clicked in the meantime, issue #5834), else the active photo. A call that names photos in `ids` is
+/// refused: these commands take one photo in `id`, and would otherwise edit the active photo.
+fn spot_photo(s: &Session, p: &Value, c: &str) -> Result<PhotoId> {
+    if super::names_photo_ids(p) {
+        return Err(bad(c, "takes the photo in `id`, not `ids`"));
+    }
+    match super::photo_id(p, c)? {
+        Some(id) if s.catalog.photo(id).is_some() => Ok(id),
+        Some(_) => Err(bad(c, "no such photo")),
+        None => s.active().ok_or_else(|| bad(c, "no active photo")),
+    }
 }
 
-/// `index` from the params, else the selected spot.
-fn spot_index(s: &Session, p: &Value, c: &str) -> Result<usize> {
-    let i = optional_index(p, "index", c)?.or(s.active_spot).ok_or_else(|| bad(c, "no spot selected (give `index`)"))?;
-    if i >= spots_len(s) {
+fn spots_len(s: &Session, id: PhotoId) -> usize {
+    s.develop_of(id).map(|d| d.spots.len()).unwrap_or(0)
+}
+
+/// `index` from the params, else the selected spot, which belongs to the active photo.
+fn spot_index(s: &Session, p: &Value, c: &str, id: PhotoId) -> Result<usize> {
+    let selected = s.active_spot.filter(|_| s.active() == Some(id));
+    let i = optional_index(p, "index", c)?.or(selected).ok_or_else(|| bad(c, "no spot selected (give `index`)"))?;
+    if i >= spots_len(s, id) {
         return Err(bad(c, "no such spot"));
     }
     Ok(i)
 }
 
-fn spots_edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut Vec<Spot>) -> Result<()>) -> Result<()> {
-    let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
+fn spots_edit(s: &mut Session, id: PhotoId, label: &str, f: impl FnOnce(&mut Vec<Spot>) -> Result<()>) -> Result<()> {
     let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
     f(&mut d.spots)?;
     s.set_develop(id, d, label)
