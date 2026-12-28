@@ -1,6 +1,7 @@
 //! Modal dialogs (new album, rename, create preset, choose settings to copy, export, about, shortcuts).
 
 use lightcraft_develop::{ControlSpec, Section, SettingsGroup, Track};
+use lightcraft_engine::DeletionReport;
 use serde_json::json;
 
 use crate::LightcraftApp;
@@ -1277,19 +1278,41 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
     closed
 }
 
+/// Describe a partial or complete file failure independently from the catalog save.
+pub(crate) fn disk_deletion_failures(report: &DeletionReport) -> Option<String> {
+    (!report.failed.is_empty()).then(|| {
+        crate::i18n::tr_format!(
+            "Deleted {deleted} original file(s). {count} failed and remain in the library:\n{paths}",
+            deleted = report.deleted,
+            count = report.failed.len(),
+            paths = report.failed.join("\n")
+        )
+    })
+}
+
 /// Report the same deletion outcome for the dialog button and the control protocol.
-pub(crate) fn toast_disk_deletion(app: &mut LightcraftApp, ctx: &egui::Context, result: &Result<serde_json::Value, String>) {
-    match result {
-        Ok(r) => {
-            let n = r["deletedFromDisk"].as_u64().unwrap_or(0);
-            let message = crate::i18n::tr_format!("Permanently deleted {n} original file(s) from disk", n = n);
-            if let Some(error) = r["notSaved"].as_str() {
-                app.toast_error(ctx, format!("{message}\n{error}"));
-            } else {
-                app.toast(ctx, message);
-            }
+pub(crate) fn toast_disk_deletion(app: &mut LightcraftApp, ctx: &egui::Context, result: &Result<DeletionReport, String>) {
+    let report = match result {
+        Ok(report) => report,
+        Err(error) => {
+            app.toast_error(ctx, error.clone());
+            return;
         }
-        Err(e) => app.toast_error(ctx, e.clone()),
+    };
+    let message = disk_deletion_failures(report)
+        .unwrap_or_else(|| crate::i18n::tr_format!("Permanently deleted {n} original file(s) from disk", n = report.deleted));
+    let shown = if let Some(error) = &report.not_saved {
+        // The save warning is already included. Only the file outcome survives recovery.
+        app.ui.unsaved_seen = true;
+        format!("{message}\n{error}")
+    } else {
+        message.clone()
+    };
+    app.ui.toast_once_saved = Some((shown.clone(), message));
+    if report.not_saved.is_some() || !report.failed.is_empty() {
+        app.toast_error(ctx, shown);
+    } else {
+        app.toast(ctx, shown);
     }
 }
 

@@ -153,7 +153,7 @@ fn asks_first_and_automation_confirms_or_declines_through_the_dialog() {
     }
 
     // Automation declines with ui.dialog.cancel: every file and record stays.
-    ask(&mut h, "ui.dialog.cancel", json!({}));
+    ask(&mut h, "ui.dialog.cancel", approve(&asked));
     assert_eq!(h.app.ui.dialog, None);
     assert!(in_library(&h, ids[0]) && exists(&paths[0]), "Cancel leaves the file and its record");
 
@@ -267,22 +267,27 @@ fn failed_file_removal_keeps_photo_in_catalog() {
     assert_eq!(confirmed["ok"], false, "the failed removal is reported: {confirmed}");
     assert!(confirmed["error"].as_str().unwrap_or_default().contains("remain in the library"), "{confirmed}");
     assert!(in_library(&h, ids[0]), "a photo whose file could not be removed stays in the library");
+    assert_eq!(h.request("ui.deleteFromDisk.result", approve(&asked), T), confirmed);
 }
 
 #[test]
-fn stale_and_parameterless_confirmations_cannot_erase_a_replacement_request() {
+fn stale_and_parameterless_dialog_actions_cannot_affect_a_replacement_request() {
     let dir = Scratch::new("stale");
     let (mut h, ids, paths) = app(&dir, &["a.jpg", "b.jpg"]);
     let first = invoke(&mut h, "photo.deleteFromDisk");
     run(&mut h, "library.select", json!({"ids": [ids[1]]}));
     let second = invoke(&mut h, "photo.deleteFromDisk");
 
-    let missing = h.request("ui.dialog.confirm", json!({}), T);
-    assert_eq!(missing["ok"], false, "{missing}");
-    assert!(missing["error"].as_str().unwrap_or_default().contains("requestId"), "{missing}");
-    let stale = h.request("ui.dialog.confirm", approve(&first), T);
-    assert_eq!(stale["ok"], false, "{stale}");
-    assert!(stale["error"].as_str().unwrap_or_default().contains("no longer open"), "{stale}");
+    for method in ["ui.dialog.confirm", "ui.dialog.cancel"] {
+        for invalid in [json!({}), json!({"requestId": 42})] {
+            let missing = h.request(method, invalid, T);
+            assert_eq!(missing["ok"], false, "{method}: {missing}");
+            assert!(missing["error"].as_str().unwrap_or_default().contains("requestId"), "{missing}");
+        }
+        let stale = h.request(method, approve(&first), T);
+        assert_eq!(stale["ok"], false, "{method}: {stale}");
+        assert!(stale["error"].as_str().unwrap_or_default().contains("no longer open"), "{stale}");
+    }
     assert!(paths.iter().all(|path| exists(path)));
 
     // Selection can change without redirecting the approved request.
@@ -293,9 +298,11 @@ fn stale_and_parameterless_confirmations_cannot_erase_a_replacement_request() {
     assert!(!exists(&paths[1]) && !in_library(&h, ids[1]));
 
     h.app.ui.dialog = Some(Dialog::ConfirmDelete { count: 1 });
-    let replayed = h.request("ui.dialog.confirm", approve(&second), T);
-    assert_eq!(replayed["ok"], false, "{replayed}");
-    assert!(matches!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { .. })));
+    for method in ["ui.dialog.confirm", "ui.dialog.cancel"] {
+        let replayed = h.request(method, approve(&second), T);
+        assert_eq!(replayed["ok"], false, "{method}: {replayed}");
+        assert!(matches!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { .. })));
+    }
 }
 
 #[test]
@@ -419,6 +426,41 @@ fn cancelling_a_ready_approval_check_leaves_the_files_and_catalog_untouched() {
     assert!(exists(&paths[0]) && in_library(&h, ids[0]));
 }
 
+fn finish_approval(h: &mut Headless, ctx: &egui::Context) {
+    crate::tasks::poll(&mut h.app, ctx);
+    crate::tasks::wait_until_ready(&mut h.app, "Deleting originals from disk");
+    crate::tasks::poll(&mut h.app, ctx);
+}
+
+#[test]
+fn approval_result_survives_a_caller_that_stopped_waiting() {
+    let dir = Scratch::new("approval-timeout");
+    let (mut h, ids, paths) = app(&dir, &["original.jpg"]);
+    let asked = invoke(&mut h, "photo.deleteFromDisk");
+    let params = approve(&asked);
+    let ctx = h.view.ctx.clone();
+    let (request, response) = crate::control::ControlRequest::new("ui.dialog.confirm", params.clone());
+    assert!(matches!(crate::control::handle(&mut h.app, &ctx, &request), crate::control::Outcome::Later));
+    drop(response);
+
+    let (query, _) = crate::control::ControlRequest::new("ui.deleteFromDisk.result", params.clone());
+    let crate::control::Outcome::Done(pending) = crate::control::handle(&mut h.app, &ctx, &query) else {
+        panic!("the result lookup should reply immediately");
+    };
+    assert_eq!(pending, json!({"ok": true, "result": {"pending": true}}));
+
+    crate::tasks::wait_until_ready(&mut h.app, "Checking originals for deletion");
+    finish_approval(&mut h, &ctx);
+    assert!(!exists(&paths[0]) && !in_library(&h, ids[0]));
+    let final_reply = json!({"ok": true, "result": {"deletedFromDisk": 1}});
+    assert_eq!(h.request("ui.deleteFromDisk.result", params.clone(), T), final_reply);
+
+    std::fs::write(&paths[0], b"new original").unwrap();
+    assert_eq!(h.request("ui.dialog.confirm", params.clone(), T)["ok"], false);
+    assert_eq!(std::fs::read(&paths[0]).unwrap(), b"new original");
+    assert_eq!(h.request("ui.deleteFromDisk.result", params, T), final_reply);
+}
+
 #[cfg(unix)]
 fn assert_late_alias_is_refused(h: &mut Headless, ids: &[u64], paths: &[String], change_files: impl FnOnce()) {
     let asked = invoke(h, "photo.deleteFromDisk");
@@ -432,7 +474,7 @@ fn assert_late_alias_is_refused(h: &mut Headless, ids: &[u64], paths: &[String],
     change_files();
     assert_eq!(h.app.session.catalog.revision, revision);
     assert!(response.try_recv().is_err());
-    crate::tasks::poll(&mut h.app, &ctx);
+    finish_approval(h, &ctx);
 
     let reply = response.try_recv().expect("approval was refused through the original request");
     assert_eq!(reply["ok"], false, "{reply}");
@@ -502,7 +544,7 @@ fn unrelated_folder_content_changed_after_approval_scan_does_not_refuse_deletion
     assert!(matches!(crate::control::handle(&mut h.app, &ctx, &request), crate::control::Outcome::Later));
     crate::tasks::wait_until_ready(&mut h.app, "Checking originals for deletion");
     let unrelated = dir.file("unrelated.jpg");
-    crate::tasks::poll(&mut h.app, &ctx);
+    finish_approval(&mut h, &ctx);
 
     let reply = response.try_recv().expect("erasure replied through the original approval request");
     assert_eq!(reply["ok"], true, "{reply}");
@@ -524,7 +566,7 @@ fn an_unverifiable_owner_after_approval_blocks_the_entire_batch() {
     crate::tasks::wait_until_ready(&mut h.app, "Checking originals for deletion");
     let owner = Path::new(&paths[2]);
     replace_with_symlink(owner, owner);
-    crate::tasks::poll(&mut h.app, &ctx);
+    finish_approval(&mut h, &ctx);
 
     let reply = response.try_recv().expect("guarded ownership error replied through the approval request");
     assert_eq!(reply["ok"], false, "{reply}");

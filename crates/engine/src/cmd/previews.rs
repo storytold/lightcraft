@@ -2170,6 +2170,9 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.smartPreviews";
     let dir = s.media.smart_dir.clone().ok_or_else(|| bad(C, "smart previews need a library on disk"))?;
     let discard = p.get("discard").and_then(Value::as_bool).unwrap_or(false);
+    if discard {
+        s.refuse_during_disk_deletion()?;
+    }
     let background = p.get("background").and_then(Value::as_bool).unwrap_or(false);
     // (as Build Previews: the photos named, or the selected ones when more than one is, else
     // everything in view; read first, so a request with bad ids stops nothing: CodeRabbit on #3577)

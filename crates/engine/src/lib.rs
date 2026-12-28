@@ -36,7 +36,7 @@ pub mod crs;
 pub mod crs_masks;
 mod delete_originals;
 pub mod demo;
-pub use delete_originals::{CheckedDiskDeletion, DeletionReport, DiskDeletionCheck, DiskOriginal};
+pub use delete_originals::{CheckedDiskDeletion, CompletedDiskDeletion, DeletionReport, DiskDeletionCheck, DiskOriginal};
 pub mod denoise;
 pub mod devices;
 pub mod disk_space;
@@ -883,8 +883,9 @@ pub struct Session {
     pub clock: Box<dyn Fn() -> String + Send>,
     /// The Trash `photo.trashFiles` moves files to (the system's; tests use one of their own).
     pub trash: std::sync::Arc<dyn trash::Bin>,
-    /// Held by a Move Files to Trash at work ([`trash_job::TrashPlan`]): another one, and the
-    /// commands that move files, wait for it ([`Session::refuse_while_trashing`]).
+    /// Held from the last ownership snapshot until the session commits the worker result.
+    disk_deletion: std::sync::Weak<()>,
+    /// Shared by Trash and permanent deletion to exclude competing file commands.
     pub(crate) trash_busy: Arc<std::sync::atomic::AtomicBool>,
     /// Only the session owns this token. Unlike library_identity, it expires even if a
     /// background job still holds the old library's identity for recovery.
@@ -1102,6 +1103,7 @@ impl Session {
     /// Commands that move files or undo a step wait while Move Files to Trash is at work: a path
     /// it planned must not come to name another photo's file before it is moved or erased.
     pub(crate) fn refuse_while_trashing(&self, c: &str) -> Result<()> {
+        self.refuse_during_disk_deletion()?;
         if self.trash_busy() {
             return Err(cmd::bad(c, "files are being moved to the Trash: try again when that has finished"));
         }
@@ -1208,6 +1210,7 @@ impl Session {
             active_spot: None,
             library: None,
             library_identity: Arc::new(()),
+            disk_deletion: Default::default(),
             trash_busy: Arc::default(),
             trash_library: Arc::default(),
             trash_history_apart: false,
@@ -1691,7 +1694,7 @@ impl Session {
 
     /// Track paths that can gain or lose an owner during duplicate cleanup.
     fn track_cleanup_ownership(&self, op: &Op, ownership: &mut Vec<PhotoId>) {
-        if !self.cleanup_changes.is_empty() {
+        if self.disk_deletion_active() || !self.cleanup_changes.is_empty() {
             match op {
                 Op::SetContent { id, .. }
                 | Op::Relink { id, .. }
@@ -1833,6 +1836,9 @@ impl Session {
         }
         // Never block the command thread on a worker doing file I/O. Only publish
         // new references after the operation has actually changed the catalog.
+        if !ownership.is_empty() {
+            self.refuse_during_disk_deletion()?;
+        }
         let claim = if ownership.is_empty() {
             None
         } else {

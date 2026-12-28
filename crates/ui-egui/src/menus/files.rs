@@ -9,6 +9,7 @@ use lightcraft_engine::{CheckedDiskDeletion, DeletionReport, DiskDeletionCheck, 
 use crate::i18n::{tr, tr_format};
 
 const DELETE_CHECK_LABEL: &str = "Checking originals for deletion";
+const DELETE_LABEL: &str = "Deleting originals from disk";
 
 /// Ask before destroying originals. The worker captures their file identities and checks aliases
 /// against the catalog paths taken at the time of the request.
@@ -72,18 +73,20 @@ pub(crate) fn request_delete_from_disk(app: &mut LightcraftApp, reply: Option<Se
             if !control && let Err(error) = &result {
                 app.toast_error(ctx, error.clone());
             }
-            reply_with_deletion_result(reply, result);
+            if let Some(reply) = reply {
+                let _ = reply.send(crate::control::result_response(result));
+            }
         },
     )?;
     Ok(json!({"pending": true}))
 }
 
-/// Scan aliases and history on a worker, then apply the approved deletion on the session thread.
+/// Scan aliases and history, then erase the approved originals in a separate worker task.
 pub(crate) fn delete_from_disk(
     app: &mut LightcraftApp,
     originals: Arc<[DiskOriginal]>,
     library: u64,
-    reply: Option<Sender<Value>>,
+    reply: Option<(String, Sender<Value>)>,
 ) -> Result<Value, String> {
     if cfg!(target_arch = "wasm32") {
         return Err(tr("Deleting originals from disk is available only in the desktop app").into());
@@ -100,9 +103,23 @@ pub(crate) fn delete_from_disk(
         check,
         move |check, cancel| check.verify(originals, || cancel.load(Ordering::Relaxed)),
         move |app, ctx, result| {
-            let result = result.and_then(|checked| finish_delete_from_disk(app, checked));
-            crate::dialogs::toast_disk_deletion(app, ctx, &result);
-            reply_with_deletion_result(reply, result);
+            let started = result.and_then(|checked| {
+                let work = app.session.prepare_disk_deletion(checked).map_err(|e| e.to_string())?;
+                let reply = reply.clone();
+                crate::tasks::spawn(
+                    app,
+                    DELETE_LABEL,
+                    Some("deleteFromDisk"),
+                    move || lightcraft_engine::guard::catch(DELETE_LABEL, work).and_then(|result| result.map_err(|e| e.to_string())),
+                    move |app, ctx, result| {
+                        let result = result.and_then(|completed| app.session.finish_disk_deletion(completed).map_err(|e| e.to_string()));
+                        report_disk_deletion(app, ctx, reply, result);
+                    },
+                )
+            });
+            if let Err(error) = started {
+                report_disk_deletion(app, ctx, reply, Err(error));
+            }
         },
     )?;
     Ok(json!({"pending": true}))
@@ -134,38 +151,34 @@ fn check_originals_in_background(
     )
 }
 
-fn reply_with_deletion_result(reply: Option<Sender<Value>>, result: Result<Value, String>) {
-    if let Some(reply) = reply {
-        let answer = match result {
-            Ok(value) => crate::control::success(value),
-            Err(error) => crate::control::failure(error),
-        };
-        let _ = reply.send(answer);
-    }
-}
-
-fn finish_delete_from_disk(app: &mut LightcraftApp, checked: CheckedDiskDeletion) -> Result<Value, String> {
-    let DeletionReport { deleted, failed, not_saved } = app.session.delete_checked_originals(checked).map_err(|e| e.to_string())?;
-    if deleted > 0 {
+fn report_disk_deletion(
+    app: &mut LightcraftApp,
+    ctx: &egui::Context,
+    reply: Option<(String, Sender<Value>)>,
+    result: Result<DeletionReport, String>,
+) {
+    if result.as_ref().is_ok_and(|report| report.deleted > 0) {
         app.full_demand_stale = true;
         app.selection_changes();
     }
-    if !failed.is_empty() {
-        let paths = failed.join("\n");
-        let mut message = tr_format!(
-            "Deleted {deleted} original file(s). {count} failed and remain in the library:\n{paths}",
-            deleted = deleted,
-            count = failed.len(),
-            paths = paths
-        );
-        if let Some(error) = not_saved {
+    crate::dialogs::toast_disk_deletion(app, ctx, &result);
+    if let Some((request_id, reply)) = reply {
+        let response = crate::control::result_response(result.and_then(disk_deletion_response));
+        crate::control::remember_disk_deletion(ctx, request_id, response.clone());
+        let _ = reply.send(response);
+    }
+}
+
+fn disk_deletion_response(report: DeletionReport) -> Result<Value, String> {
+    if let Some(mut message) = crate::dialogs::disk_deletion_failures(&report) {
+        if let Some(error) = report.not_saved {
             message.push('\n');
             message.push_str(&error);
         }
         return Err(message);
     }
-    let mut result = json!({"deletedFromDisk": deleted});
-    if let Some(error) = not_saved {
+    let mut result = json!({"deletedFromDisk": report.deleted});
+    if let Some(error) = report.not_saved {
         result["notSaved"] = json!(error);
     }
     Ok(result)

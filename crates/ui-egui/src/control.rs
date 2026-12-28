@@ -19,13 +19,15 @@
 //!   image coordinates (brush strokes, crop handles…) — mapped to screen and injected as real input
 //! - `ui.key {key, shift?, alt?, cmd?}` / `ui.text {text}` / `ui.scroll {dx, dy, source?, unit?, phase?}`
 //! - `ui.set {view?, panel?, filmstrip?, leftPanel?, zoom?, …}` / `ui.dialog.confirm|cancel`
+//! - `ui.deleteFromDisk.result {requestId}`: read the outcome of a Delete from Disk approval
 //! - `ui.screenshot {path?, headless?}` (headless: CPU-rendered, no compositor needed), `ui.resize {width, height}`, `ui.render {id?, size?, path?}`, `app.quit`
 
+use std::collections::VecDeque;
 use std::sync::mpsc::Sender;
 
 use serde_json::{Value, json};
 
-use crate::LightcraftApp;
+use crate::{LightcraftApp, i18n::tr, state::Dialog};
 
 pub type ControlResponse = Value;
 
@@ -152,11 +154,14 @@ fn ok(v: Value) -> Outcome {
 fn err(e: impl std::fmt::Display) -> Outcome {
     Outcome::Done(failure(e))
 }
-fn wrap(r: Result<Value, String>) -> Outcome {
-    match r {
-        Ok(v) => ok(v),
-        Err(e) => err(e),
+pub(crate) fn result_response(result: Result<Value, String>) -> Value {
+    match result {
+        Ok(v) => success(v),
+        Err(e) => failure(e),
     }
+}
+fn wrap(r: Result<Value, String>) -> Outcome {
+    Outcome::Done(result_response(r))
 }
 
 pub fn all_commands(app: &LightcraftApp) -> Value {
@@ -682,29 +687,69 @@ fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -
     wrap(r)
 }
 
+type DiskDeletionResults = VecDeque<(String, Value)>;
+const DISK_DELETION_RESULT_LIMIT: usize = 32;
+
+pub(crate) fn remember_disk_deletion(ctx: &egui::Context, request_id: String, response: Value) {
+    // Temporary context data lives with the running app and survives client reconnects.
+    ctx.data_mut(|data| {
+        let results = data.get_temp_mut_or_default::<DiskDeletionResults>(egui::Id::unique("delete-from-disk-results"));
+        results.retain(|(id, _)| id != &request_id);
+        if results.len() == DISK_DELETION_RESULT_LIMIT {
+            let _ = results.pop_front();
+        }
+        results.push_back((request_id, response));
+    });
+}
+
+fn disk_deletion_result(ctx: &egui::Context, params: &Value) -> Outcome {
+    let Some(id) = params.get("requestId").and_then(Value::as_str) else {
+        return err(tr("Reading a Delete from Disk result requires its requestId"));
+    };
+    let response = ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<DiskDeletionResults>(egui::Id::unique("delete-from-disk-results"))
+            .iter()
+            .find_map(|(request_id, response)| (request_id.as_str() == id).then(|| response.clone()))
+    });
+    match response {
+        Some(response) => Outcome::Done(response),
+        None => err(tr("No Delete from Disk approval result is available for this requestId")),
+    }
+}
+
+fn validate_disk_deletion_request(dialog: Option<&Dialog>, params: &Value) -> Result<(), &'static str> {
+    let request_id = params.get("requestId");
+    match (dialog, request_id.and_then(Value::as_str)) {
+        (Some(Dialog::ConfirmDeleteFromDisk { request_id, .. }), Some(id)) if id == request_id.as_str() => Ok(()),
+        (Some(Dialog::ConfirmDeleteFromDisk { .. }), None) => Err(tr("Delete from Disk requires its requestId")),
+        _ if request_id.is_some() => Err(tr("This Delete from Disk request is no longer open")),
+        _ => Ok(()),
+    }
+}
+
 /// Press the open dialog's confirm button (`ui.dialog.confirm`).
 fn confirm_dialog(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -> Outcome {
-    use crate::{i18n::tr, state::Dialog};
-
-    let request_id = req.params.get("requestId");
-    match (&app.ui.dialog, request_id.and_then(Value::as_str)) {
-        (Some(Dialog::ConfirmDeleteFromDisk { request_id, .. }), Some(id)) if id == request_id.as_str() => {}
-        (Some(Dialog::ConfirmDeleteFromDisk { .. }), None) => return err(tr("Confirming Delete from Disk requires its requestId")),
-        _ if request_id.is_some() => return err(tr("This Delete from Disk request is no longer open")),
-        _ => {}
+    if let Err(why) = validate_disk_deletion_request(app.ui.dialog.as_ref(), &req.params) {
+        return err(why);
     }
     if crate::panels::trash_files::checking(app) {
         return err(crate::i18n::tr(crate::panels::trash_files::CHECKING));
     }
     match app.ui.dialog.take() {
-        Some(Dialog::ConfirmDeleteFromDisk { originals, library, .. }) => {
-            let started = crate::menus::delete_from_disk(app, originals, library, Some(req.reply.clone()));
+        Some(Dialog::ConfirmDeleteFromDisk { originals, library, request_id, .. }) => {
+            let reply = (request_id.clone(), req.reply.clone());
+            let started = crate::menus::delete_from_disk(app, originals, library, Some(reply));
             ctx.request_repaint();
             match started {
-                Ok(_) => Outcome::Later,
+                Ok(_) => {
+                    remember_disk_deletion(ctx, request_id, success(json!({"pending": true})));
+                    Outcome::Later
+                }
                 Err(e) => {
                     app.toast_error(ctx, e.clone());
-                    err(e)
+                    let response = failure(e);
+                    remember_disk_deletion(ctx, request_id, response.clone());
+                    Outcome::Done(response)
                 }
             }
         }
@@ -737,7 +782,10 @@ fn confirm_dialog(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlReq
 }
 
 /// `ui.dialog.cancel`: the open dialog's Cancel button.
-fn cancel_dialog(app: &mut LightcraftApp, ctx: &egui::Context) -> Outcome {
+fn cancel_dialog(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -> Outcome {
+    if let Err(why) = validate_disk_deletion_request(app.ui.dialog.as_ref(), &req.params) {
+        return err(why);
+    }
     // closing the Immich dialog stops a running import first; an active one instead
     // takes the same cancellation path as its Cancel button, keeping completed downloads
     #[cfg(not(target_arch = "wasm32"))]
@@ -941,7 +989,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             }
         }
         "ui.dialog.confirm" => confirm_dialog(app, ctx, req),
-        "ui.dialog.cancel" => cancel_dialog(app, ctx),
+        "ui.dialog.cancel" => cancel_dialog(app, ctx, req),
+        "ui.deleteFromDisk.result" => disk_deletion_result(ctx, p),
         "ui.resize" => {
             for name in ["width", "height"] {
                 if p.get(name).is_some() && f(name).is_none() {

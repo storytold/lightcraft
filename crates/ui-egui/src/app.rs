@@ -14,6 +14,8 @@ use craft::host::target::{Caps, ShellInfo};
 mod completion;
 mod control;
 mod cull_toast;
+#[cfg(test)]
+mod disk_deletion_toast_tests;
 mod frame;
 mod input;
 mod paste;
@@ -1115,17 +1117,23 @@ impl LightcraftApp {
         match (unsaved, self.ui.unsaved_seen) {
             (Some((n, e)), false) => {
                 self.ui.unsaved_seen = true;
-                let t = self.tick_now();
-                self.ui.toast = Some((
-                    crate::i18n::tr_format!(
-                        "{n} change{} saved in memory but not written to disk: {e} — LightCraft will retry",
-                        if n == 1 { "" } else { "s" },
-                        n = n,
-                        e = e
-                    ),
-                    t + 6.0,
-                    None,
-                ));
+                let warning = crate::i18n::tr_format!(
+                    "{n} change{} saved in memory but not written to disk: {e} — LightCraft will retry",
+                    if n == 1 { "" } else { "s" },
+                    n = n,
+                    e = e
+                );
+                let now = self.tick_now();
+                if let (Some((text, until, _)), Some((shown, rest))) = (self.ui.toast.as_mut(), self.ui.toast_once_saved.as_mut())
+                    && text == shown
+                    && *until > now
+                {
+                    *shown = format!("{rest}\n{warning}");
+                    text.clone_from(shown);
+                    *until = (*until).max(now + ERROR_TOAST_SECONDS);
+                } else {
+                    self.toast_error(ctx, warning);
+                }
             }
             (None, true) => {
                 self.ui.unsaved_seen = false;

@@ -11,6 +11,8 @@ use crate::trash_job::EraseIdentity;
 use crate::{EngineError, Result, Session, cmd};
 
 mod history;
+#[cfg(any(unix, windows))]
+mod staged_unlink;
 
 const COMMAND: &str = "photo.deleteFromDisk";
 
@@ -43,13 +45,15 @@ impl DiskOriginal {
     }
 
     fn unlink(&self, checked_key: &FileKey) -> std::result::Result<(), String> {
-        let approved = self.identity.as_ref().map_err(Clone::clone)?;
-        let path = Path::new(&self.path);
-        let current = Self::read(path).map_err(|e| e.to_string())?;
-        if *approved != current || file_key(path).map_err(|e| e.to_string())? != *checked_key {
-            return Err("The original file changed since the confirmation was opened".into());
+        #[cfg(any(unix, windows))]
+        {
+            staged_unlink::unlink(self, checked_key)
         }
-        std::fs::remove_file(path).map_err(|e| e.to_string())
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = checked_key;
+            Err("Verified file deletion is unavailable on this platform".into())
+        }
     }
 }
 
@@ -102,7 +106,7 @@ pub struct CheckedDiskDeletion {
     library: u64,
     revision: u64,
     originals: Arc<[DiskOriginal]>,
-    approval_scan: Option<ScannedOriginals>,
+    approved: bool,
 }
 
 impl CheckedDiskDeletion {
@@ -132,8 +136,8 @@ impl DiskDeletionCheck {
             None => None,
         };
         let approved = history.is_some();
-        let scanned = scan_originals(&originals, self.paths.iter().map(|(id, path)| (*id, path.as_str())), history.unwrap_or_default(), &cancelled)?;
-        Ok(CheckedDiskDeletion { library: self.library, revision: self.revision, originals, approval_scan: approved.then_some(scanned) })
+        scan_originals(&originals, self.paths.iter().map(|(id, path)| (*id, path.as_str())), history.unwrap_or_default(), &cancelled)?;
+        Ok(CheckedDiskDeletion { library: self.library, revision: self.revision, originals, approved })
     }
 }
 
@@ -181,9 +185,15 @@ fn scan_originals<'a>(
     let mut historical_aliases = HashMap::<_, Vec<_>>::new();
     for path in historical_paths {
         check_cancelled(cancelled)?;
-        if !selected_paths.contains(path.as_str())
-            && let Ok(key) = file_key(Path::new(&path))
-            && let Some(original) = selected_keys.get(&key)
+        if selected_paths.contains(path.as_str()) || selected_keys.is_empty() {
+            continue;
+        }
+        let key = match file_key(Path::new(&path)) {
+            Ok(key) => key,
+            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => continue,
+            Err(e) => return Err(cmd::bad(COMMAND, format!("Could not check Undo history for {path}: {e}"))),
+        };
+        if let Some(original) = selected_keys.get(&key)
             && history::erased_by_unlink(Path::new(&original.path), Path::new(&path))
         {
             historical_aliases.entry(original.id).or_default().push(path);
@@ -211,6 +221,28 @@ fn check_owner(path: &str, selected_paths: &HashSet<&str>, selected_keys: &HashM
         Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => Ok(()),
         Err(e) => Err(CatalogError::Invalid(format!("Could not check whether {path} shares an original: {e}"))),
     }
+}
+
+/// The worker holds the session's file lease until the catalog records the outcome.
+#[must_use = "finish the deletion on the originating session"]
+pub struct CompletedDiskDeletion {
+    token: Arc<()>,
+    _lease: crate::trash_job::TrashLease,
+    removed: Vec<PhotoId>,
+    failures: Vec<String>,
+    aliases: HashMap<PhotoId, Vec<String>>,
+    history: history::LostOriginals,
+}
+
+fn erase(originals: &[DiskOriginal], scanned: &ScannedOriginals, failures: &mut Vec<String>) -> Vec<PhotoId> {
+    let mut removed = Vec::new();
+    for (original, key) in originals.iter().zip(&scanned.keys) {
+        match key.as_ref().map_err(Clone::clone).and_then(|key| original.unlink(key)) {
+            Ok(()) => removed.push(original.id),
+            Err(e) => failures.push(format!("{}: {e}", original.path)),
+        }
+    }
+    removed
 }
 
 impl Session {
@@ -263,59 +295,102 @@ impl Session {
         scan_originals(originals, file_paths(&self.catalog), HashSet::new(), &|| false).map(|_| ())
     }
 
+    pub(crate) fn disk_deletion_active(&self) -> bool {
+        self.disk_deletion.strong_count() > 0
+    }
+
+    pub(crate) fn refuse_during_disk_deletion(&self) -> Result<()> {
+        if self.disk_deletion_active() {
+            return Err(cmd::bad(COMMAND, "Originals are being deleted from disk. Try again when deletion finishes."));
+        }
+        Ok(())
+    }
+
+    /// Reserve file ownership on the session thread. A worker cannot carry borrowed mutex
+    /// guards back across frames, so exclude competing cleanup and discard jobs throughout.
+    pub fn prepare_disk_deletion(&mut self, checked: CheckedDiskDeletion) -> Result<impl FnOnce() -> Result<CompletedDiskDeletion> + Send + use<>> {
+        if cfg!(target_arch = "wasm32") || !checked.approved {
+            return Err(cmd::bad(COMMAND, "An approved desktop deletion is required"));
+        }
+        self.validate_checked_deletion(&checked)?;
+        self.refuse_while_trashing(COMMAND)?;
+        self.end_interaction()?;
+        if Arc::weak_count(&self.cleanup_identity) != 0 || Arc::strong_count(&self.cleanup_identity) != 1 {
+            return Err(cmd::bad(COMMAND, "Duplicate cleanup is in progress. Try again when it finishes."));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.preview_build.as_ref().is_some_and(|b| b.running() && b.discard_retention.is_some()) {
+            return Err(cmd::bad(COMMAND, "Wait for Discard Smart Previews to finish."));
+        }
+        let lease = crate::trash_job::TrashLease::take(self, COMMAND)?;
+        let token = Arc::new(());
+        self.disk_deletion = Arc::downgrade(&token);
+        let originals = checked.originals;
+        let paths = self.disk_deletion_check().paths;
+        let historical = self.historical_original_paths();
+        let probe = self.history_probe();
+        Ok(move || {
+            let history = probe(&originals, &historical);
+            let scanned = scan_originals(&originals, paths.iter().map(|(id, path)| (*id, path.as_str())), historical, &|| false)?;
+            let mut failures = Vec::new();
+            let removed = erase(&originals, &scanned, &mut failures);
+            Ok(CompletedDiskDeletion { token, _lease: lease, removed, failures, aliases: scanned.historical_aliases, history })
+        })
+    }
+
+    pub fn finish_disk_deletion(&mut self, done: CompletedDiskDeletion) -> Result<DeletionReport> {
+        if !self.disk_deletion.ptr_eq(&Arc::downgrade(&done.token)) {
+            return Err(cmd::bad(COMMAND, "This disk deletion belongs to a different session"));
+        }
+        // Exclusive session access now spans the handoff to the regular catalog guards.
+        drop(done.token);
+        let removed = done.removed;
+        self.commit_disk_deletion(&removed, &done.aliases, done.history, done.failures, |_, _| Ok(removed.clone()))
+    }
+
+    pub fn delete_checked_originals(&mut self, checked: CheckedDiskDeletion) -> Result<DeletionReport> {
+        let work = self.prepare_disk_deletion(checked)?;
+        self.finish_disk_deletion(work()?)
+    }
+
     /// Synchronous engine entry point for callers without a window.
     pub fn delete_originals(&mut self, originals: &[DiskOriginal]) -> Result<DeletionReport> {
-        self.delete_originals_with(originals, |s| {
-            s.check_original_records(originals)?;
-            // The guarded apply checks ownership on this same thread.
-            scan_originals(originals, std::iter::empty(), s.historical_original_paths(), &|| false)
-        })
-    }
-
-    /// Commit a background check while its catalog references and approved identities still match.
-    pub fn delete_checked_originals(&mut self, checked: CheckedDiskDeletion) -> Result<DeletionReport> {
-        let originals = checked.originals.clone();
-        self.delete_originals_with(&originals, |s| {
-            s.validate_checked_deletion(&checked)?;
-            checked.approval_scan.ok_or_else(|| cmd::bad(COMMAND, "An approval check is required before deletion"))
-        })
-    }
-
-    fn delete_originals_with(&mut self, originals: &[DiskOriginal], check: impl FnOnce(&Self) -> Result<ScannedOriginals>) -> Result<DeletionReport> {
         if cfg!(target_arch = "wasm32") {
             return Err(cmd::bad(COMMAND, "deleting originals from disk requires the desktop app"));
         }
-        if originals.is_empty() {
-            return Ok(DeletionReport::default());
-        }
+        self.refuse_while_trashing(COMMAND)?;
+        self.check_original_records(originals)?;
+        self.end_interaction()?;
+        let ids: Vec<_> = originals.iter().map(|o| o.id).collect();
+        let scanned = scan_originals(originals, std::iter::empty(), self.historical_original_paths(), &|| false)?;
+        self.commit_disk_deletion(&ids, &scanned.historical_aliases, Default::default(), Vec::new(), |catalog, failures| {
+            let selected_ids: HashSet<_> = ids.iter().copied().collect();
+            let selected_paths = originals.iter().map(|original| original.path.as_str()).collect();
+            let selected_keys = originals.iter().zip(&scanned.keys).filter_map(|(original, key)| Some((key.as_ref().ok()?, original))).collect();
+            for (_, path) in file_paths(catalog).filter(|(id, _)| !selected_ids.contains(id)) {
+                check_owner(path, &selected_paths, &selected_keys)?;
+            }
+            Ok(erase(originals, &scanned, failures))
+        })
+    }
 
+    fn commit_disk_deletion(
+        &mut self,
+        ids: &[PhotoId],
+        aliases: &HashMap<PhotoId, Vec<String>>,
+        history: history::LostOriginals,
+        mut failures: Vec<String>,
+        remove: impl FnOnce(&Catalog, &mut Vec<String>) -> lightcraft_catalog::Result<Vec<PhotoId>>,
+    ) -> Result<DeletionReport> {
         let mut removed = 0;
-        let mut failures = Vec::new();
         let result = self.execute_fn(COMMAND, |s| {
-            s.refuse_while_trashing(COMMAND)?;
-            let scanned = check(s)?;
             let before = s.visible_shared().1;
-            s.end_interaction()?;
-            let ids: Vec<_> = originals.iter().map(|o| o.id).collect();
             let availability = s.media.availability.clone();
-            s.remove_irreversibly_with(&ids, &scanned.historical_aliases, |catalog| {
-                let selected_ids: HashSet<_> = ids.iter().copied().collect();
-                let selected_paths = originals.iter().map(|original| original.path.as_str()).collect();
-                let selected_keys = originals.iter().zip(&scanned.keys).filter_map(|(original, key)| Some((key.as_ref().ok()?, original))).collect();
-                // The filesystem can change after the worker completes without a catalog edit.
-                // Check every other owner before the first unlink with both guards held.
-                for (_, path) in file_paths(catalog).filter(|(id, _)| !selected_ids.contains(id)) {
-                    check_owner(path, &selected_paths, &selected_keys)?;
-                }
-
-                let mut gone = Vec::new();
-                for (original, key) in originals.iter().zip(&scanned.keys) {
-                    match key.as_ref().map_err(Clone::clone).and_then(|key| original.unlink(key)) {
-                        Ok(()) => {
-                            gone.push(original.id);
-                            availability.invalidate(&original.path);
-                        }
-                        Err(e) => failures.push(format!("{}: {e}", original.path)),
+            s.remove_irreversibly_with(ids, aliases, history, |catalog| {
+                let gone = remove(catalog, &mut failures)?;
+                for id in &gone {
+                    if let Some(Source::File { path }) = catalog.photo(*id).map(|p| &p.source) {
+                        availability.invalidate(path);
                     }
                 }
                 removed = gone.len();
@@ -338,13 +413,14 @@ impl Session {
     /// Obtain the normal file coordination guards for all candidates before deciding which
     /// records can leave. The apply callback runs with both guards held.
     pub(crate) fn remove_irreversibly(&mut self, ids: &[PhotoId], remove_files: impl FnOnce() -> Vec<PhotoId>) -> Result<()> {
-        self.remove_irreversibly_with(ids, &HashMap::new(), |_| Ok(remove_files()))
+        self.remove_irreversibly_with(ids, &HashMap::new(), Default::default(), |_| Ok(remove_files()))
     }
 
     fn remove_irreversibly_with(
         &mut self,
         ids: &[PhotoId],
         historical_aliases: &HashMap<PhotoId, Vec<String>>,
+        history: history::LostOriginals,
         remove_files: impl FnOnce(&Catalog) -> lightcraft_catalog::Result<Vec<PhotoId>>,
     ) -> Result<()> {
         if ids.is_empty() {
@@ -389,7 +465,7 @@ impl Session {
             Err(EngineError::Catalog(lightcraft_catalog::CatalogError::PartlyApplied { .. })) => gone.retain(|id| self.catalog.photo(*id).is_none()),
             Err(_) => return applied.map(|_| ()),
         }
-        self.forget_removed_history(&op, &gone, &erased_paths);
+        self.forget_removed_history(&op, &gone, &erased_paths, history);
         self.pending_log.push(op);
         applied.map(|_| ())
     }

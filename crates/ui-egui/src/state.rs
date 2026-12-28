@@ -445,8 +445,8 @@ pub struct UiState {
     /// a later save succeeds).
     #[serde(skip)]
     pub unsaved_seen: bool,
-    /// A toast that tells of the failing save and of something else, and what of it still holds once the library is
-    /// saved: that replaces it then, in place of "Library saved".
+    /// The current toast and the text to keep through save-status changes, such as a disk
+    /// deletion report that should stay visible while the catalog save is retried.
     #[serde(skip)]
     pub toast_once_saved: Option<(String, String)>,
     /// Help ▸ Debug ▸ Frame Rate (`view.frameRate`): the frame-rate display

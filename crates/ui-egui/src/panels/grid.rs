@@ -1,5 +1,7 @@
 //! Photo Grid (justified rows) and Square Grid. Thumbnails are prefetched around the viewport.
 
+#[cfg(all(test, unix))]
+mod delete_from_disk_menu_tests;
 #[cfg(test)]
 mod folder_header_boundary_flow_tests;
 #[cfg(test)]
@@ -2160,6 +2162,20 @@ pub(crate) fn preset_export_done(app: &mut LightcraftApp, ctx: &egui::Context, r
 }
 
 fn context_menu_delete(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    context_menu_remove(app, ui);
+    // Keep erasing the original distinct from catalog deletion and moving it to Trash.
+    divider(ui);
+    if Row::new(crate::i18n::tr("Delete from Disk"))
+        .enabled(crate::menus::ui_enabled(app, "photo.deleteFromDisk"))
+        .named("button:contextDeleteFromDisk")
+        .show(ui)
+        && let Err(e) = crate::menubar::run_item(app, "photo.deleteFromDisk", json!({}))
+    {
+        app.toast_error(ui.ctx(), e);
+    }
+}
+
+fn context_menu_remove(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if crate::panels::trash_files::local_delete(app) {
         if Row::new(crate::i18n::tr(crate::panels::trash_files::MENU_LABEL))
             .enabled(crate::panels::trash_files::local_delete_enabled(app))
@@ -2199,18 +2215,6 @@ fn context_menu_delete(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         && let Err(e) = app.run("dialog.trashFiles", json!({}))
     {
         app.toast(ui.ctx(), e);
-    }
-    // Separate the destructive disk operation from the catalog-only deletion actions,
-    // including when this menu is opened from Recently Deleted.
-    ui.separator();
-    // Deliberately separate from Delete Permanently (which removes catalog records only).
-    // The confirmation dialog explains that this destroys the original file itself.
-    let delete_disk = ui.add_enabled(crate::menus::ui_enabled(app, "photo.deleteFromDisk"), egui::Button::new(crate::i18n::tr("Delete from Disk")));
-    register(ui, "button:contextDeleteFromDisk", delete_disk.rect);
-    if delete_disk.clicked()
-        && let Err(e) = crate::menubar::run_item(app, "photo.deleteFromDisk", json!({}))
-    {
-        app.toast_error(ui.ctx(), e);
     }
 }
 

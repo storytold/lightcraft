@@ -1,7 +1,5 @@
 use std::{
     collections::{HashMap, HashSet},
-    ffi::OsString,
-    io::ErrorKind,
     path::{Path, PathBuf},
 };
 
@@ -73,16 +71,36 @@ impl Session {
             .collect()
     }
 
-    pub(super) fn forget_removed_history(&mut self, op: &Op, gone: &HashSet<PhotoId>, erased_paths: &HashSet<String>) {
+    pub(super) fn history_probe(&self) -> impl FnOnce(&[super::DiskOriginal], &HashSet<String>) -> LostOriginals + Send + use<> {
+        let renames: HashSet<_> = self
+            .undo
+            .iter()
+            .flat_map(|entry| std::iter::once(&entry.op).chain(&entry.retry_inverse))
+            .flat_map(steps)
+            .filter_map(|op| rename_target(op).map(Path::to_owned))
+            .collect();
+        move |originals, sources| {
+            let mut lost = LostOriginals::default();
+            for original in originals {
+                resolved_entry(Path::new(&original.path), &mut lost.parents);
+            }
+            for path in renames {
+                resolved_entry(&path, &mut lost.parents);
+            }
+            for path in sources {
+                lost.source_entries(Path::new(path));
+            }
+            lost
+        }
+    }
+
+    pub(super) fn forget_removed_history(&mut self, op: &Op, gone: &HashSet<PhotoId>, erased_paths: &HashSet<String>, mut lost: LostOriginals) {
         let mut unavailable = gone.clone();
         let mut affected_stacks = HistoryReferences::of(std::iter::once(op)).stacks;
         let undo = std::mem::take(&mut self.undo);
         let references: Vec<_> = undo.iter().map(|entry| HistoryReferences::of(std::iter::once(&entry.op).chain(&entry.retry_inverse))).collect();
-        let names: HashSet<_> = references.iter().flat_map(|refs| &refs.sources).filter_map(|(_, path)| path.file_name()).collect();
-        let relevant = |path: &Path| path.file_name().is_some_and(|name| names.contains(name));
-        let mut missing = MissingOriginals::default();
-        for path in erased_paths.iter().map(Path::new).filter(|path| relevant(path)) {
-            missing.add(path);
+        for path in erased_paths {
+            lost.add(Path::new(path), undo.len());
         }
         let split_restores: Vec<_> = undo.iter().zip(&references).map(|(entry, refs)| can_split_restores(entry, refs)).collect();
         let mut affected = vec![false; undo.len()];
@@ -90,18 +108,12 @@ impl Session {
         // When a whole step must be dropped, it may take away the only way to restore
         // another absent photo or stack. Follow those dependencies to older history.
         loop {
-            let count = (unavailable.len(), affected_stacks.len(), missing.paths.len());
-            for ((refs, &split), affected) in references.iter().zip(&split_restores).zip(&mut affected) {
-                // An inverse for an unavailable photo cannot move its file back.
-                // Its old location is relevant only while no other file occupies it.
-                for &(id, path) in &refs.rename_targets {
-                    if unavailable.contains(&id) && relevant(path) {
-                        missing.add(path);
-                    }
-                }
+            let count = (unavailable.len(), affected_stacks.len());
+            let mut paths_changed = false;
+            for (index, ((refs, &split), affected)) in references.iter().zip(&split_restores).zip(&mut affected).enumerate() {
                 let mut erased_source = false;
                 for &(restored, path) in &refs.sources {
-                    if missing.contains(path) {
+                    if lost.contains(path, index) {
                         erased_source = true;
                         unavailable.extend(restored.filter(|id| self.catalog.photo(*id).is_none()));
                     }
@@ -111,21 +123,28 @@ impl Session {
                         affected_stacks.extend(
                             refs.stack_snapshots.iter().filter(|(_, photos)| photos.iter().any(|id| unavailable.contains(id))).map(|(id, _)| *id),
                         );
-                    } else if !*affected {
-                        affected_stacks.extend(refs.stacks.iter().copied());
-                        unavailable.extend(refs.restores.iter().copied().filter(|id| self.catalog.photo(*id).is_none()));
+                    } else {
+                        if !*affected {
+                            affected_stacks.extend(refs.stacks.iter().copied());
+                            unavailable.extend(refs.restores.iter().copied().filter(|id| self.catalog.photo(*id).is_none()));
+                        }
+                        // A dropped rename won't put its files back. A later record may
+                        // represent a different file that independently reused this path.
+                        for path in &refs.rename_targets {
+                            paths_changed |= lost.add(path, index);
+                        }
                     }
                     *affected = true;
                 }
             }
-            if count == (unavailable.len(), affected_stacks.len(), missing.paths.len()) {
+            if !paths_changed && count == (unavailable.len(), affected_stacks.len()) {
                 break;
             }
         }
 
         let mut recovery = Vec::new();
-        for ((mut entry, affected), split) in undo.into_iter().zip(affected).zip(split_restores) {
-            if affected && !retain_surviving_photo_edits(&mut entry, &unavailable, &affected_stacks, &mut missing, split) {
+        for (index, ((mut entry, affected), split)) in undo.into_iter().zip(affected).zip(split_restores).enumerate() {
+            if affected && !retain_surviving_photo_edits(&mut entry, &unavailable, &affected_stacks, &mut lost, index, split) {
                 self.pending_sidecar_repairs.append(&mut entry.retry_sidecars);
                 if let Some(step) = entry.trash {
                     recovery.extend(step.into_recovery_groups());
@@ -144,38 +163,68 @@ impl Session {
     }
 }
 
-/// Missing leaf entries, keyed both by their recorded paths and by the
-/// resolved parent directory with the same leaf name. Resolve only parents
-/// of historical paths with a matching name, and cache them for this pass.
+/// The history index before which a path still names the original that went away.
 #[derive(Default)]
-struct MissingOriginals {
-    paths: HashSet<PathBuf>,
-    checked: HashSet<PathBuf>,
-    folders: HashMap<OsString, HashSet<PathBuf>>,
-    resolved: HashMap<PathBuf, Option<PathBuf>>,
+pub(super) struct LostOriginals {
+    before: HashMap<PathBuf, usize>,
+    parents: HashMap<PathBuf, Option<PathBuf>>,
+    sources: HashMap<PathBuf, Vec<PathBuf>>,
 }
 
-impl MissingOriginals {
-    fn add(&mut self, path: &Path) {
-        if !self.checked.insert(path.to_owned()) || !path.metadata().is_err_and(|e| e.kind() == ErrorKind::NotFound) {
-            return;
+impl LostOriginals {
+    fn add(&mut self, path: &Path, index: usize) -> bool {
+        if index == 0 {
+            return false;
         }
-        self.paths.insert(path.to_owned());
-        if let Some((name, parent)) = path.file_name().zip(path.parent())
-            && let Some(parent) = self.resolved.entry(parent.to_owned()).or_insert_with(|| parent.canonicalize().ok())
-        {
-            self.folders.entry(name.to_owned()).or_default().insert(parent.clone());
+        let entry = resolved_entry(path, &mut self.parents);
+        let mut changed = false;
+        for path in [path.to_owned(), entry] {
+            let before = self.before.entry(path).or_default();
+            if *before < index {
+                *before = index;
+                changed = true;
+            }
         }
+        changed
     }
 
-    fn contains(&mut self, path: &Path) -> bool {
-        if self.paths.contains(path) {
+    fn contains(&mut self, path: &Path, index: usize) -> bool {
+        if self.before.is_empty() {
+            return false;
+        }
+        if self.before.get(path).is_some_and(|&before| index < before) {
             return true;
         }
-        let Some((name, parent)) = path.file_name().zip(path.parent()) else { return false };
-        let Some(folders) = self.folders.get(name) else { return false };
-        self.resolved.entry(parent.to_owned()).or_insert_with(|| parent.canonicalize().ok()).as_ref().is_some_and(|p| folders.contains(p))
+        self.source_entries(path);
+        self.sources.get(path).is_some_and(|entries| entries.iter().any(|entry| self.before.get(entry).is_some_and(|&before| index < before)))
     }
+
+    fn source_entries(&mut self, path: &Path) {
+        self.sources.entry(path.to_owned()).or_insert_with(|| {
+            let mut entries = Vec::new();
+            let mut path = path.to_owned();
+            // Read each link directly. Canonicalizing the whole path would
+            // fail when the original is gone, hiding the link's destination.
+            for _ in 0..40 {
+                let entry = resolved_entry(&path, &mut self.parents);
+                let target = entry.read_link().ok();
+                let next = target.and_then(|target| entry.parent().map(|parent| parent.join(target)));
+                entries.push(entry);
+                let Some(target) = next else { break };
+                path = target;
+            }
+            entries
+        });
+    }
+}
+
+fn resolved_entry(path: &Path, parents: &mut HashMap<PathBuf, Option<PathBuf>>) -> PathBuf {
+    if let Some((parent, name)) = path.parent().zip(path.file_name())
+        && let Some(parent) = parents.entry(parent.to_owned()).or_insert_with(|| parent.canonicalize().ok())
+    {
+        return parent.join(name);
+    }
+    path.to_owned()
 }
 
 #[derive(Default)]
@@ -184,7 +233,7 @@ struct HistoryReferences<'a> {
     stacks: HashSet<StackId>,
     restores: Vec<PhotoId>,
     sources: Vec<(Option<PhotoId>, &'a Path)>,
-    rename_targets: Vec<(PhotoId, &'a Path)>,
+    rename_targets: Vec<&'a Path>,
     stack_snapshots: Vec<(StackId, &'a [PhotoId])>,
 }
 
@@ -198,9 +247,9 @@ impl<'a> HistoryReferences<'a> {
                     let restored = if let Op::AddPhoto { photo } = step { Some(photo.id) } else { None };
                     references.sources.push((restored, Path::new(path)));
                 }
+                references.rename_targets.extend(rename_target(step));
                 match step {
                     Op::AddPhoto { photo } => references.restores.push(photo.id),
-                    Op::SetFile { id, source: Source::File { path }, .. } => references.rename_targets.push((*id, Path::new(path))),
                     Op::AddStack { stack } => references.add_stack(stack.id, &stack.photos),
                     Op::SetStack { id, photos, .. } => references.add_stack(*id, photos),
                     Op::RemoveStack { id } => {
@@ -229,6 +278,13 @@ fn original_path(op: &Op) -> Option<&str> {
     };
     match source {
         Source::File { path } => Some(path),
+        _ => None,
+    }
+}
+
+fn rename_target(op: &Op) -> Option<&Path> {
+    match op {
+        Op::SetFile { source: Source::File { path }, .. } => Some(Path::new(path)),
         _ => None,
     }
 }
@@ -283,7 +339,8 @@ fn retain_surviving_photo_edits(
     entry: &mut UndoEntry,
     unavailable: &HashSet<PhotoId>,
     stacks: &HashSet<StackId>,
-    missing: &mut MissingOriginals,
+    lost: &mut LostOriginals,
+    index: usize,
     split: bool,
 ) -> bool {
     if !split
@@ -296,14 +353,14 @@ fn retain_surviving_photo_edits(
         return false;
     }
 
-    fn retain(op: &mut Op, unavailable: &HashSet<PhotoId>, stacks: &HashSet<StackId>, missing: &mut MissingOriginals) -> bool {
+    fn retain(op: &mut Op, unavailable: &HashSet<PhotoId>, stacks: &HashSet<StackId>, lost: &mut LostOriginals, index: usize) -> bool {
         match op {
             Op::Batch { ops } => {
-                ops.retain_mut(|op| retain(op, unavailable, stacks, missing));
+                ops.retain_mut(|op| retain(op, unavailable, stacks, lost, index));
                 !ops.is_empty()
             }
             Op::AddPhoto { photo } => {
-                !unavailable.contains(&photo.id) && !matches!(&photo.source, Source::File { path } if missing.contains(Path::new(path)))
+                !unavailable.contains(&photo.id) && !matches!(&photo.source, Source::File { path } if lost.contains(Path::new(path), index))
             }
             Op::SetDeleted { id, .. } => !unavailable.contains(id),
             Op::AddStack { stack } => !stacks.contains(&stack.id),
@@ -312,7 +369,7 @@ fn retain_surviving_photo_edits(
         }
     }
 
-    retain(&mut entry.op, unavailable, stacks, missing) && (!split || steps(&entry.op).any(|op| matches!(op, Op::AddPhoto { .. })))
+    retain(&mut entry.op, unavailable, stacks, lost, index) && (!split || steps(&entry.op).any(|op| matches!(op, Op::AddPhoto { .. })))
 }
 
 fn remove_album_references(op: &mut Op, gone: &HashSet<PhotoId>) {

@@ -48,9 +48,11 @@ optional; blank lines are skipped). Anything else — text that isn't JSON, a JS
 it on that connection runs. This keeps an HTTP request (for example a web page's cross-origin `fetch` to
 `127.0.0.1:<port>`) from smuggling a command in its body: its request line is rejected first. Junk never reaches the
 UI thread, and at most 16 connections are served at once (further ones get an error line and are closed). Clients
-that hit an error reply should reconnect. The `--control` port has no authentication, so only enable it when you need it; the agents' server
-above has. The MCP server's connect
-mode ([mcp.md](mcp.md)) is a thin layer over this channel. A client can't choose a program for LightCraft to start:
+that hit an error reply should reconnect. The `--control` port has no authentication. Enable desktop
+control only for trusted clients. Clients can permanently erase original files through Delete from
+Disk, including by simulating the menu, keyboard and confirmation input. This also applies to
+clients authenticated through Settings › AI Agents. The MCP server's connect mode ([mcp.md](mcp.md))
+is a thin layer over this channel. A client can't choose a program for LightCraft to start:
 `photo.editInExternal`, `photo.editInPhotoCraft` and `photo.openOriginalInExternal` take an `app` only when it names the
 editor set in Settings ▸ External Editing again, or PhotoCraft (by name or by the location set there, and it
 then starts the PhotoCraft Settings names); an empty `app` is the same as none, and an `app` that is not a string is refused. Neither `ui.set` nor typing or pasting there
@@ -139,6 +141,7 @@ filmstrip is visible.
 | `ui.zoom` | `{factor}` | Pinch zoom at the current pointer (positive scale multiplier; 1 = unchanged). Position it first with `ui.move` or `ui.hoverWidget` |
 | `ui.set` | partial UI state, e.g. `{"view": "detail"}` | Resulting UI state. Refused when it would change `settings.externalEditor` or `settings.photocraftPath`, the programs Edit In starts: only the user sets those, in Settings ▸ External Editing. Also refused: a `maskOverlayCustomColor` that is given, is not `null` and is not one of the five preset colours, while it differs from a `maskOverlayColor` that is not a preset either, since the colour in use is then the custom colour (`null` and a preset-valued one are accepted). A `maskOverlayColor` that is not a preset becomes the custom colour, and one given without `maskOverlayCustomColor` keeps the custom colour in use, as `view.maskOverlayColor` does |
 | `ui.dialog.confirm` / `ui.dialog.cancel` | `{requestId: string}` for Delete from Disk confirmation | Close the open dialog (confirm runs its action; Synchronize Folder with no actions returns `{"upToDate": true}` after a Full scan or `{"mode":"fast","namesUnchanged":true,"sidecars":…}` after a Fast scan. Use `engine.execute` with `view.syncMode` and `{"mode":"fast"}` or `{"mode":"full"}` to remember the choice and restart an open scan) |
+| `ui.deleteFromDisk.result` | `{requestId: string}` | Get the reply for a Delete from Disk approval or `{"pending":true}` while it runs. This call only reads the outcome |
 | `ui.resize` | `{width, height}` | Resize the window |
 | `ui.dropFiles` | `{paths: [..], hover?}` | Files dragged from the file manager. `hover: true` makes every following frame report `paths` as hovered over the window (the drop card appears, `ui.widgets` lists `dropOverlay`) until another `ui.dropFiles` replaces them; `{paths: [], hover: true}` ends the hover. Without `hover` the files are dropped: the hover ends and the next frame receives them as dropped files, exactly as an OS drop arrives (photos and folders open the import review, or import at once with Settings ▸ Import ▸ Import dropped files without review). An empty path stands for a file whose path the platform doesn't tell |
 | `ui.zoomFactor` | `{factor}` | Set the interface scale (0.5–3; egui's zoom keys are off, Cmd+= / Cmd+- zoom the photo) |
@@ -349,25 +352,36 @@ The dialog shows the first original path and, for a batch, “and N more.” Rev
 before opening the dialog to see the full set. The command counts demo scenes in
 `skippedNoOriginal`. An empty or all-demo selection returns an error without opening a confirmation.
 
-- `ui.dialog.confirm` with `{"requestId": "<id>"}` approves that specific deletion. A missing or stale
-  ID is refused and leaves the open dialog in place. Canceling or replacing a request expires its ID.
-- `ui.dialog.cancel` closes the open dialog and leaves the originals in place.
+- `ui.dialog.confirm` with `{"requestId": "<id>"}` approves that specific deletion.
+- `ui.dialog.cancel` with the same `requestId` closes the dialog and leaves the originals in place.
+
+Both calls require the matching ID for a Delete from Disk dialog. An invalid, missing or stale ID
+leaves the open dialog in place. An ID expires for both calls once its dialog closes or is replaced.
 
 The request captures the selected photos, library, paths and file identities. Changing the current
 selection after the dialog opens still targets the captured photos. Before opening the confirmation
 and again after approval, LightCraft scans for shared originals, including aliases such as symlinked
-parent folders. After the approval scan, the session checks every unselected original again
-inside the guarded catalog operation, immediately before the first unlink. A shared original or
+parent folders. After the approval scan, the session reserves file ownership and a worker rechecks
+every unselected original and Undo path immediately before erasure. A shared original or
 an ownership check error stops the entire request before erasure. The final check uses live
 file identities and may take longer on a slow drive. Other applications can still change links
 after that check.
 
 The scans run in the activity stack as `deleteFromDiskCheck`. Cancel that activity to
-stop the check. `engine.execute`, `ui.menu.invoke` and `ui.dialog.confirm` reply when their work
-finishes. If the library or its file references change during a check, start a fresh deletion
-request. The engine checks each approved identity again immediately before erasing the file. A
-file that is missing, inaccessible or has a changed identity stays in the catalog, and deletion
-continues for other approved files. XMP sidecars and neighboring files stay.
+stop the check. If the library or its file references change during a check, start a fresh deletion
+request. After approval, the guarded ownership check and file erasure run on a worker as the
+noncancellable `deleteFromDisk` activity. The engine checks each approved identity again immediately
+before erasing the file. A file that is missing, inaccessible or has a changed identity stays in
+the catalog, and deletion continues for other approved files. XMP sidecars and neighboring files stay.
+
+`engine.execute`, `ui.menu.invoke` and `ui.dialog.confirm` reply when their work finishes. If
+`ui.dialog.confirm` times out or the connection drops, the deletion can still finish. Poll
+`ui.deleteFromDisk.result` with the original `{"requestId": "<id>"}` to recover the approval's
+reply. It returns `{"ok": true, "result": {"pending": true}}` while the approval is in progress
+and the approval's final success or error once it finishes. The last 32 approval results live in
+the running app and can be read again after reconnecting. The lookup returns an error when the
+ID has no retained approval. Check the catalog and affected paths
+if the result is unavailable.
 
 When all files are erased, the reply is `{"deletedFromDisk": N}`. If the catalog save fails
 after erasure, the reply also includes `notSaved` with the save error. The records are removed
@@ -382,6 +396,12 @@ erased original through those aliases. A separate hard link survives erasure, so
 still restore its record. If a catalog-only deletion also removed unrelated photos,
 Undo still restores those photos. For a group moved to Recently Deleted, Undo restores the
 surviving photos and Redo preserves their deletion dates. A new deletion clears Redo.
+
+On Unix, LightCraft moves each entry into a private `.lightcraft-delete-*` folder beside the
+original and verifies it there before removal. If restoration fails, the error identifies the
+retained entry. After an interruption, check these folders for a file named `original` before
+removing any missing catalog records. Verify its identity before restoring it and avoid overwriting
+a replacement at the original path. On Windows, deletion uses the verified file handle.
 
 If LightCraft is interrupted before the catalog removal is durable, reopen the library. Run
 `library.missing` to list missing records and verify each affected original path with its drive
