@@ -548,6 +548,10 @@ fn gpu_software(
         *run_record.borrow_mut() = serde_json::json!({"status": "not run", "reason": why});
         return Ok(());
     };
+    eprintln!("only a software adapter: {adapter} ({backend})");
+    // what the report says when a `?` below ends the step early
+    *run_record.borrow_mut() =
+        serde_json::json!({"backend": backend, "adapter": adapter, "status": "fail", "reason": "stopped before the tests ran"});
     let opt_in = ci_report::ALLOW_SOFTWARE_ENV;
     let packages = test::packages(&metadata()?, &std::collections::BTreeSet::from([ci_quick::GPU_PACKAGE.to_owned()]))?;
     let binaries =
@@ -555,12 +559,13 @@ fn gpu_software(
     if binaries.is_empty() {
         return Err(format!("no test binaries of {} in the workspace build", ci_quick::GPU_PACKAGE));
     }
-    eprintln!("only a software adapter: {adapter} ({backend})");
     let log = ci_report::run_skip_log(root, "gpu-software")?;
     let t = std::time::Instant::now();
     let outcome = test::run_all(&binaries, true, |binary| {
         let mut c = test::binary_command(root, binary, Some(&log));
         c.env(opt_in, "1").env("LIGHTCRAFT_GPU_BACKEND", &backend);
+        // with a card named, the SAM 3 runner says no such card is there, not that it refuses this one
+        c.env_remove("LIGHTCRAFT_GPU_ADAPTER");
         // a skip that can't be logged fails its test: the check below needs all of them
         c.env(ci_report::SKIP_LOG_REQUIRED_ENV, "1");
         eprintln!("$ {}", binary.label());
@@ -573,7 +578,7 @@ fn gpu_software(
     } else {
         Err(format!("tests failed in {}", outcome.failed.iter().map(|(label, how)| format!("{label} ({how})")).collect::<Vec<_>>().join(", ")))
     };
-    let skips = ci_report::finish_run_skip_log(root, "gpu-software", &log).map(|text| ci_report::unexpected_gpu_skips(&text));
+    let skips = ci_report::finish_run_skip_log(root, "gpu-software", &log).map(|text| ci_report::unexpected_gpu_skips(&text, root));
     let result = match (ran, &skips) {
         (Err(e), _) => Err(e),
         (Ok(()), Err(e)) => Err(e.clone()),
@@ -592,6 +597,8 @@ fn gpu_software(
         "adapter": adapter,
         "status": if result.is_ok() { "ok" } else { "fail" },
         "seconds": seconds,
+        // why the skips are unknown, when the log couldn't be read
+        "reason": skips.as_ref().err().map(|e| ci_report::sanitize(e, root)),
         "unexpected_skips": skips.unwrap_or_default(),
     });
     result

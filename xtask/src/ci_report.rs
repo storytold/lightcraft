@@ -268,16 +268,17 @@ fn expected_software_skip(test: &str, reason: &str) -> bool {
 /// than those it expects ([`expected_software_skip`]), as `test: reason`. Any is a failure: the test did not get the
 /// adapter, so it checked nothing. So is a line that isn't a JSON object with string `need` and
 /// `test` fields (a torn or foreign write could hide a GPU skip), shown as its first characters.
-/// Skips of other needs (corpus, fonts, …) are left to the report.
-pub fn unexpected_gpu_skips(text: &str) -> Vec<String> {
+/// Skips of other needs (corpus, fonts, …) are left to the report. Paths under `root` and the home
+/// directory are cut ([`sanitize`]): the report prints these.
+pub fn unexpected_gpu_skips(text: &str, root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let record = serde_json::from_str::<Value>(line).ok().filter(Value::is_object);
         let fields = record.as_ref().and_then(|v| Some((v["need"].as_str()?, v["test"].as_str()?, v["reason"].as_str().unwrap_or(""))));
         match fields {
-            Some(("gpu", test, reason)) if !expected_software_skip(test, reason) => out.push(format!("{test}: {reason}")),
+            Some(("gpu", test, reason)) if !expected_software_skip(test, reason) => out.push(format!("{test}: {}", note_text(reason, root))),
             Some(_) => {}
-            None => out.push(format!("not a skip record: {}", shorten(line, 200))),
+            None => out.push(format!("not a skip record: {}", shorten(&sanitize(line, root), 200))),
         }
     }
     out
@@ -614,7 +615,8 @@ fn software_name(report: &Value) -> Option<String> {
     }
 }
 
-/// The status of the `gpu-software` step's run: "ok", "fail", or "not run (why)".
+/// The status of the `gpu-software` step's run: "ok", "fail" (with why when the tests or
+/// their skip log are unknown), or "not run (why)".
 fn software_status(sw: &Value) -> String {
     let status = sw["status"].as_str().unwrap_or("?");
     match sw["reason"].as_str() {
@@ -925,6 +927,7 @@ mod tests {
 
     #[test]
     fn only_the_listed_tests_may_skip_on_the_software_adapter() {
+        let unexpected_gpu_skips = |text: &str| super::unexpected_gpu_skips(text, Path::new("/ws"));
         let line =
             |need: &str, test: &str, reason: &str| json!({"need": need, "reason": reason, "test": test, "binary": "lightcraft_gpu"}).to_string();
         let lost = line("gpu", "ctx::tests::a_really_lost_device_is_not_polled_again", "not a Metal device");
@@ -956,7 +959,7 @@ mod tests {
         {
             assert_eq!(unexpected_gpu_skips(&line("gpu", test, reason)).len(), 1, "{test}: {reason}");
         }
-        // anything that isn't a skip record is reported, raw: it could be a GPU skip torn apart
+        // anything that isn't a skip record is reported: it could be a GPU skip torn apart
         for bad in [
             r#"{"need":"gp"#,
             "{\"need\":\t\"gpu\", \"reason\": \"no GPU dev",
@@ -970,6 +973,9 @@ mod tests {
         }
         // valid JSON with a tab after the colon is a record like any other
         assert_eq!(unexpected_gpu_skips("{\"need\":\t\"gpu\",\"test\":\"memory\",\"reason\":\"no GPU adapter\"}"), ["memory: no GPU adapter"]);
+        // a driver's error may name the workspace, and span lines
+        let error = r#"{"need":"gpu","test":"memory","reason":"no GPU device (/ws/target/icd.json:\nnot found)"}"#;
+        assert_eq!(unexpected_gpu_skips(error), ["memory: no GPU device (target/icd.json: not found)"]);
         let listed = "{\"need\":\t\"gpu\",\"test\":\"ctx::tests::a_really_lost_device_is_not_polled_again\",\"reason\":\"not a Metal device\"}";
         assert!(unexpected_gpu_skips(listed).is_empty());
         assert!(unexpected_gpu_skips(&corpus).is_empty(), "other needs are the report's business");
@@ -979,9 +985,9 @@ mod tests {
         assert!(shown.ends_with('…') && shown.chars().count() == "not a skip record: ".len() + 201, "{shown}");
     }
 
-    /// Each listed test still exists and skips for want of a GPU, its reasons are still in its source
-    /// file (a child process may print them for it), and each listed module still has GPU skips, so a
-    /// renamed or removed test, reason or module doesn't leave a stale entry behind.
+    /// Each listed test still exists and skips for want of a GPU, its reasons are still given (by the
+    /// test, or printed by a child process in its source file), and each listed module still has GPU
+    /// skips, so a renamed or removed test, reason or module doesn't leave a stale entry behind.
     #[test]
     fn the_software_adapter_skips_name_real_gpu_tests() {
         // the runtime root: a test binary cross-built for Windows runs in another checkout
@@ -1008,7 +1014,8 @@ mod tests {
             let (src, body) = found.next().unwrap_or_else(|| panic!("{test} is gone from lightcraft-gpu's tests"));
             let body = body.split(end).next().unwrap_or_default();
             assert!(body.contains("skip!(Gpu"), "{test} no longer skips for a GPU");
-            assert!(!reasons.is_empty() && reasons.iter().all(|r| src.contains(&format!("{r}\""))), "{test}: {reasons:?} not in its source");
+            let given = |r: &&str| body.contains(&format!("\"{r}\"")) || src.contains(&format!("println!(\"CHILD: skip: {r}\")"));
+            assert!(!reasons.is_empty() && reasons.iter().all(given), "{test} no longer gives {reasons:?}");
         }
         for module in SOFTWARE_ADAPTER_SKIP_MODULES {
             // `module::`: src/module.rs and src/module/**, or tests/it/module.rs
@@ -1046,6 +1053,10 @@ mod tests {
         let md = summary_md(&report);
         assert!(md.contains("| GPU tests on the software adapter llvmpipe (vulkan) | fail | 51.0 s |"), "{md}");
         assert!(md.contains("| still skipped: memory: no GPU adapter | | |"), "{md}");
+        // a skip log that couldn't be read is not "no unexpected skip"
+        report["software"]["reason"] = json!("the skip log was gone after the run");
+        report["software"]["unexpected_skips"] = json!([]);
+        assert!(summary_md(&report).contains("| fail (the skip log was gone after the run) |"), "{}", summary_md(&report));
         // nothing to run is said, with why, not shown as a pass (rule 15)
         report["software"] = json!({"status": "not run", "reason": "no GPU adapter, not even a software one"});
         assert!(summary_text(&report).contains("not run (no GPU adapter, not even a software one)"), "{}", summary_text(&report));

@@ -256,7 +256,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lightcraft-testkit-required-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let log = dir.join("skips.jsonl");
-        assert!(append(&log, "{}\n", false).is_err(), "strict mode doesn't create a log the run didn't prepare");
+        assert!(log_entry(Some(&log), true, "{}\n").is_err(), "strict mode doesn't create a log the run didn't prepare");
         assert!(!log.exists());
         std::fs::write(&log, "").unwrap();
         log_entry(Some(&log), true, "{\"need\":\"gpu\"}\n").unwrap();

@@ -109,7 +109,7 @@ Offline Fill view fills missing City, State and Country in the current folder/fi
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-23 | minor | Gap 9: when the software adapter is the only one, `cargo xtask ci` (test shard 1 on the gate) runs `lightcraft-gpu`'s tests on it with the `LIGHTCRAFT_GPU_ALLOW_SOFTWARE` opt-in (#3370) and fails on any GPU skip but those that can't run on a software adapter (#3516), so the CI gate runs the CPU ↔ GPU equivalence tests on lavapipe; #1148 was closed on 2026-10-30, not merged; the macOS leg and Windows tests outside `ci-windows.yml`'s paths remain, so the gap stays open; rank and 6–12 h estimate unchanged |
+| 2026-12-28 | minor | Gap 9: when the software adapter is the only one, `cargo xtask ci` (test shard 1 on the gate) runs `lightcraft-gpu`'s tests on it with the `LIGHTCRAFT_GPU_ALLOW_SOFTWARE` opt-in (#3370) and fails on any GPU skip but those that can't run on a software adapter (#3516), so the CI gate runs the CPU ↔ GPU equivalence tests on lavapipe; #1148 was closed on 2026-10-30, not merged; the macOS leg and Windows tests outside `ci-windows.yml`'s paths remain, so the gap stays open; rank and 6–12 h estimate unchanged |
 | 2026-12-18 | patch | Gap 6 now tracks coverage beyond the shared ORF decoder’s tested files. |
 | 2026-12-13 | patch | Gap 1: a partial look (full JPEG fit failed) of a model with spectral matrices takes their colour instead of the generic one (EOS R50 LED night shot, measured before the rebase: ΔE00 7.1 → 4.9); ranked gaps and estimates unchanged |
 | 2026-12-11 | patch | Gap 27: the CPU ↔ GPU equivalence suite passes on an Intel Iris Xe (Vulkan, Linux), the first Intel GPU verified; NVIDIA and DX12 remain; hours unchanged |
