@@ -1360,6 +1360,11 @@ fn a_batch_stops_at_copies_that_could_not_be_saved() {
             "unsaved".into()
         }
     }
+    // (each command alone is an error too, and keeps the copies)
+    for (tool, args) in [("command_run", json!({"id": "photo.editExternal"})), ("cmd_photo_editExternal", json!({}))] {
+        let r = call_tool(&mut Unsaved, tool, &args);
+        assert!(r.is_error && r.structured.is_some_and(|v| v["copies"][0]["id"] == 1), "{tool}");
+    }
     let steps = json!([{"id": "photo.editExternal"}, {"id": "photo.editExternal"}]);
     let r = call_tool(&mut Unsaved, "command_batch", &json!({"steps": steps}));
     assert!(r.is_error);
@@ -1367,6 +1372,14 @@ fn a_batch_stops_at_copies_that_could_not_be_saved() {
     assert_eq!(v["failed"], 1, "{v}");
     assert_eq!(v["results"].as_array().map(Vec::len), Some(1), "stopped: {v}");
     assert_eq!(v["results"][0]["result"]["copies"][0]["id"], 1, "{v}");
+}
+
+/// An import that added its rows but could not write them to disk (#7125) counts as failed for a runner of several
+/// commands; the same rows saved do not.
+#[test]
+fn an_import_that_could_not_be_saved_counts_as_failed() {
+    assert!(crate::result_failed(&json!({"imported": [{"name": "Glow"}], "failed": [], "notSaved": "disk full"})));
+    assert!(!crate::result_failed(&json!({"imported": [{"name": "Glow"}], "failed": []})));
 }
 
 /// The report of files erased for good comes back with `notSaved` when the library can't be saved (#6624): a batch

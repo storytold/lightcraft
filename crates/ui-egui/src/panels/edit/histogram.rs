@@ -442,11 +442,10 @@ pub(super) fn soft_proofing(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Phot
             let mut intent = app.ui.proof_intent;
             let mut paper = app.ui.proof_paper_ink;
             proof_options(ui, &mut intent, &mut paper);
-            if intent != app.ui.proof_intent {
-                let _ = app.run("view.softProof", json!({"intent": intent.name()}));
-            }
-            if paper != app.ui.proof_paper_ink {
-                let _ = app.run("view.softProof", json!({"paperInk": paper}));
+            if (intent, paper) != (app.ui.proof_intent, app.ui.proof_paper_ink)
+                && let Err(e) = app.run("view.softProof", json!({"intent": intent.name(), "paperInk": paper}))
+            {
+                app.toast(ui.ctx(), e);
             }
         }
         ui.add_space(gap.row);

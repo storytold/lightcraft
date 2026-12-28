@@ -456,7 +456,10 @@ pub fn specs() -> Vec<CommandSpec> {
             };
             let xmp: Vec<Value> = packet
                 .and_then(|x| lightcraft_meta::parse_xmp(&x).ok())
-                .map(|d| d.properties.into_iter().filter(|(k, _)| !k.starts_with("lc:")).map(|(k, v)| json!({"name": k, "value": v.join("; ")})).collect())
+                .map(|d| {
+                    let ours = |k: &str| k.starts_with("lc:") || k.starts_with("lcKeep:");
+                    d.properties.into_iter().filter(|(k, _)| !ours(k)).map(|(k, v)| json!({"name": k, "value": v.join("; ")})).collect()
+                })
                 .unwrap_or_default();
             Ok(json!({"catalog":catalog,"exif":exif,"xmp":xmp}))
         }),

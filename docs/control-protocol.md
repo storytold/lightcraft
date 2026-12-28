@@ -352,6 +352,7 @@ shows a warning (widget `indicator:unsaved`). The exceptions to `ok: false` are 
 (`photo.editExternal`, `photo.editInExternal`, `photo.editInPhotoCraft`): the copies it made are files the caller
 must learn of, so it replies `ok: true` with them and the save's error as `notSaved` in the result. So do
 `photo.trashFiles` and `library.emptyRecentlyDeleted` when they erased files for good: the report of them comes back.
+So do `mask.importEffects` and `preset.import` when the mask effects they added could not be written: their rows come back.
 `lightcraft-cli run`, `lightcraft-cli snapshot` and the MCP `command_batch` tool still count that step as failed.
 Queries and commands that change nothing still succeed. A failed
 compaction (snapshot) is not a failed command — the log is kept whole — and only shows in `library.info` →
@@ -690,12 +691,12 @@ one pixel.
   `{"method": "ui.set", "params": {"view": "detail", "right": "edit", "openSections": ["optics"]}}`
   then `{"method": "ui.screenshot"}`. The Masking panel's groups of sliders open the same way:
   `"maskOpenGroups": ["maskLight", "maskColor", "maskEffectsGroup", "maskDetail"]` (Light alone is open at first;
-  `"maskPointColor"` opens the mask's Point Color group;
+  `"maskCurve"` opens the mask's Curve and `"maskPointColor"` its Point Color group;
   the tiles of a new mask open with `ui.clickWidget` on `button:maskNewToggle`, and the overlay settings with
   `ui.clickWidget` on `button:maskOverlayOptions`). Replies are printed to stdout. A failed request
   (`"ok": false`) does not stop the script — the remaining lines and the final screenshot still
-  run — but the exit status is non-zero when any request failed (an Edit In or erased-files result with `notSaved`, and
-  an export without `background: true` that lists a photo with an `error` in `files`, count as failed), as with
+  run — but the exit status is non-zero when any request failed (an Edit In, erased-files, preset import or mask effect
+  import result with `notSaved`, and an export without `background: true` that lists a photo with an `error` in `files`, count as failed), as with
   `run --keep-going`, so
   CI and nightly runs can judge a snapshot by its exit status. A `ui.screenshot` without
   `path` writes `-o` (then `OUT-2.png`, `OUT-3.png`, …); `ui.settle {timeoutMs?}` waits until no

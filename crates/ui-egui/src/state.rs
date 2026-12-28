@@ -717,6 +717,9 @@ pub struct UiState {
     /// The shared slider's control and engine interaction. Other controls can show a drag without owning this.
     #[serde(skip)]
     pub dragging_interaction: Option<SliderInteraction>,
+    /// The point being dragged in a mask's Curve, and whose it is.
+    #[serde(skip)]
+    pub mask_curve_drag: Option<crate::panels::edit::MaskCurveDrag>,
     /// Alt (Option on macOS) is held this frame: a dragged Edit slider can show a temporary preview.
     #[serde(skip)]
     pub alt_held: bool,
@@ -775,6 +778,8 @@ pub struct UiState {
     pub dragging_section: Option<crate::sidebar::SidebarSection>,
     /// Selected curve channel in the Curve flyout.
     pub curve_channel: String,
+    /// Selected channel of a mask's Curve (no parametric one): "master" | "red" | "green" | "blue".
+    pub mask_curve_channel: String,
     /// The colour band shown in the Color Mixer's Color mode (one of `MIXER_BANDS`).
     pub mixer_mode: String,
     /// The Color Mixer's tab: "mixer" | "point" (Point Color). Remembered.
@@ -898,8 +903,8 @@ pub struct UiState {
     #[serde(skip)]
     pub mask_create_open: Option<lightcraft_catalog::PhotoId>,
     /// The groups of a mask's sliders that are open in the Masking panel (`maskLight`, `maskColor`,
-    /// `maskEffectsGroup`, `maskDetail`) and its Point Color (`maskPointColor`); the others are folded. Only Light is
-    /// open at first.
+    /// `maskEffectsGroup`, `maskDetail`), its Curve (`maskCurve`) and its Point Color (`maskPointColor`); the others are
+    /// folded. Only Light is open at first.
     #[serde(deserialize_with = "lenient_ids")]
     pub mask_open_groups: Vec<String>,
     /// The Keyword List's open levels (lower-case paths).
@@ -1264,6 +1269,7 @@ impl Default for UiState {
             hidden_locations: Vec::new(),
             dragging_control: None,
             dragging_interaction: None,
+            mask_curve_drag: None,
             alt_held: false,
             crop_angle_from: None,
             external_edits: Vec::new(),
@@ -1290,6 +1296,7 @@ impl Default for UiState {
             dragging_album: None,
             dragging_section: None,
             curve_channel: "parametric".into(),
+            mask_curve_channel: "master".into(),
             mixer_mode: "red".into(),
             mixer_tab: "mixer".into(),
             mixer_adjust: "hsl".into(),
