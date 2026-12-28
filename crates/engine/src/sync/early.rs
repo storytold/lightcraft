@@ -208,9 +208,9 @@ impl<'a> Running<'a> {
         (self.order, self.rest)
     }
 
-    /// A file held back because it may be a moved photo was read while the listing went on, and may have been replaced
-    /// since. One that is not the size it was read at is forgotten, to be looked at again with the rest: nothing is
-    /// relinked on the strength of what is no longer there.
+    /// A file held back because it may be a moved photo was read while the listing went on, and may have been replaced,
+    /// moved or removed since. One that is not there at the size it was read at is forgotten, to be looked at again with
+    /// the rest: nothing is relinked on the strength of what is no longer there.
     fn forget_replaced(&mut self) {
         let mut replaced = HashSet::new();
         for c in &self.rest.candidates {
@@ -221,7 +221,7 @@ impl<'a> Running<'a> {
             if c.restore_refused.is_none()
                 && self.may_be_moved(c, &self.rest.probes)
                 && let Some(read) = self.rest.probes.get(&c.path)
-                && std::fs::metadata(&c.path).is_ok_and(|m| m.len() != read.file_size)
+                && !std::fs::metadata(&c.path).is_ok_and(|m| m.len() == read.file_size)
             {
                 replaced.insert(c.path.clone());
             }

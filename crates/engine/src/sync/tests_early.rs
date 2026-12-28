@@ -323,6 +323,31 @@ fn a_file_replaced_while_the_folder_is_listed_is_not_relinked() {
     assert!(held.contains(&("/trip/moved.jpg".into(), true, 0)), "{held:?}");
 }
 
+#[test]
+fn a_file_moved_on_while_the_folder_is_listed_is_found_where_it_went() {
+    let (dir, mut s, _) = changed_folder("moved-on");
+    let (from, to) = (dir.path("trip/a/renamed.jpg"), dir.path("trip/z/again.jpg"));
+    let (probe, done) = (s.media.file_probe.clone().unwrap(), Mutex::new(false));
+    s.media.file_probe = Some(Arc::new(move |p: &str| {
+        // (a folder's files are read once the next one is listed: here after the first place is read, and before the
+        // second is listed)
+        if p.contains("new2") && !std::mem::replace(&mut *done.lock().unwrap(), true) {
+            std::fs::create_dir_all(Path::new(&to).parent().unwrap()).unwrap();
+            std::fs::rename(&from, &to).unwrap();
+        }
+        probe(p)
+    }));
+    let input = SyncInput::new(&mut s, &dir.path("trip"), false).unwrap();
+    let progress = Arc::new(SyncProgress::default());
+    let ordered = order(&mut s, &input, &dir.path("trip"), SyncMode::Full, EVERYTHING, &progress);
+    assert!(scan_or_synchronize(input, &progress, SyncMode::Full, &ordered.early).is_none());
+    let report = commit(&mut s, ordered);
+    assert_eq!(report.relinked, 2, "{report:?}");
+    let held = holdings(&dir, &s);
+    assert!(held.contains(&("/trip/z/again.jpg".into(), false, 0)), "{held:?}");
+    assert!(held.iter().all(|(file, ..)| file != "/trip/a/renamed.jpg" && file != "/trip/moved.jpg"), "{held:?}");
+}
+
 /// With Import new photos off nothing comes in early, so no file is read until the listing is over: one read before
 /// then, and replaced by a moved photo, would not be looked at again.
 #[test]
