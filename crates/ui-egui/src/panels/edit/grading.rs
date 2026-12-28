@@ -359,7 +359,7 @@ fn wheel_swatch(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, (key
         }
         for (preset, label, hue, sat) in COLOR_PRESETS {
             let color = wheel_color(hue as f32, sat as f32 / 100.0);
-            let item = MenuItem::new(crate::i18n::tr(label)).id_salt(preset).swatch(Some(color.into())).show(ui);
+            let item = MenuItem::new(crate::i18n::tr(label)).id_salt(preset).swatch(color.into()).show(ui);
             if !eye_measuring(ui) {
                 crate::widgets::register_response(format!("gradingColor:{preset}"), item.response.rect, &item.response);
                 if item.ran
