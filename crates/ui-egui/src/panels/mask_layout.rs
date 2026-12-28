@@ -14,19 +14,21 @@ use crate::icons::{Icon, paint};
 use crate::theme::Tokens;
 use crate::widgets::one_line;
 
-/// A foldable group of a mask's sliders: its section id (`section:{id}`), title and the ids of its `LOCAL` sliders.
+/// A foldable group of a mask's sliders: its section id (`section:{id}`), title, the engine section its eye switches
+/// ([`Mask::SECTIONS`]) and the ids of its `LOCAL` sliders.
 pub(super) struct Group {
     pub id: &'static str,
     pub title: &'static str,
+    pub section: &'static str,
     pub sliders: &'static [&'static str],
 }
 
 /// The groups, in the order the panel shows them. Lens Blur has its own block.
 pub(super) const GROUPS: &[Group] = &[
-    Group { id: "maskLight", title: "Light", sliders: &["exposure", "contrast", "highlights", "shadows", "whites", "blacks"] },
-    Group { id: "maskColor", title: "Color", sliders: &["temp", "tint", "hue", "saturation"] },
-    Group { id: "maskEffectsGroup", title: "Effects", sliders: &["texture", "clarity", "dehaze"] },
-    Group { id: "maskDetail", title: "Detail", sliders: &["sharpness", "noise", "moire", "defringe"] },
+    Group { id: "maskLight", title: "Light", section: "tone", sliders: &["exposure", "contrast", "highlights", "shadows", "whites", "blacks"] },
+    Group { id: "maskColor", title: "Color", section: "color", sliders: &["temp", "tint", "hue", "saturation"] },
+    Group { id: "maskEffectsGroup", title: "Effects", section: "effects", sliders: &["texture", "clarity", "dehaze", "grain"] },
+    Group { id: "maskDetail", title: "Detail", section: "detail", sliders: &["sharpness", "noise", "moire", "defringe"] },
 ];
 
 /// The sliders of `group`, as `LOCAL` specifies them.
@@ -34,31 +36,52 @@ pub(super) fn group_specs(group: &Group) -> impl Iterator<Item = &'static Contro
     group.sliders.iter().filter_map(|id| LOCAL.iter().find(|s| s.id == *id))
 }
 
-/// The groups of sliders: a header that folds each (kept in `mask_open_groups`), and while it is open its sliders.
-/// A folded group with a changed slider says so on its header.
+/// The group of the mask's Point Color, after the sliders' groups; closed at first.
+pub(super) const POINT_COLOR_GROUP: &str = "maskPointColor";
+
+/// The groups of sliders, each open one with its sliders, then the Point Color group.
 pub(super) fn groups(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, m: &Mask) {
     for group in GROUPS {
-        let open = app.ui.mask_group_open(group.id);
-        let (head, _) = crate::widgets::section_header(ui, group.id, group.title, open, None, false);
-        if !open && group_specs(group).any(|s| local_get(&m.adjust, s.id).abs() > f64::EPSILON) {
-            changed_mark(ui, head.rect, group.id);
-        }
-        // (a pass that only measures the panel sees the click too: it would toggle twice)
-        if head.clicked() && !measuring(ui) {
-            app.ui.toggle_mask_group(group.id);
-        }
-        if open {
+        let changed = group_specs(group).any(|s| local_get(&m.adjust, s.id).abs() > f64::EPSILON);
+        if group_header(app, ui, m, (group.id, group.title, group.section), changed) {
             for s in group_specs(group) {
                 mask_local_scalar(app, ui, (photo, m.id), s, local_get(&m.adjust, s.id));
             }
         }
     }
+    let open = group_header(app, ui, m, (POINT_COLOR_GROUP, "Point Color", "pointColor"), !m.point_colors.is_empty());
+    if open {
+        super::super::edit::mask_point_color(app, ui, m.id, &m.point_colors);
+    } else if app.ui.tool == "maskPointColor" {
+        // the eyedropper only lives while its block is shown
+        app.ui.tool.clear();
+    }
 }
 
-/// A small accent dot on a folded group's header, named "Changed" for a screen reader.
+/// A group's header: it folds the group (kept in `mask_open_groups`) and has the mask's eye for its engine `section`
+/// (`mask.sectionEnabled`, one undo step; a section that is off keeps its values). A folded group that is `changed` says
+/// so. Returns whether the group is open.
+fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &Mask, (id, title, section): (&str, &str, &str), changed: bool) -> bool {
+    let open = app.ui.mask_group_open(id);
+    let (head, toggled) = crate::widgets::section_header(ui, id, title, open, Some(m.section_enabled(section)), false);
+    if !open && changed {
+        changed_mark(ui, head.rect, id);
+    }
+    // (a pass that only measures the panel sees the click too: it would toggle twice)
+    if !measuring(ui) {
+        if let Some(on) = toggled {
+            let _ = app.run("mask.sectionEnabled", json!({"id": m.id, "section": section, "enabled": on}));
+        } else if head.clicked() {
+            app.ui.toggle_mask_group(id);
+        }
+    }
+    open
+}
+
+/// A small accent dot on a folded group's header (left of the eye's place), named "Changed" for a screen reader.
 fn changed_mark(ui: &egui::Ui, header: Rect, group: &str) {
     let t = Tokens::get(ui.ctx());
-    let dot = Rect::from_center_size(pos2(header.right() - 34.0, header.center().y), vec2(14.0, 14.0));
+    let dot = Rect::from_center_size(pos2(header.right() - 58.0, header.center().y), vec2(14.0, 14.0));
     ui.painter().circle_filled(dot.center(), 3.5, t.accent);
     if !measuring(ui) {
         let response = ui.interact(dot, ui.scope_id().with(("mask-group-changed", group)), egui::Sense::hover());

@@ -7,6 +7,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::headless::{Headless, HeadlessView};
+use crate::state::{ClippingEnd, ClippingWarnings};
 use crate::{LightcraftApp, Services};
 
 const T: Duration = Duration::from_secs(20);
@@ -279,7 +280,131 @@ fn double_clicking_a_zone_resets_that_control_in_one_undo_step() {
     assert_eq!(value(&h, "light.shadows"), 0.0);
     // a click on the histogram toggles the clipping warnings (as before this feature): the two
     // clicks of a double-click toggle them twice, so the state is where it started
-    assert!(!h.app.ui.show_clipping);
+    assert!(!h.app.ui.show_clipping.any());
+    // also when only one end's warnings were on, which a click turns off
+    for end in [ClippingEnd::Shadows, ClippingEnd::Highlights] {
+        h.app.ui.show_clipping = ClippingWarnings::One(end);
+        after(&mut h, 0.7);
+        double_click(&mut h, 0.5);
+        assert_eq!(h.app.ui.show_clipping, ClippingWarnings::One(end));
+    }
+}
+
+/// A click on a corner button and one on the plot just beside it count as a double-click. The plot then switches both
+/// ends' warnings, as after any other click: it does not bring back those of an earlier click on the plot.
+#[test]
+fn a_click_beside_a_corner_button_just_clicked_brings_back_no_earlier_warnings() {
+    let mut h = edit_panel();
+    h.app.ui.show_clipping = ClippingWarnings::One(ClippingEnd::Shadows);
+    let r = h.request("ui.clickWidget", json!({"id": "histogram", "fx": 0.5, "fy": 0.5}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    after(&mut h, 0.7);
+    h.app.ui.show_clipping = ClippingWarnings::One(ClippingEnd::Highlights);
+    let button = rect(&h, "histogram:highlights");
+    let y = button.center().y;
+    for (x, shown) in [(button.left() + 1.0, false), (button.left() - 4.0, true)] {
+        let r = h.request("ui.click", json!({"x": x, "y": y}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        assert_eq!(h.app.ui.show_clipping, ClippingWarnings::Both(shown));
+    }
+}
+
+/// A corner button's click right before a double-click on the plot beside it is no part of that: the double-click resets
+/// the zone's control and leaves the warnings the button switched, though the framework counts three clicks.
+#[test]
+fn a_double_click_right_after_a_corner_buttons_click_still_resets() {
+    let mut h = edit_panel();
+    after(&mut h, 0.7);
+    let button = rect(&h, "histogram:highlights");
+    let (y, beside) = (button.center().y, button.left() - 2.0);
+    // (which of the two zones is beside the button depends on the panel's width)
+    let zones = ["light.highlights", "light.whites"];
+    let moved = |h: &Headless| zones.iter().filter(|c| value(h, c) != 0.0).count();
+    for control in zones {
+        set(&mut h, control, 40.0);
+    }
+    for (x, shown) in [
+        (button.left() + 1.0, ClippingWarnings::One(ClippingEnd::Highlights)),
+        (beside, ClippingWarnings::Both(false)),
+        (beside, ClippingWarnings::One(ClippingEnd::Highlights)),
+    ] {
+        assert_eq!(moved(&h), 2, "not before the second click on the plot");
+        let r = h.request("ui.click", json!({"x": x, "y": y}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        assert_eq!(h.app.ui.show_clipping, shown);
+    }
+    assert_eq!(moved(&h), 1);
+}
+
+/// A click with another mouse button and then a left click count as a double-click too: that left click switches both
+/// ends' warnings, it does not bring back those of an earlier click on the plot.
+#[test]
+fn a_left_click_after_a_middle_click_brings_back_no_earlier_warnings() {
+    use egui::PointerButton::{Middle, Primary};
+    let mut h = edit_panel();
+    let pos = rect(&h, "histogram").center();
+    let click = |h: &mut Headless, button| {
+        for pressed in [true, false] {
+            h.app.synthetic.push(egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE });
+            h.step();
+        }
+    };
+    h.app.ui.show_clipping = ClippingWarnings::One(ClippingEnd::Shadows);
+    h.app.synthetic.push(egui::Event::PointerMoved(pos));
+    h.step();
+    click(&mut h, Primary);
+    assert_eq!(h.app.ui.show_clipping, ClippingWarnings::Both(false));
+    after(&mut h, 0.7);
+    click(&mut h, Middle);
+    assert_eq!(h.app.ui.show_clipping, ClippingWarnings::Both(false));
+    click(&mut h, Primary);
+    assert_eq!(h.app.ui.show_clipping, ClippingWarnings::Both(true));
+    // and two left clicks still leave them as they were
+    h.app.ui.show_clipping = ClippingWarnings::One(ClippingEnd::Shadows);
+    after(&mut h, 0.7);
+    click(&mut h, Primary);
+    click(&mut h, Primary);
+    assert_eq!(h.app.ui.show_clipping, ClippingWarnings::One(ClippingEnd::Shadows));
+}
+
+/// Two clicks at one place on the plot are a double-click only on the same photo with nothing clicked between them: a
+/// quick look at the next photo resets nothing on it.
+#[test]
+fn a_click_on_each_of_two_photos_is_no_double_click() {
+    let mut h = edit_panel();
+    let ids = h.app.session.visible_cloned();
+    set(&mut h, "light.exposure", 1.0);
+    h.app.session.execute("library.select", &json!({"ids": [ids[1].0]})).unwrap();
+    set(&mut h, "light.exposure", 1.0);
+    h.settle(SETTLE);
+    let pos = rect(&h, "histogram").center();
+    let press = |h: &mut Headless, pos: egui::Pos2| {
+        // (over it a frame before the press, as a hand is)
+        h.app.synthetic.push(egui::Event::PointerMoved(pos));
+        h.step();
+        for pressed in [true, false] {
+            h.app.synthetic.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            h.step();
+        }
+    };
+    // another photo between them, chosen without the pointer
+    press(&mut h, pos);
+    h.app.session.execute("library.select", &json!({"ids": [ids[0].0]})).unwrap();
+    h.step();
+    press(&mut h, pos);
+    assert_eq!(value(&h, "light.exposure"), 1.0);
+    // a click outside the histogram between them, on the same photo
+    after(&mut h, 0.7);
+    press(&mut h, pos);
+    let beside = h.app.image_rect.expect("the photo is shown").left_top() - egui::vec2(3.0, 3.0);
+    press(&mut h, beside);
+    press(&mut h, pos);
+    assert_eq!(value(&h, "light.exposure"), 1.0);
+    press(&mut h, pos);
+    assert_eq!(value(&h, "light.exposure"), 0.0, "and then two on the plot are one");
 }
 
 /// The strip under the plot — the readout and the EXIF line — is not a zone: a drag there leaves
@@ -450,4 +575,28 @@ fn a_measuring_pass_does_not_finish_the_drag() {
     assert!(h.app.session.interaction.is_none(), "the live pass commits the drag");
     assert!(h.app.ui.dragging_control.is_none(), "and no control is left dragged");
     assert_eq!(h.app.session.undo.len() - undo, 1, "the whole drag is one undo step");
+}
+
+/// `view.clipping` with `which` has a method of its own, so an app from before it refuses the request instead of
+/// switching both ends and answering success.
+#[test]
+fn the_clipping_end_method_runs_only_a_view_clipping_with_which() {
+    let app = LightcraftApp::new(lightcraft_engine::Session::new(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [480.0, 320.0], 1.0);
+    let method = "engine.executeWithClippingEnd";
+    let r = h.request(method, json!({"command": "view.clipping", "params": {"which": "shadows"}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["showClipping"], json!("shadows"), "{r}");
+    assert_eq!(h.app.ui.show_clipping, ClippingWarnings::One(ClippingEnd::Shadows));
+    for request in [
+        json!({"command": "view.clipping", "params": {}}),
+        json!({"command": "view.clipping", "params": {"which": null}}),
+        json!({"command": "view.clipping"}),
+        json!({"command": "view.compositionGrid", "params": {"which": "shadows"}}),
+    ] {
+        let r = h.request(method, request, T);
+        assert_eq!(r["ok"], false, "{r}");
+    }
+    assert_eq!(h.app.ui.show_clipping, ClippingWarnings::One(ClippingEnd::Shadows), "a refused request changes nothing");
+    assert!(!h.app.ui.composition_grid);
 }
