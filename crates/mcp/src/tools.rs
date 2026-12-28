@@ -51,6 +51,12 @@ impl ToolResult {
         }
     }
 
+    /// A command's result: one that couldn't be saved is an error that keeps what the command did.
+    fn of_command(r: Result<Value, String>) -> Self {
+        let is_error = r.as_ref().map_or(true, crate::result_not_saved);
+        Self { is_error, ..Self::from(r) }
+    }
+
     pub fn to_value(&self) -> Value {
         let mut v = json!({"content": self.content, "isError": self.is_error});
         if let Some(s) = &self.structured {
@@ -122,7 +128,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
         tool(
             "command_batch",
             "Run commands",
-            "Run several commands in order: {steps: [{id, params?}], stop_on_error?: true}. Returns {completed, failed, results: [{ok, result | error}]}. An Edit In or erased-files result with `notSaved` (the library couldn't be saved), and an export that lists a photo with an `error` in `files`, keep `ok` and count as failed. A headless export is always synchronous, `background: true` or not; the desktop app's reply to `background: true` has no `files`, so it is not counted.",
+            "Run several commands in order: {steps: [{id, params?}], stop_on_error?: true}. Returns {completed, failed, results: [{ok, result | error}]}. An Edit In, erased-files, preset import or mask effect import result with `notSaved` (the library couldn't be saved), and an export that lists a photo with an `error` in `files`, keep `ok` and count as failed. A headless export is always synchronous, `background: true` or not; the desktop app's reply to `background: true` has no `files`, so it is not counted.",
             json!({
                 "steps": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "params": {"type": "object", "additionalProperties": true}}, "required": ["id"], "additionalProperties": false}},
                 "stop_on_error": {"type": "boolean", "description": "Stop at the first failing step (default true)"}
@@ -906,7 +912,7 @@ pub(crate) fn call_tool_with_access(b: &mut dyn Backend, name: &str, args: &Valu
             crate::command_params::doc_of(name)
         });
         let args = crate::command_params::repair_args(args, &doc.unwrap_or_default());
-        return ToolResult::from(run_command(b, &rest.replace('_', "."), args));
+        return ToolResult::of_command(run_command(b, &rest.replace('_', "."), args));
     }
     match name {
         #[cfg(not(target_arch = "wasm32"))]
@@ -931,7 +937,7 @@ pub(crate) fn call_tool_with_access(b: &mut dyn Backend, name: &str, args: &Valu
             }))
         }
         "command_run" => match s("id") {
-            Some(c) => ToolResult::from(run_command(b, c, args.get("params").cloned().filter(|p| !p.is_null()).unwrap_or(json!({})))),
+            Some(c) => ToolResult::of_command(run_command(b, c, args.get("params").cloned().filter(|p| !p.is_null()).unwrap_or(json!({})))),
             None => ToolResult::error("missing `id`"),
         },
         "command_batch" => {
