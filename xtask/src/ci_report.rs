@@ -10,7 +10,7 @@
 //! The report holds no host name, user name or absolute path: the workspace root and the home
 //! directory are cut from skip reasons.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -278,7 +278,8 @@ pub fn unexpected_gpu_skips(text: &str, root: &Path) -> Vec<String> {
         match fields {
             Some(("gpu", test, reason)) if !expected_software_skip(test, reason) => out.push(format!("{test}: {}", note_text(reason, root))),
             Some(_) => {}
-            None => out.push(format!("not a skip record: {}", shorten(&sanitize(line, root), 200))),
+            // still JSON text, so a Windows path's separators are doubled: undone for `sanitize` to find it
+            None => out.push(format!("not a skip record: {}", shorten(&sanitize(&line.replace(r"\\", r"\"), root), 200))),
         }
     }
     out
@@ -524,6 +525,21 @@ pub fn counts_by_need(skips: &[Skip]) -> Vec<(String, usize)> {
     v
 }
 
+/// When the `gpu-software` step passed: how many `lightcraft-gpu` tests that skipped for a GPU in the
+/// test step it then ran, so the skip list doesn't read as if nothing had checked them. A test that
+/// skipped there too is not one of them.
+fn ran_on_software(report: &Value, skips: &[Skip]) -> Option<String> {
+    if report["software"]["status"].as_str() != Some("ok") {
+        return None;
+    }
+    let of = |s: &Skip| (s.binary.clone(), s.test.clone());
+    let in_step = |s: &&Skip, step: &str| s.steps.iter().any(|x| x == step);
+    let still: BTreeSet<_> = skips.iter().filter(|s| in_step(s, "gpu-software")).map(of).collect();
+    let ours = |s: &&Skip| s.need == "gpu" && s.location.replace('\\', "/").starts_with("crates/gpu/");
+    let ran = skips.iter().filter(|s| ours(s) && in_step(s, "test")).map(of).filter(|t| !still.contains(t)).collect::<BTreeSet<_>>().len();
+    (ran > 0).then(|| format!("{ran} lightcraft-gpu tests that skipped for a GPU in the test step then ran in gpu-software, on the software adapter"))
+}
+
 /// What gets the skipped tests of `need` running.
 fn hint(need: &str) -> &'static str {
     match need {
@@ -693,6 +709,9 @@ pub fn summary_text(report: &Value) -> String {
     } else {
         let counts: Vec<String> = counts_by_need(&skips).iter().map(|(k, n)| format!("{k} {n}")).collect();
         let _ = writeln!(s, "Skipped tests: {} passed without running their checks ({}):", skips.len(), counts.join(", "));
+        if let Some(ran) = ran_on_software(report, &skips) {
+            let _ = writeln!(s, "  {ran}");
+        }
         for (need, n) in counts_by_need(&skips) {
             let _ = writeln!(s, "  {need} ({n}): needs {}", hint(&need));
             let groups = by_reason(&skips, &need);
@@ -756,6 +775,9 @@ pub fn summary_md(report: &Value) -> String {
         let _ = writeln!(s, "\nSkipped tests: {}.", no_skips(report));
     } else {
         let counts: Vec<String> = counts_by_need(&skips).iter().map(|(k, n)| format!("{k} {n}")).collect();
+        if let Some(ran) = ran_on_software(report, &skips) {
+            let _ = writeln!(s, "\n{ran}.");
+        }
         let _ = writeln!(s, "\n<details><summary>{} tests skipped ({})</summary>\n", skips.len(), counts.join(", "));
         let _ = writeln!(s, "| Need | Tests | Reason | For example |\n|---|---|---|---|");
         for (need, _) in counts_by_need(&skips) {
@@ -979,6 +1001,12 @@ mod tests {
         let listed = "{\"need\":\t\"gpu\",\"test\":\"ctx::tests::a_really_lost_device_is_not_polled_again\",\"reason\":\"not a Metal device\"}";
         assert!(unexpected_gpu_skips(listed).is_empty());
         assert!(unexpected_gpu_skips(&corpus).is_empty(), "other needs are the report's business");
+        // a torn record is JSON text still, with a Windows path's separators doubled
+        let torn = r#"{"need":"gpu","reason":"no GPU device (C:\\ws\\target\\icd.json"#;
+        assert_eq!(
+            super::unexpected_gpu_skips(torn, Path::new(r"C:\ws")),
+            [r#"not a skip record: {"need":"gpu","reason":"no GPU device (target\icd.json"#]
+        );
         // a long line is cut at a char boundary
         let long = format!("{{\"need\":\"{}", "é".repeat(300));
         let shown = &unexpected_gpu_skips(&long)[0];
@@ -986,7 +1014,7 @@ mod tests {
     }
 
     /// Each listed test still exists and skips for want of a GPU, its reasons are still given (by the
-    /// test, or printed by a child process in its source file), and each listed module still has GPU
+    /// test, or printed by the child process it runs), and each listed module still has GPU
     /// skips, so a renamed or removed test, reason or module doesn't leave a stale entry behind.
     #[test]
     fn the_software_adapter_skips_name_real_gpu_tests() {
@@ -1010,11 +1038,13 @@ mod tests {
                 },
                 None => (*test, top_level.clone(), "\n}\n"),
             };
-            let mut found = sources.iter().filter_map(|src| Some((src, src.split(&format!("fn {name}()")).nth(1)?)));
+            let body_of = |src: &str, name: &str| Some(src.split(&format!("fn {name}()")).nth(1)?.split(end).next()?.to_owned());
+            let mut found = sources.iter().filter_map(|src| Some((src, body_of(src, name)?)));
             let (src, body) = found.next().unwrap_or_else(|| panic!("{test} is gone from lightcraft-gpu's tests"));
-            let body = body.split(end).next().unwrap_or_default();
             assert!(body.contains("skip!(Gpu"), "{test} no longer skips for a GPU");
-            let given = |r: &&str| body.contains(&format!("\"{r}\"")) || src.contains(&format!("println!(\"CHILD: skip: {r}\")"));
+            // a test that runs in a process of its own gives the reason that child printed
+            let child = body.split("run_child(\"").nth(1).and_then(|c| body_of(src, c.split('"').next()?)).unwrap_or_default();
+            let given = |r: &&str| body.contains(&format!("\"{r}\"")) || child.contains(&format!("println!(\"CHILD: skip: {r}\")"));
             assert!(!reasons.is_empty() && reasons.iter().all(given), "{test} no longer gives {reasons:?}");
         }
         for module in SOFTWARE_ADAPTER_SKIP_MODULES {
@@ -1036,6 +1066,31 @@ mod tests {
             assert!(!sources.is_empty(), "{module} is gone from lightcraft-gpu");
             assert!(sources.iter().any(|p| std::fs::read_to_string(p).unwrap().contains("skip!(Gpu")), "{module}: no GPU skip left there");
         }
+    }
+
+    /// The skip list says which of its tests `gpu-software` then ran: `lightcraft-gpu`'s that skipped
+    /// in the test step only, and none when that step failed.
+    #[test]
+    fn the_skips_that_ran_on_the_software_adapter_are_said() {
+        let skip = |test: &str, need: &str, location: &str, step: &str| json!({"need": need, "reason": step, "test": test, "binary": "it", "location": location, "steps": [step]});
+        let mut report = json!({
+            "software": {"backend": "vulkan", "adapter": "llvmpipe", "status": "ok"},
+            "skips": [
+                skip("equivalence::a", "gpu", "crates/gpu/tests/it/equivalence.rs:1", "test"),
+                skip("equivalence::b", "gpu", "crates\\gpu\\tests\\it\\equivalence.rs:2", "test"),
+                skip("lost", "gpu", "crates/gpu/src/ctx.rs:1", "test"),
+                skip("lost", "gpu", "crates/gpu/src/ctx.rs:1", "gpu-software"),
+                skip("sam", "gpu", "crates/gpu/tests/it/sam3_necks.rs:1", "test"),
+                skip("sam", "model", "crates/gpu/tests/it/sam3_necks.rs:2", "gpu-software"),
+                skip("export", "gpu", "crates/engine/src/export.rs:1", "test"),
+                skip("raws", "corpus", "crates/gpu/src/render.rs:1", "test"),
+            ],
+        });
+        let said = "2 lightcraft-gpu tests that skipped for a GPU in the test step then ran in gpu-software";
+        assert!(summary_text(&report).contains(said), "{}", summary_text(&report));
+        assert!(summary_md(&report).contains(said), "{}", summary_md(&report));
+        report["software"]["status"] = json!("fail");
+        assert!(!summary_text(&report).contains("then ran in gpu-software") && !summary_md(&report).contains("then ran in gpu-software"));
     }
 
     #[test]
