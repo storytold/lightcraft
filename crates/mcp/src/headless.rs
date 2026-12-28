@@ -454,6 +454,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The `export` tool's `id` selects the photo, but one that is already the only photo selected is not selected again:
+    /// that would commit its edit in progress, and an export refused after it must leave the edit open.
+    #[test]
+    fn an_export_refused_after_its_id_was_checked_leaves_the_drag_open() {
+        let mut h = Headless::demo();
+        let ids: Vec<u64> = h.session.visible_cloned().iter().take(2).map(|p| p.0).collect();
+        h.call("engine.execute", json!({"command": "library.select", "params": {"ids": [ids[0]], "active": ids[0]}})).unwrap();
+        h.call("engine.execute", json!({"command": "develop.beginInteraction", "params": {"label": "Exposure"}})).unwrap();
+        h.call("engine.execute", json!({"command": "develop.set", "params": {"control": "light.exposure", "value": 1}})).unwrap();
+        let path = std::env::temp_dir().join(format!("lc-mcp-export-refused-{}.png", std::process::id()));
+        // one file for two photos: refused before anything is prepared
+        let args = json!({"id": ids[0], "ids": ids, "path": path.to_string_lossy()});
+        assert!(crate::call_tool(&mut h, "export", &args).is_error);
+        assert!(h.session.interaction_serial().is_some(), "the drag is still open");
+        // another photo is selected first, which ends the drag
+        let other = json!({"id": ids[1], "ids": ids, "path": path.to_string_lossy()});
+        assert!(crate::call_tool(&mut h, "export", &other).is_error);
+        assert!(h.session.interaction_serial().is_none(), "moving to another photo commits it");
+    }
+
     /// `ui.render` with an `id` that is not a photo id is refused (as the desktop app does), not answered with the active photo.
     #[test]
     fn render_refuses_an_id_that_is_not_a_photo_id() {

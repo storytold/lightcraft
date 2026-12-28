@@ -542,7 +542,10 @@ can add what](apple-photos.md#how-it-works).
 
 A successful photo file write through `app.export`, `export.contactSheet` or Edit In (`photo.editExternal`) records a
 boundary for `history.compress` in the catalog, at the edit that was prepared (an edit still in progress on the
-photo, `develop.beginInteraction`, is committed first; an export refused while it is prepared leaves it in progress). Boundaries are saved with the library and survive a reopen;
+photo, `develop.beginInteraction`, is committed first and saved with the export; an export refused while it is prepared
+leaves it in progress, unless the refusal only appears after Auto Sync has carried it to another photo of the batch, and
+the `export` tool's `id` selects that photo first, which commits an edit in progress unless it is already the only photo
+selected). Boundaries are saved with the library and survive a reopen;
 an export whose library was closed or switched before it finished records none. Partial batches establish
 boundaries for the photos whose files were written; an Original + Settings export whose XMP sidecar could not be
 written establishes none for that photo, as the sidecar holds the look. When the boundaries cannot be saved (the

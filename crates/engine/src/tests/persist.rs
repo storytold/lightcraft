@@ -119,6 +119,32 @@ fn a_re_export_does_not_report_an_unsaved_history_boundary_as_saved() {
     assert_eq!(s.unsaved(), None);
 }
 
+/// A drag of several controls is committed by preparing the export but reserves no History look: the commit is still saved
+/// (or reported unsaved) by the export.
+#[test]
+fn an_export_saves_the_drag_it_committed_even_without_a_history_look() {
+    use crate::export::{Destination, Disk, ExportOptions, PublishedBatch, prepare_batch, run_batch_with_history, write_file};
+
+    let store = Flaky::default();
+    let mut s = open(&store, true);
+    let id = s.selection.active.unwrap();
+    let dir = super::TestDir::new("history-export-mixed-drag");
+    let to = Destination { dir: String::new(), exact: Some(dir.join("mixed.png").to_string_lossy().into_owned()) };
+    let options = ExportOptions::from_json(&json!({"format": "png", "longEdge": 32, "conflict": "overwrite"}));
+    s.execute("develop.beginInteraction", &json!({"label": "Tone"})).unwrap();
+    s.execute("develop.set", &json!({"values": {"light.exposure": 1, "light.contrast": 10}})).unwrap();
+    store.set_failing(true);
+    let items = prepare_batch(&mut s, &[id], &options).unwrap();
+    assert!(s.interaction.is_none(), "preparing committed the drag");
+    let PublishedBatch { files, history } = run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), true, &mut |_, _| true);
+    files.unwrap();
+    assert!(history.is_empty(), "a drag of several controls reserves no look");
+    assert!(matches!(s.record_history_exports(history), Err(EngineError::NotSaved(_))), "the committed drag is not saved yet");
+    store.set_failing(false);
+    s.record_history_exports(Vec::new()).unwrap();
+    assert_eq!(s.unsaved(), None);
+}
+
 /// The sheet is on disk: a library that can't save its History boundary says so beside the reply, not as an error.
 #[test]
 fn a_contact_sheet_that_cannot_save_its_boundary_still_replies() {

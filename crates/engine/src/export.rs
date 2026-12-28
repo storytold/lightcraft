@@ -109,8 +109,10 @@ impl crate::Session {
     }
 
     /// Save boundaries for files that were published. Re-exporting a known look writes no catalog record, but the queued
-    /// changes are still tried (a marker from an earlier export may be held in memory only). Outside a command the error
-    /// says when they are not written; inside one, the save after the command does.
+    /// changes are still tried (a marker from an earlier export may be held in memory only), and so are those of an edit in
+    /// progress that preparing the export committed, even when no look was reserved for it (a drag of several controls) or
+    /// no file was written. Outside a command the error says when they are not written; inside one, the save after the
+    /// command does.
     pub fn record_history_exports(&mut self, exports: Vec<HistoryExport>) -> crate::Result<()> {
         use lightcraft_catalog::Op;
         let published = !exports.is_empty();
@@ -147,10 +149,10 @@ impl crate::Session {
         if !ops.is_empty() {
             self.apply_system(Op::Batch { ops })?;
         }
-        if published && !self.pending_log.is_empty() {
+        if !self.pending_log.is_empty() {
             if self.depth == 0 {
                 self.persist()?;
-            } else {
+            } else if published {
                 self.boundary_to_save = true;
             }
         }
