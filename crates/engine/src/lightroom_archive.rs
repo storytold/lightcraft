@@ -261,6 +261,12 @@ fn managed_files(directory: &Path) -> Result<Vec<Managed>, String> {
         if meta.file_type().is_symlink() || !meta.is_file() {
             continue;
         }
+        // An empty file is no archive (a complete one has a header): it is the name claimed by a
+        // publish without hard links that was interrupted before its rename. It is left alone (it
+        // may be another process's claim in progress), but never counts as saved, matched or kept.
+        if meta.len() == 0 {
+            continue;
+        }
         files.push(Managed { index, path: entry.path(), size: meta.len() });
     }
     Ok(files)
@@ -540,7 +546,8 @@ struct ArchiveRef<'a>(&'a CatalogImport, bool);
 
 impl Serialize for ArchiveRef<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut out = serializer.serialize_struct("CatalogImportArchive", 7)?;
+        let skipped = !self.0.skipped.is_empty();
+        let mut out = serializer.serialize_struct("CatalogImportArchive", if skipped { 9 } else { 7 })?;
         out.serialize_field("version", &FORMAT_VERSION)?;
         out.serialize_field("source", &self.0.source)?;
         out.serialize_field("photos", &PhotoSeq(&self.0.photos, self.1))?;
@@ -548,6 +555,15 @@ impl Serialize for ArchiveRef<'_> {
         out.serialize_field("members", &RowSeq(&self.0.members, None))?;
         out.serialize_field("collection_content", &RowSeq(&self.0.collection_content, None))?;
         out.serialize_field("warnings", &self.0.warnings)?;
+        // The images the import left out, with why. Without any, the fields are left out too, so an undamaged catalog
+        // archives byte for byte as before and reuses its older copy.
+        if skipped {
+            out.serialize_field("skipped", &self.0.skipped)?;
+            out.serialize_field("skipped_photos", &PhotoSeq(&self.0.skipped_photos, self.1))?;
+        } else {
+            out.skip_field("skipped")?;
+            out.skip_field("skipped_photos")?;
+        }
         out.end()
     }
 }
@@ -568,16 +584,25 @@ impl Serialize for PhotoRef<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let p = self.0;
         let skip = (!self.1).then_some("text");
-        let mut out = serializer.serialize_struct("CatalogPhotoArchive", 8)?;
+        let captioned = !p.caption.is_empty();
+        let mut out = serializer.serialize_struct("CatalogPhotoArchive", 10 + usize::from(captioned))?;
         out.serialize_field("source_id", &p.source_id)?;
         out.serialize_field("uuid", &p.uuid)?;
         out.serialize_field("path", &p.path)?;
         out.serialize_field("image", &RowRef(&p.image, None))?;
         out.serialize_field("settings", &p.settings)?;
+        out.serialize_field("untouched", &p.untouched)?;
         out.serialize_field("xmp", &p.xmp)?;
         out.serialize_field("keywords", &p.keywords)?;
         out.serialize_field("history", &RowSeq(&p.history, skip))?;
         out.serialize_field("snapshots", &RowSeq(&p.snapshots, skip))?;
+        // a caption only Lightroom's IPTC table holds is in no other column: the recovery copy keeps it (#4043). An
+        // empty one is left out, so a captionless catalog archives byte for byte as before and reuses its older copy.
+        if captioned {
+            out.serialize_field("caption", &p.caption)?;
+        } else {
+            out.skip_field("caption")?;
+        }
         out.end()
     }
 }
@@ -630,6 +655,9 @@ mod tests {
             collection_content: Vec::new(),
             warnings: Vec::new(),
             skipped: Vec::new(),
+            skipped_photos: Vec::new(),
+            keywords_read: true,
+            captions_read: true,
         }
     }
 
@@ -640,11 +668,13 @@ mod tests {
             path: "/photos/one.raw".into(),
             image: BTreeMap::from([("rating".into(), serde_json::json!(5)), ("opaque_blob".into(), serde_json::json!([1, 2, 3, 4]))]),
             settings: "s = { Exposure2012 = 0.75 }".into(),
+            untouched: false,
             xmp: "<xmp>decoded</xmp>".into(),
             keywords: vec!["Trips|Goa".into()],
             history: vec![BTreeMap::from([("text".into(), serde_json::json!("step")), ("curve".into(), serde_json::json!([0, 128, 255]))])],
             snapshots: vec![BTreeMap::from([("name".into(), serde_json::json!("before"))])],
             original: crate::lightroom_catalog::Original::Local,
+            caption: "Only in IPTC".into(),
         };
         CatalogImport {
             source: "source.lrcat".into(),
@@ -656,6 +686,9 @@ mod tests {
             collection_content: vec![BTreeMap::from([("rule".into(), serde_json::json!("rating > 3"))])],
             warnings: vec!["one warning".into()],
             skipped: Vec::new(),
+            skipped_photos: Vec::new(),
+            keywords_read: true,
+            captions_read: true,
         }
     }
 
@@ -728,6 +761,7 @@ mod tests {
                     path: format!("/photos/{index}.raw"),
                     image: BTreeMap::new(),
                     settings: if history { String::new() } else { bulk.clone() },
+                    untouched: false,
                     xmp: String::new(),
                     keywords: Vec::new(),
                     history: vec![BTreeMap::from([
@@ -736,6 +770,7 @@ mod tests {
                     ])],
                     snapshots: vec![BTreeMap::from([("name".into(), serde_json::json!("Before")), ("text".into(), serde_json::json!("s = {}"))])],
                     original: crate::lightroom_catalog::Original::Local,
+                    caption: String::new(),
                 }
             })
             .collect();
@@ -805,12 +840,55 @@ mod tests {
         assert_eq!(decoded["photos"][0]["history"].as_array().unwrap().len(), 1);
         assert_eq!(decoded["photos"][0]["history"][0]["curve"], serde_json::json!([0, 128, 255]));
         assert_eq!(decoded["photos"][0]["snapshots"].as_array().unwrap().len(), 1);
+        // the caption from Lightroom's IPTC table, read back as the photo had it (#4043)
+        let photo: CatalogPhoto = serde_json::from_value(decoded["photos"][0].clone()).unwrap();
+        assert_eq!(photo.caption, "Only in IPTC");
         assert_eq!(decoded["collections"].as_array().unwrap().len(), 1);
         assert_eq!(decoded["collections"][0]["name"], serde_json::json!("Keepers"));
         assert_eq!(decoded["members"].as_array().unwrap().len(), 1);
         assert_eq!(decoded["members"][0]["image"], serde_json::json!(7));
         assert_eq!(decoded["collection_content"].as_array().unwrap().len(), 1);
         assert_eq!(decoded["warnings"], serde_json::json!(["one warning"]));
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    /// An archive written before captions were archived has no `caption` field. A captionless catalog still archives
+    /// without one, so storing it again reuses that copy (deduplication compares bytes) instead of adding one that
+    /// retires another, and it reads back with an empty caption (#4043).
+    #[test]
+    fn a_captionless_catalog_reuses_its_archive_from_before_captions() {
+        let path = tempdir();
+        let mut input = rich_data();
+        input.photos[0].caption.clear();
+        // the copy an earlier build wrote: this archive's JSON without the caption field it did not know, recompressed
+        let written = store(&path, &rich_data()).unwrap().path;
+        let json = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&fs::read(&written).unwrap()[HEADER.len()..], MAX_ARCHIVE_BYTES as usize)
+            .unwrap();
+        let json = String::from_utf8(json).unwrap().replace(r#","caption":"Only in IPTC""#, "");
+        assert!(!json.contains("caption"), "the earlier format has no caption field");
+        assert!(!json.contains("skipped"), "nor any for skipped images, which this catalog has none of");
+        fs::remove_file(&written).unwrap();
+        let older = path.join("lightroom-import-0.lca");
+        let mut bytes = Vec::new();
+        {
+            let mut sink = BoundedWriter { inner: &mut bytes, total: 0 };
+            sink.write_all(HEADER).unwrap();
+            let mut compressor = ZlibWriter::new(&mut sink);
+            compressor.write_all(json.as_bytes()).unwrap();
+            compressor.finish().unwrap();
+        }
+        fs::write(&older, bytes).unwrap();
+        let decoded = crate::lightroom_fixture::read_archive(&older);
+        let photo: CatalogPhoto = serde_json::from_value(decoded["photos"][0].clone()).unwrap();
+        assert_eq!(photo.caption, "", "an archive without captions reads as captionless");
+        assert_eq!(photo.uuid, "uuid-7");
+        assert_eq!(store(&path, &input).unwrap().path, older);
+        assert_eq!(managed_count(&path), 1);
+        // a caption still makes a new copy that keeps it
+        input.photos[0].caption = "Only in IPTC".into();
+        let captioned = store(&path, &input).unwrap().path;
+        assert_ne!(captioned, older);
+        assert_eq!(crate::lightroom_fixture::read_archive(&captioned)["photos"][0]["caption"], serde_json::json!("Only in IPTC"));
         fs::remove_dir_all(path).unwrap();
     }
 
@@ -909,7 +987,10 @@ mod tests {
     fn publishes_on_a_volume_without_hard_links() {
         let path = tempdir();
         let _no_links = lightcraft_catalog::safe_file::without_hard_links();
+        let fallbacks = lightcraft_catalog::safe_file::fallback_publishes_on_this_thread;
+        let before = fallbacks();
         let first = store(&path, &rich_data()).unwrap().path;
+        assert!(fallbacks() > before, "the archive was published by the fallback, not a hard link");
         assert!(fs::read(&first).unwrap().starts_with(HEADER));
         // retention and dedup still work: a new archive gets the next name, the same data reuses it
         let second = store(&path, &data("other.lrcat".into())).unwrap().path;
@@ -918,6 +999,21 @@ mod tests {
         let mut names: Vec<_> = fs::read_dir(&path).unwrap().map(|entry| entry.unwrap().file_name()).collect();
         names.sort();
         assert_eq!(names, ["lightroom-import-0.lca", "lightroom-import-1.lca"], "no temporary left behind");
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    /// A publish without hard links that died after claiming the name leaves an empty file there:
+    /// it is not an archive, so it is not reused, not kept in place of a real one, and not replaced.
+    #[test]
+    fn an_empty_file_left_by_an_interrupted_publish_is_not_an_archive() {
+        let path = tempdir();
+        let claimed = path.join("lightroom-import-0.lca");
+        File::create(&claimed).unwrap();
+        let stored = store(&path, &rich_data()).unwrap();
+        assert_ne!(stored.path, claimed, "the empty file is not taken for the archive");
+        assert!(fs::read(&stored.path).unwrap().starts_with(HEADER));
+        assert!(claimed.exists(), "a claim in progress is left alone");
+        assert!(managed_files(&path).unwrap().iter().all(|entry| entry.size > 0));
         fs::remove_dir_all(path).unwrap();
     }
 

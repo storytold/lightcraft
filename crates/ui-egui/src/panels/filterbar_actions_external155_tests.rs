@@ -9,8 +9,9 @@ use serde_json::json;
 const SAVE: &str = "button:filterSave";
 const CLEAR: &str = "button:filterClear";
 
-/// Whether the control takes a click: the framework leaves a disabled control's egui widget registered as enabled (so
-/// it can keep keyboard focus), but it senses no click.
+/// Whether the control takes a click: a disabled control's egui widget is registered as enabled while it still has
+/// keyboard focus, and one that was enabled a moment ago still reads as enabled, so this only suits a control that
+/// has been disabled from the start.
 fn clickable(h: &Headless, widget: &str) -> bool {
     let r = response(h, widget);
     r.enabled() && r.sense.senses_click()
@@ -152,8 +153,14 @@ fn filterbar_actions_external155_clear_real_release_resets_complete_filter_searc
         assert_eq!(h.app.session.active(), active);
         assert_eq!(h.app.session.undo.len(), undo);
         assert_eq!(h.app.ui.view, ViewMode::PhotoGrid);
-        assert!(!clickable(&h, CLEAR));
-        assert!(!clickable(&h, SAVE));
+        // the disabled controls do nothing when clicked
+        for widget in [SAVE, CLEAR] {
+            ask(&mut h, "ui.clickWidget", json!({"id": widget}));
+            assert!(h.app.ui.dialog.is_none(), "clicking {widget} opened no dialog");
+            assert_eq!(h.app.session.filter, Default::default(), "clicking {widget} changed no filter");
+            assert_eq!(visible(&mut h), all, "clicking {widget} changed nothing shown");
+            assert_eq!(h.app.session.undo.len(), undo, "clicking {widget} added no undo step");
+        }
         ask(&mut h, "ui.key", json!({"key": "2"}));
         assert_eq!(h.app.session.catalog.photo(PhotoId(102)).unwrap().rating, 2, "mouse Clear releases keyboard ownership to grid shortcuts");
     }

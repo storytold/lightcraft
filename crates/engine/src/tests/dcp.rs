@@ -27,6 +27,7 @@ fn swapping_profile(name: &str) -> DcpProfile {
         name: name.into(),
         camera_model: "LightCraft Test Camera".into(),
         color: ColorData { illuminant: [21, 0], color_matrix: [Some(xyz_to_cam), None], ..Default::default() },
+        default_black_render: 0,
     }
 }
 
@@ -68,6 +69,47 @@ fn a_profile_without_a_tone_curve_keeps_the_photos_contrast() {
     let (_, info) = crate::files::load_bytes_with(&dng, 64, Some(&curved)).unwrap();
     let tone = info.camera_tone.expect("the profile's tone curve");
     assert!((tone.apply(0.18) - 0.45).abs() < 0.01, "{}", tone.apply(0.18));
+}
+
+/// A file reached through several of the given paths (its folder, an enclosing folder, itself, another
+/// spelling of itself) is one profile: one row in `imported` (#5728).
+#[test]
+fn a_file_given_more_than_once_is_listed_once() {
+    let dir = temp_dir("twice");
+    let sub = dir.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let file = sub.join("Swap.dcp");
+    std::fs::write(&file, write_dcp(&swapping_profile("Swap")).unwrap()).unwrap();
+    let paths = [dir.clone(), sub.clone(), file.clone(), sub.join("..").join("sub").join("Swap.dcp")];
+    let mut s = Session::new().with_fs();
+    let r = s.execute("profile.import", &json!({"paths": paths.map(|p| p.to_string_lossy().to_string())})).unwrap();
+    assert_eq!(r["imported"].as_array().unwrap().len(), 1, "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Process V18 (`lightcraft_pipeline::default_tone`): a profile without a tone curve marks the source for the fitted
+/// default curve, at the camera's exposure offset; a profile with a curve, or no profile, does not. Up to V17 the base
+/// tone stays the file's own.
+#[test]
+fn a_profile_without_a_tone_curve_gets_the_default_curve_from_v18() {
+    use lightcraft_develop::{DevelopSettings, Process};
+    use lightcraft_raw::profile::ToneCurve;
+    let dng = crate::tests_xmp::synthetic_dng_with(None, Default::default());
+    let (_, plain) = crate::files::load_bytes(&dng, 64).unwrap();
+    assert_eq!(plain.default_tone, None);
+    let (_, info) = crate::files::load_bytes_with(&dng, 64, Some(&swapping_profile("Swap"))).unwrap();
+    let ev = info.default_tone.expect("a profile without a tone curve marks the source");
+    let mut curved = swapping_profile("Curved");
+    curved.color.profile.tone_curve = ToneCurve::from_tag(&[0.0, 0.0, 0.18, 0.45, 1.0, 1.0]);
+    assert_eq!(crate::files::load_bytes_with(&dng, 64, Some(&curved)).unwrap().1.default_tone, None);
+    let on = |p: Process| DevelopSettings { process: p.version(), ..Default::default() };
+    let (v17, v18) = (
+        lightcraft_pipeline::finish::base_tone(&on(Process::V17), &info, 1.0),
+        lightcraft_pipeline::finish::base_tone(&on(Process::V18), &info, 1.0),
+    );
+    let lr = lightcraft_pipeline::default_tone::curve(ev).unwrap();
+    assert!((v18.apply(0.18) - lr.apply(0.18)).abs() < 0.01, "{} vs {}", v18.apply(0.18), lr.apply(0.18));
+    assert!((v17.apply(0.18) - lr.apply(0.18)).abs() > 0.01, "V17 keeps the file's own tone: {}", v17.apply(0.18));
 }
 
 #[test]
@@ -135,6 +177,13 @@ fn import_choose_cache_persist_and_delete() {
     assert!(s.media.camera_profiles.contains_key(&dcp_id));
     assert_eq!(s.catalog.photo(id).unwrap().develop.profile.id, dcp_id);
     assert_eq!(s.profile_info(&dcp_id).map(|(_, g)| g), Some("Camera Profiles"));
+    // renamed: the id, so photos keep the profile
+    s.execute("profile.renameImported", &json!({"id": dcp_id, "name": "My D750"})).unwrap();
+    assert_eq!(s.profile_info(&dcp_id).map(|(n, _)| n), Some("My D750"));
+    assert_eq!(s.catalog.photo(id).unwrap().develop.profile.id, dcp_id);
+    // renamed to the name it has: nothing to refuse (camera profiles of other bodies may share a name, presets
+    // look names up among the LUT profiles only)
+    s.execute("profile.renameImported", &json!({"id": dcp_id, "name": "My D750"})).unwrap();
     // deleted: photos using it develop with their file's own colour, the library's copy goes
     let file = s.dcp_profiles[0].file.clone();
     s.execute("profile.deleteImported", &json!({"id": dcp_id})).unwrap();
@@ -142,6 +191,98 @@ fn import_choose_cache_persist_and_delete() {
     let p = s.catalog.photo(id).unwrap().clone();
     assert!(s.media.camera_profile_of(&p).is_none());
     assert!(s.execute("develop.profile", &json!({"id": dcp_id})).is_err(), "no longer a known profile");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A camera profile renamed since is found again when its file is imported again: no second entry or copy.
+#[test]
+fn a_renamed_camera_profile_imported_again_is_the_profile_there_is() {
+    let dir = temp_dir("renamed");
+    let (lib, file) = (dir.join("lib"), dir.join("Swap.dcp"));
+    std::fs::write(&file, write_dcp(&swapping_profile("Swap")).unwrap()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let import = |s: &mut Session| s.execute("profile.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = import(&mut s)["imported"][0]["id"].as_str().unwrap().to_string();
+    s.execute("profile.renameImported", &json!({"id": id, "name": "My Swap"})).unwrap();
+    let again = import(&mut s);
+    assert_eq!(again["imported"][0]["id"], id.as_str(), "the profile there is: {again}");
+    assert_eq!(again["imported"][0]["existing"], true, "{again}");
+    assert_eq!(s.dcp_profiles.len(), 1);
+    assert_eq!(s.profile_info(&id).map(|(n, _)| n), Some("My Swap"), "the name the user gave it stays");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A camera profile whose copy was missing when the library opened (so it isn't loaded), restored since: importing
+/// it again is the profile there is, not a second one.
+#[test]
+fn a_camera_profile_missing_at_open_and_restored_imported_again_is_the_profile_there_is() {
+    let dir = temp_dir("restored");
+    let (lib, file) = (dir.join("lib"), dir.join("Swap.dcp"));
+    std::fs::write(&file, write_dcp(&swapping_profile("Swap")).unwrap()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let import = |s: &mut Session| s.execute("profile.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = import(&mut s)["imported"][0]["id"].as_str().unwrap().to_string();
+    let copy = std::path::PathBuf::from(&s.dcp_profiles[0].file);
+    let aside = dir.join("aside.dcp");
+    s.close_library().unwrap();
+    drop(s);
+    std::fs::rename(&copy, &aside).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert!(!s.media.camera_profiles.contains_key(&id), "missing at open: not loaded");
+    std::fs::rename(&aside, &copy).unwrap();
+    let again = import(&mut s);
+    assert_eq!(again["imported"][0]["id"], id.as_str(), "the profile there is: {again}");
+    assert_eq!(s.dcp_profiles.len(), 1, "{:?}", s.dcp_profiles);
+    assert!(s.media.camera_profiles.contains_key(&id), "usable again without reopening the library");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The library's copy of a camera profile changed since it was loaded: a file with the copy's bytes, imported, is
+/// that profile (not a second one), and what renders from then on is what the copy holds now.
+#[test]
+fn a_camera_profile_whose_copy_changed_since_it_was_loaded_imported_again_is_the_profile_there_is() {
+    let dir = temp_dir("changed-copy");
+    let (lib, first, changed) = (dir.join("lib"), dir.join("Swap.dcp"), dir.join("Changed.dcp"));
+    std::fs::write(&first, write_dcp(&swapping_profile("Swap")).unwrap()).unwrap();
+    let new_bytes = write_dcp(&swapping_profile("Changed")).unwrap();
+    std::fs::write(&changed, &new_bytes).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let import = |s: &mut Session, f: &std::path::Path| s.execute("profile.import", &json!({"paths": [f.to_string_lossy()]})).unwrap();
+    let id = import(&mut s, &first)["imported"][0]["id"].as_str().unwrap().to_string();
+    let before = s.media.camera_profiles[&id].fingerprint;
+    std::fs::write(&s.dcp_profiles[0].file, &new_bytes).unwrap();
+    let again = import(&mut s, &changed);
+    assert_eq!(again["imported"][0]["id"], id.as_str(), "the profile there is: {again}");
+    assert_eq!(s.dcp_profiles.len(), 1, "{:?}", s.dcp_profiles);
+    let now = s.media.camera_profiles[&id].fingerprint;
+    assert_ne!(now, before, "renders with what its copy holds now");
+    assert_eq!(now, crate::media::LoadedCameraProfile::parse(&new_bytes).unwrap().fingerprint);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With no library on disk an entry points at the user's own file. Another profile written there and imported is a
+/// profile of its own: the one loaded before stays as it is, for the photos that use it.
+#[test]
+fn a_camera_profile_file_overwritten_without_a_library_is_a_new_profile_when_imported() {
+    let dir = temp_dir("overwritten");
+    let file = dir.join("Swap.dcp");
+    std::fs::write(&file, write_dcp(&swapping_profile("Swap")).unwrap()).unwrap();
+    let mut s = Session::new().with_fs();
+    let import = |s: &mut Session| s.execute("profile.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let first = import(&mut s)["imported"][0]["id"].as_str().unwrap().to_string();
+    let before = s.media.camera_profiles[&first].fingerprint;
+    std::fs::write(&file, write_dcp(&swapping_profile("Changed")).unwrap()).unwrap();
+    let changed = import(&mut s);
+    assert_ne!(changed["imported"][0]["existing"], true, "{changed}");
+    assert_ne!(changed["imported"][0]["id"], first.as_str(), "{changed}");
+    assert_eq!(s.media.camera_profiles[&first].fingerprint, before, "the first profile renders as before");
+    let again = import(&mut s);
+    assert_eq!(again["imported"][0]["id"], changed["imported"][0]["id"], "{again}");
+    assert_eq!(s.dcp_profiles.len(), 2, "{:?}", s.dcp_profiles);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -491,7 +632,7 @@ fn a_profile_that_cannot_be_copied_fails_on_its_own() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A file that is neither a `.cube`, a `.dcp` nor a `.zip` is reported as failed instead of being passed over.
+/// A file that is neither a `.cube`, a `.dcp`, an `.xmp` nor a `.zip` is reported as failed instead of being passed over.
 #[test]
 fn importing_an_unsupported_profile_file_reports_it() {
     let dir = temp_dir("unsupported");
@@ -500,27 +641,54 @@ fn importing_an_unsupported_profile_file_reports_it() {
     let mut s = Session::new();
     let r = s.execute("profile.import", &json!({"paths": [notes.to_string_lossy()]})).unwrap();
     assert_eq!(r["imported"].as_array().map(Vec::len), Some(0), "{r}");
-    assert_eq!(r["failed"], json!([["notes", "not a .cube, .dcp or .zip file"]]), "{r}");
+    assert_eq!(r["failed"], json!([["notes", "not a .cube, .dcp, .xmp or .zip file"]]), "{r}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A library copy that can't be removed keeps its profile: the command fails and nothing is forgotten, so the
-/// library never holds a profile file it no longer lists (CodeRabbit on #1063).
+/// A library copy that can't be removed after `prefs.json` saves does not undo the deletion: the profile is forgotten
+/// and saved as deleted, and the copy that stayed behind is reported in `failed` as `[file, reason]` (matching
+/// `profile.deleteImported` for LUT profiles, #7164). A copy already gone (`NotFound`) reports no failure.
 #[test]
-fn a_profile_whose_copy_cannot_be_deleted_stays() {
-    let dir = temp_dir("delete-fails");
+fn a_profile_whose_copy_cannot_be_deleted_is_forgotten_and_reported() {
+    for cmd in ["profile.deleteCamera", "profile.deleteImported"] {
+        let dir = temp_dir(&format!("delete-fails-{}", cmd.replace('.', "-")));
+        let (mut s, _, dcp_id) = library_with_profile(&dir);
+        s.execute("profile.favorite", &json!({"id": dcp_id})).unwrap();
+        let file = s.dcp_profiles.iter().find(|p| p.id == dcp_id).map(|p| PathBuf::from(&p.file)).unwrap();
+        // a folder in the copy's place: removing it as a file fails (as a file in use does)
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir_all(&file).unwrap();
+        let r = s.execute(cmd, &json!({"id": dcp_id})).unwrap();
+        assert_eq!(r["deleted"], dcp_id.as_str(), "{cmd}: {r}");
+        let failed = r["failed"].as_array().expect("failed array");
+        assert_eq!(failed.len(), 1, "{cmd}: {r}");
+        assert_eq!(failed[0][0], file.display().to_string(), "{cmd}: {r}");
+        assert!(failed[0][1].as_str().is_some_and(|m| !m.is_empty()), "{cmd}: {r}");
+        assert!(s.dcp_profiles.iter().all(|p| p.id != dcp_id), "{cmd}: forgotten");
+        assert!(!s.media.camera_profiles.contains_key(&dcp_id), "{cmd}: unloaded");
+        assert!(!s.profile_favorites.contains(&dcp_id), "{cmd}: dropped from favourites");
+        assert!(!s.profile_recent.contains(&dcp_id), "{cmd}: dropped from recent");
+        assert!(file.is_dir(), "{cmd}: unremovable entry stayed");
+        s.close_library().unwrap();
+        drop(s);
+        // Reopening confirms the deletion was saved in `prefs.json`.
+        let mut s = Session::new().with_fs();
+        s.open_library(dir.join("lib"), false).unwrap();
+        assert!(s.dcp_profiles.is_empty(), "{cmd}: stays deleted after reopen");
+        s.close_library().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // gone already: deleting forgets it with an empty `failed` list
+    let dir = temp_dir("delete-already-gone");
     let (mut s, _, dcp_id) = library_with_profile(&dir);
     let file = s.dcp_profiles.iter().find(|p| p.id == dcp_id).map(|p| PathBuf::from(&p.file)).unwrap();
-    // a folder in the copy's place: removing it as a file fails (as a file in use does)
     std::fs::remove_file(&file).unwrap();
-    std::fs::create_dir_all(&file).unwrap();
-    let r = s.execute("profile.deleteCamera", &json!({"id": dcp_id}));
-    assert!(r.is_err(), "{r:?}");
-    assert!(s.dcp_profiles.iter().any(|p| p.id == dcp_id), "the profile is still listed");
-    // gone already: deleting just forgets it
-    std::fs::remove_dir_all(&file).unwrap();
-    s.execute("profile.deleteCamera", &json!({"id": dcp_id})).unwrap();
+    let r = s.execute("profile.deleteCamera", &json!({"id": dcp_id})).unwrap();
+    assert_eq!(r["deleted"], dcp_id.as_str(), "{r}");
+    assert_eq!(r["failed"], json!([]), "{r}");
     assert!(s.dcp_profiles.iter().all(|p| p.id != dcp_id));
+    s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -547,7 +715,9 @@ fn deleting_a_profile_never_follows_dot_dot_out_of_the_profiles_folder() {
 #[test]
 fn a_damaged_camera_profile_is_not_offered_until_its_file_is_back() {
     let dir = temp_dir("damaged");
-    let (mut s, _id, dcp_id) = library_with_profile(&dir);
+    let (mut s, id, dcp_id) = library_with_profile(&dir);
+    // whether automation reports the photo's profile as missing (it keeps the id and renders without it)
+    let missing = |s: &mut Session| s.execute("develop.get", &json!({"id": id.0})).unwrap()["profile"].get("missing").is_some();
     let file = std::path::PathBuf::from(&s.dcp_profiles[0].file);
     s.persist().unwrap();
     s.close_library().unwrap();
@@ -561,12 +731,14 @@ fn a_damaged_camera_profile_is_not_offered_until_its_file_is_back() {
     let menu = s.profile_menu().to_string();
     assert!(!menu.contains(&dcp_id), "not in the profile menu: {menu}");
     assert!(s.execute("develop.profile", &json!({"id": dcp_id})).is_err(), "not accepted");
+    assert!(missing(&mut s), "the photo that uses it reports it missing");
     s.close_library().unwrap();
     drop(s);
     std::fs::write(&file, good).unwrap();
     let mut s = Session::new().with_fs();
     s.open_library(dir.join("lib"), false).unwrap();
     assert!(s.imported_profiles().iter().any(|p| p.0 == dcp_id), "offered again");
+    assert!(!missing(&mut s), "and no longer missing");
     s.execute("develop.profile", &json!({"id": dcp_id})).unwrap();
     s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -579,7 +751,14 @@ fn a_lut_group_named_camera_profiles_joins_the_camera_profiles_group() {
     let dir = temp_dir("group");
     let (mut s, _id, dcp_id) = library_with_profile(&dir);
     for (id, group) in [("lut:a", crate::cmd::dcp_profiles::DCP_GROUP), ("lut:z", "Zebra")] {
-        s.lut_profiles.push(crate::cmd::lut_profiles::LutProfile { id: id.into(), name: id.into(), group: group.into(), file: String::new() });
+        s.lut_profiles.push(crate::cmd::lut_profiles::LutProfile {
+            id: id.into(),
+            name: id.into(),
+            group: group.into(),
+            file: String::new(),
+            look: None,
+            imported_as: None,
+        });
     }
     let menu = s.profile_menu();
     let groups: Vec<&str> = menu["groups"].as_array().unwrap().iter().filter_map(|g| g["name"].as_str()).collect();
@@ -611,6 +790,56 @@ fn an_oversized_camera_profile_is_refused_while_it_is_read() {
     let r = s.execute("profile.import", &json!({"paths": [big.to_string_lossy()]})).unwrap();
     assert_eq!(r["imported"], json!([]), "{r}");
     assert_eq!(r["failed"][0][1], json!("the camera profile is larger than 64 MiB"), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `.dcp` whose camera model gives no slug (non-ASCII) and whose file is named for a Windows device (`NUL.dcp`):
+/// its id is `dcp:nul`, and its copy in Profiles/ is not named `nul.dcp` (on Windows that writes to the null device,
+/// and the profile is missing the next time the library opens). Every kind of profile names its copy through the one
+/// function that steers clear of those names.
+#[test]
+fn a_copy_never_takes_a_windows_device_name() {
+    let dir = temp_dir("devicename");
+    let (lib, files) = (dir.join("lib"), dir.join("files"));
+    std::fs::create_dir_all(&files).unwrap();
+    let mut p = swapping_profile("");
+    p.camera_model = "日本".into();
+    let f = files.join("NUL.dcp");
+    std::fs::write(&f, write_dcp(&p).unwrap()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let r = s.execute("profile.import", &json!({"paths": [f.to_string_lossy()]})).unwrap();
+    assert_eq!(r["failed"], json!([]), "{r}");
+    let copy = std::path::Path::new(&s.dcp_profiles[0].file).to_path_buf();
+    assert!(copy.is_file() && copy.starts_with(&lib), "{}", copy.display());
+    let stem = copy.file_stem().unwrap().to_string_lossy().to_ascii_lowercase();
+    let base = stem.split('.').next().unwrap().to_string();
+    let reserved = ["con", "prn", "aux", "nul"].contains(&base.as_str())
+        || (base.len() == 4 && (base.starts_with("com") || base.starts_with("lpt")) && base.ends_with(|c: char| c.is_ascii_digit()));
+    assert!(!reserved, "{}", copy.display());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A library whose Profiles folder can't be made (a file stands where it goes): each `.cube`, XMP and `.dcp` file is
+/// a `failed` row of its own, as a copy that can't be written is, and the command still succeeds. Before, the `.cube`
+/// and `.dcp` halves failed the whole command.
+#[test]
+fn a_profiles_folder_that_cant_be_made_fails_each_file() {
+    let dir = temp_dir("nofolder");
+    let (lib, files) = (dir.join("lib"), dir.join("files"));
+    std::fs::create_dir_all(&files).unwrap();
+    std::fs::write(files.join("cam.dcp"), write_dcp(&swapping_profile("Cam")).unwrap()).unwrap();
+    std::fs::write(files.join("warm.cube"), "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n").unwrap();
+    let look = crate::tests::look_profiles::look_xmp("No Folder", Some("No Folder Pack"), "AB12", r#"crs:Contrast2012="+30""#, None);
+    std::fs::write(files.join("look.xmp"), look).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let profiles = lib.join("Profiles");
+    let _ = std::fs::remove_dir_all(&profiles);
+    std::fs::write(&profiles, b"in the way").unwrap();
+    let r = s.execute("profile.import", &json!({"paths": [files.to_string_lossy()]})).unwrap();
+    assert_eq!(r["failed"].as_array().unwrap().len(), 3, "one row per file: {r}");
+    assert_eq!(r["imported"], json!([]), "{r}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -705,5 +934,285 @@ fn a_read_with_another_camera_profile_leaves_the_photos_cached_decode() {
     std::fs::remove_file(dir.join("files").join("IMG_0003.dng")).unwrap();
     let again = s.sources_with(&[(id, None)], SourceLevel::Preview);
     assert!(again[0].1.is_ok(), "{:?}", again[0].1.as_ref().err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A merge that changes the camera profile and the balance choice measures the scan as the new
+/// profile decodes it, as choosing the profile first and then the choice does.
+#[test]
+fn a_merge_changing_profile_and_balance_choice_measures_the_new_profile() {
+    let dir = temp_dir("merge-choice");
+    let (mut s, id, dcp_id) = library_with_profile(&dir);
+    let measured = |s: &Session| s.develop_of(id).unwrap().negative.measured;
+    s.execute("develop.profile", &json!({"id": "lc.color"})).unwrap();
+    s.execute("develop.negative", &json!({})).unwrap();
+    let old = measured(&s);
+    // the profile first, then the choice
+    s.execute("develop.profile", &json!({"id": dcp_id})).unwrap();
+    s.execute("develop.negative", &json!({"balance": "scene"})).unwrap();
+    let step_by_step = measured(&s);
+    assert_ne!(step_by_step, old, "the profile changes the measurement, or the test shows nothing");
+    // both in one merge, from the same start
+    s.execute("develop.profile", &json!({"id": "lc.color"})).unwrap();
+    s.execute("develop.negative", &json!({"balance": "neutral", "measure": true})).unwrap();
+    assert_eq!(measured(&s), old);
+    s.execute("develop.merge", &json!({"settings": {"profile": {"id": dcp_id}, "negative": {"measure_neutral": false}}})).unwrap();
+    assert_eq!(measured(&s), step_by_step);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A library with the camera profile `Swap` imported and a raw in `files`.
+fn library_with_profile_and_raw(dir: &std::path::Path) -> (Session, PathBuf, String) {
+    let (lib, files) = (dir.join("lib"), dir.join("files"));
+    std::fs::create_dir_all(&files).unwrap();
+    let raw = files.join("IMG_0007.dng");
+    std::fs::write(&raw, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    std::fs::write(files.join("Swap.dcp"), write_dcp(&swapping_profile("Swap")).unwrap()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let r = s.execute("profile.import", &json!({"paths": [files.join("Swap.dcp").to_string_lossy()]})).unwrap();
+    let dcp_id = r["imported"][0]["id"].as_str().unwrap().to_string();
+    (s, raw, dcp_id)
+}
+
+fn auto_preset(id: &str, temp: f64, tint: f64, profile: &str) -> lightcraft_develop::Preset {
+    lightcraft_develop::Preset {
+        id: id.into(),
+        name: id.into(),
+        group: "User Presets".into(),
+        settings: json!({"wb": {"mode": "auto", "temp": temp, "tint": tint, "scale": "kelvin"}, "profile": {"id": profile}}),
+        favorite: false,
+        builtin: false,
+    }
+}
+
+/// Import `raw` with `preset` (a session that has the presets and profiles).
+fn import_raw_with(s: &mut Session, raw: &std::path::Path, preset: Option<lightcraft_develop::Preset>) -> std::sync::Arc<lightcraft_catalog::Photo> {
+    let mut job = crate::import::ImportJob::new(s, crate::import::ImportOptions { preset, ..Default::default() }).unwrap();
+    let prepared = job.prepare(&[raw.to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+    crate::import::commit_prepared(s, &job.opts, job.now(), prepared).unwrap();
+    s.catalog.photos().next().unwrap().clone()
+}
+
+/// A preset that names Auto and an imported camera profile gives the photo the Auto of its pixels developed with that
+/// profile: the one `preset.apply` gives it.
+#[test]
+fn an_auto_preset_with_a_camera_profile_gets_the_auto_of_the_profiles_pixels() {
+    let dir = temp_dir("auto-preset-profile");
+    let (mut s, raw, dcp_id) = library_with_profile_and_raw(&dir);
+    let preset = auto_preset("user.0.auto-dcp", 3000.0, 40.0, &dcp_id);
+    s.presets.push(preset.clone());
+    let p = import_raw_with(&mut s, &raw, Some(preset));
+    assert_eq!(p.develop.profile.id, dcp_id);
+    let imported = p.develop.wb;
+    s.execute("library.select", &json!({"ids": [p.id.0], "active": p.id.0})).unwrap();
+    s.execute("preset.apply", &json!({"id": "user.0.auto-dcp"})).unwrap();
+    let own = s.develop_of(p.id).unwrap().wb;
+    assert_ne!((own.temp, own.tint), (3000.0, 40.0), "the photo's own Auto must differ from the preset's numbers");
+    assert_eq!((imported.temp, imported.tint), (own.temp, own.tint));
+}
+
+/// The Auto `settings` give photo `id`, worked out on a thumbnail read with the camera profile `settings` name.
+pub(crate) fn own_auto_with(
+    s: &mut Session,
+    id: lightcraft_catalog::PhotoId,
+    settings: &lightcraft_develop::DevelopSettings,
+) -> lightcraft_develop::WhiteBalance {
+    let (src, info) = s.sources_with(&[(id, Some(std::sync::Arc::new(settings.clone())))], crate::media::SourceLevel::Thumb).remove(0).1.unwrap();
+    let mut d = settings.clone();
+    crate::work_out_auto_wb(&src, &info, &mut d);
+    d.wb
+}
+
+/// A camera profile that changes between the import's reads and the commit (deleted, replaced, or added where the settings
+/// name one that was missing): the Auto read with the old one is of pixels the photo no longer develops from, so it is not
+/// stored, neither for a plain raw nor for a converted negative. A profile the settings don't name changes nothing.
+#[test]
+fn an_auto_read_with_a_camera_profile_that_changed_since_is_not_used() {
+    use crate::import::{ImportJob, ImportOptions, commit_prepared};
+    let dir = temp_dir("auto-stale-profile");
+    let numbers = |wb: &lightcraft_develop::WhiteBalance| (wb.temp, wb.tint);
+    let import = |negative: bool, missing_first: bool, change: &dyn Fn(&mut Session, &str)| {
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut s, raw, id) = library_with_profile_and_raw(&dir);
+        let mut preset = auto_preset("user.0.stale", 3000.0, 40.0, &id);
+        if negative {
+            preset.settings["negative"] = json!({"enabled": true});
+        }
+        let profile = s.media.camera_profiles.get(&id).map(|p| (p.profile.clone(), p.fingerprint)).unwrap();
+        if missing_first {
+            s.media.camera_profiles.remove(&id);
+        }
+        let mut job = ImportJob::new(&mut s, ImportOptions { preset: Some(preset), ..Default::default() }).unwrap();
+        let prepared = job.prepare(&[raw.to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+        if missing_first {
+            s.media.camera_profiles.insert(id.clone(), crate::media::LoadedCameraProfile { profile: profile.0, fingerprint: profile.1 });
+        }
+        change(&mut s, &id);
+        let report = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+        (numbers(&s.catalog.photos().next().unwrap().develop.wb), report.not_measured.len())
+    };
+    let replace = |s: &mut Session, id: &str| {
+        let profile = std::sync::Arc::new(swapping_profile("Other"));
+        s.media.camera_profiles.insert(id.into(), crate::media::LoadedCameraProfile { profile, fingerprint: 77 });
+    };
+    let presets = (3000.0, 40.0);
+    for negative in [false, true] {
+        let (own, unmeasured) = import(negative, false, &|_, _| {});
+        assert_ne!(own, presets, "negative {negative}: the photo's own Auto");
+        assert_eq!(unmeasured, 0);
+        assert_eq!(import(negative, false, &|s, _| replace(s, "dcp:unrelated")), (own, 0), "negative {negative}: another profile added");
+        let stale = (presets, usize::from(negative));
+        assert_eq!(import(negative, false, &|s, id| drop(s.media.camera_profiles.remove(id))), stale, "negative {negative}: deleted");
+        assert_eq!(import(negative, false, &replace), stale, "negative {negative}: replaced");
+        assert_eq!(import(negative, true, &|_, _| {}), stale, "negative {negative}: added since");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The import look (a default preset's) may name another camera profile than the photo's settings do: it is measured
+/// on a read made with its own profile, not on the settings' read and not left on the preset's numbers.
+#[test]
+fn an_import_look_with_another_camera_profile_does_not_use_the_settings_read() {
+    let dir = temp_dir("auto-look-profile");
+    let (mut s, raw, dcp_id) = library_with_profile_and_raw(&dir);
+    s.presets.push(auto_preset("user.1.look", 3000.0, 40.0, &dcp_id));
+    s.import_defaults.raw_preset = Some("user.1.look".into());
+    let p = import_raw_with(&mut s, &raw, Some(auto_preset("user.2.own", 2500.0, -10.0, "lc.vivid")));
+    assert_eq!(p.develop.profile.id, "lc.vivid");
+    let look = p.import_look.as_ref().expect("the default preset's look");
+    assert_eq!(look.profile.id, dcp_id);
+    let (own_look, own_settings) = (own_auto_with(&mut s, p.id, look), own_auto_with(&mut s, p.id, &p.develop));
+    assert_eq!((look.wb.temp, look.wb.tint), (own_look.temp, own_look.tint), "the Auto on a read made with the look's profile");
+    assert_eq!((p.develop.wb.temp, p.develop.wb.tint), (own_settings.temp, own_settings.tint), "the Auto on the settings' profile");
+    assert_ne!((look.wb.temp, look.wb.tint), (p.develop.wb.temp, p.develop.wb.tint), "the profiles differ: so do the Autos");
+    assert_ne!((p.develop.wb.temp, p.develop.wb.tint), (2500.0, -10.0), "the settings' own Auto");
+}
+
+/// A disk store whose `prefs.json` writes can be made to fail (full disk / read-only folder), while keeping real
+/// files on disk for `Profiles/` and reopen checks.
+struct DiskPrefsFail {
+    files: lightcraft_catalog::FsStore,
+    fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl lightcraft_catalog::Store for DiskPrefsFail {
+    fn read(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+        self.files.read(name)
+    }
+    fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        if name == "prefs.json" && self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other("disk full"));
+        }
+        self.files.write_atomic(name, data)
+    }
+    fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        self.files.append(name, data)
+    }
+    fn truncate(&mut self, name: &str, len: u64) -> std::io::Result<()> {
+        self.files.truncate(name, len)
+    }
+    fn describe(&self) -> String {
+        "disk-prefs-fail".into()
+    }
+}
+
+/// Deleting an imported camera profile when `prefs.json` cannot be saved leaves both the profile and its library copy
+/// intact, so reopening the library still loads and uses it (#7164).
+#[test]
+fn a_failed_prefs_save_keeps_the_camera_profile_and_its_file() {
+    let dir = temp_dir("delete-prefs-fail");
+    let (lib, files) = (dir.join("lib"), dir.join("files"));
+    std::fs::create_dir_all(&files).unwrap();
+    let raw = files.join("IMG_0008.dng");
+    std::fs::write(&raw, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    let dcp_bytes = write_dcp(&swapping_profile("Swap")).unwrap();
+    std::fs::write(files.join("Swap.dcp"), &dcp_bytes).unwrap();
+
+    let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stores = crate::library::LibraryStores {
+        dir: lib.clone(),
+        catalog: Box::new(lightcraft_catalog::FsStore::open(&lib).unwrap()),
+        files: Box::new(DiskPrefsFail { files: lightcraft_catalog::FsStore::open(&lib).unwrap(), fail: fail.clone() }),
+        on_disk: true,
+    };
+    let mut s = Session::new().with_fs();
+    s.open_library_in(stores, false).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let id = PhotoId(r["imported"][0].as_u64().unwrap());
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let r = s.execute("profile.import", &json!({"paths": [files.join("Swap.dcp").to_string_lossy()]})).unwrap();
+    let dcp_id = r["imported"][0]["id"].as_str().unwrap().to_string();
+    s.execute("develop.profile", &json!({"id": dcp_id})).unwrap();
+    s.execute("profile.favorite", &json!({"id": dcp_id})).unwrap();
+    s.persist().unwrap();
+
+    let copy = PathBuf::from(&s.dcp_profiles[0].file);
+    assert!(copy.starts_with(lib.join("Profiles")) && copy.is_file(), "{}", copy.display());
+    assert!(s.unsaved().is_none());
+
+    fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    for cmd in ["profile.deleteCamera", "profile.deleteImported"] {
+        let err = s.execute(cmd, &json!({"id": dcp_id})).expect_err("a failing prefs save must fail the delete");
+        assert!(err.to_string().contains("disk full"), "{cmd}: {err}");
+        assert!(copy.is_file(), "{cmd}: the library copy must stay on disk when prefs save fails");
+        assert_eq!(std::fs::read(&copy).unwrap(), dcp_bytes, "{cmd}: the library copy bytes must stay intact");
+        assert!(s.dcp_profiles.iter().any(|p| p.id == dcp_id), "{cmd}: the profile entry must stay");
+        assert!(s.media.camera_profiles.contains_key(&dcp_id), "{cmd}: the loaded profile must stay");
+        assert!(s.media.camera_profile_of(s.catalog.photo(id).unwrap()).is_some(), "{cmd}: the photo still decodes with it");
+        assert!(s.profile_favorites.contains(&dcp_id), "{cmd}: favourite stays");
+        assert!(s.profile_recent.contains(&dcp_id), "{cmd}: recent stays");
+        assert!(s.unsaved().is_none(), "{cmd}: rolled-back delete must not leave unsaved prefs error");
+    }
+    drop(s);
+
+    // Reopen the library from disk: the profile and its copy are still intact and usable.
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert_eq!(s.dcp_profiles.len(), 1);
+    assert!(s.media.camera_profiles.contains_key(&dcp_id), "loaded again on reopen");
+    assert!(s.imported_profiles().iter().any(|p| p.0 == dcp_id), "still offered on reopen");
+    assert!(s.execute("develop.get", &json!({"id": id.0})).unwrap()["profile"].get("missing").is_none());
+
+    // Once saves work again, deleting forgets the profile and removes its copy.
+    let r = s.execute("profile.deleteCamera", &json!({"id": dcp_id})).unwrap();
+    assert_eq!(r["deleted"], dcp_id.as_str(), "{r}");
+    assert_eq!(r["failed"], json!([]), "{r}");
+    assert!(s.dcp_profiles.is_empty() && !s.media.camera_profiles.contains_key(&dcp_id) && !copy.exists());
+    s.close_library().unwrap();
+    drop(s);
+
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert!(s.dcp_profiles.is_empty());
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// If two camera profile entries point to the same library copy, deleting one leaves the shared file on disk for the
+/// remaining entry, and deleting the last one removes the file.
+#[test]
+fn deleting_a_camera_profile_keeps_a_copy_still_named_by_another_entry() {
+    let dir = temp_dir("delete-shared-copy");
+    let (mut s, _, dcp_id) = library_with_profile(&dir);
+    let first = s.dcp_profiles[0].clone();
+    let copy = PathBuf::from(&first.file);
+    let second_id = format!("{dcp_id}-alias");
+    s.dcp_profiles.push(crate::cmd::dcp_profiles::DcpEntry {
+        id: second_id.clone(),
+        name: "Alias".into(),
+        camera_model: first.camera_model,
+        file: first.file,
+    });
+    s.save_prefs().unwrap();
+
+    let r = s.execute("profile.deleteCamera", &json!({"id": dcp_id})).unwrap();
+    assert_eq!(r["failed"], json!([]), "{r}");
+    assert!(copy.is_file(), "still referenced by the remaining entry");
+
+    let r = s.execute("profile.deleteCamera", &json!({"id": second_id})).unwrap();
+    assert_eq!(r["failed"], json!([]), "{r}");
+    assert!(!copy.exists(), "removed once no entry references it");
+    s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
