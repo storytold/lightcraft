@@ -242,7 +242,7 @@ pub(crate) fn navigate_gesture(app: &mut LightcraftApp, ui: &mut egui::Ui, resp:
     if let Some(zooming) = ui.data(|d| d.get_temp::<bool>(wheel_id)) {
         let smooth = ui.input(|i| i.smooth_scroll_delta);
         let speed = ui.ctx().options(|o| o.input_options.scroll_zoom_speed);
-        if smooth.y == 0.0 && (zooming || smooth.x == 0.0) {
+        if smooth.y == 0.0 && (zooming || (smooth.x == 0.0 && swipe.is_none())) {
             ui.data_mut(|d| d.remove_temp::<bool>(wheel_id));
         } else if zooming {
             factor *= (speed * smooth.y).exp();
