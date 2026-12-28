@@ -1747,6 +1747,17 @@ impl Session {
         }
     }
 
+    /// Of [`Self::unsaved`] only the catalog's part: the queued ops that couldn't be written and the records held by the
+    /// log's own thread (`None` when the catalog is saved, whatever state presets.json, prefs.json and locations.json
+    /// are in, or when no library is open).
+    pub fn unsaved_catalog(&self) -> Option<(usize, &str)> {
+        let lib = self.library.as_ref()?;
+        let ops = lib.unsaved_error.as_deref().filter(|_| !self.pending_log.is_empty());
+        let held = lib.log_held.as_ref().map(|(n, why)| (*n, why.as_str()));
+        let n = ops.map_or(0, |_| self.pending_log.len()) + held.map_or(0, |(n, _)| n);
+        ops.or(held.map(|(_, why)| why)).map(|why| (n, why))
+    }
+
     /// Changes applied in memory but not yet written to disk because saving failed: the number of
     /// queued ops (plus one each for presets.json and prefs.json) and why (`None` when everything is saved, or no library
     /// is open). Retried by every command and by [`Session::persist_if_dirty`].
