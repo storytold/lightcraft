@@ -4,6 +4,7 @@ use crate::{Selection, Session, command_specs};
 
 #[cfg(feature = "denoise")]
 mod aidefringe;
+mod album_folder_source;
 mod album_loops;
 mod album_missing;
 mod album_order;
@@ -43,6 +44,8 @@ mod grading_wheel;
 mod history_cursor;
 mod hold_view;
 mod ids_params;
+#[cfg(not(target_arch = "wasm32"))]
+mod immich;
 mod import;
 mod import_move;
 mod interaction;
@@ -77,6 +80,7 @@ mod presets_scale;
 mod preview_prep;
 mod print;
 mod process;
+mod recently_deleted;
 mod recheck;
 mod relocate;
 mod saved_locations;
