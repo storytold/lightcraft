@@ -374,7 +374,7 @@ pub enum LensOrder {
     #[default]
     Name,
     /// By the lens maker, then the shortest focal length, then the name: a maker's older and newer names for one
-    /// family ("Zoom-Nikkor", "Nikkor") then stay together.
+    /// family ("Zoom-Nikkor", "Nikkor") are then listed close together.
     MakerFocal,
 }
 
@@ -401,24 +401,66 @@ pub fn choices(db: &LensDb, make: &str, camera: &str, order: LensOrder) -> Vec<S
         lenses = db.lenses.iter().collect();
     }
     let mut named: Vec<(&lightcraft_lensdb::Profile, String)> = lenses.into_iter().filter_map(|l| Some((l, display_name(l)?))).collect();
-    match order {
-        LensOrder::Name => named.sort_by_key(|(_, n)| n.to_lowercase()),
-        // (a lens none of whose names states a focal length sorts after its maker's others)
-        LensOrder::MakerFocal => named.sort_by(|(a, an), (b, bn)| {
-            let key = |l: &lightcraft_lensdb::Profile, n: &str| (l.maker.to_lowercase(), focal_of(l, n).unwrap_or(f64::INFINITY), n.to_lowercase());
-            let (ka, kb) = (key(a, an), key(b, bn));
-            ka.0.cmp(&kb.0).then(ka.1.total_cmp(&kb.1)).then(ka.2.cmp(&kb.2))
-        }),
-    }
+    let names: Vec<String> = match order {
+        LensOrder::Name => {
+            named.sort_by_key(|(_, n)| n.to_lowercase());
+            named.into_iter().map(|(_, n)| n).collect()
+        }
+        // (each lens's key is built once, not at every comparison; a lens none of whose names states a focal length
+        // sorts after its maker's others)
+        LensOrder::MakerFocal => {
+            let mut keyed: Vec<((String, f64, String), String)> =
+                named.into_iter().map(|(l, n)| ((l.maker.to_lowercase(), focal_of(l, &n).unwrap_or(f64::INFINITY), n.to_lowercase()), n)).collect();
+            keyed.sort_by(|(a, _), (b, _)| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
+            keyed.into_iter().map(|(_, n)| n).collect()
+        }
+    };
     // (one entry per name, whichever order: the same name under two makers must not appear twice)
     let mut seen = std::collections::HashSet::new();
-    named.into_iter().map(|(_, n)| n).filter(|n| seen.insert(n.clone())).collect()
+    names.into_iter().filter(|n| seen.insert(n.clone())).collect()
 }
 
 /// The shortest focal length a lens profile states: its displayed name's, else the first of the other names it goes
-/// by that states one (lensfun lists "LUMIX G VARIO 35-100/F2.8" with the alternate "LUMIX G VARIO 35-100mm").
+/// by that states one (lensfun lists "LUMIX G VARIO 35-100/F2.8" with the alternate "LUMIX G VARIO 35-100mm"); when
+/// none says it with "mm", the slash notation of those names ([`slash_focal`]).
 fn focal_of(l: &lightcraft_lensdb::Profile, shown: &str) -> Option<f64> {
-    short_focal(shown).or_else(|| l.models.iter().find_map(|m| short_focal(m)))
+    short_focal(shown)
+        .or_else(|| l.models.iter().find_map(|m| short_focal(m)))
+        .or_else(|| slash_focal(shown))
+        .or_else(|| l.models.iter().find_map(|m| slash_focal(m)))
+}
+
+/// The focal length of a lens name that writes it without "mm" beside the aperture, around a "/" ("2.8/12" → 12,
+/// "50/1.4" → 50, "35-100/F2.8" → 35, "2,8/21" → 21): the larger side is the focal length (a range gives its start),
+/// the smaller the aperture. A "/" with no number before it ("f/2.8") gives none.
+fn slash_focal(name: &str) -> Option<f64> {
+    // (a decimal comma between digits is a point)
+    let chars: Vec<char> = name.to_ascii_lowercase().chars().collect();
+    let lower: String = chars
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            let digit = |j: Option<usize>| j.and_then(|j| chars.get(j)).is_some_and(char::is_ascii_digit);
+            if c == ',' && digit(i.checked_sub(1)) && digit(Some(i + 1)) { '.' } else { c }
+        })
+        .collect();
+    lower.match_indices('/').find_map(|(at, _)| {
+        let (left_long, rest) = number_before(&lower[..at])?;
+        let left_short = rest.trim_end().strip_suffix(['-', '–']).and_then(number_before).map_or(left_long, |(s, _)| s.min(left_long));
+        // (the second side may be written "F2.8", and may be a range: "F2.8-4.0")
+        let after = lower[at + 1..].trim_start();
+        let after = after.strip_prefix('f').unwrap_or(after).trim_start();
+        let (right_short, tail) = number_after(after)?;
+        let right_long =
+            tail.trim_start().strip_prefix(['-', '–']).and_then(|t| number_after(t.trim_start())).map_or(right_short, |(l, _)| l.max(right_short));
+        Some(if left_long >= right_long { left_short } else { right_short })
+    })
+}
+
+/// The number `s` starts with and what comes after it.
+fn number_after(s: &str) -> Option<(f64, &str)> {
+    let end = s.char_indices().find(|(_, c)| !(c.is_ascii_digit() || *c == '.')).map_or(s.len(), |(i, _)| i);
+    s[..end].parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0).map(|v| (v, &s[end..]))
 }
 
 /// The number before the first "mm" of a lens name that states a focal length or range: its shortest focal length

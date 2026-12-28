@@ -242,8 +242,9 @@ pub struct AppSettings {
     /// profiles changes it). A value this version doesn't read asks again.
     #[serde(deserialize_with = "lenient")]
     pub lens_database: lightcraft_engine::lensfun_download::Offer,
-    /// Settings ▸ General ▸ Lens profiles ▸ Order: how Optics ▸ Lens Profile lists the lenses (`lens.profiles`). A
-    /// value this version doesn't read lists them by name.
+    /// Settings ▸ General ▸ Lens profiles ▸ Lens list order: how Optics ▸ Lens Profile lists the lenses. The panel
+    /// passes it to `lens.profiles` as `order`; the command lists by name without it. A value this version doesn't
+    /// read lists them by name.
     #[serde(deserialize_with = "lenient")]
     pub lens_order: lightcraft_engine::lens_profiles::LensOrder,
     /// How the Kelvin Temp slider spreads 2000–50000 K along its track (Settings ▸ Interface ▸ Develop):

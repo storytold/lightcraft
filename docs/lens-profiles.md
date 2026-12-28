@@ -160,7 +160,7 @@ every lens when the database doesn't know the camera); type part of a name to na
 reach it with the arrow keys and press Enter (issue #1049). Esc closes the list without a choice. The arrow keys and the
 wheel on the closed field don't step through the lenses: each step would change the photo. The list is in name order;
 Settings ▸ General ▸ Lens profiles ▸ **Lens list order** can sort it by lens maker, then shortest focal length, then
-name, which keeps a maker's older and newer names for one family together. `lens.profiles {id?, order?}` lists the same
+name, which lists a maker's older and newer names for one family close together. `lens.profiles {id?, order?}` lists the same
 names (`order` is `name` or `maker`) and `photo.chooseLensProfile {ids?, lens}` applies one to the selected raws.
 
 The profile is read for each photo's own focal length and aperture (a photo that records no focal length can take a

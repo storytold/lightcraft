@@ -78,14 +78,17 @@ fn nikon_db(models: &[(&str, &str)]) -> lightcraft_lensdb::LensDb {
 
 #[test]
 fn a_name_listed_under_two_makers_appears_once_in_either_order() {
-    let db =
-        nikon_db(&[("Nikon", "Shared 50mm f/1.8"), ("Sigma", "Sigma 24mm f/1.4"), ("Tamron", "Shared 50mm f/1.8"), ("Nikon", "Nikon 85mm f/1.8")]);
+    // (a model that starts with its maker is shown as written, so "Nik" and "Nikon" show the same name)
+    let db = nikon_db(&[
+        ("Nikon", "Nikon Shared 50mm f/1.8"),
+        ("Sigma", "Sigma 24mm f/1.4"),
+        ("Nik", "Nikon Shared 50mm f/1.8"),
+        ("Nikon", "Nikon 85mm f/1.8"),
+    ]);
     for order in [LensOrder::Name, LensOrder::MakerFocal] {
         let list = choices(&db, "Nikon", "D850", order);
-        let mut unique = list.clone();
-        unique.sort();
-        unique.dedup();
-        assert_eq!(list.len(), unique.len(), "{list:?}");
+        assert_eq!(list.iter().filter(|n| *n == "Nikon Shared 50mm f/1.8").count(), 1, "{order:?}: {list:?}");
+        assert_eq!(list.len(), 3, "{order:?}: {list:?}");
     }
 }
 
@@ -151,13 +154,16 @@ fn a_lens_whose_shown_name_omits_mm_is_ordered_by_the_focal_length_of_another_na
         lens(&["LUMIX G VARIO 35-100/F2.8", "Panasonic Lumix G Vario 35-100mm f/2.8"]),
         lens(&["Panasonic 12-35mm f/2.8"]),
         lens(&["LEICA DG 8-18/F2.8-4.0", "Panasonic Leica DG Vario-Elmarit 8-18mm f/2.8-4"]),
-        lens(&["Panasonic Unknown Adapter"]),
+        lens(&["Touit 2.8/12"]),
+        lens(&["Panasonic Unknown Adapter f/2.8"]),
     ]
     .concat();
     let db = lightcraft_lensdb::LensDb::parse(&format!("<lensdatabase>{camera}{lenses}</lensdatabase>")).unwrap();
     let list = choices(&db, "Nikon", "D850", LensOrder::MakerFocal);
     let at = |word: &str| list.iter().position(|n| n.contains(word)).unwrap_or_else(|| panic!("{word}: {list:?}"));
-    for (shorter, longer) in [("8-18", "12-35"), ("12-35", "35-100"), ("35-100", "100-300"), ("100-300", "Unknown Adapter")] {
+    for (shorter, longer) in
+        [("8-18", "12-35"), ("8-18", "Touit"), ("Touit", "35-100"), ("12-35", "35-100"), ("35-100", "100-300"), ("100-300", "Unknown Adapter")]
+    {
         assert!(at(shorter) < at(longer), "{shorter} before {longer}: {list:?}");
     }
 }

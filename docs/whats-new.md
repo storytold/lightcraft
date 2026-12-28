@@ -142,7 +142,7 @@
 ### Lens profile list ordered by make and focal length
 - Settings ▸ General ▸ Lens profiles has a new "Lens list order". "By make and focal length" lists Optics ▸ Lens
   Profile by lens maker, then shortest focal length, so a maker's older and newer names for one lens family (a
-  "Zoom-Nikkor" and a "Nikkor" 24-70mm) stay together. "By name" is the default and lists them as before.
+  "Zoom-Nikkor" and a "Nikkor" 24-70mm) are listed close together. "By name" is the default and lists them as before.
 
 ### Older Nikon raws open with their own white balance
 - A Nikon D70 raw could open nearly colourless with a green cast, because the white balance it records was not read
