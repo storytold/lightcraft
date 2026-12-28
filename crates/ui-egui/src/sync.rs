@@ -748,22 +748,29 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
         log::warn!("synchronize {name}: not saved: {e}");
     }
     crate::import::log_warnings(&r.warnings);
-    // What failed to save on the way is saved by now when nothing is left unsaved (the drive came back while the run
-    // went on): said at the end, it would tell of a library that is not as it is. (Another library opened since
-    // answers for nothing of the old one's.)
-    if !closed && !r.library_changed && app.session.unsaved().is_none() {
-        not_saved.clear();
-    }
+    // (an answer is given once, and the log's own thread may still be writing what is saved again: it keeps the failure)
+    let answered = asked.is_some();
     if let Some(asked) = asked {
         let answer = run_answer(&r, crashed, stopped, &failed, &not_saved);
         if answer["ok"] == true || r.imported + r.relinked + r.removed + r.read > 0 {
             app.session.record_call("folder.synchronize", asked.params);
         }
         let _ = asked.reply.send(answer);
-        // (the person at the window is told too when something went wrong)
-        if !crashed && failed.is_empty() && not_saved.is_empty() {
-            return;
+    }
+    // What failed to save on the way is saved by now when nothing is left unsaved (the drive came back while the run
+    // went on): said at the end, it would tell of a library that is not as it is. A save that fails still is said here
+    // too: this message takes the place of the window's own notice of it. (Another library opened since answers for
+    // nothing of the old one's.)
+    if !closed && !r.library_changed {
+        match app.session.unsaved() {
+            None => not_saved.clear(),
+            Some((_, e)) if not_saved.is_empty() && !answered => not_saved.push(EngineError::NotSaved(e.to_string()).to_string()),
+            Some(_) => {}
         }
+    }
+    // (the person at the window is told of an agent's run too when something went wrong)
+    if answered && !crashed && failed.is_empty() && not_saved.is_empty() {
+        return;
     }
     let mut parts: Vec<String> =
         [("Imported", r.imported), ("Relinked", r.relinked), ("Removed", r.removed), ("Metadata read", r.read), ("Failed", r.failed.len())]

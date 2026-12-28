@@ -867,6 +867,43 @@ fn a_save_that_fails_after_a_synchronize_ended_leaves_its_warnings_up() {
     assert!(warned(&toast) && !toast.contains("not written to disk") && !toast.contains("Library saved"), "{toast:?}");
 }
 
+/// The log's own thread fails to write while the run goes on, and the window's notice of it is up already: the run's
+/// message, which takes its place, says so too.
+#[test]
+fn a_synchronize_that_ends_while_a_save_fails_says_so() {
+    let dir = Scratch::new("ends-while-failing");
+    let (mut h, store, id, path) = app_with_unpluggable_library(&dir);
+    let worker = crate::sync::ending_run(&mut h.app, "trip", (1, 1));
+    worker.send(sidecar_step(id, &path)).unwrap();
+    assert!(h.step_until(T, |h| h.app.session.catalog.photo(id).unwrap().rating == 3), "it is in the library");
+    assert!(h.app.session.unsaved().is_none(), "saved so far");
+    store.unplug_with_records_held();
+    assert!(h.step_until(T, |h| h.app.ui.unsaved_seen), "the window's notice came");
+    drop(worker);
+    assert!(h.step_until(T, |h| h.app.sync_run.is_none()), "it ends");
+    assert!(h.app.session.unsaved().is_some(), "still not saved");
+    let toast = toast_text(&h);
+    assert!(toast.contains("Not saved") && toast.contains("drive unplugged") && toast.contains("CropAngle"), "{toast:?}");
+}
+
+/// An agent is answered once, so a save that failed on the way stays in its answer: the retry may not be on disk yet.
+#[test]
+fn an_agents_synchronize_tells_of_a_failed_save_that_was_retried() {
+    let dir = Scratch::new("agent-retried");
+    let (mut h, store, id, path) = app_with_unpluggable_library(&dir);
+    let worker = crate::sync::ending_run(&mut h.app, "trip", (1, 1));
+    let (reply, answer) = std::sync::mpsc::channel();
+    crate::sync::answer_when_done(&mut h.app, crate::sync::Asked { params: json!({}), reply });
+    store.unplug();
+    worker.send(sidecar_step(id, &path)).unwrap();
+    assert!(h.step_until(T, |h| h.app.session.unsaved().is_some()), "the save failed");
+    store.plug();
+    assert!(h.step_until(T, |h| h.app.session.unsaved().is_none()), "it was retried");
+    drop(worker);
+    let r = answered(&mut h, &answer);
+    assert!(r["ok"] == false && r["error"].to_string().contains("drive unplugged"), "{r}");
+}
+
 /// A step that ended in an error of its own is no failed save: the run says so although nothing is left unsaved.
 #[test]
 fn a_synchronize_whose_commit_failed_never_reports_success() {
