@@ -444,19 +444,7 @@ enum Step {
 /// (`lightcraft_raster::blur::gaussian`). Wide horizontal radii run as vertical passes on the
 /// transposed image (see [`TRANSPOSE_FROM`]).
 pub(crate) fn gaussian(cx: &mut Cx<'_>, src: &Buf, w: usize, h: usize, nc: usize, sigma: f32) -> Buf {
-    let Some(radii) = lightcraft_raster::blur::radii_for(sigma, w, h) else {
-        return cx.copy(src);
-    };
-    let nonzero = || radii.iter().copied().filter(|r| *r > 0);
-    let mut steps: Vec<Step> = Vec::new();
-    if nonzero().any(|r| r >= TRANSPOSE_FROM) {
-        steps.push(Step::Transpose((w, h)));
-        steps.extend(nonzero().map(|r| Step::Box { horizontal: false, r, dims: (h, w) }));
-        steps.push(Step::Transpose((h, w)));
-    } else {
-        steps.extend(nonzero().map(|r| Step::Box { horizontal: true, r, dims: (w, h) }));
-    }
-    steps.extend(nonzero().map(|r| Step::Box { horizontal: false, r, dims: (w, h) }));
+    let steps = gaussian_steps(sigma, w, h);
     if steps.is_empty() {
         return cx.copy(src);
     }
@@ -473,6 +461,44 @@ pub(crate) fn gaussian(cx: &mut Cx<'_>, src: &Buf, w: usize, h: usize, nc: usize
     let last = (steps.len() - 1) % 2;
     let [a, b] = std::mem::replace(&mut bufs, [cx.gpu.buffer(0), cx.gpu.buffer(0)]);
     if last == 0 { a } else { b }
+}
+
+/// The passes of [`gaussian`]; none when `sigma` blurs nothing.
+fn gaussian_steps(sigma: f32, w: usize, h: usize) -> Vec<Step> {
+    let Some(radii) = lightcraft_raster::blur::radii_for(sigma, w, h) else {
+        return Vec::new();
+    };
+    let nonzero = || radii.iter().copied().filter(|r| *r > 0);
+    let mut steps: Vec<Step> = Vec::new();
+    if nonzero().any(|r| r >= TRANSPOSE_FROM) {
+        steps.push(Step::Transpose((w, h)));
+        steps.extend(nonzero().map(|r| Step::Box { horizontal: false, r, dims: (h, w) }));
+        steps.push(Step::Transpose((h, w)));
+    } else {
+        steps.extend(nonzero().map(|r| Step::Box { horizontal: true, r, dims: (w, h) }));
+    }
+    steps.extend(nonzero().map(|r| Step::Box { horizontal: false, r, dims: (w, h) }));
+    steps
+}
+
+/// [`gaussian`] of a buffer the caller no longer needs (`lightcraft_raster::blur::gaussian_owned`): `src` is one of
+/// the two ping-pong buffers, so the blur takes one more buffer of its size instead of two.
+pub(crate) fn gaussian_owned(cx: &mut Cx<'_>, src: Buf, w: usize, h: usize, nc: usize, sigma: f32) -> Buf {
+    let steps = gaussian_steps(sigma, w, h);
+    if steps.is_empty() {
+        return src;
+    }
+    // step i reads bufs[(i + 1) % 2] and writes bufs[i % 2]: the first reads `src`
+    let bufs = [cx.gpu.buffer(w * h * nc), src];
+    for (i, step) in steps.iter().enumerate() {
+        let (out, from) = (&bufs[i % 2], &bufs[(i + 1) % 2]);
+        match *step {
+            Step::Box { horizontal, r, dims } => box_pass(cx, horizontal, from, out, dims, nc, r),
+            Step::Transpose(dims) => transpose(cx, from, out, dims, nc),
+        }
+    }
+    let [a, b] = bufs;
+    if (steps.len() - 1).is_multiple_of(2) { a } else { b }
 }
 
 /// Exact Gaussian (`lightcraft_raster::blur::gaussian_taps`) of a one-channel plane.
@@ -900,7 +926,8 @@ fn can_display(gpu: &Gpu, plan: &Plan<'_>, req: &RenderRequest) -> bool {
 
 /// Render on `gpu`, reusing `stages` (if given); with `display`, into a texture when
 /// [`can_display`]. `None` (or a result the caller discards) when the render failed: the reason is
-/// recorded with [`crate::ctx::fail`].
+/// recorded with [`crate::ctx::fail`]. `None` with `declined` set: a render only the CPU does (more
+/// mask Point Color samples than the kernel's table holds), given up before any device work.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render(
     gpu: &Gpu,
@@ -911,6 +938,7 @@ pub(crate) fn render(
     stages: Option<&GpuStages>,
     fault: Option<crate::Fault>,
     display: Presentation<'_>,
+    declined: &mut bool,
 ) -> Option<Output> {
     let _in_flight = InFlight::new(&RENDERS);
     let mut t = profiling().then(std::time::Instant::now);
@@ -934,6 +962,11 @@ pub(crate) fn render(
     }
     let plan = lightcraft_pipeline::plan(src, info, s, req);
     let (w, h) = (plan.w, plan.h);
+    // only the masks this output evaluates go into the kernel's Point Color table
+    if !crate::mask_points_fit(&plan.settings, lightcraft_pipeline::masks::evaluated(&plan.settings.masks, &plan.frame, w, h)) {
+        *declined = true;
+        return None;
+    }
     let Some(n) = w.checked_mul(h).filter(|n| n.checked_mul(12).is_some()) else {
         fail(FailKind::Limit, format!("{w}×{h} output is too large"));
         return None;
@@ -1151,7 +1184,7 @@ pub(crate) fn render(
     if let Some(k) = plan.keep {
         image = image.crop(k.x, k.y, k.w, k.h);
     }
-    Some(verified(Output::Image(Rendered { image, histogram, deep: None })))
+    Some(verified(Output::Image(Rendered { image, histogram, deep: None, alpha: None })))
 }
 
 // The output was cleared. A missing marker means a driver silently dropped
@@ -1304,7 +1337,12 @@ impl Finish {
         if let Some(d) = req.display.as_ref().filter(|_| !deep) {
             fp.for_display(d, req.proof);
         }
-        let (p, aux) = finish_block(&fp, terms, present, req.depth, cx.grid_groups, plan.haze.as_deref());
+        // each evaluated mask's own Point Color samples, in the order of `terms`
+        let mask_points: Vec<&[lightcraft_pipeline::colorops::PointK]> =
+            lightcraft_pipeline::masks::evaluated(&plan.settings.masks, &plan.frame, plan.w, plan.h)
+                .map(|m| fp.mask_points.iter().find(|(id, _)| *id == m.id).map_or(&[][..], |(_, k)| k.as_slice()))
+                .collect();
+        let (p, aux) = finish_block(&fp, terms, &mask_points, present, req.depth, cx.grid_groups, plan.haze.as_deref());
         if crate::ctx::failed() {
             return None; // a malformed parameter block failed the render: the CPU fallback redoes it
         }
@@ -1365,21 +1403,97 @@ fn upload_haze(gpu: &Gpu, map: &HazeMap) -> Buf {
     gpu.upload(&coeffs)
 }
 
-/// Offsets are in f32 words. Each readback completes before these bindings are refilled.
-fn write_band(gpu: &Gpu, dst: &Buf, offset: usize, data: &[f32]) -> Option<()> {
-    let bytes = bytemuck::cast_slice(data);
-    let size = wgpu::BufferSize::new(bytes.len() as u64)?;
-    let Some(mut view) = gpu.queue.write_buffer_with(dst.raw(), offset as u64 * 4, size) else {
-        fail(FailKind::OutOfMemory, "out of device memory staging an export band".into());
-        return None;
-    };
-    view.copy_from_slice(bytes);
-    Some(())
+/// One band's staged uploads, recorded into a command encoder of their own so
+/// a failed upload drops the encoder and its staging buffers together instead
+/// of leaving queued `write_buffer_with` copies behind (#5988).
+struct BandUploads<'a> {
+    gpu: &'a Gpu,
+    // Declared before `staging` so an unsubmitted encoder drops before its sources.
+    enc: Option<wgpu::CommandEncoder>,
+    staging: Vec<wgpu::Buffer>,
+}
+
+impl<'a> BandUploads<'a> {
+    fn new(gpu: &'a Gpu) -> Self {
+        Self { gpu, enc: Some(gpu.encoder()), staging: Vec::new() }
+    }
+
+    /// Stage `data` and record a copy into `dst` at `offset` (in f32 words).
+    /// Each readback completes before these bindings are refilled.
+    fn write(&mut self, dst: &Buf, offset: usize, data: &[f32]) -> Option<()> {
+        let bytes = bytemuck::cast_slice(data);
+        let size = wgpu::BufferSize::new(bytes.len() as u64)?;
+        #[cfg(test)]
+        if BAND_UPLOAD_FAIL_AT.get() == Some(self.staging.len()) {
+            fail(FailKind::OutOfMemory, "out of device memory staging an export band".into());
+            return None;
+        }
+        let oom = self.gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let stage = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("export band staging"),
+            size: size.get(),
+            // MAP_WRITE avoids wgpu-core creating a hidden staging buffer and queuing its
+            // initialization copy in `queue.pending_writes` when `unmap()` runs.
+            usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        });
+        if pollster::block_on(oom.pop()).is_some() {
+            fail(FailKind::OutOfMemory, "out of device memory staging an export band".into());
+            return None;
+        }
+        let Ok(mut view) = stage.get_mapped_range_mut(..) else {
+            fail(FailKind::OutOfMemory, "out of device memory staging an export band".into());
+            return None;
+        };
+        view.copy_from_slice(bytes);
+        drop(view);
+        stage.unmap();
+        if let Some(enc) = self.enc.as_mut() {
+            enc.copy_buffer_to_buffer(&stage, 0, dst.raw(), offset as u64 * 4, size.get());
+        }
+        #[cfg(test)]
+        let usage = stage.usage();
+        self.staging.push(stage);
+        #[cfg(test)]
+        {
+            BAND_STAGING_LIVE.set(BAND_STAGING_LIVE.get() + 1);
+            BAND_STAGING_USAGE.set(Some(usage));
+        }
+        Some(())
+    }
+
+    /// Submit the recorded copies before the band's finish dispatch runs.
+    fn submit(mut self) {
+        if let Some(enc) = self.enc.take() {
+            self.gpu.submit([enc.finish()]);
+        }
+        #[cfg(test)]
+        {
+            BAND_STAGING_LIVE.set(BAND_STAGING_LIVE.get().saturating_sub(self.staging.len()));
+            self.staging.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for BandUploads<'_> {
+    fn drop(&mut self) {
+        if !self.staging.is_empty() {
+            BAND_STAGING_LIVE.set(BAND_STAGING_LIVE.get().saturating_sub(self.staging.len()));
+            if self.enc.is_some() {
+                BAND_STAGING_DROPPED.set(BAND_STAGING_DROPPED.get() + self.staging.len());
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 thread_local! {
     static BAND_PREPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BAND_STAGING_LIVE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BAND_STAGING_DROPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BAND_STAGING_USAGE: std::cell::Cell<Option<wgpu::BufferUsages>> = const { std::cell::Cell::new(None) };
+    static BAND_UPLOAD_FAIL_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// Keep filters, global statistics and mask evaluation on the whole photo.
@@ -1451,32 +1565,34 @@ fn banded(
         let height = rows.min(h - y);
         let range = y * w..(y + height) * w;
         let n = range.len();
-        write_band(gpu, &lin, 0, bytemuck::cast_slice(&p.img.data[range.clone()]))?;
-        write_band(gpu, &log_l, 0, &p.log_l.data[range.clone()])?;
+        let mut uploads = BandUploads::new(gpu);
+        uploads.write(&lin, 0, bytemuck::cast_slice(&p.img.data[range.clone()]))?;
+        uploads.write(&log_l, 0, &p.log_l.data[range.clone()])?;
         if let Some(b) = &base {
-            write_band(gpu, b, 0, &p.base.data[range.clone()])?;
+            uploads.write(b, 0, &p.base.data[range.clone()])?;
         }
         if let Some((b, plane)) = clarity.as_ref().zip(p.clarity_blur.as_ref()) {
-            write_band(gpu, b, 0, &plane.data[range.clone()])?;
+            uploads.write(b, 0, &plane.data[range.clone()])?;
         }
         if let Some((b, plane)) = dark.as_ref().zip(p.dark.as_ref()) {
-            write_band(gpu, b, 0, &plane.data[range.clone()])?;
+            uploads.write(b, 0, &plane.data[range.clone()])?;
         }
         // The last band can be shorter. The shader uses its actual pixel
         // count as the stride of every packed plane.
         if let Some(b) = &tex {
             for (i, plane) in p.texture_blur.iter().chain(&p.sharpen_blur).enumerate() {
-                write_band(gpu, b, i * n, &plane.data[range.clone()])?;
+                uploads.write(b, i * n, &plane.data[range.clone()])?;
             }
         }
         if let Some(b) = &masks {
             for (i, m) in p.masks.iter().enumerate() {
-                write_band(gpu, b, i * n, &m.alpha.data[range.clone()])?;
+                uploads.write(b, i * n, &m.alpha.data[range.clone()])?;
             }
             if let Some(c) = &p.chroma_blur {
-                write_band(gpu, b, terms.len() * n, bytemuck::cast_slice(&c.data[range]))?;
+                uploads.write(b, terms.len() * n, bytemuck::cast_slice(&c.data[range]))?;
             }
         }
+        uploads.submit();
         // Exercise the partial-result case on injected failures, after earlier bands succeeded.
         let last_fault = fault.filter(|_| y + height == h);
         let out = finish.dispatch(&mut cx, &inputs, y..y + height, last_fault)?;
@@ -1498,7 +1614,7 @@ fn banded(
     };
     let histogram = Histogram::of_srgb8(&image);
     nonblank(&histogram, w * h)?;
-    Some(Rendered { image, histogram, deep: None })
+    Some(Rendered { image, histogram, deep: None, alpha: None })
 }
 
 /// Assemble the validated samples in the requested output space.
@@ -2138,10 +2254,33 @@ fn prepare(cx: &mut Cx<'_>, lin: &Buf, plan: &Plan<'_>, req: &RenderRequest, pla
         },
     };
     let chroma = sig.chroma.map(|sg| {
-        plane_at(&mut planes.chroma, sg.to_bits(), || {
-            let ch = cx.gpu.buffer(n * 3);
-            map(cx, "chroma_k", n, &[], [Some(lin), None, None], &ch);
-            gaussian(cx, &ch, w, h, 3, sg)
+        let weighted = local::chroma_weighted(&plan.settings, sg, w, h);
+        plane_at(&mut planes.chroma, local::chroma_key(sg, weighted), || {
+            if weighted {
+                // (`local::chroma_plane`: process V37; each buffer is blurred in place and dropped once read, and
+                // the flushes make the dropped ones reusable, so the plane holds about as much as V31's)
+                let around = {
+                    let y = cx.gpu.buffer(n);
+                    map(cx, "lum_pos_k", n, &[], [Some(lin), None, None], &y);
+                    gaussian_owned(cx, y, w, h, 1, local::chroma_luma_sigma(sg))
+                };
+                let wt = cx.gpu.buffer(n);
+                map(cx, "chroma_weight_k", n, &[], [Some(lin), Some(&around), None], &wt);
+                let q = cx.gpu.buffer(n * 3);
+                map(cx, "chroma_weigh_k", n, &[], [Some(lin), Some(&around), None], &q);
+                drop(around);
+                cx.flush();
+                let wt = gaussian_owned(cx, wt, w, h, 1, sg);
+                let q = gaussian_owned(cx, q, w, h, 3, sg);
+                cx.flush();
+                let ch = cx.gpu.buffer(n * 3);
+                map(cx, "chroma_unweigh_k", n, &[], [Some(&q), Some(&wt), None], &ch);
+                ch
+            } else {
+                let ch = cx.gpu.buffer(n * 3);
+                map(cx, "chroma_k", n, &[], [Some(lin), None, None], &ch);
+                gaussian(cx, &ch, w, h, 3, sg)
+            }
         })
     });
     Prep { log_l, base, clarity, texture, sharpen, dark, chroma, air }
@@ -2599,6 +2738,46 @@ mod tests {
     }
 
     #[test]
+    fn failed_band_upload_drops_staged_copies() {
+        // (the injected out-of-memory failure trims the shared buffer pool)
+        let _serial = crate::DEVICE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !crate::available() {
+            lightcraft_testkit::skip!(Gpu, "no GPU adapter");
+            return;
+        }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                BAND_UPLOAD_FAIL_AT.set(None);
+                BAND_STAGING_USAGE.set(None);
+            }
+        }
+        let _reset = Reset;
+        let src = Arc::new(Rgb32f::from_fn(512, 343, |_, _| [0.2; 3]));
+        let info = SourceInfo::default();
+        let s = DevelopSettings::default();
+        let req = RenderRequest::fit(512, 343);
+        let live_before = BAND_STAGING_LIVE.get();
+        let dropped_before = BAND_STAGING_DROPPED.get();
+        BAND_STAGING_USAGE.set(None);
+        BAND_UPLOAD_FAIL_AT.set(Some(1));
+        crate::inject_fault(crate::Fault::Limit(1 << 20));
+        let result = crate::try_render(&src, &info, &s, &req, None);
+        assert!(matches!(result, Err(crate::Fallback::Failed(ref why)) if why.contains("out of device memory")), "{:?}", result.err());
+        assert_eq!(BAND_STAGING_LIVE.get(), live_before, "no staged band buffer stays live");
+        assert_eq!(BAND_STAGING_DROPPED.get(), dropped_before + 1, "first upload dropped unsubmitted");
+        assert_eq!(
+            BAND_STAGING_USAGE.get(),
+            Some(wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC),
+            "staging buffer must be directly mappable so unmap does not queue a hidden init copy"
+        );
+        BAND_UPLOAD_FAIL_AT.set(None);
+        crate::inject_fault(crate::Fault::Limit(1 << 20));
+        assert!(crate::try_render(&src, &info, &s, &req, None).is_ok());
+        assert_eq!(BAND_STAGING_LIVE.get(), live_before, "successful render releases staged band buffers");
+    }
+
+    #[test]
     fn packed_u16_readback_preserves_samples_and_checks_each_group() {
         let _serial = crate::DEVICE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(gpu) = crate::device() else {
@@ -2897,6 +3076,9 @@ mod tests {
                         let want = want[i % nc].data[i / nc];
                         assert!((g - want).abs() < 1e-5 * (1.0 + sigma / 10.0), "{w}×{h} nc={nc} sigma={sigma}: word {i} {g} vs {want}");
                     }
+                    // blurring a buffer in place gives the same words
+                    let owned = gaussian_owned(&mut cx, gpu.upload(&words), w, h, nc, sigma);
+                    assert!(cx.read::<f32>(&owned, w * h * nc) == got, "{w}×{h} nc={nc} sigma={sigma}: in place");
                 }
             }
         }

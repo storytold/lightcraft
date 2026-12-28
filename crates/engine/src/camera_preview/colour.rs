@@ -122,8 +122,10 @@ pub(super) fn starting_colour_for_with(
     if look.is_none() && dng_tone_eligible(raw, &t) {
         let look = fit_dng(raw, bytes, &t, embedded);
         // A preview too small or too different to fit teaches no look, so there is nothing to discard
-        // or to count twice. One that fits but may show the embedded edits is not used.
+        // or to count twice. One that fits but may show the embedded edits is not used: a raw converter's.
+        // Saving settings into a DNG leaves a camera's own JPEG as it was.
         if look.is_some()
+            && lightcraft_raw::dng_preview_names_application(bytes)
             && lightcraft_meta::embedded(bytes)
                 .xmp
                 .and_then(|packet| lightcraft_meta::parse_xmp(&packet).ok())

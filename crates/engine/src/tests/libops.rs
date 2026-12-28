@@ -21,6 +21,70 @@ fn date_histogram_follows_the_view_even_when_it_is_not_sorted_by_date() {
     assert!(s.execute("library.dateHistogram", &json!({"by":"auto"})).is_err());
 }
 
+/// Files can't carry a country code yet, so setting one says so; other edits say nothing.
+#[test]
+fn set_meta_says_a_country_code_stays_in_the_library() {
+    let mut s = Session::with_demo();
+    let id = s.visible_cloned()[0].0;
+    let coded = s.execute("photo.setMeta", &json!({"ids": [id], "countryCode": "fr"})).unwrap();
+    assert!(coded["note"].as_str().is_some_and(|n| n.contains("countryCode") && n.contains("not saved in files")), "{coded}");
+    let plain = s.execute("photo.setMeta", &json!({"ids": [id], "city": "Paris"})).unwrap();
+    assert!(plain.get("note").is_none(), "{plain}");
+    // no code was kept: neither clearing one, nor pasting from a photo without one, says so
+    let cleared = s.execute("photo.setMeta", &json!({"ids": [id], "countryCode": ""})).unwrap();
+    assert!(cleared.get("note").is_none(), "{cleared}");
+    s.execute("library.select", &json!({"ids": [id]})).unwrap();
+    s.execute("photo.copyMetadata", &json!({})).unwrap();
+    let other = s.visible_cloned()[1].0;
+    let pasted = s.execute("photo.pasteMetadata", &json!({"ids": [other]})).unwrap();
+    assert_eq!(pasted["changed"], 1, "{pasted}");
+    assert!(pasted.get("note").is_none(), "{pasted}");
+}
+
+/// A paste onto a photo that already has everything copied still makes its keywords the recent ones.
+#[test]
+fn paste_metadata_a_photo_already_has_still_updates_recent_keywords() {
+    let mut s = Session::with_demo();
+    let id = s.visible_cloned()[0].0;
+    s.execute("photo.setMeta", &json!({"ids": [id], "keywords": ["harbour"]})).unwrap();
+    s.execute("library.select", &json!({"ids": [id]})).unwrap();
+    s.execute("photo.copyMetadata", &json!({})).unwrap();
+    s.recent_keywords.clear();
+    s.execute("photo.pasteMetadata", &json!({"ids": [id]})).unwrap();
+    assert!(s.recent_keywords.iter().any(|k| k == "harbour"), "{:?}", s.recent_keywords);
+}
+
+/// A country code that is not a string is refused before any photo changes, and one that is set shows in All Metadata.
+#[test]
+fn set_meta_refuses_a_country_code_that_is_not_text_and_all_metadata_lists_the_code() {
+    let mut s = Session::with_demo();
+    let ids: Vec<u64> = s.visible_cloned().iter().take(2).map(|p| p.0).collect();
+    let title = |s: &Session, id: u64| s.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().meta.title.clone();
+    let before = (title(&s, ids[0]), title(&s, ids[1]));
+    assert!(s.execute("photo.setMeta", &json!({"ids": ids, "countryCode": 12, "title": "Changed"})).is_err());
+    assert!(s.execute("photo.setMeta", &json!({"ids": ids, "countryCode": null, "title": "Changed"})).is_err());
+    assert_eq!((title(&s, ids[0]), title(&s, ids[1])), before, "a refusal changes nothing");
+    s.execute("photo.setMeta", &json!({"ids": [ids[0]], "countryCode": "fr"})).unwrap();
+    let all = s.execute("photo.allMetadata", &json!({"id": ids[0]})).unwrap();
+    assert!(all["catalog"].as_array().unwrap().iter().any(|r| r["name"] == "Country Code" && r["value"] == "FR"), "{all}");
+    let other = s.execute("photo.allMetadata", &json!({"id": ids[1]})).unwrap();
+    assert!(other["catalog"].as_array().unwrap().iter().all(|r| r["name"] != "Country Code"), "no row for an empty code: {other}");
+}
+
+/// Setting the code a photo already has adds no undo step, so what was undone can still be redone.
+#[test]
+fn set_meta_with_the_same_country_code_keeps_redo() {
+    let mut s = Session::with_demo();
+    let id = s.visible_cloned()[0].0;
+    s.execute("photo.setMeta", &json!({"ids": [id], "countryCode": "DE"})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": [id], "city": "Berlin"})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let same = s.execute("photo.setMeta", &json!({"ids": [id], "countryCode": "de"})).unwrap();
+    assert_eq!(same["changed"], 0, "{same}");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().meta.city, "Berlin");
+}
+
 /// Date headers follow the grid order and the sort's grouping.
 #[test]
 fn date_groups_follow_sort_and_grouping() {

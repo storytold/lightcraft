@@ -2368,6 +2368,81 @@ fn a_renamed_export_folder_prompts_for_a_replacement() {
     assert!(matches!(&app.ui.dialog, Some(Dialog::Export { dir, photos: None, .. }) if std::path::Path::new(dir) == replacement));
 }
 
+/// A control caller of Export with Previous to a saved folder is answered once the folder has been checked: with the
+/// files written, the Export dialog it opened, or the error, which the window still shows (issue #5729).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn export_previous_answers_a_control_caller_when_the_folder_check_ends() {
+    use crate::control::{ControlRequest, Outcome};
+    use std::sync::{Arc, Mutex};
+
+    let base = tempfile::tempdir().unwrap();
+    let previous = base.path().join("exports");
+    std::fs::create_dir(&previous).unwrap();
+    let written = Arc::new(Mutex::new(Vec::<String>::new()));
+    let writer = written.clone();
+    let services = crate::Services {
+        write: Some(Box::new(move |path, _| {
+            writer.lock().unwrap().push(path.to_owned());
+            Ok(())
+        })),
+        ..Default::default()
+    };
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let last = json!({"dir": previous.to_str().unwrap(), "format": "png", "width": 32});
+    app.session.last_export = Some(last.clone());
+    let first = app.session.visible_cloned()[0];
+    app.run("library.select", json!({"ids": [first.0]})).unwrap();
+    let ctx = egui::Context::default();
+    let t = Duration::from_secs(10);
+    let ask = |app: &mut LightcraftApp| {
+        let (request, reply) = ControlRequest::new("engine.execute", json!({"command": "app.exportPrevious"}));
+        let outcome = crate::control::handle(app, &ctx, &request);
+        assert!(matches!(outcome, Outcome::Later), "answered when the check ends, not with a background marker");
+        reply
+    };
+
+    // the folder is there: the answer names the files written
+    let reply = ask(&mut app);
+    assert!(crate::tasks::wait(&mut app, &ctx, t));
+    let answer = reply.try_recv().unwrap();
+    assert_eq!(answer["ok"], true, "{answer}");
+    let files = answer["result"]["files"].as_array().cloned().unwrap_or_default();
+    assert_eq!(files.len(), 1, "{answer}");
+    assert!(written.lock().unwrap().iter().any(|w| Some(w.as_str()) == files[0]["path"].as_str()), "{answer}");
+
+    // the settings change during the check: the caller gets the refusal, and the window still says it
+    written.lock().unwrap().clear();
+    app.ui.toast = None;
+    let reply = ask(&mut app);
+    app.session.last_export = Some(json!({"dir": previous.to_str().unwrap(), "format": "jpeg"}));
+    assert!(crate::tasks::wait(&mut app, &ctx, t));
+    let answer = reply.try_recv().unwrap();
+    assert_eq!(answer["ok"], false, "{answer}");
+    let toast = app.ui.toast.take().map(|t| t.0).unwrap_or_default();
+    assert!(!toast.is_empty() && answer["error"].as_str() == Some(toast.as_str()), "{answer} / {toast}");
+    assert!(written.lock().unwrap().is_empty());
+
+    // the saved folder is now a file: the caller gets the error, and the window still says it
+    std::fs::remove_dir(&previous).unwrap();
+    std::fs::write(&previous, b"not a folder").unwrap();
+    app.session.last_export = Some(last.clone());
+    let reply = ask(&mut app);
+    assert!(crate::tasks::wait(&mut app, &ctx, t));
+    let answer = reply.try_recv().unwrap();
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert!(app.ui.toast.take().is_some_and(|t| answer["error"].as_str() == Some(t.0.as_str())), "{answer}");
+    assert!(written.lock().unwrap().is_empty());
+
+    // the folder is gone: the caller is told the Export dialog opened to choose another
+    std::fs::remove_file(&previous).unwrap();
+    let reply = ask(&mut app);
+    assert!(crate::tasks::wait(&mut app, &ctx, t));
+    let answer = reply.try_recv().unwrap();
+    assert_eq!(answer["result"]["dialog"], "export", "{answer}");
+    assert!(app.ui.dialog.is_some());
+}
+
 /// The Export dialog hands its batch to a worker thread: the UI keeps drawing frames, shows
 /// progress, and reports the result when the files are written.
 #[test]
@@ -3450,6 +3525,155 @@ fn preview_only_raw_shows_badge_and_notices() {
     h.app.ui.right = crate::state::RightPanel::Edit;
     h.settle(SETTLE);
     assert!(ids(&mut h, "notice:previewOnly:").is_empty());
+}
+
+/// Issue #650: the preview-only notice of a raw variant LightCraft can't decode yet says how to submit a
+/// sample file, with a link reached and opened by keyboard (through the host's `open_url`) that exposes
+/// its role and name; a codec refused for licensing, or a file that is most likely damaged or over a size limit,
+/// gets no such link.
+#[test]
+fn preview_only_notice_offers_a_sample_link_only_where_a_sample_helps() {
+    let opened: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let seen = opened.clone();
+    let services = crate::Services {
+        png: None,
+        open_url: Some(Box::new(move |url: &str| {
+            seen.lock().unwrap().push(url.to_string());
+            Ok(())
+        })),
+        ..Default::default()
+    };
+    let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo(), services), [1300.0, 900.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    let t = Duration::from_secs(10);
+    let po = h.app.session.visible_cloned()[0];
+    let mark = |h: &mut Headless, why: &str| {
+        let ph = h.app.session.catalog.photo(po).unwrap().clone();
+        h.app
+            .session
+            .catalog
+            .apply(lightcraft_catalog::Op::SetContent {
+                id: po,
+                width: ph.width,
+                height: ph.height,
+                file_size: ph.file_size,
+                content_hash: ph.content_hash.clone(),
+                preview_only: Some(why.into()),
+                preview_checked: lightcraft_catalog::APP_VERSION.into(),
+            })
+            .unwrap();
+    };
+    mark(&mut h, "compression 99 (no description available)");
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [po.0]}}), t);
+    h.request("ui.set", json!({"view": "detail", "right": "info"}), t);
+    h.settle(SETTLE);
+    assert!(h.app.widgets.iter().any(|(id, _)| id == "link:rawSample:info"), "the Info notice links to the sample site");
+    // Tab reaches the link, which is a named link, and Enter opens it
+    let focused_label = |h: &Headless| {
+        let tree = h.view.accesskit.as_ref()?;
+        tree.nodes.iter().find(|(id, _)| *id == tree.focus).and_then(|(_, n)| n.label().map(str::to_string).map(|l| (n.role(), l)))
+    };
+    let mut reached = None;
+    for _ in 0..200 {
+        h.request("ui.key", json!({"key": "Tab"}), t);
+        h.step();
+        if let Some((role, _)) = focused_label(&h).filter(|(_, l)| l.starts_with("Submit a sample")) {
+            reached = Some(role);
+            break;
+        }
+    }
+    assert_eq!(reached, Some(egui::accesskit::Role::Link), "Tab reaches the sample link, exposed as a link with its label");
+    h.request("ui.key", json!({"key": "Enter"}), t);
+    h.settle(Duration::from_secs(2));
+    assert_eq!(*opened.lock().unwrap(), vec![lightcraft_engine::files::RAW_SAMPLE_URL.to_string()]);
+    // a codec refused for licensing, a damaged file, one over a size limit and a CR3 with corrupt data: the notice
+    // stays, with no sample link
+    for why in [
+        "Nikon High Efficiency NEF (HE / HE★, a JPEG XS-based codec with no public specification)",
+        "corrupt raw data: bad strip",
+        "limit exceeded: lossless JPEG frame larger than expected",
+        "CR3 corrupt raw data: bad box",
+    ] {
+        mark(&mut h, why);
+        h.settle(SETTLE);
+        assert!(h.app.widgets.iter().any(|(id, _)| id == "notice:previewOnly:info"), "{why}");
+        assert!(!h.app.widgets.iter().any(|(id, _)| id.starts_with("link:rawSample:")), "no sample link: {why}");
+    }
+}
+
+/// Issue #650: the sample link of a file-backed raw waits for its original to be found there, without a frame
+/// waiting on the file system: none while the first check hangs, one once the file is found, none while it is
+/// missing, one again when it is back.
+#[test]
+fn preview_only_sample_link_waits_for_a_known_online_original() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    let mut h = Headless::new(
+        LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services { png: None, ..Default::default() }),
+        [1300.0, 900.0],
+        1.0,
+    );
+    h.step();
+    h.step();
+    assert!(h.app.session.media.availability.is_background(), "the app checks files off the UI thread");
+    let ui_thread = std::thread::current().id();
+    let path = "/volume/DSC_0001.cr3".to_owned();
+    // the probe says whether the original is there, holds its first check while `gate` is set, and records who asked
+    let there = Arc::new(AtomicBool::new(true));
+    let gate: Arc<std::sync::Mutex<Option<mpsc::Receiver<()>>>> = Arc::default();
+    let on_ui = Arc::new(AtomicBool::new(false));
+    let (release, wait) = mpsc::channel();
+    *gate.lock().unwrap() = Some(wait);
+    let (t, g, u) = (there.clone(), gate.clone(), on_ui.clone());
+    h.app.session.media.availability.set_probe(Arc::new(move |_: &str| {
+        u.fetch_or(std::thread::current().id() == ui_thread, Ordering::SeqCst);
+        if let Some(wait) = g.lock().unwrap().take() {
+            let _ = wait.recv_timeout(Duration::from_secs(60));
+        }
+        t.load(Ordering::SeqCst)
+    }));
+    let po = h.app.session.visible_cloned()[0];
+    let ph = h.app.session.catalog.photo(po).unwrap().clone();
+    let source = lightcraft_catalog::Source::File { path: path.clone() };
+    h.app
+        .session
+        .catalog
+        .apply(lightcraft_catalog::Op::Relink { id: po, file_name: "DSC_0001.cr3".into(), source, format: None, kind: None })
+        .unwrap();
+    h.app
+        .session
+        .catalog
+        .apply(lightcraft_catalog::Op::SetContent {
+            id: po,
+            width: ph.width,
+            height: ph.height,
+            file_size: ph.file_size,
+            content_hash: ph.content_hash.clone(),
+            preview_only: Some("compression 99 (no description available)".into()),
+            preview_checked: lightcraft_catalog::APP_VERSION.into(),
+        })
+        .unwrap();
+    let t = Duration::from_secs(10);
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [po.0]}}), t);
+    h.request("ui.set", json!({"view": "detail", "right": "info"}), t);
+    let link = |h: &Headless| h.app.widgets.iter().any(|(id, _)| id == "link:rawSample:info");
+    let notice = |h: &Headless| h.app.widgets.iter().any(|(id, _)| id == "notice:previewOnly:info");
+    for _ in 0..20 {
+        h.step();
+    }
+    assert!(notice(&h), "the notice shows while the original is looked for");
+    assert!(!link(&h), "no sample link while the first check hangs");
+    release.send(()).unwrap();
+    assert!(h.step_until(Duration::from_secs(30), link), "the link once the original is found");
+    there.store(false, Ordering::SeqCst);
+    h.app.session.media.availability.invalidate(&path);
+    assert!(h.step_until(Duration::from_secs(30), |h| h.app.session.media.availability.known(&path) == Some(false)));
+    h.step();
+    assert!(notice(&h) && !link(&h), "no sample link for a missing original");
+    there.store(true, Ordering::SeqCst);
+    h.app.session.media.availability.invalidate(&path);
+    assert!(h.step_until(Duration::from_secs(30), link), "the link again once it is back");
+    assert!(!on_ui.load(Ordering::SeqCst), "no file check ran on the UI thread");
 }
 
 #[test]
@@ -4735,6 +4959,50 @@ fn section_eye_switches_a_section_off() {
     assert!(h.app.ui.section_open("light"), "the click didn't fold the section");
 }
 
+/// The Masking panel has a Grain slider (0..100, from 0) that sets the selected mask's local grain.
+#[test]
+fn masking_panel_has_a_grain_slider() {
+    let mut h = demo([1300.0, 2200.0]);
+    let t = Duration::from_secs(10);
+    h.request("ui.set", json!({"view": "detail", "right": "masking"}), t);
+    h.request("engine.execute", json!({"command": "mask.add", "params": {"kind": "radial"}}), t);
+    h.settle(SETTLE);
+    let grain = |h: &Headless| h.app.session.develop_of(h.app.session.active().unwrap()).unwrap().masks[0].adjust.grain;
+    // the slider sits in the Effects group, folded at first
+    h.app.ui.toggle_mask_group("maskEffectsGroup");
+    h.settle(SETTLE);
+    assert_eq!(grain(&h), 0.0);
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:grain", "fx": 0.6}), t)["ok"], true);
+    assert!(grain(&h) > 40.0 && grain(&h) < 80.0, "{}", grain(&h));
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:grain", "fx": 0.0}), t)["ok"], true);
+    assert_eq!(grain(&h), 0.0, "the slider stops at 0");
+}
+
+/// Grain Size and Roughness work when only a mask adds grain (Amount 0), and stay off when nothing does.
+#[test]
+fn grain_size_is_enabled_by_local_grain() {
+    let mut h = demo([1300.0, 2600.0]);
+    let t = Duration::from_secs(10);
+    h.app.ui.open_sections = vec!["effects".to_string()];
+    h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
+    h.settle(SETTLE);
+    let size = |h: &Headless| h.app.session.develop_of(h.app.session.active().unwrap()).unwrap().grain.size;
+    let nudge = |h: &mut Headless| {
+        assert_eq!(h.request("ui.hoverWidget", json!({"id": "sliderValue:grain.size"}), t)["ok"], true);
+        h.request("ui.key", json!({"key": "Up"}), t);
+        h.settle(SETTLE);
+    };
+    let before = size(&h);
+    nudge(&mut h);
+    assert_eq!(size(&h), before, "off without any grain");
+    h.request("engine.execute", json!({"command": "mask.add", "params": {"kind": "radial"}}), t);
+    h.request("engine.execute", json!({"command": "mask.adjust", "params": {"values": {"grain": 50}}}), t);
+    h.request("ui.set", json!({"right": "edit"}), t);
+    h.settle(SETTLE);
+    nudge(&mut h);
+    assert_ne!(size(&h), before, "on with a mask's grain");
+}
+
 /// Return commits a tool panel back to Edit; elsewhere it does nothing.
 #[test]
 fn return_commits_the_crop_tool() {
@@ -4896,6 +5164,7 @@ fn a_connected_card_opens_the_import_review() {
         name: "NIKON Z 8".into(),
         path: root.join("DCIM").to_string_lossy().to_string(),
         root: root.to_string_lossy().to_string(),
+        camera: None,
     };
     h.app.ui.dialog = None;
     // first look: the card was already in
@@ -4919,6 +5188,25 @@ fn a_connected_card_opens_the_import_review() {
     h.step();
     assert!(h.app.ui.known_cards.is_none());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A camera that doesn't mount as a disk (PTP/MTP, issue #1005) is known by its id, not by a
+/// volume root (it has none), and connecting one starts fetching its new photos.
+#[test]
+fn a_connected_camera_starts_a_fetch() {
+    let mut h = demo([1200.0, 900.0]);
+    let camera =
+        |id: &str| lightcraft_engine::devices::Device { name: "X100T".into(), path: String::new(), root: String::new(), camera: Some(id.into()) };
+    h.app.ui.dialog = None;
+    crate::import::cards_seen(&mut h.app, vec![camera("cam-a")]);
+    assert!(h.app.camera.is_none(), "a camera that was already in doesn't ask");
+    // a second camera with the same (empty) root is still new
+    crate::import::cards_seen(&mut h.app, vec![camera("cam-a"), camera("cam-b")]);
+    assert!(h.app.camera.is_some(), "a new camera starts a fetch");
+    assert_eq!(h.app.ui.known_cards.as_deref(), Some(&["cam-a".to_string(), "cam-b".to_string()][..]));
+    // while the fetch runs, nothing else is started
+    crate::import::cards_seen(&mut h.app, vec![camera("cam-a"), camera("cam-b"), camera("cam-c")]);
+    assert_eq!(h.app.ui.known_cards.as_ref().map(Vec::len), Some(2), "a busy window waits");
 }
 
 /// The folder scan runs in the background: the request returns at once and the review opens
@@ -5228,7 +5516,7 @@ fn import_review_dialog() {
     assert_eq!(r["ok"], true, "{r}");
     if let Some(crate::state::Dialog::Import { opts }) = &mut h.app.ui.dialog {
         assert_eq!(opts.selected_paths().len(), 4, "duplicate and unchecked photo left out");
-        opts.new_album = "Card 1".into();
+        opts.new_album = Some("Card 1".into());
         opts.keywords = "cardone, 2026".into();
     } else {
         panic!("no import dialog");
@@ -5772,7 +6060,7 @@ fn a_refused_backup_folder_creates_no_album() {
         opts.set_transfer(true, false);
         opts.destination = dest.to_string_lossy().to_string();
         opts.backup = dest.join("bk").to_string_lossy().to_string();
-        opts.new_album = "Backup refused".into();
+        opts.new_album = Some("Backup refused".into());
     } else {
         panic!("no import dialog");
     }
@@ -6022,7 +6310,8 @@ fn display_profile_converts_previews() {
     use crate::render::Slot;
     let dir = std::env::temp_dir().join(format!("lightcraft-display-ui-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let p3 = dir.join("p3.icc");
+    // The command, the saved setting and the loader must agree on the exact filename.
+    let p3 = dir.join("p3.icc\u{a0}");
     std::fs::write(&p3, lightcraft_codecs::icc::write_named(lightcraft_codecs::NamedSpace::DisplayP3)).unwrap();
     let bad = dir.join("bad.icc");
     std::fs::write(&bad, b"not a profile").unwrap();
@@ -6247,7 +6536,12 @@ fn settings_dialog_by_keyboard_and_clicks() {
     assert!(!h.app.ui.settings.film_names);
     h.request("ui.clickWidget", json!({"id": "button:settingsGridBadges-1"}), t);
     assert_eq!(h.app.ui.settings.grid_badges, crate::state::GridBadges::Always);
-    h.request("ui.scroll", json!({"dy": 700.0}), t);
+    // Back to the top of the tab, deterministically: a large wheel delta clamps the scroll
+    // offset to 0 no matter how tall the appearance cards are (the -700 wheel above animates,
+    // so undoing it by an equal and opposite delta can leave a residual offset on fonts whose
+    // metrics differ — FreeBSD's, for one — which would clip the rows at the top of the
+    // next tab).
+    h.request("ui.scroll", json!({"dy": 100000.0}), t);
     for _ in 0..4 {
         h.step();
     }
@@ -6509,6 +6803,17 @@ fn show_briefly_when_photo_changes_in_view_options() {
     assert_eq!(h.app.ui.settings.loupe_info.briefly, InfoOverlay::Off, "a refused change changes nothing");
 }
 
+#[test]
+fn click_zoom_numeric_patch_selects_fixed_unless_overridden() {
+    let mut h = demo([1000.0, 700.0]);
+    let t = Duration::from_secs(10);
+    for (patch, expected) in [(json!({"clickZoom": 200, "clickZoomLastUsed": true}), json!("lastUsed")), (json!({"clickZoom": 200}), json!(2))] {
+        let reply = h.request("ui.set", patch, t);
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(h.app.run("view.clickZoom", json!({})).unwrap()["ratio"], expected);
+    }
+}
+
 /// A click on the image zooms to the chosen click-zoom ratio (1:1 by default), animating the
 /// loupe while rendering once at the final size; Z uses the same ratio; a second click returns to Fit.
 #[test]
@@ -6519,7 +6824,7 @@ fn click_zoom_ratio_animates() {
     let t = Duration::from_secs(10);
     h.request("ui.set", json!({"view": "detail", "right": "none"}), t);
     h.settle(SETTLE);
-    assert_eq!(h.app.ui.click_zoom, 100, "1:1 by default");
+    assert_eq!(h.app.ui.click_zoom_mode(), crate::state::ClickZoom::Fixed(100), "1:1 by default");
     let r = h.request("engine.execute", json!({"command": "view.clickZoom", "params": {"ratio": 3}}), t);
     assert_eq!(r["result"]["ratio"], 3, "{r}");
     let r = h.request("engine.execute", json!({"command": "view.clickZoom", "params": {"ratio": 5}}), t);
@@ -6782,23 +7087,41 @@ fn trackpad_navigation_works_in_tools_compare_reference_and_before_after() {
     h.request("ui.move", json!({"x": canvas.left() + canvas.width() * 0.25, "y": canvas.center().y}), t);
     h.request("ui.zoom", json!({"factor": 2}), t);
     assert!(matches!(h.app.ui.zoom, Zoom::Percent(_)), "pinch over the Before pane");
+    let detail_zoom = h.app.ui.zoom;
 
     h.request("ui.set", json!({"beforeAfter": "off", "zoom": "fit"}), t);
     h.request("engine.execute", json!({"command": "view.compare"}), t);
     // The left Compare pane must navigate too; zoom/pan are shared with the right pane.
     let canvas = h.app.canvas_rect.unwrap();
     h.request("ui.move", json!({"x": canvas.left() + canvas.width() * 0.25, "y": canvas.center().y}), t);
-    h.request("ui.zoom", json!({"factor": 2}), t);
+    h.request("ui.zoom", json!({"factor": 3}), t);
     assert!(matches!(h.app.ui.zoom, Zoom::Percent(_)), "Compare pinch");
     let pan = h.app.ui.pan;
     h.request("ui.scroll", json!({"dx": -50, "dy": -50}), t);
     assert_ne!(h.app.ui.pan, pan, "Compare pan");
 
     h.request("ui.set", json!({"zoom": "fit", "pan": [0.5, 0.5]}), t);
-    h.request("engine.execute", json!({"command": "view.reference"}), t);
+    let reply = h.request("engine.execute", json!({"command": "view.reference"}), t);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::Reference);
     h.request("ui.move", json!({"x": canvas.left() + canvas.width() * 0.25, "y": canvas.center().y}), t);
-    h.request("ui.zoom", json!({"factor": 2}), t);
+    h.request("ui.zoom", json!({"factor": 4}), t);
     assert!(matches!(h.app.ui.zoom, Zoom::Percent(_)), "Reference pinch");
+
+    h.app.run("view.detail", json!({})).unwrap();
+    h.app.run("view.zoomFit", json!({})).unwrap();
+    h.app.run("view.clickZoom", json!({"ratio": "lastUsed"})).unwrap();
+    h.app.run("view.zoomToggle", json!({})).unwrap();
+    assert_eq!(h.app.ui.zoom, detail_zoom, "Compare and Reference keep Detail's manual level");
+
+    // Z zooms to that level in the other views too, which show the same Last Used choice (issue #6959)
+    for view in ["view.compare", "view.reference"] {
+        h.app.run("view.zoomFit", json!({})).unwrap();
+        h.app.run(view, json!({})).unwrap();
+        assert_ne!(h.app.ui.view, crate::state::ViewMode::Detail);
+        h.app.run("view.zoomToggle", json!({})).unwrap();
+        assert_eq!(h.app.ui.zoom, detail_zoom, "{view}");
+    }
 }
 
 #[test]
