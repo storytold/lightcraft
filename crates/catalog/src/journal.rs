@@ -134,7 +134,9 @@
 //!   album with a Custom Order (`Op::AddAlbum`, alone or in a batch) uses a tag that every build
 //!   before format 26 refuses. Develop settings with a Lens Blur bokeh shape other than Circle (in a
 //!   photo, its versions, history or import look, alone or in a batch) use a tag that every build before
-//!   format 35 refuses. Otherwise they would accept the op and silently drop the new field. An op that
+//!   format 35 refuses. A folder record saying the folder was made through LightCraft
+//!   (`Op::SetFolderRecord`, alone or in a batch) uses a tag that every build before format 39 refuses.
+//!   Otherwise they would accept the op and silently drop the new field. An op that
 //!   holds more than one of these takes the tag of the newest format among them.
 //!   If an older snapshot or a replayed log record already carries enabled infrared settings,
 //!   sensor promotion history, mask effects or mask Curves, the upgrade must succeed before
@@ -572,6 +574,9 @@ enum ProtectedOp<T> {
     /// Develop settings with a Lens Blur bokeh shape other than Circle (format 35): a build from format 15 to 34
     /// reads the tags above and would keep the settings and drop the shape, so this tag is new.
     BokehShape { change: T },
+    /// A folder record saying the folder was made through LightCraft (`FolderRecord.made`, format 39): a build from
+    /// format 6 on reads `setFolderRecord` and would keep the record and drop `made`, so this tag is new.
+    MadeFolder { change: T },
 }
 
 impl<T> ProtectedOp<T> {
@@ -580,7 +585,8 @@ impl<T> ProtectedOp<T> {
             ProtectedOp::PinnedDenoise { change }
             | ProtectedOp::StartStep { change }
             | ProtectedOp::PinnedAlbumOrder { change }
-            | ProtectedOp::BokehShape { change } => change,
+            | ProtectedOp::BokehShape { change }
+            | ProtectedOp::MadeFolder { change } => change,
         }
     }
 }
@@ -652,6 +658,16 @@ fn has_bokeh_shape(op: &Op) -> bool {
         Op::SetHistory { history, .. } => history.iter().any(|h| shaped(&h.settings)),
         Op::PushHistory { step, .. } => shaped(&step.settings),
         Op::Batch { ops } => ops.iter().any(has_bokeh_shape),
+        _ => false,
+    }
+}
+
+/// A folder record that says the folder was made through LightCraft: an older build would keep the record and drop
+/// that.
+fn has_made_folder(op: &Op) -> bool {
+    match op {
+        Op::SetFolderRecord { record: Some(record), .. } => record.made.is_some(),
+        Op::Batch { ops } => ops.iter().any(has_made_folder),
         _ => false,
     }
 }
@@ -1680,7 +1696,9 @@ impl Journal {
             seq = seq.checked_add(1).ok_or_else(|| CatalogError::Corrupt(format!("{LOG}: op counter overflow")))?;
             // newest format first: an op can hold several of these, and its one tag must be refused by every build
             // that would drop any of them
-            let line = if self.behind.is_some_and(|version| version < BOKEH_FORMAT_VERSION) && has_bokeh_shape(op) {
+            let line = if self.behind.is_some_and(|version| version < MADE_FOLDER_FORMAT_VERSION) && has_made_folder(op) {
+                record(seq, serde_json::to_string(&ProtectedOp::MadeFolder { change: op }).unwrap_or_default())
+            } else if self.behind.is_some_and(|version| version < BOKEH_FORMAT_VERSION) && has_bokeh_shape(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::BokehShape { change: op }).unwrap_or_default())
             } else if self.behind.is_some_and(|version| version < ALBUM_ORDER_FORMAT_VERSION) && has_album_order(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::PinnedAlbumOrder { change: op }).unwrap_or_default())

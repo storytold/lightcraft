@@ -752,6 +752,42 @@ fn a_bokeh_shape_is_protected_while_the_library_is_in_its_old_format() {
 }
 
 #[test]
+fn a_made_folder_is_protected_while_the_library_is_in_its_old_format() {
+    let files = MemStore::new();
+    let (base, old_log, _) = legacy_parts();
+    let old_snap = format!("{{\"format\":\"lightcraft-catalog\",\"version\":38,\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot());
+    files.set(SNAPSHOT, old_snap.into_bytes());
+    files.set(LOG, old_log.into_bytes());
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut catalog, report) = Journal::open(Box::new(store)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    let seq = journal.seq();
+    let labelled = catalog.folder_label_op("/p", Some(ColorLabel::Red));
+    catalog.apply(labelled.clone()).unwrap();
+    let made = catalog.folder_made_op("/p/new");
+    let batch = Op::Batch { ops: vec![catalog.folder_made_op("/p/other")] };
+    catalog.apply(made.clone()).unwrap();
+    catalog.apply(batch.clone()).unwrap();
+    journal.append(&[labelled.clone(), made.clone(), batch.clone()]).unwrap();
+    let log = String::from_utf8(files.get(LOG).unwrap()).unwrap();
+    let mut tail = log.lines().rev();
+    let (protected_batch, protected_made) = (tail.next().unwrap(), tail.next().unwrap());
+    assert_eq!(tail.next().unwrap(), encode_record(seq + 1, &labelled), "a label alone stays readable");
+    for (line, op) in [(protected_made, &made), (protected_batch, &batch)] {
+        assert_eq!(journal::decode_record(line).map(|(_, op)| op), Some(op.clone()));
+        let body = line.split_once(",\"op\":").unwrap().1.strip_suffix('}').unwrap();
+        assert!(serde_json::from_str::<Op>(body).is_err(), "an older build refuses it");
+    }
+
+    // a crash before the upgrade replays the tagged records
+    let crashed = MemStore::new();
+    crashed.set(SNAPSHOT, files.get(SNAPSHOT).unwrap());
+    crashed.set(LOG, log.into_bytes());
+    let (_, reopened, _) = Journal::open(Box::new(crashed)).unwrap();
+    assert!(reopened.holds_made_folder("/p/new") && reopened.holds_made_folder("/p/other"));
+}
+
+#[test]
 fn a_bokeh_shape_beside_older_protected_fields_is_refused_by_format_33() {
     use lightcraft_develop::Bokeh;
     let files = MemStore::new();

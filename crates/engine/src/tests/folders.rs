@@ -678,6 +678,26 @@ fn a_folder_made_inside_a_relative_parent_is_listed_under_its_absolute_path() {
     assert_eq!(rows.len(), 1, "the made folder is listed: {rows:?}");
 }
 
+/// `..` after a symlink is the folder above where the link points: the folder is made there, and
+/// that is the one the library lists.
+#[cfg(unix)]
+#[test]
+fn a_folder_made_past_a_symlink_and_dot_dot_is_listed_where_it_is_on_disk() {
+    let dir = Scratch::new("made-link");
+    let base = std::fs::canonicalize(&dir.0).unwrap();
+    std::fs::create_dir_all(base.join("real/child")).unwrap();
+    std::fs::create_dir_all(base.join("lex")).unwrap();
+    std::os::unix::fs::symlink(base.join("real/child"), base.join("lex/link")).unwrap();
+    let mut s = Session::new();
+    let parent = base.join("lex/link/..");
+    let r = s.execute("folder.create", &json!({"parent": parent.to_string_lossy(), "name": "new"})).unwrap();
+    let made = base.join("real/new");
+    assert_eq!(Path::new(r["path"].as_str().unwrap()), made);
+    assert!(made.is_dir());
+    assert_eq!(rows_for(&mut s, &made.to_string_lossy()).len(), 1);
+    assert!(rows_for(&mut s, &base.join("lex/new").to_string_lossy()).is_empty());
+}
+
 #[test]
 fn a_made_folder_can_be_given_a_color_label_before_it_holds_a_photo() {
     let dir = Scratch::new("made-label");

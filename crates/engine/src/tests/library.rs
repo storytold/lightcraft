@@ -323,6 +323,21 @@ fn the_shown_library_folder_survives_reopen() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A folder made in LightCraft is listed while empty, so it reopens as the folder shown.
+#[test]
+fn a_shown_empty_made_folder_survives_reopen() {
+    let root = crate::tests::TestDir::new("made-reopen");
+    let dir = root.join("library");
+    let mut s = open(&dir, false);
+    let made = s.execute("folder.create", &json!({"parent": root.to_string_lossy(), "name": "new"})).unwrap();
+    let path = made["path"].as_str().unwrap();
+    s.execute("library.source", &json!({"kind": "libraryFolder", "path": path})).unwrap();
+    s.save_view();
+    drop(s);
+    let s = open(&dir, false);
+    assert_eq!((s.source, s.library_folder.as_deref()), (crate::LibrarySource::LibraryFolder, Some(path)));
+}
+
 /// Smart albums with a rule set: all / any / none, nested groups, validation, live updates.
 #[test]
 fn smart_album_rule_sets() {

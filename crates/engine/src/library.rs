@@ -1393,10 +1393,8 @@ impl Session {
             self.browse = v.browse;
             self.library_folder = v.library_folder.filter(|f| !f.trim().is_empty());
             if self.source == LibrarySource::LibraryFolder {
-                // a folder that is gone (or none): everything, not an empty grid
-                let f = lightcraft_catalog::Filter { library_folder: self.library_folder.clone(), ..Default::default() };
-                let any = self.library_folder.is_some() && !self.catalog.query(&f, &lightcraft_catalog::Sort::default()).is_empty();
-                if !any {
+                // a folder that is no longer listed (or none): everything, not an empty grid
+                if !self.folder_is_listed() {
                     self.source = LibrarySource::All;
                     self.library_folder = None;
                 }
