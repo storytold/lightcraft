@@ -76,17 +76,17 @@ pub(super) fn view_rules(s: &Session) -> lightcraft_catalog::Filter {
             }
             // the view as it is: a rule that no longer checks (its album was deleted) just matches
             // nothing there, and mustn't cost the filter bar's settings
-            let album = base.clone();
+            let mut album = base.clone();
             // Both filters are stored state. Either can contain a missing field
             // that a new command in this version wouldn't accept.
             let value = crate::cmd::filters::merged_filter_value(&base, &Value::Object(patch));
             let mut saved: Filter = serde_json::from_value(value).unwrap_or(base);
-            if let Some(rules) = saved.rule_set.as_mut() {
+            for rules in [&mut saved.rule_set, &mut album.rule_set].into_iter().flatten() {
                 rules.upgrade();
             }
             saved.only_none |= no_match;
-            // `missing` holds one value and the people one choice: when the bar chose others, the album's own
-            // condition stays as a rule that must match too, as it does in the view
+            // `missing` holds one value, the people one choice and the rules one group: when the filter has others, the
+            // album's own condition stays as a rule that must match too, as it does in the view
             use lightcraft_catalog::rules::{Match, Rule, RuleSet};
             let mut own = Vec::new();
             if let Some(field) = album.missing.as_deref().filter(|own| saved.missing.as_deref() != Some(*own)) {
@@ -100,6 +100,7 @@ pub(super) fn view_rules(s: &Session) -> lightcraft_catalog::Filter {
                 ..Default::default()
             };
             own.extend(replaced.people_rules());
+            own.extend(album.rule_set.filter(|own| saved.rule_set.as_ref() != Some(own)).map(|group| Rule::Group { group }));
             if !own.is_empty() {
                 let mut rules: Vec<Rule> = saved.rule_set.take().map(|group| Rule::Group { group }).into_iter().collect();
                 rules.append(&mut own);

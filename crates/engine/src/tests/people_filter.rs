@@ -111,14 +111,22 @@ fn a_smart_album_made_from_rules_keeps_its_people_as_the_filter_does() {
     assert_eq!((all["count"].as_u64(), rules(&s)), (Some(5), Default::default()), "a blank name asks for nobody");
 }
 
-/// The people chosen in the filter bar narrow a smart album that has people of its own; saving that view keeps both.
+/// The people chosen in the filter bar, or the filter's rules, narrow a smart album that has its own; saving that view
+/// keeps both.
 #[test]
 fn saving_a_smart_albums_view_keeps_its_own_people_beside_the_filter_bars() {
     let mut s = Session::new();
     add_photos(&mut s);
     // whose name only holds "Ann" as one part of it
     add_photo(&mut s, 6, &["Family|Ann", "Bob"]);
+    let rules = |mode: &str, names: [&str; 2]| {
+        let rules = names.map(|name| json!({"field": "person", "op": "isExactly", "value": name}));
+        json!({"ruleSet": {"match": mode, "rules": rules}})
+    };
     for (album, bar, both) in [
+        (rules("any", ["Ann", "Cid"]), rules("any", ["Bob", "Cid"]), vec![2, 4]),
+        (rules("all", ["Ann", "Bob"]), rules("any", ["Bob", "Cid"]), vec![2]),
+        (rules("any", ["Ann", "Cid"]), rules("any", ["Ann", "Cid"]), vec![1, 2, 4]),
         (json!({"people": ["Ann", "Cid"]}), json!({"people": ["Bob", "Cid"]}), vec![2, 4]),
         (json!({"people": ["Ann", "Bob"], "peopleAll": true}), json!({"people": ["Bob", "Cid"]}), vec![2]),
         (json!({"person": "Ann"}), json!({"people": ["Bob"]}), vec![2]),
