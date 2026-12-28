@@ -22,7 +22,7 @@ todo = "warn"
 chrono = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", default-features = false, features = [
+windows = { version = "0.101", default-features = false, features = [
     "Win32_Devices_PortableDevices",
     "Win32_Foundation",
     "Win32_System_Com",
