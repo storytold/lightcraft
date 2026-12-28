@@ -162,6 +162,12 @@ impl RenderJob {
             }
     }
 
+    /// Whether the job reads the photo's file with its denoised picture, and shows it. When the source comes back without
+    /// that picture (it can go after the job was made), what the job renders isn't what its keys stand for.
+    pub(crate) fn reads_denoised(&self) -> bool {
+        self.settings.denoise_amount() > 0.0 && matches!(self.source, SourceRef::File { denoise: Some(_), .. })
+    }
+
     /// Where the job's thumbnail may already be: under the original's key (see [`OriginalKeys`]), then its own.
     pub(crate) fn cache_reads(&self) -> impl Iterator<Item = (&Arc<PreviewCache>, Hash128)> + '_ {
         self.cache.iter().flat_map(move |(cache, own)| self.original_keys.cache.into_iter().chain([*own]).map(move |k| (cache, k)))
@@ -749,9 +755,7 @@ impl RenderJob {
                 };
                 // A product can disappear after this job gets its key. Show the plain fallback, but
                 // keep it out of the slots reserved for the denoised render.
-                let missing_denoise = self.settings.denoise_amount() > 0.0
-                    && source.denoised.is_none()
-                    && matches!(&self.source, SourceRef::File { denoise: Some(_), .. });
+                let missing_denoise = self.reads_denoised() && source.denoised.is_none();
                 // A Smart Preview used after a failed original read can use different
                 // color facts. The job's keys were reserved for the original.
                 let proxy_fallback = source.from_proxy && matches!(self.source, SourceRef::File { .. });

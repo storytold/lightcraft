@@ -24,6 +24,8 @@ struct Flaky {
     full_after_snapshot: bool,
     /// `flush` times out, with nothing held that `unwritten` could name.
     flush_times_out: Arc<AtomicBool>,
+    /// The next `write_atomic` fails, the ones after it don't.
+    fail_once: Arc<AtomicBool>,
 }
 
 impl Flaky {
@@ -49,7 +51,7 @@ impl Store for Flaky {
         self.files.read(name)
     }
     fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
-        if self.failing() && !self.appends_only {
+        if self.fail_once.swap(false, Ordering::SeqCst) || (self.failing() && !self.appends_only) {
             return Err(std::io::Error::other("disk full"));
         }
         self.files.write_atomic(name, data)?;
@@ -79,8 +81,13 @@ impl Store for Flaky {
 }
 
 fn open(store: &Flaky, seed: bool) -> Session {
+    open_with(store, Box::new(MemStore::new()), seed)
+}
+
+/// `files`: where the preferences go.
+fn open_with(store: &Flaky, files: Box<dyn Store>, seed: bool) -> Session {
     let mut s = Session::new();
-    let stores = LibraryStores { dir: "flaky".into(), catalog: Box::new(store.clone()), files: Box::new(MemStore::new()), on_disk: false };
+    let stores = LibraryStores { dir: "flaky".into(), catalog: Box::new(store.clone()), files, on_disk: false };
     s.open_library_in(stores, seed).unwrap();
     s
 }
@@ -131,6 +138,47 @@ fn failed_append_fails_the_command_and_is_retried() {
     assert_eq!(s2.catalog.to_snapshot(), expect);
     let p = s2.catalog.photo(id).unwrap();
     assert_eq!((p.rating, p.flag), (4, Flag::Pick));
+}
+
+/// Effect presets imported on a full disk (#7125): the effects are in the list, so both imports still say what they
+/// brought, with the save's error, and the next save writes them.
+#[test]
+fn imported_effects_are_told_even_when_they_cannot_be_saved() {
+    let dir = super::TestDir::new("effects-unsaved");
+    let file = |name: &str| {
+        let path = dir.join(format!("{name}.lceffect"));
+        std::fs::write(&path, json!([{"name": name, "adjust": {"exposure": 0.5}}]).to_string()).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let (glow, haze) = (file("Glow"), file("Haze"));
+    let (store, prefs) = (Flaky::default(), Flaky::default());
+    let mut s = open_with(&store, Box::new(prefs.clone()), true).with_fs();
+    prefs.set_failing(true);
+
+    let direct = s.execute("mask.importEffects", &json!({"path": glow})).expect("the effect is told");
+    assert_eq!(direct["imported"][0]["name"], "Glow", "{direct}");
+    let mixed = s.execute("preset.import", &json!({"paths": [haze]})).expect("the effect is told");
+    assert_eq!(mixed["effects"][0]["name"], "Haze", "{mixed}");
+    for r in [&direct, &mixed] {
+        assert!(r["notSaved"].as_str().is_some_and(|e| e.contains("disk full")), "{r}");
+    }
+    assert!(s.unsaved().is_some(), "still to be written");
+
+    // a write that fails once is made again as the command ends: nothing is unsaved then
+    prefs.set_failing(false);
+    prefs.fail_once.store(true, Ordering::SeqCst);
+    let retried = s.execute("mask.importEffects", &json!({"path": glow})).unwrap();
+    assert!(!prefs.fail_once.load(Ordering::SeqCst) && s.unsaved().is_none(), "{retried}");
+    assert_eq!((&retried["imported"][0]["name"], retried.get("notSaved")), (&json!("Glow"), None), "{retried}");
+    prefs.set_failing(true);
+    s.execute("mask.importEffects", &json!({"path": haze})).unwrap();
+
+    prefs.set_failing(false);
+    s.execute("library.info", &json!({})).unwrap();
+    assert_eq!(s.unsaved(), None);
+    drop(s); // no close: like a crash
+    let names: Vec<String> = open_with(&store, Box::new(prefs), true).mask_effects.iter().map(|e| e.name.clone()).collect();
+    assert_eq!(names, ["Glow", "Haze"]);
 }
 
 /// Edit In on a full disk: one photo got its copy, the next failed, and then the catalog could not be saved either

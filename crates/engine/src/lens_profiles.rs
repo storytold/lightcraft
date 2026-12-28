@@ -295,8 +295,12 @@ fn cache_key_for(db: Option<&LensDb>) -> u64 {
 /// re-expressed after `orientation`. Without a lens name, a fixed-lens camera's own mount may identify it: by the
 /// lens specification's focal range, or as the mount's only profile when the file has no specification (or one with
 /// an unknown value).
-/// `None` without a database, focal length or unambiguous matching profile.
+/// `None` without a database, for a merged panorama (whose source frames were already corrected before stitching,
+/// issue #7059), without a focal length, or without an unambiguous matching profile.
 pub fn lookup(db: &LensDb, m: &lightcraft_meta::Metadata, w: f64, h: f64, orientation: lightcraft_geom::Orientation) -> Option<EmbeddedLens> {
+    if m.merged_panorama {
+        return None;
+    }
     let focal = m.focal_length.filter(|f| f.is_finite() && *f > 0.0)?;
     let camera = db.find_camera(m.make.as_deref().unwrap_or_default(), m.model.as_deref().unwrap_or_default());
     let lens = match m.lens_model.as_deref() {
@@ -678,6 +682,32 @@ mod tests {
         assert!(lookup(&db, &lightcraft_meta::Metadata { focal_length: None, ..meta() }, 6000.0, 4000.0, Orientation::Normal).is_none());
         let other = lightcraft_meta::Metadata { lens_model: Some("70-200mm F4".into()), ..meta() };
         assert!(lookup(&db, &other, 6000.0, 4000.0, Orientation::Normal).is_none());
+    }
+
+    /// A panorama merged in Lightroom already had its source frames lens-corrected, so it must not
+    /// receive a database lens profile on top (#7059).
+    #[test]
+    fn merged_panorama_skips_database_lookup() {
+        let db = LensDb::parse(DB).unwrap();
+        let base = meta();
+        let expected = lookup(&db, &base, 6000.0, 4000.0, Orientation::Normal).expect("non-panorama gets database profile");
+        assert_eq!(expected.source, LensSource::Database);
+
+        let packet = |attr: &str| {
+            format!(
+                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:aux="http://ns.adobe.com/exif/1.0/aux/" {attr}/></rdf:RDF></x:xmpmeta>"#
+            )
+        };
+        let with_xmp = |xml: &str| {
+            let mut m = base.clone();
+            m.fill_missing(&lightcraft_meta::parse_xmp(xml).unwrap().metadata);
+            m
+        };
+
+        assert!(lookup(&db, &with_xmp(&packet(r#"aux:IsMergedPanorama="True""#)), 6000.0, 4000.0, Orientation::Normal).is_none());
+        assert_eq!(lookup(&db, &base, 6000.0, 4000.0, Orientation::Normal), Some(expected));
+        assert_eq!(lookup(&db, &with_xmp(&packet(r#"aux:IsMergedPanorama="False""#)), 6000.0, 4000.0, Orientation::Normal), Some(expected));
+        assert_eq!(lookup(&db, &with_xmp(&packet("")), 6000.0, 4000.0, Orientation::Normal), Some(expected));
     }
 
     /// A Nikon DSLR raw names no lens, only its specification (maker note `0x0084`): it is looked up by the name
