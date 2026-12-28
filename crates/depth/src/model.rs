@@ -147,10 +147,23 @@ mod tests {
             assert!((in_w / PATCH) * (in_h / PATCH) <= MAX_TOKENS, "{w}×{h}: {in_w}×{in_h}");
             assert_eq!(in_w > in_h, w > h, "{w}×{h}: {in_w}×{in_h}");
         }
-        let (w, h) = input_size(3000, 2000);
-        assert!((w as f64 / h as f64 - 1.5).abs() < 0.05 && w.abs_diff(518) < PATCH, "{w}×{h}");
+        // Above the target on both axes, shrink the shorter side to the target. When one
+        // side is 400 and the other 600, shrinking 600 takes less scaling than enlarging 400.
+        for (w, h, target_width) in [(3000, 2000, false), (2000, 3000, true), (600, 400, true), (400, 600, false), (252, 140, true)] {
+            let (in_w, in_h) = input_size(w, h);
+            let (target_in, other_in, target_out, other_out) = if target_width { (w, h, in_w, in_h) } else { (h, w, in_h, in_w) };
+            let expected_other = other_in as f64 * (TARGET_EDGE / target_in as f64);
+            assert_eq!(target_out, TARGET_EDGE as usize, "{w}×{h}: {in_w}×{in_h}");
+            assert!((other_out as f64 - expected_other).abs() <= PATCH as f64 / 2.0, "{w}×{h}: {in_w}×{in_h}");
+        }
+
+        // Enlarging 300 to the target is the closer scale on this panorama, so the token cap
+        // brings both axes back down while keeping the aspect within one patch of rounding.
         let (w, h) = input_size(4096, 300);
-        assert!(w.abs_diff(518) < PATCH && h < 300, "{w}×{h}");
+        let (cols, rows) = (w / PATCH, h / PATCH);
+        assert!(cols * rows <= MAX_TOKENS && cols * (rows + 1) > MAX_TOKENS, "{w}×{h}");
+        assert!((w as f64 * 300.0 / 4096.0 - h as f64).abs() < PATCH as f64, "{w}×{h}");
+        assert_eq!(input_size(300, 4096), (h, w));
     }
 
     #[test]
