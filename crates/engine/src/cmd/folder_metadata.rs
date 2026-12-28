@@ -108,8 +108,9 @@ enum Step {
     Done,
 }
 
-/// The sidecar of a photo, read: the op, where it was read from and its warnings. `None`: there is none.
-type SidecarOp = Option<(Op, PathBuf, Vec<crate::import::ImportWarning>)>;
+/// The sidecar of a photo, read: the file's stamp from before the read, the op, where it was read from and its warnings.
+/// `None`: there is none.
+type SidecarOp = Option<(Option<FileStamp>, Op, PathBuf, Vec<crate::import::ImportWarning>)>;
 
 /// Why a photo is left unread when it was edited, or updated in the background, after its sidecar was read.
 pub(crate) const CHANGED_WHILE_READ: &str =
@@ -167,6 +168,8 @@ enum Naming {
 struct Read {
     id: PhotoId,
     photo: Arc<Photo>,
+    /// The file's stamp from before the read, checked again at [`FolderMetadataJob::finish`] (#7186).
+    stamp: Option<FileStamp>,
     op: Op,
     from: String,
     /// What reading its sidecar had to say; reported only when the read is committed.
@@ -371,8 +374,16 @@ impl FolderMetadataJob {
                         s.note_kept_own_profile(*other);
                     }
                     match (read, photo) {
-                        (Ok(Some((op, from, warnings))), Some(photo)) => {
-                            self.reads.push(Read { id, photo, op, from: from.display().to_string(), warnings, kept_own_profile: kept.contains(&id) });
+                        (Ok(Some((stamp, op, from, warnings))), Some(photo)) => {
+                            self.reads.push(Read {
+                                id,
+                                photo,
+                                stamp,
+                                op,
+                                from: from.display().to_string(),
+                                warnings,
+                                kept_own_profile: kept.contains(&id),
+                            });
                         }
                         (Ok(_), None) | (Ok(None), _) => self.failed.push(json!({"id": id.0, "error": "no XMP sidecar or embedded XMP"})),
                         (Err(e), _) => self.failed.push(json!({"id": id.0, "error": e.to_string()})),
@@ -427,8 +438,8 @@ impl FolderMetadataJob {
                 }
             },
         };
-        let (read, found) = match fetched {
-            Some(Fetched { read, probe, .. }) => (read.map_err(EngineError::Other), probe),
+        let (stamp, read, found) = match fetched {
+            Some(Fetched { stamp, read, probe }) => (stamp, read.map_err(EngineError::Other), probe),
             None => {
                 if paced
                     && let Some(photo) = photo
@@ -444,6 +455,10 @@ impl FolderMetadataJob {
                     self.probing = Some(Probing { photo: photo.clone(), lookup, result });
                     return Poll::Pending;
                 }
+                let stamp = photo.and_then(|p| match &p.source {
+                    Source::File { path } => FileStamp::read(path),
+                    _ => None,
+                });
                 let read = s.read_sidecar_packet(id, lookup);
                 let found = match &read {
                     Ok(Some(read)) => {
@@ -452,11 +467,11 @@ impl FolderMetadataJob {
                     }
                     _ => OriginalProbe::default(),
                 };
-                (read, found)
+                (stamp, read, found)
             }
         };
         match read {
-            Ok(Some(read)) => Poll::Ready(s.sidecar_packet_op(id, read, found).map(Some)),
+            Ok(Some(read)) => Poll::Ready(s.sidecar_packet_op(id, read, found).map(|(op, from, warnings)| Some((stamp, op, from, warnings)))),
             Ok(None) => Poll::Ready(Ok(None)),
             Err(e) => Poll::Ready(Err(e)),
         }
@@ -475,7 +490,12 @@ impl FolderMetadataJob {
                 let mut read = Vec::new();
                 let mut kept = Vec::new();
                 for r in std::mem::take(&mut self.reads) {
-                    if s.catalog.photo(r.id).is_some_and(|now| unchanged_for_read(now, &r.photo)) {
+                    let valid = s.catalog.photo(r.id).is_some_and(|now| {
+                        unchanged_for_read(now, &r.photo)
+                            && same_file_facts(now, &r.photo)
+                            && matches!(&now.source, Source::File { path } if FileStamp::read(path) == r.stamp)
+                    });
+                    if valid {
                         ops.push(r.op);
                         if r.kept_own_profile {
                             kept.push(r.id);

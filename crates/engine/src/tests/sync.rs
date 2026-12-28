@@ -1247,6 +1247,27 @@ fn review_a_sidecar_that_cannot_be_applied_reports_no_warnings() {
 }
 
 #[test]
+fn a_sidecar_whose_file_changes_before_apply_is_rejected() {
+    let dir = Scratch::new("sidecar-file-changed");
+    let mut s = library(&dir);
+    let (_, mut commit) = readied(&mut s, &dir, Default::default());
+    let a = s.catalog.photos().find(|p| p.file_name == "a.png").unwrap();
+    let id = a.id;
+    let path = a.library_file().unwrap().to_string();
+    let stamp = crate::sync::FileStamp::read(&path);
+    assert!(stamp.is_some());
+    let sc = crate::sidecar::SidecarData { rating: Some(4), ..Default::default() };
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.push(0);
+    std::fs::write(&path, bytes).unwrap();
+    commit.apply(&mut s, crate::sync::SyncStep::Sidecars(vec![(id, path.clone(), stamp, Ok(sc))]));
+    let r = commit.finish(&mut s);
+    assert_eq!(r.read, 0, "{r:?}");
+    assert!(r.failed.iter().any(|(p, _)| *p == path), "{r:?}");
+    assert_ne!(s.catalog.photo(id).unwrap().rating, 4);
+}
+
+#[test]
 fn review_synchronize_reuses_only_unchanged_photo_frame_probes() {
     use std::sync::{
         Arc,

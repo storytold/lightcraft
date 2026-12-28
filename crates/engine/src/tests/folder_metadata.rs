@@ -585,3 +585,20 @@ fn a_paced_read_follows_a_change_of_the_sidecar_naming() {
     assert_eq!((count(&r["result"], "read"), count(&r["result"], "failed")), (3, 0), "{r}");
     assert_eq!(f.rating("one.png"), 4, "read by the naming in force when it ran: {r}");
 }
+
+#[test]
+fn a_photo_whose_file_changes_before_finish_is_not_applied() {
+    let mut f = Fixture::new("file-changed-before-finish");
+    saved_at_three(&mut f);
+    let mut job = FolderMetadataJob::plan(&f.s, Direction::Read, &f.folder("a")).unwrap();
+    while job.step(&mut f.s) {}
+    let one = f.src.join("a/one.png");
+    let mut bytes = std::fs::read(&one).unwrap();
+    bytes.push(0);
+    std::fs::write(&one, bytes).unwrap();
+    let r = job.finish(&mut f.s).unwrap();
+    assert_eq!((count(&r, "read"), count(&r, "failed")), (2, 1), "{r}");
+    assert_eq!(f.rating("one.png"), 1, "changed file must not receive stale sidecar read: {r}");
+    assert_eq!(f.rating("two.png"), 3);
+    assert_eq!(f.rating("three.png"), 3);
+}

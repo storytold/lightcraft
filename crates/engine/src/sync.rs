@@ -1304,6 +1304,16 @@ fn edited_since(s: &Session, id: PhotoId, path: &str, asked: &PhotosAsked, faile
     edited
 }
 
+/// Whether the photo's file on disk changed since `stamp` was read before probing it: the read's
+/// file facts or crop geometry may belong to the older file, so it is skipped (#7186).
+fn file_changed_since(stamp: Option<&FileStamp>, path: &str, failed: &mut Vec<(String, String)>) -> bool {
+    let changed = FileStamp::read(path).as_ref() != stamp;
+    if changed {
+        failed.push((path.to_string(), "the file changed while it was being read: read it again".into()));
+    }
+    changed
+}
+
 impl SyncCommit {
     /// Put a step into the catalog (no file is touched). A part that fails is reported in the
     /// end, and the rest is still done.
@@ -1380,7 +1390,10 @@ impl SyncCommit {
         let mut warnings = Vec::new();
         for (id, path, stamp, sc) in read {
             let reload = self.reloads.remove(&id);
-            if !still_of(s, id, &path, &mut report.failed) || edited_since(s, id, &path, &self.asked_with, &mut report.failed) {
+            if !still_of(s, id, &path, &mut report.failed)
+                || edited_since(s, id, &path, &self.asked_with, &mut report.failed)
+                || file_changed_since(stamp.as_ref(), &path, &mut report.failed)
+            {
                 continue;
             }
             let built = sc.map_err(EngineError::Other).and_then(|sc| {
