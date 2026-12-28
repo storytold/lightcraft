@@ -1596,8 +1596,12 @@ impl Renderer {
         self.import_reads.insert(index, ImportRead { at: read_at, file, before: before.clone() });
         let Some(mut job) = session.candidate_thumb_job(candidate, read_at, u64::from(index)) else { return false };
         job.key = key;
-        // (a camera JPEG that covers this tile is enough: no raw is decoded for a size not asked for yet)
+        // a camera JPEG that covers this tile is enough. Without one the raw is decoded, which takes long, at the size
+        // this tile needs; a larger tile decodes it again, as the picture kept is then too small for it ([`run_import`])
         job.minimum_embedded_edge = job.minimum_embedded_edge.map(|least| least.min(edge));
+        if candidate.kind == lightcraft_catalog::MediaKind::Raw && read_at > edge && job.minimum_embedded_edge.is_some() {
+            job.small = session.candidate_thumb_job(candidate, edge, u64::from(index)).and_then(|at_edge| at_edge.small);
+        }
         let (kept, generation) = (self.import_pictures.clone(), self.import_pictures.generation());
         let (listed, most) = (Arc::new(self.import_jobs.list(index)), self.most_imports_ahead());
         self.request_quick_with(slot, job, priority, listed.clone(), move |job| {
@@ -3515,6 +3519,12 @@ impl Renderer {
         self.import_kept() / largest.saturating_mul(largest).saturating_mul(4).saturating_add(64)
     }
 
+    /// Start no job until [`Self::order_imports`]: the thumbnails are asked for one by one, and a worker free meanwhile
+    /// would take one from the bottom of the view.
+    pub fn hold_imports(&self) {
+        self.pool.hold();
+    }
+
     /// Load the import thumbnails still queued in this order; the first `in_view` are the tiles in view. The pictures
     /// kept for these tiles are the last to go when there is no room for more, those in view last of all.
     pub fn order_imports(&mut self, order: &[u32], in_view: usize) {
@@ -3523,6 +3533,7 @@ impl Renderer {
         }
         let priority = |at: usize| if at < in_view { IMPORT_PRIORITY } else { IMPORT_AHEAD_PRIORITY };
         self.pool.arrange(order.iter().enumerate().map(|(at, i)| (Slot::Import(*i), priority(at))));
+        self.pool.release();
     }
 
     /// Keep the work for the import tiles near the viewport only, and the finished thumbnails of
