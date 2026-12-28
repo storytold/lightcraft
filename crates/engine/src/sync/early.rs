@@ -6,9 +6,11 @@
 //! photos are handed over folder by folder while the rest is listed; what the scan listed and read is not listed or
 //! read again.
 //!
-//! What is done is what the finished scan would have led to. Only a file that is new whatever the rest of the folder
-//! holds is imported before the end. One that could be a photo of the folder under another name (a photo not found
-//! *yet* may still turn up) waits until the listing is over, and so do relinking, removing and reading sidecars.
+//! What is done is what the finished scan would have led to, except when files change during the listing, and that a
+//! listed raw which is not imported as new still keeps `IMG.xmp` from a new JPEG beside it. Only a file that is new
+//! whatever the rest of the folder holds is imported before the end. One that could be a photo of the folder under
+//! another name (a photo not found *yet* may still turn up) waits until the listing is over, and so do relinking,
+//! removing and reading sidecars.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
