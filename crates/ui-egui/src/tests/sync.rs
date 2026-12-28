@@ -730,8 +730,6 @@ fn an_agents_refused_synchronize_leaves_no_scan_to_confirm() {
     assert_eq!(in_library(&h), vec!["a.png", "b.png"], "nothing was brought in or removed");
 }
 
-/// The answer an agent gets for a run whose worker hands over `step` and ends with one of two pieces of work done, with
-/// `before` done to the app first.
 /// Settings of a sidecar that the photo can't take are told in the window, next to the count that calls it read.
 #[test]
 fn a_synchronize_says_what_the_sidecars_held_that_was_left_out() {
@@ -752,6 +750,8 @@ fn a_synchronize_says_what_the_sidecars_held_that_was_left_out() {
     assert!(toast.contains("CropAngle") && toast.contains("a.png"), "{toast:?}");
 }
 
+/// The answer an agent gets for a run whose worker hands over `step` and ends with one of two pieces of work done, with
+/// `before` done to the app first.
 fn answer_to_run(h: &mut Headless, before: impl FnOnce(&mut LightcraftApp), step: lightcraft_engine::sync::SyncStep) -> serde_json::Value {
     let worker = crate::sync::ending_run(&mut h.app, "trip", (1, 2));
     let (reply, answer) = std::sync::mpsc::channel();
