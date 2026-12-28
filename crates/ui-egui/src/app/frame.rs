@@ -488,7 +488,6 @@ impl LightcraftApp {
             crate::find_similar::library_changed(self);
             // the aspect ratios picked per photo are of the other library's photos, which share ids with these
             self.ui.crop_aspect_picked.clear();
-            self.ui.crop_reset_photos.clear();
             // The control queue may have already set an area on the new library.
             self.ui.scope_region = self.ui.scope_region.for_session(&self.session);
             self.renderer.scope_region = self.ui.scope_region;
@@ -496,6 +495,7 @@ impl LightcraftApp {
             self.ui.second_compare = None;
             self.cancel_stale_second_photo(generation);
         }
+        self.ui.crop_reset_photos.retain(|&(library, _)| library == generation);
         self.shown_library = Some(generation);
         // an edit still recorded names photos of the library that was left (their ids are local to
         // it): it is dropped, never run against this one

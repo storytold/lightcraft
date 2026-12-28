@@ -564,10 +564,29 @@ impl LightcraftApp {
             None
         };
         let redo_relink = id == "edit.redo" && self.session.redo_is_relink();
+        let reset_photo = if id == "crop.reset" { self.session.active() } else { None };
+        // A peer that already has a default crop should keep getting the remembered ratio.
+        let reset_peers: Vec<_> = if let Some(active) = reset_photo.filter(|_| self.session.auto_sync) {
+            self.session
+                .selection
+                .ids
+                .iter()
+                .copied()
+                .filter(|&photo| photo != active && self.session.develop_of(photo).is_some_and(|d| d.crop != lightcraft_develop::Crop::default()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let r = self.session.execute(id, &params).map_err(CommandError::from);
         let not_saved = r.as_ref().is_err_and(|e| e.kind == ErrorKind::NotSaved);
         if r.is_ok() || not_saved {
             let library = self.session.library_generation();
+            if let Some(photo) = reset_photo {
+                self.ui.crop_reset_photos.insert((library, photo));
+                self.ui.crop_reset_photos.extend(reset_peers.into_iter().filter_map(|peer| {
+                    self.session.develop_of(peer).is_some_and(|d| d.crop == lightcraft_develop::Crop::default()).then_some((library, peer))
+                }));
+            }
             if redo_relink {
                 self.recipes.forget_library(library);
             }
@@ -675,15 +694,11 @@ impl LightcraftApp {
     pub(crate) fn after_command(&mut self, id: &str, params: &Value, r: &Result<Value, CommandError>) {
         if r.is_ok() {
             self.picked_aspect_after(id, params);
-            if id == "crop.reset"
-                && let Some(photo) = self.session.active()
-            {
-                self.ui.crop_reset_photos.insert(photo);
-            }
         }
         let applied = r.as_ref().map_or_else(|e| e.kind == ErrorKind::NotSaved, |_| true);
         crate::panels::masking::color_range_target_after(self, id, params, applied);
         if r.is_ok() && matches!(id, "crop.aspect" | "crop.rotateAspect") {
+            self.ui.crop_reset_photos.clear();
             self.ui.crop_default_aspect = if id == "crop.aspect" && params.get("aspect").and_then(Value::as_str) == Some("original") {
                 Some(serde_json::json!("original"))
             } else {
@@ -797,7 +812,7 @@ impl LightcraftApp {
     /// The aspect to offer before the next crop edit. `None` defaults to Original.
     pub(crate) fn crop_tool_default_aspect(&self, photo: lightcraft_catalog::PhotoId) -> Option<&Value> {
         let aspect = self.ui.crop_default_aspect.as_ref()?;
-        if self.ui.crop_reset_photos.contains(&photo)
+        if self.ui.crop_reset_photos.contains(&(self.session.library_generation(), photo))
             && let Value::Array(parts) = aspect
         {
             let (aw, ah) = Self::crop_aspect_pair(parts)?;

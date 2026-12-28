@@ -571,9 +571,10 @@ pub struct UiState {
     /// Last explicitly chosen aspect, retained across photos and app launches; `None` (nothing
     /// chosen yet) crops locked to the photo's own shape, as Lightroom starts (#991).
     pub crop_default_aspect: Option<serde_json::Value>,
-    /// Photos explicitly reset in this library. A remembered ratio may only offer a full-frame crop on them.
+    /// Photos reset since the last aspect choice, keyed by library generation and photo id.
+    /// A remembered ratio may only offer a full-frame crop on them.
     #[serde(skip)]
-    pub crop_reset_photos: std::collections::HashSet<lightcraft_catalog::PhotoId>,
+    pub crop_reset_photos: HashSet<(u64, lightcraft_catalog::PhotoId)>,
     /// The saved or built-in aspect ratio picked in the aspect menu, for each photo it was picked on: a saved ratio and
     /// another saved one or a built-in can be the same shape (or the photo's own), and the menu shows the one picked
     /// while that photo's crop is locked to its shape (review of #3762). Another photo's crop of the same shape is not
