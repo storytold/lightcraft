@@ -478,6 +478,8 @@ fn update_existing_in_a_drag_lists_the_settings_from_before_it() {
     let dragged = |s: &mut crate::Session, exposure| {
         let mut d = (*s.develop_of(id).unwrap()).clone();
         d.light.exposure = exposure;
+        // a setting the catalog's row doesn't give: the update keeps the photo's, not the preview's
+        d.crop.flip_h = true;
         s.set_develop(id, d, "Exposure").unwrap();
         s.develop_of(id).unwrap()
     };

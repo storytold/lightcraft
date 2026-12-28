@@ -1987,6 +1987,20 @@ fn stage_existing(ops: &mut Vec<Op>, before: &Photo, p: &Photo, promoted: bool) 
     );
 }
 
+/// The library's photo `id` as a row of this import starts from it. An update of existing photos that reaches one while a
+/// slider is dragged on it starts from the settings from before the drag, not from the preview the catalog holds: what the
+/// row doesn't set would else keep a value the drag passed through, in the photo and in its History.
+fn library_photo(s: &crate::Session, id: PhotoId, update_existing: bool) -> Option<Arc<Photo>> {
+    let mut photo = s.catalog.photo(id)?.clone();
+    if update_existing && let Some(drag) = s.interaction.as_ref().filter(|i| i.photo == id) {
+        let (develop, edited) = drag.committed();
+        let record = Arc::make_mut(&mut photo);
+        record.develop = develop.clone();
+        record.edited = edited.clone();
+    }
+    Some(photo)
+}
+
 /// The History steps of photos the library had before this import, for the settings it gave them (`updated`), as an edit
 /// adds them: History shows the settings a photo has, and the ones it had stay listed. A photo that got no other
 /// settings than it had gets no step. The one a slider is being dragged on (`drag`) had those from before the drag: the
@@ -2181,16 +2195,16 @@ impl LightroomApply {
                 offline = was_offline;
                 staged_record = true;
                 staged
-            } else if let Some(id) = existing_id.and_then(|id| s.catalog.photo(id)) {
+            } else if let Some(id) = existing_id.and_then(|id| library_photo(s, id, self.update_existing)) {
                 if id.deleted {
                     in_trash.insert(id.id);
                 }
-                prior = self.rows.repeated.get(&id.id).filter(|row| row.matches(id));
+                prior = self.rows.repeated.get(&id.id).filter(|row| row.matches(&id));
                 stored_edited = prior.map_or_else(|| id.edited.is_some(), |row| row.original.edited.is_some() && !row.added);
                 // Compose metadata from earlier rows. When a library photo's later row gives it a new
                 // edit, start the edit from the original develop state. Untouched rows of new originals
                 // also use that state, including a file sidecar read before the catalog's rows.
-                let mut p = planned.get(&id.id).cloned().unwrap_or_else(|| (**id).clone());
+                let mut p = planned.get(&id.id).cloned().unwrap_or_else(|| (*id).clone());
                 if let Some(row) = repeated_rows.get(&id.id).or(prior) {
                     staged_record = row.added;
                     offline = row.offline;
@@ -2200,7 +2214,7 @@ impl LightroomApply {
                         !row.added
                             && (!src.settings.is_empty()
                                 || mapped.sidecar.as_mut().is_some_and(|sidecar| {
-                                    let key = (crate::crs::Target::for_photo(id), s.xmp.region_frame);
+                                    let key = (crate::crs::Target::for_photo(&id), s.xmp.region_frame);
                                     if sidecar.0 != key {
                                         *sidecar = Parsed(key, CatalogPacket::parse(src, key));
                                     }
@@ -2225,7 +2239,7 @@ impl LightroomApply {
                     .or_else(|| self.rows.copy_master_states.get(&master))
                     .or(planned.get(&master_id))
                     .cloned()
-                    .or_else(|| s.catalog.photo(master_id).map(|p| (**p).clone()))
+                    .or_else(|| library_photo(s, master_id, self.update_existing).map(|p| (*p).clone()))
                     .ok_or_else(|| error("virtual copy master is unavailable"))?;
                 p.id = s.catalog.alloc_photo_id();
                 p.copy_of = Some(master_id);
