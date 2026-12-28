@@ -600,6 +600,23 @@ fn theme_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     Ok(appearance_json(app))
 }
 
+/// View ▸ Appearance ▸ Loupe Background: `{color?}` sets the colour behind the photo, `{}` reads it; an unknown
+/// colour is refused and changes nothing.
+fn loupe_background_command(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
+    use crate::state::LoupeBackground;
+    if let Some(color) = p.get("color") {
+        let ids = LoupeBackground::ALL.map(LoupeBackground::id).join("|");
+        let Some(id) = color.as_str() else {
+            return Err(format!("view.loupeBackground: `color` must be a string ({ids})"));
+        };
+        let Some(bg) = LoupeBackground::ALL.into_iter().find(|b| b.id() == id) else {
+            return Err(format!("view.loupeBackground: unknown colour `{id}` ({ids})"));
+        };
+        app.ui.settings.loupe_background = bg;
+    }
+    Ok(json!({"color": app.ui.settings.loupe_background.id()}))
+}
+
 /// Handle UI commands; `None` means "not a UI command — send it to the engine".
 pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if matches!(id, "ui.dock" | "ui.dock.reset") {
@@ -633,6 +650,10 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
     if id == "photo.reload" {
         // the files are read in the background (a raw's decode takes a second or more)
         return crate::reload::command(app, p);
+    }
+    if id == "photo.readMetadataFromFile" {
+        // the packets are read and the originals probed in the background (a raw is read whole)
+        return crate::metadata_read::command(app, p);
     }
     if id == "library.findSimilar" {
         // the photos are read in the background (the first search reads the whole library)
@@ -826,6 +847,7 @@ fn ui_commands_1(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         }
         "view.appearance" => appearance_command(app, p),
         "view.theme" => theme_command(app, p),
+        "view.loupeBackground" => loupe_background_command(app, p),
         "library.selectOnlyActive" => {
             let Some(active) = app.session.active() else { return Some(Err("no active photo".into())) };
             app.run("library.select", json!({"ids": [active.0], "active": active.0}))
@@ -2428,6 +2450,11 @@ fn ui_commands_10(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
                 None => Ok(Value::Null),
             }
         }
+        // the Immich browser (native only — the client crate does not exist in the web build)
+        #[cfg(not(target_arch = "wasm32"))]
+        "file.importImmich" => crate::immich::open(app, p),
+        #[cfg(target_arch = "wasm32")]
+        "file.importImmich" => Err("Import from Photo Server is not available in the browser build".into()),
         _ => return None,
     };
     Some(r)
@@ -2620,23 +2647,30 @@ fn export_previous(app: &mut LightcraftApp, ctx: &egui::Context, previous: Value
     if app.tasks.is_running(TASK) {
         return Err(crate::i18n::tr("The previous export folder is already being checked. Try again when the check finishes.").to_string());
     }
+    // a control request waiting for this command is answered when the check is done, with what the export then
+    // gave (its files, the Export dialog it opened, or a background export's acceptance, before its files) or the error
+    let reply = app.tasks.reply_later.take();
     crate::tasks::spawn(
         app,
         TASK,
         Some("export"),
         move || check_export_folder(&dir),
         move |app, ctx, checked| {
-            if app.session.library_generation() != library || app.session.last_export.as_ref() != Some(&previous) {
-                app.toast_error(
-                    ctx,
-                    crate::i18n::tr(
-                        "The export settings or library changed while the previous export folder was being checked. Nothing was exported.",
-                    ),
-                );
-                return;
+            let r = if app.session.library_generation() != library || app.session.last_export.as_ref() != Some(&previous) {
+                Err(crate::i18n::tr(
+                    "The export settings or library changed while the previous export folder was being checked. Nothing was exported.",
+                )
+                .to_string())
+            } else {
+                checked.and_then(|missing| finish_export_previous(app, ctx, &previous, params, missing, Some((library, photos))))
+            };
+            // the window says it as before, whoever asked
+            if let Err(err) = &r {
+                app.toast_error(ctx, err.clone());
             }
-            if let Err(err) = checked.and_then(|missing| finish_export_previous(app, ctx, &previous, params, missing, Some((library, photos)))) {
-                app.toast_error(ctx, err);
+            // (a caller that stopped waiting is not told)
+            if let Some(reply) = reply {
+                let _ = reply.send(r.map_or_else(crate::control::failure, crate::control::success));
             }
         },
     )?;

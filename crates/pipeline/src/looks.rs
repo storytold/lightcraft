@@ -236,8 +236,9 @@ pub struct CameraRgb {
     /// The photo was decoded for a look: the decode left `hue_sat` out and kept channels below 0. A look undoes
     /// `matrix` alone; the finishing stage applies the table and the clip to a render without one ([`Starting`]).
     pub deferred: bool,
-    /// The gain the camera applies to this raw before its look: 2 for a DR200 raw, which it exposed a stop darker
-    /// and brightens back, 1 for DR100.
+    /// The gain on camera RGB before the look: from the raw's exposure bias against the one the looks were made at when
+    /// both are known, else from the dynamic range setting (2 for a DR200 raw, which the camera exposed a stop darker
+    /// and brightens back, 1 for DR100).
     pub exposure: f32,
 }
 
@@ -676,6 +677,25 @@ mod tests {
         assert!(tone(&with(V4, 60.0, 0.0, -40.0), &untoned), "no camera tone: no calibrated operators, so on the look");
         let src = picture();
         assert_ne!(rgba(&src, &toned, &with(V4, 60.0, 0.0, 0.0)), rgba(&src, &toned, &with(V4, 0.0, 0.0, 0.0)), "Contrast still acts");
+    }
+
+    /// V41's Vibrance comes before the tone curve, which a look replaces: with a look the earlier Vibrance still acts on
+    /// the look's display colour, with its Amount at 0, between and in full (#521).
+    #[test]
+    fn a_look_keeps_the_earlier_vibrance_on_v41() {
+        use lightcraft_develop::Process::{V37, V41};
+        register(look_of("look:test/vibrance", |_| [0.55, 0.5, 0.42]));
+        let (src, info) = (picture(), raw_info(Some(camera("X-T4"))));
+        let at = |p: lightcraft_develop::Process, amount: f64, vibrance: f64| {
+            let mut s = DevelopSettings { process: p.version(), ..settings("look:test/vibrance", amount) };
+            s.color.vibrance = vibrance;
+            rgba(&src, &info, &s)
+        };
+        for amount in [0.0, 50.0, 100.0] {
+            assert_eq!(at(V41, amount, 70.0), at(V37, amount, 70.0), "amount {amount}");
+            assert_ne!(at(V41, amount, 70.0), at(V41, amount, 0.0), "Vibrance acts at amount {amount}");
+        }
+        unregister("look:test/vibrance");
     }
 
     /// A look renders its own colour, only on raws of its camera whose decoder recorded their camera colour; at amount

@@ -206,7 +206,7 @@ fn note_focused_strip(ctx: &egui::Context, strip: egui::Id) {
         && focused.stop.id == strip
         && !focused.stop.text
     {
-        crate::widgets::note_slider_focus(ctx, focused.stop.root);
+        crate::widgets::note_slider_focus(ctx, focused.stop.root, focused.stop.id);
     }
 }
 

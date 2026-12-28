@@ -107,6 +107,12 @@ pub struct MediaCache {
     /// photo is decoded by `file_loader` and its look rendered approximately.
     pub look_loader: Option<FileLoader>,
     pub file_probe: Option<FileProbe>,
+    /// Probes a file from its headers where its format allows, without a content hash (an import
+    /// that adds files where they are: [`crate::import::ImportOptions::headers_only`]); `None` =
+    /// [`Self::file_probe`].
+    pub header_probe: Option<FileProbe>,
+    /// Geometry only, without a content hash. Falls back to `file_probe` for custom hosts.
+    pub frame_probe: Option<FileProbe>,
     pub preview_loader: Option<PreviewLoader>,
     /// Whether a file is online only in a cloud folder ([`crate::cloud_files::path_is_placeholder`]; tests swap it):
     /// grid thumbnails then come only from the thumbnail cache ([`RenderJob::cache_only`]).

@@ -349,6 +349,13 @@ look (0 %) to the measured look (100 %). Looks render on the CPU, as LUT profile
   agreed with the dynamic range the camera itself reported converting them at) and the look takes camera RGB scaled by
   it over 100. The per-file fit absorbs this into its tone curve today, which is why it only shows once a fixed rendering
   is applied; 62 % of the contributor's X-T4 raws are DR200. DR400 is not measured.
+  A look file can specify the reference EV used to fit its looks (`raw_exposure_bias`). For the X-T5,
+  the decoder's baseline exposure is the negative of the raw exposure bias in RAF header record `0x9650`, and
+  `camera_looks::exposure` adjusts the raw by the difference from that reference. At DR100,
+  the X-T5 records −1.72 EV from ISO 250 and −0.72 EV at ISO 125 and 200. Scaling by dynamic range alone
+  made those ISO 125 and 200 photos a stop too bright (about 17 ΔE76 from the camera's conversion,
+  compared with 0.9 to 2.4 ΔE76 for the fitted looks with the bias applied). Dynamic range scaling applies when either bias
+  is unavailable, including for the X-T4, whose look file has no reference EV.
 - **Scale.** Camera RGB is taken relative to the sensor's full range (16,383 at 14 bits), as the looks were measured, not
   to the white level estimated from a clipped frame (`white_from_data`), which sits a little below it.
 
@@ -391,16 +398,62 @@ Against the limits (PROVIA and PRO Neg. Std 0.61, ASTIA 0.64, PRO Neg. Hi and Cl
 **Limits.** The X-T4 only: other bodies sharing its sensor may render alike but are not measured. The monochrome film
 simulations, Grain, Color Chrome Effect, Color Chrome FX Blue and the camera's highlight, shadow, colour and sharpness
 settings are not part of the looks (each is the camera's default). A smart preview holds the plain decode, and since
-encoding version 5 also the matrix and table it was made with, so while the original is offline a look is shown and
-exported from it approximately. A smart preview from an older version has neither: the photo is shown with its starting
-look, the Edit and Profiles panels say so (`profiles.menu` as `notice`), and an export fails until the original is back or
-another profile is chosen. Only the previews of raws from a camera with measured looks are rebuilt for version 5; the
-previews of every other photo stay as they are. Convert to DNG skips a photo with a look, which would lose it. A colour or luminance range mask
+encoding version 5 (the X-T4) or 6 (the X-T5) also the matrix and table it was made with, so while the original is
+offline a look is shown and exported from it approximately. A smart preview from before that has neither: the photo is
+shown with its starting look, the Edit and Profiles panels say so (`profiles.menu` as `notice`), and an export fails
+until the original is back or another profile is chosen. Only the previews of raws from a camera with measured looks are
+rebuilt for version 6; the previews of every other photo stay as they are. Convert to DNG skips a photo with a look, which would lose it. A colour or luminance range mask
 selects on the look's decode, whose saturated colours differ a little from the plain one's. A photo with an AI-denoised picture is decoded plainly,
 and so is every photo in the web build, which has no separate decode for looks: their looks undo the table
 approximately. So does a look previewed on a photo without one, in the loupe while it is hovered and in the profile
 browser's thumbnails: a preview renders from the photo's own decode, so moving over a look doesn't replace
 that decode in memory, and setting the look decodes for it. HDR renders show a look in SDR range.
+
+## Fitted looks (Fujifilm X-T5)
+
+The X-T5's eleven colour film simulations (the X-T4's nine plus REALA ACE and Nostalgic Neg.) are stored in the
+same packed format as the X-T4's (`assets/camera-looks/X-T5.json`, listed under "X-T5 looks, fitted").
+X RAW STUDIO had the connected camera convert 80 of the contributor's X-T5 raws in each film simulation at DR100,
+with the camera's other settings at their defaults. A script selected the raws from 58 shoots for light colour
+and ISO (125 to 12,800). The fit used 62 raws and held out 18 from 12 other shoots.
+
+- **Starting grid.** Per simulation, a profile in the starting look's form (matrix and hue/saturation table, then a
+  tone and chroma curve pooled over the photos as their median on the exposure-bias-corrected scale) is baked into
+  the grid (`crates/engine/examples/bake_look.rs`). This form was the limit found for the X-T4 above: 2.86 CIE76 dE
+  mean on the held-out photos.
+- **Node fit.** The `probe_look` example swaps a look for one whose nodes hold their own CIELAB coordinates; trilinear
+  interpolation reproduces that exactly, so a 32-bit linear export through it holds, per pixel, the colour the app
+  hands the look, after decoding, lens corrections, capture sharpening and the exposure bias: not as CIELAB numbers, but
+  as L/100 and a and b scaled from the grid's range to 0..1, each raised to 563/256 (the looks' Adobe RGB gamma).
+  `tools/fit_look.py` reverses both steps, pairs those with the camera's conversions shrunk to 300 px (edges and
+  borders left out, where the two lens corrections and resamplings differ) and fits every node by least squares with a
+  second-difference smoothness penalty, the starting grid as a weak prior where the photos have no colour. The
+  smoothness weight was chosen on 12 of the 62 (PROVIA).
+
+On the 18 held-out raws, exported by `lightcraft-cli` at a 1,200-pixel long edge and compared with the camera's sRGB
+conversion at 200 px (the median over photos of each photo's mean ΔE2000; a coarser measure than the X-T4's flat
+blocks, so not directly comparable with its table):
+
+| Look | Film simulation | LightCraft's starting look | Starting grid | Fitted |
+|---|---|---:|---:|---:|
+| Standard | PROVIA | 3.24 | 2.15 | 1.16 |
+| Vivid | Velvia | 4.64 | 2.39 | 1.31 |
+| Soft | ASTIA | 3.68 | 2.20 | 1.20 |
+| Muted | Classic Chrome | 4.39 | 2.26 | 1.03 |
+| Natural | REALA ACE | 3.70 | 2.23 | 1.19 |
+| Portrait Hi | PRO Neg. Hi | 4.36 | 2.23 | 1.08 |
+| Portrait | PRO Neg. Std | 3.53 | 2.11 | 1.06 |
+| Negative | Classic Neg. | 6.74 | 3.67 | 1.04 |
+| Nostalgic | Nostalgic Neg. | 3.55 | 2.45 | 1.24 |
+| Cinema | ETERNA | 3.31 | 1.98 | 1.04 |
+| Bleach Bypass | ETERNA Bleach Bypass | 7.16 | 2.53 | 0.90 |
+
+Every held-out photo is nearer the camera in every simulation after the node fit (ΔE76). The largest error
+is 3.5 ΔE76, on a warm ISO 2,500 frame (Velvia). The nodes were first fitted in October 2026, through a decode that
+clipped channels below 0, and fitted again in December through the current one; on the held-out photos the two fits
+measure alike (medians within 0.02). The fit covers the X-T5 at DR100. DR200 and DR400 rely on
+the exposure bias correction, and colours absent from the 80 photos rely on the starting grid. The limits
+above on monochrome simulations, camera effects and rendering also apply.
 
 ## Sony Dynamic Range Optimizer (DRO)
 
@@ -481,6 +534,7 @@ A proxy older than the constant is brought up to date by the existing Build Smar
 - when the library is opened and its smart previews folder has not been checked at this `LOOK_VERSION` (the `look-version` marker file in the folder), a background thread looks at those proxies, rebuilds the stale ones from their originals and then writes the marker, so the scan runs once per version bump, not at every opening (no proxy is created, nothing is shown, the UI never waits on a drive);
 - Build Smart Previews does the same for the photos it is run on (`refreshed` in its result), whatever the marker says;
 - when the original can't be read (offline drive), the proxy and its curve are kept exactly as they are (`staleKept`). The old version in its header is the mark: the next Build Smart Previews with the original online rebuilds it. A rebuilt proxy carries the current version, so nothing is rebuilt twice. A proxy is only ever rebuilt from the original, never from another proxy;
+- the check when the library is opened treats an original that a cloud folder keeps online only like an offline one, since reading it would download it; Build Smart Previews reads it;
 - the two decode outside the write lock, then recheck the folder and proxy identities under that lock before writing.
 
 Older RAW Smart Previews may have a content-only name. LightCraft can still use them when their stored decoder

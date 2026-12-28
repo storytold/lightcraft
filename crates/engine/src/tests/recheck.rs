@@ -48,6 +48,43 @@ fn library(name: &str) -> Lib {
     Lib { s, dir, lib, file, id }
 }
 
+#[test]
+fn rechecking_a_header_probed_preview_only_raw_keeps_its_proxy_key() {
+    let dir = super::TestDir::new("recheck-header-probed");
+    let (lib, file) = (dir.join("lib"), dir.join("IMG_0001.cr3"));
+    std::fs::write(&file, crate::files::tests::sparse_cr3_with_preview()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let opts = crate::import::ImportOptions { headers_only: true, ..Default::default() };
+    let report = crate::import::import_with(&mut s, &[file.to_string_lossy().into_owned()], &opts).unwrap();
+    let id = PhotoId(report.imported[0]);
+    s.persist().unwrap();
+    drop(s);
+
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let photo = s.catalog.photo(id).unwrap();
+    assert!(photo.header_probe_source.is_some() && photo.content_hash.is_none() && photo.preview_only.is_some());
+    s.apply_system(Op::SetContent {
+        id,
+        width: photo.width,
+        height: photo.height,
+        file_size: photo.file_size,
+        content_hash: None,
+        preview_only: photo.preview_only.clone(),
+        preview_checked: OTHER.into(),
+    })
+    .unwrap();
+
+    let key = crate::smart::file_name(s.catalog.photo(id).unwrap());
+    let report = s.execute("library.recheckPreviewOnly", &json!({})).unwrap();
+    let checked = s.catalog.photo(id).unwrap();
+    assert_eq!(report["updated"], json!([id.0]));
+    assert!(!checked.preview_only_stale());
+    assert!(checked.content_hash.is_none());
+    assert_eq!(crate::smart::file_name(checked), key);
+}
+
 fn decodable_now(x: &Lib) {
     std::fs::write(&x.file, crate::tests_xmp::synthetic_dng_with(None, lightcraft_meta::Metadata::default())).unwrap();
 }
@@ -258,7 +295,7 @@ fn reload_reports_file_read_errors_while_a_target_is_current() {
     assert_eq!(result["failed"], json!([{"id": x.id.0, "path": x.file.to_string_lossy(), "error": "drive offline"}]));
     assert_eq!(x.s.catalog.photo(x.id).unwrap(), &before);
     let items = reload::plan(&mut x.s, &json!({"id": x.id.0})).unwrap();
-    x.s.commit("Delete", Op::SetDeleted { id: x.id, deleted: true }).unwrap();
+    x.s.commit("Delete", Op::SetDeleted { id: x.id, deleted: true, deleted_at: None }).unwrap();
     let failed = reload::apply(&mut x.s, items, vec![Err("drive offline".into())]).unwrap().failed;
     assert_eq!(failed.iter().map(|f| f.id).collect::<Vec<_>>(), [x.id], "a Reload asked for on a deleted photo still reports its failure");
 }
@@ -269,7 +306,7 @@ fn reload_failure_skips_deleted_family_members_that_were_not_selected() {
     let mut x = library("unreadable-deleted-copy");
     let copy = PhotoId(x.s.execute("photo.virtualCopy", &json!({"ids": [x.id.0]})).unwrap()["ids"][0].as_u64().unwrap());
     let items = reload::plan(&mut x.s, &json!({"id": x.id.0})).unwrap();
-    x.s.commit("Delete", Op::SetDeleted { id: copy, deleted: true }).unwrap();
+    x.s.commit("Delete", Op::SetDeleted { id: copy, deleted: true, deleted_at: None }).unwrap();
     let failed = reload::apply(&mut x.s, items, vec![Err("drive offline".into())]).unwrap().failed;
     assert_eq!(failed.iter().map(|f| f.id).collect::<Vec<_>>(), [x.id]);
 }
@@ -600,13 +637,13 @@ fn overlapping_reloads_keep_distinct_metadata_targets_for_the_same_bytes() {
 fn reload_refreshes_a_recently_deleted_virtual_copy() {
     let mut x = checked_orf("deleted-copy");
     let copy = PhotoId(x.s.execute("photo.virtualCopy", &json!({"ids": [x.id.0]})).unwrap()["ids"][0].as_u64().unwrap());
-    x.s.commit("Delete", Op::SetDeleted { id: copy, deleted: true }).unwrap();
+    x.s.commit("Delete", Op::SetDeleted { id: copy, deleted: true, deleted_at: None }).unwrap();
     replace_checked_orf(&x.file);
     let hash = crate::cmd::reload::file_probe(&x.s).unwrap()(&x.file.to_string_lossy()).unwrap().content_hash;
     assert_ne!(x.s.catalog.photo(copy).unwrap().content_hash, hash);
     let r = x.s.execute("photo.reload", &json!({"ids": [x.id.0]})).unwrap();
     assert!(r.get("failed").is_none(), "{r}");
-    x.s.commit("Restore", Op::SetDeleted { id: copy, deleted: false }).unwrap();
+    x.s.commit("Restore", Op::SetDeleted { id: copy, deleted: false, deleted_at: None }).unwrap();
     assert_eq!(x.s.catalog.photo(copy).unwrap().content_hash, hash);
 }
 
