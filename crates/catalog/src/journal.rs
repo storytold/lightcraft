@@ -62,7 +62,10 @@
 //! # Format versions
 //!
 //! The snapshot's `version` is the catalog format, and it covers the log beside it: the log has
-//! no header of its own, and is appended to under a snapshot of this build's format. (Except
+//! no header of its own, and is appended to under a snapshot of this build's format. Records
+//! there are compact: they leave out unset fields and default develop settings ([`crate::stored`],
+//! format 39). A library left in an older format, or whose header lacks a setting this build has,
+//! gets whole records until a snapshot is written. (Except
 //! for a library left in an older format because its files could not be kept or its upgrade
 //! written: it goes on as it is, and its log gets this build's ops until a snapshot upgrades it,
 //! except that a snapshot must upgrade it before appending what its readers cannot replay:
@@ -104,7 +107,9 @@
 //!   Written from format 34 on: older builds refuse such a library by its version, and the files
 //!   it was are kept (see the upgrade rules above). An older snapshot states none, and is read over
 //!   this build's. A build whose defaults differ reads the library over the library's own, and
-//!   rewrites it with its own before anything is appended ([`LoadReport::other_defaults`]).
+//!   rewrites it with its own before anything is appended ([`LoadReport::other_defaults`]). One
+//!   with a setting the library doesn't state restates them too ([`LoadReport::defaults_added`]),
+//!   but if that can't be written the library opens and its records stay whole until it can.
 //! - **An upgrade keeps what it replaces**: older builds can't read the upgraded library, so the
 //!   files it was are first kept beside it as `catalog.snap.v<format>-<seq>` and
 //!   `catalog.log.v<format>-<seq>` (`seq`: the last change they hold), byte for byte
@@ -244,6 +249,7 @@ pub const FORMATS: &[Format] = &[
     format(36, "when a photo moved to Recently Deleted (#2690)", FIELDS, "`Photo.deleted_at`, `Op::SetDeleted.deleted_at`"),
     format(37, "Reload recognizes the unchanged file described by a header import", FIELDS, "`Photo.header_probe_source`"),
     format(38, "a mask's local Curve (LR-MASK-CURVE)", FIELDS, "`Mask.curve` (develop settings, left out while it has no points)"),
+    format(39, "compact records", FIELDS, "the stored form (`crate::stored`): unset fields and default develop settings are left out"),
 ];
 
 /// The catalog format this build writes (and the newest it reads): the newest of [`FORMATS`]
@@ -305,6 +311,10 @@ pub(crate) const DELETION_DATE_FORMAT_VERSION: u32 = 36;
 pub(crate) const HEADER_PROBE_FORMAT_VERSION: u32 = 37;
 /// The format that preserves a mask's local Curve.
 pub(crate) const MASK_CURVE_FORMAT_VERSION: u32 = 38;
+/// The first format whose records leave out unset fields and default develop settings ([`crate::stored`]). Nothing
+/// waits for it: a library behind it gets whole records.
+#[cfg(test)]
+pub(crate) const COMPACT_RECORDS_FORMAT_VERSION: u32 = 39;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -424,6 +434,11 @@ pub struct LoadReport {
     /// by a build with other ones): its records were read over its own defaults, and it was
     /// rewritten with this build's.
     pub other_defaults: bool,
+    /// The library is in this build's format and its stated defaults lack a setting this build
+    /// has (it was written by a build that didn't know it), or it states none: they are restated
+    /// at open, before any compact record is appended; where that can't be written, records are
+    /// whole until a snapshot is.
+    pub defaults_added: bool,
 }
 
 /// Where persistence time goes (reported by `library.info` → `persistence`; printed to stderr
@@ -524,6 +539,10 @@ pub struct Journal {
     /// handed over before, which it holds and retries): the next chance writes a snapshot, a fresh
     /// file holding everything, in case only the log's file is broken.
     snapshot_due: bool,
+    /// The snapshot's header doesn't state every setting this build has (it was written by a
+    /// build that didn't know one, and restating it failed at open): records are written whole
+    /// ([`crate::stored::writing_full`]) until a snapshot, which states them all, is written.
+    header_incomplete: bool,
 }
 
 /// A background snapshot in flight.
@@ -1018,6 +1037,8 @@ struct OnePass {
     /// the log beside it) are read over, and what the caller keeps reading over while it replays
     /// the log ([`crate::stored::reading_over`]).
     other_defaults: Option<std::sync::Arc<serde_json::Value>>,
+    /// The stated defaults have every setting this build has ([`crate::stored::states_every_setting`]).
+    states_every_setting: bool,
 }
 
 impl<'de> serde::Deserialize<'de> for OnePass {
@@ -1042,6 +1063,7 @@ impl<'de> serde::de::Visitor<'de> for OnePassVisitor {
         let (mut format, mut version, mut seq, mut catalog) = (None::<String>, None::<u32>, None::<u64>, None::<Catalog>);
         // (`Some` once the key is read; `Some(None)`: it states nothing other than this build's)
         let (mut defaults, mut reading) = (None::<Option<std::sync::Arc<serde_json::Value>>>, None::<crate::stored::ReadingOver>);
+        let mut states_every_setting = false;
         while let Some(key) = map.next_key::<String>()? {
             match key.as_str() {
                 "format" if format.is_none() => format = Some(map.next_value()?),
@@ -1051,7 +1073,9 @@ impl<'de> serde::de::Visitor<'de> for OnePassVisitor {
                 // read, records are read over the snapshot's defaults where they are not this
                 // build's (`reading` lives to the end of this pass)
                 "defaults" if defaults.is_none() && catalog.is_none() => {
-                    let theirs = crate::stored::other_defaults(map.next_value()?).map_err(|_| stop())?;
+                    let stated: serde_json::Value = map.next_value()?;
+                    states_every_setting = crate::stored::states_every_setting(&stated);
+                    let theirs = crate::stored::other_defaults(stated).map_err(|_| stop())?;
                     if theirs.is_some() {
                         reading = Some(crate::stored::reading_over(theirs.clone()));
                     }
@@ -1068,7 +1092,9 @@ impl<'de> serde::de::Visitor<'de> for OnePassVisitor {
         }
         let _ = &reading;
         match (version, seq, catalog) {
-            (Some(version), Some(seq), Some(catalog)) => Ok(OnePass { version, file: SnapFile { seq, catalog }, other_defaults: defaults.flatten() }),
+            (Some(version), Some(seq), Some(catalog)) => {
+                Ok(OnePass { version, file: SnapFile { seq, catalog }, other_defaults: defaults.flatten(), states_every_setting })
+            }
             _ => Err(stop()),
         }
     }
@@ -1080,11 +1106,14 @@ impl<'de> serde::de::Visitor<'de> for OnePassVisitor {
 /// ([`crate::stored::other_defaults`]: too large to be a build's is corrupt), then the catalog
 /// itself. One parse when the file is laid out as this build writes it ([`OnePass`]); otherwise
 /// each check parses the bytes it needs, as before. Nothing is written either way.
-fn read_snapshot(store: &mut dyn Store, bytes: &[u8]) -> Result<(SnapFile, u32, Option<std::sync::Arc<serde_json::Value>>)> {
+///
+/// Returns the snapshot, its version, the defaults to read it over where they are not this build's,
+/// and whether it states every setting this build has.
+fn read_snapshot(store: &mut dyn Store, bytes: &[u8]) -> Result<(SnapFile, u32, Option<std::sync::Arc<serde_json::Value>>, bool)> {
     if let Ok(one) = serde_json::from_slice::<OnePass>(bytes) {
         // format, version and keys were checked during the pass; the folder is all that's left
         refuse_segments_folder(store)?;
-        return Ok((one.file, one.version, one.other_defaults));
+        return Ok((one.file, one.version, one.other_defaults, one.states_every_setting));
     }
     // the header first: a newer snapshot may not parse as this version's catalog
     let h: SnapHeader = serde_json::from_slice(bytes).map_err(|e| CatalogError::Corrupt(format!("{SNAPSHOT}: {e}")))?;
@@ -1097,6 +1126,7 @@ fn read_snapshot(store: &mut dyn Store, bytes: &[u8]) -> Result<(SnapFile, u32, 
     // a readable stamp, but a layout this version doesn't read: refused untouched (#3962)
     refuse_unknown_layout(store, Some(bytes))?;
     // the catalog is read over the snapshot's own defaults where they are not this build's
+    let states_every_setting = h.defaults.as_ref().is_some_and(crate::stored::states_every_setting);
     let other_defaults = h
         .defaults
         .map(crate::stored::other_defaults)
@@ -1106,7 +1136,7 @@ fn read_snapshot(store: &mut dyn Store, bytes: &[u8]) -> Result<(SnapFile, u32, 
     let reading = crate::stored::reading_over(other_defaults.clone());
     let s: SnapFile = serde_json::from_slice(bytes).map_err(|e| CatalogError::Corrupt(format!("{SNAPSHOT}: {e}")))?;
     drop(reading);
-    Ok((s, h.version, other_defaults))
+    Ok((s, h.version, other_defaults, states_every_setting))
 }
 
 /// Read a library over the defaults it states (`theirs`), which are not this build's, while the guard lives.
@@ -1176,7 +1206,9 @@ impl Journal {
                 // stamp, then layout (#3962), then catalog: refused untouched at any of them;
                 // the catalog is read over the snapshot's own defaults where they are not this
                 // build's, and the log below is read over them too (`reading`)
-                let (s, version, other_defaults) = read_snapshot(store.as_mut(), bytes)?;
+                let (s, version, other_defaults, states_every_setting) = read_snapshot(store.as_mut(), bytes)?;
+                // (an older library is upgraded, or left behind and written whole)
+                report.defaults_added = version == VERSION && !states_every_setting;
                 report.other_defaults = other_defaults.is_some();
                 reading = other_defaults.map(read_over_its_own);
                 // a seq this high can't come from real use; the next record's seq would wrap
@@ -1217,6 +1249,7 @@ impl Journal {
             tail_dirty: false,
             // a repaired snapshot is only repaired in memory: the next compaction or the quit writes it
             snapshot_due: !report.repaired.is_empty(),
+            header_incomplete: false,
         };
         let log = log.unwrap_or_default();
         let predates_infrared = snapshot_version.unwrap_or(0) < INFRARED_FORMAT_VERSION;
@@ -1370,9 +1403,25 @@ impl Journal {
             // anything is appended. Nothing is kept for that: any build reads a library over
             // the defaults it states.
             j.snapshot(&catalog).map_err(unwritten)?;
+        } else if report.defaults_added && !rewritten {
+            j.restate_defaults(&catalog);
         }
         catalog.revision = 0;
         Ok((j, catalog, report))
+    }
+
+    /// A setting this build has that the header doesn't state: restate it before a compact record
+    /// is appended. If that can't be done now (a full disk, a read-only volume), the library still
+    /// opens, and records are written whole until a snapshot succeeds (`header_incomplete`). A
+    /// crash at any point finds the old files whole, or a header that states every setting before
+    /// any compact record was written.
+    fn restate_defaults(&mut self, catalog: &Catalog) {
+        self.header_incomplete = true;
+        match self.snapshot(catalog) {
+            Ok(()) => {}
+            Err(e) if self.header_incomplete => log::warn!("catalog: can't restate the library's defaults ({e}); writing whole records until it can"),
+            Err(e) => log::warn!("catalog: the library's defaults were restated, but its log could not be reset: {e}"),
+        }
     }
 
     /// Write a new library's empty snapshot: tiny, so written directly and not counted as a compaction.
@@ -1729,6 +1778,8 @@ impl Journal {
         let t0 = web_time::Instant::now();
         let mut buf = String::new();
         let mut seq = self.seq;
+        // what a library left behind, or with a header short of a setting, can read: whole records
+        let _whole = (self.behind.is_some() || self.header_incomplete).then(crate::stored::writing_full);
         for op in ops {
             seq = seq.checked_add(1).ok_or_else(|| CatalogError::Corrupt(format!("{LOG}: op counter overflow")))?;
             // newest format first: an op can hold several of these, and its one tag must be refused by every build
@@ -1833,6 +1884,7 @@ impl Journal {
         self.snapshot_seq = seq;
         self.snapshot_bytes = timing.bytes;
         self.upgraded_later();
+        self.header_incomplete = false;
         let t2 = web_time::Instant::now();
         // (one still under way, which `wait` gave up on, is done before this one)
         self.reset = None;
@@ -1949,6 +2001,7 @@ impl Journal {
         self.snapshot_seq = p.seq;
         self.snapshot_bytes = timing.bytes;
         self.upgraded_later();
+        self.header_incomplete = false;
         let done = self.store.write_atomic_later(LOG, &p.tail);
         timing.blocking_ms = p.start_ms + ms_since(t0);
         timing.background = true;
@@ -2049,7 +2102,9 @@ impl Journal {
     }
 
     /// Whether closing the library should compact the log: the snapshot is in an older format
-    /// than this build's (an upgrade at open could not write it), or records are held back or an
+    /// than this build's (an upgrade at open could not write it), or its header lacks a setting
+    /// this build has and could not be restated (`header_incomplete`: records are whole until a
+    /// snapshot is written), or records are held back or an
     /// append failed (a snapshot is a fresh file holding everything, so it saves what the log's
     /// thread couldn't write), or there is a log and the snapshot is small enough to rewrite in
     /// passing ([`SnapshotPolicy::close_bytes`]) or the log is long ([`SnapshotPolicy::long`];
@@ -2057,6 +2112,18 @@ impl Journal {
     /// isn't left that long). Nothing is lost either way: what isn't compacted stays in the log
     /// and is replayed on open.
     pub fn wants_snapshot_on_close(&self) -> bool {
+        self.header_incomplete || self.wants_snapshot_on_close_apart_from_header()
+    }
+
+    /// Whether the closing snapshot is wanted only to restate a header that lacks a setting
+    /// (`header_incomplete`), and for no other reason in [`Self::wants_snapshot_on_close`]. The log
+    /// then holds everything, as whole records, so a snapshot that fails loses nothing: the caller
+    /// may close all the same, and the next open tries the restatement again.
+    pub fn snapshot_on_close_only_restates_header(&self) -> bool {
+        self.header_incomplete && !self.wants_snapshot_on_close_apart_from_header()
+    }
+
+    fn wants_snapshot_on_close_apart_from_header(&self) -> bool {
         self.behind.is_some()
             || self.snapshot_due
             || self.unwritten().is_some()
