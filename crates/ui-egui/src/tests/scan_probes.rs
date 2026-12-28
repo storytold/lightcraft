@@ -28,6 +28,19 @@ fn failed_toast(h: &Headless) -> bool {
     h.app.ui.toast.as_ref().is_some_and(|t| t.0.contains("Scan failed"))
 }
 
+/// The end of a scan that found no photos to offer.
+fn finished(probes: std::collections::HashMap<String, lightcraft_engine::media::ProbeInfo>) -> ScanEnd {
+    ScanEnd::Done(lightcraft_engine::import::ScanOutput {
+        candidates: Vec::new(),
+        probes,
+        truncated: false,
+        unreadable: 0,
+        inaccessible: 0,
+        unsupported: 0,
+        listed: Default::default(),
+    })
+}
+
 fn cancel_scan(h: &mut Headless) {
     let id = h.app.session.activity.list().iter().find(|t| t.kind == "scan").map(|t| t.id).expect("the scan's row");
     h.app.session.activity.cancel(id).expect("the scan can be cancelled");
@@ -68,16 +81,7 @@ fn a_scan_closed_with_its_cross_hands_back_its_probes_when_the_worker_ends() {
     h.step();
     assert!(h.app.scan.is_none(), "✕ closes the scan at once");
     // the worker ends later, with the probes it took
-    tx.send(ScanEnd::Done(lightcraft_engine::import::ScanOutput {
-        candidates: Vec::new(),
-        probes: probes(),
-        truncated: false,
-        unreadable: 0,
-        inaccessible: 0,
-        unsupported: 0,
-        listed: Default::default(),
-    }))
-    .unwrap();
+    tx.send(finished(probes())).unwrap();
     assert!(h.step_until(T, kept), "the probes came back");
     assert!(h.app.ui.dialog.is_none(), "no review opened");
     assert!(!failed_toast(&h));
@@ -135,7 +139,7 @@ fn the_later_stopped_scans_probe_wins_whichever_worker_ends_first() {
 fn a_finished_scans_probe_stays_when_an_earlier_stopped_scan_ends_after_it() {
     let probe = |hash: &str| {
         let p = lightcraft_engine::media::ProbeInfo { file_size: 7, content_hash: Some(hash.into()), ..Default::default() };
-        ScanEnd::Stopped { probes: [(KEPT.to_string(), p)].into_iter().collect(), failed: false }
+        [(KEPT.to_string(), p)].into_iter().collect::<std::collections::HashMap<_, _>>()
     };
     let mut h = demo();
     let mut stopped = || {
@@ -145,12 +149,12 @@ fn a_finished_scans_probe_stays_when_an_earlier_stopped_scan_ends_after_it() {
         tx
     };
     let (first, second) = (stopped(), stopped());
-    first.send(probe("as it is")).unwrap();
+    first.send(ScanEnd::Stopped { probes: probe("as it is"), failed: false }).unwrap();
     h.step();
-    let last = crate::import::scan_by_hand(&mut h.app, true);
-    last.send(probe("as it is")).unwrap();
+    let last = crate::import::scan_by_hand(&mut h.app, false);
+    last.send(finished(probe("as it is"))).unwrap();
     h.step();
-    second.send(probe("changed")).unwrap();
+    second.send(ScanEnd::Stopped { probes: probe("changed"), failed: false }).unwrap();
     h.step();
     let hash = h.app.session.import_probes.get(KEPT).and_then(|p| p.content_hash.clone());
     assert_eq!(hash.as_deref(), Some("as it is"));
