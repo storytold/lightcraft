@@ -577,24 +577,16 @@ impl LightcraftApp {
             return;
         }
         let held = r.as_ref().ok().and_then(|v| v["heldBack"].as_array()).map(Vec::as_slice).unwrap_or_default();
-        let Some(why) = held.first().and_then(|h| h["reason"].as_str()) else { return };
-        let photos = held.iter().filter_map(|h| self.session.catalog.photo(lightcraft_catalog::PhotoId(h["id"].as_u64()?)));
-        // (a copy by its own name too: it shares the photo's file name)
-        let names: Vec<_> = photos.map(|p| p.copy_name.as_ref().map_or_else(|| p.file_name.clone(), |c| format!("{} ({c})", p.file_name))).collect();
-        let text = if let [name] = names.as_slice() {
-            i18n::tr_format!(
-                "{name} is not yet developed from the raw data. Select it and choose Photo → Reload from Disk to try again. {why}",
-                name = name,
-                why = why
-            )
-        } else {
-            i18n::tr_format!(
-                "{names} are not yet developed from the raw data. Select them and choose Photo → Reload from Disk to try again. {why}",
-                names = names.join(", "),
-                why = why
-            )
+        let photo = |h: &Value| {
+            let p = self.session.catalog.photo(lightcraft_catalog::PhotoId(h["id"].as_u64()?))?;
+            // (a copy by its own name too: it shares the photo's file name)
+            let name = p.copy_name.as_ref().map_or_else(|| p.file_name.clone(), |c| format!("{} ({c})", p.file_name));
+            Some((name, h["reason"].as_str()?.to_string()))
         };
-        self.toast_error_now(text);
+        let held: Vec<_> = held.iter().filter_map(photo).collect();
+        if !held.is_empty() {
+            self.toast_error_now(still_preview_only(&held));
+        }
     }
 
     /// The toast for a command that measured several frames: how many could not be measured (a conversion of a
@@ -1740,6 +1732,25 @@ pub(crate) fn detect_summary(v: &Value) -> String {
         (f, 1) => format!("Found {}", plural(f, "face")),
         (f, _) => format!("Found {} in {}", plural(f, "face"), plural(with, "photo")),
     }
+}
+
+/// What the window says about raws that stay on their embedded preview: their names and why, each with its own reason
+/// where the reasons differ. `held` has at least one.
+pub(crate) fn still_preview_only(held: &[(String, String)]) -> String {
+    if let [(name, why)] = held {
+        return i18n::tr_format!(
+            "{name} is not yet developed from the raw data. Select it and choose Photo → Reload from Disk to try again. {why}",
+            name = name,
+            why = why
+        );
+    }
+    let same = held.windows(2).all(|two| two[0].1 == two[1].1);
+    let why = if same { held[0].1.clone() } else { held.iter().map(|(name, why)| format!("{name}: {why}")).collect::<Vec<_>>().join("; ") };
+    i18n::tr_format!(
+        "{names} are not yet developed from the raw data. Select them and choose Photo → Reload from Disk to try again. {why}",
+        names = held.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", "),
+        why = why
+    )
 }
 
 /// The error toast of a Read Metadata from File or Save Metadata to File (`id`) whose result names photos it couldn't

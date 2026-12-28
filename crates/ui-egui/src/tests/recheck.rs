@@ -519,6 +519,16 @@ fn a_rendered_replacement_gets_no_raw_recovery_notice() {
     }
 }
 
+/// Several raws that stay as they were for different reasons: the notice tells each one's own, and a shared one once.
+#[test]
+fn the_notice_of_raws_that_stay_preview_only_tells_every_reason() {
+    let text = |second: &str| crate::app::still_preview_only(&[("one.dng".into(), "disk full".into()), ("two.dng".into(), second.into())]);
+    let differs = text("read interrupted");
+    assert!(differs.contains("one.dng: disk full") && differs.contains("two.dng: read interrupted"), "{differs:?}");
+    let shared = text("disk full");
+    assert_eq!(shared.matches("disk full").count(), 1, "{shared:?}");
+}
+
 /// Locate relinks a raw even when it, or a copy of it already at that file, can't be switched to its raw data yet: the
 /// window names the one that stays as it was, and why (issue #7342). A copy can be there under another path, where a
 /// reload of the located photo leaves it alone.
