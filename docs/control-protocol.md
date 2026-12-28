@@ -356,11 +356,12 @@ before opening the dialog to see the full set. The command counts demo scenes in
 The request captures the selected photos, library, paths and file identities. Changing the current
 selection after the dialog opens still targets the captured photos. Before opening the confirmation
 and again after approval, LightCraft scans for shared originals, including aliases such as symlinked
-parent folders. After the scan, LightCraft rechecks potential owners before removing the
-first file. If a link now points at a selected original, the entire request stops without
-erasing any files. A change to a catalog folder during the scan can also stop the request.
-If that happens, start a fresh request.
-The scan runs in the activity stack as `deleteFromDiskCheck`. Cancel that activity to
+parent folders. Once the session accepts the approval scan, a worker checks all catalog paths again.
+It compares file identities even when folder timestamps are unchanged. If it finds a shared
+original, the request stops before any erasure. Other applications can still change links after
+the final scan, so avoid reorganizing files until the request finishes.
+
+The scans run in the activity stack as `deleteFromDiskCheck`. Cancel that activity to
 stop the check. `engine.execute`, `ui.menu.invoke` and `ui.dialog.confirm` reply when their work
 finishes. If the library or its file references change during a check, start a fresh deletion
 request. The engine checks each approved identity again immediately before erasing the file. A
@@ -376,7 +377,8 @@ toast reports the same outcomes.
 The erased files and their records cannot be restored through Undo. Undo history that depends
 on an erased photo or its stack is removed or updated. LightCraft checks paths in Undo history
 for aliases before erasure, so Undo cannot restore a virtual copy or relink a photo to the
-erased original through those aliases. If a catalog-only deletion also removed unrelated photos,
+erased original through those aliases. A separate hard link survives erasure, so Undo can
+still restore its record. If a catalog-only deletion also removed unrelated photos,
 Undo still restores those photos. For a group moved to Recently Deleted, Undo restores the
 surviving photos and Redo preserves their deletion dates. A new deletion clears Redo.
 

@@ -786,6 +786,59 @@ fn undo_restores_the_other_photo_from_a_mixed_permanent_deletion() {
     assert_eq!(s.catalog.photo(kept).unwrap().rating, rating);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn only_the_approved_originals_can_pass_the_final_ownership_check() {
+    let dir = TestDir::new("erase-approval-scope");
+    let mut s = Session::new();
+    let a = add_history_original(&mut s, &dir, "a.jpg");
+    let b = add_history_original(&mut s, &dir, "b.jpg");
+    let approved = s.disk_deletion_check().verify(vec![a.clone()].into(), || false).unwrap();
+    let check = s.recheck_disk_deletion(&approved).unwrap();
+    assert!(s.delete_checked_originals(approved).is_err());
+    assert!(check.verify(vec![b.clone()].into(), || false).is_err());
+    for original in [a, b] {
+        assert!(s.catalog.photo(original.id).is_some());
+        assert!(std::path::Path::new(&original.path).exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn undo_restores_a_hard_link_record_after_erasing_the_other_link() {
+    use lightcraft_catalog::{Op, Photo, Source};
+
+    let dir = TestDir::new("erase-historical-hard-link");
+    let mut s = Session::new();
+    let original = add_history_original(&mut s, &dir, "original.jpg");
+    let different_case = "ORIGINAL.JPG";
+    let case_alias = dir.join(different_case).exists();
+    let hard_link = if case_alias { "hard-link.jpg" } else { different_case };
+    std::fs::hard_link(&original.path, dir.join(hard_link)).unwrap();
+    std::os::unix::fs::symlink(&original.path, dir.join("symlink.jpg")).unwrap();
+    let mut remove_record = |name: &str| {
+        let id = s.catalog.alloc_photo_id();
+        let source = Source::File { path: dir.join(name).to_string_lossy().into_owned() };
+        let photo = Photo::new(id, source, name, "JPG", 8, 8, "");
+        s.apply_system(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        s.execute("photo.deletePermanently", &json!({"ids": [id]})).unwrap();
+        id
+    };
+    let linked = remove_record(hard_link);
+    let symlink = remove_record("symlink.jpg");
+    let case_alias = case_alias.then(|| remove_record(different_case));
+
+    assert_eq!(s.delete_originals(std::slice::from_ref(&original)).unwrap().deleted, 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    let linked = s.catalog.photo(linked).unwrap();
+    let Source::File { path } = &linked.source else { panic!("expected the surviving hard link") };
+    assert_eq!(std::fs::read(path).unwrap(), b"original");
+    assert!(s.catalog.photo(original.id).is_none());
+    assert!(s.catalog.photo(symlink).is_none());
+    assert!(case_alias.is_none_or(|id| s.catalog.photo(id).is_none()));
+}
+
 #[cfg(unix)]
 #[test]
 fn direct_erasure_checks_historical_aliases_under_a_symlinked_parent() {

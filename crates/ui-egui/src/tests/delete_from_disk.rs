@@ -420,25 +420,31 @@ fn cancelling_a_ready_approval_check_leaves_the_files_and_catalog_untouched() {
 }
 
 #[cfg(unix)]
-fn assert_retarget_is_refused(h: &mut Headless, link: &Path, target: &Path, ids: &[u64], paths: &[String], reason: &str) {
+fn assert_late_alias_is_refused(h: &mut Headless, ids: &[u64], paths: &[String], change_files: impl FnOnce()) {
     let asked = invoke(h, "photo.deleteFromDisk");
     let ctx = h.view.ctx.clone();
     let (request, response) = crate::control::ControlRequest::new("ui.dialog.confirm", approve(&asked));
     assert!(matches!(crate::control::handle(&mut h.app, &ctx, &request), crate::control::Outcome::Later));
     crate::tasks::wait_until_ready(&mut h.app, "Checking originals for deletion");
 
-    // Only the filesystem changes after the scan. The request still has a current catalog revision.
+    // Change only the filesystem after the first approval scan has completed.
     let revision = h.app.session.catalog.revision;
-    std::fs::remove_file(link).unwrap();
-    std::os::unix::fs::symlink(target, link).unwrap();
+    change_files();
     assert_eq!(h.app.session.catalog.revision, revision);
-    crate::tasks::poll(&mut h.app, &ctx);
+    assert!(response.try_recv().is_err());
+    assert!(crate::tasks::wait(&mut h.app, &ctx, T), "both approval checks finished");
 
     let reply = response.try_recv().expect("approval was refused through the original request");
     assert_eq!(reply["ok"], false, "{reply}");
-    assert!(reply["error"].as_str().unwrap_or_default().contains(reason), "{reply}");
+    assert!(reply["error"].as_str().unwrap_or_default().contains("referenced by another library photo"), "{reply}");
     assert!(paths.iter().all(|path| exists(path)));
     assert!(ids.iter().all(|&id| in_library(h, id)));
+}
+
+#[cfg(unix)]
+fn replace_with_symlink(path: &Path, target: &Path) {
+    std::fs::remove_file(path).unwrap();
+    std::os::unix::fs::symlink(target, path).unwrap();
 }
 
 #[cfg(unix)]
@@ -455,7 +461,7 @@ fn catalog_parent_symlink_retargeted_after_approval_scan_blocks_deletion() {
     std::fs::remove_dir(&link).unwrap();
     std::os::unix::fs::symlink(dir.0.join("elsewhere"), &link).unwrap();
 
-    assert_retarget_is_refused(&mut h, &link, &dir.0.join("real"), &ids, &paths, "referenced by another library photo");
+    assert_late_alias_is_refused(&mut h, &ids, &paths, || replace_with_symlink(&link, &dir.0.join("real")));
 }
 
 #[cfg(unix)]
@@ -468,7 +474,7 @@ fn catalog_leaf_symlink_with_a_different_name_retargeted_after_approval_scan_blo
     std::fs::remove_file(link).unwrap();
     std::os::unix::fs::symlink(other, link).unwrap();
 
-    assert_retarget_is_refused(&mut h, link, Path::new(&paths[0]), &ids, &paths, "referenced by another library photo");
+    assert_late_alias_is_refused(&mut h, &ids, &paths, || replace_with_symlink(link, Path::new(&paths[0])));
 }
 
 #[cfg(unix)]
@@ -476,7 +482,31 @@ fn catalog_leaf_symlink_with_a_different_name_retargeted_after_approval_scan_blo
 fn replacing_an_unrelated_regular_file_with_a_link_after_the_scan_blocks_deletion() {
     let dir = Scratch::new("late-new-link");
     let (mut h, ids, paths) = app(&dir, &["original.jpg", "different.jpg"]);
-    // Make the directory change observable even on filesystems with coarse timestamps.
-    std::fs::File::open(&dir.0).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
-    assert_retarget_is_refused(&mut h, Path::new(&paths[1]), Path::new(&paths[0]), &ids, &paths, "changed during the check");
+    let folder = std::fs::File::open(&dir.0).unwrap();
+    assert_late_alias_is_refused(&mut h, &ids, &paths, || {
+        // Simulate a filesystem timestamp that cannot distinguish these two directory states.
+        let modified = folder.metadata().unwrap().modified().unwrap();
+        replace_with_symlink(Path::new(&paths[1]), Path::new(&paths[0]));
+        folder.set_modified(modified).unwrap();
+        assert_eq!(folder.metadata().unwrap().modified().unwrap(), modified);
+    });
+}
+
+#[test]
+fn unrelated_folder_content_changed_after_approval_scan_does_not_refuse_deletion() {
+    let dir = Scratch::new("late-unrelated-file");
+    let (mut h, ids, paths) = app(&dir, &["original.jpg", "other.jpg"]);
+    let asked = invoke(&mut h, "photo.deleteFromDisk");
+    let ctx = h.view.ctx.clone();
+    let (request, response) = crate::control::ControlRequest::new("ui.dialog.confirm", approve(&asked));
+    assert!(matches!(crate::control::handle(&mut h.app, &ctx, &request), crate::control::Outcome::Later));
+    crate::tasks::wait_until_ready(&mut h.app, "Checking originals for deletion");
+    let unrelated = dir.file("unrelated.jpg");
+    assert!(crate::tasks::wait(&mut h.app, &ctx, T), "both approval checks finished");
+
+    let reply = response.try_recv().expect("erasure replied through the original approval request");
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["result"]["deletedFromDisk"], 1);
+    assert!(!exists(&paths[0]) && !in_library(&h, ids[0]));
+    assert!(exists(&unrelated) && exists(&paths[1]) && in_library(&h, ids[1]));
 }

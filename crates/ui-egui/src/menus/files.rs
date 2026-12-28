@@ -46,9 +46,10 @@ pub(crate) fn request_delete_from_disk(app: &mut LightcraftApp, reply: Option<Se
     let previous_dialog = app.ui.dialog.clone();
     let library = app.session.library_generation();
     let control = reply.is_some();
+    let check = app.session.disk_deletion_check();
     check_originals_in_background(
         app,
-        reply,
+        check,
         move |check, cancel| check.capture(targets, || cancel.load(Ordering::Relaxed)),
         move |app, ctx, result| {
             let result = result.and_then(|checked| {
@@ -71,13 +72,14 @@ pub(crate) fn request_delete_from_disk(app: &mut LightcraftApp, reply: Option<Se
             if !control && let Err(error) = &result {
                 app.toast_error(ctx, error.clone());
             }
-            result
+            reply_with_deletion_result(reply, result);
         },
-    )
+    )?;
+    Ok(json!({"pending": true}))
 }
 
-/// Recheck aliases off the UI thread. The engine then validates the catalog and checks the
-/// approved file identity immediately before each unlink with the file guards held.
+/// Check aliases off the UI thread, then accept that result on the session thread before
+/// doing a fresh scan of all owners. Each phase can fail or be cancelled without unlinking.
 pub(crate) fn delete_from_disk(
     app: &mut LightcraftApp,
     originals: Arc<[DiskOriginal]>,
@@ -93,28 +95,45 @@ pub(crate) fn delete_from_disk(
     if originals.is_empty() {
         return Err(tr("There are no valid original files to delete").into());
     }
+    let check = app.session.disk_deletion_check();
     check_originals_in_background(
         app,
-        reply,
+        check,
         move |check, cancel| check.verify(originals, || cancel.load(Ordering::Relaxed)),
-        |app, ctx, result| {
-            let result = result.and_then(|checked| finish_delete_from_disk(app, checked));
-            crate::dialogs::toast_disk_deletion(app, ctx, &result);
-            result
+        move |app, ctx, result| {
+            let started = result.and_then(|approved| {
+                let check = app.session.recheck_disk_deletion(&approved).map_err(|e| e.to_string())?;
+                let originals = approved.into_originals();
+                let final_reply = reply.clone();
+                check_originals_in_background(
+                    app,
+                    check,
+                    move |check, cancel| check.verify(originals, || cancel.load(Ordering::Relaxed)),
+                    move |app, ctx, result| {
+                        let result = result.and_then(|checked| finish_delete_from_disk(app, checked));
+                        crate::dialogs::toast_disk_deletion(app, ctx, &result);
+                        reply_with_deletion_result(final_reply, result);
+                    },
+                )
+            });
+            if let Err(error) = started {
+                app.toast_error(ctx, error.clone());
+                reply_with_deletion_result(reply, Err(error));
+            }
         },
-    )
+    )?;
+    Ok(json!({"pending": true}))
 }
 
 fn check_originals_in_background(
     app: &mut LightcraftApp,
-    reply: Option<Sender<Value>>,
+    check: DiskDeletionCheck,
     work: impl FnOnce(DiskDeletionCheck, &AtomicBool) -> lightcraft_engine::Result<CheckedDiskDeletion> + Send + 'static,
-    done: impl FnOnce(&mut LightcraftApp, &egui::Context, Result<CheckedDiskDeletion, String>) -> Result<Value, String> + Send + 'static,
-) -> Result<Value, String> {
+    done: impl FnOnce(&mut LightcraftApp, &egui::Context, Result<CheckedDiskDeletion, String>) + Send + 'static,
+) -> Result<(), String> {
     if app.tasks.is_running(DELETE_CHECK_LABEL) {
         return Err(tr("Originals are already being checked for deletion").into());
     }
-    let check = app.session.disk_deletion_check();
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = cancel.clone();
     crate::tasks::spawn_tracked(
@@ -127,17 +146,19 @@ fn check_originals_in_background(
         },
         move |app, ctx, checked| {
             let result = if cancel.load(Ordering::Relaxed) { Err(tr("Checking originals for deletion was stopped").into()) } else { checked };
-            let result = done(app, ctx, result);
-            if let Some(reply) = reply {
-                let answer = match result {
-                    Ok(value) => crate::control::success(value),
-                    Err(error) => crate::control::failure(error),
-                };
-                let _ = reply.send(answer);
-            }
+            done(app, ctx, result);
         },
-    )?;
-    Ok(json!({"pending": true}))
+    )
+}
+
+fn reply_with_deletion_result(reply: Option<Sender<Value>>, result: Result<Value, String>) {
+    if let Some(reply) = reply {
+        let answer = match result {
+            Ok(value) => crate::control::success(value),
+            Err(error) => crate::control::failure(error),
+        };
+        let _ = reply.send(answer);
+    }
 }
 
 fn finish_delete_from_disk(app: &mut LightcraftApp, checked: CheckedDiskDeletion) -> Result<Value, String> {

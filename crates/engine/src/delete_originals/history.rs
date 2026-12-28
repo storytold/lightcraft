@@ -4,6 +4,59 @@ use lightcraft_catalog::{Op, PhotoId, Source, StackId};
 
 use crate::{Session, UndoEntry, changed_photos, single_photo};
 
+/// The caller has already checked that the paths identify the same file. Resolve
+/// links before comparing directory entries: a separate hard link survives unlink.
+pub(super) fn erased_by_unlink(original: &Path, historical: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // A single directory entry means every other spelling reaches that entry.
+        if original.metadata().is_ok_and(|meta| meta.nlink() == 1) {
+            return true;
+        }
+    }
+    let (Ok(original), Ok(historical)) = (original.canonicalize(), historical.canonicalize()) else { return false };
+    if original == historical {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        same_entry_with_other_spelling(&original, &historical).unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+#[cfg(unix)]
+fn same_entry_with_other_spelling(original: &Path, historical: &Path) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    let name = original.file_name()?.to_str()?.to_lowercase();
+    if name != historical.file_name()?.to_str()?.to_lowercase() {
+        return Some(false);
+    }
+    let parent = original.parent()?;
+    let a = parent.metadata().ok()?;
+    let b = historical.parent()?.metadata().ok()?;
+    if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
+        return Some(false);
+    }
+    // Canonicalization can preserve case on a case-insensitive volume. Distinguish
+    // two actual hard links with case-equivalent names from two spellings of one.
+    let mut found = false;
+    for entry in parent.read_dir().ok()? {
+        if entry.ok()?.file_name().to_str().is_some_and(|n| n.to_lowercase() == name) {
+            if found {
+                return Some(false);
+            }
+            found = true;
+        }
+    }
+    Some(found)
+}
+
 impl Session {
     pub(super) fn historical_original_paths(&self) -> HashSet<String> {
         self.undo
