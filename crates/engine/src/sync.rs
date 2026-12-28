@@ -1362,11 +1362,10 @@ impl SyncCommit {
                 let mut ids: Vec<PhotoId> = moved.iter().map(|m| PhotoId(m.id)).collect();
                 // a photo that moves away from the one it is stacked with (new files are added before the moves) leaves the
                 // stack in the same step: once it is relinked, nothing tells that stack from one somebody made
-                if self.opts.pair_raw_jpeg.now(s) {
-                    let apart: Vec<PhotoId> = s.catalog.raw_jpeg_pairs_parted_by(&ops).into_iter().flat_map(|pair| [pair.raw, pair.jpeg]).collect();
-                    ops.extend(s.catalog.ungroup_ops(&apart));
-                    ids.extend(apart);
-                }
+                // (the preference is about making new pairs: this is one that ends, however it was made)
+                let apart: Vec<PhotoId> = s.catalog.raw_jpeg_pairs_parted_by(&ops).into_iter().flat_map(|pair| [pair.raw, pair.jpeg]).collect();
+                ops.extend(s.catalog.ungroup_ops(&apart));
+                ids.extend(apart);
                 if n > 0 {
                     match s.commit("Relink Moved Photos", Op::Batch { ops }) {
                         Ok(()) => {

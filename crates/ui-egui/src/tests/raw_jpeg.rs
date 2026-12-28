@@ -101,6 +101,27 @@ fn the_trash_answer_to_deleting_jpegs_is_about_the_jpegs() {
     assert!(matches!(&h.app.ui.dialog, Some(Dialog::TrashFiles(TrashAsk::Trash { ids, .. })) if *ids == [jpg.0]), "{:?}", h.app.ui.dialog);
 }
 
+/// The raw goes while Move Files to Trash is asked about the JPEGs: the JPEG's file stays.
+#[cfg(unix)]
+#[test]
+fn a_raw_that_goes_during_the_trash_question_keeps_its_jpeg() {
+    let (mut h, _, jpg, dir) = with_pair("trash-gone");
+    h.app.session.trash = super::trash_files::folder_trash(&dir.0.join("bin"));
+    crate::menubar::run_item(&mut h.app, "photo.deletePairJpegs", json!({})).unwrap();
+    h.settle(T);
+    let r = h.request("ui.clickWidget", json!({"id": "button:dialogTrashFiles"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(T);
+    std::fs::remove_file(dir.0.join("DSC_1.NEF")).unwrap();
+    // (the button waits a moment after the question before it, and for the check of the files)
+    assert!(h.step_until(T, |h| matches!(&h.app.ui.dialog, Some(Dialog::TrashFiles(ask)) if crate::panels::trash_files::armed(&h.app, ask))));
+    h.step();
+    let r = h.request("ui.clickWidget", json!({"id": "button:dialogOk"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.step_until(T, |h| h.app.ui.dialog.is_none() && h.app.trash_run.is_none() && h.app.ui.toast.is_some()));
+    assert!(dir.0.join("DSC_1.JPG").exists() && h.app.session.catalog.photo(jpg).is_some());
+}
+
 /// Renaming the raw ends the pair: the picked JPEG that was under it is counted among the Picks from then on.
 #[test]
 fn the_picks_count_follows_a_rename_that_ends_a_pair() {

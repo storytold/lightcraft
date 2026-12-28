@@ -156,6 +156,14 @@ impl Bin for FolderBin {
     }
 }
 
+/// A Trash that is the folder `dir`, for tests of other modules.
+pub(super) fn folder_trash(dir: &Path) -> Arc<dyn Bin> {
+    std::fs::create_dir_all(dir).unwrap();
+    let gate = Arc::new(Gate::default());
+    gate.open();
+    Arc::new(FolderBin { dir: dir.to_path_buf(), next: Mutex::new(0), gate })
+}
+
 /// The app showing a library of the files `rel` (made in `dir`), the first one selected.
 fn app(dir: &Scratch, rel: &[&str]) -> (Headless, Vec<u64>, Vec<String>) {
     let (h, ids, paths, gate) = app_gated(dir, rel);

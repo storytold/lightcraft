@@ -696,3 +696,98 @@ fn deleting_the_jpegs_of_pairs_keeps_the_jpeg_of_a_missing_raw() {
     assert!(!s.catalog.photo(jpg).unwrap().deleted);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A pair in `dir`, stacked, with a Trash that is a folder beside it.
+fn pair_in(dir: &Path) -> (Session, PhotoId, PhotoId) {
+    std::fs::create_dir_all(dir).unwrap();
+    write_raw(&dir.join("DSC_0001.DNG"));
+    write_jpeg(&dir.join("DSC_0001.JPG"), 40);
+    let mut s = Session::new().with_fs();
+    s.trash = super::trash::folder_trash(&dir.join("bin"));
+    s.execute("library.import", &json!({"paths": [dir.join("DSC_0001.DNG"), dir.join("DSC_0001.JPG")], "pairRawJpeg": true})).unwrap();
+    let (raw, jpg) = (id_named(&s, dir, "DSC_0001.DNG"), id_named(&s, dir, "DSC_0001.JPG"));
+    (s, raw, jpg)
+}
+
+/// Move `jpg`'s file to the Trash as the answer to Delete JPEGs, Keep Raws does, with `between` run once the files have
+/// been surveyed and before they move.
+fn trash_keeping_raws(s: &mut Session, jpg: PhotoId, between: impl FnOnce()) -> Value {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let plan = crate::trash_job::TrashPlan::new(s, &[jpg], "photo.trashFiles").unwrap().keeping_raws();
+    let survey = plan.survey(&cancel, None);
+    between();
+    let work = plan.work(s, survey, &Default::default(), &cancel, None).unwrap();
+    s.finish_trash(work, "photo.trashFiles").unwrap()
+}
+
+/// A raw whose file went since it was last looked at keeps its JPEG, also when the deletion is redone.
+#[test]
+fn a_raw_file_that_went_since_it_was_looked_at_keeps_its_jpeg() {
+    let dir = temp_dir("raw-gone");
+    let (mut s, raw, jpg) = pair_in(&dir);
+    assert_eq!(s.execute("photo.deletePairJpegs", &json!({"ids": [raw.0]})).unwrap()["changed"], 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    std::fs::remove_file(dir.join("DSC_0001.DNG")).unwrap();
+    assert!(s.execute("edit.redo", &json!({})).is_err());
+    assert!(!s.catalog.photo(jpg).unwrap().deleted);
+    assert_eq!(s.execute("photo.deletePairJpegs", &json!({"ids": [raw.0]})).unwrap(), json!({"changed": 0, "kept": 1}));
+    assert!(!s.catalog.photo(jpg).unwrap().deleted);
+    // with the raw back, the redo goes through
+    write_raw(&dir.join("DSC_0001.DNG"));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(s.catalog.photo(jpg).unwrap().deleted);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A JPEG's file goes to the Trash for Delete JPEGs, Keep Raws only if the raw still opens when it would go, and the
+/// same holds when that is redone.
+#[test]
+fn trashing_the_jpeg_of_a_pair_looks_at_the_raw_as_the_file_goes() {
+    let dir = temp_dir("trash-raw-gone");
+    let (mut s, _, jpg) = pair_in(&dir);
+    let (raw_file, jpg_file) = (dir.join("DSC_0001.DNG"), dir.join("DSC_0001.JPG"));
+    let r = trash_keeping_raws(&mut s, jpg, || std::fs::remove_file(&raw_file).unwrap());
+    assert!(jpg_file.exists() && s.catalog.photo(jpg).is_some(), "{r}");
+    assert_eq!(r["failed"].as_array().unwrap().len(), 1, "it says so: {r}");
+
+    write_raw(&raw_file);
+    let r = trash_keeping_raws(&mut s, jpg, || {});
+    assert!(!jpg_file.exists() && s.catalog.photo(jpg).is_none(), "{r}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    std::fs::remove_file(&raw_file).unwrap();
+    assert!(s.execute("edit.redo", &json!({})).is_err());
+    assert!(jpg_file.exists() && s.catalog.photo(jpg).is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The second question, about erasing a file on a disk without a Trash, keeps to it too.
+#[test]
+fn erasing_the_jpeg_of_a_pair_looks_at_the_raw_again() {
+    let root = temp_dir("erase-raw-gone");
+    let dir = root.join("nas");
+    let (mut s, _, jpg) = pair_in(&dir);
+    let r = trash_keeping_raws(&mut s, jpg, || {});
+    assert_eq!(r["noTrash"], json!([jpg.0]), "{r}");
+    std::fs::remove_file(dir.join("DSC_0001.DNG")).unwrap();
+    let r = s.execute("photo.trashFiles", &json!({"ids": [jpg.0], "noTrash": "delete", "retryOf": r["retryOf"]})).unwrap();
+    assert!(dir.join("DSC_0001.JPG").exists() && s.catalog.photo(jpg).is_some(), "{r}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Synchronize Folder takes apart a pair that a move ends, whether or not the preference asks it to make pairs.
+#[test]
+fn a_move_that_ends_a_pair_unstacks_it_with_the_preference_off() {
+    let dir = temp_dir("sync-apart-off");
+    let (old, new) = (dir.join("old"), dir.join("new"));
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::create_dir_all(&new).unwrap();
+    write_raw(&old.join("DSC_0001.DNG"));
+    write_jpeg(&old.join("DSC_0001.JPG"), 41);
+    let mut s = Session::new().with_fs();
+    import(&mut s, &dir, json!({"pairRawJpeg": true}));
+    std::fs::rename(old.join("DSC_0001.DNG"), new.join("DSC_0001.DNG")).unwrap();
+    let r = s.execute("folder.synchronize", &json!({"path": dir.to_string_lossy()})).unwrap();
+    assert_eq!(r["relinked"], 1, "{r}");
+    assert_eq!((s.catalog.stacks().count(), s.visible_cloned().len()), (0, 2));
+    let _ = std::fs::remove_dir_all(&dir);
+}

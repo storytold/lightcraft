@@ -925,15 +925,14 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
         quiet_finish(app, ctx, &task);
         return;
     }
-    // (a JPEG that was first and is stacked under its raw gives way to the raw)
-    let first = task.first.and_then(|f| app.session.catalog.photo(lightcraft_catalog::PhotoId(f))).map(|p| app.session.catalog.stands_for(p).id.0);
-    if let Some(f) = first.filter(|_| !task.moved_on) {
+    if let Some(f) = task.first.map(lightcraft_catalog::PhotoId).filter(|_| !task.moved_on) {
         // a view the new photos aren't in (an album, Picks, a Local folder) would leave the active
         // photo off screen: show All Photos, as Lightroom shows the import's own collection (#1446)
-        if !app.session.visible().contains(&lightcraft_catalog::PhotoId(f)) {
+        if shown_for(app, f).is_none() {
             let _ = app.run("library.source", json!({"kind": "all"}));
         }
-        let _ = app.run("library.select", json!({"ids": [f]}));
+        let f = shown_for(app, f).unwrap_or(f);
+        let _ = app.run("library.select", json!({"ids": [f.0]}));
     }
     // nothing new, only files the library already has: show where they are (Recently Deleted is
     // easy to miss, and the side panel that lists it starts collapsed)
@@ -956,6 +955,15 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
         msg.push_str(&notes);
         app.toast_for(ctx, msg, 8.0);
     }
+}
+
+/// The photo the grid shows for `id` in the view it is in now: itself, or the other one of its RAW+JPEG pair when that
+/// covers it there. `None` when the view has neither.
+fn shown_for(app: &mut LightcraftApp, id: lightcraft_catalog::PhotoId) -> Option<lightcraft_catalog::PhotoId> {
+    let pair = app.session.catalog.raw_jpeg_pair_stack(id);
+    let visible = app.session.visible();
+    let partner = |pair: lightcraft_catalog::raw_jpeg::RawJpegPair| [pair.raw, pair.jpeg].into_iter().find(|p| visible.contains(p));
+    if visible.contains(&id) { Some(id) } else { pair.and_then(partner) }
 }
 
 /// What an import has to warn about, one paragraph each: XMP settings that were not carried over, raws that were not
@@ -1023,16 +1031,25 @@ fn quiet_finish(app: &mut LightcraftApp, ctx: &egui::Context, task: &ImportTask)
         // A browse's unreadable photos are said first, as without notes; the notes are about the photos read (#6289).
         let failed = not_readable_text(task).map(|t| format!("{t}\n\n")).unwrap_or_default();
         let kept = crate::app::kept_own_profile_text(task.kept_own_profile).map(|t| format!("{t}\n\n")).unwrap_or_default();
-        app.toast_for(ctx, failed + &kept + &notes, 8.0);
-    } else if task.auto && task.imported > 0 {
-        let added = crate::i18n::tr_format!("Auto Import: added {} photo{}", task.imported, crate::i18n::plural_s(task.imported));
-        app.toast(ctx, added + &kept_own_profile_text(task));
+        // (an Auto Import says what it added before what it warns about)
+        let added = auto_added_text(task).map(|t| format!("{t}\n\n")).unwrap_or_default();
+        let kept = if added.is_empty() { kept } else { String::new() };
+        app.toast_for(ctx, added + &failed + &kept + &notes, 8.0);
+    } else if let Some(added) = auto_added_text(task) {
+        app.toast(ctx, added);
     } else if let Some(failed) = not_readable_text(task) {
         app.toast(ctx, failed + &kept_own_profile_text(task));
     } else if let Some(kept) = crate::app::kept_own_profile_text(task.kept_own_profile) {
         // (a browse adds nothing to the library: the count is said alone, not as photos imported)
         app.toast(ctx, kept);
     }
+}
+
+/// What an Auto Import that added photos says of them.
+fn auto_added_text(task: &ImportTask) -> Option<String> {
+    (task.auto && task.imported > 0).then(|| {
+        crate::i18n::tr_format!("Auto Import: added {} photo{}", task.imported, crate::i18n::plural_s(task.imported)) + &kept_own_profile_text(task)
+    })
 }
 
 /// How many photos a browse could not read. An Auto Import skips files that are not photos on purpose, so it says none.
@@ -1177,6 +1194,37 @@ mod tests {
         app.session.selection = Default::default();
         assert!(show_existing(&mut app, &ctx, &[1, 2]));
         assert_eq!(app.session.selection.ids, [PhotoId(2)]);
+    }
+
+    /// An album that holds only the JPEG of a pair shows that JPEG: an import into it selects it there and stays.
+    #[test]
+    fn an_import_stays_in_an_album_that_shows_the_jpeg_of_a_pair() {
+        let mut app = LightcraftApp::new(Session::new(), crate::Services::default());
+        for (id, name, kind) in [(1, "DSC_1.JPG", lightcraft_catalog::MediaKind::Image), (2, "DSC_1.NEF", lightcraft_catalog::MediaKind::Raw)] {
+            let mut p = photo(id, name);
+            (p.kind, p.source) = (kind, Source::File { path: format!("/shoot/{name}") });
+            app.session.commit("Add", Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        }
+        app.session.execute("stack.rawJpegPairs", &json!({"all": true})).unwrap();
+        let album = app.session.execute("album.create", &json!({"name": "Prints"})).unwrap()["id"].as_u64().unwrap();
+        app.session.execute("album.addPhotos", &json!({"id": album, "ids": [1]})).unwrap();
+        app.session.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+        let source = app.session.source;
+        let mut task = ImportTask::new(Vec::new(), json!({}), 0, false);
+        (task.imported, task.first) = (1, Some(1));
+        finish(&mut app, &egui::Context::default(), task);
+        assert_eq!((app.session.selection.ids.clone(), app.session.source), (vec![PhotoId(1)], source));
+    }
+
+    /// An Auto Import that could not stack its pairs still says how many photos it added.
+    #[test]
+    fn an_auto_import_with_a_pairing_failure_says_what_it_added() {
+        let mut app = LightcraftApp::new(Session::new(), crate::Services::default());
+        let mut task = auto_task();
+        task.pair_error = Some("the disk is full".into());
+        quiet_finish(&mut app, &egui::Context::default(), &task);
+        let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(toast.contains("added 1 photo") && toast.contains("the disk is full"), "{toast}");
     }
 
     /// Auto Import adds a photo, creates an album, and adds the photo to it in several commits.

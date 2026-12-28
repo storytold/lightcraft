@@ -2475,6 +2475,9 @@ impl Session {
     }
 
     fn redo_checked_step(&mut self, fs: &dyn rename::MoveFs) -> Result<String> {
+        if let Some(e) = self.redo.last().filter(|e| e.label == KEEP_RAWS_LABEL) {
+            self.refuse_redo_without_raws(&e.op)?;
+        }
         let mut e = self.redo.pop().ok_or_else(|| EngineError::Other("nothing to redo".into()))?;
         match e.label.as_str() {
             cmd::missing::RELINK_LABEL => e.op = cmd::missing::redo_relink(&self.catalog, e.op),
@@ -3987,14 +3990,41 @@ impl Session {
     }
 
     /// What Delete JPEGs, Keep Raws takes of `p`'s targets ([`Self::targets`]): the pairs whose JPEG goes, and how many are
-    /// left whole because the JPEG may be the better picture of the two, or the only one that opens: the raw's file is known
-    /// to be missing or offline.
+    /// left whole because the JPEG may be the better picture of the two, or the only one that opens.
     pub fn pair_jpegs(&self, p: &Value) -> Result<(Vec<lightcraft_catalog::raw_jpeg::RawJpegPair>, usize)> {
-        let pairs = self.catalog.raw_jpeg_pairs_stacked_or_not(&self.targets(p)?);
+        Ok(self.pairs_that_keep_their_raw(&self.targets(p)?))
+    }
+
+    /// Of the RAW+JPEG pairs with a photo in `ids`: those whose raw can stand in for the JPEG as things are now, and how
+    /// many cannot. Whatever removes a JPEG and keeps its raw asks this when it does so, not only when it was asked for.
+    fn pairs_that_keep_their_raw(&self, ids: &[PhotoId]) -> (Vec<lightcraft_catalog::raw_jpeg::RawJpegPair>, usize) {
+        let pairs = self.catalog.raw_jpeg_pairs_stacked_or_not(ids);
         let missing = |raw: &Photo| cmd::missing::is_missing(&self.catalog, &self.media.availability, raw.id);
-        let opens = |raw: &Photo| raw.develops_raw() && !raw.preview_only_stale() && !missing(raw);
+        // (what was last seen of the file may be out of date: it is looked at again)
+        let there = |raw: &Photo| raw.library_file().is_none_or(file_opens);
+        let opens = |raw: &Photo| raw.develops_raw() && !raw.preview_only_stale() && !missing(raw) && there(raw);
         let (delete, kept): (Vec<_>, Vec<_>) = pairs.into_iter().partition(|pair| self.catalog.photo(pair.raw).is_some_and(|raw| opens(raw)));
-        Ok((delete, kept.len()))
+        (delete, kept.len())
+    }
+
+    /// Refuse to redo a Delete JPEGs, Keep Raws step (`op`, not applied yet) when a JPEG it removes has no raw to stand in
+    /// for it any more.
+    fn refuse_redo_without_raws(&self, op: &Op) -> Result<()> {
+        fn removed(op: &Op, out: &mut Vec<PhotoId>) {
+            match op {
+                Op::RemovePhoto { id } | Op::SetDeleted { id, deleted: true, .. } => out.push(*id),
+                Op::Batch { ops } => ops.iter().for_each(|op| removed(op, out)),
+                _ => {}
+            }
+        }
+        let mut ids = Vec::new();
+        removed(op, &mut ids);
+        let jpegs: std::collections::HashSet<PhotoId> = self.pairs_that_keep_their_raw(&ids).0.iter().map(|pair| pair.jpeg).collect();
+        if ids.iter().all(|id| jpegs.contains(id)) {
+            Ok(())
+        } else {
+            Err(EngineError::Other("not redone: a JPEG's raw cannot be opened now, so the JPEG stays".into()))
+        }
     }
 
     /// Put the photo the grid shows in place of each selected one that a collapsed stack hides: for a selection kept from
@@ -4008,6 +4038,15 @@ impl Session {
     pub fn selected_with_stacks(&self) -> Vec<PhotoId> {
         self.catalog.with_collapsed_stacks(&self.selected())
     }
+}
+
+/// The undo step of Delete JPEGs, Keep Raws, also when its JPEGs went to the Trash.
+pub(crate) const KEEP_RAWS_LABEL: &str = "Delete JPEGs of RAW+JPEG Pairs";
+
+/// Whether the file at `path` is there, not empty, and opens for reading (the browser cannot look).
+pub(crate) fn file_opens(path: &str) -> bool {
+    // (asked in this order: opening something that is no file could wait for ever)
+    cfg!(target_arch = "wasm32") || std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0) && std::fs::File::open(path).is_ok()
 }
 
 /// What [`Session::visible`] (or [`Session::source_total`]) was worked out from. Compared every frame, so without

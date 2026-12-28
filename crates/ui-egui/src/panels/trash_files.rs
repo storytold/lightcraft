@@ -34,6 +34,9 @@ pub enum TrashAsk {
         library: u64,
         #[serde(skip)]
         local_folder: bool,
+        /// The answer to Delete JPEGs, Keep Raws: a JPEG goes only if its raw can still be opened when it does.
+        #[serde(skip)]
+        keep_raws: bool,
         /// The catalog sources reviewed in this question, in id order.
         #[serde(skip)]
         sources: Vec<Source>,
@@ -171,7 +174,8 @@ fn open_with_scope(app: &mut LightcraftApp, p: &Value, local_folder: bool) -> Re
     // (in place of another question: a second click meant for that one must not answer this)
     let since = p.get("settle").and_then(Value::as_bool).unwrap_or(false).then(|| app.tick_now());
     let library = app.session.library_generation();
-    app.ui.dialog = Some(Dialog::TrashFiles(TrashAsk::Trash { ids, emptying, since, library, local_folder, sources, check }));
+    let keep_raws = p.get("keepRaws").and_then(Value::as_bool).unwrap_or(false);
+    app.ui.dialog = Some(Dialog::TrashFiles(TrashAsk::Trash { ids, emptying, since, library, local_folder, keep_raws, sources, check }));
     Ok(Value::Null)
 }
 
@@ -292,7 +296,7 @@ pub(crate) fn run(app: &mut LightcraftApp, ask: &TrashAsk) -> Result<Value, Stri
         return Err(crate::i18n::tr("Another library was opened since the question came up: nothing was moved to the Trash or erased").to_string());
     }
     match ask {
-        TrashAsk::Trash { ids, sources, check, local_folder, .. } => {
+        TrashAsk::Trash { ids, sources, check, local_folder, keep_raws, .. } => {
             let cat = &app.session.catalog;
             if ids.len() != sources.len()
                 || !ids.iter().zip(sources).all(|(id, source)| {
@@ -308,7 +312,7 @@ pub(crate) fn run(app: &mut LightcraftApp, ask: &TrashAsk) -> Result<Value, Stri
                 Some(Err(_)) => return Err(tr(CHECK_FAILED).to_string()),
                 Some(Ok(marks)) => Arc::clone(marks),
             };
-            crate::trash_run::start(app, ids, Arc::unwrap_or_clone(originals), *local_folder)?;
+            crate::trash_run::start(app, ids, Arc::unwrap_or_clone(originals), *local_folder, *keep_raws)?;
         }
         TrashAsk::Erase { ids, report: asked, library, local_folder, .. } => {
             let r = if *local_folder {
