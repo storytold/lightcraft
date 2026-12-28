@@ -60,8 +60,9 @@ impl WindowBackend {
         }
     }
 
-    pub fn retry_on_x11(self, error: &eframe::Error) -> bool {
-        self == Self::WaylandWithX11Fallback
+    pub fn retry_on_x11(self, error: &eframe::Error, in_memory: bool) -> bool {
+        !in_memory
+            && self == Self::WaylandWithX11Fallback
             && matches!(
                 error,
                 eframe::Error::Winit(_)
@@ -250,11 +251,12 @@ mod tests {
             WgpuError::PollSurfaceDevice(eframe::wgpu::PollError::Timeout),
         ];
         for error in errors.map(eframe::Error::Wgpu) {
-            assert!(WaylandWithX11Fallback.retry_on_x11(&error), "{error}");
+            assert!(WaylandWithX11Fallback.retry_on_x11(&error, false), "{error}");
+            assert!(!WaylandWithX11Fallback.retry_on_x11(&error, true), "an in-memory session must not restart: {error}");
             for display in [ForceWayland, ForceX11, Native, WaylandFallback] {
-                assert!(!display.retry_on_x11(&error), "{display:?}: {error}");
+                assert!(!display.retry_on_x11(&error, false), "{display:?}: {error}");
             }
         }
-        assert!(!WaylandWithX11Fallback.retry_on_x11(&eframe::Error::AppCreation("library failed".into())));
+        assert!(!WaylandWithX11Fallback.retry_on_x11(&eframe::Error::AppCreation("library failed".into()), false));
     }
 }

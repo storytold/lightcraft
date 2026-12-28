@@ -1053,7 +1053,7 @@ fn main() -> eframe::Result {
         let finish = || nightly_session::finish_once(&session_state, notice_shown.load(std::sync::atomic::Ordering::Relaxed));
         let args: Vec<_> = std::env::args_os().skip(1).collect();
         #[cfg(all(unix, not(target_os = "macos")))]
-        if display.retry_on_x11(e) {
+        if display.retry_on_x11(e, in_memory) {
             window_backend::retry_on_x11(e, &args, &win_files, window_renderer, crash_notice_shown, finish);
         }
         #[cfg(target_os = "macos")]
