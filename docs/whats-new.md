@@ -465,6 +465,11 @@
 - When a profile's file name ended in a space, such as a non-breaking one, soft proofing looked for the name without it:
   it used another profile of that name, or said the file was missing. The name is now used as it is (issue #7227).
 
+### A call that names an ended interaction starts nothing
+- Read Metadata from File, Reload from Disk, Auto, Auto Fix, converting negatives, measuring a roll and Find Similar
+  Photos ran in the app although the call named an `interaction` that had ended or never was. They are refused now, as
+  every other command is (issue #7190).
+
 ### Updating photos from a catalog adds a History step
 - Importing a Lightroom catalog again with existing photos updated replaced a photo's settings but not its History, whose
   last step was then settings the photo no longer had. The new settings are now a History step, and the earlier edit
