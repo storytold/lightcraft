@@ -23,7 +23,7 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::mpsc;
 use std::time::Duration;
 
-/// Why a file did not go to the Recycle Bin (it is where it was).
+/// Why a file did not go to the Recycle Bin. It is where it was, unless [`Error::Failed`] says otherwise.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     /// There is no Recycle Bin for the disk: Windows could only delete its files for good.
@@ -38,9 +38,9 @@ const TOO_LARGE: &str = "the file is too large for the Recycle Bin of its disk";
 /// How often to look for a question of the shell's (moving a file takes far less).
 const QUESTION_CHECK: Duration = Duration::from_millis(200);
 
-/// Moves the file (or link) at `path` to the Recycle Bin, and says where it is there. `None`:
-/// Windows did not say where.
-pub fn recycle(path: &Path) -> Result<Option<PathBuf>, Error> {
+/// Moves the file (or link) at `path` to the Recycle Bin, and says where it is there. Without a
+/// file there it is an error, whatever Windows says: it calls a file deleted for good a success too.
+pub fn recycle(path: &Path) -> Result<PathBuf, Error> {
     let name = shell_name(path)?;
     let size = std::fs::symlink_metadata(verbatim(&name)).map_err(|e| Error::Failed(format!("{}: {e}", path.display())))?.len();
     let folder = real_folder(name.parent().unwrap_or(&name));
@@ -52,13 +52,15 @@ pub fn recycle(path: &Path) -> Result<Option<PathBuf>, Error> {
         Some(bin) if size > bin.largest => return Err(Error::Failed(format!("{}: {TOO_LARGE}", path.display()))),
         _ => {}
     }
-    let done = on_its_thread(&name);
-    match done {
-        Ok(at) => match std::fs::symlink_metadata(verbatim(&name)) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(at.filter(|at| std::fs::symlink_metadata(at).is_ok())),
-            _ => Err(Error::Failed(format!("{}: Windows says the file is in the Recycle Bin, but it is still in its folder", path.display()))),
-        },
-        Err(Error::Failed(why)) => Err(Error::Failed(format!("{}: {why}", path.display()))),
+    let failed = |why: &str| Err(Error::Failed(format!("{}: {why}", path.display())));
+    match on_its_thread(&name) {
+        // (that another file has its old name by now changes nothing)
+        Ok(Some(at)) if std::fs::symlink_metadata(&at).is_ok() => Ok(at),
+        Ok(_) if std::fs::symlink_metadata(verbatim(&name)).is_ok() => {
+            failed("Windows says the file is in the Recycle Bin, but it is still in its folder")
+        }
+        Ok(_) => failed("Windows took the file away without saying where it is. Look for it in the Recycle Bin"),
+        Err(Error::Failed(why)) => failed(&why),
         Err(e) => Err(e),
     }
 }

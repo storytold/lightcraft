@@ -755,7 +755,7 @@ fn system_trash_here(folder: &Path) -> TrashHere {
 #[cfg(windows)]
 fn system_trash(path: &Path) -> Result<Option<PathBuf>, BinError> {
     refuse_folder(path)?;
-    lightcraft_recycle::recycle(path).map_err(|e| match e {
+    lightcraft_recycle::recycle(path).map(Some).map_err(|e| match e {
         lightcraft_recycle::Error::NoBin => BinError::NoTrash,
         lightcraft_recycle::Error::Failed(why) => BinError::Failed(why),
     })

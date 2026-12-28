@@ -1,21 +1,22 @@
 //! The real Recycle Bin of this Windows user. Each test moves small files of its own and takes them
 //! out again, so nothing is left there.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::trash::{Bin, BinError, SystemBin};
 
-/// A folder of the test's own, removed at the end.
-struct Folder(PathBuf);
+/// A folder of the test's own, removed at the end, and what the test put into the Recycle Bin with it.
+struct Folder(PathBuf, RefCell<Vec<PathBuf>>);
 
 impl Folder {
     fn new(tag: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("lc-recycle-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+        Self(dir, RefCell::default())
     }
 
     fn file(&self, name: &str, text: &str) -> PathBuf {
@@ -23,23 +24,32 @@ impl Folder {
         std::fs::write(&path, text).unwrap();
         path
     }
+
+    /// `path` in the Recycle Bin, and where. `None`: this disk has none, so there is nothing to test.
+    fn recycled(&self, path: &Path) -> Option<PathBuf> {
+        match SystemBin.trash(path) {
+            Ok(at) => {
+                let at = at.expect("Windows says where the file is");
+                self.1.borrow_mut().push(at.clone());
+                Some(at)
+            }
+            Err(BinError::NoTrash) => {
+                lightcraft_testkit::skip!(System, "the temporary folder's disk has no Recycle Bin");
+                None
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    }
 }
 
 impl Drop for Folder {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// `path` in the Recycle Bin, and where. `None`: this disk has none, so there is nothing to test.
-fn recycled(path: &Path) -> Option<PathBuf> {
-    match SystemBin.trash(path) {
-        Ok(at) => Some(at.expect("Windows says where the file is")),
-        Err(BinError::NoTrash) => {
-            lightcraft_testkit::skip!(System, "the temporary folder's disk has no Recycle Bin");
-            None
+        // (what a failed check left in the bin; its own names, given by Windows, are used once)
+        for at in self.1.get_mut() {
+            let _ = std::fs::remove_file(at.as_path());
+            let _ = lightcraft_recycle::remove_note(at);
         }
-        Err(e) => panic!("{e:?}"),
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -58,10 +68,10 @@ fn a_file_goes_to_the_recycle_bin_and_comes_back() {
     let folder = Folder::new("round");
     // (a second one of the same name: the bin holds both)
     let photo = folder.file("Ünï 日本 & 1.nef", "first");
-    let Some(first) = recycled(&photo) else { return };
+    let Some(first) = folder.recycled(&photo) else { return };
     assert!(!photo.exists() && first.exists());
     folder.file("Ünï 日本 & 1.nef", "second");
-    let second = recycled(&photo).unwrap();
+    let second = folder.recycled(&photo).unwrap();
     assert_ne!(first, second);
     assert_eq!(kept_for(&first).len(), 2, "the file and Explorer's note: {:?}", kept_for(&first));
 
@@ -85,7 +95,7 @@ fn a_file_goes_to_the_recycle_bin_and_comes_back() {
 fn a_file_too_large_for_the_recycle_bin_stays() {
     let folder = Folder::new("large");
     let small = folder.file("small.nef", "x");
-    let Some(at) = recycled(&small) else { return };
+    let Some(at) = folder.recycled(&small) else { return };
     SystemBin.put_back(&at, &small).unwrap();
     let movie = folder.file("movie.mov", "");
     // sparse, so it takes no room: far more than a bin takes on any disk it can be on

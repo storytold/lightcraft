@@ -157,7 +157,7 @@
 - On Windows (issue #1849) the files go to the Recycle Bin, and Explorer can restore them too. Windows deletes a file
   for good when it can't put it there. LightCraft doesn't let it: a photo on a network share, a memory card or a disk
   whose Recycle Bin is turned off stays where it is until you answer the separate question about erasing it, and a file
-  larger than the Recycle Bin stays too, with a message that says why.
+  larger than the Recycle Bin stays too.
 - Delete in a Local folder on Windows now asks to move the files to the Recycle Bin, as on the other systems. It used to
   put the photos in Recently Deleted.
 - Not available in the browser.
