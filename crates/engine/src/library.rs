@@ -2127,38 +2127,29 @@ impl Session {
         crate::cmd::immich::save(self)
     }
 
-    /// Clean up batches from abandoned Immich imports once their commit workers answer. This runs
-    /// on the session thread so it can consult the live catalog: a copy another import has already
-    /// cataloged is that import's photo and must survive.
+    /// Clean up batches from abandoned Immich imports once their commit workers answer: the copies nothing references,
+    /// and then the downloads they were made from.
     #[cfg(not(target_arch = "wasm32"))]
     fn poll_retired_immich(&mut self) {
-        if !self.retired_immich.is_empty() {
-            let retired = std::mem::take(&mut self.retired_immich);
-            let mut keep = Vec::with_capacity(retired.len());
-            for r in retired {
-                match r.rx.try_recv() {
-                    Ok(crate::cmd::immich::CommitMsg::Prepared { batch, .. }) => {
-                        // The batch carries the library it was prepared in. If the session has
-                        // switched away, discard queues those files and cleans them when that
-                        // library is open again rather than checking them against the new one.
-                        let _ = &r.library;
-                        batch.discard_uncommitted(self);
-                        let _ = std::fs::remove_dir_all(&r.staging);
-                    }
-                    Ok(crate::cmd::immich::CommitMsg::Failed(_)) => {
-                        let _ = std::fs::remove_dir_all(&r.staging);
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => keep.push(r),
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        let _ = std::fs::remove_dir_all(&r.staging);
-                    }
+        for r in std::mem::take(&mut self.retired_immich) {
+            match r.rx.try_recv() {
+                // (the batch knows the library it was prepared in: after a switch its files wait for that one)
+                Ok(crate::cmd::immich::CommitMsg::Prepared { batch, .. }) => batch.discard_uncommitted(self),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.retired_immich.push(r);
+                    continue;
                 }
+                Ok(crate::cmd::immich::CommitMsg::Failed(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
             }
-            self.retired_immich = keep;
+            self.import_leftovers.remove_folder(r.staging);
         }
-        // A cleanup blocked by a competing prepared import becomes possible when that batch is
-        // dropped or committed. Retry on this thread, where the live catalog can be consulted.
-        self.import_claims.retry_pending(self);
+        self.poll_import_cleanup();
+    }
+
+    /// Whether a dropped Immich import is still being cleaned up, which [`Session::poll_immich_import`] goes on with.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn cleaning_up_immich_import(&self) -> bool {
+        !self.retired_immich.is_empty() || self.import_leftovers.busy()
     }
 
     /// Take in what the background Immich import's workers brought back: the engine's worker
@@ -2208,7 +2199,7 @@ impl Session {
                     // The old library's catalog is not the live one: defer the files until that
                     // library is open again rather than checking them against this catalog.
                     batch.discard_uncommitted(self);
-                    let _ = std::fs::remove_dir_all(job.staging());
+                    self.import_leftovers.remove_folder(job.staging().to_path_buf());
                     job.finish(serde_json::json!({
                         "failed": job.failed.clone(),
                         "error": "the library was switched while the import ran; the downloads were dropped"
@@ -2241,7 +2232,7 @@ impl Session {
             && self.catalog.album(lightcraft_catalog::AlbumId(a)).is_none_or(|al| al.folder || al.is_smart())
         {
             batch.discard_uncommitted(self);
-            let _ = std::fs::remove_dir_all(job.staging());
+            self.import_leftovers.remove_folder(job.staging().to_path_buf());
             job.finish(serde_json::json!({
                 "failed": job.failed.clone(),
                 "error": "album must be a regular album",
@@ -2287,8 +2278,8 @@ impl Session {
     /// The app is closing: stop a running background Immich import and remove its downloads from
     /// the temp folder, which nothing else would do once the process ends. The workers get `wait`
     /// to stop (a download ends at its next chunk, the commit worker between files); what a commit
-    /// worker had copied is checked against the catalog like any abandoned batch, and what it still
-    /// holds after the wait is left to the operating system, apart from the staging folder.
+    /// worker had copied is checked against the catalog like any abandoned batch, however long that takes, and what it
+    /// still holds after the wait is left to the operating system, apart from the staging folder.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn stop_immich_import_at_exit(&mut self, wait: std::time::Duration) {
         let deadline = std::time::Instant::now() + wait;
@@ -2306,6 +2297,8 @@ impl Session {
         for retired in std::mem::take(&mut self.retired_immich) {
             let _ = std::fs::remove_dir_all(&retired.staging);
         }
+        // (no later frame removes what is left)
+        self.finish_import_cleanup();
     }
 
     /// Warnings about the open library not handed out yet: its settings files, an upgrade that

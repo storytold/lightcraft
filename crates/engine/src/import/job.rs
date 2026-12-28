@@ -1,6 +1,8 @@
 use super::claims::{ImportClaim, ImportClaims, ImportLibrary};
 use super::commit::{AsDng, How, Plan, Slot, Transfer, commit_prepared, name_family, presets_give_country_code, run_transfers, system_clock};
 use super::files::{BrowsedFile, Seen, browsed_files_changed, expand_report_knowing, probe_all, reusable_probes, sidecars_of};
+#[cfg(not(target_arch = "wasm32"))]
+use super::leftovers::Leftover;
 use super::types::{FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, Kept, OnDeleted};
 use super::{HashMap, ListedFolders, MediaKind, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
@@ -598,15 +600,16 @@ impl ReadyFile {
         placed.chain(self.written.iter().map(|w| w.path.as_path()))
     }
 
-    /// The files this import put on disk for the photo, with their identities as written. A Move's copies count only
-    /// while they still hold the bytes of the file they were made from.
-    fn on_disk(&self) -> Vec<crate::import_move::Written> {
+    /// The files this import put on disk for the photo, with their identities as written.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn on_disk(&self, temporary: bool) -> impl Iterator<Item = Leftover> {
         let placed = self.placed.iter().flat_map(|pl| {
             let sidecars = pl.sidecars.iter().filter(|sc| sc.created).map(|sc| (&sc.src, &sc.dst, &sc.made));
             sidecars.chain([(&pl.src, &pl.dst, &pl.made)])
         });
-        let placed = placed.filter_map(|(src, dst, made)| crate::import_move::Written::placed(src, dst, made.clone()?));
-        placed.chain(self.written.iter().cloned()).collect()
+        let placed =
+            placed.filter_map(move |(src, dst, made)| Some(Leftover::Placed { src: src.clone(), dst: dst.clone(), made: made.clone()?, temporary }));
+        placed.chain(self.written.iter().map(move |w| Leftover::Written(w.clone().with_temporary_original(temporary))))
     }
 
     /// Remove what this import put on disk for the file, each only while it is still the file this import wrote: a
@@ -700,6 +703,12 @@ impl Prepared {
         }
     }
 
+    /// What the batch wrote at the destination.
+    #[cfg(test)]
+    pub(crate) fn readied_copies(&self) -> impl Iterator<Item = &Path> {
+        self.items.iter().filter_map(|it| if let PreparedItem::Ready(r) = it { Some(r) } else { None }).flat_map(|r| r.on_disk_paths())
+    }
+
     /// The files readied to be added, and what their probes found.
     pub(crate) fn readied(&self) -> impl Iterator<Item = (&str, &ProbeInfo)> {
         self.items.iter().filter_map(|it| match it {
@@ -724,12 +733,13 @@ impl Prepared {
     /// Undo everything this batch wrote for an import that will never reach the catalog, each file only while it is
     /// still the one written. A file another import has cataloged or prepared since is left alone: it is that import's
     /// photo now, or will be when its batch commits. If the library has been switched, the removals wait until the
-    /// original library is open again.
-    pub(crate) fn discard_uncommitted(&self, s: &Session) {
+    /// original library is open again. The files are read and removed as the session polls.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn discard_uncommitted(&self, s: &mut Session) {
         let library = self.library.clone().unwrap_or_else(|| ImportLibrary::current(s));
-        let files = self.items.iter().filter_map(|it| if let PreparedItem::Ready(r) = it { Some(r.on_disk()) } else { None }).flatten();
-        let files = files.map(|w| w.with_temporary_original(self.temporary_sources));
-        s.import_claims.discard(s, &library, self.claims.as_ref(), files);
+        let ready = self.items.iter().filter_map(|it| if let PreparedItem::Ready(r) = it { Some(r) } else { None });
+        let files = ready.flat_map(|r| r.on_disk(self.temporary_sources));
+        s.import_leftovers.add(&library, self.claims.as_ref().map(|c| c.owner), files);
     }
 
     /// A duplicate can be permanently deleted between preparation and commit. Reporting it as a duplicate would then
