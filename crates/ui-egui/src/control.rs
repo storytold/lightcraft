@@ -6,6 +6,8 @@
 //!   `fileTypes` or an inspection with `typesOnly` (an older app refuses it instead of ignoring them)
 //! - `engine.executeWithColorArea {command, params}`: `engine.execute` for `mask.sampleColor` with an
 //!   opposite corner `x2` / `y2` (an older app refuses it instead of sampling the first corner alone)
+//! - `engine.executeWithClippingEnd {command, params}`: `engine.execute` for `view.clipping` with `which`
+//!   (an older app refuses it instead of switching the warnings of both ends)
 //! - `engine.executeWithTrash {command, params}`: Empty Recently Deleted with explicit file options
 //! - `engine.commands`: engine + UI commands with enablement
 //! - `ui.inspect`: UI state, panels, view, canvas/image rects, perf
@@ -454,7 +456,7 @@ pub(crate) fn widget_target_visible(ctx: &egui::Context, hit: Option<crate::widg
 }
 
 /// Older hosts reject the option-specific methods before dispatch so they cannot silently ignore
-/// file options or sample one point for a colour area.
+/// file options, sample one point for a colour area or switch both clipping ends for one.
 fn command_request(req: &ControlRequest) -> Result<(&str, Value), &'static str> {
     let p = &req.params;
     let id = p["command"].as_str().or_else(|| p["id"].as_str()).ok_or("missing `command`")?;
@@ -474,6 +476,9 @@ fn command_request(req: &ControlRequest) -> Result<(&str, Value), &'static str> 
         if id != "mask.sampleColor" || !corner {
             return Err("expected mask.sampleColor with x2 or y2");
         }
+    }
+    if req.method == "engine.executeWithClippingEnd" && (id != "view.clipping" || params.get("which").is_none_or(Value::is_null)) {
+        return Err("expected view.clipping with which");
     }
     Ok((id, params))
 }
@@ -628,6 +633,9 @@ fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -
         Ok(command) => command,
         Err(why) => return err(why),
     };
+    if let Err(why) = app.check_interaction(id, &params) {
+        return wrap(Err(why.into()));
+    }
     // these add files as they are asked, where the window's imports are refused where they start: an import and a
     // synchronize at once could add the same file
     if matches!(id, "library.import" | "library.autoImportScan")
@@ -656,8 +664,9 @@ fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -
     // a Redo of Convert to DNG that must read the DNG again first is answered when the redo is done or refused,
     // not with `pending` before the catalog has changed (the task that checks the DNG takes the reply). So is an Undo
     // or Redo of Move Files to Trash, once its files have moved. Export with Previous to a saved folder is answered
-    // when the folder has been checked, with what the export then gave or the error
-    let later = matches!(id, "edit.undo" | "edit.redo" | "app.exportPrevious");
+    // when the folder has been checked, with what the export then gave or the error, and Open Original in Other Editor
+    // once its files have been checked and the editor was started
+    let later = matches!(id, "edit.undo" | "edit.redo" | "app.exportPrevious" | "photo.openOriginalInExternal");
     if later {
         app.tasks.reply_later = Some(req.reply.clone());
     }
@@ -737,7 +746,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
         | "command"
         | "engine.executeWithFileTypes"
         | "engine.executeWithTrash"
-        | "engine.executeWithColorArea" => execute(app, ctx, req),
+        | "engine.executeWithColorArea"
+        | "engine.executeWithClippingEnd" => execute(app, ctx, req),
         "engine.commands" => ok(all_commands(app)),
         "ui.menu.list" => ok(serde_json::to_value(crate::menus::menu_entries(app)).unwrap_or_default()),
         "ui.menu.tree" => {
@@ -885,6 +895,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.renaming_component = app.ui.renaming_component.take();
                     u.dragging_control = app.ui.dragging_control.take();
                     u.dragging_interaction = app.ui.dragging_interaction.take();
+                    u.mask_curve_drag = app.ui.mask_curve_drag.take();
                     u.keep_picked_aspect(&app.ui);
                     u.scope_region = app.ui.scope_region;
                     // the Map view's state that isn't saved (a copied position, Show Map approvals)
@@ -1507,7 +1518,7 @@ fn ui_set_preserves_lens_lookup_runtime_state() {
     );
     let Outcome::Done(reply) = handle(&mut app, &ctx, &req) else { panic!("expected a reply") };
     assert_eq!(reply["ok"], true, "{reply}");
-    assert!(app.ui.show_clipping);
+    assert!(app.ui.show_clipping.any());
     assert!(app.ui.lens_download_checked);
     assert_eq!(app.ui.lens_refreshed, Some((library, 4, 5)));
     assert_eq!(app.ui.lens_lookup_library, Some(library));
