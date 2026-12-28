@@ -23,6 +23,7 @@ use lightcraft_engine::pipeline::StageCache;
 use lightcraft_preview::{Hash128, Hasher128, JobPool, PreviewCache};
 use lightcraft_raster::Histogram;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
@@ -592,8 +593,9 @@ struct ListedImport {
     tile: Option<u32>,
     /// Whether a worker has it.
     started: bool,
-    /// Whether it was started as background work, which it stays.
-    background: bool,
+    /// Set while it runs as background work, until its tile is in view: setting it makes the work urgent
+    /// ([`lightcraft_engine::memory::in_background_until`]).
+    background: Option<Arc<AtomicBool>>,
 }
 
 impl ListedImport {
@@ -609,7 +611,7 @@ impl ImportJobs {
 
     pub(crate) fn list(self: &Arc<Self>, tile: u32) -> ImportJob {
         let id = lightcraft_preview::next_tick();
-        self.lock().listed.insert(id, ListedImport { tile: Some(tile), started: false, background: false });
+        self.lock().listed.insert(id, ListedImport { tile: Some(tile), started: false, background: None });
         ImportJob(self.clone(), id)
     }
 
@@ -618,8 +620,16 @@ impl ImportJobs {
         self.lock().listed.values().filter(|job| !job.is_in(view)).count()
     }
 
+    /// The tiles in view are these now. A job that runs as background work for one of them is urgent from now on: it may
+    /// wait for memory at this moment.
     pub(crate) fn show(&self, view: std::collections::HashSet<u32>) {
-        self.lock().in_view = view;
+        let mut jobs = self.lock();
+        for job in jobs.listed.values_mut().filter(|job| job.is_in(&view)) {
+            if let Some(urgent) = job.background.take() {
+                urgent.store(true, Ordering::Relaxed);
+            }
+        }
+        jobs.in_view = view;
     }
 
     /// The review was closed: the next one can have the same tiles in view.
@@ -633,16 +643,17 @@ pub(crate) struct ImportJob(Arc<ImportJobs>, u64);
 
 impl ImportJob {
     /// Whether the job, about to run, is background work, which waits while others hold the memory: when its tile is out
-    /// of view by now, and fewer than `most` jobs run already that are background work or of such tiles. More than that
-    /// were asked for while in view, and must not wait on the workers the tiles in view need.
-    pub(crate) fn start_in_background(&self, most: usize) -> bool {
+    /// of view by now, and fewer than `most` jobs of such tiles run already. More than that
+    /// were asked for while in view, and must not wait on the workers the tiles in view need. What is returned is set
+    /// once the tile comes into view ([`ImportJobs::show`]).
+    pub(crate) fn start_in_background(&self, most: usize) -> Option<Arc<AtomicBool>> {
         let mut jobs = self.0.lock();
         let ImportJobList { in_view, listed } = &mut *jobs;
-        let room = listed.values().filter(|job| job.started && (job.background || !job.is_in(in_view))).count() < most;
-        let Some(job) = listed.get_mut(&self.1) else { return false };
+        let room = listed.values().filter(|job| job.started && !job.is_in(in_view)).count() < most;
+        let job = listed.get_mut(&self.1)?;
         job.started = true;
-        job.background = room && !job.is_in(in_view);
-        job.background
+        job.background = (room && !job.is_in(in_view)).then(Arc::default);
+        job.background.clone()
     }
 }
 
@@ -1609,7 +1620,10 @@ impl Renderer {
                 kept.forget_memory_at(generation, other);
             }
             let run = || run_import(job, &kept, generation, file, edge);
-            if listed.start_in_background(most) { lightcraft_engine::memory::in_background(run) } else { run() }
+            match listed.start_in_background(most) {
+                Some(urgent) => lightcraft_engine::memory::in_background_until(&urgent, run),
+                None => run(),
+            }
         });
         true
     }

@@ -2,12 +2,14 @@
 //! scrolling comes to next (issue #3786).
 
 use std::collections::BTreeSet;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use lightcraft_catalog::MediaKind;
 use lightcraft_engine::Session;
 use lightcraft_engine::import::ImportCandidate;
+use lightcraft_engine::memory::WorkGate;
 use serde_json::json;
 
 use crate::headless::Headless;
@@ -32,6 +34,8 @@ struct Card {
     held: Arc<Mutex<BTreeSet<usize>>>,
     /// Locked for writing, it holds every read back.
     gate: Arc<RwLock<()>>,
+    /// Stands for the process-wide memory gate, which other tests use: each read takes one of its hundred bytes.
+    memory: Arc<WorkGate>,
     candidates: Vec<ImportCandidate>,
 }
 
@@ -44,9 +48,10 @@ impl Card {
         let gate: Arc<RwLock<()>> = Arc::default();
         let running: Arc<Mutex<BTreeSet<usize>>> = Arc::default();
         let held: Arc<Mutex<BTreeSet<usize>>> = Arc::default();
+        let memory = Arc::new(WorkGate::new(100));
         let read = {
             let (reads, edges, background, gate) = (reads.clone(), edges.clone(), background.clone(), gate.clone());
-            let (running, held) = (running.clone(), held.clone());
+            let (running, held, memory) = (running.clone(), held.clone(), memory.clone());
             Arc::new(move |path: &str, edge: usize| {
                 let file = path.parse().unwrap();
                 if lightcraft_engine::memory::is_background() {
@@ -55,6 +60,7 @@ impl Card {
                 reads.lock().unwrap().push(file);
                 edges.lock().unwrap().push(edge);
                 running.lock().unwrap().insert(file);
+                let _memory = memory.acquire_for_decode(1);
                 drop(gate.read());
                 while held.lock().unwrap().contains(&file) {
                     std::thread::sleep(Duration::from_millis(1));
@@ -89,7 +95,7 @@ impl Card {
         app.renderer = Renderer::with_worker_threads(workers);
         // (not the process-wide memory budget's share: other tests lower that)
         app.renderer.import_kept_override = Some(192 << 20);
-        Self { h: Headless::new(app, [1300.0, 1000.0], scale), reads, edges, background, running, held, gate, candidates }
+        Self { h: Headless::new(app, [1300.0, 1000.0], scale), reads, edges, background, running, held, gate, memory, candidates }
     }
 
     fn open(&mut self) {
@@ -414,6 +420,41 @@ fn import_thumbnails_are_background_work_by_where_the_tile_is_now() {
     assert!(background.iter().any(|i| i > drawn.last().unwrap()), "the rows ahead are background work: {background:?}");
 }
 
+/// A file read ahead that waits for memory goes on as soon as its tile comes into view, while other work still holds the
+/// memory: no second job is asked for it.
+#[test]
+fn import_thumbnails_waiting_for_memory_load_once_in_view() {
+    let mut card = Card::new(MediaKind::Raw, 1000, 1.0, 2);
+    let memory = card.memory.clone();
+    let busy = memory.acquire_urgent(100);
+    card.open();
+    let loaded = |card: &Card, tile: usize| card.h.app.renderer.textures.contains_key(&Slot::Import(tile as u32));
+    let waiting = loop {
+        card.frames();
+        let in_view = card.h.app.renderer.imports_in_view();
+        let running = card.running.lock().unwrap().clone();
+        if in_view.iter().all(|i| loaded(&card, *i as usize))
+            && let Some(tile) = running.first().copied()
+        {
+            break tile;
+        }
+    };
+    assert!(card.background.lock().unwrap().contains(&waiting));
+    card.frames();
+    assert!(card.running.lock().unwrap().contains(&waiting), "out of view, it waits");
+    card.request("ui.hoverWidget", json!({"id": "import:0"}));
+    card.scroll(-400.0);
+    assert!(card.h.app.renderer.imports_in_view().contains(&(waiting as u32)));
+    let end = std::time::Instant::now() + T;
+    while !loaded(&card, waiting) && std::time::Instant::now() < end {
+        card.frames();
+    }
+    assert!(loaded(&card, waiting), "tile {waiting} still waits for memory");
+    assert_eq!(card.reads().iter().filter(|file| **file == waiting).count(), 1);
+    drop(busy);
+    card.settle();
+}
+
 /// Of the files asked for while in view and started just as the view moves away, only some become background work, which
 /// can wait for memory: otherwise no worker might be left for the tiles in view.
 #[test]
@@ -424,17 +465,19 @@ fn import_thumbnails_scrolled_away_as_they_start_leave_workers_free() {
         jobs.show((0..workers).collect());
         let started: Vec<ImportJob> = (0..workers).map(|tile| jobs.list(tile)).collect();
         // (these started before the view moved)
-        assert!(started.iter().take(running).all(|job| !job.start_in_background(most)));
+        assert!(started.iter().take(running).all(|job| job.start_in_background(most).is_none()));
         jobs.show([100].into());
-        let waiting = started.iter().skip(running).filter(|job| job.start_in_background(most)).count();
-        assert_eq!(waiting + running, most, "{running} of {workers} ran already");
-        if waiting == most {
-            // (they can still wait for memory once their tiles are in view)
-            jobs.show((0..workers).collect());
-            assert!(!jobs.list(workers).start_in_background(most), "no more start beside them");
-        }
+        let waiting: Vec<_> = started.iter().skip(running).filter_map(|job| job.start_in_background(most)).collect();
+        assert_eq!(waiting.len() + running, most, "{running} of {workers} ran already");
+        assert!(jobs.list(workers).start_in_background(most).is_none(), "no more start beside them");
+        assert!(waiting.iter().all(|urgent| !urgent.load(Ordering::Relaxed)));
+        jobs.show((0..workers).collect());
+        assert!(waiting.iter().all(|urgent| urgent.load(Ordering::Relaxed)), "none waits for a tile in view");
+        assert!(jobs.list(workers).start_in_background(most).is_some(), "those in view make room");
+        jobs.show([100].into());
+        assert!(jobs.list(workers).start_in_background(most).is_none(), "out of view again, they count again");
         drop(started);
-        assert!(jobs.list(workers).start_in_background(most), "those that ended make room");
+        assert!(jobs.list(workers).start_in_background(most).is_some(), "those that ended make room");
     }
 }
 
@@ -446,5 +489,5 @@ fn import_thumbnails_of_a_closed_review_are_background_work() {
     jobs.close();
     jobs.show([0].into());
     let new = jobs.list(0);
-    assert!(old.start_in_background(2) && !new.start_in_background(2));
+    assert!(old.start_in_background(2).is_some() && new.start_in_background(2).is_none());
 }
