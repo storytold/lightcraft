@@ -46,7 +46,7 @@ fn fix_active(s: &mut Session) {
         && let Some(st) = s.catalog.stack_of(a)
     {
         let top = vis.iter().copied().find(|p| st.photos.contains(p)).unwrap_or(st.top());
-        s.selection = Selection::single(top);
+        s.replace_stand_in(Selection::single(top));
     }
 }
 

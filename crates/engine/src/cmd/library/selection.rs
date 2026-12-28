@@ -125,6 +125,7 @@ impl Session {
     pub fn keep_active_in_view(&mut self, before: &[PhotoId]) {
         self.forget_displaced();
         let mut listed: HashSet<_> = self.visible_base_shared().1.iter().copied().collect();
+        let mut shown: HashSet<_> = self.visible_shared().1.iter().copied().collect();
         // an open drag ends before the view is read, if the selection may move: what it commits (to the other
         // selected photos too, with Auto Sync) can change what the view lists
         let returning = self.displaced.as_ref().is_some_and(|d| match d.original.active {
@@ -132,7 +133,7 @@ impl Session {
             // the active photo is back already: only more of its selection coming back moves anything
             Some(a) if self.selection.active == Some(a) => {
                 let held: HashSet<_> = self.selection.ids.iter().copied().collect();
-                d.original.ids.iter().any(|id| listed.contains(id) && !held.contains(id))
+                d.original.ids.iter().any(|id| shown.contains(id) && !held.contains(id))
             }
             Some(a) => !before.contains(&a),
             None => false,
@@ -140,6 +141,7 @@ impl Session {
         if self.interaction.is_some() && (returning || !self.selection.active.is_some_and(|a| listed.contains(&a))) {
             self.end_open_edit();
             listed = self.visible_base_shared().1.iter().copied().collect();
+            shown = self.visible_shared().1.iter().copied().collect();
         }
         if let Some(d) = &self.displaced
             && let Some(original) = d.original.active
@@ -148,11 +150,12 @@ impl Session {
             // given back by the change that lists it again; after that, only the rest of its selection follows
             if self.selection.active == Some(original) || !before.contains(&original) {
                 // (what is selected beside the photo stays while it is still the active one; coming back to it from
-                // another photo selects only what this view lists: a command must not act on a photo it hides)
+                // another photo selects beside it only what this view shows, its own narrowing included: a command must
+                // not act on a photo it hides)
                 let held: HashSet<_> =
                     if self.selection.active == Some(original) { self.selection.ids.iter().copied().collect() } else { HashSet::new() };
                 let mut selection = d.original.clone();
-                selection.ids.retain(|id| listed.contains(id) || held.contains(id));
+                selection.ids.retain(|id| *id == original || shown.contains(id) || held.contains(id));
                 let whole = selection.ids.len() == d.original.ids.len();
                 match &mut self.displaced {
                     Some(d) if !whole => d.stand_in = selection.clone(),
@@ -171,7 +174,6 @@ impl Session {
         let previous = self.selection.clone();
         // the photo being left: the active one, or, after a view that showed nothing, the one waiting to return
         let anchor = previous.active.or_else(|| self.displaced.as_ref().and_then(|d| d.original.active));
-        let shown: HashSet<_> = visible.iter().copied().collect();
         let mut selection = previous.clone();
         // after a view that showed nothing, what is waiting to return is still what is selected
         if previous.active.is_none()
@@ -210,6 +212,15 @@ impl Session {
         if self.displaced.as_ref().is_some_and(|d| d.stand_in != self.selection) {
             self.displaced = None;
         }
+    }
+
+    /// Select `selection` where a stack closed over the active photo: when that one stood in for a hidden photo, the
+    /// stack's top does now, and what is hidden still comes back.
+    pub(crate) fn replace_stand_in(&mut self, selection: Selection) {
+        if let Some(d) = self.displaced.as_mut().filter(|d| d.stand_in == self.selection) {
+            d.stand_in = selection.clone();
+        }
+        self.selection = selection;
     }
 
     /// The user chose the selection (a selection command, also one that chooses what is already selected, as a

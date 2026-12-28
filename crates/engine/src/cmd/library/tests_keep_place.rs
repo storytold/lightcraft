@@ -408,3 +408,45 @@ fn a_hidden_photo_of_an_expanded_stack_leaves_its_place_to_its_neighbour() {
         assert_eq!(active(&s), Some(5), "{command}");
     }
 }
+
+/// Closing the stack of the photo standing in is no choice of another photo: the hidden one still comes back.
+#[test]
+fn a_stack_closed_over_the_photo_that_stood_in_still_gives_the_hidden_one_back() {
+    for command in ["stack.collapseAll", "stack.auto"] {
+        let mut s = six();
+        if command == "stack.collapseAll" {
+            run(&mut s, "library.select", json!({"ids": [2, 4]}));
+            run(&mut s, "stack.group", json!({"ids": [2, 4], "top": 2, "collapsed": false}));
+        }
+        // (taken in one burst, which is what automatic stacking goes by)
+        for id in [2, 4] {
+            let mut photo = Photo::clone(s.catalog.photo(PhotoId(id)).unwrap());
+            photo.captured = Some("2026-10-19T08:00:00".into());
+            s.catalog.apply(Op::RemovePhoto { id: photo.id }).unwrap();
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        }
+        run(&mut s, "library.select", json!({"ids": [3, 4], "active": 3}));
+        hide_rejects(&mut s);
+        assert_eq!(s.selection, Selection::single(PhotoId(4)));
+        run(&mut s, command, if command == "stack.auto" { json!({"ids": [2, 4]}) } else { json!({}) });
+        assert_eq!(s.selection, Selection::single(PhotoId(2)), "{command}: the stack's top");
+        run(&mut s, "library.clearFilter", json!({}));
+        assert_eq!(active(&s), Some(3), "{command}");
+    }
+}
+
+/// Delete takes the selection: a photo the map's own filter hides doesn't come back into it with the active one.
+#[test]
+fn delete_spares_a_photo_the_views_narrowing_hides_when_the_active_one_comes_back() {
+    let mut s = six();
+    let other = album(&mut s, &[4]);
+    run(&mut s, "photo.rate", json!({"ids": [1], "rating": 5}));
+    run(&mut s, "library.select", json!({"ids": [1, 2], "active": 1}));
+    run(&mut s, "library.source", json!({"kind": "album", "id": other}));
+    s.narrow = Some(serde_json::from_value(json!({"rules": [{"field": "rating", "op": "is", "value": 5}]})).unwrap());
+    run(&mut s, "library.source", json!({"kind": "all"}));
+    assert_eq!(s.selection, Selection::single(PhotoId(1)));
+    run(&mut s, "photo.delete", json!({}));
+    let deleted: Vec<u64> = s.catalog.photos().filter(|p| p.deleted).map(|p| p.id.0).collect();
+    assert_eq!(deleted, [1]);
+}
