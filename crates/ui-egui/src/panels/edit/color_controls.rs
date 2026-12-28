@@ -2,8 +2,9 @@
 //! Values, preview renders and undo still belong to the existing develop commands. No binding
 //! keeps a second value: each pass reads the current photo's real DevelopSettings.
 
-use super::sliders::{REL_TEMP, REL_TINT, k_to_rel, rel_to_k};
+use super::sliders::{REL_TEMP, REL_TINT, SdkSliderDrag, apply_sdk_slider_event, k_to_rel, rel_to_k};
 use craft::behavior::EditEvent;
+use craft::theme::TypeRole;
 use craft::ui::contract::overlay::Trigger;
 use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
 use craft::ui::menu::{Menu, MenuItem};
@@ -17,29 +18,19 @@ const TRACKS: &str = "lc-sdk-color-tracks";
 const NUDGES: &str = "lc-sdk-color-nudges";
 const ACTIVE: &str = "lc-sdk-color-active";
 
-#[derive(Clone)]
-struct Active {
-    gesture: craft::behavior::GestureId,
-    photo: lightcraft_catalog::PhotoId,
-    control: String,
-}
-
 /// Only the visible UI phase can end a Color edit. A hidden logic tick never edits a photo.
 /// Closing Tools/Color, opening a modal or switching photos cancels this adapter's live edit,
 /// not a later edit owned by an unported control or by the existing Light adapter.
 pub(crate) fn frame_begin(app: &mut LightcraftApp, ctx: &egui::Context) {
     let key = egui::Id::unique(ACTIVE);
-    let active = ctx.data(|data| data.get_temp::<Active>(key));
+    let active = ctx.data(|data| data.get_temp::<SdkSliderDrag>(key));
     let Some(active) = active else { return };
-    if available(app) && app.session.active() == Some(active.photo) && app.ui.dragging_control.as_deref() == Some(active.control.as_str()) {
+    if available(app) && active.is_live(app) {
         return;
     }
-    ctx.data_mut(|data| data.remove::<Active>(key));
-    if app.ui.dragging_control.as_deref() == Some(active.control.as_str()) {
-        if let Err(error) = app.run("develop.cancelInteraction", json!({})) {
-            app.toast_error(ctx, error);
-        }
-        app.ui.dragging_control = None;
+    ctx.data_mut(|data| data.remove::<SdkSliderDrag>(key));
+    if let Err(error) = active.cancel(app) {
+        app.toast_error(ctx, error);
     }
 }
 
@@ -66,6 +57,7 @@ fn available(app: &LightcraftApp) -> bool {
 /// Preserve LightCraft's hovered-or-focused Up/Down policy (Shift = five steps). This reads
 /// host input before SDK hooks; it queues only bounded deltas, never edits a photo in a hidden
 /// logic tick. SDK typing, pointer gestures, wheel and all other shortcuts stay untouched.
+/// Runs after `value_keys::prepare_keys` (see `edit::prepare_keys`), which has already taken the arrows of a hovered value readout.
 pub(crate) fn prepare_keys(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
     // A delta belongs to this one host pass. If Tools disappeared before its UI phase, never
     // replay the old key when the user opens it again (including Up+F8 in one input batch).
@@ -218,7 +210,7 @@ pub(super) fn preset(app: &mut LightcraftApp, ui: &mut egui::Ui, mode: WbMode) {
     // WB presets are actions, not live-preview values: use the SDK's existing value menu.
     // Its rows own real responses and its menu lifecycle handles keyboard focus on close.
     let t = crate::theme::Tokens::get(ui.ctx());
-    let opener = crate::widgets::dropdown(ui, "wbMode", crate::i18n::tr(mode.label()), t.font(14.0), t.text_label);
+    let opener = crate::widgets::dropdown(ui, "wbMode", crate::i18n::tr(mode.label()), crate::theme::Tokens::role(ui, TypeRole::Body), t.text_label);
     let mut picked = None;
     Menu::new(crate::i18n::tr("White Balance")).id_salt(("wbMode", app.session.active())).values().opened_by(&opener, Trigger::Click).show(
         ui,
@@ -257,10 +249,10 @@ pub(super) fn preset(app: &mut LightcraftApp, ui: &mut egui::Ui, mode: WbMode) {
 }
 
 /// A numeric value in the existing Color section, on its original displayed scale, on the shared develop slider
-/// row (the Kelvin temperature has Lightroom's track there).
+/// row (the Kelvin temperature has the track the Temp slider scale setting picks there).
 fn control(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &ControlSpec, value: f64, enabled: bool) {
     let row = crate::widgets::SliderRow { spec, value, enabled, label: None, salt: egui::Id::unique(app.session.active()), record: None };
-    let shown = crate::widgets::slider_field(ui, &row);
+    let shown = crate::widgets::slider_field_on(ui, &row, None, app.ui.settings.temp_scale);
     if let Some(track) = shown.track
         && let Some(index) = NUMERIC.iter().position(|id| *id == spec.id)
     {
@@ -285,82 +277,17 @@ fn control(app: &mut LightcraftApp, ui: &mut egui::Ui, spec: &ControlSpec, value
     }
 }
 
-fn set(app: &mut LightcraftApp, spec: &ControlSpec, value: f64) -> Result<(), String> {
+fn set(app: &mut LightcraftApp, spec: &ControlSpec, value: f64, serial: u64) -> Result<(), String> {
     let (id, value) = match spec.id {
         "wb.tempRel" => ("wb.temp", rel_to_k(value)),
         "wb.tintRel" => ("wb.tint", value),
         id => (id, value),
     };
-    app.run("develop.set", json!({"control": id, "value": value})).map(|_| ())
+    app.run("develop.set", json!({"control": id, "value": value, "interaction": serial})).map(|_| ())
 }
 
-/// SDK events are the same begin → live update → end transaction already used by LightCraft's
-/// sliders. A typed commit or arrow-key Set is one complete transaction; Escape cancels the
-/// engine interaction, restoring its captured settings instead of creating an undo step.
 fn apply_number(app: &mut LightcraftApp, ctx: &egui::Context, spec: &ControlSpec, event: &EditEvent<f64>) {
-    apply(app, ctx, spec.id, spec.label, event, |app, value| set(app, spec, *value));
-}
-
-fn apply<T>(
-    app: &mut LightcraftApp,
-    ctx: &egui::Context,
-    control: &str,
-    label: &str,
-    event: &EditEvent<T>,
-    mut set: impl FnMut(&mut LightcraftApp, &T) -> Result<(), String>,
-) {
-    let key = egui::Id::unique(ACTIVE);
-    let owns = |gesture| {
-        ctx.data(|data| data.get_temp::<Active>(key)).is_some_and(|active| {
-            active.gesture == gesture
-                && active.control == control
-                && app.session.active() == Some(active.photo)
-                && app.ui.dragging_control.as_deref() == Some(control)
-        })
-    };
-    // A delayed SDK event after a panel/photo switch must not reopen or finish a transaction
-    // belonging to a different control. Only a fresh Begin or one-shot Set can start an edit.
-    match event {
-        EditEvent::Update { id, .. } | EditEvent::Commit { id, .. } | EditEvent::Cancel { id, .. } if !owns(*id) => return,
-        _ => {}
-    }
-    let result = match event {
-        EditEvent::Begin { id, .. } => {
-            let Some(photo) = app.session.active() else { return };
-            app.run("develop.beginInteraction", json!({"label": label})).map(|_| {
-                app.ui.dragging_control = Some(control.to_owned());
-                ctx.data_mut(|data| data.insert_temp(key, Active { gesture: *id, photo, control: control.to_owned() }));
-            })
-        }
-        EditEvent::Update { value, .. } => set(app, value),
-        EditEvent::Commit { after, .. } => {
-            let result = set(app, after);
-            let ended = app.run("develop.endInteraction", json!({})).map(|_| ());
-            app.ui.dragging_control = None;
-            ctx.data_mut(|data| data.remove::<Active>(key));
-            result.and(ended)
-        }
-        EditEvent::Cancel { .. } => {
-            app.ui.dragging_control = None;
-            ctx.data_mut(|data| data.remove::<Active>(key));
-            app.run("develop.cancelInteraction", json!({})).map(|_| ())
-        }
-        EditEvent::Set { after, .. } => {
-            let begun = app.run("develop.beginInteraction", json!({"label": label}));
-            match begun {
-                Ok(_) => {
-                    let result = set(app, after);
-                    let ended = app.run("develop.endInteraction", json!({})).map(|_| ());
-                    app.ui.dragging_control = None;
-                    ctx.data_mut(|data| data.remove::<Active>(key));
-                    result.and(ended)
-                }
-                Err(error) => Err(error),
-            }
-        }
-        _ => Ok(()),
-    };
-    if let Err(error) = result {
+    if let Err(error) = apply_sdk_slider_event(app, ctx, egui::Id::unique(ACTIVE), spec, event, |app, value, serial| set(app, spec, value, serial)) {
         app.toast_error(ctx, error);
     }
 }
@@ -462,6 +389,45 @@ mod tests {
         assert_eq!(h.app.ui.dragging_control.as_deref(), Some(id), "the real SDK drag opened an engine interaction");
         assert!(value(h, id) > 0.0, "the drag really previewed an edit");
         to
+    }
+
+    #[test]
+    fn stale_color_events_and_hidden_cleanup_leave_a_same_control_replacement_open() {
+        use super::{apply_number, frame_begin};
+        use craft::behavior::{CancelReason, EditEvent, GestureId, Mixed};
+
+        for boundary in ["update", "release", "cancel", "hidden"] {
+            let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+            let photo = app.session.visible_cloned()[0];
+            app.run("library.select", json!({"ids": [photo.0]})).unwrap();
+            let ctx = egui::Context::default();
+            let spec = controls::find("color.vibrance").unwrap();
+            let drag = GestureId::new(1);
+            apply_number(&mut app, &ctx, spec, &EditEvent::begin(drag, Mixed::Same(0.0), spec.label.into(), None));
+            let original = app.session.interaction.clone().unwrap();
+            app.run("develop.beginInteraction", json!({"label": spec.label})).unwrap();
+            let replacement = app.session.interaction.clone().unwrap();
+            assert_ne!(original.serial, replacement.serial);
+            assert_eq!(original.photo, replacement.photo);
+            assert_eq!(original.label, replacement.label);
+            assert!(std::sync::Arc::ptr_eq(&original.original, &replacement.original));
+            app.run("develop.set", json!({"control": spec.id, "value": 10.0})).unwrap();
+            let before = app.session.develop_of(photo).unwrap();
+            let undo = app.session.undo.len();
+            match boundary {
+                "update" => apply_number(&mut app, &ctx, spec, &EditEvent::update(drag, 20.0)),
+                "release" => apply_number(&mut app, &ctx, spec, &EditEvent::commit(drag, Mixed::Same(0.0), 30.0)),
+                "cancel" => apply_number(&mut app, &ctx, spec, &EditEvent::cancel(drag, CancelReason::Escape, Some(Mixed::Same(0.0)))),
+                _ => {
+                    app.ui.folded_sections.push("color".into());
+                    frame_begin(&mut app, &ctx);
+                }
+            }
+            assert_eq!(app.session.develop_of(photo).unwrap(), before, "{boundary}");
+            assert_eq!(app.session.interaction_serial(), Some(replacement.serial), "{boundary}");
+            assert_eq!(app.session.undo.len(), undo, "{boundary}");
+            assert!(app.ui.dragging_control.is_none() && app.ui.dragging_interaction.is_none(), "{boundary}");
+        }
     }
 
     #[test]

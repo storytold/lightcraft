@@ -138,6 +138,22 @@ impl OriginalGuard {
         }
     }
 
+    /// Also protect everything `other` protects: an export that waited its turn keeps the originals of
+    /// the library it was asked for in, which may not be the one open when it starts (issue #2965).
+    pub fn include(&mut self, other: &OriginalGuard) {
+        for (name, files) in &other.by_name {
+            let mine = self.by_name.entry(name.clone()).or_default();
+            for f in files {
+                if !mine.contains(f) {
+                    mine.push(f.clone());
+                }
+            }
+        }
+        // as `add`: the indexes built by earlier checks don't know the entries taken from `other`
+        self.others = std::sync::OnceLock::new();
+        self.symlinks = std::sync::OnceLock::new();
+    }
+
     /// `Err` (a message for the user) when writing `target` would replace a protected file, or
     /// create a protected sidecar that isn't there yet.
     pub fn check(&self, target: &Path) -> Result<(), String> {
@@ -473,6 +489,38 @@ mod tests {
         g.add(&link, "IMG_1.jpg");
         assert!(g.symlinks.get().is_none(), "adding an original drops the index");
         assert!(g.check(&real).unwrap_err().contains("original of IMG_1.jpg"), "the index built again sees the new link");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `include` after a check: the symlink index the check built doesn't know the other guard's links, so it is
+    /// dropped and the next check builds it again (a waiting export's guard widened at start, issue #2965).
+    #[test]
+    fn a_symlinked_original_included_after_a_check_is_found_by_the_next_one() {
+        let d = std::env::temp_dir().join(format!("lc-originals-symlink-include-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("lib")).unwrap();
+        std::fs::create_dir_all(d.join("out")).unwrap();
+        let real = d.join("out/export.jpg");
+        std::fs::write(&real, b"pixels").unwrap();
+        let plain = d.join("lib/IMG_0.jpg");
+        std::fs::write(&plain, b"plain").unwrap();
+        let link = d.join("lib/IMG_1.jpg");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&real, &link);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(&real, &link);
+        if let Err(e) = made {
+            let _ = std::fs::remove_dir_all(&d);
+            lightcraft_testkit::skip!(System, "can't create a symlink here ({e}); Windows needs Developer Mode or an admin shell");
+            return;
+        }
+        let mut g = OriginalGuard::default();
+        g.add(&plain, "IMG_0.jpg");
+        assert!(g.check(&real).is_ok(), "nothing in this guard reads this file");
+        let mut other = OriginalGuard::default();
+        other.add(&link, "IMG_1.jpg");
+        g.include(&other);
+        assert!(g.check(&real).unwrap_err().contains("original of IMG_1.jpg"), "the included link is seen");
         let _ = std::fs::remove_dir_all(&d);
     }
 

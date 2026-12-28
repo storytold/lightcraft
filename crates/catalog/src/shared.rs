@@ -35,7 +35,7 @@ const RECENT: usize = 4;
 /// Whether a value holds a -0.0 anywhere (a float the saved JSON writes as `-0.0`): found by
 /// walking it as `Serialize` does, so no text is built (writing every float out costs as much as
 /// reading the library did).
-fn has_negative_zero<T: serde::Serialize + ?Sized>(value: &T) -> bool {
+pub(crate) fn has_negative_zero<T: serde::Serialize + ?Sized>(value: &T) -> bool {
     value.serialize(Walk).is_err()
 }
 
@@ -357,9 +357,4 @@ pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<Develop
 /// with first.
 pub(crate) fn deserialize_current<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<DevelopSettings>, D::Error> {
     DevelopSettings::deserialize(d).map(|s| share(Arc::new(s), true))
-}
-
-/// [`deserialize`] for settings a photo may not have (its import look).
-pub(crate) fn deserialize_optional<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Arc<DevelopSettings>>, D::Error> {
-    Ok(Option::<DevelopSettings>::deserialize(d)?.map(|s| share(Arc::new(s), false)))
 }

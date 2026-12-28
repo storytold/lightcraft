@@ -101,7 +101,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Point Curve Presets",
             [],
             None,
-            "{path | paths: [file]} — .lccurve JSON files ({format, version, presets: [...]}, an array of presets, or one preset); same-named user presets are replaced → {imported: [name], failed: [[file, error]]}",
+            "{path | paths: [file]} — .lccurve JSON files ({format, version, presets: [...]}, an array of presets, or one preset); same-named user presets are replaced → {imported: [name], failed: [[file, error, presets over the limit?]]}",
             always,
             import_presets
         ),
@@ -122,6 +122,10 @@ pub fn specs() -> Vec<CommandSpec> {
 pub const CURVE_PRESET_EXT: &str = "lccurve";
 /// `format` tag of an exported curve-preset file.
 const FILE_FORMAT: &str = "lightcraft.curvePresets";
+/// Most bytes `curve.importPresets` reads from one file (a file of curve presets is a few KB).
+pub(crate) const MAX_PRESET_FILE: u64 = 1 << 20;
+/// Most user curve presets kept; an import past it is reported as failed.
+pub(crate) const MAX_CURVE_PRESETS: usize = 1000;
 
 /// A named set of point curves (master + red/green/blue, points in 0..1; empty = linear).
 /// Built-ins ship with the app; the user's are saved with the library preferences.
@@ -138,13 +142,14 @@ pub struct CurvePreset {
     pub builtin: bool,
 }
 
-/// Points clamped to 0..1, sorted by x, duplicates in x dropped; a linear curve becomes empty.
+/// Points clamped to 0..1, sorted by x, duplicates in x dropped; a linear curve becomes empty
+/// (linear as the render takes it: see `ToneCurve::point_curve_is_identity`).
 fn normalize(v: &[[f64; 2]]) -> Vec<[f64; 2]> {
     let mut out: Vec<[f64; 2]> =
         v.iter().filter(|p| p[0].is_finite() && p[1].is_finite()).map(|p| [p[0].clamp(0.0, 1.0), p[1].clamp(0.0, 1.0)]).collect();
     out.sort_by(|a, b| a[0].total_cmp(&b[0]));
     out.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-6);
-    if out.len() < 2 || out.iter().all(|p| (p[0] - p[1]).abs() < 1e-9) {
+    if ToneCurve::point_curve_is_identity(&out.iter().map(|p| Point::new(p[0], p[1])).collect::<Vec<_>>()) {
         out.clear();
     }
     out
@@ -280,10 +285,10 @@ fn delete_preset(s: &mut Session, p: &Value) -> Result<Value> {
 /// Presets in a curve-preset file: `{format, version, presets: [...]}`, a bare array, or one preset.
 pub fn parse_file(bytes: &[u8]) -> std::result::Result<Vec<CurvePreset>, String> {
     let v: Value = serde_json::from_slice(bytes).map_err(|e| format!("not a curve preset file: {e}"))?;
-    let items = match &v {
-        Value::Object(o) if o.contains_key("presets") => o["presets"].clone(),
-        Value::Array(_) => v.clone(),
-        Value::Object(_) => Value::Array(vec![v.clone()]),
+    let items = match v {
+        Value::Object(mut o) if o.contains_key("presets") => o.remove("presets").unwrap_or(Value::Null),
+        Value::Array(a) => Value::Array(a),
+        Value::Object(o) => Value::Array(vec![Value::Object(o)]),
         _ => return Err("not a curve preset file".into()),
     };
     let list: Vec<CurvePreset> = serde_json::from_value(items).map_err(|e| format!("not a curve preset file: {e}"))?;
@@ -298,6 +303,15 @@ pub fn parse_file(bytes: &[u8]) -> std::result::Result<Vec<CurvePreset>, String>
 pub fn to_file(presets: &[CurvePreset]) -> String {
     let presets: Vec<CurvePreset> = presets.iter().map(|p| CurvePreset { builtin: false, ..p.clone() }).collect();
     serde_json::to_string_pretty(&json!({"format": FILE_FORMAT, "version": 1, "presets": presets})).unwrap_or_default()
+}
+
+/// Why a curve-preset file couldn't be read.
+fn read_error(e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::InvalidData {
+        format!("too large for a point curve preset file (at most {} KB)", MAX_PRESET_FILE / 1024)
+    } else {
+        e.to_string()
+    }
 }
 
 fn import_presets(s: &mut Session, p: &Value) -> Result<Value> {
@@ -319,22 +333,34 @@ fn import_presets(s: &mut Session, p: &Value) -> Result<Value> {
         by_name.entry(x.name.to_ascii_lowercase()).or_insert(i);
     }
     for f in &paths {
-        match std::fs::read(f).map_err(|e| e.to_string()).and_then(|b| parse_file(&b)) {
+        match crate::read_file::read_regular(f, MAX_PRESET_FILE).map_err(|e| read_error(&e)).and_then(|b| parse_file(&b)) {
             Ok(list) => {
+                let mut refused = 0usize;
                 for mut preset in list {
                     preset.name = preset.name.trim().to_string();
                     preset.builtin = false;
                     if is_builtin_name(&preset.name) {
                         preset.name = format!("{} (imported)", preset.name);
                     }
-                    imported.push(preset.name.clone());
+                    let full = s.curve_presets.len() >= MAX_CURVE_PRESETS;
                     match by_name.get(&preset.name.to_ascii_lowercase()).and_then(|&i| s.curve_presets.get_mut(i)) {
-                        Some(x) => *x = preset,
+                        Some(x) => {
+                            imported.push(preset.name.clone());
+                            *x = preset;
+                        }
+                        None if full => refused += 1,
                         None => {
+                            imported.push(preset.name.clone());
                             by_name.insert(preset.name.to_ascii_lowercase(), s.curve_presets.len());
                             s.curve_presets.push(preset);
                         }
                     }
+                }
+                if refused > 0 {
+                    let plural = if refused == 1 { "" } else { "s" };
+                    let why = format!("{refused} point curve preset{plural} not imported: at most {MAX_CURVE_PRESETS} are kept");
+                    // the third item sets these apart from files that could not be read
+                    failed.push(json!([f, why, refused]));
                 }
             }
             Err(e) => failed.push(json!([f, e])),
@@ -366,4 +392,23 @@ fn export_presets(s: &mut Session, p: &Value) -> Result<Value> {
     s.check_write_target(&target).map_err(|e| bad(C, e))?;
     crate::export::write_file_durable(&target, to_file(&chosen).as_bytes()).map_err(crate::EngineError::Other)?;
     Ok(json!({"path": path.display().to_string(), "count": chosen.len()}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_straight_curve_is_linear_only_when_it_reaches_both_corners() {
+        assert!(normalize(&[[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]]).is_empty());
+        assert!(normalize(&[]).is_empty());
+        // Ends moved in along the diagonal: the render holds flat past them, so it is a shape.
+        assert_eq!(normalize(&[[0.2, 0.2], [0.8, 0.8]]), vec![[0.2, 0.2], [0.8, 0.8]]);
+        let moved = CurvePreset { name: "Ends".into(), master: vec![[0.2, 0.2], [1.0, 1.0]], ..Default::default() };
+        assert!(!moved.is_linear());
+        let mut c = ToneCurve::default();
+        moved.apply(&mut c);
+        assert_eq!(c.master.len(), 2, "the preset applies its ends");
+        assert!(moved.matches(&c));
+    }
 }

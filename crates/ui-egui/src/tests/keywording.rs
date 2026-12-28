@@ -314,9 +314,13 @@ fn a_keyword_shows_that_one_inside_it_is_applied() {
     let (mut h, ids) = two_selected();
     ask(&mut h, "engine.execute", json!({"command": "photo.setMeta", "params": {"ids": ids, "addKeywords": ["travel|Italy|Rome"]}}));
     h.settle(SETTLE);
+    crate::tests::keyword_list::scroll_row_to(&mut h, "keywordRow:travel", 200.0);
     // folded: `travel` is the only row of the three, and says there is something inside
     assert!(has(&h, "keywordRow:travel") && !has(&h, "keywordRow:travel|Italy"), "folded");
+    assert!(!crate::tests::keyword_list::listed(&mut h).contains(&"travel|Italy".to_string()), "folded, not out of view");
     assert!(has(&h, "keywordInside:travel"));
+    // (the rows are built: no dot means nothing inside, not out of view)
+    assert!(has(&h, "keywordRow:beach") && has(&h, "keywordRow:Weddings"));
     assert!(!has(&h, "keywordInside:beach") && !has(&h, "keywordInside:Weddings"), "nothing is inside these");
     // the dot sits in the keyword's own box
     let rect = |h: &Headless, id: &str| h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r).unwrap();
@@ -877,10 +881,10 @@ fn wrong_values_for_the_new_settings_keep_the_rest() {
     let ui: crate::UiState = serde_json::from_str(r#"{"foldedSections": "oops", "rightWidth": 300.0}"#).unwrap();
     assert!(!ui.section_folded("keywording") && ui.right_width == 300.0);
     let ui: crate::UiState =
-        serde_json::from_str(r#"{"foldedSections": [1, "keywordList", null], "settings": {"keywordChips": "bogus", "filmNames": false}}"#).unwrap();
+        serde_json::from_str(r#"{"foldedSections": [1, "keywordList", null], "settings": {"keywordChips": "bogus", "filmNames": true}}"#).unwrap();
     assert!(ui.section_folded("keywordList") && !ui.section_folded("keywording"));
     assert_eq!(ui.settings.keyword_chips, crate::state::KeywordChips::Paths);
-    assert!(!ui.settings.film_names, "the other settings are read");
+    assert!(ui.settings.film_names, "the other settings are read");
     let ui: crate::UiState = serde_json::from_str(r#"{"settings": {"keywordChips": "grouped"}}"#).unwrap();
     assert_eq!(ui.settings.keyword_chips, crate::state::KeywordChips::Grouped);
 }
@@ -957,8 +961,8 @@ fn offers_never_cover_the_box() {
     }
 }
 
-/// Rename Keyword's "used by n photos" and Create Smart Album's live count scan the library once
-/// per change to it, not every frame the dialog is open.
+/// Rename Keyword's "used by n photos" scans the library once per change to it, not every frame the dialog is open;
+/// Create Smart Album's live count is made on a worker, once for its rules, and never on a frame.
 #[test]
 fn open_dialogs_count_once_per_library_change() {
     let (mut h, ids) = two_selected();
@@ -975,7 +979,13 @@ fn open_dialogs_count_once_per_library_change() {
     for _ in 0..10 {
         h.step();
     }
-    assert_eq!(h.app.caches.dialog_count_scans, before + 3, "another dialog counts its own photos, once");
+    assert!(h.step_until(T, |h| h.app.caches.new_smart_album_count.last().is_some()), "the worker's count arrives");
+    for _ in 0..10 {
+        h.step();
+    }
+    assert_eq!(h.app.caches.new_smart_album_count.jobs, 1, "counted once for its rules, on a worker");
+    assert_eq!(h.app.caches.new_smart_album_count.ui_thread_scans, 0);
+    assert_eq!(h.app.caches.dialog_count_scans, before + 2, "no frame counted the photos");
 }
 
 /// Enter Keywords, with everything in its box replaced by `text`.

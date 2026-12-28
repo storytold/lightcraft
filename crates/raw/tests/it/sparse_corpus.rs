@@ -11,10 +11,12 @@
 use lightcraft_raw::sparse::{HeaderPlan, Ranges, header_plan, preview_plan};
 use lightcraft_raw::{embedded_preview, probe, probe_info};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 fn corpus_root() -> PathBuf {
-    std::env::var_os("LIGHTCRAFT_CORPUS").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+    std::env::var_os("LIGHTCRAFT_CORPUS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
 }
 
 /// Run the plan (with the embedded preview when `preview`), loading from `file` what it asks for

@@ -4,13 +4,15 @@
 use egui::accesskit::Role;
 use egui::vec2;
 use egui_kittest::{Harness, kittest::NodeT};
+use lightcraft_catalog::GroupBy;
 use lightcraft_ui_egui::{
     LightcraftApp, Services,
     state::{RightPanel, ViewMode},
 };
 
-fn grid() -> Harness<'static, LightcraftApp> {
+fn grid(group: GroupBy) -> Harness<'static, LightcraftApp> {
     let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    app.session.sort.group = group;
     app.ui.left_panel = false;
     app.ui.view = ViewMode::PhotoGrid;
     app.ui.right = RightPanel::None;
@@ -27,13 +29,16 @@ fn grid() -> Harness<'static, LightcraftApp> {
 
 #[test]
 fn a_date_header_is_named_with_the_text_it_shows() {
-    let h = grid();
-    let buttons: Vec<String> =
-        h.root().children_recursive().filter(|n| n.accesskit_node().role() == Role::Button).filter_map(|n| n.accesskit_node().label()).collect();
-    // the demo library's newest day, as the header paints it: its long date, then its count
-    let shown = lightcraft_ui_egui::i18n::date_group_label("2026-09-20", false);
-    let header = buttons.iter().find(|name| name.contains(&shown));
-    let header = header.unwrap_or_else(|| panic!("a header named with {shown:?}: {buttons:?}"));
-    assert!(header.contains("1 photo"), "and its count: {header:?}");
-    assert!(!buttons.iter().any(|name| name == "2026-09-20"), "the bare key is not a name: {buttons:?}");
+    // the demo library's newest day, and its newest month (its days hold one photo each, so Automatic
+    // folds them): as the header paints it, its date, then its count
+    for (group, key, count) in [(GroupBy::Day, "2026-09-20", "1 photo"), (GroupBy::Auto, "2026-09", "3 photos")] {
+        let h = grid(group);
+        let buttons: Vec<String> =
+            h.root().children_recursive().filter(|n| n.accesskit_node().role() == Role::Button).filter_map(|n| n.accesskit_node().label()).collect();
+        let shown = lightcraft_ui_egui::i18n::date_group_label(key, false);
+        let header = buttons.iter().find(|name| name.contains(&shown));
+        let header = header.unwrap_or_else(|| panic!("a header named with {shown:?}: {buttons:?}"));
+        assert!(header.contains(count), "and its count: {header:?}");
+        assert!(!buttons.iter().any(|name| name == key), "the bare key is not a name: {buttons:?}");
+    }
 }
