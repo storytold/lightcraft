@@ -418,3 +418,65 @@ fn cancelling_a_ready_approval_check_leaves_the_files_and_catalog_untouched() {
     assert!(reply["error"].as_str().unwrap_or_default().contains("was stopped"), "{reply}");
     assert!(exists(&paths[0]) && in_library(&h, ids[0]));
 }
+
+#[cfg(unix)]
+fn assert_retarget_is_refused(h: &mut Headless, link: &Path, target: &Path, ids: &[u64], paths: &[String], reason: &str) {
+    let asked = invoke(h, "photo.deleteFromDisk");
+    let ctx = h.view.ctx.clone();
+    let (request, response) = crate::control::ControlRequest::new("ui.dialog.confirm", approve(&asked));
+    assert!(matches!(crate::control::handle(&mut h.app, &ctx, &request), crate::control::Outcome::Later));
+    crate::tasks::wait_until_ready(&mut h.app, "Checking originals for deletion");
+
+    // Only the filesystem changes after the scan. The request still has a current catalog revision.
+    let revision = h.app.session.catalog.revision;
+    std::fs::remove_file(link).unwrap();
+    std::os::unix::fs::symlink(target, link).unwrap();
+    assert_eq!(h.app.session.catalog.revision, revision);
+    crate::tasks::poll(&mut h.app, &ctx);
+
+    let reply = response.try_recv().expect("approval was refused through the original request");
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply["error"].as_str().unwrap_or_default().contains(reason), "{reply}");
+    assert!(paths.iter().all(|path| exists(path)));
+    assert!(ids.iter().all(|&id| in_library(h, id)));
+}
+
+#[cfg(unix)]
+#[test]
+fn catalog_parent_symlink_retargeted_after_approval_scan_blocks_deletion() {
+    let dir = Scratch::new("late-parent-alias");
+    let (mut h, ids, paths) = app(&dir, &["first.jpg", "real/a.jpg", "alias/a.jpg"]);
+    run(&mut h, "library.select", json!({"ids": &ids[..2]}));
+
+    // The alias initially resolves to a distinct directory and file.
+    dir.file("elsewhere/a.jpg");
+    std::fs::remove_file(&paths[2]).unwrap();
+    let link = dir.0.join("alias");
+    std::fs::remove_dir(&link).unwrap();
+    std::os::unix::fs::symlink(dir.0.join("elsewhere"), &link).unwrap();
+
+    assert_retarget_is_refused(&mut h, &link, &dir.0.join("real"), &ids, &paths, "referenced by another library photo");
+}
+
+#[cfg(unix)]
+#[test]
+fn catalog_leaf_symlink_with_a_different_name_retargeted_after_approval_scan_blocks_deletion() {
+    let dir = Scratch::new("late-leaf-alias");
+    let (mut h, ids, paths) = app(&dir, &["original.jpg", "different.jpg"]);
+    let other = dir.file("elsewhere.jpg");
+    let link = Path::new(&paths[1]);
+    std::fs::remove_file(link).unwrap();
+    std::os::unix::fs::symlink(other, link).unwrap();
+
+    assert_retarget_is_refused(&mut h, link, Path::new(&paths[0]), &ids, &paths, "referenced by another library photo");
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_an_unrelated_regular_file_with_a_link_after_the_scan_blocks_deletion() {
+    let dir = Scratch::new("late-new-link");
+    let (mut h, ids, paths) = app(&dir, &["original.jpg", "different.jpg"]);
+    // Make the directory change observable even on filesystems with coarse timestamps.
+    std::fs::File::open(&dir.0).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+    assert_retarget_is_refused(&mut h, Path::new(&paths[1]), Path::new(&paths[0]), &ids, &paths, "changed during the check");
+}

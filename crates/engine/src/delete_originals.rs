@@ -1,10 +1,11 @@
 //! Irreversible removal of originals and their catalog records.
 
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use lightcraft_catalog::{Aspects, Catalog, Op, PhotoId, Source};
+use lightcraft_catalog::{Aspects, Catalog, CatalogError, Op, PhotoId, Source};
 
 use crate::trash_job::EraseIdentity;
 use crate::{EngineError, Result, Session, cmd};
@@ -58,17 +59,99 @@ pub struct DeletionReport {
     pub not_saved: Option<String>,
 }
 
+#[cfg(unix)]
+type FileKey = (u64, u64);
+#[cfg(not(unix))]
+type FileKey = std::path::PathBuf;
+
 // Follow aliases when looking for other owners, but never follow a link when unlinking.
 #[cfg(unix)]
-fn file_key(path: &Path) -> Option<(u64, u64)> {
+fn file_key(path: &Path) -> io::Result<FileKey> {
     use std::os::unix::fs::MetadataExt;
-    let meta = path.metadata().ok()?;
-    Some((meta.dev(), meta.ino()))
+    let meta = path.metadata()?;
+    Ok((meta.dev(), meta.ino()))
 }
 
 #[cfg(not(unix))]
-fn file_key(path: &Path) -> Option<std::path::PathBuf> {
-    path.canonicalize().ok()
+fn file_key(path: &Path) -> io::Result<FileKey> {
+    path.canonicalize()
+}
+
+fn is_link(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|meta| {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            meta.file_attributes() & 0x0400 != 0
+        }
+        #[cfg(not(windows))]
+        {
+            meta.is_symlink()
+        }
+    })
+}
+
+fn basename(path: &Path) -> Option<String> {
+    path.file_name().map(|name| name.to_string_lossy().to_lowercase())
+}
+
+// A regular entry can be replaced by a differently named link while the UI is
+// waiting for the scan. Check its parent once per folder, not once per photo.
+#[derive(PartialEq)]
+struct FolderStamp {
+    key: FileKey,
+    modified: std::time::SystemTime,
+}
+
+fn folder_stamp(path: &Path) -> io::Result<Option<FolderStamp>> {
+    let meta = match path.metadata() {
+        Ok(meta) => meta,
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    #[cfg(unix)]
+    let key = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let key = file_key(path)?;
+    Ok(Some(FolderStamp { key, modified: meta.modified()? }))
+}
+
+#[derive(Default)]
+struct DeletionAliases {
+    /// Paths that may start resolving to a selected original after the background scan.
+    owners: HashSet<String>,
+    folders: HashMap<PathBuf, Option<FolderStamp>>,
+    /// Historical paths that resolved to a selected file before it was unlinked.
+    history: HashMap<PhotoId, Vec<String>>,
+}
+
+impl DeletionAliases {
+    fn recheck_owners(&self, selected: &HashSet<FileKey>) -> std::result::Result<(), CatalogError> {
+        if selected.is_empty() {
+            return Ok(());
+        }
+        for path in &self.owners {
+            match file_key(Path::new(path)) {
+                Ok(key) if selected.contains(&key) => return Err(CatalogError::Invalid(shared_original(path))),
+                Ok(_) => {}
+                Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {}
+                Err(error) => return Err(CatalogError::Invalid(format!("Could not check whether {path} shares an original: {error}"))),
+            }
+        }
+        for (folder, stamp) in &self.folders {
+            if !folder_stamp(folder).is_ok_and(|current| current == *stamp) {
+                return Err(CatalogError::Invalid(format!("Folder {} changed during the check. Check the originals again.", folder.display())));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn shared_original(path: &str) -> String {
+    format!("The original {path} is referenced by another library photo")
 }
 
 /// Catalog paths copied on the session thread for a background filesystem check.
@@ -76,6 +159,7 @@ pub struct DiskDeletionCheck {
     library: u64,
     revision: u64,
     paths: Vec<(PhotoId, String)>,
+    historical_paths: HashSet<String>,
 }
 
 /// The originals and catalog revision covered by a completed alias check.
@@ -83,6 +167,7 @@ pub struct CheckedDiskDeletion {
     library: u64,
     revision: u64,
     originals: Arc<[DiskOriginal]>,
+    aliases: DeletionAliases,
 }
 
 impl CheckedDiskDeletion {
@@ -93,7 +178,7 @@ impl CheckedDiskDeletion {
 
 impl DiskDeletionCheck {
     /// Capture the originals to show in the confirmation and check for other references.
-    pub fn capture(self, targets: Vec<(PhotoId, String)>, cancelled: impl Fn() -> bool) -> Result<CheckedDiskDeletion> {
+    pub fn capture(mut self, targets: Vec<(PhotoId, String)>, cancelled: impl Fn() -> bool) -> Result<CheckedDiskDeletion> {
         let originals = targets
             .into_iter()
             .map(|(id, path)| {
@@ -101,13 +186,15 @@ impl DiskDeletionCheck {
                 Ok(DiskOriginal::capture(id, path))
             })
             .collect::<Result<Vec<_>>>()?;
+        // Only the approval check needs historical aliases for undo cleanup.
+        self.historical_paths.clear();
         self.verify(originals.into(), cancelled)
     }
 
     /// Scan the current paths for aliases, preserving the identities approved with the prompt.
     pub fn verify(self, originals: Arc<[DiskOriginal]>, cancelled: impl Fn() -> bool) -> Result<CheckedDiskDeletion> {
-        check_aliases(&originals, self.paths.iter().map(|(id, path)| (*id, path.as_str())), &cancelled)?;
-        Ok(CheckedDiskDeletion { library: self.library, revision: self.revision, originals })
+        let aliases = check_aliases(&originals, self.paths.iter().map(|(id, path)| (*id, path.as_str())), self.historical_paths, &cancelled)?;
+        Ok(CheckedDiskDeletion { library: self.library, revision: self.revision, originals, aliases })
     }
 }
 
@@ -125,25 +212,57 @@ fn check_cancelled(cancelled: &impl Fn() -> bool) -> Result<()> {
     Ok(())
 }
 
-fn check_aliases<'a>(originals: &[DiskOriginal], paths: impl Iterator<Item = (PhotoId, &'a str)>, cancelled: &impl Fn() -> bool) -> Result<()> {
+fn check_aliases<'a>(
+    originals: &[DiskOriginal],
+    paths: impl Iterator<Item = (PhotoId, &'a str)>,
+    historical_paths: HashSet<String>,
+    cancelled: &impl Fn() -> bool,
+) -> Result<DeletionAliases> {
     let mut selected_paths = HashSet::new();
-    let mut files = HashSet::new();
+    let mut selected_keys = HashMap::new();
+    let mut names = HashSet::new();
     let mut ids = HashSet::new();
-    let shared = |path: &str| cmd::bad(COMMAND, format!("The original {path} is referenced by another library photo"));
+    let shared = |path: &str| cmd::bad(COMMAND, shared_original(path));
     for DiskOriginal { id, path, .. } in originals {
         check_cancelled(cancelled)?;
         ids.insert(*id);
-        if !selected_paths.insert(path.as_str()) || file_key(Path::new(path)).is_some_and(|key| !files.insert(key)) {
+        let original = Path::new(path);
+        names.extend(basename(original));
+        if !selected_paths.insert(path.as_str()) || file_key(original).is_ok_and(|key| selected_keys.insert(key, *id).is_some()) {
             return Err(shared(path));
         }
     }
+
+    let mut aliases = DeletionAliases::default();
     for (_, path) in paths.filter(|(id, _)| !ids.contains(id)) {
         check_cancelled(cancelled)?;
-        if selected_paths.contains(path) || file_key(Path::new(path)).is_some_and(|key| files.contains(&key)) {
+        let reference = Path::new(path);
+        // Record the folder before inspecting the entry. Check links themselves too:
+        // a change to their target may leave the containing folder untouched.
+        if let Some(parent) = reference.parent()
+            && !aliases.folders.contains_key(parent)
+        {
+            let stamp = folder_stamp(parent).map_err(|e| cmd::bad(COMMAND, format!("Cannot check {}: {e}", parent.display())))?;
+            aliases.folders.insert(parent.to_owned(), stamp);
+        }
+        if selected_paths.contains(path) || file_key(reference).is_ok_and(|key| selected_keys.contains_key(&key)) {
             return Err(shared(path));
         }
+        if basename(reference).is_some_and(|name| names.contains(&name)) || is_link(reference) {
+            aliases.owners.insert(path.to_owned());
+        }
     }
-    check_cancelled(cancelled)
+    for path in historical_paths {
+        check_cancelled(cancelled)?;
+        if !selected_paths.contains(path.as_str())
+            && let Ok(key) = file_key(Path::new(&path))
+            && let Some(id) = selected_keys.get(&key)
+        {
+            aliases.history.entry(*id).or_default().push(path);
+        }
+    }
+    check_cancelled(cancelled)?;
+    Ok(aliases)
 }
 
 impl Session {
@@ -152,6 +271,7 @@ impl Session {
             library: self.library_generation(),
             revision: self.catalog.revision,
             paths: file_paths(&self.catalog).map(|(id, path)| (id, path.to_owned())).collect(),
+            historical_paths: self.historical_original_paths(),
         }
     }
 
@@ -185,20 +305,27 @@ impl Session {
     /// Synchronously check catalog records and filesystem aliases.
     pub fn check_originals(&self, originals: &[DiskOriginal]) -> Result<()> {
         self.check_original_records(originals)?;
-        check_aliases(originals, file_paths(&self.catalog), &|| false)
+        check_aliases(originals, file_paths(&self.catalog), HashSet::new(), &|| false).map(|_| ())
     }
 
     /// Synchronous engine entry point for callers without a window.
     pub fn delete_originals(&mut self, originals: &[DiskOriginal]) -> Result<DeletionReport> {
-        self.delete_originals_with(originals, |s| s.check_originals(originals))
+        self.delete_originals_with(originals, |s| {
+            s.check_original_records(originals)?;
+            check_aliases(originals, file_paths(&s.catalog), s.historical_original_paths(), &|| false)
+        })
     }
 
     /// Commit a background check while its catalog references and approved identities still match.
     pub fn delete_checked_originals(&mut self, checked: CheckedDiskDeletion) -> Result<DeletionReport> {
-        self.delete_originals_with(&checked.originals, |s| s.validate_checked_deletion(&checked))
+        let originals = checked.originals.clone();
+        self.delete_originals_with(&originals, |s| {
+            s.validate_checked_deletion(&checked)?;
+            Ok(checked.aliases)
+        })
     }
 
-    fn delete_originals_with(&mut self, originals: &[DiskOriginal], check: impl FnOnce(&Self) -> Result<()>) -> Result<DeletionReport> {
+    fn delete_originals_with(&mut self, originals: &[DiskOriginal], check: impl FnOnce(&Self) -> Result<DeletionAliases>) -> Result<DeletionReport> {
         if cfg!(target_arch = "wasm32") {
             return Err(cmd::bad(COMMAND, "deleting originals from disk requires the desktop app"));
         }
@@ -210,14 +337,29 @@ impl Session {
         let mut failures = Vec::new();
         let result = self.execute_fn(COMMAND, |s| {
             s.refuse_while_trashing(COMMAND)?;
-            check(s)?;
+            let aliases = check(s)?;
             let before = s.visible_shared().1;
             s.end_interaction()?;
             let ids: Vec<_> = originals.iter().map(|o| o.id).collect();
             let availability = s.media.availability.clone();
-            s.remove_irreversibly(&ids, || {
-                let mut gone = Vec::new();
+            s.remove_irreversibly_with(&ids, &aliases.history, || {
+                let mut selected = HashSet::new();
+                let mut eligible = Vec::new();
                 for original in originals {
+                    match file_key(Path::new(&original.path)) {
+                        Ok(key) => {
+                            if !selected.insert(key) {
+                                return Err(CatalogError::Invalid(shared_original(&original.path)));
+                            }
+                            eligible.push(original);
+                        }
+                        Err(error) => failures.push(format!("{}: {error}", original.path)),
+                    }
+                }
+                aliases.recheck_owners(&selected)?;
+
+                let mut gone = Vec::new();
+                for original in eligible {
                     match original.unlink() {
                         Ok(()) => {
                             gone.push(original.id);
@@ -227,7 +369,7 @@ impl Session {
                     }
                 }
                 removed = gone.len();
-                gone
+                Ok(gone)
             })?;
             if removed > 0 {
                 cmd::library::select_after_deletion(s, &before);
@@ -246,6 +388,15 @@ impl Session {
     /// Obtain the normal file coordination guards for all candidates before deciding which
     /// records can leave. The apply callback runs with both guards held.
     pub(crate) fn remove_irreversibly(&mut self, ids: &[PhotoId], remove_files: impl FnOnce() -> Vec<PhotoId>) -> Result<()> {
+        self.remove_irreversibly_with(ids, &HashMap::new(), || Ok(remove_files()))
+    }
+
+    fn remove_irreversibly_with(
+        &mut self,
+        ids: &[PhotoId],
+        historical_aliases: &HashMap<PhotoId, Vec<String>>,
+        remove_files: impl FnOnce() -> std::result::Result<Vec<PhotoId>, CatalogError>,
+    ) -> Result<()> {
         if ids.is_empty() {
             return Ok(());
         }
@@ -254,18 +405,19 @@ impl Session {
         let applied = self.apply_through(
             candidates,
             |catalog, _| {
-                let removed = remove_files();
+                let removed = remove_files()?;
                 if removed.is_empty() {
                     return Ok(Op::Batch { ops: Vec::new() });
                 }
                 let gone: HashSet<_> = removed.iter().copied().collect();
-                let erased_paths: HashSet<String> = removed
+                let mut erased_paths: HashSet<String> = removed
                     .iter()
                     .filter_map(|id| match &catalog.photo(*id)?.source {
                         Source::File { path } => Some(path.clone()),
                         _ => None,
                     })
                     .collect();
+                erased_paths.extend(removed.iter().filter_map(|id| historical_aliases.get(id)).flatten().cloned());
                 let mut ops = vec![catalog.delete_photos_permanently_ops(&removed)];
                 ops.extend(
                     catalog

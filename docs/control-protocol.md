@@ -356,7 +356,10 @@ before opening the dialog to see the full set. The command counts demo scenes in
 The request captures the selected photos, library, paths and file identities. Changing the current
 selection after the dialog opens still targets the captured photos. Before opening the confirmation
 and again after approval, LightCraft scans for shared originals, including aliases such as symlinked
-parent folders. A shared original stops the entire request before any file is erased.
+parent folders. After the scan, LightCraft rechecks potential owners before removing the
+first file. If a link now points at a selected original, the entire request stops without
+erasing any files. A change to a catalog folder during the scan can also stop the request.
+If that happens, start a fresh request.
 The scan runs in the activity stack as `deleteFromDiskCheck`. Cancel that activity to
 stop the check. `engine.execute`, `ui.menu.invoke` and `ui.dialog.confirm` reply when their work
 finishes. If the library or its file references change during a check, start a fresh deletion
@@ -371,10 +374,11 @@ number erased, the paths and reasons for the failures, and any catalog save erro
 toast reports the same outcomes.
 
 The erased files and their records cannot be restored through Undo. Undo history that depends
-on an erased photo or its stack is removed or updated. This includes restoring a virtual copy
-or relinking a photo to the erased path. If several photos went to Recently Deleted together,
-Undo still restores the surviving photos and Redo preserves their deletion dates. A new
-deletion clears Redo.
+on an erased photo or its stack is removed or updated. LightCraft checks paths in Undo history
+for aliases before erasure, so Undo cannot restore a virtual copy or relink a photo to the
+erased original through those aliases. If a catalog-only deletion also removed unrelated photos,
+Undo still restores those photos. For a group moved to Recently Deleted, Undo restores the
+surviving photos and Redo preserves their deletion dates. A new deletion clears Redo.
 
 If LightCraft is interrupted before the catalog removal is durable, reopen the library. Run
 `library.missing` to list missing records and verify each affected original path with its drive

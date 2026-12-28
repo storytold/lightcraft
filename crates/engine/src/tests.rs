@@ -747,6 +747,93 @@ fn erasing_the_master_cannot_restore_a_removed_virtual_copy_or_block_older_undo(
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn undo_restores_the_other_photo_from_a_mixed_permanent_deletion() {
+    use lightcraft_catalog::{Album, Op, PhotoId};
+
+    let dir = TestDir::new("erase-mixed-deletion-history");
+    let mut s = Session::new();
+    let master = add_history_original(&mut s, &dir, "master.jpg");
+    let kept = add_history_original(&mut s, &dir, "kept.jpg").id;
+    let partner = add_history_original(&mut s, &dir, "partner.jpg").id;
+    s.execute("library.select", &json!({"ids": [kept]})).unwrap();
+    s.execute("stack.group", &json!({"ids": [kept, partner], "top": kept})).unwrap();
+    let kept_stack = s.catalog.stack_of(kept).unwrap().id;
+    s.execute("library.select", &json!({"ids": [master.id]})).unwrap();
+    let copies = s.execute("photo.virtualCopy", &json!({})).unwrap();
+    let copy = PhotoId(copies["ids"][0].as_u64().unwrap());
+
+    let album_id = s.catalog.alloc_album_id();
+    let mut album = Album::new(album_id, "Mixed");
+    album.photos = vec![copy, partner, kept];
+    album.photo_order = vec![kept, copy, partner];
+    s.apply_system(Op::AddAlbum { album }).unwrap();
+    let rating = s.catalog.photo(kept).unwrap().rating;
+    s.execute("photo.rate", &json!({"ids": [kept], "rating": 3})).unwrap();
+    s.execute("photo.deletePermanently", &json!({"ids": [copy, kept]})).unwrap();
+
+    assert_eq!(s.delete_originals(std::slice::from_ref(&master)).unwrap().deleted, 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    assert!(s.catalog.photo(master.id).is_none());
+    assert!(s.catalog.photo(copy).is_none());
+    assert_eq!(s.catalog.photo(kept).unwrap().rating, 3);
+    assert_eq!(s.catalog.stack_of(kept).unwrap().id, kept_stack);
+    assert_eq!(s.catalog.stack_of(partner).unwrap().id, kept_stack);
+    let album = s.catalog.album(album_id).unwrap();
+    assert_eq!(album.photos, vec![partner, kept]);
+    assert_eq!(album.photo_order, vec![kept, partner]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(kept).unwrap().rating, rating);
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_erasure_checks_historical_aliases_under_a_symlinked_parent() {
+    use lightcraft_catalog::{Op, PhotoId, Source};
+
+    for remove_copy in [false, true] {
+        let dir = TestDir::new("erase-historical-alias");
+        let alias_dir = dir.join("alias");
+        std::os::unix::fs::symlink(&*dir, &alias_dir).unwrap();
+        let mut s = Session::new();
+        let master = add_history_original(&mut s, &dir, "master.jpg");
+        let kept = add_history_original(&mut s, &dir, "kept.jpg");
+        let rating = s.catalog.photo(kept.id).unwrap().rating;
+        s.execute("photo.rate", &json!({"ids": [kept.id], "rating": 3})).unwrap();
+        s.execute("library.select", &json!({"ids": [master.id]})).unwrap();
+        let copies = s.execute("photo.virtualCopy", &json!({})).unwrap();
+        let copy = PhotoId(copies["ids"][0].as_u64().unwrap());
+        let relink = |file_name: &str, path: String| Op::Relink {
+            id: copy,
+            file_name: file_name.into(),
+            source: Source::File { path },
+            format: None,
+            kind: None,
+        };
+        s.apply_system(relink("master.jpg", alias_dir.join("master.jpg").to_string_lossy().into_owned())).unwrap();
+        let separate = dir.join("separate.jpg").to_string_lossy().into_owned();
+        if remove_copy {
+            s.execute("photo.deletePermanently", &json!({"ids": [copy]})).unwrap();
+        } else {
+            std::fs::write(&separate, b"separate original").unwrap();
+            s.commit("Relink", relink("separate.jpg", separate.clone())).unwrap();
+        }
+
+        assert_eq!(s.delete_originals(std::slice::from_ref(&master)).unwrap().deleted, 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+
+        assert!(s.catalog.photo(master.id).is_none());
+        if remove_copy {
+            assert!(s.catalog.photo(copy).is_none());
+        } else {
+            assert_eq!(s.catalog.photo(copy).unwrap().source, Source::File { path: separate });
+        }
+        assert_eq!(s.catalog.photo(kept.id).unwrap().rating, rating);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn undo_skips_a_relink_to_an_erased_original_and_keeps_older_photo_edits() {
     use lightcraft_catalog::{Op, Source};
 
