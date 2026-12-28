@@ -893,6 +893,23 @@ fn an_export_makes_its_picture_when_the_queue_has_not_and_never_comes_out_withou
     let _ = std::fs::remove_dir_all(&x.dir);
 }
 
+/// The size in the Export dialog is worked out without being asked for, so it never denoises a photo: it waits for the picture.
+#[test]
+fn a_size_estimate_makes_no_denoised_picture() {
+    let mut x = setup("size-estimate", true);
+    let id = photo(&x.s);
+    let o = ExportOptions::default();
+    set_amount(&mut x.s, 100.0);
+    let e = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).err().unwrap();
+    assert!(e.contains("not denoised"), "{e}");
+    assert_eq!(x.runs.load(Ordering::Relaxed), 0);
+    let file = export_photo(&mut x.s, id, &o, 1).unwrap();
+    let size = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap().run(&Default::default()).unwrap().unwrap();
+    assert_eq!(size.bytes, file.bytes.len() as u64, "made by the export, the picture is used");
+    x.s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
 #[test]
 fn a_model_that_fails_fails_the_export_and_is_not_retried_by_the_queue() {
     let mut x = setup("fails", true);

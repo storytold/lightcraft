@@ -49,8 +49,8 @@ fn pixels(photo: &Photo, o: &ExportOptions) -> f64 {
     w.max(1) as f64 * h.max(1) as f64
 }
 
-/// Set up the estimate of exporting `ids` with `o`. An error when there is nothing to export, or when the first photo's
-/// own export would be refused.
+/// Set up the estimate of exporting `ids` with `o`. An error when there is nothing to export, when the first photo's own
+/// export would be refused, or when it would first denoise the photo: that is work for an export the user asked for.
 pub fn prepare_size_estimate(session: &mut crate::Session, ids: &[PhotoId], o: &ExportOptions) -> Result<SizeJob, String> {
     let photos: Vec<&Photo> = ids.iter().filter_map(|id| session.catalog.photo(*id)).map(|p| &**p).collect();
     let first = photos.first().ok_or("no photos to export")?.id;
@@ -69,19 +69,32 @@ pub fn prepare_size_estimate(session: &mut crate::Session, ids: &[PhotoId], o: &
         job.known = photos.iter().map(|p| p.file_size).fold(0, u64::saturating_add);
         return Ok(job);
     }
-    job.sample = Some(Box::new(prepare_in_memory(session, first, o)?));
+    let sample = prepare_in_memory(session, first, o)?;
+    if sample.makes_denoised_picture() {
+        return Err("the first photo is not denoised yet".into());
+    }
+    job.sample = Some(Box::new(sample));
     Ok(job)
+}
+
+/// A render of `weight` bytes fits the memory `available` (one that isn't known is no reason to refuse).
+fn fits(weight: usize, available: Option<u64>) -> bool {
+    available.is_none_or(|a| weight as u64 <= a)
 }
 
 impl SizeJob {
     /// Export the sample in memory, holding its share of the export memory limit, and project the rest. `None` when
-    /// `cancel` was set before the render began (one under way finishes).
+    /// `cancel` was set before the render began (one under way finishes). An error when it needs more memory than there is:
+    /// nobody asked for this render.
     pub fn run(self, cancel: &AtomicBool) -> Result<Option<SizeEstimate>, String> {
         let SizeJob { sample, known, sample_pixels, pixels, photos, limit } = self;
         let Some(sample) = sample else { return Ok(Some(SizeEstimate { bytes: known, photos, basis: SizeBasis::Originals })) };
         let Some(_held) = crate::memory::export_gate().acquire_unless(sample.weight, cancel) else { return Ok(None) };
         if cancel.load(Ordering::Relaxed) {
             return Ok(None);
+        }
+        if !fits(sample.weight, crate::memory::available_ram()) {
+            return Err("there is not enough free memory to work it out".into());
         }
         let file = crate::guard::catch("estimating an export's size", || sample.run())??;
         let one = file.bytes.len() as u64;

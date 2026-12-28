@@ -60,3 +60,19 @@ fn closing_the_dialog_drops_the_estimate() {
         assert!(h.app.export_size.shown().is_none(), "full screen: {full_screen}");
     }
 }
+
+/// A batch is projected from its first photo, so sorting the grid while the dialog is open starts over.
+#[test]
+fn sorting_the_grid_starts_a_batch_over() {
+    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1400.0, 1300.0], 1.0);
+    h.settle(T);
+    h.app.run("library.sort", json!({"key": "fileName", "ascending": true})).unwrap();
+    let ids: Vec<u64> = h.app.session.visible().iter().take(3).map(|id| id.0).collect();
+    h.app.run("library.select", json!({"ids": ids})).unwrap();
+    h.app.run("dialog.export", json!({})).unwrap();
+    bytes(&mut h);
+    h.app.run("library.sort", json!({"key": "fileName", "ascending": false})).unwrap();
+    h.step();
+    assert!(h.app.export_size.shown().is_none(), "the size projected from the old first photo is gone");
+}

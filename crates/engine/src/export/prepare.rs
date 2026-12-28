@@ -303,6 +303,14 @@ pub(super) fn prepare_in_memory(session: &mut crate::Session, id: lightcraft_cat
     prepare_guarded(session, id, o, 1, Default::default(), None, None)
 }
 
+impl PreparedExport {
+    /// The export would first make the photo's denoised picture, which the library keeps.
+    pub(super) fn makes_denoised_picture(&self) -> bool {
+        let Work::Render(r) = &self.work else { return false };
+        matches!(&r.job.source, crate::media::SourceRef::File { denoise: Some((spec, _)), .. } if spec.make.is_some() && !spec.product.exists())
+    }
+}
+
 /// [`prepare_export`] for each of `ids` in order (`{seq}` = position, from 1).
 pub fn prepare_batch(session: &mut crate::Session, ids: &[lightcraft_catalog::PhotoId], o: &ExportOptions) -> Result<Vec<PreparedExport>, String> {
     let guard = std::sync::Arc::new(session.original_guard());

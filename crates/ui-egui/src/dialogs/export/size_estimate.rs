@@ -44,8 +44,8 @@ impl Sizing {
     }
 }
 
-/// Which photos and settings an estimate is for.
-fn key(app: &LightcraftApp, params: &Value, photos: Option<&[PhotoId]>) -> u64 {
+/// Which photos, in the export's order, and settings an estimate is for.
+fn key(app: &LightcraftApp, params: &Value, ids: &[PhotoId]) -> u64 {
     use std::hash::{Hash as _, Hasher as _};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let mut params = params.clone();
@@ -55,16 +55,14 @@ fn key(app: &LightcraftApp, params: &Value, photos: Option<&[PhotoId]>) -> u64 {
     params.to_string().hash(&mut h);
     // (a private saved location takes a photo's location out of its file)
     (app.session.catalog.revision, app.session.map.locations.revision()).hash(&mut h);
-    match photos {
-        Some(ids) => ids.hash(&mut h),
-        None => (&app.session.selection.ids, app.session.selection.active).hash(&mut h),
-    }
+    ids.hash(&mut h);
+    // (the first photo is not rendered before its denoised picture is made)
+    ids.first().map(|id| app.session.denoise_photo_state(*id) == lightcraft_engine::denoise::PhotoState::Ready).hash(&mut h);
     h.finish()
 }
 
-fn start(app: &mut LightcraftApp, ctx: &egui::Context, params: &Value, photos: Option<&[PhotoId]>) -> Result<Run, String> {
-    let ids = photos.map_or_else(|| crate::control::export_selection(app), <[PhotoId]>::to_vec);
-    let job = prepare_size_estimate(&mut app.session, &ids, &ExportOptions::from_json(params))?;
+fn start(app: &mut LightcraftApp, ctx: &egui::Context, params: &Value, ids: &[PhotoId]) -> Result<Run, String> {
+    let job = prepare_size_estimate(&mut app.session, ids, &ExportOptions::from_json(params))?;
     let (tx, rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let (stop, repaint) = (cancel.clone(), ctx.clone());
@@ -124,7 +122,8 @@ pub(crate) fn forget_when_closed(app: &mut LightcraftApp) {
 
 /// Take a finished estimate; start one for settings that have settled; drop one for settings that changed.
 fn update(app: &mut LightcraftApp, ctx: &egui::Context, params: &Value, photos: Option<&[PhotoId]>) {
-    let (now, key) = (app.tick_now(), key(app, params, photos));
+    let ids = photos.map_or_else(|| crate::control::export_selection(app), <[PhotoId]>::to_vec);
+    let (now, key) = (app.tick_now(), key(app, params, &ids));
     if app.export_size.of.is_none_or(|(of, _)| of != key) {
         app.export_size = Sizing { of: Some((key, now)), ..Default::default() };
     }
@@ -147,7 +146,7 @@ fn update(app: &mut LightcraftApp, ctx: &egui::Context, params: &Value, photos: 
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
         return;
     }
-    match start(app, ctx, params, photos) {
+    match start(app, ctx, params, &ids) {
         Ok(run) => app.export_size.run = Some(run),
         Err(e) => app.export_size.done = Some(Err(e)),
     }
