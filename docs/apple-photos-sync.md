@@ -75,9 +75,10 @@ A run is a background job with a row of kind `applePhotosSync` in the activity s
 `wait: true` returns when the run is over, with `last`: `{total, done, added, updated, removed, failed, cancelled,
 stopped?, firstError?, seconds, automatic}`. A run asked for while one goes on follows it.
 
-The sync talks to the Photos library of the desktop app only. `lightcraft-cli` and the MCP server refuse: a program
-that asks macOS for the Photos library must carry the text macOS shows in its question, and only the packaged app
-does. Through the app's control port every command above works.
+A program that asks macOS for the Photos library must carry the text macOS shows in its question, and the packaged
+app's bundle does. A `lightcraft-cli` or MCP server outside that bundle (the stand-alone zip, a `cargo run` build)
+refuses and says so. The `lightcraft-cli` inside `LightCraft.app` is not refused by LightCraft; it has not been tried
+against a real Photos library. Through the app's control port every command above works.
 
 ## How it works
 
@@ -106,7 +107,7 @@ The sync only ever replaces or deletes pictures it added itself, by the ids it r
 | What you see | Why, and what to do |
 |---|---|
 | "LightCraft isn't allowed to use your Photos library…" | Access was refused, or limited to some pictures. Choose Full Access for LightCraft in System Settings → Privacy & Security → Photos, then sync again. |
-| "Apple Photos can only be used from the LightCraft app…" | The sync was started from `lightcraft-cli`, the MCP server or a `cargo run` build. Use the packaged app. |
+| "Apple Photos can only be used from the LightCraft app…" | The sync was started from a `lightcraft-cli`, an MCP server or a `cargo run` build outside the app bundle. Use the packaged app. |
 | "the change was not allowed when macOS asked" | Don't Allow was answered when macOS asked to confirm. Nothing changed. |
 | A cloud with an exclamation mark on a thumbnail | That photo could not be rendered or sent; point at it for the reason. The next sync tries again. |
 | "Photos didn't answer in time" | A question from macOS stayed unanswered for ten minutes, or Photos is busy. Sync again. |
