@@ -3182,7 +3182,8 @@ impl Session {
                         let own = synced.crop.geometry.rect_px(to.0, to.1);
                         let active = new.crop.geometry.rect_px(from.0, from.1);
                         let near = |a: f64, b: f64, tolerance: f64| (a - b).abs() <= tolerance * b;
-                        let rounded_from_active = near(ratio, active.aspect(), 0.01 / active.width() + 0.01 / active.height());
+                        let rounded_from_active =
+                            fit.aspect == new.crop.aspect && near(ratio, active.aspect(), 0.01 / active.width() + 0.01 / active.height());
                         let fitted = own.fit_aspect(ratio);
                         let shaped = !own.is_empty()
                             && own.aspect().is_finite()

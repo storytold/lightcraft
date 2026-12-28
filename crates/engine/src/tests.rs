@@ -1868,6 +1868,37 @@ fn auto_sync_of_an_original_lock_fits_a_crop_shaped_like_the_active_photo() {
     }
 }
 
+/// Nor is it the active photo's shape where the two are nearly alike and the active photo is small.
+/// A lock that isn't the active crop's shape (settings JSON) is fitted as well.
+#[test]
+fn auto_sync_of_a_lock_fits_a_crop_that_only_has_the_active_crops_shape() {
+    for lock in [None, Some([1600, 900])] {
+        let mut s = demo();
+        let next = s.catalog.photos().map(|p| p.id.0).max().unwrap() + 1;
+        let [small, big] = [(next, 60, 40), (next + 1, 6000, 4001)].map(|(id, w, h)| {
+            let (id, name) = (lightcraft_catalog::PhotoId(id), format!("{id}.jpg"));
+            let source = lightcraft_catalog::Source::File { path: name.clone() };
+            let photo = lightcraft_catalog::Photo::new(id, source, &name, "JPEG", w, h, "");
+            s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+            id
+        });
+        s.execute("library.select", &json!({"ids": [big.0]})).unwrap();
+        s.execute("crop.set", &json!({"rect": [0.1, 0.1, 0.9, 0.1 + 3200.0 / 4001.0]})).unwrap();
+        assert!((crop_px(&s, big).aspect() - 1.5).abs() < 1e-9);
+        s.execute("library.select", &json!({"ids": [small.0, big.0], "active": small.0})).unwrap();
+        s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+        match lock {
+            None => s.execute("crop.aspect", &json!({"aspect": "original"})),
+            Some(lock) => s.execute("develop.merge", &json!({"settings": {"crop": {"aspect": lock}}})),
+        }
+        .unwrap();
+        assert_eq!(crop_px(&s, small).aspect(), 1.5, "only the lock travelled");
+        let (w, h) = s.develop_of(big).unwrap().crop.aspect.unwrap();
+        let r = crop_px(&s, big);
+        assert!((r.aspect() - w as f64 / h as f64).abs() < 1e-6, "{lock:?}: {r:?} under {w}:{h}");
+    }
+}
+
 #[test]
 fn auto_sync_toggle_centres_the_target_then_preserves_its_geometry_on_unlock() {
     let mut s = demo();
