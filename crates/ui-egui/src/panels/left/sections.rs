@@ -442,12 +442,13 @@ fn new_album_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         app.ui.dialog = Some(crate::state::Dialog::NewAlbum { name: String::new(), folder: false, parent: None, include_selected: true, ids: None });
     }
     if entry("new-album", crate::i18n::tr("Create Smart Album…")).show(ui) {
-        app.ui.dialog = Some(crate::state::Dialog::smart_rules(
+        let dialog = crate::state::Dialog::smart_rules(
             None,
             String::new(),
             lightcraft_catalog::RuleSet { rules: vec![crate::panels::rules_editor::new_rule()], ..Default::default() },
             None,
-        ));
+        );
+        app.ui.dialog = Some(dialog.asked_in(app.session.library_generation()));
     }
     if entry("new-album", crate::i18n::tr("Create Smart Album from Filter…")).show(ui) {
         app.ui.dialog = Some(crate::state::Dialog::NewSmartAlbum { name: String::new(), parent: None });

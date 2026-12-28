@@ -289,6 +289,10 @@ walks the drive.
   render slot: they render on the CPU side by side, still within the memory gate and the encoders.
 - Visualize HDR (it draws the float render over the 8-bit one) and soft proofs to an output device's
   profile (a printer or paper profile) render on the CPU.
+- Renders whose masks (those the render applies, so not those past the photo's mask limit) carry more than 128 Point
+  Color samples of their own between them run on the CPU (`try_render` finds out from the render's plan, before any device
+  work, and returns `NotTried`; `lightcraft_gpu::draws` answers the same for a photo, so a slider drag drafts at the CPU's
+  smaller size).
 - Anything the GPU path cannot do returns `None` and the CPU renders instead: no adapter (CI
   machines, software-only adapters), `LIGHTCRAFT_GPU=0` or `LIGHTCRAFT_GPU_BACKEND=off` (whole
   process; see [Backends](#backends-environment-variables-and-troubleshooting-issue-136)), the `app.gpu {enabled}`
@@ -336,9 +340,10 @@ walks the drive.
 - Soft proofing against an output space (`RenderRequest::proof`, with its destination and display gamut
   warnings) runs in `finish`; a proof against an output-device profile (its 3D table) renders on the CPU.
 - Per-stage hybrid: the camera's local tone mapping (ProRAW gain tables, a per-photo option) runs the
-  scene-linear stage on the CPU and uploads; heuristic mask shapes (Sky, Subject, Background, …) and brushes of more
-  than 4096 dabs are evaluated on the CPU and uploaded; sources over the buffer limit are resampled
-  on the CPU.
+  scene-linear stage on the CPU and uploads; heuristic mask shapes (Sky, Subject, Background, …) are evaluated on the
+  CPU and uploaded, as are Auto Mask brushes of more than 4096 dabs and other brushes past 262,144 dabs, or past
+  4096 dabs and 2^35 pixel tests (they go to the device in dispatches of at most 4096 dabs, a longer stroke in
+  parts); sources over the buffer limit are resampled on the CPU.
 - Stage cache: `GpuStages` mirrors `StageCache` (same keys: source identity + `geo`, `lin_key`,
   per-plane radii) and lives in it as an extension, so the UI needs no change. The uploaded source is
   kept per view. A tone / colour / exposure drag re-runs one dispatch of `finish` plus the readback.
@@ -349,8 +354,14 @@ walks the drive.
   Changing a mask’s exposure reuses its alpha. Changing Amount recomputes it. A new zoom
   window changes geometry and needs its own planes. Both caches count retained alpha planes
   in their memory budgets.
-- One command encoder per render; the only mid-render readback is the airlight samples (dehaze, when
-  the dark channel is recomputed). Dropped buffers are recycled (exact size, ≤ 2 GB pool) once the
+  While a mask is being edited, the GPU cache also keeps what each brush without Auto Mask has
+  painted (all its strokes, and all but the last), so a growing stroke is the only one
+  rasterized again. Each output size keeps at most two such planes a brush component and
+  256 MB in all, counted in the stage bytes.
+- From V30, Dehaze reads the same whole-frame haze map as the CPU. The finish shader samples its
+  guided-filter coefficients at the pixel's position in the full frame, including in zoom windows and export bands.
+- One command encoder per render. The only mid-render readback is the airlight samples for earlier
+  processes when Dehaze recomputes the dark channel. Dropped buffers are recycled (exact size, ≤ 2 GB pool) once the
   thread that dropped them has submitted — allocating and zero-filling fresh 100–300 MB buffers
   per pass cost as much as the passes.
 - `LIGHTCRAFT_PROFILE=1` prints GPU stage timings (each stage is then submitted and waited for).
@@ -500,8 +511,8 @@ its reason.
 A machine with a hardware GPU picks it over the software adapter, variable or not. Each test that
 skips prints `skipped (gpu): …` and appends a line to the `LIGHTCRAFT_SKIP_LOG` file; with a software
 adapter the only ones left should be those `gpu-software` expects, above: among them the device-loss
-test (`no GPU device, or one that can't be lost on purpose here`) and the device-memory test (`no GPU
-device, or its memory never ran out`: on lavapipe its allocations never fail, seen 2026-10-31).
+test (`not a Metal device`: the real loss needs Metal) and the device-memory test (`its memory never
+ran out`: on lavapipe its allocations never fail, seen 2026-10-31).
 Measured 2026-10-11 on lavapipe and WARP, and again 2026-10-30 on lavapipe (Mesa's llvmpipe on LLVM
 20, 143 compared renders), every compared render stayed within **max 1 LSB, mean ≤ 0.0003 LSB**, as on
 the M4 Pro. The equivalence binary takes about 20 s on lavapipe and several minutes on WARP.
