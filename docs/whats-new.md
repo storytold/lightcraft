@@ -2,13 +2,15 @@
 
 ## Unreleased
 
-### Windows sizes memory use from the computer's RAM
-- On Windows, LightCraft now reads how much memory the computer has, and the memory limit of the job object it runs
-  in (a Windows container, a CI runner, a launcher or sandbox), as it already did for Linux containers. The memory
-  budget is a quarter of that, at most 1.5 GiB, instead of always 1.5 GiB. Photo Merge plans for that memory instead
-  of assuming 8 GB, so a panorama can be larger on a computer with more, and a merge that can't fit is refused instead
-  of running out of memory. An export enlarged past the photo's own size is refused when it needs more memory than
-  that, as on macOS and Linux.
+### LightCraft knows how much memory a Windows computer has
+- On Windows, LightCraft now reads the computer's memory, as it does on macOS and Linux, and the memory limit of the
+  job object it runs in (a container, a CI runner, a launcher or sandbox) when that is less (issue #3652).
+- The automatic size in Settings ▸ Performance ▸ Memory for caches is now a quarter of that memory, at most 1.5 GB. It
+  used to be 1.5 GB on every Windows computer; one with less than 6 GB now gets a smaller cache. Choose a size there to
+  set one yourself.
+- **Photo Merge** plans for that memory instead of assuming 8 GB. A panorama can be larger on a computer with more, and
+  smaller on one with less. A merge that can't fit is refused with a message.
+- An export enlarged past the photo's own size is refused when it needs more memory than that.
 
 ### The two keyword lists say what they do
 - The left sidebar's By Keyword section browses photos by keyword. Pointing at a row says “Show photos with …”
