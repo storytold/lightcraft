@@ -284,10 +284,11 @@ fn person(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
-/// `faces.rank {id?, index}`: every named person ranked by how much they look like this one face (best first, `score`
-/// is the same similarity `faces.suggest` reports as a candidate's), for the name box. Read-only: it uses what the
-/// background scan has embedded and never embeds anything, so a face the scan has not looked at, or recognition being
-/// off, gives an empty ranking. The face's own embedding is left out of the gallery.
+/// `faces.rank {id?, index}`: the named people ranked by how much they look like this one face (best first, `score`
+/// is the same similarity `faces.suggest` reports as a candidate's), for the name box. People without another face the
+/// background scan has looked at are left out. Read-only: it uses what the scan has embedded and never embeds anything,
+/// so a face the scan has not looked at, or recognition being off, gives an empty ranking. The face's own embedding is
+/// left out of the gallery.
 fn rank_face(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "faces.rank";
     let id = super::photo_id(p, C)?.or_else(|| s.active()).ok_or_else(|| bad(C, "no photo"))?;
@@ -1327,7 +1328,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rank Names for a Face",
             [],
             None,
-            "{id?, index} → {photo, index, ranking: [{name, score, faces}]} — every named person ranked by how much they look like this face (best first; `score` is the similarity the name box shows as a percentage). Read-only: it uses what the background scan has embedded and embeds nothing, so a face the scan has not looked at, or recognition off, gives an empty `ranking`; errors for a missing photo or an index that is not a face",
+            "{id?, index} → {photo, index, ranking: [{name, score, faces}]} — the named people ranked by how much they look like this face (best first; `score` is the similarity the name box shows as a percentage). People without another face the background scan has looked at are left out. Read-only: it uses what the background scan has embedded and embeds nothing, so a face the scan has not looked at, or recognition off, gives an empty `ranking`; errors for a missing photo or an index that is not a face",
             super::always,
             rank_face
         ),

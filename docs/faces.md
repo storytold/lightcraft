@@ -251,12 +251,14 @@ suggest names for the ones you have not:
   typed stay as you typed them while the rest is added; saving gives the name the person's spelling. A short list of
   matching names (at most seven; names that begin with what you typed before names where a later word does) sits below.
   Within each group the people the face looks most like come first, each with its similarity as a percentage, and the
-  box completes to the first one (`faces.rank` gives the ranking of every named person for a face; it uses only what the
-  background scan has already embedded and never embeds anything). A face the scan has not looked at, or recognition
+  box completes to the first one (`faces.rank` gives the ranking for a face: the named people who have another
+  face that the background scan has looked at, so it can leave people out; it uses only what the scan has already
+  embedded and never embeds anything). A face the scan has not looked at, or recognition
   being off, gets the matching names alphabetically, without percentages. Up and Down walk the list (the name they are on is announced to a screen reader), a click picks one. Enter saves (the
   listed name, else the text), Esc cancels and restores what was there, a click outside saves text you changed and
-  otherwise just closes the box. Tab and Shift-Tab save what you typed and move to the next or previous face of the
-  photo; they never confirm a suggestion you did not touch. A name that Up or Down is on counts as chosen: Tab and a
+  otherwise just closes the box. Tab and Shift-Tab save what the box shows, the completed part included, and move to the
+  next or previous face of the photo; to save only what you typed, press Backspace first, which removes that part.
+  They never confirm a suggestion you did not touch. A name that Up or Down is on counts as chosen: Tab and a
   click outside save it too, and it stays in the list when a new ranking would put it past the seventh place. A name that cannot be saved (longer than 200 characters) stays in the box. A name that differs from an existing person only in
   capitalization is stored with that person's spelling, unless the face already has that name (so you can still correct
   a capitalization). The box is one component (`crates/ui-egui/src/widgets/name_box.rs`); its rules for the names
@@ -397,7 +399,7 @@ reuses the pictures of its step instead of rendering every face again.
 
 All of this is reachable from the control channel, the CLI and MCP: `faces.models.list`, `faces.models.inspect {path}`,
 `faces.models.install {path, acknowledged: true, activate?}`, `faces.models.download {id, acknowledged: true}` (then `faces.models.downloads`, which also installs what has arrived, and `faces.models.downloadCancel {id}`), `faces.models.remove {id}`, `faces.models.select {id}`,
-`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.rank {id?, index}` (every named person ranked by how much they look like one face, named or not, from what is already embedded), `faces.person {name, more?, budgetMs?, moreOnly?}` (a person's faces and the unnamed faces that look like them. Pass a matching budget of 1–20 ms to receive suggestions as candidates finish. Poll until `complete` is true. The `matching` counts show progress through the current set of candidates. Set `moreOnly` when the caller already holds the confirmed list), `faces.unnamed {limit?}` (every unnamed face, look-alikes together, with suggested names), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step) and `faces.evaluate`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
+`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.rank {id?, index}` (the named people ranked by how much they look like one face, named or not, from what is already embedded; people without another face the scan has looked at are left out), `faces.person {name, more?, budgetMs?, moreOnly?}` (a person's faces and the unnamed faces that look like them. Pass a matching budget of 1–20 ms to receive suggestions as candidates finish. Poll until `complete` is true. The `matching` counts show progress through the current set of candidates. Set `moreOnly` when the caller already holds the confirmed list), `faces.unnamed {limit?}` (every unnamed face, look-alikes together, with suggested names), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step) and `faces.evaluate`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
 
 ## Find Blemishes
 

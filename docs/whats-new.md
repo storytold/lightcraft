@@ -6,7 +6,8 @@
 - The name box completes what you type, in the box itself, with the completed part selected: Backspace removes it.
 - Matching names are listed below, the people the face looks most like first. Up and Down walk the list; Enter, Tab or
   a click outside then saves the name they are on, not the text in the box.
-- Tab and Shift-Tab save what you typed and move to the next or previous face of the photo.
+- Tab and Shift-Tab save what the box shows, the completed part included, and move to the next or previous face of the
+  photo. To save only what you typed, press Backspace first: it removes the completed part.
 - Esc cancels. A click outside saves a name you changed, also a click on another photo in the filmstrip. When the
   photo or the view changes in another way (a shortcut, a command), the box closes without saving.
 - A name that differs from an existing person only in capitalization gets that person's spelling.
