@@ -51,13 +51,17 @@ fn render(id: &str, amount: f64) -> [f64; 3] {
 }
 
 fn render_in(id: &str, amount: f64, space: OutputSpace) -> [f64; 3] {
+    render_of(&source(), id, amount, space)
+}
+
+fn render_of(source: &Arc<Rgb32f>, id: &str, amount: f64, space: OutputSpace) -> [f64; 3] {
     let mut s = DevelopSettings::default();
     s.profile.id = id.into();
     s.profile.amount = amount;
     let mut req = RenderRequest::fit(16, 8);
     req.depth = OutputDepth::F32Linear;
     req.space = space;
-    let r = crate::render(&source(), &info(), &s, &req);
+    let r = crate::render(source, &info(), &s, &req);
     let Some(DeepSamples::F32(v)) = r.deep.map(|d| d.samples) else { panic!("no float render") };
     // the middle pixel
     let i = (4 * 16 + 8) * 3;
@@ -104,6 +108,59 @@ fn a_table_that_swaps_red_and_green_applies_at_the_amount_in_its_space() {
         let cube = render(id, 100.0);
         assert!(close(cube, plain, 2e-3), "{cube:?}");
     });
+}
+
+/// Give profile `id` a `.cube` LUT of `f` in this test's renders.
+fn register_cube(id: &str, f: impl Fn([f64; 3]) -> [f64; 3]) {
+    let n = 33;
+    let at = |i: usize| i as f64 / (n - 1) as f64;
+    let data = (0..n * n * n).map(|i| f([at(i % n), at(i / n % n), at(i / (n * n))]).map(|v| v as f32)).collect();
+    let lut = crate::lut::Lut3d { size: n, data, domain_min: [0.0; 3], domain_max: [1.0; 3], title: None };
+    PROFILES.with(|p| p.borrow_mut().set(id, crate::imported::Registration { lut: Some(lut), ..Default::default() }));
+}
+
+/// The output spaces with a wider gamut, as they are named and as colour spaces.
+const WIDER: [(OutputSpace, lightcraft_color::RgbSpace); 2] =
+    [(OutputSpace::DisplayP3, lightcraft_color::DISPLAY_P3), (OutputSpace::AdobeRgb, lightcraft_color::ADOBE_RGB)];
+
+/// Issue #7331: the same `.cube` LUT was read as one for whatever space the render was for.
+#[test]
+fn a_cube_lut_gives_one_look_in_every_output_space() {
+    let id = "lut:test-cube-spaces";
+    let green = Arc::new(Rgb32f::from_fn(16, 8, |_, _| [0.12, 0.25, 0.06]));
+    for source in [source(), green] {
+        let plain = render_of(&source, id, 100.0, OutputSpace::Srgb);
+        register_cube(id, |c| c.map(|x| x * x * (3.0 - 2.0 * x)));
+        for amount in [50.0, 100.0] {
+            let srgb = render_of(&source, id, amount, OutputSpace::Srgb);
+            assert!(!close(srgb, plain, 1e-2), "the LUT shows: {srgb:?}");
+            for (space, rgb) in WIDER {
+                let out = rgb.to_space(&SRGB).apply(render_of(&source, id, amount, space));
+                assert!(close(enc(out), enc(srgb), 4e-3), "{space:?} at {amount}: {:?} vs {:?}", enc(out), enc(srgb));
+            }
+        }
+        unregister(id);
+    }
+}
+
+/// A colour only the wider space holds is neither cut to sRGB by a LUT that changes nothing, nor left with a tint by
+/// one that takes the colour out.
+#[test]
+fn a_cube_lut_goes_on_outside_srgb() {
+    let id = "lut:test-cube-wide";
+    let wide = Arc::new(Rgb32f::from_fn(16, 8, |_, _| [0.05, 0.4, 0.04]));
+    for (space, rgb) in WIDER {
+        let plain = render_of(&wide, id, 100.0, space);
+        assert!(rgb.to_space(&SRGB).apply(plain).iter().any(|v| *v < -0.02), "{space:?}: outside sRGB: {plain:?}");
+        register_cube(id, |c| c);
+        let same = render_of(&wide, id, 100.0, space);
+        assert!(close(enc(same), enc(plain), 4e-3), "{space:?}: {same:?} vs {plain:?}");
+        register_cube(id, |c| [(c[0] + c[1] + c[2]) / 3.0; 3]);
+        let (grey, srgb) = (render_of(&wide, id, 100.0, space), render_of(&wide, id, 100.0, OutputSpace::Srgb));
+        assert!(close(enc(grey), [enc(grey)[1]; 3], 4e-3), "{space:?}: {grey:?}");
+        assert!(close(enc(grey), enc(srgb), 0.02), "{space:?}: as bright as in sRGB: {:?} vs {:?}", enc(grey), enc(srgb));
+        unregister(id);
+    }
 }
 
 #[test]

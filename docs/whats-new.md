@@ -443,6 +443,11 @@
 - A new virtual copy of a photo you already have no longer lists that photo's **History** steps and **Versions** as its
   own.
 
+### LUT profiles look the same in every colour space
+- With an imported `.cube` profile, a photo exported to Display P3 or Adobe RGB came out with other colours than its
+  sRGB export, most of all in greens and yellows, and a photo on a wide-gamut display could look different from its
+  export. The profile now gives the same colours everywhere. sRGB exports are unchanged (issue #7331).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory

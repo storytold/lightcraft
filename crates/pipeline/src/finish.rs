@@ -352,14 +352,14 @@ impl ChromaBound {
 /// Everything the per-pixel stage computes once per render: the CPU loop below and the GPU kernel
 /// (`lightcraft-gpu`) both read their parameters from here, so the two cannot drift apart.
 pub struct FinishParams {
-    /// A `.cube` LUT profile and its amount (0..2), applied to the display-encoded colour. Private:
-    /// the LUT a render applies is [`Self::lut`] (this one, else the profile's colour table baked
-    /// on first use), so no reader can take this field for the whole answer.
+    /// A `.cube` LUT profile and its amount (0..2), read as an sRGB one. Private: the LUT a render
+    /// applies is [`Self::lut`] (this one, baked for an output that isn't sRGB, else the profile's
+    /// colour table baked), so no reader can take this field for the whole answer.
     cube: Option<(std::sync::Arc<crate::lut::Lut3d>, f32)>,
     /// The colour table of the profile and the Amount it is baked at: [`Self::lut`] resamples it
     /// for `to_out` with its Amount baked in (amount 1), once `to_out` is final.
     pub table: Option<TableAt>,
-    /// [`Self::table`]'s bake, made on first use ([`Self::lut`]) and forgotten when `to_out` changes
+    /// The bake of [`Self::table`] or of `cube`, made on first use ([`Self::lut`]) and forgotten when `to_out` changes
     /// ([`Self::for_display`]): a bake per Amount is what an Amount drag costs, so parameters built for
     /// the output space and then turned to a display's (or never asked for their LUT: colour
     /// sampling, curve input) don't bake one they don't use.
@@ -635,12 +635,18 @@ impl FinishParams {
         self.baked = std::sync::OnceLock::new();
     }
 
-    /// The LUT the render applies, with its amount: the `.cube` profile's, else the colour table's baked
-    /// for `to_out` ([`crate::color_table::ColorTable::bake`]), made on first use.
+    /// The LUT the render applies, with its amount: the `.cube` profile's, as it is for sRGB output and else baked for
+    /// `to_out` ([`crate::color_table::ColorTable::of_cube`]), or the colour table's baked for it
+    /// ([`crate::color_table::ColorTable::bake`]). A bake is made on first use.
     pub fn lut(&self) -> Option<&(std::sync::Arc<crate::lut::Lut3d>, f32)> {
-        self.cube.as_ref().or_else(|| {
-            self.baked.get_or_init(|| self.table.as_ref().and_then(|t| t.table.bake(&self.to_out, t.k, t.top(self.peak))).map(|l| (l, 1.0))).as_ref()
-        })
+        if self.cube.is_some() && self.to_out == OutputSpace::Srgb.from_working() {
+            return self.cube.as_ref();
+        }
+        let bake = || match &self.cube {
+            Some((l, k)) => crate::color_table::ColorTable::of_cube(l.clone()).bake(&self.to_out, f64::from(*k), 1.0),
+            None => self.table.as_ref().and_then(|t| t.table.bake(&self.to_out, t.k, t.top(self.peak))),
+        };
+        self.baked.get_or_init(|| bake().map(|l| (l, 1.0))).as_ref()
     }
 }
 
