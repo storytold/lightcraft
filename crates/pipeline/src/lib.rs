@@ -181,14 +181,14 @@ pub struct SourceInfo {
     /// when the source isn't a decode of a file's own picture. Unlike [`Self::native_size`] this never comes from the
     /// catalog, whose size may be wrong. No render reads it.
     pub decoded_size: Option<(usize, usize)>,
-    /// The source is the embedded preview of a raw file whose raw data doesn't decode. The camera may have trimmed it, so
-    /// its shape says nothing about the photo's. No render reads it.
-    pub embedded_preview: bool,
     /// The imported creative profiles a render can resolve a profile id to: the session's
     /// catalogue as it was when the render job was built ([`imported`]). The render reads an
     /// imported profile's LUT and look only from here, so what the session holds later (another
     /// library, the profile imported again) changes neither the job's pixels nor its cache keys.
     pub profiles: imported::ImportedProfiles,
+    /// The pixels are the JPEG a camera embedded in a raw file, used because its raw data couldn't be decoded. It stays
+    /// with a decoded source kept in memory, so an export can tell what it was made from.
+    pub embedded_preview: bool,
 }
 
 impl Default for SourceInfo {
@@ -212,8 +212,8 @@ impl Default for SourceInfo {
             alpha: None,
             native_size: None,
             decoded_size: None,
-            embedded_preview: false,
             profiles: Default::default(),
+            embedded_preview: false,
         }
     }
 }
