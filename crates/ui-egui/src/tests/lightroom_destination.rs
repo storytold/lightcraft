@@ -342,7 +342,9 @@ fn keyboard_check_keeps_the_destination_and_announces_blocking_details() {
     h.step();
     let tree = h.view.accesskit.as_ref().unwrap();
     assert_eq!(tree.focus, check.accesskit_id());
-    assert!(tree.nodes.iter().any(|(_, node)| node.live() == Live::Polite && node.value().is_some_and(|value| value.contains("Blocking errors:"))));
+    assert!(
+        tree.nodes.iter().any(|(_, node)| node.live() == Some(Live::Polite) && node.value().is_some_and(|value| value.contains("Blocking errors:")))
+    );
     assert!(
         tree.nodes.iter().any(|(_, node)| node.role() == Role::MultilineTextInput && node.label() == Some("Check details") && node.is_read_only())
     );
