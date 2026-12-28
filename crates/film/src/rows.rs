@@ -2,10 +2,11 @@
 //!
 //! [`Converter::convert_with`] spends most of its time on the channels that cannot use the levels table (see
 //! `MIN_TRANSITION_ENTRIES`): one `powf` a sample. On a scan of colour film that is the usual case, not the odd one, because the
-//! orange mask leaves the blue layer near 0.05 and all of it falls in a corner of the table. Here that power is a polynomial
-//! that runs in every lane at once; everything else is the same arithmetic in the same order.
+//! orange mask leaves the blue layer near 0.05 and all of it falls in a corner of the table. Here every lane takes its power at
+//! once. It is the arithmetic of [`Converter::convert_with`] in the same order, so a sample gets the same bits from both.
 
 use crate::color::{self, Encoding};
+use crate::power::power;
 use crate::{Converter, EXACT_BELOW, LEVELS_CAP, Tables, film, lookup};
 
 /// Samples per call of [`Converter::convert_lanes`].
@@ -15,10 +16,12 @@ pub const LANES: usize = 64;
 pub type Lane = [f32; LANES];
 
 impl Converter {
-    /// [`Converter::convert_with`] for [`LANES`] samples, one lane per channel, in place.
-    pub fn convert_lanes(&self, t: &Tables, v: &mut [Lane; 3]) {
+    /// [`Converter::convert_with`] for the first `n` samples of `v`, one lane per channel, in place. What the rest hold
+    /// afterwards is unspecified.
+    pub fn convert_lanes(&self, t: &Tables, v: &mut [Lane; 3], n: usize) {
+        let n = n.min(LANES);
         if self.enc == Encoding::Srgb || self.monochrome {
-            for i in 0..LANES {
+            for i in 0..n {
                 let out = self.convert_with(t, [v[0][i], v[1][i], v[2][i]]);
                 (v[0][i], v[1][i], v[2][i]) = (out[0], out[1], out[2]);
             }
@@ -39,12 +42,12 @@ impl Converter {
         if t.folded {
             return;
         }
-        for i in 0..LANES {
+        for i in 0..n {
             let out = self.toning.apply([v[0][i], v[1][i], v[2][i]]);
             (v[0][i], v[1][i], v[2][i]) = (out[0], out[1], out[2]);
         }
-        for lane in v.iter_mut() {
-            srgb_decode_lane(lane);
+        for v in v.iter_mut().flatten() {
+            *v = decoded(*v);
         }
     }
 
@@ -55,7 +58,7 @@ impl Converter {
             let (t_black, exponent, scale) = (self.t_black[ch], self.exponent[ch], self.scale);
             let first_black = least_with_root(black);
             for x in lane.iter_mut() {
-                let e = pow2(log2(t_black / x.max(film::MIN_TRANSMITTANCE)) * exponent);
+                let e = power(t_black / x.max(film::MIN_TRANSMITTANCE), exponent);
                 // Black starts at the same square root as in `convert_with`, not where the power reaches 1: the two are a rounding
                 // apart, and a low gamma makes that visible. Non-finite input reads as the black point, as in
                 // `film::exposure_encoded`: `max` alone would take it for the densest film.
@@ -90,40 +93,11 @@ fn least_with_root(root: f32) -> f32 {
     x
 }
 
-/// [`color::srgb_decode`] on values already in 0..1.
-fn srgb_decode_lane(lane: &mut Lane) {
-    for v in lane.iter_mut() {
-        let curve = pow2(log2((*v + 0.055) / 1.055) * 2.4);
-        *v = if *v <= color::SRGB_KNEE_ENCODED { *v / 12.92 } else { curve };
-    }
-}
-
-/// `log2` of a positive, normal `x`, within 2e-7 (Cephes' `logf`), with no branch or call, so a loop of it vectorises.
+/// [`color::srgb_decode`] on a value already in 0..1, with no branch around the power, so a loop of it vectorises.
 #[inline(always)]
-fn log2(x: f32) -> f32 {
-    // x = m · 2^e, with m between √½ and √2
-    let i = x.to_bits().wrapping_sub(0x3f35_04f3);
-    let e = (i as i32 >> 23) as f32;
-    let f = f32::from_bits((i & 0x007f_ffff).wrapping_add(0x3f35_04f3)) - 1.0;
-    let mut p = 7.037_683_6e-2;
-    for k in [-1.151_461e-1, 1.167_699_9e-1, -1.242_014_1e-1, 1.424_932_3e-1, -1.666_805_8e-1, 2.000_071_5e-1, -2.499_999_4e-1, 3.333_333e-1] {
-        p = p * f + k;
-    }
-    let ln = f + f * f * (f * p - 0.5);
-    ln * std::f32::consts::LOG2_E + e
-}
-
-/// `2^x`, within 2e-7 of its value (Cephes' `exp2f`), past ±126 the value there. As [`log2`], it vectorises.
-#[inline(always)]
-fn pow2(x: f32) -> f32 {
-    let x = x.clamp(-126.0, 126.0);
-    let e = (x + 0.5).floor();
-    let f = x - e;
-    let mut p = 1.535_336_2e-4;
-    for k in [1.339_887_4e-3, 9.618_437e-3, 5.550_332_5e-2, 2.402_264_8e-1, 6.931_472e-1] {
-        p = p * f + k;
-    }
-    (p * f + 1.0) * f32::from_bits(((e as i32 + 127) as u32) << 23)
+pub(crate) fn decoded(v: f32) -> f32 {
+    let curve = power((v + 0.055) / 1.055, 2.4);
+    if v <= color::SRGB_KNEE_ENCODED { v / 12.92 } else { curve }
 }
 
 #[cfg(test)]
@@ -132,6 +106,21 @@ mod tests {
     use crate::{Analysis, Look, Params, Tone};
     use std::boxed::Box;
     use std::vec::Vec;
+
+    /// Every sample of `scan` comes out of the lanes with the bits it gets from `convert_with`, in runs of every length.
+    fn assert_same(c: &Converter, t: &Tables, scan: &[[f32; 3]], what: &str) {
+        let (mut rest, mut n) = (scan, 1);
+        while !rest.is_empty() {
+            let (run, after) = rest.split_at(n.min(rest.len()));
+            let mut lanes: [Lane; 3] = [0, 1, 2].map(|ch| core::array::from_fn(|i| run.get(i).map_or(0.02, |s| s[ch])));
+            c.convert_lanes(t, &mut lanes, run.len());
+            for (i, neg) in run.iter().enumerate() {
+                let (got, alone) = ([lanes[0][i], lanes[1][i], lanes[2][i]], c.convert_with(t, *neg));
+                assert_eq!(got.map(f32::to_bits), alone.map(f32::to_bits), "{what}: {neg:?} gives {got:?}, alone {alone:?}");
+            }
+            (rest, n) = (after, n % LANES + 1);
+        }
+    }
 
     #[test]
     fn lanes_convert_every_sample_as_convert_with_does() {
@@ -173,19 +162,59 @@ mod tests {
                         }
                     }
                 }
-                let shown = |v: f32| if enc == Encoding::Linear { color::srgb_encode(v) } else { v };
-                for run in samples.as_chunks::<LANES>().0 {
-                    let mut lanes: [Lane; 3] = [0, 1, 2].map(|ch| core::array::from_fn(|i| run[i][ch]));
-                    c.convert_lanes(&t, &mut lanes);
-                    for (i, neg) in run.iter().enumerate() {
-                        let alone = c.convert_with(&t, *neg);
-                        let got = [lanes[0][i], lanes[1][i], lanes[2][i]];
-                        let close = |ch: usize| (shown(alone[ch]) - shown(got[ch])).abs() < 1e-5;
-                        assert!((0..3).all(close), "{enc:?} {p:?}, exact {:?}: {neg:?} gives {got:?}, alone {alone:?}", t.exact);
-                    }
-                }
+                assert_same(&c, &t, &samples, &std::format!("{enc:?} {p:?}, exact {:?}", t.exact));
             }
         }
+    }
+
+    /// Where a stage clips at 0, a difference in the last bit decides between black and not black, and a low gamma shows it.
+    #[test]
+    fn samples_about_to_clip_convert_as_they_do_alone() {
+        let low = Params { range: 6.0, brightness: 50.0, balance: [0.4; 3], tone: Tone::Linear, ..Params::default() };
+        let film = |base| Analysis { base: [base; 3], black: [1.0; 3], white: [32.0; 3] };
+        let cases = [
+            // The black point moved down: `points` subtracts it from the levels.
+            (film(0.01), Params { blacks: -42.0, ..low }, [0.003_986_627_3; 3]),
+            // The pre-saturation takes red to 0 with green and blue still over it.
+            (film(0.05), Params { presat: 5.0, ..low }, [0.027_442_802, 0.017_974, 0.017_974]),
+            // Both, through the colour matrix and the shadow weights of a film look.
+            (film(0.05), Params { presat: 5.0, blacks: -20.0, look: Look::Print, ..low }, [0.021, 0.0174, 0.0174]),
+        ];
+        let mut t = Box::new(Tables::blank());
+        for (a, p, near) in cases {
+            let c = Converter::new(&a, &p, Encoding::Linear, None);
+            c.tables(&mut t);
+            // Find where red clips, as the pixel's light changes, and walk the floats on both sides of it.
+            let red = |k: f32| c.convert_with(&t, near.map(|v| v * k))[0];
+            let (mut dark, mut light) = (1.25f32, 0.75f32);
+            assert!(red(dark) == 0.0 && red(light) > 0.0, "{p:?}: red does not clip near {near:?}");
+            while light.next_up() < dark {
+                let k = (dark + light) / 2.0;
+                if red(k) > 0.0 { light = k } else { dark = k }
+            }
+            let mut scan = Vec::new();
+            for ch in 0..3 {
+                for d in -400i32..400 {
+                    let mut s = near.map(|v| v * light);
+                    s[ch] = f32::from_bits(s[ch].to_bits().wrapping_add_signed(d));
+                    scan.push(s);
+                }
+            }
+            scan.push(near);
+            assert_same(&c, &t, &scan, &std::format!("{p:?}"));
+        }
+    }
+
+    #[test]
+    fn a_short_run_converts_only_its_own_samples_in_black_and_white() {
+        let a = Analysis::from_scan_values([0.5; 3], [0.5; 3], [0.05; 3], Encoding::Linear).unwrap();
+        let c = Converter::new(&a, &Params { monochrome: true, ..Params::default() }, Encoding::Linear, None);
+        let mut t = Box::new(Tables::blank());
+        c.tables(&mut t);
+        let mut lanes: [Lane; 3] = [[0.2; LANES]; 3];
+        c.convert_lanes(&t, &mut lanes, 5);
+        let converted = |i: usize| lanes[0][i] != 0.2;
+        assert!((0..5).all(converted) && !(5..LANES).any(converted), "{lanes:?}");
     }
 
     #[test]
@@ -203,14 +232,8 @@ mod tests {
                 let mut lanes: [Lane; 3] = white.map(|w| [1.05 * w; LANES]);
                 // The black point, the 31 samples past it and the 32 before it, one float after another.
                 lanes[ch] = core::array::from_fn(|i| f32::from_bits(c.t_black[ch].to_bits() + 31 - i as u32));
-                let scan = lanes;
-                c.convert_lanes(&t, &mut lanes);
-                for i in 0..LANES {
-                    let alone = c.convert_with(&t, [scan[0][i], scan[1][i], scan[2][i]]);
-                    let got = [lanes[0][i], lanes[1][i], lanes[2][i]];
-                    let close = |ch: usize| (color::srgb_encode(alone[ch]) - color::srgb_encode(got[ch])).abs() < 1e-5;
-                    assert!((0..3).all(close), "{p:?}, channel {ch} at {:?}: {got:?}, alone {alone:?}", scan[ch][i]);
-                }
+                let scan: [[f32; 3]; LANES] = core::array::from_fn(|i| [lanes[0][i], lanes[1][i], lanes[2][i]]);
+                assert_same(&c, &t, &scan, &std::format!("{p:?}, channel {ch}"));
             }
         }
     }

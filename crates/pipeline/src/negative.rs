@@ -195,7 +195,7 @@ impl Pixels {
                     lane[i] = unit(m[0] * px[0] + m[1] * px[1] + m[2] * px[2]);
                 }
             }
-            self.converter.convert_lanes(&self.tables, &mut v);
+            self.converter.convert_lanes(&self.tables, &mut v, run.len());
             for (i, px) in run.iter_mut().enumerate() {
                 let p = [v[0][i], v[1][i], v[2][i]];
                 *px = self.back.map(|m| m[0] * p[0] + m[1] * p[1] + m[2] * p[2]);
@@ -780,16 +780,17 @@ mod tests {
     fn a_photo_of_any_width_converts_every_pixel_as_it_does_alone() {
         let mut s = DevelopSettings::default();
         s.negative.enabled = true;
+        let mut grey = s.clone();
+        grey.negative.preset = "Monochrome".into();
         // Narrower than a run of the row conversion, one run, and a last run that is not full.
-        for w in [1, LANES - 1, LANES, 2 * LANES + 3] {
+        for (s, w) in [&s, &grey].into_iter().flat_map(|s| [1, LANES - 1, LANES, 2 * LANES + 3].map(|w| (s, w))) {
             let mut raw = scan(w, 20);
             raw.data[w * 7] = [f32::NAN, 0.1, 0.1];
             let mut img = raw.clone();
-            apply(&mut img, &s);
-            let alone = pixel_converter(&s);
+            apply(&mut img, s);
+            let alone = pixel_converter(s);
             for (i, (a, b)) in raw.data.iter().zip(&img.data).enumerate() {
-                let a = alone(*a);
-                assert!((0..3).all(|c| (a[c] - b[c]).abs() < 1e-4), "width {w}, pixel {i}: {a:?} alone, {b:?} in the photo");
+                assert_eq!(alone(*a), *b, "width {w}, pixel {i}, preset {:?}", s.negative.preset);
             }
         }
     }
