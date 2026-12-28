@@ -475,6 +475,7 @@ impl LightcraftApp {
         if brush_stroke_ends_before(id) {
             self.cancel_brush_gesture();
         }
+        panels::masking::mixer::before_command(self, id, &params);
         // (seen before and after each command, so a selection changed and changed back between two
         // UI passes still counts as changed)
         self.selection_changes();

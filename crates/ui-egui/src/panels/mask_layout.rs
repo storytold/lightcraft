@@ -43,13 +43,20 @@ pub(super) const POINT_COLOR_GROUP: &str = "maskPointColor";
 pub(super) fn groups(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, m: &Mask) {
     for group in GROUPS {
         let changed = group_specs(group).any(|s| local_get(&m.adjust, s.id).abs() > f64::EPSILON);
-        if group_header(app, ui, m, (group.id, group.title, group.section), changed) {
+        if group_header(app, ui, m, (group.id, group.title, group.section), changed, false) {
             for s in group_specs(group) {
                 mask_local_scalar(app, ui, (photo, m.id), s, local_get(&m.adjust, s.id));
             }
         }
     }
-    let open = group_header(app, ui, m, (POINT_COLOR_GROUP, "Point Color", "pointColor"), !m.point_colors.is_empty());
+    if app.session.active() == Some(photo) && app.session.active_mask == Some(m.id) {
+        ui.push_id((super::mixer::GROUP, app.session.library_generation(), photo, m.id), |ui| {
+            if group_header(app, ui, m, (super::mixer::GROUP, "Color Mixer", "mixer"), !m.mixer.is_neutral(), true) {
+                super::mixer::show(app, ui, photo, m.id);
+            }
+        });
+    }
+    let open = group_header(app, ui, m, (POINT_COLOR_GROUP, "Point Color", "pointColor"), !m.point_colors.is_empty(), false);
     if open {
         super::super::edit::mask_point_color(app, ui, m.id, &m.point_colors);
     } else if app.ui.tool == "maskPointColor" {
@@ -61,16 +68,30 @@ pub(super) fn groups(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId,
 /// A group's header: it folds the group (kept in `mask_open_groups`) and has the mask's eye for its engine `section`
 /// (`mask.sectionEnabled`, one undo step; a section that is off keeps its values). A folded group that is `changed` says
 /// so. Returns whether the group is open.
-fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &Mask, (id, title, section): (&str, &str, &str), changed: bool) -> bool {
+fn group_header(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    m: &Mask,
+    (id, title, section): (&str, &str, &str),
+    changed: bool,
+    always_show_eye: bool,
+) -> bool {
     let open = app.ui.mask_group_open(id);
-    let (head, toggled) = crate::widgets::section_header(ui, id, title, open, Some(m.section_enabled(section)), false);
+    let on = m.section_enabled(section);
+    let (head, toggled) = if always_show_eye {
+        crate::widgets::section_header_with_eye(ui, id, title, open, on)
+    } else {
+        crate::widgets::section_header(ui, id, title, open, Some(on), false)
+    };
     if !open && changed {
         changed_mark(ui, head.rect, id);
     }
     // (a pass that only measures the panel sees the click too: it would toggle twice)
     if !measuring(ui) {
         if let Some(on) = toggled {
-            let _ = app.run("mask.sectionEnabled", json!({"id": m.id, "section": section, "enabled": on}));
+            if let Err(error) = app.run("mask.sectionEnabled", json!({"id": m.id, "section": section, "enabled": on})) {
+                app.toast_error(ui.ctx(), error);
+            }
         } else if head.clicked() {
             app.ui.toggle_mask_group(id);
         }

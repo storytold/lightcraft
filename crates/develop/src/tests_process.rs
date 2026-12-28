@@ -214,3 +214,23 @@ fn mask_point_colors_are_skipped_while_empty_and_old_masks_keep_their_json() {
     flat.point_colors.push(PointColor::default());
     assert!(flat.point_colors_are_neutral());
 }
+
+#[test]
+fn old_masks_keep_their_json_and_preview_hash_until_a_mixer_edit() {
+    let v = legacy();
+    let s = DevelopSettings::from_json(&v).unwrap();
+    assert_eq!(s.masks[0].mixer, Mixer::default());
+    assert_eq!(s.to_json()["masks"][0], v["masks"][0]);
+
+    let mut with_default = v;
+    with_default["masks"][0]["mixer"] = json!({});
+    assert_eq!(DevelopSettings::from_json(&with_default).unwrap().hash64(), s.hash64());
+
+    let mut edited = s.clone();
+    edited.masks[0].mixer.orange.sat = -40.0;
+    assert_ne!(edited.hash64(), s.hash64());
+    assert_eq!(DevelopSettings::from_json(&edited.to_json()).unwrap(), edited);
+    edited.masks[0].set_section_enabled("mixer", false);
+    assert!(edited.effective().masks[0].mixer.is_neutral());
+    assert_eq!(edited.masks[0].mixer.orange.sat, -40.0);
+}

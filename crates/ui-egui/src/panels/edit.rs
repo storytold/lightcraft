@@ -69,9 +69,11 @@ pub(crate) use histogram::histogram;
 use histogram::soft_proofing;
 use lens_blur::lens_blur;
 use mixer::mixer;
+pub(in crate::panels) use mixer::mixer_band_picker;
 pub(crate) use mixer::{MIXER_ADJUST, MIXER_GROUPS, MIXER_TABS, drop_hidden_mixer_tool, mask_point_color};
 #[cfg(test)]
 pub(crate) use sliders::reload_preview_only;
+pub(in crate::panels) use sliders::{SdkSliderDrag, apply_sdk_slider_event};
 pub use sliders::{apply_slider_out, sub_title};
 pub(crate) use sliders::{cancel_captured_slider, captured_slider_is_live, control, control_override, end_hidden_drag, preview_only_panel_notice};
 use sliders::{hdr_row, header_buttons, profile_menu, quick_develop, reset_tip, section};

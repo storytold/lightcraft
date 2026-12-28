@@ -15,7 +15,7 @@
 //! ([`crate::curve_stage`]). It replaces the mixer of V17 and earlier in [`crate::colorops::ColorOps`].
 
 use lightcraft_color::perceptual::{lab_to_lch, lch_to_lab, oklab_from_2020, oklab_to_2020};
-use lightcraft_develop::{DevelopSettings, Process, Treatment};
+use lightcraft_develop::{DevelopSettings, Mixer, Process, Treatment};
 
 use crate::mixer_stage_model as m;
 
@@ -137,7 +137,11 @@ impl MixerStage {
         if s.process.process() < Process::V18 || bw {
             return None;
         }
-        let sliders: Vec<(usize, f32)> = s.mixer.bands().iter().flat_map(|b| [b.hue, b.sat, b.lum]).enumerate().map(|(i, v)| (i, v as f32)).collect();
+        Self::from_mixer(&s.mixer)
+    }
+
+    fn from_mixer(mixer: &Mixer) -> Option<Self> {
+        let sliders: Vec<(usize, f32)> = mixer.bands().iter().flat_map(|b| [b.hue, b.sat, b.lum]).enumerate().map(|(i, v)| (i, v as f32)).collect();
         combine(&sliders).map(|table| MixerStage { chroma: CHROMA, light: LIGHT, table })
     }
 
@@ -174,6 +178,36 @@ impl MixerStage {
         let [l, c, h] = lab_to_lch(oklab_from_2020(d));
         let [dh, k, dl] = self.look(l, c, h);
         oklab_to_2020(lch_to_lab([(l + dl).max(0.0), c * k, h + dh]))
+    }
+}
+
+/// A mask's HSL mixer uses the same band model as the photo's process version.
+#[derive(Clone, Debug)]
+pub enum MaskMixer {
+    Legacy(Box<craft_develop::colorops::ColorOps>),
+    Measured(MixerStage),
+}
+
+impl MaskMixer {
+    pub(crate) fn new(mixer: &Mixer, process: Process) -> Option<Self> {
+        if mixer.is_neutral() {
+            return None;
+        }
+        if process >= Process::V18 {
+            MixerStage::from_mixer(mixer).map(Self::Measured)
+        } else {
+            let settings = craft_develop_model::DevelopSettings { mixer: crate::bridge::to_craft_mixer(mixer), ..Default::default() };
+            let ops = craft_develop::colorops::ColorOps::new(&settings);
+            Some(Self::Legacy(Box::new(ops)))
+        }
+    }
+
+    #[inline]
+    pub(crate) fn apply(&self, rgb: [f32; 3]) -> [f32; 3] {
+        match self {
+            Self::Legacy(ops) => ops.apply(rgb, 0.0, 0.0),
+            Self::Measured(stage) => stage.apply(rgb),
+        }
     }
 }
 

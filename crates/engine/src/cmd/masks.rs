@@ -1,8 +1,8 @@
 //! Masking and Remove (spot) commands on the active photo.
 
 use lightcraft_develop::{
-    BrushStroke, LocalAdjustments, MAX_COLOR_RANGE_SAMPLES, MAX_POINT_COLORS, MAX_RED_EYES, Mask, MaskComponent, MaskOp, MaskShape, PointColor,
-    RedEye, Spot, SpotMode,
+    BrushStroke, DevelopSettings, LocalAdjustments, MAX_COLOR_RANGE_SAMPLES, MAX_POINT_COLORS, MAX_RED_EYES, MIXER_BANDS, Mask, MaskComponent,
+    MaskOp, MaskShape, PointColor, RedEye, Spot, SpotMode, controls,
 };
 use lightcraft_geom::Point;
 use lightcraft_pipeline::Covered;
@@ -360,6 +360,41 @@ fn optional_index(p: &Value, key: &str, c: &str) -> Result<Option<usize>> {
 
 fn find(masks: &mut [Mask], id: u32, c: &str) -> Result<usize> {
     masks.iter().position(|m| m.id == id).ok_or_else(|| bad(c, format!("no mask {id}")))
+}
+
+fn set_color_section(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "mask.setColorSection";
+    let id = parse_mask_id(p.get("id").ok_or_else(|| bad(C, "missing `id`"))?, C)?;
+    let section = str_param(p, "section").ok_or_else(|| bad(C, "`section` must be a string"))?;
+    if section != "mixer" {
+        return Err(bad(C, format!("unknown color section {section:?} (valid: mixer)")));
+    }
+    let bands = p
+        .get("value")
+        .and_then(Value::as_object)
+        .filter(|v| v.len() == MIXER_BANDS.len())
+        .ok_or_else(|| bad(C, "`value` must contain exactly the eight mixer bands"))?;
+    // The global control table defines both the channel IDs and the slider limits.
+    let mut settings = DevelopSettings::default();
+    for band in MIXER_BANDS {
+        let channels = bands
+            .get(band)
+            .and_then(Value::as_object)
+            .filter(|v| v.len() == 3)
+            .ok_or_else(|| bad(C, format!("`value.{band}` must contain hue, sat and lum")))?;
+        for (channel, value) in channels {
+            let control = format!("mixer.{band}.{channel}");
+            let number = value.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(C, format!("`{control}` must be a finite number")))?;
+            if !controls::set(&mut settings, &control, number) {
+                return Err(bad(C, format!("unknown mixer control `{control}`")));
+            }
+        }
+    }
+    masks_edit(s, C, "Mask Color Mixer", |masks, _| {
+        let i = find(masks, id, C)?;
+        masks[i].mixer = settings.mixer;
+        Ok(())
+    })
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -851,7 +886,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Show/Hide Mask Section",
             [],
             None,
-            "{id?, section: tone|color|pointColor|effects|detail, enabled?: bool (default: toggle)} — the section's eye: off, its adjustments in this mask are kept but not applied",
+            "{id?, section: tone|color|mixer|pointColor|effects|detail, enabled?: bool (default: toggle)} — the section's eye: off, its adjustments in this mask are kept but not applied",
             has_active,
             |s, p| {
                 let section = str_param(p, "section").ok_or_else(|| bad("mask.sectionEnabled", "missing section"))?.to_string();
@@ -871,6 +906,15 @@ pub fn specs() -> Vec<CommandSpec> {
                     Ok(())
                 })
             }
+        ),
+        cmd!(
+            "mask.setColorSection",
+            "Set Mask Color Section",
+            [],
+            None,
+            "{id: id (mask), section: string (mixer), value: {red, orange, yellow, green, aqua, blue, purple, magenta}, interaction?: number} — replaces the mask's complete Color Mixer block. Each band is an object with numeric hue, sat and lum values, clamped to −100..100.",
+            has_active,
+            set_color_section
         ),
         cmd!(
             "mask.pointColor.pick",

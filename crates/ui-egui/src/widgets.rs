@@ -551,6 +551,23 @@ pub(crate) const EDITED_DOT_RADIUS: f32 = 3.0;
 /// (issue #5674) that is also the header's accessible description ("Changed") and the automation widget
 /// `sectionEdited:<id>`.
 pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: Option<bool>, edited: bool) -> (HitAreaOutput, Option<bool>) {
+    section_header_impl(ui, id, title, open, enabled, edited, false)
+}
+
+/// A section whose eye is always visible and reachable from the keyboard.
+pub(crate) fn section_header_with_eye(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: bool) -> (HitAreaOutput, Option<bool>) {
+    section_header_impl(ui, id, title, open, Some(enabled), false, true)
+}
+
+fn section_header_impl(
+    ui: &mut Ui,
+    id: &str,
+    title: &str,
+    open: bool,
+    enabled: Option<bool>,
+    edited: bool,
+    always_show_eye: bool,
+) -> (HitAreaOutput, Option<bool>) {
     let title = crate::i18n::tr(title);
     let t = Tokens::get(ui.ctx());
     let font = Tokens::role(ui, TypeRole::Title);
@@ -581,17 +598,22 @@ pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: O
         }
     }
     let mut toggled = None;
-    // shown while the pointer is anywhere on the header: `resp.hovered()` turns false as soon as the
+    // A hover-only eye shows while the pointer is anywhere on the header: `resp.hovered()` turns false as soon as the
     // pointer is over the eye itself (the eye is on top), which hid the eye before it could be
     // clicked (issue #316)
     if let Some(on) = enabled
-        && (ui.rect_contains_pointer(r) || !on)
+        && (always_show_eye || ui.rect_contains_pointer(r) || !on)
     {
         let eye = Rect::from_center_size(pos2(r.right() - 34.0, r.center().y), vec2(18.0, 18.0));
-        let er = HitArea::new(crate::i18n::tr("Show / hide").to_string(), ui.scope_id().with(("eye", id)))
+        let label = if always_show_eye {
+            crate::i18n::tr_format!("{title} — Show / hide", title = title)
+        } else {
+            crate::i18n::tr("Show / hide").to_string()
+        };
+        let er = HitArea::new(label, ui.scope_id().with(("eye", id)))
             .widget(format!("sectionEye:{id}"))
             .selected(on)
-            .show_at(ui, eye);
+            .show_at(ui, if always_show_eye { eye.expand(3.0) } else { eye });
         paint(ui.painter(), eye, Icon::Eye, if on { t.icon } else { t.text_disabled });
         if !on {
             ui.painter().line_segment([eye.left_bottom(), eye.right_top()], Stroke::new(1.5, t.text_disabled));

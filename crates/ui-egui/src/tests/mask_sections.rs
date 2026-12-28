@@ -62,6 +62,184 @@ fn click_eye(h: &mut Headless, section: &str) {
     h.step();
 }
 
+fn click(h: &mut Headless, id: &str) {
+    let r = h.request("ui.clickWidget", json!({"id": id}), T);
+    assert_eq!(r["ok"], true, "{id}: {r}");
+}
+
+fn key(h: &mut Headless, key: &str) {
+    for action in ["down", "up"] {
+        let r = h.request("ui.key", json!({"key": key, "action": action}), T);
+        assert_eq!(r["ok"], true, "{key}: {r}");
+    }
+}
+
+fn tab_to(h: &mut Headless, name: &str) -> egui::accesskit::NodeId {
+    let id = crate::control::widget_hit(&h.app, name).unwrap_or_else(|| panic!("missing widget {name}")).id.accesskit_id();
+    for _ in 0..96 {
+        if h.view.accesskit.as_ref().is_some_and(|tree| tree.focus == id) {
+            return id;
+        }
+        key(h, "Tab");
+    }
+    panic!("Tab did not reach {name}");
+}
+
+fn pointer(h: &mut Headless, pos: egui::Pos2, pressed: bool) {
+    h.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+    h.step();
+}
+
+/// Move the real track while keeping the pointer down so the test can examine its live settings.
+fn drag_saturation(h: &mut Headless) -> egui::Pos2 {
+    let track = crate::control::widget_rect(&h.app, "slider:maskMixer.sat").expect("mask mixer saturation track");
+    let start = track.center();
+    let end = start + egui::vec2(track.width() / 4.0, 0.0);
+    h.events.push(egui::Event::PointerMoved(start));
+    h.step();
+    pointer(h, start, true);
+    for fraction in [0.5, 1.0] {
+        h.events.push(egui::Event::PointerMoved(start.lerp(end, fraction)));
+        h.step();
+    }
+    end
+}
+
+#[test]
+fn mask_mixer_keyboard_can_fold_bypass_and_edit_a_color_band() {
+    use egui::accesskit::{Role, Toggled};
+
+    let mut h = mask_panel();
+    h.view.ctx.enable_accesskit();
+    h.events.push(egui::Event::PointerGone);
+    h.step();
+
+    let disclosure = tab_to(&mut h, "section:maskMixer");
+    key(&mut h, "Enter");
+    let tree = h.view.accesskit.as_ref().unwrap();
+    assert_eq!(tree.focus, disclosure);
+    assert!(tree.nodes.iter().any(|(id, node)| *id == disclosure && node.role() == Role::DisclosureTriangle && node.is_expanded() == Some(true)));
+
+    let eye = tab_to(&mut h, "sectionEye:maskMixer");
+    key(&mut h, "Space");
+    let tree = h.view.accesskit.as_ref().unwrap();
+    assert_eq!(tree.focus, eye);
+    assert!(tree.nodes.iter().any(|(id, node)| *id == eye && node.toggled() == Some(Toggled::False)));
+    assert!(!mask(&h).section_enabled("mixer"));
+
+    tab_to(&mut h, "maskMixerBand:red");
+    key(&mut h, "ArrowRight");
+    let orange = crate::control::widget_hit(&h.app, "maskMixerBand:orange").unwrap().id.accesskit_id();
+    assert_eq!(h.view.accesskit.as_ref().unwrap().focus, orange);
+    key(&mut h, "Space");
+    assert!(
+        h.view
+            .accesskit
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(id, node)| { *id == orange && node.role() == Role::RadioButton && node.toggled() == Some(Toggled::True) })
+    );
+
+    tab_to(&mut h, "slider:maskMixer.hue");
+    key(&mut h, "ArrowUp");
+    let m = mask(&h);
+    assert!(m.mixer.orange.hue > 0.0 && m.mixer.red == Default::default());
+    assert!(m.effective().mixer.is_neutral(), "the eye bypasses the stored edit");
+}
+
+#[test]
+fn mask_mixer_drag_edits_only_the_selected_band_and_preserves_undo() {
+    use crate::panels::detail::overlay_shown;
+
+    let mut h = mask_panel();
+    let other = mask(&h);
+    exec(&mut h, "mask.add", json!({"kind": "radial"}));
+    let selected = mask(&h);
+    let photo = h.app.session.active().unwrap();
+    let before = h.app.session.develop_of(photo).unwrap();
+    assert!(overlay_shown(&h.app, &selected));
+    click(&mut h, "section:maskMixer");
+    click(&mut h, "maskMixerBand:blue");
+    let undo = h.app.session.undo.len();
+    let end = drag_saturation(&mut h);
+    assert!(mask(&h).mixer.blue.sat > selected.mixer.blue.sat, "the renderer has the proposed mixer while the button is still down");
+    assert!(h.app.session.interaction.is_some());
+    assert_eq!(h.app.session.undo.len(), undo);
+    pointer(&mut h, end, false);
+    h.step();
+
+    let edited = mask(&h);
+    let after = h.app.session.develop_of(photo).unwrap();
+    assert!(edited.mixer.blue.sat > selected.mixer.blue.sat);
+    let mut expected = selected;
+    expected.mixer.blue.sat = edited.mixer.blue.sat;
+    assert_eq!(edited, expected);
+    assert_eq!(after.mixer, before.mixer);
+    assert_eq!(after.masks.iter().find(|m| m.id == other.id), Some(&other));
+    assert!(!overlay_shown(&h.app, &edited), "a mixer-only adjustment is visible without the automatic overlay");
+    assert!(h.app.session.interaction.is_none());
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(h.app.session.develop_of(photo).unwrap().masks, before.masks);
+    exec(&mut h, "edit.redo", json!({}));
+    assert_eq!(h.app.session.develop_of(photo).unwrap().masks, after.masks);
+}
+
+#[test]
+fn cancelling_or_switching_masks_discards_the_live_mixer_edit() {
+    for switch in [false, true] {
+        let mut h = mask_panel();
+        let other = mask(&h).id;
+        exec(&mut h, "mask.add", json!({"kind": "radial"}));
+        let selected = mask(&h).id;
+        let photo = h.app.session.active().unwrap();
+        let before = h.app.session.develop_of(photo).unwrap();
+        let undo = h.app.session.undo.len();
+        click(&mut h, "section:maskMixer");
+        let end = drag_saturation(&mut h);
+        assert!(!mask(&h).mixer.is_neutral());
+
+        if switch {
+            exec(&mut h, "mask.select", json!({"id": other}));
+            assert_eq!(h.app.session.active_mask, Some(other));
+            // Even switching back before the old button comes up cannot revive its edit.
+            exec(&mut h, "mask.select", json!({"id": selected}));
+        } else {
+            key(&mut h, "Escape");
+        }
+        assert!(h.app.session.interaction.is_none());
+        assert!(h.app.ui.dragging_interaction.is_none());
+        assert_eq!(h.app.session.develop_of(photo).unwrap().masks, before.masks);
+        pointer(&mut h, end, false);
+        assert_eq!(h.app.session.develop_of(photo).unwrap().masks, before.masks);
+        assert_eq!(h.app.session.undo.len(), undo);
+    }
+}
+
+#[test]
+fn switching_masks_retires_the_mask_mixer_number_draft() {
+    let mut h = mask_panel();
+    let other = mask(&h).id;
+    exec(&mut h, "mask.add", json!({"kind": "radial"}));
+    let selected = mask(&h).id;
+    let photo = h.app.session.active().unwrap();
+    let before = h.app.session.develop_of(photo).unwrap();
+
+    click(&mut h, "section:maskMixer");
+    click(&mut h, "maskMixerBand:green");
+    click(&mut h, "sliderValue:maskMixer.lum");
+    assert_eq!(h.request("ui.key", json!({"key": "A", "cmd": true}), T)["ok"], true);
+    assert_eq!(h.request("ui.text", json!({"text": "45"}), T)["ok"], true);
+    assert!(crate::control::widget_hit(&h.app, "sliderField:maskMixer.lum").is_some());
+    exec(&mut h, "mask.select", json!({"id": other}));
+    key(&mut h, "Enter");
+    exec(&mut h, "mask.select", json!({"id": selected}));
+    key(&mut h, "Enter");
+    assert_eq!(h.app.session.develop_of(photo).unwrap().masks, before.masks);
+}
+
 #[test]
 fn every_local_slider_sits_under_the_header_of_its_engine_section() {
     for s in LOCAL {

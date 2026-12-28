@@ -1774,11 +1774,14 @@ pub struct Mask {
     /// unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub point_colors: Vec<PointColor>,
+    /// HSL adjustments for the eight colour bands, applied inside this mask.
+    #[serde(skip_serializing_if = "Mixer::is_neutral")]
+    pub mixer: Mixer,
 }
 
 impl Mask {
     /// The section names a mask's eyes can switch off.
-    pub const SECTIONS: [&'static str; 5] = ["tone", "color", "pointColor", "effects", "detail"];
+    pub const SECTIONS: [&'static str; 6] = ["tone", "color", "mixer", "pointColor", "effects", "detail"];
 
     /// True when the section's eye is on (every section is, by default).
     pub fn section_enabled(&self, section: &str) -> bool {
@@ -1796,7 +1799,7 @@ impl Mask {
     /// This mask as rendered: the fields of every section whose eye is off are neutral (the stored values stay).
     /// Sections of the sliders in [`LocalAdjustments`]: tone = exposure, contrast, highlights, shadows, whites,
     /// blacks; color = temp, tint, hue, saturation, color_hue, color_sat; effects = texture, clarity, dehaze,
-    /// grain; detail = sharpness, noise, moire, defringe; pointColor = `point_colors`. `amount` (the
+    /// grain; detail = sharpness, noise, moire, defringe; mixer = `mixer`; pointColor = `point_colors`. `amount` (the
     /// mask's strength) belongs to no section.
     pub fn effective(&self) -> std::borrow::Cow<'_, Mask> {
         if self.disabled_sections.is_empty() {
@@ -1820,6 +1823,9 @@ impl Mask {
         }
         if !self.section_enabled("pointColor") {
             m.point_colors.clear();
+        }
+        if !self.section_enabled("mixer") {
+            m.mixer = Mixer::default();
         }
         std::borrow::Cow::Owned(m)
     }
@@ -1854,6 +1860,7 @@ impl Default for Mask {
             on_photo: true,
             disabled_sections: Vec::new(),
             point_colors: Vec::new(),
+            mixer: Mixer::default(),
         }
     }
 }

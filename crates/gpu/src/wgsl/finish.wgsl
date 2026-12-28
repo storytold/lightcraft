@@ -292,13 +292,13 @@ fn mstage_look(keys: u32, l: f32, c: f32, h: f32) -> vec3<f32> {
 }
 
 // `MixerStage::apply`: the colour mixer, through OkLCh.
-fn mixer_stage(d: vec3<f32>) -> vec3<f32> {
+fn mixer_stage(d: vec3<f32>, offset: u32) -> vec3<f32> {
     let lab = oklab(d);
     let l = lab.x;
     let c = sqrt(lab.y * lab.y + lab.z * lab.z);
     // atan2(0, 0) is undefined in WGSL; the CPU's gives 0
     let h = select(atan2(lab.z, lab.y), 0.0, c == 0.0);
-    let r = mstage_look(pu(F_MSTAGE_OFF), l, c, h);
+    let r = mstage_look(offset, l, c, h);
     let h2 = h + r.x;
     let c2 = c * r.y;
     return oklab_inv(vec3<f32>(max(l + r.z, 0.0), c2 * cos(h2), c2 * sin(h2)));
@@ -609,6 +609,56 @@ fn mask_points(d_in: vec3<f32>, i: u32, n: u32, nm: u32) -> vec3<f32> {
     return d;
 }
 
+// The earlier mixer, with three rows of eight coefficients in hue, saturation, luminance order.
+fn legacy_mixer(lch: vec3<f32>, offset: u32, masked: bool) -> vec3<f32> {
+    let w = band_weights(lch.z);
+    var dh = 0.0;
+    var ds = 0.0;
+    var dl = 0.0;
+    for (var i = 0u; i < 8u; i++) {
+        if (masked) {
+            dh += w[i] * aux[offset + i];
+            ds += w[i] * aux[offset + 8u + i];
+            dl += w[i] * aux[offset + 16u + i];
+        } else {
+            dh += w[i] * pf(F_MIX_HUE + i);
+            ds += w[i] * pf(F_MIX_SAT + i);
+            dl += w[i] * pf(F_MIX_LUM + i);
+        }
+    }
+    let chroma_w = min(lch.y / 0.12, 1.0);
+    return vec3<f32>(
+        lch.x + dl * chroma_w * sqrt(max(lch.x, 0.05)),
+        lch.y * max(1.0 + ds, 0.0),
+        lch.z + dh * chroma_w,
+    );
+}
+
+fn mask_mixers(d_in: vec3<f32>, i: u32, n: u32) -> vec3<f32> {
+    var d = d_in;
+    let head = pu(F_MASK_MIX_OFF);
+    for (var k = 0u; k < pu(F_MASK_MIX_COUNT); k++) {
+        let record = head + 3u * k;
+        let alpha = masks[u32(aux[record]) * n + i];
+        if (alpha <= 0.0) {
+            continue;
+        }
+        let off = u32(aux[record + 1u]);
+        var mixed: vec3<f32>;
+        if (aux[record + 2u] != 0.0) {
+            mixed = mixer_stage(d, off);
+        } else {
+            let lab = oklab(d);
+            let c = sqrt(lab.y * lab.y + lab.z * lab.z);
+            let h = select(atan2(lab.z, lab.y), 0.0, c == 0.0);
+            let lch = legacy_mixer(vec3<f32>(lab.x, c, h), off, true);
+            mixed = oklab_inv(vec3<f32>(lch.x, lch.y * cos(lch.z), lch.y * sin(lch.z)));
+        }
+        d = d + alpha * (mixed - d);
+    }
+    return d;
+}
+
 // `ColorOps::apply`.
 fn color_ops(rgb: vec3<f32>, local_sat: f32, local_hue: f32) -> vec3<f32> {
     if (pu(F_OPS_IDENTITY) != 0u && local_sat == 0.0 && local_hue == 0.0) {
@@ -621,19 +671,10 @@ fn color_ops(rgb: vec3<f32>, local_sat: f32, local_hue: f32) -> vec3<f32> {
     // GPUs, which a later lightening such as the vignette then shows); the CPU's atan2 gives 0
     var h = select(atan2(lab0.z, lab0.y), 0.0, c == 0.0);
     if (pu(F_MIXER) != 0u) {
-        let w = band_weights(h);
-        var dh = 0.0;
-        var ds = 0.0;
-        var dl = 0.0;
-        for (var i = 0u; i < 8u; i++) {
-            dh += w[i] * pf(F_MIX_HUE + i);
-            ds += w[i] * pf(F_MIX_SAT + i);
-            dl += w[i] * pf(F_MIX_LUM + i);
-        }
-        let chroma_w = min(c / 0.12, 1.0);
-        h += dh * chroma_w;
-        c *= max(1.0 + ds, 0.0);
-        l += dl * chroma_w * sqrt(max(l, 0.05));
+        let lch = legacy_mixer(vec3<f32>(l, c, h), 0u, false);
+        l = lch.x;
+        c = lch.y;
+        h = lch.z;
     }
     for (var k = 0u; k < pu(F_NPC); k++) {
         let r = point_color(k, vec3<f32>(l, c, h));
@@ -1379,7 +1420,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // --- process V18: the colour mixer, then Whites and the tone curves
     if (pu(F_MSTAGE) != 0u) {
-        d = mixer_stage(d);
+        d = mixer_stage(d, pu(F_MSTAGE_OFF));
     }
     if (pu(F_STAGE) != 0u) {
         d = curve_stage(d);
@@ -1392,7 +1433,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         d = oklab_inv(vec3<f32>(lab.x, lab.y + tint_dir.x * 0.08 * tint_amt, lab.z + tint_dir.y * 0.08 * tint_amt));
     }
 
-    // --- the masks' own Point Color, in mask order, each weighted by its alpha
+    // --- the masks' own HSL mixers and Point Color, each weighted by its alpha
+    if (pu(F_MASK_MIX_COUNT) != 0u) {
+        d = mask_mixers(d, i, n);
+    }
     if (pu(F_HAS_MPC) != 0u) {
         d = mask_points(d, i, n, nm);
     }

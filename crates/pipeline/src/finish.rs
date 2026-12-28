@@ -10,6 +10,7 @@ use lightcraft_raster::Rgba8;
 use crate::colorops::{ColorOps, PointK};
 use crate::geometry::Frame;
 use crate::local::log_lum;
+use crate::mixer_stage::MaskMixer;
 use crate::output::{DeepImage, DeepSamples, OutputDepth, OutputSpace, OutputTrc};
 use crate::tone::ToneMap;
 use crate::{Prepared, SourceInfo, for_rows};
@@ -407,6 +408,8 @@ pub struct FinishParams {
     pub sample_at_curve_stage: bool,
     /// Refine Saturation as 0..1 (1 = the curves' own saturation).
     pub refine_sat: f32,
+    /// Active local HSL mixers by index in the evaluated masks, in compositing order.
+    pub mask_mixers: Vec<(usize, MaskMixer)>,
     /// The visible masks' own Point Color samples that change something, by [`crate::masks::Evaluated::id`]; empty
     /// for a photo without any (and for a black & white one, which has no Point Color), which then renders exactly
     /// as before.
@@ -564,6 +567,15 @@ impl FinishParams {
             sample_at_curve_stage: false,
             curve_stage: curve_stage_for(s, proraw.is_some()),
             refine_sat: (s.curve.refine_saturation / 100.0).clamp(0.0, 1.0) as f32,
+            mask_mixers: if crate::is_bw(s) {
+                Vec::new()
+            } else {
+                crate::masks::evaluated(&s.masks, frame, w, h)
+                    .enumerate()
+                    .filter(|(_, m)| m.adjust.amount > 0.0 && m.section_enabled("mixer"))
+                    .filter_map(|(index, m)| MaskMixer::new(&m.mixer, s.process.process()).map(|mixer| (index, mixer)))
+                    .collect()
+            },
             mask_points: if crate::is_bw(s) {
                 Vec::new()
             } else {
@@ -1107,6 +1119,15 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
             if let Some((dir, amt)) = local.tint {
                 let lab = lightcraft_color::perceptual::oklab_from_2020(d);
                 d = lightcraft_color::perceptual::oklab_to_2020([lab[0], lab[1] + dir[0] * 0.08 * amt, lab[2] + dir[1] * 0.08 * amt]);
+            }
+
+            // Apply each HSL mixer to the current colour and blend by its own alpha, including Amount.
+            for (index, mixer) in &fp.mask_mixers {
+                let alpha = p.masks[*index].alpha.data[i];
+                if alpha > 0.0 {
+                    let mixed = mixer.apply(d);
+                    d = std::array::from_fn(|c| d[c] + alpha * (mixed[c] - d[c]));
+                }
             }
 
             // the masks' own Point Color, in mask order, each weighted by its alpha

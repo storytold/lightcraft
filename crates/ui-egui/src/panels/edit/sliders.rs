@@ -115,7 +115,7 @@ fn finish_captured_drag(app: &mut LightcraftApp, drag: &SliderInteraction, comma
 
 /// An SDK gesture must still own the original photo and engine interaction when later events arrive.
 #[derive(Clone)]
-pub(super) struct SdkSliderDrag {
+pub(in crate::panels) struct SdkSliderDrag {
     gesture: GestureId,
     photo: PhotoId,
     drag: SliderInteraction,
@@ -126,16 +126,16 @@ impl SdkSliderDrag {
         if app.session.active() == Some(self.photo) { captured_serial(app, &self.drag) } else { None }
     }
 
-    pub(super) fn is_live(&self, app: &LightcraftApp) -> bool {
+    pub(in crate::panels) fn is_live(&self, app: &LightcraftApp) -> bool {
         self.serial(app).is_some()
     }
 
-    pub(super) fn cancel(&self, app: &mut LightcraftApp) -> Result<(), String> {
+    pub(in crate::panels) fn cancel(&self, app: &mut LightcraftApp) -> Result<(), String> {
         finish_captured_drag(app, &self.drag, "develop.cancelInteraction")
     }
 }
 
-pub(super) fn apply_sdk_slider_event(
+pub(in crate::panels) fn apply_sdk_slider_event(
     app: &mut LightcraftApp,
     ctx: &egui::Context,
     key: egui::Id,

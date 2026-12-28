@@ -1965,6 +1965,55 @@ fn mask_point_color_matches() {
     check("mask point colour, B&W", &src, &raw, &s, &req);
 }
 
+#[test]
+fn mask_hsl_mixer_matches_for_legacy_and_measured_processes() {
+    use lightcraft_develop::{Hsl, LocalAdjustments, Mixer};
+
+    if !gpu() {
+        return;
+    }
+    let mask = |id, x, amount| Mask {
+        id,
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::Radial { center: Point::new(x, 0.5), rx: 0.4, ry: 0.4, angle: 0.0, feather: 70.0, invert: false },
+        }],
+        adjust: LocalAdjustments { amount, ..Default::default() },
+        ..Default::default()
+    };
+    let warm = Mixer { orange: Hsl { hue: 65.0, sat: -70.0, lum: 40.0 }, ..Default::default() };
+    let cool = Mixer { blue: Hsl { hue: -75.0, sat: 50.0, lum: -30.0 }, ..Default::default() };
+    let mut s = DevelopSettings {
+        masks: vec![
+            mask(1, 0.5, 100.0),
+            Mask { mixer: cool, disabled_sections: vec!["mixer".into()], ..mask(2, 0.4, 100.0) },
+            Mask { mixer: warm, ..mask(3, 0.4, 65.0) },
+            Mask { mixer: cool, ..mask(4, 0.6, 140.0) },
+        ],
+        ..Default::default()
+    };
+    let src = Arc::new(Rgb32f::from_fn(180, 120, |_, y| if y < 60 { [0.30, 0.16, 0.05] } else { [0.04, 0.10, 0.40] }));
+    let info = SourceInfo::default();
+    let req = RenderRequest::fit(180, 120);
+    let mut neutral = s.clone();
+    neutral.masks.iter_mut().for_each(|m| m.mixer = Mixer::default());
+    for process in [Process::V17, Process::LATEST] {
+        s.process = process.version();
+        neutral.process = s.process;
+        check("masked HSL mixer", &src, &info, &s, &req);
+        let cpu = render(&src, &info, &s, &req).image;
+        let plain = render(&src, &info, &neutral, &req).image;
+        assert_ne!(cpu.data, plain.data, "{process:?}");
+    }
+    s.treatment = Treatment::Bw;
+    neutral.treatment = Treatment::Bw;
+    let gpu = lightcraft_gpu::render(&src, &info, &s, &req, None).expect("GPU B&W mixer render");
+    let plain = lightcraft_gpu::render(&src, &info, &neutral, &req, None).expect("GPU B&W render");
+    assert_eq!(gpu.image.data, plain.image.data);
+}
+
 /// Issue #323: windows of a zoomed frame. The GPU renders the window like the CPU does: the
 /// vignette and airlight belong to the whole frame, spots grow the window they work on.
 #[test]

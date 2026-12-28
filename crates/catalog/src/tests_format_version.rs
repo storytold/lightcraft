@@ -1,7 +1,7 @@
 //! Issue #102: catalog format versions. Older formats load and are upgraded; a newer format is
 //! refused with a clear error and left untouched (never read in part, truncated or set aside).
 
-use crate::journal::{FORMATS, LOG, SNAPSHOT, VERSION, encode_record};
+use crate::journal::{FORMATS, LOG, MASK_MIXER_FORMAT_VERSION, SNAPSHOT, VERSION, encode_record};
 use crate::*;
 use lightcraft_develop::{Mask, PointColor};
 
@@ -1013,6 +1013,7 @@ fn fixture(version: u32) -> Option<(&'static str, &'static str)> {
         9 => Some((include_str!("fixtures/v9-catalog.snap.json"), include_str!("fixtures/v9-catalog.log.jsonl"))),
         36 => Some((include_str!("fixtures/v36-catalog.snap.json"), include_str!("fixtures/v36-catalog.log.jsonl"))),
         37 => Some((include_str!("fixtures/v37-catalog.snap.json"), include_str!("fixtures/v37-catalog.log.jsonl"))),
+        38 => Some((include_str!("fixtures/v38-catalog.snap.json"), include_str!("fixtures/v38-catalog.log.jsonl"))),
         _ => None,
     }
 }
@@ -1230,6 +1231,76 @@ fn older_catalogs_already_carrying_mask_effects_require_an_upgrade() {
                 assert!(!catalog.photo(id).unwrap().history.last().unwrap().settings.masks.is_empty());
             }
         }
+    }
+}
+
+#[test]
+fn masked_mixer_waits_for_the_snapshot_upgrade_and_replays() {
+    let (base, log, _) = legacy_parts();
+    let id = base.photos().next().unwrap().id;
+    let previous = MASK_MIXER_FORMAT_VERSION - 1;
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(previous, &base, ""));
+    files.set(LOG, log.into_bytes());
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, _, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+
+    let plain = DevelopSettings { masks: vec![Mask { id: 1, ..Default::default() }], ..Default::default() };
+    let mut mixed = plain.clone();
+    mixed.masks[0].mixer.orange.sat = 40.0;
+    let mixer = mixed.masks[0].mixer;
+    let edit = |settings| Op::SetDevelop { id, settings: Arc::new(settings), label: "Mask Color Mixer".into(), edited: None };
+    let step = HistoryStep { label: "Mask Color Mixer".into(), settings: Arc::new(mixed.clone()), start: false };
+    let change = Op::Batch { ops: vec![edit(mixed), Op::PushHistory { id, step }] };
+
+    let before = files.get(LOG);
+    assert!(journal.needs_snapshot_for(std::slice::from_ref(&change)));
+    assert!(journal.append(std::slice::from_ref(&change)).is_err());
+    assert_eq!(files.get(LOG), before);
+    journal.append(&[edit(plain)]).unwrap();
+    drop(journal);
+
+    let (mut journal, catalog, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(report.upgraded_from, Some(previous));
+    assert!(catalog.photo(id).unwrap().develop.masks[0].mixer.is_neutral());
+    assert!(!journal.needs_snapshot_for(std::slice::from_ref(&change)));
+    journal.append(&[change]).unwrap();
+    drop(journal);
+    let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+    let photo = reopened.photo(id).unwrap();
+    assert_eq!(photo.develop.masks[0].mixer, mixer);
+    assert_eq!(photo.history.last().unwrap().settings.masks[0].mixer, mixer);
+}
+
+#[test]
+fn older_catalogs_already_carrying_a_masked_mixer_require_an_upgrade() {
+    let (base, _, _) = legacy_parts();
+    let id = base.photos().next().unwrap().id;
+    let previous = MASK_MIXER_FORMAT_VERSION - 1;
+    let mut mask = Mask { id: 1, ..Default::default() };
+    mask.mixer.blue.hue = -30.0;
+    let mixer = mask.mixer;
+    let settings = Arc::new(DevelopSettings { masks: vec![mask], ..Default::default() });
+    let op = Op::PushHistory { id, step: HistoryStep { label: "Mask Color Mixer".into(), settings, start: false } };
+    let mut edited = base.clone();
+    edited.apply(op.clone()).unwrap();
+
+    for (snapshot, log) in
+        [(snap_at(previous, &base, ""), format!("{}\n", encode_record(3, &op)).into_bytes()), (snap_at(previous, &edited, ""), vec![])]
+    {
+        let files = MemStore::new();
+        files.set(SNAPSHOT, snapshot.clone());
+        files.set(LOG, log.clone());
+        let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+        let error = Journal::open(Box::new(blocked)).err().expect("masked mixer adjustments require the upgrade");
+        assert!(matches!(error, CatalogError::Io(message) if message.contains("can't be upgraded")));
+        assert_eq!((files.get(SNAPSHOT), files.get(LOG)), (Some(snapshot), Some(log)));
+
+        let (_, _, report) = Journal::open(Box::new(files.clone())).unwrap();
+        assert_eq!(report.upgraded_from, Some(previous));
+        let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+        assert_eq!(reopened.photo(id).unwrap().history.last().unwrap().settings.masks[0].mixer, mixer);
     }
 }
 
