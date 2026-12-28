@@ -248,6 +248,7 @@
   "lens_blur": {
     "area": null,
     "blur_strokes": [],
+    "bokeh": "circle",
     "boost": 0.0,
     "enabled": false,
     "amount": 0.0,

@@ -2383,6 +2383,81 @@ fn a_renamed_export_folder_prompts_for_a_replacement() {
     assert!(matches!(&app.ui.dialog, Some(Dialog::Export { dir, photos: None, .. }) if std::path::Path::new(dir) == replacement));
 }
 
+/// A control caller of Export with Previous to a saved folder is answered once the folder has been checked: with the
+/// files written, the Export dialog it opened, or the error, which the window still shows (issue #5729).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn export_previous_answers_a_control_caller_when_the_folder_check_ends() {
+    use crate::control::{ControlRequest, Outcome};
+    use std::sync::{Arc, Mutex};
+
+    let base = tempfile::tempdir().unwrap();
+    let previous = base.path().join("exports");
+    std::fs::create_dir(&previous).unwrap();
+    let written = Arc::new(Mutex::new(Vec::<String>::new()));
+    let writer = written.clone();
+    let services = crate::Services {
+        write: Some(Box::new(move |path, _| {
+            writer.lock().unwrap().push(path.to_owned());
+            Ok(())
+        })),
+        ..Default::default()
+    };
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let last = json!({"dir": previous.to_str().unwrap(), "format": "png", "width": 32});
+    app.session.last_export = Some(last.clone());
+    let first = app.session.visible_cloned()[0];
+    app.run("library.select", json!({"ids": [first.0]})).unwrap();
+    let ctx = egui::Context::default();
+    let t = Duration::from_secs(10);
+    let ask = |app: &mut LightcraftApp| {
+        let (request, reply) = ControlRequest::new("engine.execute", json!({"command": "app.exportPrevious"}));
+        let outcome = crate::control::handle(app, &ctx, &request);
+        assert!(matches!(outcome, Outcome::Later), "answered when the check ends, not with a background marker");
+        reply
+    };
+
+    // the folder is there: the answer names the files written
+    let reply = ask(&mut app);
+    assert!(crate::tasks::wait(&mut app, &ctx, t));
+    let answer = reply.try_recv().unwrap();
+    assert_eq!(answer["ok"], true, "{answer}");
+    let files = answer["result"]["files"].as_array().cloned().unwrap_or_default();
+    assert_eq!(files.len(), 1, "{answer}");
+    assert!(written.lock().unwrap().iter().any(|w| Some(w.as_str()) == files[0]["path"].as_str()), "{answer}");
+
+    // the settings change during the check: the caller gets the refusal, and the window still says it
+    written.lock().unwrap().clear();
+    app.ui.toast = None;
+    let reply = ask(&mut app);
+    app.session.last_export = Some(json!({"dir": previous.to_str().unwrap(), "format": "jpeg"}));
+    assert!(crate::tasks::wait(&mut app, &ctx, t));
+    let answer = reply.try_recv().unwrap();
+    assert_eq!(answer["ok"], false, "{answer}");
+    let toast = app.ui.toast.take().map(|t| t.0).unwrap_or_default();
+    assert!(!toast.is_empty() && answer["error"].as_str() == Some(toast.as_str()), "{answer} / {toast}");
+    assert!(written.lock().unwrap().is_empty());
+
+    // the saved folder is now a file: the caller gets the error, and the window still says it
+    std::fs::remove_dir(&previous).unwrap();
+    std::fs::write(&previous, b"not a folder").unwrap();
+    app.session.last_export = Some(last.clone());
+    let reply = ask(&mut app);
+    assert!(crate::tasks::wait(&mut app, &ctx, t));
+    let answer = reply.try_recv().unwrap();
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert!(app.ui.toast.take().is_some_and(|t| answer["error"].as_str() == Some(t.0.as_str())), "{answer}");
+    assert!(written.lock().unwrap().is_empty());
+
+    // the folder is gone: the caller is told the Export dialog opened to choose another
+    std::fs::remove_file(&previous).unwrap();
+    let reply = ask(&mut app);
+    assert!(crate::tasks::wait(&mut app, &ctx, t));
+    let answer = reply.try_recv().unwrap();
+    assert_eq!(answer["result"]["dialog"], "export", "{answer}");
+    assert!(app.ui.dialog.is_some());
+}
+
 /// The Export dialog hands its batch to a worker thread: the UI keeps drawing frames, shows
 /// progress, and reports the result when the files are written.
 #[test]
@@ -5456,7 +5531,7 @@ fn import_review_dialog() {
     assert_eq!(r["ok"], true, "{r}");
     if let Some(crate::state::Dialog::Import { opts }) = &mut h.app.ui.dialog {
         assert_eq!(opts.selected_paths().len(), 4, "duplicate and unchecked photo left out");
-        opts.new_album = "Card 1".into();
+        opts.new_album = Some("Card 1".into());
         opts.keywords = "cardone, 2026".into();
     } else {
         panic!("no import dialog");
@@ -6000,7 +6075,7 @@ fn a_refused_backup_folder_creates_no_album() {
         opts.set_transfer(true, false);
         opts.destination = dest.to_string_lossy().to_string();
         opts.backup = dest.join("bk").to_string_lossy().to_string();
-        opts.new_album = "Backup refused".into();
+        opts.new_album = Some("Backup refused".into());
     } else {
         panic!("no import dialog");
     }
@@ -6250,7 +6325,8 @@ fn display_profile_converts_previews() {
     use crate::render::Slot;
     let dir = std::env::temp_dir().join(format!("lightcraft-display-ui-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let p3 = dir.join("p3.icc");
+    // The command, the saved setting and the loader must agree on the exact filename.
+    let p3 = dir.join("p3.icc\u{a0}");
     std::fs::write(&p3, lightcraft_codecs::icc::write_named(lightcraft_codecs::NamedSpace::DisplayP3)).unwrap();
     let bad = dir.join("bad.icc");
     std::fs::write(&bad, b"not a profile").unwrap();
@@ -6475,7 +6551,12 @@ fn settings_dialog_by_keyboard_and_clicks() {
     assert!(!h.app.ui.settings.film_names);
     h.request("ui.clickWidget", json!({"id": "button:settingsGridBadges-1"}), t);
     assert_eq!(h.app.ui.settings.grid_badges, crate::state::GridBadges::Always);
-    h.request("ui.scroll", json!({"dy": 700.0}), t);
+    // Back to the top of the tab, deterministically: a large wheel delta clamps the scroll
+    // offset to 0 no matter how tall the appearance cards are (the -700 wheel above animates,
+    // so undoing it by an equal and opposite delta can leave a residual offset on fonts whose
+    // metrics differ — FreeBSD's, for one — which would clip the rows at the top of the
+    // next tab).
+    h.request("ui.scroll", json!({"dy": 100000.0}), t);
     for _ in 0..4 {
         h.step();
     }

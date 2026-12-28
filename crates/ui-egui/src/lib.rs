@@ -15,6 +15,10 @@ pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
     ..craft_update::suite::LIGHTCRAFT
 };
 
+// Auto Import's invisible suffix on its undo labels between batches, so its finish can tell its own commits from other
+// callers' commits made in the same window (kept by the engine, whose outputs never show it).
+pub(crate) use lightcraft_engine::{auto_import_undo_tag, strip_auto_import_undo_tag, undo_label_text};
+
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agents;
 pub mod brush_live;
@@ -37,12 +41,15 @@ mod fuji_recipe;
 pub mod headless;
 pub mod i18n;
 pub mod icons;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod immich;
 pub mod lens_db;
 pub mod library_open;
 pub mod lightroom_import;
 pub mod links;
 pub mod loupe_timing;
 pub mod menus;
+mod metadata_read;
 pub mod missing_count;
 mod missing_sweep;
 pub mod motion;
@@ -214,6 +221,11 @@ pub struct LightcraftApp {
     smart_rules_refocus: dialogs::rules_editor::rules_reorder::Refocus,
     /// Quit Anyway was chosen: the window may close with unsaved changes.
     pub quit_confirmed: bool,
+    /// Imports the quit under way gave up, for a Cancel later in it.
+    pub(crate) quit_given_up: panels::notices::GivenUp,
+    /// This quit sequence already had its running-tasks warning accepted: an unsaved-data retry
+    /// must not ask about the same tasks again.
+    pub quit_tasks_confirmed: bool,
     /// When a quit request started waiting for the cancelled Trash run.
     pub(crate) quit_waiting_for_trash: Option<f64>,
     /// Force Quit was chosen: the host may use its bounded Trash settlement at exit.
@@ -294,7 +306,8 @@ pub struct LightcraftApp {
     /// The user's input held back from a pass a batch a hidden logic tick took goes into
     /// ([`LightcraftApp::raw_input_hook`]).
     held_input: Vec<egui::Event>,
-    /// Later host events separated from a folder shortcut until the sidebar draws.
+    /// Later host events separated from a folder shortcut until the sidebar draws, or a Tab press from the
+    /// Left/Right presses it shares a batch with, until the focus it moves is known.
     after_folder_shortcut: Vec<egui::Event>,
     /// A hidden logic tick's host requeues its delivered prefix before newly arrived input.
     folder_shortcut_prefix_len: Option<usize>,
@@ -479,6 +492,17 @@ pub struct LightcraftApp {
     pub sync_changes: Option<(u64, lightcraft_engine::sync::FolderChanges)>,
     /// A Synchronize Folder at work in the background.
     pub sync_run: Option<sync::SyncRun>,
+    /// In-flight Immich thumbnail requests across the app. Successive dialogs share it, so closing
+    /// and reopening cannot multiply the budget while the old workers are still exiting.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) immich_thumb_busy: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// The Immich import dialog's workers (native only; the dialog state travels with `ui.dialog`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub immich_task: Option<immich::ImmichTask>,
+    /// Control-channel `immich.import` requests waiting for their run to end, by the run's job id
+    /// ([`immich::answer_waiting`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) immich_replies: Vec<(u64, std::sync::mpsc::Sender<control::ControlResponse>)>,
     /// Move Files to Trash at work in the background.
     pub trash_run: Option<trash_run::TrashRun>,
     /// The Erase questions Move Files to Trash has yet to ask, waiting for the dialog slot to be
@@ -573,7 +597,7 @@ pub struct LightcraftApp {
 }
 
 /// How long a screenshot waits for in-flight renders before it is captured anyway (and the
-/// headless fallback's settle budget).
+/// headless fallback's settle budget
 const SCREENSHOT_SETTLE_MS: f64 = 3000.0;
 /// How long a windowed screenshot waits for the compositor before falling back to headless.
 const SCREENSHOT_FALLBACK_MS: f64 = 2000.0;

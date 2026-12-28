@@ -1012,6 +1012,33 @@ pub fn publish_new(tmp: &Path, path: &Path) -> io::Result<()> {
     }
 }
 
+/// [`publish_new`] for a caller that recognises its own reservation: when the hard link fails, the
+/// name is claimed by an exclusive create that holds `reservation`, and the complete temp file is
+/// then renamed over it. A crash or a failed rename leaves that reservation under the name and it is
+/// never removed here (by then the name may hold someone else's file): the caller recognises it by
+/// its content and may replace it. A reservation this call could not finish writing is removed at
+/// once: it holds no data, so nothing is lost (a caller that recognises a part of `reservation`
+/// would take it for its own as well).
+pub fn publish_new_reserved(tmp: &Path, path: &Path, reservation: &[u8]) -> io::Result<()> {
+    match hard_link(tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) => {
+            let mut claim = OpenOptions::new().write(true).create_new(true).open(path)?;
+            if let Err(e) = claim.write_all(reservation) {
+                drop(claim);
+                let _ = fs::remove_file(path);
+                return Err(e);
+            }
+            drop(claim);
+            fs::rename(tmp, path)?;
+            #[cfg(feature = "fault-injection")]
+            FALLBACK_PUBLISHES.with(|c| c.set(c.get() + 1));
+            Ok(())
+        }
+    }
+}
+
 /// `fs::hard_link`, failing as on a volume without hard links under `without_hard_links` (in a
 /// build with the `fault-injection` feature).
 fn hard_link(tmp: &Path, path: &Path) -> io::Result<()> {
@@ -1078,6 +1105,11 @@ pub fn open_file_id(file: &File) -> Option<(u64, [u8; 16])> {
 
 #[cfg(windows)]
 pub use lightcraft_wincolor::discard_open_output;
+
+/// The full 128-bit ID only, without [`open_file_id`]'s fallback to the shorter index, which two files on ReFS can
+/// share: for a check where taking two files for one would lose one of them.
+#[cfg(windows)]
+pub use lightcraft_wincolor::open_file_id as open_full_file_id;
 
 /// A new DNG needs a stable identity for verified publication and cleanup. If the
 /// volume provides neither kind of file ID, discard just the file we made by handle.
@@ -1666,6 +1698,25 @@ mod tests {
             drop(f);
             fs::remove_file(tmp).unwrap();
         }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_reserved_publish_never_replaces_a_name_and_leaves_its_reservation_on_failure() {
+        let d = temp("reserved");
+        let (tmp, dest) = (d.join(".tmp-new"), d.join("a.bin"));
+        fs::write(&dest, b"theirs").unwrap();
+        fs::write(&tmp, b"new").unwrap();
+        assert_eq!(publish_new_reserved(&tmp, &dest, b"MINE").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&dest).unwrap(), b"theirs");
+        fs::remove_file(&dest).unwrap();
+        publish_new_reserved(&tmp, &dest, b"MINE").unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+        // no temp file: the hard link fails, the name is claimed, the rename fails; the reservation
+        // stays under the name for the caller to recognise
+        let (gone, other) = (d.join(".tmp-gone"), d.join("b.bin"));
+        assert!(publish_new_reserved(&gone, &other, b"MINE").is_err());
+        assert_eq!(fs::read(&other).unwrap(), b"MINE");
         let _ = fs::remove_dir_all(&d);
     }
 
