@@ -13,7 +13,7 @@ pub mod settings;
 
 pub use controls::{CONTROLS, ControlSpec, KelvinScale, Section, Track};
 pub use presets::{Preset, SettingsGroup, apply_partial, extract_groups, preset_settings};
-pub use segmask::{SegMask, with_grid_interner};
+pub use segmask::{SegMask, interning_grids, with_grid_interner};
 pub use settings::*;
 
 use serde_json::Value;
@@ -288,7 +288,7 @@ impl DevelopSettings {
     }
 
     /// Reset every control in `section` to its default, and the settings of the section that are not
-    /// controls (the creative profile, the curve, the white balance mode).
+    /// controls (the creative profile, the curve, the white balance mode, the bokeh shape).
     pub fn reset_section(&mut self, section: Section) {
         for c in controls::in_section(section) {
             controls::set(self, c.id, c.default);
@@ -314,6 +314,7 @@ impl DevelopSettings {
             // the preset, the mode, the picks and the measurement are not controls: the whole
             // conversion goes back to off
             Section::Negative => self.negative = Negative::default(),
+            Section::LensBlur => self.lens_blur.bokeh = Bokeh::default(),
             _ => {}
         }
     }
@@ -976,8 +977,11 @@ mod tests {
         let mut ringed = base.clone();
         ringed.lens_blur.bokeh = Bokeh::Ring;
         assert_eq!(marked(&ringed), ["lensBlur"]);
+        let mut reset = ringed.clone();
         ringed.lens_blur.bokeh = Bokeh::Circle;
         assert!(marked(&ringed).is_empty());
+        reset.reset_section(Section::LensBlur);
+        assert!(marked(&reset).is_empty(), "resetting the section clears it too");
 
         // a switch left explicitly off at amount 0 renders as the unset one
         let mut switched = base.clone();

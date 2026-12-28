@@ -708,17 +708,20 @@ mod tests_connect {
 
     use ecdsa_sha2 as _;
     use p256::ecdsa::{DerSignature, SigningKey};
-    use p256::elliptic_curve::rand_core::OsRng;
+    use p256::elliptic_curve::Generate;
     use p256::pkcs8::EncodePrivateKey;
-    use x509_cert::builder::{Builder, CertificateBuilder, Profile};
+    use x509_cert::builder::profile::BuilderProfile;
+    use x509_cert::builder::{Builder, CertificateBuilder};
+    use x509_cert::certificate::TbsCertificate;
     use x509_cert::der::Encode;
     use x509_cert::der::asn1::Ia5String;
     use x509_cert::der::oid::ObjectIdentifier;
+    use x509_cert::ext::Extension;
     use x509_cert::ext::pkix::name::GeneralName;
-    use x509_cert::ext::pkix::{ExtendedKeyUsage, SubjectAltName};
+    use x509_cert::ext::pkix::{BasicConstraints, ExtendedKeyUsage, SubjectAltName};
     use x509_cert::name::Name;
     use x509_cert::serial_number::SerialNumber;
-    use x509_cert::spki::SubjectPublicKeyInfoOwned;
+    use x509_cert::spki::{SubjectPublicKeyInfoOwned, SubjectPublicKeyInfoRef};
     use x509_cert::time::{Time, Validity};
 
     struct TestPki {
@@ -727,41 +730,61 @@ mod tests_connect {
         key: rustls::pki_types::PrivatePkcs8KeyDer<'static>,
     }
 
+    /// A certificate profile issued by `issuer`; it carries only the extensions added by hand
+    struct Plain {
+        issuer: Name,
+        subject: Name,
+    }
+
+    impl BuilderProfile for Plain {
+        fn get_issuer(&self, _subject: &Name) -> Name {
+            self.issuer.clone()
+        }
+
+        fn get_subject(&self) -> Name {
+            self.subject.clone()
+        }
+
+        fn build_extensions(
+            &self,
+            _spk: SubjectPublicKeyInfoRef<'_>,
+            _issuer_spk: SubjectPublicKeyInfoRef<'_>,
+            _tbs: &TbsCertificate,
+        ) -> x509_cert::builder::Result<Vec<Extension>> {
+            Ok(Vec::new())
+        }
+    }
+
     fn test_pki() -> TestPki {
         let now = std::time::SystemTime::now();
-        let validity = Validity {
-            not_before: Time::try_from(now - Duration::from_secs(60)).unwrap(),
-            not_after: Time::try_from(now + Duration::from_secs(3600)).unwrap(),
-        };
-        let ca_secret = p256::SecretKey::random(&mut OsRng);
-        let ca_key = SigningKey::from(ca_secret);
+        let validity =
+            Validity::new(Time::try_from(now - Duration::from_secs(60)).unwrap(), Time::try_from(now + Duration::from_secs(3600)).unwrap());
+        let ca_key = SigningKey::generate();
         let ca_name = Name::from_str("CN=LightCraft local test CA").unwrap();
-        let ca_spki = SubjectPublicKeyInfoOwned::from_key(*ca_key.verifying_key()).unwrap();
-        let ca = CertificateBuilder::new(Profile::Root, SerialNumber::from(1u32), validity, ca_name.clone(), ca_spki, &ca_key)
-            .unwrap()
-            .build::<DerSignature>()
-            .unwrap();
+        let ca_spki = SubjectPublicKeyInfoOwned::from_key(ca_key.verifying_key()).unwrap();
+        let mut ca_builder =
+            CertificateBuilder::new(Plain { issuer: ca_name.clone(), subject: ca_name.clone() }, SerialNumber::from(1u32), validity, ca_spki)
+                .unwrap();
+        ca_builder.add_extension((true, &BasicConstraints { ca: true, path_len_constraint: None })).unwrap();
+        let ca = ca_builder.build::<_, DerSignature>(&ca_key).unwrap();
 
-        let server_secret = p256::SecretKey::random(&mut OsRng);
-        let server_key = SigningKey::from(server_secret.clone());
-        let server_spki = SubjectPublicKeyInfoOwned::from_key(*server_key.verifying_key()).unwrap();
+        let server_key = SigningKey::generate();
+        let server_spki = SubjectPublicKeyInfoOwned::from_key(server_key.verifying_key()).unwrap();
         let mut server_builder = CertificateBuilder::new(
-            Profile::Leaf { issuer: ca_name, enable_key_agreement: false, enable_key_encipherment: false },
+            Plain { issuer: ca_name.clone(), subject: Name::from_str("CN=localhost").unwrap() },
             SerialNumber::from(2u32),
             validity,
-            Name::from_str("CN=localhost").unwrap(),
             server_spki,
-            &ca_key,
         )
         .unwrap();
         server_builder.add_extension(&SubjectAltName(vec![GeneralName::DnsName(Ia5String::new("localhost").unwrap())])).unwrap();
         server_builder.add_extension(&ExtendedKeyUsage(vec![ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.1")])).unwrap();
-        let server = server_builder.build::<DerSignature>().unwrap();
+        let server = server_builder.build::<_, DerSignature>(&ca_key).unwrap();
 
         TestPki {
             ca: ca.to_der().unwrap().into(),
             server: server.to_der().unwrap().into(),
-            key: server_secret.to_pkcs8_der().unwrap().as_bytes().to_vec().into(),
+            key: server_key.to_pkcs8_der().unwrap().as_bytes().to_vec().into(),
         }
     }
 
