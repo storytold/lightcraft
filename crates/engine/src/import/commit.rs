@@ -1299,7 +1299,7 @@ pub fn commit_batch(
     if !placed.is_empty() {
         finish_moves(s, placed, log0, &mut report);
     }
-    if opts.pair_raw_jpeg && !opts.local {
+    if opts.pair_raw_jpeg.now(s) && !opts.local {
         let ids: Vec<PhotoId> = report.imported.iter().chain(&report.restored).map(|id| PhotoId(*id)).collect();
         match stack_raw_jpeg_pairs(s, &ids) {
             Ok(n) => report.paired = n,

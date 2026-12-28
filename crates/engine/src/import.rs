@@ -83,7 +83,7 @@ pub use scan::{
 use scan::{library_files, library_hashes};
 pub use types::{
     BackupCopy, Duplicate, FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, ImportUprightMode, ImportWarning, ImportWarningCode,
-    Kept, MissingDate, Moved, NotMeasured, OnDeleted, Organize, Skipped,
+    Kept, MissingDate, Moved, NotMeasured, OnDeleted, Organize, PairRawJpeg, Skipped,
 };
 
 mod listed_folders;

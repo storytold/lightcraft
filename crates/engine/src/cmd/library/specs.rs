@@ -1006,12 +1006,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 has_selection,
                 |s, p| {
                     let before = s.visible_cloned();
-                    let targets = s.targets(p)?;
                     s.end_interaction()?;
-                    let pairs = s.catalog.raw_jpeg_pairs_stacked_or_not(&targets);
-                    let (delete, kept): (Vec<_>, Vec<_>) = pairs
-                        .into_iter()
-                        .partition(|pair| s.catalog.photo(pair.raw).is_some_and(|raw| raw.develops_raw() && !raw.preview_only_stale()));
+                    let (delete, kept) = s.pair_jpegs(p)?;
                     let jpegs: Vec<PhotoId> = delete.iter().map(|pair| pair.jpeg).collect();
                     let n = mark_deleted(s, &jpegs, "Delete JPEGs of RAW+JPEG Pairs")?;
                     if n > 0 {
@@ -1027,7 +1023,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         s.selection.ids.retain(|id| seen.insert(*id));
                         select_after_deletion(s, &before);
                     }
-                    Ok(json!({"changed": n, "kept": kept.len()}))
+                    Ok(json!({"changed": n, "kept": kept}))
                 }
             )
         },
@@ -1949,8 +1945,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 if r["failed"].as_array().is_some_and(|files| !files.is_empty()) {
                     result["failed"] = r["failed"].clone();
                 }
-                if let Some(warnings) = r.get("warnings") {
-                    result["warnings"] = warnings.clone();
+                for key in ["warnings", "paired", "pairError"] {
+                    if let Some(said) = r.get(key) {
+                        result[key] = said.clone();
+                    }
                 }
                 Ok(result)
             }

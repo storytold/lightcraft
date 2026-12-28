@@ -232,3 +232,30 @@ fn retop_follows_a_raw_that_starts_or_stops_decoding() {
     c.apply(op).unwrap();
     assert!(c.raw_jpeg_retop_ops(&[a]).is_empty());
 }
+
+/// A collapsed stack is one photo in each folder, day, month and year that holds some of it, and in the ones above.
+#[test]
+fn a_stack_across_folders_and_days_counts_once_at_every_level() {
+    let mut c = Catalog::new();
+    let ids = [add(&mut c, "/pics/a/1.NEF", true), add(&mut c, "/pics/a/2.JPG", false), add(&mut c, "/pics/b/3.JPG", false)];
+    let alone = add(&mut c, "/pics/b/4.JPG", false);
+    for (id, day) in ids.iter().zip(["2026-05-01", "2026-05-02", "2026-06-01"]).chain([(&alone, "2026-06-01")]) {
+        c.apply(Op::SetCaptured { id: *id, captured: Some(format!("{day}T10:00:00")) }).unwrap();
+    }
+    let op = c.group_ops(ids[0], &ids[1..], true).unwrap();
+    c.apply(op).unwrap();
+    fn counts(nodes: &[crate::FolderNode], out: &mut Vec<(String, usize)>) {
+        for n in nodes {
+            out.push((n.name.clone(), n.count));
+            counts(&n.children, out);
+        }
+    }
+    let mut folders = Vec::new();
+    counts(&c.folder_tree(), &mut folders);
+    let of = |name: &str| folders.iter().find(|(n, _)| n == name).unwrap().1;
+    assert_eq!((of("pics"), of("a"), of("b")), (2, 1, 2), "{folders:?}");
+    let year = c.date_groups().remove(0);
+    assert_eq!(year.count, 2);
+    assert_eq!(year.months, vec![("2026-06".to_string(), 2), ("2026-05".to_string(), 1)]);
+    assert!(year.days.contains(&("2026-05-01".to_string(), 1)) && year.days.contains(&("2026-05-02".to_string(), 1)));
+}

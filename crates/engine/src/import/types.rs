@@ -102,7 +102,7 @@ pub struct ImportOptions {
     /// Treat a JPEG (or HEIF) next to a raw of the same name as one photo: each RAW+JPEG pair this
     /// import adds is put in a collapsed stack of the two, the raw on top
     /// ([`lightcraft_catalog::raw_jpeg`]). Off = both files are separate photos, as before.
-    pub pair_raw_jpeg: bool,
+    pub pair_raw_jpeg: PairRawJpeg,
 }
 
 /// A separate folder can keep undated files out of the dated folders, without changing
@@ -115,6 +115,23 @@ pub enum MissingDate {
     File,
     Unknown,
     Zero,
+}
+
+/// Whether an import stacks the RAW+JPEG pairs it adds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PairRawJpeg {
+    #[default]
+    Never,
+    Always,
+    /// As the library's preference says when each batch is added: turned off while an import runs, no pair is stacked
+    /// after that.
+    Preference,
+}
+
+impl PairRawJpeg {
+    pub(crate) fn now(self, s: &crate::Session) -> bool {
+        self == Self::Always || self == Self::Preference && s.import_defaults.pair_raw_jpeg
+    }
 }
 
 /// How copies are filed in the destination.

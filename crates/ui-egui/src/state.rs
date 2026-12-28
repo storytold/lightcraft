@@ -700,6 +700,10 @@ pub struct UiState {
     /// A SAM 3 download was started from the app (to report its end once).
     #[serde(skip)]
     pub sam_downloading: bool,
+    /// What the open Delete Photos question is about: the library, the command and the photos. Photos stacked or selected
+    /// while it is open are not part of the answer.
+    #[serde(skip)]
+    pub delete_asked: Option<(u64, &'static str, Vec<u64>)>,
     /// When to start the zoomed-in detail pass of an AI mask (app time) and which mask: set by
     /// each click or description, so the pass runs once the clicking stops (monotonic app time).
     #[serde(skip)]
@@ -1234,6 +1238,7 @@ impl Default for UiState {
             describe: None,
             detail_due: None,
             sam_downloading: false,
+            delete_asked: None,
             renaming_component: None,
             quit: false,
             dragging_photos: None,

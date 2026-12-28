@@ -138,6 +138,7 @@ mod profiles_layout;
 mod progress;
 mod quit_unsaved;
 mod rating;
+mod raw_jpeg;
 mod recheck;
 mod reduce_motion;
 mod rename_person;

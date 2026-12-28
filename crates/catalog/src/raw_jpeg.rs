@@ -179,6 +179,22 @@ impl Catalog {
         }
     }
 
+    /// The photo the grid shows for `p`: the other one of its RAW+JPEG pair, when that is on top of their collapsed stack.
+    /// The pair is one photo then, so a filter asks about the one on top: a rated and edited raw isn't found among the
+    /// unrated or unedited photos by the JPEG under it.
+    pub fn stands_for<'a>(&'a self, p: &'a Photo) -> &'a Photo {
+        let Some(stack) = self.stack_of(p.id).filter(|s| s.collapsed && s.top() != p.id) else { return p };
+        self.raw_jpeg_pair_stack(p.id).and_then(|_| self.photos.get(&stack.top())).map_or(p, |top| top)
+    }
+
+    /// Add the other photo of each collapsed RAW+JPEG pair in `ids`: what is asked about one is answered by the other
+    /// ([`Catalog::stands_for`]).
+    pub(crate) fn with_pair_partners(&self, ids: &mut Vec<PhotoId>) {
+        let partners: Vec<PhotoId> =
+            ids.iter().filter_map(|id| self.raw_jpeg_pair_stack(*id).map(|pair| if pair.raw == *id { pair.jpeg } else { pair.raw })).collect();
+        ids.extend(partners);
+    }
+
     /// Ops that take every RAW+JPEG pair's stack apart ([`Catalog::raw_jpeg_pair_stack`]); a stack with any other photo
     /// in it stays.
     pub fn raw_jpeg_unstack_ops(&self) -> Vec<Op> {

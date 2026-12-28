@@ -715,10 +715,12 @@ impl Caches {
             return c;
         }
         let mut c = LibraryCounts::default();
+        // (as the Picks view asks: a stacked RAW+JPEG pair is picked when the photo on top is)
+        let picked = |p: &lightcraft_catalog::Photo| cat.stands_for(p).flag == lightcraft_catalog::Flag::Pick;
         for p in cat.photos() {
             if p.in_library() {
                 c.total += 1;
-                if p.flag == lightcraft_catalog::Flag::Pick {
+                if picked(p) {
                     c.picks += 1;
                 }
             } else if p.deleted {
@@ -726,7 +728,7 @@ impl Caches {
             }
         }
         c.total -= cat.folded(|p| p.in_library());
-        c.picks -= cat.folded(|p| p.in_library() && p.flag == lightcraft_catalog::Flag::Pick);
+        c.picks -= cat.folded(|p| p.in_library() && picked(p));
         self.counts = Some((cat.revision, c));
         c
     }

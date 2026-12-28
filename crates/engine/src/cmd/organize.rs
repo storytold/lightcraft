@@ -60,9 +60,10 @@ pub(crate) fn fix_selection(s: &mut Session) {
     }
     let vis: std::collections::HashSet<PhotoId> = s.visible_cloned().into_iter().collect();
     // (what the view holds before stacks are arranged: a photo that isn't in it is hidden by a filter)
-    let held: std::collections::HashSet<PhotoId> = s.base.iter().flat_map(|(_, _, ids)| ids.iter().copied()).collect();
+    // Some views don't keep that: there the stack is taken to hide it.
+    let held: Option<std::collections::HashSet<PhotoId>> = s.base.as_ref().map(|(_, _, ids)| ids.iter().copied().collect());
     let shown = |s: &Session, id: PhotoId| -> PhotoId {
-        if vis.contains(&id) || !held.contains(&id) {
+        if vis.contains(&id) || held.as_ref().is_some_and(|held| !held.contains(&id)) {
             return id;
         }
         s.catalog.stack_of(id).filter(|st| st.collapsed).and_then(|st| st.photos.iter().copied().find(|p| vis.contains(p))).unwrap_or(id)

@@ -1121,6 +1121,9 @@ impl Catalog {
             .collect();
         ids.sort_unstable();
         ids.dedup();
+        self.with_pair_partners(&mut ids);
+        ids.sort_unstable();
+        ids.dedup();
         ids
     }
     fn album_mut(&mut self, id: AlbumId) -> Result<&mut Album> {

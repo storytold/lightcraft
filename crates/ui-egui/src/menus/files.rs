@@ -34,17 +34,27 @@ pub fn confirm_delete(app: &mut LightcraftApp) -> bool {
         return false;
     }
     // (both files of a stacked RAW+JPEG pair go, and are counted)
-    let count = app
-        .session
-        .delete_targets(&Value::Null)
-        .unwrap_or_default()
-        .iter()
-        .filter(|id| app.session.catalog.photo(**id).is_some_and(|p| !p.deleted))
-        .count();
-    if count == 0 {
+    let ids = app.session.delete_targets(&Value::Null).unwrap_or_default();
+    ask_to_delete(app, "photo.delete", ids)
+}
+
+/// [`confirm_delete`] for Delete JPEGs, Keep Raws.
+pub fn confirm_delete_jpegs(app: &mut LightcraftApp) -> bool {
+    if !app.ui.settings.confirm_delete {
         return false;
     }
-    app.ui.dialog = Some(Dialog::ConfirmDelete { count });
+    let jpegs = app.session.pair_jpegs(&Value::Null).map(|(pairs, _)| pairs.iter().map(|pair| pair.jpeg).collect()).unwrap_or_default();
+    ask_to_delete(app, "photo.deletePairJpegs", jpegs)
+}
+
+/// Ask before `command` deletes `ids`; `false` when none of them is there to delete.
+fn ask_to_delete(app: &mut LightcraftApp, command: &'static str, ids: Vec<lightcraft_catalog::PhotoId>) -> bool {
+    let ids: Vec<u64> = ids.iter().filter(|id| app.session.catalog.photo(**id).is_some_and(|p| !p.deleted)).map(|id| id.0).collect();
+    if ids.is_empty() {
+        return false;
+    }
+    app.ui.dialog = Some(Dialog::ConfirmDelete { count: ids.len() });
+    app.ui.delete_asked = Some((app.session.library_generation(), command, ids));
     true
 }
 

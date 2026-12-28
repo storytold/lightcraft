@@ -121,6 +121,16 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
     .to_string())
 }
 
+/// Delete what the Delete Photos question was about ([`crate::state::UiState::delete_asked`]).
+fn delete_asked(app: &mut LightcraftApp) -> Result<serde_json::Value, String> {
+    let Some((library, command, ids)) = app.ui.delete_asked.take() else { return app.run("photo.delete", json!({})) };
+    if library != app.session.library_generation() {
+        return Err(crate::i18n::tr("Another library was opened before the photos could be deleted").to_string());
+    }
+    let there: Vec<u64> = ids.into_iter().filter(|id| app.session.catalog.photo(lightcraft_catalog::PhotoId(*id)).is_some()).collect();
+    app.run(command, json!({"ids": there}))
+}
+
 /// [`confirm_dialog`] in the library `dlg` was opened in.
 fn confirm_here(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Value, String> {
     match dlg {
@@ -368,7 +378,7 @@ fn confirm_here(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Val
         // OK on the Immich dialog starts the import (the dialog stays open showing progress)
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::Immich { opts } => crate::immich::start_import(app, opts),
-        Dialog::ConfirmDelete { .. } => app.run("photo.delete", json!({})),
+        Dialog::ConfirmDelete { .. } => delete_asked(app),
         Dialog::EmptyRecentlyDeleted { .. } if dlg.waits_for_path_copy() => Err(crate::i18n::tr("Waiting for clipboard access…").to_owned()),
         Dialog::EmptyRecentlyDeleted { ids, library, paths, .. } => {
             // another library opened, or photos trashed or restored meanwhile (an agent, a command):

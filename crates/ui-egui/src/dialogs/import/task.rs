@@ -549,6 +549,8 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
         // arriving photos don't take over the selection
         if let Some(sel) = &task.keep_selection {
             app.session.selection = sel.clone();
+            // (but a JPEG they stacked under its raw gives way to the raw)
+            app.session.select_shown();
         }
         // a Local folder still on screen: its first photo becomes active once there is one (#1447)
         if task.browse && app.session.source == lightcraft_engine::LibrarySource::Folder {

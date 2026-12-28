@@ -1098,7 +1098,7 @@ impl SyncJob {
         }
         let FolderChanges { new, missing, metadata, moved, probes, frames, asked_with, .. } = changes;
         // new files follow the library's RAW+JPEG preference, as an import does
-        let opts = ImportOptions { mode: ImportMode::Add, pair_raw_jpeg: s.import_defaults.pair_raw_jpeg, ..Default::default() };
+        let opts = ImportOptions { mode: ImportMode::Add, pair_raw_jpeg: crate::import::PairRawJpeg::Preference, ..Default::default() };
         let import = if choice.import_new && !new.is_empty() {
             s.import_probes = probes;
             let job = crate::import::ImportJob::new(s, opts.clone())?;
@@ -1338,8 +1338,6 @@ impl SyncCommit {
     }
 
     fn apply_step(&mut self, s: &mut Session, step: SyncStep) {
-        // (turned off while the work ran: no pair is stacked after that)
-        self.opts.pair_raw_jpeg = s.import_defaults.pair_raw_jpeg;
         let report = &mut self.report;
         match step {
             SyncStep::Import(prepared) => match crate::import::commit_prepared(s, &self.opts, &self.now, *prepared) {
@@ -1356,13 +1354,27 @@ impl SyncCommit {
                 let moved: Vec<_> = moved.iter().filter(|m| still_of(s, PhotoId(m.id), &m.from, &mut report.failed)).collect();
                 let ops: Vec<Op> = moved.iter().map(|m| crate::cmd::missing::relink_op(PhotoId(m.id), &m.to)).collect();
                 let n = ops.len();
+                let mut ids: Vec<PhotoId> = moved.iter().map(|m| PhotoId(m.id)).collect();
+                let pairs: Vec<_> = ids.iter().filter_map(|id| s.catalog.raw_jpeg_pair_stack(*id)).collect();
                 if n > 0 {
                     match s.commit("Relink Moved Photos", Op::Batch { ops }) {
                         Ok(()) => {
                             report.relinked += n;
-                            // a raw that moved to where a new JPEG was just imported, or the other way round
-                            if self.opts.pair_raw_jpeg {
-                                let ids: Vec<PhotoId> = moved.iter().map(|m| PhotoId(m.id)).collect();
+                            // a raw that moved to where a new JPEG was just imported, or the other way round; and one that
+                            // moved away from the JPEG it is stacked with (new files are added before the moves)
+                            if self.opts.pair_raw_jpeg.now(s) {
+                                let apart: Vec<PhotoId> = pairs
+                                    .iter()
+                                    .filter(|pair| s.catalog.raw_jpeg_pair_stack(pair.raw).is_none())
+                                    .flat_map(|pair| [pair.raw, pair.jpeg])
+                                    .collect();
+                                let ops = s.catalog.ungroup_ops(&apart);
+                                if !ops.is_empty()
+                                    && let Err(e) = s.commit(crate::import::RAW_JPEG_UNDO, Op::Batch { ops })
+                                {
+                                    report.failed.push((String::new(), e.to_string()));
+                                }
+                                ids.extend(apart);
                                 match crate::import::stack_raw_jpeg_pairs(s, &ids) {
                                     Ok(n) => report.paired += n,
                                     Err(e) => report.failed.push((String::new(), not_paired(&e.to_string()))),

@@ -2191,7 +2191,7 @@ fn context_menu_delete(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let pair = |app: &LightcraftApp| app.session.active().is_some_and(|id| !app.session.catalog.raw_jpeg_pairs_stacked_or_not(&[id]).is_empty());
         if (several || pair(app))
             && Row::new(crate::i18n::tr("Delete JPEGs, Keep Raws")).named("button:contextDeletePairJpegs").show(ui)
-            && let Err(e) = app.run("photo.deletePairJpegs", json!({}))
+            && let Err(e) = crate::menubar::run_item(app, "photo.deletePairJpegs", json!({}))
         {
             app.toast_error(ui.ctx(), e);
         }

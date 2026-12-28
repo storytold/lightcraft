@@ -210,7 +210,7 @@ fn batches_of_one_import_pair_across_batches_and_merge_into_one_undo_step() {
     }
     let mut s = Session::new().with_fs();
     let undo0 = s.undo.len();
-    let opts = crate::import::ImportOptions { pair_raw_jpeg: true, ..Default::default() };
+    let opts = crate::import::ImportOptions { pair_raw_jpeg: crate::import::PairRawJpeg::Always, ..Default::default() };
     let mut job = crate::import::ImportJob::new(&mut s, opts).unwrap();
     let cancel = std::sync::atomic::AtomicBool::new(false);
     // the app's import task: a batch at a time, each raw and its JPEG in different batches
@@ -531,6 +531,7 @@ fn a_photo_hidden_by_a_filter_stays_selected() {
     let mut s = Session::new().with_fs();
     import(&mut s, &dir, json!({"pairRawJpeg": true}));
     let (raw, jpg) = (id_named(&s, &dir, "IMG_0001.DNG"), id_named(&s, &dir, "img_0001.jpg"));
+    s.execute("stack.expandAll", &json!({})).unwrap();
     s.execute("photo.rate", &json!({"ids": [jpg.0], "rating": 5})).unwrap();
     s.filter.rating = 5;
     s.selection = crate::Selection::single(raw);
@@ -595,5 +596,73 @@ fn deleting_a_collapsed_pair_deletes_both_files() {
     s.execute("stack.group", &json!({"ids": [raw.0, lone.0]})).unwrap();
     s.execute("stack.collapseAll", &json!({})).unwrap();
     assert_eq!(delete(&mut s, json!({})), vec![raw]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A collapsed pair is one photo to every filter, the one on top: an edited, rated raw is not among the unedited or
+/// unrated photos because of its JPEG, in a view that follows the edit too, and in smart albums and their counts.
+#[test]
+fn filters_judge_a_collapsed_pair_by_the_photo_on_top() {
+    let dir = shoot("filters");
+    let mut s = Session::new().with_fs();
+    import(&mut s, &dir, json!({"pairRawJpeg": true}));
+    let (raw, jpg) = (id_named(&s, &dir, "IMG_0001.DNG"), id_named(&s, &dir, "img_0001.jpg"));
+    let smart = s.execute("album.createSmart", &json!({"name": "To do", "rules": {"edited": false}})).unwrap()["id"].as_u64().unwrap();
+    let mut tally = lightcraft_catalog::tally::AlbumTally::of(&s.catalog);
+    let in_smart = |t: &lightcraft_catalog::tally::AlbumTally| t.counts()[&lightcraft_catalog::AlbumId(smart)];
+    let before = in_smart(&tally);
+    s.filter.edited = Some(false);
+    assert!(s.visible_cloned().contains(&raw));
+    s.selection = crate::Selection::single(raw);
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+    let shown = s.visible_cloned();
+    assert!(!shown.contains(&raw) && !shown.contains(&jpg), "{shown:?}");
+    assert!(tally.update(&s.catalog), "one edit is followed");
+    assert_eq!(in_smart(&tally), before - 1);
+    assert_eq!(in_smart(&lightcraft_catalog::tally::AlbumTally::of(&s.catalog)), before - 1);
+    s.filter.edited = Some(true);
+    assert_eq!(s.visible_cloned(), vec![raw]);
+    s.filter = Default::default();
+    s.execute("photo.rate", &json!({"ids": [raw.0], "rating": 4})).unwrap();
+    s.filter.rating_op = lightcraft_catalog::RatingOp::Exactly;
+    let unrated = s.visible_cloned();
+    assert!(!unrated.contains(&raw) && !unrated.contains(&jpg), "{unrated:?}");
+    // expanded, each file is a photo of its own again
+    s.execute("stack.expandAll", &json!({})).unwrap();
+    assert!(s.visible_cloned().contains(&jpg));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A raw that moved away from a JPEG new in the same run leaves the stack the import made of the two.
+#[test]
+fn a_raw_moved_away_from_a_new_jpeg_is_not_left_stacked_with_it() {
+    let dir = temp_dir("sync-apart");
+    let (old, new) = (dir.join("old"), dir.join("new"));
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::create_dir_all(&new).unwrap();
+    write_raw(&old.join("DSC_0001.DNG"));
+    let mut s = Session::new().with_fs();
+    s.execute("library.preferences", &json!({"import": {"pairRawJpeg": true}})).unwrap();
+    import(&mut s, &dir, json!({}));
+    std::fs::rename(old.join("DSC_0001.DNG"), new.join("DSC_0001.DNG")).unwrap();
+    write_jpeg(&old.join("DSC_0001.JPG"), 32);
+    let r = s.execute("folder.synchronize", &json!({"path": dir.to_string_lossy()})).unwrap();
+    assert_eq!((&r["relinked"], &r["imported"]), (&json!(1), &json!(1)), "{r}");
+    assert_eq!(s.catalog.stacks().count(), 0);
+    assert_eq!(s.visible_cloned().len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// In a view that keeps no list of its own (Recently Added), a selected JPEG gives way to its raw all the same.
+#[test]
+fn stacking_moves_the_selection_in_recently_added_too() {
+    let dir = shoot("recent");
+    let mut s = Session::new().with_fs();
+    import(&mut s, &dir, json!({}));
+    let (raw, jpg) = (id_named(&s, &dir, "IMG_0001.DNG"), id_named(&s, &dir, "img_0001.jpg"));
+    s.source = crate::LibrarySource::RecentlyAdded;
+    s.selection = crate::Selection::single(jpg);
+    s.execute("stack.rawJpegPairs", &json!({"all": true})).unwrap();
+    assert_eq!((s.selection.ids.clone(), s.selection.active), (vec![raw], Some(raw)));
     let _ = std::fs::remove_dir_all(&dir);
 }

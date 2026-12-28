@@ -1288,6 +1288,9 @@ pub fn run_item(app: &mut LightcraftApp, id: &str, params: Value) -> Result<Valu
             return Ok(Value::Null);
         }
     }
+    if id == "photo.deletePairJpegs" && params.get("ids").is_none() && crate::menus::confirm_delete_jpegs(app) {
+        return Ok(Value::Null);
+    }
     // Open Recent Library: the window says which library is opening before it does (#2718)
     if let Some(r) = crate::library_open::later(app, id, &params) {
         return r;

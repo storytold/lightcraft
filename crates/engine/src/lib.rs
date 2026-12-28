@@ -3986,6 +3986,21 @@ impl Session {
         Ok(targets.into_iter().flat_map(|id| std::iter::once(id).chain(pair(id).into_iter().flatten())).filter(|id| seen.insert(*id)).collect())
     }
 
+    /// What Delete JPEGs, Keep Raws takes of `p`'s targets ([`Self::targets`]): the pairs whose JPEG goes, and how many are
+    /// left whole because the JPEG may be the better picture of the two.
+    pub fn pair_jpegs(&self, p: &Value) -> Result<(Vec<lightcraft_catalog::raw_jpeg::RawJpegPair>, usize)> {
+        let pairs = self.catalog.raw_jpeg_pairs_stacked_or_not(&self.targets(p)?);
+        let opens = |raw: &Photo| raw.develops_raw() && !raw.preview_only_stale();
+        let (delete, kept): (Vec<_>, Vec<_>) = pairs.into_iter().partition(|pair| self.catalog.photo(pair.raw).is_some_and(|raw| opens(raw)));
+        Ok((delete, kept.len()))
+    }
+
+    /// Put the photo the grid shows in place of each selected one that a collapsed stack hides: for a selection kept from
+    /// before photos were stacked.
+    pub fn select_shown(&mut self) {
+        cmd::fix_selection(self);
+    }
+
     /// [`Self::selected`] as album commands take it: a collapsed stack shows as one photo, but the
     /// stack is what was picked, so it comes whole (issue #4977). Ids named outright stay as they are.
     pub fn selected_with_stacks(&self) -> Vec<PhotoId> {

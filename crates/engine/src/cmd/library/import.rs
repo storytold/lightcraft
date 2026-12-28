@@ -143,7 +143,12 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
         read_duplicates: false,
         recipe: crate::cmd::recipe_param(p, "library.import")?,
         // (browsing a folder only looks: it never groups the files it lists)
-        pair_raw_jpeg: !bool_or(p, "local", false) && bool_or(p, "pairRawJpeg", s.import_defaults.pair_raw_jpeg),
+        pair_raw_jpeg: match p.get("pairRawJpeg").and_then(Value::as_bool) {
+            _ if bool_or(p, "local", false) => crate::import::PairRawJpeg::Never,
+            Some(true) => crate::import::PairRawJpeg::Always,
+            Some(false) => crate::import::PairRawJpeg::Never,
+            None => crate::import::PairRawJpeg::Preference,
+        },
     };
     // (here, not only when the import starts: the dialog creates a new album after this check)
     if let Some(e) = crate::import::backup_refusal(s, &opts) {
