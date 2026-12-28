@@ -6,7 +6,7 @@ use crate::graph::{Attr, Weight};
 /// ResNet-100 face recognizer at 112x112 (some 12 G), so no model in use is near it, while a graph that reuses one
 /// constant across thousands of expensive layers (all within the tensor limits) is refused when it is lowered or
 /// checked instead of monopolising the thread that installs or runs it.
-pub(super) const MAX_WORK: usize = 1 << 38;
+pub(super) const MAX_WORK: u64 = 1 << 38;
 
 pub(super) fn elements(s: &[usize]) -> Result<usize> {
     if s.len() > 8 || s.contains(&0) {
@@ -275,7 +275,7 @@ pub(super) fn infer_all(g: &Graph, input: &[usize]) -> Result<(Vec<Vec<usize>>, 
     // Scratch grows independently and remains allocated across all subsequent layers.
     let mut scratch_lower = 0;
     let mut scratch_product = 0;
-    let mut work = 0usize;
+    let mut work = 0u64;
     // batch-norm parameter sets already checked: a graph can name the same constants from thousands of nodes
     let mut normalizations = std::collections::HashSet::new();
     let mut last = HashMap::new();
@@ -465,10 +465,14 @@ pub(super) fn infer_all(g: &Graph, input: &[usize]) -> Result<(Vec<Vec<usize>>, 
                 let (kh, kw) = pair(n, "kernel_shape", 1)?;
                 kh.saturating_mul(kw)
             }
+            "GlobalAveragePool" => {
+                let (_, h, w) = image(a)?;
+                h.saturating_mul(w)
+            }
             "Gemm" => a.get(usize::from(n.int("transA").unwrap_or(0) == 0)).copied().unwrap_or(1),
             _ => 1,
         };
-        work = work.saturating_add(out_count.saturating_mul(per_output));
+        work = work.saturating_add((out_count as u64).saturating_mul(per_output as u64));
         if work > MAX_WORK {
             return shape_err("the network needs more computation per run than the limit allows");
         }

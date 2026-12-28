@@ -398,4 +398,11 @@ fn a_graph_that_repeats_a_costly_layer_is_refused_by_its_total_work() {
     many.outputs = vec!["y0".into()];
     let err = shape::infer_all(&many, &shape).unwrap_err().to_string();
     assert!(err.contains("computation"), "{err}");
+    // Global pooling traverses the same spatial area, even though it emits one value per channel.
+    for n in &mut many.nodes {
+        n.op = "GlobalAveragePool".into();
+        n.attrs.clear();
+    }
+    let err = shape::infer_all(&many, &shape).unwrap_err().to_string();
+    assert!(err.contains("computation"), "{err}");
 }

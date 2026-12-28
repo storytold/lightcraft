@@ -215,6 +215,10 @@ impl Net {
                     if wdims.len() != 2 || weights.len() != k * n_out {
                         return shape_err("Gemm weights do not match");
                     }
+                    retained = retained.saturating_add(*n_out);
+                    if retained > super::MAX_TENSOR {
+                        return Ok(None);
+                    }
                     let mut bias = vec![0.0f32; *n_out];
                     if node.inputs.get(2).is_some_and(|s| !s.is_empty()) {
                         let wt = shape::weight(node, g, 2)?;
