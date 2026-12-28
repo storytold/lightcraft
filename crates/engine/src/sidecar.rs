@@ -38,7 +38,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use lightcraft_catalog::{ColorLabel, Flag, MediaKind, Op, Photo, PhotoId, Source};
+use lightcraft_catalog::{ColorLabel, Flag, MediaKind, Op, Photo, PhotoId, SidecarMaskFingerprint, Source};
 use lightcraft_develop::{DevelopSettings, Mask};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -292,6 +292,8 @@ pub struct SidecarData {
     pub unframed_geometry: Option<Value>,
     /// Coordinate-free masks from a packet with held masks. `Some([])` means all groups were held.
     pub additive_masks: Option<Vec<Mask>>,
+    /// The packet explicitly supplies empty correction arrays.
+    pub empty_mask_corrections: bool,
     /// The stored image the packet's crop, masks and saved Upright refer to, when the caller knows it.
     /// A frame without a size (width and height 0) can place a crop that isn't straightened.
     pub frame: Option<StoredFrame>,
@@ -357,6 +359,11 @@ fn mask_needs_frame(mask: &Value) -> bool {
 
 fn masks_need_frame(partial: &Value) -> bool {
     partial.get("masks").and_then(Value::as_array).is_some_and(|masks| masks.iter().any(mask_needs_frame))
+}
+
+fn explicitly_empty_corrections(values: &crate::crs_masks::Values) -> bool {
+    let mut lists = crate::crs_masks::CONTAINERS.iter().filter_map(|name| values.get(*name)).peekable();
+    lists.peek().is_some() && lists.all(|value| matches!(value, lightcraft_meta::XmpValue::Array(items) if items.is_empty()))
 }
 
 /// The stored image of the file at `path` as it is now, through the session's file probe `probe`
@@ -454,6 +461,7 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
         Some(s) => Some(DevelopPatch::Full(Box::new(s))),
         None if crate::crs::has_adjustments(&d.properties) => {
             let (mut partial, mut unmapped) = crate::crs::to_partial_report(&d.properties, Some(&d.values), target, crate::crs_masks::DEFAULT_ASPECT);
+            out.empty_mask_corrections = explicitly_empty_corrections(&d.values);
             if let Some(look) = &out.look
                 && let crate::profile_refs::Resolved::BuiltIn(id) = crate::profile_refs::resolve(look, &[])
                 && let Some(settings) = partial.as_object_mut()
@@ -703,8 +711,8 @@ fn merge_develop(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profil
                     lightcraft_pipeline::mask_space::attach(mask, &frame);
                 }
                 p.meta.sidecar_additive_masks.clear();
-            } else if let Some(masks) = &sc.additive_masks {
-                append_masks(&mut develop, masks, &mut p.meta.sidecar_additive_masks);
+            } else if let Some(masks) = sc.additive_masks.as_deref().or(sc.empty_mask_corrections.then_some(&[])) {
+                reconcile_additive_masks(&mut develop, masks, &mut p.meta.sidecar_additive_masks);
             }
             develop
         }
@@ -720,40 +728,68 @@ fn merge_develop(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profil
     Merged { develop: true, kept_own_profile }
 }
 
-/// Reconcile the coordinate-free groups of an incomplete read with the catalog's masks.
-fn append_masks(develop: &mut DevelopSettings, incoming: &[Mask], provenance: &mut Vec<String>) {
+/// Reconcile coordinate-free groups without replacing the catalog's own masks.
+fn reconcile_additive_masks(develop: &mut DevelopSettings, incoming: &[Mask], provenance: &mut Vec<SidecarMaskFingerprint>) {
+    let previous = std::mem::take(provenance);
+    let by_catalog: HashMap<_, _> = previous.iter().enumerate().map(|(i, record)| (record.catalog(), i)).collect();
+    let owners: Vec<_> = develop
+        .masks
+        .iter()
+        .map(|mask| {
+            if by_catalog.is_empty() {
+                return None;
+            }
+            by_catalog.get(mask_fingerprint(mask)?.as_str()).copied()
+        })
+        .collect();
+    let mut retained = vec![false; previous.len()];
     let mut matched = vec![false; develop.masks.len()];
     let mut additions = Vec::new();
     for mask in incoming {
         let mut mask = mask.clone();
-        // Match each incoming group once, regardless of the catalog ID or coordinate frame flag.
-        if let Some(i) = develop.masks.iter().zip(&matched).position(|(existing, &matched)| {
-            mask.id = existing.id;
-            mask.on_photo = existing.on_photo;
-            !matched && mask == *existing
-        }) {
+        mask.id = 0;
+        mask.on_photo = false;
+        let Some(sidecar) = mask_fingerprint(&mask) else { continue };
+        let matching = develop
+            .masks
+            .iter()
+            .enumerate()
+            .filter(|(i, existing)| {
+                mask.id = existing.id;
+                mask.on_photo = existing.on_photo;
+                !matched[*i] && mask == **existing
+            })
+            .min_by_key(|(i, _)| owners[*i].is_none())
+            .map(|(i, _)| i);
+        if let Some(i) = matching
+            && let Some(owner) = owners[i]
+        {
+            matched[i] = true;
+            retained[owner] = true;
+            provenance.push(SidecarMaskFingerprint::Tracked { sidecar, catalog: previous[owner].catalog().to_owned() });
+        } else if let Some(owner) = previous
+            .iter()
+            .enumerate()
+            .position(|(i, record)| !retained[i] && matches!(record, SidecarMaskFingerprint::Tracked { sidecar: seen, .. } if seen == &sidecar))
+        {
+            // The incoming group was read before, and the catalog copy was changed or removed locally.
+            retained[owner] = true;
+            provenance.push(previous[owner].clone());
+        } else if let Some(i) = matching {
+            // An equal local mask can satisfy the read without becoming owned by the sidecar.
             matched[i] = true;
         } else {
-            additions.push(mask);
+            additions.push((mask, sidecar));
         }
     }
-    if !provenance.is_empty() {
-        let previous: HashSet<_> = provenance.drain(..).collect();
-        let mut matched = matched.into_iter();
-        develop.masks.retain(|mask| {
-            let still_in_sidecar = matched.next() == Some(true);
-            // A local edit changes the fingerprint and makes the mask independent of the sidecar.
-            let Some(hash) = mask_fingerprint(mask).filter(|hash| previous.contains(hash)) else { return true };
-            if still_in_sidecar {
-                provenance.push(hash);
-            }
-            still_in_sidecar
-        });
-    }
-    for mut mask in additions {
+    let mut owners = owners.into_iter();
+    develop.masks.retain(|_| owners.next().flatten().is_none_or(|owner| retained[owner]));
+    for (mut mask, sidecar) in additions {
         mask.id = develop.next_mask_id();
         mask.on_photo = true;
-        provenance.extend(mask_fingerprint(&mask));
+        if let Some(catalog) = mask_fingerprint(&mask) {
+            provenance.push(SidecarMaskFingerprint::Tracked { sidecar, catalog });
+        }
         develop.masks.push(mask);
     }
 }
@@ -1071,6 +1107,7 @@ impl SidecarData {
         }
         if other.develop.is_some() {
             self.develop = other.develop;
+            self.empty_mask_corrections = other.empty_mask_corrections;
             // (the profile reference goes with the settings it stands beside)
             self.look = other.look;
             self.upright = other.upright;
@@ -1792,6 +1829,7 @@ fn parse_packet(
     // keeps the develop settings in its embedded XMP (a sidecar's are always read).
     if photo.kind != MediaKind::Raw && from == Path::new(orig) {
         sc.develop = None;
+        sc.empty_mask_corrections = false;
         sc.upright = None;
         sc.warnings.clear();
     }
@@ -2418,6 +2456,14 @@ impl Session {
         info: Option<&crate::media::ProbeInfo>,
         parsed: impl FnOnce(&Photo, bool) -> Result<SidecarData>,
     ) -> Result<(Op, Vec<crate::import::ImportWarning>, Option<Value>)> {
+        fn preserve_edited(op: &mut Op, id: PhotoId, before: &Option<String>) {
+            match op {
+                Op::Batch { ops } => ops.iter_mut().for_each(|op| preserve_edited(op, id, before)),
+                Op::SetDevelop { id: target, edited, .. } if *target == id => edited.clone_from(before),
+                _ => {}
+            }
+        }
+
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let mut content = Vec::new();
         if let Some(info) = info.filter(|info| content_changed(p, info)) {
@@ -2432,7 +2478,12 @@ impl Session {
         let mut sc = parsed(&base, !content.is_empty())?;
         let (warnings, held) = (sc.warnings.clone(), sc.unframed_geometry.take());
         content.push(self.sidecar_op_on(id, &base, sc));
-        Ok((Op::Batch { ops: content }, warnings, held))
+        let mut op = Op::Batch { ops: content };
+        // An incomplete read keeps the date that governs whether a later scan may retry it.
+        if held.is_some() {
+            preserve_edited(&mut op, id, &p.edited);
+        }
+        Ok((op, warnings, held))
     }
 
     /// The op that applies what a sidecar says (already read and parsed, e.g. on a worker

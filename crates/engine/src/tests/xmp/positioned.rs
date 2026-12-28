@@ -235,6 +235,86 @@ fn mixed_masks_add_only_whole_coordinate_free_groups_when_the_original_is_unread
 }
 
 #[test]
+fn partial_sidecar_rereads_keep_a_locally_edited_range_after_reopening() {
+    let dir = temp_dir("positioned-local-range-edit");
+    let lib = temp_dir("positioned-local-range-library");
+    let file = dir.join("photo.jpg");
+    let sidecar = dir.join("photo.xmp");
+    write_turned_jpeg(&file, None);
+
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let id = import(&mut s, &file);
+    s.selection = crate::Selection::single(id);
+    std::fs::write(&file, b"unreadable original").unwrap();
+    let corrections = [correction(RANGE), correction(GRADIENT)].concat();
+    std::fs::write(&sidecar, packet_with_masks("", &corrections)).unwrap();
+    reread(&mut s, id, &sidecar);
+    let original = s.catalog.photo(id).unwrap().develop.masks[0].clone();
+    s.execute("mask.adjust", &json!({"id": original.id, "values": {"exposure": 0.75}})).unwrap();
+    let edited = s.catalog.photo(id).unwrap().develop.masks.clone();
+    assert_eq!(edited.len(), 1);
+    assert!(edited[0].adjust.exposure > original.adjust.exposure);
+
+    reread(&mut s, id, &sidecar);
+    assert_eq!(s.catalog.photo(id).unwrap().develop.masks, edited);
+    s.close_library().unwrap();
+    s.open_library(&lib, false).unwrap();
+    for _ in 0..2 {
+        reread(&mut s, id, &sidecar);
+        assert_eq!(s.catalog.photo(id).unwrap().develop.masks, edited);
+    }
+
+    std::fs::write(&sidecar, packet_with_masks("", "")).unwrap();
+    reread(&mut s, id, &sidecar);
+    assert_eq!(s.catalog.photo(id).unwrap().develop.masks, edited);
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(lib);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn partial_sidecar_rereads_prefer_the_owned_range_in_either_order() {
+    for local_first in [false, true] {
+        let dir = temp_dir(&format!("positioned-range-copy-{local_first}"));
+        let file = dir.join("photo.jpg");
+        let sidecar = dir.join("photo.xmp");
+        write_turned_jpeg(&file, None);
+        let mut s = Session::new().with_fs();
+        let id = import(&mut s, &file);
+        s.selection = crate::Selection::single(id);
+        std::fs::write(&file, b"unreadable original").unwrap();
+        let corrections = [correction(RANGE), correction(GRADIENT)].concat();
+        std::fs::write(&sidecar, packet_with_masks("", &corrections)).unwrap();
+        reread(&mut s, id, &sidecar);
+
+        let owned = s.catalog.photo(id).unwrap().develop.masks[0].clone();
+        s.execute("mask.duplicate", &json!({"id": owned.id})).unwrap();
+        let local_id = s.catalog.photo(id).unwrap().develop.masks[1].id;
+        s.execute("mask.rename", &json!({"id": local_id, "name": owned.name})).unwrap();
+        if local_first {
+            s.execute("mask.move", &json!({"id": local_id, "to": 0})).unwrap();
+        }
+        let both = s.catalog.photo(id).unwrap().develop.masks.clone();
+        let local = both[usize::from(!local_first)].clone();
+        assert_eq!(local, lightcraft_develop::Mask { id: local_id, ..owned });
+        reread(&mut s, id, &sidecar);
+        assert_eq!(s.catalog.photo(id).unwrap().develop.masks, both);
+
+        std::fs::write(&sidecar, lightcraft_meta::write_xmp(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, None)).unwrap();
+        reread(&mut s, id, &sidecar);
+        let photo = s.catalog.photo(id).unwrap();
+        assert_eq!(photo.rating, 3);
+        assert_eq!(photo.develop.masks, both);
+
+        std::fs::write(&sidecar, packet_with_masks("", "")).unwrap();
+        reread(&mut s, id, &sidecar);
+        assert_eq!(s.catalog.photo(id).unwrap().develop.masks, vec![local]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
 fn sync_retries_held_masks_after_reopening_unless_the_photo_was_edited() {
     use std::time::{Duration, UNIX_EPOCH};
 

@@ -15,10 +15,9 @@
 //!
 //! [`synchronize`] then imports the new files (in place), relinks the moved photos, moves the
 //! missing photos to Recently Deleted and reads the metadata updates — each only when chosen — as
-//! one undo step. It runs in halves ([`SyncJob`]) so that, in the app, every file it reads is
-//! read on a worker thread and only the catalog changes happen on the UI thread — with what every
-//! command does after them there: the library's durable save and, with XMP auto-write on, the
-//! sidecars of the photos whose metadata was read.
+//! one undo step. In the app, the worker reads and probes files ([`SyncJob`]). The UI thread
+//! checks source stamps for framed sidecars and reloads at commit. The metadata read leaves
+//! the sidecars intact, even with automatic XMP writing enabled.
 //!
 //! The scan runs without the session ([`SyncInput`] + [`scan_with`]), so the app can run it on a
 //! worker thread: a folder on a sleeping network share must never stall a frame.
@@ -37,7 +36,7 @@
 //! The walk for new files stops at the import's limits on depth and entries (logged), or when the
 //! scan is cancelled.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -966,11 +965,10 @@ pub fn synchronize(s: &mut Session, changes: FolderChanges, choice: SyncChoice) 
     Ok(commit.finish(s))
 }
 
-/// Synchronizing in halves, so no file is touched on the UI thread: [`SyncJob::start`] takes what
-/// it needs from the session (no file-system call); the [`SyncWork`] does every file read (the
-/// import's probes, whether files are still where the scan found them, the sidecars) and hands
-/// over [`SyncStep`]s — on a worker thread in the app; [`SyncCommit::apply`] puts each into the
-/// catalog and [`SyncCommit::finish`] makes them one undo step.
+/// [`SyncJob::start`] takes what it needs from the session without accessing the file system.
+/// [`SyncWork`] reads and probes files on a worker thread in the app and hands over
+/// [`SyncStep`]s. [`SyncCommit::apply`] checks any needed source stamps and puts each step into
+/// the catalog. [`SyncCommit::finish`] makes them one undo step.
 pub struct SyncJob;
 
 /// The file-system half of a synchronize (see [`SyncJob`]).
@@ -1081,12 +1079,7 @@ pub enum SyncStep {
     Reloads(Vec<(PhotoId, SidecarReload)>),
     /// Sidecars read ([`SidecarRead`]). Held geometry is acknowledged for the file's stamp they carry.
     Sidecars(Vec<SidecarRead>),
-    /// Final sidecar step after the source stamps have been checked off the UI thread.
-    Verified(VerifiedSidecars),
 }
-
-/// Sidecars ready to commit. Only the source check can construct this step.
-pub struct VerifiedSidecars(Vec<SidecarRead>);
 
 impl SyncJob {
     /// Ready a synchronize of `changes` as `choice` says. Reads no file.
@@ -1312,34 +1305,8 @@ fn edited_since(s: &Session, id: PhotoId, path: &str, asked: &PhotosAsked, faile
     edited
 }
 
-/// Keep an incompletely read packet eligible when the file's frame becomes available.
-fn preserve_edited(op: &mut Op, id: PhotoId, before: &Option<String>) {
-    match op {
-        Op::Batch { ops } => ops.iter_mut().for_each(|op| preserve_edited(op, id, before)),
-        Op::SetDevelop { id: target, edited, .. } if *target == id => edited.clone_from(before),
-        _ => {}
-    }
-}
-
 impl SyncCommit {
-    /// Prepare a check for the final sidecar step. The window runs it on a worker once earlier
-    /// steps have been committed, since even a metadata lookup can block on a network share.
-    pub fn source_check(&self, mut read: Vec<SidecarRead>) -> impl FnOnce() -> VerifiedSidecars + use<> {
-        let reloads: HashSet<_> = self.reloads.keys().copied().collect();
-        move || {
-            for (id, path, stamp, packet) in &mut read {
-                if let Ok(sc) = packet
-                    && (sc.frame.is_some() || reloads.contains(id))
-                    && (stamp.is_none() || FileStamp::read(path) != *stamp)
-                {
-                    *packet = Err("the original changed or could not be verified. Synchronize the folder again".into());
-                }
-            }
-            VerifiedSidecars(read)
-        }
-    }
-
-    /// Put a step into the catalog. Unverified sidecars are checked here for synchronous callers.
+    /// Put a step into the catalog, checking sources needed by sidecars after any wait in the queue.
     /// A failed part is reported at the end and the rest still runs.
     pub fn apply(&mut self, s: &mut Session, step: SyncStep) {
         if !Arc::ptr_eq(&self.library, &s.library_identity) {
@@ -1399,11 +1366,7 @@ impl SyncCommit {
                 }
             }
             SyncStep::Reloads(found) => self.reloads.extend(found),
-            SyncStep::Sidecars(read) => {
-                let VerifiedSidecars(checked) = self.source_check(read)();
-                self.apply_sidecars(s, checked);
-            }
-            SyncStep::Verified(VerifiedSidecars(read)) => self.apply_sidecars(s, read),
+            SyncStep::Sidecars(read) => self.apply_sidecars(s, read),
         }
     }
 
@@ -1422,6 +1385,10 @@ impl SyncCommit {
                 continue;
             }
             let built = sc.map_err(EngineError::Other).and_then(|sc| {
+                // A replacement may have a different frame even when its path is unchanged.
+                if (sc.frame.is_some() || reload.is_some()) && (stamp.is_none() || FileStamp::read(&path) != stamp) {
+                    return Err(EngineError::Other("the original changed or could not be verified. Synchronize the folder again".into()));
+                }
                 // as Read Metadata from File: changed content is reloaded first, for pixels and geometry
                 s.sidecar_op_reloading(id, reload.as_ref().map(|r| &r.info), |base, _| match &reload {
                     Some(reload) => reload.read_for(base, sc),
@@ -1429,11 +1396,8 @@ impl SyncCommit {
                 })
             });
             match built {
-                Ok((mut op, mut found, geometry)) => {
+                Ok((op, mut found, geometry)) => {
                     if let Some(geometry) = geometry {
-                        if let Some(photo) = s.catalog.photo(id) {
-                            preserve_edited(&mut op, id, &photo.edited);
-                        }
                         held.push((id, path.clone(), stamp, geometry));
                     }
                     ops.push(op);
@@ -1453,6 +1417,9 @@ impl SyncCommit {
         if n > 0 {
             match s.commit_keeping_wb("Read Metadata from File", Op::Batch { ops }) {
                 Ok(()) => {
+                    // As with a manual read, writing back would make our settings take precedence
+                    // over the other app's next edits. Outside a command there is no write to skip.
+                    s.skip_auto_write |= s.depth > 0;
                     report.kept_own_profile += noted.len();
                     for id in noted {
                         s.note_kept_own_profile(id);
