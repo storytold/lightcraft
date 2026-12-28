@@ -70,10 +70,10 @@
 //! filters before v21, film fields (film notes, film rules and film search tokens) before v25,
 //! DNG origins before v27, Fujifilm recipes before v28, JPEG-only filters before v29, enabled
 //! infrared settings before v30, sensor promotion history before v31, country codes before v32,
-//! mask effects (Grain, section eyes, Point Color) before v33 and ignored faces before v38.
-//! A deletion's date (v36) does not wait: an older build
-//! replays the deletion and drops only the date, and a tag it refused would lock it out of the log
-//! after one deletion.)
+//! mask effects (Grain, section eyes, Point Color) before v33, mask Curves through v38
+//! (earlier Face Ignore builds shared that stamp), and ignored faces before v39.
+//! A deletion's date (v36) does not wait: an older build replays the deletion and drops only the date,
+//! and a tag it refused would lock it out of the log after one deletion.)
 //!
 //! Every format, what it adds and which build wrote it first is one row of [`FORMATS`]: the
 //! newest row that is in this build ([`Format::here`]) is [`VERSION`], what this build writes.
@@ -139,8 +139,8 @@
 //!   Face Ignore builds used those numbers without Custom Order and bokeh shapes, respectively.
 //!   An op that holds more than one of these takes the tag of the newest format among them.
 //!   If an older snapshot or a replayed log record already carries enabled infrared settings,
-//!   sensor promotion history or mask effects, or the snapshot states other develop defaults than
-//!   this build's, the upgrade must succeed before the library opens.
+//!   sensor promotion history, mask effects or mask Curves, the upgrade must succeed before
+//!   the library opens. The same holds when the snapshot states other develop defaults than this build's.
 //! - **A newer format is refused, untouched**: a snapshot whose `version` is above [`VERSION`],
 //!   or a log record whose CRC matches (so it is exactly what was written) but whose op doesn't
 //!   parse, fails [`Journal::open`] with [`CatalogError::Newer`] before any file is modified — it
@@ -245,7 +245,8 @@ pub const FORMATS: &[Format] = &[
     format(35, "Lens Blur bokeh shapes", FIELDS, "`LensBlur.bokeh` (develop settings, left out while Circle)"),
     format(36, "when a photo moved to Recently Deleted (#2690)", FIELDS, "`Photo.deleted_at`, `Op::SetDeleted.deleted_at`"),
     format(37, "Reload recognizes the unchanged file described by a header import", FIELDS, "`Photo.header_probe_source`"),
-    format(38, "persistent ignored faces", FIELDS, "`RegionKind::IgnoredFace`"),
+    format(38, "a mask's local Curve (LR-MASK-CURVE)", FIELDS, "`Mask.curve` (develop settings, left out while it has no points)"),
+    format(39, "persistent ignored faces", FIELDS, "`RegionKind::IgnoredFace`"),
 ];
 
 /// The catalog format this build writes (and the newest it reads): the newest of [`FORMATS`]
@@ -305,8 +306,10 @@ pub(crate) const DELETION_DATE_FORMAT_VERSION: u32 = 36;
 /// The format that keeps the original file's identity from a native header import.
 #[cfg(test)]
 pub(crate) const HEADER_PROBE_FORMAT_VERSION: u32 = 37;
+/// The format that preserves a mask's local Curve.
+pub(crate) const MASK_CURVE_FORMAT_VERSION: u32 = 38;
 /// The format that stores persistent ignored face regions.
-pub(crate) const IGNORED_FACES_FORMAT_VERSION: u32 = 38;
+pub(crate) const IGNORED_FACES_FORMAT_VERSION: u32 = 39;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -369,8 +372,8 @@ impl SnapshotPolicy {
 enum Upgrade<'a> {
     /// The library may go on as it is if it can't be upgraded now.
     May,
-    /// The old format does not protect infrared settings, sensor promotion history or mask effects already on disk,
-    /// or the library states other develop defaults than this build's.
+    /// The library already contains infrared settings, sensor promotion history, mask effects or mask Curves
+    /// its format cannot protect, or it states other develop defaults than this build's.
     Required,
     /// The library can't be used as it is: its damaged log would be appended to after the damage,
     /// so the snapshot must also have replaced that log.
@@ -625,6 +628,10 @@ fn settings_have_mask_effects(s: &lightcraft_develop::DevelopSettings) -> bool {
 
 fn has_mask_effects(op: &Op) -> bool {
     any_settings(op, settings_have_mask_effects)
+}
+
+fn settings_have_mask_curve(s: &lightcraft_develop::DevelopSettings) -> bool {
+    s.masks.iter().any(|m| !m.curve.is_empty())
 }
 
 fn has_sensor_promotion(op: &Op) -> bool {
@@ -1177,9 +1184,12 @@ impl Journal {
         let predates_infrared = snapshot_version.unwrap_or(0) < INFRARED_FORMAT_VERSION;
         let predates_sensor_promotion = snapshot_version.unwrap_or(0) < SENSOR_PROMOTION_FORMAT_VERSION;
         let predates_mask_effects = snapshot_version.unwrap_or(0) < MASK_EFFECTS_FORMAT_VERSION;
+        // Earlier Face Ignore builds stamped 38 without mask Curves.
+        let may_drop_mask_curve = snapshot_version.unwrap_or(0) <= MASK_CURVE_FORMAT_VERSION;
         let mut requires_upgrade = (predates_infrared && catalog.photos().any(|photo| photo.settings_holders().any(|s| s.infrared)))
             || (predates_sensor_promotion && catalog.photos().any(|photo| photo.sensor_promoted))
-            || (predates_mask_effects && catalog.photos().any(|photo| photo.settings_holders().any(|s| settings_have_mask_effects(s))));
+            || (predates_mask_effects && catalog.photos().any(|photo| photo.settings_holders().any(|s| settings_have_mask_effects(s))))
+            || (may_drop_mask_curve && catalog.photos().any(|photo| photo.settings_holders().any(|s| settings_have_mask_curve(s))));
 
         // Scan records; `good_end` is the byte offset just past the last good record.
         let mut pos = 0usize;
@@ -1224,7 +1234,8 @@ impl Journal {
                     requires_upgrade = requires_upgrade
                         || (predates_infrared && has_infrared(&op))
                         || (predates_sensor_promotion && has_sensor_promotion(&op))
-                        || (predates_mask_effects && has_mask_effects(&op));
+                        || (predates_mask_effects && has_mask_effects(&op))
+                        || (may_drop_mask_curve && any_settings(&op, settings_have_mask_curve));
                     // (a batch that was only partly taken back when it was applied is logged as it was: replaying it is
                     // not damage, see `Catalog::replay_op`)
                     if catalog.replay_op(op).is_err() {
@@ -1612,8 +1623,9 @@ impl Journal {
     /// must upgrade it first: source facts before v18, measured lens shading before v20, smart album
     /// filters on missing metadata before v21, film notes and film rules before v25, DNG origins before v27,
     /// Fujifilm recipes before v28, JPEG-only filters before v29, enabled infrared settings before v30,
-    /// sensor promotion history before v31, country codes before v32, mask effects before v33 and ignored
-    /// faces before v38. Check each change against its own minimum version. Always false in this build's format.
+    /// sensor promotion history before v31, country codes before v32, mask effects before v33, mask Curves
+    /// through v38 and ignored faces before v39. In this build's format, this
+    /// always returns false. Other format changes can still be written when an upgrade is deferred.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
         let Some(behind) = self.behind else { return false };
         let facts = behind < SOURCE_FACTS_FORMAT_VERSION;
@@ -1625,6 +1637,7 @@ impl Journal {
         let sensor_promotion = behind < SENSOR_PROMOTION_FORMAT_VERSION;
         let code = self.needs_snapshot_for_country_code();
         let mask_effects = behind < MASK_EFFECTS_FORMAT_VERSION;
+        let mask_curve = behind <= MASK_CURVE_FORMAT_VERSION;
         let ignored = behind < IGNORED_FACES_FORMAT_VERSION;
         let needs_meta = |meta: &crate::Meta| {
             (film && has_film_notes(meta))
@@ -1648,7 +1661,7 @@ impl Journal {
                 Op::Batch { ops } => pending.extend(ops),
                 _ if infrared && has_infrared(op) => return true,
                 _ if sensor_promotion && has_sensor_promotion(op) => return true,
-                _ if mask_effects && has_mask_effects(op) => return true,
+                _ if (mask_effects && has_mask_effects(op)) || (mask_curve && any_settings(op, settings_have_mask_curve)) => return true,
                 _ => {}
             }
         }
@@ -1662,7 +1675,7 @@ impl Journal {
         }
         if self.needs_snapshot_for(ops) {
             return Err(CatalogError::Io(format!(
-                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins, Fujifilm recipes, infrared settings, sensor promotion history, country codes, mask effects or ignored faces"
+                "save a format v{VERSION} snapshot before journaling source facts, lens shading, newer filter conditions, film fields, DNG origins, Fujifilm recipes, infrared settings, sensor promotion history, country codes, mask effects, mask Curves or ignored faces"
             )));
         }
         let t0 = web_time::Instant::now();
