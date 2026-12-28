@@ -3,9 +3,9 @@
 ## Unreleased
 
 ### Import review: photos beside the options
-- The import review shows the photos on the left, over its whole height, and the options on the right. Each side scrolls on
-  its own and the window around them doesn't, so importing from a camera no longer leaves one row of photos (#7203).
-- The window opens larger. One too narrow for two columns keeps the options below, with at least two rows of photos.
+- The import review is two panes, the photos and the options, and each scrolls on its own. The window around them doesn't
+  scroll, so importing from a camera no longer leaves one row of photos (#7203).
+- The window opens larger. In one too narrow for two columns the options are below the photos.
 
 ### Lens database profiles fill the frame
 - A lens database profile whose distortion correction stretches the frame past its edges (for example a zoom at its

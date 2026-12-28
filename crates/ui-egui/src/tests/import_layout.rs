@@ -1,4 +1,4 @@
-//! The import review shows its photos beside its options, and only one thing scrolls under the pointer (#7203).
+//! The import review is two panes, the photos and the options, that scroll on their own (#7203).
 
 use std::time::Duration;
 
@@ -57,27 +57,30 @@ fn the_grid_keeps_several_rows_with_every_option_shown() {
     }
 }
 
-/// Scrolling over the options moves the options and not the photos' column, and scrolling over the photos moves nothing
-/// else: the dialog around them has nothing to scroll.
+/// The gallery and the options each scroll alone, in every window: scrolling one moves nothing of the other, and the
+/// dialog around them has nothing to scroll.
 #[test]
-fn the_photos_and_the_options_scroll_apart() {
-    let mut h = review([1400.0, 560.0], 116.0);
-    let (grid, keywords, slider) = (rect(&h, "import:grid"), rect(&h, "field:importKeywords"), rect(&h, "slider:importThumbSize"));
-    scroll_at(&mut h, grid.center());
-    assert_eq!(rect(&h, "field:importKeywords"), keywords, "the options stay while the photos scroll");
-    assert_eq!(rect(&h, "slider:importThumbSize"), slider, "and so does the dialog around them");
-    let options = rect(&h, "import:options");
-    scroll_at(&mut h, options.center());
-    assert!(rect(&h, "field:importKeywords").top() < keywords.top(), "the options scroll");
-    assert_eq!((rect(&h, "import:grid"), rect(&h, "slider:importThumbSize")), (grid, slider), "the photos' column stays");
+fn the_photos_and_the_options_scroll_apart_in_every_window() {
+    for size in [[1400.0, 560.0], [960.0, 760.0], [700.0, 700.0], [960.0, 480.0]] {
+        let mut h = review(size, 116.0);
+        let all = |h: &Headless| ["import:grid", "import:options", "slider:importThumbSize", "field:importKeywords"].map(|id| rect(h, id));
+        let [grid, options, slider, keywords] = all(&h);
+        let body = rect(&h, "dialog:body");
+        assert!(body.expand(1.0).contains_rect(grid) && body.expand(1.0).contains_rect(options), "{size:?}: {grid:?}, {options:?} in {body:?}");
+        assert!(!grid.intersects(options), "{size:?}: {grid:?} and {options:?}");
+        scroll_at(&mut h, grid.center());
+        assert_eq!(all(&h), [grid, options, slider, keywords], "{size:?}: only the photos moved");
+        scroll_at(&mut h, options.center());
+        let [grid2, options2, slider2, keywords2] = all(&h);
+        assert_eq!([grid2, options2, slider2], [grid, options, slider], "{size:?}: the panes stay");
+        assert!(keywords2.top() < keywords.top(), "{size:?}: the options moved");
+    }
 }
 
-/// A window too narrow for two columns stacks them, still with two rows of photos.
+/// A window too narrow for two columns puts the options below the photos.
 #[test]
-fn a_narrow_window_stacks_the_options_under_two_rows() {
-    let h = review([700.0, 700.0], 116.0);
-    assert!(crate::control::widget_rect(&h.app, "import:options").is_none());
-    let grid = rect(&h, "import:grid");
-    assert!(grid.height() >= 2.0 * (116.0 + 26.0), "{grid:?}");
-    assert!(rect(&h, "field:importKeywords").top() > grid.bottom());
+fn a_narrow_window_puts_the_options_below() {
+    let h = review([700.0, 760.0], 116.0);
+    let (grid, options) = (rect(&h, "import:grid"), rect(&h, "import:options"));
+    assert!(options.top() > grid.bottom() && grid.height() > 116.0 + 26.0, "{grid:?} above {options:?}");
 }
