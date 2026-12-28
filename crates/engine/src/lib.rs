@@ -610,7 +610,9 @@ impl Interaction {
 
     /// The edit that took the masks from `before` to `after`: masks that were added or deleted are replaced, and the
     /// components of those that gained or lost one are followed.
-    fn follow_mask_edit(&mut self, before: &[lightcraft_develop::Mask], after: &[lightcraft_develop::Mask]) {
+    /// `placed`: the mask and the place of the component that a command inserted (a copy) or removed, which tells it among
+    /// components that are the same.
+    fn follow_mask_edit(&mut self, before: &[lightcraft_develop::Mask], after: &[lightcraft_develop::Mask], placed: Option<(u32, usize)>) {
         for m in before {
             let Some(n) = after.iter().find(|n| n.id == m.id) else {
                 self.mark_replaced(m.id);
@@ -621,7 +623,8 @@ impl Interaction {
             }
             let at = self.component_slots.iter().position(|(id, _)| *id == m.id);
             let slots = at.map_or_else(|| (0..m.components.len()).map(Some).collect(), |k| self.component_slots[k].1.clone());
-            match track_component_slots(&m.components, &n.components, &slots) {
+            let placed = placed.filter(|(mask, _)| *mask == m.id).map(|(_, at)| at);
+            match track_component_slots(&m.components, &n.components, &slots, placed) {
                 Some(slots) => match at {
                     Some(k) => self.component_slots[k].1 = slots,
                     None => self.component_slots.push((m.id, slots)),
@@ -649,23 +652,23 @@ impl Interaction {
 
 /// Where the components `after` of a mask are at the start of the interaction, given where `before` were (`slots`, one
 /// for each): one component added (also a copy of one) or removed leaves the others where they were. `None`: the step
-/// did something else (two came or went, or the others changed or moved), which cannot be followed.
-fn track_component_slots<T: PartialEq>(before: &[T], after: &[T], slots: &[Option<usize>]) -> Option<Vec<Option<usize>>> {
+/// did something else (two came or went, or the others changed or moved), which cannot be followed. `placed`: where the
+/// command put the one that came or took the one that went, when it says (among components that are the same, the first
+/// that fits would be the last of them); it is used when it fits what the step did.
+fn track_component_slots<T: PartialEq>(before: &[T], after: &[T], slots: &[Option<usize>], placed: Option<usize>) -> Option<Vec<Option<usize>>> {
     if slots.len() != before.len() {
         return None;
     }
     let mut out = slots.to_vec();
     if after.len() == before.len() + 1 {
-        let at = before.iter().zip(after).take_while(|(a, b)| a == b).count();
-        if before[at..] != after[at + 1..] {
-            return None;
-        }
+        let fits = |at: &usize| *at <= before.len() && before[..*at] == after[..*at] && before[*at..] == after[*at + 1..];
+        let first = before.iter().zip(after).take_while(|(a, b)| a == b).count();
+        let at = placed.filter(fits).or(Some(first).filter(fits))?;
         out.insert(at, None);
     } else if before.len() == after.len() + 1 {
-        let at = after.iter().zip(before).take_while(|(a, b)| a == b).count();
-        if after[at..] != before[at + 1..] {
-            return None;
-        }
+        let fits = |at: &usize| *at < before.len() && after[..*at] == before[..*at] && after[*at..] == before[*at + 1..];
+        let first = after.iter().zip(before).take_while(|(a, b)| a == b).count();
+        let at = placed.filter(fits).or(Some(first).filter(fits))?;
         out.remove(at);
     } else {
         return None;
@@ -802,6 +805,9 @@ pub struct Session {
     /// Set by `cmd::develop::edit_naming_wb` and `develop.merge` right before `set_develop`: the edit names its white
     /// balance, so an interaction preview records it as requested even when it equals the one shown.
     names_wb: bool,
+    /// Set by `mask.component` right before `set_develop` (and cleared after it): the mask and the place of the component
+    /// that the edit inserted or removed, which an interaction cannot tell from its neighbours when they are the same.
+    pub(crate) component_edit: Option<(u32, usize)>,
     pub catalog: Catalog,
     pub source: LibrarySource,
     pub filter: Filter,
@@ -877,6 +883,8 @@ pub struct Session {
     pub last_cancel_replaced_masks: Vec<u32>,
     /// [`Interaction::component_slots`] of the last cancelled interaction.
     last_cancel_component_slots: Vec<(u32, Vec<Option<usize>>)>,
+    /// The photo of the last cancelled interaction (`None`: there was none).
+    last_cancel_photo: Option<PhotoId>,
     /// Set by a command whose change must not rewrite the photo's XMP sidecar even with auto-write on
     /// (a catalog-only edit of data the sidecar writer does not emit); consumed when the command ends.
     pub(crate) skip_auto_write: bool,
@@ -1207,6 +1215,7 @@ impl Session {
             kept_own_profile: Default::default(),
             decoded_orientations: Default::default(),
             names_wb: false,
+            component_edit: None,
             catalog: Catalog::new(),
             source: LibrarySource::All,
             filter: Filter::default(),
@@ -1245,6 +1254,7 @@ impl Session {
             interaction_serial: 0,
             last_cancel_replaced_masks: Vec::new(),
             last_cancel_component_slots: Vec::new(),
+            last_cancel_photo: None,
             skip_auto_write: false,
             not_saved_in_result: false,
             folder_metadata: None,
@@ -2806,9 +2816,13 @@ impl Session {
         lightcraft_pipeline::masks::past_limit(&p.develop.masks, max).map(|m| m.id).collect()
     }
 
-    /// Where component `component` of mask `mask` is in the photo that the last cancelled interaction brought back
-    /// (`None`: it was added during the interaction, or its mask was replaced, so what comes back there is another).
-    pub fn cancelled_component_slot(&self, mask: u32, component: usize) -> Option<usize> {
+    /// Where component `component` of mask `mask` of photo `photo` is in the photo that the last cancelled interaction
+    /// brought back (`None`: it was added during the interaction, or its mask was replaced, so what comes back there is
+    /// another). Another photo than the interaction's was not touched: its components stay where they are.
+    pub fn cancelled_component_slot(&self, photo: PhotoId, mask: u32, component: usize) -> Option<usize> {
+        if self.last_cancel_photo != Some(photo) {
+            return Some(component);
+        }
         if self.last_cancel_replaced_masks.contains(&mask) {
             return None;
         }
@@ -2851,6 +2865,7 @@ impl Session {
     fn set_develop_with(&mut self, id: PhotoId, mut settings: DevelopSettings, label: &str, auto_wb: AutoWb) -> Result<()> {
         // taken first, so no path leaves the marker for a later edit
         let names_wb = std::mem::take(&mut self.names_wb);
+        let component_edit = self.component_edit.take();
         // settings that bring their own white balance are a step of their own: after the drag's, not a preview in it
         // (the drag's end would work the Auto of its start out again over them)
         if auto_wb == AutoWb::Keep && self.interaction.as_ref().is_some_and(|i| i.photo == id) {
@@ -2867,7 +2882,7 @@ impl Session {
             // it is compared with the preview shown now, whose stored white balance is the one `settings` carries
             let shown_now = self.develop_of(id).unwrap_or_default();
             if let Some(i) = &mut self.interaction {
-                i.follow_mask_edit(&shown_now.masks, &requested.masks);
+                i.follow_mask_edit(&shown_now.masks, &requested.masks, component_edit);
             }
             // an edit that leaves the white balance shown as it is doesn't ask for another one, unless it names it
             if let Some(i) = &mut self.interaction
@@ -3544,6 +3559,7 @@ impl Session {
         if let Some(i) = self.interaction.take() {
             self.last_cancel_replaced_masks = i.replaced_masks;
             self.last_cancel_component_slots = i.component_slots;
+            self.last_cancel_photo = Some(i.photo);
             let (settings, edited) = match i.superseded {
                 Some((settings, edited)) => (settings, edited),
                 None => (i.original, i.original_edited),
@@ -3553,6 +3569,7 @@ impl Session {
         } else {
             self.last_cancel_replaced_masks.clear();
             self.last_cancel_component_slots.clear();
+            self.last_cancel_photo = None;
         }
         Ok(())
     }

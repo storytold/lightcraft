@@ -2403,9 +2403,12 @@ pub(crate) fn color_range_target_after(app: &mut LightcraftApp, id: &str, params
     let told_apart = same(old) == same(new) && (old.len() == new.len() || same(new) == 1);
     // (an edit changes one component; an undo can also bring back one that the background has taken away since)
     let one_edited = old.len() != new.len() || old.iter().zip(new).filter(|(a, b)| a != b).count() <= 1;
-    // (a cancelled interaction knows where its components came from: the one it started with, when the target is one)
-    let started_as = (id == "develop.cancelInteraction").then(|| app.session.cancelled_component_slot(target.mask, target.component)).flatten();
-    let in_place = one_edited && edits_masks_in_place(app, id, started_as.is_some());
+    // (a cancelled interaction knows where its components came from: the one it started with, when the target is one; a
+    // cancel that was refused has nothing to say, and the target survives it, however many components it restores)
+    let started_as = (applied && id == "develop.cancelInteraction")
+        .then(|| app.session.cancelled_component_slot(target.photo, target.mask, target.component))
+        .flatten();
+    let in_place = (one_edited || started_as.is_some()) && edits_masks_in_place(app, id, started_as.is_some());
     let still_it = |k: &usize| is_range(k) && (in_place || (told_apart && old.get(target.component) == new.get(*k)));
     let here = app.session.active() == Some(target.photo) && app.session.active_mask == Some(target.mask);
     match started_as.or_else(|| moved_to(old, new, target.component, edited)).filter(still_it) {
@@ -2612,7 +2615,7 @@ mod tests {
         aim_color_range(&mut app, 0);
         app.run("develop.cancelInteraction", json!({})).unwrap();
         assert!(!app.session.last_cancel_replaced_masks.contains(&original_mask));
-        assert_eq!(app.session.cancelled_component_slot(original_mask, 0), Some(0));
+        assert_eq!(app.session.cancelled_component_slot(photo_id, original_mask, 0), Some(0));
         assert_eq!(app.ui.tool, "colorRange");
         assert!(app.ui.color_range_target.is_some());
 
@@ -2633,7 +2636,7 @@ mod tests {
         app.ui.tool = "colorRange".into();
         aim_color_range(&mut app, 1);
         app.run("develop.cancelInteraction", json!({})).unwrap();
-        assert_eq!(app.session.cancelled_component_slot(original_mask, 1), None);
+        assert_eq!(app.session.cancelled_component_slot(photo_id, original_mask, 1), None);
         assert!(app.ui.tool.is_empty());
         assert!(app.ui.color_range_target.is_none());
 
@@ -2650,6 +2653,102 @@ mod tests {
         assert!(app.session.last_cancel_replaced_masks.contains(&original_mask));
         assert!(app.ui.tool.is_empty(), "Pick must be released when a merge replaced the range");
         assert!(app.ui.color_range_target.is_none());
+    }
+
+    /// A mask of three Color Ranges that differ (`refine` 10, 20 and 30), on the active photo.
+    fn add_three_ranges(app: &mut LightcraftApp) -> u32 {
+        app.run("mask.add", json!({"kind": "colorRange", "samples": [[0.2, 0.2, 0.2]]})).unwrap();
+        let mask = app.session.active_mask.unwrap();
+        for (k, refine) in [10.0, 20.0, 30.0].into_iter().enumerate() {
+            if k > 0 {
+                app.run("mask.addComponent", json!({"kind": "colorRange", "op": "add", "samples": [[0.2, 0.2, 0.2]]})).unwrap();
+            }
+            app.run("mask.update", json!({"component": k, "shape": {"kind": "colorRange", "samples": [[0.2, 0.2, 0.2]], "refine": refine}})).unwrap();
+        }
+        mask
+    }
+
+    fn arm_on(app: &mut LightcraftApp, component: usize) {
+        app.ui.tool = "colorRange".into();
+        aim_color_range(app, component);
+    }
+
+    #[test]
+    fn cancelling_interaction_on_another_photo_leaves_the_target_where_it_is() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        let (b, mask_b) = (app.session.active().unwrap(), add_three_ranges(&mut app));
+        arm_on(&mut app, 0);
+        app.ui.tool.clear();
+        app.run("library.next", json!({})).unwrap();
+        let a = app.session.active().unwrap();
+        assert_ne!(a, b);
+        app.run("mask.add", json!({"kind": "radial"})).unwrap();
+        app.run("mask.addComponent", json!({"kind": "colorRange", "op": "add", "samples": [[0.5, 0.5, 0.5]]})).unwrap();
+        assert_eq!(app.session.active_mask, Some(mask_b));
+        app.ui.tool = "colorRange".into();
+
+        app.run("develop.beginInteraction", json!({"label": "Edit Mask"})).unwrap();
+        app.run("mask.component", json!({"component": 0, "action": "delete"})).unwrap();
+        app.run("develop.cancelInteraction", json!({})).unwrap();
+        assert_eq!(app.session.cancelled_component_slot(a, mask_b, 0), Some(1));
+        assert_eq!(app.session.cancelled_component_slot(b, mask_b, 0), Some(0));
+        let target = app.ui.color_range_target.as_ref().unwrap();
+        assert_eq!((target.photo, target.component), (b, 0));
+        assert_eq!(app.ui.tool, "colorRange");
+    }
+
+    #[test]
+    fn cancelling_interaction_tells_a_copy_from_the_ranges_beside_it() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        let mask = add_three_ranges(&mut app);
+        for k in 0..3 {
+            app.run("mask.update", json!({"component": k, "shape": {"kind": "colorRange", "samples": [[0.2, 0.2, 0.2]], "refine": 10.0}})).unwrap();
+        }
+        // three ranges that are the same: the copy that goes in the middle is not the last one
+        app.run("develop.beginInteraction", json!({"label": "Edit Mask"})).unwrap();
+        app.run("mask.component", json!({"component": 0, "action": "duplicate"})).unwrap();
+        app.run("mask.update", json!({"component": 1, "shape": {"kind": "colorRange", "samples": [[0.2, 0.2, 0.2]], "refine": 70.0}})).unwrap();
+        arm_on(&mut app, 1);
+        app.run("develop.cancelInteraction", json!({})).unwrap();
+        let photo = app.session.active().unwrap();
+        assert_eq!(app.session.cancelled_component_slot(photo, mask, 1), None);
+        assert!(app.ui.tool.is_empty(), "Pick must be released: the copy it was armed on is gone");
+
+        // and the first of the same ranges, when it is the one that is deleted, is not taken for the last
+        app.run("develop.beginInteraction", json!({"label": "Edit Mask"})).unwrap();
+        app.run("mask.update", json!({"component": 0, "shape": {"kind": "colorRange", "samples": [[0.2, 0.2, 0.2]], "refine": 70.0}})).unwrap();
+        app.run("mask.component", json!({"component": 0, "action": "delete"})).unwrap();
+        arm_on(&mut app, 1);
+        app.run("develop.cancelInteraction", json!({})).unwrap();
+        assert_eq!(app.session.cancelled_component_slot(photo, mask, 1), Some(2));
+        assert_eq!(app.session.cancelled_component_slot(photo, mask, 0), Some(1));
+    }
+
+    #[test]
+    fn a_refused_cancel_leaves_the_target_and_a_cancel_of_two_edits_keeps_it() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        let mask = add_three_ranges(&mut app);
+        app.run("develop.beginInteraction", json!({"label": "Edit Mask"})).unwrap();
+        let serial = app.session.interaction_serial().unwrap();
+        app.run("mask.component", json!({"component": 0, "action": "delete"})).unwrap();
+        arm_on(&mut app, 0);
+        app.run("develop.cancelInteraction", json!({"interaction": serial})).unwrap();
+        assert_eq!(app.ui.color_range_target.as_ref().map(|t| t.component), Some(1));
+        // (the interaction has ended: the same cancel is refused, and the slots are those of the one that ended)
+        assert!(app.run("develop.cancelInteraction", json!({"interaction": serial})).is_err());
+        assert_eq!(app.ui.color_range_target.as_ref().map(|t| t.component), Some(1));
+        assert_eq!(app.ui.tool, "colorRange");
+
+        // refining the armed range and another one: cancelling restores both, and the range is still the one armed
+        app.run("develop.beginInteraction", json!({"label": "Edit Mask"})).unwrap();
+        for k in [1, 2] {
+            app.run("mask.update", json!({"component": k, "shape": {"kind": "colorRange", "samples": [[0.2, 0.2, 0.2]], "refine": 70.0}})).unwrap();
+        }
+        arm_on(&mut app, 1);
+        app.run("develop.cancelInteraction", json!({})).unwrap();
+        assert!(app.session.active_mask == Some(mask));
+        assert_eq!(app.ui.color_range_target.as_ref().map(|t| t.component), Some(1));
+        assert_eq!(app.ui.tool, "colorRange");
     }
 }
 
