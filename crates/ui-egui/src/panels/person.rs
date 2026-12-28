@@ -305,17 +305,22 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
     let row_h = edge + super::people::TILE_GAP;
     let mut scroll = egui::ScrollArea::vertical().auto_shrink(false);
     // a row of confirmed faces that came or went above More moves the view by its height while faces of More are in view, so
-    // that they stay where they are on the screen, under the pointer that confirms them
-    let more_in_view = app.caches.more_seen.shown.is_some_and(|shown| shown.on_screen > 0);
+    // that they stay where they are on the screen, under the pointer that confirms them. When all of More was confirmed and
+    // comes back (an undo), it comes back to where it was on the screen
+    let seen = &app.caches.more_seen;
     // how far down the page may reach past its last face to let the view stay where it is
     let mut room = 0.0;
-    if let Some(was) = app.caches.person_layout.filter(|was| more_in_view && was.row_h == row_h) {
-        let moved = more_top(page.confirmed.len(), was.cols, row_h) - was.more_top;
-        // (no further than it did, unless the view is moved: scrolling past the end must not make the page longer)
-        room = was.height;
-        if moved != 0.0 {
-            scroll = scroll.vertical_scroll_offset((was.top + moved).max(0.0));
-            room = f32::INFINITY;
+    if let Some(was) = app.caches.person_layout.filter(|was| seen.in_view() && was.row_h == row_h) {
+        let top = more_top(page.confirmed.len(), was.cols, row_h);
+        let back = seen.back_at(more.len()).map(|at| top - at);
+        let moves = back.is_some() || top != was.more_top;
+        if moves {
+            scroll = scroll.vertical_scroll_offset(back.unwrap_or(was.top + top - was.more_top).max(0.0));
+        }
+        // (no further than it did, unless the view is moved: scrolling past the end must not make the page longer; and an
+        // empty list needs no room)
+        if !more.is_empty() {
+            room = if moves { f32::INFINITY } else { was.height };
         }
     }
     scroll.show_viewport(ui, |ui, viewport| {
@@ -327,7 +332,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
         let total_h = more_top + SECTION_H + more_rows as f32 * row_h + PAD;
         // (at the end of the page a row of More that emptied leaves its room, or the view could not stay where it is)
         let total_h = total_h.max(viewport.bottom().min(room));
-        if super::detail::host::live(ui) {
+        // (an off-screen screenshot lays the page out for itself: the window did not move)
+        let in_window = super::detail::host::live(ui) && !app.drawing_offscreen;
+        if in_window {
             app.caches.person_layout = Some(Layout { cols, row_h, more_top, top: viewport.top(), height: total_h });
         }
         let (area, _) = ui.allocate_exact_size(vec2(width, total_h), Sense::hover());
@@ -375,8 +382,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
         }
         let grid_top = more_top + SECTION_H;
         let rows_in_view = visible(grid_top, more_rows);
-        if super::detail::host::live(ui) {
-            app.caches.more_seen.see(rows_in_view.start * cols, rows_in_view.end * cols, more.len());
+        if in_window {
+            let below = grid_top >= viewport.bottom();
+            app.caches.more_seen.see(rows_in_view.start * cols, rows_in_view.end * cols, more.len(), more_top - viewport.top(), below);
         }
         for row in rows_in_view {
             for col in 0..cols {

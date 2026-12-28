@@ -321,7 +321,8 @@ takes in what the scan found at most every ten seconds, and at once when the sca
 click is aimed at a place on the screen, so when a new order comes in, the faces at least partly in view stay where they
 are, and everything out of sight is in the new order. When a face leaves the list (named, or its box removed), the face
 after it moves into its place, from below the window too, so you can keep clicking in one spot. Undo puts the face back
-where it was, also when every face had left. When naming adds or removes a row of person cards above, the view scrolls by
+where it was, also when every face had left, and then the list is at the same height in the window again, unless you
+scrolled away from it meanwhile. When naming adds or removes a row of person cards above, the view scrolls by
 that row so the faces stay at the same height, and so it does when the naming bar above them comes, grows by the row of
 matching names, or goes. (Only a view scrolled all the way up while the bar is open cannot follow: the faces move up when
 the bar goes.) Opening People again shows the list in the engine's order. **More** on a

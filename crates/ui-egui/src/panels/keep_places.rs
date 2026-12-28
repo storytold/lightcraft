@@ -46,6 +46,9 @@ pub struct Seen {
     pub left: Vec<Left>,
     /// The list was put on the screen by [`keep_places`] during this visit, so it need not be in the engine's order.
     pub kept: bool,
+    /// Where on the screen the list started when faces of it were last in view, and how many it had. Kept once its last
+    /// face has left, for as long as the place where they were is not below the window.
+    held: Option<(f32, usize)>,
 }
 
 impl Seen {
@@ -62,10 +65,29 @@ impl Seen {
         stale
     }
 
-    /// The tiles `first..end` of `count` are at least partly in the window.
-    pub fn see(&mut self, first: usize, end: usize, count: usize) {
+    /// The tiles `first..end` of `count` are at least partly in the window. The list starts at `top` on the screen, and
+    /// `below` says that this is below the window.
+    pub fn see(&mut self, first: usize, end: usize, count: usize, top: f32, below: bool) {
         let above = first.min(count);
-        self.shown = Some(Shown { above, on_screen: end.min(count).saturating_sub(above) });
+        let on_screen = end.min(count).saturating_sub(above);
+        self.shown = Some(Shown { above, on_screen });
+        if on_screen > 0 {
+            self.held = Some((top, count));
+        } else if count > 0 || below {
+            self.held = None;
+        }
+    }
+
+    /// Whether the list is being looked at: faces of it are in view, or were when the last one left.
+    pub fn in_view(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// The list was empty when last drawn and has `count` faces now, those that left among them (an undo): where on the
+    /// screen it started when they were last in view.
+    pub fn back_at(&self, count: usize) -> Option<f32> {
+        let emptied = self.shown.is_some_and(|shown| shown.on_screen == 0);
+        self.held.filter(|(_, had)| emptied && count >= *had).map(|(top, _)| top)
     }
 }
 

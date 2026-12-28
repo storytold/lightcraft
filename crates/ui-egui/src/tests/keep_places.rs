@@ -181,6 +181,85 @@ fn put_page(h: &mut Headless, confirmed: usize, more: std::ops::Range<usize>) {
     h.app.caches.person_page = Some(("Ann Lee".into(), revision, indexed, 0.0, Arc::new(page)));
 }
 
+/// How many confirmed faces there are in a row of her page.
+fn faces_per_row(h: &mut Headless) -> usize {
+    show_page(h, 60, 60);
+    let tiles = tops(h, "person-face:");
+    tiles.iter().take_while(|t| t.1 == tiles[0].1).count()
+}
+
+/// Her page with `more` faces under More, scrolled to near its end; the number of confirmed faces, in full rows.
+fn near_the_end(h: &mut Headless, more: usize) -> usize {
+    let confirmed = 12 * faces_per_row(h);
+    show_page(h, confirmed, more);
+    to_the_end(h, "person-face:");
+    gesture(h, "ui.scroll", json!({"dy": 30.0}));
+    come_to_rest(h);
+    confirmed
+}
+
+#[test]
+fn an_undo_after_all_of_more_was_confirmed_brings_it_back_where_it_was_on_the_screen() {
+    for more in [1, 30] {
+        let mut h = on_her_page();
+        let confirmed = near_the_end(&mut h, more);
+        let before = tops(&mut h, "more-face:");
+        assert!(!before.is_empty(), "More is in view");
+        show_page(&mut h, confirmed + more, 0);
+        come_to_rest(&mut h);
+        assert!(!tops(&mut h, "person-face:").is_empty(), "the view is not left on an empty part of the page");
+        show_page(&mut h, confirmed, more);
+        assert_eq!(tops(&mut h, "more-face:"), before, "{more} faces");
+    }
+}
+
+#[test]
+fn an_undo_does_not_move_the_confirmed_faces_someone_scrolled_to_meanwhile() {
+    let mut h = on_her_page();
+    let confirmed = near_the_end(&mut h, 1);
+    show_page(&mut h, confirmed + 1, 0);
+    gesture(&mut h, "ui.scroll", json!({"dy": 450.0}));
+    come_to_rest(&mut h);
+    let before = tops(&mut h, "person-face:");
+    show_page(&mut h, confirmed, 1);
+    assert!(tops(&mut h, "more-face:").is_empty(), "More is below the window");
+    assert_eq!(tops(&mut h, "person-face:"), before);
+}
+
+#[test]
+fn an_undo_after_every_face_was_named_brings_them_back_where_they_were_on_the_screen() {
+    let mut h = reversed();
+    let over = places(&mut h)[0].1;
+    gesture(&mut h, "ui.move", json!({"x": over[0] + 5, "y": over[1] + 5}));
+    gesture(&mut h, "ui.scroll", json!({"dy": -60.0}));
+    come_to_rest(&mut h);
+    let before = places(&mut h);
+    assert_ne!(before[0].1, over, "the view scrolled");
+    let list = h.app.caches.unnamed.as_ref().unwrap().1.clone();
+    let faces: Vec<Value> = list.faces.iter().map(|f| json!({"photo": f.photo, "index": f.index})).collect();
+    run(&mut h, "faces.nameFaces", json!({"faces": faces, "name": "Ann Lee"}));
+    come_to_rest(&mut h);
+    assert!(places(&mut h).is_empty());
+    run(&mut h, "edit.undo", json!({}));
+    assert_eq!(places(&mut h), before);
+}
+
+#[test]
+fn a_screenshot_taken_before_the_next_frame_does_not_use_up_the_scroll_of_a_new_row() {
+    let mut h = on_her_page();
+    let per_row = faces_per_row(&mut h);
+    show_page(&mut h, per_row, 60);
+    let before = tops(&mut h, "more-face:");
+    put_page(&mut h, per_row + 1, 0..60);
+    let ctx = h.view.ctx.clone();
+    h.app.headless_screenshot(&ctx, false);
+    h.step();
+    h.step();
+    let after = tops(&mut h, "more-face:");
+    let top = after.iter().find(|t| t.0 == before[0].0).expect("still in view").1;
+    assert!((top - before[0].1).abs() <= 1, "{:?}, then {top}", before[0]);
+}
+
 #[test]
 fn a_face_hidden_from_more_stays_hidden_when_the_boxes_of_its_photo_are_numbered_anew() {
     let mut h = on_her_page();
@@ -244,9 +323,7 @@ fn a_selection_does_not_pass_to_the_face_that_takes_the_number_of_a_removed_one(
 #[test]
 fn a_new_row_of_confirmed_faces_does_not_move_more_on_the_screen() {
     let mut h = on_her_page();
-    show_page(&mut h, 60, 60);
-    let tiles = tops(&mut h, "person-face:");
-    let per_row = tiles.iter().take_while(|t| t.1 == tiles[0].1).count();
+    let per_row = faces_per_row(&mut h);
     // one full row, and More below it
     show_page(&mut h, per_row, 60);
     let before = tops(&mut h, "more-face:");
