@@ -385,6 +385,10 @@
   file in a copy's place while the copy was being read, that file was removed. Each copy is now looked at once more
   right before it is removed, and a file that is no longer the copy stays (issue #7208).
 
+### Remove: undoing while a pin is dragged
+- Undoing with the button still down could make the rest of the drag move another spot. The drag ends now, and the rest
+  of it moves nothing (issue #7122).
+
 ### Build Previews no longer keeps a photo without its camera look
 - A photo with a measured camera look, whose original was offline and whose Smart Preview was too old to show that
   look, was built without it, and that picture was kept as the photo's preview. Such a photo now counts as failed and
