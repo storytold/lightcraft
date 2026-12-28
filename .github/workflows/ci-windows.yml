@@ -49,6 +49,7 @@ jobs:
         apps/lightcraft-cli/tests/it/cli.rs
         apps/lightcraft-cli/Cargo.toml
         crates/wincolor/*
+        vendor/egui-wgpu/*
         crates/sysmem/*
         crates/ui-egui/src/theme.rs
         crates/ui-egui/src/panels/left/local.rs
