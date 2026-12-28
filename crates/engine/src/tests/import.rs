@@ -1294,6 +1294,30 @@ fn find_missing_relinks_only_confirmed_files_when_part_of_the_folder_cannot_be_r
         assert_eq!(r["ambiguous"].as_array().map(Vec::len), Some(1), "{r}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // neither photo has a hash, and only the second one's file can't be read: the first is not relinked either,
+    // though it is matched before the second one's size is needed
+    let dir = temp_dir("missing-incomplete-later");
+    std::fs::create_dir_all(dir.join("found/closed")).unwrap();
+    std::fs::write(dir.join("found/a.png"), b"pixels").unwrap();
+    std::fs::write(dir.join("found/closed/b.png"), b"pixels").unwrap();
+    let mut s = Session::new().with_fs();
+    for name in ["a.png", "b.png"] {
+        let source = lightcraft_catalog::Source::File { path: dir.join(name).to_string_lossy().into_owned() };
+        let mut p = lightcraft_catalog::Photo::new(s.catalog.alloc_photo_id(), source, name, "PNG", 48, 32, CLOCK);
+        p.file_size = 6;
+        s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    mode(&dir.join("found/closed"), 0o444);
+    let partial = s.execute("library.findMissing", &json!({"folder": dir.join("found").to_string_lossy()}));
+    mode(&dir.join("found/closed"), 0o755);
+    let r = partial.unwrap();
+    assert_eq!(
+        (&r["incomplete"], r["found"].as_array().map(Vec::len), r["ambiguous"].as_array().map(Vec::len)),
+        (&json!(true), Some(0), Some(1)),
+        "{r}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A link to a file that is gone hides nothing: the search is complete, and the one file with the name and size is taken.

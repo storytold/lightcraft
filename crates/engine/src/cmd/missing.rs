@@ -828,6 +828,14 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
         }
         *slot = hit;
     }
+    // every size 3 compares is read before it decides anything: one that can't be read makes the search incomplete
+    // for every photo, those before it too
+    let mut sizes: HashMap<&str, Option<u64>> = HashMap::new();
+    for (c, _) in lost.iter().zip(&confirmed).filter(|(c, confirmed)| confirmed.is_none() && c.size > 0) {
+        for f in by_name.get(&name_key(&c.path)).into_iter().flatten().filter(|f| !used.contains(*f)) {
+            sizes.entry(f.as_str()).or_insert_with(|| size_of(f));
+        }
+    }
     for (c, confirmed) in lost.iter().zip(confirmed) {
         // (1 and 2 read the file's content and found the library's)
         let verified = confirmed.is_some();
@@ -839,7 +847,7 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
             let size = c.size;
             let named: Vec<&String> = by_name
                 .get(&name_key(&c.path))
-                .map(|v| v.iter().filter(|f| !used.contains(*f) && (size == 0 || size_of(f) == Some(size))).collect())
+                .map(|v| v.iter().filter(|f| !used.contains(*f) && (size == 0 || sizes.get(f.as_str()) == Some(&Some(size)))).collect())
                 .unwrap_or_default();
             match named.as_slice() {
                 // (when part of the folder couldn't be searched, another may be there: ambiguous too)
