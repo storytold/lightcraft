@@ -1288,3 +1288,58 @@ fn status_job_names_its_invalid_command() {
     let error = crate::cmd::previews::smart_status_job(&x.s, &json!({"id": "invalid"})).err().unwrap();
     assert!(error.to_string().contains("photo.smartPreview"));
 }
+
+#[test]
+fn unhashed_photo_carries_smart_preview_across_rename_relink_and_undo() {
+    let mut x = Lib::new("carry-unhashed-path", true);
+    let p = x.photo();
+    // Simulate a header-probed photo with no content hash.
+    x.s.apply_system(Op::SetContent {
+        id: x.id,
+        width: p.width,
+        height: p.height,
+        file_size: p.file_size,
+        content_hash: None,
+        preview_only: p.preview_only.clone(),
+        preview_checked: p.content_stamp().to_owned(),
+    })
+    .unwrap();
+    let before = x.photo();
+    assert!(before.content_hash.is_none());
+    let dir = x.smart_dir();
+    let old_preview = crate::smart::sharded_file_path(&dir, &before);
+    let bytes = write_proxy(&old_preview, Some(&SourceInfo { raw: true, ..Default::default() }), false);
+    std::fs::remove_file(&x.file).unwrap();
+
+    let renamed = x.dir.join("renamed.dng");
+    let rename_op = Op::SetFile {
+        id: x.id,
+        file_name: "renamed.dng".into(),
+        source: lightcraft_catalog::Source::File { path: renamed.to_string_lossy().into_owned() },
+    };
+    x.s.commit("Rename", rename_op).unwrap();
+    let after_rename = x.photo();
+    let renamed_preview = crate::smart::sharded_file_path(&dir, &after_rename);
+    assert_ne!(renamed_preview, old_preview);
+    assert_eq!(std::fs::read(&renamed_preview).unwrap(), bytes);
+    assert!(x.offline_source().unwrap().info.unwrap().raw, "renamed header-probed photo keeps offline Smart Preview");
+
+    let moved = x.dir.join("moved.dng");
+    let relink_op = Op::Relink {
+        id: x.id,
+        file_name: "moved.dng".into(),
+        source: lightcraft_catalog::Source::File { path: moved.to_string_lossy().into_owned() },
+        format: None,
+        kind: None,
+    };
+    x.s.commit("Relink", relink_op).unwrap();
+    let after_relink = x.photo();
+    let moved_preview = crate::smart::sharded_file_path(&dir, &after_relink);
+    assert_ne!(moved_preview, renamed_preview);
+    assert_eq!(std::fs::read(&moved_preview).unwrap(), bytes);
+    assert!(x.offline_source().unwrap().info.unwrap().raw, "relinked header-probed photo keeps offline Smart Preview");
+
+    x.s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(crate::smart::sharded_file_path(&dir, &x.photo()), renamed_preview);
+    assert!(x.offline_source().unwrap().info.unwrap().raw, "undo retains offline Smart Preview");
+}
