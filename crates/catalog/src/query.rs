@@ -624,7 +624,8 @@ impl Filter {
         {
             return false;
         }
-        // (where the file is and what was picked by hand is asked of the photo itself, all else of the one shown for it)
+        // (where the file is, what was picked by hand and what a list in the sidebar holds, a day, a keyword, a person or
+        // the photos just added, is asked of the photo itself, as those lists count it; all else of the one shown for it)
         let own = p;
         let p = cat.stands_for(p);
         if self.rating_filters() {
@@ -653,7 +654,7 @@ impl Filter {
             return false;
         }
         if let Some(rs) = &self.rule_set
-            && !prepared.rules.as_ref().unwrap_or(rs).matches(p, cat)
+            && !prepared.rules.as_ref().unwrap_or(rs).matches_shown(own, p, cat)
         {
             return false;
         }
@@ -706,17 +707,17 @@ impl Filter {
             }
         }
         if let Some(d) = &self.date
-            && !p.captured.as_deref().is_some_and(|c| c.starts_with(d.as_str()))
+            && !own.captured.as_deref().is_some_and(|c| c.starts_with(d.as_str()))
         {
             return false;
         }
         if let Some(d) = &self.imported
-            && !p.imported.starts_with(d.as_str())
+            && !own.imported.starts_with(d.as_str())
         {
             return false;
         }
         if let Some(d) = &self.imported_from
-            && p.imported.as_str() < d.as_str()
+            && own.imported.as_str() < d.as_str()
         {
             return false;
         }
@@ -726,12 +727,12 @@ impl Filter {
             return false;
         }
         if let Some(k) = &self.keyword
-            && !p.meta.keywords.iter().any(|x| crate::keywords::is_under(x, k))
+            && !own.meta.keywords.iter().any(|x| crate::keywords::is_under(x, k))
         {
             return false;
         }
         if let Some(n) = &self.person
-            && !has_person(p, n)
+            && !has_person(own, n)
         {
             return false;
         }

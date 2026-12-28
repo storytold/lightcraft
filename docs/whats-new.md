@@ -14,7 +14,8 @@
 - Turning it off takes the pairs apart again. Photo ▸ Stack ▸ Stack RAW+JPEG Pairs stacks the pairs of the selected
   photos, or of the photos shown, without turning it on.
 - Photo ▸ Stack ▸ Delete JPEGs, Keep Raws (also in the right-click menu) moves the JPEG of each selected pair to Recently
-  Deleted, stacked or not, and leaves every other photo alone. A JPEG whose raw shows only its embedded preview stays.
+  Deleted, stacked or not, and leaves every other photo alone. A JPEG whose raw is missing or shows only its
+  embedded preview stays.
 - Undoing or redoing a change to a stack no longer leaves a photo selected that the grid hides.
 
 ### Lens database profiles fill the frame

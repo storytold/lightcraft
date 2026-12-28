@@ -648,6 +648,7 @@ fn a_raw_moved_away_from_a_new_jpeg_is_not_left_stacked_with_it() {
     write_jpeg(&old.join("DSC_0001.JPG"), 32);
     let r = s.execute("folder.synchronize", &json!({"path": dir.to_string_lossy()})).unwrap();
     assert_eq!((&r["relinked"], &r["imported"]), (&json!(1), &json!(1)), "{r}");
+    assert!(r.get("paired").is_none(), "no pair is left to report: {r}");
     assert_eq!(s.catalog.stacks().count(), 0);
     assert_eq!(s.visible_cloned().len(), 2);
     let _ = std::fs::remove_dir_all(&dir);
@@ -664,5 +665,34 @@ fn stacking_moves_the_selection_in_recently_added_too() {
     s.selection = crate::Selection::single(jpg);
     s.execute("stack.rawJpegPairs", &json!({"all": true})).unwrap();
     assert_eq!((s.selection.ids.clone(), s.selection.active), (vec![raw], Some(raw)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A pair whose raw the same run removes, as its file is gone, is not reported.
+#[test]
+fn a_pair_that_loses_its_missing_raw_in_the_same_synchronize_is_not_reported() {
+    let dir = temp_dir("sync-removed");
+    write_raw(&dir.join("DSC_0001.DNG"));
+    let mut s = Session::new().with_fs();
+    s.execute("library.preferences", &json!({"import": {"pairRawJpeg": true}})).unwrap();
+    import(&mut s, &dir, json!({}));
+    std::fs::remove_file(dir.join("DSC_0001.DNG")).unwrap();
+    write_jpeg(&dir.join("DSC_0001.JPG"), 33);
+    let r = s.execute("folder.synchronize", &json!({"path": dir.to_string_lossy(), "removeMissing": true})).unwrap();
+    assert_eq!((&r["imported"], &r["removed"]), (&json!(1), &json!(1)), "{r}");
+    assert!(r.get("paired").is_none() && s.catalog.stacks().count() == 0, "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Where the raw's file is missing, the JPEG is the only picture of the two that opens: it stays.
+#[test]
+fn deleting_the_jpegs_of_pairs_keeps_the_jpeg_of_a_missing_raw() {
+    let dir = shoot("delete-jpegs-missing");
+    let mut s = Session::new().with_fs();
+    import(&mut s, &dir, json!({"pairRawJpeg": true}));
+    let (raw, jpg) = (id_named(&s, &dir, "IMG_0001.DNG"), id_named(&s, &dir, "img_0001.jpg"));
+    std::fs::remove_file(dir.join("IMG_0001.DNG")).unwrap();
+    assert_eq!(s.execute("photo.deletePairJpegs", &json!({"ids": [raw.0]})).unwrap(), json!({"changed": 0, "kept": 1}));
+    assert!(!s.catalog.photo(jpg).unwrap().deleted);
     let _ = std::fs::remove_dir_all(&dir);
 }

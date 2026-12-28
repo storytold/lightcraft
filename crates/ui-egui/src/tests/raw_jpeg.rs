@@ -11,15 +11,28 @@ use crate::{LightcraftApp, Services};
 
 const T: Duration = Duration::from_secs(20);
 
-/// Two demo photos as a raw and its JPEG, the raw selected.
-fn with_pair() -> (Headless, PhotoId, PhotoId) {
+/// The folder of a test's two files, gone with it.
+struct Shoot(std::path::PathBuf);
+
+impl Drop for Shoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Two demo photos as a raw and its JPEG, the raw selected. Their files are there (`tag` names their folder).
+fn with_pair(tag: &str) -> (Headless, PhotoId, PhotoId, Shoot) {
+    let dir = Shoot(std::env::temp_dir().join(format!("lc-ui-rawjpeg-{tag}-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
     let mut s = lightcraft_engine::Session::with_demo();
     let ids: Vec<PhotoId> = s.visible_cloned().into_iter().take(2).collect();
     for (id, name, kind) in [(ids[0], "DSC_1.NEF", MediaKind::Raw), (ids[1], "DSC_1.JPG", MediaKind::Image)] {
         let mut p = Photo::clone(s.catalog.photo(id).unwrap());
         p.kind = kind;
         p.file_name = name.into();
-        p.source = Source::File { path: format!("/shoot/{name}") };
+        let path = dir.0.join(name);
+        std::fs::write(&path, "x").unwrap();
+        p.source = Source::File { path: path.to_string_lossy().to_string() };
         s.catalog.apply(Op::RemovePhoto { id }).unwrap();
         s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
     }
@@ -27,7 +40,7 @@ fn with_pair() -> (Headless, PhotoId, PhotoId) {
     h.settle(T);
     h.app.ui.settings.confirm_delete = true;
     h.app.run("library.select", json!({"ids": [ids[0].0]})).unwrap();
-    (h, ids[0], ids[1])
+    (h, ids[0], ids[1], dir)
 }
 
 fn gone(h: &Headless, id: PhotoId) -> bool {
@@ -36,7 +49,7 @@ fn gone(h: &Headless, id: PhotoId) -> bool {
 
 #[test]
 fn deleting_the_jpegs_of_pairs_asks_first() {
-    let (mut h, raw, jpg) = with_pair();
+    let (mut h, raw, jpg, _dir) = with_pair("asks");
     crate::menubar::run_item(&mut h.app, "photo.deletePairJpegs", json!({})).unwrap();
     assert_eq!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1 }));
     assert!(!gone(&h, jpg));
@@ -48,10 +61,58 @@ fn deleting_the_jpegs_of_pairs_asks_first() {
 /// The answer is about the photos asked about: a JPEG stacked with the raw while the question is open stays.
 #[test]
 fn a_photo_stacked_while_the_question_is_open_is_not_deleted() {
-    let (mut h, raw, jpg) = with_pair();
+    let (mut h, raw, jpg, _dir) = with_pair("stacked");
     crate::menubar::run_item(&mut h.app, "photo.delete", json!({})).unwrap();
     assert_eq!(h.app.ui.dialog, Some(Dialog::ConfirmDelete { count: 1 }));
     h.app.run("stack.rawJpegPairs", json!({"all": true})).unwrap();
     h.request("ui.dialog.confirm", json!({}), T);
     assert!(gone(&h, raw) && !gone(&h, jpg));
+}
+
+/// Changing a setting while the question is open leaves it about the same photos, and a question that lost them deletes
+/// nothing, least of all what is selected.
+#[test]
+fn the_delete_question_never_falls_back_to_the_selection() {
+    let (mut h, raw, jpg, _dir) = with_pair("ui-set");
+    crate::menubar::run_item(&mut h.app, "photo.deletePairJpegs", json!({})).unwrap();
+    let r = h.request("ui.set", json!({"histogram": false}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.request("ui.dialog.confirm", json!({}), T);
+    assert!(gone(&h, jpg) && !gone(&h, raw));
+
+    h.app.ui.dialog = Some(Dialog::ConfirmDelete { count: 1 });
+    h.app.ui.delete_asked = None;
+    h.request("ui.dialog.confirm", json!({}), T);
+    assert!(!gone(&h, raw));
+}
+
+/// Move Files to Trash…, the question's other answer, is about the JPEGs too, not about the selected raw.
+#[cfg(unix)]
+#[test]
+fn the_trash_answer_to_deleting_jpegs_is_about_the_jpegs() {
+    use crate::panels::trash_files::TrashAsk;
+    let (mut h, _, jpg, _dir) = with_pair("trash");
+    h.app.run("stack.rawJpegPairs", json!({"all": true})).unwrap();
+    crate::menubar::run_item(&mut h.app, "photo.deletePairJpegs", json!({})).unwrap();
+    h.settle(T);
+    let r = h.request("ui.clickWidget", json!({"id": "button:dialogTrashFiles"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(T);
+    assert!(matches!(&h.app.ui.dialog, Some(Dialog::TrashFiles(TrashAsk::Trash { ids, .. })) if *ids == [jpg.0]), "{:?}", h.app.ui.dialog);
+}
+
+/// Renaming the raw ends the pair: the picked JPEG that was under it is counted among the Picks from then on.
+#[test]
+fn the_picks_count_follows_a_rename_that_ends_a_pair() {
+    let (mut h, raw, jpg, dir) = with_pair("picks");
+    let app = &mut h.app;
+    app.run("stack.rawJpegPairs", json!({"all": true})).unwrap();
+    let before = app.caches.counts(&app.session.catalog).picks;
+    app.session.catalog.apply(Op::SetFlag { id: raw, flag: lightcraft_catalog::Flag::None }).unwrap();
+    app.session.catalog.apply(Op::SetFlag { id: jpg, flag: lightcraft_catalog::Flag::Pick }).unwrap();
+    let paired = app.caches.counts(&app.session.catalog).picks;
+    assert!(paired <= before);
+    let source = Source::File { path: dir.0.join("Pier.NEF").to_string_lossy().to_string() };
+    app.session.catalog.apply(Op::SetFile { id: raw, file_name: "Pier.NEF".into(), source }).unwrap();
+    assert_eq!(app.caches.counts(&app.session.catalog).picks, paired + 1);
 }

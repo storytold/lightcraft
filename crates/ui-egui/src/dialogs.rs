@@ -833,7 +833,8 @@ fn settle_dialog(app: &mut LightcraftApp, ctx: &egui::Context, mut dlg: Dialog, 
                 export::copy_photo(app, ctx, &dlg);
             }
             Some(at) if Some(at) == trash_at => {
-                match crate::panels::trash_files::open(app, &json!({"settle": true})) {
+                let asked = confirm::delete_asked(app);
+                match asked.and_then(|(_, ids)| crate::panels::trash_files::open(app, &json!({"settle": true, "ids": ids}))) {
                     Ok(_) => return,
                     Err(e) => app.toast_error(ctx, e),
                 }

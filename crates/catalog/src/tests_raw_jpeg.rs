@@ -259,3 +259,69 @@ fn a_stack_across_folders_and_days_counts_once_at_every_level() {
     assert_eq!(year.months, vec![("2026-06".to_string(), 2), ("2026-05".to_string(), 1)]);
     assert!(year.days.contains(&("2026-05-01".to_string(), 1)) && year.days.contains(&("2026-05-02".to_string(), 1)));
 }
+
+fn collapse(c: &mut Catalog, raw: PhotoId) {
+    let found = c.raw_jpeg_pairs(&[raw]);
+    let ops = c.raw_jpeg_stack_ops(&found);
+    c.apply(Op::Batch { ops }).unwrap();
+}
+
+/// What the sidebar lists under a day, a keyword or an album holds is found there, also when it is the JPEG under its
+/// raw, and by an Album rule as by the album; what is asked about the picture (a rating) is still asked of the raw.
+#[test]
+fn a_jpeg_under_its_raw_is_found_where_the_sidebar_counts_it() {
+    let mut c = Catalog::new();
+    let raw = add(&mut c, "/s/DSC_0001.NEF", true);
+    let jpg = add(&mut c, "/s/DSC_0001.JPG", false);
+    c.apply(Op::SetCaptured { id: raw, captured: Some("2026-05-01T23:59:59".into()) }).unwrap();
+    c.apply(Op::SetCaptured { id: jpg, captured: Some("2026-05-02T00:00:00".into()) }).unwrap();
+    c.apply(Op::SetRating { id: raw, rating: 4 }).unwrap();
+    let mut meta = c.photo(jpg).unwrap().meta.clone();
+    meta.keywords = vec!["harbor".into()];
+    c.apply(Op::SetMeta { id: jpg, meta: Box::new(meta) }).unwrap();
+    let mut album = Album::new(AlbumId(1), "Prints".to_string());
+    album.photos = vec![jpg];
+    c.apply(Op::AddAlbum { album }).unwrap();
+    collapse(&mut c, raw);
+
+    for (day, count) in &c.date_groups().remove(0).days {
+        assert_eq!(c.count(&Filter { date: Some(day.clone()), ..Default::default() }), *count, "{day}");
+    }
+    assert_eq!(c.query(&Filter { keyword: Some("harbor".into()), ..Default::default() }, &Sort::default()), vec![jpg]);
+    let by_rules = |rules: serde_json::Value| {
+        c.query(&Filter { rule_set: Some(serde_json::from_value(rules).unwrap()), ..Default::default() }, &Sort::default())
+    };
+    let in_album = serde_json::json!({"field": "album", "op": "is", "value": 1});
+    let group = serde_json::json!({"group": {"match": "all", "rules": [in_album]}});
+    assert_eq!(by_rules(serde_json::json!({"match": "all", "rules": [in_album]})), vec![jpg]);
+    assert_eq!(by_rules(serde_json::json!({"match": "all", "rules": [group]})), vec![jpg], "in a nested group");
+    let unrated = serde_json::json!({"field": "rating", "op": "is", "value": 0});
+    assert!(by_rules(serde_json::json!({"match": "all", "rules": [in_album, unrated]})).is_empty());
+}
+
+/// A rename or a deletion that ends a pair is followed for the photo that was not touched too: it is judged on its own now.
+#[test]
+fn ending_a_pair_asks_its_other_photo_again() {
+    for deleted in [false, true] {
+        let mut c = Catalog::new();
+        let raw = add(&mut c, "/s/DSC_0001.NEF", true);
+        let jpg = add(&mut c, "/s/DSC_0001.JPG", false);
+        c.apply(Op::SetRating { id: raw, rating: 4 }).unwrap();
+        collapse(&mut c, raw);
+        let unrated = Filter { rating_op: RatingOp::Exactly, ..Default::default() };
+        let sort = Sort::default();
+        let was = c.query(&unrated, &sort);
+        assert!(was.is_empty());
+        let revision = c.revision;
+        c.apply(if deleted {
+            Op::SetDeleted { id: raw, deleted: true, deleted_at: None }
+        } else {
+            Op::SetFile { id: raw, file_name: "Pier.NEF".into(), source: Source::File { path: "/s/Pier.NEF".into() } }
+        })
+        .unwrap();
+        let touched = c.touched_since(revision).unwrap();
+        let followed = c.follow(&was, &touched, &unrated, &sort, None);
+        assert_eq!(followed, vec![jpg], "deleted: {deleted}");
+        assert_eq!(followed, c.query(&unrated, &sort));
+    }
+}

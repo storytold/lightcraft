@@ -17,7 +17,8 @@
 //! are compared after [`str::to_lowercase`] only: no Unicode normalisation, so an NFC and an NFD
 //! spelling of the same accented name are two names. Photos in Recently Deleted, virtual copies,
 //! demo photos and photos only browsed in Local never pair, and a pair one of whose photos is
-//! already in a stack is left alone.
+//! already in a stack is left alone: also a pair that was stacked before a second JPEG or raw of
+//! its name was imported, as an import takes no stack apart.
 
 use std::collections::{HashMap, HashSet};
 
@@ -187,12 +188,31 @@ impl Catalog {
         self.raw_jpeg_pair_stack(p.id).and_then(|_| self.photos.get(&stack.top())).map_or(p, |top| top)
     }
 
-    /// Add the other photo of each collapsed RAW+JPEG pair in `ids`: what is asked about one is answered by the other
-    /// ([`Catalog::stands_for`]).
+    /// Add the other photo of each collapsed stack of two in `ids`, which may be a RAW+JPEG pair: what is asked about one
+    /// is answered by the other ([`Catalog::stands_for`]). Also when the two are no pair now: `ids` changed, and a rename or
+    /// a move may be what ended the pair.
     pub(crate) fn with_pair_partners(&self, ids: &mut Vec<PhotoId>) {
-        let partners: Vec<PhotoId> =
-            ids.iter().filter_map(|id| self.raw_jpeg_pair_stack(*id).map(|pair| if pair.raw == *id { pair.jpeg } else { pair.raw })).collect();
+        let stacks = ids.iter().filter_map(|id| self.stack_of(*id)).filter(|s| s.collapsed && s.photos.len() == 2);
+        let partners: Vec<PhotoId> = stacks.flat_map(|s| s.photos.iter().copied()).collect();
         ids.extend(partners);
+    }
+
+    /// The stacked RAW+JPEG pairs ([`Catalog::raw_jpeg_pair_stack`]) that are pairs no more once `relinks`
+    /// ([`Op::Relink`]) are applied, each once.
+    pub fn raw_jpeg_pairs_parted_by(&self, relinks: &[Op]) -> Vec<RawJpegPair> {
+        let mut pairs: HashMap<PhotoId, RawJpegPair> = HashMap::new();
+        let mut moved: HashMap<PhotoId, Photo> = HashMap::new();
+        for op in relinks {
+            let Op::Relink { id, file_name, source, .. } = op else { continue };
+            let (Some(pair), Some(p)) = (self.raw_jpeg_pair_stack(*id), self.photos.get(id)) else { continue };
+            let mut p = Photo::clone(p);
+            p.file_name.clone_from(file_name);
+            p.source = source.clone();
+            moved.insert(*id, p);
+            pairs.insert(pair.raw, pair);
+        }
+        let key = |id: PhotoId| moved.get(&id).map_or_else(|| self.photo(id).and_then(|p| pair_key(p)), pair_key);
+        pairs.into_values().filter(|pair| key(pair.raw).is_none_or(|k| key(pair.jpeg) != Some(k))).collect()
     }
 
     /// Ops that take every RAW+JPEG pair's stack apart ([`Catalog::raw_jpeg_pair_stack`]); a stack with any other photo

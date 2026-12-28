@@ -925,7 +925,9 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
         quiet_finish(app, ctx, &task);
         return;
     }
-    if let Some(f) = task.first.filter(|_| !task.moved_on) {
+    // (a JPEG that was first and is stacked under its raw gives way to the raw)
+    let first = task.first.and_then(|f| app.session.catalog.photo(lightcraft_catalog::PhotoId(f))).map(|p| app.session.catalog.stands_for(p).id.0);
+    if let Some(f) = first.filter(|_| !task.moved_on) {
         // a view the new photos aren't in (an album, Picks, a Local folder) would leave the active
         // photo off screen: show All Photos, as Lightroom shows the import's own collection (#1446)
         if !app.session.visible().contains(&lightcraft_catalog::PhotoId(f)) {
@@ -1110,8 +1112,10 @@ fn show_existing(app: &mut LightcraftApp, ctx: &egui::Context, existing: &[u64])
         return false;
     }
     let _ = app.run("library.select", json!({"ids": ids}));
+    // (of a stacked pair, the photo the grid shows)
+    app.session.select_shown();
     app.ui.left_panel = true;
-    let n = ids.len();
+    let n = app.session.selection.ids.len();
     let plural = if n == 1 { "" } else { "s" };
     let msg = if kind == "all" {
         crate::i18n::tr_format!("Already in the library: {} photo{} selected in All Photos", n, plural)
@@ -1147,6 +1151,32 @@ mod tests {
 
     fn add_photo(session: &mut Session, id: u64, name: &str, label: &str) {
         session.commit(label, Op::AddPhoto { photo: Box::new(photo(id, name)) }).unwrap();
+    }
+
+    /// An import whose first photo is a JPEG now stacked under its raw selects the raw, the photo the grid shows, and stays
+    /// in a view that shows it; so does an import of files the library already has.
+    #[test]
+    fn an_import_selects_the_photo_shown_for_a_stacked_pair() {
+        let mut app = LightcraftApp::new(Session::new(), crate::Services::default());
+        for (id, name, kind) in [(1, "DSC_1.JPG", lightcraft_catalog::MediaKind::Image), (2, "DSC_1.NEF", lightcraft_catalog::MediaKind::Raw)] {
+            let mut p = photo(id, name);
+            (p.kind, p.source) = (kind, Source::File { path: format!("/shoot/{name}") });
+            app.session.commit("Add", Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        }
+        app.session.execute("stack.rawJpegPairs", &json!({"all": true})).unwrap();
+        let album = app.session.execute("album.create", &json!({"name": "Shoot"})).unwrap()["id"].as_u64().unwrap();
+        app.session.execute("album.addPhotos", &json!({"id": album, "ids": [1, 2]})).unwrap();
+        app.session.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+        let source = app.session.source;
+        let ctx = egui::Context::default();
+        let mut task = ImportTask::new(Vec::new(), json!({}), 0, false);
+        (task.imported, task.first) = (2, Some(1));
+        finish(&mut app, &ctx, task);
+        assert_eq!((app.session.selection.ids.clone(), app.session.source), (vec![PhotoId(2)], source));
+
+        app.session.selection = Default::default();
+        assert!(show_existing(&mut app, &ctx, &[1, 2]));
+        assert_eq!(app.session.selection.ids, [PhotoId(2)]);
     }
 
     /// Auto Import adds a photo, creates an album, and adds the photo to it in several commits.

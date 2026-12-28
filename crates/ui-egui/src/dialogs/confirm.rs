@@ -121,14 +121,17 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
     .to_string())
 }
 
-/// Delete what the Delete Photos question was about ([`crate::state::UiState::delete_asked`]).
-fn delete_asked(app: &mut LightcraftApp) -> Result<serde_json::Value, String> {
-    let Some((library, command, ids)) = app.ui.delete_asked.take() else { return app.run("photo.delete", json!({})) };
-    if library != app.session.library_generation() {
+/// What the open Delete Photos question is about ([`crate::state::UiState::delete_asked`]): the command and the photos, for
+/// each of its answers. An error when that isn't known or another library is open, never the selection in its place.
+pub(super) fn delete_asked(app: &LightcraftApp) -> Result<(&'static str, Vec<u64>), String> {
+    let Some((library, command, ids)) = &app.ui.delete_asked else {
+        return Err(crate::i18n::tr("Nothing was deleted: choose Delete again").to_string());
+    };
+    if *library != app.session.library_generation() {
         return Err(crate::i18n::tr("Another library was opened before the photos could be deleted").to_string());
     }
-    let there: Vec<u64> = ids.into_iter().filter(|id| app.session.catalog.photo(lightcraft_catalog::PhotoId(*id)).is_some()).collect();
-    app.run(command, json!({"ids": there}))
+    let there = |id: &u64| app.session.catalog.photo(lightcraft_catalog::PhotoId(*id)).is_some();
+    Ok((*command, ids.iter().copied().filter(there).collect()))
 }
 
 /// [`confirm_dialog`] in the library `dlg` was opened in.
@@ -378,7 +381,10 @@ fn confirm_here(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Val
         // OK on the Immich dialog starts the import (the dialog stays open showing progress)
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::Immich { opts } => crate::immich::start_import(app, opts),
-        Dialog::ConfirmDelete { .. } => delete_asked(app),
+        Dialog::ConfirmDelete { .. } => {
+            let (command, ids) = delete_asked(app)?;
+            app.run(command, json!({"ids": ids}))
+        }
         Dialog::EmptyRecentlyDeleted { .. } if dlg.waits_for_path_copy() => Err(crate::i18n::tr("Waiting for clipboard access…").to_owned()),
         Dialog::EmptyRecentlyDeleted { ids, library, paths, .. } => {
             // another library opened, or photos trashed or restored meanwhile (an agent, a command):

@@ -3987,10 +3987,12 @@ impl Session {
     }
 
     /// What Delete JPEGs, Keep Raws takes of `p`'s targets ([`Self::targets`]): the pairs whose JPEG goes, and how many are
-    /// left whole because the JPEG may be the better picture of the two.
+    /// left whole because the JPEG may be the better picture of the two, or the only one that opens: the raw's file is known
+    /// to be missing or offline.
     pub fn pair_jpegs(&self, p: &Value) -> Result<(Vec<lightcraft_catalog::raw_jpeg::RawJpegPair>, usize)> {
         let pairs = self.catalog.raw_jpeg_pairs_stacked_or_not(&self.targets(p)?);
-        let opens = |raw: &Photo| raw.develops_raw() && !raw.preview_only_stale();
+        let missing = |raw: &Photo| cmd::missing::is_missing(&self.catalog, &self.media.availability, raw.id);
+        let opens = |raw: &Photo| raw.develops_raw() && !raw.preview_only_stale() && !missing(raw);
         let (delete, kept): (Vec<_>, Vec<_>) = pairs.into_iter().partition(|pair| self.catalog.photo(pair.raw).is_some_and(|raw| opens(raw)));
         Ok((delete, kept.len()))
     }

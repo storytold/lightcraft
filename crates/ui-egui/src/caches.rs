@@ -507,7 +507,8 @@ const READS_PEOPLE: lightcraft_catalog::Aspects = READS_META.with(lightcraft_cat
 
 pub(crate) const READS_CAPTURED: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRESENCE.with(lightcraft_catalog::Aspects::CAPTURED);
 
-const READS_FLAG: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRESENCE.with(lightcraft_catalog::Aspects::FLAG);
+/// The flags, and the files: a stacked RAW+JPEG pair, known by its file names, has the flag of the photo on top.
+const READS_FLAG: lightcraft_catalog::Aspects = READS_FILE.with(lightcraft_catalog::Aspects::FLAG);
 
 /// All catalog aspects except develop settings and history.
 pub(crate) const READS_NO_DEVELOP: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::ALL_BUT_DEVELOP;

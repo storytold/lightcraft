@@ -37,7 +37,7 @@
 //! The walk for new files stops at the import's limits on depth and entries (logged), or when the
 //! scan is cancelled.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -1070,6 +1070,8 @@ pub struct SyncCommit {
     asked_with: PhotosAsked,
     /// The photos whose files changed, until their sidecars are applied.
     reloads: HashMap<PhotoId, SidecarReload>,
+    /// The raws of the RAW+JPEG pairs the run stacked. A later step can take one apart again, so they are counted at the end.
+    paired: HashSet<PhotoId>,
     report: SyncReport,
 }
 
@@ -1147,6 +1149,7 @@ impl SyncJob {
             interleaved: false,
             asked_with,
             reloads: HashMap::new(),
+            paired: HashSet::new(),
             report,
         };
         Ok((work, commit))
@@ -1343,7 +1346,9 @@ impl SyncCommit {
             SyncStep::Import(prepared) => match crate::import::commit_prepared(s, &self.opts, &self.now, *prepared) {
                 Ok(r) => {
                     report.imported += r.imported.len();
-                    report.paired += r.paired;
+                    // (a photo new here was in no stack before)
+                    let added = r.imported.iter().chain(&r.restored).map(|id| PhotoId(*id));
+                    self.paired.extend(added.filter_map(|id| s.catalog.raw_jpeg_pair_stack(id)).map(|pair| pair.raw));
                     report.failed.extend(r.pair_error.map(|e| (String::new(), not_paired(&e))));
                     report.failed.extend(r.failed);
                     report.warnings.extend(r.warnings);
@@ -1352,31 +1357,24 @@ impl SyncCommit {
             },
             SyncStep::Relink(moved) => {
                 let moved: Vec<_> = moved.iter().filter(|m| still_of(s, PhotoId(m.id), &m.from, &mut report.failed)).collect();
-                let ops: Vec<Op> = moved.iter().map(|m| crate::cmd::missing::relink_op(PhotoId(m.id), &m.to)).collect();
+                let mut ops: Vec<Op> = moved.iter().map(|m| crate::cmd::missing::relink_op(PhotoId(m.id), &m.to)).collect();
                 let n = ops.len();
                 let mut ids: Vec<PhotoId> = moved.iter().map(|m| PhotoId(m.id)).collect();
-                let pairs: Vec<_> = ids.iter().filter_map(|id| s.catalog.raw_jpeg_pair_stack(*id)).collect();
+                // a photo that moves away from the one it is stacked with (new files are added before the moves) leaves the
+                // stack in the same step: once it is relinked, nothing tells that stack from one somebody made
+                if self.opts.pair_raw_jpeg.now(s) {
+                    let apart: Vec<PhotoId> = s.catalog.raw_jpeg_pairs_parted_by(&ops).into_iter().flat_map(|pair| [pair.raw, pair.jpeg]).collect();
+                    ops.extend(s.catalog.ungroup_ops(&apart));
+                    ids.extend(apart);
+                }
                 if n > 0 {
                     match s.commit("Relink Moved Photos", Op::Batch { ops }) {
                         Ok(()) => {
                             report.relinked += n;
-                            // a raw that moved to where a new JPEG was just imported, or the other way round; and one that
-                            // moved away from the JPEG it is stacked with (new files are added before the moves)
+                            // a raw that moved to where a new JPEG was just imported, or the other way round
                             if self.opts.pair_raw_jpeg.now(s) {
-                                let apart: Vec<PhotoId> = pairs
-                                    .iter()
-                                    .filter(|pair| s.catalog.raw_jpeg_pair_stack(pair.raw).is_none())
-                                    .flat_map(|pair| [pair.raw, pair.jpeg])
-                                    .collect();
-                                let ops = s.catalog.ungroup_ops(&apart);
-                                if !ops.is_empty()
-                                    && let Err(e) = s.commit(crate::import::RAW_JPEG_UNDO, Op::Batch { ops })
-                                {
-                                    report.failed.push((String::new(), e.to_string()));
-                                }
-                                ids.extend(apart);
                                 match crate::import::stack_raw_jpeg_pairs(s, &ids) {
-                                    Ok(n) => report.paired += n,
+                                    Ok(pairs) => self.paired.extend(pairs.iter().map(|pair| pair.raw)),
                                     Err(e) => report.failed.push((String::new(), not_paired(&e.to_string()))),
                                 }
                             }
@@ -1470,6 +1468,7 @@ impl SyncCommit {
         let same_library = Arc::ptr_eq(&self.library, &s.library_identity);
         // (also when no step came after the switch to say so)
         self.report.library_changed |= !same_library;
+        self.report.paired = self.paired.iter().filter(|raw| !same_library || s.catalog.raw_jpeg_pair_stack(**raw).is_some()).count();
         let ours = same_library && !self.interleaved && self.after_last == Some((s.commits(), s.undo.len()));
         let steps = if ours { self.own.min(s.undo.len()) } else { 0 };
         s.merge_undo(steps, "Synchronize Folder");

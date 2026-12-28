@@ -5,6 +5,7 @@ use super::job::{
 };
 use super::types::{BackupCopy, Duplicate, FileFacts, ImportOptions, ImportReport, Kept, Moved, NotMeasured, OnDeleted};
 use super::{HashMap, MediaKind, Op, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
+use lightcraft_catalog::raw_jpeg::RawJpegPair;
 
 /// A batch's items in file order while its transfers are pending ([`ImportJob::run_plan`]).
 #[derive(Default)]
@@ -1302,7 +1303,7 @@ pub fn commit_batch(
     if opts.pair_raw_jpeg.now(s) && !opts.local {
         let ids: Vec<PhotoId> = report.imported.iter().chain(&report.restored).map(|id| PhotoId(*id)).collect();
         match stack_raw_jpeg_pairs(s, &ids) {
-            Ok(n) => report.paired = n,
+            Ok(pairs) => report.paired = pairs.len(),
             Err(e) => report.pair_error = Some(e.to_string()),
         }
     }
@@ -1554,8 +1555,8 @@ pub const RAW_JPEG_UNDO: &str = "Stack RAW+JPEG Pairs";
 /// [`ImportOptions::pair_raw_jpeg`]: stack the RAW+JPEG pairs among `ids`, photos that were just added, restored or
 /// moved, each with its partner wherever it is in the library (an earlier batch of the same import, or a raw imported
 /// before its JPEG). Its own undo step, which the import merges into its one. The photos are already safely
-/// catalogued, so a failure here only leaves them unpaired. The number of pairs stacked.
-pub(crate) fn stack_raw_jpeg_pairs(s: &mut Session, ids: &[PhotoId]) -> crate::Result<usize> {
+/// catalogued, so a failure here only leaves them unpaired. The pairs stacked.
+pub(crate) fn stack_raw_jpeg_pairs(s: &mut Session, ids: &[PhotoId]) -> crate::Result<Vec<RawJpegPair>> {
     let pairs = s.catalog.raw_jpeg_pairs(ids);
     let ops = s.catalog.raw_jpeg_stack_ops(&pairs);
     let n = ops.len();
@@ -1564,7 +1565,7 @@ pub(crate) fn stack_raw_jpeg_pairs(s: &mut Session, ids: &[PhotoId]) -> crate::R
         // a selected JPEG now under its raw (Synchronize Folder, auto-import) gives way to the raw
         crate::cmd::fix_selection(s);
     }
-    Ok(n)
+    Ok(pairs)
 }
 
 /// Move, after the commit: save the library, then remove each source whose destination is

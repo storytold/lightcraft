@@ -1002,7 +1002,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Delete JPEGs, Keep Raws",
                 ["Photo", "Stack"],
                 None,
-                "{ids?} — of each RAW+JPEG pair (see stack.rawJpegPairs; stacked or not) with a photo among the targets, moves the JPEG or HEIF to Recently Deleted and keeps the raw; every other photo is left alone, and so is a pair whose raw shows only its embedded preview, or was not checked by this version yet, as its JPEG may be the better picture. One undo step; no file is touched → {changed, kept: pairs left whole for that reason}",
+                "{ids?} — of each RAW+JPEG pair (see stack.rawJpegPairs; stacked or not) with a photo among the targets, moves the JPEG or HEIF to Recently Deleted and keeps the raw; every other photo is left alone, and so is a pair whose raw shows only its embedded preview, was not checked by this version yet, or has a missing file, as its JPEG may be the better picture. One undo step; no file is touched → {changed, kept: pairs left whole for that reason}",
                 has_selection,
                 |s, p| {
                     let before = s.visible_cloned();

@@ -862,6 +862,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.toggle_return = app.ui.toggle_return.clone();
                     u.right_shown_by_f8 = app.ui.right_shown_by_f8;
                     u.dialog = app.ui.dialog.clone();
+                    // (with what the Delete Photos question is about)
+                    u.delete_asked = app.ui.delete_asked.take();
                     u.status = app.ui.status.clone();
                     // (session state: "said once per session" must survive a ui.set)
                     u.legacy_sky_noticed = app.ui.legacy_sky_noticed;
