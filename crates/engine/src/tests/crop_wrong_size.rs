@@ -370,6 +370,71 @@ fn a_reload_leaves_nothing_kept_of_the_picture_in_the_photos_place() {
     }
 }
 
+/// Nor does the camera's own preview of a raw, for its thumbnail or the loupe's first picture: neither one that was being
+/// read during the reload, nor an earlier one of another shape than the photo's.
+#[test]
+fn a_reload_leaves_no_camera_preview_of_the_file_in_the_photos_place() {
+    use lightcraft_raster::Rgba8;
+    use std::sync::{Arc, Barrier, Mutex};
+    let dir = TestDir::new("crop-camera-preview");
+    let file = dir.join("DSC_0029.dng");
+    std::fs::write(&file, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+    let photo = s.catalog.photo(id).unwrap();
+    let own = (photo.width as usize, photo.height as usize);
+    let of_colour = |w: usize, h: usize, colour| Rgba8 { width: w, height: h, data: vec![colour; w * h] };
+    let own_file = of_colour(own.0, own.1, [40, 90, 200, 255]);
+    // (what the file's preview is now, and whether its reader waits for the reload)
+    let now = Arc::new(Mutex::new((own_file.clone(), false)));
+    let reload = Arc::new(Barrier::new(2));
+    s.media.preview_loader = Some(Arc::new({
+        let (now, reload) = (now.clone(), reload.clone());
+        move |_: &str, _| {
+            let (image, waits) = now.lock().unwrap().clone();
+            if waits {
+                reload.wait();
+                reload.wait();
+            }
+            Some(image)
+        }
+    }));
+    for thumbnail in [true, false] {
+        for (during, same_shape) in [(true, true), (true, false), (false, false)] {
+            s.media.rendered.clear();
+            let job = |s: &mut Session| {
+                if thumbnail {
+                    let job = s.thumb_job(id, 64).unwrap();
+                    s.quick_thumb_job(&job).unwrap()
+                } else {
+                    s.quick_view_job(id, 300, true).unwrap()
+                }
+            };
+            let (w, h) = if same_shape { (own.0, own.1) } else { (own.0, own.1 * 3) };
+            *now.lock().unwrap() = (of_colour(w, h, [200, 90, 40, 255]), during);
+            let quick = job(&mut s);
+            let running = std::thread::spawn(move || quick.run());
+            if during {
+                reload.wait();
+            } else {
+                while !running.is_finished() {
+                    std::thread::yield_now();
+                }
+            }
+            s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
+            if during {
+                reload.wait();
+            }
+            assert_eq!(running.join().unwrap().quick, Some(crate::media::QuickSource::Embedded));
+            *now.lock().unwrap() = (own_file.clone(), false);
+            let shown = job(&mut s).run().rendered.unwrap().image;
+            let [red, _, blue, _] = shown.data[0];
+            assert!(red < blue, "the file that was in its place: thumbnail {thumbnail}, during {during}, same shape {same_shape}");
+        }
+    }
+}
+
 /// The same for a build, which counts the photo as not built; the next build builds it. Its size is not said to be wrong:
 /// it was read again.
 #[test]

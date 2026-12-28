@@ -2252,6 +2252,7 @@ impl Session {
             small: Some(Box::new(small)),
             cache_only: None,
             tone_reference: None,
+            shapes: Default::default(),
         })
     }
 

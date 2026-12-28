@@ -775,6 +775,7 @@ impl crate::Session {
             small,
             cache_only: None,
             tone_reference: None,
+            shapes: self.media.shape_watch(&p, self.reload_tickets.watch(&p)),
         })
     }
 
@@ -822,6 +823,7 @@ impl crate::Session {
             small: None,
             cache_only: None,
             tone_reference,
+            shapes: Default::default(),
         })
     }
 
@@ -868,6 +870,7 @@ impl crate::Session {
                 _ => None,
             }),
             tone_reference: None,
+            shapes: job.shapes.clone(),
         })
     }
 
