@@ -87,7 +87,7 @@ pub(super) fn view_rules(s: &Session) -> lightcraft_catalog::Filter {
             saved.only_none |= no_match;
             // `missing` holds one value, the people one choice and the rules one group: when the filter has others, the
             // album's own condition stays as a rule that must match too, as it does in the view
-            use lightcraft_catalog::rules::{Match, Rule, RuleSet};
+            use lightcraft_catalog::rules::{Rule, RuleSet};
             let mut own = Vec::new();
             if let Some(field) = album.missing.as_deref().filter(|own| saved.missing.as_deref() != Some(*own)) {
                 own.push(Rule::Field { field: "missing".into(), op: "is".into(), value: field.into() });
@@ -104,7 +104,7 @@ pub(super) fn view_rules(s: &Session) -> lightcraft_catalog::Filter {
             if !own.is_empty() {
                 let mut rules: Vec<Rule> = saved.rule_set.take().map(|group| Rule::Group { group }).into_iter().collect();
                 rules.append(&mut own);
-                saved.rule_set = Some(RuleSet { mode: Match::All, rules });
+                saved.rule_set = Some(RuleSet::all_of(rules));
             }
             saved
         }

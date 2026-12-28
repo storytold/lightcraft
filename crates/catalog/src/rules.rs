@@ -1455,6 +1455,21 @@ impl Rule {
 }
 
 impl RuleSet {
+    /// A rule set in which all of `rules` must match. None of them stays an empty group, which [`RuleSet::check`] refuses:
+    /// an empty "any" matches nothing, and then so does the whole set, as an empty "any" itself; the others match every
+    /// photo and are left out.
+    pub fn all_of(mut rules: Vec<Rule>) -> RuleSet {
+        let empty = |rule: &Rule| match rule {
+            Rule::Group { group } if group.rules.is_empty() => Some(group.mode),
+            _ => None,
+        };
+        if rules.iter().any(|r| empty(r) == Some(Match::Any)) {
+            return RuleSet { mode: Match::Any, rules: Vec::new() };
+        }
+        rules.retain(|r| empty(r).is_none());
+        RuleSet { mode: Match::All, rules }
+    }
+
     pub fn matches(&self, p: &Photo, cat: &Catalog) -> bool {
         if self.rules.is_empty() {
             return self.mode != Match::Any;

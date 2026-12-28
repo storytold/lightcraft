@@ -418,12 +418,10 @@ impl Filter {
         }
         let mut rules = match own.mode {
             crate::Match::All => own.rules,
-            // none of no rules: every photo
-            crate::Match::None if own.rules.is_empty() => Vec::new(),
             _ => vec![crate::Rule::Group { group: own }],
         };
         rules.extend(people);
-        crate::RuleSet { mode: crate::Match::All, rules }
+        crate::RuleSet::all_of(rules)
     }
 
     /// Human-readable summary of the active rules (smart album tooltips, `album.list`).

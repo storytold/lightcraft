@@ -142,3 +142,38 @@ fn saving_a_smart_albums_view_keeps_its_own_people_beside_the_filter_bars() {
         assert_eq!(shown(&mut s), both, "{album} and {bar} saved");
     }
 }
+
+/// "Any" of no rules matches nothing. Beside people it still does, in rules the editor and the commands accept.
+#[test]
+fn a_smart_album_with_an_empty_any_beside_people_matches_nothing_and_can_be_saved() {
+    let mut s = Session::new();
+    add_photos(&mut s);
+    for (mode, count) in [("any", 0), ("none", 2)] {
+        let own = json!({"person": "Ann", "ruleSet": {"match": mode, "rules": []}});
+        let id = s.execute("album.createSmart", &json!({"name": "Own", "rules": own})).unwrap()["id"].clone();
+        let album = s.catalog.album(lightcraft_catalog::AlbumId(id.as_u64().unwrap())).unwrap().clone();
+        let edited = json!({"id": id, "replace": true, "rules": {"ruleSet": album.smart.unwrap().rules_with_people()}});
+        let saved = s.execute("album.setRules", &edited).unwrap_or_else(|e| panic!("{mode}: {e}"));
+        assert_eq!(saved["count"], count, "{mode}");
+    }
+}
+
+/// The same for a view of such an album, whether the filter has people or rules.
+#[test]
+fn saving_the_view_of_a_smart_album_with_an_empty_any_matches_nothing_and_can_be_edited() {
+    let mut s = Session::new();
+    add_photos(&mut s);
+    let own = json!({"person": "Ann", "ruleSet": {"match": "any", "rules": []}});
+    let own = s.execute("album.createSmart", &json!({"name": "Own", "rules": own})).unwrap()["id"].clone();
+    s.execute("library.source", &json!({"kind": "album", "id": own})).unwrap();
+    let rules = json!({"match": "all", "rules": [{"field": "person", "op": "isExactly", "value": "Bob"}]});
+    for bar in [json!({"people": ["Bob"]}), json!({"ruleSet": rules})] {
+        s.execute("library.clearFilter", &json!({})).unwrap();
+        assert!(filter(&mut s, bar.clone()).is_empty());
+        let view = s.view_rules();
+        assert!(view.rule_set.as_ref().unwrap().check(&s.catalog).is_empty(), "{bar}: {view:?}");
+        let saved = s.execute("album.createSmart", &json!({"name": "Saved", "rules": view})).unwrap_or_else(|e| panic!("{bar}: {e}"));
+        let id = lightcraft_catalog::AlbumId(saved["id"].as_u64().unwrap());
+        assert_eq!(s.catalog.album_count(id), 0, "{bar}");
+    }
+}
