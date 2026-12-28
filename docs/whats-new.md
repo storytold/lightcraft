@@ -354,7 +354,8 @@
 
 ### Saving works while another program briefly has the file open (Windows)
 - An XMP sidecar, a settings file or the library could fail to save with "Access is denied" when a virus scanner or a
-  backup tool had the old file open just then. LightCraft now tries again for a moment first (issue #6940).
+  backup tool had the old file open just then. LightCraft now tries again for a moment first (issue #6940). The app's
+  own settings file (`ui.json`) waits the same way (issue #7092).
 
 ### A release over a floating panel no longer changes the map underneath
 - In the Map view, letting go of a photo, a pin or a saved location's handle over a floating panel used the map
