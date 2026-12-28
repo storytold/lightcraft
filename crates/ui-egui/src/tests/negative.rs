@@ -531,6 +531,24 @@ fn negative_of(h: &Headless, id: u64) -> lightcraft_develop::Negative {
     h.app.session.develop_of(lightcraft_catalog::PhotoId(id)).unwrap().negative.clone()
 }
 
+/// Opening the panel restores the shortlist, but the command was issued for the displayed frame.
+#[test]
+fn convert_negative_from_preview_edits_only_the_displayed_frame() {
+    let mut h = demo();
+    let ids = select(&mut h, 3);
+    h.app.run("view.fullScreenPreview", json!({})).unwrap();
+    h.app.run("library.next", json!({})).unwrap();
+    let shown = h.app.session.active().unwrap();
+    assert_eq!(shown.0, ids[1]);
+    h.app.run("photo.convertNegative", json!({})).unwrap();
+    h.settle(SETTLE);
+    assert!(!h.app.ui.fullscreen);
+    assert_eq!(h.app.session.selected().len(), ids.len());
+    for id in ids {
+        assert_eq!(negative_of(&h, id).enabled, id == shown.0);
+    }
+}
+
 /// The menu entry converts every selected photo, each measured, and the roll button is there only while several are selected.
 #[test]
 fn the_menu_entry_converts_the_selection_and_the_roll_button_needs_several_photos() {
