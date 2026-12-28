@@ -39,6 +39,7 @@ pub mod frame;
 pub mod look;
 pub mod measure;
 pub mod preset;
+pub mod rows;
 mod strip;
 pub mod tone;
 

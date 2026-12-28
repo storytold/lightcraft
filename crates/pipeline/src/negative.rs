@@ -9,6 +9,7 @@
 
 use lightcraft_color::{Mat3, REC2020, SRGB};
 use lightcraft_develop::{DevelopSettings, Negative, NegativeMeasurement};
+use lightcraft_film::rows::LANES;
 use lightcraft_film::{Analysis, Converter, Encoding, Look, Measurement, Params, Preset, Sliders, Tables, Tone, WbPreset};
 use lightcraft_raster::{Rgb32f, par_rows};
 
@@ -184,6 +185,23 @@ impl Pixels {
         let scan = mul(&self.into, px).map(unit);
         mul(&self.back, self.converter.convert_with(&self.tables, scan))
     }
+
+    /// [`Pixels::convert`] on a whole row, [`LANES`] pixels at a time.
+    pub fn convert_row(&self, row: &mut [[f32; 3]]) {
+        let mut v = [[0.0f32; LANES]; 3];
+        for run in row.chunks_mut(LANES) {
+            for (i, px) in run.iter().enumerate() {
+                for (lane, m) in v.iter_mut().zip(&self.into) {
+                    lane[i] = unit(m[0] * px[0] + m[1] * px[1] + m[2] * px[2]);
+                }
+            }
+            self.converter.convert_lanes(&self.tables, &mut v);
+            for (i, px) in run.iter_mut().enumerate() {
+                let p = [v[0][i], v[1][i], v[2][i]];
+                *px = self.back.map(|m| m[0] * p[0] + m[1] * p[1] + m[2] * p[2]);
+            }
+        }
+    }
 }
 
 /// Converts `img` (linear Rec.2020, a plain scan) in place when the settings convert a negative.
@@ -203,11 +221,11 @@ pub fn apply_in(img: &mut Rgb32f, s: &DevelopSettings, frame: Option<&Frame>) {
         let (w, h) = (img.width, img.height);
         let cover = frame.and_then(|f| f.warp.as_ref().map(|wp| (wp, f.out_to_oriented(w, h))));
         par_rows(&mut img.data, w, |y, row| {
+            let Some((wp, o2t)) = &cover else { return pixels.convert_row(row) };
             for (x, px) in row.iter_mut().enumerate() {
-                if cover.as_ref().is_some_and(|(wp, o2t)| !wp.covers(o2t, x, y)) {
-                    continue;
+                if wp.covers(o2t, x, y) {
+                    *px = pixels.convert(*px);
                 }
-                *px = pixels.convert(*px);
             }
         });
     });
@@ -756,6 +774,24 @@ mod tests {
         apply(&mut img, &s);
         let on = pixel_converter(&s);
         assert_eq!(on(raw.data[40]), img.data[40]);
+    }
+
+    #[test]
+    fn a_photo_of_any_width_converts_every_pixel_as_it_does_alone() {
+        let mut s = DevelopSettings::default();
+        s.negative.enabled = true;
+        // Narrower than a run of the row conversion, one run, and a last run that is not full.
+        for w in [1, LANES - 1, LANES, 2 * LANES + 3] {
+            let mut raw = scan(w, 20);
+            raw.data[w * 7] = [f32::NAN, 0.1, 0.1];
+            let mut img = raw.clone();
+            apply(&mut img, &s);
+            let alone = pixel_converter(&s);
+            for (i, (a, b)) in raw.data.iter().zip(&img.data).enumerate() {
+                let a = alone(*a);
+                assert!((0..3).all(|c| (a[c] - b[c]).abs() < 1e-4), "width {w}, pixel {i}: {a:?} alone, {b:?} in the photo");
+            }
+        }
     }
 
     #[test]

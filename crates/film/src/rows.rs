@@ -1,0 +1,178 @@
+//! The conversion [`LANES`] samples at a time, for hosts that convert whole images on every slider step.
+//!
+//! [`Converter::convert_with`] spends most of its time on the channels that cannot use the levels table (see
+//! `MIN_TRANSITION_ENTRIES`): one `powf` a sample. On a scan of colour film that is the usual case, not the odd one, because the
+//! orange mask leaves the blue layer near 0.05 and all of it falls in a corner of the table. Here that power is a polynomial
+//! that runs in every lane at once; everything else is the same arithmetic in the same order.
+
+use crate::color::{self, Encoding};
+use crate::{Converter, EXACT_BELOW, LEVELS_CAP, Tables, film, lookup};
+
+/// Samples per call of [`Converter::convert_lanes`].
+pub const LANES: usize = 64;
+
+/// One value per sample.
+pub type Lane = [f32; LANES];
+
+impl Converter {
+    /// [`Converter::convert_with`] for [`LANES`] samples, one lane per channel, in place.
+    pub fn convert_lanes(&self, t: &Tables, v: &mut [Lane; 3]) {
+        if self.enc == Encoding::Srgb || self.monochrome {
+            for i in 0..LANES {
+                let out = self.convert_with(t, [v[0][i], v[1][i], v[2][i]]);
+                (v[0][i], v[1][i], v[2][i]) = (out[0], out[1], out[2]);
+            }
+            return;
+        }
+        for (ch, lane) in v.iter_mut().enumerate() {
+            self.levelled_lane(t, ch, lane);
+        }
+        self.colour.apply_lanes(v);
+        for (ch, lane) in v.iter_mut().enumerate() {
+            for x in lane.iter_mut() {
+                *x = self.points(*x);
+            }
+            for x in lane.iter_mut() {
+                *x = if *x < EXACT_BELOW { self.output_entry(*x, ch, t.folded) } else { lookup(&t.output[ch], *x) };
+            }
+        }
+        if t.folded {
+            return;
+        }
+        for i in 0..LANES {
+            let out = self.toning.apply([v[0][i], v[1][i], v[2][i]]);
+            (v[0][i], v[1][i], v[2][i]) = (out[0], out[1], out[2]);
+        }
+        for lane in v.iter_mut() {
+            srgb_decode_lane(lane);
+        }
+    }
+
+    /// The levels of channel `ch` on linear scan samples: the table where it holds, the power where it does not.
+    fn levelled_lane(&self, t: &Tables, ch: usize, lane: &mut Lane) {
+        if t.exact[ch] {
+            let (t_black, exponent, scale) = (self.t_black[ch], self.exponent[ch], self.scale);
+            for x in lane.iter_mut() {
+                let e = pow2(log2(t_black / x.max(film::MIN_TRANSMITTANCE)) * exponent);
+                // Past the black point the power is under 1, so this is 0 there, as in the table. Non-finite input reads as the
+                // black point, as in `film::exposure_encoded`: `max` alone would take it for the densest film.
+                *x = if x.is_finite() { ((e - 1.0) * scale).clamp(0.0, LEVELS_CAP) } else { 0.0 };
+            }
+            return;
+        }
+        let black = t.black[ch];
+        for x in lane.iter_mut() {
+            let u = libm::sqrtf(x.max(0.0));
+            *x = if u >= black || u.is_nan() {
+                0.0
+            } else if u < EXACT_BELOW {
+                self.levelled(*x, ch)
+            } else {
+                lookup(&t.levels[ch], u).max(0.0)
+            };
+        }
+    }
+}
+
+/// [`color::srgb_decode`] on values already in 0..1.
+fn srgb_decode_lane(lane: &mut Lane) {
+    for v in lane.iter_mut() {
+        let curve = pow2(log2((*v + 0.055) / 1.055) * 2.4);
+        *v = if *v <= color::SRGB_KNEE_ENCODED { *v / 12.92 } else { curve };
+    }
+}
+
+/// `log2` of a positive, normal `x`, within 2e-7 (Cephes' `logf`), with no branch or call, so a loop of it vectorises.
+#[inline(always)]
+fn log2(x: f32) -> f32 {
+    // x = m · 2^e, with m between √½ and √2
+    let i = x.to_bits().wrapping_sub(0x3f35_04f3);
+    let e = (i as i32 >> 23) as f32;
+    let f = f32::from_bits((i & 0x007f_ffff).wrapping_add(0x3f35_04f3)) - 1.0;
+    let mut p = 7.037_683_6e-2;
+    for k in [-1.151_461e-1, 1.167_699_9e-1, -1.242_014_1e-1, 1.424_932_3e-1, -1.666_805_8e-1, 2.000_071_5e-1, -2.499_999_4e-1, 3.333_333e-1] {
+        p = p * f + k;
+    }
+    let ln = f + f * f * (f * p - 0.5);
+    ln * std::f32::consts::LOG2_E + e
+}
+
+/// `2^x`, within 2e-7 of its value (Cephes' `exp2f`), past ±126 the value there. As [`log2`], it vectorises.
+#[inline(always)]
+fn pow2(x: f32) -> f32 {
+    let x = x.clamp(-126.0, 126.0);
+    let e = (x + 0.5).floor();
+    let f = x - e;
+    let mut p = 1.535_336_2e-4;
+    for k in [1.339_887_4e-3, 9.618_437e-3, 5.550_332_5e-2, 2.402_264_8e-1, 6.931_472e-1] {
+        p = p * f + k;
+    }
+    (p * f + 1.0) * f32::from_bits(((e as i32 + 127) as u32) << 23)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Analysis, Look, Params, Tone};
+    use std::boxed::Box;
+    use std::vec::Vec;
+
+    #[test]
+    fn lanes_convert_every_sample_as_convert_with_does() {
+        let steep = Params { brightness: 50.0, balance: [0.4, 1.0, 2.5], contrast: 50.0, exposure: -2.0, blacks: -20.0, ..Params::default() };
+        let coloured =
+            Params { presat: 5.0, temp: 15.0, tint: -10.0, saturation: 40.0, lows_blue: 30.0, highs_red: 20.0, blacks: 20.0, ..Params::default() };
+        let weighted = Params { look: Look::Print, saturation: 40.0, mids_red: 25.0, mids_blue: -15.0, blacks: 20.0, ..Params::default() };
+        let grey = Params { monochrome: true, balance: [0.8, 1.0, 1.3], ..Params::default() };
+        let cases = [Params::default(), Params { tone: Tone::Linear, ..Params::default() }, steep, coloured, weighted, grey];
+        // Black and white scan values, and which channels they leave without a levels table: blue on colour film, all on a flat
+        // scan, none on a dense one.
+        let films = [
+            ([0.57, 0.33, 0.048], [0.09, 0.04, 0.003], [false, false, true]),
+            ([0.5, 0.45, 0.4], [0.44, 0.38, 0.35], [true; 3]),
+            ([0.9, 0.8, 0.7], [0.06, 0.04, 0.05], [false; 3]),
+        ];
+        // Not transmittances: what a damaged file, or a caller that skips the pipeline's own clean-up, can hold.
+        let odd = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.2, -0.0, 0.0, f32::MIN_POSITIVE / 4.0, 1.0, 4.0, f32::MAX];
+        let mut t = Box::new(Tables::blank());
+        for (p, (black, white, exact)) in cases.iter().flat_map(|p| films.iter().map(move |f| (p, *f))) {
+            for enc in [Encoding::Linear, Encoding::Srgb] {
+                let a = Analysis::from_scan_values(enc.encode3(black), enc.encode3(black), enc.encode3(white), enc).unwrap();
+                let c = Converter::new(&a, p, enc, None);
+                c.tables(&mut t);
+                if enc == Encoding::Linear {
+                    assert_eq!(t.exact, exact, "{p:?} no longer takes the paths it is here for");
+                }
+                // From past the black point to past the white one, closest together near black, each channel at its own pace.
+                let mut samples: Vec<[f32; 3]> = (0..LANES * 18)
+                    .map(|i| {
+                        let f = [1, 7, 31].map(|k| (i * k % 1151) as f32 / 1150.0);
+                        [0, 1, 2].map(|ch| enc.encode(1.02 * black[ch] * libm::powf(white[ch] / black[ch], 1.3 * f[ch] * f[ch])))
+                    })
+                    .collect();
+                for (k, v) in odd.into_iter().enumerate() {
+                    for (m, channels) in [&[0][..], &[1], &[2], &[0, 2], &[0, 1, 2]].into_iter().enumerate() {
+                        for &ch in channels {
+                            samples[k * 101 + m * 7][ch] = v;
+                        }
+                    }
+                }
+                let shown = |v: f32| if enc == Encoding::Linear { color::srgb_encode(v) } else { v };
+                for run in samples.as_chunks::<LANES>().0 {
+                    let mut lanes: [Lane; 3] = [0, 1, 2].map(|ch| core::array::from_fn(|i| run[i][ch]));
+                    c.convert_lanes(&t, &mut lanes);
+                    for (i, neg) in run.iter().enumerate() {
+                        // A hair above the black point no path is stable (see `tables_match_the_exact_conversion`).
+                        if (0..3).any(|ch| c.levelled(neg[ch], ch) > 0.0 && c.levelled(neg[ch], ch) < 1e-5) {
+                            continue;
+                        }
+                        let alone = c.convert_with(&t, *neg);
+                        let got = [lanes[0][i], lanes[1][i], lanes[2][i]];
+                        let close = |ch: usize| (shown(alone[ch]) - shown(got[ch])).abs() < 1e-5;
+                        assert!((0..3).all(close), "{enc:?} {p:?}, exact {:?}: {neg:?} gives {got:?}, alone {alone:?}", t.exact);
+                    }
+                }
+            }
+        }
+    }
+}
