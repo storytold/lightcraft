@@ -645,23 +645,50 @@ fn importing_an_unsupported_profile_file_reports_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A library copy that can't be removed keeps its profile: the command fails and nothing is forgotten, so the
-/// library never holds a profile file it no longer lists (CodeRabbit on #1063).
+/// A library copy that can't be removed after `prefs.json` saves does not undo the deletion: the profile is forgotten
+/// and saved as deleted, and the copy that stayed behind is reported in `failed` as `[file, reason]` (matching
+/// `profile.deleteImported` for LUT profiles, #7164). A copy already gone (`NotFound`) reports no failure.
 #[test]
-fn a_profile_whose_copy_cannot_be_deleted_stays() {
-    let dir = temp_dir("delete-fails");
+fn a_profile_whose_copy_cannot_be_deleted_is_forgotten_and_reported() {
+    for cmd in ["profile.deleteCamera", "profile.deleteImported"] {
+        let dir = temp_dir(&format!("delete-fails-{}", cmd.replace('.', "-")));
+        let (mut s, _, dcp_id) = library_with_profile(&dir);
+        s.execute("profile.favorite", &json!({"id": dcp_id})).unwrap();
+        let file = s.dcp_profiles.iter().find(|p| p.id == dcp_id).map(|p| PathBuf::from(&p.file)).unwrap();
+        // a folder in the copy's place: removing it as a file fails (as a file in use does)
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir_all(&file).unwrap();
+        let r = s.execute(cmd, &json!({"id": dcp_id})).unwrap();
+        assert_eq!(r["deleted"], dcp_id.as_str(), "{cmd}: {r}");
+        let failed = r["failed"].as_array().expect("failed array");
+        assert_eq!(failed.len(), 1, "{cmd}: {r}");
+        assert_eq!(failed[0][0], file.display().to_string(), "{cmd}: {r}");
+        assert!(failed[0][1].as_str().is_some_and(|m| !m.is_empty()), "{cmd}: {r}");
+        assert!(s.dcp_profiles.iter().all(|p| p.id != dcp_id), "{cmd}: forgotten");
+        assert!(!s.media.camera_profiles.contains_key(&dcp_id), "{cmd}: unloaded");
+        assert!(!s.profile_favorites.contains(&dcp_id), "{cmd}: dropped from favourites");
+        assert!(!s.profile_recent.contains(&dcp_id), "{cmd}: dropped from recent");
+        assert!(file.is_dir(), "{cmd}: unremovable entry stayed");
+        s.close_library().unwrap();
+        drop(s);
+        // Reopening confirms the deletion was saved in `prefs.json`.
+        let mut s = Session::new().with_fs();
+        s.open_library(dir.join("lib"), false).unwrap();
+        assert!(s.dcp_profiles.is_empty(), "{cmd}: stays deleted after reopen");
+        s.close_library().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // gone already: deleting forgets it with an empty `failed` list
+    let dir = temp_dir("delete-already-gone");
     let (mut s, _, dcp_id) = library_with_profile(&dir);
     let file = s.dcp_profiles.iter().find(|p| p.id == dcp_id).map(|p| PathBuf::from(&p.file)).unwrap();
-    // a folder in the copy's place: removing it as a file fails (as a file in use does)
     std::fs::remove_file(&file).unwrap();
-    std::fs::create_dir_all(&file).unwrap();
-    let r = s.execute("profile.deleteCamera", &json!({"id": dcp_id}));
-    assert!(r.is_err(), "{r:?}");
-    assert!(s.dcp_profiles.iter().any(|p| p.id == dcp_id), "the profile is still listed");
-    // gone already: deleting just forgets it
-    std::fs::remove_dir_all(&file).unwrap();
-    s.execute("profile.deleteCamera", &json!({"id": dcp_id})).unwrap();
+    let r = s.execute("profile.deleteCamera", &json!({"id": dcp_id})).unwrap();
+    assert_eq!(r["deleted"], dcp_id.as_str(), "{r}");
+    assert_eq!(r["failed"], json!([]), "{r}");
     assert!(s.dcp_profiles.iter().all(|p| p.id != dcp_id));
+    s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1060,4 +1087,132 @@ fn an_import_look_with_another_camera_profile_does_not_use_the_settings_read() {
     assert_eq!((p.develop.wb.temp, p.develop.wb.tint), (own_settings.temp, own_settings.tint), "the Auto on the settings' profile");
     assert_ne!((look.wb.temp, look.wb.tint), (p.develop.wb.temp, p.develop.wb.tint), "the profiles differ: so do the Autos");
     assert_ne!((p.develop.wb.temp, p.develop.wb.tint), (2500.0, -10.0), "the settings' own Auto");
+}
+
+/// A disk store whose `prefs.json` writes can be made to fail (full disk / read-only folder), while keeping real
+/// files on disk for `Profiles/` and reopen checks.
+struct DiskPrefsFail {
+    files: lightcraft_catalog::FsStore,
+    fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl lightcraft_catalog::Store for DiskPrefsFail {
+    fn read(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+        self.files.read(name)
+    }
+    fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        if name == "prefs.json" && self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other("disk full"));
+        }
+        self.files.write_atomic(name, data)
+    }
+    fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        self.files.append(name, data)
+    }
+    fn truncate(&mut self, name: &str, len: u64) -> std::io::Result<()> {
+        self.files.truncate(name, len)
+    }
+    fn describe(&self) -> String {
+        "disk-prefs-fail".into()
+    }
+}
+
+/// Deleting an imported camera profile when `prefs.json` cannot be saved leaves both the profile and its library copy
+/// intact, so reopening the library still loads and uses it (#7164).
+#[test]
+fn a_failed_prefs_save_keeps_the_camera_profile_and_its_file() {
+    let dir = temp_dir("delete-prefs-fail");
+    let (lib, files) = (dir.join("lib"), dir.join("files"));
+    std::fs::create_dir_all(&files).unwrap();
+    let raw = files.join("IMG_0008.dng");
+    std::fs::write(&raw, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    let dcp_bytes = write_dcp(&swapping_profile("Swap")).unwrap();
+    std::fs::write(files.join("Swap.dcp"), &dcp_bytes).unwrap();
+
+    let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stores = crate::library::LibraryStores {
+        dir: lib.clone(),
+        catalog: Box::new(lightcraft_catalog::FsStore::open(&lib).unwrap()),
+        files: Box::new(DiskPrefsFail { files: lightcraft_catalog::FsStore::open(&lib).unwrap(), fail: fail.clone() }),
+        on_disk: true,
+    };
+    let mut s = Session::new().with_fs();
+    s.open_library_in(stores, false).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let id = PhotoId(r["imported"][0].as_u64().unwrap());
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    let r = s.execute("profile.import", &json!({"paths": [files.join("Swap.dcp").to_string_lossy()]})).unwrap();
+    let dcp_id = r["imported"][0]["id"].as_str().unwrap().to_string();
+    s.execute("develop.profile", &json!({"id": dcp_id})).unwrap();
+    s.execute("profile.favorite", &json!({"id": dcp_id})).unwrap();
+    s.persist().unwrap();
+
+    let copy = PathBuf::from(&s.dcp_profiles[0].file);
+    assert!(copy.starts_with(lib.join("Profiles")) && copy.is_file(), "{}", copy.display());
+    assert!(s.unsaved().is_none());
+
+    fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    for cmd in ["profile.deleteCamera", "profile.deleteImported"] {
+        let err = s.execute(cmd, &json!({"id": dcp_id})).expect_err("a failing prefs save must fail the delete");
+        assert!(err.to_string().contains("disk full"), "{cmd}: {err}");
+        assert!(copy.is_file(), "{cmd}: the library copy must stay on disk when prefs save fails");
+        assert_eq!(std::fs::read(&copy).unwrap(), dcp_bytes, "{cmd}: the library copy bytes must stay intact");
+        assert!(s.dcp_profiles.iter().any(|p| p.id == dcp_id), "{cmd}: the profile entry must stay");
+        assert!(s.media.camera_profiles.contains_key(&dcp_id), "{cmd}: the loaded profile must stay");
+        assert!(s.media.camera_profile_of(s.catalog.photo(id).unwrap()).is_some(), "{cmd}: the photo still decodes with it");
+        assert!(s.profile_favorites.contains(&dcp_id), "{cmd}: favourite stays");
+        assert!(s.profile_recent.contains(&dcp_id), "{cmd}: recent stays");
+        assert!(s.unsaved().is_none(), "{cmd}: rolled-back delete must not leave unsaved prefs error");
+    }
+    drop(s);
+
+    // Reopen the library from disk: the profile and its copy are still intact and usable.
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert_eq!(s.dcp_profiles.len(), 1);
+    assert!(s.media.camera_profiles.contains_key(&dcp_id), "loaded again on reopen");
+    assert!(s.imported_profiles().iter().any(|p| p.0 == dcp_id), "still offered on reopen");
+    assert!(s.execute("develop.get", &json!({"id": id.0})).unwrap()["profile"].get("missing").is_none());
+
+    // Once saves work again, deleting forgets the profile and removes its copy.
+    let r = s.execute("profile.deleteCamera", &json!({"id": dcp_id})).unwrap();
+    assert_eq!(r["deleted"], dcp_id.as_str(), "{r}");
+    assert_eq!(r["failed"], json!([]), "{r}");
+    assert!(s.dcp_profiles.is_empty() && !s.media.camera_profiles.contains_key(&dcp_id) && !copy.exists());
+    s.close_library().unwrap();
+    drop(s);
+
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert!(s.dcp_profiles.is_empty());
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// If two camera profile entries point to the same library copy, deleting one leaves the shared file on disk for the
+/// remaining entry, and deleting the last one removes the file.
+#[test]
+fn deleting_a_camera_profile_keeps_a_copy_still_named_by_another_entry() {
+    let dir = temp_dir("delete-shared-copy");
+    let (mut s, _, dcp_id) = library_with_profile(&dir);
+    let first = s.dcp_profiles[0].clone();
+    let copy = PathBuf::from(&first.file);
+    let second_id = format!("{dcp_id}-alias");
+    s.dcp_profiles.push(crate::cmd::dcp_profiles::DcpEntry {
+        id: second_id.clone(),
+        name: "Alias".into(),
+        camera_model: first.camera_model,
+        file: first.file,
+    });
+    s.save_prefs().unwrap();
+
+    let r = s.execute("profile.deleteCamera", &json!({"id": dcp_id})).unwrap();
+    assert_eq!(r["failed"], json!([]), "{r}");
+    assert!(copy.is_file(), "still referenced by the remaining entry");
+
+    let r = s.execute("profile.deleteCamera", &json!({"id": second_id})).unwrap();
+    assert_eq!(r["failed"], json!([]), "{r}");
+    assert!(!copy.exists(), "removed once no entry references it");
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }

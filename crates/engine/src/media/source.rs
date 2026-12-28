@@ -1,6 +1,7 @@
 use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb32f, Rgba8, Serialize, SourceInfo};
 
 /// Bump when the pipeline's output changes, to invalidate cached thumbnails.
+/// 107: the crop tool's uncropped view anchors the post-crop vignette to the export crop (#3621).
 /// 106: RX1RM3 raw baseline exposure and downsized YCbCr white balance change the render.
 /// 105: transparent files fitted at decode keep alpha-weighted colour, and transparent PSDs lose their white matte (#2976).
 /// 104: a camera look that needed its grey anchored is refused when channels cancel too strongly in it (#6584).
@@ -25,7 +26,7 @@ use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb
 /// 86: pushed shadows keep the camera profile's colour and tone (#2092).
 /// 85: raw decoding keeps negative channels (#2278).
 /// 84: full-size raw demosaic runs on the white-balanced mosaic with a clip mask (#1328).
-pub const RENDER_CACHE_VERSION: u64 = 106;
+pub const RENDER_CACHE_VERSION: u64 = 107;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];

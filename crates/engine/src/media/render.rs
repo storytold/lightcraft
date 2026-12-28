@@ -84,6 +84,9 @@ pub struct OriginalKeys {
     /// The photo's file was known to be another than the kept views show when the job was made
     /// ([`crate::Session::stored_shape_is_wrong`]): none of them may answer it ([`RenderJob::views_outdated`]).
     pub views_outdated: bool,
+    /// The thumbnail key the camera's own JPEG stands under, when it is not [`Self::cache`] or the job's own: a
+    /// photo's local tone mapping salts the keys of its renders, not of a picture that never went through them.
+    pub embedded: Option<Hash128>,
 }
 
 /// Whether the file at a path is online only ([`crate::cloud_files::path_is_placeholder`]).
