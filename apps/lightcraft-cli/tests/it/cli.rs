@@ -958,7 +958,11 @@ fn an_export_that_left_a_photo_out_fails_run_and_snapshot() {
     let left_out = |reply: &Value| {
         assert_eq!(reply["ok"], true, "{reply}");
         let files = reply["result"]["files"].as_array().unwrap();
-        files.iter().filter(|f| f["error"].is_string()).count()
+        assert_eq!(files.len(), ids.len(), "one entry per photo: {reply}");
+        let written = files.iter().filter(|f| f["path"].is_string() && f.get("error").is_none()).count();
+        let left_out = files.iter().filter(|f| f["error"].is_string()).count();
+        assert_eq!(written + left_out, ids.len(), "every entry is a written file or an error: {reply}");
+        left_out
     };
 
     for (dir, missing) in [("all", 0), ("partial", 1)] {
@@ -968,6 +972,7 @@ fn an_export_that_left_a_photo_out_fails_run_and_snapshot() {
         let (ok, replies, err) = snapshot(&format!("snapshot-{dir}"));
         assert_eq!((ok, replies.len()), (missing == 0, 2), "{replies:?} {err}");
         assert_eq!(left_out(&replies[0]), missing, "{replies:?}");
+        assert_eq!(replies[1]["ok"], true, "snapshot goes on after the export: {replies:?}");
         let (ok, lines, err) = run(&format!("run-{dir}"));
         assert_eq!((ok, lines.len()), (missing == 0, 2 - missing), "{lines:?} {err}");
         assert_eq!(left_out(&lines[0]), missing, "{lines:?}");
