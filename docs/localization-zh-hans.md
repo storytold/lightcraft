@@ -21,7 +21,7 @@ LightCraft 支持多种界面语言（完整列表见 [localization.md](localiza
 
 | 英文 | 简体中文 | 说明 |
 |---|---|---|
-| Light / Color / Effects / Detail / Optics / Geometry | 光效 / 颜色 / 效果 / 细节 / 光学 / 几何 | 编辑分区名称；`Lens Corrections` 译为“镜头校正”以区分 `Optics` |
+| Light / Color / Effects / Detail / Optics / Geometry | 亮度 / 颜色 / 效果 / 细节 / 光学 / 几何 | 编辑分区名称；`Lens Corrections` 译为“镜头校正”以区分 `Optics` |
 | Exposure / Vibrance / Dehaze | 曝光度 / 自然饱和度 / 去除薄雾 | 调色滑块标准译名；拍摄参数叠加中的 `Exposure` 保留“曝光” |
 | Highlights / Lights / Darks / Shadows | 高光 / 亮色调 / 暗色调 / 阴影 | 色调曲线四区间，避免 `Lights` 与 `Highlights` 重名 |
 | Luminance | 明亮度 | HSL、颜色分级与蒙版范围统一使用“明亮度”，不混用“明度”“亮度” |
