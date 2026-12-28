@@ -44,6 +44,10 @@ fn settings_removes_the_mask_model_and_the_button_shows_its_size() {
     for _ in 0..4 {
         h.step();
     }
+    if h.app.session.segmenter.remote_endpoint().is_some() {
+        lightcraft_testkit::skip!(Model, "LIGHTCRAFT_SAM3_REMOTE is set: Settings has no local model to remove");
+        return;
+    }
     if !Segmenter::AVAILABLE {
         // a build without AI masks offers nothing to remove
         assert!(!has(&h, "button:settingsAiMasksRemove"));
@@ -147,4 +151,25 @@ fn an_object_mask_asks_for_the_whole_model_and_the_rest_for_the_public_download(
     let r = h.request("ui.dialog.confirm", json!({}), T);
     assert_eq!(r["ok"], false, "{r}");
     assert!(!h.app.session.segmenter.download_status().running);
+}
+
+/// With the public download installed and a mirror for the whole model, Settings offers to download the whole one.
+#[test]
+fn a_mirror_for_the_whole_model_replaces_the_public_download() {
+    let (mut h, dir) = without_model("upgrade");
+    if !applies(&h) {
+        return;
+    }
+    std::fs::create_dir_all(&dir.0).unwrap();
+    std::fs::File::create(dir.0.join("model.safetensors")).unwrap().set_len(lightcraft_engine::segment::DETECTOR_BYTES).unwrap();
+    for name in ["vocab.json", "merges.txt"] {
+        std::fs::write(dir.0.join(name), "{}").unwrap();
+    }
+    let list = dir.0.join("mirrors.txt");
+    std::fs::write(&list, "https://mirror.example/sam3\n").unwrap();
+    h.app.session.segmenter.mirrors_file = Some(list);
+    h.request("engine.execute", json!({"command": "app.settings", "params": {"tab": "masks"}}), T);
+    h.settle(T);
+    click(&mut h, "button:settingsAiMasksGet");
+    assert!(has(&h, "button:dialogOk") && !has(&h, "link:samPage"), "a download, not the steps by hand");
 }

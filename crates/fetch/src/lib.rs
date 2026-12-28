@@ -373,6 +373,8 @@ fn fetch_file(f: &FileSpec<'_>, url: &str, dir: &Path, opts: &Options, cancel: &
     };
     let local = local_path(url);
     let fetched = local.is_some() || f.size != Some(have) || have == 0;
+    // the server added to what an earlier run left
+    let mut resumed = false;
     if let Some(src) = local {
         copy_local(&src, &part, limit, f.size, cancel, report)?;
     } else if fetched {
@@ -427,6 +429,7 @@ fn fetch_file(f: &FileSpec<'_>, url: &str, dir: &Path, opts: &Options, cancel: &
                 if !std::fs::symlink_metadata(&part).is_ok_and(|m| m.is_file()) {
                     return Err(Fail::Retry("the partial download changed; starting over".into()));
                 }
+                resumed = true;
                 open_append(&part).map_err(disk)?
             }
             416 => {
@@ -482,8 +485,8 @@ fn fetch_file(f: &FileSpec<'_>, url: &str, dir: &Path, opts: &Options, cancel: &
         if got != want {
             std::fs::remove_file(&part).map_err(disk)?;
             let why = format!("the file is damaged or not the official one (SHA-256 {got})");
-            // a damaged partial file from an earlier run isn't this mirror's fault
-            return Err(if fetched { Fail::NextMirror(why) } else { Fail::Retry(why) });
+            // a partial file from an earlier run that was damaged, or another file's, isn't this mirror's fault
+            return Err(if fetched && !resumed { Fail::NextMirror(why) } else { Fail::Retry(why) });
         }
     }
     std::fs::rename(&part, dir.join(f.name)).map_err(disk)?;

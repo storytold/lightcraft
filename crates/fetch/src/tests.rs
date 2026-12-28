@@ -250,6 +250,11 @@ fn resumes_partial_files_and_restarts_bad_ones() {
     std::fs::write(part_path(&dir, "model.bin"), vec![0u8; 100_000]).unwrap();
     run(&[pinned()], &[format!("{}/good", srv.base), format!("{}/good", srv.base)], &dir, &AtomicBool::new(false)).0.unwrap();
     assert_eq!(std::fs::read(dir.join("model.bin")).unwrap(), payload());
+    // the same with one mirror, which is not to blame for what an earlier run left (another file under the same name)
+    std::fs::remove_file(dir.join("model.bin")).unwrap();
+    std::fs::write(part_path(&dir, "model.bin"), vec![0u8; 100_000]).unwrap();
+    run(&[pinned()], &[format!("{}/good", srv.base)], &dir, &AtomicBool::new(false)).0.unwrap();
+    assert_eq!(std::fs::read(dir.join("model.bin")).unwrap(), payload());
     // a server ignoring Range: the whole file again, not appended
     std::fs::remove_file(dir.join("model.bin")).unwrap();
     std::fs::write(part_path(&dir, "model.bin"), &payload()[..5]).unwrap();

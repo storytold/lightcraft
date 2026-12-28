@@ -49,10 +49,14 @@ fn sam_download(ui: &mut egui::Ui, d: &lightcraft_engine::segment::DownloadStatu
     cancel
 }
 
-/// Whether the mask to start once the model is there (`then`) selects at a point: the whole model does, the public
-/// download does not.
-pub(super) fn wants_objects(then: &Option<(String, String)>) -> bool {
-    then.as_ref().is_some_and(|(kind, _)| kind == "object")
+/// Whether the dialog, opened for the mask kind `then` (`None`: for the model itself), is about the whole model, which
+/// selects at a point as the public download does not: an Object mask needs it, and with the public download installed
+/// and a mirror of the user's for the whole one, that is what is left to get.
+pub(super) fn wants_objects(sam: &lightcraft_engine::segment::Segmenter, then: Option<&str>) -> bool {
+    match then {
+        Some(kind) => kind == "object",
+        None => sam.only_descriptions() && sam.downloadable(true),
+    }
 }
 
 /// The model asked for isn't there, no download runs and none can bring it: installing it by hand is all the dialog can
@@ -150,8 +154,8 @@ fn sam_steps(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 pub(super) fn sam_model_body(app: &mut LightcraftApp, ui: &mut egui::Ui, then: Option<&str>, error: Option<&str>) {
     use lightcraft_engine::segment::MODEL_BYTES;
     let t = Tokens::get(ui.ctx());
-    let objects = then == Some("object");
     let seg = &app.session.segmenter;
+    let objects = wants_objects(seg, then);
     let d = seg.download_status();
     let only_descriptions = seg.only_descriptions();
     if d.running {

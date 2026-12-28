@@ -160,10 +160,15 @@ fn add_sam_subject(s: &mut Session, kind: &str, p: &Value, into: Option<(u32, Ma
         }
     };
     let focus = (from == "camera").then_some(point);
-    if let Err(e) = s.segment_subject_later(id, mask, comp, point, focus, Some(invert)) {
-        // nothing half-made: the waiting component goes again
-        let _ = s.execute("edit.undo", &json!({}));
-        return Err(ai_err(e));
+    match s.segment_subject_later(id, mask, comp, point, focus, Some(invert)) {
+        Ok(false) => {}
+        // waited for, and made as without a model
+        Ok(true) => out["legacySubject"] = json!(true),
+        Err(e) => {
+            // nothing half-made: the waiting component goes again
+            let _ = s.execute("edit.undo", &json!({}));
+            return Err(ai_err(e));
+        }
     }
     out["pending"] = json!(s.segmenter.background);
     out["subject"] = json!(from);
@@ -697,6 +702,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 if let Some(pending) = s.segmenter.pending_clicks_at(id, mid, k) {
                     (hint, ex) = (pending.hint.clone(), pending.exclude.clone());
                 }
+                // (checked here, where the error keeps its kind, so the app offers the model)
+                s.segmenter.require_objects()?;
                 if hint.len() + ex.len() >= MAX_CLICKS {
                     return Err(ai_err(format!("an Object selection takes at most {MAX_CLICKS} clicks; start a new one")));
                 }

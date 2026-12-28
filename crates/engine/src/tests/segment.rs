@@ -625,8 +625,8 @@ fn a_model_without_the_click_decoder_refuses_object_masks_and_takes_descriptions
     let mut s = Session::with_demo();
     s.segmenter.background = true;
     s.segmenter.dir = Some(dir.clone());
-    if s.segmenter.remote_endpoint().is_some() {
-        lightcraft_testkit::skip!(Model, "LIGHTCRAFT_SAM3_REMOTE is set: a remote worker makes the masks");
+    if s.segmenter.remote_endpoint().is_some() || s.segmenter.downloadable(true) {
+        lightcraft_testkit::skip!(System, "LIGHTCRAFT_SAM3_REMOTE or LIGHTCRAFT_SAM3_MIRRORS is set");
         return;
     }
     let st = s.execute("segment.model.status", &json!({})).unwrap();
@@ -639,7 +639,12 @@ fn a_model_without_the_click_decoder_refuses_object_masks_and_takes_descriptions
     assert!(s.develop_of(id).unwrap().masks.is_empty(), "no empty mask is left");
     assert_eq!(s.execute("mask.add", &json!({"kind": "prompt", "text": "sky"})).unwrap()["pending"], true);
     assert_eq!(s.execute("lensBlur.findSubject", &json!({})).unwrap()["pending"], true);
-    // the whole model can still be fetched over it, from a mirror of the user's
+    // another click on an Object mask made elsewhere says the same, not that something else is wrong
+    let seg = lightcraft_develop::SegMask::from_logits(4, &[8.0; 16]);
+    s.execute("mask.add", &json!({"kind": "object", "points": [[0.5, 0.5]], "seg": seg})).unwrap();
+    let e = s.execute("mask.objectPoint", &json!({"x": 0.4, "y": 0.4})).unwrap_err();
+    assert!(matches!(e, crate::EngineError::ModelMissing { model: crate::AiModel::Sam3, .. }), "{e}");
+    // with no mirror for the whole model there is nothing to fetch over it
     assert_eq!(s.execute("segment.model.download", &json!({"acknowledged": true})).unwrap()["started"], false);
     let _ = std::fs::remove_dir_all(dir);
 }

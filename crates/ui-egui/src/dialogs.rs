@@ -982,8 +982,8 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::RemoveFolder { .. } => "Remove Folder from Library",
         Dialog::SynchronizeFolder { .. } => "Synchronize Folder",
         // (nothing to download from in this build: the dialog explains the manual install)
-        Dialog::SamModel { then, .. } if sam_by_hand(&app.session.segmenter, wants_objects(then)) => "Install the SAM 3 Model",
-        Dialog::SamModel { then, .. } if app.session.segmenter.ready(wants_objects(then)) => "SAM 3 Model",
+        d @ Dialog::SamModel { .. } if sam_by_hand(&app.session.segmenter, sam_objects(app, d)) => "Install the SAM 3 Model",
+        d @ Dialog::SamModel { .. } if app.session.segmenter.ready(sam_objects(app, d)) => "SAM 3 Model",
         Dialog::SamModel { .. } => "Download the SAM 3 Model?",
         Dialog::About => "About LightCraft",
         Dialog::Shortcuts => "Keyboard Shortcuts",
@@ -999,6 +999,11 @@ fn is_informational(dlg: &Dialog) -> bool {
     unusable_model || matches!(dlg, Dialog::LightroomResult { first: None, .. }) || only_shows(dlg)
 }
 
+/// Whether `dlg` is the SAM 3 dialog about the whole model ([`wants_objects`]).
+fn sam_objects(app: &LightcraftApp, dlg: &Dialog) -> bool {
+    matches!(dlg, Dialog::SamModel { then, .. } if wants_objects(&app.session.segmenter, then.as_ref().map(|(kind, _)| kind.as_str())))
+}
+
 /// What the SAM 3 download looks like: installed (with what the dialog is for), running, failed, and whether there is nowhere to download from.
 struct SamState {
     installed: bool,
@@ -1011,7 +1016,7 @@ struct SamState {
 impl SamState {
     fn of(app: &LightcraftApp, dlg: &Dialog) -> Self {
         let sam = &app.session.segmenter;
-        let objects = matches!(dlg, Dialog::SamModel { then, .. } if wants_objects(then));
+        let objects = sam_objects(app, dlg);
         SamState {
             installed: sam.ready(objects),
             running: sam.download_status().running,
@@ -1324,7 +1329,7 @@ fn prompt_verb(command: &str) -> &'static str {
 /// Whether a dialog stays open after its action succeeded (the SAM 3 dialog while the model
 /// downloads; the Immich dialog, which becomes a progress window).
 pub fn keeps_open(app: &LightcraftApp, dlg: &Dialog) -> bool {
-    let keep = matches!(dlg, Dialog::SamModel { then, .. } if !app.session.segmenter.ready(wants_objects(then)));
+    let keep = matches!(dlg, Dialog::SamModel { .. }) && !app.session.segmenter.ready(sam_objects(app, dlg));
     #[cfg(not(target_arch = "wasm32"))]
     let keep = keep || matches!(dlg, Dialog::Immich { .. });
     keep

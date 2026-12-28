@@ -880,7 +880,7 @@ impl Session {
     /// the photo's main people / animals ([`worker::Kind::Subject`]), those the camera's `focus`
     /// falls on when the file records it; when the subject is neither, the object at `point`. In
     /// background mode [`Session::segment_poll`] applies the result; otherwise it is applied
-    /// before this returns.
+    /// before this returns, which says whether it is the estimate ([`Polled::estimated_subject`]).
     pub(crate) fn segment_subject_later(
         &mut self,
         id: PhotoId,
@@ -889,7 +889,7 @@ impl Session {
         point: Point,
         focus: Option<Point>,
         invert: Option<bool>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         self.segmenter.model_dir()?;
         #[cfg(feature = "sam")]
         {
@@ -899,14 +899,14 @@ impl Session {
             self.segmenter.subjects.insert((id, mask, comp), SubjectFill { request, invert, at: None });
             let tag = Tag::Subject { photo: id, mask, comp, point, request };
             if self.segmenter.background {
-                return self.segment_queue(id, kind, tag, None);
+                return self.segment_queue(id, kind, tag, None).map(|()| false);
             }
             let seg = self.segment_wait(id, kind, None)?;
             let mut polled = Polled::default();
             self.apply_outcome(worker::Outcome { tag, result: Ok(seg), superseded: false, notice: None }, &mut polled);
             match polled.messages.into_iter().next() {
                 Some(e) => Err(e),
-                None => Ok(()),
+                None => Ok(polled.estimated_subject),
             }
         }
         #[cfg(not(feature = "sam"))]

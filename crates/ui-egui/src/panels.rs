@@ -335,12 +335,12 @@ fn toast_layout(
         // larger than the panels' body text
         let font = t.font(TOAST_FONT);
         let full = f.layout(text, font.clone(), foreground, wrap);
-        if full.size().y + TOAST_PAD_Y <= canvas.height() {
+        if full.size().y + TOAST_PAD_Y + below <= canvas.height() {
             return full;
         }
         // Even at the top of a short canvas, some warnings cannot fit. Keep
         // the final count or reason and give the live region the full text.
-        let fit = full.rows.iter().take_while(|r| r.rect().bottom() + TOAST_PAD_Y <= canvas.height()).count();
+        let fit = full.rows.iter().take_while(|r| r.rect().bottom() + TOAST_PAD_Y + below <= canvas.height()).count();
         let mut lines: Vec<_> = full.rows.iter().take(fit.saturating_sub(2)).map(|r| r.text()).collect();
         if fit > 1 {
             lines.push("…".to_owned());

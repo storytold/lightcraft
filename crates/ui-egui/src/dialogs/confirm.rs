@@ -142,8 +142,8 @@ fn confirm_here(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Val
             Ok(serde_json::Value::Null)
         }
         Dialog::SamModel { then, .. } => {
-            let objects = super::wants_objects(then);
             let sam = &app.session.segmenter;
+            let objects = super::wants_objects(sam, then.as_ref().map(|(kind, _)| kind.as_str()));
             if sam.ready(objects) {
                 // installed: start what the user was doing
                 if let Some((kind, op)) = then {
