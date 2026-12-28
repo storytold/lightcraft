@@ -175,7 +175,8 @@ fn alt_alone_switches_the_point_range_during_one_uninterrupted_edit() {
 
     let mut h = mixer();
     run(&mut h, "view.colorMixer", json!({"tab": "point"}));
-    run(&mut h, "pointColor.pick", json!({"x": 0.5, "y": 0.5}));
+    run(&mut h, "pointColor.pick", json!({"x": 0.3, "y": 0.5}));
+    assert!(h.settle(SETTLE));
     let id = h.app.session.active().unwrap();
     let settings = |h: &Headless| h.app.session.develop_of(id).unwrap();
     let overlay = |h: &Headless| crate::panels::detail::view_overlay(&h.app, &settings(h));

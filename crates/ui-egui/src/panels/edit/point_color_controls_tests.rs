@@ -102,15 +102,54 @@ fn point_drag(field: &str, checked: bool) -> (egui::Context, LightcraftApp, egui
     app.ui.point_color = 1;
     app.ui.point_color_visualize = checked;
     app.ui.alt_held = true;
-    let reg = settle(&ctx, &mut app);
-    let from = hit(&reg, &format!("slider:pointColor.{field}")).interact_rect.center();
-    assert_eq!(range_preview(&app), checked.then_some(1), "Alt alone: {field}");
-    panel(&ctx, &mut app, vec![Event::PointerMoved(from)]);
-    panel(&ctx, &mut app, vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::ALT }]);
-    let to = from + vec2(32.0, 0.0);
-    panel(&ctx, &mut app, vec![Event::PointerMoved(to)]);
-    assert!(app.session.interaction.is_some(), "{field} must be dragging");
+    let to = start_point_drag(&ctx, &mut app, field);
     (ctx, app, to)
+}
+
+fn start_point_drag(ctx: &egui::Context, app: &mut LightcraftApp, field: &str) -> egui::Pos2 {
+    let reg = settle(ctx, app);
+    let from = hit(&reg, &format!("slider:pointColor.{field}")).interact_rect.center();
+    assert_eq!(range_preview(app), app.ui.point_color_visualize.then_some(1), "Alt alone: {field}");
+    panel(ctx, app, vec![Event::PointerMoved(from)]);
+    panel(ctx, app, vec![Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::ALT }]);
+    let to = from + vec2(32.0, 0.0);
+    panel(ctx, app, vec![Event::PointerMoved(to)]);
+    assert!(app.session.interaction.is_some(), "{field} must be dragging");
+    to
+}
+
+#[test]
+fn releasing_while_point_color_is_hidden_drops_only_the_temporary_range() {
+    for checked in [false, true] {
+        let (ctx, mut app, to) = point_drag("hueShift", checked);
+        let serial = app.session.interaction_serial().unwrap();
+        let during = model(&app);
+        assert_eq!(range_preview(&app), Some(1));
+        app.ui.mixer_tab = "mixer".into();
+        let release = Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::ALT };
+        // The original slider receives neither the release nor a cancellation callback.
+        for events in [vec![Event::ModifiersChanged(Modifiers::ALT)], vec![release]] {
+            let reg = frame(&ctx, events, |ui| {
+                app.ui.alt_held = ui.input(|i| i.modifiers.alt);
+                crate::panels::edit::color_frame_begin(&mut app, ui.ctx());
+                let d = settings(&app);
+                mixer(&mut app, ui, &d);
+            });
+            assert!(!reg.0.iter().any(|(id, _)| id.starts_with("slider:pointColor.")));
+            assert_eq!(app.ui.point_color_drag.is_some(), ctx.input(|i| i.pointer.primary_down()));
+        }
+        assert!(app.ui.alt_held);
+        assert_eq!(app.session.interaction_serial(), Some(serial));
+        assert!(crate::panels::edit::captured_slider_is_live(&app, app.ui.dragging_interaction.as_ref().unwrap()));
+        assert_eq!(model(&app), during);
+        app.ui.mixer_tab = "point".into();
+        assert_eq!(range_preview(&app), checked.then_some(1), "before the slider draws again");
+        assert_eq!(app.ui.point_color_visualize, checked);
+        assert!(app.ui.point_color_drag.is_none());
+        start_point_drag(&ctx, &mut app, "satShift");
+        assert_ne!(app.session.interaction_serial(), Some(serial));
+        assert_eq!(range_preview(&app), Some(1));
+    }
 }
 
 #[test]
