@@ -289,8 +289,7 @@ impl MergeJob {
                 let edge = match plan_memory(&self.kind, &sizes, memory, self.least()) {
                     Err(_) if !memory.known => None,
                     // the photos themselves no longer fit: there is no size to name ([`check_agreed`])
-                    Err(e) if self.agreed.is_some() => return Err(format!("{e}, and open the merge again")),
-                    e => e?,
+                    e => e.map_err(|e| self.open_again(e))?,
                 };
                 let agreed = self.agreed.filter(|_| memory.known);
                 let edge = agreed.map_or(edge, |agreed| plan::agreed_edge(&self.kind, &sizes, memory, edge, agreed));
@@ -306,13 +305,22 @@ impl MergeJob {
         if self.preview.is_some() || self.fit_memory { MIN_SMALLER_MEGAPIXELS } else { MIN_PANORAMA_MEGAPIXELS }
     }
 
+    /// The memory refusal `e`, of a merge started from its preview's forecast: a new preview says what fits now.
+    fn open_again(&self, e: String) -> String {
+        if self.agreed.is_some() { format!("{e}, and open the merge again") } else { e }
+    }
+
     /// Start this merge from its preview's `forecast`: it may go under 40 MP when the forecast
     /// needs that (`fitMemory`), and is refused when memory now holds it below the size named.
     /// Memory is measured again when the merge runs. A `null` forecast (none could be made) agrees
-    /// to nothing; one that refuses the panorama, or isn't a forecast, is an error.
+    /// to nothing; one that refuses the panorama, or isn't a forecast, is an error, and so is any for
+    /// an HDR, which is never made smaller.
     pub fn agree(&mut self, forecast: &Value) -> std::result::Result<(), String> {
         if forecast.is_null() {
             return Ok(());
+        }
+        if matches!(self.kind, MergeKind::Hdr { .. }) {
+            return Err("forecast: only a panorama's merge takes one".into());
         }
         if let Some(why) = forecast.get("refused").and_then(Value::as_str) {
             return Err(why.to_owned());
@@ -373,12 +381,12 @@ impl MergeJob {
             let Err(e) = holds(&self.kind, &sizes, memory, load.edge, threads) else { return Ok(()) };
             let path = self.sources.get(i).map_or("a photo", |s| s.1.as_str());
             // the cause the user can act on, apart: a file that changed since it was imported
-            let changed = if changed_since_import(was, now) {
-                ". It looks changed since it was imported: synchronize its folder, then merge again"
+            let e = format!("{path} needs more memory to decode than expected: {e}");
+            Err(if changed_since_import(was, now) {
+                format!("{e}. It looks changed since it was imported: synchronize its folder, then merge again")
             } else {
-                ""
-            };
-            Err(format!("{path} needs more memory to decode than expected: {e}{changed}"))
+                self.open_again(e)
+            })
         };
         // the photos' own pixels beside each frame's, when the plan made them smaller
         let reduced = self.preview.is_none() && load.edge.is_some() && planned.len() == self.sources.len();
@@ -423,7 +431,7 @@ impl MergeJob {
                 let scale = areas(&frames, 1);
                 let frame_px = pixels(&frames);
                 let each = frame_pixels(&frames);
-                let fit = fit_decoded(pano, frame_px, &scale, memory, self.least())?;
+                let fit = fit_decoded(pano, frame_px, &scale, memory, self.least()).map_err(|e| self.open_again(e))?;
                 let check = |mp, used: &[usize]| allowed(pano, &fit, frame_px, 1, &scale, mp, used);
                 let r = lightcraft_merge::pano::stitch_with_registered(frames, &fit, &p, &check).map_err(err)?;
                 let mut info = pano_info(&r, &self.sources, 1, pano, &fit, &scale, memory);
@@ -479,7 +487,7 @@ impl MergeJob {
                 let scale = areas(&merged, b);
                 let frame_px = pixels(&merged);
                 let each = frame_pixels(&merged);
-                let fit = fit_decoded(pano, frame_px, &scale, memory, self.least())?;
+                let fit = fit_decoded(pano, frame_px, &scale, memory, self.least()).map_err(|e| self.open_again(e))?;
                 let check = |mp, used: &[usize]| allowed(pano, &fit, frame_px, b, &scale, mp, used);
                 let r = lightcraft_merge::pano::stitch_with_registered(merged, &fit, &p, &check).map_err(err)?;
                 let mut info = pano_info(&r, &self.sources, b, pano, &fit, &scale, memory);
@@ -885,7 +893,7 @@ pub(crate) fn check_agreed(
     };
     Err(format!(
         "not enough memory for this panorama at about {} MP, the size its preview showed: {now}, as {}, and open the merge again",
-        round_megapixels(expected),
+        round_megapixels(agreed.megapixels),
         memory.refusal(need, remedy)
     ))
 }

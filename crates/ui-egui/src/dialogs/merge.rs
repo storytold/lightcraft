@@ -658,8 +658,10 @@ pub(crate) fn smaller_notice(forecast: &Value) -> Option<String> {
         return Some(crate::i18n::tr_format!("This panorama can't be merged: {e}. If more memory is free now, open the merge again.", e = e));
     }
     // whole megapixels, as the merge's own message names them; tenths under 10 MP, where a whole
-    // one would hide much of the difference
-    let size = |k: &str| forecast[k].as_f64().map(|mp| if mp < 10.0 { format!("{mp:.1} MP") } else { format!("{mp:.0} MP") });
+    // one would hide much of the difference, and where whole ones would name the same size twice
+    let round = |k: &str| forecast[k].as_f64().map(f64::round);
+    let tenths = round("megapixels") == round("nativeMegapixels");
+    let size = |k: &str| forecast[k].as_f64().map(|mp| if tenths || mp < 10.0 { format!("{mp:.1} MP") } else { format!("{mp:.0} MP") });
     match (forecast["limit"].as_str(), size("megapixels"), size("nativeMegapixels")) {
         (Some("memory"), Some(mp), Some(full)) => Some(crate::i18n::tr_format!(
             "Not enough memory for the full size, {full}: the panorama will be made at about {mp}",
@@ -1210,6 +1212,23 @@ mod tests {
         assert!(app.merge.retiring.is_none() && app.merge.preview_task.is_none());
         assert!(app.merge.preview_pixels.is_none(), "the cancelled preview's result was discarded");
         read_started.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    }
+
+    /// A merge refused once its dialog has closed, for memory that dropped since its preview, says why where any failed
+    /// merge does; the dialog isn't opened again over what the user is doing by then.
+    #[test]
+    fn a_merge_refused_in_the_background_says_why_and_leaves_the_dialog_closed() {
+        let (mut app, opts) = app_with_merge_dialog();
+        app.ui.dialog = None;
+        let mut task = MergeTask::prepare(&app, &opts, &app.merge.ids, &app.merge.named, false).unwrap();
+        let (refuse, rx) = channel();
+        task.rx = Some(rx);
+        app.merge.final_task = Some(task);
+        let why = "not enough memory for this panorama, and open the merge again";
+        assert!(refuse.send(Err(why.into())).is_ok());
+        poll(&mut app, &egui::Context::default());
+        assert!(app.merge.final_task.is_none() && app.ui.dialog.is_none());
+        assert!(app.ui.toast.as_ref().is_some_and(|t| t.0.contains(why)), "{:?}", app.ui.toast.as_ref().map(|t| &t.0));
     }
 
     #[test]

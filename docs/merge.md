@@ -214,7 +214,7 @@ RGB space.
   refused. (One of photos decoded smaller can still come out under it, below; a preview's forecast says so.)
   `fitMemory: true` lowers the floor to 1 MP, as a preview's, and a merge whose memory can't hold even that is refused.
 - A panorama preview's `forecast` says what the full-size merge is expected to make: `megapixels`,
-  `nativeMegapixels`, `limit` (as in the result), `photoEdge` (the long edge its photos are decoded at, `null` for
+  `nativeMegapixels`, `limit` (as in the result; always `"memory"` with `fitMemory`), `photoEdge` (the long edge its photos are decoded at, `null` for
   full size) and `fitMemory` (the merge makes that only with it), or `refused` with the reason when it can't be made at
   all. It takes the panorama's canvas from the preview's stitch, scaled to the photos' pixels, and runs the full
   merge's own plan and checks against it, at the 40 MP floor and, only when that is refused, at 1 MP. So it announces a
@@ -231,7 +231,8 @@ RGB space.
   refused only when its decode and merges don't fit; the stitch, which knows the canvas, checks the panorama's floor.
   A panorama whose photos' decode and merges fit at full size is decoded at full size, whatever its floor: smaller
   frames make a smaller canvas, so at full size the stitch decides as it did before merges were planned. (Such a
-  panorama isn't made from smaller frames to leave room for a larger one.) Photos whose decode and merges don't fit
+  panorama isn't made from smaller frames to leave room for a larger one, unless it is held to a preview's size: then
+  its photos are decoded as the forecast had them when that size needs it.) Photos whose decode and merges don't fit
   at full size are decoded smaller, never under 1024 px on the long side (the preview's frames), and while the stitch
   still reaches its floor as the plan estimates it, from the sum of the photos' own pixels (not the smaller frames'),
   which overlap makes larger than the panorama's own size; when that estimate fits at no size, as large as their

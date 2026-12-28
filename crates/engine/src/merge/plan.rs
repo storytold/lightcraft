@@ -482,7 +482,11 @@ pub(crate) fn forecast(kind: &MergeKind, photos: &Photos, laid: &Laid, memory: M
     let Some(pano) = pano_of(kind) else { return Ok(None) };
     let at = |least: f64| -> Result<Forecast, String> {
         let edge = plan_memory(kind, photos.planned, memory, least)?;
-        holds(kind, photos.headers, memory, edge, None)?;
+        // checked as each header is read, the photos after it still at their planned size
+        for read in 1..=photos.headers.len() {
+            let seen: Vec<PhotoSize> = photos.headers.iter().take(read).chain(photos.planned.iter().skip(read)).copied().collect();
+            holds(kind, &seen, memory, edge, None)?;
+        }
         let frames = photos.stitched(edge);
         let areas: Vec<(f64, f64)> =
             if edge.is_some() { photos.stitched(None).into_iter().zip(frames.iter().copied()).collect() } else { Vec::new() };
@@ -500,7 +504,10 @@ pub(crate) fn forecast(kind: &MergeKind, photos: &Photos, laid: &Laid, memory: M
             Some("memory") if size_limit(pano.max_megapixels, fit, laid.native.min(laid.largest), megapixels).is_none() => Some("size"),
             limit => limit,
         };
-        Ok(Forecast { megapixels, limit, photo_edge: edge, fit_memory: least < MIN_PANORAMA_MEGAPIXELS })
+        // refused by default for its memory: said, and agreed to, however little smaller it is
+        let fit_memory = least < MIN_PANORAMA_MEGAPIXELS;
+        let limit = if fit_memory { Some("memory") } else { limit };
+        Ok(Forecast { megapixels, limit, photo_edge: edge, fit_memory })
     };
     at(MIN_PANORAMA_MEGAPIXELS).or_else(|_| at(MIN_SMALLER_MEGAPIXELS)).map(Some)
 }
