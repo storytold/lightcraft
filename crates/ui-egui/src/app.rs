@@ -455,7 +455,7 @@ impl LightcraftApp {
         if self.session.interaction.is_none() {
             return Ok(());
         }
-        self.run_command("develop.endInteraction", serde_json::json!({})).map(|_| ()).map_err(|e| e.message)
+        self.run_command("develop.endInteraction", serde_json::json!({}), None).map(|_| ()).map_err(|e| e.message)
     }
 
     /// Run a UI or engine command by id. The single entry point for every frontend path.
@@ -466,6 +466,19 @@ impl LightcraftApp {
     /// [`LightcraftApp::run`], keeping what kind of error a refusal is: for code that decides on it
     /// (offer a model's download, treat a cancel as one) instead of reading the message.
     pub fn run_typed(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {
+        self.run_with_handoff(id, params, None)
+    }
+
+    /// The application belongs to this local confirmation only. Keep it outside the command's
+    /// JSON while retaining the normal interaction checks, command bookkeeping and warnings.
+    pub(crate) fn confirm_export(&mut self, params: Value, choice: Option<crate::export_task::OpenWith>) -> Result<Value, String> {
+        if choice.is_some() && self.synthetic_in_flight {
+            return Err(crate::i18n::tr("Confirm the application in the Export dialog on this computer").to_owned());
+        }
+        self.run_with_handoff("app.export", params, choice).map_err(|e| e.message)
+    }
+
+    fn run_with_handoff(&mut self, id: &str, params: Value, choice: Option<crate::export_task::OpenWith>) -> Result<Value, CommandError> {
         // it may change what the views show; a hidden window needs a pass to tell
         self.full_demand_stale = true;
         // a brush stroke being painted belongs to the mask and photo it started on: picking another (also by
@@ -482,7 +495,7 @@ impl LightcraftApp {
         let mask = self.session.active_mask;
         let (photo, left_out) = self.masks_left_out();
         let toast_before = self.ui.toast.clone();
-        let r = self.run_command(id, params);
+        let r = self.run_command(id, params, choice);
         // (the commands that add or show a mask: Lens Blur's Find Subject adds one too)
         if ["mask.", "tool.", "lensBlur."].iter().any(|family| id.starts_with(family)) {
             let (now, past) = self.masks_left_out();
@@ -640,9 +653,16 @@ impl LightcraftApp {
         refused.map(drop)
     }
 
-    fn run_command(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {
+    fn run_command(&mut self, id: &str, params: Value, choice: Option<crate::export_task::OpenWith>) -> Result<Value, CommandError> {
         self.check_interaction(id, &params)?;
-        if let Some(r) = menus::run_ui_command(self, id, &params) {
+        let result = if let Some(choice) = choice {
+            debug_assert_eq!(id, "app.export");
+            let ctx = self.tasks.repaint.clone().unwrap_or_default();
+            Some(menus::export_and_warn(self, &ctx, &params, Some(choice)))
+        } else {
+            menus::run_ui_command(self, id, &params)
+        };
+        if let Some(r) = result {
             // a panel this command showed drops Hide All Panels' snapshot at once, so a batch that
             // shows and closes a panel within one frame doesn't leave it stale
             self.ui.forget_hidden_panels_once_shown();

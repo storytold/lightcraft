@@ -521,7 +521,7 @@ fn keeps_photo_server_open(_d: &crate::state::Dialog) -> bool {
 }
 
 /// Why `ui.set` refuses the UI state `u` it was asked for, if it does.
-fn ui_set_refusal(app: &LightcraftApp, u: &crate::UiState, asked_for: &Value) -> Option<String> {
+pub(crate) fn ui_set_refusal(app: &LightcraftApp, u: &crate::UiState, asked_for: &Value) -> Option<String> {
     if asked_for.get("clickZoom").is_some() && !crate::state::CLICK_ZOOMS.contains(&u.click_zoom) {
         return Some(format!("ui.set: clickZoom must be one of {:?}", crate::state::CLICK_ZOOMS));
     }
@@ -544,6 +544,9 @@ fn ui_set_refusal(app: &LightcraftApp, u: &crate::UiState, asked_for: &Value) ->
     }
     // the programs Edit In starts are the user's to choose, never a client's (#2551)
     let (now, asked) = (&app.ui.settings, &u.settings);
+    if asked.export_applications != now.export_applications {
+        return Some("ui.set: export applications are chosen in Settings, not by a client".into());
+    }
     if asked.external_editor != now.external_editor || asked.photocraft_path != now.photocraft_path {
         return Some(
             "ui.set: the programs Edit In starts (settings.externalEditor, settings.photocraftPath) are chosen in Settings → External Editing, not by a client"
@@ -680,6 +683,9 @@ fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -
 
 /// `ui.dialog.confirm`: the open dialog's OK button.
 fn confirm_dialog(app: &mut LightcraftApp, ctx: &egui::Context) -> Outcome {
+    if matches!(app.ui.dialog, Some(crate::state::Dialog::Export { open_with: Some(_), .. })) {
+        return err(crate::i18n::tr("Confirm the application in the Export dialog on this computer"));
+    }
     if crate::panels::trash_files::checking(app) {
         return err(crate::i18n::tr(crate::panels::trash_files::CHECKING));
     }
@@ -1038,6 +1044,11 @@ fn export_here(
 /// [`lightcraft_engine::export::ExportOptions::from_json`], plus `dir` (output folder) or `path`
 /// (exact output file, single photo), `ids` (default: the selection, else the active photo).
 pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
+    export_with_application(app, p, None)
+}
+
+/// An application comes directly from a native dialog, never from the JSON request or export settings.
+pub(crate) fn export_with_application(app: &mut LightcraftApp, p: &Value, open_with: Option<crate::export_task::OpenWith>) -> Result<Value, String> {
     use lightcraft_engine::export::{Destination, ExportOptions};
     let p = &app.session.export_params(p)?;
     // the format follows `path` (JPEG when it names none), and `bitDepth` is checked against it
@@ -1090,7 +1101,7 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
     let warning = lightcraft_engine::export::subfolder_album_warning_for(&app.session, &opts, &to, &ids);
     let mut out = if background {
         let items = lightcraft_engine::export::prepare_batch(&mut app.session, &ids, &opts)?;
-        crate::export_task::start(app, items, opts, to, after, warning.clone())?
+        crate::export_task::start(app, items, opts, to, after, warning.clone(), open_with)?
     } else {
         let after = match after {
             Some(after) => after,
@@ -1103,6 +1114,11 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
         // `export.photosImports` reports it. A window-less run (snapshot scripts) waits.
         if let Some(photos) = after.finish(&app.session, &files) {
             out["applePhotos"] = photos;
+        }
+        if let Some(choice) = open_with
+            && let Err(error) = choice.open(app, &files, false)
+        {
+            out["openError"] = json!(error);
         }
         out
     };

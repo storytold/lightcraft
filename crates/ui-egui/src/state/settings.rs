@@ -161,6 +161,11 @@ pub struct AppSettings {
     pub preview_limit: u32,
     /// Edit in Other Editor: the application ("" = the system's default for the file type).
     pub external_editor: String,
+    /// Locally chosen applications available in the Export dialog. No choice is on by default.
+    pub export_applications: Vec<String>,
+    /// The protected text field's draft, never a launch target.
+    #[serde(skip)]
+    pub export_program_draft: String,
     /// The file Edit in Other Editor hands over.
     pub external_file: EditFile,
     /// Edit in PhotoCraft: where PhotoCraft is ("" = found where its installer put it; a portable
@@ -303,6 +308,8 @@ impl Default for AppSettings {
             compose_window: false,
             preview_limit: 0,
             external_editor: String::new(),
+            export_applications: Vec::new(),
+            export_program_draft: String::new(),
             external_file: EditFile::default(),
             photocraft_path: String::new(),
             photocraft_file: EditFile { format: EditFormat::Psd, ..EditFile::default() },

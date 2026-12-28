@@ -1,6 +1,7 @@
 use self::core::{check, choice_combo, num};
 use super::{ControlSpec, LightcraftApp, Section, SettingsGroup, Tokens, Track};
 
+mod after_export;
 mod core;
 
 /// Copy the active photo with the current draft. Leave the file export open and unchanged.

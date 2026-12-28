@@ -2323,7 +2323,7 @@ fn open_export_dialog(app: &mut LightcraftApp, prev: &Value, dir: String, photos
     let full_size = opts.resize.is_none() && lightcraft_engine::export::ExportOptions::has_size_param(prev);
     let resize = opts.resize.unwrap_or_default();
     let limit_kb = prev.get("limitKb").and_then(Value::as_u64).unwrap_or(0) as u32;
-    app.ui.dialog = Some(Dialog::Export { opts, full_size, resize, preset_name: String::new(), limit_kb, dir, photos });
+    app.ui.dialog = Some(Dialog::Export { opts, full_size, resize, preset_name: String::new(), limit_kb, dir, photos, open_with: None });
 }
 
 /// Part 10 of 12 of the UI commands; `None` means the id is not one of this part's.
@@ -2621,7 +2621,7 @@ fn ui_commands_11(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
 fn ui_commands_12(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let r: Result<Value, String> = match id {
         "file.exportCurvePresets" => file_export_curve_presets_command(app, ctx, id, p),
-        "app.export" => export_and_warn(app, ctx, p),
+        "app.export" => export_and_warn(app, ctx, p, None),
         "app.copyPhoto" => crate::export_task::copy_photo(app, p),
         "app.showInFinder" => show_in_finder(app, p),
         "app.showInFolders" => show_in_folders(app, ctx, p.get("id").and_then(Value::as_u64).map(lightcraft_catalog::PhotoId)),
@@ -2641,7 +2641,7 @@ fn ui_commands_12(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
 
 fn export_previous(app: &mut LightcraftApp, ctx: &egui::Context, previous: Value) -> Result<Value, String> {
     let params = lightcraft_engine::export::ExportOptions::known_keys_only(&previous);
-    let Some(dir) = previous_export_folder(&previous).map(str::to_owned) else { return export_and_warn(app, ctx, &params) };
+    let Some(dir) = previous_export_folder(&previous).map(str::to_owned) else { return export_and_warn(app, ctx, &params, None) };
     let library = app.session.library_generation();
     let photos = crate::control::export_selection(app);
     if photos.is_empty() {
@@ -2707,17 +2707,28 @@ fn finish_export_previous(
     if let Some((_, photos)) = photos {
         params["ids"] = json!(photos.iter().map(|id| id.0).collect::<Vec<_>>());
     }
-    export_and_warn(app, ctx, &params)
+    export_and_warn(app, ctx, &params, None)
 }
 
 /// Show warnings from a synchronous export. A background export reports them when it finishes.
-fn export_and_warn(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value) -> Result<Value, String> {
-    let r = crate::control::export_active(app, p)?;
+pub(crate) fn export_and_warn(
+    app: &mut LightcraftApp,
+    ctx: &egui::Context,
+    p: &Value,
+    choice: Option<crate::export_task::OpenWith>,
+) -> Result<Value, String> {
+    let r = if let Some(choice) = choice {
+        choice.check(app)?;
+        crate::control::export_with_application(app, p, Some(choice))?
+    } else {
+        crate::control::export_active(app, p)?
+    };
     let files = r.get("files").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
     let needs_summary = files.iter().any(|f| f.get("error").is_some()) || crate::export_task::transparency_note(files).is_some();
     let summary = needs_summary.then(|| crate::export_task::export_summary(files, None, files.len(), false, None));
     let warning = r.get("warning").and_then(Value::as_str).filter(|_| r.get("background").is_none()).map(|w| crate::i18n::tr(w).to_string());
-    let notes: Vec<String> = summary.into_iter().chain(warning).collect();
+    let open_error = r["openError"].as_str().map(|error| crate::i18n::tr_format!("Could not open the export: {error}", error = error));
+    let notes: Vec<String> = summary.into_iter().chain(warning).chain(open_error).collect();
     if !notes.is_empty() {
         app.toast_for(ctx, notes.join(" · "), 15.0);
     }
