@@ -22,9 +22,6 @@ const PANE_GAP: f32 = 16.0;
 /// The photos' share of the height above stacked options.
 const STACKED_PHOTOS_SHARE: f32 = 0.55;
 
-/// The grid never gets shorter than this in a very short window.
-const GRID_MIN: f32 = 60.0;
-
 /// Room below the grid when the dialog's height isn't known (more than the options and buttons take).
 pub(super) const DEFAULT_BELOW_GRID: f32 = 360.0;
 
@@ -221,12 +218,14 @@ fn body_inner(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog) 
     let pane = |rect: Rect, id: &str| egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)).id_salt(id.to_owned());
     photos(app, &mut ui.new_child(pane(first, "import-photos")), d, first.bottom());
     let mut options_pane = ui.new_child(pane(second, "import-options"));
-    egui::ScrollArea::vertical().id_salt("import-options-scroll").max_height(second.height()).auto_shrink([false, false]).show(
-        &mut options_pane,
-        |ui| {
+    egui::ScrollArea::vertical()
+        .id_salt("import-options-scroll")
+        .max_height(second.height())
+        .min_scrolled_height(0.0)
+        .auto_shrink([false, false])
+        .show(&mut options_pane, |ui| {
             options(app, ui, d);
-        },
-    );
+        });
     register(ui, "import:options", second);
     ui.allocate_rect(body, Sense::hover());
 }
@@ -293,23 +292,26 @@ fn photos(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDialog, bott
     let cols = ((avail + 6.0) / (cell + 6.0)).floor().max(1.0) as usize;
     let rows = n.div_ceil(cols);
     // what the pane leaves below its header, so resizing the dialog resizes the grid
-    let grid_h = grid_height(bottom - ui.cursor().top(), 0.0, cell.min(GRID_MIN));
+    let grid_h = grid_height(bottom - ui.cursor().top(), 0.0, 1.0);
     let mut visible = std::collections::HashSet::new();
     let grid =
-        egui::ScrollArea::vertical().id_salt("import-grid").max_height(grid_h).auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
-            let (area, _) = ui.allocate_exact_size(vec2(avail, rows as f32 * (cell + 26.0)), Sense::hover());
-            for i in 0..n {
-                let (c, r) = (i % cols, i / cols);
-                let local = Rect::from_min_size(pos2(c as f32 * (cell + 6.0), r as f32 * (cell + 26.0)), vec2(cell, cell + 20.0));
-                if !local.intersects(viewport.expand(cell)) {
-                    continue;
+        egui::ScrollArea::vertical().id_salt("import-grid").max_height(grid_h).min_scrolled_height(0.0).auto_shrink([false, false]).show_viewport(
+            ui,
+            |ui, viewport| {
+                let (area, _) = ui.allocate_exact_size(vec2(avail, rows as f32 * (cell + 26.0)), Sense::hover());
+                for i in 0..n {
+                    let (c, r) = (i % cols, i / cols);
+                    let local = Rect::from_min_size(pos2(c as f32 * (cell + 6.0), r as f32 * (cell + 26.0)), vec2(cell, cell + 20.0));
+                    if !local.intersects(viewport.expand(cell)) {
+                        continue;
+                    }
+                    let Ok(slot) = u32::try_from(i) else { continue };
+                    visible.insert(slot);
+                    let rect = local.translate(area.min.to_vec2());
+                    candidate_cell(app, ui, d, i, rect);
                 }
-                let Ok(slot) = u32::try_from(i) else { continue };
-                visible.insert(slot);
-                let rect = local.translate(area.min.to_vec2());
-                candidate_cell(app, ui, d, i, rect);
-            }
-        });
+            },
+        );
     if !controls::measuring(ui) {
         app.renderer.retain_imports(&visible);
     }
