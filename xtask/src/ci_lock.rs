@@ -38,13 +38,10 @@ pub struct Held {
 }
 
 impl Drop for Held {
-    /// Remove the owner file while still holding the slot (so it can't delete the next holder's),
-    /// then unlock it explicitly. Closing the file isn't enough on Unix: `flock` lasts while any
-    /// copy of the descriptor is open, and a process another thread is spawning holds a copy of
-    /// every descriptor until it execs (as for the library lock, #680). If the unlock fails, the
-    /// file still closes right after, which frees the slot once every copy is gone.
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.owner);
+        // Not left to closing the file: a process that another thread is starting holds a copy of it
+        // until it runs, and on Unix the slot would stay taken as long (#5989, as for #680).
         let _ = self.file.unlock();
     }
 }
@@ -212,17 +209,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A process spawned by any thread holds a copy of every descriptor until it execs, and `flock`
-    /// lasts while any copy is open: dropping the slot must still free it. A `try_clone` of the
-    /// descriptor stands in for the child's copy (the same open file description).
+    /// A copy of the lock file, such as a process that is being started has for a moment, doesn't keep
+    /// the slot (#5989).
     #[cfg(unix)]
     #[test]
-    fn a_dropped_slot_is_free_even_if_a_child_holds_a_copy() {
+    fn a_dropped_slot_is_free_while_a_copy_of_its_file_is_open() {
         let dir = scratch("copy");
         let first = try_acquire(&dir, 1, "first").unwrap().expect("free slot");
         let copy = first.file.try_clone().unwrap();
         drop(first);
-        assert!(try_acquire(&dir, 1, "second").unwrap().is_some(), "the slot is free once its Held is dropped");
+        assert!(try_acquire(&dir, 1, "second").unwrap().is_some());
         drop(copy);
         let _ = std::fs::remove_dir_all(&dir);
     }

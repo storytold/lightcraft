@@ -7,7 +7,9 @@
 
 mod assets;
 mod bench;
+mod ci_affected;
 mod ci_lock;
+mod ci_prebuilt;
 mod ci_quick;
 mod ci_report;
 mod deadline;
@@ -46,7 +48,7 @@ commands:
                   pack square PNGs (<= 256 px) into a Windows .ico (see packaging/icons.sh)
   layers          enforce the crate dependency layering (plan/architecture.md §3)
   roots           every production crate root carries #![forbid(unsafe_code)] and the six-lint
-                  deny list (AGENTS.md; crates/sysmem is exempt from the forbid only)
+                  deny list (AGENTS.md; crates/sysmem, wincolor and cameras are exempt from the forbid only)
   parity [--write]
                   check docs/parity-checklist.md (every cmd:/ctl: id and path it cites exists) and print the
                   Lightroom parity summary; --write refreshes the summary table in the document
@@ -71,9 +73,26 @@ commands:
                   is killed with the processes it started and reported with the tests still running
   ci --lint       the gate's lint leg: skips the workspace tests and doctests but keeps the feature-enabled
                   HEIF tests (fmt, clippy, heif, parity, layers, assets, roots, wasm)
-  ci --shard K/N  the gate's test shard K of N: the test modules xtask/shard-map.json gives shard K (shard N
+  ci --shard K/N [-p PKG]...
+                  the gate's test shard K of N: the test modules xtask/shard-map.json gives shard K (shard N
                   runs every module it doesn't list); shard 1 also runs the doctests, the GPU probe and the
-                  translation gaps report. Prints how many tests each binary lists (includes ignored tests)
+                  translation gaps report. Prints how many tests each binary lists (includes ignored tests).
+                  -p limits the shard to the named packages (shard 1's workspace-wide extras are then skipped)
+  ci --build-tests DIR --target TRIPLE -p PKG...
+                  build test targets for TRIPLE in a CI slot. Collects test and package executables in
+                  DIR/bin/ and their list in DIR/tests.json for `ci --shard --prebuilt`.
+                  DIR must have neither bin/ nor tests.json
+  ci --shard K/N --prebuilt DIR -p PKG... [--affected [--base REF]]
+                  the same shard, run from the test binaries in DIR (made by --build-tests) instead of building:
+                  no cargo build; the tests get NEXTEST_BIN_EXE_<name> for the binaries in DIR; -p is required and limits the shard to those packages of DIR. Outside
+                  cargo, set CARGO_MANIFEST_DIR to the xtask directory (xtask finds the workspace from it);
+                  .cargo/config.toml's [env] entries are given to the tests unless already set
+  ci --shard K/N --affected [--base REF] [-p PKG]...
+                  the same shard for a pull request: builds as above but runs only the tests of the packages
+                  the changes since the merge base with REF (default origin/main) can affect (the changed
+                  packages and everything that depends on them; with -p, only those of them in -p).
+                  A change to xtask/, a Cargo.toml, .github/workflows/, .cargo/ or the toolchain keeps the
+                  full shard; no affected package prints that nothing ran and succeeds
   shard-map [--shards N] [--fresh] | --check
                   time test module paths (RUST_TEST_THREADS=2; target/shard-times.json caches unchanged binaries;
                   --fresh retimes everything), split oversized modules, and write xtask/shard-map.json,
@@ -111,6 +130,7 @@ fn main() -> ExitCode {
         Some("parity") => parity::run(&root(), rest.contains(&"--write")),
         Some("wasm") => cmd_wasm(),
         Some("web") => web::run(&rest),
+        Some("ci") if rest.contains(&"--build-tests") => ci_prebuilt::cmd_build_tests(&root(), &rest),
         Some("ci") => cmd_ci(&rest),
         Some("shard-map") => shard::cmd_shard_map(&rest),
         Some("test") => test::run(&rest),
@@ -234,10 +254,18 @@ pub fn run(mut cmd: Command, what: &str) -> Result<(), String> {
 
 fn file_sha256(path: &Path) -> Result<String, String> {
     use sha2::{Digest, Sha256};
+    use std::io::Read;
     let mut file = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let mut hash = Sha256::new();
-    std::io::copy(&mut file, &mut hash).map_err(|e| format!("read {}: {e}", path.display()))?;
-    Ok(format!("{:x}", hash.finalize()))
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| format!("read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hash.update(buf.get(..n).unwrap_or(&[]));
+    }
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 pub fn metadata() -> Result<serde_json::Value, String> {

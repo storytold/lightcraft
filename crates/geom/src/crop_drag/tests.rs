@@ -159,6 +159,161 @@ fn handle_numbering_matches_the_overlay() {
     assert_eq!(CropHandle::from_name("nope"), None);
 }
 
+#[test]
+fn box_anchors_the_press_corner_and_follows_the_pointer() {
+    let g = crop_box(p(0.2, 0.3), p(0.8, 0.9), 0.0, W, H, None).expect("a box fits");
+    let r = g.rect;
+    assert!((r.x0 - 0.2).abs() < 1e-9 && (r.y0 - 0.3).abs() < 1e-9, "anchor moved: {r:?}");
+    assert!((r.x1 - 0.8).abs() < 1e-9 && (r.y1 - 0.9).abs() < 1e-9, "{r:?}");
+    // dragging up-left from its own corner draws the other way
+    let g = crop_box(p(0.8, 0.9), p(0.2, 0.3), 0.0, W, H, None).expect("a box fits");
+    let r = g.rect;
+    assert!((r.x1 - 0.8).abs() < 1e-9 && (r.y1 - 0.9).abs() < 1e-9, "anchor moved: {r:?}");
+    assert!((r.x0 - 0.2).abs() < 1e-9 && (r.y0 - 0.3).abs() < 1e-9, "{r:?}");
+}
+
+#[test]
+fn box_honours_a_locked_ratio_from_the_anchor() {
+    let a = 16.0 / 9.0;
+    let g = crop_box(p(0.1, 0.2), p(0.6, 0.2), 0.0, W, H, Some(a)).expect("a box fits");
+    assert!((g.rect.x1 - 0.6).abs() < 1e-9, "horizontal drag should reach the pointer");
+    assert!((px_aspect(&g) - a).abs() < 1e-9, "{} vs {a}", px_aspect(&g));
+    let r = g.rect;
+    assert!((r.x0 - 0.1).abs() < 1e-9 && (r.y0 - 0.2).abs() < 1e-9, "anchor moved: {r:?}");
+}
+
+#[test]
+fn box_keeps_a_locked_ratio_beyond_the_usual_limit_or_gives_none() {
+    // 48:1 is more than `MAX_RATIO`, but the minimum frame still fits the image
+    let a = 48.0;
+    let g = crop_box(p(0.1, 0.4), p(0.9, 0.425), 0.0, W, H, Some(a)).expect("a box fits");
+    assert!((px_aspect(&g) - a).abs() < 1e-6, "{} vs {a}", px_aspect(&g));
+    // a ratio whose minimum frame is wider than the image leaves no box, not a different ratio
+    assert!(crop_box(p(0.1, 0.4), p(0.9, 0.425), 0.0, W, H, Some(200.0)).is_none());
+    assert!(crop_box(p(0.1, 0.4), p(0.9, 0.425), 0.0, W, H, Some(1.0 / 200.0)).is_none());
+}
+
+#[test]
+fn a_locked_resize_keeps_a_ratio_beyond_the_usual_limit() {
+    // a 48:1 frame (the lock a box of that shape leaves) is resized without turning into 20:1
+    let a = 48.0;
+    let start = crop_box(p(0.1, 0.4), p(0.9, 0.425), 0.0, W, H, Some(a)).expect("a box fits");
+    assert!((px_aspect(&start) - a).abs() < 1e-6);
+    let (br, tl) = (start.rect.corners()[2], start.rect.corners()[0]);
+    for (hd, from, to) in [(BottomRight, br, p(br.x - 0.1, br.y + 0.05)), (TopLeft, tl, p(tl.x + 0.05, tl.y - 0.02))] {
+        let g = drag(start, hd, from, to, Some(a));
+        assert_ne!(g.rect, start.rect, "{hd:?} resized it");
+        assert!((px_aspect(&g) - a).abs() < 1e-6, "{hd:?}: {} vs {a}", px_aspect(&g));
+    }
+}
+
+#[test]
+fn box_never_gets_below_the_minimum_side() {
+    let g = crop_box(p(0.5, 0.5), p(0.5, 0.5), 0.0, W, H, None).expect("a box fits");
+    let r = g.rect;
+    let min = MIN_CROP_FRACTION * W.min(H);
+    assert!((r.width() * W - min).abs() < 1e-9 && (r.height() * H - min).abs() < 1e-9, "{r:?}");
+    // a locked ratio keeps both sides at their own minimums
+    let a = 4.0;
+    let g = crop_box(p(0.5, 0.5), p(0.5, 0.5), 0.0, W, H, Some(a)).expect("a box fits");
+    let (min_w, min_h) = (min.max(min * a), min.max(min / a));
+    let r = g.rect;
+    assert!((r.width() * W - min_w).abs() < 1e-9 && (r.height() * H - min_h).abs() < 1e-9, "{r:?}");
+}
+
+#[test]
+fn box_stays_inside_a_rotated_image_shrinking_about_the_anchor() {
+    let angle = 30.0;
+    // inside the turned photo but towards a corner of the straightened frame it cannot fill
+    let g = crop_box(p(0.3, 0.3), p(1.2, 1.2), angle, W, H, None).expect("a box fits");
+    assert!(g.is_within_image(W, H), "{g:?}");
+    let r = g.rect;
+    assert!((r.x0 - 0.3).abs() < 1e-9 && (r.y0 - 0.3).abs() < 1e-9, "anchor moved: {r:?}");
+    assert!(r.width() * W >= MIN_CROP_FRACTION * W.min(H) - 1e-6, "{r:?}");
+    // an ever bigger drag from the same anchor never leaves the photo nor grows
+    let g2 = crop_box(p(0.3, 0.3), p(5.0, 5.0), angle, W, H, None).expect("a box fits");
+    assert!(g2.is_within_image(W, H));
+    assert!(g2.rect.width() <= r.width() + 1e-9, "{g2:?} grew past {r:?}");
+}
+
+#[test]
+fn box_with_the_anchor_off_the_photo_is_none() {
+    assert!(crop_box(p(-1.0, -1.0), p(0.3, 0.3), 40.0, W, H, None).is_none());
+}
+
+#[test]
+fn box_clipped_by_an_edge_stays_on_the_pointer_side() {
+    // the target is 360 x 8; shrinking it uniformly would take the height under the minimum, so the
+    // height stays at the minimum and only the width is cut at the edge
+    let g = crop_box(p(0.9, 0.5), p(1.5, 0.5), 0.0, W, H, None).expect("a box fits");
+    assert!(near(g.rect.x0, 0.9), "anchor moved: {g:?}");
+    assert!(near(g.rect.x1, 1.0), "not running to the edge: {g:?}");
+    assert!(g.rect.height() * H >= MIN_CROP_FRACTION * W.min(H) - EPS, "{g:?}");
+}
+
+#[test]
+fn box_with_no_room_at_the_anchor_is_none() {
+    // a point just inside the turned photo's top-left corner: the corner is a right angle tilted by
+    // 5 degrees, so no axis-aligned frame of the minimum size starts there
+    let angle: f64 = 5.0;
+    let turn = Affine::rotate_about(angle.to_radians(), Point::new(W / 2.0, H / 2.0));
+    let c = turn.apply(Point::new(0.1, 0.1));
+    let anchor = p(c.x / W, c.y / H);
+    let dot = CropGeometry { rect: Rect::new(anchor.x, anchor.y, anchor.x, anchor.y), angle };
+    assert!(dot.is_within_image(W, H), "the anchor is on the photo");
+    assert!(crop_box(anchor, p(anchor.x + 0.3, anchor.y + 0.3), angle, W, H, None).is_none());
+}
+
+#[test]
+fn box_with_the_anchor_on_the_edge_never_degenerates() {
+    // the anchor on the right edge: a pointer past it leaves only t = 0 feasible,
+    // which would be a zero-size box at the anchor
+    let g = crop_box(p(1.0, 0.5), p(1.5, 0.6), 0.0, W, H, None).expect("a box fits");
+    let min = MIN_CROP_FRACTION * W.min(H);
+    assert!(g.rect.width() * W >= min - 1e-6, "{g:?}");
+    assert!(g.rect.height() * H >= min - 1e-6, "{g:?}");
+    assert!(g.is_within_image(W, H), "{g:?}");
+    // the same on a corner: a click that lands exactly on the image corner and drags out
+    let g = crop_box(p(1.0, 1.0), p(1.5, 1.5), 0.0, W, H, None).expect("a box fits");
+    assert!(g.rect.width() * W >= min - 1e-6, "{g:?}");
+    assert!(g.rect.height() * H >= min - 1e-6, "{g:?}");
+    assert!(g.is_within_image(W, H), "{g:?}");
+}
+
+#[test]
+fn box_near_an_edge_grows_away_from_it_instead_of_resetting() {
+    let min = MIN_CROP_FRACTION * W.min(H);
+    // diagonal drag out past the right edge: the box turns around, anchor stays a corner
+    let g = crop_box(p(0.995, 0.5), p(1.5, 0.6), 0.0, W, H, None).expect("a box fits");
+    assert!(near(g.rect.x1, 0.995) || near(g.rect.x0, 0.995), "{g:?}");
+    assert!(g.rect.width() * W >= min - EPS && g.rect.height() * H >= min - EPS, "{g:?}");
+    assert!(g.is_within_image(W, H), "{g:?}");
+    assert!(g.rect.width() < 0.5, "not the whole photo: {g:?}");
+    // a purely horizontal drag near the bottom edge
+    let g = crop_box(p(0.5, 0.995), p(0.7, 0.995), 0.0, W, H, None).expect("a box fits");
+    assert!(near(g.rect.x0, 0.5), "{g:?}");
+    assert!(near(g.rect.y1, 0.995) || near(g.rect.y0, 0.995), "{g:?}");
+    assert!(g.rect.height() * H >= min - EPS && g.rect.width() * W >= min - EPS, "{g:?}");
+    assert!(g.is_within_image(W, H), "{g:?}");
+    assert!(g.rect.height() < 0.5, "not the whole photo: {g:?}");
+    // turned photo: an anchor just inside the corner of the fitted crop, dragged outwards
+    let angle = 20.0;
+    let fit = crate::crop_fit_angle(W, H, angle, None);
+    let anchor = p(fit.rect.x1 - 0.005, fit.rect.y1 - 0.005);
+    let g = crop_box(anchor, p(anchor.x + 0.4, anchor.y + 0.4), angle, W, H, None).expect("a box fits");
+    assert!(g.is_within_image(W, H), "{g:?}");
+    let corners = [(g.rect.x0, g.rect.y0), (g.rect.x0, g.rect.y1), (g.rect.x1, g.rect.y0), (g.rect.x1, g.rect.y1)];
+    assert!(corners.iter().any(|&(x, y)| near(x, anchor.x) && near(y, anchor.y)), "{g:?}");
+    assert!(g.rect.width() * g.rect.height() < fit.rect.width() * fit.rect.height(), "{g:?} vs {fit:?}");
+}
+
+#[test]
+fn box_hostile_input_never_panics() {
+    assert!(crop_box(p(f64::NAN, 0.5), p(1.0, 1.0), 0.0, W, H, None).is_none());
+    assert!(crop_box(p(0.5, 0.5), p(1.0, 1.0), f64::INFINITY, W, H, Some(0.0)).is_none());
+    assert!(crop_box(p(0.5, 0.5), p(f64::NEG_INFINITY, 1.0), 0.0, -1.0, 0.0, None).is_none());
+}
+
 mod props {
     use super::*;
     use proptest::prelude::*;
@@ -215,6 +370,30 @@ mod props {
         ) {
             let g = drag_crop(CropGeometry { rect: Rect::new(x0, y0, x1, y1), angle }, hd, p(0.5, 0.5), p(tx, ty), W, H, ratio);
             prop_assert!(g.rect.x0.is_finite() && g.rect.y1.is_finite());
+        }
+
+        /// Whatever the box drag does, it stays valid: inside the photo, finite, shaped.
+        #[test]
+        fn box_is_always_inside_finite_and_shaped(
+            angle in -45.0f64..45.0,
+            ratio in prop::option::of(0.3f64..4.0),
+            ax in -1.0f64..2.0, ay in -1.0f64..2.0,
+            tx in -4.0f64..5.0, ty in -4.0f64..5.0,
+        ) {
+            // an anchor well inside the fitted crop always has room for a box
+            let fit = crate::crop_fit_angle(W, H, angle, ratio).rect;
+            let mid = fit.center();
+            let inner = p(mid.x + (ax.clamp(0.0, 1.0) - 0.5) * fit.width() * 0.5, mid.y + (ay.clamp(0.0, 1.0) - 0.5) * fit.height() * 0.5);
+            prop_assert!(crop_box(inner, p(tx, ty), angle, W, H, ratio).is_some());
+            let Some(g) = crop_box(p(ax, ay), p(tx, ty), angle, W, H, ratio) else {
+                return Ok(());
+            };
+            prop_assert!(g.is_within_image(W, H), "{g:?}");
+            prop_assert!(g.rect.x0.is_finite() && g.rect.y0.is_finite() && g.rect.x1.is_finite() && g.rect.y1.is_finite());
+            prop_assert!(g.rect.width() > 0.0 && g.rect.height() > 0.0);
+            if let Some(a) = ratio {
+                prop_assert!((px_aspect(&g) - a).abs() < 1e-6 * a.max(1.0), "ratio {a}: {}", px_aspect(&g));
+            }
         }
     }
 }

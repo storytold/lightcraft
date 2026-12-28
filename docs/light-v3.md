@@ -77,7 +77,7 @@ below the image of zero. Luminance scaling leaves a pixel unchanged when its lum
 above 1 or at most `1e-6`. Otherwise it scales the entire pixel, including components above
 1. Blacks blends these two results, so an above-white component can move when the pixel's
 luminance is below white. The functions are continuous at white. HDR tone mapping and
-Whites retain V2's behavior. GPU renders use 8-bit previews; high-bit-depth exports use the
+Whites retain V2's behavior. GPU renders use 8-bit previews; 16-bit and linear float exports render on the GPU and fall back to the
 CPU. These are numerical rules, not measured Lightroom HDR parity.
 
 ## Fit provenance and reproduction

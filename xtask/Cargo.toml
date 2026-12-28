@@ -10,11 +10,14 @@ workspace = true
 
 [dependencies]
 serde_json = { workspace = true }
+# the RAM `ci` sizes build jobs and test threads for, cgroup limits included (no dependencies)
+lightcraft-sysmem = { workspace = true }
 # corpus download checksums
 sha2 = { workspace = true }
 # precompressed web bundle (`cargo xtask web`); pure Rust
 flate2 = "1"
 brotli = { version = "9", default-features = false, features = ["std"] }
+craft-fonts-build = { workspace = true }
 
 # ending a timed-out test run (deadline/kill.rs): pidfds, so a pid that passed to another process
 # is never signalled; no unsafe here, pure Rust (already in the lock through tempfile and wayland)
