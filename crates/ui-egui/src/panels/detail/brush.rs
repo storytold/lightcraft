@@ -17,6 +17,7 @@ fn brush_in_use(app: &LightcraftApp, right: RightPanel) -> bool {
 /// of the selected spot, whose settings the brush otherwise follows.
 /// A smooth-scrolling mouse does the same (a line's worth of points a notch). A two-finger swipe (a trackpad's, or a
 /// Magic Mouse's) and the glide after it are not the wheel's: they pan the photo as with no brush open (issue #7215).
+/// Only macOS says which of them a scroll came from; elsewhere a swipe is taken for the wheel.
 /// Pinch and ⌘-wheel still zoom.
 pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, right: RightPanel) {
     let id = egui::Id::unique("brush-wheel");
@@ -106,7 +107,23 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
         if ui.input(|i| i.smooth_scroll_delta == egui::Vec2::ZERO) {
             ui.data_mut(|d| d.remove_temp::<bool>(id));
         }
-        ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
+        // egui adds a swipe's points to what is left of that glide, so a swipe under way pans by its own events
+        let swipe = ui.input(|i| i.events.iter().filter_map(swiped).fold(egui::Vec2::ZERO, |a, b| a + b));
+        ui.input_mut(|i| i.smooth_scroll_delta = swipe);
+    }
+}
+
+/// The points a two-finger swipe, or its glide, moved by in this event (⌘-swipe zooms instead).
+fn swiped(e: &egui::Event) -> Option<egui::Vec2> {
+    match e {
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta,
+            modifiers,
+            source: egui::MouseWheelSource::Trackpad | egui::MouseWheelSource::Momentum,
+            ..
+        } if delta.is_finite() && !modifiers.command => Some(*delta),
+        _ => None,
     }
 }
 

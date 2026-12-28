@@ -3,9 +3,10 @@
 ## Unreleased
 
 ### Two-finger swipes pan with a brush open
-- With the Remove tool or the Masking brush, a two-finger swipe on a trackpad or a Magic Mouse now pans the zoomed
-  photo in any direction, as it does with no tool open. It used to resize the brush, or the Remove spot under the
-  pointer (#7215). The mouse wheel, `[` and `]` still change the brush size.
+- On macOS, with the Remove tool or the Masking brush, a two-finger swipe on a trackpad or a Magic Mouse now pans
+  the zoomed photo in any direction, as it does with no tool open. It used to resize the brush, or the Remove spot
+  under the pointer (#7215). The mouse wheel, `[` and `]` still change the brush size. Windows and Linux don't report
+  whether a scroll is a swipe, so there it still resizes.
 
 ### Lens database profiles fill the frame
 - A lens database profile whose distortion correction stretches the frame past its edges (for example a zoom at its

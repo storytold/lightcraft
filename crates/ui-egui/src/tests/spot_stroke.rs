@@ -175,6 +175,34 @@ fn a_swipe_pans_the_zoomed_photo_and_leaves_the_brush_and_the_spots_alone() {
     }
 }
 
+/// A swipe that starts while a wheel notch is still gliding pans by its own movement: none of the glide with it.
+#[test]
+fn a_swipe_during_a_wheel_notchs_glide_pans_without_the_glide() {
+    let mut h = remove_tool();
+    let r = h.request("ui.set", json!({"zoom": {"percent": 200.0}, "pan": [0.5, 0.5]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(T);
+    pointer(&mut h, "move", 0.5, 0.5);
+    let photo = h.app.image_rect.expect("photo drawn").min;
+    let size = h.app.ui.remove_size;
+    // a notch up, then at once a swipe down and to the right: the glide would push the photo the other way
+    let scroll =
+        |unit, delta, source| egui::Event::MouseWheel { unit, delta, phase: egui::TouchPhase::Move, source, modifiers: egui::Modifiers::NONE };
+    h.events.push(scroll(egui::MouseWheelUnit::Line, egui::vec2(0.0, 1.0), egui::MouseWheelSource::Wheel));
+    h.step();
+    for _ in 0..3 {
+        h.events.push(scroll(egui::MouseWheelUnit::Point, egui::vec2(4.0, -3.0), egui::MouseWheelSource::Trackpad));
+        h.step();
+    }
+    for _ in 0..30 {
+        h.step();
+    }
+    let moved = h.app.image_rect.expect("photo drawn").min - photo;
+    assert!(moved.x > 1.0 && moved.y < -1.0, "the photo follows the fingers, moved {moved:?}");
+    assert!(moved.x <= 13.0 && moved.y >= -10.0, "and no further than they did, moved {moved:?}");
+    assert!(h.app.ui.remove_size > size, "the notch still sized the brush");
+}
+
 #[test]
 fn the_wheel_sizes_the_spot_under_the_pointer_and_elsewhere_the_next_stroke() {
     let mut h = remove_tool();
