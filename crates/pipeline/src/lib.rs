@@ -417,6 +417,8 @@ pub struct Prepared {
     /// Log2 luminance relative to middle grey (before exposure: add `ev`).
     pub log_l: Arc<Plane>,
     pub base: Arc<Plane>,
+    /// `base` of the photo's starting colour, for process V42's Shadows on a source decoded for a look ([`looks::Starting`]).
+    pub starting_base: Option<Arc<Plane>>,
     pub clarity_blur: Option<Arc<Plane>>,
     pub texture_blur: Option<Arc<Plane>>,
     /// Log luminance blurred at the sharpen radius (the pixel-scale band sharpening boosts).
@@ -553,7 +555,8 @@ impl StageCache {
                 add(Arc::as_ptr(l) as usize, size(l));
             }
             let pl = &e.planes;
-            let planes = pl.log_l.iter().chain(pl.base.iter().map(|x| &x.1)).chain(pl.clarity.iter().map(|x| &x.1));
+            let bases = pl.base.iter().chain(&pl.starting_base).map(|x| &x.1);
+            let planes = pl.log_l.iter().chain(bases).chain(pl.clarity.iter().map(|x| &x.1));
             let planes = planes.chain(pl.texture.iter().map(|x| &x.1)).chain(pl.sharpen.iter().map(|x| &x.1));
             for p in planes.chain(pl.dark.iter().map(|x| &x.1)).chain(e.masks.planes()) {
                 add(Arc::as_ptr(p) as usize, size(p));
@@ -801,8 +804,9 @@ fn plan_with<'a>(source: Src<'_>, info: &SourceInfo, s: &'a DevelopSettings, req
         format!("{eyes:?}"),
         // defringe runs in this stage, and the Optics section's eye switches it off
         (s.section_enabled("optics"), format!("{:?}", s.optics)),
-        // and the local tone mapping, by the map it applies, which can change with the same pixels (review on #6877)
-        local_tone::id(info, s),
+        // and the local tone mapping, by the map it applies, which can change with the same pixels, as can the kind of decode
+        // they come from: one for a look leaves them signed (reviews on #6877)
+        (local_tone::id(info, s), looks::deferred_id(info)),
         // and Convert Negative
         negative::enabled(s).then(|| format!("{:?}", s.negative)),
         src_long,
@@ -1177,7 +1181,7 @@ fn prepare_cpu(
         _ => local::Planes { key: lin_key, pre_nr: plan.pre_nr_key, ..Default::default() },
     };
     let alpha_cache = cache_target.as_ref().map(|_| &mut alphas);
-    let mut prep = local::prepare(lin.clone(), plan, req.quality, &mut planes, alpha_cache);
+    let mut prep = local::prepare(lin.clone(), info, plan, req.quality, &mut planes, alpha_cache);
     if let Some(a) = plan.fixed_air {
         prep.air = a;
     }
