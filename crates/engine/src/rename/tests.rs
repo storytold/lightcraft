@@ -1835,3 +1835,37 @@ fn trying_a_partly_done_move_again_brings_the_sidecar() {
     assert!(!left.exists() && s.pending_sidecar_repairs.is_empty());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Where letter case doesn't count, a copy another application spelled `.Xmp` answers to two names, and is removed once.
+#[test]
+fn undoing_a_copied_stem_sidecar_removes_a_respelled_copy_once() {
+    for extension in ["xmp", "Xmp", "XMP"] {
+        let copy = format!("/p/b.jpg.{extension}");
+        let fs = FakeFs::new(true, &[("/p/b.jpg", "jpeg"), (&copy, "shared"), ("/p/a.tif", "tiff"), ("/p/a.xmp", "shared")]);
+        move_file_shared(&fs, "/p/b.jpg", "/p/a.jpg", StemShare::UncopiedAlone).unwrap();
+        let left: Vec<String> = fs.listing().into_iter().map(|(p, _)| p).collect();
+        assert_eq!(left, ["/p/a.jpg", "/p/a.tif", "/p/a.xmp"], "{extension}");
+    }
+}
+
+/// Where letter case counts, the reader takes `a.xmp` before the `a.Xmp` that would arrive beside it.
+#[test]
+fn a_sidecar_in_another_spelling_at_the_destination_is_in_the_way() {
+    let moves = [("/p/a.jpg".to_string(), "/q/a.jpg".to_string())];
+    let blocked = |theirs: &str| {
+        let fs = FakeFs::new(false, &[("/p/a.jpg", "jpeg"), ("/p/a.Xmp", "mine"), ("/q/a.xmp", theirs)]);
+        super::blocked_sidecar(&fs, &moves, &StemShares::new(), false).is_some()
+    };
+    assert!(blocked("theirs"));
+    assert!(!blocked("mine"), "the same bytes are nothing to lose");
+}
+
+/// A sidecar shared with a file that stays is copied, so it is still there for the photo arriving in the same batch.
+#[test]
+fn a_shared_sidecar_that_only_gets_copied_is_still_in_the_way() {
+    let files = [("/p/a.jpg", "jpeg"), ("/p/a.xmp", "shared"), ("/r/a.dng", "raw"), ("/r/a.xmp", "raw edits")];
+    let moves = [("/p/a.jpg".to_string(), "/q/a.jpg".to_string()), ("/r/a.dng".to_string(), "/p/a.dng".to_string())];
+    let blocked = |files: &[(&str, &str)], replay| super::blocked_sidecar(&FakeFs::new(true, files), &moves, &StemShares::new(), replay).is_some();
+    assert!(!blocked(&files, true), "an undo in which it leaves with its photo");
+    assert!(blocked(&[&files[..], &[("/p/a.tif", "tiff")]].concat(), false));
+}

@@ -710,3 +710,58 @@ fn a_move_stuck_partway_still_removes_the_record_it_made_way_for() {
     assert!(s.catalog.photo(PhotoId(4)).is_some(), "its file never moved");
     assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().source, Source::File { path: "/q/a.jpg".into() });
 }
+
+/// Undo and redo take a sidecar along or do nothing: another one that turned up at the photo's other place refuses them.
+#[test]
+fn undo_and_redo_refuse_while_another_sidecar_is_in_the_way() {
+    for name in ["a.xmp", "a.png.xmp"] {
+        let dir = Scratch::new(&format!("replay-{}", name.len()));
+        png(&dir.path("in/a.png"), 1);
+        let mut s = Session::new().with_fs();
+        browse(&mut s, &dir.path("in"));
+        let a = the(&s, &dir.path("in/a.png"));
+        std::fs::write(dir.path(&format!("in/{name}")), "<mine/>").unwrap();
+        move_to(&mut s, &[a], &dir.path("out")).unwrap();
+        for (command, from, to) in [("edit.undo", "out", "in"), ("edit.redo", "in", "out")] {
+            let theirs = dir.path(&format!("{to}/{name}"));
+            std::fs::write(&theirs, "<theirs/>").unwrap();
+            let e = s.execute(command, &json!({})).unwrap_err().to_string();
+            assert!(e.contains("another sidecar"), "{command}: {e}");
+            assert!(dir.has(&format!("{from}/a.png")) && !dir.has(&format!("{to}/a.png")), "{command}: the photo stays with its sidecar");
+            assert_eq!((dir.read(&format!("{from}/{name}")), dir.read(&format!("{to}/{name}"))), ("<mine/>".into(), "<theirs/>".into()));
+            // out of the way, the step works
+            std::fs::remove_file(&theirs).unwrap();
+            s.execute(command, &json!({})).unwrap();
+            assert!(dir.has(&format!("{to}/a.png")));
+            assert_eq!(dir.read(&format!("{to}/{name}")), "<mine/>");
+        }
+    }
+}
+
+/// A link that names its file by a relative path would open another one, or none, from another folder.
+#[cfg(unix)]
+#[test]
+fn a_relative_link_that_would_lose_its_file_does_not_move() {
+    for (tag, target, decoy) in [("link-gone", "../far/c.png", None), ("link-bare", "c.png", None), ("link-other", "c.png", Some("out/c.png"))] {
+        let dir = Scratch::new(tag);
+        std::fs::create_dir_all(dir.0.join("in/deep")).unwrap();
+        std::fs::create_dir_all(dir.0.join("in/far")).unwrap();
+        let real = if target == "c.png" { "in/deep/c.png" } else { "in/far/c.png" };
+        png(&dir.path(real), 1);
+        if let Some(decoy) = decoy {
+            png(&dir.path(decoy), 2);
+        }
+        std::os::unix::fs::symlink(target, dir.0.join("in/deep/b.png")).unwrap();
+        let mut s = Session::new().with_fs();
+        browse(&mut s, &dir.path("in/deep"));
+        let b = the(&s, &dir.path("in/deep/b.png"));
+        let e = move_to(&mut s, &[b], &dir.path("out")).unwrap_err().to_string();
+        assert!(e.contains("is a link") && dir.has("in/deep/b.png") && !dir.has("out/b.png"), "{tag}: {e}");
+        // from a folder where the path finds the same file it moves
+        if target != "c.png" {
+            std::fs::create_dir_all(dir.0.join("in/beside")).unwrap();
+            move_to(&mut s, &[b], &dir.path("in/beside")).unwrap();
+            assert_eq!(std::fs::read(dir.path("in/beside/b.png")).unwrap(), std::fs::read(dir.path(real)).unwrap());
+        }
+    }
+}

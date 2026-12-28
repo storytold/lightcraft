@@ -223,34 +223,53 @@ fn sidecar_dest(to: &str, share: StemShare, naming: SidecarNaming, cased: Option
 }
 
 /// The first sidecar `moves` could not take along because its name at the destination is taken, on
-/// disk or by an earlier move of the batch, by a packet with other contents: (the sidecar, the name
-/// it can't have). A move never overwrites, so it would leave that sidecar behind and its photo would
-/// arrive beside another one's.
-pub(crate) fn blocked_sidecar(disk: &dyn MoveFs, moves: &[(String, String)], shares: &StemShares) -> Option<(PathBuf, PathBuf)> {
+/// disk (in any spelling the reader accepts) or by an earlier move of the batch, by a packet with other contents: (the
+/// sidecar, the packet in its way). A move never overwrites, so it would leave that sidecar behind and its photo would
+/// arrive beside another one's. In a `replay` (undo, redo) a stem sidecar that another file there shares is not in the
+/// way: the move may have copied it from there, and leaves it to that file.
+pub(crate) fn blocked_sidecar(disk: &dyn MoveFs, moves: &[(String, String)], shares: &StemShares, replay: bool) -> Option<(PathBuf, PathBuf)> {
     let listed = ListedSources::new(disk, moves);
     let fs: &dyn MoveFs = &listed;
     let differs = |a: &Path, b: &Path| !matches!((fs.packet_version(a), fs.packet_version(b)), (Ok(x), Ok(y)) if x == y);
+    // each move's sidecars, with where they go
+    let taking: Vec<Vec<(PathBuf, PathBuf)>> = moves
+        .iter()
+        .map(|(from, to)| {
+            let share = share_of(shares, from, to).unwrap_or_default();
+            let stays =
+                |naming| naming == SidecarNaming::Stem && matches!(share, StemShare::Sibling | StemShare::Promoted | StemShare::UncopiedAlone);
+            sidecars(from)
+                .into_iter()
+                .filter(|(sc, naming, cased)| !stays(*naming) && fs.is_file(sc) && (cased.is_none() || fs.listed(sc)))
+                .map(|(sc, naming, cased)| {
+                    let dst = sidecar_dest(to, share, naming, cased);
+                    (sc, dst)
+                })
+                .collect()
+        })
+        .collect();
+    // (undoing photos that took each other's places: the packet of one that leaves makes way itself)
+    let leaving: HashSet<String> = taking.iter().filter(|_| replay).flatten().map(|(sc, _)| folded_path(&sc.to_string_lossy())).collect();
     // destination name → the sidecar an earlier move takes there
     let mut claimed: HashMap<String, PathBuf> = HashMap::new();
-    for (from, to) in moves {
-        let share = share_of(shares, from, to).unwrap_or_default();
-        let mut taking = Vec::new();
-        for (sc, naming, cased) in sidecars(from) {
-            let stays = naming == SidecarNaming::Stem && matches!(share, StemShare::Sibling | StemShare::Promoted | StemShare::UncopiedAlone);
-            if stays || !fs.is_file(&sc) || (cased.is_some() && !fs.listed(&sc)) {
-                continue;
-            }
-            let dst = sidecar_dest(to, share, naming, cased);
-            if fs.exists(&dst) && !fs.same_file(&sc, &dst) && differs(&sc, &dst) {
-                return Some((sc, dst));
-            }
+    for ((_, to), sidecars) in moves.iter().zip(taking) {
+        let stem = crate::sidecar::sidecar_path(to, SidecarNaming::Stem);
+        let mut arriving = Vec::new();
+        for (sc, dst) in sidecars {
             let key = folded_path(&dst.to_string_lossy());
+            let shared = replay && folded_path(&stem.to_string_lossy()) == key && fs.stem_sibling(&dst).is_some();
+            if !shared && !leaving.contains(&key) {
+                let there = ["xmp", "XMP", "Xmp"].map(|extension| dst.with_extension(extension));
+                if let Some(other) = there.into_iter().find(|p| fs.exists(p) && !fs.same_file(&sc, p) && differs(&sc, p)) {
+                    return Some((sc, other));
+                }
+            }
             if claimed.get(&key).is_some_and(|other| differs(&sc, other)) {
                 return Some((sc, dst));
             }
-            taking.push((key, sc));
+            arriving.push((key, sc));
         }
-        claimed.extend(taking);
+        claimed.extend(arriving);
     }
     None
 }
@@ -324,7 +343,12 @@ fn move_recorded(
                 && fs.is_file(&stem)
                 && matches!((fs.packet_version(path), fs.packet_version(&stem)), (Ok(a), Ok(b)) if a == b);
             if copy {
-                uncopy.push((path.clone(), stem));
+                // (one copy that answers to two spellings is removed once, by the name the folder lists)
+                match uncopy.iter_mut().find(|(other, _)| is_respelling(fs, other, path)) {
+                    Some(kept) if fs.listed(path) => *kept = (path.clone(), stem),
+                    Some(_) => {}
+                    None => uncopy.push((path.clone(), stem)),
+                }
             }
             !copy
         });

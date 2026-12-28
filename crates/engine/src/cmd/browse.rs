@@ -577,6 +577,19 @@ fn stranded_link(plans: &[crate::rename::RenamePlan]) -> Option<(&str, &str)> {
     })
 }
 
+/// A moving link whose relative path finds its file from where the link is, and another file or none from `dir`. (The
+/// bare name of a file that moves along finds it there.)
+fn misled_link<'a>(plans: &'a [crate::rename::RenamePlan], dir: &Path) -> Option<&'a str> {
+    plans.iter().filter_map(|p| p.from_path.as_deref()).find(|link| {
+        let link = Path::new(link);
+        let (Ok(to), Some(home)) = (std::fs::read_link(link), link.parent()) else { return false };
+        let Ok(file) = std::fs::canonicalize(link) else { return false };
+        let beside = home.join(&to);
+        let along = to.components().count() == 1 && plans.iter().any(|p| p.from_path.as_deref().is_some_and(|f| Path::new(f) == beside));
+        to.is_relative() && !along && std::fs::canonicalize(dir.join(&to)).ok() != Some(file)
+    })
+}
+
 /// The files a move takes into `dir`, as the records they would leave wrong are looked for.
 struct Moving<'a> {
     dir: &'a Path,
@@ -745,10 +758,13 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some((link, file)) = stranded_link(&plans) {
         return Err(bad(C, format!("{link} is a link to {file} and would lose it if both moved: nothing was moved. Move the link without it")));
     }
+    if let Some(link) = misled_link(&plans, dir) {
+        return Err(bad(C, format!("{link} is a link that would not find its file from {folder}: nothing was moved. Move the file itself instead")));
+    }
     let cleared = make_way(s, &plans, dir).map_err(|e| bad(C, e))?;
     let moves: Vec<(String, String)> = plans.iter().filter_map(|p| p.from_path.clone().zip(p.to_path.clone())).collect();
     let (shares, _) = s.stem_shares(&crate::rename::RealFs, &moves, &s.removed_files(cleared.iter().map(|(op, _)| op)));
-    if let Some((sidecar, taken)) = crate::rename::blocked_sidecar(&crate::rename::RealFs, &moves, &shares) {
+    if let Some((sidecar, taken)) = crate::rename::blocked_sidecar(&crate::rename::RealFs, &moves, &shares, false) {
         return Err(bad(
             C,
             format!(

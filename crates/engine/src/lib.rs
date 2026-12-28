@@ -2654,6 +2654,15 @@ impl Session {
             .map(|(k, s)| (k.clone(), *s))
             .collect();
         rename::overlay_shares(&mut shares, &decided);
+        // as for a new move: a photo never goes without its sidecar to where another one waits
+        if let Some((sidecar, other)) = rename::blocked_sidecar(fs, &moves, &shares, true) {
+            undo_folder();
+            return Err(EngineError::Other(format!(
+                "can't move the files back: another sidecar, {}, is where {} has to go. Move it aside first, then try again",
+                other.display(),
+                sidecar.display()
+            )));
+        }
         if let Err(mut e) = rename::move_all_guarded(fs, &moves, &shares, &displaces) {
             entry.retry_sidecars.append(&mut e.pending_sidecars);
             if e.stuck.is_empty() {
