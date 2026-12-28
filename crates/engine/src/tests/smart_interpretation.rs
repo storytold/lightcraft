@@ -387,7 +387,8 @@ fn relink_ignores_wrong_destination_pixels_and_preserves_undo_files() {
     let legacy_bytes = write_proxy(&legacy, Some(&Default::default()), false);
     x.s.execute("photo.relink", &json!({"id": x.id.0, "path": target.to_string_lossy()})).unwrap();
     assert!(x.photo().develops_raw());
-    assert!(!x.status(), "the destination's preview pixels cannot stand in for its sensor data");
+    // the promotion builds the sensor's own Smart Preview first (#7189): the preview pixels never stand in for it
+    assert!(x.status());
     assert_eq!(x.build()["built"], 1);
     let sensor = crate::smart::sharded_file_path(&x.smart_dir(), &x.photo());
     let sensor_bytes = std::fs::read(&sensor).unwrap();
@@ -1287,4 +1288,53 @@ fn status_job_names_its_invalid_command() {
     let x = Lib::new("invalid-status-id", true);
     let error = crate::cmd::previews::smart_status_job(&x.s, &json!({"id": "invalid"})).err().unwrap();
     assert!(error.to_string().contains("photo.smartPreview"));
+}
+
+/// Issue #7189: a current Smart Preview built from a raw's embedded preview (decoder facts, preview interpretation)
+/// fits only while the photo stays preview-only. Every promotion builds the sensor one first, as for an old
+/// file without facts, and a failed build leaves the photo as it was.
+#[test]
+fn promotion_replaces_a_current_preview_smart_preview_on_reload_recheck_and_relink() {
+    for (n, command) in ["photo.reload", "library.recheckPreviewOnly", "photo.relink"].into_iter().enumerate() {
+        for current in [true, false] {
+            let mut x = Lib::new(&format!("promote-current-{n}-{current}"), false);
+            let dir = x.smart_dir();
+            let before = x.photo();
+            let preview = if current { crate::smart::sharded_file_path(&dir, &before) } else { old_path(&dir, &before, true) };
+            let bytes = if current {
+                // as built from the embedded preview while the photo is preview-only
+                let bytes = write_proxy(&preview, Some(&SourceInfo { raw: false, ..Default::default() }), false);
+                assert!(x.status(), "the preview-only photo has a fitting Smart Preview");
+                bytes
+            } else {
+                write_pre_facts_proxy(&preview, Some(2))
+            };
+            let fitted = x.status();
+            let params = if command == "photo.relink" {
+                let moved = x.dir.join("moved.dng");
+                std::fs::rename(&x.file, &moved).unwrap();
+                x.file = moved;
+                json!({"id": x.id.0, "path": x.file.to_string_lossy()})
+            } else {
+                json!({"ids": [x.id.0], "all": true})
+            };
+
+            let loader = x.s.media.file_loader.replace(Arc::new(|_, _, _| Err("sensor read interrupted".into())));
+            let held = x.s.execute(command, &params).unwrap();
+            assert!(held.to_string().contains("sensor read interrupted"), "{command}: {held}");
+            let after = x.photo();
+            assert_eq!((&after.preview_only, &after.preview_checked), (&before.preview_only, &before.preview_checked), "{command}");
+            assert_eq!(x.status(), fitted, "{command}: the photo keeps its Smart Preview as it was");
+            x.s.media.file_loader = loader;
+
+            x.s.execute(command, &params).unwrap();
+            let promoted = x.photo();
+            assert!(promoted.develops_raw(), "{command}");
+            std::fs::remove_file(&x.file).unwrap();
+            assert!(x.status(), "{command} current={current}: the promoted photo has a fitting Smart Preview");
+            let source = x.offline_source().unwrap();
+            assert!(source.from_proxy && source.info.unwrap().raw, "{command}: the sensor's pixels, not the embedded preview's");
+            assert_eq!(std::fs::read(&preview).unwrap(), bytes, "{command}: the old file stays for Undo");
+        }
+    }
 }

@@ -1813,11 +1813,11 @@ fn smart_run(
 }
 
 /// A promotion from preview-only to sensor decoding must not leave an offline edit on pixels of
-/// the wrong interpretation. An ORF keeps its offline edit usable by a replacement sensor proxy
-/// (`with_orf`; a Reload leaves ORFs as they are). For another RAW, a content-only proxy without
-/// decoder facts could hold the embedded preview's pixels, which the catalog's new sensor
-/// interpretation would otherwise adopt: a verified sensor proxy replaces it first. A failed
-/// replacement defers the promotion. A chosen folder that can't be read defers only an ORF, whose
+/// the wrong interpretation: any Smart Preview the photo has now (one built from the embedded
+/// preview, or a content-only one without decoder facts that could hold the embedded preview's
+/// pixels) stops fitting once the catalog decodes the sensor, so a verified sensor proxy replaces
+/// it first. A failed replacement defers the promotion. A Reload leaves ORFs as they are
+/// (`with_orf`). A chosen folder that can't be read defers only an ORF, whose
 /// preview-derived proxy there is still to be moved: another RAW is promoted without a replacement,
 /// and the recorded promotion keeps a facts-less file there out of use. `destination` is the file
 /// the probe read when the photo is not yet recorded there (Relink); the original is read from it.
@@ -1867,20 +1867,14 @@ pub(super) fn promotion_upgrade(
         if let crate::media::SourceRef::File { infrared, .. } = &mut source {
             *infrared = path.expected_infrared();
         }
-        let old = (orf && photo.format.eq_ignore_ascii_case("ORF")).then(|| crate::smart::PreviewPath::new(&dir, &photo));
+        // the photo's own identities as it is now: the preview interpretation and the content-only one
+        let old = crate::smart::PreviewPath::new(&dir, &photo);
         let mut candidates = path.candidates();
-        if let Some(old) = &old {
-            candidates.extend(old.candidates());
-        }
+        candidates.extend(old.candidates());
         let before = proxy_identities(&candidates)?;
         let usable = path.load().is_ok();
-        let needs_replacement = !usable
-            && (path.current_candidates().iter().any(|p| p.exists())
-                || if let Some(old) = &old {
-                    old.any_file_exists()
-                } else {
-                    path.has_legacy_sensor_proxy().map_err(|e| format!("Cannot check the old Smart Preview: {e}"))?
-                });
+        // any file at the sensor identity or at the photo's own that the sensor can't use would stop fitting
+        let needs_replacement = !usable && (path.any_file_exists() || old.any_file_exists());
         let (generation, lens_key) = (crate::lens_profiles::generation(), crate::lens_profiles::cache_key());
         let bytes = if needs_replacement {
             if cancel.load(Ordering::Relaxed) {
