@@ -1,5 +1,6 @@
 //! Denoising a whole Bayer mosaic with a tile model: cut it into overlapping tiles, run the model on each, bring
-//! each tile's scale back to the input's, keep clipped highlights as they were, and blend the tiles together.
+//! each tile's scale back to the input's, keep clipped highlights (and strongly saturated near-white areas) as they
+//! were, and blend the tiles together.
 //!
 //! The model itself is a [`TileRunner`], so everything around it (packing, tiling, scale matching, highlight
 //! protection, blending, cancelling, progress) is tested without one.
@@ -52,7 +53,9 @@ pub struct Params {
     /// Cells neighbouring tiles share.
     pub overlap: usize,
     pub gain: Gain,
-    /// White is 1; samples at or above this (minus a little) are clipped and keep their value.
+    /// White is 1; samples at or above this (minus a little) are clipped and keep their value. Areas strongly
+    /// saturated with one colour from 75 % of this up (a bright channel with another near black) are blended
+    /// toward the plain cell values too, smoothly, even where nothing reaches it.
     pub clip: Option<f32>,
     /// Tiles run at once (each model call may itself be single-threaded).
     pub parallel: usize,
@@ -227,7 +230,8 @@ pub fn denoise_bayer(
     Ok(Rgb32f { width, height, data: acc })
 }
 
-/// Bring a tile's output to the input's scale and keep clipped highlights as they were (in place).
+/// Bring a tile's output to the input's scale and keep clipped highlights, and strongly saturated areas from 75 % of
+/// `clip` up, as they were (in place).
 fn finish_tile(input: &[f32], out: &mut [f32], p: &Params, edges: (bool, bool, bool, bool)) {
     let t = p.tile;
     let side = 2 * t;
@@ -269,9 +273,10 @@ fn finish_tile(input: &[f32], out: &mut [f32], p: &Params, edges: (bool, bool, b
 /// Where the mosaic is at (or within a cell of) white, the output becomes the plain cell values again, so a clipped
 /// area stays exactly as clipped as the camera recorded it (highlight recovery later depends on that).
 ///
-/// The same happens, smoothly, where a cell is strongly saturated with one colour approaching white and another
-/// near black (deep violet under a near-clipped blue, say): models trained on ordinary pictures disagree with
-/// themselves across such a cell's four samples and draw a 2-pixel checkerboard (#4845).
+/// The same happens, smoothly, where an area is strongly saturated with one colour approaching white (from 75 % of
+/// `clip`) and another near black (deep violet under a near-clipped blue, say): models trained on ordinary pictures
+/// disagree with themselves across such a cell's four samples and draw a 2-pixel checkerboard (#4845). That needs no
+/// clipped sample in the tile, and a single cell like that (a sharp neutral edge across it, say) is left alone.
 fn protect_clipped(input: &[f32], out: &mut [f32], t: usize, clip: f32) {
     let side = 2 * t;
     let plane = t * t;
@@ -283,20 +288,20 @@ fn protect_clipped(input: &[f32], out: &mut [f32], t: usize, clip: f32) {
     let cell = |i: usize| [r[i], g1[i], g2[i], b[i]];
     let clipped = (0..plane).any(|i| cell(i).iter().any(|&v| v >= clip));
     let lo = clip - 0.03;
-    let mut m: Vec<f32> = (0..plane)
-        .map(|i| {
-            let v = cell(i);
-            let hi = v.iter().copied().fold(f32::MIN, f32::max);
-            let low = v.iter().copied().fold(f32::MAX, f32::min);
-            let at_white = if clipped { smoothstep((hi - lo) / (clip - lo)) } else { 0.0 };
-            at_white.max(saturated_near_white(hi, low, clip))
-        })
-        .collect();
-    if !m.iter().any(|&s| s > 0.0) {
-        return;
+    let mut at_white = vec![0f32; plane];
+    let mut saturated = vec![0f32; plane];
+    for i in 0..plane {
+        let v = cell(i);
+        let hi = v.iter().copied().fold(f32::MIN, f32::max);
+        let low = v.iter().copied().fold(f32::MAX, f32::min);
+        if clipped {
+            at_white[i] = smoothstep((hi - lo) / (clip - lo));
+        }
+        saturated[i] = saturated_near_white(hi, low, clip);
     }
-    // 3×3 maximum over cells (separable)
-    let dilate = |src: &[f32], horizontal: bool| -> Vec<f32> {
+    // 3×3 maximum (`best = max`) or minimum over the cells of the tile (separable); a neighbour past the tile's edge
+    // does not count
+    let sweep = |src: &[f32], horizontal: bool, take_max: bool| -> Vec<f32> {
         (0..plane)
             .map(|i| {
                 let (x, y) = (i % t, i / t);
@@ -304,14 +309,24 @@ fn protect_clipped(input: &[f32], out: &mut [f32], t: usize, clip: f32) {
                 for d in [-1isize, 1] {
                     let (nx, ny) = if horizontal { (x as isize + d, y as isize) } else { (x as isize, y as isize + d) };
                     if nx >= 0 && ny >= 0 && (nx as usize) < t && (ny as usize) < t {
-                        best = best.max(src[ny as usize * t + nx as usize]);
+                        let other = src[ny as usize * t + nx as usize];
+                        best = if take_max { best.max(other) } else { best.min(other) };
                     }
                 }
                 best
             })
             .collect()
     };
-    m = dilate(&dilate(&m, true), false);
+    // A cell with one sample near white and another near black is also what a sharp neutral edge across the cell
+    // looks like, and that is one cell wide; a patch of one saturated colour is wider. So the saturation weight only
+    // counts where the cell's neighbours have it too (a 3×3 minimum), before it is spread (below) like the rest.
+    let saturated = sweep(&sweep(&saturated, true, false), false, false);
+    let mut m: Vec<f32> = at_white.iter().zip(&saturated).map(|(&a, &s)| a.max(s)).collect();
+    if !m.iter().any(|&s| s > 0.0) {
+        return;
+    }
+    // 3×3 maximum over cells
+    m = sweep(&sweep(&m, true, true), false, true);
     for j in 0..t {
         for i in 0..t {
             let k = j * t + i;
@@ -731,6 +746,10 @@ mod tests {
             let (got, _) = violet([0, 1, 1, 2], blue, Some(0.99));
             assert!(got < bare, "blue {blue}: protection left phase energy {got}, not below unprotected {bare}");
             assert!(got <= last + 1e-6, "blue {blue}: phase energy {got} rose from {last} as blue neared white");
+            if blue < 0.89 {
+                // a ramp, not a switch: part of the checkerboard is still there
+                assert!(got > plain + 1e-4, "blue {blue}: protection removed the checkerboard whole ({got} vs {plain})");
+            }
             last = got;
         }
     }
@@ -744,6 +763,24 @@ mod tests {
         assert!(bare > plain + 0.01, "the stand-in adds no checkerboard ({bare} vs {plain})");
         let (got, _) = patch_energy([0, 1, 1, 2], patch, Some(0.99));
         assert!(got < bare, "protection left phase energy {got}, not below unprotected {bare}");
+        assert!(got > plain + 1e-4, "protection removed the checkerboard whole ({got} vs {plain})");
+    }
+
+    #[test]
+    fn a_sharp_neutral_edge_across_a_cell_is_not_protected() {
+        // bright 0.9 against dark 0.02, the edge between the two columns (or rows) of a cell: that cell alone looks
+        // like deep violet, but it is one cell wide, and nothing is clipped, so the model's answer must stand
+        let layout = Layout { dx: 0, dy: 0 };
+        let (w, h) = (96usize, 96usize);
+        let model = Checker { mock: Mock { tile: 32, scale: 1.0 }, delta: 0.05, always: true };
+        for vertical in [true, false] {
+            let m: Vec<f32> = (0..w * h).map(|i| if (if vertical { i % w } else { i / w }) <= 48 { 0.9 } else { 0.02 }).collect();
+            let mut p = params(32, 8, Gain::None);
+            let bare = denoise_bayer(&m, w, h, layout, &model, &p, &Control::default()).unwrap();
+            p.clip = Some(0.99);
+            let got = denoise_bayer(&m, w, h, layout, &model, &p, &Control::default()).unwrap();
+            assert_eq!(got.data, bare.data, "a neutral edge (vertical: {vertical}) changed by highlight protection");
+        }
     }
 
     #[test]
