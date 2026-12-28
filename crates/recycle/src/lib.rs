@@ -2,9 +2,13 @@
 //! comes back with [`rename_no_replace`] and [`remove_note`].
 //!
 //! The shell does the move (`IFileOperation`), so Explorer lists the file and can restore it too.
-//! What the shell does with a file the bin doesn't take is delete it for good: on a network share,
-//! with the bin turned off for the disk, or when the file is larger than the bin. Here such a file is
-//! an error, and stays where it was.
+//! What the shell does with a file the bin doesn't take is delete it for good, by itself or after a
+//! question of its own. Here such a file is an error, and stays where it was:
+//! - only fixed disks have a bin (not a network share, a memory card or a USB stick), and only while
+//!   the person hasn't turned it off: elsewhere nothing is tried ([`Error::NoBin`]);
+//! - a file larger than the bin is found by the size noted for the bin;
+//! - whatever else would delete a file is stopped when the shell announces it, or by answering its
+//!   question with No.
 //!
 //! The system calls are in the `shell` module, the only one here that allows `unsafe`. The crate is
 //! empty on other systems.
@@ -16,6 +20,8 @@ mod shell;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::mpsc;
+use std::time::Duration;
 
 /// Why a file did not go to the Recycle Bin (it is where it was).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,23 +35,24 @@ pub enum Error {
 /// (It is not [`Error::NoBin`], as the bin takes the disk's other files.)
 const TOO_LARGE: &str = "the file is too large for the Recycle Bin of its disk";
 
+/// How often to look for a question of the shell's (moving a file takes far less).
+const QUESTION_CHECK: Duration = Duration::from_millis(200);
+
 /// Moves the file (or link) at `path` to the Recycle Bin, and says where it is there. `None`:
-/// Windows did not say where. That is also the answer when Windows asked about deleting a file for
-/// good, as it does for one it finds too large when the size of the bin can't be read here, and the
-/// person agreed.
+/// Windows did not say where.
 pub fn recycle(path: &Path) -> Result<Option<PathBuf>, Error> {
     let name = shell_name(path)?;
     let size = std::fs::symlink_metadata(verbatim(&name)).map_err(|e| Error::Failed(format!("{}: {e}", path.display())))?.len();
-    match name.parent().and_then(|folder| shell::limits(&real_folder(folder))) {
+    let folder = real_folder(name.parent().unwrap_or(&name));
+    if !shell::on_fixed_disk(&folder) {
+        return Err(Error::NoBin);
+    }
+    match shell::limits(&folder) {
         Some(bin) if bin.off => return Err(Error::NoBin),
         Some(bin) if size > bin.largest => return Err(Error::Failed(format!("{}: {TOO_LARGE}", path.display()))),
         _ => {}
     }
-    // the shell wants a single-threaded apartment, and the caller's thread may be in another one
-    let done = std::thread::scope(|s| match std::thread::Builder::new().name("recycle".into()).spawn_scoped(s, || shell::recycle(&name)) {
-        Ok(thread) => thread.join().unwrap_or_else(|_| Err(Error::Failed("the move stopped unexpectedly".into()))),
-        Err(e) => Err(Error::Failed(e.to_string())),
-    });
+    let done = on_its_thread(&name);
     match done {
         Ok(at) => match std::fs::symlink_metadata(verbatim(&name)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(at.filter(|at| std::fs::symlink_metadata(at).is_ok())),
@@ -56,9 +63,28 @@ pub fn recycle(path: &Path) -> Result<Option<PathBuf>, Error> {
     }
 }
 
-/// Whether the folder is on a network share: those have no Recycle Bin.
-pub fn on_network(folder: &Path) -> bool {
-    shell::on_network(&real_folder(folder))
+/// The shell's part, on a thread of its own: it wants a single-threaded apartment, and the caller's
+/// thread may be in another one. Any question the shell asks there is answered with No.
+fn on_its_thread(name: &Path) -> Result<Option<PathBuf>, Error> {
+    let (say, said) = mpsc::channel();
+    let name = name.to_path_buf();
+    let work = move || {
+        // (the receiver waits below until this is said)
+        let _ = say.send(shell::recycle(&name));
+    };
+    let thread = std::thread::Builder::new().name("recycle".into()).spawn(work).map_err(|e| Error::Failed(e.to_string()))?;
+    loop {
+        match said.recv_timeout(QUESTION_CHECK) {
+            Ok(done) => return done,
+            Err(mpsc::RecvTimeoutError::Timeout) => shell::answer_no(&thread),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Error::Failed("the move stopped unexpectedly".into())),
+        }
+    }
+}
+
+/// Whether the disk `folder` is on can have a Recycle Bin: only fixed disks do.
+pub fn can_have_bin(folder: &Path) -> bool {
+    shell::on_fixed_disk(&real_folder(folder))
 }
 
 /// The folder on the disk it is really on: a link may lead to another one.

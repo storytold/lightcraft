@@ -763,7 +763,7 @@ fn system_trash(path: &Path) -> Result<Option<PathBuf>, BinError> {
 
 #[cfg(windows)]
 fn system_trash_here(folder: &Path) -> TrashHere {
-    if lightcraft_recycle::on_network(folder) { TrashHere::No } else { TrashHere::Unknown }
+    if lightcraft_recycle::can_have_bin(folder) { TrashHere::Unknown } else { TrashHere::No }
 }
 
 #[cfg(not(any(unix, windows)))]

@@ -424,8 +424,8 @@
   them too. Agents and scripts can do the same with `photo.trashFiles` and with `library.emptyRecentlyDeleted`
   and `files: "trash"` (issue #1849).
 - Windows deletes a file for good when it can't put it in the Recycle Bin. LightCraft doesn't let it: a photo on a
-  network share, or on a disk whose Recycle Bin is turned off, stays where it is, and a separate question asks before
-  its file is erased. A file larger than the Recycle Bin stays too, and the message says why.
+  network share, a memory card or a disk whose Recycle Bin is turned off stays where it is, and a separate question
+  asks before its file is erased. A file larger than the Recycle Bin stays too, and the message says why.
 
 ## 0.24.0 (2026-12-24)
 

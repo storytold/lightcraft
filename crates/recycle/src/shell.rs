@@ -3,27 +3,30 @@
 #![allow(unsafe_code)]
 
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use windows::Win32::Foundation::{E_ABORT, MAX_PATH};
+use windows::Win32::Foundation::{E_ABORT, HANDLE, HWND, LPARAM, MAX_PATH, WPARAM};
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, MOVE_FILE_FLAGS, MoveFileExW};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::Win32::System::Threading::GetThreadId;
 use windows::Win32::UI::Shell::{
     COPYENGINE_E_ACCESS_DENIED_SRC, COPYENGINE_E_RECYCLE_BIN_NOT_FOUND, COPYENGINE_E_RECYCLE_PATH_TOO_LONG, COPYENGINE_E_RECYCLE_SIZE_TOO_BIG,
-    COPYENGINE_E_SHARING_VIOLATION_SRC, FOF_ALLOWUNDO, FOF_NO_CONNECTED_ELEMENTS, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING,
-    FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FileOperation, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem,
-    SHCreateItemFromParsingName, SIGDN_FILESYSPATH, TSF_DELETE_RECYCLE_IF_POSSIBLE,
+    COPYENGINE_E_SHARING_VIOLATION_SRC, COPYENGINE_E_USER_CANCELLED, FOF_ALLOWUNDO, FOF_NO_CONNECTED_ELEMENTS, FOF_NOCONFIRMATION, FOF_NOERRORUI,
+    FOF_SILENT, FOF_WANTNUKEWARNING, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FileOperation, IFileOperation, IFileOperationProgressSink,
+    IFileOperationProgressSink_Impl, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH, TSF_DELETE_RECYCLE_IF_POSSIBLE,
 };
-use windows::core::{HRESULT, PCWSTR, Ref, Result, implement_decl};
+use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, IsWindowVisible, PostMessageW, WM_CLOSE};
+use windows::core::{BOOL, HRESULT, PCWSTR, Ref, Result, implement_decl};
 
 use crate::Error;
 
-/// `GetDriveTypeW` for a network share.
-const DRIVE_REMOTE: u32 = 4;
+/// `GetDriveTypeW` for a disk that stays in the computer (or one like it, on a cable).
+const DRIVE_FIXED: u32 = 3;
 
 fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
@@ -162,7 +165,7 @@ fn run(path: &Path, said: &Arc<Mutex<Said>>) -> Result<()> {
         let operation: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
         // no windows and no questions, but for one: a file the shell finds too large for the bin gets
         // past `PreDeleteItem`, and would be deleted for good without a word if it were not for
-        // `FOF_WANTNUKEWARNING`, with which Windows asks (`limits` finds such a file first)
+        // `FOF_WANTNUKEWARNING`, with which Windows asks first (`answer_no` answers)
         operation.SetOperationFlags(
             FOF_ALLOWUNDO
                 | FOFX_RECYCLEONDELETE
@@ -188,6 +191,8 @@ fn why(code: HRESULT) -> Error {
     Error::Failed(match code {
         COPYENGINE_E_SHARING_VIOLATION_SRC => "another app is using the file".into(),
         COPYENGINE_E_ACCESS_DENIED_SRC => "Windows doesn't allow moving the file".into(),
+        // (what `answer_no` leads to)
+        COPYENGINE_E_USER_CANCELLED => "Windows could only delete the file for good, so it was left where it is".into(),
         COPYENGINE_E_RECYCLE_SIZE_TOO_BIG => crate::TOO_LARGE.into(),
         COPYENGINE_E_RECYCLE_PATH_TOO_LONG => "its path is too long for the Recycle Bin".into(),
         code => match code.message().trim() {
@@ -205,10 +210,33 @@ fn top_of(path: &Path) -> Option<Vec<u16>> {
     unsafe { GetVolumePathNameW(PCWSTR(name.as_ptr()), &mut top) }.is_ok().then_some(top)
 }
 
-/// Whether the disk that holds `folder` is a network share.
-pub(crate) fn on_network(folder: &Path) -> bool {
+/// Whether `folder` is on a fixed disk.
+pub(crate) fn on_fixed_disk(folder: &Path) -> bool {
     // SAFETY: `top` is NUL-terminated and outlives the call.
-    top_of(folder).is_some_and(|top| unsafe { GetDriveTypeW(PCWSTR(top.as_ptr())) } == DRIVE_REMOTE)
+    top_of(folder).is_some_and(|top| unsafe { GetDriveTypeW(PCWSTR(top.as_ptr())) } == DRIVE_FIXED)
+}
+
+/// Closes the windows the shell opened on `thread`, which is what their Cancel or No does. (The thread
+/// makes no window of its own; the hidden ones are the system's.)
+pub(crate) fn answer_no(thread: &impl AsRawHandle) {
+    unsafe extern "system" fn close(window: HWND, _: LPARAM) -> BOOL {
+        // SAFETY: plain calls with a window the system has just named; one that is gone by now makes
+        // them fail, which is as good.
+        unsafe {
+            if IsWindowVisible(window).as_bool() {
+                let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+        BOOL(1)
+    }
+    // SAFETY: `thread` keeps its handle open through both calls, and `close` neither unwinds nor uses
+    // its parameter.
+    unsafe {
+        let id = GetThreadId(HANDLE(thread.as_raw_handle()));
+        if id != 0 {
+            let _ = EnumThreadWindows(id, Some(close), LPARAM(0));
+        }
+    }
 }
 
 /// What the person set for the Recycle Bin of one disk (its Properties window in Explorer).
