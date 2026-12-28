@@ -1316,8 +1316,8 @@
   photo's own size, also check against the limit whether they fit in memory.
 - The automatic size in Settings ▸ Performance ▸ Memory for caches is a quarter of that memory, at most 1.5 GB, and
   it no longer has a 256 MB minimum. So on Linux and macOS, a computer with less than 1 GB of memory gets a smaller
-  cache than before: 128 MB with 512 MB of memory, where it used to get 256 MB. Choose a size there to set one
-  yourself. On Windows the automatic size is still 1.5 GB.
+  cache than before: 128 MB with 512 MB of memory, where it used to get 256 MB. On Windows the automatic size is
+  still 1.5 GB.
 
 ## 0.23.0 (2026-12-13)
 
