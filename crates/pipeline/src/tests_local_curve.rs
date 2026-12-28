@@ -149,6 +149,67 @@ fn two_masks_apply_their_curves_one_after_the_other() {
 #[test]
 fn composed_local_curve_tables_keep_the_kernels_size() {
     let c = PointCurves { master: lift(), red: pts(&[(0.0, 0.1), (1.0, 1.0)]), blue: unlift(), ..Default::default() };
-    let luts = crate::finish::local_curve_luts(&c).expect("a curve");
-    assert!(luts.iter().all(|l| l.v.len() == crate::finish::CURVE_LUT_N), "{:?}", luts.map(|l| l.v.len()));
+    let sizes = crate::finish::local_curve_luts(&c).expect("a curve").map(|l| l.map(|l| l.v.len()));
+    assert_eq!(sizes, [Some(crate::finish::CURVE_LUT_N); 3]);
+}
+
+/// Two masks over the same part at 200 %: the first pushes red past white, the second has the Curve `second`.
+fn stacked(second: PointCurves) -> DevelopSettings {
+    let push = PointCurves { red: pts(&[(0.0, 0.0), (0.5, 0.9), (1.0, 1.0)]), ..Default::default() };
+    let mut s = masked(left(), push, 200.0);
+    let mut m = masked(left(), second, 200.0).masks.remove(0);
+    m.id = 2;
+    s.masks.push(m);
+    s
+}
+
+/// A mask's Curve changes the channels it has points in and no other, whatever an earlier mask left there.
+#[test]
+fn a_blue_curve_leaves_the_red_an_earlier_mask_pushed_past_white() {
+    let src = ramp();
+    let first = shot(&src, &stacked(PointCurves::default()));
+    let both = shot(&src, &stacked(PointCurves { blue: lift(), ..Default::default() }));
+    let y = H / 2;
+    assert!(px(&both, 40, y)[2] > px(&first, 40, y)[2], "the second mask's blue curve is at work");
+    assert!((0..H).any(|y| px(&first, 40, y)[0] == 255), "the first mask pushes red to white");
+    for y in 0..H {
+        let (b, f) = (px(&both, 40, y), px(&first, 40, y));
+        assert_eq!((b[0], b[1]), (f[0], f[1]), "red and green of row {y}");
+    }
+}
+
+/// A curve that keeps white at white keeps what lies past white there: at 200 % it must not turn it back.
+#[test]
+fn a_curve_ending_at_white_does_not_darken_what_is_past_white() {
+    let src = ramp();
+    let first = shot(&src, &stacked(PointCurves::default()));
+    let both = shot(&src, &stacked(PointCurves { red: lift(), ..Default::default() }));
+    let white: Vec<usize> = (0..H).filter(|&y| px(&first, 40, y)[0] == 255).collect();
+    assert!(!white.is_empty());
+    for y in white {
+        assert_eq!(px(&both, 40, y)[0], 255, "row {y}");
+    }
+}
+
+/// Points on the diagonal that stop short of a corner are not linear: the curve is level beyond its end points.
+#[test]
+fn a_curve_with_an_inset_end_point_lifts_the_shadows() {
+    let src = ramp();
+    let plain = shot(&src, &DevelopSettings::default());
+    let inset = pts(&[(0.25, 0.25), (1.0, 1.0)]);
+    let all = shot(&src, &masked(left(), PointCurves { master: inset.clone(), ..Default::default() }, 100.0));
+    let blue = shot(&src, &masked(left(), PointCurves { blue: inset, ..Default::default() }, 100.0));
+    let (p, a, b) = (px(&plain, 40, 1), px(&all, 40, 1), px(&blue, 40, 1));
+    assert!((0..3).all(|k| a[k] > p[k]), "{a:?} vs {p:?}");
+    assert!(b[2] > p[2] && b[0] == p[0] && b[1] == p[1], "{b:?} vs {p:?}");
+}
+
+/// The eye of the mask's Curve section switches it off and keeps its points.
+#[test]
+fn a_curve_whose_eye_is_off_changes_nothing() {
+    let src = ramp();
+    let mut s = masked(left(), PointCurves { master: lift(), ..Default::default() }, 100.0);
+    s.masks[0].set_section_enabled("curve", false);
+    assert_eq!(shot(&src, &s).data, shot(&src, &DevelopSettings::default()).data);
+    assert_eq!(s.masks[0].curve.master.len(), 3);
 }

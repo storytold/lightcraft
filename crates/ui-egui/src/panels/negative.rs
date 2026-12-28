@@ -3,9 +3,11 @@
 //! Simple shows the film preset and six sliders. Advanced adds the film base and a gray point
 //! picked from the scan with the selector (the `negBase` / `negGray` canvas tools, which run
 //! `develop.negativePick`), how the measurement balances colour, the tone profile, white balance,
-//! colour look and the tone sliders. The sliders are develop controls (`negative.*`); everything
-//! else goes through `develop.negative`.
+//! colour look, the tone sliders and the toning controls (colour separation, highlight, shadow and
+//! mid-tone tints, roll-offs). The sliders are develop controls (`negative.*`); everything else,
+//! the measurement border included, goes through `develop.negative`.
 
+use craft::theme::TypeRole;
 use egui::{Color32, Sense, vec2};
 use lightcraft_catalog::PhotoId;
 use lightcraft_pipeline::negative::film::PRESETS;
@@ -24,6 +26,62 @@ const SIMPLE: [&str; 6] = ["negative.exposure", "negative.brightness", "negative
 /// The tone sliders Advanced adds.
 const ADVANCED: [&str; 7] =
     ["negative.highlights", "negative.shadows", "negative.whites", "negative.blacks", "negative.fade", "negative.glow", "negative.range"];
+
+/// The toning controls under the tone sliders: colour separation, then each tint under its small
+/// heading, then the roll-offs.
+const TONING: [(Option<&str>, &[&str]); 5] = [
+    (None, &["negative.separation"]),
+    (Some("Highlight Tint"), &["negative.highlightHue", "negative.highlightAmount", "negative.highlightReach"]),
+    (Some("Shadow Tint"), &["negative.shadowHue", "negative.shadowAmount", "negative.shadowReach"]),
+    (Some("Mid-tone Tint"), &["negative.midHue", "negative.midAmount"]),
+    (None, &["negative.highlightRolloff", "negative.shadowRolloff"]),
+];
+
+/// The Border slider: the share of each edge the measurement leaves out, in percent. It is not a
+/// develop control (it belongs to the measurement, which `develop.negative` makes), so it has its
+/// own spec.
+const BORDER: lightcraft_develop::ControlSpec = lightcraft_develop::ControlSpec {
+    id: "negative.border",
+    label: "Border",
+    section: lightcraft_develop::Section::Negative,
+    min: 0.0,
+    max: 45.0,
+    default: lightcraft_develop::DEFAULT_MEASURE_BORDER * 100.0,
+    step: 0.5,
+    decimals: 1,
+    track: lightcraft_develop::Track::Plain,
+};
+
+/// The Border slider. A drag or a typed value is shown as it moves, and the scan is measured again
+/// once, when it ends: one undo step, with the border the photo keeps for later measurements.
+fn border_slider(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, stored: f64) {
+    let draft_key = egui::Id::unique(("negative-border-draft", id.0));
+    let stored = (stored * 1e8).round() / 1e6;
+    // A draft belongs to a drag that goes on from frame to frame. When the row was not drawn in the
+    // frame before (Simple, another photo, the panel closed), that drag is over and its gesture end
+    // never reaches this row: the stored border shows.
+    let seen_key = egui::Id::unique(("negative-border-seen", id.0));
+    let frame = ui.ctx().cumulative_frame_nr();
+    if ui.data(|d| d.get_temp::<u64>(seen_key)).is_none_or(|seen| frame > seen.saturating_add(1)) {
+        ui.data_mut(|d| d.remove_temp::<f64>(draft_key));
+    }
+    ui.data_mut(|d| d.insert_temp(seen_key, frame));
+    let draft = ui.data(|d| d.get_temp::<f64>(draft_key));
+    let out = crate::widgets::slider_salted(ui, &BORDER, draft.unwrap_or(stored), true, None, egui::Id::unique(id.0));
+    if out.cancelled {
+        ui.data_mut(|d| d.remove_temp::<f64>(draft_key));
+        return;
+    }
+    let value = out.value.or(draft);
+    if out.drag_stopped {
+        ui.data_mut(|d| d.remove_temp::<f64>(draft_key));
+        if let Some(v) = value.filter(|v| (v - stored).abs() > 1e-9) {
+            set(app, ui, json!({"border": v}));
+        }
+    } else if let Some(v) = out.value {
+        ui.data_mut(|d| d.insert_temp(draft_key, v));
+    }
+}
 
 /// Menu labels of the tone profiles, colour looks and white-balance presets, by the film model's
 /// names.
@@ -49,7 +107,8 @@ const WBS: [(&str, &str); 4] = [("as_is", "As Shot"), ("warm", "Warm"), ("cool",
 const BALANCES: [(&str, &str); 2] = [("neutral", "Neutral"), ("scene", "Scene Color")];
 
 fn padded(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 6, bottom: 6 }).show(ui, add);
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(gap.stack, gap.stack)).show(ui, add);
 }
 
 /// Runs `develop.negative` with `p`, telling the user when it fails.
@@ -71,7 +130,7 @@ fn choice(app: &mut LightcraftApp, ui: &mut egui::Ui, key: &str, label: &str, cu
     items.extend(options.iter().map(|(value, name)| (*value, *name, *value)));
     padded(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(crate::i18n::tr(label)).font(t.font(13.0)).color(t.text_dim));
+            ui.label(egui::RichText::new(crate::i18n::tr(label)).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
             if let Some(value) = crate::widgets::menu_dropdown(ui, &format!("negative-{key}"), label, "", &items, current) {
                 set(app, ui, json!({ key: value }));
             }
@@ -90,7 +149,7 @@ fn picker_row(app: &mut LightcraftApp, ui: &mut egui::Ui, tool: &str, label: &st
     let t = Tokens::get(ui.ctx());
     padded(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(crate::i18n::tr(label)).font(t.font(13.0)).color(t.text_dim));
+            ui.label(egui::RichText::new(crate::i18n::tr(label)).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
             let (r, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
             // (the swatch is painted: its node carries the name and the colour's numbers)
             let name = crate::i18n::tr(if tool == "negBase" { "Film Base color" } else { "Gray Point color" });
@@ -113,7 +172,7 @@ fn picker_row(app: &mut LightcraftApp, ui: &mut egui::Ui, tool: &str, label: &st
                 }
                 None => {
                     ui.painter().rect_stroke(r, 4.0, egui::Stroke::new(1.0, t.text_dim), egui::StrokeKind::Inside);
-                    ui.label(egui::RichText::new(crate::i18n::tr(fallback)).font(t.font(12.0)).color(t.text_dim));
+                    ui.label(egui::RichText::new(crate::i18n::tr(fallback)).font(Tokens::role(ui, TypeRole::Label)).color(t.text_dim));
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -160,6 +219,97 @@ pub fn put_selector_away(app: &mut LightcraftApp) {
     }
 }
 
+/// Film formats Crop to Frame can be told (value for `crop.toFilmFrame`'s `format`, label).
+pub(crate) const FORMATS: [(&str, &str); 9] = [
+    ("auto", "Auto"),
+    ("35mm", "35 mm"),
+    ("half", "Half frame"),
+    ("pano", "Panoramic"),
+    ("6x4.5", "6×4.5"),
+    ("6x6", "6×6"),
+    ("6x7", "6×7"),
+    ("6x8", "6×8"),
+    ("6x9", "6×9"),
+];
+
+/// The detectors Crop to Frame can use (value for `crop.toFilmFrame`'s `method`, label).
+pub(crate) const METHODS: [(&str, &str); 3] = [("auto", "Auto"), ("holder", "Film holder"), ("picture", "Picture")];
+
+/// The labels of the two Crop to Frame choices.
+pub(crate) const FORMAT_LABEL: &str = "Film format";
+pub(crate) const METHOD_LABEL: &str = "Method";
+
+/// The messages after Crop to Frame, by the method that found the frame.
+pub(crate) const CROPPED_FROM_HOLDER: &str = "Cropped to the frame found from the film holder";
+pub(crate) const CROPPED_FROM_PICTURE: &str = "Cropped to the frame found from the picture";
+
+/// The saved choice `value` when `options` has it, else the first (Auto): a settings file from
+/// another version may hold a name this one does not know.
+fn known<'a>(value: &'a str, options: &[(&'a str, &str)]) -> &'a str {
+    options.iter().map(|(v, _)| *v).find(|v| *v == value).unwrap_or("auto")
+}
+
+/// The Film format and Method choices for Crop to Frame, remembered in the settings.
+fn frame_options(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let t = Tokens::get(ui.ctx());
+    for (key, label, options) in [("negative-frameFormat", FORMAT_LABEL, &FORMATS[..]), ("negative-frameMethod", METHOD_LABEL, &METHODS[..])] {
+        let current =
+            known(if key == "negative-frameFormat" { &app.ui.settings.film_format } else { &app.ui.settings.frame_method }, options).to_string();
+        let items: Vec<(&str, &str, &str)> = options.iter().map(|(v, name)| (*v, *name, *v)).collect();
+        padded(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(crate::i18n::tr(label)).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
+                if let Some(value) = crate::widgets::menu_dropdown(ui, key, label, "", &items, &current) {
+                    let slot = if key == "negative-frameFormat" { &mut app.ui.settings.film_format } else { &mut app.ui.settings.frame_method };
+                    *slot = value.to_string();
+                }
+            });
+        });
+    }
+}
+
+/// The Crop to Frame button: `crop.toFilmFrame` with the saved Film format and Method, saying which
+/// method found the frame, or why none did and which method was tried.
+fn crop_to_frame_button(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    if text_button(ui, "negative-crop-frame", "Crop to Frame", false).clicked() {
+        let format = known(&app.ui.settings.film_format, &FORMATS).to_string();
+        let method = known(&app.ui.settings.frame_method, &METHODS).to_string();
+        // the command refuses to run over a slider drag, so the click ends it first
+        app.end_drag();
+        match app.run("crop.toFilmFrame", json!({"format": format, "method": method})) {
+            Ok(r) => {
+                let text = match r.get("method").and_then(Value::as_str) {
+                    Some("holder") => CROPPED_FROM_HOLDER,
+                    _ => CROPPED_FROM_PICTURE,
+                };
+                let mut message = crate::i18n::tr(text).to_string();
+                // what the command did besides cropping: said, not shown as a plain success
+                let fell_back = r.get("note").is_some();
+                if fell_back {
+                    message = crate::i18n::tr_format!(
+                        "{cropped}. The picked film base found no frame, so the base estimated from the scan was used",
+                        cropped = message
+                    );
+                }
+                let not_measured = r.get("notMeasured").and_then(Value::as_str);
+                if let Some(why) = not_measured {
+                    message = crate::i18n::tr_format!(
+                        "{cropped}. The crop could not be measured, so the film preset's levels are used: {why}",
+                        cropped = message,
+                        why = why
+                    );
+                }
+                if fell_back || not_measured.is_some() {
+                    app.toast_for(ui.ctx(), message, 6.0);
+                } else {
+                    app.toast(ui.ctx(), message);
+                }
+            }
+            Err(e) => app.toast_error(ui.ctx(), e),
+        }
+    }
+}
+
 /// The Done button: as Return (`tool.done`), back to the Edit panel.
 fn done_button(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if text_button(ui, "negative-done", "Done", false).clicked()
@@ -170,6 +320,7 @@ fn done_button(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 }
 
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let d = app.session.develop_of(id).unwrap_or_default();
     let n = d.negative.clone();
     let t = Tokens::get(ui.ctx());
@@ -191,7 +342,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             }
             set(app, ui, json!({"on": on}));
         }
-        ui.add_space(6.0);
+        ui.add_space(gap.stack);
         // (a conversion whose section is hidden keeps its mode until it is shown: a mode change sends
         // `on`, and either value would change more than the mode)
         ui.add_enabled_ui(!hidden, |ui| {
@@ -212,15 +363,19 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     if !shown {
         padded(ui, |ui| {
             ui.label(egui::RichText::new(crate::i18n::tr("Switch on to render this scan of a film negative as a positive.")).color(t.text_dim));
-            ui.add_space(6.0);
-            done_button(app, ui);
+            ui.add_space(gap.stack);
+            ui.horizontal_wrapped(|ui| {
+                crop_to_frame_button(app, ui);
+                done_button(app, ui);
+            });
         });
+        frame_options(app, ui);
         return;
     }
     let preset = lightcraft_pipeline::negative::preset_of(&n);
     padded(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(crate::i18n::tr("Film")).font(t.font(13.0)).color(t.text_dim));
+            ui.label(egui::RichText::new(crate::i18n::tr("Film")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
             let items: Vec<(&str, &str, &str)> = PRESETS.iter().map(|p| (p.name, p.name, p.name)).collect();
             if let Some(name) = crate::widgets::menu_dropdown(ui, "negative-preset", "Film", "", &items, preset.name) {
                 set(app, ui, json!({"preset": name}));
@@ -231,6 +386,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         picker_row(app, ui, "negBase", "Film Base", n.base, if n.measured.is_some() { "Measured" } else { "From Preset" });
         picker_row(app, ui, "negGray", "Gray Point", n.gray, "None");
         choice(app, ui, "balance", "Measure", if n.measure_neutral { "neutral" } else { "scene" }, &BALANCES, None);
+        border_slider(app, ui, id, n.measure_border);
     }
     for c in SIMPLE {
         control(app, ui, &d, c, true);
@@ -244,10 +400,20 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         for c in ADVANCED {
             control(app, ui, &d, c, true);
         }
+        for (title, ids) in TONING {
+            if let Some(title) = title {
+                crate::panels::edit::sub_title(ui, title);
+            }
+            for c in ids {
+                control(app, ui, &d, c, true);
+            }
+        }
     }
     divider(ui);
+    frame_options(app, ui);
     padded(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            crop_to_frame_button(app, ui);
             if text_button(ui, "negative-measure", "Measure Again", false).clicked() {
                 set(app, ui, json!({"measure": true}));
             }
@@ -261,13 +427,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 app.toast_error(ui.ctx(), e);
             }
         }
-        ui.add_space(6.0);
+        ui.add_space(gap.stack);
         ui.label(
             egui::RichText::new(crate::i18n::tr_format!(
-                "The film base and levels are measured inside the crop, {} % in from each edge. Crop to the frame and measure again if the holder or the border shows.",
+                "The film base and levels are measured inside the crop, {} % in from each edge. Crop to Frame finds the picture and measures it again. Measure Again alone re-reads the current crop.",
                 format!("{}", (n.measure_border * 1e8).round() / 1e6)
             ))
-            .font(t.font(12.0))
+            .font(Tokens::role(ui, TypeRole::Label))
             .color(t.text_dim),
         );
     });

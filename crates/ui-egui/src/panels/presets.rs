@@ -3,6 +3,7 @@
 //! committed), optional live thumbnails, amount slider, create/favourite, import/export of preset
 //! files.
 
+use craft::theme::TypeRole;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -100,7 +101,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     egui::Frame::NONE.fill(t.chrome).stroke(egui::Stroke::new(1.0, t.divider)).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
-        ui.painter().text(pos2(hr.left() + 24.0, hr.center().y + 2.0), Align2::LEFT_CENTER, crate::i18n::tr("Presets"), t.semibold(15.0), t.text);
+        ui.painter().text(
+            pos2(hr.left() + 24.0, hr.center().y + 2.0),
+            Align2::LEFT_CENTER,
+            crate::i18n::tr("Presets"),
+            Tokens::role(ui, TypeRole::Heading),
+            t.text,
+        );
         let mut hdr = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(Rect::from_min_max(pos2(hr.right() - 80.0, hr.top()), hr.right_bottom()))
@@ -162,13 +169,15 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                         }
                     }
                     Divider::horizontal().show(ui);
-                    let import = MenuItem::new(crate::i18n::tr("Import Presets…")).id_salt("preset-options-import").show(ui);
+                    let import = MenuItem::new(crate::i18n::tr_ctx(crate::i18n::DEVELOP_PRESETS_CONTEXT, "Import Presets…"))
+                        .id_salt("preset-options-import")
+                        .show(ui);
                     if !measuring {
                         if crate::widgets::on_live_layer(&import.response) {
                             crate::widgets::register_response("presetMenu:import", import.response.rect, &import.response);
                         }
                         if import.ran {
-                            let _ = app.run("file.importPresets", json!({}));
+                            let _ = app.run("file.importPresets", json!({"from": "panel"}));
                         }
                     }
                     let any_user = app.session.presets.iter().any(|p| !p.builtin);
@@ -281,7 +290,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     if !measuring {
                         note.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
                     }
-                    ui.painter().text(pos2(r.left() + 40.0, r.center().y), Align2::LEFT_CENTER, text, t.font(13.0), t.text_dim);
+                    ui.painter().text(pos2(r.left() + 40.0, r.center().y), Align2::LEFT_CENTER, text, Tokens::role(ui, TypeRole::Body), t.text_dim);
                     continue;
                 }
                 let (first, end) = crate::widgets::visible_rows(ui.cursor().top(), row_h, grp.items.len(), visible);
@@ -360,10 +369,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                                 }
                             }
                             if MenuItem::new(crate::i18n::tr("Rename…")).show(ui).ran {
+                                // in the develop presets' own wording; a translated title or hint is no
+                                // catalog key, so the prompt's own `tr` leaves it as it is
+                                let context = crate::i18n::DEVELOP_PRESETS_CONTEXT;
                                 crate::panels::dialogs::prompt(
                                     app,
-                                    "Rename Preset",
-                                    "Preset name",
+                                    crate::i18n::tr_ctx(context, "Rename Preset"),
+                                    crate::i18n::tr_ctx(context, "Preset name"),
                                     &name,
                                     "preset.rename",
                                     json!({"id": pid}),
@@ -399,7 +411,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     ui.allocate_space(vec2(ui.available_width(), (grp.items.len() - end) as f32 * row_h));
                 }
             }
-            ui.add_space(30.0);
+            ui.add_space(craft::theme::Space::S32.px());
         });
         let last_hover_id = egui::Id::unique("last-preset-hover");
         let pointer_in_scroll = ui.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|pos| scroll.inner_rect.contains(pos));

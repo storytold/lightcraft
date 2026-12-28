@@ -36,6 +36,7 @@ pub const FIELDS: &[&str] = &[
     "lens_blur",
     "color_hue",
     "color_sat",
+    "grain",
 ];
 
 /// Brush settings an effect can carry (Lightroom keeps these per brush, not in presets).
@@ -123,6 +124,7 @@ pub fn get(a: &LocalAdjustments, k: &str) -> f64 {
 /// known also while its JSON leaves it out at 0 (`lens_blur`).
 pub fn set(a: &LocalAdjustments, k: &str, v: f64) -> LocalAdjustments {
     let Ok(Value::Object(mut o)) = serde_json::to_value(a) else { return *a };
+    // A neutral `grain` is skipped from the JSON, so a settable key may be absent from it.
     if !(o.contains_key(k) || FIELDS.contains(&k)) || !v.is_finite() {
         return *a;
     }
@@ -173,6 +175,19 @@ impl MaskEffect {
     pub fn normalized(mut self) -> Self {
         self.name = self.name.trim().to_string();
         self.group = self.group.trim().to_string();
+        // grain kept in `extra` before it was a slider (a .lrtemplate's `grain`, an XMP's `LocalGrain`: both 0..1)
+        let mut moved = false;
+        for k in ["grain", "LocalGrain"] {
+            if let Some(v) = self.extra.remove(k).and_then(|v| v.as_f64()).filter(|v| v.is_finite() && *v > 0.0)
+                && self.adjust.grain == 0.0
+            {
+                self.adjust.grain = v * 100.0;
+                moved = true;
+            }
+        }
+        if moved && !self.fields.is_empty() {
+            self.fields.push("grain".into());
+        }
         let amount = if self.with_amount { self.adjust.amount } else { 100.0 };
         self.adjust = super::masks::clamp_local(LocalAdjustments { amount, ..self.adjust });
         self.fields.retain(|f| FIELDS.contains(&f.as_str()));
@@ -297,6 +312,14 @@ fn selected_mask(s: &Session, p: &Value, c: &str) -> Result<Mask> {
 /// The kind of a mask's first component (`brush`, `linear`, `radial`, `subject`…): the tool the
 /// effect is remembered for.
 pub fn mask_tool(m: &Mask) -> Option<String> {
+    if matches!(&m.components.first()?.shape, lightcraft_develop::MaskShape::Prompt { text, .. } if text == "sky") {
+        return Some("sky".into());
+    }
+    // a SAM Subject / Background (Find Subject's selection; Background inverted), as the legacy ones
+    let first = m.components.first()?;
+    if matches!(&first.shape, lightcraft_develop::MaskShape::Prompt { text, .. } if text == crate::segment::SUBJECT_PROMPT) {
+        return Some(if first.invert { "background" } else { "subject" }.into());
+    }
     m.components.first().and_then(|c| serde_json::to_value(&c.shape).ok()).and_then(|v| v.get("kind").and_then(Value::as_str).map(str::to_string))
 }
 
@@ -749,6 +772,23 @@ mod tests {
             names,
             vec![("".to_string(), vec!["3 a", "Burn"]), ("Detail".to_string(), vec!["11 a", "12 b"]), ("Retouch".to_string(), vec!["20 r"]),]
         );
+    }
+
+    #[test]
+    fn normalized_moves_grain_kept_aside_by_older_imports_into_the_slider() {
+        for key in ["grain", "LocalGrain"] {
+            let mut extra = Map::new();
+            extra.insert(key.into(), json!(0.25));
+            extra.insert("pointColors".into(), json!([1]));
+            let e = MaskEffect { extra: extra.clone(), ..Default::default() }.normalized();
+            assert_eq!(e.adjust.grain, 25.0, "{key}");
+            assert!(!e.extra.contains_key(key) && e.extra.contains_key("pointColors"), "{key}");
+            // an explicit field list gets it too; a grain already in the slider wins
+            let e = MaskEffect { extra: extra.clone(), fields: vec!["exposure".into()], ..Default::default() }.normalized();
+            assert_eq!((e.fields.as_slice(), e.adjust.grain), (["exposure".to_string(), "grain".into()].as_slice(), 25.0));
+            let own = MaskEffect { adjust: LocalAdjustments { grain: 10.0, ..Default::default() }, extra, ..Default::default() }.normalized();
+            assert_eq!(own.adjust.grain, 10.0);
+        }
     }
 
     #[test]

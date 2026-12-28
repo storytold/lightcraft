@@ -32,7 +32,7 @@
 //! (issue #1504).
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use lightcraft_raster::Rgba8;
@@ -83,6 +83,7 @@ pub struct DiskCache {
     pub hits: AtomicU64,
     pub misses: AtomicU64,
     pub writes: AtomicU64,
+    pruned: AtomicBool,
     /// The thumbnails read in this session: a full cache lets them go last ([`Self::prune`]).
     read: Mutex<std::collections::HashSet<u128>>,
     /// Asked before anything in the folder is written, renamed or removed (issue #3240).
@@ -133,6 +134,7 @@ impl DiskCache {
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             writes: AtomicU64::new(0),
+            pruned: AtomicBool::new(false),
             read: Mutex::new(Default::default()),
             gate: OnceLock::new(),
         }
@@ -461,6 +463,11 @@ impl DiskCache {
         })
     }
 
+    /// Whether a prune removed entries since the cache owner last checked.
+    pub fn take_pruned(&self) -> bool {
+        self.pruned.swap(false, Ordering::AcqRel)
+    }
+
     /// Remove least recently used files until the cache is at most 80 % of its budget: by the
     /// date of each file, the ones read in this session last.
     pub fn prune(&self) {
@@ -486,6 +493,7 @@ impl DiskCache {
         }
         // (what is gone is no longer "read this session": the set holds only what is there)
         if !gone.is_empty() {
+            self.pruned.store(true, Ordering::Release);
             let mut read = self.read.lock().unwrap_or_else(|e| e.into_inner());
             for key in gone {
                 read.remove(&key);

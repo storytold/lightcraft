@@ -346,6 +346,7 @@ fn unavailable(native: bool) {
     f.app.services.picker = None;
     f.idle();
     assert!(!f.rects.iter().any(|(id, _)| id == LAST || id == ASK));
+    assert!(f.labels.iter().any(|label| label == crate::i18n::tr("not available here")));
     f.click(OPEN);
     f.click(NEW);
     assert_eq!(f.request_count(), 0);
@@ -372,7 +373,13 @@ fn open_refusal(native: bool) {
     f.assert_request("app.openLibrary");
     let path = f.scratch.0.join("not-a-folder");
     f.answer(vec![path.to_string_lossy().into_owned()]);
-    assert!(f.app.ui.toast.is_some(), "real command refusal is surfaced by picker poll");
+    // the open waits for its message (#2718); this fixture draws no window, so show it the frames it counts
+    assert!(f.app.opening_library.is_some(), "the chosen library waits to open");
+    if let Some(waiting) = f.app.opening_library.as_mut() {
+        waiting.painted = u8::MAX;
+    }
+    crate::library_open::run_pending(&mut f.app, &f.ctx);
+    assert!(f.app.ui.toast.is_some(), "real command refusal is surfaced by the open that was waiting");
 }
 fn new_escape(native: bool) {
     let mut f = Fixture::new(native);
@@ -433,11 +440,14 @@ fn new_focused_enter_refusal(native: bool) {
 fn waiting_refusal(native: bool) {
     let mut f = Fixture::new(native);
     f.app.waiting_import.files = vec![f.scratch.0.join("waiting.jpg").to_string_lossy().into_owned()];
-    assert!(super::super::can_switch_library(&f.app).is_err());
+    let reason = super::super::can_switch_library(&f.app).unwrap_err();
+    f.idle();
+    assert!(f.labels.iter().any(|label| label == crate::i18n::tr(&reason)));
     for id in [OPEN, NEW] {
+        assert!(f.observations.iter().any(|o| o["alias"] == id && o["enabled"] == false));
         f.click(id);
     }
-    assert_eq!(f.activations, vec![OPEN, NEW]);
+    assert!(f.activations.is_empty());
     assert_eq!(f.request_count(), 0);
     assert!(f.app.ui.dialog.is_none());
 }

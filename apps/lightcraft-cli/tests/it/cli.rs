@@ -329,6 +329,40 @@ fn non_unicode_argument_fails_without_a_panic_on_windows() {
     assert!(Command::new(binary()).arg("--version").status().unwrap().success());
 }
 
+/// Issue #3033: `render` says which quality a file-size limit settled on, and nothing when the limit
+/// lowered nothing or there is none.
+#[test]
+fn render_reports_the_quality_a_size_limit_settled_on() {
+    let input = tmp("limit-in.png");
+    let img = lightcraft_raster::Rgba8::from_fn(256, 192, |x, y| {
+        let n = (x as u32).wrapping_mul(73856093) ^ (y as u32).wrapping_mul(19349663);
+        [n as u8, (n >> 8) as u8, (n >> 16) as u8, 255]
+    });
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &Default::default()).unwrap();
+    std::fs::write(&input, png).unwrap();
+    let out = tmp("limit-out.jpg");
+    let render = |extra: &[&str]| {
+        let o = Command::new(binary())
+            .args(["render", input.to_str().unwrap(), "-o", out.to_str().unwrap(), "--quality", "90"])
+            .args(extra)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(o.status.success(), "{stderr}");
+        stderr
+    };
+    assert!(!render(&[]).contains("JPEG quality"), "no limit, nothing to say");
+    let full_kb = std::fs::metadata(&out).unwrap().len() / 1024;
+    let roomy = format!("limitKb={}", full_kb * 4);
+    assert!(!render(&["--opt", &roomy]).contains("JPEG quality"), "the limit lowered nothing");
+    // a quarter, not a half: with a limit the chroma is 4:2:0, which already halves this noise
+    let kb = full_kb / 4;
+    let tight = format!("limitKb={kb}");
+    let said = render(&["--opt", &tight]);
+    assert!(said.contains("JPEG quality ") && said.contains(&format!("to fit {kb} KB")), "{said}");
+    assert!(std::fs::metadata(&out).unwrap().len() <= kb * 1024);
+}
+
 #[test]
 fn render_subcommand() {
     let input = tmp("r-in.png");
@@ -467,6 +501,14 @@ fn render_export_options() {
     assert_eq!(std::fs::read(&out).unwrap(), std::fs::read(&input).unwrap());
     let xmp = std::fs::read_to_string(out.with_extension("xmp")).unwrap();
     assert!(xmp.contains("exposure"), "{xmp}");
+    // an option render can't use is refused, not left out of the file
+    let out = tmp("o-refused.jpg");
+    let _ = std::fs::remove_file(&out);
+    for option in ["preset=Web", "conflict=skip"] {
+        let o = Command::new(binary()).args(["render", input.to_str().unwrap(), "-o", out.to_str().unwrap(), "--opt", option]).output().unwrap();
+        assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("app.export"), "{option}");
+        assert!(!out.exists(), "{option}");
+    }
     // unknown extension fails with a hint
     let o = Command::new(binary()).args(["render", input.to_str().unwrap(), "-o", tmp("x.bmp").to_str().unwrap()]).output().unwrap();
     assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("unknown extension"));
@@ -669,7 +711,7 @@ fn snapshot_defaults_to_cpu_without_gpu_environment_overrides() {
     assert_eq!((decoded.width, decoded.height), (480, 320));
 }
 
-/// Issue #136: `app.gpu {enabled: true, wait: false}` (what the UI sends on its first frame) answers
+/// Issue #136: `app.gpu {enabled: true, wait: false}` answers
 /// at once while the device is still being created: enabled, and nothing known yet (`null`), instead
 /// of waiting for the driver. It starts creating the device (off the calling thread), so this test
 /// touches the GPU driver and skips when the environment turns the GPU off.
@@ -740,6 +782,49 @@ fn snapshot_starts_without_a_gpu() {
     }
 }
 
+/// Issue #2976: a transparent PNG exported as PNG kept its pixels but lost its alpha (flattened
+/// onto white); JPEG still composites onto white.
+#[test]
+fn transparent_png_export_keeps_its_alpha() {
+    let input = tmp("alpha-in.png");
+    // 300 × 200, transparent, with an opaque 150 × 100 rectangle in the middle
+    let img =
+        lightcraft_raster::Rgba8::from_fn(
+            300,
+            200,
+            |x, y| if (75..225).contains(&x) && (50..150).contains(&y) { [200, 40, 30, 255] } else { [0, 0, 0, 0] },
+        );
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &Default::default()).unwrap();
+    std::fs::write(&input, png).unwrap();
+    let (png_out, jpg_out) = (tmp("alpha-out.png"), tmp("alpha-out.jpg"));
+    for out in [&png_out, &jpg_out] {
+        let _ = std::fs::remove_file(out);
+        let (ok, lines, err) = run_cli(&["--import", input.to_str().unwrap(), "app.export", &format!("path={}", out.display())], None);
+        assert!(ok && lines.iter().all(|l| l["ok"] == true), "{err} {lines:?}");
+    }
+
+    let d = lightcraft_codecs::decode(&std::fs::read(&png_out).unwrap(), Default::default()).unwrap();
+    assert!(d.has_alpha, "the PNG keeps an alpha channel");
+    assert_eq!((d.width, d.height), (300, 200));
+    let px = d.to_srgb8();
+    for (x, y) in [(2, 2), (297, 2), (2, 197), (297, 197), (40, 100)] {
+        assert_eq!(px.get(x, y)[3], 0, "transparent at ({x}, {y})");
+    }
+    let centre = px.get(150, 100);
+    assert_eq!(centre[3], 255, "opaque in the rectangle");
+    assert!(centre[0].abs_diff(200) <= 2 && centre[1].abs_diff(40) <= 2 && centre[2].abs_diff(30) <= 2, "{centre:?}");
+    // the rectangle's edge stays where it was, without a white fringe
+    assert_eq!(px.get(74, 100)[3], 0);
+    let edge = px.get(75, 100);
+    assert_eq!(edge[3], 255);
+    assert!(edge[1] < 60, "no white fringe: {edge:?}");
+
+    let j = lightcraft_codecs::decode(&std::fs::read(&jpg_out).unwrap(), Default::default()).unwrap();
+    assert!(!j.has_alpha);
+    let corner = j.to_srgb8().get(2, 2);
+    assert!(corner.iter().take(3).all(|&c| c >= 250), "JPEG composites onto white: {corner:?}");
+}
+
 /// A loopback port nothing listens on, for tests that need `--connect` to be refused (#3070).
 /// A fixed port is not safe: agents give their apps' control servers ports in 18000–19999 (and
 /// 7980 is the default), so a test could reach someone's running app and drive it. The OS hands
@@ -772,6 +857,77 @@ fn run_cli(args: &[&str], stdin: Option<&str>) -> (bool, Vec<Value>, String) {
     let o = child.wait_with_output().unwrap();
     let lines = String::from_utf8_lossy(&o.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     (o.status.success(), lines, String::from_utf8_lossy(&o.stderr).to_string())
+}
+
+/// `merge` went on with the frames that did import: a bracket with one unreadable file became an
+/// HDR of the others, written next to the first file, exit 0.
+#[test]
+fn merge_refuses_when_a_file_cannot_be_read() {
+    let dir = tmp("merge-unreadable");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut frames = Vec::new();
+    for (i, dng) in lightcraft_merge::synth::bracket_dngs(240, 160, &[-2.0, 0.0, 2.0]).unwrap().into_iter().enumerate() {
+        let path = dir.join(format!("bracket-{i}.dng"));
+        std::fs::write(&path, dng).unwrap();
+        frames.push(path.to_string_lossy().into_owned());
+    }
+    let broken = dir.join("broken.dng");
+    std::fs::write(&broken, b"not a DNG").unwrap();
+    let listing = || {
+        let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    let before = listing();
+    let merge = |files: &[String]| Command::new(binary()).args(["merge", "hdr", "--no-auto-settings"]).args(files).output().unwrap();
+
+    let mut with_broken = frames.clone();
+    with_broken.push(broken.to_string_lossy().into_owned());
+    let o = merge(&with_broken);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success(), "merged without the unreadable file: {}", String::from_utf8_lossy(&o.stdout));
+    assert!(stderr.contains("broken.dng"), "{stderr}");
+    assert_eq!(listing(), before, "a refused merge wrote a file");
+
+    // The same frames alone do merge, so the refusal above is about the unreadable file.
+    let o = merge(&frames);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(listing().len() > before.len());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Edit In answers with its copies and `notSaved` when the library can't be saved (#6116), and an export with the photos
+/// that failed beside the files it wrote (#6736): the result is printed, and the run stops there and exits non-zero, as
+/// for any other command that failed. A stand-in for the app answers.
+#[test]
+fn run_fails_on_a_result_that_tells_a_failure() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut out = stream.unwrap();
+            for line in BufReader::new(out.try_clone().unwrap()).lines().map_while(Result::ok) {
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let result = match request["params"]["command"].as_str() {
+                    Some("photo.editExternal") => json!({"copies": [{"id": 1}], "notSaved": "disk full"}),
+                    Some("app.export") => json!({"files": [{"path": "a.jpg"}, {"photo": 2, "file": "b.jpg", "error": "no such file"}]}),
+                    _ => json!({}),
+                };
+                let reply = json!({"id": request["id"], "ok": true, "result": result});
+                writeln!(out, "{reply}").unwrap();
+            }
+        }
+    });
+    let connect = format!("--connect={addr}");
+    for (command, kept) in [("photo.editExternal", "copies"), ("app.export", "files")] {
+        let (ok, lines, err) = run_cli(&[&connect, command, "library.info"], None);
+        assert!(!ok, "{lines:?}");
+        assert_eq!(lines.len(), 1, "stopped: {lines:?} {err}");
+        assert!(lines[0]["result"][kept][0].is_object(), "{lines:?}");
+    }
+    let (ok, lines, err) = run_cli(&[&connect, "library.info"], None);
+    assert!(ok, "{lines:?} {err}");
 }
 
 /// Windows PowerShell 5.1 writes a UTF-8 BOM; `--script` (file and stdin) must accept it.

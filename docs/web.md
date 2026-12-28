@@ -100,8 +100,10 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
   - `originals/<content hash>`: the bytes of every imported photo. The catalog refers to them as
     `web/<hash>/<file name>`; the main thread keeps recently used originals in memory (768 MiB eviction budget)
     and loads the rest on demand (the active photo is prefetched).
-  - `thumbs/<key>.jpg` + `thumbs/index.json`: the rendered-thumbnail cache, with the desktop's
-    budget (2 GB, least recently used pruned to 80 %).
+  - `thumbs/<key>.jpg` and `thumbs/index.json` store rendered thumbnails. The cache uses the
+    desktop budget. The automatic limit starts at 2 GiB and grows with the photo count and
+    preview size. When the cache exceeds the limit, it removes the least recently used entries
+    until it reaches 80 % of the limit.
 
   A new library starts with the procedural demo photos. URL options: `?store=idb` forces
   IndexedDB, `?store=memory` keeps nothing, `?reset` deletes the stored library first (after a
@@ -138,6 +140,19 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
     library isn't opened and nothing is saved, so the stored copy stays as it was; the window says
     which file failed (issue #1507). A thumbnail index that can't be read keeps the stored
     thumbnails instead of deleting them as unindexed.
+  - If only the panel layout in `ui.json` is damaged, the app restores the other UI settings
+    and uses the default layout. If the whole file is unusable, it uses default UI settings
+    and tries to preserve the original bytes in `ui.json.corrupt-<time>` once the app is running
+    and pending catalog repairs have reached storage. The app warns in either case.
+    If a session stops before autosave, the next session reuses the newest recovery copy only
+    when its contents match `ui.json` byte for byte.
+    The recovery copy stays in browser storage. **Back Up Library…** leaves it out of the ZIP,
+    so clearing browser storage can erase the only copy.
+    UI autosave leaves the original alone for the session unless a recovery copy was verified or saved.
+    A missing or empty `ui.json` starts with default settings and no warning.
+    If the library fails to open (for example, because the catalog uses a newer format),
+    the app can still load readable UI settings but makes no recovery copy and saves no changes.
+    In an open library, catalog and view saves can continue even when UI autosave is disabled.
   - A picked or dropped photo whose bytes can't be stored is not added (it would be gone after
     a reload); a notice says why.
   - One tab at a time: the page holds a Web Lock (`navigator.locks`, `lightcraft-library`); a

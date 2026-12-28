@@ -85,8 +85,7 @@ impl std::fmt::Debug for Indexes {
 }
 
 impl Indexes {
-    /// An op is about to add or remove an album or change its rules (the undo of any of them is
-    /// one of those too): the albums on a loop are worked out again when asked.
+    /// An album was added, removed, moved or had its rules changed: work out the albums on a loop again when asked.
     pub(crate) fn forget_loops(&mut self) {
         self.looping.take();
     }
@@ -233,7 +232,7 @@ fn addr(p: &Photo) -> usize {
 }
 
 /// What the free-text search looks through for one photo, lower-cased as `str::to_lowercase` does
-/// for each field alone: file name, title, caption, camera, lens, location, format, then each
+/// for each field alone: file name, title, caption, camera, lens, location, format, film stock, film camera, film lens, then each
 /// keyword, then the name of each person (a named face), separated by NUL. A search word may hold
 /// white space (a quoted phrase); one that holds NUL is read from the fields one by one
 /// ([`PhotoText::field_contains`]), so no word runs over a field.
@@ -245,8 +244,9 @@ pub(crate) struct PhotoText {
 
 impl PhotoText {
     /// The fields of `p` that the text joins before its keywords and people.
-    fn fields(p: &Photo) -> [&String; 7] {
-        [&p.file_name, &p.meta.title, &p.meta.caption, &p.meta.camera, &p.meta.lens, &p.meta.location, &p.format]
+    fn fields(p: &Photo) -> [&String; 10] {
+        let m = &p.meta;
+        [&p.file_name, &m.title, &m.caption, &m.camera, &m.lens, &m.location, &p.format, &m.film_stock, &m.film_camera, &m.film_lens]
     }
 
     pub(crate) fn of(p: &Photo) -> PhotoText {
@@ -275,7 +275,7 @@ impl PhotoText {
     }
 
     /// Whether the lower-cased word `t` is in the file name, title, caption, camera, lens,
-    /// location, format, a keyword or the name of a person.
+    /// location, format, film notes, a keyword or the name of a person.
     pub(crate) fn contains(&self, t: &str) -> bool {
         self.text.contains(t)
     }
@@ -508,7 +508,7 @@ pub(crate) fn content_key(p: &Photo) -> Option<&str> {
 
 impl Catalog {
     /// The smart albums that lead back to themselves through the albums they test, worked out once
-    /// (by [`crate::AlbumGraph`]) and kept until an album is added, removed or has its rules changed.
+    /// (by [`crate::AlbumGraph`]) and kept until an album is added, removed, moved or has its rules changed.
     pub(crate) fn looping(&self) -> &BTreeSet<AlbumId> {
         self.index.looping.get_or_init(|| crate::AlbumGraph::of(self.albums.values()).on_a_loop())
     }
