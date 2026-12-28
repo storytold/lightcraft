@@ -9,6 +9,18 @@
   imported with a warning. A catalog that can't be read at all now says which file and what is wrong
   ("the Lightroom catalog … is damaged: table Adobe_images can't be read: …") instead of "invalid parameters".
 
+### Large libraries
+- The catalog takes less space on disk: a photo's record states only what was set (no empty fields, no default develop
+  settings). A synthetic test photo with no metadata went from 3.2 kB to 0.2 kB. The saving depends on your photos:
+  camera metadata and edits are still stored, and settings with an AI mask are still stored whole in the main catalog
+  file. Edits, history steps and versions are stored as what differs from the defaults.
+- Libraries are upgraded when first opened (catalog format 39) and can't be opened by earlier versions afterwards.
+  Most libraries that can't be upgraded yet (a full disk, a read-only folder) still open, and most changes are written
+  in the full form until the upgrade can be. Changes that need a newer format than the library's (for example an
+  infrared edit in an older library) are not saved until the upgrade succeeds. Writing the full form doesn't make
+  saving work on a full disk. Some libraries must be upgraded before they open: newer settings their old format can't
+  protect, a damaged log, or different stated defaults.
+
 ### Rename and Move to Folder keep a photo's metadata with it
 - Renaming or moving a photo to a name where a different XMP sidecar already sat, one that belonged to no photo
   in your library, reported success but left the photo's own sidecar at the old name, so the photo then read the
@@ -165,6 +177,12 @@
   Checked with a Leica M11-P over USB 2.0: 352 photos (12.7 GB) listed in under 0.1 s once the camera has built
   its catalog, DNGs copied at about 24 MB/s, byte-identical, with the camera's capture times. iPhones work the same
   way: unlock the phone (and tap Trust the first time); LightCraft waits up to 30 s for it.
+
+### AI masks on Intel Macs and older macOS
+- On an Intel Mac or a macOS before 15, AI masks now skip the model library's Metal path, which before macOS 15 fails.
+  Recent builds fell back to the processor when it failed; LightCraft 0.9.1 could instead close on macOS before 15.
+  They use the graphics card as on Linux and Windows, or the processor; Settings ▸
+  Performance ▸ AI masks shows which. Apple silicon Macs with macOS 15 or later are unchanged (#2251).
 
 ### Move Files to Trash in the app
 - On macOS and other Unix systems, choose **Photo ▸ Move Files to Trash…** or use a photo's grid menu. The app asks
@@ -343,7 +361,8 @@
 
 ### Saving works while another program briefly has the file open (Windows)
 - An XMP sidecar, a settings file or the library could fail to save with "Access is denied" when a virus scanner or a
-  backup tool had the old file open just then. LightCraft now tries again for a moment first (issue #6940).
+  backup tool had the old file open just then. LightCraft now tries again for a moment first (issue #6940). The app's
+  own settings file (`ui.json`) waits the same way (issue #7092).
 
 ### A release over a floating panel no longer changes the map underneath
 - In the Map view, letting go of a photo, a pin or a saved location's handle over a floating panel used the map
@@ -403,6 +422,13 @@
   `IMG.jpg` now, unless the file has more than one name on disk (hard links) or its drive gives no full 128-bit file
   id: then LightCraft can't tell and still numbers the name (issue #6854).
 
+### Left and Right go on working after a photo's right-click menu
+- After a photo's right-click menu had been used or closed, Left and Right no longer moved between the photos until you
+  clicked in the photo: the menu left the keyboard focus on the photo it was opened on. Now they go on as before, in
+  the Detail view, the filmstrip, the grid, Compare and Survey. The right-click menus of people and of the histogram,
+  the Tone Curve and the Color Grading wheels did the same and no longer do. A menu opened from the keyboard still gives
+  the focus back to where it was opened.
+
 ### Build Previews goes on after a camera profile is saved
 - A camera profile saved while previews were being built, for example by a calibration running at the same time, made
   every raw photo still to come fail, each after it had been read and rendered in full. These photos are now set
@@ -446,6 +472,11 @@
 - Undoing with the button still down could make the rest of the drag move another spot. The drag ends now, and the rest
   of it moves nothing (issue #7122).
 
+### Synchronize Folder says what it couldn't take over
+- When a photo's `.xmp` file held something LightCraft couldn't take over, such as a crop it couldn't place,
+  **Synchronize Folder** only said that the metadata was read. The message at the end now sums up what was left out,
+  grouped and capped as after an import; the log has every warning (issue #7232).
+
 ### Build Previews no longer keeps a photo without its camera look
 - A photo with a measured camera look, whose original was offline and whose Smart Preview was too old to show that
   look, was built without it, and that picture was kept as the photo's preview. Such a photo now counts as failed and
@@ -455,6 +486,10 @@
 - **Convert to DNG** refused a photo when one of its virtual copies used a measured camera look, even if that copy had
   been relinked to another raw and would have stayed as it was. Only copies on the photo's own file count now
   (issue #7207).
+
+### Read Metadata from File no longer applies a sidecar that isn't the photo's any more
+- If the sidecar naming preference changed while the files were read, or a raw with the photo's name was imported, the
+  photo got what the other sidecar said. It is now left as it is and listed as failed, to be read again (issue #7187).
 
 ### Open Original no longer holds up the window
 - Photo ▸ Edit In ▸ Open Original in Other Editor now looks for the original files in the background, so the window
@@ -483,6 +518,11 @@
 - Read Metadata from File, Reload from Disk, Auto, Auto Fix, converting negatives, measuring a roll and Find Similar
   Photos ran in the app although the call named an `interaction` that had ended or never was. They are refused now, as
   every other command is (issue #7190).
+
+### Portrait iPhone ProRAW photos and Camera Local Tone Mapping
+- An Apple ProRAW photo taken upright got its **Camera Local Tone Mapping** in the wrong places since 0.22.0: one side
+  too bright, the other too dark. The camera's gains are on the right parts of the picture again, also for a DNG with a
+  crop of its own. The previews of photos that use it are made again (issue #7278).
 
 ## 0.24.0 (2026-12-24)
 
@@ -1109,6 +1149,11 @@
   channel instead of to brightness alone, the way the profile was made to be applied. Saturated colours under a
   contrasty profile, such as red fruit in flash light, no longer come out paler and lighter than intended. This is
   rendering process 23: photos you already edited keep their look until you choose Photo ▸ Update to Current Process.
+
+### Lens profile list ordered by make and focal length
+- Settings ▸ General ▸ Lens profiles has a new "Lens list order". "By make and focal length" lists Optics ▸ Lens
+  Profile by lens maker, then shortest focal length, so a maker's older and newer names for one lens family (a
+  "Zoom-Nikkor" and a "Nikkor" 24-70mm) are listed close together. "By name" is the default and lists them as before.
 
 ### Older Nikon raws open with their own white balance
 - A Nikon D70 raw could open nearly colourless with a green cast, because the white balance it records was not read

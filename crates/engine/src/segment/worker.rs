@@ -8,16 +8,16 @@
 //! counters are decremented by drop guards, so they can't stay stuck. The model is unloaded
 //! after [`IDLE_UNLOAD`] without requests (it holds several GB).
 //!
-//! Where the model runs ([`Placement`]): on macOS candle runs all of it on the GPU through Metal.
-//! Elsewhere candle runs on the CPU, and the backbone (most of the work) on the GPU with
+//! Where the model runs ([`Placement`]): on a Mac where candle's Metal backend can run
+//! (`lightcraft_segment::metal_usable`) candle runs all of it on the GPU through Metal. Elsewhere candle runs on the CPU, and the backbone (most of the work) on the GPU with
 //! `lightcraft-gpu`'s wgpu kernels, unless the GPU is switched off (`LIGHTCRAFT_GPU=0`,
 //! `LIGHTCRAFT_GPU_BACKEND=off`, or Settings ▸ Performance ▸ Use the GPU for rendering, as for AI
 //! Denoise and faces); a GPU that can't be used or fails on a photo leaves the backbone to the CPU.
 //! Settings ▸ Performance ▸ AI masks ▸ CPU ([`Job::cpu`]) puts all of it on the CPU, on every
-//! platform, and so do `LIGHTCRAFT_GPU=0` and `LIGHTCRAFT_GPU_BACKEND=off` (macOS included, as
+//! platform, and so do `LIGHTCRAFT_GPU=0` and `LIGHTCRAFT_GPU_BACKEND=off` (Metal included, as
 //! for AI Denoise and the face models).
 //!
-//! Where candle runs the model on the GPU (Metal on macOS), a job that fails there (a panic or an
+//! Where candle runs the model on the GPU (Metal), a job that fails there (a panic or an
 //! error from candle, e.g. a kernel the GPU's compiler can't build, issue #1974) frees the model
 //! and runs once more on the CPU. When that works, the model stays on the CPU for the rest of the
 //! session and the job's outcome says so; when it fails too, the GPU wasn't the cause and the next
@@ -180,7 +180,7 @@ pub struct Backend {
 /// Where the model runs on this machine.
 #[derive(Clone, Debug, PartialEq)]
 enum Placement {
-    /// All of it in candle on its best device (Metal on macOS).
+    /// All of it in candle on its best device (Metal, where candle's Metal backend can run).
     Best,
     /// The backbone on the GPU (wgpu), the rest in candle on the CPU.
     GpuBackbone,
@@ -190,7 +190,7 @@ enum Placement {
 
 /// Where the model runs, for candle's best device being the CPU (`best_is_cpu`), the GPU switched
 /// off (`switched_off`: why) or not, and the CPU chosen in Settings (`cpu`) or not. The choice wins
-/// on every platform; the GPU switches only govern the wgpu backbone (macOS keeps Metal).
+/// on every platform; the GPU switches only govern the wgpu backbone (Metal stays).
 fn placement(best_is_cpu: bool, switched_off: Option<String>, cpu: bool) -> Placement {
     match (cpu, best_is_cpu, switched_off) {
         (true, _, _) => Placement::Cpu(super::CPU_CHOSEN.into()),
@@ -372,7 +372,10 @@ impl Worker {
         // (re)start the thread
         let (tx, rx) = mpsc::channel();
         let shared = self.shared.clone();
-        match std::thread::Builder::new().name("sam3".into()).spawn(move || run(&rx, &shared, IDLE_UNLOAD, lightcraft_segment::GPU_BUILD)) {
+        match std::thread::Builder::new()
+            .name("sam3".into())
+            .spawn(move || run(&rx, &shared, IDLE_UNLOAD, lightcraft_segment::GPU_BUILD && lightcraft_segment::metal_usable().is_ok()))
+        {
             Ok(t) => {
                 self.thread = Some(t);
                 self.tx = Some(tx.clone());
@@ -406,7 +409,7 @@ fn supersedes(later: &Job, job: &Job) -> bool {
     }
 }
 
-/// The worker's loop. `metal`: candle may run the model on a GPU here (macOS), so a job that fails is retried on
+/// The worker's loop. `metal`: candle may run the model on a GPU here (Metal), so a job that fails is retried on
 /// the CPU.
 fn run(rx: &mpsc::Receiver<Job>, shared: &Shared, idle: Duration, metal: bool) {
     let mut state = State::default();
@@ -518,10 +521,11 @@ fn model<'a>(state: &'a mut State, shared: &Shared, dir: &Path, cpu: bool, faile
         let _busy = Flag::raise(&shared.encoding);
         let t = web_time::Instant::now();
         // with the CPU chosen (or forced) candle's best device isn't asked for (on macOS that sets up Metal):
-        // it counts as Metal on macOS and the CPU elsewhere when the choice changes back
+        // it counts as Metal where candle's Metal backend can run (a Mac's GPU, asked without setting it up) and the
+        // CPU elsewhere when the choice changes back
         let skip = cpu || failed.is_some() || lightcraft_gpu::env_off_reason().is_some();
         let best = if skip { Device::Cpu } else { lightcraft_segment::best_device() };
-        let best_is_cpu = if skip { !cfg!(target_os = "macos") } else { best.is_cpu() };
+        let best_is_cpu = if skip { lightcraft_segment::metal_usable().is_err() } else { best.is_cpu() };
         let placement = wanted(best_is_cpu, cpu, failed);
         let m = load(dir, best, &placement, lightcraft_gpu::sam3::backbone)?;
         log::info!("SAM 3 loaded in {:?}: the backbone on the {}, the rest on the {}", t.elapsed(), m.backbone_device(), m.heads_device());
@@ -834,7 +838,7 @@ mod tests {
 
     #[test]
     fn the_backbone_goes_to_the_gpu_only_where_candle_has_none_and_the_gpu_is_on() {
-        // macOS: candle runs everything on Metal, as before (the GPU switches are wgpu's)
+        // candle on Metal runs everything (the GPU switches are wgpu's)
         assert_eq!(placement(false, None, false), Placement::Best);
         assert_eq!(placement(false, Some("disabled by LIGHTCRAFT_GPU=0".into()), false), Placement::Best);
         // elsewhere: the backbone on the GPU unless it is switched off
@@ -846,7 +850,7 @@ mod tests {
     #[test]
     fn the_cpu_chosen_in_settings_wins_on_every_platform() {
         let chosen = Placement::Cpu(super::super::CPU_CHOSEN.into());
-        // macOS (Metal) and elsewhere, the GPU on or off
+        // candle on Metal or not, the GPU on or off
         for best_is_cpu in [false, true] {
             for off in [None, Some("disabled by LIGHTCRAFT_GPU=0".to_string())] {
                 assert_eq!(placement(best_is_cpu, off.clone(), true), chosen, "{best_is_cpu} {off:?}");
@@ -866,7 +870,7 @@ mod tests {
         // without a GPU backbone candle's best device is the CPU: the GPU switch moves nothing
         assert!(!moves(&Placement::Best, &cpu("off"), true));
         assert!(!moves(&cpu("off"), &Placement::Best, true));
-        // the choice: Metal (macOS) or the GPU backbone to the CPU and back
+        // the choice: Metal or the GPU backbone to the CPU and back
         assert!(moves(&Placement::Best, &placement(false, None, true), false));
         assert!(moves(&placement(false, None, true), &placement(false, None, false), false));
         assert!(moves(&Placement::GpuBackbone, &chosen(), true));
