@@ -1,8 +1,9 @@
 //! Removes what an import wrote when it will never reach the catalog.
 //!
 //! Finding out that a file is still the import's own means reading it and its original in full, so a worker does that
-//! and resolves the paths of the catalog and of the library's folder. The session's thread takes the answers in, a short while per frame: it checks each
-//! file against the claims of other imports and the catalog as they are at that moment, and only then removes it.
+//! and resolves the paths of the catalog and of the library's folder. The session's thread takes the answers in, a
+//! short while per frame: it checks each file against the claims of other imports and the catalog as they are at that
+//! moment, and only then removes it.
 
 use super::claims::ImportLibrary;
 #[cfg(test)]
@@ -17,6 +18,9 @@ use std::time::{Duration, Instant};
 
 /// How long one poll may take files off the disk.
 const POLL_TIME: Duration = Duration::from_millis(8);
+
+/// How long a library's folder that couldn't be resolved is left before it is asked for again.
+const ASK_AGAIN: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 5 });
 
 /// How many answers the worker may be ahead of the session. Each keeps the file's original open.
 const AHEAD: usize = 8;
@@ -141,8 +145,9 @@ struct OpenLibrary {
 #[derive(Debug)]
 enum Identity {
     /// A thread resolves its folder.
-    Asked(Receiver<ImportLibrary>),
-    Known(ImportLibrary),
+    Asked(Receiver<(ImportLibrary, bool)>),
+    /// `unresolved`: when its folder was found not to resolve. It goes by the path as given until it does.
+    Known { library: ImportLibrary, unresolved: Option<Instant> },
 }
 
 /// Starts the clean-up's threads.
@@ -202,10 +207,13 @@ impl ImportLeftovers {
         self.library.as_ref().is_some_and(|l| matches!(l.is, Identity::Asked(_)))
     }
 
-    /// The library that is open, once a thread resolved its folder. `None`: not yet.
+    /// The library that is open, once a thread looked its folder up. `None`: not yet.
     fn open_library(&mut self, s: &Session) -> Option<ImportLibrary> {
         let generation = s.library_generation();
-        if self.library.as_ref().is_none_or(|l| l.generation != generation) {
+        let ask = |l: &OpenLibrary| {
+            l.generation != generation || matches!(l.is, Identity::Known { unresolved: Some(since), .. } if since.elapsed() >= ASK_AGAIN)
+        };
+        if self.library.as_ref().is_none_or(ask) {
             let folder = ImportLibrary::folder(s);
             let (tx, rx) = sync_channel(1);
             let work = move || {
@@ -222,7 +230,7 @@ impl ImportLeftovers {
         let open = self.library.as_mut()?;
         if let Identity::Asked(answer) = &open.is {
             match answer.try_recv() {
-                Ok(library) => open.is = Identity::Known(library),
+                Ok((library, resolved)) => open.is = Identity::Known { library, unresolved: (!resolved).then(Instant::now) },
                 Err(TryRecvError::Empty) => return None,
                 Err(TryRecvError::Disconnected) => {
                     self.library = None;
@@ -230,7 +238,7 @@ impl ImportLeftovers {
                 }
             }
         }
-        if let Identity::Known(library) = &open.is { Some(library.clone()) } else { None }
+        if let Identity::Known { library, .. } = &open.is { Some(library.clone()) } else { None }
     }
 
     fn poll(&mut self, s: &Session) {
@@ -458,6 +466,15 @@ mod tests {
         (base, s, batch, copies)
     }
 
+    fn until_the_worker_starts(s: &mut Session) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while s.import_leftovers.worker.is_none() {
+            assert!(Instant::now() < deadline);
+            s.poll_import_cleanup();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     #[test]
     fn a_dropped_imports_files_are_not_read_on_the_sessions_thread() {
         let (base, mut s, batch, copies) = dropped_import("thread");
@@ -519,12 +536,37 @@ mod tests {
         batch.discard_uncommitted(&mut s);
         drop(batch);
         // the worker starts with the catalog as it is now
-        s.poll_import_cleanup();
-        assert!(s.import_leftovers.busy());
+        until_the_worker_starts(&mut s);
         let added = s.execute("library.import", &serde_json::json!({"paths": [copies[1].to_string_lossy()], "mode": "add"})).unwrap();
         assert_eq!(added["imported"].as_array().map(Vec::len), Some(1), "{added}");
         s.finish_import_cleanup();
         assert_eq!(copies.iter().map(|c| c.is_file()).collect::<Vec<_>>(), [false, true, false], "only the catalog's file stays");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A library whose disk is away when its folder is looked up isn't known by the unresolved path for good: once the
+    /// folder is there, it is looked up again.
+    #[test]
+    fn a_library_folder_that_was_away_is_looked_up_again() {
+        let base = std::env::temp_dir().join(format!("lc-import-leftovers-away-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let away = base.join("away");
+        let mut s = Session::new().with_fs();
+        s.open_library(base.join("lib"), false).unwrap();
+        s.library.as_mut().unwrap().dir = away.clone();
+        let mut leftovers = ImportLeftovers::default();
+        let mut resolves = |s: &Session| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while leftovers.open_library(s).is_none() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            matches!(leftovers.library.as_ref().unwrap().is, Identity::Known { unresolved: None, .. })
+        };
+        assert!(!resolves(&s), "it isn't there");
+        std::fs::create_dir_all(&away).unwrap();
+        assert!(resolves(&s), "it is there now");
+        drop(s);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -533,8 +575,7 @@ mod tests {
         let (base, mut s, batch, copies) = dropped_import("switched");
         batch.discard_uncommitted(&mut s);
         drop(batch);
-        s.poll_import_cleanup();
-        assert!(s.import_leftovers.busy());
+        until_the_worker_starts(&mut s);
         s.open_library(base.join("other"), false).unwrap();
         s.finish_import_cleanup();
         assert!(copies.iter().all(|c| c.is_file()), "another library's catalog says nothing about them");

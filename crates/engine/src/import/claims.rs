@@ -25,7 +25,7 @@ pub(crate) struct ImportLibrary {
 impl ImportLibrary {
     /// The open library. Resolving its folder asks the disk it is on: a slow one holds up who calls this.
     pub(crate) fn current(s: &Session) -> Self {
-        Self::at(Self::folder(s), s.library_generation())
+        Self::at(Self::folder(s), s.library_generation()).0
     }
 
     /// The folder of the open library, as it was opened; `None`: it is not on a disk.
@@ -33,18 +33,18 @@ impl ImportLibrary {
         s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone())
     }
 
-    /// The library in `folder`, which the session calls `generation`.
-    pub(super) fn at(folder: Option<PathBuf>, generation: u64) -> Self {
-        Self { dir: folder.map(|dir| compare_key(&dir)), generation }
+    /// The library in `folder`, which the session calls `generation`, and whether the folder could be resolved. If not
+    /// (its disk is away just then), it goes by the path as given, which a later look may correct.
+    pub(super) fn at(folder: Option<PathBuf>, generation: u64) -> (Self, bool) {
+        let Some(folder) = folder else { return (Self { dir: None, generation }, true) };
+        let real = std::fs::canonicalize(&folder);
+        (Self { dir: Some(compare_key(real.as_deref().unwrap_or(&folder))), generation }, real.is_ok())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn same_as(&self, other: &Self) -> bool {
-        match (&self.dir, &other.dir) {
-            (Some(a), Some(b)) => a == b,
-            (None, None) => self.generation == other.generation,
-            _ => false,
-        }
+        // (as long as it is open it is the same one, whatever its folder resolved to)
+        self.generation == other.generation || self.dir.is_some() && self.dir == other.dir
     }
 }
 
