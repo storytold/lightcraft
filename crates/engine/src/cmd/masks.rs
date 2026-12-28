@@ -1104,7 +1104,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 };
                 // (an interaction follows the component that comes or goes by its place: see `Session::component_edit`)
                 s.component_edit = match action.as_str() {
-                    "duplicate" => Some((mid, k + 1)),
+                    // (`k` is not checked yet: the edit below refuses one that names no component)
+                    "duplicate" => Some((mid, k.saturating_add(1))),
                     "delete" => Some((mid, k)),
                     _ => None,
                 };

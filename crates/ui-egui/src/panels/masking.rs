@@ -2725,6 +2725,30 @@ mod tests {
     }
 
     #[test]
+    fn an_undo_step_during_an_interaction_starts_the_component_slots_over() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        app.run("mask.add", json!({"kind": "colorRange", "samples": [[0.2, 0.2, 0.2]]})).unwrap();
+        let mask = app.session.active_mask.unwrap();
+        app.run("mask.addComponent", json!({"kind": "colorRange", "op": "add", "samples": [[0.8, 0.8, 0.8]]})).unwrap();
+        let photo = app.session.active().unwrap();
+        app.run("develop.beginInteraction", json!({"label": "Edit Mask"})).unwrap();
+        app.run("mask.component", json!({"component": 0, "action": "delete"})).unwrap();
+        // (`edit.undo` ends the interaction first; the session's own step does not)
+        app.session.undo_step().unwrap();
+        app.session.cancel_interaction().unwrap();
+        assert_eq!(components_of(&app.session.develop_of(photo).unwrap(), mask).len(), 1);
+        assert_eq!(app.session.cancelled_component_slot(photo, mask, 0), Some(0));
+    }
+
+    #[test]
+    fn duplicating_a_component_past_any_index_is_refused() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
+        add_three_ranges(&mut app);
+        let refused = app.run("mask.component", json!({"component": usize::MAX, "action": "duplicate"})).unwrap_err();
+        assert!(refused.to_string().contains("no such component"), "{refused}");
+    }
+
+    #[test]
     fn a_refused_cancel_leaves_the_target_and_a_cancel_of_two_edits_keeps_it() {
         let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
         let mask = add_three_ranges(&mut app);

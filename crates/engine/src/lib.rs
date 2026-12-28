@@ -595,7 +595,8 @@ pub struct Interaction {
     pub replaced_masks: Vec<u32>,
     /// For each mask whose components were added, duplicated or removed during this interaction, where each of its
     /// components now is at the start of the interaction (`None`: one that was added since). A mask that is not listed
-    /// has the components it started with, in their places. Cleared with [`Self::replaced_masks`].
+    /// has the components it started with, in their places. Cleared with [`Self::replaced_masks`], both when a committed
+    /// edit, an undo or a redo of the photo gives the interaction other settings to come back to ([`Self::superseded`]).
     pub component_slots: Vec<(u32, Vec<Option<usize>>)>,
 }
 
@@ -1767,6 +1768,9 @@ impl Session {
             && let Some(photo) = self.catalog.photo(interaction.photo)
         {
             interaction.superseded = Some((photo.develop.clone(), photo.edited.clone()));
+            // (these settings are what a cancel now comes back to: the masks shown are its masks, each in its place)
+            interaction.replaced_masks.clear();
+            interaction.component_slots.clear();
         }
     }
 
