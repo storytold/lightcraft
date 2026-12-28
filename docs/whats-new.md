@@ -380,6 +380,16 @@
   when the library opens. That downloaded originals a cloud folder keeps online only. Now their older Smart Previews
   stay, and **Build Smart Previews** renews them when you ask for it (issue #7148).
 
+### Build Previews no longer keeps a photo without its camera look
+- A photo with a measured camera look, whose original was offline and whose Smart Preview was too old to show that
+  look, was built without it, and that picture was kept as the photo's preview. Such a photo now counts as failed and
+  nothing is kept; build it again once the original is back (issue #7210).
+
+### Converting to DNG beside a virtual copy with a file of its own
+- **Convert to DNG** refused a photo when one of its virtual copies used a measured camera look, even if that copy had
+  been relinked to another raw and would have stayed as it was. Only copies on the photo's own file count now
+  (issue #7207).
+
 ### White balance edits no longer start from a wrong As Shot value stored by an earlier version
 - Some raws, such as downsized Sony A7 IV files, were added with an impossible As Shot white balance (about 1691 K,
   tint −190). When an agent or a preset set only Temp or only Tint before the photo was opened, the other number came
