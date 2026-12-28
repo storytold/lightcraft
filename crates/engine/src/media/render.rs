@@ -75,6 +75,9 @@ pub struct RenderJob {
 pub struct OriginalKeys {
     pub cache: Option<Hash128>,
     pub view: Option<Hash128>,
+    /// The thumbnail key the camera's own JPEG stands under, when it is not [`Self::cache`] or the job's own: a
+    /// photo's local tone mapping salts the keys of its renders, not of a picture that never went through them.
+    pub embedded: Option<Hash128>,
 }
 
 /// Whether the file at a path is online only ([`crate::cloud_files::path_is_placeholder`]).

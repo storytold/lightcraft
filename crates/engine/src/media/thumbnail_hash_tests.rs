@@ -952,3 +952,34 @@ fn the_camera_local_tone_changes_the_keys_of_a_developed_raw_only() {
     assert_eq!(render_interpretation(&jpeg, &on), render_interpretation(&jpeg, &off), "a rendered image");
     assert_eq!(render_interpretation(&jpeg, &off), 0, "other photos keep their keys");
 }
+
+/// Issue #7278: the camera's own JPEG of an unedited raw never went through the sensor render, so the one kept before
+/// stays its thumbnail, shown for an online-only original without reading it; only the renders are made again.
+#[test]
+fn a_kept_camera_jpeg_of_a_raw_with_the_camera_local_tone_keeps_its_key() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    static READ: AtomicUsize = AtomicUsize::new(0);
+    let mut s = crate::Session::new();
+    s.media.preview_loader = Some(Arc::new(|_: &str, _| {
+        READ.fetch_add(1, SeqCst);
+        None
+    }));
+    s.media.online_only = |_| true;
+    for (id, local_tone) in [(1, true), (2, false)] {
+        let mut raw = Photo::new(PhotoId(id), Source::File { path: "cloud/a.dng".into() }, "a.dng", "DNG", 6000, 4000, "2026-01-01");
+        raw.kind = MediaKind::Raw;
+        raw.proraw_local_tone = local_tone;
+        raw.develop = Arc::new(raw.camera_defaults());
+        assert_eq!(raw.develop.profile.camera_local_tone, local_tone);
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    }
+    let without = s.thumb_job(PhotoId(2), 256).unwrap();
+    assert_eq!(without.original_keys.embedded, None, "without it the keys are the render's");
+    let job = s.thumb_job(PhotoId(1), 256).unwrap();
+    let kept = job.original_keys.embedded.expect("the camera JPEG has a key of its own");
+    assert_ne!(Some(kept), job.cache.as_ref().map(|c| c.1), "the render's key has the local tone mapping in it");
+    let (cache, _) = job.cache.clone().unwrap();
+    cache.put(super::quick::embedded_thumb_key(kept), Arc::new(Rgba8 { width: 4, height: 2, data: vec![[1, 2, 3, 255]; 8] }));
+    assert!(s.quick_thumb_job(&job).unwrap().run().rendered.is_ok(), "the kept camera JPEG answers");
+    assert_eq!(READ.load(SeqCst), 0, "the original was not read");
+}
