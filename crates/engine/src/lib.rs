@@ -543,6 +543,28 @@ pub fn undo_ops_overlap(a: &Op, b: &Op) -> bool {
     !changed_photos(a).is_disjoint(&changed_photos(b)) || !changed_albums(a).is_disjoint(&changed_albums(b))
 }
 
+/// Whether an undo op edits a stack or which photos an album holds. Undoing or redoing such a step can need photos
+/// the op doesn't name (it records only what was there before), so a step that added photos must not be moved after
+/// it, whatever [`undo_ops_overlap`] says (see #7211).
+pub fn undo_op_may_need_unnamed_photos(op: &Op) -> bool {
+    let mut pending = vec![op];
+    while let Some(op) = pending.pop() {
+        match op {
+            Op::AddAlbum { .. }
+            | Op::RemoveAlbum { .. }
+            | Op::SetAlbumPhotos { .. }
+            | Op::SetAlbumPhotoOrder { .. }
+            | Op::SetAlbumCover { .. }
+            | Op::AddStack { .. }
+            | Op::RemoveStack { .. }
+            | Op::SetStack { .. } => return true,
+            Op::Batch { ops } => pending.extend(ops),
+            _ => {}
+        }
+    }
+    false
+}
+
 /// A folder renamed or moved on disk as part of an undo step, or (`on_disk: false`) a folder
 /// located where it already is, which moves no file.
 #[derive(Clone, Debug, PartialEq, Eq)]
