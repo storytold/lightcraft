@@ -1271,6 +1271,17 @@ fn general_route(right: RightPanel, tool: &str) -> bool {
 /// Route the pointer to the right panel's tool on the photo, or to the general interactions.
 fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, tv: &ToolView, v: &Views) {
     let (map, d) = (tv.map, tv.d);
+    if app.ui.tool == "gradingPicker"
+        && (tv.right != RightPanel::Edit
+            || !app.ui.section_open("color")
+            || !app.ui.flyout_open("grading")
+            || app.ui.grading_pick_target != Some((tv.id, app.ui.grading_mode.as_str())))
+    {
+        app.ui.tool.clear();
+        app.ui.grading_pick_target = None;
+        point_pick::forget_focus(ui);
+        return;
+    }
     if !general_route(tv.right, &app.ui.tool) {
         // the Masking panel's eyedropper has ended: its button gets the focus back
         if tv.right == RightPanel::Masking {
@@ -2087,7 +2098,7 @@ fn general_cursor(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Response, img
         return;
     }
     let cursor = match app.ui.tool.as_str() {
-        "wbPicker" | "mixerPicker" | "colorRange" | "pointColor" | "maskPointColor" | "negBase" | "negGray" => egui::CursorIcon::Crosshair,
+        tool if point_pick::is_picker(tool) || tool == "colorRange" => egui::CursorIcon::Crosshair,
         tool if tool.starts_with("tat:") => egui::CursorIcon::ResizeVertical,
         _ if img.width() > canvas.width() + 1.0 || img.height() > canvas.height() + 1.0 => {
             if resp.dragged() {

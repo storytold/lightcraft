@@ -1,11 +1,10 @@
-//! Color Grading wheel commands: copy one wheel's hue, saturation and luminance, paste them onto
-//! another, and reset one wheel or all four.
+//! Color Grading wheel commands for copying, pasting, resetting, and choosing colors.
 
 use lightcraft_develop::{ColorGrading, Wheel};
 use serde_json::{Value, json};
 
 use super::develop::edit_if_changed;
-use super::{CommandSpec, bad, cmd, has_active, str_param};
+use super::{CommandSpec, bad, cmd, f64_req, has_active, str_param};
 use crate::{Result, Session};
 
 /// The wheel `name` of `g`, with its name for the history.
@@ -40,7 +39,7 @@ fn copy_wheel(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"hue": wheel.hue, "sat": wheel.sat, "lum": wheel.lum}))
 }
 
-/// A drag open on the active photo would turn a paste or reset into one of its previews, with no
+/// A drag open on the active photo would turn a wheel edit into one of its previews, with no
 /// undo step of its own and lost if the drag is cancelled, and a copy would take its uncommitted
 /// preview. A drag still open on another photo doesn't matter: an edit to the active photo then
 /// commits as its own step.
@@ -67,6 +66,33 @@ fn paste_wheel(s: &mut Session, p: &Value) -> Result<Value> {
         *wheel_mut(&mut d.grading, name).ok_or_else(|| unknown(C, name))?.0 = copied;
         Ok(())
     })
+}
+
+fn apply_wheel_color(s: &mut Session, command: &str, (name, title): (&str, &str), hue: f64, sat: f64) -> Result<Value> {
+    edit_if_changed(s, command, &format!("{title} Grading Color"), false, false, |d| {
+        let (wheel, _) = wheel_mut(&mut d.grading, name).ok_or_else(|| unknown(command, name))?;
+        wheel.hue = hue;
+        wheel.sat = sat;
+        Ok(())
+    })?;
+    Ok(json!({"hue": hue, "sat": sat}))
+}
+
+fn set_wheel_color(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "grading.setWheelColor";
+    let wheel = wheel_param(p, C)?;
+    let hue = f64_req(p, "hue", C)?.clamp(0.0, 360.0);
+    let sat = f64_req(p, "sat", C)?.clamp(0.0, 100.0);
+    apply_wheel_color(s, C, wheel, hue, sat)
+}
+
+fn pick_wheel_color(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "grading.pickWheelColor";
+    let wheel = wheel_param(p, C)?;
+    let (x, y) = (f64_req(p, "x", C)?, f64_req(p, "y", C)?);
+    let rgb = super::color::probe(s, C, x, y, super::color::no_grain)?;
+    let [h, sat, _] = lightcraft_color::perceptual::rgb_to_hsv(rgb);
+    apply_wheel_color(s, C, wheel, f64::from(h.round().rem_euclid(360.0)), f64::from((sat * 100.0).round()))
 }
 
 fn reset_wheel(s: &mut Session, p: &Value) -> Result<Value> {
@@ -111,6 +137,24 @@ pub fn specs() -> Vec<CommandSpec> {
             "{wheel: shadows|midtones|highlights|global} — the copied wheel's hue, saturation and luminance (grading.copyWheel) onto that wheel",
             can_paste_wheel,
             paste_wheel
+        ),
+        cmd!(
+            "grading.setWheelColor",
+            "Set Grading Wheel Color",
+            [],
+            None,
+            "{wheel: shadows|midtones|highlights|global, hue: degrees 0..360, sat: 0..100} — set hue and saturation → {hue, sat}",
+            can_edit_wheel,
+            set_wheel_color
+        ),
+        cmd!(
+            "grading.pickWheelColor",
+            "Pick Grading Wheel Color",
+            [],
+            None,
+            "{wheel: shadows|midtones|highlights|global, x, y: normalized corrected photo coordinates} — sample hue and saturation → {hue, sat}",
+            can_edit_wheel,
+            pick_wheel_color
         ),
         cmd!(
             "grading.resetWheel",

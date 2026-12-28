@@ -105,7 +105,7 @@ fn before_mask_point_color(d: &mut DevelopSettings, mask: u32) {
 }
 
 /// No grain, global or in a mask: the samplers must not measure noise.
-fn no_grain(d: &mut DevelopSettings) {
+pub(super) fn no_grain(d: &mut DevelopSettings) {
     d.grain.amount = 0.0;
     for m in &mut d.masks {
         m.adjust.grain = 0.0;

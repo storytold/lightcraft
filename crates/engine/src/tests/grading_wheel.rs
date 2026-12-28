@@ -1,4 +1,4 @@
-//! Color Grading wheel commands: `grading.copyWheel`, `grading.pasteWheel`, `grading.resetWheel`.
+//! Color Grading wheel commands.
 
 use lightcraft_develop::{ColorGrading, Wheel};
 use serde_json::json;
@@ -78,6 +78,32 @@ fn reset_one_wheel_preserves_the_other_settings_and_is_undoable() {
 }
 
 #[test]
+fn setting_and_sampling_a_wheel_color_each_take_one_undo_step() {
+    let mut s = tinted();
+    let before = grading(&s);
+    let undo = s.undo.len();
+    for (command, params) in [
+        ("grading.setWheelColor", json!({"wheel": "shadows", "hue": 180, "sat": 60})),
+        ("grading.pickWheelColor", json!({"wheel": "shadows", "x": 0.5, "y": 0.5})),
+    ] {
+        let result = s.execute(command, &params).unwrap();
+        let changed = grading(&s);
+        assert_ne!((changed.shadows.hue, changed.shadows.sat), (before.shadows.hue, before.shadows.sat));
+        assert_eq!(changed.shadows.lum, before.shadows.lum);
+        assert_eq!(
+            changed,
+            ColorGrading {
+                shadows: Wheel { hue: result["hue"].as_f64().unwrap(), sat: result["sat"].as_f64().unwrap(), ..before.shadows },
+                ..before
+            }
+        );
+        assert_eq!(s.undo.len(), undo + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(grading(&s), before);
+    }
+}
+
+#[test]
 fn reset_all_clears_the_four_wheels_and_keeps_blending_and_balance() {
     let mut s = tinted();
     let before = grading(&s);
@@ -125,7 +151,7 @@ fn paste_and_reset_leave_a_live_wheel_drag_intact() {
     let preview = grading(&s);
     assert_ne!(preview, before);
 
-    let commands = ["grading.copyWheel", "grading.pasteWheel", "grading.resetWheel"];
+    let commands = ["grading.copyWheel", "grading.pasteWheel", "grading.resetWheel", "grading.setWheelColor", "grading.pickWheelColor"];
     for command in commands {
         assert!(!enabled(&s, command), "{command}");
         assert!(matches!(s.execute(command, &json!({"wheel": "shadows"})), Err(EngineError::Disabled(..))), "{command}");
