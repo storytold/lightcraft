@@ -1815,7 +1815,8 @@ fn a_packet_appearing_during_the_move_rolls_the_photo_back() {
     let fs = FakeFs::new(false, &[("/a.jpg", "image"), ("/a.xmp", "original")]);
     fs.appear_after_rename.replace(Some(("/b.xmp".into(), b"other".to_vec())));
     let moves = [("/a.jpg".into(), "/b.jpg".into())];
-    let error = move_all_guarded(&fs, &moves, &StemShares::new(), &HashMap::new(), OccupiedPackets::Refuse(SidecarNaming::Stem)).unwrap_err();
+    let error = move_all_guarded(&fs, &moves, &StemShares::new(), &HashMap::new(), &HashSet::new(), OccupiedPackets::Refuse(SidecarNaming::Stem))
+        .unwrap_err();
     assert!(error.message.contains("b.xmp"));
     assert_eq!(fs.listing(), [("/a.jpg".into(), "image".into()), ("/a.xmp".into(), "original".into()), ("/b.xmp".into(), "other".into())]);
 }
@@ -1912,6 +1913,27 @@ fn a_full_name_packet_waits_for_a_departing_stem_packet() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Issue #4718: a move waits only for a name it needs. `a.jpg` takes `a.xmp` to `b.xmp`; the full-name spelling `b.jpg.xmp`
+/// that the second move vacates is no concern of it, and the second move needs `a.xmp` free.
+#[test]
+fn a_move_does_not_wait_for_a_destination_spelling_it_does_not_use() {
+    use lightcraft_catalog::MediaKind::{Image, Raw};
+    let (root, mut s) = generated_library(
+        "unused-spelling-departure",
+        &[("a.jpg", "A", Some(Image)), ("b.jpg.dng", "B", Some(Raw)), ("a.xmp", "A edits", None), ("b.jpg.xmp", "B edits", None)],
+    );
+    s.xmp.naming = SidecarNaming::Stem;
+    let before = files_under(&root);
+    let path = |name: &str| Some(root.join(name).to_string_lossy().into_owned());
+    let plan = |id, from: &str, to: &str| RenamePlan { id, from: from.into(), to: to.into(), from_path: path(from), to_path: path(to) };
+    s.apply_rename_with(&RealFs, &[plan(1, "a.jpg", "b.jpg"), plan(2, "b.jpg.dng", "a.dng")]).unwrap();
+    assert_eq!(std::fs::read(root.join("b.xmp")).unwrap(), b"A edits");
+    assert_eq!(std::fs::read(root.join("a.xmp")).unwrap(), b"B edits");
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert_eq!(files_under(&root), before);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn an_identical_packet_must_wait_for_its_departing_owner() {
     use lightcraft_catalog::MediaKind::{Image, Raw};
@@ -1969,6 +1991,9 @@ fn undo_refuses_to_leave_the_packet_beside_a_stray_one() {
     let before = files_under(&root);
     let error = s.execute("edit.undo", &serde_json::json!({})).unwrap_err().to_string();
     assert!(error.contains("a.xmp"), "{error}");
+    // an undo has a fixed destination: the way out is to move the file in the way aside
+    assert!(!error.contains("different name"), "{error}");
+    assert!(error.contains("safe place") && error.contains("Undo"), "{error}");
     assert_eq!(files_under(&root), before);
     assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().file_name, "b.tif");
     std::fs::remove_dir(root.join("b.jpg")).unwrap();
@@ -1976,6 +2001,37 @@ fn undo_refuses_to_leave_the_packet_beside_a_stray_one() {
     s.execute("edit.undo", &serde_json::json!({})).unwrap();
     assert_eq!(files_under(&root), original);
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Issue #4718: the JPEG of a raw+JPEG pair, a sibling of its stem at the old name, is the only photo of its stem at the new
+/// one, and reads a stray stem packet there before its own: it is refused as a JPEG with no raw beside it is.
+#[test]
+fn a_sibling_renamed_to_a_stem_of_its_own_is_refused_beside_a_stray_packet() {
+    use lightcraft_catalog::MediaKind::{Image, Raw};
+    for (tag, catalogued_raw, refused) in [("sibling-stray-packet", false, true), ("sibling-owned-packet", true, false)] {
+        let mut files =
+            vec![("a.cr3", "raw", Some(Raw)), ("a.jpg", "jpeg", Some(Image)), ("a.jpg.xmp", "jpeg edits", None), ("b.xmp", "other", None)];
+        if catalogued_raw {
+            // a raw of the new stem owns b.xmp: the JPEG reads its own packet there
+            files.push(("b.cr3", "raw b", Some(Raw)));
+        }
+        let (root, mut s) = generated_library(tag, &files);
+        s.xmp.naming = SidecarNaming::Stem;
+        let before = files_under(&root);
+        s.execute("library.select", &serde_json::json!({"ids": [2], "active": 2})).unwrap();
+        let result = s.execute("photo.rename", &serde_json::json!({"ids": [2], "template": "b"}));
+        if refused {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("b.xmp") && error.contains("a.jpg.xmp"), "{error}");
+            assert_eq!(files_under(&root), before);
+            assert_eq!(s.catalog.photo(PhotoId(2)).unwrap().file_name, "a.jpg");
+        } else {
+            result.unwrap();
+            assert_eq!(std::fs::read_to_string(root.join("b.jpg.xmp")).unwrap(), "jpeg edits");
+            assert_eq!(std::fs::read_to_string(root.join("b.xmp")).unwrap(), "other");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
 
 /// Issue #4718: a stem packet another file shares exempts undo only when that packet is the one involved. Here the
@@ -2060,7 +2116,9 @@ fn catalog_rejection_refuses_copy_removal_if_either_packet_changed_or_disappeare
         let mut s = Session::new();
         s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, &from)) }).unwrap();
         let moves = [(from, to.clone())];
-        let completed = move_all_guarded(&fs, &moves, &StemShares::new(), &HashMap::new(), OccupiedPackets::Refuse(SidecarNaming::Stem)).unwrap();
+        let completed =
+            move_all_guarded(&fs, &moves, &StemShares::new(), &HashMap::new(), &HashSet::new(), OccupiedPackets::Refuse(SidecarNaming::Stem))
+                .unwrap();
         let path = Path::new("p").join(packet);
         if missing {
             fs.remove_file(&path).unwrap();

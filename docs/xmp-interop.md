@@ -155,7 +155,9 @@ to `b.jpg.xmp` in the same folder and retry Undo or Redo. If `b.jpg.xmp` already
 Rename Photos and Move to Folder refuse a move if a different file would hide the photo’s XMP edits or
 prevent a sidecar from following it (issue #4718). This also protects a second sidecar that the current
 naming preference does not read. Choose a different name or folder to keep both files. If two selected
-photos need the same sidecar name, give them distinct names or move them to separate folders.
+photos need the same sidecar name, give them distinct names or move them to separate folders. Undo and Redo
+cannot choose another name or folder. If one is refused for this reason, move the file at the destination
+to a safe place outside the folder without replacing any file, then try Undo or Redo again.
 
 An identical packet can stay in place. Undo and Redo also leave both packets in place when reversing
 a copy of a stem sidecar that another photo still shares. A photo leaving in the same batch does not count.

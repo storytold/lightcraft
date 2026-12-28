@@ -2608,7 +2608,7 @@ impl Session {
         let moves = self.file_moves(op);
         // The step's own decisions first; a move it has none for (an older step, or one merged
         // from several renames of a photo) is decided by the library as it is now.
-        let (mut shares, displaces) = self.stem_shares(fs, &moves);
+        let (mut shares, displaces, arrives_owning) = self.stem_shares(fs, &moves);
         // (a file recorded as owner of a stem it had no packet at yet stays the owner only while the library still ranks
         // it first there: a file that ranks higher now owns the packet, and it is not this photo's to take)
         let decided: rename::StemShares = entry
@@ -2618,8 +2618,14 @@ impl Session {
             .map(|(k, s)| (k.clone(), *s))
             .collect();
         rename::overlay_shares(&mut shares, &decided);
-        let completed = match rename::move_all_guarded(fs, &moves, &shares, &displaces, rename::OccupiedPackets::RefuseUnlessCopied(self.xmp.naming))
-        {
+        let completed = match rename::move_all_guarded(
+            fs,
+            &moves,
+            &shares,
+            &displaces,
+            &arrives_owning,
+            rename::OccupiedPackets::RefuseUnlessCopied(self.xmp.naming),
+        ) {
             Ok(completed) => completed,
             Err(mut e) => {
                 entry.retry_sidecars.append(&mut e.pending_sidecars);
