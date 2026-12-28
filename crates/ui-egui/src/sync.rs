@@ -724,6 +724,12 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
         log::warn!("synchronize {name}: not saved: {e}");
     }
     crate::import::log_warnings(&r.warnings);
+    // What failed to save on the way is saved by now when nothing is left unsaved (the drive came back while the run
+    // went on): said at the end, it would tell of a library that is not as it is. (Another library opened since
+    // answers for nothing of the old one's.)
+    if !closed && !r.library_changed && app.session.unsaved().is_none() {
+        not_saved.clear();
+    }
     if let Some(asked) = asked {
         let answer = run_answer(&r, crashed, stopped, &not_saved);
         if answer["ok"] == true || r.imported + r.relinked + r.removed + r.read > 0 {

@@ -811,11 +811,10 @@ fn a_synchronize_whose_last_batch_is_not_saved_keeps_the_sidecar_warnings_in_its
     assert!(!toast.contains("Not saved") && !toast.contains("Library saved"), "{toast:?}");
 }
 
-/// A batch of an earlier frame could not be saved, and saving works again by the run's end: the message says what the
-/// run did and left out, not that it was not saved.
-#[test]
-fn a_synchronize_saved_again_by_its_end_does_not_say_it_was_not_saved() {
-    let dir = Scratch::new("warnings-saved-again");
+/// A batch could not be saved while the run went on, and saving works again `frames_after` frames before the run ends:
+/// the message says what the run did and left out, not that it was not saved.
+fn the_toast_of_a_run_saved_again_before_its_end(tag: &str, frames_after: usize) -> String {
+    let dir = Scratch::new(tag);
     let (mut h, store, id, path) = app_with_unpluggable_library(&dir);
     store.unplug();
     // the run is still going when the first batch fails to save: the window's notice of it comes
@@ -825,13 +824,25 @@ fn a_synchronize_saved_again_by_its_end_does_not_say_it_was_not_saved() {
     assert!(h.app.sync_run.is_some(), "the run goes on");
     store.plug();
     assert!(h.step_until(T, |h| h.app.session.unsaved().is_none()), "saving works again");
+    // (the window's notice of it, "Library saved", comes in the frame after the save)
+    for _ in 0..frames_after {
+        h.step();
+    }
+    assert!(h.app.sync_run.is_some(), "the run goes on");
     drop(worker);
     assert!(h.step_until(T, |h| h.app.sync_run.is_none()), "it ends");
     h.step();
     h.step();
-    let toast = toast_text(&h);
-    assert!(toast.contains("Metadata read 1") && toast.contains("CropAngle"), "{toast:?}");
-    assert!(!toast.contains("Not saved") && !toast.contains("Library saved"), "{toast:?}");
+    toast_text(&h)
+}
+
+#[test]
+fn a_synchronize_saved_again_by_its_end_does_not_say_it_was_not_saved() {
+    for (tag, frames_after) in [("warnings-saved-again", 0), ("warnings-saved-again-later", 4)] {
+        let toast = the_toast_of_a_run_saved_again_before_its_end(tag, frames_after);
+        assert!(toast.contains("Metadata read 1") && toast.contains("CropAngle"), "{frames_after} frames: {toast:?}");
+        assert!(!toast.contains("Not saved") && !toast.contains("Library saved"), "{frames_after} frames: {toast:?}");
+    }
 }
 
 /// The answer an agent gets for a run whose worker hands over `step` and ends with one of two pieces of work done, with
