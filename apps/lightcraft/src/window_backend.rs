@@ -60,9 +60,10 @@ impl WindowBackend {
         }
     }
 
-    pub fn retry_on_x11(self, error: &eframe::Error, in_memory: bool) -> bool {
+    pub fn retry_on_x11(self, error: &eframe::Error, in_memory: bool, files: &Files) -> bool {
         !in_memory
             && self == Self::WaylandWithX11Fallback
+            && files.armed()
             && matches!(
                 error,
                 eframe::Error::Winit(_)
@@ -240,6 +241,10 @@ mod tests {
     #[test]
     fn automatic_wayland_retries_window_initialization_failures_on_x11() {
         use WindowBackend::{ForceWayland, ForceX11, Native, WaylandFallback, WaylandWithX11Fallback};
+        let dir = std::env::temp_dir().join(format!("lc-x11-retry-{}", std::process::id()));
+        let files = Files::new(Some(dir.clone()));
+        files.arm(WindowRenderer::Wgpu(Backends::VULKAN));
+        let no_prefs = Files::new(None);
         let errors = [
             WgpuError::NoSurfaceFormatsAvailable,
             WgpuError::CustomNativeAdapterSelectionError("no compatible adapter".into()),
@@ -251,12 +256,16 @@ mod tests {
             WgpuError::PollSurfaceDevice(eframe::wgpu::PollError::Timeout),
         ];
         for error in errors.map(eframe::Error::Wgpu) {
-            assert!(WaylandWithX11Fallback.retry_on_x11(&error, false), "{error}");
-            assert!(!WaylandWithX11Fallback.retry_on_x11(&error, true), "an in-memory session must not restart: {error}");
+            assert!(WaylandWithX11Fallback.retry_on_x11(&error, false, &files), "{error}");
+            assert!(!WaylandWithX11Fallback.retry_on_x11(&error, true, &files), "an in-memory session must not restart: {error}");
+            assert!(!WaylandWithX11Fallback.retry_on_x11(&error, false, &no_prefs), "no startup marker: {error}");
             for display in [ForceWayland, ForceX11, Native, WaylandFallback] {
-                assert!(!display.retry_on_x11(&error, false), "{display:?}: {error}");
+                assert!(!display.retry_on_x11(&error, false, &files), "{display:?}: {error}");
             }
         }
-        assert!(!WaylandWithX11Fallback.retry_on_x11(&eframe::Error::AppCreation("library failed".into()), false));
+        assert!(!WaylandWithX11Fallback.retry_on_x11(&eframe::Error::AppCreation("library failed".into()), false, &files));
+        files.disarm();
+        assert!(!WaylandWithX11Fallback.retry_on_x11(&eframe::Error::Wgpu(WgpuError::DeviceLost), false, &files));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

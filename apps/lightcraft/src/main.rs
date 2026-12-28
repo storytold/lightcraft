@@ -1046,14 +1046,19 @@ fn main() -> eframe::Result {
     let started = started.unwrap_or_else(|_| Err(eframe::Error::AppCreation("the window's renderer panicked while starting".into())));
     if let Err(e) = &started {
         #[cfg(all(unix, not(target_os = "macos")))]
-        window_backend::forget_start_without_display(e, &win_files, event_loop_ran.load(std::sync::atomic::Ordering::Relaxed));
+        let retry_x11 = {
+            // Check ownership before a display connection error clears the startup marker.
+            let retry = display.retry_on_x11(e, in_memory, &win_files);
+            window_backend::forget_start_without_display(e, &win_files, event_loop_ran.load(std::sync::atomic::Ordering::Relaxed));
+            retry
+        };
         // the renderer never came up: start again, which tries the next one in the chain. The
         // Nightly record is finished first (a clean hand-off), so the new process owns its own
         // session instead of joining this one's doomed record as a secondary.
         let finish = || nightly_session::finish_once(&session_state, notice_shown.load(std::sync::atomic::Ordering::Relaxed));
         let args: Vec<_> = std::env::args_os().skip(1).collect();
         #[cfg(all(unix, not(target_os = "macos")))]
-        if display.retry_on_x11(e, in_memory) {
+        if retry_x11 {
             window_backend::retry_on_x11(e, &args, &win_files, window_renderer, crash_notice_shown, finish);
         }
         #[cfg(target_os = "macos")]
