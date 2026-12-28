@@ -429,7 +429,9 @@ fn import_thumbnails_waiting_for_memory_load_once_in_view() {
     let busy = memory.acquire_urgent(100);
     card.open();
     let loaded = |card: &Card, tile: usize| card.h.app.renderer.textures.contains_key(&Slot::Import(tile as u32));
+    let end = std::time::Instant::now() + T;
     let waiting = loop {
+        assert!(std::time::Instant::now() < end, "a tile in view still waits for memory");
         card.frames();
         let in_view = card.h.app.renderer.imports_in_view();
         let running = card.running.lock().unwrap().clone();
