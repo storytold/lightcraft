@@ -569,17 +569,30 @@ impl LightcraftApp {
         }
     }
 
-    /// A located raw that could be developed now but stays on its embedded preview, because its old Smart Preview
-    /// couldn't be replaced: says why. The reload tries that again.
+    /// A located raw that could be developed now but stays on its embedded preview, or a copy of it already at that
+    /// file that does, because the old Smart Preview couldn't be replaced: says which and why. The reload tries that
+    /// again; it takes the selected photos, and Locate also works on one that isn't.
     fn toast_relinked_preview_only(&mut self, id: &str, r: &Result<Value, CommandError>) {
-        if id == "photo.relink"
-            && let Some(why) = r.as_ref().ok().and_then(|v| v["warnings"][0].as_str())
-        {
-            self.toast_error_now(i18n::tr_format!(
-                "Located, but not yet developed from the raw data. Choose Photo → Reload from Disk to try again. {why}",
-                why = why
-            ));
+        if id != "photo.relink" {
+            return;
         }
+        let Some((v, why)) = r.as_ref().ok().and_then(|v| Some((v, v["warnings"][0].as_str()?))) else { return };
+        let Some(photo) = v["id"].as_u64().and_then(|id| self.session.catalog.photo(lightcraft_catalog::PhotoId(id))) else { return };
+        let name = photo.file_name.clone();
+        let text = if photo.preview_only.is_some() {
+            i18n::tr_format!(
+                "{name} was located, but is not yet developed from the raw data. Select it and choose Photo → Reload from Disk to try again. {why}",
+                name = name,
+                why = why
+            )
+        } else {
+            i18n::tr_format!(
+                "A copy of {name} is not yet developed from the raw data. Select it and choose Photo → Reload from Disk to try again. {why}",
+                name = name,
+                why = why
+            )
+        };
+        self.toast_error_now(text);
     }
 
     /// The toast for a command that measured several frames: how many could not be measured (a conversion of a

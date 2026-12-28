@@ -519,16 +519,23 @@ fn a_rendered_replacement_gets_no_raw_recovery_notice() {
     }
 }
 
-/// Locate relinks a raw even when it can't be switched to its raw data yet: the window says so, and why (issue #7342).
+/// Locate relinks a raw even when it, or a copy of it at that file, can't be switched to its raw data yet: the window
+/// says which, and why (issue #7342).
 #[test]
 fn locating_a_raw_that_stays_preview_only_says_why() {
-    let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), Default::default());
-    let notice = |app: &mut LightcraftApp, answer: serde_json::Value| {
+    let dir = Dir(std::env::temp_dir().join(format!("lc-ui-relink-held-{}", std::process::id())));
+    let (mut app, id) = app_with_stale_raw(&dir.0);
+    let notice = |app: &mut LightcraftApp, warnings: serde_json::Value| {
         app.ui.toast = None;
-        app.after_command("photo.relink", &json!({}), &Ok(answer));
+        app.after_command("photo.relink", &json!({}), &Ok(json!({"id": id.0, "path": "one.dng", "warnings": warnings})));
         app.ui.toast.take().map(|(text, _, _)| text)
     };
-    let held = notice(&mut app, json!({"id": 1, "path": "a.dng", "warnings": ["the folder is read-only"]}));
-    assert!(held.is_some_and(|text| text.contains("the folder is read-only")));
-    assert_eq!(notice(&mut app, json!({"id": 1, "path": "a.dng"})), None);
+    let why = "the folder is read-only";
+    let own = notice(&mut app, json!([why])).unwrap();
+    assert!(own.starts_with("one.dng was located") && own.contains(why), "{own}");
+    assert_eq!(notice(&mut app, json!(null)), None);
+    app.run("photo.reload", json!({"ids": [id.0], "wait": true})).unwrap();
+    assert!(app.session.catalog.photo(id).unwrap().develops_raw());
+    let copys = notice(&mut app, json!([why])).unwrap();
+    assert!(copys.starts_with("A copy of one.dng") && copys.contains(why), "{copys}");
 }
