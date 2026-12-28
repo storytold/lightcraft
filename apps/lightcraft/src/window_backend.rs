@@ -154,14 +154,18 @@ pub fn retry_on_x11(
             return;
         }
     };
+    let mut retry = std::process::Command::new(exe);
+    retry.args(args).env("LIGHTCRAFT_WAYLAND", "0");
+    // The hand-off counts against the same bound as a renderer relaunch; at the bound, nothing is touched.
+    if !crate::window_gpu::charge_relaunch(&mut retry) {
+        return;
+    }
     log::warn!("Wayland could not start the window ({error}). Retrying on X11.");
     // Empty the marker so the X11 copy reads no failed start, but keep its lock until the exec
     // succeeds: another copy cannot take it, and a failed exec can still try the next renderer.
     let armed = files.armed();
     files.empty_for_handoff();
     finish();
-    let mut retry = std::process::Command::new(exe);
-    retry.args(args).env("LIGHTCRAFT_WAYLAND", "0");
     if crash_notice_shown {
         // The notice turns off compute at startup and leaves the runtime toggle usable.
         retry.env(crate::gpu_crash::X11_RECOVERY, std::process::id().to_string());

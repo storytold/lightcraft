@@ -520,6 +520,22 @@ fn build_respawn_command(
     command
 }
 
+/// Count a hand-off that starts this program again outside [`relaunch_after_failure`] (the X11
+/// retry) against the same bound: `false` when the relaunches are used up, else `command` carries
+/// the next count.
+pub fn charge_relaunch(command: &mut Command) -> bool {
+    charge_retry(retries(), command)
+}
+
+fn charge_retry(tries: u32, command: &mut Command) -> bool {
+    if tries >= MAX_RETRIES {
+        log::error!("window: relaunched {tries} times already; not again");
+        return false;
+    }
+    command.env(RETRY_VAR, (tries + 1).to_string());
+    true
+}
+
 fn retries() -> u32 {
     std::env::var(RETRY_VAR).ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0)
 }
@@ -656,6 +672,16 @@ mod tests {
 
     /// A handoff that fails leaves the copy armed: no other copy can take its marker in between,
     /// so the next renderer can still be tried. The copy that takes over reads no failed start.
+    #[test]
+    fn a_handoff_counts_against_the_relaunch_bound() {
+        let mut command = Command::new("lightcraft");
+        assert!(charge_retry(MAX_RETRIES - 1, &mut command));
+        assert_eq!(cmd_env(&command, RETRY_VAR), Some(Some(std::ffi::OsStr::new(&MAX_RETRIES.to_string()))));
+        let mut refused = Command::new("lightcraft");
+        assert!(!charge_retry(MAX_RETRIES, &mut refused));
+        assert_eq!(cmd_env(&refused, RETRY_VAR), None, "nothing is charged when the bound is reached");
+    }
+
     #[test]
     fn an_emptied_marker_stays_held_until_the_handoff_succeeds() {
         let d = dir("handoff-marker");
