@@ -1406,3 +1406,90 @@ fn relink_holds_a_promotion_whose_smart_preview_needs_a_raw_decode() {
         assert_eq!(preview.map(|p| std::fs::read(p).unwrap()), bytes, "{proxy:?}: the old file stays for Undo");
     }
 }
+
+/// Issue #7189: a Reload stopped while the replacement is decoded writes nothing and leaves the photo preview-only.
+#[test]
+fn a_reload_stopped_during_the_replacement_decode_keeps_the_photo_preview_only() {
+    use crate::cmd::reload;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut x = Lib::new("stopped-replacement", false);
+    let legacy = old_path(&x.smart_dir(), &x.photo(), true);
+    write_pre_facts_proxy(&legacy, Some(2));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = cancel.clone();
+    let decode = x.s.media.file_loader.clone().unwrap();
+    // the user stops the Reload while the raw is being decoded; the decode itself still finishes
+    x.s.media.file_loader = Some(Arc::new(move |path, edge, raw| {
+        stop.store(true, Ordering::Relaxed);
+        decode(path, edge, raw)
+    }));
+    let params = json!({"ids": [x.id.0]});
+    let probe = reload::file_probe(&x.s).unwrap();
+    let mut items = reload::plan(&mut x.s, &params).unwrap();
+    let upgrade = reload::upgrade_job(&mut x.s, &items);
+    let mut results = reload::probe(Some(&probe), &items, &AtomicBool::new(false), &|_| {});
+    upgrade(&mut items, &mut results, &cancel);
+    assert!(cancel.load(Ordering::Relaxed), "the replacement was decoded");
+    let report = reload::apply(&mut x.s, items, results).unwrap();
+    assert!(!report.warnings.is_empty(), "{report:?}");
+    assert!(x.photo().preview_only.is_some());
+    let mut sensor = (*x.photo()).clone();
+    sensor.preview_only = None;
+    assert!(!crate::smart::sharded_file_path(&x.smart_dir(), &sensor).exists(), "a stopped replacement is not written");
+}
+
+/// Issue #7189: Relink asks about the identity the photo has after it, so a Smart Preview of the file it leaves is
+/// no reason to hold the promotion, and the next Reload would find nothing to replace either.
+#[test]
+fn relink_to_other_content_is_not_held_by_the_old_contents_smart_preview() {
+    let mut x = Lib::new("relink-other-content", false);
+    let old = crate::smart::sharded_file_path(&x.smart_dir(), &x.photo());
+    let old_bytes = write_proxy(&old, Some(&SourceInfo { raw: false, ..Default::default() }), false);
+    assert!(x.status(), "the preview-only photo has a fitting Smart Preview");
+    let target = x.dir.join("other.dng");
+    std::fs::write(&target, crate::tests_xmp::synthetic_dng_with(None, lightcraft_meta::Metadata { iso: Some(200), ..Default::default() })).unwrap();
+
+    let relinked = x.s.execute("photo.relink", &json!({"id": x.id.0, "path": target.to_string_lossy()})).unwrap();
+    assert!(relinked.get("warnings").is_none(), "{relinked}");
+    assert!(x.photo().develops_raw());
+    assert_eq!(std::fs::read(&old).unwrap(), old_bytes, "the old file stays for Undo");
+}
+
+/// Issue #7189: a promotion is committed only on the promotion step's evidence for that photo in the folder still
+/// active: a virtual copy made while the file was read, and every photo once the Smart Previews folder changed,
+/// stay preview-only until the next Reload.
+#[test]
+fn reload_promotes_only_photos_its_check_covers_in_the_active_folder() {
+    use crate::cmd::reload;
+    use std::sync::atomic::AtomicBool;
+
+    for case in ["copy", "folder"] {
+        let mut x = Lib::new(&format!("promotion-evidence-{case}"), false);
+        let legacy = old_path(&x.smart_dir(), &x.photo(), true);
+        write_pre_facts_proxy(&legacy, Some(2));
+        if case == "copy" {
+            // the original's replacement fails, so the original is held
+            x.s.media.file_loader = Some(Arc::new(|_, _, _| Err("sensor read interrupted".into())));
+        }
+        let cancel = AtomicBool::new(false);
+        let probe = reload::file_probe(&x.s).unwrap();
+        let mut items = reload::plan(&mut x.s, &json!({"ids": [x.id.0]})).unwrap();
+        let upgrade = reload::upgrade_job(&mut x.s, &items);
+        let mut results = reload::probe(Some(&probe), &items, &cancel, &|_| {});
+        upgrade(&mut items, &mut results, &cancel);
+        let mut ids = vec![x.id];
+        if case == "copy" {
+            let made = x.s.execute("photo.virtualCopy", &json!({"ids": [x.id.0]})).unwrap();
+            ids.push(PhotoId(made["ids"][0].as_u64().unwrap()));
+        } else {
+            let elsewhere = x.dir.join("elsewhere");
+            x.s.execute("library.smartPreviewsLocation", &json!({"path": elsewhere.to_string_lossy(), "existing": "leave"})).unwrap();
+        }
+        let report = reload::apply(&mut x.s, items, results).unwrap();
+        assert!(!report.warnings.is_empty(), "{case}: {report:?}");
+        for id in ids {
+            assert!(x.s.catalog.photo(id).unwrap().preview_only.is_some(), "{case}: {id:?} stays preview-only");
+        }
+    }
+}

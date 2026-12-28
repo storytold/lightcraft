@@ -544,9 +544,9 @@ decoder facts only for non-ORF RAW photos recorded as sensor-derived. Such a fil
 sensor pixels or the embedded preview's, so when Reload from Disk or Recheck Preview-Only Raws promotes a
 preview-only photo with such a file, or with a Smart Preview built from its embedded preview, to sensor decoding, a
 verified sensor Smart Preview is built from the original first. The
-promotion waits (the photo stays preview-only) if that build fails, or if the Smart Previews folder was
-changed meanwhile. Relink never decodes the raw for that build: it relinks such a photo but leaves it preview-only
-with its Smart Preview, and the next Reload from Disk or Recheck Preview-Only Raws builds the replacement and
+promotion waits (the photo stays preview-only) if that build fails or is stopped, if the Smart Previews folder was
+changed meanwhile, or for a virtual copy made while the file was read. Relink never decodes the raw for that build: it
+relinks such a photo, when the file it now points at has such a Smart Preview, but leaves it preview-only, and the next Reload from Disk or Recheck Preview-Only Raws builds the replacement and
 promotes it. A chosen folder that can't be read (an unplugged drive) does not hold back a RAW other than
 ORF: it is promoted without a replacement, and a content-only preview there without decoder facts is not used
 afterwards. An ORF waits for that folder on Recheck Preview-Only Raws, because its preview-derived Smart Preview

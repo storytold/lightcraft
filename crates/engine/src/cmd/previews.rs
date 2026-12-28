@@ -1888,8 +1888,11 @@ impl PromotionCheck {
         }
         let mut path = crate::smart::PreviewPath::new(&self.dir, &sensor);
         path.require_facts();
-        // the photo's own identities as it is now: the preview interpretation and the content-only one
-        let old = crate::smart::PreviewPath::new(&self.dir, &self.photo);
+        // the identities the photo has after the commit if it stays preview-only (the probed file's, as Relink and a
+        // Reload record it): a Smart Preview of other content is no reason to hold, and Relink and the next Reload agree
+        let mut held = sensor.clone();
+        held.preview_only.clone_from(&self.photo.preview_only);
+        let old = crate::smart::PreviewPath::new(&self.dir, &held);
         let mut candidates = path.candidates();
         candidates.extend(old.candidates());
         let before = proxy_identities(&candidates)?;
@@ -1947,6 +1950,10 @@ pub(super) fn promotion_upgrade(
             };
             let hash = info.content_hash.as_deref().ok_or("cannot verify the probed original; try again")?;
             let bytes = crate::import::with_verified_source(original_path, hash, || encode_smart(&path, original.load_source()?, lens_key))?;
+            // a stop during the decode writes nothing: the photo stays preview-only
+            if cancel.load(Ordering::Relaxed) {
+                return Err("stopped before the Smart Preview was replaced".into());
+            }
             Some(bytes)
         } else {
             None

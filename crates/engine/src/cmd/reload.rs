@@ -31,8 +31,12 @@ pub struct Item {
     /// Same-file family members, including implicit fallback targets.
     pub(crate) source_targets: Vec<PhotoId>,
     /// Photos whose promotion from preview-only to sensor decoding waits (their old Smart Preview could not be
-    /// replaced), with why. They take the file's other facts and stay preview-only.
+    /// replaced, or the promotion step's check does not cover them: [`Item::promotion`]), with why. They take the file's other facts and stay preview-only.
     pub(crate) held: std::collections::HashMap<PhotoId, String>,
+    /// What the promotion step checked ([`upgrade_job`], the preview-only recheck): [`Item::read_ops`] promotes a
+    /// photo only on this evidence. `None` when no such step ran.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) promotion: Option<Promotion>,
     /// The read keeps every camera and lens name the catalog has (the preview-only recheck): a metadata target's are
     /// only filled where empty, and the other photos keep theirs. Otherwise a metadata target takes the names the file
     /// states, and another photo's name follows the file where it was the shared one. [`Item::read_ops`] also sets it
@@ -44,7 +48,39 @@ pub struct Item {
     pub ticket: u64,
 }
 
+/// The evidence a promotion step leaves for [`Item::read_ops`]: the Smart Previews folder it checked (its epoch)
+/// and the photos it cleared there.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Promotion {
+    folder: u64,
+    cleared: HashSet<PhotoId>,
+}
+
 impl Item {
+    /// A photo is promoted from preview-only only when the step's check covers it and the folder is still the one it
+    /// checked; any other (a virtual copy made since, every photo once the folder changed) is held for the next
+    /// Reload or recheck, with why.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn hold_unchecked(&mut self, s: &Session, info: &ProbeInfo) {
+        let Some(promotion) = &self.promotion else { return };
+        if info.preview_only.is_some() || s.media.smart_dir.is_none() {
+            return;
+        }
+        let moved = s.media.smart_folder_epoch.load(Ordering::SeqCst) != promotion.folder;
+        for id in &self.source_targets {
+            if self.held.contains_key(id)
+                || (!moved && promotion.cleared.contains(id))
+                || s.catalog.photo(*id).is_none_or(|p| p.preview_only.is_none())
+            {
+                continue;
+            }
+            let why =
+                if moved { "The Smart Previews folder changed. Try again." } else { "Not checked by this read: Reload it again to decode the raw." };
+            self.held.insert(*id, why.to_owned());
+        }
+    }
+
     /// Find a representative of the still-matching targets, including implicit same-file copies.
     pub(crate) fn current_representative(&mut self, s: &Session) -> Option<PhotoId> {
         if self.library != s.library_generation() {
@@ -71,6 +107,8 @@ impl Item {
         let newer_metadata = |id: &PhotoId| s.reload_tickets.metadata_applied.get(id).is_some_and(|latest| *latest > self.ticket);
         if self.source_is_current(&s.reload_tickets) {
             self.metadata_targets.retain(|id| !newer_metadata(id));
+            #[cfg(not(target_arch = "wasm32"))]
+            self.hold_unchecked(s, info);
             let targets = self.source_targets.iter().map(|id| crate::cmd::convert::ReloadTarget {
                 id: *id,
                 held: self.held.contains_key(id),
@@ -206,6 +244,8 @@ pub(crate) fn plan_ids(s: &mut Session, ids: Vec<PhotoId>) -> Vec<Item> {
                 metadata_targets: vec![id],
                 source_targets: vec![id],
                 held: Default::default(),
+                #[cfg(not(target_arch = "wasm32"))]
+                promotion: None,
                 keep_names: false,
                 family,
                 library,
@@ -282,13 +322,21 @@ pub fn upgrade_job(
     s: &mut Session,
     items: &[Item],
 ) -> impl FnOnce(&mut [Item], &mut [std::result::Result<ProbeInfo, String>], &AtomicBool) + Send + use<> {
-    let upgrades = file_upgrades(s, items, false);
+    let (folder, upgrades) = file_upgrades(s, items, false);
     move |items, results, cancel| {
+        for item in items.iter_mut() {
+            item.promotion = Some(Promotion { folder, cleared: HashSet::new() });
+        }
         for (i, id, upgrade) in upgrades {
-            if let (Some(item), Some(Ok(info))) = (items.get_mut(i), results.get(i))
-                && let Err(reason) = upgrade(info, cancel)
-            {
-                item.held.insert(id, reason);
+            if let (Some(item), Some(Ok(info))) = (items.get_mut(i), results.get(i)) {
+                match upgrade(info, cancel) {
+                    Ok(()) => {
+                        item.promotion.get_or_insert_with(|| Promotion { folder, cleared: HashSet::new() }).cleared.insert(id);
+                    }
+                    Err(reason) => {
+                        item.held.insert(id, reason);
+                    }
+                }
             }
         }
     }
@@ -308,7 +356,9 @@ fn file_upgrades(
     s: &mut Session,
     items: &[Item],
     with_orf: bool,
-) -> Vec<(usize, PhotoId, impl FnOnce(&ProbeInfo, &AtomicBool) -> std::result::Result<(), String> + Send + use<>)> {
+) -> (u64, Vec<(usize, PhotoId, impl FnOnce(&ProbeInfo, &AtomicBool) -> std::result::Result<(), String> + Send + use<>)>) {
+    // the folder the jobs below capture (this thread advances it, so it is the same value)
+    let folder = s.media.smart_folder_epoch.load(Ordering::SeqCst);
     let mut items = items.to_vec();
     include_same_file_copies(s, items.iter_mut());
     let mut upgrades = Vec::new();
@@ -319,7 +369,7 @@ fn file_upgrades(
             }
         }
     }
-    upgrades
+    (folder, upgrades)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -327,16 +377,24 @@ pub(super) fn recheck_upgrades(
     s: &mut Session,
     items: &[Item],
 ) -> impl FnOnce(&mut [(Item, std::result::Result<ProbeInfo, String>)]) -> Vec<(PhotoId, String)> + Send + use<> {
-    let upgrades = file_upgrades(s, items, true);
+    let (folder, upgrades) = file_upgrades(s, items, true);
     move |results| {
         let cancel = AtomicBool::new(false);
         let mut deferred = Vec::new();
+        for (item, _) in results.iter_mut() {
+            item.promotion = Some(Promotion { folder, cleared: HashSet::new() });
+        }
         for (i, id, upgrade) in upgrades {
-            if let Some((item, Ok(info))) = results.get_mut(i).map(|(item, result)| (item, &*result))
-                && let Err(reason) = upgrade(info, &cancel)
-            {
-                deferred.push((id, reason.clone()));
-                item.held.insert(id, reason);
+            if let Some((item, Ok(info))) = results.get_mut(i).map(|(item, result)| (item, &*result)) {
+                match upgrade(info, &cancel) {
+                    Ok(()) => {
+                        item.promotion.get_or_insert_with(|| Promotion { folder, cleared: HashSet::new() }).cleared.insert(id);
+                    }
+                    Err(reason) => {
+                        deferred.push((id, reason.clone()));
+                        item.held.insert(id, reason);
+                    }
+                }
             }
         }
         deferred
