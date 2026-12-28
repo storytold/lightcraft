@@ -271,6 +271,7 @@ impl crate::Session {
             cache_generation: self.media.rendered.generation(),
             profiles: None,
             source_key: Some(source_key),
+            last_read: self.reload_tickets.last_read(&p),
             photo: id,
             level,
             source,
@@ -410,6 +411,7 @@ impl crate::Session {
             cache_generation: self.media.rendered.generation(),
             profiles: None,
             source_key: Some(super::quick::source_identity(&p, &settings)),
+            last_read: self.reload_tickets.last_read(&p),
             photo: id,
             level,
             source,
@@ -487,6 +489,7 @@ impl crate::Session {
             cache_generation: self.media.rendered.generation(),
             profiles: None,
             source_key: Some(super::quick::source_identity(&p, &settings)),
+            last_read: self.reload_tickets.last_read(&p),
             photo: id,
             level,
             source,
@@ -850,7 +853,7 @@ impl crate::Session {
     /// has wrong is corrected too ([`Self::learn_as_shot_wb`]).
     pub fn accept(&mut self, r: &RenderResult) {
         if let Some(shape) = r.decoded {
-            self.learn_shape(r.photo, r.source_key, shape);
+            self.learn_shape(r.photo, r.source_key, r.last_read, shape);
         }
         if let Some(info) = self.cache_source(r) {
             self.learn_as_shot_wb(r.photo, info);
@@ -859,10 +862,11 @@ impl crate::Session {
         self.drop_outdated_views(r.photo);
     }
 
-    /// Photo `id`'s original decoded to `shape`, on a worker whose job had `source_key`. (A decode of the file as it was
-    /// before a reload says nothing about the photo now.)
-    fn learn_shape(&mut self, id: PhotoId, source_key: Option<Hash128>, shape: super::DecodedShape) {
-        if self.catalog.photo(id).is_some_and(|p| source_key == Some(super::quick::source_identity(p, &p.develop))) {
+    /// Photo `id`'s original decoded to `shape`, on a worker whose job had `source_key` and `last_read`. (A decode of the
+    /// file as it was before a reload says nothing about the photo now.)
+    fn learn_shape(&mut self, id: PhotoId, source_key: Option<Hash128>, last_read: u64, shape: super::DecodedShape) {
+        let Some(p) = self.catalog.photo(id) else { return };
+        if source_key == Some(super::quick::source_identity(p, &p.develop)) && last_read == self.reload_tickets.last_read(p) {
             self.media.learn_shape(id, shape);
         }
     }
@@ -871,8 +875,8 @@ impl crate::Session {
     /// a build lists as `wrongSize` then says so everywhere, and none of its older views is shown.
     pub(crate) fn learn_built_shapes(&mut self) {
         let found = std::mem::take(&mut *self.media.built_shapes.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-        for (id, source_key, shape) in &found {
-            self.learn_shape(*id, *source_key, *shape);
+        for (id, source_key, last_read, shape) in &found {
+            self.learn_shape(*id, *source_key, *last_read, *shape);
         }
         for (id, ..) in found {
             self.drop_outdated_views(id);
@@ -925,7 +929,9 @@ impl crate::Session {
         if !src.fits_profiles(crate::camera_profiles::profiles_key()) {
             return None;
         }
-        if src.infrared != uses_infrared(p, &p.develop) || r.source_key.is_some_and(|key| super::quick::source_identity(p, &p.develop) != key) {
+        // (a file put back as the catalog has it keeps the identity, but not what was decoded of the one in its place)
+        let outdated = |key: Hash128| super::quick::source_identity(p, &p.develop) != key || self.reload_tickets.last_read(p) != r.last_read;
+        if src.infrared != uses_infrared(p, &p.develop) || r.source_key.is_some_and(outdated) {
             return None;
         }
         self.keep_source(r.photo, r.level, src.clone()).then_some(())?;
@@ -1009,6 +1015,7 @@ impl crate::Session {
         let p = self.catalog.photo(id)?;
         Some(WbSourceKey {
             identity: super::quick::source_identity(p, &p.develop),
+            last_read: self.reload_tickets.last_read(p),
             hot_pixels: p.develop.removes_hot_pixels(),
             hot_limit: crate::files::hot_pixel_key(&p.develop),
             lens: super::cache::chosen_lens(p),

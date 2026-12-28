@@ -2206,6 +2206,7 @@ impl Session {
             cache_generation: self.media.rendered.generation(),
             profiles: None,
             source_key: None,
+            last_read: 0,
             photo: id,
             level,
             source,

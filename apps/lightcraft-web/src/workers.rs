@@ -174,6 +174,7 @@ struct Busy {
     namespace: u64,
     request_id: u64,
     source_key: Option<Hash128>,
+    last_read: u64,
     cache_generation: u64,
     id: u32,
     slot: Slot,
@@ -332,6 +333,7 @@ impl Workers {
                 let r = RenderResult {
                     request_id: b.request_id,
                     source_key: None,
+                    last_read: 0,
                     photo: b.photo,
                     level: b.level,
                     key: b.key,
@@ -428,6 +430,7 @@ impl Workers {
             RenderResult {
                 request_id: b.request_id,
                 source_key: b.source_key,
+                last_read: b.last_read,
                 photo: b.photo,
                 level: b.level,
                 key: b.key,
@@ -485,6 +488,7 @@ impl RenderOffload for Workers {
             let r = RenderResult {
                 request_id: job.request_id,
                 source_key: job.source_key,
+                last_read: job.last_read,
                 photo: job.photo,
                 level: job.level,
                 key: job.key,
@@ -550,6 +554,7 @@ impl RenderOffload for Workers {
             namespace,
             request_id: job.request_id,
             source_key: job.source_key,
+            last_read: job.last_read,
             cache_generation: job.cache_generation,
             id,
             slot,

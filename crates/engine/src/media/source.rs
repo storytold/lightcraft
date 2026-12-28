@@ -193,12 +193,12 @@ impl Twin {
 }
 
 /// The size of the picture a photo's original decoded to, before it was made smaller for a preview or thumbnail, and
-/// whether it was developed from raw data.
+/// whether that is the embedded preview of a raw that doesn't decode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecodedShape {
     width: usize,
     height: usize,
-    raw: bool,
+    embedded_preview: bool,
 }
 
 impl DecodedShape {
@@ -208,7 +208,7 @@ impl DecodedShape {
     /// all, which may be trimmed.
     pub(super) fn fits(self, stored: (usize, usize), develops_raw: bool) -> bool {
         let (sw, sh, w, h) = (stored.0 as f64, stored.1 as f64, self.width as f64, self.height as f64);
-        if (develops_raw && !self.raw) || sw < 1.0 || sh < 1.0 || w < 1.0 || h < 1.0 {
+        if (develops_raw && self.embedded_preview) || sw < 1.0 || sh < 1.0 || w < 1.0 || h < 1.0 {
             return true;
         }
         // the side the stored shape gives the picture beside its long one
@@ -290,9 +290,9 @@ impl ShapeWatch {
     }
 }
 
-/// The shapes that preview builds decoded on their threads, each with its job's source key, for the session to learn
-/// ([`crate::Session::learn_built_shapes`]).
-pub(crate) type BuiltShapes = Arc<std::sync::Mutex<Vec<(super::PhotoId, Option<super::Hash128>, DecodedShape)>>>;
+/// The shapes that preview builds decoded on their threads, each with its job's source key and last read, for the
+/// session to learn ([`crate::Session::learn_built_shapes`]).
+pub(crate) type BuiltShapes = Arc<std::sync::Mutex<Vec<(super::PhotoId, Option<super::Hash128>, u64, DecodedShape)>>>;
 
 /// Pixels and the source interpretation learned while decoding; they must be cached together.
 #[derive(Clone)]
@@ -352,7 +352,7 @@ impl DecodedSource {
     pub fn shape(&self) -> Option<DecodedShape> {
         let info = self.original_info()?;
         let (width, height) = info.decoded_size.unwrap_or((self.image.width, self.image.height));
-        Some(DecodedShape { width, height, raw: info.raw })
+        Some(DecodedShape { width, height, embedded_preview: info.embedded_preview })
     }
 
     /// Whether a view rendered from this source may be kept for later sessions: not when the photo's stored size

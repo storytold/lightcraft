@@ -164,7 +164,8 @@ impl WireJob {
         };
         WireJob {
             cache_generation: job.cache_generation,
-            source_identity: job.source_key.map(|key| key.to_string()),
+            // (a reload reads the file again, also when it finds the content the catalog has)
+            source_identity: job.source_key.map(|key| format!("{key}:{}", job.last_read)),
             infrared: match &job.source {
                 SourceRef::File { infrared, .. } => *infrared,
                 SourceRef::Loaded(src) => src.infrared,
@@ -755,13 +756,14 @@ mod tests {
         let id = lightcraft_engine::catalog::PhotoId(r["imported"][0].as_u64().unwrap());
         let replaced = crate::store::png_bytes(96, 64);
         std::fs::write(&file, &replaced).unwrap();
-        let worker = |s: &mut Session, original: &[u8]| {
+        let worker = |s: &mut Session, core: &mut WorkerCore, original: &[u8]| {
             let job = s.thumb_job(id, 64).unwrap();
             let wire = WireJob::from_job(&job, false, "Thumb");
-            let (rendered, shape) = WorkerCore::default().render_decoded(&wire, Some(original)).unwrap();
+            let (rendered, shape) = core.render_decoded(&wire, Some(original)).unwrap();
             lightcraft_engine::media::RenderResult {
                 request_id: job.request_id,
                 source_key: job.source_key,
+                last_read: job.last_read,
                 photo: job.photo,
                 level: job.level,
                 key: job.key,
@@ -776,7 +778,7 @@ mod tests {
                 decoded: serde_json::from_str(&serde_json::to_string(&shape).unwrap()).unwrap(),
             }
         };
-        let late = worker(&mut s, &replaced);
+        let late = worker(&mut s, &mut WorkerCore::default(), &replaced);
         s.accept(&late);
         assert!(s.stored_shape_is_wrong(id));
         // the file changes once more, and the reload reads that one: a third shape, so the late render would be seen
@@ -785,9 +787,25 @@ mod tests {
         s.execute("photo.reload", &serde_json::json!({"ids": [id.0]})).unwrap();
         s.accept(&late);
         assert!(!s.stored_shape_is_wrong(id), "the render was made from the file before the reload");
-        let now = worker(&mut s, &latest);
+        let now = worker(&mut s, &mut WorkerCore::default(), &latest);
         s.accept(&now);
         assert!(!s.stored_shape_is_wrong(id));
+
+        // replaced again and put back before the reload, which then finds the file the catalog has: neither a late render
+        // nor the pixels the worker still holds bring the warning back
+        std::fs::write(&file, &replaced).unwrap();
+        let mut core = WorkerCore::default();
+        let [first, late] = [(); 2].map(|_| worker(&mut s, &mut core, &replaced));
+        s.accept(&first);
+        assert!(s.stored_shape_is_wrong(id));
+        std::fs::write(&file, &latest).unwrap();
+        s.execute("photo.reload", &serde_json::json!({"ids": [id.0]})).unwrap();
+        s.accept(&late);
+        assert!(!s.stored_shape_is_wrong(id), "a render from before the reload");
+        let now = worker(&mut s, &mut core, &latest);
+        assert_eq!(now.source_key, late.source_key, "the catalog has the same file");
+        s.accept(&now);
+        assert!(!s.stored_shape_is_wrong(id), "the worker reads the file again");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

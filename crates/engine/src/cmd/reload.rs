@@ -14,7 +14,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use lightcraft_catalog::{Op, PhotoId, Source};
+use lightcraft_catalog::{Op, Photo, PhotoId, Source};
 use serde_json::{Value, json};
 
 use crate::media::{FileProbe, ProbeInfo};
@@ -138,6 +138,13 @@ impl Tickets {
     /// Keep changed file facts without cancelling an untouched sibling's pending read.
     pub(crate) fn valid(&self, id: PhotoId, ticket: u64) -> bool {
         self.invalidated.get(&id).is_none_or(|cutoff| *cutoff < ticket)
+    }
+
+    /// The Reload or recheck that photo `p` last took its file information from, 0 before any. A decode started before it
+    /// may be of the file that was there then, also when the photo's facts stayed as they were: the file was put back.
+    pub(crate) fn last_read(&self, p: &Photo) -> u64 {
+        let Source::File { path } = &p.source else { return 0 };
+        self.applied.get(&(p.copy_of.unwrap_or(p.id), path.clone())).copied().unwrap_or(0)
     }
 }
 

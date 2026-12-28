@@ -628,7 +628,7 @@ pub(crate) fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&Preview
         };
         let r = j.run_for_preview_build();
         if let (Some(build), Some(shape)) = (build, r.loaded.as_ref().and_then(|l| l.shape())) {
-            build.shapes.lock().unwrap_or_else(PoisonError::into_inner).push((r.photo, r.source_key, shape));
+            build.shapes.lock().unwrap_or_else(PoisonError::into_inner).push((r.photo, r.source_key, r.last_read, shape));
         }
         // a Smart Preview standing in for an original that failed to read is not the original's preview; the
         // photo's other jobs would read the same unreadable file, so they are left

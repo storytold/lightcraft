@@ -62,6 +62,7 @@ impl QuickJob {
         crate::guard::catch("the render", || self.run_unguarded()).unwrap_or_else(|e| RenderResult {
             request_id,
             source_key: None,
+            last_read: 0,
             photo,
             level: SourceLevel::Thumb,
             key,
@@ -82,6 +83,7 @@ impl QuickJob {
         let done = |rendered: Result<Rendered, String>, quick| RenderResult {
             request_id,
             source_key: None,
+            last_read: 0,
             photo,
             level: SourceLevel::Thumb,
             key,

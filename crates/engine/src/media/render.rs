@@ -15,6 +15,9 @@ pub struct RenderJob {
     pub profiles: Option<u64>,
     /// Content identity for validating a decoded source returned after a reload.
     pub source_key: Option<Hash128>,
+    /// The read of the photo's file its facts were last taken from when the job was made
+    /// ([`crate::cmd::reload::Tickets`]): what the job decodes counts only while that is still the last one.
+    pub last_read: u64,
     pub photo: PhotoId,
     pub level: SourceLevel,
     pub source: SourceRef,
@@ -134,6 +137,8 @@ pub struct ScreenFrame {
 pub struct RenderResult {
     pub request_id: u64,
     pub source_key: Option<Hash128>,
+    /// The job's [`RenderJob::last_read`].
+    pub last_read: u64,
     pub photo: PhotoId,
     pub level: SourceLevel,
     pub key: u64,
@@ -144,7 +149,7 @@ pub struct RenderResult {
     /// A source that was loaded by this job (to be inserted into the cache).
     pub loaded: Option<DecodedSource>,
     /// The shape of the original a render worker decoded, whose pixels stay with the worker (`loaded` is `None`). It
-    /// counts while the photo's source is still the one `source_key` names ([`super::Session::accept`]).
+    /// counts while the photo's source is still the one `source_key` and `last_read` name ([`super::Session::accept`]).
     pub decoded: Option<super::DecodedShape>,
     /// Set for a [`QuickJob`]'s stand-in: where the image came from.
     pub quick: Option<QuickSource>,
@@ -416,6 +421,7 @@ impl RenderJob {
         RenderResult {
             request_id: self.request_id,
             source_key: self.source_key,
+            last_read: self.last_read,
             photo: self.photo,
             level: self.level,
             key: self.key,
@@ -506,6 +512,7 @@ impl RenderJob {
             return RenderResult {
                 request_id: self.request_id,
                 source_key: self.source_key,
+                last_read: self.last_read,
                 photo: self.photo,
                 level: self.level,
                 key: self.key,
@@ -538,6 +545,7 @@ impl RenderJob {
             return RenderResult {
                 request_id: self.request_id,
                 source_key: self.source_key,
+                last_read: self.last_read,
                 photo: self.photo,
                 level: self.level,
                 key: self.key,
@@ -573,6 +581,7 @@ impl RenderJob {
             return RenderResult {
                 request_id: self.request_id,
                 source_key: self.source_key,
+                last_read: self.last_read,
                 photo: self.photo,
                 level: self.level,
                 key: self.key,
@@ -621,6 +630,7 @@ impl RenderJob {
                     return RenderResult {
                         request_id: self.request_id,
                         source_key: self.source_key,
+                        last_read: self.last_read,
                         photo: self.photo,
                         level: self.level,
                         key: self.key,
@@ -644,6 +654,7 @@ impl RenderJob {
                     return RenderResult {
                         request_id: self.request_id,
                         source_key: self.source_key,
+                        last_read: self.last_read,
                         photo: self.photo,
                         level: self.level,
                         key: self.key,
@@ -676,6 +687,7 @@ impl RenderJob {
                     return RenderResult {
                         request_id: self.request_id,
                         source_key: self.source_key,
+                        last_read: self.last_read,
                         photo: self.photo,
                         level: self.level,
                         key: self.key,
@@ -706,6 +718,7 @@ impl RenderJob {
                             return RenderResult {
                                 request_id: self.request_id,
                                 source_key: self.source_key,
+                                last_read: self.last_read,
                                 photo: self.photo,
                                 level: self.level,
                                 key: self.key,
@@ -726,6 +739,7 @@ impl RenderJob {
                         return RenderResult {
                             request_id: self.request_id,
                             source_key: self.source_key,
+                            last_read: self.last_read,
                             photo: self.photo,
                             level: self.level,
                             key: self.key,
@@ -822,6 +836,7 @@ impl RenderJob {
                 RenderResult {
                     request_id: self.request_id,
                     source_key: self.source_key,
+                    last_read: self.last_read,
                     photo: self.photo,
                     level: self.level,
                     key: self.key,

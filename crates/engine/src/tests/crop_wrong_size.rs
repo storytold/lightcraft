@@ -266,6 +266,47 @@ fn a_reload_of_the_file_put_back_takes_the_warning_back() {
     assert!(!s.stored_shape_is_wrong(id));
 }
 
+/// What was read of the picture in the photo's place counts for nothing once the photo's own file was put back and
+/// reloaded, whether a render, the White Balance Selector or a build brings it, and whether the warning was there before:
+/// the catalog has the same file as then, so only the reload tells them apart.
+#[test]
+fn a_decode_from_before_the_reload_does_not_bring_the_warning_back() {
+    let dir = TestDir::new("crop-late-after-reload");
+    for warned in [true, false] {
+        let file = dir.join(format!("{warned}.png"));
+        let (mut s, id) = with_portrait(&file);
+        let own = std::fs::read(&file).unwrap();
+        std::fs::write(&file, png(1800, 1200)).unwrap();
+        let [first, late] = [(); 2].map(|_| s.loupe_job(id, 1200, 1200, true).unwrap().run());
+        let selector = s.wb_load_job(id).unwrap().load();
+        let shape = late.loaded.as_ref().and_then(|l| l.shape()).unwrap();
+        if warned {
+            s.accept(&first);
+            assert!(s.stored_shape_is_wrong(id));
+        }
+
+        std::fs::write(&file, own).unwrap();
+        s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
+        let view = s.loupe_job(id, 1200, 1200, true).unwrap();
+        assert_eq!(view.source_key, late.source_key, "the catalog has the same file");
+        s.accept(&view.run());
+        let still_right = |s: &mut Session, what: &str| {
+            assert!(!s.stored_shape_is_wrong(id), "{what}, warned: {warned}");
+            assert!(s.loupe_job(id, 1200, 1200, true).unwrap().cached_view().is_some(), "{what}, warned: {warned}");
+            let shown = s.render_now(id, 800, 800).unwrap().image;
+            assert!(shown.width < shown.height, "{what}, warned: {warned}: {} × {}", shown.width, shown.height);
+        };
+        still_right(&mut s, "reloaded");
+        s.accept(&late);
+        still_right(&mut s, "a render");
+        s.wb_finish_load(selector).unwrap();
+        still_right(&mut s, "the selector");
+        s.media.built_shapes.lock().unwrap().push((id, late.source_key, late.last_read, shape));
+        s.learn_built_shapes();
+        still_right(&mut s, "a build");
+    }
+}
+
 /// A build that renders the thumbnail first and is cancelled before the view still lists the photo, and drops the view.
 #[test]
 fn a_build_cancelled_after_the_thumbnail_still_lists_the_photo() {
@@ -415,14 +456,14 @@ fn a_raw_shown_from_its_embedded_preview_is_not_taken_for_another_shape() {
         let probed = crate::media::ProbeInfo { kind, format, width: 600, height: 400, ..Default::default() };
         s.media.file_probe = Some(Arc::new(move |_| Ok(probed.clone())));
         s.media.file_loader = Some(Arc::new(move |_, _, _| {
-            let info = lightcraft_pipeline::SourceInfo { raw: developed, ..Default::default() };
+            let info = lightcraft_pipeline::SourceInfo { raw: developed, embedded_preview: !developed, ..Default::default() };
             Ok((lightcraft_raster::Rgb32f::filled(600, 338, [0.2; 3]), info))
         }));
         let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
         let id = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
         s.selection = crate::Selection { ids: vec![id], active: Some(id) };
         s.media.reduced_loader = Some(Arc::new(move |_, _, _| {
-            let info = lightcraft_pipeline::SourceInfo { raw: developed, ..Default::default() };
+            let info = lightcraft_pipeline::SourceInfo { raw: developed, embedded_preview: !developed, ..Default::default() };
             Ok((lightcraft_raster::Rgb32f::filled(300, 169, [0.2; 3]), info, true))
         }));
         let thumbnail = s.thumb_job(id, 64).unwrap().run();
@@ -435,6 +476,33 @@ fn a_raw_shown_from_its_embedded_preview_is_not_taken_for_another_shape() {
         // (a plain grey picture has no lines to level)
         let r = s.execute("crop.autoStraighten", &json!({})).unwrap();
         assert_eq!((r["changed"].as_bool(), r["warning"].is_string()), (Some(false), developed), "{r}");
+    }
+}
+
+/// A picture that is no raw, in the place of one, is not the raw's embedded preview: its shape counts, and no view of it
+/// is kept as the raw's.
+#[test]
+fn a_picture_in_the_place_of_a_raw_is_taken_for_another_shape() {
+    let dir = TestDir::new("crop-raw-replaced");
+    let file = dir.join("DSC_0028.dng");
+    std::fs::write(&file, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+    assert!(s.catalog.photo(id).unwrap().develops_raw());
+    for replaced in [false, true] {
+        if replaced {
+            std::fs::write(&file, png(400, 601)).unwrap();
+            s.media.forget(id);
+            s.media.rendered.clear();
+        }
+        let job = s.loupe_job(id, 800, 800, true).unwrap();
+        let (cache, key) = job.view_cache.clone().unwrap();
+        let done = job.run();
+        assert!(done.rendered.is_ok());
+        assert_eq!(cache.get(key).is_none(), replaced);
+        s.accept(&done);
+        assert_eq!(s.stored_shape_is_wrong(id), replaced);
     }
 }
 
