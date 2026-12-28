@@ -269,6 +269,16 @@ pub fn validate_base_url(base_url: &str) -> Result<(), Error> {
     parse_base_url(base_url).map(|_| ())
 }
 
+/// Whether requests to `base_url`, the API key with them, cross a network unencrypted: an `http://` address of
+/// another computer. `false` for an address that can't be used (yet: it may be half typed).
+#[must_use]
+pub fn sends_key_unencrypted(base_url: &str) -> bool {
+    let this_computer = |host: &str| {
+        host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|address| address.to_canonical().is_loopback())
+    };
+    parse_base_url(base_url).is_ok_and(|url| !url.tls && !this_computer(&url.host))
+}
+
 fn parse_base_url(base_url: &str) -> Result<Url, Error> {
     let base = Url::parse(base_url).map_err(|e| Error::Transport(e.to_string()))?;
     if base.path.contains('?') {
