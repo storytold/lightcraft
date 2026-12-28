@@ -3174,16 +3174,19 @@ impl Session {
                     } else if let Some((aw, ah)) = fit.aspect {
                         // Only the lock travelled. A crop that already has its shape (locking a crop
                         // Auto Sync carried, as it is) stays where it is; any other is centred in the
-                        // target's own rotated frame. The shape is the active crop's own as well as the
-                        // lock's: `current` rounds the lock to hundredths of the active photo's pixels,
-                        // which a larger photo magnifies.
+                        // target's own rotated frame. A lock that is the active crop's shape rounded to
+                        // hundredths of its pixels (`current`) also stands for that exact shape: a
+                        // larger photo magnifies the rounding. An Original lock the refit made this
+                        // photo's own is another shape.
                         let ratio = aw as f64 / ah as f64;
                         let own = synced.crop.geometry.rect_px(to.0, to.1);
-                        let locked_from = new.crop.geometry.rect_px(from.0, from.1).aspect();
+                        let active = new.crop.geometry.rect_px(from.0, from.1);
+                        let near = |a: f64, b: f64, tolerance: f64| (a - b).abs() <= tolerance * b;
+                        let rounded_from_active = near(ratio, active.aspect(), 0.01 / active.width() + 0.01 / active.height());
                         let fitted = own.fit_aspect(ratio);
                         let shaped = !own.is_empty()
                             && own.aspect().is_finite()
-                            && ((own.aspect() - locked_from).abs() <= 1e-9 * locked_from
+                            && ((rounded_from_active && near(own.aspect(), active.aspect(), 1e-9))
                                 || ((own.width() - fitted.width()).abs() <= 0.5 && (own.height() - fitted.height()).abs() <= 0.5));
                         if !shaped {
                             synced.crop.geometry = lightcraft_geom::crop_fit_angle(to.0, to.1, synced.crop.geometry.angle, Some(ratio));

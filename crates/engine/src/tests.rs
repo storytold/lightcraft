@@ -1847,6 +1847,27 @@ fn auto_sync_lock_keeps_a_carried_crop_on_a_photo_of_another_resolution() {
     assert_eq!(crop.geometry, carried);
 }
 
+/// An Original lock is each photo's own shape: a target's crop of the active photo's shape doesn't
+/// have it, so it is fitted.
+#[test]
+fn auto_sync_of_an_original_lock_fits_a_crop_shaped_like_the_active_photo() {
+    for aspect in ["original", "toggle"] {
+        let mut s = demo();
+        let (a, _, tall) = photos_by_shape(&mut s);
+        s.execute("library.select", &json!({"ids": [tall.0]})).unwrap();
+        s.execute("crop.aspect", &json!({"aspect": [3, 2]})).unwrap();
+        s.execute("crop.aspect", &json!({"aspect": "free"})).unwrap();
+        assert!((crop_px(&s, tall).aspect() - crop_px(&s, a).aspect()).abs() < 1e-9);
+        s.execute("library.select", &json!({"ids": [a.0, tall.0], "active": a.0})).unwrap();
+        s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+        s.execute("crop.aspect", &json!({"aspect": aspect})).unwrap();
+        let (w, h) = s.develop_of(tall).unwrap().crop.aspect.unwrap();
+        assert!(w < h, "the portrait's own Original lock: {w}:{h}");
+        let r = crop_px(&s, tall);
+        assert!((r.aspect() - w as f64 / h as f64).abs() < 1e-6, "{aspect}: {r:?} under {w}:{h}");
+    }
+}
+
 #[test]
 fn auto_sync_toggle_centres_the_target_then_preserves_its_geometry_on_unlock() {
     let mut s = demo();
