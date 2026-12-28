@@ -626,13 +626,17 @@ impl LightcraftApp {
     }
 
     /// The engine's check of the `interaction` a call names, for a command of the engine that the app may carry out
-    /// itself: a call the engine would refuse starts nothing (issue #7190). The status says why, as after any refusal.
+    /// itself: a call the engine would refuse starts nothing (issue #7190), and is told as any refusal is.
     pub(crate) fn check_interaction(&mut self, id: &str, params: &Value) -> Result<(), CommandError> {
         let checked = id != "develop.beginInteraction" && params.get("interaction").is_some() && lightcraft_engine::find_command(id).is_some();
         if !checked {
             return Ok(());
         }
-        self.session.check_interaction_param(id, params).map_err(CommandError::from).inspect_err(|e| self.ui.status = e.message.clone())
+        let refused = self.session.check_interaction_param(id, params).map(|()| Value::Null).map_err(CommandError::from);
+        if refused.is_err() {
+            self.after_command(id, params, &refused);
+        }
+        refused.map(drop)
     }
 
     fn run_command(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {

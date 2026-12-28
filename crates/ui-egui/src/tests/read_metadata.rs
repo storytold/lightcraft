@@ -111,4 +111,10 @@ fn background_commands_that_name_an_ended_interaction_do_not_start() {
         }
     }
     assert!(started.is_empty(), "{started:?}");
+    // a refused paste says why in the window, whoever asked for it
+    let told = |h: &mut crate::headless::Headless| h.app.ui.toast.take().is_some_and(|t| t.0.contains("interaction"));
+    told(&mut h);
+    assert!(h.app.run("develop.paste", json!({"interaction": ended})).is_err() && told(&mut h));
+    h.request("engine.execute", json!({"command": "develop.paste", "params": {"interaction": ended}}), std::time::Duration::from_secs(30));
+    assert!(told(&mut h));
 }
