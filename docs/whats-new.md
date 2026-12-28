@@ -434,6 +434,10 @@
 - When a photo's denoised picture was deleted while Build Previews ran, the build kept the photo without the denoise as
   its preview and counted it as built. It now keeps nothing and counts the photo as failed (issue #7260).
 
+### Virtual copies from a Lightroom catalog
+- A new virtual copy of a photo you already have no longer lists that photo's **History** steps and **Versions** as its
+  own.
+
 ### Reading a camera again keeps a library photo's original
 - A photo's only file could be deleted, or replaced by another shot of the same name, when a camera connected by cable
   was read again. It happened when the library had added the file from LightCraft's temporary camera folder through a
