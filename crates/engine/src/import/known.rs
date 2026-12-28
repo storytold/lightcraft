@@ -22,12 +22,41 @@ pub(crate) enum FileIdentity {
     FileId(u64, [u8; 16]),
     #[cfg(not(unix))]
     Resolved(String),
+    /// A file of a host without a file system (the web build keeps originals in browser storage): its logical path,
+    /// as [`super::job::normalize_import_path`] writes it. No other path reaches it.
+    Logical(String),
+}
+
+/// Why a file's identity was not read ([`FileIdentity::read`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unread {
+    /// Nothing is at that path (the file or a folder on the way is not there): it is no file at hand.
+    Missing,
+    /// The file may be there but can't be looked at (no permission on a folder on the way, a share that fails).
+    Unreadable,
+    /// The host has no file system: the path is a logical one ([`FileIdentity::Logical`]).
+    NoFileSystem,
+}
+
+impl From<std::io::Error> for Unread {
+    fn from(e: std::io::Error) -> Self {
+        match e.kind() {
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => Self::Missing,
+            std::io::ErrorKind::Unsupported => Self::NoFileSystem,
+            _ => Self::Unreadable,
+        }
+    }
 }
 
 impl FileIdentity {
-    /// The identity of the file at `path` (a link is followed), or `None` when it can't be reached. (Asked of the disk:
-    /// one stat on Unix; on Windows one open of the file, a round trip to the server on a share.)
+    /// The identity of the file at `path` by the rule of [`identity`], or `None` when it can't be told.
     pub(crate) fn of(path: &str) -> Option<Self> {
+        identity(path, Self::read).ok()
+    }
+
+    /// The identity the disk gives the file at `path` (a link is followed), or why there is none. (Asked of the disk:
+    /// one stat on Unix; on Windows one open of the file, a round trip to the server on a share.)
+    pub(crate) fn read(path: &str) -> Result<Self, Unread> {
         #[cfg(test)]
         if let Some(stand_in) = tests::stand_in(path) {
             return stand_in;
@@ -35,8 +64,8 @@ impl FileIdentity {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let meta = std::fs::metadata(path).ok()?;
-            Some(Self::Inode(meta.dev(), meta.ino()))
+            let meta = std::fs::metadata(path)?;
+            Ok(Self::Inode(meta.dev(), meta.ino()))
         }
         #[cfg(not(unix))]
         {
@@ -44,9 +73,9 @@ impl FileIdentity {
             if let Ok(file) = crate::read_file::open_for_read(path)
                 && let Some((volume, id)) = lightcraft_catalog::safe_file::open_file_id(&file)
             {
-                return Some(Self::FileId(volume, id));
+                return Ok(Self::FileId(volume, id));
             }
-            Some(Self::Resolved(std::fs::canonicalize(path).ok()?.to_string_lossy().to_lowercase()))
+            Ok(Self::Resolved(std::fs::canonicalize(path)?.to_string_lossy().to_lowercase()))
         }
     }
 
@@ -60,6 +89,7 @@ impl FileIdentity {
             Self::FileId(..) => false,
             #[cfg(not(unix))]
             Self::Resolved(_) => true,
+            Self::Logical(_) => false,
         }
     }
 }
@@ -72,11 +102,23 @@ pub(crate) struct CantTell;
 /// The one rule for "is the file at `path` one of the known files", wherever the answer "another file" would make a
 /// second record of a file or remove a file a photo uses (Restore's relink, a file ticked to import anyway, a Move's
 /// source before the library is saved and after): told by [`FileIdentity`], whatever the file's link count. A file
-/// with one link still has other paths than its spellings, through another mount of its volume. `CantTell` when its
-/// identity can't be read: the caller then does what keeps every file (Restore doesn't relink, a Move keeps the source,
-/// a ticked file is not imported anyway).
-pub(crate) fn identity(path: &str, read: fn(&str) -> Option<FileIdentity>) -> Result<FileIdentity, CantTell> {
-    read(path).ok_or(CantTell)
+/// with one link still has other paths than its spellings, through another mount of its volume. On a host without a
+/// file system a path is a logical one and names one file: its identity is that path ([`FileIdentity::Logical`]).
+/// `CantTell` when its identity can't be read: the caller then does what keeps every file (Restore doesn't relink, a
+/// Move keeps the source, a ticked file is not imported anyway).
+pub(crate) fn identity(path: &str, read: Reader) -> Result<FileIdentity, CantTell> {
+    resolve(path, read).map_err(|_| CantTell)
+}
+
+/// How a file's identity is read: [`FileIdentity::read`], or in tests a file system that gives none.
+pub(crate) type Reader = fn(&str) -> Result<FileIdentity, Unread>;
+
+/// [`identity`], keeping why there is none: `Missing` (no file there) is told from a file that can't be looked at.
+fn resolve(path: &str, read: Reader) -> Result<FileIdentity, Unread> {
+    match read(path) {
+        Err(Unread::NoFileSystem) => Ok(FileIdentity::Logical(super::job::normalize_import_path(path))),
+        other => other,
+    }
 }
 
 /// [`identity`]'s answer for two identities: the same file, another file, or `CantTell` when both are names only and
@@ -99,7 +141,7 @@ pub(crate) fn one_file(a: &Path, b: &Path) -> Option<bool> {
     if key_a == key_b {
         return Some(true);
     }
-    let read = |p: &Path| identity(&p.to_string_lossy(), FileIdentity::of).ok();
+    let read = |p: &Path| FileIdentity::of(&p.to_string_lossy());
     compare(&read(a)?, &read(b)?).ok()
 }
 
@@ -152,8 +194,11 @@ pub(crate) struct KnownFiles {
     identified: usize,
     /// The library photos' files that have only their resolved path for an identity ([`FileIdentity::names_only`]).
     names_only: Vec<FileIdentity>,
-    /// How a file's identity is read: [`FileIdentity::of`], or in tests a file system that gives none.
-    identity: fn(&str) -> Option<FileIdentity>,
+    /// A library record's file (browsed ones included) may be there but its identity can't be read
+    /// ([`Unread::Unreadable`]): any file may be that one.
+    unreadable: bool,
+    /// How a file's identity is read: [`FileIdentity::read`], or in tests a file system that gives none.
+    identity: Reader,
     /// How many identities were read so far.
     #[cfg(test)]
     identities_read: usize,
@@ -177,18 +222,19 @@ impl KnownFiles {
             by_identity: HashMap::new(),
             identified: 0,
             names_only: Vec::new(),
-            identity: FileIdentity::of,
+            unreadable: false,
+            identity: FileIdentity::read,
             #[cfg(test)]
             identities_read: 0,
         }
     }
 
-    fn read_identity(&mut self, path: &str) -> Option<FileIdentity> {
+    fn read_identity(&mut self, path: &str) -> Result<FileIdentity, Unread> {
         #[cfg(test)]
         {
             self.identities_read += 1;
         }
-        (self.identity)(path)
+        resolve(path, self.identity)
     }
 
     fn push(&mut self, file: KnownFile) {
@@ -231,20 +277,23 @@ impl KnownFiles {
     /// `CantTell` when it can't be told by the rule of [`identity`].
     pub(crate) fn find(&mut self, path: &str, thorough: bool) -> Result<Vec<KnownFile>, CantTell> {
         self.list_library();
-        let Some(key) = self.keys.key(Path::new(path)) else { return if thorough { Err(CantTell) } else { Ok(Vec::new()) } };
+        // (a path without a key may still have an identity, a logical path on a host without a file system: a thorough
+        // lookup asks it below)
+        let key = self.keys.key(Path::new(path));
         if thorough {
             for i in self.swept..self.files.len() {
                 self.key_of(i);
             }
             self.swept = self.files.len();
         } else {
-            let mut names: Vec<String> = name_of(Path::new(path)).into_iter().chain(name_of(&key)).collect();
+            let Some(key) = &key else { return Ok(Vec::new()) };
+            let mut names: Vec<String> = name_of(Path::new(path)).into_iter().chain(name_of(key)).collect();
             names.dedup();
             for i in names.iter().flat_map(|n| self.by_name.get(n).cloned().unwrap_or_default()).collect::<Vec<_>>() {
                 self.key_of(i);
             }
         }
-        let mut found: Vec<usize> = self.by_key.get(&key).cloned().unwrap_or_default();
+        let mut found: Vec<usize> = key.and_then(|key| self.by_key.get(&key).cloned()).unwrap_or_default();
         // Another name or mount of the file: told by identity, always where a miss would make a second photo or remove
         // a photo's file; otherwise only for a file with more than one link, the one kind a label can miss cheaply.
         if thorough || lightcraft_catalog::safe_file::has_multiple_links(Path::new(path)) {
@@ -254,12 +303,18 @@ impl KnownFiles {
             }
             let asked = identity(path, self.identity);
             for i in self.identified..self.files.len() {
-                let Some((file, photo)) = self.files.get(i).map(|f| (f.path.clone(), f.record.is_some() && !f.local)) else { continue };
-                if let Some(id) = self.read_identity(&file) {
-                    if photo && id.names_only() {
-                        self.names_only.push(id.clone());
+                let Some((file, record, local)) = self.files.get(i).map(|f| (f.path.clone(), f.record.is_some(), f.local)) else { continue };
+                match self.read_identity(&file) {
+                    Ok(id) => {
+                        if record && !local && id.names_only() {
+                            self.names_only.push(id.clone());
+                        }
+                        self.by_identity.entry(id).or_default().push(i);
                     }
-                    self.by_identity.entry(id).or_default().push(i);
+                    // (a record's file that may be there, under a folder that can't be looked at: a Move source may be it)
+                    Err(Unread::Unreadable | Unread::NoFileSystem) if record => self.unreadable = true,
+                    // (nothing there: no file at hand is that one; a file of this import is none of the library's)
+                    Err(_) => {}
                 }
             }
             self.identified = self.files.len();
@@ -271,11 +326,12 @@ impl KnownFiles {
             match asked {
                 Ok(id) => {
                     let same = self.by_identity.get(&id).cloned().unwrap_or_default();
-                    // (a library photo's file on a volume without ids may be this one under another name)
+                    // (a library photo's file on a volume without ids may be this one under another name, and so may a
+                    // record's file whose identity can't be read)
                     if thorough
                         && !others(&self.files, &same)
                         && !others(&self.files, &found)
-                        && self.names_only.iter().any(|known| compare(&id, known).is_err())
+                        && (self.unreadable || self.names_only.iter().any(|known| compare(&id, known).is_err()))
                     {
                         return Err(CantTell);
                     }
@@ -313,7 +369,7 @@ impl KnownFiles {
     /// The same, on a file system that gives no identities (no file ids, as on some volumes and shares).
     #[cfg(test)]
     pub(crate) fn without_identities(mut self) -> Self {
-        self.identity = |_| None;
+        self.identity = |_| Err(Unread::Unreadable);
         self
     }
 

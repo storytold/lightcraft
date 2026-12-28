@@ -100,7 +100,7 @@ pub struct ImportOptions {
     /// Files to import although another photo has the same content (the review's hand-ticked
     /// "Duplicate"s): each becomes a new photo. A file the library has (by any spelling of its path, a link, a hard
     /// link or another mount), or one named earlier in this import under another, is never one: it is a path duplicate.
-    /// One whose file identity can't be read can't be told apart, so it is not imported anyway.
+    /// One whose file identity can't be read, or a library photo's, can't be told apart, so it is not imported anyway.
     pub import_anyway: std::collections::HashSet<String>,
 }
 

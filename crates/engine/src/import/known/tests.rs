@@ -5,17 +5,21 @@ use std::sync::Arc;
 
 use lightcraft_catalog::{Catalog, Op, Photo, PhotoId, Source};
 
-use super::{CantTell, FileIdentity, KnownFiles, one_file};
+use super::{CantTell, FileIdentity, KnownFiles, Unread, one_file};
 use crate::tests::TestDir;
 
 /// A file system standing in for mounts in every test, on every platform, read by [`FileIdentity::of`]: a path through a
 /// folder named `alias-of-<name>` reaches the file at the same path through the folder `<name>` beside it (a second
-/// mount of that folder: another path, one link, the same file), and a file under a folder named `no-identity` has no
-/// identity. `None`: the path is an ordinary one.
-pub(super) fn stand_in(path: &str) -> Option<Option<FileIdentity>> {
+/// mount of that folder: another path, one link, the same file), a file under a folder named `no-identity` has no
+/// identity (it can't be looked at), and a path under `web/` is a browser-stored original of a host without a file
+/// system. `None`: the path is an ordinary one.
+pub(super) fn stand_in(path: &str) -> Option<Result<FileIdentity, Unread>> {
     let path = std::path::Path::new(path);
     if path.components().any(|c| c.as_os_str() == "no-identity") {
-        return Some(None);
+        return Some(Err(Unread::Unreadable));
+    }
+    if path.starts_with("web") {
+        return Some(Err(Unread::NoFileSystem));
     }
     let mut reached = std::path::PathBuf::new();
     let mut aliased = false;
@@ -28,7 +32,7 @@ pub(super) fn stand_in(path: &str) -> Option<Option<FileIdentity>> {
             None => reached.push(c.as_os_str()),
         }
     }
-    aliased.then(|| FileIdentity::of(&reached.to_string_lossy()))
+    aliased.then(|| FileIdentity::read(&reached.to_string_lossy()))
 }
 
 /// A library with one photo record per `(path, local, deleted)`, ids from 1.
@@ -235,4 +239,40 @@ fn a_bind_mount_of_a_library_folder_reaches_the_same_file() {
     let mut known = KnownFiles::new(Some(library(&[(&s(&photo), false, false)])));
     assert_eq!(known.same_file(&s(&other), false, true).unwrap().and_then(|f| f.record), Some(PhotoId(1)));
     assert_eq!(one_file(&other, &photo), Some(true));
+}
+
+/// Two names of one content in browser storage (the web build: no file system, `web/<hash>/<name>`) are two files:
+/// told by their logical paths, not "can't tell", so a tick on the second is followed. Its own path is still itself.
+#[test]
+fn a_browser_stored_original_is_told_by_its_logical_path() {
+    let (stored, other) = ("web/abc/a.png", "web/abc/b.png");
+    let mut known = KnownFiles::new(Some(library(&[(stored, false, false)])));
+    assert_eq!(known.same_file(other, false, true), Ok(None), "another name is another file");
+    assert_eq!(known.find(stored, true).unwrap().into_iter().filter_map(|f| f.record).collect::<Vec<_>>(), vec![PhotoId(1)]);
+    assert_eq!(FileIdentity::of(other), Some(FileIdentity::Logical(other.to_owned())));
+    // an earlier file of this import with that logical path is that file
+    let mut known = KnownFiles::new(None);
+    known.note(other);
+    assert_eq!(known.find(other, true).unwrap().len(), 1);
+}
+
+/// A Move source whose library record (a browsed one included) can't be looked at (a folder on its way lost its
+/// permission) may be that record's file: can't tell, so the Move keeps it. A record whose file is not there at all
+/// is no file at hand and changes nothing.
+#[test]
+fn a_record_whose_file_cant_be_looked_at_makes_a_thorough_lookup_cant_tell() {
+    let dir = TestDir::new("known-unreadable-record");
+    let (lib, hidden) = (dir.join("lib"), dir.join("no-identity"));
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::create_dir_all(&hidden).unwrap();
+    let source = lib.join("a.png");
+    std::fs::write(&source, b"one").unwrap();
+    std::fs::write(hidden.join("a.png"), b"one").unwrap();
+    for local in [true, false] {
+        let mut known = KnownFiles::new(Some(library(&[(&s(&hidden.join("a.png")), local, false)])));
+        assert_eq!(known.find(&s(&source), true), Err(CantTell), "local {local}");
+        assert_eq!(known.find(&s(&source), false), Ok(Vec::new()), "a label asks no identity");
+    }
+    let mut known = KnownFiles::new(Some(library(&[(&s(&dir.join("gone").join("a.png")), true, false)])));
+    assert_eq!(known.find(&s(&source), true), Ok(Vec::new()), "a missing record's file is not this one");
 }

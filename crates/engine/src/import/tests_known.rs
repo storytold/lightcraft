@@ -159,3 +159,23 @@ fn a_batch_cancel_stopped_before_a_file_is_cut_short() {
     assert_eq!(out.items.len(), 1, "only the known file has its item");
     assert!(out.cut_short, "the new file was left undone");
 }
+
+/// The web build keeps originals in browser storage under `web/<hash>/<name>` (no file system). A second name of a
+/// library photo's bytes ticked to import anyway is imported: told from the photo by its logical path, not skipped as
+/// a content duplicate because its file can't be looked at on a disk.
+#[test]
+fn a_browser_stored_original_ticked_to_import_anyway_is_imported() {
+    let mut s = Session::new();
+    s.media.file_probe = Some(std::sync::Arc::new(|_: &str| {
+        Ok(ProbeInfo { format: "PNG".into(), width: 6, height: 4, file_size: 8, content_hash: Some("same-bytes".into()), ..Default::default() })
+    }));
+    let (stored, other) = ("web/abc/a.png", "web/abc/b.png");
+    let r = s.execute("library.import", &serde_json::json!({"paths": [stored]})).unwrap();
+    assert_eq!(s.catalog.photos().count(), 1, "{r}");
+    let r = s.execute("library.import", &serde_json::json!({"paths": [other], "importAnyway": [other]})).unwrap();
+    assert_eq!(r["importedAnyway"], 1, "{r}");
+    assert_eq!(s.catalog.photos().count(), 2, "{r}");
+    // without the tick it is a content duplicate as before
+    let r = s.execute("library.import", &serde_json::json!({"paths": ["web/abc/c.png"]})).unwrap();
+    assert_eq!(s.catalog.photos().count(), 2, "{r}");
+}

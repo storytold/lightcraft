@@ -211,7 +211,7 @@ impl RestorePaths {
             return true;
         }
         // (the rule of [`super::known::identity`]: a file that can't be told apart is never relinked onto)
-        let Ok(id) = super::known::identity(path, FileIdentity::of) else { return true };
+        let Ok(id) = super::known::identity(path, FileIdentity::read) else { return true };
         if self.identities.contains(&id) || self.base.as_ref().is_some_and(|base| base.identities.contains(&id)) {
             return true;
         }
