@@ -47,12 +47,17 @@ its place, its albums and its favorite mark. Photos keeps the content the pictur
 was rendered from, when it was sent), the photos chosen by hand and the photos taken out. It is not part of the
 catalog: the ids mean nothing on another Mac. A library opened on a second Mac starts with no copies there.
 
-LightCraft decides what is in Photos. Each sync first asks Photos which copies are still there; a copy deleted in
-Photos is made again while its photo is part of the sync. To stop that, remove the photo from the sync in LightCraft.
+LightCraft decides what is in Photos. Each sync first asks Photos which copies are still there, and makes again the
+ones deleted in Photos. Sync with Apple Photos Now does that even when no photo has changed. To stop that, remove the
+photo from the sync in LightCraft.
 A photo moved to Recently Deleted in LightCraft keeps its copy in Photos; it is neither replaced nor deleted.
 
 Videos, photos only browsed in a folder and photos in Recently Deleted have no copy. A photo whose original is
-offline waits, without an error, until its drive is back.
+offline waits, without an error, until its drive is back. A photo that could not be sent is tried again by Sync with
+Apple Photos Now, and by the automatic sync once the photo has changed.
+
+The copies go to the System Photo Library, the one iCloud Photos uses, whichever library is open in the Photos app:
+PhotoKit reaches no other.
 
 ## Agents and scripts
 

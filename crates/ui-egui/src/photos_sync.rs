@@ -74,7 +74,7 @@ fn photos(n: u64) -> String {
 }
 
 /// What a finished run did, for its toast: `(text, whether it is an error to read)`. `None`: nothing worth saying
-/// (an automatic run that went well).
+/// (an automatic run that went well, a run whose photos needed nothing any more).
 pub(crate) fn outcome(last: &Value) -> Option<(String, bool)> {
     use crate::i18n::{tr, tr_format};
     let n = |key: &str| last[key].as_u64().unwrap_or(0);
@@ -99,8 +99,12 @@ pub(crate) fn outcome(last: &Value) -> Option<(String, bool)> {
     if last["cancelled"] == true {
         parts.push(tr("stopped before the end").to_string());
     }
-    if parts.is_empty() || (last["automatic"] == true && failed == 0) {
+    if last["automatic"] == true && failed == 0 {
         return None;
+    }
+    if parts.is_empty() {
+        // a sync the user asked for that found every copy in place
+        return (n("total") == 0).then(|| (tr("Apple Photos is up to date").to_string(), false));
     }
     Some((format!("{}: {}", tr("Apple Photos"), parts.join(", ")), failed > 0))
 }

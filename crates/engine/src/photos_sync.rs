@@ -26,7 +26,7 @@
 //! The Photos library is behind [`Library`]: [`System`] in the app (`lightcraft-applephotos`, PhotoKit), a fake in
 //! tests. Not in the web build.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -266,11 +266,19 @@ impl std::io::Write for Fnv {
     }
 }
 
-/// What a photo's rendered pixels come from, apart from the render settings: its develop settings and its original.
-fn look_key(p: &Photo) -> u64 {
+/// A hash of develop settings (the costly part of a photo's [`look_key`]).
+fn develop_key(develop: &DevelopSettings) -> u64 {
     let mut h = Fnv::new();
-    // (serialising settings can't fail; if it ever did, the key would still tell this photo's states apart by the rest)
-    let _ = serde_json::to_writer(&mut h, &*p.develop);
+    // (serialising settings can't fail; if it ever did, the key would still tell a photo's states apart by the rest)
+    let _ = serde_json::to_writer(&mut h, develop);
+    h.0
+}
+
+/// What a photo's rendered pixels come from, apart from the render settings: its develop settings (`develop`, their
+/// [`develop_key`]) and its original.
+fn look_key(develop: u64, p: &Photo) -> u64 {
+    let mut h = Fnv::new();
+    h.bytes(&develop.to_le_bytes());
     match &p.content_hash {
         Some(hash) => h.bytes(hash.as_bytes()),
         None => {
@@ -284,7 +292,7 @@ fn look_key(p: &Photo) -> u64 {
 
 /// The stamp of the copy `p` would get now under `settings`.
 pub fn stamp(p: &Photo, settings: &Settings) -> String {
-    format!("{:016x}{:016x}", settings.render_key(), look_key(p))
+    format!("{:016x}{:016x}", settings.render_key(), look_key(develop_key(&p.develop), p))
 }
 
 /// A photo's copy in Photos.
@@ -398,6 +406,8 @@ enum Work {
 enum Outcome {
     /// These photos' copies are no longer in Photos.
     Missing(Vec<PhotoId>),
+    /// The library may be used and the copies were looked for: said once, before any work is answered.
+    Ready,
     /// The album new copies go into.
     Album(String),
     Added {
@@ -434,6 +444,14 @@ struct Job {
     queue: VecDeque<PhotoId>,
     /// Handed over and not answered yet.
     out: usize,
+    /// The photos among them.
+    flying: HashSet<PhotoId>,
+    /// The worker has looked at the Photos library ([`Outcome::Ready`]): until then the run is not over, even with
+    /// nothing to send.
+    ready: bool,
+    /// Photos whose copy is no longer in Photos: they are added again instead of replaced. Their record stays until
+    /// then, so a library that is away for a while loses nothing.
+    missing: HashSet<PhotoId>,
     started: Instant,
     summary: Summary,
 }
@@ -458,10 +476,10 @@ pub(crate) struct PhotosSync {
     last: Option<Summary>,
     /// Runs that have ended in this library opening (a front end says how each went when this moves on).
     finished: u64,
-    /// Why each photo's last try failed (this session's; a success or a removal clears it).
-    failures: HashMap<PhotoId, String>,
-    /// Each photo's [`look_key`], with the settings and the content hash it was worked out from.
-    looks: HashMap<PhotoId, (Arc<DevelopSettings>, Option<String>, u64)>,
+    /// Each photo's last failed try (this session's; a success or a removal clears it).
+    failures: HashMap<PhotoId, Failure>,
+    /// Each photo's [`develop_key`], with the settings it was worked out from.
+    looks: HashMap<PhotoId, (Arc<DevelopSettings>, u64)>,
     /// Counts up whenever a photo's [`Status`] may have changed for a reason of the sync's own (a copy made, the
     /// settings): with the catalog's revision, what a cache of statuses is good for.
     revision: u64,
@@ -476,6 +494,13 @@ pub(crate) struct PhotosSync {
     allowed: Option<bool>,
 }
 
+/// A try to send a photo that failed.
+struct Failure {
+    error: String,
+    /// The photo's [`stamp`] then: an automatic run tries again once it is another.
+    stamp: String,
+}
+
 impl PhotosSync {
     fn touched(&mut self) {
         self.revision = self.revision.wrapping_add(1);
@@ -484,15 +509,15 @@ impl PhotosSync {
 
     /// The stamp `p`'s copy would get now. The develop settings are hashed once per state of the photo.
     fn stamp(&mut self, p: &Photo) -> String {
-        let look = match self.looks.get(&p.id) {
-            Some((settings, hash, key)) if Arc::ptr_eq(settings, &p.develop) && *hash == p.content_hash => *key,
+        let develop = match self.looks.get(&p.id) {
+            Some((settings, key)) if Arc::ptr_eq(settings, &p.develop) => *key,
             _ => {
-                let key = look_key(p);
-                self.looks.insert(p.id, (p.develop.clone(), p.content_hash.clone(), key));
+                let key = develop_key(&p.develop);
+                self.looks.insert(p.id, (p.develop.clone(), key));
                 key
             }
         };
-        format!("{:016x}{look:016x}", self.settings.render_key())
+        format!("{:016x}{:016x}", self.settings.render_key(), look_key(develop, p))
     }
 
     /// Whether `p` should have a copy.
@@ -595,7 +620,7 @@ pub fn copy_of(s: &Session, id: PhotoId) -> Option<&CopyRecord> {
 
 /// Why the last try to send photo `id` failed, if it did.
 pub fn failure(s: &Session, id: PhotoId) -> Option<&str> {
-    s.photos_sync.failures.get(&id).map(String::as_str)
+    s.photos_sync.failures.get(&id).map(|f| f.error.as_str())
 }
 
 /// Whether a run is going on.
@@ -609,7 +634,8 @@ fn seconds_since(now: &str, then: &str) -> Option<i64> {
 }
 
 /// The photos to send: those of `only` (or of the whole library) that should have a copy and have none or an outdated
-/// one, in catalog order. With `settled`, only photos whose last edit is [`SETTLE_SECS`] old.
+/// one, in catalog order. With `settled` (an automatic run), only photos whose last edit is [`SETTLE_SECS`] old, and
+/// not those whose last try failed as they are now: trying again by itself would fail again.
 fn due(s: &mut Session, only: Option<&[PhotoId]>, settled: bool) -> Vec<PhotoId> {
     let now = (s.clock)();
     let st = &mut s.photos_sync;
@@ -619,10 +645,12 @@ fn due(s: &mut Session, only: Option<&[PhotoId]>, settled: bool) -> Vec<PhotoId>
         if !st.wanted(p) || is_offline(offline, p) {
             return;
         }
-        let current = st.record.copies.get(&p.id.0).map(|c| c.stamp.clone()).is_some_and(|have| have == st.stamp(p));
+        let stamp = st.stamp(p);
+        let current = st.record.copies.get(&p.id.0).is_some_and(|c| c.stamp == stamp);
         // (an edit dated in the future, a clock set back: it has settled)
         let settling = settled && p.edited.as_deref().and_then(|at| seconds_since(&now, at)).is_some_and(|age| (0..SETTLE_SECS).contains(&age));
-        if !current && !settling {
+        let failed = settled && st.failures.get(&p.id).is_some_and(|f| f.stamp == stamp);
+        if !current && !settling && !failed {
             out.push(p.id);
         }
     };
@@ -700,7 +728,7 @@ fn work(lib: Arc<dyn Library>, plan: Plan, cancel: Arc<AtomicBool>, rx: mpsc::Re
             return;
         }
     }
-    // copies deleted in Photos since they were made: the session forgets them, and plans them again where they are due
+    // copies deleted in Photos since they were made: the session plans them again
     let (photos, assets): (Vec<PhotoId>, Vec<String>) = copies.into_iter().unzip();
     match lib.present(&assets) {
         Ok(there) => {
@@ -715,6 +743,9 @@ fn work(lib: Arc<dyn Library>, plan: Plan, cancel: Arc<AtomicBool>, rx: mpsc::Re
         }
         // (not knowing is no reason to stop: a copy that is gone is found out when it is replaced)
         Err(e) => log::warn!("Apple Photos sync: could not look for the copies: {e}"),
+    }
+    if !say(Outcome::Ready) {
+        return;
     }
     let dir = staging_dir();
     // looked up when the first photo is added: a run that only replaces or removes needs no album
@@ -843,6 +874,9 @@ fn start(s: &mut Session, photos: Vec<PhotoId>, remove: Vec<PhotoId>, automatic:
         guard,
         queue: photos.into(),
         out,
+        flying: HashSet::new(),
+        ready: false,
+        missing: HashSet::new(),
         started: Instant::now(),
         summary: Summary { total, automatic, ..Default::default() },
     });
@@ -862,7 +896,8 @@ fn feed(s: &mut Session, job: &mut Job) {
         let st = &mut s.photos_sync;
         let stamp = st.stamp(&p);
         let copy = st.record.copies.get(&id.0).cloned();
-        if !st.wanted(&p) || copy.as_ref().is_some_and(|c| c.stamp == stamp) {
+        let gone = job.missing.contains(&id);
+        if !st.wanted(&p) || (!gone && copy.as_ref().is_some_and(|c| c.stamp == stamp)) {
             job.summary.done += 1;
             continue;
         }
@@ -873,9 +908,12 @@ fn feed(s: &mut Session, job: &mut Job) {
         }
         match crate::export::prepare_export(s, id, &options, 1) {
             Ok(export) => {
-                let piece = Work::Copy { photo: id, stamp, asset: copy.map(|c| c.asset), export: Box::new(export) };
+                let piece = Work::Copy { photo: id, stamp, asset: copy.map(|c| c.asset).filter(|_| !gone), export: Box::new(export) };
                 match job.tx.as_ref().map(|tx| tx.send(piece)) {
-                    Some(Ok(())) => job.out += 1,
+                    Some(Ok(())) => {
+                        job.out += 1;
+                        job.flying.insert(id);
+                    }
                     // the worker is gone: what it said last says why
                     _ => {
                         job.queue.clear();
@@ -893,7 +931,9 @@ fn fail(s: &mut Session, job: &mut Job, photo: PhotoId, error: String) {
     job.summary.done += 1;
     job.summary.failed += 1;
     job.summary.first_error.get_or_insert_with(|| error.clone());
-    s.photos_sync.failures.insert(photo, error);
+    job.flying.remove(&photo);
+    let stamp = s.catalog.photo(photo).cloned().map(|p| s.photos_sync.stamp(&p)).unwrap_or_default();
+    s.photos_sync.failures.insert(photo, Failure { error, stamp });
     s.photos_sync.touched();
 }
 
@@ -904,16 +944,17 @@ fn take(s: &mut Session, job: &mut Job, outcome: Outcome) {
     match outcome {
         Outcome::Missing(photos) => {
             for photo in photos {
-                st.record.copies.remove(&photo.0);
-                // (planned again when it is still part of the sync; `feed` leaves out what is not)
+                // (one already with the worker finds out by itself, when its picture can't be replaced)
+                if job.flying.contains(&photo) || !job.missing.insert(photo) {
+                    continue;
+                }
                 if !job.queue.contains(&photo) {
                     job.queue.push_back(photo);
                     job.summary.total += 1;
                 }
             }
-            st.unsaved = true;
-            st.touched();
         }
+        Outcome::Ready => job.ready = true,
         Outcome::Album(id) => {
             let title = st.settings.album.clone();
             st.record.album = Some(AlbumRecord { id, title });
@@ -921,6 +962,8 @@ fn take(s: &mut Session, job: &mut Job, outcome: Outcome) {
         }
         Outcome::Added { photo, asset, stamp } => {
             job.out = job.out.saturating_sub(1);
+            job.flying.remove(&photo);
+            job.missing.remove(&photo);
             job.summary.done += 1;
             job.summary.added += 1;
             st.record.copies.insert(photo.0, CopyRecord { asset, stamp, at: now });
@@ -930,6 +973,7 @@ fn take(s: &mut Session, job: &mut Job, outcome: Outcome) {
         }
         Outcome::Replaced { photo, stamp } => {
             job.out = job.out.saturating_sub(1);
+            job.flying.remove(&photo);
             job.summary.done += 1;
             job.summary.updated += 1;
             if let Some(copy) = st.record.copies.get_mut(&photo.0) {
@@ -993,7 +1037,7 @@ fn step(s: &mut Session) -> bool {
     if !cancelled && !gone && job.summary.stopped.is_none() {
         feed(s, &mut job);
     }
-    if job.queue.is_empty() && job.out == 0 {
+    if job.ready && job.queue.is_empty() && job.out == 0 {
         // nothing more to hand over: the worker ends when it has said everything
         job.tx = None;
     }
@@ -1155,7 +1199,8 @@ fn answer(s: &mut Session, queued: usize, wait_for_it: bool) -> Value {
     json!({"queued": queued, "running": st.job.is_some(), "last": st.last.as_ref().map(Summary::json)})
 }
 
-/// `applePhotos.sync {ids?, wait?}`: send what is waiting (of `ids`, or of the whole library).
+/// `applePhotos.sync {ids?, wait?}`: send what is waiting (of `ids`, or of the whole library), and make again the
+/// copies that were deleted in Photos.
 pub(crate) fn sync(s: &mut Session, p: &Value) -> crate::Result<Value> {
     const C: &str = "applePhotos.sync";
     ready(s, C)?;
@@ -1169,7 +1214,8 @@ pub(crate) fn sync(s: &mut Session, p: &Value) -> crate::Result<Value> {
         s.photos_sync.again |= !photos.is_empty();
         return Ok(answer(s, photos.len(), wait_for_it));
     }
-    if photos.is_empty() {
+    // (with nothing to send, a sync of the whole library still looks whether its copies are all in Photos)
+    if photos.is_empty() && (only.is_some() || s.photos_sync.record.copies.is_empty()) {
         return Ok(answer(s, 0, false));
     }
     let queued = photos.len();

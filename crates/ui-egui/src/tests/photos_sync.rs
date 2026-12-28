@@ -108,6 +108,14 @@ fn a_photo_with_a_copy_wears_the_mark() {
     let (mark, thumb) = (rect(&h, &format!("badge:photos:{}", a.0)).expect("the mark"), rect(&h, &format!("thumb:{}", a.0)).unwrap());
     assert!(thumb.contains_rect(mark), "the mark {mark:?} is on the photo {thumb:?}");
     assert!(rect(&h, &format!("badge:photos:{}", b.0)).is_none());
+    // a screen reader finds the mark by what it says, not by its shape or colour
+    h.view.ctx.enable_accesskit();
+    h.step();
+    h.step();
+    let tree = h.view.accesskit.as_ref().expect("AccessKit is on");
+    // (a text node says its text as its value)
+    let said = tree.nodes.iter().filter_map(|(_, n)| n.label().or(n.value())).filter(|text| text.contains("In Apple Photos, up to date")).count();
+    assert_eq!(said, 1, "one photo says it is in Apple Photos");
 
     h.app.run("library.select", json!({"ids": [a.0]})).unwrap();
     h.app.run("develop.set", json!({"control": "light.exposure", "value": 0.8})).unwrap();
@@ -186,6 +194,10 @@ fn a_finished_run_says_what_it_did() {
     assert_eq!(crate::photos_sync::outcome(&run(3, 0, true)), None, "an automatic run that went well says nothing");
     let (text, error) = crate::photos_sync::outcome(&run(1, 2, true)).unwrap();
     assert!(text.contains("no room") && error, "{text}");
+    // a sync that was asked for and found nothing to do says so; one that started by itself stays silent
+    let nothing = |automatic: bool| json!({"total": 0, "added": 0, "updated": 0, "removed": 0, "failed": 0, "automatic": automatic});
+    assert!(crate::photos_sync::outcome(&nothing(false)).is_some_and(|(text, error)| text.contains("up to date") && !error));
+    assert_eq!(crate::photos_sync::outcome(&nothing(true)), None);
     let stopped = json!({"stopped": "LightCraft isn't allowed to use your Photos library."});
     assert!(crate::photos_sync::outcome(&stopped).is_some_and(|(text, error)| text.contains("allowed") && error));
 }

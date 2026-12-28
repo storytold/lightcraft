@@ -19,6 +19,8 @@ struct Photos {
     asked: usize,
     /// "Don't Allow" is the answer to a deletion.
     refuse_deletion: bool,
+    /// No picture can be added.
+    full: bool,
     /// Each picture's content, by id.
     pictures: BTreeMap<String, Vec<u8>>,
     /// The file name each picture was added under.
@@ -26,6 +28,8 @@ struct Photos {
     /// Albums: id, title, the pictures in it.
     albums: Vec<(String, String, Vec<String>)>,
     made: usize,
+    /// How many times a picture was handed over to be added.
+    tried: usize,
 }
 
 struct Fake(Mutex<Photos>);
@@ -62,6 +66,10 @@ impl Library for Fake {
     fn add(&self, file: &Path, album: Option<&str>) -> Result<String, PhotosError> {
         let bytes = std::fs::read(file).map_err(|e| PhotosError::File(e.to_string()))?;
         self.look(|p| {
+            p.tried += 1;
+            if p.full {
+                return Err(PhotosError::Photos("no room".into()));
+            }
             p.made += 1;
             let id = format!("picture-{}", p.made);
             p.pictures.insert(id.clone(), bytes);
@@ -244,8 +252,8 @@ fn a_run_without_access_stops_and_says_why() {
     assert_eq!((f.status(a), f.pictures()), (Status::Waiting, 0));
 }
 
-/// A copy deleted in Photos is found out by the next run and made again, as a new picture, without the photo being
-/// edited; until then the photo still counts as up to date.
+/// A copy deleted in Photos is made again by the next sync, as a new picture, though nothing else is due and the
+/// photo was not edited. While Photos can't take it, the photo keeps its record and says it failed.
 #[test]
 fn a_copy_deleted_in_photos_is_made_again() {
     let mut f = fixture("gone", true);
@@ -254,14 +262,21 @@ fn a_copy_deleted_in_photos_is_made_again() {
     let first = f.photos.look(|p| {
         let id = p.pictures.keys().next().unwrap().clone();
         p.pictures.remove(&id);
+        p.full = true;
         id
     });
-    // a run with nothing else to do: asked for by hand for the other photo
-    f.edit(b, 0.7);
     let r = f.run("applePhotos.sync", json!({"wait": true}));
-    assert_eq!((r["last"]["added"].as_u64(), r["last"]["updated"].as_u64()), (Some(1), Some(1)), "{r}");
+    assert_eq!((r["last"]["added"].as_u64(), r["last"]["failed"].as_u64()), (Some(0), Some(1)), "{r}");
+    assert_eq!(f.run("applePhotos.status", json!({}))["copies"], 2, "the record is kept until the copy is made again");
+
+    f.photos.look(|p| p.full = false);
+    let r = f.run("applePhotos.sync", json!({"wait": true}));
+    assert_eq!((r["last"]["added"].as_u64(), r["last"]["updated"].as_u64()), (Some(1), Some(0)), "{r}");
     assert_eq!((f.status(a), f.status(b)), (Status::Current, Status::Current));
     f.photos.look(|p| assert!(p.pictures.len() == 2 && !p.pictures.contains_key(&first)));
+    // with every copy in place, a sync adds nothing
+    let r = f.run("applePhotos.sync", json!({"wait": true}));
+    assert_eq!((r["last"]["added"].as_u64(), f.pictures()), (Some(0), 2), "{r}");
 }
 
 /// The copies are remembered beside the library: after reopening it, a synced photo is still up to date and is not
@@ -332,6 +347,34 @@ fn an_automatic_run_waits_for_the_edit_to_settle_and_never_asks() {
     let v = f.settle();
     assert_eq!(v["last"], Value::Null, "no run: {v}");
     assert_eq!((f.status(a), f.photos.look(|p| p.asked)), (Status::Waiting, 0));
+}
+
+/// A photo Photos would not take is not tried again by an automatic run while it is as it was: only when the user
+/// asks, or once the photo has changed.
+#[test]
+fn an_automatic_run_does_not_repeat_a_failure() {
+    let mut f = fixture("auto-failed", true);
+    let (a, _) = f.two();
+    f.photos.look(|p| p.full = true);
+    f.run("applePhotos.settings", json!({"automatic": true}));
+    let r = f.run("applePhotos.keep", json!({"ids": [a.0], "wait": true}));
+    assert_eq!((r["last"]["failed"].as_u64(), f.status(a)), (Some(1), Status::Failed), "{r}");
+    let tried = f.photos.look(|p| p.tried);
+
+    f.later(SETTLE_SECS + 1);
+    look_now(&mut f.s);
+    f.settle();
+    assert_eq!(f.photos.look(|p| p.tried), tried, "not tried again by itself");
+
+    f.edit(a, 0.4);
+    f.later(SETTLE_SECS + 1);
+    look_now(&mut f.s);
+    f.settle();
+    assert!(f.photos.look(|p| p.tried) > tried, "tried again once the photo changed");
+    // and when asked
+    let tried = f.photos.look(|p| p.tried);
+    f.run("applePhotos.sync", json!({"wait": true}));
+    assert!(f.photos.look(|p| p.tried) > tried);
 }
 
 /// A session without a Photos library (another platform, a script) refuses instead of pretending.
