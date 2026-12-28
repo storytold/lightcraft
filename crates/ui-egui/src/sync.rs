@@ -746,11 +746,14 @@ pub fn poll_run(app: &mut LightcraftApp, ctx: &egui::Context) {
     } else if stopped || r.library_changed {
         parts.insert(0, crate::i18n::tr("Stopped").to_string());
     }
+    if r.skipped_masks {
+        parts.push(crate::i18n::tr("XMP masks skipped. Check the originals and synchronize again.").to_string());
+    }
     if let Some(e) = not_saved.first() {
         parts.push(format!("{}: {e}", crate::i18n::tr("Not saved")));
     }
     let text = if parts.is_empty() { crate::i18n::tr("The library is up to date with this folder.").to_string() } else { parts.join(" · ") };
-    if not_saved.is_empty() && !crashed {
+    if not_saved.is_empty() && !crashed && !r.skipped_masks {
         app.toast(ctx, format!("{name}: {text}"));
     } else {
         app.toast_for(ctx, format!("{name}: {text}"), 12.0);

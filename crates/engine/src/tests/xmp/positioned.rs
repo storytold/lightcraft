@@ -11,19 +11,29 @@ use crate::Session;
 const SETTINGS: &str = r#"crs:Exposure2012="0.3" crs:HasCrop="True" crs:CropAngle="0"
    crs:CropLeft="0.11" crs:CropTop="0.23" crs:CropRight="0.82" crs:CropBottom="0.89""#;
 
+const GRADIENT: &str =
+    r#"<rdf:li crs:What="Mask/Gradient" crs:MaskActive="true" crs:FullX="0.24" crs:FullY="0.38" crs:ZeroX="0.71" crs:ZeroY="0.68"/>"#;
+const RANGE: &str = r#"<rdf:li crs:What="Mask/RangeMask"><crs:CorrectionRangeMask crs:Type="2" crs:LumRange="0.4 0.5 0.8 0.9"/></rdf:li>"#;
+
 fn sidecar_packet(settings: &str) -> String {
+    packet_with_masks(settings, &correction(GRADIENT))
+}
+
+fn correction(components: &str) -> String {
+    format!(
+        r#"<rdf:li><rdf:Description crs:What="Correction" crs:CorrectionAmount="1" crs:CorrectionActive="true" crs:LocalExposure2012="-0.38">
+ <crs:CorrectionMasks><rdf:Seq>{components}</rdf:Seq></crs:CorrectionMasks>
+</rdf:Description></rdf:li>"#
+    )
+}
+
+fn packet_with_masks(settings: &str, corrections: &str) -> String {
     format!(
         r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
   <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
    {settings}>
-   <crs:MaskGroupBasedCorrections><rdf:Seq><rdf:li>
-    <rdf:Description crs:What="Correction" crs:CorrectionAmount="1" crs:CorrectionActive="true" crs:LocalExposure2012="-0.38">
-     <crs:CorrectionMasks><rdf:Seq>
-      <rdf:li crs:What="Mask/Gradient" crs:MaskActive="true" crs:FullX="0.24" crs:FullY="0.38" crs:ZeroX="0.71" crs:ZeroY="0.68"/>
-     </rdf:Seq></crs:CorrectionMasks>
-    </rdf:Description>
-   </rdf:li></rdf:Seq></crs:MaskGroupBasedCorrections>
+   <crs:MaskGroupBasedCorrections><rdf:Seq>{corrections}</rdf:Seq></crs:MaskGroupBasedCorrections>
   </rdf:Description>
  </rdf:RDF>
 </x:xmpmeta>"#
@@ -149,4 +159,119 @@ fn reread_with_an_unreadable_original_keeps_existing_masks_and_warns() {
     assert!(warned, "{report}");
 
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn pure_range_masks_apply_without_a_stored_frame() {
+    let dir = temp_dir("positioned-range-only");
+    let file = dir.join("photo.jpg");
+    let sidecar = dir.join("photo.xmp");
+    write_turned_jpeg(&file, None);
+
+    let mut s = Session::new().with_fs();
+    let id = import(&mut s, &file);
+    s.media.file_probe = None;
+    let packet = packet_with_masks("", &correction(RANGE));
+    let parsed = crate::sidecar::parse_sidecar(&packet, crate::crs::Target::Rendered).unwrap();
+    assert!(!parsed.needs_frame());
+    std::fs::write(&sidecar, packet).unwrap();
+    let report = reread(&mut s, id, &sidecar);
+
+    let [mask] = s.catalog.photo(id).unwrap().develop.masks.as_slice() else { panic!("expected one mask: {report}") };
+    assert!(matches!(mask.components[0].shape, MaskShape::LuminanceRange { .. }));
+    assert!(report["warnings"].as_array().is_none_or(Vec::is_empty), "{report}");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn mixed_masks_add_only_whole_coordinate_free_groups_when_the_original_is_unreadable() {
+    let dir = temp_dir("positioned-mixed-masks");
+    let file = dir.join("photo.jpg");
+    let sidecar = dir.join("photo.xmp");
+    write_turned_jpeg(&file, None);
+
+    let mut s = Session::new().with_fs();
+    let id = import(&mut s, &file);
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    let original = s.catalog.photo(id).unwrap().develop.masks[0].clone();
+
+    let corrections = [correction(RANGE), correction(GRADIENT), correction(&format!("{GRADIENT}{RANGE}"))].concat();
+    let packet = packet_with_masks("", &corrections);
+    let mut parsed = crate::sidecar::parse_sidecar(&packet, crate::crs::Target::Rendered).unwrap();
+    let held = parsed.prepare_frame(None).unwrap();
+    let held_masks = held["masks"].as_array().unwrap();
+    assert_eq!(held_masks.len(), 2);
+    assert_eq!(held_masks[1]["components"].as_array().unwrap().len(), 2);
+
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    std::fs::write(&sidecar, packet).unwrap();
+    let report = reread(&mut s, id, &sidecar);
+    let masks = s.catalog.photo(id).unwrap().develop.masks.clone();
+    let [kept, range] = masks.as_slice() else { panic!("expected the catalog mask and the range mask: {report}") };
+    assert_eq!(*kept, original);
+    assert_ne!(kept.id, range.id);
+    assert!(matches!(range.components[0].shape, MaskShape::LuminanceRange { .. }));
+
+    reread(&mut s, id, &sidecar);
+    assert_eq!(s.catalog.photo(id).unwrap().develop.masks, masks);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn sync_retries_held_masks_after_reopening_unless_the_photo_was_edited() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    for local_edit in [false, true] {
+        let dir = temp_dir(&format!("sync-retry-{local_edit}"));
+        let lib = temp_dir(&format!("sync-retry-lib-{local_edit}"));
+        let file = dir.join("photo.jpg");
+        let sidecar = dir.join("photo.xmp");
+        write_turned_jpeg(&file, None);
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        s.clock = Box::new(|| "2026-01-01T10:00:00".into());
+        let id = import(&mut s, &file);
+
+        // The packet predates the partial read, so treating that read as a local edit would hide it.
+        std::fs::write(&sidecar, sidecar_packet(r#"crs:Exposure2012="0.75""#)).unwrap();
+        let saved = lightcraft_catalog::stacks::iso_seconds("2026-01-02T10:00:00").unwrap() as u64;
+        std::fs::File::options().write(true).open(sidecar).unwrap().set_modified(UNIX_EPOCH + Duration::from_secs(saved)).unwrap();
+        std::fs::write(&file, b"unreadable original").unwrap();
+        let sync = |s: &mut Session| s.execute("folder.synchronize", &json!({"path": dir, "readMetadata": true, "importNew": false})).unwrap();
+        s.clock = Box::new(|| "2026-01-03T10:00:00".into());
+        let report = sync(&mut s);
+        assert_eq!(report["read"], 1, "{report}");
+        let photo = s.catalog.photo(id).unwrap();
+        assert!(photo.develop.masks.is_empty());
+        assert_eq!(photo.develop.light.exposure, 0.75);
+        assert_eq!(photo.history.last().unwrap().settings.light.exposure, 0.75);
+        assert_eq!(sync(&mut s)["read"], 0, "already warned about this source");
+
+        s.close_library().unwrap();
+        write_turned_jpeg(&file, None);
+        s.open_library(&lib, false).unwrap();
+        s.clock = Box::new(|| "2026-01-04T10:00:00".into());
+        if local_edit {
+            s.selection = crate::Selection::single(id);
+            s.execute("develop.merge", &json!({"settings": {"light": {"exposure": 1.25}}})).unwrap();
+        }
+        let report = sync(&mut s);
+        let photo = s.catalog.photo(id).unwrap();
+        if local_edit {
+            assert_eq!(report["read"], 0, "{report}");
+            assert!(photo.develop.masks.is_empty());
+            assert_eq!(photo.develop.light.exposure, 1.25);
+        } else {
+            assert_eq!(report["read"], 1, "{report}");
+            assert_positions(photo, [0.0, 0.0, 1.0, 1.0], [0.62, 0.24, 0.32, 0.71]);
+        }
+        s.close_library().unwrap();
+        for path in [lib, dir] {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
 }

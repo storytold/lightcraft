@@ -817,6 +817,34 @@ fn an_agents_import_is_refused_while_its_synchronize_runs() {
 }
 
 #[test]
+fn synchronizing_warns_about_skipped_masks_even_when_metadata_is_read() {
+    use lightcraft_engine::sidecar::{DevelopPatch, SidecarData};
+    use lightcraft_engine::sync::SyncStep;
+
+    let dir = Scratch::new("skipped-masks");
+    let mut h = imported_folder(&dir, || {});
+    h.view.ctx.enable_accesskit();
+    let photo = h.app.session.catalog.photos().find(|p| p.file_name == "a.png").unwrap();
+    let (id, path) = (photo.id, photo.library_file().unwrap().to_string());
+    let mut read = SidecarData {
+        rating: Some(5),
+        develop: Some(DevelopPatch::Partial(json!({"masks": [{"components": [{"shape": {"kind": "linear"}}]}]}))),
+        ..Default::default()
+    };
+    read.prepare_frame(None);
+    let worker = crate::sync::ending_run(&mut h.app, "trip", (1, 1));
+    worker.send(SyncStep::Sidecars(vec![(id, path, None, Ok(read))])).unwrap();
+    drop(worker);
+    h.step();
+
+    assert_eq!(h.app.session.catalog.photo(id).unwrap().rating, 5);
+    let (toast, ..) = h.app.ui.toast.as_ref().expect("synchronize completion");
+    assert!(toast.contains("Metadata read") && toast.contains("XMP masks skipped"), "{toast}");
+    let tree = h.view.accesskit.as_ref().expect("accessibility tree");
+    assert!(tree.nodes.iter().any(|(_, n)| n.value() == Some(toast.as_str()) && n.live() == Some(egui::accesskit::Live::Polite)));
+}
+
+#[test]
 fn an_agents_synchronize_that_takes_a_mask_away_forgets_its_hidden_overlay() {
     use lightcraft_engine::sidecar::{DevelopPatch, SidecarData};
     let dir = Scratch::new("agent-overlay");

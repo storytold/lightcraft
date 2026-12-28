@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use lightcraft_catalog::{ColorLabel, Flag, MediaKind, Op, Photo, PhotoId, Source};
-use lightcraft_develop::DevelopSettings;
+use lightcraft_develop::{DevelopSettings, Mask};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -290,6 +290,8 @@ pub struct SidecarData {
     pub upright: Option<crate::crs::SavedUpright>,
     /// Edits skipped because the original's frame was unavailable, for Synchronize Folder to acknowledge.
     pub unframed_geometry: Option<Value>,
+    /// Coordinate-free masks from a packet with held masks. They join the catalog's masks instead of replacing them.
+    pub additive_masks: Vec<Mask>,
     /// The stored image the packet's crop, masks and saved Upright refer to, when the caller knows it.
     /// A frame without a size (width and height 0) can place a crop that isn't straightened.
     pub frame: Option<StoredFrame>,
@@ -339,6 +341,22 @@ fn crop_needs_frame(v: &Value) -> bool {
         && at("/rect/x1", 1.0)
         && at("/rect/y1", 1.0)
         && g.get("angle").and_then(Value::as_f64).is_none_or(|a| a == 0.0))
+}
+
+/// A correction needs its frame if any of its components does, since its components combine as a group.
+fn mask_needs_frame(mask: &Value) -> bool {
+    mask.get("components").and_then(Value::as_array).is_none_or(|components| {
+        components.iter().any(|component| {
+            !matches!(
+                component.pointer("/shape/kind").and_then(Value::as_str),
+                Some("colorRange" | "luminanceRange" | "depthRange" | "subject" | "sky" | "background")
+            )
+        })
+    })
+}
+
+fn masks_need_frame(partial: &Value) -> bool {
+    partial.get("masks").and_then(Value::as_array).is_some_and(|masks| masks.iter().any(mask_needs_frame))
 }
 
 /// The stored image of the file at `path` as it is now, through the session's file probe `probe`
@@ -671,7 +689,12 @@ fn merge_develop(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profil
             if p.width > 0 && p.height > 0 {
                 crate::crs_masks::refit_radials(&mut v, crate::crs_masks::DEFAULT_ASPECT, p.width as f64 / p.height as f64);
             }
-            lightcraft_develop::apply_partial(&p.develop, &v, 1.0)
+            for mask in v.get_mut("masks").and_then(Value::as_array_mut).into_iter().flatten().filter(|mask| !mask_needs_frame(mask)) {
+                mask["on_photo"] = Value::Bool(true);
+            }
+            let mut develop = lightcraft_develop::apply_partial(&p.develop, &v, 1.0);
+            append_masks(&mut develop, &sc.additive_masks);
+            develop
         }
         None => return Merged::default(),
     };
@@ -683,6 +706,25 @@ fn merge_develop(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profil
     p.develop = Arc::new(develop);
     p.edited = Some(now.to_string());
     Merged { develop: true, kept_own_profile }
+}
+
+/// Match each incoming mask against one catalog mask, regardless of the local ID or coordinate frame flag.
+fn append_masks(develop: &mut DevelopSettings, incoming: &[Mask]) {
+    let existing_count = develop.masks.len();
+    let mut matched = HashSet::new();
+    for mask in incoming {
+        let mut mask = mask.clone();
+        if develop.masks[..existing_count].iter().enumerate().any(|(i, existing)| {
+            mask.id = existing.id;
+            mask.on_photo = existing.on_photo;
+            mask == *existing && matched.insert(i)
+        }) {
+            continue;
+        }
+        mask.id = develop.next_mask_id();
+        mask.on_photo = true;
+        develop.masks.push(mask);
+    }
 }
 
 /// The develop settings of `sc` as this library reads them: our own settings (`lc:settings`) name a profile by the id
@@ -756,6 +798,7 @@ impl SidecarData {
         self.frame = frame.map(|f| if f.sized() { f } else { StoredFrame { width: 0.0, height: 0.0, ..f } });
         self.placed_upright = None;
         self.unframed_geometry = None;
+        self.additive_masks.clear();
         let (Some(saved), Some(f), Some(DevelopPatch::Partial(partial))) =
             (self.upright, self.frame.filter(StoredFrame::sized), self.develop.as_ref())
         else {
@@ -781,7 +824,7 @@ impl SidecarData {
             Some(_) => None,
         };
         if let Some(reason) = reason {
-            self.hold_unframed("masks", reason);
+            self.hold_unframed_masks(reason);
         }
         self.unframed_geometry.as_ref()
     }
@@ -792,10 +835,10 @@ impl SidecarData {
         self.hold_unframed_crop();
     }
 
-    /// Whether the packet's crop, masks or saved Upright need the photo's stored frame. "No crop" (the
-    /// whole image, not straightened) is the same in every frame.
+    /// Whether the packet's crop, masks or saved Upright need the photo's stored frame. The
+    /// full image with no straightening and masks with only coordinate-free components need no frame.
     pub fn needs_frame(&self) -> bool {
-        self.upright.is_some() || matches!(&self.develop, Some(DevelopPatch::Partial(v)) if crop_needs_frame(v) || v.get("masks").is_some())
+        self.upright.is_some() || matches!(&self.develop, Some(DevelopPatch::Partial(v)) if crop_needs_frame(v) || masks_need_frame(v))
     }
 
     /// When the file's orientation cannot be read, leave the photo's crop
@@ -804,7 +847,7 @@ impl SidecarData {
     /// straightened: the straighten angle turns the crop with the image's aspect. A crop without an
     /// angle doesn't depend on the size, so it is kept.
     fn hold_unframed_crop(&mut self) {
-        let Some(DevelopPatch::Partial(partial)) = &self.develop else { return };
+        let Some(DevelopPatch::Partial(partial)) = &mut self.develop else { return };
         if !crop_needs_frame(partial) {
             return;
         }
@@ -815,12 +858,23 @@ impl SidecarData {
             }
             Some(_) => return,
         };
-        self.hold_unframed("crop", reason);
+        if let Some(held) = partial.as_object_mut().and_then(|partial| partial.remove("crop")) {
+            self.hold_unframed("crop", held, reason);
+        }
     }
 
-    fn hold_unframed(&mut self, field: &str, reason: &str) {
-        let Some(DevelopPatch::Partial(Value::Object(partial))) = &mut self.develop else { return };
-        let Some(held) = partial.remove(field) else { return };
+    fn hold_unframed_masks(&mut self, reason: &str) {
+        let Some(DevelopPatch::Partial(partial)) = &mut self.develop else { return };
+        if !masks_need_frame(partial) {
+            return;
+        }
+        let Some(Value::Array(masks)) = partial.as_object_mut().and_then(|partial| partial.remove("masks")) else { return };
+        let (held, apply): (Vec<_>, Vec<_>) = masks.into_iter().partition(mask_needs_frame);
+        self.additive_masks = apply.into_iter().filter_map(|mask| serde_json::from_value(mask).ok()).collect();
+        self.hold_unframed("masks", Value::Array(held), reason);
+    }
+
+    fn hold_unframed(&mut self, field: &str, held: Value, reason: &str) {
         self.unframed_geometry.get_or_insert(Value::Null)[field] = held;
         self.warnings.push(crate::import::ImportWarning {
             path: String::new(),

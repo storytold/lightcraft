@@ -282,9 +282,11 @@ Synchronize Folder probes sidecar geometry without hashing the source. Supported
 header ranges; layouts whose dimensions depend on samples and other image formats retain a whole-file
 fallback. The session reuses a frame while the source size and modification time match.
 
-After an explicit synchronize reports held crop or mask settings, it acknowledges those settings for
-the current source in that session. A change to the held settings or source makes them reportable again,
-as does reopening the library. Other metadata in the packet is still compared.
+When Synchronize Folder skips a crop or mask, it can still apply other edits such as exposure.
+This partial read preserves the previous edit time so a later full scan can retry the same sidecar
+once the original is readable. A newer local develop edit takes precedence. Within a session,
+LightCraft reports the same skipped settings only once for an unchanged source. A change to the
+source or skipped settings, or reopening the library, allows the warning to appear again.
 
 Read Metadata from File refreshes changed source content and its cached pixels through the normal
 reload operations, as part of the same undo step. Virtual copies of the file are refreshed too, although a virtual
@@ -461,8 +463,10 @@ Lightroom's mask coordinates in a sidecar or a raw's embedded packet are on the 
 Read Metadata from File and Synchronize Folder, LightCraft applies the orientation the decoder uses, then
 the photo's own Rotate Left, Rotate Right or Flip. Gradients, radial masks and brush strokes follow the
 image, including when a preview-only raw is shown through its embedded preview. When the stored frame is
-available, these masks replace the photo's masks. When the probe cannot establish the frame, the photo
-keeps its current masks and the report names the skipped masks.
+available, these masks replace the photo's masks. A mask made entirely of range selections needs no
+frame. If the original is unreadable, LightCraft skips each mask that depends on coordinates, including
+any range selections combined with a gradient or brush in that mask. It keeps the photo's existing
+masks and applies independent range masks from the same packet.
 
 ## Local adjustment presets (mask effects)
 

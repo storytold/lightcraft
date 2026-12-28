@@ -309,6 +309,9 @@ pub struct SyncReport {
     pub failed: Vec<(String, String)>,
     /// What sidecars said that couldn't be carried over in full (as for import).
     pub warnings: Vec<crate::import::ImportWarning>,
+    /// A committed read left masks pending because the original's frame was unavailable.
+    #[serde(skip)]
+    pub skipped_masks: bool,
     /// Another library was opened before the end: what was left of the work was dropped.
     pub library_changed: bool,
     /// Photos whose sidecar was read and that kept their own profile (the one it names is made for another camera).
@@ -1304,6 +1307,15 @@ fn edited_since(s: &Session, id: PhotoId, path: &str, asked: &PhotosAsked, faile
     edited
 }
 
+/// Keep an incompletely read packet eligible when the file's frame becomes available.
+fn preserve_edited(op: &mut Op, id: PhotoId, before: &Option<String>) {
+    match op {
+        Op::Batch { ops } => ops.iter_mut().for_each(|op| preserve_edited(op, id, before)),
+        Op::SetDevelop { id: target, edited, .. } if *target == id => edited.clone_from(before),
+        _ => {}
+    }
+}
+
 impl SyncCommit {
     /// Put a step into the catalog (no file is touched). A part that fails is reported in the
     /// end, and the rest is still done.
@@ -1391,11 +1403,14 @@ impl SyncCommit {
                 })
             });
             match built {
-                Ok((op, mut found, geometry)) => {
-                    ops.push(op);
+                Ok((mut op, mut found, geometry)) => {
                     if let Some(geometry) = geometry {
+                        if let Some(photo) = s.catalog.photo(id) {
+                            preserve_edited(&mut op, id, &photo.edited);
+                        }
                         held.push((id, path.clone(), stamp, geometry));
                     }
+                    ops.push(op);
                     for warning in &mut found {
                         warning.path.clone_from(&path);
                     }
@@ -1419,6 +1434,7 @@ impl SyncCommit {
                     report.read += n;
                     report.warnings.extend(warnings);
                     for (id, path, stamp, geometry) in held {
+                        report.skipped_masks |= geometry.get("masks").is_some();
                         s.sync_frames.acknowledge(id, path, stamp, geometry);
                     }
                 }
