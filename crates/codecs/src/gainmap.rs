@@ -9,12 +9,17 @@
 //!   21496-1 metadata, the Adobe `hdrgm` XMP (Android, Chrome) and Apple's description of the same
 //!   map (what survives an iMessage send).
 //! - [`read_jpeg`] finds and decodes the gain map of a gain map JPEG (ours, cameras, Lightroom),
-//!   from its ISO 21496-1 metadata or, failing that, its `hdrgm` XMP.
+//!   from its ISO 21496-1 metadata or, failing that, its `hdrgm` XMP, and refuses one no picture
+//!   could have.
 
 pub use craft_gainmap::{GainImage, GainMapMeta, GainMapOptions, ISO_URN, apply, compute};
 
+use lightcraft_color::Mat3;
+use lightcraft_raster::Rgb32f;
+
 use crate::encode::{EncodeImage, EncodeMeta, Samples, jpeg_app_segments, xmp_segment};
-use crate::{ChromaSubsampling, Error, Format, Result, jpeg};
+use crate::icc::{self, IccKind};
+use crate::{ChromaSubsampling, DecodeOptions, Error, Format, Result, SourceSpace, SpaceOrigin, jpeg, mat_apply};
 
 /// Encode a gain map JPEG: `base` (8-bit SDR, 3 or 4 channels, colour-managed by `meta.icc`) and
 /// its gain map, both at `quality`. `meta.xmp` is kept, with the gain map container added.
@@ -69,47 +74,131 @@ pub fn encode_jpeg(base: &EncodeImage, gain: &GainImage, m: &GainMapMeta, qualit
     craft_metadata::mpf::write(&primary, &[(jpeg::MPF_GAIN_MAP, &gain_jpeg)]).map_err(|error| Error::Encode(format!("gain map JPEG: {error}")))
 }
 
+/// The most stops a usable map brightens or darkens by. HDR white is under 6 stops above SDR white
+/// (10 000 against 203 nits), so more is damage, not a picture.
+const MAX_STOPS: f32 = 16.0;
+/// The largest usable offset, relative to SDR white (files use 0 or 1/64).
+const MAX_OFFSET: f32 = 1.0;
+/// How far a map's shape may be from its photo's, beside the rounding of a pixel on each side.
+const SHAPE_SLACK: f64 = 0.02;
+/// The pixels a map's decode may take however small its photo is: the decoder has its own overhead.
+const MIN_DECODE_PIXELS: u64 = 1 << 16;
+
 /// The gain map of a gain map JPEG.
 #[derive(Clone, Debug, PartialEq)]
 pub struct JpegGainMap {
     pub gain: GainImage,
     pub meta: GainMapMeta,
+    /// The primaries the gains apply in, when those aren't the base image's. Only a map with a gain
+    /// per colour says so: a single gain scales a colour alike in any primaries.
+    pub space: Option<SourceSpace>,
 }
 
-/// Find and decode the gain map of a JPEG (`None` when it has none or it's unusable). The
-/// primary image is decoded as usual ([`crate::decode`]); combine the two with [`apply`].
+impl JpegGainMap {
+    /// Turn `image`, the decoded base (linear RGB in the primaries of `to_xyz_d50`, not turned by
+    /// its orientation), into the photo's full HDR rendition.
+    pub fn apply_to(&self, image: &mut Rgb32f, to_xyz_d50: &Mat3) -> Result<()> {
+        let unusable = |why: String| Error::Malformed(Format::Jpeg, format!("gain map: {why}"));
+        let between = |from: &Mat3, to: &Mat3| Some(to.inverse()?.mul(from).to_f32());
+        let primaries = match &self.space {
+            None => None,
+            Some(own) => {
+                let there_and_back = between(to_xyz_d50, &own.to_xyz_d50).zip(between(&own.to_xyz_d50, to_xyz_d50));
+                Some(there_and_back.ok_or_else(|| unusable("its primaries have no inverse".into()))?)
+            }
+        };
+        if let Some((there, _)) = &primaries {
+            image.map_in_place(|p| mat_apply(there, p));
+        }
+        apply(&mut image.data, image.width, image.height, &self.gain, &self.meta, 1.0).map_err(|e| unusable(e.to_string()))?;
+        if let Some((_, back)) = &primaries {
+            image.map_in_place(|p| mat_apply(back, p));
+        }
+        Ok(())
+    }
+}
+
+/// Whether a photo's markers say it has a gain map.
+fn is_marked(m: &jpeg::Markers) -> bool {
+    m.iso_gainmap.is_some() || m.xmp.as_deref().is_some_and(|x| x.contains("hdrgm:Version"))
+}
+
+/// Whether `bytes` is a JPEG whose photo says it has a gain map, readable or not: a file cut short
+/// inside its map still does, though it is no [`is_gain_map_jpeg`].
+pub fn claims_gain_map(bytes: &[u8]) -> bool {
+    jpeg::parse_markers(bytes).is_some_and(|m| is_marked(&m))
+}
+
+/// Find and decode the gain map of a JPEG. `None` when it has none, or none that is usable: cut
+/// short, larger than the photo or of another shape (left behind by an editor that cropped only the
+/// photo), or with metadata no picture has. The primary image is decoded as usual
+/// ([`crate::decode`]); combine the two with [`JpegGainMap::apply_to`]. Never a panic, like
+/// [`crate::decode`].
 pub fn read_jpeg(bytes: &[u8]) -> Option<JpegGainMap> {
-    let m = jpeg::parse_markers(bytes)?;
-    let marked = m.iso_gainmap.is_some() || m.xmp.as_deref().is_some_and(|x| x.contains("hdrgm:Version"));
-    if !marked {
+    std::panic::catch_unwind(|| read_jpeg_unguarded(bytes)).unwrap_or(None)
+}
+
+/// [`read_jpeg`] without the panic guard (for fuzzing our own code paths).
+#[doc(hidden)]
+pub fn read_jpeg_unguarded(bytes: &[u8]) -> Option<JpegGainMap> {
+    let m = jpeg::parse_markers(bytes).filter(is_marked)?;
+    // (the index is read up to a fixed number of images)
+    jpeg::mpf_images(&m).iter().find_map(|e| read_map(bytes.get(e.offset..e.offset.saturating_add(e.len))?, (m.width, m.height)))
+}
+
+/// The gain map in the JPEG `data`, of a photo `photo` pixels large.
+fn read_map(data: &[u8], photo: (u32, u32)) -> Option<JpegGainMap> {
+    let gm = jpeg::parse_markers(data)?;
+    let mut meta = gm.iso_gainmap.as_deref().and_then(GainMapMeta::from_iso).or_else(|| gm.xmp.as_deref().and_then(GainMapMeta::from_hdrgm_xmp))?;
+    if !is_plausible(&meta) || !belongs_to((gm.width, gm.height), photo) {
         return None;
     }
-    for e in jpeg::mpf_images(&m) {
-        let Some(data) = bytes.get(e.offset..e.offset.saturating_add(e.len)) else { continue };
-        let Some(gm) = jpeg::parse_markers(data) else { continue };
-        let meta = gm.iso_gainmap.as_deref().and_then(GainMapMeta::from_iso).or_else(|| gm.xmp.as_deref().and_then(GainMapMeta::from_hdrgm_xmp));
-        let Some(meta) = meta else { continue };
-        let Ok((w, h, ch, codes)) = jpeg::decode_codes8(data) else { continue };
-        if ch == 3 && !meta.multichannel {
-            // a single-channel map stored as RGB: use its first channel
-            let g: Vec<u8> = codes.as_chunks::<3>().0.iter().map(|c| c[0]).collect();
-            return Some(JpegGainMap { gain: GainImage { width: w, height: h, channels: 1, data: g }, meta });
-        }
-        let mut meta = meta;
-        if ch == 1 && meta.multichannel {
-            meta.multichannel = false;
-            meta.fill_from_first();
-        }
-        return Some(JpegGainMap { gain: GainImage { width: w, height: h, channels: ch, data: codes }, meta });
+    // (what a map may allocate is bounded by its photo before it is decoded)
+    let max_pixels = (u64::from(photo.0) * u64::from(photo.1)).max(MIN_DECODE_PIXELS);
+    let (width, height, channels, codes) = jpeg::decode_codes8(data, &DecodeOptions { max_pixels, ..DecodeOptions::default() }).ok()?;
+    if channels == 3 && !meta.multichannel {
+        // a single-channel map stored as RGB: use its first channel
+        let first: Vec<u8> = codes.as_chunks::<3>().0.iter().map(|c| c[0]).collect();
+        return Some(JpegGainMap { gain: GainImage { width, height, channels: 1, data: first }, meta, space: None });
     }
-    None
+    if channels == 1 && meta.multichannel {
+        meta.multichannel = false;
+        meta.fill_from_first();
+    }
+    // (a map that names no usable primaries of its own is taken to be in its base's)
+    let own = meta.multichannel && !meta.use_base_colour_space;
+    let space = gm.icc.as_deref().filter(|_| own).and_then(icc::parse).and_then(|p| match p.kind {
+        IccKind::MatrixTrc { to_xyz_d50, trc } => Some(SourceSpace { named: p.named, to_xyz_d50, trc: Some(trc), origin: SpaceOrigin::IccMatrixTrc }),
+        IccKind::Gray { .. } | IccKind::NeedsCms => None,
+    });
+    Some(JpegGainMap { gain: GainImage { width, height, channels, data: codes }, meta, space })
+}
+
+/// Whether metadata is not only valid but a picture's: see [`MAX_STOPS`] and [`MAX_OFFSET`].
+fn is_plausible(m: &GainMapMeta) -> bool {
+    let within = |v: &[f32; 3], limit: f32| v.iter().all(|x| x.abs() <= limit);
+    m.is_valid()
+        && within(&m.min, MAX_STOPS)
+        && within(&m.max, MAX_STOPS)
+        && within(&m.base_offset, MAX_OFFSET)
+        && within(&m.alternate_offset, MAX_OFFSET)
+}
+
+/// Whether a map this large can be the map of a `photo`: no more pixels, and the same shape.
+fn belongs_to(map: (u32, u32), photo: (u32, u32)) -> bool {
+    let [(mw, mh), (pw, ph)] = [map, photo].map(|(w, h)| (f64::from(w), f64::from(h)));
+    if mw < 1.0 || mh < 1.0 || mw * mh > pw * ph {
+        return false;
+    }
+    let width = mh * pw / ph;
+    (mw - width).abs() <= (1.0 + pw / ph).max(width * SHAPE_SLACK)
 }
 
 /// Whether `bytes` is a gain map JPEG with a usable gain map (cheap: no pixel decode).
 pub fn is_gain_map_jpeg(bytes: &[u8]) -> bool {
     crate::sniff(bytes) == Some(Format::Jpeg)
         && jpeg::parse_markers(bytes).is_some_and(|m| {
-            (m.iso_gainmap.is_some() || m.xmp.as_deref().is_some_and(|x| x.contains("hdrgm:Version")))
+            is_marked(&m)
                 && jpeg::mpf_images(&m)
                     .iter()
                     .any(|e| bytes.get(e.offset..e.offset.saturating_add(e.len)).and_then(jpeg::parse_markers).is_some_and(|g| g.is_gain_map()))

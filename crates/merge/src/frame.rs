@@ -39,7 +39,7 @@ impl FrameColor {
 pub struct Frame {
     /// Scene-linear pixels; 1.0 = the sensor/file white level.
     pub image: Rgb32f,
-    /// Values at or above this (any channel) are saturated.
+    /// Values at or above this (any channel) are saturated; infinite for [radiance](Frame::is_radiance).
     pub clip: f32,
     /// Capture brightness from EXIF, in EV: log2(t · ISO / N²) (higher = brighter frame); `None`
     /// when the file doesn't say.
@@ -90,6 +90,21 @@ impl Frame {
     }
     pub fn height(&self) -> usize {
         self.image.height
+    }
+
+    /// Whether the values go on above white with no level where they saturate: a merged bracket, or a photo brought to
+    /// its HDR rendition by its gain map.
+    pub fn is_radiance(&self) -> bool {
+        self.clip == f32::INFINITY
+    }
+
+    /// Bring an SDR picture (not yet [turned](Frame::orient)) to its HDR rendition.
+    fn apply_gain_map(&mut self, map: &lightcraft_codecs::gainmap::JpegGainMap) -> Result<()> {
+        let FrameColor::Linear { to_xyz_d50 } = &self.color else { return Ok(()) };
+        map.apply_to(&mut self.image, to_xyz_d50).map_err(|e| MergeError::Decode(e.to_string()))?;
+        self.clip = f32::INFINITY;
+        self.display_referred = false;
+        Ok(())
     }
 
     /// Apply the display orientation to the pixels. The lens corrections, written for the unturned pixels, are dropped.
@@ -163,21 +178,23 @@ pub type RawColour<'a> = dyn Fn(&mut lightcraft_raw::RawImage, &[u8]) -> Option<
 
 /// Decode a photo (raw or standard format) into a frame no larger than `max_edge` (when given).
 /// `preview`: a small preview's frame, whose raw is demosaiced the fast way (bilinear) when it is
-/// at most 1200 px; any other frame, however small `max_edge`, demosaics with AHD. `orient` applies
-/// the EXIF orientation to the pixels.
-pub fn load_frame(bytes: &[u8], max_edge: Option<usize>, preview: bool, orient: bool) -> Result<Frame> {
-    load_frame_with(bytes, max_edge, preview, orient, &|_, _| None)
+/// at most 1200 px; any other frame, however small `max_edge`, demosaics with AHD. `panorama`: a
+/// panorama's photo, whose pixels are turned by the EXIF orientation and brightened by the file's gain
+/// map, if it has one. A bracket's photo stays the SDR picture it is, whose tone curve the HDR merge
+/// recovers.
+pub fn load_frame(bytes: &[u8], max_edge: Option<usize>, preview: bool, panorama: bool) -> Result<Frame> {
+    load_frame_with(bytes, max_edge, preview, panorama, &|_, _| None)
 }
 
 /// [`load_frame`] with a raw's colour tags from `colour`: a raw without colour matrices of its own
 /// (CR2, NEF, ARW…) starts from a colour the app works out (issue #965).
-pub fn load_frame_with(bytes: &[u8], max_edge: Option<usize>, preview: bool, orient: bool, colour: &RawColour) -> Result<Frame> {
+pub fn load_frame_with(bytes: &[u8], max_edge: Option<usize>, preview: bool, panorama: bool, colour: &RawColour) -> Result<Frame> {
     let metadata = lightcraft_meta::extract(bytes);
     let exposure = exif_exposure(&metadata);
     if lightcraft_raw::probe(bytes).is_some() {
         let raw = lightcraft_raw::decode(bytes).map_err(|e| MergeError::Decode(e.to_string()))?;
         let method = demosaic_method(max_edge, preview);
-        return raw_frame(raw, bytes, metadata, max_edge, method, orient, colour);
+        return raw_frame(raw, bytes, metadata, max_edge, method, panorama, colour);
     }
     let opts = match max_edge {
         Some(m) => lightcraft_codecs::DecodeOptions::fit(m as u32, m as u32),
@@ -208,7 +225,10 @@ pub fn load_frame_with(bytes: &[u8], max_edge: Option<usize>, preview: bool, ori
         lens: Vec::new(),
         wb_multipliers: None,
     };
-    if orient {
+    if panorama {
+        if let Some(map) = lightcraft_codecs::gainmap::read_jpeg(bytes) {
+            f.apply_gain_map(&map)?;
+        }
         f.orient();
     }
     Ok(f)

@@ -6148,6 +6148,7 @@ dependencies = [
  "craft-crop-geom",
  "craft-develop",
  "craft-develop-model",
+ "craft-gainmap",
  "craft-image-codecs",
  "dhat",
  "lightcraft-color",

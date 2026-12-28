@@ -40,6 +40,7 @@ mod folder_metadata;
 mod folders;
 mod forget_local;
 mod fuji;
+mod gain_map;
 mod grading_wheel;
 mod history_cursor;
 mod hold_view;

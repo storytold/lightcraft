@@ -110,7 +110,7 @@ gain compensation from the overlaps. Seams: each pixel goes to the image with th
 centre-weighted feather weight; multi-band blending (Laplacian pyramids) in log space. Boundary
 Warp: a separable stretch of the smoothed valid-area edges to the canvas edges. Auto Crop: the
 largest rectangle of image data (set as the develop crop, so it stays adjustable). Fill Edges:
-push–pull diffusion. Output: 16-bit integer DNG (16-bit float for HDR panoramas).
+push–pull diffusion. Output: 16-bit integer DNG (16-bit float for HDR panoramas and photos with a gain map).
 
 **DNG output** (`output.rs`): LinearRaw, 3 samples; Deflate tiles for float samples, lossless JPEG
 tiles for 16-bit integer; values scaled below 1.0 with the scale in `BaselineExposure`; raw sources

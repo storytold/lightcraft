@@ -14,6 +14,7 @@ craft-color = { workspace = true }
 craft-color-transform = { workspace = true }
 craft-develop = { workspace = true }
 craft-develop-model = { workspace = true }
+craft-gainmap = { workspace = true }
 craft-geom = { workspace = true }
 lightcraft-geom = { workspace = true }
 lightcraft-color = { workspace = true }

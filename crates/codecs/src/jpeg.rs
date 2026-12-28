@@ -241,19 +241,20 @@ pub(crate) fn mpf_images(m: &Markers) -> Vec<craft_metadata::mpf::MpfImage> {
 
 /// Decode to the file's 8-bit samples as stored (no colour management): 1 channel for greyscale
 /// files, else 3 (RGB). For data images such as gain maps, whose values are codes, not colours.
-pub(crate) fn decode_codes8(bytes: &[u8]) -> Result<(usize, usize, usize, Vec<u8>)> {
+/// An image over the pixel limit of `opts` is refused before its pixels are allocated.
+pub(crate) fn decode_codes8(bytes: &[u8], opts: &DecodeOptions) -> Result<(usize, usize, usize, Vec<u8>)> {
     let m = parse_markers(bytes).ok_or_else(|| Error::Malformed(F, "missing SOI".into()))?;
     if m.components == 0 {
         return Err(Error::Malformed(F, "no frame header".into()));
     }
-    check_size(F, m.width as u64, m.height as u64, &DecodeOptions::default())?;
+    check_size(F, m.width as u64, m.height as u64, opts)?;
     if non_extended_app1_count(bytes) > MAX_APP1 {
         return Err(Error::Malformed(F, "too many APP1 markers".into()));
     }
     if !matches!(m.components, 1 | 3) || m.precision != 8 {
         return Err(Error::Malformed(F, "expected an 8-bit greyscale or RGB image".into()));
     }
-    let raw = decode_via_craft_codecs(bytes, &DecodeOptions::default())?;
+    let raw = decode_via_craft_codecs(bytes, opts)?;
     let ch = raw.model.channels();
     match raw.buf {
         Buf::U8(v) if v.len() >= raw.width * raw.height * ch => Ok((raw.width, raw.height, ch, v)),

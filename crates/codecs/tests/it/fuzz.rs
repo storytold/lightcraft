@@ -38,8 +38,20 @@ fn try_all(bytes: &[u8]) {
     let _ = read_size(bytes);
     let _ = decode_thumbnail_with(bytes, &ThumbnailOptions { max_pixels: small_opts().max_pixels, ..ThumbnailOptions::new(16) });
     let _ = lightcraft_codecs::icc::parse(bytes);
-    let _ = lightcraft_codecs::gainmap::read_jpeg(bytes);
+    check_gain_map(bytes);
     let _ = lightcraft_codecs::gainmap::is_gain_map_jpeg(bytes);
+}
+
+/// A gain map that is read at all is one to use: finite light from any picture, and no more pixels
+/// than the photo it belongs to.
+fn check_gain_map(bytes: &[u8]) -> bool {
+    let Some(map) = lightcraft_codecs::gainmap::read_jpeg_unguarded(bytes) else { return false };
+    let photo = read_size(bytes).map_or(0, |(w, h)| w as usize * h as usize);
+    assert!(photo == 0 || map.gain.width * map.gain.height <= photo, "{} × {} for {photo} px", map.gain.width, map.gain.height);
+    let mut base = lightcraft_raster::Rgb32f::from_fn(4, 3, |x, y| [x as f32 / 3.0, y as f32 / 2.0, 1.0]);
+    map.apply_to(&mut base, &lightcraft_codecs::NamedSpace::Srgb.to_xyz_d50()).unwrap();
+    assert!(base.data.iter().flatten().all(|v| v.is_finite()), "{:?}", map.meta);
+    true
 }
 
 fn gain_map_jpeg(meta: &EncodeMeta) -> Vec<u8> {
@@ -49,6 +61,48 @@ fn gain_map_jpeg(meta: &EncodeMeta) -> Vec<u8> {
     let (g, m) = compute(&sdr, &hdr, 24, 16, [0.2126, 0.7152, 0.0722], &GainMapOptions::default()).unwrap();
     let base: Vec<u8> = sdr.iter().flat_map(|p| p.map(|v| (v * 255.0) as u8)).collect();
     encode_jpeg(&EncodeImage::new(24, 16, 3, Samples::U8(&base)), &g, &m, 80, ChromaSubsampling::S420, meta).unwrap()
+}
+
+/// Issue #6784: a photo's gain map is read when it is opened, so a damaged one must cost no more
+/// than itself. The map cut anywhere, and metadata and sizes no picture has. The photo of a cut map
+/// still claims it, which is how whoever opens the file can say that it is lost.
+#[test]
+fn damaged_gain_maps_are_refused() {
+    use lightcraft_codecs::gainmap::{claims_gain_map, is_gain_map_jpeg};
+    assert!(!claims_gain_map(&seeds()[0]), "a plain JPEG");
+    let good = gain_map_jpeg(&EncodeMeta::default());
+    assert!(check_gain_map(&good));
+    let map = (2..good.len()).find(|&i| good[i..].starts_with(&[0xff, 0xd8, 0xff])).unwrap();
+    for cut in (map..good.len()).step_by(7) {
+        assert!(!check_gain_map(&good[..cut]), "cut at {cut} of {}", good.len());
+        assert!(!is_gain_map_jpeg(&good[..cut]), "no map to read, cut at {cut} of {}", good.len());
+        assert!(claims_gain_map(&good[..cut]), "the photo claims a map, cut at {cut} of {}", good.len());
+        try_all(&good[..cut]);
+    }
+    // the ISO payload after its URN: two versions, flags, two headrooms, then min, max, gamma, base
+    // and alternate offset, each a numerator and a denominator
+    let urn = lightcraft_codecs::gainmap::ISO_URN;
+    let iso = (map..good.len()).find(|&i| good[i..].starts_with(urn)).unwrap() + urn.len() + 5 + 16;
+    let sof = (map..good.len()).find(|&i| good[i..].starts_with(&[0xff, 0xc0])).unwrap();
+    let field = |i: usize, numerator: i32| (iso + i * 8, numerator.to_be_bytes());
+    let patches = [
+        ("huge gain", field(1, i32::MAX)),
+        ("huge darkening", field(0, i32::MIN)),
+        ("no range", field(1, -1_000_000)),
+        ("zero gamma", field(2, 0)),
+        ("huge base offset", field(3, i32::MAX)),
+        ("huge HDR offset", field(4, i32::MIN)),
+        ("65535 × 65535", (sof + 5, [0xff; 4])),
+        ("no pixels", (sof + 5, [0; 4])),
+    ];
+    for (what, (at, value)) in patches {
+        let mut bytes = good.clone();
+        bytes[at..at + 4].copy_from_slice(&value);
+        // (metadata that isn't valid at all falls back to the map's XMP, which is still good)
+        let falls_back = matches!(what, "no range" | "zero gamma");
+        assert_eq!(check_gain_map(&bytes), falls_back, "{what}");
+        try_all(&bytes);
+    }
 }
 
 #[test]

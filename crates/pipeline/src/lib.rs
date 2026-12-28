@@ -43,6 +43,7 @@ mod default_tone_model;
 pub mod dust;
 pub mod film_dust;
 pub mod finish;
+pub mod gain_map;
 pub mod geometry;
 pub mod grading_stage;
 #[rustfmt::skip]
@@ -160,6 +161,9 @@ pub struct SourceInfo {
     /// The raw's own local tone mapping (DNG `ProfileGainTableMap`), rendered only when the
     /// photo's Profile option asks for it ([`local_tone`]).
     pub local_tone: Option<Arc<local_tone::LocalTone>>,
+    /// The gain map of an HDR photo stored as an SDR picture (Ultra HDR, ISO 21496-1): the source is
+    /// that picture, and only an HDR edit's HDR render applies the map ([`gain_map`]).
+    pub gain_map: Option<Arc<gain_map::GainMap>>,
     /// Apple ProRAW's profile tone curve and the file facts Lightroom's tone chain needs: the one
     /// camera that chain was measured on, so the only source that takes it ([`proraw::active`]).
     pub proraw: Option<Arc<proraw::ProRawTone>>,
@@ -200,6 +204,7 @@ impl Default for SourceInfo {
             camera_rgb: None,
             mattes: None,
             local_tone: None,
+            gain_map: None,
             proraw: None,
             native_long: None,
             alpha: None,
@@ -772,8 +777,8 @@ fn plan_with<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &
         format!("{eyes:?}"),
         // defringe runs in this stage, and the Optics section's eye switches it off
         (s.section_enabled("optics"), format!("{:?}", s.optics)),
-        // and the local tone mapping
-        local_tone::enabled(info, s),
+        // and the local tone mapping, and the gain map (an HDR edit's SDR and HDR renders share a cache)
+        (local_tone::enabled(info, s), gain_map::key(info, s)),
         // and Convert Negative
         negative::enabled(s).then(|| format!("{:?}", s.negative)),
         src_long,
@@ -858,6 +863,7 @@ pub fn colour_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc
                     frame_context: None,
                     ..*p
                 };
+                gain_map::apply_in(img, info, s, &tile.frame);
                 negative::apply_in(img, s, Some(&tile.frame));
                 local_tone::apply(img, info, &tile);
                 local::white_balance_for_nr(img, info, s, p.signed_nr);
@@ -909,6 +915,7 @@ pub fn black_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<f32>
                 frame_context: None,
                 ..*p
             };
+            gain_map::apply_in(&mut img, info, s, &tile.frame);
             negative::apply_in(&mut img, s, Some(&tile.frame));
             local_tone::apply(&mut img, info, &tile);
             local::white_balance_for_nr(&mut img, info, s, true);
@@ -933,10 +940,10 @@ pub fn lin_needs_cpu(s: &DevelopSettings, info: &SourceInfo) -> bool {
 }
 
 /// Whether a GPU render runs the whole scene-linear stage through [`lin_cpu`]: the camera's local
-/// tone mapping and Convert Negative are CPU-only and come before the white balance, so the
-/// stages after them cannot be split between the two.
+/// tone mapping, a photo's gain map and Convert Negative are CPU-only and come before the white
+/// balance, so the stages after them cannot be split between the two.
 pub fn lin_needs_cpu_stage(info: &SourceInfo, s: &DevelopSettings) -> bool {
-    local_tone::enabled(info, s) || negative::enabled(s)
+    local_tone::enabled(info, s) || gain_map::enabled(info, s) || negative::enabled(s)
 }
 
 /// The white-balanced, defringed, retouched image (before noise reduction): the CPU part of the
@@ -948,6 +955,8 @@ pub fn lin_cpu(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>, black: Option<
 /// [`lin_cpu`] of an image that keeps transparency: retouching moves its `alpha` with the colour.
 fn lin_cpu_with_alpha(img: &mut Rgb32f, alpha: Option<&mut Plane>, info: &SourceInfo, p: &Plan<'_>, black: Option<f32>) {
     let s = &*p.settings;
+    // (the gain map belongs to the picture as the file stores it)
+    gain_map::apply_in(img, info, s, &p.frame);
     // (the negative becomes a positive before anything edits it)
     negative::apply_in(img, s, Some(&p.frame));
     // (before the white balance: the gain's input is the as-shot development, as in the file)
@@ -977,6 +986,7 @@ pub fn defringe_tap(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &
     let plan = plan_with(src, info, &rendition, req, false);
     let mut img = plan.frame.sample(src, plan.w, plan.h);
     // `lin_cpu` up to the Defringe stage: retouching and red-eye come after it
+    gain_map::apply_in(&mut img, info, &plan.settings, &plan.frame);
     negative::apply_in(&mut img, &plan.settings, Some(&plan.frame));
     local_tone::apply(&mut img, info, &plan);
     local::white_balance(&mut img, info, &plan.settings);
@@ -1509,6 +1519,8 @@ mod tests_blacks;
 mod tests_dehaze;
 #[cfg(test)]
 mod tests_dehaze_v30;
+#[cfg(test)]
+mod tests_gain_map;
 #[cfg(test)]
 mod tests_geometry;
 #[cfg(test)]

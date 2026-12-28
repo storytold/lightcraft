@@ -346,6 +346,7 @@ fn load_bytes_now(
                 default_tone,
                 mattes,
                 local_tone,
+                gain_map: None,
                 proraw,
                 // (the catalog knows the original's size: `media::source_info`)
                 native_long: None,
@@ -358,8 +359,9 @@ fn load_bytes_now(
         ));
     }
     let d = lightcraft_codecs::decode(&bytes, fit_box(max_edge)).map_err(|e| e.to_string())?;
-    drop(bytes);
     let orientation = Orientation::from_exif(d.orientation);
+    let gain_map = gain_map(&bytes, &d.space, orientation);
+    drop(bytes);
     let (img, alpha) = d.into_working_with_alpha();
     // Decoder fits can bring opaque samples back just below 1.0. Keep a plane only
     // when the source has actual transparency, and fit and orient it with the pixels.
@@ -369,7 +371,24 @@ fn load_bytes_now(
         Arc::new(a.into_oriented(orientation))
     });
     let img = if img.width.max(img.height) > max_edge { fit(&img, max_edge, max_edge, Filter::Mitchell) } else { img };
-    Ok((img.into_oriented(orientation), None, SourceInfo { alpha, ..SourceInfo::default() }, false))
+    // (a small level of the photo keeps a small map)
+    let gain_map = gain_map.map(|m| Arc::new(m.fitted(img.width.max(img.height)).into_owned()));
+    Ok((img.into_oriented(orientation), None, SourceInfo { alpha, gain_map, ..SourceInfo::default() }, false))
+}
+
+/// The gain map of an HDR photo stored as an SDR picture (Ultra HDR, ISO 21496-1), for the picture decoded from
+/// `bytes` in the primaries `space` and turned by `orientation`. HDR editing applies it. A gain map that can't be used
+/// leaves the photo its SDR picture, and the log says so.
+fn gain_map(bytes: &[u8], space: &lightcraft_codecs::SourceSpace, orientation: Orientation) -> Option<lightcraft_pipeline::gain_map::GainMap> {
+    use lightcraft_codecs::gainmap;
+    let map = gainmap::read_jpeg(bytes).and_then(|m| {
+        let to_working = m.space.as_ref().unwrap_or(space).to_working();
+        lightcraft_pipeline::gain_map::GainMap::new(m.gain, &m.meta, &to_working, orientation)
+    });
+    if map.is_none() && gainmap::claims_gain_map(bytes) {
+        log::warn!("a photo's gain map is missing, damaged or doesn't fit it: the photo opens without its HDR highlights");
+    }
+    map
 }
 
 /// Which white-balance scale a raw is edited on, decided from the file alone, the way the catalog decides it from

@@ -176,8 +176,8 @@ pub(crate) struct Load {
     pub(crate) edge: Option<usize>,
     /// Several at once.
     pub(crate) parallel: bool,
-    /// Turned upright (panoramas).
-    pub(crate) orient: bool,
+    /// As a panorama's photos: turned upright, and with the highlights of their gain maps.
+    pub(crate) panorama: bool,
 }
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -214,7 +214,7 @@ impl MergeJob {
                 &bytes,
                 load.edge,
                 self.preview.is_some(),
-                load.orient,
+                load.panorama,
                 &crate::camera_preview::starting_colour_tags,
             )
             .map_err(|e| format!("{path}: {e}"));
@@ -255,11 +255,11 @@ impl MergeJob {
     /// the same, but what the guess would refuse runs as it did before merges were planned: a
     /// full-size merge at full size, a preview one photo at a time.
     pub(crate) fn plan(&self, memory: Memory, progress: &ProgressFn) -> std::result::Result<(Load, Vec<PhotoSize>), String> {
-        let orient = matches!(self.kind, MergeKind::Panorama { .. });
+        let panorama = matches!(self.kind, MergeKind::Panorama { .. });
         let Some(sizes) = self.known_sizes(progress)? else {
             // unplanned: one photo at a time, a preview's too (several full-size decodes at once are
             // what the plan would have had to allow)
-            return Ok((Load { edge: self.preview, parallel: false, orient }, Vec::new()));
+            return Ok((Load { edge: self.preview, parallel: false, panorama }, Vec::new()));
         };
         let load = match self.preview {
             Some(edge) => {
@@ -267,14 +267,14 @@ impl MergeJob {
                     Err(_) if !memory.known => false,
                     p => p?,
                 };
-                Load { edge: Some(edge), parallel, orient }
+                Load { edge: Some(edge), parallel, panorama }
             }
             None => {
                 let edge = match plan_memory(&self.kind, &sizes, memory) {
                     Err(_) if !memory.known => None,
                     e => e?,
                 };
-                Load { edge, parallel: false, orient }
+                Load { edge, parallel: false, panorama }
             }
         };
         Ok((load, sizes))
@@ -367,19 +367,12 @@ impl MergeJob {
                 let frame_px = pixels(&frames);
                 let fit = fit_decoded(pano, frame_px, &scale, memory, self.preview.is_some())?;
                 let check = |mp, used: &[usize]| check_decoded(pano, frame_px, mp, used, &scale, memory, self.preview.is_some());
+                // light above white, stored as an HDR merge stores it: 16-bit integers would leave the shadows coarse
+                let samples =
+                    if frames.iter().any(Frame::is_radiance) { lightcraft_merge::DngSamples::Half } else { lightcraft_merge::DngSamples::U16 };
                 let r = lightcraft_merge::pano::stitch_with_registered(frames, &fit, &p, &check).map_err(err)?;
                 let info = pano_info(&r, &self.sources, 1, pano, &fit, &scale, memory);
-                (
-                    r.image,
-                    r.color,
-                    lightcraft_geom::Orientation::Normal,
-                    r.metadata,
-                    r.baseline_exposure,
-                    lightcraft_merge::DngSamples::U16,
-                    r.crop,
-                    info,
-                    None,
-                )
+                (r.image, r.color, lightcraft_geom::Orientation::Normal, r.metadata, r.baseline_exposure, samples, r.crop, info, None)
             }
             MergeKind::HdrPanorama { hdr, pano, bracket } => {
                 let frames = self.load(load, &check, progress, (0.0, 0.2))?;

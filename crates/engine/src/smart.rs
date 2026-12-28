@@ -749,6 +749,8 @@ fn decode_proxy(bytes: &[u8], compatibility: Compatibility) -> Result<(Rgb32f, O
         default_tone: f.default_tone,
         mattes: (!mattes.is_empty()).then(|| Arc::new(mattes)),
         local_tone: f.local_tone.map(Arc::new),
+        // (a smart preview is the SDR picture alone: its photo's HDR highlights need the original)
+        gain_map: None,
         proraw: f.proraw.map(Arc::new),
         native_long: None,
         native_size: None,
