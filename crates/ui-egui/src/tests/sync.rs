@@ -845,6 +845,41 @@ fn a_synchronize_saved_again_by_its_end_does_not_say_it_was_not_saved() {
     }
 }
 
+/// The log's own thread takes the last records and says only after the run's message came up that it can't write them:
+/// the message takes that in and keeps the warnings, also once saving works again.
+#[test]
+fn a_save_that_fails_after_a_synchronize_ended_leaves_its_warnings_up() {
+    let dir = Scratch::new("warnings-late-failure");
+    let (mut h, store, id, path) = app_with_unpluggable_library(&dir);
+    let worker = crate::sync::ending_run(&mut h.app, "trip", (1, 1));
+    worker.send(sidecar_step(id, &path)).unwrap();
+    drop(worker);
+    assert!(h.step_until(T, |h| h.app.sync_run.is_none()), "it ends");
+    assert!(h.app.session.unsaved().is_none(), "saved so far");
+    let warned = |toast: &str| toast.contains("Metadata read 1") && toast.contains("CropAngle") && toast.contains("a.png");
+    store.unplug_with_records_held();
+    assert!(h.step_until(T, |h| h.app.session.unsaved().is_some() && h.app.ui.unsaved_seen), "the save failed");
+    let toast = toast_text(&h);
+    assert!(warned(&toast) && toast.contains("not written to disk") && toast.contains("drive unplugged"), "{toast:?}");
+    store.plug();
+    assert!(h.step_until(T, |h| h.app.session.unsaved().is_none() && !h.app.ui.unsaved_seen), "saving works again");
+    let toast = toast_text(&h);
+    assert!(warned(&toast) && !toast.contains("not written to disk") && !toast.contains("Library saved"), "{toast:?}");
+}
+
+/// A step that ended in an error of its own is no failed save: the run says so although nothing is left unsaved.
+#[test]
+fn a_synchronize_whose_commit_failed_never_reports_success() {
+    let dir = Scratch::new("commit-failed");
+    let (mut h, _, id, path) = app_with_unpluggable_library(&dir);
+    let failure = lightcraft_engine::EngineError::Other("the batch broke".into());
+    let r = answer_to_run(&mut h, |app| crate::sync::step_ended_in(app, &failure), sidecar_step(id, &path));
+    assert!(h.app.session.unsaved().is_none(), "nothing is left unsaved");
+    assert!(r["ok"] == false && r["error"].to_string().contains("the batch broke"), "{r}");
+    let toast = toast_text(&h);
+    assert!(toast.contains("the batch broke") && toast.contains("CropAngle"), "{toast:?}");
+}
+
 /// The answer an agent gets for a run whose worker hands over `step` and ends with one of two pieces of work done, with
 /// `before` done to the app first.
 fn answer_to_run(h: &mut Headless, before: impl FnOnce(&mut LightcraftApp), step: lightcraft_engine::sync::SyncStep) -> serde_json::Value {
