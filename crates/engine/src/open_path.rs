@@ -36,22 +36,19 @@ pub fn openable(path: &str, label: &str) -> Result<String, String> {
         Ok(_) => return Err(format!("{name} isn't a file, so it isn't handed to another application")),
         Err(e) => return Err(format!("the original is missing: {path} ({e})")),
     }
-    let target = p.canonicalize().ok();
+    let target = p.canonicalize().map_err(|e| format!("{name}: {e}"))?;
     // a link may name a photo and point at a program; what runs is what it points at
-    if let Some(target) = &target
-        && !is_media(target)
-    {
+    if !is_media(&target) {
         return Err(format!("{name} points at {}, which isn't a file type LightCraft reads", target.display()));
     }
     // What is handed over is the file that was just checked, not the name it was reached by: a link at that name
     // that someone retargets after this check can no longer send the opener somewhere else. (Windows keeps the
     // absolute path: its resolved form is a `\\?\` path that other programs often can't open.)
     #[cfg(not(windows))]
-    if let Some(target) = target {
-        return Ok(target.to_string_lossy().into_owned());
-    }
+    let absolute = target;
+    #[cfg(windows)]
     let absolute = std::path::absolute(p).map_err(|e| format!("{name}: {e}"))?;
-    Ok(absolute.to_string_lossy().into_owned())
+    absolute.into_os_string().into_string().map_err(|_| format!("{name}: the path is not valid UTF-8"))
 }
 
 /// Whether `path`'s extension is one LightCraft reads (the Edit In copy formats included).
@@ -141,7 +138,22 @@ mod tests {
         let program = write(&dir, "payload.command");
         std::os::unix::fs::symlink(&program, &link).unwrap();
         assert_eq!(std::fs::canonicalize(&handed).unwrap(), std::fs::canonicalize(&photo).unwrap(), "{handed}");
-        assert!(!handed.contains("holiday"), "{handed}");
+        assert_eq!(Path::new(&handed).file_name().unwrap(), "real.jpg");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_target_is_never_replaced_with_another_name() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!("lc-openable-bytes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join(std::ffi::OsStr::from_bytes(b"real\xff.jpg"));
+        std::fs::write(&target, b"x").unwrap();
+        let link = dir.join("holiday.jpg");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(openable(link.to_str().unwrap(), "").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
