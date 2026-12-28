@@ -302,6 +302,9 @@ impl Default for SyncChoice {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct SyncReport {
     pub imported: usize,
+    /// RAW+JPEG pairs among the new files stacked as one photo (the library's `import.pairRawJpeg`).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub paired: usize,
     pub relinked: usize,
     pub removed: usize,
     pub read: usize,
@@ -314,6 +317,10 @@ pub struct SyncReport {
     /// Photos whose sidecar was read and that kept their own profile (the one it names is made for another camera).
     /// Counted here too because a step that can't be saved returns an error instead of a command's result.
     pub kept_own_profile: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 fn invalid(msg: impl Into<String>) -> EngineError {
@@ -1090,7 +1097,8 @@ impl SyncJob {
             return Err(invalid("Reading sidecar updates requires a Full scan"));
         }
         let FolderChanges { new, missing, metadata, moved, probes, frames, asked_with, .. } = changes;
-        let opts = ImportOptions { mode: ImportMode::Add, ..Default::default() };
+        // new files follow the library's RAW+JPEG preference, as an import does
+        let opts = ImportOptions { mode: ImportMode::Add, pair_raw_jpeg: s.import_defaults.pair_raw_jpeg, ..Default::default() };
         let import = if choice.import_new && !new.is_empty() {
             s.import_probes = probes;
             let job = crate::import::ImportJob::new(s, opts.clone())?;
@@ -1330,6 +1338,7 @@ impl SyncCommit {
             SyncStep::Import(prepared) => match crate::import::commit_prepared(s, &self.opts, &self.now, *prepared) {
                 Ok(r) => {
                     report.imported += r.imported.len();
+                    report.paired += r.paired;
                     report.failed.extend(r.failed);
                     report.warnings.extend(r.warnings);
                 }

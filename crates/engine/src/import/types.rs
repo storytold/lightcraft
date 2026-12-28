@@ -99,6 +99,10 @@ pub struct ImportOptions {
     /// one skipped as a duplicate, restored from Recently Deleted, or joined from a browsed
     /// folder (Local) is never touched, as the preset and keywords never are.
     pub recipe: Vec<(String, f64)>,
+    /// Treat a JPEG (or HEIF) next to a raw of the same name as one photo: each RAW+JPEG pair this
+    /// import adds is put in a collapsed stack of the two, the raw on top
+    /// ([`lightcraft_catalog::raw_jpeg`]). Off = both files are separate photos, as before.
+    pub pair_raw_jpeg: bool,
 }
 
 /// A separate folder can keep undated files out of the dated folders, without changing
@@ -325,6 +329,9 @@ pub struct ImportReport {
     /// catalogue import counts the edits they already had as kept.
     #[serde(skip)]
     pub promoted: std::collections::BTreeSet<u64>,
+    /// [`ImportOptions::pair_raw_jpeg`]: the RAW+JPEG pairs stacked as one photo.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub paired: usize,
 }
 
 /// A photo imported with Convert Negative on and no measurement.

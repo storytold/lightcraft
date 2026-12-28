@@ -142,6 +142,8 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
         // (only the Lightroom import makes records of duplicates)
         read_duplicates: false,
         recipe: crate::cmd::recipe_param(p, "library.import")?,
+        // (browsing a folder only looks: it never groups the files it lists)
+        pair_raw_jpeg: !bool_or(p, "local", false) && bool_or(p, "pairRawJpeg", s.import_defaults.pair_raw_jpeg),
     };
     // (here, not only when the import starts: the dialog creates a new album after this check)
     if let Some(e) = crate::import::backup_refusal(s, &opts) {
@@ -191,6 +193,8 @@ pub fn import_finished(s: &mut Session, commit0: u64, report: Value) -> Result<V
     let imported = if imported.is_empty() { restored } else { imported };
     if let Some(f) = imported.first() {
         s.selection = Selection::single(PhotoId(*f));
+        // a JPEG imported first and stacked under its raw gives way to the raw
+        crate::cmd::fix_selection(s);
     }
     Ok(report)
 }

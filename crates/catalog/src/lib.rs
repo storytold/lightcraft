@@ -30,6 +30,7 @@ pub mod model;
 pub mod opened_folder;
 mod photo_map;
 pub mod query;
+pub mod raw_jpeg;
 pub mod reads;
 pub mod rules;
 pub mod safe_file;
@@ -2251,6 +2252,8 @@ mod tests_looping_albums;
 mod tests_opened_folder;
 #[cfg(test)]
 mod tests_policy;
+#[cfg(test)]
+mod tests_raw_jpeg;
 #[cfg(test)]
 mod tests_repair;
 #[cfg(test)]
