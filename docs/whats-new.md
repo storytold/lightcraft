@@ -159,6 +159,12 @@
   its catalog, DNGs copied at about 24 MB/s, byte-identical, with the camera's capture times. iPhones work the same
   way: unlock the phone (and tap Trust the first time); LightCraft waits up to 30 s for it.
 
+### AI masks on Intel Macs and older macOS
+- On an Intel Mac or a macOS before 15, AI masks now skip the model library's Metal path, which before macOS 15 fails.
+  Recent builds fell back to the processor when it failed; LightCraft 0.9.1 could instead close on macOS before 15.
+  They use the graphics card as on Linux and Windows, or the processor; Settings ▸
+  Performance ▸ AI masks shows which. Apple silicon Macs with macOS 15 or later are unchanged (#2251).
+
 ### Move Files to Trash in the app
 - On macOS and other Unix systems, choose **Photo ▸ Move Files to Trash…** or use a photo's grid menu. The app asks
   first, then moves the files and their unshared XMP sidecars in the background. ✕ on the activity row stops after
