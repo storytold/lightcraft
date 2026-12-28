@@ -92,7 +92,7 @@ fn ignores_sigchld(status: &str) -> Option<bool> {
 }
 
 /// What the kill says when it can signal only the direct child.
-#[cfg_attr(target_os = "windows", allow(dead_code))]
+#[cfg(not(target_os = "windows"))]
 fn child_only(root: Option<u32>, why: &str) -> String {
     match root {
         Some(_) => format!("killed it; the processes it started weren't signalled ({why}), and may still run"),
@@ -558,7 +558,7 @@ fn about(pid: u32, entry: &str) -> Result<Option<(u32, bool)>, String> {
 
 /// The parent pid in a `/proc/<pid>/stat` line: `pid (comm) state ppid …`, where `comm` may hold
 /// spaces and parentheses.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(test, target_os = "linux"))]
 pub(super) fn parent_in_stat(stat: &[u8]) -> Option<u32> {
     let close = stat.iter().rposition(|b| *b == b')')?;
     let rest = std::str::from_utf8(stat.get(close.checked_add(1)?..)?).ok()?;

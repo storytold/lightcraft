@@ -13,9 +13,9 @@
 //!   per test binary, from the `Running` (or `Doc-tests`) line cargo prints as it starts each one,
 //!   and again from the binary's own first `running N tests` line (later ones are a test's own
 //!   output); the build before the first one isn't bounded. Cargo runs loud for this (`CARGO_TERM_QUIET=false`, no `-q`): a quiet cargo prints no
-//!   `Running` lines. Under `cargo nextest run` (no such lines) nextest's own `slow-timeout` in
-//!   `.config/nextest.toml` ends a hung test instead, whatever [`TEST_BINARY_TIMEOUT_ENV`] says
-//!   ([`nextest_note`]).
+//!   `Running` lines. `cargo nextest run` prints none, so xtask doesn't time it: nextest's own
+//!   `slow-timeout` in `.config/nextest.toml` ends a hung test instead, whatever
+//!   [`TEST_BINARY_TIMEOUT_ENV`] says ([`nextest_note`]).
 //!
 //! The output streams through as it arrives, and is read on the way for libtest's lines: `running N
 //! tests`, `test NAME ... ok` as each test finishes (or `test NAME ... ` as it starts, when one runs
@@ -454,7 +454,7 @@ impl Marker {
     }
 
     /// The exact environment entry that marks the run's processes.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg(any(test, target_os = "linux"))]
     fn entry(&self) -> String {
         format!("{}={MARK_VALUE}", self.key)
     }
@@ -683,7 +683,7 @@ fn held_open_note() -> String {
 
 /// Whether a NUL-separated environment block holds exactly `entry` (`KEY=VALUE`), not as part of
 /// another variable's name or value.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(test, target_os = "linux"))]
 fn has_entry(environ: &[u8], entry: &str) -> bool {
     environ.split(|b| *b == 0).any(|var| var == entry.as_bytes())
 }
@@ -754,29 +754,37 @@ fn list_run(mut c: Command, limit: Duration, max_bytes: usize) -> Result<Listed,
     let (tx, rx) = mpsc::channel();
     let reader = std::thread::Builder::new().name("xtask-list".into()).spawn(move || {
         let (mut names, mut lines, mut read, mut buf) = (Names::default(), Lines::default(), 0usize, [0u8; 8192]);
+        let mut each = |line: &str| {
+            if let Some(name) = line.trim_end().strip_suffix(": test") {
+                names.insert(name);
+            }
+        };
         let mut cut = false;
         loop {
             let n = match stdout.read(&mut buf) {
-                Ok(0) => break,
+                Ok(0) => {
+                    // the last line may have no newline
+                    each(&lines.rest());
+                    break;
+                }
                 Ok(n) => n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(e) => {
+                    let _ = tx.send(Err(format!("reading its output failed: {e}")));
+                    return;
+                }
             };
             let room = max_bytes.saturating_sub(read);
             let chunk = buf.get(..n.min(room)).unwrap_or_default();
             read = read.saturating_add(chunk.len());
-            lines.feed(chunk, |line| {
-                if let Some(name) = line.trim_end().strip_suffix(": test") {
-                    names.insert(name);
-                }
-            });
+            lines.feed(chunk, &mut each);
             if n > room {
                 cut = true;
                 break;
             }
         }
         let cut = cut || names.cut;
-        let _ = tx.send(Listed { names, cut });
+        let _ = tx.send(Ok(Listed { names, cut }));
     });
     if let Err(e) = reader {
         kill_run(Some(&mut child), &marker);
@@ -793,7 +801,8 @@ fn list_run(mut c: Command, limit: Duration, max_bytes: usize) -> Result<Listed,
         }
         if listed.is_none() {
             match rx.try_recv() {
-                Ok(l) => listed = Some(l),
+                Ok(Ok(l)) => listed = Some(l),
+                Ok(Err(e)) => break Some(Err(e)),
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => break Some(Err(unread())),
             }
@@ -942,8 +951,15 @@ fn lister_args(cmd: &Command) -> Vec<std::ffi::OsString> {
     cmd.get_args().skip_while(|a| *a != "--").skip(1).map(std::ffi::OsStr::to_os_string).collect()
 }
 
+/// Whether `cmd` is a `cargo nextest` command.
+fn is_nextest(cmd: &Command) -> bool {
+    cmd.get_args().next().is_some_and(|a| a == "nextest")
+}
+
 /// Run `cmd`, a `cargo test` (or `cargo nextest run`) command, with each test binary it starts
-/// under `limit` ([`Clock::EachBinary`]; `None`: no limit, and the output isn't piped).
+/// under `limit` ([`Clock::EachBinary`]; `None`: no limit, and the output isn't piped). Nextest runs
+/// without it: its many processes would share one clock, started by the first `running 1 test` it
+/// shows (a failed test's output, `--no-capture`) and restarted by none.
 pub fn run_cargo_tests(cmd: Command, limit: Option<Duration>) -> Result<(), String> {
     let mut lines = Vec::new();
     let result = cargo_tests(cmd, limit, &mut lines);
@@ -954,7 +970,7 @@ pub fn run_cargo_tests(cmd: Command, limit: Option<Duration>) -> Result<(), Stri
 /// [`run_cargo_tests`], with the timeout report added to `shown` rather than printed.
 fn cargo_tests(cmd: Command, limit: Option<Duration>, shown: &mut Vec<String>) -> Result<(), String> {
     let mut cmd = cmd;
-    let Some(limit) = limit else {
+    let Some(limit) = limit.filter(|_| !is_nextest(&cmd)) else {
         let status = cmd.status().map_err(|e| format!("failed to spawn: {e}"))?;
         return if status.success() { Ok(()) } else { Err(format!("exited with {status}")) };
     };
@@ -1227,7 +1243,7 @@ mod tests {
         pid.parse().map_or(true, |pid| kill::tests::state(pid).is_none_or(|s| s == 'Z'))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("xtask-deadline-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1380,6 +1396,8 @@ mod tests {
         let listed = list_tests(sh("echo 'a: test'; echo 'b: bench'; echo; echo '1 test, 1 benchmark'"), MIN, LIST_MAX_BYTES).unwrap();
         assert_eq!((listed.names.iter().collect::<Vec<_>>(), listed.cut), (vec!["a"], false));
         assert!(list_tests(sh("echo 'a: test'; exit 1"), MIN, LIST_MAX_BYTES).is_none(), "a failed --list lists nothing");
+        // a shard skips a binary that lists no tests, so the last line counts without its newline too
+        assert_eq!(list_for_shard(sh("printf 'a: test'"), Some(MIN)), Ok(vec!["a".to_owned()]));
     }
 
     #[cfg(unix)]
@@ -1433,6 +1451,18 @@ mod tests {
         // and without any Running line at all, the binary's own `running N tests` starts it
         let err = cargo_tests(sh("echo 'running 1 test'; sleep 300"), Some(Duration::from_secs(1)), &mut Vec::new()).unwrap_err();
         assert_eq!(err, "timed out after 1 s: a test binary");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_nextest_run_is_not_timed_from_the_first_header_it_shows() {
+        let dir = scratch("nextest");
+        // `sh nextest run`: a "cargo" that shows one test's libtest header, then runs past the limit
+        std::fs::write(dir.join("nextest"), "echo 'running 1 test'; sleep 2").unwrap();
+        let mut c = Command::new("sh");
+        c.args(["nextest", "run"]).current_dir(&dir);
+        assert_eq!(run_cargo_tests(c, Some(Duration::from_millis(300))), Ok(()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A sink that keeps what it gets, and blocks a stdout write while `gate` is shut.
