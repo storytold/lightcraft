@@ -302,6 +302,22 @@ impl RenderJob {
         self.view_settings(s, bits)
     }
 
+    /// Preview Blending at full saturation for wheels that already have a tint.
+    /// Like the wheel eyes, this affects only the view render and skips its persistent caches.
+    pub fn with_saturated_grading(self) -> Self {
+        let mut grading = self.settings.grading;
+        for wheel in [&mut grading.shadows, &mut grading.midtones, &mut grading.highlights, &mut grading.global] {
+            if wheel.sat > 0.0 {
+                wheel.sat = 100.0;
+            }
+        }
+        if grading == self.settings.grading {
+            return self;
+        }
+        let s = DevelopSettings { grading, ..(*self.settings).clone() };
+        self.view_settings(s, 1 << 5)
+    }
+
     /// Preview the global edits alone. The masks and their individual visibility stay on the
     /// photo, and exporting or building a thumbnail still uses those original settings.
     pub fn without_masks(self) -> Self {
@@ -576,7 +592,8 @@ impl RenderJob {
                 let src = corrected.as_ref().unwrap_or(src);
                 let info = source.info_or(std::mem::take(&mut self.info));
                 let missing_look = crate::camera_looks::missing(&self.settings, &info, source.from_proxy);
-                if let Some(why) = missing_look.as_ref().filter(|_| self.needs_look) {
+                // (a preview build keeps the picture itself, and must not keep one without the look as the photo's)
+                if let Some(why) = missing_look.as_ref().filter(|_| self.needs_look || require_thumbnail) {
                     return RenderResult {
                         request_id: self.request_id,
                         source_key: self.source_key,
@@ -585,7 +602,7 @@ impl RenderJob {
                         key: self.key,
                         rendered: Err(why.to_string()),
                         gpu_fallback: None,
-                        loaded: None,
+                        loaded: (!was_loaded).then_some(source),
                         quick: None,
                         display: None,
                         frame: None,

@@ -209,7 +209,8 @@ fn kelvin_ops() -> Vec<Op> {
 }
 
 /// The changes a fixture's log holds: [`later_ops`], from format 7 on [`kelvin_ops`], from format 8 on a move of the
-/// History cursor, from format 9 on a preview-only recheck and from format 36 on a dated deletion.
+/// History cursor, from format 9 on a preview-only recheck, from format 36 on a dated deletion and from
+/// format 37 on a photo described by a header probe.
 fn fixture_ops(version: u32) -> Vec<Op> {
     let mut ops = later_ops();
     if version >= 7 {
@@ -231,6 +232,14 @@ fn fixture_ops(version: u32) -> Vec<Op> {
     }
     if version >= crate::journal::DELETION_DATE_FORMAT_VERSION {
         ops.push(Op::SetDeleted { id: PhotoId(8), deleted: true, deleted_at: Some("2026-10-11T10:00:00".into()) });
+    }
+    if version >= crate::journal::HEADER_PROBE_FORMAT_VERSION {
+        let path = "/pictures/2019/trip/IMG_0010.dng".to_owned();
+        let mut photo = Photo::new(PhotoId(10), Source::File { path: path.clone() }, "IMG_0010.dng", "DNG", 4032, 3024, "2026-10-11T10:00:00");
+        photo.kind = MediaKind::Raw;
+        photo.file_size = 24_000_000;
+        photo.header_probe_source = Some(Box::new(HeaderProbeSource { path, modified: std::time::Duration::new(1_602_650_000, 123_456_789) }));
+        ops.push(Op::AddPhoto { photo: Box::new(photo) });
     }
     ops
 }

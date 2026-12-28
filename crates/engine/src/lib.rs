@@ -107,6 +107,7 @@ pub mod text;
 pub mod tracklog;
 pub mod trash;
 pub mod trash_job;
+pub mod upright_transfer;
 mod view;
 pub mod walk;
 pub mod wb_sample;
@@ -118,7 +119,7 @@ use std::sync::Arc;
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use errors::{AiModel, ErrorKind};
 pub use fonts::{CRAFT_FONTS, CraftFont, SERVED_FONTS, ServedFace};
-use lightcraft_catalog::{Catalog, CatalogError, Filter, Op, PhotoId, Sort};
+use lightcraft_catalog::{Catalog, CatalogError, Filter, Op, Photo, PhotoId, Sort};
 use lightcraft_develop::DevelopSettings;
 pub use media::{OriginalKeys, RenderJob, SourceLevel};
 use serde_json::Value;
@@ -175,8 +176,8 @@ pub(crate) struct BeforeStep {
     log: usize,
     /// The redo history, taken out of the session (a commit clears it).
     redo: Vec<UndoEntry>,
-    /// The oldest undo step, taken out when the history was at [`UNDO_LIMIT`] (a commit would push it out).
-    oldest: Option<UndoEntry>,
+    /// The oldest undo steps the reserved commits would push out of the history.
+    oldest: Vec<UndoEntry>,
 }
 
 /// The corrections an edit supplied (a paste, sync, Auto Sync, preset, version restore or sidecar), which stay in the
@@ -408,6 +409,17 @@ fn single_photo(op: &Op, depth: usize) -> Option<PhotoId> {
         }
         _ => None,
     }
+}
+
+/// [`Session::mask_frame`] of photo `p` as given.
+fn mask_frame_of(p: &Photo, d: &DevelopSettings) -> lightcraft_pipeline::geometry::Frame {
+    lightcraft_pipeline::geometry::Frame::with_lens(
+        p.width.max(1) as usize,
+        p.height.max(1) as usize,
+        &d.effective(),
+        false,
+        p.embedded_lens.as_deref(),
+    )
 }
 
 /// Every photo whose record `op` adds, removes or changes: two steps with none in common can be undone in either
@@ -702,6 +714,9 @@ pub struct Session {
     /// not events, so a photo named twice (or reached by two steps of one command) counts once
     /// ([`Session::note_kept_own_profile`]).
     pub(crate) kept_own_profile: std::sync::Mutex<std::collections::BTreeSet<PhotoId>>,
+    /// By content hash, how the decoder turns the stored pixels of each file this session imported or read a
+    /// sidecar with ([`Session::note_orientation`]). The content decides it, so an entry never goes stale.
+    decoded_orientations: std::sync::Mutex<HashMap<String, lightcraft_geom::Orientation>>,
     /// Set by `cmd::develop::edit_naming_wb` and `develop.merge` right before `set_develop`: the edit names its white
     /// balance, so an interaction preview records it as requested even when it equals the one shown.
     names_wb: bool,
@@ -782,6 +797,9 @@ pub struct Session {
     /// Set by a command that has made or erased files a caller must learn of even when the catalog can't be saved: the
     /// save's error is then `notSaved` in its result, in place of [`EngineError::NotSaved`]; consumed when the command ends.
     pub(crate) not_saved_in_result: bool,
+    /// The running command's result says, as `notSaved`, that the preferences could not be written: taken out again
+    /// when the save at its end writes them.
+    pub(crate) prefs_not_saved_told: bool,
     /// The folder metadata save or read waiting for `folder.metadataPump` ([`cmd::folder_metadata`]); dropped when another library opens.
     pub(crate) folder_metadata: Option<cmd::folder_metadata::FolderMetadataJob>,
     /// The photos whose Auto white balance a command left as it was because their pixels didn't load
@@ -831,6 +849,9 @@ pub struct Session {
     pub(crate) focus_scan: focus_scan::FocusScan,
     /// Copied develop settings (partial JSON) for Paste.
     pub clipboard: Option<Value>,
+    /// The photo the clipboard was copied from (an Upright correction moves only between entries of
+    /// the same file: [`crate::upright_transfer`]).
+    pub clipboard_source: Option<crate::upright_transfer::UprightSource>,
     /// The folder on disk the [`LibrarySource::Folder`] view browses.
     pub browse: Option<Browse>,
     /// The folder the [`LibrarySource::LibraryFolder`] view shows: the library's photos imported
@@ -978,6 +999,7 @@ pub struct Session {
     /// The last Synchronize Folder scan, which `folder.synchronize` acts on while it is current
     /// (see [`Session::take_folder_changes`]).
     pub folder_changes: Option<sync::FolderChanges>,
+    pub(crate) sync_frames: sync::FrameProbes,
     folder_scans: sync::FolderScans,
     /// For each photo, how many times a change that went through the undo history (an edit, an undo or a redo) altered
     /// its detector-made regions ([`cmd::face_detect::detector_made`]); photos never so changed are absent. Background
@@ -1100,6 +1122,7 @@ impl Session {
             crop_session: RandomState::new().hash_one(web_time::SystemTime::now()),
             auto_sync: false,
             kept_own_profile: Default::default(),
+            decoded_orientations: Default::default(),
             names_wb: false,
             catalog: Catalog::new(),
             source: LibrarySource::All,
@@ -1139,6 +1162,7 @@ impl Session {
             interaction_serial: 0,
             skip_auto_write: false,
             not_saved_in_result: false,
+            prefs_not_saved_told: false,
             folder_metadata: None,
             auto_wb_kept: Vec::new(),
             auto_wb_memo: Vec::new(),
@@ -1160,6 +1184,7 @@ impl Session {
             #[cfg(not(target_arch = "wasm32"))]
             focus_scan: Default::default(),
             clipboard: None,
+            clipboard_source: None,
             meta_clipboard: None,
             grading_clipboard: None,
             browse: None,
@@ -1221,6 +1246,7 @@ impl Session {
             cleanup_identity: Arc::default(),
             cleanup_changes: Vec::new(),
             folder_changes: None,
+            sync_frames: Default::default(),
             folder_scans: Default::default(),
             detector_region_edits: Default::default(),
             activity: Default::default(),
@@ -1502,6 +1528,7 @@ impl Session {
             self.reconcile_view();
         }
         let in_result = self.depth == 0 && std::mem::take(&mut self.not_saved_in_result);
+        let prefs_told = self.depth == 0 && std::mem::take(&mut self.prefs_not_saved_told);
         if self.depth == 0 && self.library.is_some() {
             // Make the command durable before reporting success (natively: handed to the catalog
             // log's own thread, which syncs it right after and holds it until it can). When the command's own records
@@ -1511,7 +1538,14 @@ impl Session {
             // retries it. Other persistence trouble (a failed compaction, an older queued change still unwritten by
             // a command that changed nothing) doesn't fail the command; `library.info` reports it.
             let produced = self.pending_log.len() > log_start;
-            if let Err(e @ EngineError::NotSaved(_)) = self.persist()
+            let saved = self.persist();
+            if prefs_told
+                && self.library.as_ref().is_some_and(|l| l.prefs_error.is_none())
+                && let Ok(Value::Object(o)) = &mut r
+            {
+                o.remove("notSaved");
+            }
+            if let Err(e @ EngineError::NotSaved(_)) = saved
                 && produced
                 && let Ok(v) = &mut r
             {
@@ -1977,6 +2011,15 @@ impl Session {
     /// others are folded. The ones apart keep their order and go below the folded step, or else above it, moving only
     /// past steps that change none of the same photos and albums; when neither can be done, all stay apart.
     pub fn merge_undo(&mut self, n: usize, label: &str) {
+        self.merge_undo_steps(n, label, false);
+    }
+
+    /// Fold a contiguous Lightroom import without nesting its growing undo batch on each commit.
+    pub(crate) fn merge_lightroom_undo(&mut self, n: usize, continuing: bool) {
+        self.merge_undo_steps(n, "Import Lightroom Catalog", continuing);
+    }
+
+    fn merge_undo_steps(&mut self, n: usize, label: &str, flatten_oldest: bool) {
         if n < 2 || n > self.undo.len() {
             return;
         }
@@ -2010,9 +2053,21 @@ impl Session {
             return;
         }
         let Some(stem_shares) = self.merged_stem_shares(&rename::RealFs, &folded) else { return };
+        let flatten_oldest = flatten_oldest && entries.first().is_some_and(|entry| !apart(entry));
         let tail = self.undo.split_off(self.undo.len() - n);
         let (kept, folded): (Vec<_>, Vec<_>) = tail.into_iter().partition(apart);
-        let ops = folded.into_iter().rev().map(|e| e.op).collect();
+        let mut folded = folded.into_iter();
+        let previous = flatten_oldest.then(|| folded.next()).flatten().map(|entry| entry.op);
+        let newest_first = folded.rev().map(|entry| entry.op);
+        let ops = match previous {
+            Some(Op::Batch { mut ops }) => {
+                // Reuse the previous batch's allocation. The inverses from the current batch
+                // must run first, before the older inverses already in this vector.
+                drop(ops.splice(..0, newest_first));
+                ops
+            }
+            previous => newest_first.chain(previous).collect(),
+        };
         let merged = UndoEntry {
             label: label.to_string(),
             op: Op::Batch { ops },
@@ -2044,6 +2099,10 @@ impl Session {
     /// decided by some of the steps and not by others, keeps the steps apart. A photo none of the steps decided for
     /// is decided by the library when the merged step is undone, as before.
     fn merged_stem_shares(&self, fs: &dyn rename::MoveFs, steps: &[&UndoEntry]) -> Option<rename::StemShares> {
+        // With no recorded decisions, no file chain can carry one forward or conflict.
+        if steps.iter().all(|step| step.stem_shares.is_empty()) {
+            return Some(rename::StemShares::new());
+        }
         // per photo: its path before each step that sets it, in order
         let mut paths: HashMap<PhotoId, Vec<(usize, String)>> = std::collections::HashMap::new();
         for (i, step) in steps.iter().enumerate() {
@@ -2089,8 +2148,15 @@ impl Session {
     /// [`Session::step_kept`], or that history is lost.
     #[must_use]
     pub(crate) fn before_step(&mut self) -> BeforeStep {
+        self.before_steps(1)
+    }
+
+    /// Reserve room for several temporary steps before folding them. Restore the history after the fold.
+    #[must_use]
+    pub(crate) fn before_steps(&mut self, count: usize) -> BeforeStep {
         let redo = std::mem::take(&mut self.redo);
-        let oldest = (self.undo.len() >= UNDO_LIMIT).then(|| self.undo.remove(0));
+        let reserve = self.undo.len().saturating_sub(UNDO_LIMIT.saturating_sub(count));
+        let oldest = self.undo.drain(..reserve).collect();
         BeforeStep { commits: self.commits, log: self.pending_log.len(), redo, oldest }
     }
 
@@ -2104,16 +2170,14 @@ impl Session {
         })
     }
 
-    /// The command keeps what it committed since `before`: the oldest undo step goes back (and the history is cut to
+    /// The command keeps what it committed since `before`: the oldest undo steps go back (and the history is cut to
     /// [`UNDO_LIMIT`] again, as a commit does), and so does the redo history when nothing was committed to clear it;
     /// otherwise it is dropped as a commit drops it.
     pub(crate) fn step_kept(&mut self, before: BeforeStep) {
         let BeforeStep { commits, redo, oldest, .. } = before;
-        if let Some(oldest) = oldest {
-            self.undo.insert(0, oldest);
-        }
-        while self.undo.len() > UNDO_LIMIT {
-            let mut dropped = self.undo.remove(0);
+        drop(self.undo.splice(..0, oldest));
+        let overflow = self.undo.len().saturating_sub(UNDO_LIMIT);
+        for mut dropped in self.undo.drain(..overflow) {
             self.pending_sidecar_repairs.append(&mut dropped.retry_sidecars);
         }
         if self.commits == commits {
@@ -2213,10 +2277,8 @@ impl Session {
             Some(at) => self.pending_log.truncate(at),
             None => self.pending_log.push(e.op),
         }
-        // The step is gone, so what it displaced comes back (popping it made room for the oldest step).
-        if let Some(oldest) = before.oldest {
-            self.undo.insert(0, oldest);
-        }
+        // The step is gone, so what it displaced comes back.
+        drop(self.undo.splice(..0, before.oldest));
         self.restore_redo(before.redo);
         Ok(())
     }
@@ -3011,6 +3073,8 @@ impl Session {
         }
         let Some(old) = self.develop_of(id) else { return Vec::new() };
         let Some(delta) = Self::auto_sync_delta(&old, new) else { return Vec::new() };
+        // an Upright correction moves only between entries of the same file
+        let source = self.catalog.photo(id).map(|p| crate::upright_transfer::source_of(p, new, &self.library_identity));
         let ainfo = self.source_info(id);
         let wb_changed = old.wb != new.wb;
         self.selection
@@ -3022,6 +3086,9 @@ impl Session {
                 // a profile made for another camera than this photo's stays off it: it keeps its own profile and
                 // Amount, also when the edit changed only the active photo's Amount
                 let (mut synced, _) = self.carried_onto(x, Some(&new.profile.id), &d, &delta);
+                if let Some(p) = self.catalog.photo(x) {
+                    crate::upright_transfer::settle(p, &d, &mut synced, &delta, source.as_ref());
+                }
                 // a choice sent without a measurement leaves a measured photo's pair together
                 let choice_only = delta.get("negative").and_then(Value::as_object).is_some_and(|n| !n.contains_key("measured"));
                 if choice_only && d.negative.measured.is_some() {
@@ -3059,6 +3126,20 @@ impl Session {
         }
     }
 
+    /// Note the orientation of the content a probe read and hashed.
+    pub(crate) fn note_orientation(&self, info: &media::ProbeInfo) {
+        let (Some(hash), Some(orientation)) = (&info.content_hash, info.frame_orientation) else { return };
+        self.decoded_orientations.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(hash.clone(), orientation);
+    }
+
+    /// The shown size and orientation of the content the catalog holds for photo `p`; `None` when this session
+    /// hasn't probed that content (the catalog doesn't record an orientation).
+    pub(crate) fn known_frame(&self, p: &lightcraft_catalog::Photo) -> Option<(u32, u32, lightcraft_geom::Orientation)> {
+        let hash = cmd::missing::stored_hash(p)?;
+        let orientation = *self.decoded_orientations.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(hash)?;
+        Some((p.width, p.height, orientation))
+    }
+
     /// Photo `id` kept its own profile in the running command (see [`Session::kept_own_profile`]).
     pub(crate) fn note_kept_own_profile(&self, id: PhotoId) {
         self.kept_own_profile.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id);
@@ -3076,7 +3157,7 @@ impl Session {
     /// command's `keptOwnProfile`). A request naming such a profile for one photo is refused before it gets here
     /// ([`Session::profile_misfit`]); edits that carry settings leave it out first ([`Session::carried_onto`]).
     pub fn develop_op(&self, id: PhotoId, settings: DevelopSettings, label: &str) -> Option<Op> {
-        self.develop_op_with(id, settings, label, None, Supplied::default())
+        self.develop_op_with(id, settings, label, None, Supplied::default(), None)
     }
 
     /// [`Session::develop_op`] for an edit that may bring masks, spots, red eyes or Lens Blur geometry
@@ -3084,7 +3165,13 @@ impl Session {
     /// in the frame they came in, while the others (kept from the photo's own settings) turn with an
     /// orientation change like the photo does.
     pub(crate) fn develop_op_supplied(&self, id: PhotoId, settings: DevelopSettings, label: &str, supplied: Supplied) -> Option<Op> {
-        self.develop_op_with(id, settings, label, None, supplied)
+        self.develop_op_with(id, settings, label, None, supplied, None)
+    }
+
+    /// [`Self::develop_op_supplied`] for a batch whose earlier ops change the photo itself (a reload of its file):
+    /// `onto` is the photo as they leave it.
+    pub(crate) fn develop_op_reloaded(&self, id: PhotoId, onto: &Photo, settings: DevelopSettings, label: &str, supplied: Supplied) -> Option<Op> {
+        self.develop_op_with(id, settings, label, None, supplied, Some(onto))
     }
 
     /// [`Self::develop_op_supplied`] for an edit that carries settings to photos (Paste, Paste from Previous,
@@ -3097,15 +3184,25 @@ impl Session {
     /// rule didn't touch is recorded as asked, even when it sets the photo's own settings again (a repeat paste is a
     /// History entry and an undo step).
     pub(crate) fn develop_op_carried(&self, id: PhotoId, settings: DevelopSettings, label: &str, supplied: Supplied, kept: bool) -> Option<Op> {
-        self.develop_op_with(id, settings, label, Some(kept), supplied)
+        self.develop_op_with(id, settings, label, Some(kept), supplied, None)
     }
 
     /// `carried`: `None` for an edit that sets settings, `Some(kept)` for one that carries them, `kept` telling whether
-    /// the carry kept the photo's own profile ([`Self::develop_op_carried`]).
-    fn develop_op_with(&self, id: PhotoId, settings: DevelopSettings, label: &str, carried: Option<bool>, supplied: Supplied) -> Option<Op> {
+    /// the carry kept the photo's own profile ([`Self::develop_op_carried`]). `onto`: the photo the settings go on,
+    /// when earlier ops of the batch change it ([`Self::develop_op_reloaded`]); what it had before stays the catalog's.
+    fn develop_op_with(
+        &self,
+        id: PhotoId,
+        settings: DevelopSettings,
+        label: &str,
+        carried: Option<bool>,
+        supplied: Supplied,
+        onto: Option<&Photo>,
+    ) -> Option<Op> {
         let photo = self.catalog.photo(id)?;
+        let target: &Photo = onto.unwrap_or(photo);
         let mut settings = settings;
-        let fit_kept = presets::fit_profile(&self.lut_profiles, photo.as_ref(), &photo.develop.profile, &mut settings);
+        let fit_kept = presets::fit_profile(&self.lut_profiles, target, &target.develop.profile, &mut settings);
         if fit_kept {
             self.note_kept_own_profile(id);
         }
@@ -3124,7 +3221,7 @@ impl Session {
         let turn = before.as_ref().and_then(|b| orientation_change(b.orientation, settings.orientation));
         if settings.masks.iter().any(|m| !m.on_photo) || turn.is_some() {
             let kept_frame = before.as_ref().and_then(|b| self.mask_frame(id, b));
-            let new_frame = self.mask_frame(id, &settings);
+            let new_frame = Some(mask_frame_of(target, &settings));
             for m in &mut settings.masks {
                 let kept = !supplied.masks && before.as_ref().is_some_and(|b| b.masks.contains(m));
                 if let Some(f) = if kept { kept_frame.as_ref() } else { new_frame.as_ref() } {
@@ -3162,7 +3259,7 @@ impl Session {
             let turn_focus = !supplied.focus_strokes && settings.lens_blur.focus_strokes.iter().any(|s| now.lens_blur.focus_strokes.contains(s));
             let turn_blur = !supplied.blur_strokes && settings.lens_blur.blur_strokes.iter().any(|s| now.lens_blur.blur_strokes.contains(s));
             if (turn_area || turn_focus || turn_blur || settings.spots.iter().any(kept_spot) || settings.red_eye.iter().any(kept_eye))
-                && let (Some(old), Some(new)) = (self.mask_frame(id, &now), self.mask_frame(id, &settings))
+                && let (Some(old), new) = (self.mask_frame(id, &now), mask_frame_of(target, &settings))
             {
                 if turn_area && let Some(area) = &mut settings.lens_blur.area {
                     lightcraft_pipeline::mask_space::turn_focus_area(area, t, &old, &new);
@@ -3225,14 +3322,7 @@ impl Session {
     /// The uncropped frame of photo `id` under settings `d`, with its lens: where mask
     /// coordinates go through its warp ([`lightcraft_pipeline::geometry::Frame::for_mask`]).
     pub(crate) fn mask_frame(&self, id: PhotoId, d: &DevelopSettings) -> Option<lightcraft_pipeline::geometry::Frame> {
-        let p = self.catalog.photo(id)?;
-        Some(lightcraft_pipeline::geometry::Frame::with_lens(
-            p.width.max(1) as usize,
-            p.height.max(1) as usize,
-            &d.effective(),
-            false,
-            p.embedded_lens.as_deref(),
-        ))
+        self.catalog.photo(id).map(|p| mask_frame_of(p, d))
     }
 
     pub fn begin_interaction(&mut self, label: &str) -> Result<()> {
@@ -3964,3 +4054,6 @@ pub(crate) fn orientation_change(from: lightcraft_geom::Orientation, to: lightcr
         })
     })
 }
+
+#[cfg(test)]
+mod tests_upright;
