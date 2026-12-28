@@ -474,6 +474,69 @@ fn a_copys_name_always_holds_the_bytes_its_preferences_were_saved_with() {
     }
 }
 
+/// Issue #5769: a copy's new name is never one an earlier version gave a copy (`<copy stem>.<ext>`). A library saved by
+/// an earlier version holds a Look whose id ends in `-` and 16 hex digits and whose copy is missing; another Look, whose
+/// id is the first one's without that ending, is imported, and those digits are the start of its copy's content hash.
+/// Opened again, the first Look still has no table: it never reads the new Look's table with its own settings. Before,
+/// the new copy was named `<its stem>-<hash>.xmp`, the missing legacy copy's name, and was published there.
+#[test]
+fn a_new_copy_never_takes_the_name_of_a_missing_legacy_copy() {
+    let group = "Legacy Copy Name";
+    let b = look_xmp("b look", Some(group), "B0B0B0B0B0B0B0B0B0B0B0B0B0B0B0B0", r#"crs:Contrast2012="+70""#, Some(&swap_table()));
+    let src = temp_dir("legacyname");
+    let open = |lib: &Path, create: bool| {
+        let mut s = Session::new().with_fs();
+        s.open_library(lib, create).unwrap();
+        s
+    };
+    let named = |s: &Session, name: &str| s.lut_profiles.iter().find(|p| p.name == name).cloned().unwrap();
+    // the start of the hash of the bytes the new Look's copy holds, and its copy stem
+    let scratch = temp_dir("legacyname-scratch");
+    let mut s = open(&scratch, true);
+    s.execute("profile.import", &json!({"paths": [write(&src, "b.xmp", &b)]})).unwrap();
+    let probe = named(&s, "b look");
+    let hash = lightcraft_denoise_core::hash::sha256_hex(&std::fs::read(&probe.file).unwrap())[..16].to_string();
+    let b_stem = probe.id.strip_prefix("lut:").unwrap().to_string();
+    drop(s);
+    // the legacy library: Look A, id `<b's id>-<hash>`, saved with the copy name an earlier version gave it, now missing
+    let lib = temp_dir("legacyname-lib");
+    let a = look_xmp(&format!("b look {hash}"), Some(group), UUID, SETTINGS, Some(&bw_table()));
+    let mut s = open(&lib, true);
+    s.execute("profile.import", &json!({"paths": [write(&src, "a.xmp", &a)]})).unwrap();
+    let saved = named(&s, &format!("b look {hash}"));
+    assert_eq!(saved.id, format!("{}-{hash}", probe.id));
+    s.close_library().unwrap();
+    drop(s);
+    let legacy = lib.join("Profiles").join(format!("{b_stem}-{hash}.xmp"));
+    let prefs = lib.join("prefs.json");
+    let text = std::fs::read_to_string(&prefs).unwrap();
+    let (was, now) = (serde_json::to_string(&saved.file).unwrap(), serde_json::to_string(&legacy.to_string_lossy()).unwrap());
+    assert!(text.contains(&was), "{text}");
+    std::fs::write(&prefs, text.replace(&was, &now)).unwrap();
+    std::fs::remove_file(&saved.file).unwrap();
+    // Look B imported into it, and saved
+    let mut s = open(&lib, false);
+    assert_eq!(Path::new(&named(&s, &saved.name).file), legacy);
+    s.execute("profile.import", &json!({"paths": [write(&src, "b.xmp", &b)]})).unwrap();
+    let imported = named(&s, "b look");
+    assert_ne!(Path::new(&imported.file), legacy, "the new copy has a name of its own");
+    s.close_library().unwrap();
+    drop(s);
+    // opened again: Look A has its own settings and no table, not B's
+    let s = open(&lib, false);
+    let reopened = named(&s, &saved.name);
+    assert_eq!(Path::new(&reopened.file), legacy);
+    assert!(!legacy.exists(), "the legacy copy is still missing");
+    let look = reopened.look.unwrap();
+    assert_eq!(look.settings, saved.look.clone().unwrap().settings);
+    assert!(!look.table_error.is_empty() && s.media.imported_profiles.table(&saved.id).is_none(), "{look:?}");
+    assert!(s.media.imported_profiles.table(&imported.id).is_some(), "Look B keeps its own table");
+    drop(s);
+    for d in [&src, &scratch, &lib] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
 /// Issue #5769, a library open in two processes (each opened it without its lock, as on a file system that can't
 /// lock): the other process's saved preferences name a copy that is missing now, which this session knows nothing of.
 /// A changed version imported here, under the same id, still never takes that name, so the library opened with the

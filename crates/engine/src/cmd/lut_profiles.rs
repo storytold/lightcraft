@@ -405,21 +405,22 @@ pub(crate) fn ready_profiles_dir(dir: Option<&Path>) -> Option<String> {
 }
 
 /// Hex digits of a copy's content hash in its name ([`copy_name`]): 64 bits. Two copies with one stem get one name only
-/// when their bytes agree in the first 64 bits of their SHA-256 (about n²/2^65 for n versions of a profile). A name
-/// can also be one an earlier version gave (`<id>.xmp` for an id that itself ends in `-` and 16 hex digits). Either
-/// way the later copy is refused, never mixed up ([`write_profile_copy`]).
+/// when their bytes agree in the first 64 bits of their SHA-256 (about n²/2^65 for n versions of a profile); the later
+/// copy is then refused, never mixed up ([`write_profile_copy`]).
 const COPY_HASH_HEX: usize = 16;
 
-/// The name of the copy of `bytes` for the profile whose copy stem ([`copy_stem`]) is `stem`: `<stem>-<hash>.<ext>`,
+/// The name of the copy of `bytes` for the profile whose copy stem ([`copy_stem`]) is `stem`: `<stem>.<hash>.<ext>`,
 /// the hash being the first [`COPY_HASH_HEX`] lower-case hex digits of the bytes' SHA-256. The name says what the copy
 /// holds, so it never comes to hold anything else: whatever prefs name it (saved by this session, by another process,
 /// ones that couldn't be read, a copy put back by hand) either find it missing or find exactly the bytes they were saved
-/// with (issue #5769). Lower-case ASCII, `-` and `_`, at most [`MAX_COPY_STEM`] + 21 bytes: valid on every file system,
-/// whatever its case rule. (Earlier versions named copies `<stem>.<ext>` or `<stem>_<n>.<ext>`; libraries keep those as
-/// they are, and no name of this form is one of them.)
+/// with (issue #5769). Lower-case ASCII, `-`, `_` and `.`, at most [`MAX_COPY_STEM`] + 21 bytes: valid on every file
+/// system, whatever its case rule. Earlier versions named copies `<stem>.<ext>` (a stem never holds a `.`), and libraries
+/// keep those as they are, also when the file is missing: the `.` before the hash keeps every name of this form apart
+/// from all of them (with a `-` there, a stem plus a hash could spell an earlier copy's stem that ends in `-` and 16 hex
+/// digits, and a new copy would be written where an earlier entry still looks for its own).
 pub(crate) fn copy_name(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> PathBuf {
     let hash = lightcraft_denoise_core::hash::sha256_hex(bytes);
-    dir.join(format!("{stem}-{}.{ext}", hash.get(..COPY_HASH_HEX).unwrap_or(&hash)))
+    dir.join(format!("{stem}.{}.{ext}", hash.get(..COPY_HASH_HEX).unwrap_or(&hash)))
 }
 
 /// The library's copy of `bytes` for the profile whose copy stem ([`copy_stem`]) is `stem`, in the Profiles folder `dir`,
@@ -1129,7 +1130,7 @@ mod tests {
             // (each name is the profile's stem, then the hash: one profile's names are never another's)
             for f in [&v1, &v2] {
                 let name = f.file_name().unwrap().to_str().unwrap();
-                assert!(name.starts_with("pack-") && name.ends_with(&format!(".{ext}")), "{name}");
+                assert!(name.starts_with("pack.") && name.ends_with(&format!(".{ext}")), "{name}");
                 assert!(name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.'), "{name}");
             }
         }

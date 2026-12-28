@@ -630,8 +630,9 @@ can't be unpacked once, under the zip's name). A file whose copy in `Profiles/` 
 access, or the folder itself can't be made) is listed in `failed` under its file name, for `.cube`, XMP and `.dcp`
 files alike; the rest of the batch is imported and saved. When the library's preferences can't be saved, the whole
 batch is still imported and the result adds the save's error as `notSaved` beside its rows. Every copy is a complete new file named
-after its content: `<slug>-<hash>.xmp` (and so for `.cube` and `.dcp`), the hash being the first 16 hex digits of the
-SHA-256 of the bytes written. Any preferences that name a copy, readable or not, saved by this session or another,
+after its content: `<slug>.<hash>.xmp` (and so for `.cube` and `.dcp`), the hash being the first 16 hex digits of the
+SHA-256 of the bytes written; the `.` before the hash keeps it apart from every name an earlier version gave a copy,
+even one that is missing now. Any preferences that name a copy, readable or not, saved by this session or another,
 find it missing or holding the very bytes they were saved with. A file already under the name with the same bytes is
 the copy; one with other bytes is never replaced, and that file's import fails, naming it. Copies of libraries made by
 earlier versions (`<slug>.xmp`, `.cube`, `.dcp`) keep their names. LightCraft never removes a file from `Profiles/`
