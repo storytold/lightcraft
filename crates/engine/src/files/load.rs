@@ -119,6 +119,9 @@ fn look_camera_rgb(
     })
 }
 
+/// Long edge (px) of [`SourceInfo::metering`]: a thumbnail's, so that both are the same picture.
+const METERING_EDGE: usize = crate::media::SourceLevel::Thumb.max_edge();
+
 /// Decode `bytes` into the picture the pipeline takes, with its denoised twin when `denoise` asks for one;
 /// `with.for_look`: a camera with measured looks leaves its starting colour's hue/saturation table to the finishing
 /// stage ([`lightcraft_pipeline::looks::CameraRgb::deferred`]).
@@ -237,6 +240,13 @@ fn load_bytes_now(
             Some(k) => raw.develop_binned_masked(k, HIGHLIGHT_CLIP).map_err(|e| e.to_string())?,
             None => None,
         };
+        // The picture Whites reads the tones from ([`SourceInfo::metering`]) is binned from the same mosaic whatever this source's
+        // size is. A thumbnail is that picture itself; one with a denoised twin keeps it too, since a render may take the twin.
+        let meters = max_edge > METERING_EDGE || denoise.is_some();
+        let metered = match bin_factor(&raw, METERING_EDGE).filter(|_| meters) {
+            Some(k) => raw.develop_binned_masked(k, HIGHLIGHT_CLIP).map_err(|e| e.to_string())?,
+            None => None,
+        };
         let factor = if binned.is_some() { bin.unwrap_or(1) } else { 1 };
         let use_twin_mask = binned.is_some();
         let (img, clip_mask) = match binned {
@@ -272,7 +282,7 @@ fn load_bytes_now(
         // Unbinned denoised twins are already RGB (the product's cell-protected representation). The
         // ordinary demosaic's sensor mask does not describe them; applying it would put Bayer-pattern
         // colour into a uniform protected cell. Binned twins keep the existing block mask.
-        let finish = |mut img: Rgb32f, use_mask: bool| {
+        let finish = |mut img: Rgb32f, use_mask: bool, small: bool| {
             let mut stages = vec![("develop", t0.elapsed())];
             stages.push(("transform", t0.elapsed()));
             match (use_mask, &clip_mask) {
@@ -282,14 +292,21 @@ fn load_bytes_now(
             stages.push(("highlights", t0.elapsed()));
             colour.apply(&mut img);
             stages.push(("colour", t0.elapsed()));
+            // (a mosaic that can't be binned: its demosaic, before it is fitted to this source)
+            let small = small.then(|| fit(&img, METERING_EDGE, METERING_EDGE, Filter::Box).into_oriented(raw.orientation));
             // a full-size render keeps the picture (fitting it to its own size would copy it, ~390 MB at 33 MP)
             let img = if img.width.max(img.height) > max_edge { fit(&img, max_edge, max_edge, Filter::Box) } else { img };
             stages.push(("fit", t0.elapsed()));
             let img = img.into_oriented(raw.orientation);
             stages.push(("orient", t0.elapsed()));
-            (img, stages)
+            (img, stages, small)
         };
-        let (img, stages) = finish(img, true);
+        let (img, stages, small) = finish(img, true, meters && metered.is_none());
+        let metering = metered.map_or(small, |(mut img, mask)| {
+            colour.rebuild_highlights_masked(&mut img, &mask);
+            colour.apply(&mut img);
+            Some(fit(&img, METERING_EDGE, METERING_EDGE, Filter::Box).into_oriented(raw.orientation))
+        });
         if lightcraft_pipeline::profiling() {
             let mut prev = std::time::Duration::ZERO;
             let parts: Vec<String> = stages
@@ -302,7 +319,7 @@ fn load_bytes_now(
                 .collect();
             eprintln!("[profile] raw source {}×{} (max {max_edge}, ms after decode): {}", img.width, img.height, parts.join(", "));
         }
-        let twin = twin.map(|picture| finish(picture, use_twin_mask).0);
+        let twin = twin.map(|picture| finish(picture, use_twin_mask, false).0);
         // White balance re-evaluates the file's own colour model (when it has one and no file-local look sits
         // on top of it, whose matrix an accepted fit has already folded into the camera transform). A model's measured matrices never do: they only give the Kelvin scale its numbers, and the
         // picture is adapted from the as-shot white as every fitted look is (so settings from before that scale
@@ -355,6 +372,7 @@ fn load_bytes_now(
                 // (the render job's snapshot: `MediaCache::with_profiles`)
                 profiles: Default::default(),
                 alpha: None,
+                metering: metering.map(Arc::new),
             },
             used_reduced,
         ));

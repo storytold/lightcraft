@@ -26,13 +26,16 @@ itself (`levels::curve_ev`). A curve without an offset adds none.
 
 1. **How far the tones reach** (`FrameTones::reach`). Measured on a 200 px render of the whole photo, without its crop, after
    Exposure and Highlights and without clipping at white. Every output shrinks it through one filter
-   (`hs_range::proxy_filter`), so a preview and its export agree. The tones are held to −9 to 3.5. A histogram over the cube
-   root of the light, in bins of 0.004, weighs each bin by its share of the pixels to the power 0.33. The reach is the point
-   with 85 % of these weights below it. So it counts which tones are there and hardly how many pixels have them: a plain white
-   area acts alike at 2 % of the picture and at half of it, which no percentile does.
+   (`hs_range::proxy_filter`) from one small picture of the raw (`SourceInfo::metering`, 512 px). The decoder develops that from
+   the sensor's samples in the same way whether it decodes a binned preview or a demosaiced export, so the two agree also where
+   small lights are clipped. The tones are held to −9 to 3.5. On the axis of the cube root of the light, every place weighs as
+   much as the share of the pixels within 0.002 of it, to the power 0.33. The reach is the mean of the points with 80 to 90 % of
+   these weights below them. So it counts which tones are there and hardly how many pixels have them: a plain white area acts
+   alike at 2 % of the picture and at half of it, which no percentile does. Neither step has a line that a tone could step
+   over, so a small move of Exposure changes the reach little (`levels::reach`).
 
    The upper bound is the photo's own: where Exposure or Highlights brightens a tone, it moves up with it. A bright sky pushed
-   past a fixed bound would fall into one bin and all but stop to count, and Whites would jump to its strength on a dark photo.
+   past a fixed bound would fall onto one tone and all but stop to count, and Whites would jump to its strength on a dark photo.
 2. **The gain of the white point** (`white_gain`): `g = 1 / max(1 − K·t^1.76, 0.22)²` for `t` = slider / 100, where `K` falls
    with the reach by a cubic from 1.18 at 0.18 to 0.04 at 1.1; a reach outside these two
    counts as the nearer one.
@@ -106,11 +109,13 @@ three of five closer and the others worse by up to 1.0.
 - The bound of 3.5 was the best of four in the fit, on photos without other edits. A large area that is brighter than that by
   itself counts as one tone until Exposure or Highlights spreads its tones below the bound. Whites can then act much more gently
   from one step to the next.
-- The 85 % point can lie in a gap between two groups of tones, such as a dark street and its lamps. Then a small step of Exposure
-  or Highlights can move the reach, and with it Whites, by a visible step.
+- The reach can lie in a gap between two groups of tones, such as a dark street and its lamps. It then depends on how many
+  different tones the lamps have, and moves faster with Highlights than on other photos, but without a jump.
+- Offline smart previews are measured on their own pixels, and so are thumbnails: of a DNG with smaller copies of its raw image
+  on one of these, and of a raw that can't be binned on a simpler demosaic. Whites can differ a little there.
 - Dehaze, masks and the other sliders do not enter the reach: it is measured before them. The order with Dehaze was not compared
-  with Lightroom. Measured after Dehaze, the reach hardly changed on three of four drawn cloudscapes, but on the fourth it jumped
-  by up to 0.11 while Dehaze was dragged, across such a gap. (On a photo of
+  with Lightroom. Measured after Dehaze, the reach (then a single point at 85 %) hardly changed on three of four drawn cloudscapes, but
+  on the fourth it jumped by up to 0.11 while Dehaze was dragged, across such a gap. (On a photo of
   nearly one tone it would change more.)
 - Lightroom's Blacks above 0 follows the photo as well: the brighter its dark end, the more it lifts the dark tones, up to half
   a stop more on pictures without any tone below −4 to −6 stops. V43's single curve leaves that out.
@@ -120,6 +125,7 @@ three of five closer and the others worse by up to 1.0.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-28 | patch | The reach is an average without bins, and previews and exports read it from the same small picture (review on #6879) |
 | 2026-12-27 | patch | Process 43, above main's 37 and Shadows' 42; first claimed as 33, with the same rules (review on #6877) |
 | 2026-12-26 | patch | Where the rules apply, who measured and fitted it, and why Dehaze is left out of the reach (review on #6877) |
 | 2026-12-25 | new | Whites and Blacks on raws, claimed as process 33: Whites above 0 follows how far the photo's tones reach, Blacks above 0 lifts the scene (#523) |

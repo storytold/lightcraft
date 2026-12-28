@@ -211,6 +211,45 @@ fn whites_and_blacks_saved_before_process_43_keep_their_look_until_updated() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A preview is developed from the binned mosaic and an export of the same size from the demosaiced one, which keep small
+/// bright details differently. Whites follows the photo's brightest tones, so it reads both from one picture (review on #6879).
+#[test]
+fn whites_are_the_same_in_a_preview_and_an_export_of_a_raw_with_small_lights() {
+    let dir = temp_dir("metering");
+    let raw = dir.join("IMG_0001.dng");
+    // a dark ramp, plain on the left, with clipped photosites on the right
+    let (w, h) = (4800usize, 1200usize);
+    let data = (0..w * h).map(|i| {
+        let (x, y) = (i % w, i / w);
+        let light = x > w / 2 && x % 53 < 2 && y % 47 < 1;
+        if light { 16000 } else { 300 + (y * 500 / h) as u16 }
+    });
+    std::fs::write(&raw, crate::tests_xmp::synthetic_dng_of(w, h, "RGGB", data.collect(), None, Default::default())).unwrap();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let id = PhotoId(r["imported"][0].as_u64().unwrap());
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    // the mean of the plain part, in a preview and in an export
+    let mut plain = |whites: f64| {
+        s.execute("develop.merge", &json!({"settings": {"light": {"whites": whites}}})).unwrap();
+        let shots = [
+            s.render_now(id, 1600, 1600).unwrap().image,
+            s.render_export(id, 1600, 1600, lightcraft_pipeline::OutputSpace::Srgb, lightcraft_pipeline::OutputDepth::U8).unwrap().image,
+        ];
+        for level in [crate::SourceLevel::Preview, crate::SourceLevel::Full] {
+            assert!(s.media.has_source(id, level), "{level:?} is decoded");
+        }
+        shots.map(|img| {
+            let px = (0..img.height).flat_map(|y| (0..img.width / 3).map(move |x| (x, y)));
+            px.map(|(x, y)| f64::from(img.get(x, y)[1])).sum::<f64>() / (img.height * (img.width / 3)) as f64
+        })
+    };
+    let (off, on) = (plain(0.0), plain(100.0));
+    assert!(on[0] > off[0] + 3.0, "Whites brighten the plain part: {off:?} {on:?}");
+    assert!((off[0] - off[1]).abs() < 0.2 && (on[0] - on[1]).abs() < 0.2, "{off:?} {on:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn import_choose_cache_persist_and_delete() {
     let dir = temp_dir("session");

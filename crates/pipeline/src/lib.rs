@@ -178,6 +178,10 @@ pub struct SourceInfo {
     /// Exact `(w, h)` (px) of the original photo when the source is a smaller copy (so mask
     /// limits match the original export without aspect-ratio rounding, #5527).
     pub native_size: Option<(usize, usize)>,
+    /// A small picture of the whole raw, upright, developed the same way from the sensor's samples whatever size the source was
+    /// decoded at. Whites reads the photo's tones from it, so that a preview (binned) and an export (demosaiced) of a photo with
+    /// small bright details agree (`docs/levels.md`). `None`: they are read from the source.
+    pub metering: Option<Arc<Rgb32f>>,
     /// The imported creative profiles a render can resolve a profile id to: the session's
     /// catalogue as it was when the render job was built ([`imported`]). The render reads an
     /// imported profile's LUT and look only from here, so what the session holds later (another
@@ -212,6 +216,7 @@ impl Default for SourceInfo {
             proraw: None,
             native_long: None,
             alpha: None,
+            metering: None,
             native_size: None,
             profiles: Default::default(),
         }

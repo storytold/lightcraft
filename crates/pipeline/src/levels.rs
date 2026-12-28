@@ -46,15 +46,16 @@ pub const TONES_EDGE: usize = 200;
 /// ([`FrameTones::reach`]).
 const TONE_LO: f32 = -9.0;
 const TONE_HI: f32 = 3.5;
-/// The end of the histogram, further than the sliders push a tone from [`TONE_HI`].
+/// The end of the axis, further than the sliders push a tone from [`TONE_HI`].
 const TONE_TOP: f32 = 12.0;
-/// Width of a bin of the histogram over the cube root of the scene's light.
-const BIN: f32 = 0.004;
-/// A bin counts by its share of the pixels to this power, so what matters is which tones are there and hardly how many
+/// The tones within this width of a place, on the axis of the cube root of the scene's light, count there.
+const TONE_WIDTH: f32 = 0.004;
+/// A place counts by its share of the pixels to this power, so what matters is which tones are there and hardly how many
 /// pixels have them: a plain bright area acts alike whether it fills 2 % of the photo or half of it.
-const SHARE_POW: f32 = 0.33;
-/// The reach is the point with this share of all weights below it.
-const REACH_AT: f32 = 0.85;
+const SHARE_POW: f64 = 0.33;
+/// The reach is the point with this share of all weights below it, averaged over [`REACH_SOFT`] to either side.
+const REACH_AT: f64 = 0.85;
+const REACH_SOFT: f64 = 0.05;
 
 /// The tones of a photo at [`TONES_EDGE`], before Exposure, in stops from middle grey.
 #[derive(Clone, Debug, PartialEq)]
@@ -72,7 +73,7 @@ impl FrameTones {
     /// offset ([`curve_ev`], which Highlights does not see), as the cube root of the scene's light; `None` without pixels.
     ///
     /// The bound [`TONE_HI`] is the photo's own: it moves up with a tone that Exposure or Highlights brightens. If it did not,
-    /// a bright sky pushed past it would fall into one bin and all but stop to count, and Whites would jump to the strength
+    /// a bright sky pushed past it would fall onto one tone and all but stop to count, and Whites would jump to the strength
     /// it has on a dark photo.
     pub(crate) fn reach(&self, ev: f32, highlights: f32, curve: &HighlightCurve, curve_ev: f32) -> Option<f32> {
         reach(self.px.iter().map(|&[tone, base]| {
@@ -88,30 +89,44 @@ fn cube_root(tone: f32) -> f32 {
 }
 
 /// [`FrameTones::reach`] of `tones`.
+///
+/// Both steps are averages, so that no tone steps over a line when a slider moves (review on #6879): a tone counts for every
+/// place within half of [`TONE_WIDTH`] of it, whatever it is, where the bins of a histogram would split two close tones or not,
+/// and the reach is the mean of all points around [`REACH_AT`], where a single point jumps across a gap between two groups of tones.
 fn reach(tones: impl Iterator<Item = f32>) -> Option<f32> {
-    let lowest = cube_root(TONE_LO);
-    let mut bins = vec![0u32; ((cube_root(TONE_TOP) - lowest) / BIN) as usize + 1];
-    let last = bins.len() - 1;
-    let mut n = 0u32;
-    for tone in tones.filter(|t| t.is_finite()) {
-        let bin = ((cube_root(tone.clamp(TONE_LO, TONE_TOP)) - lowest) / BIN) as usize;
-        if let Some(count) = bins.get_mut(bin.min(last)) {
-            *count += 1;
-            n += 1;
+    let mut at: Vec<f32> = tones.filter(|t| t.is_finite()).map(|t| cube_root(t.clamp(TONE_LO, TONE_TOP))).collect();
+    at.sort_unstable_by(f32::total_cmp);
+    let half = f64::from(TONE_WIDTH) / 2.0;
+    let enters = |i: usize| at.get(i).map_or(f64::INFINITY, |&x| f64::from(x) - half);
+    let leaves = |i: usize| at.get(i).map_or(f64::INFINITY, |&x| f64::from(x) + half);
+    // stretches of the axis with the same tones around them: start, end and weight
+    let mut stretches = Vec::with_capacity(2 * at.len());
+    let (mut entered, mut left, mut from) = (0, 0, enters(0));
+    while left < at.len() {
+        let to = enters(entered).min(leaves(left));
+        if entered > left && to > from {
+            let share = (entered - left) as f64 / at.len() as f64;
+            stretches.push((from, to, (to - from) * share.powf(SHARE_POW)));
+        }
+        from = to;
+        if enters(entered) <= to {
+            entered += 1;
+        } else {
+            left += 1;
         }
     }
-    if n == 0 {
-        return None;
-    }
-    let weights: Vec<f32> = bins.iter().map(|&count| (count as f32 / n as f32).powf(SHARE_POW)).collect();
-    let mut left = REACH_AT * weights.iter().sum::<f32>();
-    for (i, &w) in weights.iter().enumerate() {
-        if w > 0.0 && w >= left {
-            return Some(lowest + BIN * (i as f32 + left / w));
+    let all: f64 = stretches.iter().map(|s| s.2).sum();
+    let (lo, hi) = ((REACH_AT - REACH_SOFT) * all, (REACH_AT + REACH_SOFT) * all);
+    let (mut below, mut sum, mut taken) = (0.0, 0.0, 0.0);
+    for (from, to, weight) in stretches {
+        let (a, b) = (lo.max(below), hi.min(below + weight));
+        if b > a {
+            sum += (b - a) * (from + (to - from) * ((a + b) / 2.0 - below) / weight);
+            taken += b - a;
         }
-        left -= w;
+        below += weight;
     }
-    Some(lowest + BIN * bins.len() as f32)
+    (taken > 0.0).then_some((sum / taken) as f32)
 }
 
 /// The gain of the white point at full Whites is `1 / (1 − K)²`, with `K` this cubic of the reach (constant term first).
@@ -305,6 +320,24 @@ mod tests {
             FrameTones::of(&plane, &plane).reach(0.0, 0.0, &curve, 0.0)
         };
         assert_eq!(far(4.0), far(6.0));
+    }
+
+    /// Few bright samples that are close together, above a dark photo and a wide gap (review on #6879).
+    #[test]
+    fn a_small_step_of_exposure_changes_whites_little() {
+        let groups = |n: usize, second: f32| {
+            let px: Vec<f32> = [(-4.0, 20_000 - 2 * n), (1.9, n), (second, n)].into_iter().flat_map(|(t, n)| std::iter::repeat_n(t, n)).collect();
+            let plane = Plane { width: px.len(), height: 1, data: px };
+            FrameTones::of(&plane, &plane)
+        };
+        let curve = crate::hs_range::FrameRange { lo: -4.0, hi: 1.9, photo_span: None, light: None, tones: None }.highlight_curve();
+        for (n, second) in [(50, 1.906), (30, 1.906), (10, 1.92), (100, 1.92), (500, 1.906)] {
+            let tones = groups(n, second);
+            let out: Vec<f32> =
+                (-100..=100).map(|i| whites(100.0, tones.reach(i as f32 / 100.0, 0.0, &curve, 0.0).unwrap(), 1024).eval(0.2)).collect();
+            let step = out.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+            assert!(step < 0.01, "{n} at {second}: {step}");
+        }
     }
 
     #[test]
