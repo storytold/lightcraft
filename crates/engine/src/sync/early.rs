@@ -11,15 +11,16 @@
 //! *yet* may still turn up) waits until the listing is over, and so do relinking, removing and reading sidecars.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use lightcraft_catalog::Photo;
+use lightcraft_catalog::{MediaKind, Photo};
 
-use super::{SyncBasis, SyncChoice, SyncProgress, SyncStep, base_hash, is_new, size_key};
-use crate::import::{ImportCandidate, ImportJob, ScanInput, ScanOutput, ScanProgress, batch_size, scan_files};
+use super::{Listing, SyncBasis, SyncChoice, SyncProgress, SyncStep, base_hash, is_new, size_key};
+use crate::import::{ImportCandidate, ImportJob, ScanInput, ScanOutput, ScanProgress, batch_size, is_supported, scan_files};
 use crate::media::ProbeInfo;
+use crate::walk::EntryKind;
 
 /// Takes each step as it is ready; `false`: nobody takes them any more (the synchronize then stops).
 pub type SendStep = Box<dyn FnMut(SyncStep) -> bool + Send>;
@@ -112,6 +113,8 @@ pub(super) struct Running<'a> {
     chunk: usize,
     /// The files that were not imported yet, for the end.
     rest: ScanOutput,
+    /// Folders whose files the import was told of ([`Running::rank_beside`]).
+    ranked: HashSet<PathBuf>,
 }
 
 impl<'a> Running<'a> {
@@ -129,6 +132,7 @@ impl<'a> Running<'a> {
             waiting: VecDeque::new(),
             chunk,
             rest: ScanOutput::default(),
+            ranked: HashSet::new(),
         }
     }
 
@@ -153,9 +157,10 @@ impl<'a> Running<'a> {
         self.progress.files.cancel.load(Ordering::Relaxed)
     }
 
-    /// Look at `files`, importing the new ones; what doesn't fill a batch waits for more. `false`: cancelled, or
-    /// nobody takes the photos any more.
-    pub(super) fn add(&mut self, files: impl IntoIterator<Item = String>) -> bool {
+    /// Look at `files`, of folders in `listing`, importing the new ones; what doesn't fill a batch waits for more.
+    /// `false`: cancelled, or nobody takes the photos any more.
+    pub(super) fn add(&mut self, files: Vec<String>, listing: &Listing) -> bool {
+        self.rank_beside(&files, listing);
         for f in files {
             if !self.own.contains(Path::new(&f)) && self.handled.insert(f.clone()) {
                 self.waiting.push_back(f);
@@ -163,21 +168,40 @@ impl<'a> Running<'a> {
         }
         while self.waiting.len() >= self.chunk && !self.stopped() {
             // (from the front of a queue: a flat folder of many thousand files arrives at once)
-            let n = batch_of(&self.waiting, self.chunk);
-            let files = self.waiting.drain(..n).collect();
+            let files = self.waiting.drain(..self.chunk).collect();
             self.look_at(files);
         }
         !self.stopped()
     }
 
+    /// Tell the import every file listed beside `files`, before any of them is read: who may read `IMG_1.xmp`
+    /// (the raw `IMG_1.NEF` before the JPEG) is then the same wherever a batch ends. A folder is told once.
+    fn rank_beside(&mut self, files: &[String], listing: &Listing) {
+        let Some(job) = &mut self.order.work.job else { return };
+        for file in files {
+            let Some(folder) = Path::new(file).parent().filter(|f| !self.ranked.contains(*f)) else { continue };
+            let Some((folder, listed)) = listing.folders.get_key_value(folder) else { continue };
+            self.ranked.insert(folder.clone());
+            let beside: Vec<String> = listed
+                .names
+                .iter()
+                .filter(|(name, kind)| !matches!(kind, EntryKind::Folder) && is_supported(Path::new(name)))
+                .map(|(name, _)| folder.join(name).to_string_lossy().into_owned())
+                // (the library's own files it has already)
+                .filter(|f| !self.own.contains(Path::new(f)))
+                .collect();
+            job.rank_against(beside.iter().map(|f| (f.as_str(), kind_by_name(f))));
+        }
+    }
+
     /// Every file of the folder is known: look at those not looked at yet. The order, and what is left for the end.
-    pub(super) fn finish(mut self, files: Vec<String>) -> (Box<Order>, ScanOutput) {
+    pub(super) fn finish(mut self, files: Vec<String>, listing: &Listing) -> (Box<Order>, ScanOutput) {
         self.forget_replaced();
         let total = files.iter().filter(|f| !self.own.contains(Path::new(f))).count();
         let to_come = files.iter().filter(|f| !self.own.contains(Path::new(f)) && !self.handled.contains(*f)).count();
         self.progress.files.done.store(total.saturating_sub(to_come + self.waiting.len()), Ordering::Relaxed);
         self.progress.files.total.store(total, Ordering::Relaxed);
-        if self.add(files) {
+        if self.add(files, listing) {
             let files = std::mem::take(&mut self.waiting).into();
             self.look_at(files);
         }
@@ -224,8 +248,7 @@ impl<'a> Running<'a> {
                 if self.progress.files.cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                let n = batch_of(&new, batch_size());
-                let batch = new.drain(..n).collect();
+                let batch = new.drain(..batch_size().min(new.len())).collect();
                 let prepared = job.prepare_files(batch, &self.progress.files.cancel);
                 all &= !prepared.cut_short;
                 if !(self.order.send)(SyncStep::Import(Box::new(prepared))) {
@@ -247,13 +270,9 @@ impl<'a> Running<'a> {
     }
 }
 
-/// How many files to take from the front of `files` for a batch of `n`. Files that share a stem sidecar
-/// (`IMG_1.JPG` and `IMG_1.NEF`, side by side in the listing) stay together: who may read `IMG_1.xmp` is decided
-/// among the files of a batch and those before it.
-fn batch_of(files: &VecDeque<String>, n: usize) -> usize {
-    let mut n = n.min(files.len());
-    while n > 0 && files.get(n - 1).zip(files.get(n)).is_some_and(|(last, next)| crate::sidecar::same_stem(last, next)) {
-        n += 1;
-    }
-    n
+/// Whether the supported file `file` is a raw, by its name (no image format): all the ranking of shared sidecars
+/// asks before the file is read.
+fn kind_by_name(file: &str) -> MediaKind {
+    let image = Path::new(file).extension().and_then(|e| e.to_str()).and_then(lightcraft_codecs::Format::from_extension);
+    if image.is_some() { MediaKind::Image } else { MediaKind::Raw }
 }

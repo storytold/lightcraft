@@ -131,8 +131,8 @@
 ### Synchronize Folder without waiting for the scan
 - The choices and the **Synchronize** button of Synchronize Folder… now work while the folder is scanned. New photos
   join the library while the rest of the folder is listed; relinking moved photos, removing missing ones and reading
-  sidecars follow once the listing is over. The result is the same as after waiting for the scan, and still one undo
-  step. On a network share the scan of a large folder can take many minutes. Wait, and the dialog says what changed as
+  sidecars follow once the listing is over. If the folder's files don't change meanwhile, the result is the same as
+  after waiting for the scan, and still one undo step. On a network share the scan of a large folder can take many minutes. Wait, and the dialog says what changed as
   before.
 
 ### Mask section eyes

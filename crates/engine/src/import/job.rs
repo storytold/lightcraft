@@ -1199,6 +1199,20 @@ impl ImportJob {
         self.cache.extend(probes);
     }
 
+    /// Rank the files the import adds against `files` too, whose batch may still be to come ([`crate::sync`]): a
+    /// JPEG readied before its raw leaves the shared stem sidecar to it.
+    pub(crate) fn rank_against<'a>(&mut self, files: impl Iterator<Item = (&'a str, MediaKind)>) {
+        self.stem_rivals().add(files);
+    }
+
+    /// What arriving files are ranked against for the shared stem sidecars: at first, the library's files.
+    fn stem_rivals(&mut self) -> &mut crate::sidecar::StemRivals {
+        if let Some(library) = self.look_up_library() {
+            self.stem_rivals = Some(crate::sidecar::StemRivals::of_library(&library));
+        }
+        self.stem_rivals.get_or_insert_default()
+    }
+
     /// The file-system half of importing `paths`: expand folders, skip known paths, probe, skip
     /// duplicates by content, read sidecars, copy or place (Move) the files — several at once,
     /// with the names and outcomes of one after another. Nothing in the catalog changes. Stops
@@ -1486,10 +1500,8 @@ impl ImportJob {
     /// [`ImportJob::prepare`] for files [`ImportJob::expand`] returned.
     pub fn prepare_files(&mut self, files: Vec<String>, cancel: &std::sync::atomic::AtomicBool) -> Prepared {
         use std::sync::atomic::Ordering::Relaxed;
-        // the library as it was, kept for the ownership of the shared stem sidecars below
-        if let Some(library) = self.look_up_library() {
-            self.stem_rivals = Some(crate::sidecar::StemRivals::of_library(&library));
-        }
+        // (first: it looks the library up, which the sorting below needs)
+        self.stem_rivals();
         self.listed.new_batch();
         let opts = self.opts.clone();
         let mode = self.mode;
@@ -1524,7 +1536,7 @@ impl ImportJob {
         // arriving with this import: a JPEG or a TIFF arriving beside its raw reads its own sidecar
         // and never the raw's packet (issue #1905), in this batch or a later one.
         let arriving = || todo.iter().zip(&probed).filter_map(|(path, info)| info.as_ref().ok().map(|i| (path.as_str(), i.kind)));
-        let rivals = self.stem_rivals.get_or_insert_default();
+        let rivals = self.stem_rivals();
         let stems = crate::sidecar::ImportStems::against(rivals, arriving());
         rivals.add(arriving());
         // The sidecar of every file that was probed, looked up for the batch at once: each is a few

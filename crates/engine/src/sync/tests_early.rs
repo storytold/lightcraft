@@ -353,15 +353,51 @@ fn without_import_no_file_is_read_before_the_listing_is_over() {
     assert_eq!(holdings(&dir, &s), expected);
 }
 
-/// A JPEG and a raw of one name share `IMG.xmp`, which is the raw's: the two are read in one batch wherever the
-/// batches would end.
+/// A JPEG and a raw of one name share `IMG.xmp`, which is the raw's, also when the JPEG is read in an earlier batch:
+/// with a file or a folder listed between the two, or with neither.
 #[test]
-fn a_pair_that_shares_a_sidecar_is_not_split_between_batches() {
-    let root = std::env::temp_dir().join(format!("lc-sync-early-pair-{}", std::process::id()));
+fn a_jpeg_read_before_its_raw_leaves_it_the_sidecar() {
+    for (tag, between) in [("adjacent", None), ("file", Some("pair.k.jpg")), ("folder", Some("pair.m/other.jpg"))] {
+        jpeg_then_raw(tag, between);
+    }
+}
+
+fn jpeg_then_raw(tag: &str, between: Option<&str>) {
+    let root = std::env::temp_dir().join(format!("lc-sync-early-pair-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let dir = Scratch(root);
     dir.write("trip/keep.jpg", "kept");
     let mut s = Session::new();
+    probe_by_content(&mut s);
+    s.execute("library.xmpPreferences", &json!({"autoWrite": false})).unwrap();
+    s.execute("library.import", &json!({"paths": [dir.path("trip")]})).unwrap();
+    // (the JPEG ends the first batch, the raw would start the second)
+    for i in 1..batch_size() {
+        dir.write(&format!("trip/new/a{i:02}.jpg"), &format!("new {i}"));
+    }
+    dir.write("trip/new/pair.jpg", "the pair's JPEG");
+    dir.write("trip/new/pair.nef", "the pair's raw");
+    if let Some(between) = between {
+        dir.write(&format!("trip/new/{between}"), "between the two");
+    }
+    let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4"/>
+</rdf:RDF></x:xmpmeta>"#;
+    dir.write("trip/new/pair.xmp", xmp);
+    let input = SyncInput::new(&mut s, &dir.path("trip"), false).unwrap();
+    let progress = Arc::new(SyncProgress::default());
+    let ordered = order(&mut s, &input, &dir.path("trip"), SyncMode::Full, EVERYTHING, &progress);
+    assert!(scan_or_synchronize(input, &progress, SyncMode::Full, &ordered.early).is_none());
+    let report = commit(&mut s, ordered);
+    assert_eq!(report.imported, batch_size() + 1 + usize::from(between.is_some()), "{tag}: {report:?}");
+    let held = holdings(&dir, &s);
+    for (file, rating) in [("/trip/new/pair.jpg", 0), ("/trip/new/pair.nef", 4)] {
+        assert!(held.contains(&(file.into(), false, rating)), "{tag}: {file} rated {rating}: {held:?}");
+    }
+}
+
+/// Photos are what their bytes say, `.nef` files raws: all of one size in pixels.
+fn probe_by_content(s: &mut Session) {
     s.media.file_probe = Some(Arc::new(|p: &str| {
         let bytes = std::fs::read(p).map_err(|e| e.to_string())?;
         let raw = p.ends_with(".nef");
@@ -375,14 +411,27 @@ fn a_pair_that_shares_a_sidecar_is_not_split_between_batches() {
             ..Default::default()
         })
     }));
+}
+
+/// A raw that could be a photo of the library moved there waits for the listing to end, while the JPEG beside it is
+/// read at once: `IMG.xmp` is the raw's all the same.
+#[test]
+fn a_raw_held_back_as_a_moved_photo_keeps_the_sidecar() {
+    let root = std::env::temp_dir().join(format!("lc-sync-early-held-raw-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = Scratch(root);
+    dir.write("trip/old.nef", "0123456789");
+    let mut s = Session::new();
+    probe_by_content(&mut s);
     s.execute("library.xmpPreferences", &json!({"autoWrite": false})).unwrap();
     s.execute("library.import", &json!({"paths": [dir.path("trip")]})).unwrap();
-    // (the JPEG ends the first batch, the raw would start the second)
-    for i in 1..batch_size() {
-        dir.write(&format!("trip/new/a{i:02}.jpg"), &format!("new {i}"));
-    }
+    // (a photo without a recorded content: a new file of its size in bytes and pixels could be it)
+    let mut old = (**s.catalog.photos().next().unwrap()).clone();
+    old.content_hash = None;
+    s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id: old.id }).unwrap();
+    s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(old) }).unwrap();
     dir.write("trip/new/pair.jpg", "the pair's JPEG");
-    dir.write("trip/new/pair.nef", "the pair's raw");
+    dir.write("trip/new/pair.nef", "abcdefghij");
     let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
   <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4"/>
 </rdf:RDF></x:xmpmeta>"#;
@@ -391,8 +440,7 @@ fn a_pair_that_shares_a_sidecar_is_not_split_between_batches() {
     let progress = Arc::new(SyncProgress::default());
     let ordered = order(&mut s, &input, &dir.path("trip"), SyncMode::Full, EVERYTHING, &progress);
     assert!(scan_or_synchronize(input, &progress, SyncMode::Full, &ordered.early).is_none());
-    let report = commit(&mut s, ordered);
-    assert_eq!(report.imported, batch_size() + 1, "{report:?}");
+    commit(&mut s, ordered);
     let held = holdings(&dir, &s);
     for (file, rating) in [("/trip/new/pair.jpg", 0), ("/trip/new/pair.nef", 4)] {
         assert!(held.contains(&(file.into(), false, rating)), "{file} rated {rating}: {held:?}");

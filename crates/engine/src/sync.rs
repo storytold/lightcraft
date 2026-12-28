@@ -400,7 +400,7 @@ pub fn scan_or_synchronize(input: SyncInput, progress: &SyncProgress, mode: Sync
             if running.is_none() && early.importing() {
                 running = early.close().map(|order| Running::new(order, scan.part_all(), &basis, progress));
             }
-            running.as_mut().is_none_or(|r| r.add(found.take()))
+            running.as_mut().is_none_or(|r| r.add(found.take(), &listing))
         },
         known.as_ref(),
         &|f| found.borrow_mut().push(f.to_string_lossy().to_string()),
@@ -418,7 +418,7 @@ pub fn scan_or_synchronize(input: SyncInput, progress: &SyncProgress, mode: Sync
         return Some(empty(folder));
     }
     let listing = &listing;
-    let look = |running: Option<Running>| look_at_files(running, scan, files, (&basis, progress), early);
+    let look = |running: Option<Running>| look_at_files(running, scan, files, listing, (&basis, progress), early);
     // (no threads on the web: one after the other there)
     #[cfg(target_arch = "wasm32")]
     let ((order, out), checks) = (look(running), check_photos(&photos, (&labels, &luts), listing, progress));
@@ -465,11 +465,12 @@ fn look_at_files(
     running: Option<Running>,
     mut scan: ScanInput,
     files: Vec<String>,
+    listing: &Listing,
     (basis, progress): (&SyncBasis, &SyncProgress),
     early: &EarlySync,
 ) -> (Option<Box<early::Order>>, ScanOutput) {
     let finish = |running: Running, files: Vec<String>| {
-        let (order, rest) = running.finish(files);
+        let (order, rest) = running.finish(files, listing);
         (Some(order), rest)
     };
     if let Some(running) = running {
