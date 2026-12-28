@@ -412,9 +412,25 @@ impl MediaCache {
         Some((s.info_or(header), s.from_proxy))
     }
 
-    /// Whether photo `p`'s original decoded to another shape than its stored size.
-    pub(super) fn decoded_shape_differs(&self, p: &Photo) -> bool {
-        self.shapes.get(&p.id).is_some_and(|shape| !shape.fits((p.width as usize, p.height as usize), p.develops_raw()))
+    /// Whether photo `p`'s original decoded to another shape than its stored size, until its sources are forgotten. (Of
+    /// a preview-only raw only the last decode counts: its embedded previews may be trimmed in different ways.)
+    pub(crate) fn decoded_shape_differs(&self, p: &Photo) -> bool {
+        let Some(known) = self.shapes.get(&p.id) else { return false };
+        let known = known.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let first = if p.preview_only.is_some() { known.len().saturating_sub(1) } else { 0 };
+        known.iter().skip(first).any(|(shape, _)| !shape.fits((p.width as usize, p.height as usize), p.develops_raw()))
+    }
+
+    /// Photo `id`'s original decoded to `shape`.
+    pub(super) fn learn_shape(&mut self, id: PhotoId, shape: super::DecodedShape) {
+        let mut known = self.shapes.entry(id).or_default().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        known.retain(|(k, _)| *k != shape);
+        known.push((shape, lightcraft_preview::next_tick()));
+    }
+
+    /// What tells a render job of photo `p` that its file is another ([`super::ShapeWatch`]).
+    pub(super) fn shape_watch(&mut self, p: &Photo) -> super::ShapeWatch {
+        super::ShapeWatch::new(p, self.shapes.entry(p.id).or_default().clone())
     }
 
     pub fn insert(&mut self, id: PhotoId, level: SourceLevel, img: Arc<Rgb32f>) {
@@ -483,7 +499,7 @@ impl MediaCache {
             return false;
         }
         if let Some(shape) = img.shape() {
-            self.shapes.insert(id, shape);
+            self.learn_shape(id, shape);
         }
         let tick = lightcraft_preview::next_tick();
         match level {

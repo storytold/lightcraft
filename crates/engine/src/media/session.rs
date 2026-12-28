@@ -293,6 +293,7 @@ impl crate::Session {
             curve_input: None,
             cache_only,
             source_edge: None,
+            shapes: self.media.shape_watch(&p),
         })
     }
 
@@ -431,6 +432,7 @@ impl crate::Session {
             curve_input: None,
             cache_only: None,
             source_edge: None,
+            shapes: self.media.shape_watch(&p),
         })
     }
 
@@ -507,6 +509,7 @@ impl crate::Session {
             curve_input: None,
             cache_only: None,
             source_edge: None,
+            shapes: self.media.shape_watch(&p),
         })
     }
 
@@ -863,7 +866,7 @@ impl crate::Session {
     /// before a reload says nothing about the photo now.)
     fn learn_shape(&mut self, id: PhotoId, source_key: Option<Hash128>, shape: super::DecodedShape) {
         if self.catalog.photo(id).is_some_and(|p| source_key == Some(super::quick::source_identity(p, &p.develop))) {
-            self.media.shapes.insert(id, shape);
+            self.media.learn_shape(id, shape);
         }
     }
 

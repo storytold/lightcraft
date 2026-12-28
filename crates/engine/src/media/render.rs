@@ -68,6 +68,9 @@ pub struct RenderJob {
     /// [`VIEW_REUSE_SLACK`]). It doesn't change [`Self::request`] or the size rendered
     /// ([`Self::with_source_edge`]).
     pub source_edge: Option<usize>,
+    /// Tells while the job runs that the photo's file is another than its pictures show ([`super::ShapeWatch`]): then
+    /// what it made of the earlier file is not kept.
+    pub(crate) shapes: super::ShapeWatch,
 }
 
 /// The original's keys while this job's keys are salted for an offline Smart Preview; read first, never written.
@@ -78,8 +81,8 @@ pub struct OriginalKeys {
     /// Where the photo's view with the crop the other way (cropped or whole) may be kept, never read here: it goes with
     /// this job's own when the file turns out to be another ([`RenderJob::kept_views`]).
     pub other_view: [Option<Hash128>; 2],
-    /// The photo's file is known to be another than the kept views show ([`crate::Session::stored_shape_is_wrong`]):
-    /// none of them may answer the job.
+    /// The photo's file was known to be another than the kept views show when the job was made
+    /// ([`crate::Session::stored_shape_is_wrong`]): none of them may answer it ([`RenderJob::views_outdated`]).
     pub views_outdated: bool,
 }
 
@@ -179,6 +182,12 @@ impl RenderJob {
     /// [`Self::cache_reads`] for the view preview.
     pub(crate) fn view_reads(&self) -> impl Iterator<Item = (&Arc<PreviewCache>, Hash128)> + '_ {
         self.view_cache.iter().flat_map(move |(cache, own)| self.original_keys.view.into_iter().chain([*own]).map(move |k| (cache, k)))
+    }
+
+    /// Whether the photo's file is known to be another than the kept views show, since before the job was made or found
+    /// since.
+    pub(crate) fn views_outdated(&self) -> bool {
+        self.original_keys.views_outdated || self.shapes.file_is_another()
     }
 
     /// Everywhere a view of the job's photo as it is edited now may be kept: what to drop when its file turns out to be
@@ -465,7 +474,7 @@ impl RenderJob {
             || self.request.window.is_some()
             || self.settings.hdr.enabled
             || self.slide.is_some()
-            || self.original_keys.views_outdated
+            || self.views_outdated()
         {
             return None;
         }
@@ -566,7 +575,10 @@ impl RenderJob {
         // a face tile of an unedited raw: cut from the camera's embedded preview when it is big enough
         // (the sensor data is never read for it), else rendered from `source` below
         if let Some(image) = self.preview_cut.as_ref().and_then(|c| c.cut()) {
-            let saved = self.cache.as_ref().map_or(Ok(()), |(cache, key)| keep_thumbnail(cache, *key, Arc::new(image.clone())));
+            let saved = self.cache.as_ref().map_or(Ok(()), |(cache, key)| {
+                let put = || keep_thumbnail(cache, *key, Arc::new(image.clone()));
+                self.shapes.keep(true, cache, self.cache_generation, *key, put).unwrap_or(Ok(()))
+            });
             let histogram = Histogram::of_srgb8(&image);
             return RenderResult {
                 request_id: self.request_id,
@@ -790,7 +802,9 @@ impl RenderJob {
                 } else if let Some((cache, key)) = &self.cache
                     && can_keep
                 {
-                    keep_thumbnail(cache, *key, Arc::new(rendered.image.clone()))
+                    // (one of the earlier file is not kept over the new one's: that is no failure)
+                    let put = || keep_thumbnail(cache, *key, Arc::new(rendered.image.clone()));
+                    self.shapes.keep(right_shape, cache, self.cache_generation, *key, put).unwrap_or(Ok(()))
                 } else {
                     Ok(())
                 };
@@ -802,7 +816,8 @@ impl RenderJob {
                     && self.request.quality == Quality::Full
                     && (display.is_none() || srgb.is_some())
                 {
-                    cache.put_deferred_at(self.cache_generation, *key, Arc::new(srgb.unwrap_or_else(|| rendered.image.clone())));
+                    let put = || cache.put_deferred_at(self.cache_generation, *key, Arc::new(srgb.unwrap_or_else(|| rendered.image.clone())));
+                    self.shapes.keep(true, cache, self.cache_generation, *key, put);
                 }
                 // the display fit, after the caches have the full render
                 if let Some((fw, fh)) = self.display_fit

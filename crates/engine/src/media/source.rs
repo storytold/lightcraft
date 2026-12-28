@@ -217,6 +217,62 @@ impl DecodedShape {
     }
 }
 
+/// The shapes a photo's original decoded to since its sources were last forgotten ([`super::MediaCache::forget`]), each
+/// once, with the tick it was last learnt at and in that order. All of them count: a decode of the file as it was, that
+/// comes in late, says nothing against one that found another file there.
+pub(super) type KnownShapes = Arc<std::sync::Mutex<Vec<(DecodedShape, u64)>>>;
+
+/// Tells a render job, while it runs, that its photo's file was found to be another than the catalog has. A job made
+/// before that may still render the earlier file.
+#[derive(Clone, Default)]
+pub(crate) struct ShapeWatch {
+    known: KnownShapes,
+    stored: (usize, usize),
+    develops_raw: bool,
+    /// Only what was learnt after this tick counts. For a preview-only raw, whose embedded previews may be trimmed in
+    /// different ways: what an earlier one looked like must not keep every later view out of the cache.
+    after: Option<u64>,
+}
+
+impl ShapeWatch {
+    pub(super) fn new(p: &Photo, known: KnownShapes) -> Self {
+        ShapeWatch {
+            known,
+            stored: (p.width as usize, p.height as usize),
+            develops_raw: p.develops_raw(),
+            after: p.preview_only.is_some().then(lightcraft_preview::next_tick),
+        }
+    }
+
+    /// Whether the photo's file is known to be another by now.
+    pub(crate) fn file_is_another(&self) -> bool {
+        let known = self.known.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        known.iter().any(|(shape, learnt)| self.after.is_none_or(|after| *learnt > after) && !shape.fits(self.stored, self.develops_raw))
+    }
+
+    /// Keep a job's picture in `cache` under `key` with `put`. `None`, and nothing is kept, when the picture has the
+    /// stored shape (`fits`) but the file is known to be another: it shows the earlier one. That may be found while the
+    /// picture is written, so it is asked again after.
+    pub(crate) fn keep<T>(
+        &self,
+        fits: bool,
+        cache: &super::PreviewCache,
+        generation: u64,
+        key: super::Hash128,
+        put: impl FnOnce() -> T,
+    ) -> Option<T> {
+        if fits && self.file_is_another() {
+            return None;
+        }
+        let kept = put();
+        if fits && self.file_is_another() {
+            cache.remove_at(generation, key);
+            return None;
+        }
+        Some(kept)
+    }
+}
+
 /// The shapes that preview builds decoded on their threads, each with its job's source key, for the session to learn
 /// ([`crate::Session::learn_built_shapes`]).
 pub(crate) type BuiltShapes = Arc<std::sync::Mutex<Vec<(super::PhotoId, Option<super::Hash128>, DecodedShape)>>>;

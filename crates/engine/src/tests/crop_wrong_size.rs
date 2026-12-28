@@ -161,6 +161,109 @@ fn what_a_build_finds_counts_for_crops_and_undo() {
     }
 }
 
+/// A session with one photo imported from `file`, a portrait picture.
+fn with_portrait(file: &std::path::Path) -> (Session, lightcraft_catalog::PhotoId) {
+    std::fs::write(file, png(1200, 1800)).unwrap();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+    (s, id)
+}
+
+/// A render that read the file before another picture took its place, and ends after a render that found the new one,
+/// is not kept and doesn't take the warning back; nor is a later render from the pixels it brought. After a reload,
+/// renders are kept again.
+#[test]
+fn a_late_render_of_the_earlier_file_is_not_kept() {
+    let dir = TestDir::new("crop-late-render");
+    for late in ["loupe", "whole view", "thumbnail"] {
+        let file = dir.join(format!("{late}.png"));
+        let (mut s, id) = with_portrait(&file);
+        let job = |s: &mut Session, what: &str| {
+            let job = match what {
+                "loupe" => s.loupe_job(id, 1200, 1200, true),
+                "whole view" => s.loupe_job(id, 1200, 1200, false),
+                _ => s.thumb_job(id, 64),
+            };
+            let job = job.unwrap();
+            let (cache, key) = job.view_cache.clone().or(job.cache.clone()).unwrap();
+            (job, cache, key)
+        };
+        let (earlier, cache, key) = job(&mut s, late);
+        let earlier = earlier.run_staged(&mut |_| {
+            // (its file is read, its picture not yet made)
+            std::fs::write(&file, png(1800, 1200)).unwrap();
+            let (first, ..) = job(&mut s, if late == "thumbnail" { "loupe" } else { "thumbnail" });
+            s.accept(&first.run());
+            assert!(s.stored_shape_is_wrong(id));
+            Ok(false)
+        });
+        let shown = &earlier.rendered.as_ref().unwrap().image;
+        assert!(shown.width < shown.height, "{late}: the earlier file");
+        assert!(cache.get(key).is_none(), "{late}");
+        s.accept(&earlier);
+        assert!(s.stored_shape_is_wrong(id), "{late}");
+        let again = job(&mut s, late).0.run();
+        assert!(again.rendered.is_ok() && cache.get(key).is_none(), "{late}: from memory");
+        s.accept(&again);
+        assert!(s.stored_shape_is_wrong(id), "{late}: from memory");
+
+        s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
+        assert!(!s.stored_shape_is_wrong(id), "{late}: reloaded");
+        let (now, cache, key) = job(&mut s, late);
+        let now = now.run();
+        s.accept(&now);
+        let shown = now.rendered.unwrap().image;
+        assert!(shown.width > shown.height && cache.get(key).is_some(), "{late}: reloaded");
+        assert!(!s.stored_shape_is_wrong(id), "{late}: reloaded");
+    }
+}
+
+/// A build whose jobs still hold the earlier picture keeps nothing of it once a render has found another in the file,
+/// and lists the photo. That is no failure.
+#[test]
+fn a_build_from_the_earlier_picture_keeps_nothing() {
+    let dir = TestDir::new("crop-late-build");
+    let file = dir.join("DSC_0026.png");
+    let (mut s, id) = with_portrait(&file);
+    let thumbnail = s.thumb_job(id, 64).unwrap();
+    s.render_now(id, 1200, 1200).unwrap();
+    let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(1200));
+    let slots: Vec<_> = jobs.iter().filter_map(|j| j.view_cache.clone().or(j.cache.clone())).collect();
+    assert_eq!(slots.len(), 2, "the view and the thumbnail");
+
+    std::fs::write(&file, png(1800, 1200)).unwrap();
+    s.accept(&thumbnail.run());
+    assert!(s.stored_shape_is_wrong(id));
+    for force in [false, true] {
+        let build = crate::cmd::previews::PreviewBuild::default();
+        assert_eq!(crate::cmd::previews::run_photo_cancellable(jobs.clone(), Some(&build), force), Some(true), "force: {force}");
+        assert_eq!(build.json()["wrongSize"], json!([id.0]), "force: {force}");
+        assert!(slots.iter().all(|(cache, key)| cache.get(*key).is_none()), "force: {force}");
+    }
+}
+
+/// The photo's own file put back in its place is only believed after a reload, which finds nothing to change in the
+/// catalog.
+#[test]
+fn a_reload_of_the_file_put_back_takes_the_warning_back() {
+    let dir = TestDir::new("crop-put-back");
+    let file = dir.join("DSC_0027.png");
+    let (mut s, id) = with_portrait(&file);
+    let own = std::fs::read(&file).unwrap();
+    // (made now, so that it reads the file and not the picture in memory)
+    let thumbnail = s.thumb_job(id, 64).unwrap();
+    std::fs::write(&file, png(1800, 1200)).unwrap();
+    s.render_now(id, 1200, 1200).unwrap();
+    std::fs::write(&file, own).unwrap();
+    s.accept(&thumbnail.run());
+    assert!(s.stored_shape_is_wrong(id));
+    s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
+    assert!(!s.stored_shape_is_wrong(id));
+    s.render_now(id, 1200, 1200).unwrap();
+    assert!(!s.stored_shape_is_wrong(id));
+}
+
 /// A build that renders the thumbnail first and is cancelled before the view still lists the photo, and drops the view.
 #[test]
 fn a_build_cancelled_after_the_thumbnail_still_lists_the_photo() {

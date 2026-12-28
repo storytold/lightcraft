@@ -421,5 +421,11 @@ pub fn apply(s: &mut Session, items: Vec<Item>, results: Vec<std::result::Result
     }
     let result = if ops.is_empty() { Ok(()) } else { s.commit_with_read_invalidation("Reload Changed Files", Op::Batch { ops }, false) };
     finish_reads(&mut s.reload_tickets, accepted, result)?;
+    // (a file put back as the catalog has it changes no facts, but what was decoded of the one in its place goes)
+    for id in &out.checked {
+        if s.catalog.photo(*id).is_some_and(|p| s.media.decoded_shape_differs(p)) {
+            s.media.forget(*id);
+        }
+    }
     Ok(out)
 }

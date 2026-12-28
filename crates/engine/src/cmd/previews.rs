@@ -377,7 +377,7 @@ fn built_for(jobs: &[RenderJob], sizes: Option<&BuildSizes>) -> bool {
     for j in jobs {
         if j.view_cache.is_some() {
             // (what is kept shows the file that was there before: the build looks at the photo again, and says so)
-            if j.original_keys.views_outdated {
+            if j.views_outdated() {
                 return false;
             }
             let requested = j.request.max_w.max(j.request.max_h);
@@ -575,6 +575,22 @@ fn wait_in_line(s: &Session, c: &str, p: &Value, what: &str, busy: bool, request
     Some(s.activity.enqueue(kind, label, request.clone()).map(|(id, place)| json!({"queued": id, "place": place})).map_err(|e| bad(c, e)))
 }
 
+/// Drop the `views` kept of photo `id`, and list it as [`PreviewBuild::wrong_size`]: its stored size doesn't match its file.
+fn leave_views_out(
+    views: &[(Arc<lightcraft_preview::PreviewCache>, u64, lightcraft_preview::Hash128)],
+    id: lightcraft_catalog::PhotoId,
+    build: Option<&PreviewBuild>,
+) {
+    log::warn!("building previews: no view of photo {} is kept: its stored size doesn't match its file (Reload from Disk)", id.0);
+    views.iter().for_each(|(cache, generation, key)| cache.remove_at(*generation, *key));
+    if let Some(build) = build {
+        let mut listed = build.wrong_size.lock().unwrap_or_else(PoisonError::into_inner);
+        if !listed.contains(&id.0) {
+            listed.push(id.0);
+        }
+    }
+}
+
 /// Render one photo's jobs in order. The source the first job decodes serves the ones after it
 /// (the grid thumbnail is made from the view's source instead of decoding the file again).
 /// `None` when `cancel` was asked for before a job started: that photo is not counted as done.
@@ -611,7 +627,7 @@ pub(crate) fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&Preview
         // CodeRabbit on #3577)
         let rewrite = if force { j.cache.take().map(|c| (c, j.cache_generation)) } else { None };
         let reads_file = matches!(j.source, crate::media::SourceRef::File { .. });
-        let header = j.info.clone();
+        let (header, shapes) = (j.info.clone(), j.shapes.clone());
         let held_fits = match &j.source {
             crate::media::SourceRef::Loaded(from) | crate::media::SourceRef::Fit { from, .. } => from.fits_photo(&header),
             _ => true,
@@ -626,25 +642,20 @@ pub(crate) fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&Preview
             ok = false;
             break;
         }
+        let fits = held_fits && r.loaded.as_ref().is_none_or(|l| l.fits_photo(&header));
+        // (one of the earlier file is not kept over the new one's: that is no failure)
         if let (Some(((cache, key), generation)), Ok(img)) = (rewrite, r.rendered.as_ref())
-            && !cache.put_at(generation, key, Arc::new(img.image.clone()))
+            && shapes.keep(fits, &cache, generation, key, || cache.put_at(generation, key, Arc::new(img.image.clone()))) == Some(false)
         {
             log::warn!("building previews: the grid thumbnail could not be kept");
             ok = false;
         }
         // (the view of a photo whose stored size is wrong isn't kept, as for the loupe, nor is one from before, which
-        // shows the file that was there then; that is no failure, but the build says so, whichever job finds it)
-        let fits = held_fits && r.loaded.as_ref().is_none_or(|l| l.fits_photo(&header));
-        if !fits && !outdated {
+        // shows the file that was there then; that is no failure, but the build says so, whichever job finds it, or a
+        // render of the session's meanwhile)
+        if !outdated && (!fits || shapes.file_is_another()) {
             outdated = true;
-            log::warn!("building previews: no view of photo {} is kept: its stored size doesn't match its file (Reload from Disk)", r.photo.0);
-            views.iter().for_each(|(cache, generation, key)| cache.remove_at(*generation, *key));
-            if let Some(build) = build {
-                let mut listed = build.wrong_size.lock().unwrap_or_else(PoisonError::into_inner);
-                if !listed.contains(&r.photo.0) {
-                    listed.push(r.photo.0);
-                }
-            }
+            leave_views_out(&views, r.photo, build);
         }
         let keep = keep.filter(|_| !outdated);
         if let (Some(((cache, key), generation, photo, requested)), Ok(img)) = (keep, r.rendered.as_ref()) {
@@ -654,10 +665,14 @@ pub(crate) fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&Preview
             if retired.as_deref() == Some(&true) {
                 return None;
             }
-            if cache.put_at(generation, key, Arc::new(img.image.clone())) {
+            let kept = shapes.keep(true, &cache, generation, key, || cache.put_at(generation, key, Arc::new(img.image.clone())));
+            if kept == Some(true) {
                 if let Some(b) = build {
                     b.sizes.record(photo, img.image.width.max(img.image.height), requested);
                 }
+            } else if kept.is_none() {
+                outdated = true;
+                leave_views_out(&views, photo, build);
             } else {
                 if cache.generation() == generation {
                     log::warn!("building previews: the view preview could not be written to the cache folder");

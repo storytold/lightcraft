@@ -47,7 +47,7 @@ pub(crate) use session::{FrameRead, LearnedFacts};
 #[cfg(test)]
 use settings_hash::SETTINGS_HASH_ENTRIES;
 use settings_hash::SettingsHashes;
-pub(crate) use source::BuiltShapes;
+pub(crate) use source::{BuiltShapes, ShapeWatch};
 pub use source::{
     DISK_CACHE_BYTES, DISK_CACHE_PER_PHOTO, DecodedShape, DecodedSource, DenoiseSpec, FACE_EDGE_STEP, FileLoader, FileProbe, MakeProduct, PairLoader,
     PreviewLoader, ProbeInfo, RENDER_CACHE_VERSION, RawDecode, ReducedLoader, SourceLevel, SourceRef, THUMB_SIZES, Twin, default_disk_cache_bytes,
@@ -80,8 +80,8 @@ pub struct MediaCache {
     /// Frames that failed automatic film measurement on a read that may not be cached (a batch, a
     /// paste), with the fingerprint of the scan read. Dropped when a preview of other pixels arrives.
     unmeasurable_scans: HashMap<PhotoId, (NegativeFrame, Hash128)>,
-    /// The shape each photo's original last decoded to; it outlives the pixels ([`crate::Session::stored_shape_is_wrong`]).
-    shapes: HashMap<PhotoId, source::DecodedShape>,
+    /// The shapes each photo's original decoded to; they outlive the pixels ([`crate::Session::stored_shape_is_wrong`]).
+    shapes: HashMap<PhotoId, source::KnownShapes>,
     /// What preview builds found out for [`Self::shapes`] and the session hasn't learnt yet.
     pub(crate) built_shapes: BuiltShapes,
     /// Full-resolution sources (about 275 MiB at 24 MP).
