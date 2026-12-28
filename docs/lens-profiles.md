@@ -95,6 +95,14 @@ length is used when the camera isn't listed or its crop factor is unknown) and t
 number (focal lengths, apertures) in the database name must appear in the EXIF name, and the lens maker must agree
 when the file names one.
 
+A panorama merged in Lightroom (`aux:IsMergedPanorama` is true in the XMP embedded in the file; a sidecar's flag
+does not count here) gets no database profile: its source frames were corrected before they were stitched (#7059).
+A correction in the file itself and a profile chosen by hand still apply. Just opening a library does not remove a
+database profile that a panorama got earlier, and neither does a render that reads the file again: a render keeps
+using the profile the catalog holds. It is removed when the catalog's copy is refreshed from the file, by a successful
+Reload from Disk or `library.refreshLensProfiles` with `all: true`, and when the desktop app looks database profiles
+up again after a database download.
+
 Some cameras record no lens model at all, only the lens specification: Nikon DSLRs write the lens's focal range and
 maximum apertures in their maker note (tag `0x0084`) and no Exif `LensModel`, whatever lens is mounted. For such a
 file the lens is looked up by a name built from the specification, `24-70mm f/2.8` (`18-55mm f/3.5-5.6`,
@@ -140,6 +148,15 @@ lens, not what the camera did to its JPEG relative to the raw (a Sony JPEG with 
 none of it). With an accepted CR3 lens warp, the fit follows the JPEG framing and warp back to the sensor
 position for each gain. It keeps the whole correction when the share cannot be measured, for example when too few
 usable pixels remain or the warp's source positions are unavailable. The render still applies the profile at the Vignetting amount.
+
+A distortion that stretches the frame past its edges (pincushion, or a wave that turns outward toward the corners)
+is zoomed in until the corrected photo fills the frame again, as the cameras' own corrections are, instead of
+leaving an empty border for the crop to cut off (#3547). The zoom is the frame-filling zoom of the Sony in-file
+correction, zoom in only (`lightcraft_geom::fill_zoom_in`), the largest one any of the three planes needs, so a red or
+blue plane with TCA stays inside the photo too: red and blue keep their TCA scale to green, and vignetting is unchanged. A distortion whose frame already reads inside the photo (barrel) is not zoomed, and the
+Distortion amount scales the zoom with the rest of the warp. A photo keeps the profile stored when it was looked up:
+one looked up before this change keeps its border until Reload from Disk (or `library.refreshLensProfiles` with
+`all: true`) looks it up again.
 
 Normalisation follows lensfun's documentation: distortion and TCA radii are 1 at half the shorter side of the
 calibration frame (its `cropfactor` and `aspect-ratio`), vignetting radii 1 at its corner; the optical centre is

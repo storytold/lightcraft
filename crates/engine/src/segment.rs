@@ -894,9 +894,7 @@ impl Session {
         if self.committed_step(&before).is_some() {
             self.undo.pop();
         }
-        if let Some(oldest) = before.oldest {
-            self.undo.insert(0, oldest);
-        }
+        drop(self.undo.splice(..0, before.oldest));
         self.restore_redo(before.redo);
         // the steps of a photo whose masks changed that way no longer go back to the masks it shows: they edit none in place
         for (receiver, was) in receivers {

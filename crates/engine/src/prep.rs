@@ -1399,7 +1399,8 @@ impl Session {
     fn view_identity(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        format!("{:?}|{:?}|{:?}|{:?}|{:?}|{:?}", self.source, self.filter, self.sort, self.browse, self.library_folder, self.narrow).hash(&mut h);
+        format!("{:?}|{:?}|{:?}|{:?}|{:?}|{:?}", self.source, self.filter, self.chosen_sort(), self.browse, self.library_folder, self.narrow)
+            .hash(&mut h);
         h.finish()
     }
 
@@ -1444,7 +1445,23 @@ impl Session {
     /// Stop background tasks for quit, leaving interrupted automatic preparation eligible to resume.
     pub fn cancel_tasks_for_quit(&mut self) {
         self.stop_prep_for_handoff();
-        self.activity.cancel_all();
+        self.cancel_all_tasks();
+    }
+
+    /// [`crate::activity::Activity::cancel_all`], and the same for the preview builds it finds no row of: one that has
+    /// ended with photos set aside, which would be built next, and one that runs without a row of its own. Returns how
+    /// many tasks were asked to stop, taken out of the line or given up.
+    pub(crate) fn cancel_all_tasks(&mut self) -> usize {
+        let asked = self.activity.cancel_all();
+        // (looked at after the rows: those stopped by their row are not counted again)
+        #[cfg(not(target_arch = "wasm32"))]
+        let without_row =
+            self.follow_ups.iter().filter(|f| (f.build.running() || f.build.again() > 0) && !f.build.cancel.swap(true, Ordering::Relaxed)).count();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.drop_follow_ups();
+        #[cfg(target_arch = "wasm32")]
+        let without_row = 0;
+        asked + without_row
     }
 
     /// Seal the old activities before reading the last stops accepted for this library.

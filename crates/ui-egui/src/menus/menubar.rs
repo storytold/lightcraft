@@ -399,6 +399,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
 /// items [`expanded`] builds. A submenu without a row here lists those first, then its entries.
 const SUBMENUS: &[(&str, &str, &[&str])] = &[
     ("View", "Sort", &["*", "---", "library.refresh", "library.holdView"]),
+    ("View", "Appearance", &["*", "---", "@Loupe Background"]),
     ("View", "Loupe Overlay", &["view.infoOverlay", "view.viewOptions", "view.focusPoint", "view.zoomToFocus", "view.faceBoxes", "---", "*"]),
     (
         "View",
@@ -609,7 +610,7 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "view.histogram" => Some(u.histogram),
         "view.pixelValues" => Some(u.pixel_values),
         c if crate::panels::scopes::command_checked(u, c).is_some() => crate::panels::scopes::command_checked(u, c),
-        "view.clipping" => Some(u.show_clipping),
+        "view.clipping" => Some(u.show_clipping.any()),
         "view.compositionGrid" => Some(u.composition_grid),
         "view.visualizeHdr" => Some(u.hdr_visualize),
         "view.softProof" => Some(u.soft_proof),
@@ -846,6 +847,7 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
             }
             v
         }
+        "Loupe Background" => loupe_background_items(app.ui.settings.loupe_background),
         "Loupe Overlay" => {
             // Lightroom Classic's View ▸ Loupe Overlay ▸ Layout Image: choose the graphic, show it,
             // and how opaque it is and how dark the photo is outside it
@@ -929,23 +931,27 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
             .collect(),
         "Sort" => {
             use lightcraft_catalog::SortKey::*;
-            let cur = app.session.sort;
+            let cur = app.session.view_sort();
             // Custom Order outside a regular album sorts by capture date (`SortKey::Custom`): that row shows as on
             let in_album = crate::panels::grid::custom_order_album(app).is_some();
-            let shown_key = app.session.view_sort().key;
-            let mut v: Vec<MenuNode> = [
-                ("Capture Date", CaptureDate, "captureDate"),
-                ("Import Date", ImportDate, "importDate"),
-                ("Modified Date", EditDate, "editDate"),
-                ("File Name", FileName, "fileName"),
-                ("Rating", Rating, "rating"),
-                ("Flag", Flag, "flag"),
-                ("File Size", FileSize, "fileSize"),
-                ("Random", Random, "random"),
-            ]
-            .into_iter()
-            .map(|(label, key, k)| item("library.sort", json!({"key": k}), label, None, true, Some(shown_key == key)))
-            .collect();
+            let shown_key = cur.key;
+            // only Recently Deleted has deletion dates to sort by
+            let by_deletion =
+                (app.session.source == lightcraft_engine::LibrarySource::RecentlyDeleted).then_some(("Date Deleted", DeleteDate, "deleteDate"));
+            let mut v: Vec<MenuNode> = by_deletion
+                .into_iter()
+                .chain([
+                    ("Capture Date", CaptureDate, "captureDate"),
+                    ("Import Date", ImportDate, "importDate"),
+                    ("Modified Date", EditDate, "editDate"),
+                    ("File Name", FileName, "fileName"),
+                    ("Rating", Rating, "rating"),
+                    ("Flag", Flag, "flag"),
+                    ("File Size", FileSize, "fileSize"),
+                    ("Random", Random, "random"),
+                ])
+                .map(|(label, key, k)| item("library.sort", json!({"key": k}), label, None, true, Some(shown_key == key)))
+                .collect();
             v.push(item("library.sort", json!({"key": "custom"}), "Custom Order", None, in_album, Some(shown_key == Custom)));
             // the drag's keyboard alternative: the selection one place earlier or later in the album's order
             // as the commands' own check (`in_custom_album`): an album shown and photos selected
@@ -1522,6 +1528,24 @@ pub fn show_in_window(app: &mut LightcraftApp, ui: &mut egui::Ui, max_width: f32
         }
     }
     used
+}
+
+/// View ▸ Appearance ▸ Loupe Background (also the right-click menu around the photo): one checkable item per colour.
+fn loupe_background_items(current: crate::state::LoupeBackground) -> Vec<MenuNode> {
+    use crate::state::LoupeBackground;
+    let mut v = vec![item(
+        "view.loupeBackground",
+        json!({"color": LoupeBackground::Theme.id()}),
+        LoupeBackground::Theme.label(),
+        None,
+        true,
+        Some(current == LoupeBackground::Theme),
+    )];
+    v.push(MenuNode::Separator);
+    for b in LoupeBackground::ALL.into_iter().skip(1) {
+        v.push(item("view.loupeBackground", json!({"color": b.id()}), b.label(), None, true, Some(current == b)));
+    }
+    v
 }
 
 /// One level of a menu: its rows, separators and submenu rows. `depth` is 1 for a top-level

@@ -70,7 +70,9 @@
 //! filters before v21, film fields (film notes, film rules and film search tokens) before v25,
 //! DNG origins before v27, Fujifilm recipes before v28, JPEG-only filters before v29, enabled
 //! infrared settings before v30, sensor promotion history before v31, country codes before v32 and mask effects (Grain,
-//! section eyes, Point Color) before v33.)
+//! section eyes, Point Color) before v33. A deletion's date (v36) does not wait: an older build
+//! replays the deletion and drops only the date, and a tag it refused would lock it out of the log
+//! after one deletion.)
 //!
 //! Every format, what it adds and which build wrote it first is one row of [`FORMATS`]: the
 //! newest row that is in this build ([`Format::here`]) is [`VERSION`], what this build writes.
@@ -239,6 +241,8 @@ pub const FORMATS: &[Format] = &[
     ),
     format(34, "a library states what its missing develop settings read as (#800)", FIELDS, "`catalog.snap` `defaults`"),
     format(35, "Lens Blur bokeh shapes", FIELDS, "`LensBlur.bokeh` (develop settings, left out while Circle)"),
+    format(36, "when a photo moved to Recently Deleted (#2690)", FIELDS, "`Photo.deleted_at`, `Op::SetDeleted.deleted_at`"),
+    format(37, "Reload recognizes the unchanged file described by a header import", FIELDS, "`Photo.header_probe_source`"),
 ];
 
 /// The catalog format this build writes (and the newest it reads): the newest of [`FORMATS`]
@@ -290,6 +294,14 @@ pub(crate) const STATED_DEFAULTS_FORMAT_VERSION: u32 = 34;
 /// The format that records and replays the Lens Blur bokeh shape (`LensBlur.bokeh`); an older reader
 /// silently drops it.
 const BOKEH_FORMAT_VERSION: u32 = 35;
+/// The format that keeps when a photo moved to Recently Deleted (`Photo.deleted_at`). Nothing waits for it: an older
+/// build replays a deletion and drops only the date, and a tag it refused would lock it out of the log after one
+/// deletion.
+#[cfg(test)]
+pub(crate) const DELETION_DATE_FORMAT_VERSION: u32 = 36;
+/// The format that keeps the original file's identity from a native header import.
+#[cfg(test)]
+pub(crate) const HEADER_PROBE_FORMAT_VERSION: u32 = 37;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -1879,6 +1891,11 @@ impl Journal {
     /// outside. An error says why some aren't yet: they are held and retried, never dropped.
     pub fn flush(&mut self) -> Result<()> {
         self.store.flush().map_err(io)
+    }
+
+    /// Request durability for appends already handed to the store and return their completion.
+    pub fn flush_later(&mut self) -> Result<crate::store::FlushLog> {
+        self.store.flush_later().map_err(io)
     }
 
     /// Appended records the store holds because writing them failed (retried), and why; `None`

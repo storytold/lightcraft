@@ -12,7 +12,7 @@ use crate::*;
 
 /// Settings with nothing stated, as every saved library reads them: every value its default,
 /// on the first rendering process (a missing process never means "the default one").
-fn base() -> DevelopSettings {
+pub(crate) fn base() -> DevelopSettings {
     serde_json::from_str("{}").unwrap()
 }
 
@@ -32,7 +32,7 @@ fn plain(id: u64) -> Photo {
 
 // ---- fixtures (also used, as they are, to write `fixtures/v<N>-catalog.*` with the build of format N)
 
-fn edited(d: impl FnOnce(&mut DevelopSettings)) -> Arc<DevelopSettings> {
+pub(crate) fn edited(d: impl FnOnce(&mut DevelopSettings)) -> Arc<DevelopSettings> {
     let mut s = base();
     d(&mut s);
     Arc::new(s)
@@ -40,7 +40,7 @@ fn edited(d: impl FnOnce(&mut DevelopSettings)) -> Arc<DevelopSettings> {
 
 /// Settings with lists, choices and optional values: masks of several kinds, curve points,
 /// guides, an Upright transform, a locked crop aspect, spots, red eye, point colours.
-fn rich() -> DevelopSettings {
+pub(crate) fn rich() -> DevelopSettings {
     use lightcraft_develop::{Mask, MaskComponent, MaskOp, MaskShape, PointColor, RedEye, SegMask, Spot};
     use lightcraft_geom::{Homography, Point};
     let at = |x: f64, y: f64| Point { x, y };
@@ -209,7 +209,8 @@ fn kelvin_ops() -> Vec<Op> {
 }
 
 /// The changes a fixture's log holds: [`later_ops`], from format 7 on [`kelvin_ops`], from format 8 on a move of the
-/// History cursor and from format 9 on a preview-only recheck.
+/// History cursor, from format 9 on a preview-only recheck, from format 36 on a dated deletion and from
+/// format 37 on a photo described by a header probe.
 fn fixture_ops(version: u32) -> Vec<Op> {
     let mut ops = later_ops();
     if version >= 7 {
@@ -228,6 +229,17 @@ fn fixture_ops(version: u32) -> Vec<Op> {
             preview_only: Some("unsupported raw variant".into()),
             preview_checked: "0.2.0".into(),
         });
+    }
+    if version >= crate::journal::DELETION_DATE_FORMAT_VERSION {
+        ops.push(Op::SetDeleted { id: PhotoId(8), deleted: true, deleted_at: Some("2026-10-11T10:00:00".into()) });
+    }
+    if version >= crate::journal::HEADER_PROBE_FORMAT_VERSION {
+        let path = "/pictures/2019/trip/IMG_0010.dng".to_owned();
+        let mut photo = Photo::new(PhotoId(10), Source::File { path: path.clone() }, "IMG_0010.dng", "DNG", 4032, 3024, "2026-10-11T10:00:00");
+        photo.kind = MediaKind::Raw;
+        photo.file_size = 24_000_000;
+        photo.header_probe_source = Some(Box::new(HeaderProbeSource { path, modified: std::time::Duration::new(1_602_650_000, 123_456_789) }));
+        ops.push(Op::AddPhoto { photo: Box::new(photo) });
     }
     ops
 }
