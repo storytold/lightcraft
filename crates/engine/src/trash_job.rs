@@ -516,7 +516,10 @@ impl TrashPlan {
                     return None;
                 }
                 let identity = meta.ok().and_then(|meta| EraseIdentity::of(&p.file, &meta));
-                Some((p.id, EraseCandidate { path: p.file.clone(), disk: Some(Arc::clone(disk)), identity, from_local: self.include_local, keeps_raw: false }))
+                Some((
+                    p.id,
+                    EraseCandidate { path: p.file.clone(), disk: Some(Arc::clone(disk)), identity, from_local: self.include_local, keeps_raw: false },
+                ))
             })
             .collect();
         let order = candidates.iter().map(|(id, _)| *id).collect();
@@ -588,14 +591,10 @@ impl TrashPlan {
             }
         }
         self.revision = s.catalog.revision;
-        let jpegs: Vec<PhotoId> = self
-            .named
-            .iter()
-            .map(|p| p.id)
-            .filter(|id| self.keep_raws || survey.candidates.get(id).is_some_and(|c| c.keeps_raw))
-            .collect();
+        let jpegs: Vec<PhotoId> =
+            self.named.iter().map(|p| p.id).filter(|id| self.keep_raws || survey.candidates.get(id).is_some_and(|c| c.keeps_raw)).collect();
         if !jpegs.is_empty() {
-            let pairs: HashMap<PhotoId, PhotoId> = s.pairs_that_keep_their_raw(&jpegs).0.iter().map(|pair| (pair.jpeg, pair.raw)).collect();
+            let pairs: HashMap<PhotoId, PhotoId> = s.pairs_with_a_usable_raw(&jpegs).0.iter().map(|pair| (pair.jpeg, pair.raw)).collect();
             let raw_file = |id: &PhotoId| pairs.get(id).and_then(|raw| file_of(s, *raw)).map(str::to_string);
             self.raws = jpegs.iter().map(|id| (*id, raw_file(id))).collect();
         }

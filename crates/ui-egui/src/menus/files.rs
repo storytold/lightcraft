@@ -35,7 +35,7 @@ pub fn confirm_delete(app: &mut LightcraftApp) -> bool {
     }
     // (both files of a stacked RAW+JPEG pair go, and are counted)
     let ids = app.session.delete_targets(&Value::Null).unwrap_or_default();
-    ask_to_delete(app, "photo.delete", ids)
+    ask_to_delete(app, "photo.delete", ids, &[])
 }
 
 /// [`confirm_delete`] for Delete JPEGs, Keep Raws.
@@ -43,18 +43,38 @@ pub fn confirm_delete_jpegs(app: &mut LightcraftApp) -> bool {
     if !app.ui.settings.confirm_delete {
         return false;
     }
-    let jpegs = app.session.pair_jpegs(&Value::Null).map(|(pairs, _)| pairs.iter().map(|pair| pair.jpeg).collect()).unwrap_or_default();
-    ask_to_delete(app, "photo.deletePairJpegs", jpegs)
+    let pairs = app.session.pair_jpegs(&Value::Null).map(|(pairs, _)| pairs).unwrap_or_default();
+    let (jpegs, raws): (Vec<_>, Vec<_>) = pairs.iter().map(|pair| (pair.jpeg, pair.raw)).unzip();
+    ask_to_delete(app, "photo.deletePairJpegs", jpegs, &raws)
 }
 
-/// Ask before `command` deletes `ids`; `false` when none of them is there to delete.
-fn ask_to_delete(app: &mut LightcraftApp, command: &'static str, ids: Vec<lightcraft_catalog::PhotoId>) -> bool {
+/// What the open Delete Photos question is about.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeleteAsked {
+    /// The library asked in (`Session::library_generation`).
+    pub library: u64,
+    pub command: &'static str,
+    pub ids: Vec<u64>,
+    /// The files the question was about, as they were: those to go, and the raws that stay for them. An answer holds only
+    /// while each is still that file (a relink keeps the id and changes the file).
+    pub files: Vec<(u64, lightcraft_catalog::Source, lightcraft_catalog::MediaKind)>,
+}
+
+/// Ask before `command` deletes `ids`, keeping `kept`; `false` when none of `ids` is there to delete.
+fn ask_to_delete(
+    app: &mut LightcraftApp,
+    command: &'static str,
+    ids: Vec<lightcraft_catalog::PhotoId>,
+    kept: &[lightcraft_catalog::PhotoId],
+) -> bool {
     let ids: Vec<u64> = ids.iter().filter(|id| app.session.catalog.photo(**id).is_some_and(|p| !p.deleted)).map(|id| id.0).collect();
     if ids.is_empty() {
         return false;
     }
     app.ui.dialog = Some(Dialog::ConfirmDelete { count: ids.len() });
-    app.ui.delete_asked = Some((app.session.library_generation(), command, ids));
+    let of = ids.iter().map(|id| lightcraft_catalog::PhotoId(*id)).chain(kept.iter().copied());
+    let files = of.filter_map(|id| app.session.catalog.photo(id)).map(|p| (p.id.0, p.source.clone(), p.kind)).collect();
+    app.ui.delete_asked = Some(DeleteAsked { library: app.session.library_generation(), command, ids, files });
     true
 }
 

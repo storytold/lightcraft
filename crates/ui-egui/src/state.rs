@@ -747,7 +747,7 @@ pub struct UiState {
     /// What the open Delete Photos question is about: the library, the command and the photos. Photos stacked or selected
     /// while it is open are not part of the answer.
     #[serde(skip)]
-    pub delete_asked: Option<(u64, &'static str, Vec<u64>)>,
+    pub delete_asked: Option<crate::menus::DeleteAsked>,
     /// When to start the zoomed-in detail pass of an AI mask (app time) and which mask: set by
     /// each click or description, so the pass runs once the clicking stops (monotonic app time).
     #[serde(skip)]

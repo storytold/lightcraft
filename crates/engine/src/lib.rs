@@ -4010,11 +4010,21 @@ impl Session {
     /// Of the RAW+JPEG pairs with a photo in `ids`: those whose raw can stand in for the JPEG as things are now, and how
     /// many cannot. Whatever removes a JPEG and keeps its raw asks this when it does so, not only when it was asked for.
     fn pairs_that_keep_their_raw(&self, ids: &[PhotoId]) -> (Vec<lightcraft_catalog::raw_jpeg::RawJpegPair>, usize) {
+        let (pairs, kept) = self.pairs_with_a_usable_raw(ids);
+        // (what was last seen of a file may be out of date: each is looked at again)
+        let paths = pairs.iter().map(|pair| self.catalog.photo(pair.raw).and_then(|raw| raw.library_file()).map(str::to_string)).collect();
+        let there = files_open_in_time(paths, RAW_LOOK_WAIT, file_opens);
+        let n = pairs.len();
+        let delete: Vec<_> = pairs.into_iter().zip(there).filter_map(|(pair, there)| there.then_some(pair)).collect();
+        let gone = n - delete.len();
+        (delete, kept + gone)
+    }
+
+    /// [`Self::pairs_that_keep_their_raw`] by what the library knows, without looking at the files.
+    fn pairs_with_a_usable_raw(&self, ids: &[PhotoId]) -> (Vec<lightcraft_catalog::raw_jpeg::RawJpegPair>, usize) {
         let pairs = self.catalog.raw_jpeg_pairs_stacked_or_not(ids);
         let missing = |raw: &Photo| cmd::missing::is_missing(&self.catalog, &self.media.availability, raw.id);
-        // (what was last seen of the file may be out of date: it is looked at again)
-        let there = |raw: &Photo| raw.library_file().is_none_or(file_opens);
-        let opens = |raw: &Photo| raw.develops_raw() && !raw.preview_only_stale() && !missing(raw) && there(raw);
+        let opens = |raw: &Photo| raw.develops_raw() && !raw.preview_only_stale() && !missing(raw);
         let (delete, kept): (Vec<_>, Vec<_>) = pairs.into_iter().partition(|pair| self.catalog.photo(pair.raw).is_some_and(|raw| opens(raw)));
         (delete, kept.len())
     }
@@ -4054,6 +4064,60 @@ impl Session {
 
 /// The undo step of Delete JPEGs, Keep Raws, also when its JPEGs went to the Trash.
 pub(crate) const KEEP_RAWS_LABEL: &str = "Delete JPEGs of RAW+JPEG Pairs";
+
+/// How long a look at one raw may take before it counts as not there.
+const RAW_LOOK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `open` of each path (`true` for no file), asked on another thread, so that a disk that does not answer holds the
+/// caller up for `wait` and no longer. That path and those after it count as not open.
+fn files_open_in_time(paths: Vec<Option<String>>, wait: std::time::Duration, open: impl Fn(&str) -> bool + Send + 'static) -> Vec<bool> {
+    let look = move |path: &Option<String>| path.as_deref().is_none_or(&open);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = wait;
+        paths.iter().map(look).collect()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut answers = vec![false; paths.len()];
+        let (tx, rx) = std::sync::mpsc::channel();
+        let job = move || {
+            for path in &paths {
+                if tx.send(look(path)).is_err() {
+                    break;
+                }
+            }
+        };
+        if !answers.is_empty() && std::thread::Builder::new().name("lc-raw-check".into()).spawn(job).is_ok() {
+            for answer in &mut answers {
+                match rx.recv_timeout(wait) {
+                    Ok(open) => *answer = open,
+                    Err(_) => break,
+                }
+            }
+        }
+        answers
+    }
+}
+
+#[cfg(test)]
+mod raw_look_tests {
+    /// A disk that does not answer counts as a raw that is not there, and does not hold the caller.
+    #[test]
+    fn a_look_that_does_not_come_back_counts_as_not_open() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let paths = ["quick", "hung", "after"].map(|p| Some(p.to_string())).to_vec();
+        let open = move |p: &str| {
+            if p == "hung" {
+                let _ = held.lock().map(|held| held.recv());
+            }
+            true
+        };
+        assert_eq!(super::files_open_in_time(paths, std::time::Duration::from_millis(200), open), [true, false, false]);
+        drop(release);
+    }
+}
 
 /// Whether the file at `path` is there, not empty, and opens for reading (the browser cannot look).
 pub(crate) fn file_opens(path: &str) -> bool {

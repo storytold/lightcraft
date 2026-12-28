@@ -7,15 +7,17 @@
   on View ▸ Stacks ▸ Keep RAW+JPEG Pairs Stacked (also in Settings ▸ Import), and each such pair becomes a collapsed
   stack with the raw on top, in the library and in later imports (issues #332, #3439). A pair is a raw and a JPEG or
   HEIF in the same folder with the same name, one of each; letter case doesn't matter. When the raw shows only its
-  embedded preview, the JPEG goes on top, unless you edited the raw. Deleting the stacked photo deletes both. Ratings
+  embedded preview, the JPEG goes on top, unless you edited the raw. The two must also be dated within two seconds of
+  each other, so two cards' files of one name copied into one folder stay two photos. Deleting the stacked photo deletes both. Ratings
   and flags still apply to each file on its own. Filters and smart albums go by the photo on top, so an edited raw
   isn't listed as unedited because of its JPEG. A collapsed stack now counts as one photo in the sidebar's numbers, as
   in the grid.
 - Turning it off takes the pairs apart again. Photo ▸ Stack ▸ Stack RAW+JPEG Pairs stacks the pairs of the selected
   photos, or of the photos shown, without turning it on.
 - Photo ▸ Stack ▸ Delete JPEGs, Keep Raws (also in the right-click menu) moves the JPEG of each selected pair to Recently
-  Deleted, stacked or not, and leaves every other photo alone. A JPEG whose raw is missing or shows only its
-  embedded preview stays.
+  Deleted, stacked or not, and leaves every other photo alone. A JPEG stays when its raw shows only its embedded
+  preview, or its raw's file doesn't open at the moment the JPEG would go. That also holds for Move Files to Trash from
+  the question, and for Redo.
 - Undoing or redoing a change to a stack no longer leaves a photo selected that the grid hides.
 
 ### The two keyword lists say what they do

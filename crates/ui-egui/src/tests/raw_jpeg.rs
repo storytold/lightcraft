@@ -30,6 +30,7 @@ fn with_pair(tag: &str) -> (Headless, PhotoId, PhotoId, Shoot) {
         let mut p = Photo::clone(s.catalog.photo(id).unwrap());
         p.kind = kind;
         p.file_name = name.into();
+        p.captured = Some("2026-05-01T10:00:00".into());
         let path = dir.0.join(name);
         std::fs::write(&path, "x").unwrap();
         p.source = Source::File { path: path.to_string_lossy().to_string() };
@@ -120,6 +121,32 @@ fn a_raw_that_goes_during_the_trash_question_keeps_its_jpeg() {
     assert_eq!(r["ok"], true, "{r}");
     assert!(h.step_until(T, |h| h.app.ui.dialog.is_none() && h.app.trash_run.is_none() && h.app.ui.toast.is_some()));
     assert!(dir.0.join("DSC_1.JPG").exists() && h.app.session.catalog.photo(jpg).is_some());
+}
+
+/// The raw goes while the question is open: the answer keeps the JPEG.
+#[test]
+fn a_raw_that_goes_during_the_delete_question_keeps_its_jpeg() {
+    let (mut h, _, jpg, dir) = with_pair("gone");
+    crate::menubar::run_item(&mut h.app, "photo.deletePairJpegs", json!({})).unwrap();
+    std::fs::remove_file(dir.0.join("DSC_1.NEF")).unwrap();
+    h.request("ui.dialog.confirm", json!({}), T);
+    assert!(!gone(&h, jpg));
+}
+
+/// A photo relinked while the question is open is another file under the same id: the answer deletes nothing.
+#[test]
+fn a_photo_relinked_during_the_delete_question_is_not_deleted() {
+    for command in ["photo.deletePairJpegs", "photo.delete"] {
+        let (mut h, raw, jpg, dir) = with_pair("relinked");
+        h.app.run("stack.rawJpegPairs", json!({"all": true})).unwrap();
+        crate::menubar::run_item(&mut h.app, command, json!({})).unwrap();
+        let other = dir.0.join("OTHER.JPG");
+        std::fs::write(&other, "x").unwrap();
+        let source = Source::File { path: other.to_string_lossy().to_string() };
+        h.app.session.catalog.apply(Op::SetFile { id: jpg, file_name: "OTHER.JPG".into(), source }).unwrap();
+        h.request("ui.dialog.confirm", json!({}), T);
+        assert!(!gone(&h, jpg) && !gone(&h, raw), "{command}");
+    }
 }
 
 /// Renaming the raw ends the pair: the picked JPEG that was under it is counted among the Picks from then on.

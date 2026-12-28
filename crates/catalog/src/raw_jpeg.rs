@@ -11,7 +11,8 @@
 //! extension (letter case ignored: `dsc_0001.nef` pairs with `DSC_0001.JPG`), and the group of
 //! library photos with that name holds exactly one raw and exactly one JPEG/HEIF. Two JPEGs
 //! (`.JPG` and `.jpeg`) or two raws (a NEF and a DNG made from it) are ambiguous and stay apart,
-//! also when one of them is already in a stack. Other files with the name (a TIFF edited in
+//! also when one of them is already in a stack. The two must also be dated within 2 s of each other: unrelated files of one
+//! name, copied from two cards into one folder, are not a pair. Other files with the name (a TIFF edited in
 //! another app) don't stop the pair and stay outside it. The stem is everything before the last
 //! `.`, so `IMG_1.edit.jpg` has the stem `img_1.edit` and does not pair with `IMG_1.NEF`. Stems
 //! are compared after [`str::to_lowercase`] only: no Unicode normalisation, so an NFC and an NFD
@@ -21,6 +22,8 @@
 //! its name was imported, as an import takes no stack apart.
 
 use std::collections::{HashMap, HashSet};
+
+use chrono::NaiveDateTime;
 
 use crate::local::folder_of;
 use crate::{Catalog, MediaKind, Op, Photo, PhotoId};
@@ -73,6 +76,19 @@ pub fn is_companion(p: &Photo) -> bool {
 /// browsed in Local), not in Recently Deleted, not a virtual copy, and backed by a file.
 fn may_pair(p: &Photo) -> bool {
     !p.deleted && !p.local && p.copy_of.is_none() && matches!(p.source, crate::Source::File { .. }) && (p.kind == MediaKind::Raw || is_companion(p))
+}
+
+/// Seconds apart two files of one shot may be dated (a file that states no capture time is dated by its file).
+const SAME_SHOT_SECONDS: i64 = 2;
+
+/// Whether `a` and `b` can be two files of one shot: two cameras' or two cards' `DSC_0001`, copied into one folder, were
+/// not taken at one moment. A file that is not dated says nothing against it.
+fn same_shot(a: &Photo, b: &Photo) -> bool {
+    let at = |p: &Photo| p.captured.as_deref().and_then(|c| c.get(..19)).and_then(|c| NaiveDateTime::parse_from_str(c, "%Y-%m-%dT%H:%M:%S").ok());
+    match (at(a), at(b)) {
+        (Some(a), Some(b)) => (a - b).num_seconds().abs() <= SAME_SHOT_SECONDS,
+        _ => true,
+    }
 }
 
 /// The key two photos must share to pair: the photo's folder and its file name's stem (lower
@@ -142,6 +158,7 @@ impl Catalog {
             let Some(key) = self.photos.get(id).and_then(|p| pair_key(p)) else { continue };
             let Some((raws, jpegs)) = groups.get(&key) else { continue };
             if let ([raw], [jpeg]) = (raws.as_slice(), jpegs.as_slice())
+                && self.photos.get(raw).zip(self.photos.get(jpeg)).is_some_and(|(raw, jpeg)| same_shot(raw, jpeg))
                 && seen.insert(*raw)
             {
                 out.push(RawJpegPair { raw: *raw, jpeg: *jpeg });

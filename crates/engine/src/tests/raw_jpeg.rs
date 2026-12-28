@@ -711,13 +711,13 @@ fn pair_in(dir: &Path) -> (Session, PhotoId, PhotoId) {
 
 /// Move `jpg`'s file to the Trash as the answer to Delete JPEGs, Keep Raws does, with `between` run once the files have
 /// been surveyed and before they move.
-fn trash_keeping_raws(s: &mut Session, jpg: PhotoId, between: impl FnOnce()) -> Value {
+fn trash_keeping_raws(s: &mut Session, jpg: PhotoId, between: impl FnOnce()) -> crate::Result<Value> {
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let plan = crate::trash_job::TrashPlan::new(s, &[jpg], "photo.trashFiles").unwrap().keeping_raws();
     let survey = plan.survey(&cancel, None);
     between();
     let work = plan.work(s, survey, &Default::default(), &cancel, None).unwrap();
-    s.finish_trash(work, "photo.trashFiles").unwrap()
+    s.finish_trash(work, "photo.trashFiles")
 }
 
 /// A raw whose file went since it was last looked at keeps its JPEG, also when the deletion is redone.
@@ -746,12 +746,12 @@ fn trashing_the_jpeg_of_a_pair_looks_at_the_raw_as_the_file_goes() {
     let dir = temp_dir("trash-raw-gone");
     let (mut s, _, jpg) = pair_in(&dir);
     let (raw_file, jpg_file) = (dir.join("DSC_0001.DNG"), dir.join("DSC_0001.JPG"));
-    let r = trash_keeping_raws(&mut s, jpg, || std::fs::remove_file(&raw_file).unwrap());
-    assert!(jpg_file.exists() && s.catalog.photo(jpg).is_some(), "{r}");
-    assert_eq!(r["failed"].as_array().unwrap().len(), 1, "it says so: {r}");
+    let said = trash_keeping_raws(&mut s, jpg, || std::fs::remove_file(&raw_file).unwrap()).unwrap_err().to_string();
+    assert!(jpg_file.exists() && s.catalog.photo(jpg).is_some(), "{said}");
+    assert!(said.contains("raw"), "it says why: {said}");
 
     write_raw(&raw_file);
-    let r = trash_keeping_raws(&mut s, jpg, || {});
+    let r = trash_keeping_raws(&mut s, jpg, || {}).unwrap();
     assert!(!jpg_file.exists() && s.catalog.photo(jpg).is_none(), "{r}");
     s.execute("edit.undo", &json!({})).unwrap();
     std::fs::remove_file(&raw_file).unwrap();
@@ -766,11 +766,11 @@ fn erasing_the_jpeg_of_a_pair_looks_at_the_raw_again() {
     let root = temp_dir("erase-raw-gone");
     let dir = root.join("nas");
     let (mut s, _, jpg) = pair_in(&dir);
-    let r = trash_keeping_raws(&mut s, jpg, || {});
+    let r = trash_keeping_raws(&mut s, jpg, || {}).unwrap();
     assert_eq!(r["noTrash"], json!([jpg.0]), "{r}");
     std::fs::remove_file(dir.join("DSC_0001.DNG")).unwrap();
-    let r = s.execute("photo.trashFiles", &json!({"ids": [jpg.0], "noTrash": "delete", "retryOf": r["retryOf"]})).unwrap();
-    assert!(dir.join("DSC_0001.JPG").exists() && s.catalog.photo(jpg).is_some(), "{r}");
+    let r = s.execute("photo.trashFiles", &json!({"ids": [jpg.0], "noTrash": "delete", "retryOf": r["retryOf"]}));
+    assert!(r.is_err() && dir.join("DSC_0001.JPG").exists() && s.catalog.photo(jpg).is_some(), "{r:?}");
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -790,4 +790,38 @@ fn a_move_that_ends_a_pair_unstacks_it_with_the_preference_off() {
     assert_eq!(r["relinked"], 1, "{r}");
     assert_eq!((s.catalog.stacks().count(), s.visible_cloned().len()), (0, 2));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A flat copy puts two cards' files of one name side by side: taken at different moments, they are two photos, while a
+/// camera's own two files copied the same way are a pair.
+#[test]
+fn a_flat_copy_does_not_pair_two_cards_files_of_one_name() {
+    let root = temp_dir("two-cards");
+    let (a, b, to) = (root.join("card-a"), root.join("card-b"), root.join("to"));
+    for d in [&a, &b, &to] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let hour = std::time::Duration::from_secs(3600);
+    let start = std::time::UNIX_EPOCH + 500_000 * hour;
+    let dated = |path: &Path, at: std::time::SystemTime| std::fs::File::options().write(true).open(path).unwrap().set_modified(at).unwrap();
+    for (path, at) in [(a.join("DSC_0001.DNG"), start), (b.join("DSC_0001.JPG"), start + hour)] {
+        if path.extension().is_some_and(|x| x == "DNG") {
+            write_raw(&path);
+        } else {
+            write_jpeg(&path, 50);
+        }
+        dated(&path, at);
+    }
+    write_raw_n(&a.join("DSC_0002.DNG"), 1);
+    write_jpeg(&a.join("DSC_0002.JPG"), 51);
+    dated(&a.join("DSC_0002.DNG"), start);
+    dated(&a.join("DSC_0002.JPG"), start);
+    let mut s = Session::new().with_fs();
+    let paths = json!([a, b]);
+    let r =
+        s.execute("library.import", &json!({"paths": paths, "mode": "copy", "destination": to, "organize": "flat", "pairRawJpeg": true})).unwrap();
+    assert_eq!((r["imported"].as_array().map(Vec::len), &r["paired"]), (Some(4), &json!(1)), "{r}");
+    let r = s.execute("photo.deletePairJpegs", &json!({"ids": s.catalog.photos().map(|p| p.id.0).collect::<Vec<_>>()})).unwrap();
+    assert_eq!(r["changed"], 1, "{r}");
+    let _ = std::fs::remove_dir_all(&root);
 }
