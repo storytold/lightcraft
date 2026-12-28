@@ -50,6 +50,10 @@ pub struct ImportOptions {
     /// A file that is in Recently Deleted: restore (default), skip, or import afresh.
     pub on_deleted: OnDeleted,
     pub mode: ImportMode,
+    /// Copy: the files are temporary downloads the caller removes after the commit. No catalog record may point at
+    /// one, so a deleted photo whose own file is gone is restored onto a copy in the destination, and each copy is
+    /// matched against the library again when it is committed.
+    pub temporary_sources: bool,
     /// Applied to every imported photo (one History entry).
     pub preset: Option<lightcraft_develop::Preset>,
     /// Added to every imported photo.
@@ -73,6 +77,9 @@ pub struct ImportOptions {
     pub metadata_preset: Option<String>,
     /// Copy: raws are copied as DNG (Copy as DNG).
     pub convert_dng: bool,
+    /// Add: describe supported raws from their headers ([`crate::media::MediaCache::header_probe`]).
+    /// A file probed this way has no content hash until a later import reads it on demand.
+    pub headers_only: bool,
     /// Copy or Move: a backup folder. Each file the import copies or moves into the destination is
     /// copied here too, with the same folders and name as in the destination (a mirror of it, not a
     /// folder of its own), and verified as the main copy is. A file the import adds where it is
