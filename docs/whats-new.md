@@ -3,10 +3,10 @@
 ## Unreleased
 
 ### A damaged Lightroom catalog imports everything it can
-- A Lightroom catalog with a few damaged records (two images with the same id, a virtual copy whose original is gone
-  or is itself a copy, keywords or collections whose parents loop) no longer fails the whole import. Those images are
-  skipped and counted in the result window, their records stay in the recovery archive, and a looping keyword or
-  collection is imported with a warning. A catalog that can't be read at all now says which file and what is wrong
+- A Lightroom catalog with a few damaged records no longer fails the whole import. A second image with an id already
+  used, and a virtual copy whose master record is gone or is itself a virtual copy, are skipped and counted in the
+  result window, and their records stay in the recovery archive. Keywords or collections whose parents loop are
+  imported with a warning. A catalog that can't be read at all now says which file and what is wrong
   ("the Lightroom catalog … is damaged: table Adobe_images can't be read: …") instead of "invalid parameters".
 
 ### Rename and Move to Folder keep a photo's metadata with it

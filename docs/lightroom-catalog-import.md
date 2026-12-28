@@ -75,8 +75,9 @@ One bad record costs that record, not the import (issue #1588). An image whose f
 record is gone from the catalog, or whose original path is empty, is skipped together with its virtual copies, and
 so is a virtual copy whose master is not in the catalog: these records are incomplete (Lightroom leaves them behind
 and ignores them). So are the contradictory records of a damaged catalog: a second image with an id an earlier
-image has (the first is imported), and a virtual copy whose master is itself a virtual copy. A duplicate is
-left out before anything else looks at it, so it can't take the first image's records or virtual copies with it.
+image has, and a virtual copy whose master is itself a virtual copy. A duplicate is left out before anything else
+looks at it, so it can't take the first image's records or virtual copies with it; it is left out even when the
+first image is itself skipped.
 The result lists them as data (`skipped`: each image id with its reason,
 `missingFile`, `missingFolder`, `missingRoot`, `incompletePath`, `masterSkipped`, `missingMaster`,
 `masterIsCopy` or `duplicateId`), also in `library.inspectLightroom`, and the desktop result window says how many
@@ -87,9 +88,7 @@ into that record's photo.
 A keyword or collection
 hierarchy that loops, or is nested more than 64 levels deep, is cut with a warning instead of failing the import:
 a keyword keeps its path up to where the loop comes back, and a collection loop is cut at its oldest collection
-(the lowest id), which is imported at the top level. A second collection with the id of an earlier one is left out
-with a warning naming both (a row repeated as it is imports once, quietly); the photos the catalog lists under that
-id go to the first. A capture time that isn't a
+(the lowest id), which is imported at the top level. A capture time that isn't a
 date, including an impossible one such as 2026-02-30, is left out with a warning naming the image, which imports
 without it. Such a time an earlier release stored on a library photo is cleared on reimport (with a warning when the
 catalog has no time for the photo), a new virtual copy doesn't inherit it, and undoing the import puts it back.

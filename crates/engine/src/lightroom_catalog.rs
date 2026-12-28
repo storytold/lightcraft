@@ -757,7 +757,10 @@ pub fn read_source(
     ensure_read_active(cancel)?;
     if crate::lightroom_backup::is_backup(path) {
         let root = temp_root.map_or_else(std::env::temp_dir, Path::to_path_buf);
-        let extracted = crate::lightroom_backup::extract(path, &root, cancel).map_err(|e| unreadable(path, e))?;
+        let extracted = crate::lightroom_backup::extract(path, &root, cancel);
+        // (a cancelled unpacking is not a backup that can't be read)
+        ensure_read_active(cancel)?;
+        let extracted = extracted.map_err(|e| unreadable(path, e))?;
         let (document, known) = crate::lightroom_backup::original_catalog(path, &extracted.entry);
         let mut data = read_file(&extracted.catalog, &document, path, cancel, done)?;
         if !known {
@@ -869,14 +872,12 @@ fn read_file(path: &Path, document: &Path, source: &Path, cancel: &AtomicBool, d
             Some(p) => p.clone(),
             None => {
                 let (parts, cut) = keyword_path(tag, &keyword_rows);
+                let p = (!parts.is_empty()).then(|| parts.join("|"));
                 if cut {
                     let name = keyword_rows.get(&tag).map_or("", |k| text(k, "name"));
-                    warnings.push(format!(
-                        "keyword “{name}”: its parent keywords form a loop or are nested more than 64 deep; imported as “{}”",
-                        parts.join("|")
-                    ));
+                    let outcome = p.as_ref().map_or("not imported: none of them has a name".into(), |p| format!("imported as “{p}”"));
+                    warnings.push(format!("keyword “{name}”: its parent keywords form a loop or are nested more than 64 deep; {outcome}"));
                 }
-                let p = (!parts.is_empty()).then(|| parts.join("|"));
                 paths.insert(tag, p.clone());
                 p
             }
