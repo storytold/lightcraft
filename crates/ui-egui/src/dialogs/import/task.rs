@@ -1271,14 +1271,22 @@ mod tests {
         });
         close_undo_group(&mut app, &task);
 
-        // Every step can be undone and then redone.
         let steps = app.session.undo.len();
+        assert_eq!(steps, 7, "the stack edit keeps Auto Import's steps apart");
+        let stack_before = app.session.catalog.stack_of(PhotoId(1)).unwrap().photos.clone();
+        let album_before = app.session.catalog.album(AlbumId(album)).unwrap().photos.clone();
+
+        // Every step can be undone and then redone, and redoing restores the stack and album.
         for _ in 0..steps {
             app.session.undo_step().unwrap();
         }
         for _ in 0..steps {
             app.session.redo_step().unwrap();
         }
+        let stack = &app.session.catalog.stack_of(PhotoId(1)).unwrap().photos;
+        assert!(stack.contains(&PhotoId(1)) && stack.contains(&PhotoId(2)));
+        assert_eq!(stack, &stack_before);
+        assert_eq!(app.session.catalog.album(AlbumId(album)).unwrap().photos, album_before);
     }
 }
 
