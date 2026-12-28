@@ -98,7 +98,7 @@ fn tools_menu(app: &LightcraftApp) -> Vec<String> {
     let window = bar.iter().find(|(title, _)| title == "Window").expect("Window menu").1.iter();
     let mut out = Vec::new();
     for node in window {
-        if let crate::menubar::MenuNode::Submenu { label, children } = node
+        if let crate::menubar::MenuNode::Submenu { label, children, .. } = node
             && label.as_str() == crate::i18n::tr("Tools")
         {
             out.extend(children.iter().filter_map(|n| if let crate::menubar::MenuNode::Item { id, .. } = n { Some(id.clone()) } else { None }));
@@ -138,7 +138,7 @@ fn mixer_picker_toasts_a_source_failure_as_itself_not_the_refusal() {
     // import the file and wait for it to finish, so the photo is active with a rendered canvas
     crate::import::start_paths(&mut h.app, vec![file.to_string_lossy().to_string()]).unwrap();
     let t0 = std::time::Instant::now();
-    while h.app.import.is_some() && t0.elapsed() < SETTLE {
+    while h.app.import.is_some() && t0.elapsed() < crate::headless::test_wait(SETTLE) {
         h.step();
     }
     assert!(h.app.import.is_none(), "import finished");
@@ -202,7 +202,7 @@ fn a_refused_spot_keeps_the_eyedropper_armed_for_another_pick() {
     h.request("ui.set", json!({"view": "detail", "right": "edit", "openSections": ["channelMixer"]}), T);
     crate::import::start_paths(&mut h.app, vec![file.to_string_lossy().to_string()]).unwrap();
     let t0 = std::time::Instant::now();
-    while h.app.import.is_some() && t0.elapsed() < SETTLE {
+    while h.app.import.is_some() && t0.elapsed() < crate::headless::test_wait(SETTLE) {
         h.step();
     }
     assert!(h.app.import.is_none(), "import finished");

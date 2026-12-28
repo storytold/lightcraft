@@ -93,6 +93,32 @@ fn compare_external155_swap_real_press_release_preserves_active_pin_and_navigati
 }
 
 #[test]
+fn compare_top_bottom_reflows_the_same_pair_and_keeps_navigation() {
+    let (mut h, ids) = setup();
+    let panes = |h: &Headless| [0u8, 1].map(|i| h.view.ctx.read_response(egui::Id::unique(("cull-tile", i, ids[i as usize]))).unwrap().interact_rect);
+    let before = snapshot(&h);
+    let [left, right] = panes(&h);
+    assert!(left.right() < right.left());
+    open(&mut h, ids[1], "compare:topBottom");
+    ask(&mut h, "ui.clickWidget", json!({"id": "compare:topBottom"}));
+    let [top, bottom] = panes(&h);
+    assert!(top.bottom() < bottom.top());
+    assert!(top.width() > left.width() && bottom.width() > right.width());
+    assert_eq!(snapshot(&h), before);
+    assert_eq!(crate::menus::menubar::checked(&h.app, "compare.topBottom"), Some(true));
+
+    // An explicit choice is idempotent and a malformed one must not flip the layout.
+    let cmd = "compare.topBottom";
+    assert_eq!(h.app.run(cmd, json!({"on": true})).unwrap()["on"], true);
+    assert!(h.app.run(cmd, json!({"on": 0})).is_err());
+    h.step();
+    assert_eq!(panes(&h), [top, bottom]);
+    ask(&mut h, "engine.execute", json!({"command": cmd, "params": {"on": false}}));
+    assert_eq!(panes(&h), [left, right]);
+    assert_eq!(snapshot(&h), before);
+}
+
+#[test]
 fn compare_external155_make_select_actual_click_advances_exactly_once() {
     let (mut h, ids) = setup();
     let undo = h.app.session.undo.len();

@@ -663,9 +663,11 @@ fn narrow_localized_palette_has_real_owners_colors_and_complete_hit_rectangles()
         for width in [250.0, 270.0] {
             let mut f = Fixture::new(width, locale);
             f.palette_geometry();
-            assert!(
+            // (that the faces stay inside the panel and apart from each other is `palette_geometry`'s to check)
+            assert_eq!(
                 f.rect(&locator(4)).top() > f.rect(&locator(0)).top(),
-                "natural SDK metrics wrap eight faces into balanced rows at the narrow parent"
+                width == 250.0,
+                "eight faces share one row at the panel's default width and wrap into balanced rows at its narrowest"
             );
             for index in 0..MIXER_BANDS.len() {
                 let before = f.state();

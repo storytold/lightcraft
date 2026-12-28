@@ -107,7 +107,7 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     let used = n_color + alpha as usize;
     let too_large = || Error::TooLarge(width as u64, height as u64);
     let n = width.checked_mul(height).ok_or_else(too_large)?;
-    let planes = merged.read_planes(used).map_err(|error| match error {
+    let mut planes = merged.read_planes(used).map_err(|error| match error {
         craft_psd::PsdError::LimitExceeded(_) | craft_psd::PsdError::OutOfMemory(_) => too_large(),
         craft_psd::PsdError::Unsupported(_) => Error::Unsupported(F, "ZIP-compressed merged image data"),
         craft_psd::PsdError::Invalid(message) => err(&message),
@@ -115,6 +115,16 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
         other => err(&other.to_string()),
     })?;
     let samples = n.checked_mul(used).ok_or_else(too_large)?;
+    // (RGB, gray and CMYK only: not duotone or multichannel)
+    if alpha
+        && matches!(mode, 1 | 3 | 4)
+        && let Some((colour, rest)) = planes.split_at_mut_checked(n_color)
+        && let Some(a) = rest.first()
+    {
+        for plane in colour {
+            remove_white_matte(plane, a, depth);
+        }
+    }
 
     // Interleave to device samples.
     let buf = if mode == 2 {
@@ -166,6 +176,41 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     };
     let raw = Raw { width, height, model, alpha, premultiplied: false, buf, bit_depth: depth as u8 };
     finish(F, raw, Meta { icc, exif, xmp, ..Default::default() }, (width as u32, height as u32), opts)
+}
+
+/// Photoshop stores a transparent composite blended with white (the maximum sample, on CMYK's
+/// stored planes too): turns one colour plane (big-endian samples of `depth` bits) straight, given
+/// the alpha plane. Fully transparent and opaque samples stay as stored.
+fn remove_white_matte(colour: &mut [u8], alpha: &[u8], depth: u16) {
+    match depth {
+        8 => {
+            for (c, &a) in colour.iter_mut().zip(alpha) {
+                if a > 0 && a < u8::MAX {
+                    let a = u32::from(a);
+                    *c = (((u32::from(*c) + a).saturating_sub(255) * 255 + a / 2) / a).min(255) as u8;
+                }
+            }
+        }
+        16 => {
+            for (c, a) in colour.as_chunks_mut::<2>().0.iter_mut().zip(alpha.as_chunks::<2>().0) {
+                let a = u16::from_be_bytes(*a);
+                if a > 0 && a < u16::MAX {
+                    let a = u64::from(a);
+                    let x = u64::from(u16::from_be_bytes(*c));
+                    *c = ((((x + a).saturating_sub(65535) * 65535 + a / 2) / a).min(65535) as u16).to_be_bytes();
+                }
+            }
+        }
+        32 => {
+            for (c, a) in colour.as_chunks_mut::<4>().0.iter_mut().zip(alpha.as_chunks::<4>().0) {
+                let a = f32::from_be_bytes(*a);
+                if a.is_finite() && a > 0.0 && a < 1.0 {
+                    *c = ((f32::from_be_bytes(*c) - 1.0 + a) / a).max(0.0).to_be_bytes();
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The largest side a PSD (version 1) may have; larger documents need PSB.
