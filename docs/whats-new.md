@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Vibrance with a film simulation follows the same rule as without one (process 56)
+- On a raw with a measured camera look, such as the X-T4's film simulations, Vibrance now follows the rule it follows on
+  other raws. The change is stronger at both ends of the slider. Raising it darkens blue skies as well as colouring them,
+  and lowering it darkens most colours.
+- This is rendering process 56: photos you already edited keep their look until you choose Photo ▸ Update to Current
+  Process. See [Vibrance](vibrance-stage.md).
+
 ### Your own fonts in the browser version
 - A site that hosts LightCraft can add fonts for album names, keywords and other interface text, for example Vazirmatn
   for Persian, without rebuilding it: put them in the fonts folder next to the page and list them in

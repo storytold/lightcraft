@@ -4,7 +4,8 @@
 
 From process V41 Vibrance on a raw acts on the scene's light, right before the tone curve, by a rule measured against
 Lightroom Classic (issue [#521](https://github.com/storytold/lightcraft/issues/521)). V1 to V37 keep the earlier
-Vibrance, which scales OkLCh chroma after the tone map. Saturation is unchanged. The code is
+Vibrance, which scales OkLCh chroma after the tone map. From process V56 a raw with a measured camera look takes the rule
+too, on [the look's finished colour](#with-a-measured-camera-look-process-v56). Saturation is unchanged. The code is
 `crates/pipeline/src/vibrance_stage.rs` and the GPU kernel's `vibrance_stage` in `crates/gpu/src/wgsl/finish.wgsl`.
 
 ## What was wrong
@@ -53,6 +54,31 @@ M' = M · 2^(−2.9 · d · S · (1 − 0.9 · S) · (1 − 0.95 · min(M, 1)) �
 At −100 muted colours turn nearly grey and strong ones keep a part. Colours get darker, most in the middle tones. Skin is
 not protected in this direction.
 
+## With a measured camera look (process V56)
+
+A measured camera look is the whole rendering from scene to display, so it has no tone curve for the stage to come
+before. V41 to V49 keep the earlier Vibrance on such a photo. From V56 the same rule acts on the colour the look
+finishes with, read as if the default base curve had rendered it:
+
+1. Take the look's colour in linear ProPhoto RGB, with channels below 0 counted as 0. `M` and `m` are its largest and
+   smallest channel.
+2. Undo the default base curve (at exposure offset 0) on `M` and `m`. The middle channel keeps its place between them.
+   A value above the curve's white counts as its white.
+3. Apply the rule above to that light.
+4. Put the curve back. The largest and the smallest channel each move by the difference the rule makes through the curve,
+   and the middle one keeps its place between them.
+
+A grey pixel stays as it is, and Vibrance at 0 changes nothing. On a look that renders exactly as the default curve does,
+the result is the one Vibrance gives without a look.
+
+The change is stronger than the earlier Vibrance's at both ends of the slider, and it reaches brightness, which the earlier
+one leaves nearly alone. At +100 blue skies get darker, and at −100 most colours do. On the X-T4's PROVIA, Velvia and
+ETERNA a photo at −100 therefore usually moves more from V49 to V56 than one at +50.
+
+This comes before the look's Amount and before Contrast, Whites and Blacks. The starting side of the Amount takes V41's
+stage before its own tone curve, so an Amount of 0 is the photo without the look. Looks render on the CPU, so the GPU
+kernel doesn't have this step.
+
 ## Which photos take it
 
 | Photo | Vibrance from V41 |
@@ -61,11 +87,8 @@ not protected in this direction.
 | Raw on its camera curve, on an imported profile's own curve, or on the generic curve | this stage, on the light before that curve; compared on two photos with a camera curve only |
 | Apple ProRAW on its tone chain ([process V17](process-versions.md)) | as in V37 |
 | Black & white | as in V37: it changes how strongly the mix acts |
-| Raw with a measured camera look selected that fits its camera, at any Amount | as in V37 |
+| Raw with a measured camera look selected that fits its camera, at any Amount | from V56 the same rule [on the look's finished colour](#with-a-measured-camera-look-process-v56); V41 to V49 as in V37 |
 | JPEG, PNG, TIFF and other rendered images | as in V37 |
-
-A measured camera look is the whole rendering from scene to display, so it has no tone curve for the stage to come
-before. Its Amount blends it with the photo's starting look, and both sides keep the earlier Vibrance.
 
 HDR renders of a raw take the stage too. Its input is the light before the curve, so an HDR render and its SDR
 rendition start from the same colours. Light above 1 was not measured.
@@ -114,16 +137,27 @@ photos from a Fujifilm X-T5 and an X100VI the mean CIEDE2000 is 0.55 at −20, 0
 where V37's formula is at 0.87, 1.31, 1.68 and 2.09. On a colour chart at −25 it is 0.34 against 2.33. Fitting `q` and
 `d` freely at each value lowers the error by less than 0.01, so they stay.
 
+**With a measured camera look.** Nothing new is fitted: V56 uses V41's rule, its constants and the default base curve. One
+LightCraft contributor measured Lightroom's Vibrance on their own Fujifilm X-T4 raws and wrote it down as a behaviour
+specification. Two versions were written from that specification, apart from the measuring, as
+[clean-room.md](https://github.com/storytold/craft-contrib/blob/main/standards/clean-room.md) asks: one on the scene's
+light before the look and one on the look's finished colour. The second follows the specification more closely with the
+X-T4's PROVIA, Velvia and ETERNA, so it is the one kept. The specification has no camera look in it. V56 assumes that the
+slider should change a photo with a look as it changes one without.
+
 ## Limits
 
 - LightCraft applies Contrast, Whites and Blacks after the tone curve, so they run after Vibrance. In Lightroom Whites
   and Blacks run before it. This matters only at large amounts of both.
 - Auto Settings and the built-in presets keep their Vibrance amounts, which were chosen with the earlier Vibrance.
 - On a camera curve only two photos were compared, on an imported profile's own curve and on the generic curve none.
+- With a camera look, three of the X-T4's looks were compared. The other looks, other cameras' looks, an Amount below 100
+  and HDR were not.
 - Not measured: Vibrance together with other sliders below 0, Apple ProRAW, black & white, rendered images and HDR.
 
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-30 | minor | Process V56: a raw with a measured camera look takes the rule on the look's finished colour (#521) |
 | 2026-12-27 | minor | Process V41: Vibrance on a raw before the tone curve (#521) |

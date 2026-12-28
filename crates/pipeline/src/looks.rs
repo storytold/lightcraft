@@ -434,9 +434,9 @@ impl<'a> LookRun<'a> {
     }
 
     /// The display colour (linear Rec.2020) of scene colour `c`; `base` renders the photo's starting look for the same
-    /// pixel, for an amount other than 100 %.
+    /// pixel, for an amount other than 100 %. `finished` is the look's Vibrance ([`crate::vibrance_stage::LookVibrance`]).
     #[inline]
-    pub fn apply(&self, c: [f32; 3], base: impl FnOnce() -> [f32; 3]) -> [f32; 3] {
+    pub fn apply(&self, c: [f32; 3], finished: impl Fn([f32; 3]) -> [f32; 3], base: impl FnOnce() -> [f32; 3]) -> [f32; 3] {
         let p = self.params;
         let mut m = p.look.apply(self.camera_rgb(c));
         if let Some(t) = &p.tone {
@@ -444,6 +444,7 @@ impl<'a> LookRun<'a> {
             let o = t.apply(y);
             m = if y > 1e-9 { m.map(|v| v * o / y) } else { [0.0; 3] };
         }
+        m = finished(m);
         if p.amount == 1.0 {
             return m;
         }
@@ -696,6 +697,34 @@ mod tests {
             assert_ne!(at(V41, amount, 70.0), at(V41, amount, 0.0), "Vibrance acts at amount {amount}");
         }
         unregister("look:test/vibrance");
+    }
+
+    /// From V56 a look's finished colour takes V41's Vibrance rule, at any Amount: Vibrance at 0 renders as on V41, a photo
+    /// saved on V41 or a number up to V55 keeps the earlier Vibrance, and Amount 0 is the photo without the look.
+    #[test]
+    fn a_look_takes_the_vibrance_rule_from_v56() {
+        use lightcraft_develop::{
+            Process::{V41, V56},
+            ProcessVersion,
+        };
+        register(look_of("look:test/vibrance-v56", |lab| [0.3 + lab[1] * 0.004, 0.5, 0.42 - lab[2] * 0.004]));
+        let (src, info) = (picture(), raw_info(Some(camera("X-T4"))));
+        let at = |process: ProcessVersion, id: &str, amount: f64, vibrance: f64| {
+            let mut s = DevelopSettings { process, ..settings(id, amount) };
+            s.color.vibrance = vibrance;
+            rgba(&src, &info, &s)
+        };
+        let look = "look:test/vibrance-v56";
+        for amount in [50.0, 100.0] {
+            assert_eq!(at(V56.version(), look, amount, 0.0), at(V41.version(), look, amount, 0.0), "amount {amount}");
+            for v in [-70.0, 70.0] {
+                let before = at(V41.version(), look, amount, v);
+                assert_ne!(at(V56.version(), look, amount, v), before, "{v} at amount {amount}");
+                assert_eq!(at(ProcessVersion(55), look, amount, v), before, "{v} at amount {amount}, saved on 55");
+            }
+        }
+        assert_eq!(at(V56.version(), look, 0.0, 70.0), at(V56.version(), "look:test/none", 0.0, 70.0));
+        unregister(look);
     }
 
     /// A look renders its own colour, only on raws of its camera whose decoder recorded their camera colour; at amount
