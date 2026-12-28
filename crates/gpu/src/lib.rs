@@ -884,7 +884,9 @@ pub fn window_device_lost() -> bool {
 /// call it off the UI thread); the [`warm_up`] thread calls it for the device offered with
 /// [`offer_window_device`]. When that fails, or the window's device
 /// doesn't suit (a software adapter, too few storage buffers), a device of its own is created as
-/// before; `Err` says why the window's wasn't used. Does nothing once a device exists.
+/// before; `Err` says why the window's wasn't used. When the kernel build passed the creation time
+/// limit ([`init::limit`]) no device of its own is tried: that time-out is kept as the GPU's outcome
+/// ([`unavailable_reason`]). Does nothing once a device exists.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn adopt_window_device(device: wgpu::Device, queue: wgpu::Queue, info: wgpu::AdapterInfo) -> Result<(), String> {
     /// Whatever the outcome, renders may create or use a device again afterwards.
@@ -916,6 +918,12 @@ pub fn adopt_window_device(device: wgpu::Device, queue: wgpu::Queue, info: wgpu:
         };
         match adopted {
             Ok(g) => Ok(Ok(g)),
+            // the kernel build passed its limit and is still in the driver: no device of our own is
+            // tried (it would only be refused), and the device stays unavailable with that reason
+            Err(e) if init::timed_out(&e) => {
+                declined = Some(e.clone());
+                Ok(Err(e))
+            }
             Err(e) => {
                 log::warn!("gpu: not rendering on the window's device ({e}); creating one");
                 declined = Some(e);

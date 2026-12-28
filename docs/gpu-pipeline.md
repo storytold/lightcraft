@@ -162,7 +162,9 @@ not extend denoise, and only a shorter one makes it give up sooner.
 The desktop window creates its own device outside the compute time limit (#410). DX12 adapter
 selection has its own 30 s deadline and marker scope (see *The window's renderer and its fallback* below).
 
-Past the limit that device is unavailable for the process. The reason
+Past the limit that device is unavailable for the process. That includes the kernel build on the
+window's device in `adopt_window_device`: a time-out there is kept as the outcome and no device of its
+own is tried, while any other failure of the adoption still falls back to a device of its own. The reason
 `GPU device creation did not finish in 120 s (LIGHTCRAFT_GPU_INIT_TIMEOUT): …` appears in Settings ▸
 Performance, Help ▸ System Info, `perf.gpuReason` and the log. The no-GPU notice does not show it: that
 notice is only for a machine where no graphics adapter was found. The worker keeps its share of

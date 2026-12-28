@@ -158,6 +158,17 @@ const DONE: u8 = 1;
 /// The caller gave up waiting; the worker leaks its result.
 const ABANDONED: u8 = 2;
 
+/// How the reason of a creation that passed its limit begins (the limit follows).
+const TIMED_OUT: &str = "GPU device creation did not finish in ";
+
+/// Is `why`, the `Err` of a creation ([`try_create`]), that creation's own time-out? Such a failure
+/// is that device's: the caller keeps it and does not try another device for it, because the
+/// creation given up on is still in the driver and would only refuse it. Any other failure (no
+/// adapter, a panic, a missing feature) says nothing about the driver being stuck.
+pub(crate) fn timed_out(why: &str) -> bool {
+    why.starts_with(TIMED_OUT)
+}
+
 /// Why no device is created once the process is ending ([`crate::begin_shutdown`]).
 const CLOSING: &str = "LightCraft is closing";
 
@@ -250,8 +261,7 @@ fn run_admitted<T: Send + 'static>(
                 return rx.recv().unwrap_or_else(|_| Err(format!("{WHAT} panicked")));
             }
             phase.store(ABANDONED, Ordering::Relaxed);
-            let why =
-                format!("GPU {WHAT} did not finish in {} ({LIMIT_ENV}): the graphics driver or display server may not be responding", show(limit));
+            let why = format!("{TIMED_OUT}{} ({LIMIT_ENV}): the graphics driver or display server may not be responding", show(limit));
             log::warn!("gpu: {why}; the GPU is not used");
             Err(s.reason.get_or_insert(why).clone())
         }
@@ -446,6 +456,55 @@ mod tests {
         let failed = once(&OTHER, &TURN, move || attempt_on(scope, Duration::from_secs(30), B, || Err::<u32, _>("no GPU adapter".into())));
         assert_eq!(failed.ok(), Some(&Err("no GPU adapter".to_string())));
         assert!(OTHER.get().is_some());
+    }
+
+    // Given the window's device adopted and then a device of its own as the fallback (one cell, as in
+    // `adopt_window_device`): when the adoption itself passed its limit the time-out is kept in the
+    // cell and nothing else is tried; when it failed by itself the fallback is created
+    #[test]
+    fn a_time_out_in_the_first_creation_is_kept_and_an_ordinary_failure_falls_back() {
+        static STUCK: Stuck = Stuck::new();
+        static GATE: Gate = Gate::new();
+        static ACTIVE: Mutex<u32> = Mutex::new(0);
+        static CELL: OnceLock<Result<u32, String>> = OnceLock::new();
+        static OTHER: OnceLock<Result<u32, String>> = OnceLock::new();
+        static TURN: Mutex<()> = Mutex::new(());
+        let local = Local::new("adoption-time-out", &STUCK, &GATE, &ACTIVE);
+        let fallback_tried = Arc::new(AtomicBool::new(false));
+
+        // the first creation is given up on; its worker stays in the driver, so a fallback would be refused
+        let (release, blocked) = mpsc::channel::<()>();
+        let (first, second) = (local.scope(), local.scope());
+        let t = Arc::clone(&fallback_tried);
+        let kept = once(&CELL, &TURN, move || {
+            match attempt_on(first, Duration::from_millis(100), B, move || -> Result<u32, String> {
+                let _ = blocked.recv();
+                Ok(1)
+            })? {
+                Err(e) if timed_out(&e) => Ok(Err(e)),
+                _ => attempt_on(second, Duration::from_secs(30), B, move || {
+                    t.store(true, Ordering::Relaxed);
+                    Ok(2)
+                }),
+            }
+        });
+        let why = kept.ok().and_then(|r| r.as_ref().err()).cloned().expect("the time-out is the cell's outcome");
+        assert!(timed_out(&why), "{why}");
+        assert!(CELL.get().is_some(), "kept in the cell, not dropped as a refusal");
+        assert!(!fallback_tried.load(Ordering::Relaxed), "no second creation was tried");
+        assert_eq!(STUCK.reason(), Some(why), "the stuck creation is still the driver's");
+        drop(release);
+        eventually("the released thread never finished", || STUCK.reason().is_none());
+
+        // an ordinary failure of the first creation is no time-out: the fallback is created
+        let (first, second) = (local.scope(), local.scope());
+        let made =
+            once(&OTHER, &TURN, move || match attempt_on(first, Duration::from_secs(30), B, || Err::<u32, _>("too few storage buffers".into()))? {
+                Err(e) if timed_out(&e) => Ok(Err(e)),
+                _ => attempt_on(second, Duration::from_secs(30), B, || Ok(3)),
+            });
+        assert_eq!(made.ok(), Some(&Ok(3)));
+        assert!(!timed_out("device creation panicked") && !timed_out("no GPU adapter"));
     }
 
     // Given a creation given up on that finishes after all, its late device is leaked, never
