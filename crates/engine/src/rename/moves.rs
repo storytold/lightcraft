@@ -373,6 +373,14 @@ impl PacketGuard {
     }
 }
 
+/// The original and its copy must still have the content observed when they matched.
+/// Never schedule an unchecked deletion for later, when another photo may use this name.
+fn remove_copy(fs: &dyn MoveFs, original: &RetainedPacket, copy: &Path) -> std::result::Result<(), String> {
+    original.validate(fs)?;
+    RetainedPacket { path: copy.to_owned(), version: original.version }.validate(fs)?;
+    fs.remove_file(copy).map_err(|e| format!("could not remove sidecar copy {} ({e})", copy.display()))
+}
+
 fn move_recorded(
     fs: &dyn MoveFs,
     from: &str,
@@ -466,7 +474,7 @@ fn move_recorded(
     let mut refused: Option<&PathBuf> = None;
     if failure.is_none() {
         for copy in &uncopy {
-            if let Err(e) = fs.remove_file(&copy.0) {
+            if let Err(e) = remove_copy(fs, &copy.1, &copy.0) {
                 failure = Some((format!("rename {from}: the copy {} of the stem sidecar could not be removed ({e})", copy.0.display()), None));
                 refused = Some(&copy.0);
                 break;
@@ -486,8 +494,8 @@ fn move_recorded(
         }
         // The file stays at the new name, beside the stem sidecar its copies at the old name have the bytes of: they go
         // now, and one that can't is named.
-        for (copy, _) in uncopy.iter().filter(|c| !removed.contains(c) && refused != Some(&c.0)) {
-            if let Err(e) = fs.remove_file(copy) {
+        for (copy, stem) in uncopy.iter().filter(|c| !removed.contains(c) && refused != Some(&c.0)) {
+            if let Err(e) = remove_copy(fs, stem, copy) {
                 message.push_str(&format!("; the copy {} of the stem sidecar could not be removed ({e})", copy.display()));
             }
         }
@@ -540,11 +548,18 @@ impl PacketOp {
         match self {
             Self::Transfer(m) => {
                 let aliases = packet_aliases(packets, fs, &m.from);
-                m.apply(fs).map_err(|e| format!("sidecar {} could not be moved to {} ({e})", m.from.display(), m.to.display()))?;
+                m.apply(fs).map_err(|e| format!("sidecar {} could not be moved back to {} ({e})", m.from.display(), m.to.display()))?;
                 advance_packets(packets, &aliases, &m.to, m.copied, fs);
             }
             Self::RemoveCopy(m) => {
-                fs.remove_file(&m.to).map_err(|e| format!("could not remove sidecar copy {} ({e})", m.to.display()))?;
+                let original = packets
+                    .iter()
+                    .find(|p| p.path == m.from)
+                    .ok_or_else(|| format!("no recorded content version for retained XMP {}", m.from.display()))?;
+                if !packets.iter().any(|p| p.path == m.to && p.version == original.version) {
+                    return Err(format!("cannot verify recorded XMP copy {}", m.to.display()));
+                }
+                remove_copy(fs, original, &m.to)?;
                 packets.retain(|p| p.path != m.to);
             }
         }
@@ -725,28 +740,37 @@ pub(crate) fn move_all_guarded<'a>(
     let mut delivered: HashMap<String, Vec<PathBuf>> = HashMap::new();
     let mut remaining: std::collections::VecDeque<_> = moves.iter().collect();
     let mut leaving: HashSet<_> = moves.iter().map(|(from, _)| Path::new(from)).collect();
-    let mut departing = HashMap::<String, usize>::new();
     let guarded = match occupied {
         #[cfg(test)]
         OccupiedPackets::Leave => false,
         OccupiedPackets::Refuse(_) | OccupiedPackets::RefuseUnlessCopied(_) => true,
     };
-    let departure = |from: &str, to: &str| {
-        guarded
-            && !crate::sidecar::same_stem(from, to)
-            && matches!(share(from, to), StemShare::Owner | StemShare::Alone | StemShare::Demoted | StemShare::DemotedAlone)
-    };
-    for (from, to) in moves {
-        if departure(from, to) {
-            *departing.entry(crate::sidecar::stem_key(from)).or_default() += 1;
+    // A full name for one photo can be the stem of another (b.jpg and b.jpg.dng).
+    // Index actual packets, so either spelling waits for a move that vacates it.
+    let mut departing = HashMap::<String, Vec<&Path>>::new();
+    if guarded && moves.len() > 1 {
+        for (from, to) in moves {
+            let decision = share(from, to);
+            for (packet, naming, upper) in own_sidecars(fs, from, decision, &delivered).into_iter().filter(|sc| is_present(fs, sc)) {
+                let (_, dst) = sidecar_destination(to, decision, naming, upper);
+                let key = folded_path(&packet.to_string_lossy());
+                if key != folded_path(&dst.to_string_lossy()) {
+                    departing.entry(key).or_default().push(Path::new(from));
+                }
+            }
         }
     }
     let mut deferred = 0;
     while let Some(m) = remaining.pop_front() {
         // Defer before comparing bytes. Even an identical packet may leave with
         // its owner. After a full pass allow identical packets to break a cycle.
-        let stem = || packet_path(fs, &m.1, SidecarNaming::Stem);
-        if deferred < remaining.len() && departing.get(&crate::sidecar::stem_key(&m.1)).is_some_and(|n| *n > 0) && stem().is_some() {
+        let waits = |naming| {
+            let dst = crate::sidecar::sidecar_path(&m.1, naming);
+            departing
+                .get(&folded_path(&dst.to_string_lossy()))
+                .is_some_and(|owners| owners.iter().any(|owner| *owner != Path::new(&m.0) && leaving.contains(owner)))
+        };
+        if deferred < remaining.len() && !departing.is_empty() && (waits(SidecarNaming::Stem) || waits(SidecarNaming::Full)) {
             remaining.push_back(m);
             deferred += 1;
             continue;
@@ -754,7 +778,7 @@ pub(crate) fn move_all_guarded<'a>(
         let mut guard = PacketGuard::default();
         let conflict = if let Some(owner) = displaces.get(&m.1)
             && !crate::sidecar::same_stem(&m.0, &m.1)
-            && let Some(packet) = stem()
+            && let Some(packet) = packet_path(fs, &m.1, SidecarNaming::Stem)
             && !is_copy_of_own_packet(disk, &m.0, &packet)
         {
             Some(Conflict::Takes(packet, owner))
@@ -776,11 +800,6 @@ pub(crate) fn move_all_guarded<'a>(
         let e = match result {
             Ok(sidecars) => {
                 leaving.remove(Path::new(&m.0));
-                if departure(&m.0, &m.1)
-                    && let Some(count) = departing.get_mut(&crate::sidecar::stem_key(&m.0))
-                {
-                    *count -= 1;
-                }
                 deferred = 0;
                 for op in sidecars.done.iter().filter_map(|op| match op {
                     PacketOp::Transfer(m) => Some(m),

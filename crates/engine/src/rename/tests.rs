@@ -1894,6 +1894,25 @@ fn an_extensionless_photo_has_one_shared_packet_on_undo() {
 }
 
 #[test]
+fn a_full_name_packet_waits_for_a_departing_stem_packet() {
+    use lightcraft_catalog::MediaKind::{Image, Raw};
+    let (root, mut s) = generated_library(
+        "full-name-departure",
+        &[("a.jpg", "A", Some(Image)), ("b.jpg.dng", "B", Some(Raw)), ("a.jpg.xmp", "A edits", None), ("b.jpg.xmp", "B edits", None)],
+    );
+    s.xmp.naming = SidecarNaming::Full;
+    let before = files_under(&root);
+    let path = |name: &str| Some(root.join(name).to_string_lossy().into_owned());
+    let plan = |id, from: &str, to: &str| RenamePlan { id, from: from.into(), to: to.into(), from_path: path(from), to_path: path(to) };
+    s.apply_rename_with(&RealFs, &[plan(1, "a.jpg", "b.jpg"), plan(2, "b.jpg.dng", "c.dng")]).unwrap();
+    assert_eq!(std::fs::read(root.join("b.jpg.xmp")).unwrap(), b"A edits");
+    assert_eq!(std::fs::read(root.join("c.xmp")).unwrap(), b"B edits");
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert_eq!(files_under(&root), before);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn an_identical_packet_must_wait_for_its_departing_owner() {
     use lightcraft_catalog::MediaKind::{Image, Raw};
     let (root, mut s) = generated_library(
@@ -2030,4 +2049,33 @@ fn a_rejected_undo_returns_each_packet_to_its_photo() {
     assert_eq!(files_under(&root), files);
     assert_eq!(names(&s), catalog);
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn catalog_rejection_refuses_copy_removal_if_either_packet_changed_or_disappeared() {
+    for (packet, missing) in [("a.xmp", false), ("b.xmp", false), ("a.xmp", true), ("b.xmp", true)] {
+        let fs = FakeFs::new(false, &[("p/a.jpg", "photo"), ("p/a.tif", "sibling"), ("p/a.xmp", "original")]);
+        let [from, to] = ["a.jpg", "b.jpg"].map(|name| Path::new("p").join(name).to_string_lossy().into_owned());
+        let id = PhotoId(1);
+        let mut s = Session::new();
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, &from)) }).unwrap();
+        let moves = [(from, to.clone())];
+        let completed = move_all_guarded(&fs, &moves, &StemShares::new(), &HashMap::new(), OccupiedPackets::Refuse(SidecarNaming::Stem)).unwrap();
+        let path = Path::new("p").join(packet);
+        if missing {
+            fs.remove_file(&path).unwrap();
+        } else {
+            let index = fs.idx(&path).unwrap();
+            fs.files.borrow_mut()[index].1 = b"updated".to_vec();
+        }
+        let before = fs.listing();
+        let source = Source::File { path: to.clone() };
+        let rejected = s.commit("Rename", Op::SetFile { id, file_name: String::new(), source: source.clone() });
+        assert!(matches!(rejected, Err(EngineError::Catalog(_))));
+        let error = s.move_back_after_rejection(&fs, completed, vec![(id, &to, "")], true).0.unwrap_err();
+        let reason = if missing { "no such packet" } else { "changed" };
+        assert!(error.message.contains(packet) && error.message.contains(reason), "{error:?}");
+        assert_eq!(fs.listing(), before);
+        assert_eq!(s.catalog.photo(id).unwrap().source, source);
+    }
 }
