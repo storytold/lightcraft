@@ -45,13 +45,18 @@ fn the_size_follows_the_settings_that_change_it() {
     assert!(bytes(&mut h) < first);
 }
 
-/// Closing the dialog drops the estimate with its render.
+/// Closing the dialog drops the estimate with its render, in the full-screen preview too.
 #[test]
 fn closing_the_dialog_drops_the_estimate() {
-    let mut h = dialog();
-    bytes(&mut h);
-    h.app.ui.dialog = None;
-    h.step();
-    h.step();
-    assert!(h.app.export_size.shown().is_none());
+    for full_screen in [false, true] {
+        let mut h = dialog();
+        bytes(&mut h);
+        if full_screen {
+            h.app.run("view.fullScreenPreview", json!({})).unwrap();
+        }
+        h.app.ui.dialog = None;
+        h.step();
+        h.step();
+        assert!(h.app.export_size.shown().is_none(), "full screen: {full_screen}");
+    }
 }

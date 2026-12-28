@@ -229,21 +229,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"path": path, "pages": doc.pages, "photos": doc.photos, "bytes": doc.bytes.len()}))
             }
         ),
-        cmd!(read "export.estimateSize", "Estimate Export Size", [], None,
-            "{ids?: photo ids (default selection), …app.export params} → {bytes, photos, measured}; exports the first photo in memory with these settings and writes nothing. One photo's size is measured; a batch's is projected from the first photo by pixels (measured: false)",
-            always, |s, p| {
-                const ID: &str = "export.estimateSize";
-                let params = s.export_params(p).map_err(|e| bad(ID, e))?;
-                crate::export::ExportOptions::validate(ID, &params)?;
-                let ids: Vec<lightcraft_catalog::PhotoId> = match p.get("ids").and_then(Value::as_array) {
-                    Some(ids) => ids.iter().filter_map(Value::as_u64).map(lightcraft_catalog::PhotoId).collect(),
-                    None => s.selected(),
-                };
-                let job = crate::export::prepare_size_estimate(s, &ids, &crate::export::ExportOptions::from_json(&params)).map_err(|e| bad(ID, e))?;
-                let size = job.run(&std::sync::atomic::AtomicBool::new(false)).map_err(|e| bad(ID, e))?.ok_or_else(|| bad(ID, "stopped"))?;
-                Ok(json!({"bytes": size.bytes, "photos": size.photos, "measured": size.measured}))
-            }
-        ),
         cmd!(
             "export.presets",
             "Export Presets",

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use lightcraft_catalog::PhotoId;
-use lightcraft_engine::export::{ExportOptions, SizeEstimate, prepare_size_estimate};
+use lightcraft_engine::export::{ExportOptions, SizeBasis, SizeEstimate, prepare_size_estimate};
 use serde_json::Value;
 
 use super::{LightcraftApp, Tokens};
@@ -53,7 +53,8 @@ fn key(app: &LightcraftApp, params: &Value, photos: Option<&[PhotoId]>) -> u64 {
         o.retain(|k, _| !NOT_SIZE.contains(&k.as_str()));
     }
     params.to_string().hash(&mut h);
-    app.session.catalog.revision.hash(&mut h);
+    // (a private saved location takes a photo's location out of its file)
+    (app.session.catalog.revision, app.session.map.locations.revision()).hash(&mut h);
     match photos {
         Some(ids) => ids.hash(&mut h),
         None => (&app.session.selection.ids, app.session.selection.active).hash(&mut h),
@@ -94,12 +95,13 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, count
         Some(Err(e)) => (crate::i18n::tr("file size not available").to_owned(), Some(e.clone())),
         Some(Ok(size)) => {
             let bytes = crate::panels::right::human_size(size.bytes);
-            if size.measured {
-                (bytes, None)
-            } else {
-                let why = crate::i18n::tr("Projected from the first photo. Photos with more detail take more room.").to_owned();
-                (crate::i18n::tr_format!("about {size}", size = bytes), Some(why))
-            }
+            let why = match size.basis {
+                SizeBasis::Measured => None,
+                SizeBasis::Projected => Some("Projected from the first photo. Photos with more detail take more room."),
+                SizeBasis::Originals => Some("The size of the original files, without their XMP sidecars."),
+            };
+            let text = if why.is_some() { crate::i18n::tr_format!("about {size}", size = bytes) } else { bytes };
+            (text, why.map(|why| crate::i18n::tr(why).to_owned()))
         }
     };
     let mut shown = ui.label(egui::RichText::new(format!("{count} · {text}")).color(t.text_dim));
@@ -108,6 +110,15 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, count
     }
     if !measuring {
         crate::widgets::register_response("label:exportFileSize", shown.rect, &shown);
+        crate::widgets::announce_live(&shown);
+    }
+}
+
+/// Every frame, whatever is drawn: forget the estimate once the dialog is closed. A render for it that waits is of no use,
+/// and would hold the memory an export needs.
+pub(crate) fn forget_when_closed(app: &mut LightcraftApp) {
+    if !matches!(app.ui.dialog, Some(crate::state::Dialog::Export { .. })) {
+        app.export_size = Default::default();
     }
 }
 

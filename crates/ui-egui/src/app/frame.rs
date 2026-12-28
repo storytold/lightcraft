@@ -196,6 +196,7 @@ impl LightcraftApp {
         self.ai_mask_detail(ctx, now);
         self.place_names_outcome(ctx);
         panels::detail::settle_wheel_edit(self, ctx);
+        crate::dialogs::export::size_estimate::forget_when_closed(self);
         self.slideshow_tick(ctx, now);
         panels::denoise::pump_background(self, ctx, now);
         self.prep_index_wake(ctx, now);

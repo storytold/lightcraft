@@ -434,10 +434,6 @@ pub(crate) fn export_summary(files: &[Value], photos: Option<&Value>, total: usi
 
 /// Per frame: keep the activity row up to date; when the batch finishes, report it.
 pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
-    // (a render for a closed dialog's file size is of no use, and would hold the memory an export needs)
-    if !matches!(app.ui.dialog, Some(crate::state::Dialog::Export { .. })) {
-        app.export_size = Default::default();
-    }
     let Some(task) = &app.export else {
         // nothing running, but an export waits (for Apple Photos): see whether it can start now
         if !app.export_queue.is_empty() {
