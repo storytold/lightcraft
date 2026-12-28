@@ -124,12 +124,13 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
     }
     // egui glides a wheel's scroll over the next frames: none of it may pan or zoom the photo
     if ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false) {
-        if ui.input(|i| i.smooth_scroll_delta == egui::Vec2::ZERO) {
+        // egui adds a swipe's points to what is left of that glide, so a swipe under way pans by its own events
+        let swipe = swiped(ui);
+        // (not while a swipe is present: it can cancel this frame's share exactly, with more of the glide still to come)
+        if swipe.is_none() && ui.input(|i| i.smooth_scroll_delta == egui::Vec2::ZERO) {
             ui.data_mut(|d| d.remove_temp::<bool>(id));
         }
-        // egui adds a swipe's points to what is left of that glide, so a swipe under way pans by its own events
-        let swipe = swiped(ui).unwrap_or_default();
-        ui.input_mut(|i| i.smooth_scroll_delta = swipe);
+        ui.input_mut(|i| i.smooth_scroll_delta = swipe.unwrap_or_default());
     }
 }
 
