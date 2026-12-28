@@ -1,18 +1,18 @@
 use super::*;
 use serde_json::json;
 
-fn fixture() -> (LightcraftApp, OpenWith, tempfile::TempDir) {
+fn fixture() -> std::io::Result<(LightcraftApp, OpenWith, tempfile::TempDir)> {
     let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services::default());
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir()?;
     let name = dir.path().join(if cfg!(target_os = "macos") { "My Editor.app" } else { "My Editor.exe" });
     if cfg!(target_os = "macos") {
-        std::fs::create_dir(&name).unwrap();
+        std::fs::create_dir(&name)?;
     } else {
-        std::fs::write(&name, b"fixture only").unwrap();
+        std::fs::write(&name, b"fixture only")?;
     }
     let application = name.to_string_lossy().into_owned();
     app.ui.settings.export_applications.push(application.clone());
-    (app, OpenWith { application, folders: false }, dir)
+    Ok((app, OpenWith { application, folders: false }, dir))
 }
 
 #[test]
@@ -32,7 +32,7 @@ fn only_written_images_and_their_distinct_folders_are_handed_over_in_order() {
 
 #[test]
 fn cancellation_empty_batches_and_removed_programs_never_start_a_process() {
-    let (mut app, choice, _dir) = fixture();
+    let (mut app, choice, _dir) = fixture().unwrap();
     app.services.open_all_with = Some(Box::new(|_, _| panic!("unexpected launch")));
     let files = [json!({"path":"finished.png"})];
     choice.clone().open(&mut app, &files, true).unwrap();
@@ -43,7 +43,7 @@ fn cancellation_empty_batches_and_removed_programs_never_start_a_process() {
 
 #[test]
 fn a_program_cannot_come_from_client_state_or_a_command_line() {
-    let (app, choice, _dir) = fixture();
+    let (app, choice, _dir) = fixture().unwrap();
     assert!(check_program("").is_err());
     assert!(check_program("editor.exe").is_err());
     assert!(check_program(&format!("{} --extra", choice.application)).is_err());
@@ -56,7 +56,7 @@ fn a_program_cannot_come_from_client_state_or_a_command_line() {
 fn only_the_open_dialog_can_request_a_handoff() {
     use crate::state::Dialog;
 
-    let (mut app, choice, _dir) = fixture();
+    let (mut app, choice, _dir) = fixture().unwrap();
     app.run("dialog.export", json!({})).unwrap();
     let Some(draft @ Dialog::Export { open_with: None, .. }) = app.ui.dialog.as_mut() else { panic!("expected a fresh export with no application") };
     let mut client = serde_json::to_value(&*draft).unwrap();
@@ -76,7 +76,7 @@ fn each_queued_export_opens_once_and_a_launch_error_keeps_the_export() {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    let (mut app, images, _dir) = fixture();
+    let (mut app, images, _dir) = fixture().unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let record = calls.clone();
     app.services.open_all_with = Some(Box::new(move |paths, program| {
