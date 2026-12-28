@@ -146,15 +146,21 @@
   way: unlock the phone (and tap Trust the first time); LightCraft waits up to 30 s for it.
 
 ### Move Files to Trash in the app
-- On macOS and other Unix systems, choose **Photo ▸ Move Files to Trash…** or use a photo's grid menu. The app asks
-  first, then moves the files and their unshared XMP sidecars in the background. ✕ on the activity row stops after
+- On macOS, Windows, Linux and other Unix systems, choose **Photo ▸ Move Files to Trash…** or use a photo's grid menu.
+  The app asks first, then moves the files and their unshared XMP sidecars in the background. ✕ on the activity row stops after
   the file in hand, and the photos not reached stay in the library.
 - In Recently Deleted, **Move All Files in Recently Deleted to Trash…** does the same for everything there.
 - If a disk has no Trash, a separate question comes after the rest has moved, before anything is erased. Erased
   files can't come back. That erase runs in the foreground.
 - Undo and Redo of the step move the files in the background.
 - MCP clients now need the server option `--allow-trash-files` to move files to the Trash or to redo such a move.
-- Not available on Windows or in the browser.
+- On Windows (issue #1849) the files go to the Recycle Bin, and Explorer can restore them too. Windows deletes a file
+  for good when it can't put it there. LightCraft doesn't let it: a photo on a network share, a memory card or a disk
+  whose Recycle Bin is turned off stays where it is until you answer the separate question about erasing it, and a file
+  larger than the Recycle Bin stays too, with a message that says why.
+- Delete in a Local folder on Windows now asks to move the files to the Recycle Bin, as on the other systems. It used to
+  put the photos in Recently Deleted.
+- Not available in the browser.
 
 ### Reload from Disk picks up a corrected camera or lens name
 - Reload from Disk (`photo.reload`) now takes the camera, make, lens and lens make names the file states, for the
@@ -417,15 +423,6 @@
 - **Convert to DNG** refused a photo when one of its virtual copies used a measured camera look, even if that copy had
   been relinked to another raw and would have stayed as it was. Only copies on the photo's own file count now
   (issue #7207).
-
-### Move files to the Recycle Bin on Windows
-- **Move Files to Trash…** now works on Windows, where it was unavailable: the photo leaves the library, and its file and
-  its unshared XMP sidecar go to the Recycle Bin. Undo puts them back in their folder, and Explorer can restore
-  them too. Agents and scripts can do the same with `photo.trashFiles` and with `library.emptyRecentlyDeleted`
-  and `files: "trash"` (issue #1849).
-- Windows deletes a file for good when it can't put it in the Recycle Bin. LightCraft doesn't let it: a photo on a
-  network share, a memory card or a disk whose Recycle Bin is turned off stays where it is, and a separate question
-  asks before its file is erased. A file larger than the Recycle Bin stays too, and the message says why.
 
 ## 0.24.0 (2026-12-24)
 

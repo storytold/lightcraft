@@ -83,7 +83,17 @@ fn settling(app: &LightcraftApp, ask: &TrashAsk) -> f64 {
 
 /// Whether this build can move files to a Trash at all (not in the browser).
 pub fn available() -> bool {
+    #[cfg(test)]
+    if NO_TRASH.get() {
+        return false;
+    }
     lightcraft_engine::trash::available()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by a test that is about an app without a Trash, as in the browser.
+    pub(crate) static NO_TRASH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(crate) fn in_local_folder(app: &LightcraftApp) -> bool {

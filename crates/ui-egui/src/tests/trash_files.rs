@@ -22,9 +22,6 @@
 //!   quitting waits for the file in hand and keeps what moved.
 //! - Undo and Redo of such a step move their files in the background too.
 
-// (a Unix feature: Move Files to Trash… is not available on Windows or in the browser yet)
-#![cfg(unix)]
-
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
