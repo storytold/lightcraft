@@ -12,7 +12,7 @@
   copied into one folder stay two photos. Deleting the stacked photo deletes both. Ratings
   and flags still apply to each file on its own. Filters and smart albums go by the photo on top, so an edited raw
   isn't listed as unedited because of its JPEG. A collapsed stack now counts as one photo in the sidebar's numbers, as
-  in the grid.
+  in the grid. Keyword and people counts still count each file.
 - Turning it off takes the pairs apart again. Photo ▸ Stack ▸ Stack RAW+JPEG Pairs stacks pairs without turning it
   on: those of the selected photos when several are selected, else those of all the photos shown.
 - Photo ▸ Stack ▸ Delete JPEGs, Keep Raws (also in the right-click menu) moves the JPEG of each selected pair to Recently
