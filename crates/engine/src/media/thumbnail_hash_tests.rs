@@ -192,6 +192,37 @@ fn v1_and_v2_photos_keep_the_render_cache_keys_they_had() {
 }
 
 #[test]
+fn only_affected_depth_masks_invalidate_saved_renders() {
+    use lightcraft_develop::{Mask, MaskComponent, MaskOp, MaskShape, Process};
+
+    let mut s = session();
+    for (with_mask, invert, visible, invalidated) in
+        [(false, false, false, false), (true, false, true, false), (true, true, false, false), (true, true, true, true)]
+    {
+        let mut settings = DevelopSettings { process: Process::V2.version(), ..DevelopSettings::default() };
+        if with_mask {
+            let depth = MaskComponent { name: None, op: MaskOp::Add, invert, shape: MaskShape::DepthRange { lo: 0.0, hi: 0.5, feather: 0.1 } };
+            settings.masks.push(Mask { visible, components: vec![depth], ..Default::default() });
+        }
+        let id = PhotoId(1);
+        s.catalog.apply(Op::SetDevelop { id, settings: Arc::new(settings.clone()), label: "depth".into(), edited: None }).unwrap();
+        let p = s.catalog.photo(id).unwrap().clone();
+        let old = |kind, size| {
+            let mut h = Hasher128::new();
+            h.str(&content_key(&p));
+            if let Some(kind) = kind {
+                h.str(kind);
+            }
+            h.u64(settings.hash64()).u64(size).u64(106).u64(crate::camera_profiles::cache_key()).finish()
+        };
+        let thumb = s.thumb_job(id, 256).unwrap().cache.unwrap().1;
+        assert_eq!(thumb != old(None, 256), invalidated);
+        assert_eq!(s.view_key(&p, true) != old(Some("view"), 1), invalidated);
+        assert_eq!(crate::Session::variant_key(&p, &settings, 256, 0) != old(Some("variant"), 256), invalidated);
+    }
+}
+
+#[test]
 fn hashes_match_uncached_keys_and_are_not_recomputed_for_sizes_metadata_or_before() {
     let mut s = session();
     for edge in [256, 384, 512, 256] {
