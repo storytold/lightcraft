@@ -7,7 +7,8 @@
 //! ([`DEFAULT_TEST_BINARY_TIMEOUT_MIN`] by default; `0` or `off` for no limit).
 //!
 //! - A test binary xtask starts itself ([`run_test_binary`]: `cargo xtask test`, `ci --quick`,
-//!   each binary of a `ci --shard`) is timed from its start.
+//!   each binary of a `ci --shard`) is timed from its start. The `--list` run a shard starts each
+//!   binary with first ([`list_for_shard`]) gets the same limit, at most [`SHARD_LIST_LIMIT`].
 //! - A `cargo test` run ([`run_cargo_tests`]: the full `ci`'s test and heif steps, doctests) is timed
 //!   per test binary, from the `Running` (or `Doc-tests`) line cargo prints as it starts each one,
 //!   and again from the binary's own first `running N tests` line (later ones are a test's own
@@ -60,7 +61,9 @@ use kill::kill_run;
 /// The limit, in minutes, on each test binary's run.
 pub const TEST_BINARY_TIMEOUT_ENV: &str = "LIGHTCRAFT_TEST_BINARY_TIMEOUT";
 /// The default of [`TEST_BINARY_TIMEOUT_ENV`]: the slowest binary, the ui-egui library tests, takes
-/// about 5 minutes here under `ci`'s caps.
+/// about 5 minutes on a 32-thread machine under `ci`'s caps. On GitHub's runners one gate shard's
+/// quarter of it took up to 19 minutes (16 main runs, 2026-12-28), and the four quarters together 38 to
+/// 56, so an unsharded run on a machine that slow needs a longer limit.
 pub const DEFAULT_TEST_BINARY_TIMEOUT_MIN: u64 = 30;
 /// The longest limit a variable may set (a week); `0` or `off` means none.
 const MAX_MINUTES: f64 = 7.0 * 24.0 * 60.0;
@@ -71,6 +74,9 @@ const TICK: Duration = Duration::from_millis(50);
 const DRAIN: Duration = Duration::from_secs(5);
 /// How long the `--list` run of a timed-out binary may take, start to exit (it runs no tests).
 const LIST_LIMIT: Duration = Duration::from_secs(15);
+/// The most the `--list` run a shard starts each test binary with may take ([`list_for_shard`]): the
+/// binary's first start, so it leaves room for a cold cache and a virus scan.
+const SHARD_LIST_LIMIT: Duration = Duration::from_secs(5 * 60);
 /// The most `--list` output read; the rest is cut.
 const LIST_MAX_BYTES: usize = 16 << 20;
 /// The longest line of output parsed for test names; longer ones stream through unparsed.
@@ -706,18 +712,44 @@ pub struct Listed {
     pub cut: bool,
 }
 
-/// The tests a test binary would run, from `c` (the binary with its arguments) plus `--list`;
-/// `None` when that fails or takes over `limit` from start to exit. At most `max_bytes` of its
-/// output are read. Whatever it started is killed when it is done, early or not, including
-/// processes that outlived it and hold its output open.
+/// The tests a timed-out test binary would run, for its report: [`list_run`] of `c` (the binary with
+/// its arguments) plus `--list`, `None` when that fails.
 fn list_tests(c: Command, limit: Duration, max_bytes: usize) -> Option<Listed> {
     let mut c = c;
-    c.arg("--list").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    c.arg("--list");
+    list_run(c, limit, max_bytes).ok()
+}
+
+/// The names of the tests a shard's test binary would run, from `cmd` (its `--list` run, arguments
+/// included). `limit` is the test binaries' own, and this run gets at most [`SHARD_LIST_LIMIT`] of it
+/// (`None`: no limit). The names are counted, so a list too long to keep whole is an error.
+pub fn list_for_shard(mut cmd: Command, limit: Option<Duration>) -> Result<Vec<String>, String> {
+    let Some(limit) = limit else {
+        let out = cmd.output().map_err(|e| format!("failed to start: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("exited with {}", out.status));
+        }
+        return Ok(String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.strip_suffix(": test")).map(str::to_owned).collect());
+    };
+    let listed = list_run(cmd, limit.min(SHARD_LIST_LIMIT), LIST_MAX_BYTES)?;
+    if listed.cut {
+        return Err("named more tests than xtask keeps".to_owned());
+    }
+    Ok(listed.names.iter().map(str::to_owned).collect())
+}
+
+/// Run `c`, a test binary's `--list`, and read the tests it names; the error says why it failed: it
+/// didn't start, exited with an error, or took over `limit` from start to exit. At most `max_bytes`
+/// of its output are read. Whatever it started is killed when it is done, early or not, including
+/// processes that outlived it and hold its output open.
+fn list_run(mut c: Command, limit: Duration, max_bytes: usize) -> Result<Listed, String> {
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     let until = Instant::now() + limit;
-    let (mut child, marker) = spawn_marked(&mut c).ok()?;
+    let (mut child, marker) = spawn_marked(&mut c).map_err(|e| format!("failed to start: {e}"))?;
+    let unread = || "gave no output to read".to_owned();
     let Some(mut stdout) = child.stdout.take() else {
         kill_run(Some(&mut child), &marker);
-        return None;
+        return Err(unread());
     };
     let (tx, rx) = mpsc::channel();
     let reader = std::thread::Builder::new().name("xtask-list".into()).spawn(move || {
@@ -746,30 +778,31 @@ fn list_tests(c: Command, limit: Duration, max_bytes: usize) -> Option<Listed> {
         let cut = cut || names.cut;
         let _ = tx.send(Listed { names, cut });
     });
-    if reader.is_err() {
+    if let Err(e) = reader {
         kill_run(Some(&mut child), &marker);
-        return None;
+        return Err(format!("could not start a thread to read its output: {e}"));
     }
     let (mut status, mut listed) = (None, None);
+    // `None`: out of time
     let result = loop {
         if status.is_none() {
             match child.try_wait() {
                 Ok(s) => status = s,
-                Err(_) => break None,
+                Err(e) => break Some(Err(format!("waiting for it failed: {e}"))),
             }
         }
         if listed.is_none() {
             match rx.try_recv() {
                 Ok(l) => listed = Some(l),
                 Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => break None,
+                Err(mpsc::TryRecvError::Disconnected) => break Some(Err(unread())),
             }
         }
-        match (status, listed.as_ref()) {
+        match (status, listed.take()) {
             // read as much as it may: whatever more it writes (or how the cut pipe ends it) doesn't matter
-            (_, Some(l)) if l.cut => break listed,
-            (Some(s), Some(_)) => break listed.filter(|_| s.success()),
-            _ => {}
+            (_, Some(l)) if l.cut => break Some(Ok(l)),
+            (Some(s), Some(l)) => break Some(if s.success() { Ok(l) } else { Err(format!("exited with {s}")) }),
+            (_, l) => listed = l,
         }
         if Instant::now() >= until {
             break None;
@@ -777,12 +810,11 @@ fn list_tests(c: Command, limit: Duration, max_bytes: usize) -> Option<Listed> {
         std::thread::sleep(TICK);
     };
     // its pid is signalled only while it is unreaped; after that, only the marked processes
-    if status.is_none() {
-        kill_run(Some(&mut child), &marker);
-    } else {
-        kill_run(None, &marker);
-    }
-    result
+    let killed = kill_run(if status.is_none() { Some(&mut child) } else { None }, &marker);
+    result.unwrap_or_else(|| {
+        TIMED_OUT.store(true, Ordering::Relaxed);
+        Err(format!("timed out after {} ({killed})", show(limit)))
+    })
 }
 
 /// What to tell about a test binary that ran out of `limit`: the lines to print and the one-line

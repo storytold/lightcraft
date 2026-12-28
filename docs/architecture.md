@@ -83,7 +83,8 @@ first.
 
 What these runs wait on after the build is bounded (`xtask/src/deadline.rs`, #3060). Stable libtest
 has no per-test timeout, so each test binary gets `LIGHTCRAFT_TEST_BINARY_TIMEOUT` minutes (default 30; `0`
-for none): timed from its start when xtask runs it (`test::run_binary`, and each binary of a `ci --shard`), and from cargo's `Running` /
+for none): timed from its start when xtask runs it (`test::run_binary`, and each binary of a `ci --shard`, built there or prebuilt, whose `--list` run before
+it gets the same limit but at most 5 minutes; `shard-map`'s runs have none), and from cargo's `Running` /
 `Doc-tests` line for it, and again from its own first `running N tests` line, when `cargo test` runs it (the
 full `ci`'s test and HEIF steps; the build before isn't bounded; cargo runs with
 `CARGO_TERM_QUIET=false` and without `-q` so it prints those lines). The output streams through and is
@@ -104,7 +105,7 @@ bounded in time and size). Under nextest, xtask sets `NEXTEST_PROFILE=xtask` (un
 one), and that profile's `slow-timeout` in `.config/nextest.toml` kills a test after 30 minutes
 instead, whatever `LIGHTCRAFT_TEST_BINARY_TIMEOUT` says (xtask notes that when it is set); a plain
 `cargo nextest run` uses the default profile and keeps nextest's own defaults. The wait for the CI slot gives up after `LIGHTCRAFT_CI_LOCK_WAIT` minutes
-(default 240: room for three full runs queued ahead at the 80 minutes GitHub's gate allowed one when it was chosen, #3794; the gate now runs the tests in shards of up to 50 minutes; `0` for no limit) with an error naming the run that holds it.
+(default 240: room for three full runs queued ahead at the 80 minutes GitHub's gate allowed one when it was chosen, #3794; the gate has since been split into shards; `0` for no limit) with an error naming the run that holds it.
 
 `ci` also probes the machine: OS, CPUs, RAM, the GPU adapters of each backend (from the ignored
 `gpu_probe` test of `lightcraft-gpu`, run after the workspace tests so it reuses their build, each
@@ -128,6 +129,7 @@ steps. This is report schema 2: in schema 1, a hardware `ok` only meant that the
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-28 | minor | Quality gates: a `ci --shard`'s run of each test binary's `--list` has a time limit too |
 | 2026-12-26 | minor | Quality gates: a `ci --hardware` run whose tests skipped on the GPU is `skipped`, not `ok` (report schema 2) |
 | 2026-11-20 | minor | Quality gates: nextest's 30-minute limit per test is in an `xtask` profile that `ci` and `xtask test` pick, so a plain `cargo nextest run` keeps nextest's defaults |
 | 2026-11-20 | minor | Quality gates: the wait for the CI slot (`LIGHTCRAFT_CI_LOCK_WAIT`) defaults to 240 minutes, room for two or three full runs queued on a shared machine |

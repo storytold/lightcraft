@@ -13,8 +13,8 @@
 //!   [`DEFAULT_WAIT_MIN`]; `0` or `off` waits as long as it takes), with an error naming the run
 //!   that holds it (#3060). A full `ci` takes about 15 minutes on an idle 16-core machine, but far
 //!   longer on a shared, busy one: when this default was chosen, GitHub's gate allowed a full run 80
-//!   minutes before it stopped it as hung (#3794; the gate now runs the tests in shards of up to 50
-//!   minutes each). Four hours is three such runs ahead in the queue, so two or three full runs
+//!   minutes before it stopped it as hung (#3794; the gate has since been split into shards). Four
+//!   hours is three such runs ahead in the queue, so two or three full runs
 //!   queued on a shared machine don't run the wait out with nothing wrong. A hung test binary can't
 //!   hold a slot past its own limit ([`crate::deadline`]), so a wait longer than that means
 //!   something is stuck.

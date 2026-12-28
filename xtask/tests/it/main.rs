@@ -131,6 +131,19 @@ fn a_hung_shard_binary_is_stopped_at_the_test_binary_limit() {
     assert!(stderr.contains("timed out after"), "{stderr}");
 }
 
+/// A binary can hang before it lists its tests (a static that opens a device, a loader waiting on a
+/// scan): the shard names it and still runs the binaries after it.
+#[test]
+fn a_shard_binary_that_hangs_listing_its_tests_is_stopped_and_the_rest_run() {
+    let ws = Workspace::new("list-timeout", REST_ONLY);
+    ws.fake_cargo(&[("hangs", "exec sleep 120"), ("later", "if [ \"$1\" = --list ]; then echo 'runs: test'; else echo ran-later; fi")]);
+    let output = ws.xtask(&["ci", "--shard", "2/2"]).env("LIGHTCRAFT_TEST_BINARY_TIMEOUT", "0.05").output().unwrap();
+    let (stdout, stderr) = text(&output);
+    assert!(!output.status.success() && stdout.contains("tests failed in fixture/test/hangs"), "{stdout}\n{stderr}");
+    assert!(stderr.contains("fixture/test/hangs: --list timed out after"), "{stderr}");
+    assert!(stdout.contains("ran-later"), "{stdout}\n{stderr}");
+}
+
 #[test]
 fn a_corrupt_map_is_not_overwritten_as_if_it_were_missing() {
     let corrupt = "<<<<<<< HEAD";

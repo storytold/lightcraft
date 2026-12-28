@@ -137,22 +137,26 @@ fn test_command(root: &Path, binary: &Binary, skip_log: &Path) -> Command {
     test::binary_command(root, binary, Some(skip_log))
 }
 
-/// The tests (not benchmarks) a test binary would run with `args`.
-fn list(root: &Path, binary: &Binary, args: &[String], skip_log: &Path, env: &[(String, String)]) -> Result<Vec<String>, String> {
+/// The tests (not benchmarks) a test binary would run with `args`; listing them may take `limit`
+/// ([`deadline::list_for_shard`]; `None`: no limit).
+fn list(
+    root: &Path,
+    binary: &Binary,
+    args: &[String],
+    skip_log: &Path,
+    env: &[(String, String)],
+    limit: Option<std::time::Duration>,
+) -> Result<Vec<String>, String> {
     let mut c = test_command(root, binary, skip_log);
     c.envs(env.iter().map(|(k, v)| (k, v)));
     c.args(["--list", "--format", "terse"]).args(args);
-    let out = c.output().map_err(|e| format!("{}: --list: {e}", binary.key))?;
-    if !out.status.success() {
-        return Err(format!("{}: --list exited with {}", binary.key, out.status));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.strip_suffix(": test")).map(str::to_owned).collect())
+    deadline::list_for_shard(c, limit).map_err(|e| format!("{}: --list {e}", binary.key))
 }
 
 /// Run shard `shard`'s tests, checking first that the map was made for this many shards. Each test
 /// binary, built here or prebuilt, may run for `limit` ([`deadline::run_test_binary`], as `ci
-/// --quick`'s do). Prints how many tests it listed in each test binary (`#[ignore]` ones included)
-/// and returns the total.
+/// --quick`'s do), and listing its tests first is bounded too ([`deadline::list_for_shard`]). Prints
+/// how many tests it listed in each test binary (`#[ignore]` ones included) and returns the total.
 pub(crate) fn run_shard(
     root: &Path,
     shard: Shard,
@@ -182,7 +186,7 @@ pub(crate) fn run_shard(
         let Some(selection) = select(map.binaries.get(&binary.key), shard) else { continue };
         let args = selection.args();
         // a binary that can't list its tests fails the shard, after the others have run
-        let count = match list(root, binary, &args, skip_log, &bin_env) {
+        let count = match list(root, binary, &args, skip_log, &bin_env, limit) {
             Ok(tests) => tests.len(),
             Err(e) => {
                 eprintln!("{e}");
@@ -316,7 +320,7 @@ fn write(root: &Path, shards: usize, fresh: bool, skip_log: &Path) -> Result<(),
     let listed: Vec<_> = binaries
         .iter()
         .map(|binary| {
-            let tests = list(root, binary, &[], skip_log, &[])?;
+            let tests = list(root, binary, &[], skip_log, &[], None)?;
             let fingerprint = super::file_sha256(Path::new(&binary.exe))?;
             Ok((binary, tests, format!("{}|{fingerprint}", binary.key)))
         })
@@ -421,7 +425,7 @@ fn check(root: &Path, skip_log: &Path) -> Result<(), String> {
     let mut per_shard = vec![0usize; map.shards];
     let (mut uncovered, mut distinct, mut twice) = (Vec::new(), 0usize, 0usize);
     for binary in &binaries {
-        let tests = list(root, binary, &[], skip_log, &[])?;
+        let tests = list(root, binary, &[], skip_log, &[], None)?;
         let entry = map.binaries.get(&binary.key);
         let selections: Vec<Option<Selection>> = (1..=map.shards).map(|k| select(entry, Shard { k, n: map.shards })).collect();
         distinct += tests.len();
