@@ -490,8 +490,18 @@ impl ExtendSpace {
         let cl = t.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
         let m = l.apply(cl.map(|v| v as f32)).map(f64::from);
         let kf = f64::from(k);
-        let out_t: [f64; 3] = std::array::from_fn(|i| t[i] + (m[i] - cl[i]) * kf);
-        mul(&self.space.back, out_t.map(|v| self.transfer.decode(v) as f32)).map(enc)
+        // the excess is carried only for a finite channel (a non-finite one has none to carry: it starts from the
+        // clamped value), and a non-finite result is held to 0 before the back matrix, as `ClipSpace::hold` does, so
+        // one channel can't turn the others into NaN
+        let out_t: [f64; 3] = std::array::from_fn(|i| {
+            let base = if t[i].is_finite() { t[i] } else { cl[i] };
+            base + (m[i] - cl[i]) * kf
+        });
+        let lin = out_t.map(|v| {
+            let d = self.transfer.decode(v) as f32;
+            if d.is_finite() { d } else { 0.0 }
+        });
+        mul(&self.space.back, lin).map(enc)
     }
 }
 

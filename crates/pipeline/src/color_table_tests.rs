@@ -728,6 +728,19 @@ fn an_hdr_extend_table_carries_excess_in_its_own_encoding() {
         }
     }
 
+    // A non-finite channel keeps no excess and never turns the others into NaN: every output channel stays finite.
+    let t = color_table::decode(&table(9, scale_r, (0, 2, 1, 0.0, 2.0))).unwrap();
+    let lut = t.lut().unwrap();
+    let ext = color_table::ExtendSpace { space: t.clip_space(&OutputSpace::Srgb.from_working()), transfer: t.transfer };
+    for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        for k in [0.5f32, 1.0] {
+            let got = ext.apply(&lut, k, [bad, 0.5, 0.5]);
+            assert!(got.iter().all(|v| v.is_finite()), "k={k} {bad}: {got:?}");
+            let got = ext.apply(&lut, k, [2.0, bad, 0.5]);
+            assert!(got.iter().all(|v| v.is_finite()), "k={k} {bad}: {got:?}");
+        }
+    }
+
     // End-to-end HDR render matches direct evaluation in the table's encoding, and stays distinct
     // from SDR-only headroom carryover (which keeps the baked 0–1 table).
     let id_ext = "lut:test-table-hdr-extend-gamma18";

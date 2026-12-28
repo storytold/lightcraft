@@ -957,10 +957,14 @@ fn lut_extend(e: vec3<f32>) -> vec3<f32> {
     );
     let t0 = mul3(mat_at(F_LUT_INTO), lin);
     let t = vec3<f32>(lut_trc_enc(t0.x), lut_trc_enc(t0.y), lut_trc_enc(t0.z));
-    let cl = clamp(t, vec3<f32>(0.0), vec3<f32>(1.0));
+    // a non-finite channel (`abs(t) <= 3.4e38` is false for it, and for NaN) is looked up as 0, carries no excess
+    // (it starts from the clamped value) and a non-finite result is held to 0 before the back matrix, as the CPU does
+    let fin = abs(t) <= vec3<f32>(3.4e38);
+    let cl = select(vec3<f32>(0.0), clamp(t, vec3<f32>(0.0), vec3<f32>(1.0)), fin);
     let m = lut_apply(cl);
-    let out_t = t + (m - cl) * pf(F_LUT_AMT);
-    let out_lin = mul3(mat_at(F_LUT_BACK), vec3<f32>(lut_trc_dec(out_t.x), lut_trc_dec(out_t.y), lut_trc_dec(out_t.z)));
+    let out_t = select(cl, t, fin) + (m - cl) * pf(F_LUT_AMT);
+    let dec = vec3<f32>(lut_trc_dec(out_t.x), lut_trc_dec(out_t.y), lut_trc_dec(out_t.z));
+    let out_lin = mul3(mat_at(F_LUT_BACK), select(vec3<f32>(0.0), dec, abs(dec) <= vec3<f32>(3.4e38)));
     return vec3<f32>(
         sign(out_lin.x) * srgb_exact(abs(out_lin.x)),
         sign(out_lin.y) * srgb_exact(abs(out_lin.y)),

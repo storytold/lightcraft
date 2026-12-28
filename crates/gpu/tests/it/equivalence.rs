@@ -2365,13 +2365,19 @@ fn hdr_float_render_matches() {
     // inside it), one that extends it, and one that clips to a wider space than the output's
     // (Rec. 2020: an HDR colour inside it keeps its headroom, baked past SDR white)
     let swap = |c: [f64; 3]| [c[1], c[0], c[2]];
-    for (id, primaries, gamut) in [("lut:gpu-test-hdr-clip", 0, 0), ("lut:gpu-test-hdr-extend", 0, 1), ("lut:gpu-test-hdr-clip-2020", 4, 0)] {
-        let text = lightcraft_pipeline::color_table::decode::encode::table(9, swap, (primaries, 1, gamut, 0.0, 2.0));
+    // (the last one extends a table in its own space and curve, not sRGB's: Rec. 2020 primaries, Gamma 1.8)
+    for (id, primaries, transfer, gamut) in [
+        ("lut:gpu-test-hdr-clip", 0, 1, 0),
+        ("lut:gpu-test-hdr-extend", 0, 1, 1),
+        ("lut:gpu-test-hdr-clip-2020", 4, 1, 0),
+        ("lut:gpu-test-hdr-extend-2020-g18", 4, 2, 1),
+    ] {
+        let text = lightcraft_pipeline::color_table::decode::encode::table(9, swap, (primaries, transfer, gamut, 0.0, 2.0));
         let table = lightcraft_pipeline::color_table::decode(&text).unwrap();
         with_lut.profiles.set(id, lightcraft_pipeline::imported::Registration { table: Some(table), ..Default::default() });
     }
     // (name, edit, whether samples leave SDR)
-    let cases: [(&str, Edit, bool); 11] = [
+    let cases: [(&str, Edit, bool); 13] = [
         ("HDR vignette out", |s| s.vignette.amount = -40.0, true),
         ("HDR vignette lighten", |s| s.vignette.amount = 40.0, true),
         ("HDR saturated", saturated, true),
@@ -2433,6 +2439,25 @@ fn hdr_float_render_matches() {
             |s| {
                 s.profile.id = "lut:gpu-test-hdr-extend".into();
                 s.profile.amount = 100.0;
+            },
+            true,
+        ),
+        // a table in another space and curve than the output's, at a fractional Amount: the excess above SDR white is
+        // carried in the table's own encoding (`lut_extend`), as the CPU does (`ExtendSpace::apply`)
+        (
+            "HDR colour table that extends in its own space and curve",
+            |s| {
+                s.profile.id = "lut:gpu-test-hdr-extend-2020-g18".into();
+                s.profile.amount = 60.0;
+            },
+            true,
+        ),
+        (
+            "HDR saturated colour table that extends in its own space and curve",
+            |s| {
+                saturated(s);
+                s.profile.id = "lut:gpu-test-hdr-extend-2020-g18".into();
+                s.profile.amount = 60.0;
             },
             true,
         ),
