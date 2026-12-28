@@ -414,11 +414,20 @@ fn a_window_moved_over_the_whole_floating_album_row_blocks_release() {
     let row = rect(&h, &key);
     let ids = [h.app.session.visible_cloned()[0].0];
     let command = json!({"operation":"moveFloating","panel":"tools","rect":[row.left() - 20.0, row.top() - 40.0, 480, 500]});
+    let library = h.view.ctx.layer_id_at(row.center()).expect("Library is under the row");
     let pos = release_after_command(&mut h, &key, egui::pos2(1300.0, 500.0), &ids, command);
     let row = rect(&h, &key);
-    assert!(crate::docking::floating_frame_at(&h.view.ctx, row.left_top()));
-    assert!(crate::docking::floating_frame_at(&h.view.ctx, row.right_bottom()));
-    assert!(crate::docking::floating_frame_at(&h.view.ctx, pos));
+    for point in [row.left_top(), row.right_bottom(), pos] {
+        assert!(crate::docking::floating_frame_at(&h.view.ctx, point));
+    }
+    // once the moved window's layer has settled, one layer other than Library's is on top of the row's corners and
+    // of the pointer (Library's frame also holds these points, so the frame check above does not tell the two apart)
+    h.step();
+    let tools = h.view.ctx.layer_id_at(pos).expect("a layer is under the pointer");
+    assert_ne!(tools, library);
+    for point in [row.left_top(), row.right_bottom()] {
+        assert_eq!(h.view.ctx.layer_id_at(point), Some(tools));
+    }
     assert!(h.app.session.catalog.album(lightcraft_catalog::AlbumId(album)).unwrap().photos.is_empty());
 }
 
