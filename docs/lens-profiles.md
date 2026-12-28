@@ -95,6 +95,14 @@ length is used when the camera isn't listed or its crop factor is unknown) and t
 number (focal lengths, apertures) in the database name must appear in the EXIF name, and the lens maker must agree
 when the file names one.
 
+A panorama merged in Lightroom (`aux:IsMergedPanorama` is true in the XMP embedded in the file; a sidecar's flag
+does not count here) gets no database profile: its source frames were corrected before they were stitched (#7059).
+A correction in the file itself and a profile chosen by hand still apply. Just opening a library does not remove a
+database profile that a panorama got earlier, and neither does a render that reads the file again: a render keeps
+using the profile the catalog holds. It is removed when the catalog's copy is refreshed from the file, by a successful
+Reload from Disk or `library.refreshLensProfiles` with `all: true`, and when the desktop app looks database profiles
+up again after a database download.
+
 Some cameras record no lens model at all, only the lens specification: Nikon DSLRs write the lens's focal range and
 maximum apertures in their maker note (tag `0x0084`) and no Exif `LensModel`, whatever lens is mounted. For such a
 file the lens is looked up by a name built from the specification, `24-70mm f/2.8` (`18-55mm f/3.5-5.6`,
