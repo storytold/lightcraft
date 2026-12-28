@@ -851,7 +851,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Show/Hide Mask Section",
             [],
             None,
-            "{id?, section: tone|color|pointColor|effects|detail, enabled?: bool (default: toggle)} — the section's eye: off, its adjustments in this mask are kept but not applied",
+            "{id?, section: tone|curve|color|pointColor|effects|detail, enabled?: bool (default: toggle)} — the section's eye: off, its adjustments in this mask are kept but not applied",
             has_active,
             |s, p| {
                 let section = str_param(p, "section").ok_or_else(|| bad("mask.sectionEnabled", "missing section"))?.to_string();
