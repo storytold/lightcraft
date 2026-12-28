@@ -481,6 +481,10 @@ struct Origin {
     at: u64,
     path: String,
     depth: usize,
+    /// The place the origin row's tree hangs from.
+    place: String,
+    /// The folders below the origin that are drawn closed, with their depth: the walk lists nothing in them.
+    closed: HashMap<String, usize>,
 }
 
 /// Local's rows as built from the disclosure state, the listings held and the places; built again only when one of
@@ -575,7 +579,8 @@ fn flatten(
     // An expansion said at this row is walked by a job of its own; the folders below it are that walk's to list.
     let own = inside.open.filter(|said| said.is_open() && said.origin() == open_id);
     if open && let Some(said) = own {
-        b.origins.insert(open_id, Origin { at: said.at(), path: path.to_owned(), depth });
+        let origin = Origin { at: said.at(), path: path.to_owned(), depth, place: place.to_owned(), closed: HashMap::new() };
+        b.origins.insert(open_id, origin);
     }
     let walked_by = own.or(above.open).filter(|said| said.is_open()).map(Said::origin).filter(|origin| b.origins.contains_key(origin));
     // An expansion owns the listing at its origin as well as the rows it opened.
@@ -667,6 +672,17 @@ fn local_tree(app: &LightcraftApp, ui: &egui::Ui, now: &LocalNow) -> LocalTree {
                 .key(RESTORE)
                 .tip(crate::i18n::tr("Put the locations you removed from Local back (no files change)")),
         );
+    }
+    // a walk lists only the folders drawn open: one closed below its origin (collapsed while the origin stays
+    // expanded) is left out, with everything below it
+    for origin in b.origins.values_mut() {
+        origin.closed = b
+            .meta
+            .values()
+            .filter(|m| !m.open && m.depth < MAX_ROW_DEPTH && m.place == origin.place && m.depth > origin.depth)
+            .filter(|m| folder_within(&m.path, &origin.path))
+            .map(|m| (m.path.clone(), m.depth))
+            .collect();
     }
     // (the reveal above may have opened rows: the signature is taken after it, so the next frame keeps this build)
     let tree = LocalTree {
@@ -1378,6 +1394,13 @@ struct WalkQueue {
     busy: usize,
     /// Every folder is listed (or the walk could not start).
     done: bool,
+    /// Folders drawn closed, with their depth: nothing in them is listed ([`Origin::closed`]).
+    closed: HashMap<String, usize>,
+}
+
+/// Whether `path` is one of the `closed` folders or inside one.
+fn in_closed(closed: &HashMap<String, usize>, path: &str) -> bool {
+    !closed.is_empty() && Path::new(path).ancestors().any(|above| above.to_str().is_some_and(|above| closed.contains_key(above)))
 }
 
 impl Walk {
@@ -1395,6 +1418,24 @@ impl Walk {
         self.wake.notify_all();
     }
 
+    /// Follow the folders drawn closed now: what is queued in them is dropped, and one opened again while the walk
+    /// goes on is listed again, with what is below it.
+    fn close(&self, closed: &HashMap<String, usize>) {
+        let mut queue = self.queue();
+        if queue.closed == *closed {
+            return;
+        }
+        let reopened: Vec<(String, usize)> =
+            queue.closed.iter().filter(|(path, _)| !in_closed(closed, path)).map(|(path, depth)| (path.clone(), *depth)).collect();
+        let WalkQueue { todo, done, closed: now, .. } = &mut *queue;
+        now.clone_from(closed);
+        todo.retain(|(path, _)| !in_closed(now, path));
+        if !*done && !self.stop.load(Ordering::Acquire) {
+            todo.extend(reopened);
+        }
+        self.wake.notify_all();
+    }
+
     /// A worker: list the next folder until none is left (or the walk is stopped).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn work(&self, repaint: &egui::Context, list: fn(&str) -> Listing) {
@@ -1404,7 +1445,8 @@ impl Walk {
             fn drop(&mut self) {
                 let mut queue = self.0.queue();
                 if !self.0.stop.load(Ordering::Acquire) {
-                    queue.todo.extend(self.1.drain(..));
+                    let WalkQueue { todo, closed, .. } = &mut *queue;
+                    todo.extend(self.1.drain(..).filter(|(path, _)| !in_closed(closed, path)));
                 }
                 queue.busy = queue.busy.saturating_sub(1);
                 self.0.wake.notify_all();
@@ -1505,13 +1547,16 @@ impl Walks {
     }
 
     /// Walk the expansions drawn now and no others: a new expansion starts a walk, one said again starts it again,
-    /// and the walk of one no longer drawn stops.
+    /// and the walk of one no longer drawn stops. Each walk follows the folders drawn closed below its origin.
     fn follow(&self, ctx: &egui::Context, origins: &HashMap<egui::Id, Origin>) {
         let mut running = self.lock();
         running.retain(|id, walk| origins.get(id).is_some_and(|origin| origin.at == walk.at));
         for (id, origin) in origins {
-            if !running.contains_key(id) {
-                running.insert(*id, WalkHandle { at: origin.at, walk: self.start(ctx, origin) });
+            match running.get(id) {
+                Some(walk) => walk.walk.close(&origin.closed),
+                None => {
+                    running.insert(*id, WalkHandle { at: origin.at, walk: self.start(ctx, origin) });
+                }
             }
         }
     }
@@ -1520,7 +1565,7 @@ impl Walks {
         let todo = VecDeque::from([(origin.path.clone(), origin.depth)]);
         let walk = Arc::new(Walk {
             stop: AtomicBool::new(false),
-            queue: Mutex::new(WalkQueue { todo, busy: 0, done: false }),
+            queue: Mutex::new(WalkQueue { todo, busy: 0, done: false, closed: origin.closed.clone() }),
             wake: Condvar::new(),
             found: Mutex::default(),
         });
@@ -2467,7 +2512,10 @@ mod tests {
         let walks = super::Walks { list: hangs, ..super::Walks::default() };
         let origin = egui::Id::unique("hung-walk");
         let path = root.to_string_lossy().into_owned();
-        walks.follow(&ctx, &std::collections::HashMap::from([(origin, super::Origin { at: 1, path, depth: 0 })]));
+        walks.follow(
+            &ctx,
+            &std::collections::HashMap::from([(origin, super::Origin { at: 1, path, depth: 0, place: String::new(), closed: Default::default() })]),
+        );
         let listed = |p: &std::path::Path| super::fs_cache_peek::<super::Listing>(&ctx, "subfolders", &p.to_string_lossy()).is_some();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while !others.iter().all(|p| listed(p)) {
@@ -2531,6 +2579,79 @@ mod tests {
         panel.frame();
         assert!(panel.listed_at(&big.join("g05").join("s0")).is_none(), "nothing below the folder in hand is listed after the stop");
         assert!(panel.listed_at(&big.join("g05")).is_none(), "the listing in hand when the walk stopped is dropped");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn collapsing_a_folder_below_an_expansion_that_stays_open_stops_the_walk_in_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static HOLD_G05: AtomicBool = AtomicBool::new(true);
+        static HOLD_S: AtomicBool = AtomicBool::new(true);
+        // g05 hangs, and so does every folder one level below a g folder: all workers end up held, with the rest
+        // of that level queued
+        fn held(path: &str) -> super::Listing {
+            let p = std::path::Path::new(path);
+            let below_g = p.parent().and_then(|up| up.file_name()).is_some_and(|name| name.to_string_lossy().starts_with('g'));
+            let gate = if path.ends_with("g05") { Some(&HOLD_G05) } else { below_g.then_some(&HOLD_S) };
+            if let Some(gate) = gate {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while gate.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+            }
+            super::list_subfolders(path)
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Lib");
+        big_tree(&root);
+        let big = root.join("Big");
+        let (g05, g18, g19) = (big.join("g05"), big.join("g18"), big.join("g19"));
+        let mut panel = Panel::new(&[&root]).listing(held);
+        panel.open(&root, &root);
+        panel.expand(&root, &big);
+        let ctx = panel.ctx();
+        // (no walk before the first frame)
+        let walk = || super::walks(&ctx).lock().values().next().map(|w| w.walk.clone());
+        let queued =
+            |path: &std::path::Path| walk().is_some_and(|walk| walk.queue().todo.iter().any(|(p, _)| std::path::Path::new(p).starts_with(path)));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        // g05 is in hand and g19's folders are queued behind the held ones
+        while !(queued(&g19.join("s0")) && panel.paths().contains(&g19.to_string_lossy().into_owned())) {
+            assert!(std::time::Instant::now() < deadline, "the walk did not queue the folders in g19");
+            panel.frame();
+            std::thread::yield_now();
+        }
+        assert!(panel.listed_at(&g05).is_none(), "g05 is still in hand");
+        let close = |path: &std::path::Path, open: bool| {
+            super::super::rows::set_tree_open_at(&ctx, super::open_key(&root.to_string_lossy(), &path.to_string_lossy()), open, false);
+        };
+        // collapse g05 and g19 while Big stays expanded
+        close(&g05, false);
+        close(&g19, false);
+        panel.frame();
+        assert!(super::walks(&ctx).running(super::open_key(&root.to_string_lossy(), &big.to_string_lossy())), "Big's walk goes on");
+        assert!(!queued(&g19), "what was queued in the collapsed g19 is dropped");
+        // g05 answers: the folders it names are not queued, as it is collapsed
+        HOLD_G05.store(false, Ordering::Release);
+        while panel.listed_at(&g05).is_none() {
+            assert!(std::time::Instant::now() < deadline, "g05 never answered");
+            panel.frame();
+            std::thread::yield_now();
+        }
+        assert!(!queued(&g05), "nothing found in the collapsed g05 is queued");
+        // opened again while the walk goes on: the walk lists it again, with what is below it
+        close(&g05, true);
+        panel.frame();
+        assert!(queued(&g05), "g05, opened again, is queued again");
+        HOLD_S.store(false, Ordering::Release);
+        panel.settle();
+        assert!(panel.listed_at(&g05.join("s0")).is_some(), "the folders in the reopened g05 are listed");
+        assert!(panel.listed_at(&g18.join("s0")).is_some(), "the open folders are listed");
+        assert!(panel.listed_at(&g19.join("s0")).is_none(), "nothing in the collapsed g19 is listed");
+        // opened again after the walk ended: its rows list themselves
+        close(&g19, true);
+        panel.settle();
+        assert!(panel.listed_at(&g19.join("s0")).is_some(), "the folders in the reopened g19 are listed");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
