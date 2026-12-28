@@ -5961,6 +5961,7 @@ dependencies = [
  "lightcraft-preview",
  "lightcraft-raster",
  "lightcraft-raw",
+ "lightcraft-recycle",
  "lightcraft-scenes",
  "lightcraft-segment",
  "lightcraft-slideshow",
@@ -6214,6 +6215,13 @@ dependencies = [
  "serde",
  "sha2 0.11.3",
  "thiserror 2.0.27",
+]
+
+[[package]]
+name = "lightcraft-recycle"
+version = "0.24.0"
+dependencies = [
+ "windows 0.101.0",
 ]
 
 [[package]]

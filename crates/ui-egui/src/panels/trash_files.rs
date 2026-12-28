@@ -81,7 +81,7 @@ fn settling(app: &LightcraftApp, ask: &TrashAsk) -> f64 {
     }
 }
 
-/// Whether this build can move files to a Trash at all (not on Windows or in the browser yet).
+/// Whether this build can move files to a Trash at all (not in the browser).
 pub fn available() -> bool {
     lightcraft_engine::trash::available()
 }

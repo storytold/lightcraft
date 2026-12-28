@@ -1,0 +1,263 @@
+//! The shell's file operation and the Win32 calls around it. Every `unsafe` block is such a call;
+//! the module's functions are safe.
+#![allow(unsafe_code)]
+
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use windows::Win32::Foundation::{E_ABORT, MAX_PATH};
+use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, MOVE_FILE_FLAGS, MoveFileExW};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::Win32::UI::Shell::{
+    COPYENGINE_E_ACCESS_DENIED_SRC, COPYENGINE_E_RECYCLE_BIN_NOT_FOUND, COPYENGINE_E_RECYCLE_PATH_TOO_LONG, COPYENGINE_E_RECYCLE_SIZE_TOO_BIG,
+    COPYENGINE_E_SHARING_VIOLATION_SRC, FOF_ALLOWUNDO, FOF_NO_CONNECTED_ELEMENTS, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING,
+    FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FileOperation, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem,
+    SHCreateItemFromParsingName, SIGDN_FILESYSPATH, TSF_DELETE_RECYCLE_IF_POSSIBLE,
+};
+use windows::core::{HRESULT, PCWSTR, Ref, Result, implement_decl};
+
+use crate::Error;
+
+/// `GetDriveTypeW` for a network share.
+const DRIVE_REMOTE: u32 = 4;
+
+fn wide(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain([0]).collect()
+}
+
+/// COM on this thread, for as long as this value lives.
+struct Com;
+
+impl Com {
+    fn start() -> Result<Self> {
+        // SAFETY: a plain call. It is paired with the `CoUninitialize` in `drop` only when it worked.
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.ok()?;
+        Ok(Self)
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        // SAFETY: pairs with the successful `CoInitializeEx` of `start`, on the same thread (`run`
+        // makes and drops it), after every COM object `run` made is gone.
+        unsafe { CoUninitialize() }
+    }
+}
+
+/// What the shell said about the one file.
+#[derive(Default)]
+struct Said {
+    /// It was about to delete the file for good, and was stopped.
+    not_the_bin: bool,
+    /// How the move ended, and the file's new place.
+    moved: Option<(HRESULT, Option<PathBuf>)>,
+}
+
+/// Follows the operation: lets it go on only when the file goes to the Recycle Bin.
+struct Watch(Arc<Mutex<Said>>);
+
+implement_decl! {
+    impl Watch as Watch_Impl: [IFileOperationProgressSink]
+}
+
+impl IFileOperationProgressSink_Impl for Watch_Impl {
+    fn PreDeleteItem(&self, flags: u32, _item: Ref<IShellItem>) -> Result<()> {
+        if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 != 0 {
+            return Ok(());
+        }
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).not_the_bin = true;
+        // (an error here cancels the operation before the file is touched)
+        Err(E_ABORT.into())
+    }
+
+    fn PostDeleteItem(&self, _flags: u32, _item: Ref<IShellItem>, ended: HRESULT, now: Ref<IShellItem>) -> Result<()> {
+        let at = now.as_ref().and_then(path_of);
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).moved = Some((ended, at));
+        Ok(())
+    }
+
+    fn StartOperations(&self) -> Result<()> {
+        Ok(())
+    }
+    fn FinishOperations(&self, _: HRESULT) -> Result<()> {
+        Ok(())
+    }
+    fn PreRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+    fn PostRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> Result<()> {
+        Ok(())
+    }
+    fn PreMoveItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+    fn PostMoveItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> Result<()> {
+        Ok(())
+    }
+    fn PreCopyItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+    fn PostCopyItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> Result<()> {
+        Ok(())
+    }
+    fn PreNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+    fn PostNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR, _: &PCWSTR, _: u32, _: HRESULT, _: Ref<IShellItem>) -> Result<()> {
+        Ok(())
+    }
+    fn UpdateProgress(&self, _: u32, _: u32) -> Result<()> {
+        Ok(())
+    }
+    fn ResetTimer(&self) -> Result<()> {
+        Ok(())
+    }
+    fn PauseTimer(&self) -> Result<()> {
+        Ok(())
+    }
+    fn ResumeTimer(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Where a shell item is on the disk.
+fn path_of(item: &IShellItem) -> Option<PathBuf> {
+    // SAFETY: the shell hands back a NUL-terminated string of its own, read once and then freed
+    // with `CoTaskMemFree`, as `GetDisplayName` asks.
+    unsafe {
+        let name = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = PathBuf::from(std::ffi::OsString::from_wide(name.as_wide()));
+        CoTaskMemFree(Some(name.as_ptr().cast()));
+        Some(path)
+    }
+}
+
+/// Moves the file at `path` (absolute, no `\\?\`) to the Recycle Bin. Called on a thread of its own.
+pub(crate) fn recycle(path: &Path) -> std::result::Result<Option<PathBuf>, Error> {
+    let said = Arc::new(Mutex::new(Said::default()));
+    let ran = run(path, &said);
+    let said = std::mem::take(&mut *said.lock().unwrap_or_else(PoisonError::into_inner));
+    if said.not_the_bin {
+        return Err(Error::NoBin);
+    }
+    match (said.moved, ran) {
+        (Some((ended, at)), _) if ended.is_ok() => Ok(at),
+        (Some((ended, _)), _) => Err(why(ended)),
+        (None, Err(e)) => Err(why(e.code())),
+        (None, Ok(())) => Err(Error::Failed("Windows did not move the file to the Recycle Bin".into())),
+    }
+}
+
+fn run(path: &Path, said: &Arc<Mutex<Said>>) -> Result<()> {
+    let _com = Com::start()?;
+    let name = wide(path);
+    let watch: IFileOperationProgressSink = Watch(Arc::clone(said)).into();
+    // SAFETY: `name` is NUL-terminated and outlives the calls; the interfaces are kept alive by
+    // their own values until after `PerformOperations`, which returns when the operation is over.
+    unsafe {
+        let operation: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+        // no windows and no questions, but for one: a file the shell finds too large for the bin gets
+        // past `PreDeleteItem`, and would be deleted for good without a word if it were not for
+        // `FOF_WANTNUKEWARNING`, with which Windows asks (`limits` finds such a file first)
+        operation.SetOperationFlags(
+            FOF_ALLOWUNDO
+                | FOFX_RECYCLEONDELETE
+                | FOF_NOCONFIRMATION
+                | FOF_NOERRORUI
+                | FOF_SILENT
+                | FOF_NO_CONNECTED_ELEMENTS
+                | FOFX_EARLYFAILURE
+                | FOF_WANTNUKEWARNING,
+        )?;
+        let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None)?;
+        operation.DeleteItem(&item, &watch)?;
+        operation.PerformOperations()
+    }
+}
+
+/// Why the shell didn't move the file, from its answer.
+fn why(code: HRESULT) -> Error {
+    if code == COPYENGINE_E_RECYCLE_BIN_NOT_FOUND {
+        return Error::NoBin;
+    }
+    // (the shell's own codes have no message in the system)
+    Error::Failed(match code {
+        COPYENGINE_E_SHARING_VIOLATION_SRC => "another app is using the file".into(),
+        COPYENGINE_E_ACCESS_DENIED_SRC => "Windows doesn't allow moving the file".into(),
+        COPYENGINE_E_RECYCLE_SIZE_TOO_BIG => crate::TOO_LARGE.into(),
+        COPYENGINE_E_RECYCLE_PATH_TOO_LONG => "its path is too long for the Recycle Bin".into(),
+        code => match code.message().trim() {
+            "" => format!("Windows could not move the file to the Recycle Bin (error {:#010x})", code.0),
+            message => message.to_owned(),
+        },
+    })
+}
+
+/// The top of the disk that holds `path`, NUL-terminated.
+fn top_of(path: &Path) -> Option<Vec<u16>> {
+    let name = wide(path);
+    let mut top = vec![0u16; name.len().max(MAX_PATH as usize)];
+    // SAFETY: `name` is NUL-terminated, and `top` is given with its true length; both outlive the call.
+    unsafe { GetVolumePathNameW(PCWSTR(name.as_ptr()), &mut top) }.is_ok().then_some(top)
+}
+
+/// Whether the disk that holds `folder` is a network share.
+pub(crate) fn on_network(folder: &Path) -> bool {
+    // SAFETY: `top` is NUL-terminated and outlives the call.
+    top_of(folder).is_some_and(|top| unsafe { GetDriveTypeW(PCWSTR(top.as_ptr())) } == DRIVE_REMOTE)
+}
+
+/// What the person set for the Recycle Bin of one disk (its Properties window in Explorer).
+pub(crate) struct Limits {
+    /// "Don't move files to the Recycle Bin. Remove files immediately when deleted."
+    pub(crate) off: bool,
+    /// The largest file the bin takes, in bytes.
+    pub(crate) largest: u64,
+}
+
+/// The settings of the Recycle Bin for the disk that holds `path`. `None`: Windows has none noted.
+pub(crate) fn limits(path: &Path) -> Option<Limits> {
+    let top = top_of(path)?;
+    let mut volume = [0u16; 64];
+    // SAFETY: `top` is NUL-terminated and ends in a backslash, as `GetVolumePathNameW` leaves it, and
+    // `volume` is given with its true length; both outlive the call.
+    unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(top.as_ptr()), &mut volume) }.ok()?;
+    // (`\\?\Volume{…}\`)
+    let volume = String::from_utf16_lossy(&volume);
+    let id = &volume[volume.find('{')?..=volume.find('}')?];
+    let key = format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{id}");
+    let megabytes = setting(&key, "MaxCapacity")?;
+    Some(Limits { off: setting(&key, "NukeOnDelete").is_some_and(|on| on != 0), largest: u64::from(megabytes) << 20 })
+}
+
+/// A number from the person's part of the registry.
+fn setting(key: &str, name: &str) -> Option<u32> {
+    let (key, name) = (wide(Path::new(key)), wide(Path::new(name)));
+    let (mut value, mut size) = (0u32, size_of::<u32>() as u32);
+    // SAFETY: both names are NUL-terminated; `value` has the `size` bytes it is given with, and
+    // `RRF_RT_REG_DWORD` lets nothing but a 32-bit number through. All outlive the call.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(key.as_ptr()),
+            PCWSTR(name.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut value).cast()),
+            Some(&raw mut size),
+        )
+    };
+    read.is_ok().then_some(value)
+}
+
+/// Renames `from` to `to` on the same disk; fails when something is at `to`.
+pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    let (from, to) = (wide(from), wide(to));
+    // SAFETY: both strings are NUL-terminated and outlive the call. Without flags it neither
+    // replaces a file nor copies one to another disk.
+    unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), MOVE_FILE_FLAGS(0)) }.map_err(|_| std::io::Error::last_os_error())
+}

@@ -1,0 +1,125 @@
+//! The real Recycle Bin of this Windows user. Each test moves small files of its own and takes them
+//! out again, so nothing is left there.
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use crate::trash::{Bin, BinError, SystemBin};
+
+/// A folder of the test's own, removed at the end.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("lc-recycle-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn file(&self, name: &str, text: &str) -> PathBuf {
+        let path = self.0.join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// `path` in the Recycle Bin, and where. `None`: this disk has none, so there is nothing to test.
+fn recycled(path: &Path) -> Option<PathBuf> {
+    match SystemBin.trash(path) {
+        Ok(at) => Some(at.expect("Windows says where the file is")),
+        Err(BinError::NoTrash) => {
+            lightcraft_testkit::skip!(System, "the temporary folder's disk has no Recycle Bin");
+            None
+        }
+        Err(e) => panic!("{e:?}"),
+    }
+}
+
+/// The files the bin keeps for one item: the file itself, and Explorer's note about it.
+fn kept_for(at: &Path) -> Vec<PathBuf> {
+    let id = at.file_name().unwrap().to_str().unwrap()[2..].to_owned();
+    std::fs::read_dir(at.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.get(2..) == Some(&id)))
+        .collect()
+}
+
+#[test]
+fn a_file_goes_to_the_recycle_bin_and_comes_back() {
+    let folder = Folder::new("round");
+    // (a second one of the same name: the bin holds both)
+    let photo = folder.file("Ünï 日本 & 1.nef", "first");
+    let Some(first) = recycled(&photo) else { return };
+    assert!(!photo.exists() && first.exists());
+    folder.file("Ünï 日本 & 1.nef", "second");
+    let second = recycled(&photo).unwrap();
+    assert_ne!(first, second);
+    assert_eq!(kept_for(&first).len(), 2, "the file and Explorer's note: {:?}", kept_for(&first));
+
+    // a file that is at the place by now is not replaced
+    folder.file("Ünï 日本 & 1.nef", "newer");
+    SystemBin.put_back(&first, &photo).unwrap_err();
+    assert_eq!(std::fs::read_to_string(&photo).unwrap(), "newer");
+    assert_eq!(kept_for(&first).len(), 2, "still in the bin, as Explorer lists it");
+
+    // the folder was left empty and is gone: it is made again
+    std::fs::remove_file(&photo).unwrap();
+    std::fs::remove_dir(&folder.0).unwrap();
+    SystemBin.put_back(&first, &photo).unwrap();
+    assert_eq!(std::fs::read_to_string(&photo).unwrap(), "first");
+    SystemBin.put_back(&second, &folder.0.join("2.nef")).unwrap();
+    assert!(kept_for(&first).is_empty() && kept_for(&second).is_empty(), "no note of a file that isn't there");
+}
+
+/// The shell deletes a file that is larger than the bin for good, saying it went well.
+#[test]
+fn a_file_too_large_for_the_recycle_bin_stays() {
+    let folder = Folder::new("large");
+    let small = folder.file("small.nef", "x");
+    // (Windows notes the bin's size when the bin is first used)
+    let Some(at) = recycled(&small) else { return };
+    SystemBin.put_back(&at, &small).unwrap();
+    let movie = folder.file("movie.mov", "");
+    // sparse, so it takes no room: far more than a bin takes on any disk it can be on
+    let sparse = std::process::Command::new("fsutil").args(["sparse", "setflag"]).arg(&movie).output();
+    let sized = sparse.is_ok_and(|o| o.status.success()) && std::fs::OpenOptions::new().write(true).open(&movie).unwrap().set_len(15 << 40).is_ok();
+    if !sized {
+        lightcraft_testkit::skip!(System, "the temporary folder's disk can't hold a sparse file");
+        return;
+    }
+    // (Windows asks before it deletes such a file, and nobody is here to answer)
+    let (said, answer) = mpsc::channel();
+    let asked = movie.clone();
+    std::thread::spawn(move || said.send(SystemBin.trash(&asked)));
+    let answer = answer.recv_timeout(Duration::from_secs(60)).expect("refused without a question");
+    assert!(matches!(&answer, Err(BinError::Failed(why)) if why.contains("too large")), "only this file, not the disk's others: {answer:?}");
+    assert!(movie.exists());
+}
+
+/// The shell would take the file with the shortened name for it.
+#[test]
+fn a_file_whose_name_ends_in_a_dot_is_not_taken_for_its_neighbour() {
+    let folder = Folder::new("dot");
+    let neighbour = folder.file("1.nef", "x");
+    let dotted = folder.0.canonicalize().unwrap().join("1.nef.");
+    std::fs::write(&dotted, "y").unwrap();
+    assert!(matches!(SystemBin.trash(&dotted), Err(BinError::Failed(_))));
+    assert!(neighbour.exists() && dotted.exists());
+    std::fs::remove_file(&dotted).unwrap();
+}
+
+#[test]
+fn a_folder_does_not_go_to_the_recycle_bin() {
+    let folder = Folder::new("folder");
+    assert!(matches!(SystemBin.trash(&folder.0), Err(BinError::Failed(_))));
+    assert!(folder.0.exists());
+}

@@ -418,6 +418,15 @@
   been relinked to another raw and would have stayed as it was. Only copies on the photo's own file count now
   (issue #7207).
 
+### Move files to the Recycle Bin on Windows
+- **Move Files to Trash…** now works on Windows, where it was unavailable: the photo leaves the library, and its file and
+  its unshared XMP sidecar go to the Recycle Bin. Undo puts them back in their folder, and Explorer can restore
+  them too. Agents and scripts can do the same with `photo.trashFiles` and with `library.emptyRecentlyDeleted`
+  and `files: "trash"` (issue #1849).
+- Windows deletes a file for good when it can't put it in the Recycle Bin. LightCraft doesn't let it: a photo on a
+  network share, or on a disk whose Recycle Bin is turned off, stays where it is, and a separate question asks before
+  its file is erased. A file larger than the Recycle Bin stays too, and the message says why.
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory

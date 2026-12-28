@@ -69,6 +69,7 @@ fs4 = { workspace = true }
 dirs = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
+lightcraft-recycle = { workspace = true }
 winapi-util = { workspace = true }
 
 [build-dependencies]

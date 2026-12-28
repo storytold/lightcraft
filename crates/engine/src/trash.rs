@@ -6,7 +6,8 @@
 //! - macOS: the Finder's Trash (`NSFileManager`), which says where the file went, so undo can
 //!   put it back.
 //! - Linux and the other Unixes: the freedesktop.org Trash ([`xdg`]), likewise.
-//! - Windows and the web: not yet. Asking is refused, and no file is touched.
+//! - Windows: the Recycle Bin (`lightcraft_recycle`), likewise.
+//! - The web: there is none. Asking is refused, and no file is touched.
 //!
 //! A disk without a Trash (many network shares) answers [`BinError::NoTrash`]: the file stays,
 //! and only an explicit second question may erase it ([`Bin::erase`]).
@@ -15,9 +16,9 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-/// Whether this build has a Trash to move files to (not on Windows or in the browser yet).
+/// Whether this build has a Trash to move files to (not in the browser).
 pub fn available() -> bool {
-    cfg!(all(unix, not(target_arch = "wasm32")))
+    cfg!(any(unix, windows))
 }
 
 /// How many photos one `photo.trashFiles` call may name.
@@ -67,8 +68,8 @@ pub trait Bin: Send + Sync {
         std::fs::remove_file(path)
     }
 
-    /// Whether this Trash can take files at all here (the system's can't on Windows or in the
-    /// browser yet: asking is then refused before any photo leaves the library).
+    /// Whether this Trash can take files at all here (the system's can't in the
+    /// browser: asking is then refused before any photo leaves the library).
     fn works_here(&self) -> bool {
         true
     }
@@ -97,11 +98,16 @@ impl Bin for SystemBin {
     fn trash_here(&self, folder: &Path) -> TrashHere {
         system_trash_here(folder)
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(any(windows, all(unix, not(target_os = "macos"))))]
     fn put_back(&self, at: &Path, to: &Path) -> std::io::Result<()> {
         move_back(at, to)?;
         // the Trash's note about it goes with it (the file is back either way: a note that
         // can't be removed is written to the log, not reported as a file that stayed out)
+        #[cfg(windows)]
+        if let Err(e) = lightcraft_recycle::remove_note(at) {
+            log::warn!("{}: the Recycle Bin's note about a file put back can't be removed: {e}", at.display());
+        }
+        #[cfg(unix)]
         if let Some(info) = xdg::info_of(at)
             && let Err(e) = std::fs::remove_file(&info)
         {
@@ -151,9 +157,13 @@ fn rename_no_replace(a: &Path, b: &Path) -> std::io::Result<()> {
             Err(e) => return Err(e.into()),
         }
     }
+    #[cfg(windows)]
+    return lightcraft_recycle::rename_no_replace(a, b);
+    #[cfg(not(windows))]
     link_no_replace(a, b)
 }
 
+#[cfg(not(windows))]
 fn link_no_replace(a: &Path, b: &Path) -> std::io::Result<()> {
     std::fs::hard_link(a, b)?;
     std::fs::remove_file(a).inspect_err(|_| {
@@ -164,8 +174,8 @@ fn link_no_replace(a: &Path, b: &Path) -> std::io::Result<()> {
 /// A folder is not moved to the Trash, only a file (a link goes as the link): a folder found
 /// where a photo's file was, such as at a redo after the file was replaced, is refused before the
 /// move and stays where it is. One put there during the move itself goes to the Trash whole, and
-/// can be put back: neither system can be asked to move only a file.
-#[cfg(unix)]
+/// can be put back: no system can be asked to move only a file.
+#[cfg(any(unix, windows))]
 fn refuse_folder(path: &Path) -> Result<(), BinError> {
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.is_dir() => Err(BinError::Failed(format!("{}: is a folder, and only files go to the Trash: nothing was changed", path.display()))),
@@ -742,17 +752,26 @@ fn system_trash_here(folder: &Path) -> TrashHere {
     }
 }
 
-#[cfg(any(not(unix), target_arch = "wasm32"))]
+#[cfg(windows)]
+fn system_trash(path: &Path) -> Result<Option<PathBuf>, BinError> {
+    refuse_folder(path)?;
+    lightcraft_recycle::recycle(path).map_err(|e| match e {
+        lightcraft_recycle::Error::NoBin => BinError::NoTrash,
+        lightcraft_recycle::Error::Failed(why) => BinError::Failed(why),
+    })
+}
+
+#[cfg(windows)]
+fn system_trash_here(folder: &Path) -> TrashHere {
+    if lightcraft_recycle::on_network(folder) { TrashHere::No } else { TrashHere::Unknown }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn system_trash_here(_folder: &Path) -> TrashHere {
     TrashHere::Unknown
 }
 
-#[cfg(not(any(unix, target_arch = "wasm32")))]
-fn system_trash(_path: &Path) -> Result<Option<PathBuf>, BinError> {
-    Err(BinError::Failed("moving files to the Recycle Bin is not available on Windows yet: nothing was changed".into()))
-}
-
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(any(unix, windows)))]
 fn system_trash(_path: &Path) -> Result<Option<PathBuf>, BinError> {
     Err(BinError::Failed("there is no Trash in the browser: nothing was changed".into()))
 }
