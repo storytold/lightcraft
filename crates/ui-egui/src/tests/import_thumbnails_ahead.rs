@@ -114,8 +114,18 @@ impl Card {
         }
     }
 
+    /// Run frames until every thumbnail is loaded. A file still read for a tile scrolled away keeps rows ahead from being
+    /// asked for, but not the window from settling: the frame after it ended asks for them.
     fn settle(&mut self) {
-        assert!(self.h.settle(T));
+        loop {
+            assert!(self.h.settle(T));
+            let (done, asked) = (self.h.app.renderer.imports_done(), self.h.app.renderer.import_jobs_built);
+            self.h.step();
+            if done && self.h.app.renderer.import_jobs_built == asked {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     fn request(&mut self, method: &str, params: serde_json::Value) {
@@ -393,8 +403,13 @@ fn import_thumbnails_scrolled_away_as_they_start_leave_workers_free() {
         jobs.show([100].into());
         let waiting = started.iter().skip(running).filter(|job| job.start_in_background(most)).count();
         assert_eq!(waiting + running, most, "{running} of {workers} ran already");
+        if waiting == most {
+            // (they can still wait for memory once their tiles are in view)
+            jobs.show((0..workers).collect());
+            assert!(!jobs.list(workers).start_in_background(most), "no more start beside them");
+        }
         drop(started);
-        assert!(jobs.list(0).start_in_background(most), "those that ended make room");
+        assert!(jobs.list(workers).start_in_background(most), "those that ended make room");
     }
 }
 

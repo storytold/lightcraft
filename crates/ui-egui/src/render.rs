@@ -592,6 +592,8 @@ struct ListedImport {
     tile: Option<u32>,
     /// Whether a worker has it.
     started: bool,
+    /// Whether it was started as background work, which it stays.
+    background: bool,
 }
 
 impl ListedImport {
@@ -607,7 +609,7 @@ impl ImportJobs {
 
     pub(crate) fn list(self: &Arc<Self>, tile: u32) -> ImportJob {
         let id = lightcraft_preview::next_tick();
-        self.lock().listed.insert(id, ListedImport { tile: Some(tile), started: false });
+        self.lock().listed.insert(id, ListedImport { tile: Some(tile), started: false, background: false });
         ImportJob(self.clone(), id)
     }
 
@@ -631,15 +633,16 @@ pub(crate) struct ImportJob(Arc<ImportJobs>, u64);
 
 impl ImportJob {
     /// Whether the job, about to run, is background work, which waits while others hold the memory: when its tile is out
-    /// of view by now, and fewer than `most` jobs of such tiles run already. More than that were asked for while in view,
-    /// and must not wait on the workers the tiles in view need.
+    /// of view by now, and fewer than `most` jobs run already that are background work or of such tiles. More than that
+    /// were asked for while in view, and must not wait on the workers the tiles in view need.
     pub(crate) fn start_in_background(&self, most: usize) -> bool {
         let mut jobs = self.0.lock();
         let ImportJobList { in_view, listed } = &mut *jobs;
-        let room = listed.values().filter(|job| job.started && !job.is_in(in_view)).count() < most;
+        let room = listed.values().filter(|job| job.started && (job.background || !job.is_in(in_view))).count() < most;
         let Some(job) = listed.get_mut(&self.1) else { return false };
         job.started = true;
-        room && !job.is_in(in_view)
+        job.background = room && !job.is_in(in_view);
+        job.background
     }
 }
 
@@ -3487,6 +3490,12 @@ impl Renderer {
             return kept;
         }
         import_kept_bytes(lightcraft_engine::memory::budget())
+    }
+
+    /// Whether no import thumbnail waits or runs, those of tiles scrolled away included.
+    #[cfg(test)]
+    pub(crate) fn imports_done(&self) -> bool {
+        self.import_jobs.lock().listed.is_empty()
     }
 
     /// The import tiles in view.
