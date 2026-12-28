@@ -233,7 +233,7 @@ pub(crate) struct Cx<'a> {
     completed: Option<Buf>,
     partial_crop: bool,
     /// Buffers shared with other renders that recorded commands read from (the resident grain
-    /// tables): kept until those commands are submitted. Declared after `enc`, so an unsubmitted
+    /// tables, the planes a brush kept): kept until those commands are submitted. Declared after `enc`, so an unsubmitted
     /// encoder is dropped before them.
     held: Vec<std::sync::Arc<Buf>>,
 }
@@ -2334,6 +2334,10 @@ fn paint_brush(
         total += d.dabs.len();
         work += stroke_work(&d, w, h);
         if total > MAX_BRUSH_DABS || (total > MAX_DABS && work > MAX_BRUSH_WORK) {
+            // the CPU paints it from here on: what this component kept can't be used again
+            if keep && let Some(c) = kept.as_mut() {
+                c.painted.retain(|p| p.by != by);
+            }
             return None;
         }
         dabs.push(d);
@@ -2598,6 +2602,8 @@ fn masks(
                         // on a copy: what is kept is not inverted
                         own = own.map(|plane| {
                             let inverted = cx.copy(&plane);
+                            // (a plane kept earlier: another render may drop it before the submit)
+                            cx.held.push(plane.clone());
                             let bufs = [None, None, None, Some(&comp_plane), Some(&inverted)];
                             cx.run("finalize", &[n as u32, 0, 0, 1, 1f32.to_bits()], &bufs, groups1(n));
                             Arc::new(inverted)
@@ -2652,8 +2658,9 @@ fn masks(
                 }
                 _ => None,
             };
+            let painted = own.is_some();
             let plane = match kind {
-                _ if own.is_some() => own,
+                _ if painted => own,
                 Some(k) => {
                     p[2] = k;
                     let aux = (!aux.is_empty()).then(|| cx.gpu.upload(&aux));
@@ -2676,6 +2683,13 @@ fn masks(
             let cbuf = plane.as_deref().unwrap_or(&comp_plane);
             let k = [n as u32, 0, mi as u32, op];
             cx.run("combine", &k, &[None, None, None, Some(cbuf), Some(&alpha)], groups1(n));
+            // a brush plane may be one kept earlier (see `paint_brush`): keep it until the submit
+            if painted
+                && kept.is_some()
+                && let Some(plane) = &plane
+            {
+                cx.held.push(plane.clone());
+            }
         }
         if m.refine > 0.0 {
             // Refine Edges (`masks::evaluate_one`): the combined alpha follows the photo's edges,
