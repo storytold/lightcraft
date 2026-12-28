@@ -954,7 +954,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
-    use super::{DRIVE_ALMOST_FULL, Notice, PromptKey, gpu_notice, prepare_ui_pass, prompt_allows_event, prompt_key};
+    use super::{DRIVE_ALMOST_FULL, GivenUp, Notice, PromptKey, gpu_notice, prepare_ui_pass, prompt_allows_event, prompt_key};
 
     /// A cancelled Immich run stays unfinished until its last poll. Quit Anyway must not meet the
     /// same warning again on the close-request frames that follow the accepted task warning.
