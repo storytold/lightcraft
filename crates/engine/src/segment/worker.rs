@@ -104,6 +104,8 @@ pub struct Outcome {
     pub superseded: bool,
     /// Something the user should know besides the result ([`GPU_FAILED`]).
     pub notice: Option<String>,
+    /// Which weights answered (for a remote worker, the local ones when it did).
+    pub weights: Stamp,
 }
 
 /// The notice of the job after which the model runs on the CPU.
@@ -148,6 +150,8 @@ impl From<lightcraft_segment::Error> for Failure {
 /// Counters the session reads without locking.
 #[derive(Default)]
 pub struct Shared {
+    /// A finished job is no longer pending and its reply is not out yet.
+    sending: AtomicBool,
     /// Requests other than detail passes, queued or running.
     pub pending: AtomicUsize,
     /// Detail passes queued or running.
@@ -342,6 +346,12 @@ impl Worker {
         if self.dead() { 0 } else { self.shared.pending.load(Ordering::SeqCst) }
     }
 
+    /// No request is queued or running, and every reply is out.
+    pub fn settled(&self) -> bool {
+        // (in this order: a job raises `sending` before it stops being pending)
+        self.pending() == 0 && !self.shared.sending.load(Ordering::SeqCst)
+    }
+
     pub fn detail(&self) -> usize {
         if self.dead() { 0 } else { self.shared.detail.load(Ordering::SeqCst) }
     }
@@ -434,12 +444,32 @@ struct State {
     held: Option<Arc<()>>,
 }
 
-/// Which weights are in `dir`: their size and time, `None` without any.
-pub(super) type Stamp = Option<(u64, std::time::SystemTime)>;
+/// Which weights are in `dir`: their size and time and which file they are, `None` without any. A copy can keep the size
+/// and the time, but it is another file, or one that changed since.
+pub(super) type Stamp = Option<(u64, std::time::SystemTime, (u64, i64, i64))>;
+
+/// Which file `m` is and when it last changed in any way.
+#[cfg(unix)]
+fn identity(m: &std::fs::Metadata) -> (u64, i64, i64) {
+    use std::os::unix::fs::MetadataExt as _;
+    (m.ino(), m.ctime(), m.ctime_nsec())
+}
+
+/// When the file was created: a copy keeps the time it was modified, not this one.
+#[cfg(windows)]
+fn identity(m: &std::fs::Metadata) -> (u64, i64, i64) {
+    use std::os::windows::fs::MetadataExt as _;
+    (m.creation_time(), 0, 0)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn identity(_: &std::fs::Metadata) -> (u64, i64, i64) {
+    (0, 0, 0)
+}
 
 pub(super) fn stamp(dir: &Path) -> Stamp {
     let m = std::fs::metadata(dir.join(lightcraft_segment::WEIGHTS_FILE)).ok()?;
-    Some((m.len(), m.modified().ok()?))
+    Some((m.len(), m.modified().ok()?, identity(&m)))
 }
 
 /// Whether `later` makes `job` pointless (it asks for the same selection again).
@@ -484,7 +514,7 @@ fn run(rx: &mpsc::Receiver<Job>, shared: &Shared, idle: Duration, metal: bool) {
         let done = Done(if is_detail { &shared.detail } else { &shared.pending });
         if queue.iter().any(|later| supersedes(later, &job)) {
             drop(done);
-            let _ = job.reply.send(Outcome { tag: job.tag, result: Ok(None), superseded: true, notice: None });
+            let _ = job.reply.send(Outcome { tag: job.tag, result: Ok(None), superseded: true, notice: None, weights: None });
             continue;
         }
         // on candle's GPU: what a retry on the CPU needs (running the job takes them)
@@ -522,8 +552,12 @@ fn run(rx: &mpsc::Receiver<Job>, shared: &Shared, idle: Duration, metal: bool) {
             state.cache = None;
         }
         shared.loaded.store(state.model.is_some() || state.remote.is_some(), Ordering::SeqCst);
+        let weights = if remote::configured().is_some() { stamp(&job.dir) } else { state.stamp };
+        // (between the two, the worker is neither busy nor done)
+        shared.sending.store(true, Ordering::SeqCst);
         drop(done);
-        let _ = job.reply.send(Outcome { tag: job.tag, result, superseded: false, notice });
+        let _ = job.reply.send(Outcome { tag: job.tag, result, superseded: false, notice, weights });
+        shared.sending.store(false, Ordering::SeqCst);
     }
 }
 

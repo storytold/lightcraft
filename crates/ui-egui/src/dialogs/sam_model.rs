@@ -186,6 +186,7 @@ pub(super) fn sam_model_body(app: &mut LightcraftApp, ui: &mut egui::Ui, then: O
         } else {
             "Subject, Sky and Describe masks use SAM 3, Meta's segmentation model. It isn't part of LightCraft, and everything else works without it. Object masks need a larger download from Meta."
         }));
+        app.ui.sam_offered = Some(bytes);
         sam_size(app, ui, bytes);
         sam_license(app, ui);
     } else {

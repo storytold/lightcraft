@@ -170,7 +170,7 @@ fn paste_expands_only_mask_structure_and_prompts() {
 
 #[cfg(feature = "sam")]
 fn outcome(result: std::result::Result<Option<SegMask>, String>) -> worker::Outcome {
-    worker::Outcome { tag: Tag::Wait, result, superseded: false, notice: None }
+    worker::Outcome { tag: Tag::Wait, result, superseded: false, notice: None, weights: None }
 }
 
 #[cfg(feature = "sam")]

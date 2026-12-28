@@ -388,8 +388,11 @@ impl Pending {
 
     /// Fill in a worker's answer and remember it for identical selections.
     fn answer(&mut self, s: &mut Session, flight: Flight, outcome: worker::Outcome) -> std::result::Result<(), String> {
+        // (the weights that answered, not those there when it was asked: they can have been replaced in between)
+        let weights = outcome.weights;
         let seg = self.accept(flight.selection, outcome)?;
-        if let Some(key) = flight.memo {
+        if let Some((photo, _, request)) = flight.memo {
+            let key = (photo, weights, request);
             s.segmenter.memo.insert(key, seg);
         }
         Ok(())

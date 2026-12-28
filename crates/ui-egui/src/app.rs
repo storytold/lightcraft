@@ -1220,7 +1220,16 @@ impl LightcraftApp {
             return;
         }
         self.ui.legacy_subject_noticed = true;
-        self.sam_notice(if self.session.segmenter.installed() || self.session.segmenter.remote_endpoint().is_some() {
+        if self.session.segmenter.remote_endpoint().is_some() {
+            // (nothing to install here: the masks are made there)
+            let until = self.tick_now() + LEGACY_SKY_NOTICE_SECONDS;
+            let text = i18n::tr(
+                "Nobody was found, so Subject used basic detection. The remote worker needs the whole SAM 3 model to select other subjects.",
+            );
+            self.ui.toast = Some((text.to_string(), until, None));
+            return;
+        }
+        self.sam_notice(if self.session.segmenter.installed() {
             "Nobody was found, so Subject used basic detection. The whole SAM 3 model can select other subjects."
         } else {
             "Subject used basic detection. Install the SAM 3 model for better results."
@@ -1424,6 +1433,7 @@ impl LightcraftApp {
     /// Open the dialog offering the SAM 3 download (never downloads by itself).
     pub fn offer_sam_download(&mut self, then: Option<(&str, &str)>) {
         if self.ui.dialog.is_none() || matches!(self.ui.dialog, Some(state::Dialog::SamModel { .. })) {
+            self.ui.sam_offered = None;
             self.ui.dialog = Some(state::Dialog::SamModel { then: then.map(|(k, o)| (k.to_string(), o.to_string())), error: None });
         }
     }
@@ -1431,6 +1441,7 @@ impl LightcraftApp {
     /// Open the SAM 3 model's setup for its own sake, not for a mask to start afterwards. It takes the place of
     /// Settings, where it is opened from.
     pub fn open_sam_setup(&mut self) {
+        self.ui.sam_offered = None;
         self.ui.dialog = Some(state::Dialog::SamModel { then: None, error: None });
     }
 

@@ -750,6 +750,10 @@ pub fn specs() -> Vec<CommandSpec> {
                         .rposition(|x| matches!(x.shape, MaskShape::Object { .. } | MaskShape::Prompt { .. }))
                         .ok_or_else(|| bad(c, "the mask has no Object or Describe selection"))?,
                 };
+                // (checked here: in the background a refusal would only reach the log)
+                if m.components.get(k).is_some_and(|x| matches!(x.shape, MaskShape::Object { .. })) {
+                    s.segmenter.require_objects()?;
+                }
                 let started = segment(s, |s| s.segment_detail(id, mid, k))?;
                 Ok(json!({"started": started}))
             }
@@ -788,7 +792,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "analyzing": g.analyzing(),
                     "runOn": g.run_on().name(),
                     "backend": g.backend(),
-                    "objects": g.installed() && !g.only_descriptions(),
+                    // (what a remote worker's model can do shows only when it is asked)
+                    "objects": g.remote_endpoint().is_none().then(|| g.installed() && !g.only_descriptions()),
                     "sizeBytes": g.download_bytes(),
                     "diskBytes": g.disk_bytes(),
                     "license": crate::segment::LICENSE_NAME,

@@ -700,6 +700,9 @@ pub struct UiState {
     /// A SAM 3 download was started from the app (to report its end once).
     #[serde(skip)]
     pub sam_downloading: bool,
+    /// The size of the SAM 3 download the dialog last showed: what the user agrees to.
+    #[serde(skip)]
+    pub sam_offered: Option<u64>,
     /// When to start the zoomed-in detail pass of an AI mask (app time) and which mask: set by
     /// each click or description, so the pass runs once the clicking stops (monotonic app time).
     #[serde(skip)]
@@ -1237,6 +1240,7 @@ impl Default for UiState {
             describe: None,
             detail_due: None,
             sam_downloading: false,
+            sam_offered: None,
             renaming_component: None,
             quit: false,
             dragging_photos: None,

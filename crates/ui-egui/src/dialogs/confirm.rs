@@ -155,8 +155,8 @@ fn confirm_here(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Val
             if objects && sam.downloadable(false) && !sam.downloadable(true) {
                 return Err(lightcraft_engine::segment::NEEDS_WHOLE_MODEL.into());
             }
-            // (what the dialog offered, should the mirrors have changed since)
-            let bytes = if objects { lightcraft_engine::segment::MODEL_BYTES } else { sam.download_bytes() };
+            // (what the dialog showed: should the mirrors have changed since, the engine refuses)
+            let bytes = app.ui.sam_offered.unwrap_or_else(|| sam.download_bytes());
             let r = app.run("segment.model.download", json!({"acknowledged": true, "sizeBytes": bytes}));
             if r.is_ok() {
                 app.ui.sam_downloading = true;

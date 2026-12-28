@@ -935,7 +935,7 @@ impl Session {
             }
             let seg = self.segment_wait(id, kind, None)?;
             let mut polled = Polled::default();
-            self.apply_outcome(worker::Outcome { tag, result: Ok(seg), superseded: false, notice: None }, &mut polled);
+            self.apply_outcome(worker::Outcome { tag, result: Ok(seg), superseded: false, notice: None, weights: None }, &mut polled);
             match polled.messages.into_iter().next() {
                 Some(e) => Err(e),
                 None => Ok(polled.estimated_subject),
@@ -980,7 +980,7 @@ impl Session {
                 self.segment_queue(id, kind, tag, Some(region))?;
             } else {
                 let patch = self.segment_wait(id, kind, Some(region))?;
-                let outcome = worker::Outcome { tag, result: Ok(patch), superseded: false, notice: None };
+                let outcome = worker::Outcome { tag, result: Ok(patch), superseded: false, notice: None, weights: None };
                 let mut polled = Polled::default();
                 self.apply_outcome(outcome, &mut polled);
             }
@@ -1092,7 +1092,7 @@ impl Session {
         #[cfg(feature = "sam")]
         {
             // (before draining: a worker that is idle now has sent everything)
-            let idle = self.segmenter.worker.pending() == 0;
+            let idle = self.segmenter.worker.settled();
             let done: Vec<worker::Outcome> = self.segmenter.results.1.try_iter().collect();
             for o in done {
                 self.apply_outcome(o, &mut polled);
@@ -1101,7 +1101,13 @@ impl Session {
             // clicks a result just queued, the fallback of a Subject: the worker is busy again)
             // (a paste waiting on its own reply is not one of these clicks' replies)
             if idle && self.segmenter.worker.pending() == 0 {
-                self.segmenter.pending.clear();
+                for lost in std::mem::take(&mut self.segmenter.pending) {
+                    // (one that was a Subject's fallback ends the Subject with it)
+                    let slot = (lost.photo, lost.mask, lost.comp);
+                    if let Some(fill) = self.segmenter.subjects.remove(&slot) {
+                        self.drop_waiting(slot, fill, &mut polled);
+                    }
+                }
             }
             self.poll_mask_paste(&mut polled);
             // (only now: a later outcome of this poll can have removed the mask again)
@@ -1350,11 +1356,14 @@ mod tests {
         let seg = seg_box(4, 0, 0, 4, 2);
         let tag = |mask, op: &str, invert| Tag::NewPrompt { photo, mask, op: op.into(), name: Some("Sky".into()), text: "sky".into(), invert };
         let mut polled = Polled::default();
-        s.apply_outcome(worker::Outcome { tag: tag(None, "add", false), result: Ok(None), superseded: false, notice: None }, &mut polled);
+        s.apply_outcome(
+            worker::Outcome { tag: tag(None, "add", false), result: Ok(None), superseded: false, notice: None, weights: None },
+            &mut polled,
+        );
         assert!(s.develop_of(photo).unwrap().masks.is_empty());
         assert!(polled.messages.iter().any(|m| m.contains("Nothing matching")));
         s.apply_outcome(
-            worker::Outcome { tag: tag(None, "add", false), result: Ok(Some(seg.clone())), superseded: false, notice: None },
+            worker::Outcome { tag: tag(None, "add", false), result: Ok(Some(seg.clone())), superseded: false, notice: None, weights: None },
             &mut polled,
         );
         assert!(polled.changed);
@@ -1363,7 +1372,7 @@ mod tests {
         assert!(matches!(&d.masks[0].components[0].shape, MaskShape::Prompt { text, seg: Some(stored), .. } if text == "sky" && stored == &seg));
         for op in ["add", "subtract", "intersect"] {
             s.apply_outcome(
-                worker::Outcome { tag: tag(Some(1), op, true), result: Ok(Some(seg.clone())), superseded: false, notice: None },
+                worker::Outcome { tag: tag(Some(1), op, true), result: Ok(Some(seg.clone())), superseded: false, notice: None, weights: None },
                 &mut polled,
             );
             let d = s.develop_of(photo).unwrap();
@@ -1380,7 +1389,7 @@ mod tests {
         // the job after which the model runs on the CPU (the GPU failed) says so
         let mut s = Session::with_demo();
         let notice = Some(worker::GPU_FAILED.to_string());
-        s.segmenter.results.0.send(worker::Outcome { tag: Tag::Prepare, result: Ok(None), superseded: false, notice }).unwrap();
+        s.segmenter.results.0.send(worker::Outcome { tag: Tag::Prepare, result: Ok(None), superseded: false, notice, weights: None }).unwrap();
         let polled = s.segment_poll();
         assert_eq!(polled.messages, vec![worker::GPU_FAILED.to_string()]);
         assert!(s.segment_poll().messages.is_empty(), "once");
@@ -1426,7 +1435,11 @@ mod tests {
             s.segmenter.subjects.insert((id, mask, 0), SubjectFill { request: 999, invert: Some(invert), at: None });
             let tag = Tag::Subject { photo: id, mask, comp: 0, point, request: 999 };
             let found = seg_box(20, 5, 5, 15, 15);
-            s.segmenter.results.0.send(worker::Outcome { tag, result: Ok(Some(found.clone())), superseded: false, notice: None }).unwrap();
+            s.segmenter
+                .results
+                .0
+                .send(worker::Outcome { tag, result: Ok(Some(found.clone())), superseded: false, notice: None, weights: None })
+                .unwrap();
             let start = std::time::Instant::now();
             loop {
                 let _ = s.segment_poll();
@@ -1467,7 +1480,7 @@ mod tests {
         }
         for (comp, request) in [(0, 998), (1, 999)] {
             let tag = Tag::Subject { photo: id, mask, comp, point, request };
-            s.segmenter.results.0.send(worker::Outcome { tag, result: Ok(None), superseded: false, notice: None }).unwrap();
+            s.segmenter.results.0.send(worker::Outcome { tag, result: Ok(None), superseded: false, notice: None, weights: None }).unwrap();
         }
         let _ = s.segment_poll();
         for comp in [0, 1] {
@@ -1521,7 +1534,7 @@ mod tests {
         let point = Point::new(0.5, 0.5);
         let send = |s: &mut Session, request, result| {
             let tag = Tag::Subject { photo: id, mask: 5, comp: 0, point, request };
-            s.segmenter.results.0.send(worker::Outcome { tag, result, superseded: false, notice: None }).unwrap();
+            s.segmenter.results.0.send(worker::Outcome { tag, result, superseded: false, notice: None, weights: None }).unwrap();
             s.segment_poll()
         };
         // the latest request is 2: request 1's result is stale
@@ -1570,7 +1583,7 @@ mod tests {
         let point = Point::new(0.5, 0.5);
         let send = |s: &mut Session, comp, request, result| {
             let tag = Tag::Subject { photo: id, mask: 4, comp, point, request };
-            s.segmenter.results.0.send(worker::Outcome { tag, result, superseded: false, notice: None }).unwrap();
+            s.segmenter.results.0.send(worker::Outcome { tag, result, superseded: false, notice: None, weights: None }).unwrap();
             s.segment_poll()
         };
         send(&mut s, 1, 10, Err("boom".into()));
@@ -1617,7 +1630,11 @@ mod tests {
         // a plain Object mask at the same id and component, waiting for its first click
         with_mask(&mut s);
         let tag = Tag::Subject { photo: id, mask: 8, comp: 0, point: Point::new(0.5, 0.5), request: 20 };
-        s.segmenter.results.0.send(worker::Outcome { tag, result: Ok(Some(seg_box(20, 5, 5, 15, 15))), superseded: false, notice: None }).unwrap();
+        s.segmenter
+            .results
+            .0
+            .send(worker::Outcome { tag, result: Ok(Some(seg_box(20, 5, 5, 15, 15))), superseded: false, notice: None, weights: None })
+            .unwrap();
         assert!(!s.segment_poll().changed);
         let c = s.develop_of(id).unwrap().masks.last().unwrap().components[0].clone();
         assert_eq!((c.shape, c.invert), (waiting(), false), "the Object mask is untouched");
@@ -1690,7 +1707,7 @@ mod tests {
         let send = |s: &mut Session, result| {
             s.segmenter.subjects.insert((id, 3, 0), SubjectFill { request: 7, invert: None, at: None });
             let tag = Tag::Subject { photo: id, mask: 3, comp: 0, point, request: 7 };
-            s.segmenter.results.0.send(worker::Outcome { tag, result, superseded: false, notice: None }).unwrap();
+            s.segmenter.results.0.send(worker::Outcome { tag, result, superseded: false, notice: None, weights: None }).unwrap();
             s.segment_poll()
         };
         let shape = |s: &Session| s.develop_of(id).unwrap().masks[0].components[0].shape.clone();
@@ -1729,10 +1746,36 @@ mod tests {
         let tag = Tag::Clicks { photo: id, mask, comp: 0, hint: vec![at], exclude: vec![] };
         let refused = Err(format!("Remote SAM 3 failed: SAM 3 model: {}; and so on", lightcraft_segment::NO_CLICK_DECODER));
         let mut polled = Polled::default();
-        s.apply_outcome(worker::Outcome { tag, result: refused, superseded: false, notice: None }, &mut polled);
+        s.apply_outcome(worker::Outcome { tag, result: refused, superseded: false, notice: None, weights: None }, &mut polled);
         let c = s.develop_of(id).unwrap().masks[0].components[0].clone();
         assert_eq!((c.shape, c.invert), (MaskShape::Subject, true));
         assert!(polled.estimated_subject && polled.messages.is_empty(), "{:?}", polled.messages);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A Subject's click whose answer never comes ends the Subject: nothing waits for it any more, so the model can go.
+    #[cfg(feature = "sam")]
+    #[test]
+    fn a_lost_click_for_a_subject_does_not_keep_the_model() {
+        let dir = looks_installed("lost-click");
+        let mut s = Session::with_demo();
+        s.segmenter.background = true;
+        s.segmenter.dir = Some(dir.clone());
+        let id = s.active().unwrap();
+        s.execute("mask.add", &serde_json::json!({"kind": "background"})).unwrap();
+        let mask = s.develop_of(id).unwrap().masks[0].id;
+        let at = Point::new(0.5, 0.5);
+        // (the request `mask.add` queued has to end first)
+        while !s.segmenter.worker.settled() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = s.segmenter.results.1.try_iter().count();
+        s.segmenter.subjects.insert((id, mask, 0), SubjectFill { request: 999, invert: Some(true), at: Some(at) });
+        s.segmenter.pending.push(PendingClicks { photo: id, mask, comp: 0, hint: vec![at], exclude: vec![], sent_as: 0 });
+        s.segment_poll();
+        assert!(s.segmenter.subjects.is_empty() && s.segmenter.pending.is_empty());
+        assert!(s.develop_of(id).unwrap().masks.is_empty(), "the half-made mask went with it");
+        assert!(s.segmenter.remove_files().is_ok());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1754,7 +1797,7 @@ mod tests {
             s.segmenter.subjects.insert((id, mask, 0), SubjectFill { request: 999, invert: Some(invert), at: None });
             let tag = Tag::Subject { photo: id, mask, comp: 0, point: Point::new(0.5, 0.5), request: 999 };
             let mut polled = Polled::default();
-            s.apply_outcome(worker::Outcome { tag, result: Ok(None), superseded: false, notice: None }, &mut polled);
+            s.apply_outcome(worker::Outcome { tag, result: Ok(None), superseded: false, notice: None, weights: None }, &mut polled);
             let c = s.develop_of(id).unwrap().masks[0].components[0].clone();
             assert_eq!((c.shape, c.invert), (MaskShape::Subject, invert), "{kind}");
             assert!(polled.estimated_subject && polled.messages.is_empty(), "{kind}: {:?}", polled.messages);
