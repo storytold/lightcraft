@@ -407,6 +407,16 @@ pub(crate) fn refusal_message(failed: &[Value], earlier: Option<&str>, prefixed:
     }
 }
 
+/// `error` of the set `ids`, with the set's first file where it names none of them: it is told again after the batch's
+/// later merges, where it wouldn't say which set it was.
+fn named_error(app: &LightcraftApp, ids: &[PhotoId], error: String) -> String {
+    let names: Vec<&str> = ids.iter().filter_map(|id| app.session.catalog.photo(*id)).map(|p| p.file_name.as_str()).collect();
+    match names.first() {
+        Some(first) if !names.iter().any(|name| error.contains(name)) => format!("{first}: {error}"),
+        _ => error,
+    }
+}
+
 /// Per frame: keep the preview in sync with the dialog's options, collect finished jobs.
 pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     app.merge.reap_preview();
@@ -504,7 +514,8 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                         app.ui.status = e.to_string();
                         app.toast(ctx, crate::i18n::tr_format!("{what} merge failed: {e}", e = e, what = what));
                         let photos: Vec<u64> = t.ids.iter().map(|id| id.0).collect();
-                        failed_running = Some(json!({"photos": photos, "error": e.to_string(), "ran": true}));
+                        let error = named_error(app, &t.ids, e.to_string());
+                        failed_running = Some(json!({"photos": photos, "error": error, "ran": true}));
                     }
                 }
                 // a failed set doesn't stop the others; the sets refused so far in the batch are told in one message,
@@ -1163,16 +1174,20 @@ mod tests {
         assert!(app.merge.batch.is_empty());
     }
 
-    /// Runs a batch of two bracket sets, A with a file missing from disk (it fails while it merges) and B (it merges),
-    /// and with `refused` a third of demo photos, which is refused before it starts. Returns the last message.
-    fn run_batch_with_a_failing_set(refused: bool) -> String {
+    /// Runs a batch of two bracket sets, A with a file missing from disk, or with `mixed` one of another size (it fails
+    /// while it merges), and B (it merges), and with `refused` a third of demo photos, which is refused before it starts.
+    /// Returns the last message.
+    fn run_batch_with_a_failing_set(refused: bool, mixed: bool) -> String {
         use lightcraft_catalog::{Op, Photo, Source};
 
         let dir = tempfile::tempdir().unwrap();
         let mut paths = Vec::new();
         // different exposures, or the import would take set B for duplicates of set A
         for (set, evs) in [("A", [-2.0, 0.0, 2.0]), ("B", [-1.5, 0.5, 2.5])] {
-            for (i, b) in lightcraft_merge::synth::bracket_dngs(240, 160, &evs).unwrap().into_iter().enumerate() {
+            for (i, mut b) in lightcraft_merge::synth::bracket_dngs(240, 160, &evs).unwrap().into_iter().enumerate() {
+                if mixed && set == "A" && i == 2 {
+                    b = lightcraft_merge::synth::bracket_dngs(192, 128, &evs).unwrap().remove(i);
+                }
                 let p = dir.path().join(format!("{set}_{i}.dng"));
                 std::fs::write(&p, b).unwrap();
                 paths.push(p.to_string_lossy().to_string());
@@ -1193,7 +1208,9 @@ mod tests {
             }
             session.execute("stack.group", &json!({"ids": ids[6..]})).unwrap();
         }
-        std::fs::remove_file(dir.path().join("A_0.dng")).unwrap();
+        if !mixed {
+            std::fs::remove_file(dir.path().join("A_0.dng")).unwrap();
+        }
         let mut app = LightcraftApp::new(session, crate::Services { local_places: Some(vec![]), ..Default::default() });
 
         let started = start_batch(&mut app, &json!({"ids": ids})).unwrap();
@@ -1212,14 +1229,21 @@ mod tests {
 
     #[test]
     fn a_set_that_fails_while_running_is_named_when_the_batch_ends() {
-        let message = run_batch_with_a_failing_set(false);
+        let message = run_batch_with_a_failing_set(false, false);
         assert!(message.contains("A_0.dng"), "the last message must name the set that was not merged: {message}");
+    }
+
+    /// An error that names no file does not tell which set it was: the message at the end of the batch still does.
+    #[test]
+    fn a_failed_set_is_named_when_its_error_names_no_file() {
+        let message = run_batch_with_a_failing_set(false, true);
+        assert!(message.contains("same size") && message.contains("A_0.dng"), "{message}");
     }
 
     /// The set that failed while merging and the one refused after it need different fixes: the last message tells both.
     #[test]
     fn a_set_refused_after_one_failed_while_running_keeps_its_own_reason() {
-        let message = run_batch_with_a_failing_set(true);
+        let message = run_batch_with_a_failing_set(true, false);
         assert!(message.contains("A_0.dng") && message.contains("Photo Merge needs photo files"), "{message}");
         assert!(message.contains("2 bracket sets were not merged"), "{message}");
     }
