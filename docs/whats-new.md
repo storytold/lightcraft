@@ -165,6 +165,8 @@
   for good when it can't put it there. LightCraft doesn't let it: a photo on a network share, a memory card or a disk
   whose Recycle Bin is turned off stays where it is until you answer the separate question about erasing it, and a file
   larger than the Recycle Bin stays too.
+- If Windows takes a file away without saying where it is, LightCraft tells you to look for it in the Recycle Bin. The
+  photo stays in the library, and the `photo.trashFiles` answer names lost sidecars in `sidecarsLost`.
 - Delete in a Local folder on Windows now asks to move the files to the Recycle Bin, as on the other systems. It used to
   put the photos in Recently Deleted.
 - Not available in the browser.

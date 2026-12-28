@@ -1468,15 +1468,28 @@ fn a_file_a_redo_could_not_take_is_taken_at_the_next_redo() {
     assert!(exists(&a) && in_bin(&dir).is_empty());
 }
 
-/// A Trash that loses the photo the second time it is asked for it: gone from its folder, and it can't say where to.
-struct LosesTheSecond(FolderBin);
+/// A Trash that loses the files with an extension the nth time it is asked for one: gone from its folder, and it can't
+/// say where to.
+struct Loses(FolderBin, &'static str, usize);
 
-impl Bin for LosesTheSecond {
+impl Bin for Loses {
     fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError> {
         let at = self.0.trash(path)?;
         let asked = self.0.calls.lock().unwrap().iter().filter(|p| *p == path).count();
-        if asked == 2 && path.extension().is_some_and(|x| x == "jpg") { Err(BinError::Lost("look in the Recycle Bin".into())) } else { Ok(at) }
+        if asked == self.2 && path.extension().is_some_and(|x| x == self.1) { Err(BinError::Lost("look in the Recycle Bin".into())) } else { Ok(at) }
     }
+}
+
+/// A session whose Trash is a [`Loses`].
+fn losing(dir: &Scratch, extension: &'static str, nth: usize) -> Session {
+    let mut s = Session::new();
+    s.trash = Arc::new(Loses(FolderBin { dir: dir.0.join("bin"), ..FolderBin::default() }, extension, nth));
+    s
+}
+
+/// Undo or redo, and what it said.
+fn step(s: &mut Session, command: &str) -> String {
+    s.execute(command, &json!({})).unwrap()[if command == "edit.undo" { "undone" } else { "redone" }].as_str().unwrap().to_string()
 }
 
 /// A redo whose move takes the file away without saying where (Windows can) doesn't say that the file stayed: it tells
@@ -1485,25 +1498,62 @@ impl Bin for LosesTheSecond {
 fn a_file_a_redo_loses_is_not_said_to_be_where_it_was() {
     let dir = Scratch::new("redo-loses");
     let (a, sidecar) = (dir.file("a.jpg", "A"), dir.file("a.xmp", "<xmp/>"));
-    let mut s = Session::new();
-    s.trash = Arc::new(LosesTheSecond(FolderBin { dir: dir.0.join("bin"), ..FolderBin::default() }));
+    let mut s = losing(&dir, "jpg", 2);
     let id = add(&mut s, &a);
     trash(&mut s, &[id]);
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(exists(&a) && exists(&sidecar));
-    let run = |s: &mut Session, command: &str, key: &str| s.execute(command, &json!({})).unwrap()[key].as_str().unwrap().to_string();
-    let redone = run(&mut s, "edit.redo", "redone");
+    let redone = step(&mut s, "edit.redo");
     assert!(redone.contains("1 file is gone from its folder (look in the Recycle Bin)") && !redone.contains("where it was"), "{redone}");
     assert!(!exists(&a) && !exists(&sidecar) && !has(&s, id));
-    let undone = run(&mut s, "edit.undo", "undone");
+    let undone = step(&mut s, "edit.undo");
     assert!(undone.contains("1 file is gone from its folder (look in the Recycle Bin)"), "{undone}");
     assert!(!exists(&a) && exists(&sidecar) && has(&s, id), "the sidecar came back");
     // found and put back by hand: nothing more to say, and it isn't taken again
-    dir.file("a.jpg", "A");
-    for (command, key) in [("edit.redo", "redone"), ("edit.undo", "undone")] {
-        let said = run(&mut s, command, key);
-        assert!(!said.contains("gone") && exists(&a), "{said}");
+    let lost = in_bin(&dir).into_iter().find(|name| name.ends_with("a.jpg")).unwrap();
+    std::fs::rename(dir.0.join("bin").join(lost), &a).unwrap();
+    for command in ["edit.redo", "edit.undo"] {
+        let said = step(&mut s, command);
+        assert!(!said.contains("gone") && !said.contains("lost") && exists(&a), "{said}");
     }
+    // another file under its name is not taken for it
+    std::fs::remove_file(&a).unwrap();
+    dir.file("a.jpg", "another");
+    step(&mut s, "edit.redo");
+    let undone = step(&mut s, "edit.undo");
+    assert!(undone.contains("1 file was lost, and the file under its name now may be another one (look in the Recycle Bin)"), "{undone}");
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "another");
+}
+
+/// An original that the move itself loses: its photos stay, for the person to locate it, and the answer doesn't say that
+/// nothing changed. What was known of the file is forgotten.
+#[test]
+fn an_original_the_trash_loses_keeps_its_photos_and_is_not_said_to_be_unchanged() {
+    let dir = Scratch::new("first-loses");
+    let (locked, a, sidecar) = (dir.file("locked.jpg", "L"), dir.file("a.jpg", "A"), dir.file("a.xmp", "<xmp/>"));
+    let mut s = losing(&dir, "jpg", 1);
+    let ids = [add(&mut s, &locked), add(&mut s, &a), add(&mut s, &a)];
+    s.media.availability.found(&a);
+    let said = try_trash(&mut s, &ids).unwrap_err().to_string();
+    assert!(said.contains("look in the Recycle Bin") && !said.contains("nothing was changed"), "{said}");
+    assert!(!exists(&a) && exists(&sidecar) && exists(&locked));
+    assert!(ids.iter().all(|id| has(&s, *id)), "both photos of the lost file stay too");
+    assert_ne!(s.media.availability.known(&a), Some(true), "it isn't there any more");
+}
+
+/// A sidecar that the move loses is neither in the Trash nor left in its folder: the answer names it, and so does undo.
+#[test]
+fn a_sidecar_the_trash_loses_is_told_of() {
+    let dir = Scratch::new("sidecar-lost");
+    let (a, sidecar) = (dir.file("a.jpg", "A"), dir.file("a.xmp", "<xmp/>"));
+    let mut s = losing(&dir, "xmp", 1);
+    let id = add(&mut s, &a);
+    let r = trash(&mut s, &[id]);
+    assert_eq!((&r["removed"], &r["trashed"], &r["sidecarsLeft"]), (&json!(1), &json!(1), &json!(0)), "{r}");
+    assert_eq!(r["sidecarsLost"], json!([{"path": sidecar, "why": "look in the Recycle Bin"}]), "{r}");
+    let undone = step(&mut s, "edit.undo");
+    assert!(undone.contains("1 file is gone from its folder (look in the Recycle Bin)"), "{undone}");
+    assert!(exists(&a) && !exists(&sidecar) && has(&s, id));
 }
 
 #[test]

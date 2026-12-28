@@ -638,6 +638,8 @@ impl TrashPlan {
             changed_link_identities: HashMap::new(),
             retry_candidates: HashMap::new(),
             failed: Vec::new(),
+            first_lost: None,
+            lost: Vec::new(),
             stopped: 0,
         };
         // Mark stale records before processing any photo that might share their file.
@@ -689,6 +691,9 @@ impl TrashPlan {
             left: HashMap::new(),
             broke_off: 0,
         };
+        for path in &w.lost {
+            moved.lease.availability.invalidate(path);
+        }
         for g in &w.gone {
             *sidecars.per_folder.entry(g.folder.clone()).or_default() += 1;
         }
@@ -717,6 +722,7 @@ impl TrashPlan {
             retry_order: named.iter().map(|p| p.id).filter(|id| w.retry_candidates.contains_key(id)).collect(),
             retry_candidates: w.retry_candidates,
             failed: w.failed,
+            first_lost: w.first_lost,
             stopped: w.stopped,
             browsed,
             include_local,
@@ -959,6 +965,10 @@ struct Worker<'a> {
     changed_link_identities: HashMap<EraseIdentity, EraseIdentity>,
     retry_candidates: HashMap<PhotoId, EraseCandidate>,
     failed: Vec<Value>,
+    /// Where `failed` first tells of a file that is gone without it being known where it is.
+    first_lost: Option<usize>,
+    /// The paths of such files, as the photos have them.
+    lost: Vec<&'a str>,
     stopped: usize,
 }
 
@@ -984,6 +994,17 @@ impl<'a> Worker<'a> {
     fn fail(&mut self, p: &Planned, why: String) {
         self.failed.push(json!({"id": p.id.0, "path": p.path, "why": why}));
         self.stay(p);
+    }
+
+    /// `p`'s file is gone, and it is not known where it is. Its photo stays, shown as missing, for the person to locate,
+    /// and so do the photos of `others` that are the same file.
+    fn lose(&mut self, p: &'a Planned, others: &[&'a Planned], why: &str) {
+        self.first_lost.get_or_insert(self.failed.len());
+        let same = others.iter().copied().filter(|q| went_with(q, p));
+        for q in std::iter::once(p).chain(same) {
+            self.lost.push(&q.path);
+            self.fail(q, why.to_string());
+        }
     }
 
     fn no_trash(&mut self, p: &Planned, disk: Option<Arc<Disk>>, identity: Option<EraseIdentity>) {
@@ -1037,10 +1058,7 @@ impl<'a> Worker<'a> {
         // Keep each recorded spelling for the availability cache. A hard link or other entry
         // that is still there goes by itself.
         for q in others {
-            if q.path != p.path
-                && spellings.insert(q.path.as_str())
-                && (q.file == p.file || std::fs::symlink_metadata(&q.file).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
-            {
+            if q.path != p.path && spellings.insert(q.path.as_str()) && went_with(q, p) {
                 self.done.entry(q.file.clone()).or_insert(p.id);
                 aliases.push(q.file.clone());
             }
@@ -1069,7 +1087,7 @@ impl<'a> Worker<'a> {
     }
 
     /// One photo's file.
-    fn one(&mut self, p: &Planned) {
+    fn one(&mut self, p: &'a Planned) {
         if self.kept.contains(&p.id) {
             return;
         }
@@ -1150,7 +1168,7 @@ impl<'a> Worker<'a> {
         self.trash_one(p, &others, erasing, symlink);
     }
 
-    fn trash_one(&mut self, p: &Planned, others: &[&Planned], erasing: bool, symlink: bool) {
+    fn trash_one(&mut self, p: &'a Planned, others: &[&'a Planned], erasing: bool, symlink: bool) {
         let entry = real_entry(self.real_folders, &p.file);
         if self.stopped_at(p) {
             return;
@@ -1204,8 +1222,8 @@ impl<'a> Worker<'a> {
                     self.no_trash(p, attempted_disk, attempted_identity);
                 }
             }
-            // (one that was lost keeps its photo, shown as missing, for the person to locate)
-            Err(BinError::Failed(why) | BinError::Lost(why)) => self.fail(p, why),
+            Err(BinError::Failed(why)) => self.fail(p, why),
+            Err(BinError::Lost(why)) => self.lose(p, others, &why),
         }
     }
 
@@ -1601,7 +1619,13 @@ impl Sidecars<'_> {
                 self.leave_behind(sidecar);
                 continue;
             }
-            match Trashed::take(&sidecar, self.bin) {
+            let mark = FileMark::of(&sidecar);
+            let went = match Trashed::take(&sidecar, self.bin) {
+                // (it isn't left: undo tells of it)
+                Err(BinError::Lost(why)) => Ok(Trashed::lost(&sidecar, why, mark)),
+                other => other,
+            };
+            match went {
                 Ok(trashed) => {
                     if let Some(entries) = self.listings.get_mut(&g.folder).and_then(Option::as_mut) {
                         entries.remove(&sidecar);
@@ -1626,6 +1650,11 @@ impl Sidecars<'_> {
         let Some(entries) = self.listing(&g.folder) else { return false };
         !entries.owners.contains(&of)
     }
+}
+
+/// Whether the file of `q`, which was `p`'s too, went with it: it has the same path, or nothing is at its own now.
+fn went_with(q: &Planned, p: &Planned) -> bool {
+    q.file == p.file || std::fs::symlink_metadata(&q.file).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Moves that still need a catalog commit or compensation.
@@ -1695,6 +1724,8 @@ pub struct TrashWork {
     /// The ids in `retry_candidates`, in plan order.
     retry_order: Vec<PhotoId>,
     failed: Vec<Value>,
+    /// Where `failed` first tells of a file that is gone without it being known where it is.
+    first_lost: Option<usize>,
     stopped: usize,
     browsed: usize,
     include_local: bool,
@@ -1968,12 +1999,13 @@ impl TrashRecovery {
         let mut deferred_sidecars = 0;
         for group in &mut groups {
             undone.put_for_history(&mut group.original, self.bin.as_ref(), &group.aliases, &mut back);
-            if matches!(group.original.now, Whereabouts::InPlace { .. }) {
-                for sidecar in &mut group.sidecars {
+            let original_back = matches!(group.original.now, Whereabouts::InPlace { .. });
+            for sidecar in &mut group.sidecars {
+                if original_back || sidecar.is_lost() {
                     undone.put_for_history(sidecar, self.bin.as_ref(), &[], &mut back);
+                } else {
+                    deferred_sidecars += 1;
                 }
-            } else {
-                deferred_sidecars += group.sidecars.len();
             }
         }
         s.files_found(&back);
@@ -2019,10 +2051,10 @@ impl TrashRecovery {
             // an original with no known place, in the Trash or at all, or erased, can never be verified at
             // its destination: no retry could release its sidecars
             let original_lost =
-                matches!(&group.original, Place::Out(Trashed { now: Whereabouts::InTrash | Whereabouts::Lost(_) | Whereabouts::Erased, .. }));
+                matches!(&group.original, Place::Out(Trashed { now: Whereabouts::InTrash | Whereabouts::Lost { .. } | Whereabouts::Erased, .. }));
             let original_back = put_now || group.original.verified_at_destination();
             group.sidecars.retain(|sidecar| {
-                if mode != RestoreMode::DetachedSidecar && !original_back {
+                if mode != RestoreMode::DetachedSidecar && !original_back && !sidecar.is_lost() {
                     if original_lost {
                         left_in_trash += 1;
                         return false;
@@ -2107,6 +2139,7 @@ impl TrashWork {
             no_trash,
             changed_originals,
             mut failed,
+            first_lost,
             stopped,
             browsed,
             include_local,
@@ -2118,8 +2151,9 @@ impl TrashWork {
         } = self;
         if !Arc::ptr_eq(&moved.library, &s.library_identity) {
             let why = "the library changed before the Trash operation could finish";
-            let note = moved.restore_all(None, recovery);
-            return Err(bad(c, note.map_or_else(|| why.to_string(), |note| format!("{why}; {note}"))));
+            let lost = first_lost.and_then(|i| failed[i]["why"].as_str()).map(str::to_string);
+            let notes = [Some(why.to_string()), moved.restore_all(None, recovery), lost];
+            return Err(bad(c, notes.into_iter().flatten().collect::<Vec<_>>().join("; ")));
         }
         let groups = std::mem::take(&mut moved.groups);
         // Invalidate only paths that went. A successful put-back repopulates the cache.
@@ -2140,7 +2174,7 @@ impl TrashWork {
             .collect();
         // (erased files can't come back: they are counted all the same)
         let mut lost = 0usize;
-        let mut first_unresolved = None;
+        let mut first_unresolved = first_lost;
         let changed_ids: HashSet<PhotoId> = changed.iter().copied().collect();
         removed.retain(|id| !changed_ids.contains(id));
         // the photos that leave with a file another photo took, by that photo
@@ -2186,14 +2220,17 @@ impl TrashWork {
         let taken: Vec<_> = removed.iter().filter_map(|id| groups.remove(id).map(|taken| (*id, taken))).collect();
         let files = || taken.iter().flat_map(|(_, group)| group.files());
         let erased_now = files().filter(|t| t.now == Whereabouts::Erased).count();
-        let trashed = files().count() - erased_now;
+        let sidecars_lost: Vec<_> = files()
+            .filter_map(|t| if let Whereabouts::Lost { why, .. } = &t.now { Some(json!({"path": t.from, "why": why})) } else { None })
+            .collect();
+        let trashed = files().count() - erased_now - sidecars_lost.len();
         let erased = erased_now + lost;
         if removed.is_empty() {
             // Report stops, files awaiting erase consent and completed erases in the result.
             // When only failures remain, report them as an error and keep any pending recovery.
             if failed.is_empty() || !no_trash.is_empty() || stopped > 0 || lost > 0 {
                 return Ok(json!({
-                    "removed": 0, "trashed": 0, "erased": lost, "missing": 0, "shared": 0, "sidecarsLeft": sidecars_left,
+                    "removed": 0, "trashed": 0, "erased": lost, "missing": 0, "shared": 0, "sidecarsLeft": sidecars_left, "sidecarsLost": [],
                     "noTrash": no_trash, "changedOriginals": changed_originals, "failed": failed, "skipped": browsed, "stopped": stopped,
                     "pendingRestores": recovery.pending(),
                 }));
@@ -2277,6 +2314,7 @@ impl TrashWork {
             "missing": missing.len(),
             "shared": shared.len(),
             "sidecarsLeft": sidecars_left,
+            "sidecarsLost": sidecars_lost,
             "noTrash": no_trash,
             "changedOriginals": changed_originals,
             "failed": failed,

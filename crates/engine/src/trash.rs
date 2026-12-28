@@ -208,6 +208,15 @@ impl Trashed {
         Ok(Self { from: from.to_path_buf(), now })
     }
 
+    /// `from` is gone from its place, and it is not known where it is. `mark` is what it looked like there.
+    pub(crate) fn lost(from: &Path, why: String, mark: Option<FileMark>) -> Self {
+        Self { from: from.to_path_buf(), now: Whereabouts::Lost { why, mark } }
+    }
+
+    pub(crate) fn is_lost(&self) -> bool {
+        matches!(self.now, Whereabouts::Lost { .. })
+    }
+
     pub(crate) fn has_known_location(&self) -> bool {
         matches!(self.now, Whereabouts::At { .. })
     }
@@ -223,8 +232,8 @@ pub enum Whereabouts {
     /// In the Trash, the system did not say where: the person puts it back from there.
     InTrash,
     /// Gone from its place, and it is not known where it is ([`BinError::Lost`], with what it said): the person looks
-    /// for it.
-    Lost(String),
+    /// for it. `mark` is what it looked like before it went (`None`: it could not be read).
+    Lost { why: String, mark: Option<FileMark> },
     /// Erased (a disk without a Trash): it is not coming back.
     Erased,
     /// At its place after compensation or a failed redo. The next redo tries again unless
@@ -468,6 +477,17 @@ impl Lost {
         let (are, their) = if self.files == 1 { ("is", "its folder") } else { ("are", "their folders") };
         Some(format!("{} {are} gone from {their} ({why})", files(self.files)))
     }
+
+    /// The same of files whose places hold a file again, which can't be told to be the lost one.
+    fn doubt(&self) -> Option<String> {
+        let why = self.why.as_ref()?;
+        let doubt = if self.files == 1 {
+            "was lost, and the file under its name now may be another one"
+        } else {
+            "were lost, and the files under their names now may be others"
+        };
+        Some(format!("{} {doubt} ({why})", files(self.files)))
+    }
 }
 
 /// What an undo could not put back.
@@ -476,6 +496,7 @@ pub(crate) struct Undone {
     failed: usize,
     elsewhere: usize,
     lost: Lost,
+    doubtful: Lost,
     erased: usize,
     why: Option<String>,
 }
@@ -506,9 +527,10 @@ impl Undone {
                 }
             }
             Whereabouts::InTrash => self.elsewhere += 1,
-            // (someone who found it and put it back needs no word; it may be another file, so a redo leaves it alone)
-            Whereabouts::Lost(_) if std::fs::symlink_metadata(&t.from).is_ok() => {}
-            Whereabouts::Lost(why) => self.lost.add(why),
+            // (someone who found it and put it back needs no word)
+            Whereabouts::Lost { mark: Some(mark), .. } if mark.verifies(&t.from) => {}
+            Whereabouts::Lost { why, .. } if std::fs::symlink_metadata(&t.from).is_ok() => self.doubtful.add(why),
+            Whereabouts::Lost { why, .. } => self.lost.add(why),
             Whereabouts::Erased => self.erased += 1,
             // it never left: nothing to put back, and the next redo takes it again (it keeps its
             // mark: the file may have been swapped while it was in place)
@@ -540,6 +562,7 @@ impl Undone {
             notes.push(format!("{are} still in the Trash: put {them} back from there"));
         }
         notes.extend(self.lost.note());
+        notes.extend(self.doubtful.doubt());
         if self.erased > 0 {
             let (were, are) = if self.erased == 1 { ("1 file was".to_string(), "is") } else { (format!("{} files were", self.erased), "are") };
             notes.push(format!("{were} erased and {are} not coming back"));
@@ -570,9 +593,10 @@ fn take_again(r: &Restored, bin: &dyn Bin) -> (Trashed, bool) {
     if FileMark::swapped(&r.mark, &r.from) {
         return (in_place(r), false);
     }
+    let mark = FileMark::of(&r.from);
     match Trashed::take(&r.from, bin) {
         Ok(t) => (t, true),
-        Err(BinError::Lost(why)) => (Trashed { from: r.from.clone(), now: Whereabouts::Lost(why) }, true),
+        Err(BinError::Lost(why)) => (Trashed::lost(&r.from, why, mark), true),
         Err(BinError::NoTrash | BinError::Failed(_)) => (in_place(r), false),
     }
 }
@@ -682,7 +706,7 @@ impl TrashStep {
                 for (g, taken) in groups.iter().zip(&next) {
                     // (one lost before, which this redo had nothing to do with, was told then)
                     for (_, now) in g.files().zip(taken.files()).filter(|(was, _)| matches!(was, Place::Back(_))) {
-                        if let Whereabouts::Lost(why) = &now.now {
+                        if let Whereabouts::Lost { why, .. } = &now.now {
                             lost.add(why);
                         }
                     }
