@@ -267,6 +267,10 @@ impl Contact {
             prev.single_line = false;
         }
         let egui::Event::MouseWheel { unit, source, phase, delta, .. } = *event else { return false };
+        // An idle Move neither changes the direction nor extends the glide.
+        if phase == TouchPhase::Move && delta == egui::Vec2::ZERO {
+            return true;
+        }
         let old = last.take();
         if phase != TouchPhase::Move || !matches!(source, Source::Unknown | Source::Trackpad) {
             return false;
@@ -303,14 +307,25 @@ pub(crate) fn hand_navigation(ctx: &egui::Context, before_release: bool) -> bool
         } else {
             &i.events[..]
         };
-        let continuing = hand_motion(contact, events, i.time).0.is_none();
-        events.iter().any(|e| match e {
+        let first = hand_motion(contact, events, i.time).0.unwrap_or(events.len());
+        events.iter().enumerate().any(|(index, e)| match e {
             egui::Event::MouseWheel { delta, .. } => {
-                !continuing && crate::space_hand::fresh_scroll(e) && delta.is_finite() && *delta != egui::Vec2::ZERO
+                index >= first && crate::space_hand::fresh_scroll(e) && delta.is_finite() && *delta != egui::Vec2::ZERO
             }
             egui::Event::Zoom(factor) => factor.is_finite() && *factor > 0.0 && *factor != 1.0,
             _ => false,
         })
+    })
+}
+
+// Finger lift can be followed by momentum. Only its end or cancellation
+// finishes the trackpad tail, even when it happens over a side panel.
+fn trackpad_motion(events: &[egui::Event]) -> Option<bool> {
+    use egui::{Event::MouseWheel, MouseWheelSource, TouchPhase};
+    events.iter().rev().find_map(|e| match e {
+        MouseWheel { source: MouseWheelSource::Momentum, phase: TouchPhase::End | TouchPhase::Cancel, .. } => Some(false),
+        MouseWheel { source: MouseWheelSource::Trackpad, .. } if crate::space_hand::fresh_scroll(e) => Some(true),
+        _ => None,
     })
 }
 
@@ -331,8 +346,9 @@ pub(crate) fn wheel_mode(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Respon
             let (fresh, contact) = ui.input(|i| hand_motion(scroll.contact, &i.raw.events, i.time));
             if fresh.is_some() {
                 forget_scroll(ui.ctx());
-            } else if scroll.contact.is_some() {
-                ui.data_mut(|d| d.insert_temp(scroll_id(), Scroll { target, mode: Outside, contact, trackpad: false }));
+            } else if scroll.contact.is_some() || scroll.trackpad {
+                let trackpad = scroll.trackpad && ui.input(|i| trackpad_motion(&i.raw.events)) != Some(false);
+                ui.data_mut(|d| d.insert_temp(scroll_id(), Scroll { target, mode: Outside, contact, trackpad }));
             }
         }
         return None;
@@ -343,11 +359,7 @@ pub(crate) fn wheel_mode(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Respon
     let next = ui.input(|i| {
         i.raw.events.iter().find(|e| matches!(e, MouseWheel { .. }))?;
         let (first, contact) = hand_motion(prior, &i.raw.events, i.time);
-        let trackpad = i.raw.events.iter().rev().find_map(|e| match e {
-            MouseWheel { source: egui::MouseWheelSource::Momentum, phase: TouchPhase::End | TouchPhase::Cancel, .. } => Some(false),
-            MouseWheel { source: egui::MouseWheelSource::Trackpad, .. } if crate::space_hand::fresh_scroll(e) => Some(true),
-            _ => None,
-        });
+        let trackpad = trackpad_motion(&i.raw.events);
         let Some(first) = first else {
             return Some(Scroll { target, mode: previous, contact, trackpad: old.is_some_and(|s| s.trackpad) && trackpad != Some(false) });
         };

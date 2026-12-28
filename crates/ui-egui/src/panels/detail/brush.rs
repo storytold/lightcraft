@@ -61,11 +61,16 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
         return;
     }
     let brush = brush_in_use(app, app.ui.right) && !app.ui.fullscreen && !app.mask_effects_hidden();
-    // A wheel turn can interrupt a trackpad zoom even several frames after
-    // release. Keep it separate so the trackpad's labelled tail still navigates.
     let transition = raw.events.iter().any(|e| space_press(e) || (app.space_hand.is_some() && crate::space_hand::space_up(e)));
-    let glide = brush && super::geometry::hand_glide(ctx);
-    if !transition && app.space_hand.is_none() && !glide {
+    // Keep an independent notch out of both a hand glide and a new swipe.
+    // The swipe can pan horizontally while the wheel still sizes the brush.
+    let trackpad = brush
+        && (super::geometry::hand_glide(ctx)
+            || raw
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::MouseWheel { source: egui::MouseWheelSource::Trackpad, phase: egui::TouchPhase::Start, .. })));
+    if !transition && app.space_hand.is_none() && !trackpad {
         return;
     }
     let (previous, dragging) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.any_down()));
@@ -115,7 +120,7 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
         if brush
             && !space_held
             && !continuing
-            && (transition || glide)
+            && (transition || trackpad)
             && matches!(
                 e,
                 egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page, .. }

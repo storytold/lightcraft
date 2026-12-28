@@ -1914,3 +1914,111 @@ fn logic_only_replay_applies_a_captured_notch_once() {
     h.step();
     assert_eq!(h.app.ui.remove_size, resized);
 }
+
+#[test]
+fn a_zero_move_cannot_hide_a_reversal_after_space_up() {
+    use egui::{MouseWheelSource::Unknown, TouchPhase::Move};
+    let mut h = over_brush();
+    let size = h.app.ui.remove_size;
+    h.events.extend([space_key(true), scroll(18.0, Move, Unknown)]);
+    h.step();
+    h.events.push(space_key(false));
+    h.step();
+    h.events.push(scroll(0.0, Move, Unknown));
+    h.step();
+    assert_eq!(h.app.ui.remove_size, size);
+    h.events.push(scroll(-12.0, Move, Unknown));
+    h.step();
+    assert!(h.app.ui.remove_size < size);
+}
+
+#[test]
+fn a_glide_before_a_new_trackpad_start_does_not_spend_a_space_tap() {
+    use egui::{
+        MouseWheelSource::Trackpad,
+        TouchPhase::{Move, Start},
+    };
+    for release_now in [true, false] {
+        for moved in [false, true] {
+            let mut h = trackpad_zoom("panel.remove");
+            let size = h.app.ui.remove_size;
+            h.events.push(space_key(false));
+            h.step();
+            h.events.push(space_key(true));
+            h.step();
+            h.events.extend([scroll(6.0, Move, Trackpad), scroll(0.0, Start, Trackpad)]);
+            if moved {
+                h.events.push(scroll(16.0, Move, Trackpad));
+            }
+            if !release_now {
+                h.step();
+            }
+            h.events.push(space_key(false));
+            h.step();
+            assert_eq!(h.app.ui.zoom == Zoom::Fit, !moved, "release_now={release_now}, moved={moved}");
+            assert_eq!(h.app.ui.remove_size, size);
+        }
+    }
+}
+
+#[test]
+fn a_glide_across_the_sidebar_does_not_add_momentum_to_a_fresh_notch() {
+    use egui::{
+        Event::PointerMoved,
+        MouseWheelSource::{Momentum, Trackpad, Wheel},
+        TouchPhase::{End, Move, Start},
+    };
+    for spot in [false, true] {
+        for lifted in [false, true] {
+            let mut h = over_brush();
+            if spot {
+                h.app.ui.tool_overlay = crate::state::ToolOverlay::Always;
+                h.app.run("spot.add", json!({"mode": "heal", "points": [[0.5, 0.5]], "size": 0.04, "source": [0.0, 0.2]})).unwrap();
+                h.step();
+            }
+            let canvas = h.app.canvas_rect.unwrap().center();
+            let sidebar = h.app.widgets.iter().find(|(id, _)| id == "panel:right_panel").unwrap().1.center();
+            let size = |h: &Headless| if spot { develop(h).spots[0].size } else { f64::from(h.app.ui.remove_size) };
+            let (before, undo) = (size(&h), h.app.session.undo.len());
+            space(&mut h, "down");
+            h.events.extend([scroll(0.0, Start, Trackpad), scroll(32.0, Move, Trackpad)]);
+            h.step();
+            if lifted {
+                h.events.push(scroll(0.0, End, Trackpad));
+            }
+            h.events.push(space_key(false));
+            h.step();
+            let view = (h.app.ui.zoom, h.app.ui.pan);
+            h.events.extend([PointerMoved(sidebar), scroll(12.0, Move, if lifted { Momentum } else { Trackpad })]);
+            h.step();
+            h.events.extend([PointerMoved(canvas), scroll(-1.0, Move, Wheel), scroll(24.0, Move, Momentum)]);
+            h.step();
+            assert!((size(&h) - before / 1.1).abs() < f64::from(f32::EPSILON), "spot={spot}, lifted={lifted}");
+            h.events.extend([scroll(8.0, Move, Momentum), scroll(0.0, End, Momentum)]);
+            h.step();
+            assert_eq!((h.app.ui.zoom, h.app.ui.pan), view);
+            h.events.push(PointerMoved(sidebar));
+            h.step();
+            assert_eq!(h.app.session.undo.len(), undo + usize::from(spot));
+            if spot {
+                h.app.run("edit.undo", json!({})).unwrap();
+                assert_eq!(size(&h), before);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_moving_horizontal_swipe_does_not_swallow_an_ordinary_brush_notch() {
+    use egui::{
+        MouseWheelSource::{Trackpad, Wheel},
+        TouchPhase::{Move, Start},
+    };
+    let mut h = over_brush();
+    let (size, zoom, pan) = (h.app.ui.remove_size, h.app.ui.zoom, h.app.ui.pan);
+    h.events.extend([scroll(1.0, Move, Wheel), scroll(0.0, Start, Trackpad), trackpad_move(24.0, 0.0)]);
+    h.step();
+    assert_ne!(h.app.ui.pan.0, pan.0);
+    assert_eq!(h.app.ui.zoom, zoom);
+    assert!((h.app.ui.remove_size - size * 1.1).abs() < f32::EPSILON, "size {} before {size}", h.app.ui.remove_size);
+}
