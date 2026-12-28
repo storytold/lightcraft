@@ -216,15 +216,26 @@ pub(crate) fn norm_overflow_model() -> Vec<u8> {
 /// A tiny embedder whose output depends on where things are in the picture (one fully connected layer over every
 /// pixel, `dim` numbers out), so unlike [`tiny_embedder_model`] it tells a face from its mirror image.
 pub fn positional_embedder_model(dim: u64) -> Vec<u8> {
+    sloped_embedder_model(dim, false)
+}
+
+/// [`positional_embedder_model`] with the slope running down the picture, not across it. Averaging a face with its
+/// mirror image (what a photo scan stores) leaves that slope in, so this one tells a face from the same face lying on
+/// its side.
+pub fn upright_embedder_model(dim: u64) -> Vec<u8> {
+    sloped_embedder_model(dim, true)
+}
+
+fn sloped_embedder_model(dim: u64, down: bool) -> Vec<u8> {
     let mut graph = Vec::new();
     len_field(1, &node_bytes("Flatten", &["data"], "flat", &[]), &mut graph);
     len_field(1, &node_bytes("Gemm", &["flat", "w"], "emb", &[("transB", Attribute::Int(1))]), &mut graph);
     let n = 3 * 112 * 112;
-    // each output weighs the pixels by a different slope across the picture, so left and right count differently
+    // each output weighs the pixels by a different slope across (or down) the picture, so its two sides count differently
     let weights: Vec<f32> = (0..dim as usize * n)
         .map(|i| {
             let (k, p) = (i / n, i % n);
-            let x = (p % 112) as f32 / 111.0;
+            let x = (if down { (p / 112) % 112 } else { p % 112 }) as f32 / 111.0;
             ((k as f32 + 1.0) * x - 0.4 * (k % 3) as f32) / n as f32
         })
         .collect();

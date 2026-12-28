@@ -28,7 +28,6 @@ pub struct Display {
 impl Display {
     /// Load the ICC profile at `path`.
     pub fn load(path: &str) -> Result<Display, String> {
-        let path = path.trim();
         let bytes = crate::read_file::read_regular(path, MAX_PROFILE_BYTES as u64).map_err(|e| format!("{path}: {e} (an ICC profile)"))?;
         Display::from_bytes(path, &bytes)
     }
@@ -242,6 +241,12 @@ mod tests {
         assert_eq!(r["description"], "Display P3");
         let red = r["primaries"]["red"].as_array().unwrap();
         assert!((red[0].as_f64().unwrap() - 0.68).abs() < 2e-3 && (red[1].as_f64().unwrap() - 0.32).abs() < 2e-3, "{r}");
+        // A trailing non-breaking space distinguishes two valid filenames.
+        let exact = dir.join("p3.icc\u{a0}");
+        std::fs::write(&exact, lightcraft_codecs::icc::write_named(lightcraft_codecs::NamedSpace::AdobeRgb)).unwrap();
+        let other = Display::load_opt(&exact.to_string_lossy()).unwrap().unwrap();
+        assert_ne!(other.id(), d.id());
+        assert_eq!(other.path, exact.to_string_lossy());
         assert!(Display::load_opt("  ").unwrap().is_none());
         let e = Display::load(&bad.to_string_lossy()).unwrap_err();
         assert!(e.contains("not a valid ICC profile"), "{e}");
