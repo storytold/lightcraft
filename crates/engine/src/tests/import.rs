@@ -4180,6 +4180,60 @@ fn a_file_of_a_library_photo_is_its_duplicate_and_not_its_virtual_copys() {
     assert!(wrong.is_empty(), "the photo is 1, its virtual copy 2: {wrong:#?}");
 }
 
+/// A separate photo with the same content in Recently Deleted does not win over a virtual copy's original: the file is
+/// a duplicate of the library photo, and the deleted one stays deleted.
+#[test]
+fn a_virtual_copy_stands_in_for_its_original_ahead_of_an_older_deleted_photo_with_the_same_content() {
+    let dir = super::TestDir::new("copy-stands-in-for-original");
+    let (a, b, c) = (dir.join("a.png"), dir.join("b.png"), dir.join("c.png"));
+    write_png(&a, 1);
+    std::fs::copy(&a, &b).unwrap();
+    std::fs::copy(&a, &c).unwrap();
+    let mut s = Session::new().with_fs();
+    // (browsing keeps both, as does Add to My Photos)
+    let r = s.execute("library.import", &json!({"paths": [a.to_string_lossy(), b.to_string_lossy()], "local": true})).unwrap();
+    let ids: Vec<u64> = r["imported"].as_array().unwrap().iter().map(|id| id.as_u64().unwrap()).collect();
+    assert_eq!(ids.len(), 2, "{r}");
+    s.execute("photo.addToLibrary", &json!({"ids": ids})).unwrap();
+    let (original, separate) = (PhotoId(ids[0]), PhotoId(ids[1]));
+    s.execute("photo.delete", &json!({"ids": [separate.0]})).unwrap();
+    let r = s.execute("photo.virtualCopy", &json!({"ids": [original.0]})).unwrap();
+    let copy = PhotoId(r["ids"][0].as_u64().unwrap());
+    let paths = [c.to_string_lossy().into_owned()];
+    let reviewed = crate::import::scan(&mut s, &paths)[0].existing;
+    assert_eq!(reviewed, Some(original.0), "review: the copy is {}, the other photo {}", copy.0, separate.0);
+    for on_deleted in ["skip", "restore"] {
+        let r = s.execute("library.import", &json!({"paths": paths, "onDeleted": on_deleted})).unwrap();
+        assert_eq!(r["duplicates"][0]["existing"], original.0, "{on_deleted}: {r}");
+        assert!(r["restored"].as_array().is_none_or(|a| a.is_empty()), "{on_deleted}: {r}");
+        assert!(s.catalog.photo(separate).unwrap().deleted, "{on_deleted}: stays in Recently Deleted");
+    }
+}
+
+/// A virtual copy that is itself still only browsed doesn't take the file of its original, which was added to the
+/// library: the file is the original's duplicate, and the copy stays browsed.
+#[test]
+fn a_browsed_virtual_copy_doesnt_take_the_file_of_its_library_original() {
+    let dir = super::TestDir::new("browsed-copy-of-library-photo");
+    let file = dir.join("a.png");
+    write_png(&file, 1);
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()], "local": true})).unwrap();
+    let original = PhotoId(r["imported"][0].as_u64().unwrap());
+    let r = s.execute("photo.virtualCopy", &json!({"ids": [original.0]})).unwrap();
+    let copy = PhotoId(r["ids"][0].as_u64().unwrap());
+    assert!(s.catalog.photo(copy).unwrap().local, "the copy is a clone, so it is browsed too");
+    s.execute("photo.addToLibrary", &json!({"ids": [original.0]})).unwrap();
+    assert!(s.catalog.photo(copy).unwrap().local);
+    let paths = [file.to_string_lossy().into_owned()];
+    let reviewed = &crate::import::scan(&mut s, &paths)[0];
+    assert_eq!((reviewed.existing, reviewed.local), (Some(original.0), false), "review: {reviewed:?}");
+    let r = s.execute("library.import", &json!({"paths": paths})).unwrap();
+    assert_eq!(r["imported"], json!([]), "{r}");
+    assert_eq!(r["duplicates"][0]["existing"], original.0, "{r}");
+    assert!(s.catalog.photo(copy).unwrap().local, "the copy is still only browsed");
+}
+
 /// The other way round, the photo in Recently Deleted and its virtual copy in the library: a file with its content
 /// brings the photo back, and an import that leaves deleted photos alone names the copy, which the library still has.
 #[test]

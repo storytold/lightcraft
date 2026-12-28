@@ -19,10 +19,16 @@ pub struct ScanInput {
 }
 
 /// The photo that `p` is a virtual copy of, while the library has it (not in Recently Deleted, nor only browsed in
-/// Local). A file that matches both is that photo's: the lookups by path and by content pass over the copy, which may
-/// be the one of them in Recently Deleted.
+/// Local). A file that matches both is that photo's: the lookup by path passes over the copy (even one that was itself
+/// only browsed in Local), and the lookup by content names the original in the copy's place ([`content_owner`]).
 pub(super) fn library_original<'a>(library: &'a lightcraft_catalog::Catalog, p: &Photo) -> Option<&'a Photo> {
-    p.copy_of.filter(|_| !p.local).and_then(|id| library.photo(id)).map(|o| &**o).filter(|o| !o.deleted && !o.local)
+    p.copy_of.and_then(|id| library.photo(id)).map(|o| &**o).filter(|o| !o.deleted && !o.local)
+}
+
+/// The photo a lookup by the content of `p` names: `p`, or its original when the library has that with the same
+/// content, so that an older photo with this content cannot win over the virtual copy's original.
+pub(super) fn content_owner(library: &lightcraft_catalog::Catalog, p: &Photo) -> PhotoId {
+    library_original(library, p).filter(|o| o.content_hash == p.content_hash).map_or(p.id, |o| o.id)
 }
 
 /// The library's photos of `files`: path → (photo, its summary as a candidate that is there
@@ -61,7 +67,7 @@ pub(super) fn library_files(library: &lightcraft_catalog::Catalog, files: &[Stri
 }
 
 /// Which photo of the library has each of the contents `hashes` (the later one where several
-/// have it, but a photo before its virtual copies: [`library_original`]). One pass over the
+/// have it, where a virtual copy counts as its original: [`content_owner`]). One pass over the
 /// library, and an entry only for a content that was asked about.
 pub(super) fn library_hashes<'a>(
     library: &lightcraft_catalog::Catalog,
@@ -81,9 +87,8 @@ pub(super) fn library_hashes<'a>(
         }
         if let Some(h) = &p.content_hash
             && wanted.contains(h.as_str())
-            && library_original(library, p).is_none_or(|o| o.content_hash != p.content_hash)
         {
-            by_hash.insert(h.clone(), p.id);
+            by_hash.insert(h.clone(), content_owner(library, p));
         }
     }
     by_hash
