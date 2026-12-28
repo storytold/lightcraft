@@ -298,6 +298,104 @@ fn a_decode_that_arrives_in_a_drag_leaves_the_other_number_alone() {
     }
 }
 
+/// The lowest Temp and Tint of the sliders: what the wrong white, below both, is held to.
+fn slider_ends() -> (f64, f64) {
+    let min = |control: &str| lightcraft_develop::controls::find(control).unwrap().min;
+    (min("wb.temp"), min("wb.tint"))
+}
+
+/// A number a drag sets is the one it ends with, also at the end of its slider, where the wrong white the drag began with
+/// lies too. The number it leaves alone is the photo's as-shot one, and Auto Sync carries only what was set.
+#[test]
+fn a_drag_keeps_the_numbers_it_sets_at_the_end_of_their_sliders() {
+    let (low, green) = slider_ends();
+    let temp = json!({"control": "wb.temp", "value": low});
+    let tint = json!({"control": "wb.tint", "value": green});
+    let (set, wb_json) = ("develop.set", |wb: Value| json!({"settings": {"wb": wb}}));
+    // the edits of the drag, and whether they set the Temp and the Tint
+    let cases = [
+        (vec![(set, temp.clone())], (true, false)),
+        (vec![(set, tint.clone())], (false, true)),
+        (vec![(set, json!({"values": {"wb.temp": low, "wb.tint": green}}))], (true, true)),
+        (vec![(set, temp), (set, tint)], (true, true)),
+        (vec![("develop.adjust", json!({"control": "wb.temp", "delta": -60000}))], (true, false)),
+        (vec![("develop.adjust", json!({"control": "wb.tint", "delta": -400}))], (false, true)),
+        (vec![("develop.wb", json!({"temp": low}))], (true, false)),
+        (vec![("develop.wb", json!({"tint": green}))], (false, true)),
+        (vec![("develop.merge", wb_json(json!({"temp": low, "scale": "kelvin"})))], (true, false)),
+        (vec![("develop.merge", wb_json(json!({"mode": "custom", "temp": low, "tint": green, "scale": "kelvin"})))], (true, true)),
+    ];
+    for (i, (edits, sets)) in cases.into_iter().enumerate() {
+        for auto_sync in [false, true] {
+            let (mut s, ids, _) = imported(&format!("ends{i}-{auto_sync}"), WRONG);
+            s.execute("library.select", &json!({"ids": [ids[1].0]})).unwrap();
+            s.execute("develop.wb", &json!({"temp": 3000, "tint": 42})).unwrap();
+            s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
+            s.auto_sync = auto_sync;
+            s.execute("develop.beginInteraction", &json!({"label": "White Balance"})).unwrap();
+            for (command, params) in &edits {
+                s.execute(command, params).unwrap();
+            }
+            s.execute("develop.endInteraction", &json!({})).unwrap();
+            let ends = |own: (f64, f64), sets: (bool, bool)| (if sets.0 { low } else { own.0 }, if sets.1 { green } else { own.1 });
+            assert_eq!(wb(&s, ids[0]), ends(RIGHT, sets), "{edits:?}, Auto Sync {auto_sync}");
+            assert_eq!(wb(&s, ids[1]), ends((3000.0, 42.0), (sets.0 && auto_sync, sets.1 && auto_sync)), "{edits:?}, Auto Sync {auto_sync}");
+        }
+    }
+}
+
+/// The same when the right white comes only with a decode, after the edits. White Balance given one number puts the other
+/// back to As Shot's, so an earlier edit of that one no longer counts.
+#[test]
+fn a_decode_in_a_drag_changes_only_the_number_that_was_not_set() {
+    let (low, green) = slider_ends();
+    let set = |control: &str, value: f64| ("develop.set", json!({"control": control, "value": value}));
+    let cases = [
+        (vec![set("wb.temp", low)], (low, RIGHT.1)),
+        (vec![set("wb.tint", green)], (RIGHT.0, green)),
+        (vec![set("wb.tint", green), set("wb.temp", low)], (low, green)),
+        (vec![set("wb.tint", green), ("develop.wb", json!({"temp": 5500}))], (5500.0, RIGHT.1)),
+        // (a merge holds every slider to its range, the wrong Tint too, without setting it)
+        (vec![set("wb.temp", 5500.0), ("develop.merge", json!({"settings": {"light": {"exposure": 1.0}}}))], (5500.0, RIGHT.1)),
+    ];
+    for (i, (edits, expected)) in cases.into_iter().enumerate() {
+        let (mut s, ids, _) = imported(&format!("decoded-ends{i}"), WRONG);
+        s.media.file_probe = Some(Arc::new(|_| Err("in use".into())));
+        s.execute("develop.beginInteraction", &json!({"label": "White Balance"})).unwrap();
+        for (command, params) in &edits {
+            s.execute(command, params).unwrap();
+        }
+        decoding(&mut s, &Arc::default());
+        s.source_now(ids[0], crate::media::SourceLevel::Thumb).unwrap();
+        s.execute("develop.endInteraction", &json!({})).unwrap();
+        assert_eq!(wb(&s, ids[0]), expected, "{edits:?}");
+    }
+}
+
+/// What a drag set doesn't count in the next one: after a cancelled drag of the same photo, nor after one of another.
+#[test]
+fn a_drag_starts_with_no_number_set() {
+    let (_, green) = slider_ends();
+    for other_photo in [false, true] {
+        let (mut s, ids, _) = imported(&format!("next-{other_photo}"), WRONG);
+        s.media.file_probe = Some(Arc::new(|_| Err("in use".into())));
+        s.execute("library.select", &json!({"ids": [ids[usize::from(other_photo)].0]})).unwrap();
+        s.execute("develop.beginInteraction", &json!({"label": "Tint"})).unwrap();
+        s.execute("develop.set", &json!({"control": "wb.tint", "value": green})).unwrap();
+        if other_photo {
+            s.execute("library.select", &json!({"ids": [ids[0].0]})).unwrap();
+        } else {
+            s.execute("develop.cancelInteraction", &json!({})).unwrap();
+        }
+        s.execute("develop.beginInteraction", &json!({"label": "Temp"})).unwrap();
+        s.execute("develop.set", &json!({"control": "wb.temp", "value": 5500})).unwrap();
+        decoding(&mut s, &Arc::default());
+        s.source_now(ids[0], crate::media::SourceLevel::Thumb).unwrap();
+        s.execute("develop.endInteraction", &json!({})).unwrap();
+        assert_eq!(wb(&s, ids[0]), (5500.0, RIGHT.1), "other photo first: {other_photo}");
+    }
+}
+
 /// Auto reads each photo's pixels, which bring its as-shot white: its header isn't read beside them.
 #[test]
 fn auto_white_balance_reads_the_file_once() {

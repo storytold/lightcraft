@@ -583,6 +583,9 @@ pub struct Interaction {
     /// The Temp and Tint the photo rendered with when the interaction began. As Shot's come from the catalog, which a
     /// decode that arrives meanwhile can put right ([`Session::untouched_wb`]).
     pub began_wb: (f64, f64),
+    /// Whether the edits of the interaction set the Temp and the Tint of a Custom `requested_wb` themselves. One that is
+    /// not set came from the photo's As Shot, and only that one can follow it ([`Session::untouched_wb`]).
+    pub set_wb: (bool, bool),
     /// `requested_wb` is an Auto that no preview worked out (its reads failed, or none was made) while the preview
     /// shows another white balance: the end works it out on the final positive, whether or not the conversion changed.
     pub auto_unresolved: bool,
@@ -592,6 +595,49 @@ pub struct Interaction {
     /// When a preview last failed to read the photo for `requested_wb`: the pending Auto is tried again only after
     /// [`presets::AUTO_WB_RETRY`], not on every step.
     pub auto_failed_at: Option<web_time::Instant>,
+}
+
+impl Interaction {
+    /// Follow in `set_wb` an edit that asked for `requested_wb` over a preview showing a white balance in mode `shown`,
+    /// and did `named` with its numbers.
+    fn follow_set_wb(&mut self, shown: lightcraft_develop::WbMode, named: NamedWb) {
+        use lightcraft_develop::WbMode;
+        if self.requested_wb.mode != WbMode::Custom {
+            return;
+        }
+        let (temp, tint) = match shown {
+            WbMode::AsShot => (false, false),
+            WbMode::Custom => self.set_wb,
+            // the numbers of Auto or of a light came with the choice of it
+            _ => (true, true),
+        };
+        self.set_wb = (named.temp.unwrap_or(temp), named.tint.unwrap_or(tint));
+    }
+}
+
+/// What an edit that names its white balance does with each of the two numbers: `Some(true)` sets it, `Some(false)`
+/// gives it the photo's as-shot one, `None` leaves it as it was.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct NamedWb {
+    pub(crate) temp: Option<bool>,
+    pub(crate) tint: Option<bool>,
+}
+
+impl NamedWb {
+    pub(crate) const BOTH: Self = Self { temp: Some(true), tint: Some(true) };
+
+    /// An edit that sets the develop controls `ids`; `None` when none of them is a white balance one.
+    pub(crate) fn of_controls<'a>(ids: impl IntoIterator<Item = &'a str>) -> Option<Self> {
+        let mut named = Self::default();
+        for id in ids {
+            match id {
+                "wb.temp" => named.temp = Some(true),
+                "wb.tint" => named.tint = Some(true),
+                _ => {}
+            }
+        }
+        (named != Self::default()).then_some(named)
+    }
 }
 
 /// Whether `op` sets photo `id`'s develop settings, itself or inside a batch.
@@ -722,7 +768,7 @@ pub struct Session {
     decoded_orientations: std::sync::Mutex<HashMap<String, lightcraft_geom::Orientation>>,
     /// Set by `cmd::develop::edit_naming_wb` and `develop.merge` right before `set_develop`: the edit names its white
     /// balance, so an interaction preview records it as requested even when it equals the one shown.
-    names_wb: bool,
+    names_wb: Option<NamedWb>,
     pub catalog: Catalog,
     pub source: LibrarySource,
     pub filter: Filter,
@@ -1123,7 +1169,7 @@ impl Session {
             auto_sync: false,
             kept_own_profile: Default::default(),
             decoded_orientations: Default::default(),
-            names_wb: false,
+            names_wb: None,
             catalog: Catalog::new(),
             source: LibrarySource::All,
             filter: Filter::default(),
@@ -2746,7 +2792,8 @@ impl Session {
 
     fn set_develop_with(&mut self, id: PhotoId, mut settings: DevelopSettings, label: &str, auto_wb: AutoWb) -> Result<()> {
         // taken first, so no path leaves the marker for a later edit
-        let names_wb = std::mem::take(&mut self.names_wb);
+        let named_wb = self.names_wb.take();
+        let names_wb = named_wb.is_some();
         // settings that bring their own white balance are a step of their own: after the drag's, not a preview in it
         // (the drag's end would work the Auto of its start out again over them)
         if auto_wb == AutoWb::Keep && self.interaction.as_ref().is_some_and(|i| i.photo == id) {
@@ -2768,6 +2815,7 @@ impl Session {
             {
                 let numbers = auto_wb == AutoWb::Numbers && requested.wb.mode == lightcraft_develop::WbMode::Auto;
                 i.requested_wb = requested.wb;
+                i.follow_set_wb(shown_now.wb.mode, named_wb.unwrap_or_default());
                 i.numbers_wb = numbers;
                 i.auto_unresolved = requested.wb.mode == lightcraft_develop::WbMode::Auto && !numbers;
                 i.auto_failed_at = None;
@@ -3355,6 +3403,7 @@ impl Session {
             photo: id,
             requested_wb: original.wb,
             began_wb,
+            set_wb: (false, false),
             auto_unresolved: false,
             numbers_wb: false,
             auto_failed_at: None,
@@ -3392,7 +3441,7 @@ impl Session {
         let mut last = (*cur).clone();
         last.wb = i.requested_wb;
         if from_original {
-            self.untouched_wb(i.photo, &start, i.began_wb, &mut last.wb);
+            self.untouched_wb(i.photo, &start, i.began_wb, i.set_wb, &mut last.wb);
         }
         if !i.crop_edited {
             last.crop.geometry = start.crop.geometry;
@@ -3447,17 +3496,19 @@ impl Session {
         Ok(())
     }
 
-    /// An interaction moved one white balance number of photo `id`, from an As Shot that rendered as `began`, and a
-    /// decode has given the photo another as-shot white since: `wb`'s other number, still the one it began with, becomes
-    /// the one As Shot has now. Kept, it would be a change the edit didn't make, which Auto Sync carries over.
-    fn untouched_wb(&self, id: PhotoId, start: &DevelopSettings, began: (f64, f64), wb: &mut lightcraft_develop::WhiteBalance) {
+    /// An interaction moved one white balance number of photo `id`, from an As Shot that rendered as `began`, and a read
+    /// of the file has given the photo another as-shot white since: `wb`'s other number, still the one it began with,
+    /// becomes the one As Shot has now. Kept, it would be a change the edit didn't make, which Auto Sync carries over.
+    /// A number the edits `set` stays, also when it is the one the photo began with (at the end of its slider, say).
+    fn untouched_wb(&self, id: PhotoId, start: &DevelopSettings, began: (f64, f64), set: (bool, bool), wb: &mut lightcraft_develop::WhiteBalance) {
         if wb.mode != lightcraft_develop::WbMode::Custom || start.wb.mode != lightcraft_develop::WbMode::AsShot {
             return;
         }
         let now = lightcraft_pipeline::local::effective_wb(&self.source_info(id), start);
-        for (number, began, now, control) in [(&mut wb.temp, began.0, now.0, "wb.temp"), (&mut wb.tint, began.1, now.1, "wb.tint")] {
+        for (number, set, began, now, control) in [(&mut wb.temp, set.0, began.0, now.0, "wb.temp"), (&mut wb.tint, set.1, began.1, now.1, "wb.tint")]
+        {
             let clamped = lightcraft_develop::controls::find(control).map_or(began, |c| began.clamp(c.min, c.max));
-            if (*number - began).abs() < 1e-6 || (*number - clamped).abs() < 1e-6 {
+            if !set && ((*number - began).abs() < 1e-6 || (*number - clamped).abs() < 1e-6) {
                 *number = now;
             }
         }

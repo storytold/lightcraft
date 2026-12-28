@@ -63,7 +63,7 @@ fn paste_wheel(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "grading.pasteWheel";
     let (name, title) = wheel_param(p, C)?;
     let copied = s.grading_clipboard.ok_or_else(|| bad(C, NOTHING_COPIED))?;
-    edit_if_changed(s, C, &format!("Paste {title} Wheel"), false, false, |d| {
+    edit_if_changed(s, C, &format!("Paste {title} Wheel"), None, false, |d| {
         *wheel_mut(&mut d.grading, name).ok_or_else(|| unknown(C, name))?.0 = copied;
         Ok(())
     })
@@ -79,14 +79,14 @@ fn reset_wheel(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => v.as_str() == Some("all"),
     };
     if all {
-        return edit_if_changed(s, C, "Reset All Wheels", false, false, |d| {
+        return edit_if_changed(s, C, "Reset All Wheels", None, false, |d| {
             let g = &mut d.grading;
             (g.shadows, g.midtones, g.highlights, g.global) = Default::default();
             Ok(())
         });
     }
     let (name, title) = wheel_param(p, C)?;
-    edit_if_changed(s, C, &format!("Reset {title} Wheel"), false, false, |d| {
+    edit_if_changed(s, C, &format!("Reset {title} Wheel"), None, false, |d| {
         *wheel_mut(&mut d.grading, name).ok_or_else(|| unknown(C, name))?.0 = Wheel::default();
         Ok(())
     })
