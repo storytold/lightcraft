@@ -574,6 +574,9 @@ struct ImportRead {
     file: Hash128,
     /// The keys of its pictures of other sizes, which this one takes the place of.
     before: Vec<Hash128>,
+    /// Whether the picture kept was made for that size, not only for a smaller tile: reading the file again gives no
+    /// larger one.
+    full: Arc<AtomicBool>,
 }
 
 /// The import thumbnail jobs that wait or run, shared with the workers: each is listed until its picture is ready or it
@@ -666,15 +669,33 @@ impl Drop for ImportJob {
 /// Make an import tile's picture at `edge` from the one `kept` under `file` when that is large enough, else from the
 /// file, keeping what `job` made: the tile's other sizes then don't read the file again. Shrunk here rather than when
 /// drawn, because textures have no smaller copies and would shimmer.
-fn run_import(mut job: QuickJob, kept: &Arc<PreviewCache>, generation: u64, file: Hash128, edge: usize) -> RenderResult {
+///
+/// `first`, when there is one, renders only as large as this tile, which is quicker: it takes the place of `job`'s own
+/// render while no picture is kept. Once the one kept is too small, `job`'s own makes it for all sizes, and `full` is set.
+fn run_import(
+    mut job: QuickJob,
+    first: Option<Box<RenderJob>>,
+    kept: &Arc<PreviewCache>,
+    generation: u64,
+    file: Hash128,
+    full: &AtomicBool,
+    edge: usize,
+) -> RenderResult {
     let least = job.minimum_embedded_edge.unwrap_or(0);
-    if kept.dims(file).is_some_and(|(w, h)| w.max(h) >= least) {
-        job.cached.push((kept.clone(), file));
+    let mut for_all_sizes = true;
+    match kept.dims(file) {
+        Some((w, h)) if w.max(h) >= least || full.load(Ordering::Relaxed) => job.cached.push((kept.clone(), file)),
+        None if first.is_some() => {
+            job.small = first;
+            for_all_sizes = false;
+        }
+        _ => {}
     }
     let mut result = job.run();
     if let Ok(rendered) = &mut result.rendered {
         if result.quick != Some(QuickSource::Cached) {
             kept.put_memory_at(generation, file, Arc::new(rendered.image.clone()));
+            full.store(for_all_sizes, Ordering::Relaxed);
         }
         if rendered.image.width.max(rendered.image.height) > edge {
             rendered.image = lightcraft_engine::media::fit_for_display(&rendered.image, edge, edge);
@@ -1604,22 +1625,25 @@ impl Renderer {
         let file = Hasher128::new().str(&candidate.path).u64(candidate.file_size).u64(read_at as u64).finish();
         let mut before = last.map_or_else(Vec::new, |last| last.before.iter().copied().chain([last.file]).collect());
         before.retain(|other| *other != file);
-        self.import_reads.insert(index, ImportRead { at: read_at, file, before: before.clone() });
+        let full = last.filter(|last| last.file == file).map(|last| last.full.clone()).unwrap_or_default();
+        self.import_reads.insert(index, ImportRead { at: read_at, file, before: before.clone(), full: full.clone() });
         let Some(mut job) = session.candidate_thumb_job(candidate, read_at, u64::from(index)) else { return false };
         job.key = key;
         // a camera JPEG that covers this tile is enough. Without one the raw is decoded, which takes long, at the size
-        // this tile needs; a larger tile decodes it again, as the picture kept is then too small for it ([`run_import`])
+        // this tile needs; the first larger tile it is too small for decodes it once more, for all sizes ([`run_import`])
         job.minimum_embedded_edge = job.minimum_embedded_edge.map(|least| least.min(edge));
-        if candidate.kind == lightcraft_catalog::MediaKind::Raw && read_at > edge && job.minimum_embedded_edge.is_some() {
-            job.small = session.candidate_thumb_job(candidate, edge, u64::from(index)).and_then(|at_edge| at_edge.small);
-        }
+        let first = if candidate.kind == lightcraft_catalog::MediaKind::Raw && read_at > edge && job.minimum_embedded_edge.is_some() {
+            session.candidate_thumb_job(candidate, edge, u64::from(index)).and_then(|at_edge| at_edge.small)
+        } else {
+            None
+        };
         let (kept, generation) = (self.import_pictures.clone(), self.import_pictures.generation());
         let (listed, most) = (Arc::new(self.import_jobs.list(index)), self.most_imports_ahead());
         self.request_quick_with(slot, job, priority, listed.clone(), move |job| {
             for other in before {
                 kept.forget_memory_at(generation, other);
             }
-            let run = || run_import(job, &kept, generation, file, edge);
+            let run = || run_import(job, first, &kept, generation, file, &full, edge);
             match listed.start_in_background(most) {
                 Some(urgent) => lightcraft_engine::memory::in_background_until(&urgent, run),
                 None => run(),

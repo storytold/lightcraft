@@ -156,6 +156,11 @@ impl Card {
         self.reads.lock().unwrap().clone()
     }
 
+    fn read_more_than_twice(&self) -> Option<usize> {
+        let reads = self.reads();
+        reads.iter().copied().find(|file| reads.iter().filter(|read| *read == file).count() > 2)
+    }
+
     /// The tiles drawn: the rows in view and one beside them.
     fn drawn(&self) -> BTreeSet<usize> {
         self.h.app.widgets.iter().filter_map(|(id, _)| id.strip_prefix("import:")?.parse().ok()).collect()
@@ -210,8 +215,8 @@ fn import_thumbnail_sizes_do_not_read_the_files_again() {
     }
 }
 
-/// A raw whose camera JPEG is missing or too small is decoded for the tile it is shown in, and again, larger, only when
-/// larger tiles need it.
+/// A raw whose camera JPEG is missing or too small is decoded for the tile it is shown in, and once more, for all larger
+/// sizes, only when larger tiles need it.
 #[test]
 fn import_thumbnails_of_a_raw_without_a_preview_are_decoded_at_the_tile_size() {
     for preview in [None, Some(160)] {
@@ -220,18 +225,49 @@ fn import_thumbnails_of_a_raw_without_a_preview_are_decoded_at_the_tile_size() {
             let (width, height) = (preview?, 120);
             Some(lightcraft_raster::Rgba8 { width, height, data: vec![[30, 60, 90, 255]; width * height] })
         }));
+        card.h.app.ui.import_thumb_size = 80.0;
         card.open();
         card.settle();
         let largest = |card: &Card| card.edges.lock().unwrap().iter().copied().max();
         let (first, small) = (largest(&card), card.picture(0));
         assert_eq!(card.reads().len(), 4, "{preview:?}: each decoded once");
-        card.size(320.0);
+        let mut shown = small;
+        for size in [116.0, 240.0, 320.0] {
+            card.size(size);
+            assert!(card.picture(0) > shown, "{preview:?}: {shown}, then {} for {size} points", card.picture(0));
+            shown = card.picture(0);
+            assert_eq!(card.read_more_than_twice(), None, "{preview:?}: now for {size} points: {:?}", card.reads());
+        }
         assert!(largest(&card) > first, "{preview:?}: {first:?} for the first tiles, then {:?}", largest(&card));
+        let (pictures, bytes) = card.h.app.renderer.import_pictures.mem_usage();
+        let edge = crate::import::thumb_edge(320.0, 2.0);
+        assert!(bytes <= pictures * (edge * edge * 4 + 64), "{preview:?}: {bytes} bytes for {pictures} pictures, larger than any tile needs");
         assert!(card.picture(0) > small && card.picture(0) as f32 >= (320.0 - 8.0) * 2.0, "{preview:?}: {small}, then {}", card.picture(0));
         let decoded = card.reads().len();
         card.size(80.0);
         card.size(320.0);
         assert_eq!(card.reads().len(), decoded, "{preview:?}: the large picture is kept");
+    }
+}
+
+/// A raw that can't be decoded shows its small camera JPEG at every size, and is not read again for each of them.
+#[test]
+fn import_thumbnails_of_a_raw_that_cannot_be_decoded_are_read_twice_at_most() {
+    let mut card = Card::new(MediaKind::Raw, 4, 2.0, 1);
+    let read = card.h.app.session.media.file_loader.take().unwrap();
+    card.h.app.session.media.file_loader = Some(Arc::new(move |path, edge, with| {
+        read(path, edge, with)?;
+        Err("cannot be decoded".into())
+    }));
+    card.h.app.session.media.preview_loader =
+        Some(Arc::new(|_, _| Some(lightcraft_raster::Rgba8 { width: 160, height: 120, data: vec![[30, 60, 90, 255]; 160 * 120] })));
+    card.h.app.ui.import_thumb_size = 80.0;
+    card.open();
+    card.settle();
+    for size in [116.0, 240.0, 320.0] {
+        card.size(size);
+        assert_eq!(card.picture(0), 160, "the camera JPEG, at {size} points");
+        assert_eq!(card.read_more_than_twice(), None, "now for {size} points: {:?}", card.reads());
     }
 }
 
