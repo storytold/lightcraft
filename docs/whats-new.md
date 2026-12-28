@@ -386,6 +386,10 @@
   read before. A choice that needs the file is refused with the reason, and the controls keep showing what is in use
   (issue #7245).
 
+### Remove: undoing while a pin is dragged
+- Undoing with the button still down could make the rest of the drag move another spot. The drag ends now, and the rest
+  of it moves nothing (issue #7122).
+
 ### Build Previews no longer keeps a photo without its camera look
 - A photo with a measured camera look, whose original was offline and whose Smart Preview was too old to show that
   look, was built without it, and that picture was kept as the photo's preview. Such a photo now counts as failed and
