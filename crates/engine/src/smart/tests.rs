@@ -1002,7 +1002,7 @@ fn local_cleanup_retains_incompatible_legacy_proxy_records() {
             if age_based {
                 assert_eq!(s.forget_local(false, Some(30)).evict, vec![PhotoId(2)]);
             } else {
-                assert_eq!(s.forget_gone_from(&dir.to_string_lossy(), false, &[]), 1);
+                assert_eq!(s.forget_gone_from(&dir.to_string_lossy(), false, &[], &[]), 1);
             }
             assert!(s.catalog.photo(PhotoId(1)).is_some(), "the only remaining image keeps its Local record");
             assert!(s.catalog.photo(PhotoId(2)).is_none(), "an otherwise identical unheld record is forgotten");

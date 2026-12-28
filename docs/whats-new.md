@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Local shows only the photos that are there
+- A photo you opened under Local, then moved or deleted in another app, no longer stays behind as "original offline"
+  until LightCraft is restarted. It leaves when you open its folder again, also when it is the selected photo: the
+  one next to it is selected instead. Photos you rated, edited or organised stay and are shown as missing.
+- Local photos on a drive that is unplugged go the same way when their folder is opened, and come back when the
+  folder is opened with the drive connected.
+
 ### Lens database profiles fill the frame
 - A lens database profile whose distortion correction stretches the frame past its edges (for example a zoom at its
   long end) now zooms the corrected photo in to fill the frame, as the cameras' own corrections do. It used to leave

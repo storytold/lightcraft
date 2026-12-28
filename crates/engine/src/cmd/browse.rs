@@ -10,6 +10,7 @@
 //! complete browse also forgets at once the untouched records of the folder's files that are gone
 //! from the disk (deleted or moved by another app), so the folder shows what is on disk.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use lightcraft_catalog::query::in_folder;
@@ -47,8 +48,11 @@ fn browse(s: &mut Session, p: &Value) -> Result<Value> {
     // looking at a folder never brings its deleted photos back (importing the files does)
     let opts = ImportOptions { mode: ImportMode::Add, local: true, on_deleted: crate::import::OnDeleted::Skip, ..Default::default() };
     let report = import_with(s, &listing.files, &opts)?;
-    let forgotten =
-        if listing.truncated || listing.unreadable > 0 || listing.inaccessible > 0 { 0 } else { forget_gone(s, &dir_s, subfolders, &listing.files) };
+    let forgotten = if listing.truncated || listing.unreadable > 0 || listing.inaccessible > 0 {
+        0
+    } else {
+        forget_gone(s, &dir_s, subfolders, &listing.files, &[])
+    };
     stamp_browsed(s, &dir_s, &listing.files);
     s.browse = Some(Browse { path: dir_s.clone(), subfolders });
     s.source = LibrarySource::Folder;
@@ -73,9 +77,10 @@ fn browse(s: &mut Session, p: &Value) -> Result<Value> {
 impl Session {
     /// Forget the untouched Local records of files gone from the folder `dir` (with its subfolders when
     /// `subfolders`) that a browse just listed as `files`: what `library.browse` does after reading a folder, for a
-    /// UI that reads it on a worker thread instead. Returns how many went.
-    pub fn forget_gone_from(&mut self, dir: &str, subfolders: bool, files: &[String]) -> usize {
-        forget_gone(self, dir, subfolders, files)
+    /// UI that reads it on a worker thread instead. `keep` are photos the person turned to while it was read: they
+    /// stay. Returns how many went.
+    pub fn forget_gone_from(&mut self, dir: &str, subfolders: bool, files: &[String], keep: &[PhotoId]) -> usize {
+        forget_gone(self, dir, subfolders, files, keep)
     }
 }
 
@@ -83,11 +88,29 @@ impl Session {
 /// another app) and that nothing was changed on are forgotten, as `library.forgetLocal` forgets
 /// them: the folder shows what is on disk, not photos that fail to load (and log an error) on
 /// every visit (issue #1392). Records the user changed stay, shown as missing, and so do those
-/// the session holds (selected, edited, in the undo history) or with a smart preview. Returns how
-/// many went.
-fn forget_gone(s: &mut Session, dir: &str, subfolders: bool, files: &[String]) -> usize {
-    let listed: std::collections::HashSet<&str> = files.iter().map(String::as_str).collect();
-    let held = held(s);
+/// being edited, those an undo / redo step changes, those with a smart preview and those in `keep`.
+/// Having been looked at keeps nothing: not the selection (a neighbour is selected instead), not
+/// having been the photo before, not the undo step of the browse that added the record (the
+/// record is taken out of it). Nor does being on a disk that is away: Local shows what is there,
+/// and browsing again brings the photos back. Nothing goes while files are on their way to the Trash or
+/// back from it: they are not where their records say yet. Returns how many went.
+fn forget_gone(s: &mut Session, dir: &str, subfolders: bool, files: &[String], keep: &[PhotoId]) -> usize {
+    if s.trash_busy() {
+        return 0;
+    }
+    let listed: HashSet<&str> = files.iter().map(String::as_str).collect();
+    let mut held = edited(s);
+    held.extend(keep);
+    for e in s.undo.iter().chain(s.redo.iter()) {
+        if e.moves_files() {
+            // its photos and its files go together: it could not be undone or redone without one of them
+            e.op.photo_ids(&mut |id| {
+                held.insert(id);
+            });
+        } else {
+            changed_by(&e.op, &mut held);
+        }
+    }
     let smart = s.media.smart_dir.clone();
     let gone: Vec<PhotoId> = s
         .catalog
@@ -96,7 +119,8 @@ fn forget_gone(s: &mut Session, dir: &str, subfolders: bool, files: &[String]) -
         // a smart preview may be all that is left of the picture
         .filter(|p| !smart.as_ref().is_some_and(|d| crate::smart::file_path(d, p).exists()))
         .filter(|p| match &p.source {
-            // Remove a record only when the file is confirmed missing on disk.
+            // a file left out of the listing is checked on disk: another spelling of its path, or
+            // a listing that missed it, keeps it, and so does a disk that won't say (a folder without access)
             Source::File { path } => {
                 in_folder(path, dir, subfolders) && !listed.contains(path.as_str()) && matches!(Path::new(path).try_exists(), Ok(false))
             }
@@ -107,21 +131,62 @@ fn forget_gone(s: &mut Session, dir: &str, subfolders: bool, files: &[String]) -
     if gone.is_empty() {
         return 0;
     }
-    let mut forgotten = 0;
-    for chunk in s.catalog.forgettable_local(&gone).chunks(2000) {
+    let mut forgotten: HashSet<PhotoId> = HashSet::new();
+    let forgettable = s.catalog.forgettable_local(&gone);
+    // (what the view showed is only needed to select a neighbour)
+    let selected = |s: &Session, id: &PhotoId| s.selection.active == Some(*id) || s.selection.contains(*id);
+    let shown = if forgettable.iter().any(|id| selected(s, id)) { s.visible_cloned() } else { Vec::new() };
+    for chunk in forgettable.chunks(2000) {
         let op = Op::Batch { ops: chunk.iter().map(|id| Op::RemovePhoto { id: *id }).collect() };
         match s.catalog.apply(op.clone()) {
             Ok(_) => {
                 s.pending_log.push(op);
-                forgotten += chunk.len();
+                forgotten.extend(chunk);
             }
             Err(e) => log::warn!("forget Local records of files gone from {dir}: {e}"),
         }
     }
-    if forgotten > 0 {
-        log::info!("forgot {forgotten} untouched Local record(s) of files gone from {dir}");
+    if forgotten.is_empty() {
+        return 0;
     }
-    forgotten
+    for steps in [&mut s.undo, &mut s.redo] {
+        // (a step that moves files too is never emptied: its photos are held)
+        steps.retain_mut(|e| !drop_removals(&mut e.op, &forgotten));
+    }
+    for id in &forgotten {
+        s.media.forget(*id);
+    }
+    s.previous_active = s.previous_active.filter(|id| !forgotten.contains(id));
+    if forgotten.iter().any(|id| selected(s, id)) {
+        super::library::select_after_deletion(s, &shown);
+    }
+    log::info!("forgot {} untouched Local record(s) of files gone from {dir}", forgotten.len());
+    forgotten.len()
+}
+
+/// The photos an undo / redo step does something to besides removing them.
+fn changed_by(op: &Op, out: &mut HashSet<PhotoId>) {
+    match op {
+        Op::RemovePhoto { .. } => {}
+        Op::Batch { ops } => ops.iter().for_each(|op| changed_by(op, out)),
+        op => op.photo_ids(&mut |id| {
+            out.insert(id);
+        }),
+    }
+}
+
+/// Take the removal of the photos `gone` out of an undo / redo step: they are gone already.
+/// Returns whether that left nothing of the step.
+fn drop_removals(op: &mut Op, gone: &HashSet<PhotoId>) -> bool {
+    match op {
+        Op::RemovePhoto { id } => gone.contains(id),
+        Op::Batch { ops } => {
+            let before = ops.len();
+            ops.retain_mut(|op| !drop_removals(op, gone));
+            ops.is_empty() && before > 0
+        }
+        _ => false,
+    }
 }
 
 impl Session {
@@ -166,7 +231,7 @@ fn stamp_browsed(s: &mut Session, root: &str, files: &[String]) {
 
 /// Photos the session still needs, whatever their state: shown, selected, being edited, or
 /// referred to by an undo / redo step.
-fn in_use(s: &mut Session) -> std::collections::HashSet<PhotoId> {
+fn in_use(s: &mut Session) -> HashSet<PhotoId> {
     let mut keep = held(s);
     // Missing Photos lists library photos only, never Local records, so it keeps nothing here; and
     // working it out checks every original (minutes on a sleeping NAS when the library opens on it)
@@ -178,19 +243,22 @@ fn in_use(s: &mut Session) -> std::collections::HashSet<PhotoId> {
 
 /// Photos the session holds whatever is shown: selected, being edited, or referred to by an undo
 /// / redo step.
-fn held(s: &Session) -> std::collections::HashSet<PhotoId> {
-    let mut keep: std::collections::HashSet<PhotoId> = std::collections::HashSet::new();
+fn held(s: &Session) -> HashSet<PhotoId> {
+    let mut keep = edited(s);
     keep.extend(s.selection.ids.iter().copied());
     keep.extend(s.selection.active);
     keep.extend(s.previous_active);
-    keep.extend(s.interaction.as_ref().map(|i| i.photo));
-    keep.extend(s.before.keys().copied());
     for e in s.undo.iter().chain(s.redo.iter()) {
         e.op.photo_ids(&mut |id| {
             keep.insert(id);
         });
     }
     keep
+}
+
+/// Photos an edit is under way on, or that have a "before" of their own to compare with.
+fn edited(s: &Session) -> HashSet<PhotoId> {
+    s.interaction.iter().map(|i| i.photo).chain(s.before.keys().copied()).collect()
 }
 
 impl Session {
