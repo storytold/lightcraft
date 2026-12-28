@@ -96,14 +96,16 @@ fn background_commands_that_name_an_ended_interaction_do_not_start() {
         for serial in [0, ended] {
             let mut params = params.clone();
             params["interaction"] = json!(serial);
+            h.app.ui.status.clear();
             let answer = h.app.run(id, params.clone());
-            if !answer.as_ref().is_err_and(|e| e.contains("interaction")) {
-                started.push((id, serial, format!("{answer:?}")));
+            if !answer.as_ref().is_err_and(|e| e.contains("interaction") && *e == h.app.ui.status) {
+                started.push((id, serial, format!("{answer:?}, status {:?}", h.app.ui.status)));
             }
             assert!(h.settle(std::time::Duration::from_secs(30)));
+            h.app.ui.status.clear();
             let answer = h.request("engine.execute", json!({"command": id, "params": params}), std::time::Duration::from_secs(30));
-            if !answer["error"].to_string().contains("interaction") {
-                started.push((id, serial, answer.to_string()));
+            if !answer["error"].to_string().contains("interaction") || !h.app.ui.status.contains("interaction") {
+                started.push((id, serial, format!("{answer}, status {:?}", h.app.ui.status)));
             }
             assert!(h.settle(std::time::Duration::from_secs(30)));
         }
