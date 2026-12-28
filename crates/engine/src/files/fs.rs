@@ -243,7 +243,8 @@ fn modified_iso(stamp: std::time::Duration) -> Option<String> {
 
 impl crate::Session {
     /// Install the filesystem file hooks (desktop, CLI, MCP headless), and on macOS the Apple Photos
-    /// runner ([`crate::apple_photos::osascript`]; installed, not run).
+    /// runner ([`crate::apple_photos::osascript`]; installed, not run) and the Photos library of Apple
+    /// Photos sync ([`crate::photos_sync::System`]; nothing is asked of it until a sync runs).
     pub fn with_fs(mut self) -> Self {
         let (l, p) = fs_hooks();
         self.media.file_loader = Some(l);
@@ -257,6 +258,7 @@ impl crate::Session {
         #[cfg(target_os = "macos")]
         {
             self.apple_photos = Some(crate::apple_photos::osascript());
+            self.photos_library = Some(std::sync::Arc::new(crate::photos_sync::System));
         }
         self
     }

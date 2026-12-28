@@ -2118,6 +2118,19 @@ fn context_menu_locate_and_export(app: &mut LightcraftApp, ui: &mut egui::Ui, id
             }
         }
     });
+    // Apple Photos sync (the Mac app): give the selection a copy there, or take the copy away
+    if crate::photos_sync::available(app) {
+        let (command, label, name) = if crate::photos_sync::mark(app, id) == crate::thumb::PhotosMark::None {
+            ("applePhotos.keep", "Keep a Copy in Apple Photos", "button:contextApplePhotosKeep")
+        } else {
+            ("applePhotos.remove", "Remove the Copy from Apple Photos", "button:contextApplePhotosRemove")
+        };
+        if Row::new(crate::i18n::tr(label)).named(name).show(ui)
+            && let Err(e) = app.run(command, json!({}))
+        {
+            app.toast_error(ui.ctx(), e);
+        }
+    }
     divider(ui);
 }
 

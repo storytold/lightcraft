@@ -297,6 +297,18 @@ pub fn prepare_export(
     prepare_guarded(session, id, o, seq, guard, None, album_name.as_deref())
 }
 
+/// [`prepare_export`] of one photo with a guard the caller looked up: a long run looks once.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn prepare_with_guard(
+    session: &mut crate::Session,
+    id: lightcraft_catalog::PhotoId,
+    o: &ExportOptions,
+    guard: std::sync::Arc<crate::originals::OriginalGuard>,
+) -> Result<PreparedExport, String> {
+    let album_name = export_album_name(session);
+    prepare_guarded(session, id, o, 1, guard, None, album_name.as_deref())
+}
+
 /// [`prepare_export`] for each of `ids` in order (`{seq}` = position, from 1).
 pub fn prepare_batch(session: &mut crate::Session, ids: &[lightcraft_catalog::PhotoId], o: &ExportOptions) -> Result<Vec<PreparedExport>, String> {
     let guard = std::sync::Arc::new(session.original_guard());
@@ -581,6 +593,13 @@ impl PreparedExport {
             super::encoding::finish_8bit_in_place(&mut image, &opts, logo.as_deref());
             Ok(Some(image))
         })?
+    }
+
+    /// [`Self::run`], holding its working memory from [`crate::memory::export_gate`] meanwhile, as a batch does for
+    /// each of its photos: for a caller that renders one photo at a time beside whatever else is exporting.
+    pub fn run_within_memory(self) -> Result<Exported, String> {
+        let _memory = crate::memory::export_gate().acquire(self.weight);
+        self.run()
     }
 
     pub fn run(self) -> Result<Exported, String> {

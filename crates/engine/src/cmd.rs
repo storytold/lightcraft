@@ -45,6 +45,7 @@ pub mod missing;
 pub mod negative;
 pub(crate) use negative::{SCAN, choice_needs_measuring, converts_alike, measure_read, remeasure_for_choice};
 mod organize;
+mod photos_sync;
 mod prefs;
 mod preset_files;
 mod preset_groups;
@@ -230,6 +231,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(face_detect::specs());
         v.extend(face_recognize::specs());
         v.extend(focus::specs());
+        v.extend(photos_sync::specs());
         v.extend(folder_metadata::specs());
         v.extend(activity::specs());
         v.extend(immich::specs());
