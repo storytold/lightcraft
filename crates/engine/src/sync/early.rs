@@ -75,6 +75,13 @@ impl EarlySync {
         self.ordered.load(Ordering::Acquire)
     }
 
+    /// An order that brings new photos in is there: only then are files read while the folder is listed. Without it
+    /// nothing comes in early, and a file read then, and replaced by a moved photo before the listing is over, would
+    /// not be looked at again.
+    pub(super) fn importing(&self) -> bool {
+        self.ordered() && matches!(&*self.state.lock().unwrap_or_else(PoisonError::into_inner), State::Ordered(order) if order.work.job.is_some())
+    }
+
     /// The order, if one was made; none can be made any more.
     pub(super) fn close(&self) -> Option<Box<Order>> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -129,12 +136,15 @@ impl<'a> Running<'a> {
     pub(super) fn take_read(&mut self, mut out: ScanOutput) {
         // Files of photos in Recently Deleted: nothing is imported for them, and a second look would read them again
         // (a scan sets their probes aside), so what was found of them is kept as it is.
-        let kept =
-            out.candidates.into_iter().filter(|c| c.error.is_none() && (c.duplicate.as_deref() == Some("path") || c.restore_refused.is_some()));
-        for c in kept {
-            self.rest.probes.extend(out.probes.remove_entry(&c.path));
-            self.handled.insert(c.path.clone());
-            self.rest.candidates.push(c);
+        for c in out.candidates {
+            // (one the order stopped the scan before reading is "refused" too, for want of the read: it is looked at
+            // again, or it would pass for a file a moved photo could be)
+            let found = if c.restore_refused.is_some() { out.probes.contains_key(&c.path) } else { c.duplicate.as_deref() == Some("path") };
+            if c.error.is_none() && found {
+                self.rest.probes.extend(out.probes.remove_entry(&c.path));
+                self.handled.insert(c.path.clone());
+                self.rest.candidates.push(c);
+            }
         }
         self.scan.keep_probes(out.probes);
     }
@@ -153,7 +163,8 @@ impl<'a> Running<'a> {
         }
         while self.waiting.len() >= self.chunk && !self.stopped() {
             // (from the front of a queue: a flat folder of many thousand files arrives at once)
-            let files = self.waiting.drain(..self.chunk).collect();
+            let n = batch_of(&self.waiting, self.chunk);
+            let files = self.waiting.drain(..n).collect();
             self.look_at(files);
         }
         !self.stopped()
@@ -208,12 +219,14 @@ impl<'a> Running<'a> {
         self.rest.candidates.extend(rest);
         if let Some(job) = &mut self.order.work.job {
             job.keep_probes(new.iter().filter_map(|c| out.probes.remove_entry(&c.path)));
-            let new: Vec<String> = new.into_iter().map(|c| c.path).collect();
-            for batch in new.chunks(batch_size()) {
+            let mut new: VecDeque<String> = new.into_iter().map(|c| c.path).collect();
+            while !new.is_empty() {
                 if self.progress.files.cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                let prepared = job.prepare_files(batch.to_vec(), &self.progress.files.cancel);
+                let n = batch_of(&new, batch_size());
+                let batch = new.drain(..n).collect();
+                let prepared = job.prepare_files(batch, &self.progress.files.cancel);
                 all &= !prepared.cut_short;
                 if !(self.order.send)(SyncStep::Import(Box::new(prepared))) {
                     self.progress.files.cancel.store(true, Ordering::Relaxed);
@@ -232,4 +245,15 @@ impl<'a> Running<'a> {
         probes.get(&c.path).and_then(|i| i.content_hash.as_deref()).is_some_and(|h| self.contents.contains(base_hash(h)))
             || size_key(c.file_size, c.width, c.height).is_some_and(|k| self.sizes.contains(&k))
     }
+}
+
+/// How many files to take from the front of `files` for a batch of `n`. Files that share a stem sidecar
+/// (`IMG_1.JPG` and `IMG_1.NEF`, side by side in the listing) stay together: who may read `IMG_1.xmp` is decided
+/// among the files of a batch and those before it.
+fn batch_of(files: &VecDeque<String>, n: usize) -> usize {
+    let mut n = n.min(files.len());
+    while n > 0 && files.get(n - 1).zip(files.get(n)).is_some_and(|(last, next)| crate::sidecar::same_stem(last, next)) {
+        n += 1;
+    }
+    n
 }

@@ -322,3 +322,79 @@ fn a_file_replaced_while_the_folder_is_listed_is_not_relinked() {
     assert!(held.contains(&("/trip/a/renamed.jpg".into(), false, 0)), "{held:?}");
     assert!(held.contains(&("/trip/moved.jpg".into(), true, 0)), "{held:?}");
 }
+
+/// With Import new photos off nothing comes in early, so no file is read until the listing is over: one read before
+/// then, and replaced by a moved photo, would not be looked at again.
+#[test]
+fn without_import_no_file_is_read_before_the_listing_is_over() {
+    let choice = SyncChoice { import_new: false, ..EVERYTHING };
+    let (dir, mut s, _) = changed_folder("relink-waited");
+    let changes = super::scan(&mut s, &dir.path("trip"), false).unwrap();
+    let waited = super::synchronize(&mut s, changes, choice).unwrap();
+    assert_eq!(waited.relinked, 2, "{waited:?}");
+    let expected = holdings(&dir, &s);
+
+    let (dir, mut s, _) = changed_folder("relink-early");
+    let progress = Arc::new(SyncProgress::default());
+    let listed = Arc::new(Mutex::new(Vec::new()));
+    let (probe, at, over) = (s.media.file_probe.clone().unwrap(), progress.clone(), listed.clone());
+    s.media.file_probe = Some(Arc::new(move |p: &str| {
+        over.lock().unwrap().push(at.listing().is_none());
+        probe(p)
+    }));
+    let input = SyncInput::new(&mut s, &dir.path("trip"), false).unwrap();
+    let ordered = order(&mut s, &input, &dir.path("trip"), SyncMode::Full, choice, &progress);
+    assert!(scan_or_synchronize(input, &progress, SyncMode::Full, &ordered.early).is_none());
+    {
+        let listed = listed.lock().unwrap();
+        assert!(!listed.is_empty() && listed.iter().all(|over| *over), "read during the listing: {listed:?}");
+    }
+    assert_eq!(commit(&mut s, ordered), waited);
+    assert_eq!(holdings(&dir, &s), expected);
+}
+
+/// A JPEG and a raw of one name share `IMG.xmp`, which is the raw's: the two are read in one batch wherever the
+/// batches would end.
+#[test]
+fn a_pair_that_shares_a_sidecar_is_not_split_between_batches() {
+    let root = std::env::temp_dir().join(format!("lc-sync-early-pair-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = Scratch(root);
+    dir.write("trip/keep.jpg", "kept");
+    let mut s = Session::new();
+    s.media.file_probe = Some(Arc::new(|p: &str| {
+        let bytes = std::fs::read(p).map_err(|e| e.to_string())?;
+        let raw = p.ends_with(".nef");
+        Ok(ProbeInfo {
+            width: 60,
+            height: 40,
+            format: if raw { "NEF" } else { "JPEG" }.into(),
+            kind: if raw { lightcraft_catalog::MediaKind::Raw } else { lightcraft_catalog::MediaKind::Image },
+            file_size: bytes.len() as u64,
+            content_hash: Some(String::from_utf8_lossy(&bytes).into_owned()),
+            ..Default::default()
+        })
+    }));
+    s.execute("library.xmpPreferences", &json!({"autoWrite": false})).unwrap();
+    s.execute("library.import", &json!({"paths": [dir.path("trip")]})).unwrap();
+    // (the JPEG ends the first batch, the raw would start the second)
+    for i in 1..batch_size() {
+        dir.write(&format!("trip/new/a{i:02}.jpg"), &format!("new {i}"));
+    }
+    dir.write("trip/new/pair.jpg", "the pair's JPEG");
+    dir.write("trip/new/pair.nef", "the pair's raw");
+    let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4"/>
+</rdf:RDF></x:xmpmeta>"#;
+    dir.write("trip/new/pair.xmp", xmp);
+    let input = SyncInput::new(&mut s, &dir.path("trip"), false).unwrap();
+    let progress = Arc::new(SyncProgress::default());
+    let ordered = order(&mut s, &input, &dir.path("trip"), SyncMode::Full, EVERYTHING, &progress);
+    assert!(scan_or_synchronize(input, &progress, SyncMode::Full, &ordered.early).is_none());
+    let report = commit(&mut s, ordered);
+    assert_eq!(report.imported, batch_size() + 1, "{report:?}");
+    let held = holdings(&dir, &s);
+    for (file, rating) in [("/trip/new/pair.jpg", 0), ("/trip/new/pair.nef", 4)] {
+        assert!(held.contains(&(file.into(), false, rating)), "{file} rated {rating}: {held:?}");
+    }
+}

@@ -397,7 +397,7 @@ pub fn scan_or_synchronize(input: SyncInput, progress: &SyncProgress, mode: Sync
             if !listing.note(dir, names, complete, || progress.files.cancel.load(Relaxed)) {
                 return false;
             }
-            if running.is_none() && early.ordered() {
+            if running.is_none() && early.importing() {
                 running = early.close().map(|order| Running::new(order, scan.part_all(), &basis, progress));
             }
             running.as_mut().is_none_or(|r| r.add(found.take()))
