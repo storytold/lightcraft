@@ -539,12 +539,17 @@ can add what](apple-photos.md#how-it-works).
 
 ## Export progress and cancellation
 
-Successful photo file writes through `app.export` and successful `export.contactSheet` writes establish
-boundaries for `history.compress` at the prepared edit while the originating catalog session is open.
-Partial batches establish boundaries for the photos whose files were written. Compression treats older History
-steps without control IDs as boundaries too. The standalone `lightcraft-cli render INPUT -o OUTPUT`
-command has no persistent catalog. Print PDFs, slideshows, clipboard copies, and calls that return
-encoded image bytes without publishing a photo export do not mark the catalog's History.
+A successful photo file write through `app.export`, `export.contactSheet` or Edit In (`photo.editExternal`) records a
+boundary for `history.compress` in the catalog, at the edit that was prepared (an edit still in progress on the
+photo, `develop.beginInteraction`, is committed first). Boundaries are saved with the library and survive a reopen;
+an export whose library was closed or switched before it finished records none. Partial batches establish
+boundaries for the photos whose files were written; an Original + Settings export whose XMP sidecar could not be
+written establishes none for that photo, as the sidecar holds the look. When the boundaries cannot be saved (the
+library cannot be written), the files are still written and reported, with the error as `notSaved` beside them in the
+result of `app.export` and `export.contactSheet`; the change stays queued and is retried like any other. Compression
+treats older History steps without control IDs as boundaries too. The standalone
+`lightcraft-cli render INPUT -o OUTPUT` command has no persistent catalog. Print PDFs, slideshows, clipboard copies,
+and calls that return encoded image bytes without publishing a photo export do not mark the catalog's History.
 
 A successful SDR export to PNG, TIFF or WebP from a Smart Preview reports `transparencyWarning` on its entry in
 `files` when the original format can carry transparency. Reconnect the original and export again to retain

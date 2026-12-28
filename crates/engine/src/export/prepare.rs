@@ -316,6 +316,7 @@ fn prepare_guarded(
     now: Option<chrono::NaiveDateTime>,
     album: Option<&str>,
 ) -> Result<PreparedExport, String> {
+    session.settle_interaction_for_export(id)?;
     let p = session.catalog.photo(id).ok_or("no such photo")?;
     let file_name = o.file_name_for(p, seq);
     let source_dir = original_folder(&p.source);
@@ -826,6 +827,9 @@ impl crate::Session {
 }
 
 /// Export `ids` in order, stopping at the first error and recording the files already written.
+/// A boundary that can't be recorded doesn't fail the export: its files are written, so they are
+/// reported, and the record is logged (a change that was applied but not written stays queued, and
+/// is retried like any other).
 pub fn export_batch(
     session: &mut crate::Session,
     ids: &[lightcraft_catalog::PhotoId],
@@ -836,6 +840,8 @@ pub fn export_batch(
 ) -> Result<Vec<serde_json::Value>, String> {
     let items = prepare_batch(session, ids, o)?;
     let PublishedBatch { files, history } = run_batch_with_history(items, o, to, write, disk, true, &mut |_, _| true);
-    let saved = session.record_history_exports(history);
-    files.and_then(|files| saved.map(|()| files).map_err(|e| e.to_string()))
+    if let Err(e) = session.record_history_exports(history) {
+        log::warn!("export: the History boundaries of the written files were not saved: {e}");
+    }
+    files
 }

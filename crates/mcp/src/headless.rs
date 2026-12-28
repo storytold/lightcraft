@@ -120,9 +120,13 @@ impl Headless {
                 !cancelled
             },
         );
-        let saved = self.session.record_history_exports(history);
+        // The files are written whatever happens to their History boundaries: a failed save is reported
+        // beside the files (`notSaved`), not instead of them.
+        let saved = self.session.record_history_exports(history).err();
+        if let Some(error) = &saved {
+            log::warn!("export: the History boundaries of the written files were not saved: {error}");
+        }
         let files = files?;
-        saved.map_err(|e| e.to_string())?;
         if !cancelled && let Some(hook) = hook.as_mut() {
             cancelled = !hook(total, total, "");
         }
@@ -140,6 +144,9 @@ impl Headless {
         out["files"] = json!(files);
         if let Some(w) = warning {
             out["warning"] = json!(w);
+        }
+        if let Some(error) = saved {
+            out["notSaved"] = json!(error.to_string());
         }
         Ok(out)
     }

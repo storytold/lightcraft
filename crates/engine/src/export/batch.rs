@@ -53,11 +53,12 @@ pub fn run_batch_with_history(
     stop_on_error: bool,
     progress: &mut dyn FnMut(usize, &str) -> bool,
 ) -> PublishedBatch {
-    let mut looks: std::collections::HashMap<_, _> = items.iter().filter_map(|item| Some((item.photo, item.history.clone()?))).collect();
+    // by position, not photo: a batch may name a photo twice, each time as another look
+    let mut looks: Vec<_> = items.iter().map(|item| item.history.clone()).collect();
     let lanes = export_parallelism(items.len());
     let mut placer = Placer::new(o, to, write, disk, stop_on_error);
     let files = run_batch_with(items, &mut placer, progress, lanes);
-    let history = placer.published.into_iter().filter_map(|id| looks.remove(&id)).collect();
+    let history = placer.published.into_iter().filter_map(|at| looks.get_mut(at)?.take()).collect();
     PublishedBatch { files, history }
 }
 

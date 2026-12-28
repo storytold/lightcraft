@@ -220,6 +220,50 @@ fn successful_file_publication_protects_the_prepared_look_across_replay() {
 }
 
 #[test]
+fn an_export_during_a_drag_commits_it_so_the_published_look_is_protected() {
+    use crate::export::{Destination, Disk, ExportOptions, export_batch, write_file};
+
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let dir = super::TestDir::new("history-export-drag");
+    let file = dir.join("dragged.png");
+    let to = Destination { dir: String::new(), exact: Some(file.to_string_lossy().into_owned()) };
+    let options = ExportOptions::from_json(&json!({"format": "png", "longEdge": 32, "conflict": "overwrite"}));
+    s.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1})).unwrap();
+    export_batch(&mut s, &[id], &options, &to, &mut write_file, Disk::native()).unwrap();
+    assert!(s.interaction.is_none(), "the drag is committed before its look is rendered");
+    for value in [2, 3] {
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": value})).unwrap();
+    }
+    assert_eq!(s.execute("history.compress", &json!({})).unwrap()["removed"], json!(1), "the published look stays");
+    let exposures: Vec<_> = s.catalog.photo(id).unwrap().history.iter().skip(1).map(|step| step.settings.light.exposure).collect();
+    assert_eq!(exposures, [1.0, 3.0]);
+}
+
+#[test]
+fn a_batch_that_names_a_photo_twice_records_the_look_that_was_written() {
+    use crate::export::{Destination, Disk, ExportOptions, PublishedBatch, prepare_batch, run_batch_with_history, write_file};
+
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let dir = super::TestDir::new("history-export-twice");
+    let to = Destination { dir: dir.join("out").to_string_lossy().into_owned(), exact: None };
+    let options = ExportOptions::from_json(&json!({"format": "png", "longEdge": 32, "conflict": "unique"}));
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1})).unwrap();
+    let first_serial = s.catalog.photo(id).unwrap().history.last().and_then(|step| step.control.as_ref()).unwrap().serial;
+    let mut items = prepare_batch(&mut s, &[id], &options).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 2})).unwrap();
+    items.extend(prepare_batch(&mut s, &[id], &options).unwrap());
+    // the second photo is never written: the batch is cancelled after the first
+    let PublishedBatch { files, history } =
+        run_batch_with_history(items, &options, &to, &mut write_file, Disk::native(), false, &mut |done, _| done < 1);
+    assert_eq!(files.unwrap().len(), 1);
+    s.record_history_exports(history).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().history_exports, [first_serial]);
+}
+
+#[test]
 fn compression_preserves_the_current_step_and_every_later_snapshot_across_replay() {
     let (mut s, _) = three_edits();
     let id = s.active().unwrap();

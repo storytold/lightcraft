@@ -67,6 +67,16 @@ pub(crate) struct PreparedHistoryExport {
 }
 
 impl crate::Session {
+    /// Commit the edit in progress on photo `id` (a slider drag, `develop.beginInteraction`) before an export of
+    /// it is prepared. What is rendered is what the catalog holds, drag preview included: left open, that look
+    /// would be committed later as a History step no boundary protects.
+    pub(crate) fn settle_interaction_for_export(&mut self, id: lightcraft_catalog::PhotoId) -> Result<(), String> {
+        if self.interaction.as_ref().is_some_and(|i| i.photo == id) {
+            self.end_interaction().map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn prepare_history_export(&mut self, id: lightcraft_catalog::PhotoId) -> Option<HistoryExport> {
         let photo = self.catalog.photo(id)?;
         let step = &photo.history[photo.history_index()?];
@@ -91,9 +101,12 @@ impl crate::Session {
             .map(|look| look.serial)
     }
 
-    /// Save boundaries for files that were published. Re-exporting a known look writes no catalog record.
+    /// Save boundaries for files that were published. Re-exporting a known look writes no catalog record, but outside a
+    /// command it still tries the queued changes (a marker from an earlier export may be held in memory only): the
+    /// error says so when they are not written.
     pub fn record_history_exports(&mut self, exports: Vec<HistoryExport>) -> crate::Result<()> {
         use lightcraft_catalog::Op;
+        let published = !exports.is_empty();
         let mut updates = std::collections::BTreeMap::new();
         for HistoryExport(export) in exports {
             if export.library != self.library_generation() {
@@ -129,6 +142,8 @@ impl crate::Session {
             if self.depth == 0 {
                 self.persist()?;
             }
+        } else if published && self.depth == 0 && !self.pending_log.is_empty() {
+            self.persist()?;
         }
         Ok(())
     }

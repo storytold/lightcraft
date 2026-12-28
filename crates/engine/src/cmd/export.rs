@@ -219,7 +219,7 @@ pub fn specs() -> Vec<CommandSpec> {
     #[allow(unused_mut)]
     let mut v = vec![
         cmd!(query "export.contactSheet", "Export Contact Sheet PDF", [], None,
-            "{path, ids?: photo ids (default selection), paper?: a4|letter, landscape?: bool, columns?: 1..8, rows?: 1..10, captions?: bool} → {path, pages, photos, bytes}; replaces an existing output, never an original",
+            "{path, ids?: photo ids (default selection), paper?: a4|letter, landscape?: bool, columns?: 1..8, rows?: 1..10, captions?: bool} → {path, pages, photos, bytes, notSaved?}; replaces an existing output, never an original; `notSaved` is the error when the History boundaries of the sheet's photos could not be saved (the sheet is written)",
             always, |s, p| {
                 let path = p.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or_else(|| bad("export.contactSheet", "missing path"))?;
                 s.check_write_target(path).map_err(|e| bad("export.contactSheet", e))?;
@@ -228,8 +228,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 let doc = work.run(&mut |_, _| true).map_err(|e| bad("export.contactSheet", e))?;
                 s.check_write_target(path).map_err(|e| bad("export.contactSheet", e))?;
                 crate::export::write_file(path, &doc.bytes).map_err(|e| bad("export.contactSheet", e))?;
-                s.record_history_exports(history)?;
-                Ok(json!({"path": path, "pages": doc.pages, "photos": doc.photos, "bytes": doc.bytes.len()}))
+                // the sheet is written: a boundary that can't be recorded is told beside it, not instead of it
+                let saved = s.record_history_exports(history);
+                let mut reply = json!({"path": path, "pages": doc.pages, "photos": doc.photos, "bytes": doc.bytes.len()});
+                if let Err(e) = saved {
+                    reply["notSaved"] = json!(e.to_string());
+                }
+                Ok(reply)
             }
         ),
         cmd!(

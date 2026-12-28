@@ -1,7 +1,7 @@
 //! Issue #102: catalog format versions. Older formats load and are upgraded; a newer format is
 //! refused with a clear error and left untouched (never read in part, truncated or set aside).
 
-use crate::journal::{FORMATS, LOG, SNAPSHOT, VERSION, encode_record};
+use crate::journal::{FORMATS, LOG, SNAPSHOT, VERSION, encode_record, has_history_provenance};
 use crate::*;
 use lightcraft_develop::{Mask, PointColor};
 
@@ -1137,6 +1137,55 @@ fn infrared_edits_wait_for_a_durable_upgrade() {
     assert!(photo.develop.infrared);
     assert_eq!(photo.rating, 5);
     assert_eq!(photo.meta, meta);
+}
+
+/// History control IDs and export boundaries don't wait for the upgrade: while it is deferred they are left out
+/// of what is appended, so the edits around them are still saved, and the live catalog keeps them.
+#[test]
+fn history_provenance_is_left_out_while_the_upgrade_is_deferred() {
+    let (base, log, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(37, &base, ""));
+    files.set(LOG, log.into_bytes());
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut catalog, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+
+    let id = catalog.photos().next().unwrap().id;
+    let settings = Arc::new(DevelopSettings::default());
+    let control = Some(HistoryControl { id: "light.exposure".into(), serial: 7 });
+    let step = HistoryStep { label: "Exposure".into(), settings, start: false, control };
+    let new_id = catalog.alloc_photo_id();
+    let mut added = Photo::new(new_id, Source::File { path: "/p/new.jpg".into() }, "new.jpg", "JPEG", 4, 3, "2026-01-01");
+    added.history = vec![step.clone()];
+    added.history_exports = vec![7];
+    let mut ops = vec![
+        Op::PushHistory { id, step: step.clone() },
+        Op::SetHistory { id, history: vec![step.clone()] },
+        Op::SetHistoryExports { id, serials: vec![7] },
+        Op::Batch { ops: vec![Op::SetHistoryExports { id, serials: vec![7] }, Op::AddPhoto { photo: Box::new(added) }] },
+        Op::SetRating { id, rating: 5 },
+    ];
+    for op in &ops {
+        catalog.apply(op.clone()).unwrap();
+    }
+    assert!(!journal.needs_snapshot_for(&ops), "provenance doesn't ask for a snapshot");
+    journal.omit_deferred_history_provenance(&mut ops);
+    assert_eq!(ops.len(), 5, "the queue keeps its length");
+    assert!(!ops.iter().any(has_history_provenance));
+    journal.append(&ops).unwrap();
+    drop(journal);
+    assert_eq!(snapshot_version(&files), 37, "nothing was upgraded");
+    assert!(!String::from_utf8(files.get(LOG).unwrap()).unwrap().contains("light.exposure"));
+    assert!(catalog.photo(id).unwrap().history.iter().any(|step| step.control.is_some()), "the live catalog keeps its provenance");
+
+    let (_, reopened, _) = Journal::open(Box::new(files)).unwrap();
+    let photo = reopened.photo(id).unwrap();
+    assert_eq!(photo.rating, 5, "the edit after the provenance is saved");
+    assert!(photo.history.iter().all(|step| step.control.is_none()));
+    assert!(photo.history_exports.is_empty());
+    let added = reopened.photo(new_id).unwrap();
+    assert!(added.history_exports.is_empty() && added.history.iter().all(|step| step.control.is_none()));
 }
 
 #[test]

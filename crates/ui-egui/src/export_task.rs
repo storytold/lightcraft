@@ -475,8 +475,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
                 Err(e) => e,
             };
             if let Some(error) = &save_error {
-                msg += " · ";
-                msg += &error.to_string();
+                msg += &crate::i18n::tr_format!(" · History boundary not saved: {error}", error = error);
             }
             if photos_failed || warned || save_error.is_some() {
                 app.toast_for(ctx, msg, 15.0);

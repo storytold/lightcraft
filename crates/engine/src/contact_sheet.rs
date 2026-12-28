@@ -92,6 +92,9 @@ pub fn prepare(session: &mut Session, p: &Value) -> Result<Prepared, String> {
     if ids.len().div_ceil(options.columns * options.rows) > 100 {
         return Err("contact sheets are limited to 100 pages; increase the grid size or select fewer photos".into());
     }
+    for &id in &ids {
+        session.settle_interaction_for_export(id)?;
+    }
     let mut items = Vec::with_capacity(ids.len());
     let history = ids.iter().filter_map(|&id| session.prepare_history_export(id)).collect();
     for id in ids {
