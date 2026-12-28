@@ -385,6 +385,11 @@
   servers you have added and while you type an address. An `https://` server, or one at `localhost` or a
   loopback address such as `127.0.0.1` or `[::1]`, gets no note (issue #7216).
 
+### Converting to DNG beside a virtual copy with a file of its own
+- **Convert to DNG** refused a photo when one of its virtual copies used a measured camera look, even if that copy had
+  been relinked to another raw and would have stayed as it was. Only copies on the photo's own file count now
+  (issue #7207).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory
