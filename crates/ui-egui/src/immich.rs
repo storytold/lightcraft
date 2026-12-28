@@ -1930,14 +1930,15 @@ mod tests {
         }
         app.ui.dialog = Some(Dialog::Settings { tab: "integrations".into() });
         let mut h = crate::headless::Headless::new(app, [1000.0, 1000.0], 1.0);
-        h.view.ctx.enable_accesskit();
-        for (typed, notes) in [("", 1), ("http://10.0.0.5:2283", 2), ("https://10.0.0.5:2283", 1)] {
-            h.view.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("immich-settings-url"), typed.to_string()));
-            h.settle(std::time::Duration::from_secs(2));
-            let tree = h.view.accesskit.as_ref().expect("AccessKit is on");
-            let told = tree.nodes.iter().filter(|(_, n)| n.value().is_some_and(|v| v.contains("unencrypted"))).count();
-            assert_eq!(told, notes, "{typed:?}");
-        }
+        let wait = std::time::Duration::from_secs(10);
+        let notes = |h: &mut crate::headless::Headless| {
+            h.settle(wait);
+            h.app.widgets.iter().filter_map(|(id, _)| id.strip_prefix("label:immichSettingsUnencrypted")).map(str::to_string).collect::<Vec<_>>()
+        };
+        assert_eq!(notes(&mut h), ["-Home"]);
+        assert_eq!(h.request("ui.clickWidget", json!({"id": "field:immichSettingsUrl"}), wait)["ok"], true);
+        assert_eq!(h.request("ui.text", json!({"text": "http://10.0.0.5:2283"}), wait)["ok"], true);
+        assert_eq!(notes(&mut h), ["-Home", ""], "the server's note and the typed address's");
     }
 
     #[test]

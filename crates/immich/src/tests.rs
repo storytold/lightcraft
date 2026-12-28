@@ -828,13 +828,14 @@ fn a_dot_or_dotdot_id_is_refused_without_a_request() {
 }
 
 #[test]
-fn only_http_to_another_computer_sends_the_key_unencrypted() {
+fn only_http_beyond_localhost_sends_the_key_unencrypted() {
     for (address, unencrypted) in [
         ("http://photos.lan:2283", true),
         ("HTTP://192.168.1.4/immich", true),
         ("http://localhost.example", true),
         ("https://photos.lan:2283", false),
         ("http://localhost:2283", false),
+        ("http://localhost.:2283", false),
         ("http://127.0.0.1:2283", false),
         ("http://[::1]:2283", false),
         ("http://", false),
