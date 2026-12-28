@@ -8,7 +8,9 @@
 
     # Optional build input of the repository: the default fonts (BIZ UDPGothic Regular/Bold, BIZ UDMincho,
     # Shippori Mincho, Noto Sans CJK SC, Noto Sans Arabic, Noto Sans Thai, Noto Sans Georgian,
-    # NanumGothic, Noto Sans Symbols, Noto Sans Symbols 2, Noto Sans Hebrew and Noto Sans Devanagari)
+    # NanumGothic, Noto Sans Symbols, Noto Sans Symbols 2, Noto Sans Hebrew, Noto Sans Devanagari,
+    # Noto Sans Bengali, Noto Sans Gurmukhi, Noto Sans Gujarati, Noto Sans Oriya, Noto Sans Tamil,
+    # Noto Sans Telugu, Noto Sans Kannada and Noto Sans Malayalam)
     # listed in craft-fonts' `fonts/manifest.txt`, which `crates/engine/build.rs` embeds when
     # `CRAFT_FONTS_DIR` is set. The opt-in LXGW WenKai Lite face in `fonts/simplified-chinese-manifest.txt`
     # is not part of that default set and is not embedded. Official releases always build with the
