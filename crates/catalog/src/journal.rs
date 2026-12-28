@@ -1993,7 +1993,7 @@ impl Drop for Journal {
     /// records in it are skipped as stale on the next load.
     fn drop(&mut self) {
         if let Some(p) = self.pending.take()
-            && let Ok(Err(e)) = p.worker.join()
+            && let Ok((_, Err(e))) = p.worker.join()
         {
             log::error!("catalog: background snapshot failed: {e}");
         }
