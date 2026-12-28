@@ -183,7 +183,7 @@ fn tile_layout(width: f32, label: impl Fn(f32) -> f32) -> (usize, f32, f32) {
 /// The Masking panel, top to bottom: the header (Masks, the eye, New Mask), the tiles and the Describe field
 /// of a new mask, the mask list with the selected mask's parts under it, what edits the selected mask's
 /// shape (Add / Subtract / Intersect / Invert, the brush, Refine Edges), the overlay row and the mask's
-/// adjustments (Effect, Amount, the groups of sliders, Curve, Point Color, Lens Blur).
+/// adjustments (Effect, Amount, the groups of sliders, Point Color, Lens Blur).
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let d = app.session.develop_of(id).unwrap_or_default();
     let has_masks = !d.masks.is_empty();
@@ -659,7 +659,7 @@ fn mask_action(ui: &mut egui::Ui, id: &str, icon: Icon, size: egui::Vec2, active
     response
 }
 
-/// The selected mask's adjustments: Effect, Amount, the groups of sliders, Curve, Point Color and Lens Blur.
+/// The selected mask's adjustments: Effect, Amount, the groups of sliders, Point Color and Lens Blur.
 fn adjustments(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, m: &lightcraft_develop::Mask) {
     divider(ui);
     super::mask_effects::effect_row(app, ui, m);
@@ -687,10 +687,9 @@ pub(crate) fn open_all_mask_groups(app: &mut LightcraftApp) {
     app.ui.mask_open_groups = layout::GROUPS.iter().map(|group| group.id.to_string()).collect();
 }
 
-/// Whether `id` is one of the foldable groups of a mask's sliders, its Curve or its Point Color (what
-/// [`crate::state::UiState::mask_open_groups`] names).
+/// Whether `id` is one of the foldable groups of a mask's sliders or its Point Color (what [`crate::state::UiState::mask_open_groups`] names).
 pub(crate) fn is_mask_group(id: &str) -> bool {
-    [layout::CURVE_GROUP, layout::POINT_COLOR_GROUP].contains(&id) || layout::GROUPS.iter().any(|group| group.id == id)
+    id == layout::POINT_COLOR_GROUP || layout::GROUPS.iter().any(|group| group.id == id)
 }
 
 /// LightCraft's shortcut gate lets a focused develop slider keep only its arrow keys; the framework may put

@@ -123,10 +123,9 @@ copies of the files beside the library, byte for byte:
   Grain, section eyes or Point Color require a format 33 snapshot first. Changes carrying a Lens Blur bokeh shape other
   than Circle don't wait for a format 35 snapshot: they are logged under a tag that older versions refuse. The date a
   photo moved to Recently Deleted (format 36) doesn't wait either, and has no such tag: an older version replays the
-  deletion and drops only the date, while a tag it refused would lock it out of the log after one deletion. Changes
-  carrying a mask's Curve require a format 38 snapshot first. If an older snapshot or a replayed log
-  record already contains enabled infrared settings, mask effects or mask Curves, or the snapshot
-  states other develop defaults than this version's, the library requires a successful upgrade to open. (If the
+  deletion and drops only the date, while a tag it refused would lock it out of the log after one deletion. If an older
+  snapshot or a replayed log record already contains enabled infrared settings or any of those mask effects, or the
+  snapshot states other develop defaults than this version's, the library requires a successful upgrade to open. (If the
   session ends without that snapshot, the next open keeps the log as it is then, which holds those changes, and tells
   so; the files kept earlier stay beside it.)
 - A library whose log was damaged is upgraded like any other. The upgrade notice names its kept snapshot and its kept
