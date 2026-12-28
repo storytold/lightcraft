@@ -63,6 +63,20 @@ impl Lib {
         }
     }
 
+    /// As a raw added headers-only: no content hash, so its files are keyed by its path and size, and the file it
+    /// was read from is recorded so that Reload and Recheck keep that key while the file is unchanged.
+    fn make_header_probed(&mut self) {
+        let mut p = (*self.photo()).clone();
+        let modified = std::fs::metadata(&self.file).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap();
+        let lightcraft_catalog::Source::File { path } = &p.source else { panic!("a file") };
+        p.header_probe_source = Some(Box::new(lightcraft_catalog::HeaderProbeSource { path: path.clone(), modified }));
+        p.content_hash = None;
+        self.s.apply_system(Op::RemovePhoto { id: p.id }).unwrap();
+        self.s.apply_system(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        self.s.media.forget(self.id);
+        assert!(self.photo().content_hash.is_none() && self.photo().header_probe_source.is_some());
+    }
+
     fn build(&mut self) -> Value {
         self.s.execute("library.smartPreviews", &json!({"id": self.id.0})).unwrap()
     }
@@ -1302,12 +1316,16 @@ fn status_job_names_its_invalid_command() {
 
 /// Issue #7189: a current Smart Preview built from a raw's embedded preview (decoder facts, preview interpretation)
 /// fits only while the photo stays preview-only. Every promotion builds the sensor one first, as for an old
-/// file without facts, and a failed build leaves the photo as it was. Relink: see the next test.
+/// file without facts, and a failed build leaves the photo as it was. A photo without a content hash (added
+/// headers-only) keeps its Smart Preview under its file's path and size, and it is replaced too. Relink: see the next test.
 #[test]
 fn promotion_replaces_a_current_preview_smart_preview_on_reload_and_recheck() {
     for (n, command) in ["photo.reload", "library.recheckPreviewOnly"].into_iter().enumerate() {
-        for current in [true, false] {
-            let mut x = Lib::new(&format!("promote-current-{n}-{current}"), false);
+        for (current, hashless) in [(true, false), (false, false), (true, true), (false, true)] {
+            let mut x = Lib::new(&format!("promote-current-{n}-{current}-{hashless}"), false);
+            if hashless {
+                x.make_header_probed();
+            }
             let dir = x.smart_dir();
             let before = x.photo();
             let preview = if current { crate::smart::sharded_file_path(&dir, &before) } else { old_path(&dir, &before, true) };
@@ -1334,7 +1352,7 @@ fn promotion_replaces_a_current_preview_smart_preview_on_reload_and_recheck() {
             let promoted = x.photo();
             assert!(promoted.develops_raw(), "{command}");
             std::fs::remove_file(&x.file).unwrap();
-            assert!(x.status(), "{command} current={current}: the promoted photo has a fitting Smart Preview");
+            assert!(x.status(), "{command} current={current} hashless={hashless}: the promoted photo has a fitting Smart Preview");
             let source = x.offline_source().unwrap();
             assert!(source.from_proxy && source.info.unwrap().raw, "{command}: the sensor's pixels, not the embedded preview's");
             assert_eq!(std::fs::read(&preview).unwrap(), bytes, "{command}: the old file stays for Undo");
@@ -1443,17 +1461,23 @@ fn a_reload_stopped_during_the_replacement_decode_keeps_the_photo_preview_only()
 /// no reason to hold the promotion, and the next Reload would find nothing to replace either.
 #[test]
 fn relink_to_other_content_is_not_held_by_the_old_contents_smart_preview() {
-    let mut x = Lib::new("relink-other-content", false);
-    let old = crate::smart::sharded_file_path(&x.smart_dir(), &x.photo());
-    let old_bytes = write_proxy(&old, Some(&SourceInfo { raw: false, ..Default::default() }), false);
-    assert!(x.status(), "the preview-only photo has a fitting Smart Preview");
-    let target = x.dir.join("other.dng");
-    std::fs::write(&target, crate::tests_xmp::synthetic_dng_with(None, lightcraft_meta::Metadata { iso: Some(200), ..Default::default() })).unwrap();
+    for hashless in [false, true] {
+        let mut x = Lib::new(&format!("relink-other-content-{hashless}"), false);
+        if hashless {
+            x.make_header_probed();
+        }
+        let old = crate::smart::sharded_file_path(&x.smart_dir(), &x.photo());
+        let old_bytes = write_proxy(&old, Some(&SourceInfo { raw: false, ..Default::default() }), false);
+        assert!(x.status(), "the preview-only photo has a fitting Smart Preview");
+        let target = x.dir.join("other.dng");
+        std::fs::write(&target, crate::tests_xmp::synthetic_dng_with(None, lightcraft_meta::Metadata { iso: Some(200), ..Default::default() }))
+            .unwrap();
 
-    let relinked = x.s.execute("photo.relink", &json!({"id": x.id.0, "path": target.to_string_lossy()})).unwrap();
-    assert!(relinked.get("warnings").is_none(), "{relinked}");
-    assert!(x.photo().develops_raw());
-    assert_eq!(std::fs::read(&old).unwrap(), old_bytes, "the old file stays for Undo");
+        let relinked = x.s.execute("photo.relink", &json!({"id": x.id.0, "path": target.to_string_lossy()})).unwrap();
+        assert!(relinked.get("warnings").is_none(), "{relinked}");
+        assert!(x.photo().develops_raw());
+        assert_eq!(std::fs::read(&old).unwrap(), old_bytes, "the old file stays for Undo");
+    }
 }
 
 /// Issue #7189: a promotion is committed only on the promotion step's evidence for that photo in the folder still

@@ -1888,10 +1888,14 @@ impl PromotionCheck {
         }
         let mut path = crate::smart::PreviewPath::new(&self.dir, &sensor);
         path.require_facts();
-        // the identities the photo has after the commit if it stays preview-only (the probed file's, as Relink and a
-        // Reload record it): a Smart Preview of other content is no reason to hold, and Relink and the next Reload agree
+        // the identities the photo has after the commit if it stays preview-only, by the commit's own rule: the probed
+        // file's, as Relink and a Reload record it, except that Reload and Recheck keep an unchanged header-probed
+        // file's path-based key. A Smart Preview of other content is no reason to hold, so Relink and the next Reload agree.
         let mut held = sensor.clone();
         held.preview_only.clone_from(&self.photo.preview_only);
+        if !self.relink && crate::cmd::convert::unchanged_unhashed_source(&self.photo, &super::missing::facts_for(info.clone(), &self.photo, true)) {
+            held.content_hash = None;
+        }
         let old = crate::smart::PreviewPath::new(&self.dir, &held);
         let mut candidates = path.candidates();
         candidates.extend(old.candidates());
