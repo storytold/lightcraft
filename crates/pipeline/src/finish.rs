@@ -709,7 +709,7 @@ impl FinishParams {
             return self.cube.as_ref();
         }
         let bake = || match &self.cube {
-            Some((l, k)) => crate::color_table::ColorTable::of_cube(l.clone()).bake(&self.to_out, f64::from(*k), 1.0),
+            Some((l, k)) => crate::color_table::ColorTable::of_cube(l.clone(), self.peak <= 1.0).bake(&self.to_out, f64::from(*k), 1.0),
             None => self.table.as_ref().and_then(|t| t.table.bake(&self.to_out, t.k, t.top(self.peak))),
         };
         self.baked.get_or_init(|| bake().map(|l| (l, 1.0))).as_ref()

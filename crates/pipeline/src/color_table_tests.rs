@@ -143,6 +143,23 @@ fn a_cube_lut_gives_one_look_in_every_output_space() {
     }
 }
 
+/// An Amount above 100 can take a colour past white: an sRGB export cuts it there, and the other spaces' have to show
+/// the same colour, not the red their gamut still has room for.
+#[test]
+fn a_cube_lut_at_a_high_amount_clips_as_in_srgb() {
+    let id = "lut:test-cube-clips";
+    let grey = Arc::new(Rgb32f::from_fn(16, 8, |_, _| [0.2, 0.2, 0.2]));
+    let red = |c: [f64; 3]| [(c[0] + 0.3).min(1.0), c[1], c[2]];
+    register_cube(id, red);
+    let srgb = render_of(&grey, id, 200.0, OutputSpace::Srgb);
+    assert!(srgb[0] == 1.0 && srgb[1] < 0.5, "red is cut in sRGB: {srgb:?}");
+    for (space, rgb) in WIDER {
+        let out = rgb.to_space(&SRGB).apply(render_of(&grey, id, 200.0, space));
+        assert!(close(enc(out), enc(srgb), 4e-3), "{space:?}: {:?} vs {:?}", enc(out), enc(srgb));
+    }
+    unregister(id);
+}
+
 /// A colour only the wider space holds is neither cut to sRGB by a LUT that changes nothing, nor left with a tint by
 /// one that takes the colour out.
 #[test]

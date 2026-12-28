@@ -183,8 +183,8 @@ pub struct TableParts {
 enum Values {
     /// The text they are decoded from.
     Text(Arc<str>),
-    /// A `.cube` LUT, as it is.
-    Cube(Arc<Lut3d>),
+    /// A `.cube` LUT, as it is, and whether the render is an SDR one, which cuts the LUT's colours at 0 and 1.
+    Cube(Arc<Lut3d>, bool),
 }
 
 impl PartialEq for Values {
@@ -192,7 +192,7 @@ impl PartialEq for Values {
     fn eq(&self, other: &Values) -> bool {
         match (self, other) {
             (Values::Text(a), Values::Text(b)) => a == b,
-            (Values::Cube(a), Values::Cube(b)) => Arc::ptr_eq(a, b),
+            (Values::Cube(a, sdr), Values::Cube(b, other)) => Arc::ptr_eq(a, b) && sdr == other,
             _ => false,
         }
     }
@@ -204,7 +204,7 @@ impl Values {
     fn bytes(&self) -> usize {
         match self {
             Values::Text(t) => t.len(),
-            Values::Cube(l) => lut_bytes(l),
+            Values::Cube(l, _) => lut_bytes(l),
         }
     }
 }
@@ -238,11 +238,12 @@ pub struct ColorTable {
 
 impl ColorTable {
     /// A `.cube` LUT as a colour table, for a render whose output isn't sRGB. The format doesn't say which space a LUT
-    /// is for, so every one is read as sRGB: the photo then has the same look in every output space.
-    pub(crate) fn of_cube(lut: Arc<Lut3d>) -> ColorTable {
+    /// is for, so every one is read as sRGB: the photo then has the same look in every output space. `sdr`: what an
+    /// Amount above 100 takes past black or white is cut there, as an SDR render's sRGB output does.
+    pub(crate) fn of_cube(lut: Arc<Lut3d>, sdr: bool) -> ColorTable {
         ColorTable {
             size: lut.size,
-            values: Values::Cube(lut),
+            values: Values::Cube(lut, sdr),
             primaries: TablePrimaries::Srgb,
             transfer: TableTransfer::Srgb,
             gamut: Gamut::Continue,
@@ -307,7 +308,7 @@ impl ColorTable {
     /// ([`Self::decode_error`] says why; the render goes on without the table).
     pub fn lut(&self) -> Option<Arc<Lut3d>> {
         let text = match &self.values {
-            Values::Cube(l) => return Some(l.clone()),
+            Values::Cube(l, _) => return Some(l.clone()),
             Values::Text(t) => t,
         };
         let key = CacheKey::Table(self.values.clone());
@@ -337,7 +338,7 @@ impl ColorTable {
     /// The table applied at Amount `k` to `c`, encoded in its own space.
     pub fn apply_encoded(&self, c: [f64; 3], k: f64) -> [f64; 3] {
         let Some(lut) = self.lut() else { return c };
-        let (base, target) = self.ends(&lut, c);
+        let (base, target) = self.ends(&lut, c, k);
         let out: [f64; 3] = std::array::from_fn(|i| base[i] + (target[i] - base[i]) * k);
         match self.gamut {
             Gamut::Clip => out.map(|v| v.clamp(0.0, 1.0)),
@@ -345,15 +346,18 @@ impl ColorTable {
         }
     }
 
-    /// What the Amount blends between, for an encoded input `c`: (at 0, at 1).
-    fn ends(&self, lut: &Lut3d, c: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    /// What the Amount blends between, for an encoded input `c`: (at 0, at 1). A LUT's ([`Gamut::Continue`]) are both
+    /// what it gives at Amount `k`: what is cut depends on it.
+    fn ends(&self, lut: &Lut3d, c: [f64; 3], k: f64) -> ([f64; 3], [f64; 3]) {
         let cl = c.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
         let m = lut.apply(cl.map(|v| v as f32)).map(f64::from);
         match self.gamut {
             Gamut::Clip => (cl, m.map(|v| v.clamp(0.0, 1.0))),
             Gamut::Extend => (c, std::array::from_fn(|i| m[i] + (c[i] - cl[i]))),
-            Gamut::Continue if c == cl => (c, m),
-            Gamut::Continue => (c, continued(lut, c)),
+            Gamut::Continue => {
+                let v = continued(lut, c, k, matches!(self.values, Values::Cube(_, true)));
+                (v, v)
+            }
         }
     }
 
@@ -378,13 +382,16 @@ impl ColorTable {
         if let Some(Cached::Baked(l)) = self.cache.get(&key) {
             return Some(l);
         }
-        let ends_key = CacheKey::Ends(self.values.clone(), m);
-        let ends = if let Some(Cached::Ends(e)) = self.cache.get(&ends_key) {
+        // (a LUT's are for one Amount only: [`Self::ends`])
+        let ends_key = (self.gamut != Gamut::Continue).then(|| CacheKey::Ends(self.values.clone(), m));
+        let ends = if let Some(Cached::Ends(e)) = ends_key.as_ref().and_then(|key| self.cache.get(key)) {
             e
         } else {
             let lut = self.lut()?;
-            let e = Arc::new(self.grid_ends(&lut, to_out, lo, dom));
-            self.cache.put(ends_key, Cached::Ends(e.clone()));
+            let e = Arc::new(self.grid_ends(&lut, to_out, (lo, dom), k));
+            if let Some(key) = ends_key {
+                self.cache.put(key, Cached::Ends(e.clone()));
+            }
             e
         };
         #[cfg(test)]
@@ -404,7 +411,7 @@ impl ColorTable {
     #[cfg(test)]
     pub(crate) fn bake_per_point(&self, to_out: &[[f32; 3]; 3], k: f64, top: f32) -> Option<Lut3d> {
         let (lo, dom) = (self.domain_below(to_out, top), self.domain(to_out, top));
-        let ends = self.grid_ends(&*self.lut()?, to_out, lo, dom);
+        let ends = self.grid_ends(&*self.lut()?, to_out, (lo, dom), k);
         let data = ends
             .pairs
             .iter()
@@ -465,8 +472,8 @@ impl ColorTable {
     }
 
     /// For every point of the output grid (over `lo`–`dom`, see [`Self::domain_below`] and [`Self::domain`]): what
-    /// the Amount blends between, in the table's encoding, and the matrix back to linear output RGB.
-    fn grid_ends(&self, lut: &Lut3d, to_out: &[[f32; 3]; 3], lo: [f32; 3], dom: [f32; 3]) -> GridEnds {
+    /// the Amount `k` blends between ([`Self::ends`]), in the table's encoding, and the matrix back to linear output RGB.
+    fn grid_ends(&self, lut: &Lut3d, to_out: &[[f32; 3]; 3], (lo, dom): ([f32; 3], [f32; 3]), k: f64) -> GridEnds {
         let to_out = Mat3(to_out.map(|r| r.map(f64::from)));
         let out_to_2020 = to_out.inverse().unwrap_or(Mat3::IDENTITY);
         let space = self.primaries.space();
@@ -474,7 +481,7 @@ impl ColorTable {
         let back = to_out.mul(&space.to_space(&REC2020));
         // at least the table's own resolution, and never coarser than a usual .cube LUT
         // (a LUT's bake is what an export differs from the sRGB one by, so it gets the finest grid)
-        let least = if matches!(self.values, Values::Cube(_)) { LOWER_MAX } else { LOWER_MIN };
+        let least = if matches!(self.values, Values::Cube(..)) { LOWER_MAX } else { LOWER_MIN };
         let lower = self.size.clamp(least + 1, LOWER_MAX + 1) - 1;
         // past SDR white or below 0 ([`hdr_grid`]): the same points from 0 to SDR white as an SDR bake, so a colour in
         // SDR range renders the same in an HDR render as in an SDR one, and beyond them as many cells as the bake's
@@ -489,7 +496,7 @@ impl ColorTable {
                 let e = [i % n, i / n % n, i / (n * n)];
                 let e: [f64; 3] = std::array::from_fn(|c| grid_value(e[c], n, knees, (lo[c], dom[c])));
                 let t = into.apply(e.map(srgb_dec)).map(|x| self.transfer.encode(x));
-                self.ends(lut, t)
+                self.ends(lut, t, k)
             })
             .collect();
         GridEnds { n, pairs, back }
@@ -523,18 +530,33 @@ impl ClipSpace {
     }
 }
 
-/// What `lut`, read as sRGB, gives `c`, a colour outside sRGB in its encoding ([`Gamut::Continue`]): what it gives the
-/// colour an sRGB render maps `c` to, and what that mapping took off `c`, as far as the LUT keeps the colour there.
-fn continued(lut: &Lut3d, c: [f64; 3]) -> [f64; 3] {
-    let (near, _) = gamut_map_to(c.map(|v| srgb_dec(v) as f32), crate::OutputSpace::Srgb.luma(), 1.0);
-    let near = near.map(|v| srgb_enc(f64::from(v)).clamp(0.0, 1.0));
+/// What `lut`, read as sRGB, gives `c` (in its encoding) at Amount `k` ([`Gamut::Continue`]): in sRGB what an sRGB
+/// render has there, cut at 0 and 1 when that is an SDR one (`sdr`). Outside it, what the colour an sRGB render maps `c`
+/// to gets, and what that mapping took off `c`, as far as the LUT keeps the colour there.
+fn continued(lut: &Lut3d, c: [f64; 3], k: f64, sdr: bool) -> [f64; 3] {
+    let inside = c.iter().all(|v| (0.0..=1.0).contains(v));
+    let near = if inside {
+        c
+    } else {
+        let (near, _) = gamut_map_to(c.map(|v| srgb_dec(v) as f32), crate::OutputSpace::Srgb.luma(), 1.0);
+        near.map(|v| srgb_enc(f64::from(v)).clamp(0.0, 1.0))
+    };
     let m = lut.apply(near.map(|v| v as f32)).map(f64::from);
+    let out: [f64; 3] = std::array::from_fn(|i| {
+        let v = near[i] + (m[i] - near[i]) * k;
+        if sdr { v.clamp(0.0, 1.0) } else { v }
+    });
+    if inside {
+        return out;
+    }
     let hue = |v: [f64; 3]| v.map(|x| x - (v[0] + v[1] + v[2]) / 3.0);
     let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     // (all of it for the same colour or a stronger one, none for grey or an opposite hue)
     let before = dot(hue(near), hue(near));
     let kept = if before > 1e-6 { (dot(hue(m), hue(near)) / before).clamp(0.0, 1.0) } else { 0.0 };
-    std::array::from_fn(|i| m[i] + (c[i] - near[i]) * kept)
+    // (at an Amount above 100 no more than all of it goes: the rest never turns into the opposite colour)
+    let kept = (1.0 + (kept - 1.0) * k).max(0.0);
+    std::array::from_fn(|i| out[i] + (c[i] - near[i]) * kept)
 }
 
 impl ColorTable {
