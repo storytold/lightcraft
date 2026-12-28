@@ -2,20 +2,30 @@ use super::builtin::{BuiltinModel, builtin_marker};
 use super::model::{Loader, Model, ModelSlot, RunOn, STACK};
 use super::settings::EXT;
 use super::{
-    Arc, AtomicBool, AtomicUsize, ByteReader, Condvar, Control, DenoiserManifest, HashSet, Hasher128, Layout, Mutex, OnceLock, Ordering, Params,
-    Path, PathBuf, Photo, PoisonError, RunError, Source, SystemTime, denoise_bayer, product,
+    Arc, AtomicBool, AtomicUsize, ByteReader, Condvar, Control, DenoiserManifest, DevelopSettings, HashSet, Hasher128, Layout, Mutex, OnceLock,
+    Ordering, Params, Path, PathBuf, Photo, PoisonError, RunError, Source, SystemTime, denoise_bayer, product,
 };
 
+/// Most bytes of a raw file read for a denoise product.
+const MAX_RAW_BYTES: u64 = 8 << 30;
 /// Samples at or above this (white = 1) are clipped: the model leaves them as the camera recorded them.
 const CLIP: f32 = 0.99;
 
-/// The model in use.
+/// An installed model and the shared slot used by jobs for this installation.
+#[derive(Clone)]
 pub(crate) struct Active {
     pub id: String,
     pub manifest: DenoiserManifest,
     pub onnx: PathBuf,
     pub fingerprint: String,
     pub model: ModelSlot,
+    pub(super) file_stamp: Option<(u64, SystemTime)>,
+}
+
+impl Active {
+    pub(super) fn pin(&self) -> super::DenoiseModelPin {
+        super::DenoiseModelPin { id: self.id.clone(), version: self.manifest.version.clone(), sha256: self.manifest.sha256.clone() }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -26,10 +36,20 @@ pub(crate) fn eligible(p: &Photo) -> bool {
     p.develops_raw() && matches!(p.source, Source::File { .. }) && !p.deleted
 }
 
-/// A product's name: what it was made from and with.
-pub(crate) fn product_key(fingerprint: &str, p: &Photo) -> String {
+/// The Hot Pixel Limit a product of a photo developed with `settings` is made with: `Some` when Remove Hot Pixels is on,
+/// so the denoised picture starts from the same mosaic as the plain one (#5650).
+pub(crate) fn hot_pixel_share(settings: &DevelopSettings) -> Option<f64> {
+    settings.removes_hot_pixels().then(crate::files::hot_pixel_limit)
+}
+
+/// A product's name: what it was made from and with (`hot_pixels` from [`hot_pixel_share`]; a product made without
+/// Remove Hot Pixels keeps the name it had before the step was part of it).
+pub(crate) fn product_key(fingerprint: &str, p: &Photo, hot_pixels: Option<f64>) -> String {
     let mut h = Hasher128::new();
     h.str("lcdn").u64(u64::from(product::ALGORITHM)).str(fingerprint).str(&crate::media::content_key(p));
+    if let Some(share) = hot_pixels {
+        h.str("hot pixels").u64(share.to_bits());
+    }
     h.finish().to_string()
 }
 
@@ -93,10 +113,13 @@ pub(crate) struct JobSpec {
     pub onnx: PathBuf,
     pub model: ModelSlot,
     pub loader: Loader,
+    pub warm_model: Arc<super::model::WarmModel>,
     /// Tiles run at once.
     pub parallel: usize,
     /// Where the model runs (the setting).
     pub run_on: RunOn,
+    /// Replace the raw's single outlier photosites first, with this Hot Pixel Limit ([`hot_pixel_share`]).
+    pub hot_pixels: Option<f64>,
 }
 
 /// Why a product was not made.
@@ -140,8 +163,15 @@ pub(super) fn loaded(spec: &JobSpec) -> Result<Arc<dyn Model>, MakeError> {
     if let Some(m) = spec.model.lock().unwrap_or_else(PoisonError::into_inner).clone() {
         return Ok(m);
     }
+    if let Some(expected) = &spec.manifest.sha256 {
+        let hash =
+            lightcraft_denoise::hash::sha256_file(&spec.onnx).map_err(|e| MakeError::Failed(format!("could not verify denoise model: {e}")))?;
+        if hash != *expected {
+            return Err(MakeError::Failed("the installed denoise model no longer matches its recorded SHA-256".into()));
+        }
+    }
     let m = (spec.loader)(&spec.onnx, &spec.manifest).map_err(|e| MakeError::Failed(format!("the denoise model could not be loaded: {e}")))?;
-    *spec.model.lock().unwrap_or_else(PoisonError::into_inner) = Some(m.clone());
+    spec.warm_model.keep(&spec.model, m.clone());
     Ok(m)
 }
 
@@ -164,7 +194,13 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
     }
     let bytes = match &spec.read {
         Some(r) => r(&spec.path).map_err(MakeError::Failed)?,
-        None => std::fs::read(&spec.path).map_err(|e| MakeError::Failed(format!("{}: {e}", spec.path)))?,
+        None => {
+            // the file's size is held at the memory gate while it is read, as every decode does: a large file waits
+            // for the memory in use to drain before its bytes are allocated
+            let len = std::fs::metadata(&spec.path).map_or(0, |m| usize::try_from(m.len()).unwrap_or(usize::MAX));
+            let _reading = crate::memory::work_gate().acquire(len);
+            lightcraft_catalog::safe_file::read_regular(&spec.path, MAX_RAW_BYTES).map_err(|e| MakeError::Failed(format!("{}: {e}", spec.path)))?
+        }
     };
     // the decode and the normalised mosaic wait their turn at the process-wide memory gate, as every decode does
     let (mosaic, layout) = {
@@ -172,12 +208,16 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
         if lightcraft_raw::probe(&bytes).is_none() {
             return Err(MakeError::Unsupported("not a raw file".into()));
         }
-        let raw = match lightcraft_raw::decode(&bytes) {
+        let mut raw = match lightcraft_raw::decode(&bytes) {
             Ok(r) => r,
             Err(lightcraft_raw::RawError::Unsupported(why)) => return Err(MakeError::Unsupported(why)),
             Err(e) => return Err(MakeError::Failed(e.to_string())),
         };
         drop(bytes);
+        // the photosites the plain development replaces (`files::load`) are replaced here too, or the model keeps them
+        if let Some(share) = spec.hot_pixels {
+            raw.suppress_hot_pixels_with(share);
+        }
         if raw.cpp != 1 || !raw.cfa.as_ref().is_some_and(lightcraft_raw::Cfa::is_bayer) {
             return Err(MakeError::Unsupported(
                 "only Bayer raw files can be denoised (this one has another sensor layout or is already demosaiced)".into(),
