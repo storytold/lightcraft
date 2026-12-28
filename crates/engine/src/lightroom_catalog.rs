@@ -1987,6 +1987,22 @@ fn stage_existing(ops: &mut Vec<Op>, before: &Photo, p: &Photo, promoted: bool) 
     );
 }
 
+/// The History steps of photos the library had before this import, for the settings it gave them (`updated`), as an edit
+/// adds them: History shows the settings a photo has, and the ones it had stay listed. A photo that got no other
+/// settings than it had gets no step.
+fn stage_history(ops: &mut Vec<Op>, catalog: &lightcraft_catalog::Catalog, updated: BTreeMap<PhotoId, Arc<lightcraft_develop::DevelopSettings>>) {
+    for (id, settings) in updated {
+        let Some(stored) = catalog.photo(id).filter(|stored| stored.develop != settings) else { continue };
+        let mut push = |label: &str, settings, start| {
+            ops.push(Op::PushHistory { id, step: lightcraft_catalog::HistoryStep { label: label.into(), settings, start } });
+        };
+        if stored.history.is_empty() {
+            push(lightcraft_catalog::IMPORT_STEP, stored.develop.clone(), true);
+        }
+        push("Import Lightroom Catalog", settings, false);
+    }
+}
+
 fn photo_at_path(catalog: &lightcraft_catalog::Catalog, path: &str) -> Option<PhotoId> {
     let path = key(path);
     let name = lightcraft_catalog::file_name_index_key(&path)?;
@@ -2105,6 +2121,8 @@ impl LightroomApply {
         let mut kept_own_profile = HashMap::new();
         let mut in_trash = HashSet::new();
         let mut planned: HashMap<PhotoId, Photo> = HashMap::new();
+        // the settings of the photos this import updates, as their last row leaves them
+        let mut updated = BTreeMap::new();
         let mut copy_master_states: HashMap<i64, Photo> = HashMap::new();
         let mut repeated_rows: HashMap<PhotoId, PriorRow> = HashMap::new();
         let mut default_denoiser = None;
@@ -2325,6 +2343,10 @@ impl LightroomApply {
                 let promoted = was_local && promoted.insert(p.id);
                 imported += usize::from(promoted);
                 stage_existing(&mut ops, &before, &p, promoted);
+                // (a photo this import itself added has no earlier settings to keep in its History)
+                if !keep_develop && !new_file && !staged_record {
+                    updated.insert(p.id, p.develop.clone());
+                }
             } else {
                 // (a record an earlier row of this import added is replaced, not counted again)
                 imported += usize::from(added.add(&mut ops, p, repeated.then_some(start).flatten(), offline));
@@ -2333,6 +2355,7 @@ impl LightroomApply {
                 by_path.entry(path).or_insert(photo_id);
             }
         }
+        stage_history(&mut ops, &s.catalog, updated);
         if !ops.is_empty() {
             s.prepare_additions(&ops)?;
             s.commit_keeping_wb("Import Lightroom Catalog", Op::Batch { ops })?;

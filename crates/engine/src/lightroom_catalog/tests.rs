@@ -443,6 +443,30 @@ fn update_existing_gives_an_untouched_photo_and_its_copy_their_file_import_look(
     s.close_library().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
+/// An import that replaces the settings of a photo the library has adds them to its History, where the edit they
+/// replaced stays listed (#7175).
+#[test]
+fn update_existing_adds_the_new_settings_to_history() {
+    let mut s = crate::Session::new();
+    let first = apply(&mut s, sample(), false).unwrap();
+    let id = PhotoId(first["mapping"]["1"].as_u64().unwrap());
+    let imported = s.catalog.photo(id).unwrap().clone();
+    assert!(imported.history.is_empty(), "a new photo starts with no steps");
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": -2.0})).unwrap();
+    let edited = s.catalog.photo(id).unwrap().clone();
+    apply(&mut s, sample(), false).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().history, edited.history, "the photo kept its own settings");
+
+    apply(&mut s, sample(), true).unwrap();
+    let updated = s.catalog.photo(id).unwrap().clone();
+    assert_eq!(updated.develop, imported.develop, "the catalog's settings");
+    assert_eq!(updated.history.last().map(|step| &step.settings), Some(&updated.develop), "History ends at the photo's settings");
+    assert!(updated.history.iter().any(|step| step.settings == edited.develop), "the edit is still listed");
+    apply(&mut s, sample(), true).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().history, updated.history, "the same settings again add no step");
+}
+
 /// The look `updateExisting` gives an untouched photo already in the library keeps the photo's own
 /// rendering process, and its new virtual copy takes its master's: going back to a file import's
 /// look is not a move to a newer process (review of #5062).
