@@ -103,9 +103,13 @@ fn album_tree(app: &mut LightcraftApp, ui: &egui::Ui, reveal: Option<u64>) -> Ar
 pub(crate) fn albums_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, reveal: Option<u64>, salt: &str) {
     let tree = album_tree(app, ui, reveal);
     let meta = &tree.meta;
-    // only an album whose row is in the tree (not one inside a folded folder, or gone) is the list's selection
+    // Only an album or folder with a visible row is the list's selection.
     let selected = match app.session.source {
-        LibrarySource::Album(id) => Some(format!("album:{}", id.0)).filter(|key| meta.contains_key(key)),
+        LibrarySource::Album(id) => app.session.catalog.album(id).and_then(|album| {
+            let kind = if album.folder { "folder" } else { "album" };
+            let key = format!("{kind}:{}", id.0);
+            meta.contains_key(&key).then_some(key)
+        }),
         _ => None,
     };
     let spec = SideSpec::new(salt, crate::i18n::tr("Albums"), app.ui.show_counts).selected(selected.as_deref()).album_drag();
@@ -130,15 +134,10 @@ pub(crate) fn albums_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, reveal: Op
                 }
             }
             SideEvent::Activate(key) => {
+                // a folder of albums is a source like an album: its row shows the photos of the
+                // albums inside it, each once (folding is the triangle's alone)
                 let Some(m) = meta.get(key) else { continue };
-                if m.album.folder {
-                    // a folder is no source, so its row folds it too; the triangle is the same click, aimed
-                    if let Some(open_id) = m.open_id {
-                        set_tree_open(ui, open_id, !m.open);
-                    }
-                } else {
-                    let _ = app.run("library.source", json!({"kind": "album", "id": m.album.id.0}));
-                }
+                let _ = app.run("library.source", json!({"kind": "album", "id": m.album.id.0}));
             }
             SideEvent::Menu { key, at } => {
                 if meta.contains_key(key) {
@@ -383,7 +382,7 @@ fn folder_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &AlbumInfo) {
     }
     move_menu(app, ui, a);
     if entry("album", crate::i18n::tr("Rename…")).show(ui) {
-        app.ui.dialog = Some(crate::state::Dialog::RenameAlbum { id: a.id.0, name: a.name.clone() });
+        app.ui.dialog = Some(crate::state::Dialog::RenameAlbum { id: a.id.0, name: a.name.clone(), library: Some(app.session.library_generation()) });
     }
     let delete = entry("album", crate::i18n::tr("Delete"))
         .widget(format!("albumDelete:{}", a.id.0))
@@ -434,7 +433,9 @@ fn import_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &AlbumInfo) {
             for (i, d) in devices.into_iter().enumerate() {
                 let label = format!("{}…", d.name);
                 if entry(&label, &label).widget(format!("button:albumImportDevice:{i}")).show(ui) {
-                    run(app, ui, "file.addFromDevice", json!({"path": d.path, "album": a.id.0}));
+                    let mut params = crate::camera_import::device_params(&d);
+                    params["album"] = json!(a.id.0);
+                    run(app, ui, "file.addFromDevice", params);
                 }
             }
         });
@@ -466,10 +467,14 @@ fn export_items(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &AlbumInfo) {
     });
 }
 
-/// Move into another folder (not into itself or one of its own subfolders).
+/// Move into another folder (not into itself or one of its own subfolders, nor into one a smart
+/// album that moves with it shows).
 fn move_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &AlbumInfo) {
+    let cat = &app.session.catalog;
+    // (one search for every folder, not one per folder: the menu is drawn each frame it is open)
+    let loops_in = cat.album_move_loops_in(a.id);
     let mut folders: Vec<(u64, String)> =
-        app.session.catalog.albums().filter(|f| f.folder && !is_within(app, f.id, a.id)).map(|f| (f.id.0, f.name.clone())).collect();
+        cat.albums().filter(|f| f.folder && !is_within(app, f.id, a.id) && !loops_in.contains(&f.id)).map(|f| (f.id.0, f.name.clone())).collect();
     folders.sort_by_key(|(_, n)| n.to_lowercase());
     submenu(ui, crate::i18n::tr("Move to"), None, true, |ui, _| {
         if entry("move", crate::i18n::tr("Top Level")).enabled(a.parent.is_some()).show(ui) {
@@ -477,7 +482,10 @@ fn move_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &AlbumInfo) {
         }
         for (fid, name) in &folders {
             if entry(&format!("move-{fid}"), name).enabled(a.parent.map(|p| p.0) != Some(*fid)).show(ui) {
-                let _ = app.run("album.move", json!({"id": a.id.0, "parent": fid}));
+                // refused for a smart album that would then include itself: say so
+                if let Err(e) = app.run("album.move", json!({"id": a.id.0, "parent": fid})) {
+                    app.toast(ui.ctx(), e);
+                }
             }
         }
     });
@@ -549,12 +557,19 @@ pub(crate) fn drag_auto_scroll(app: &LightcraftApp, ui: &egui::Ui) {
 const HOVER_OPEN_SECS: f64 = 0.6;
 
 /// Whether the album `dragged` may be dropped into the folder `target` (`None`: the top level):
-/// a folder other than where it already is, and not itself or something inside it.
+/// a folder other than where it already is, not itself or something inside it, and not one a
+/// smart album that moves with it shows (it would include itself).
 fn can_drop_album(app: &LightcraftApp, dragged: AlbumId, target: Option<AlbumId>) -> bool {
-    let Some(d) = app.session.catalog.album(dragged) else { return false };
+    let cat = &app.session.catalog;
+    let Some(d) = cat.album(dragged) else { return false };
     match target {
         None => d.parent.is_some(),
-        Some(t) => app.session.catalog.album(t).is_some_and(|f| f.folder) && d.parent != Some(t) && !is_within(app, t, dragged),
+        Some(t) => {
+            cat.album(t).is_some_and(|f| f.folder)
+                && d.parent != Some(t)
+                && !is_within(app, t, dragged)
+                && cat.album_move_would_loop(dragged, t).is_none()
+        }
     }
 }
 
@@ -589,7 +604,7 @@ fn drop_album(app: &mut LightcraftApp, ui: &egui::Ui, dragged: AlbumId, target: 
     finish_drop(app, ui, dragged, r);
 }
 
-/// Places the dragged album in `parent` before the sibling `before` (`None`: last of its kind), by
+/// Places the dragged album in `parent` before the sibling `before` (`None`: last), by
 /// hand (`album.reorder`, one undo step).
 fn place_album(app: &mut LightcraftApp, ui: &egui::Ui, dragged: AlbumId, parent: Option<AlbumId>, before: Option<AlbumId>) {
     let r = app.run("album.reorder", json!({"id": dragged.0, "parent": parent.map(|p| p.0), "before": before.map(|b| b.0)}));
@@ -601,33 +616,34 @@ fn place_album(app: &mut LightcraftApp, ui: &egui::Ui, dragged: AlbumId, parent:
 enum AlbumDrop {
     /// Into the folder.
     Into(AlbumId),
-    /// Beside the row: in `parent`, before `before` (`None`: last of its kind); the line is drawn
+    /// Beside the row: in `parent`, before `before` (`None`: last); the line is drawn
     /// above the row (`above`) or below it.
     Place { parent: Option<AlbumId>, before: Option<AlbumId>, above: bool },
 }
 
 /// What dropping `dragged` at `frac` (0 = top edge, 1 = bottom edge) of the row of `target` does,
-/// if anything. An album over a folder goes inside it; a folder over a folder goes inside by its
-/// middle and beside it by its edges; an album over an album goes before it by its top half and
-/// after it by its bottom half; a folder over an album does nothing. Placing where it already
-/// is, or inside itself, is nothing too. `expanded`: `target` is a folder shown open.
+/// if anything. Over a folder: inside it by its middle, beside it by its edges. Over an album:
+/// before it by its top half, after it by its bottom half. Folders and albums mix: either kind
+/// can be put before or after the other. Placing where it already is, or inside itself, is
+/// nothing. `expanded`: `target` is a folder shown open (its bottom edge then means inside: its
+/// first child is next).
 fn album_drop_at(app: &LightcraftApp, dragged: AlbumId, target: &AlbumInfo, frac: f32, expanded: bool) -> Option<AlbumDrop> {
     let cat = &app.session.catalog;
     let d = cat.album(dragged)?;
-    let into = || can_drop_album(app, dragged, Some(target.id)).then_some(AlbumDrop::Into(target.id));
-    if d.folder != target.folder {
-        return if target.folder { into() } else { None };
-    }
     if target.id == dragged {
         return None;
     }
     let after = frac >= if target.folder { 0.7 } else { 0.5 };
     // the middle of a folder, and the bottom of an open one (its first child is next), mean inside
     if target.folder && frac >= 0.3 && (!after || expanded) {
-        return into();
+        return can_drop_album(app, dragged, Some(target.id)).then_some(AlbumDrop::Into(target.id));
     }
     let parent = target.parent;
     if parent.is_some_and(|p| is_within(app, p, dragged)) {
+        return None;
+    }
+    // placed in another folder, a smart album that moves would include itself there: as for `into`
+    if parent != d.parent && parent.is_some_and(|p| cat.album_move_would_loop(dragged, p).is_some()) {
         return None;
     }
     let sibs = cat.album_children(parent);
@@ -636,7 +652,7 @@ fn album_drop_at(app: &LightcraftApp, dragged: AlbumId, target: &AlbumInfo, frac
     if !after {
         (was.map(|w| w + 1) != Some(at)).then_some(AlbumDrop::Place { parent, before: Some(target.id), above: true })
     } else {
-        let next = sibs.iter().skip(at + 1).find(|a| a.id != dragged).filter(|a| a.folder == target.folder).map(|a| a.id);
+        let next = sibs.iter().skip(at + 1).find(|a| a.id != dragged).map(|a| a.id);
         (was != Some(at + 1)).then_some(AlbumDrop::Place { parent, before: next, above: false })
     }
 }

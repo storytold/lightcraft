@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::LightcraftApp;
 use crate::icons::{Icon, paint};
-use crate::state::{ViewMode, Zoom};
+use crate::state::{ClickZoom, ViewMode, Zoom};
 use crate::theme::Tokens;
 use crate::widgets::icon_button;
 
@@ -23,7 +23,7 @@ const VIEW_MODES: &[(&str, Icon, ViewMode, &str)] = &[
     ("detail", Icon::Single, ViewMode::Detail, "Detail (D)"),
     ("compare", Icon::Compare, ViewMode::Compare, "Compare (Shift+C)"),
     ("survey", Icon::Survey, ViewMode::Survey, "Survey (N)"),
-    ("people", Icon::Subject, ViewMode::People, "People"),
+    ("people", Icon::People, ViewMode::People, "People"),
     ("map", Icon::MapPin, ViewMode::Map, "Map (Ctrl+Alt+3)"),
 ];
 
@@ -350,18 +350,17 @@ fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, compact_zo
             });
         }
         if let Some(z) = zoom_pick {
-            app.ui.zoom = z;
-            app.ui.pan = (0.5, 0.5);
+            let _ = app.run("view.navigate", json!({"zoom": z, "pan": [0.5, 0.5]}));
         }
         if !compact_zoom {
             child.add_space(gap.inline);
-            let cz = dropdown_face(&mut child, "clickZoom", &crate::i18n::tr_format!("Click {}:1", app.ui.click_zoom / 100));
-            let mut ratio = None;
+            let cz = dropdown_face(&mut child, "clickZoom", &click_zoom_label(app.ui.click_zoom_mode()));
+            let mut params = None;
             Menu::new(crate::i18n::tr("Click zoom")).id_salt("click-zoom-menu").values().opened_by(&cz, Trigger::Click).show(&mut child, |ui, _| {
-                ratio = click_zoom_rows(app.ui.click_zoom, ui);
+                params = click_zoom_rows(app.ui.click_zoom_mode(), ui);
             });
-            if let Some(ratio) = ratio {
-                let _ = app.run("view.clickZoom", json!({"ratio": ratio}));
+            if let Some(params) = params {
+                let _ = app.run("view.clickZoom", params);
             }
         }
     } else {
@@ -425,13 +424,23 @@ fn value_row(ui: &mut egui::Ui, salt: impl egui::AsIdSalt, caption: &str, checke
     !measuring(ui) && out.ran
 }
 
+fn click_zoom_label(mode: ClickZoom) -> String {
+    match mode {
+        ClickZoom::Fixed(pct) => crate::i18n::tr_format!("Click {}:1", pct / 100),
+        ClickZoom::LastUsed => crate::i18n::tr("Click Last Used").to_owned(),
+    }
+}
+
 /// The click-zoom ratios as value rows; the command that sets the one that ran.
-fn click_zoom_rows(current: u32, ui: &mut egui::Ui) -> Option<serde_json::Value> {
+fn click_zoom_rows(current: ClickZoom, ui: &mut egui::Ui) -> Option<serde_json::Value> {
     let mut ran = None;
     for pct in crate::state::CLICK_ZOOMS {
-        if value_row(ui, ("click-zoom", pct), &format!("{}:1", pct / 100), current == pct) {
+        if value_row(ui, ("click-zoom", pct), &format!("{}:1", pct / 100), current == ClickZoom::Fixed(pct)) {
             ran = Some(json!({"ratio": pct / 100}));
         }
+    }
+    if value_row(ui, ("click-zoom", "lastUsed"), crate::i18n::tr("Last Used"), current == ClickZoom::LastUsed) {
+        ran = Some(json!({"ratio": "lastUsed"}));
     }
     ran
 }
@@ -452,12 +461,14 @@ fn sort_choice(ui: &mut egui::Ui, id: &str, label: &str, checked: bool, enabled:
 fn sort_rows(app: &LightcraftApp, ui: &mut egui::Ui, enabled: bool, pick: &mut Option<(&'static str, serde_json::Value)>) {
     use lightcraft_catalog::GroupBy;
     use lightcraft_catalog::SortKey::*;
-    let cur = app.session.sort;
+    let cur = app.session.view_sort();
     MenuItem::heading(crate::i18n::tr("Sort by")).show(ui);
     // Custom Order outside a regular album sorts by capture date (`SortKey::Custom`): that row shows as on
     let in_album = crate::panels::grid::custom_order_album(app).is_some();
-    let shown_key = app.session.view_sort().key;
-    for (label, key, k) in [
+    let shown_key = cur.key;
+    // only Recently Deleted has deletion dates to sort by
+    let by_deletion = (app.session.source == lightcraft_engine::LibrarySource::RecentlyDeleted).then_some(("Date Deleted", DeleteDate, "deleteDate"));
+    for (label, key, k) in by_deletion.into_iter().chain([
         ("Capture Date", CaptureDate, "captureDate"),
         ("Import Date", ImportDate, "importDate"),
         ("Modified Date", EditDate, "editDate"),
@@ -466,7 +477,7 @@ fn sort_rows(app: &LightcraftApp, ui: &mut egui::Ui, enabled: bool, pick: &mut O
         ("Flag", Flag, "flag"),
         ("File Size", FileSize, "fileSize"),
         ("Random", Random, "random"),
-    ] {
+    ]) {
         if sort_choice(ui, &format!("sort:key:{k}"), label, shown_key == key, enabled) {
             *pick = Some(("library.sort", json!({"key": k})));
         }
@@ -548,9 +559,9 @@ fn view_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, opener: &egui::Response
         Divider::horizontal().show(ui);
         Menu::submenu_row_enabled(ui, crate::i18n::tr("Sort"), enabled, |ui, _| sort_rows(app, ui, enabled, &mut pick));
         if compact_zoom && matches!(app.ui.view, ViewMode::Detail | ViewMode::Compare) {
-            let label = crate::i18n::tr_format!("Click {}:1", app.ui.click_zoom / 100);
+            let label = click_zoom_label(app.ui.click_zoom_mode());
             Menu::submenu_row_enabled(ui, label, enabled, |ui, _| {
-                if let Some(params) = click_zoom_rows(app.ui.click_zoom, ui) {
+                if let Some(params) = click_zoom_rows(app.ui.click_zoom_mode(), ui) {
                     pick = Some(("view.clickZoom", params));
                 }
             });
