@@ -118,6 +118,20 @@ fn spot_commands_act_on_the_photo_id_names_whatever_is_active() {
     s.execute("spot.add", &json!({"id": a.0, "points": [[0.4, 0.5]], "source": [0.05, 0.0]})).unwrap();
     assert_eq!(on(&s, a).len(), 1);
     assert!(s.execute("spot.add", &json!({"id": u64::MAX, "points": [[0.4, 0.5]]})).is_err());
+
+    // `ids` names photos for other commands; here it is refused rather than falling back to the active photo
+    s.selection = crate::Selection::single(b);
+    let before = (on(&s, a), on(&s, b), s.active_spot);
+    for (command, params) in [
+        ("spot.add", json!({"ids": [a.0], "points": [[0.4, 0.5]], "source": [0.05, 0.0]})),
+        ("spot.update", json!({"ids": [a.0], "index": 0, "size": 0.03})),
+        ("spot.refreshSource", json!({"ids": [a.0], "index": 0})),
+        ("spot.delete", json!({"ids": [a.0], "index": 0})),
+        ("spot.select", json!({"ids": [a.0], "index": 0})),
+    ] {
+        assert!(s.execute(command, &params).is_err(), "{command} with `ids` is refused");
+    }
+    assert_eq!((on(&s, a), on(&s, b), s.active_spot), before);
 }
 
 #[test]

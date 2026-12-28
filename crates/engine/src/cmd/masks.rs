@@ -1254,7 +1254,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Add Remove Spot",
                 [],
                 None,
-                "{id?: photo (default: the active photo), mode?: remove|heal|clone|fill (content-aware), points: [[x,y],…], size?: radius, as a fraction of the long edge, feather?, opacity?, source?: [dx,dy] (default: the best match nearby)} — selects the new spot when it is on the active photo; returns {index, sourceResolved?}. For remove, heal and clone, sourceResolved is false when the spot was saved without a fixed source offset. Fill omits the field.",
+                "{id?: photo (default: the active photo), mode?: remove|heal|clone|fill (content-aware), points: [[x,y],…], size?: radius (a fraction of the long edge), feather?, opacity?, source?: [dx,dy] (default: the best match nearby)} — selects the new spot when it is on the active photo; returns {index, sourceResolved?}. For remove, heal and clone, sourceResolved is false when the spot was saved without a fixed source offset. Fill omits the field.",
                 has_active,
                 |s, p| {
                     let mode: SpotMode =
@@ -1305,7 +1305,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Select Spot",
                 [],
                 None,
-                "{index|null, id?: photo, refused unless it is the active photo (a script's check that the window still shows the photo it means)}",
+                "{index|null, id?: photo (refused unless it is the active photo: a script's check that the window still shows the photo it means)}",
                 has_active,
                 |s, p| {
                     let c = "spot.select";
@@ -1496,8 +1496,12 @@ pub fn specs() -> Vec<CommandSpec> {
 pub const SPOT_SIZE: (f64, f64) = (0.001, 0.25);
 
 /// The photo a spot command edits: the one `id` names, whatever is active (so a script's edit can't land on a photo
-/// the user clicked in the meantime, issue #5834), else the active photo.
+/// the user clicked in the meantime, issue #5834), else the active photo. A call that names photos in `ids` is
+/// refused: these commands take one photo in `id`, and would otherwise edit the active photo.
 fn spot_photo(s: &Session, p: &Value, c: &str) -> Result<PhotoId> {
+    if super::names_photo_ids(p) {
+        return Err(bad(c, "takes the photo in `id`, not `ids`"));
+    }
     match super::photo_id(p, c)? {
         Some(id) if s.catalog.photo(id).is_some() => Ok(id),
         Some(_) => Err(bad(c, "no such photo")),
