@@ -688,10 +688,13 @@ fn has_entry(environ: &[u8], entry: &str) -> bool {
     environ.split(|b| *b == 0).any(|var| var == entry.as_bytes())
 }
 
-/// A copy of `cmd`: its program, arguments, directory and environment changes.
-fn copy_command(cmd: &Command) -> Command {
+/// A copy of `cmd`, a test binary's command (its program, arguments, directory and environment
+/// changes), with `options` added before any `--`: libtest takes what follows one as filters.
+fn with_options(cmd: &Command, options: &[&str]) -> Command {
     let mut c = Command::new(cmd.get_program());
-    c.args(cmd.get_args());
+    c.args(cmd.get_args().take_while(|a| *a != "--"));
+    c.args(options);
+    c.args(cmd.get_args().skip_while(|a| *a != "--"));
     if let Some(dir) = cmd.get_current_dir() {
         c.current_dir(dir);
     }
@@ -715,9 +718,7 @@ pub struct Listed {
 /// The tests a timed-out test binary would run, for its report: [`list_run`] of `c` (the binary with
 /// its arguments) plus `--list`, `None` when that fails.
 fn list_tests(c: Command, limit: Duration, max_bytes: usize) -> Option<Listed> {
-    let mut c = c;
-    c.arg("--list");
-    list_run(c, limit, max_bytes).ok()
+    list_run(with_options(&c, &["--list"]), limit, max_bytes).ok()
 }
 
 /// The names of the tests a shard's test binary would run, from `cmd` (its `--list` run, arguments
@@ -895,10 +896,10 @@ fn test_binary(mut cmd: Command, label: &str, limit: Option<Duration>, shown: &m
         let status = cmd.status().map_err(|e| format!("failed to start: {e}"))?;
         return if status.success() { Ok(()) } else { Err(crate::test::describe(status)) };
     };
-    let lister = copy_command(&cmd);
+    let lister = with_options(&cmd, &[]);
     // its stdout is a pipe now: keep libtest's colours when ours is a terminal
     if std::io::stdout().is_terminal() && !sets_color(&cmd) {
-        cmd.args(["--color", "always"]);
+        cmd = with_options(&cmd, &["--color", "always"]);
     }
     let watched = watch(cmd, limit, Clock::Start, Output::Stream)?;
     if watched.held_open {
@@ -1584,6 +1585,15 @@ mod tests {
         let mut c = Command::new("cargo");
         c.args(["test", "--", "--", "x"]);
         assert_eq!(lister_args(&c), ["--", "x"], "only the first `--` is cargo's");
+    }
+
+    #[test]
+    fn xtasks_own_options_never_become_filters() {
+        let mut c = Command::new("it");
+        c.args(["a", "--exact", "--", "b"]).env("K", "v");
+        let added = with_options(&c, &["--list"]);
+        assert_eq!(added.get_args().collect::<Vec<_>>(), ["a", "--exact", "--list", "--", "b"]);
+        assert!(added.get_envs().eq(c.get_envs()), "its environment is kept");
     }
 
     #[test]
