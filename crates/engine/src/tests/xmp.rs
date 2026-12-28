@@ -125,6 +125,77 @@ fn save_delete_library_reimport_restores_edits() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// The sidecar `text` as a LightCraft version without mask Curves and section eyes saves it after `edit`: it read
+/// `lc:settings` without them, and replaces what it owns.
+fn saved_by_a_version_without_mask_curves(text: &str, rating: i8, edit: impl Fn(&mut serde_json::Value)) -> String {
+    let mut settings: serde_json::Value = serde_json::from_str(&lightcraft_meta::parse_xmp(text).unwrap().lc_settings.unwrap()).unwrap();
+    for mask in settings["masks"].as_array_mut().unwrap() {
+        let mask = mask.as_object_mut().unwrap();
+        mask.remove("curve");
+        mask.remove("disabled_sections");
+    }
+    edit(&mut settings);
+    let metadata = lightcraft_meta::Metadata { rating: Some(rating), ..Default::default() };
+    let fresh = lightcraft_meta::write_xmp_lc(&metadata, &[("settings", &settings.to_string()), ("flag", "none")]);
+    let owned: Vec<&str> = crate::sidecar::OWNED.iter().copied().filter(|p| !p.starts_with("lcKeep:")).collect();
+    let rules = lightcraft_meta::MergeRules { owned: &owned, owned_if_present: crate::sidecar::OWNED_IF_STATED };
+    lightcraft_meta::merge_xmp(text, &fresh, rules).unwrap()
+}
+
+/// A LightCraft version without mask Curves drops them from `lc:settings` when it saves a sidecar this one wrote: the
+/// copy it leaves alone gives them back to their masks, and only to those.
+#[test]
+fn mask_curves_outlive_a_save_by_a_version_without_them() {
+    let src = temp_dir("mask-curve-older");
+    let xmp = src.join("dune.xmp");
+    write_png(&src.join("dune.png"), 1);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.join("dune.png").to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    for kind in ["radial", "linear", "radial"] {
+        s.execute("mask.add", &json!({"kind": kind})).unwrap();
+    }
+    s.execute("photo.saveMetadataToFile", &json!({})).unwrap();
+    assert!(!std::fs::read_to_string(&xmp).unwrap().contains("lcKeep"), "nothing more is written without a mask Curve");
+    for mask in s.develop_of(id).unwrap().masks.iter().take(2).map(|m| m.id).collect::<Vec<_>>() {
+        s.execute("develop.curve", &json!({"channel": "blue", "points": [[0.0, 0.1], [0.5, 0.6], [1.0, 1.0]], "mask": mask})).unwrap();
+    }
+    let second = s.develop_of(id).unwrap().masks[1].id;
+    s.execute("mask.sectionEnabled", &json!({"id": second, "section": "curve", "enabled": false})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({})).unwrap();
+    let edited = s.develop_of(id).unwrap();
+    let ours = std::fs::read_to_string(&xmp).unwrap();
+
+    // its save of a rating, read here
+    let older = saved_by_a_version_without_mask_curves(&ours, 3, |_| {});
+    std::fs::write(&xmp, &older).unwrap();
+    let read = s.execute("photo.readMetadataFromFile", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 3, "{read}");
+    assert_eq!(s.develop_of(id).unwrap(), edited, "{read}");
+
+    // its other edits stay: a deleted mask's curve goes with it, a mask that only took over its id has none
+    let parse = |text: &str| {
+        let sc = crate::sidecar::parse_sidecar(text, crate::crs::Target::Rendered).unwrap();
+        let Some(crate::sidecar::DevelopPatch::Full(d)) = sc.develop else { panic!("no lc:settings") };
+        (d.masks.iter().map(|m| m.curve.blue.len()).collect::<Vec<_>>(), sc.warnings)
+    };
+    let deleted = saved_by_a_version_without_mask_curves(&ours, 3, |v| drop(v["masks"].as_array_mut().unwrap().remove(0)));
+    assert_eq!(parse(&deleted), (vec![3, 0], vec![]));
+    let replaced = saved_by_a_version_without_mask_curves(&ours, 3, |v| v["masks"][0]["components"] = v["masks"][1]["components"].clone());
+    let (curves, warnings) = parse(&replaced);
+    assert_eq!(curves, [0, 3, 0]);
+    assert_eq!(warnings.iter().flat_map(|w| w.fields.clone()).collect::<Vec<_>>(), ["Mask Curve"], "and it says so");
+
+    // a curve reset here is gone from the copy too
+    for mask in edited.masks.iter().map(|m| m.id) {
+        s.execute("curve.reset", &json!({"mask": mask})).unwrap();
+    }
+    s.execute("photo.saveMetadataToFile", &json!({})).unwrap();
+    assert!(!std::fs::read_to_string(&xmp).unwrap().contains("lcKeep"));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 #[test]
 fn auto_write_and_naming_preference() {
     let src = temp_dir("auto");

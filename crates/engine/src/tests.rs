@@ -3202,7 +3202,8 @@ fn a_masks_local_curve_through_the_curve_commands() {
     assert_eq!(s.execute("curve.presets", &json!({"mask": ids[1]})).unwrap()["current"], "Strong Contrast");
     assert_eq!(s.execute("curve.presets", &json!({})).unwrap()["current"], "Linear", "the photo's curve is untouched");
     assert!(active_dev(&s).curve.master.is_empty());
-    s.execute("curve.savePreset", &json!({"name": "Red Lift", "mask": ids[0]})).unwrap();
+    let reply = s.execute("curve.savePreset", &json!({"name": "Red Lift", "mask": ids[0]})).unwrap();
+    assert_eq!(reply["current"], "Red Lift", "the mask's curve is the one matched, not the photo's");
     let saved = s.curve_presets.iter().find(|p| p.name == "Red Lift").unwrap().clone();
     assert_eq!((saved.red.len(), saved.master.len()), (4, 0));
     s.execute("curve.applyPreset", &json!({"name": "Red Lift"})).unwrap();

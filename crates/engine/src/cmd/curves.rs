@@ -352,7 +352,7 @@ fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
     }
     upsert(s, preset);
     s.save_prefs()?;
-    Ok(list(s))
+    list_cmd(s, p)
 }
 
 fn delete_preset(s: &mut Session, p: &Value) -> Result<Value> {

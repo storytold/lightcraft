@@ -268,7 +268,8 @@
   points. Local adjustment presets don't keep it yet.
 - The catalog format is now version 38 (`Mask.curve`). Once this version has opened a library, older LightCraft
   versions refuse it ("written by a newer version") instead of dropping the masks' curves. While a library can't be
-  upgraded, a mask's curve is refused rather than saved where an older version would lose it.
+  upgraded, a mask's curve is refused rather than saved where an older version would lose it. XMP sidecars keep a second
+  copy of the curves, so they come back after an older version has saved the file.
 
 ### A folder's menu has one order, in Folders and in Local
 - Right-clicking a folder in Folders or in Local opens a menu in the same order, in groups: what it does with the
