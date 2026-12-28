@@ -699,7 +699,7 @@ fn note_focused_slider(ctx: &egui::Context, slider: egui::Id) {
         && focused.stop.id == slider
         && !focused.stop.text
     {
-        crate::widgets::note_slider_focus(ctx, focused.stop.root);
+        crate::widgets::note_slider_focus(ctx, focused.stop.root, focused.stop.id);
     }
 }
 
@@ -846,7 +846,7 @@ fn mask_local_scalar(app: &mut LightcraftApp, ui: &mut egui::Ui, target: (PhotoI
             if prefixes[0] == "slider"
                 && let Some(focus) = focused.as_ref().filter(|focus| focus.stop.id == element.id && !focus.stop.text)
             {
-                crate::widgets::note_slider_focus(ui.ctx(), focus.stop.root);
+                crate::widgets::note_slider_focus(ui.ctx(), focus.stop.root, focus.stop.id);
             }
             for prefix in prefixes {
                 crate::widgets::register_response(format!("{prefix}:{}", spec.id), rect, &response);

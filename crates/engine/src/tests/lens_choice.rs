@@ -396,14 +396,14 @@ fn choosing_reaches_a_local_photo_but_not_a_deleted_one() {
     let mut s = session_with_files(Some(18.0));
     let local = Photo { local: true, ..raw(4, "") };
     s.catalog.apply(Op::AddPhoto { photo: Box::new(local) }).unwrap();
-    s.catalog.apply(Op::SetDeleted { id: PhotoId(2), deleted: true }).unwrap();
+    s.catalog.apply(Op::SetDeleted { id: PhotoId(2), deleted: true, deleted_at: None }).unwrap();
     let r = crate::cmd::lens_choice::choose_from(&mut s, &db, "Testcam 18-55mm f/3.5-5.6", &[PhotoId(4), PhotoId(2)]).unwrap();
     assert_eq!(r["chosen"], serde_json::json!([4]), "{r}");
     assert!(is_chosen(&s, 4) && !is_chosen(&s, 2), "{r}");
     assert!(s.catalog.photo(PhotoId(4)).unwrap().local, "it stays a Local photo");
     assert_eq!(r["skipped"][0]["id"], 2, "{r}");
     // a deleted virtual copy of a live photo gets nothing, and naming it doesn't edit its original
-    s.catalog.apply(Op::SetDeleted { id: PhotoId(3), deleted: true }).unwrap();
+    s.catalog.apply(Op::SetDeleted { id: PhotoId(3), deleted: true, deleted_at: None }).unwrap();
     let r = crate::cmd::lens_choice::choose_from(&mut s, &db, "Testcam 18-55mm f/3.5-5.6", &[PhotoId(3)]).unwrap();
     assert_eq!(r["chosen"], serde_json::json!([]), "{r}");
     assert_eq!(r["skipped"][0]["id"], 3, "{r}");

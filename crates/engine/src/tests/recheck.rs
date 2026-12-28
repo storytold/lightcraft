@@ -258,7 +258,7 @@ fn reload_reports_file_read_errors_while_a_target_is_current() {
     assert_eq!(result["failed"], json!([{"id": x.id.0, "path": x.file.to_string_lossy(), "error": "drive offline"}]));
     assert_eq!(x.s.catalog.photo(x.id).unwrap(), &before);
     let items = reload::plan(&mut x.s, &json!({"id": x.id.0})).unwrap();
-    x.s.commit("Delete", Op::SetDeleted { id: x.id, deleted: true }).unwrap();
+    x.s.commit("Delete", Op::SetDeleted { id: x.id, deleted: true, deleted_at: None }).unwrap();
     let failed = reload::apply(&mut x.s, items, vec![Err("drive offline".into())]).unwrap().failed;
     assert_eq!(failed.iter().map(|f| f.id).collect::<Vec<_>>(), [x.id], "a Reload asked for on a deleted photo still reports its failure");
 }
@@ -269,7 +269,7 @@ fn reload_failure_skips_deleted_family_members_that_were_not_selected() {
     let mut x = library("unreadable-deleted-copy");
     let copy = PhotoId(x.s.execute("photo.virtualCopy", &json!({"ids": [x.id.0]})).unwrap()["ids"][0].as_u64().unwrap());
     let items = reload::plan(&mut x.s, &json!({"id": x.id.0})).unwrap();
-    x.s.commit("Delete", Op::SetDeleted { id: copy, deleted: true }).unwrap();
+    x.s.commit("Delete", Op::SetDeleted { id: copy, deleted: true, deleted_at: None }).unwrap();
     let failed = reload::apply(&mut x.s, items, vec![Err("drive offline".into())]).unwrap().failed;
     assert_eq!(failed.iter().map(|f| f.id).collect::<Vec<_>>(), [x.id]);
 }
@@ -600,13 +600,13 @@ fn overlapping_reloads_keep_distinct_metadata_targets_for_the_same_bytes() {
 fn reload_refreshes_a_recently_deleted_virtual_copy() {
     let mut x = checked_orf("deleted-copy");
     let copy = PhotoId(x.s.execute("photo.virtualCopy", &json!({"ids": [x.id.0]})).unwrap()["ids"][0].as_u64().unwrap());
-    x.s.commit("Delete", Op::SetDeleted { id: copy, deleted: true }).unwrap();
+    x.s.commit("Delete", Op::SetDeleted { id: copy, deleted: true, deleted_at: None }).unwrap();
     replace_checked_orf(&x.file);
     let hash = crate::cmd::reload::file_probe(&x.s).unwrap()(&x.file.to_string_lossy()).unwrap().content_hash;
     assert_ne!(x.s.catalog.photo(copy).unwrap().content_hash, hash);
     let r = x.s.execute("photo.reload", &json!({"ids": [x.id.0]})).unwrap();
     assert!(r.get("failed").is_none(), "{r}");
-    x.s.commit("Restore", Op::SetDeleted { id: copy, deleted: false }).unwrap();
+    x.s.commit("Restore", Op::SetDeleted { id: copy, deleted: false, deleted_at: None }).unwrap();
     assert_eq!(x.s.catalog.photo(copy).unwrap().content_hash, hash);
 }
 

@@ -173,6 +173,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     let mut original = crate::import_move::Original {
         path: PathBuf::from(&path),
         content: info.content_hash.as_deref().and_then(lightcraft_preview::Hash128::parse),
+        temporary: false,
     };
     // the hash of the bytes the import read, or of the DNG it made from them
     let content_of = |info: &ProbeInfo| info.content_hash.as_deref().and_then(lightcraft_preview::Hash128::parse);
@@ -366,7 +367,7 @@ pub(crate) fn start_from_file(
     p.captured = captured;
     *kept = apply_import_defaults_with(s, look, p, camera_detail.as_ref());
     auto.after_defaults(s, look, p);
-    let sc = sidecar.map(|sc| sc.resolve_label(&s.catalog)).filter(|sc| *sc != crate::sidecar::SidecarData::default())?;
+    let sc = sidecar.map(|sc| sc.resolve_label(&s.catalog)).filter(|sc| !sc.says_nothing())?;
     // the photo is upright as the file's own orientation turns it, when the file states one
     // (after the check above: an orientation alone isn't a sidecar that said something)
     // (regions read as drawn on the photo as stored turn only by an orientation the photo is shown by)
@@ -690,6 +691,8 @@ struct DuplicateSource<'a> {
     reason: &'a str,
     replacement: Option<&'a RestoreCheck>,
     hash: Option<&'a str>,
+    /// [`ImportOptions::temporary_sources`]
+    temporary: bool,
 }
 
 /// Append a duplicate's Restore only after verifying the file it will reference.
@@ -702,7 +705,7 @@ fn restore_duplicate(
     held_paths: &mut Option<Box<RestorePaths>>,
     ops: &mut Vec<Op>,
 ) -> Result<(), &'static str> {
-    let DuplicateSource { path, reason, hash, replacement } = source;
+    let DuplicateSource { path, reason, hash, replacement, temporary } = source;
     if reason == "path" {
         if !cfg!(target_arch = "wasm32")
             && let Some(expected) = crate::cmd::missing::stored_hash(photo)
@@ -735,6 +738,9 @@ fn restore_duplicate(
             RestoreTarget::Relink(_) => true,
         };
         if relink {
+            if temporary && !matches!(target, RestoreTarget::Relink(_)) {
+                return Err("the deleted photo's original changed before Restore; import the photo again");
+            }
             let copy = match target {
                 RestoreTarget::Relink(copy) => copy.as_ref(),
                 _ => None,
@@ -772,7 +778,7 @@ fn restore_duplicate(
             }
         }
     }
-    ops.push(Op::SetDeleted { id: photo.id, deleted: false });
+    ops.push(Op::SetDeleted { id: photo.id, deleted: false, deleted_at: None });
     Ok(())
 }
 
@@ -801,7 +807,7 @@ fn promote_photo(s: &Session, id: PhotoId, fresh: Option<&ProbeInfo>, ops: &mut 
 /// Record hashes a transfer can match, using the new content for browsed files that will be promoted.
 fn prepared_hashes(s: &Session, opts: &ImportOptions, items: &[PreparedItem]) -> HashMap<String, PhotoId> {
     let converted = items.iter().filter_map(|it| match it {
-        PreparedItem::Ready(r) if r.generated_dng && !opts.local => r.info.content_hash.as_deref(),
+        PreparedItem::Ready(r) if (r.generated_dng || opts.temporary_sources) && !opts.local => r.info.content_hash.as_deref(),
         _ => None,
     });
     let mut hashes =
@@ -874,7 +880,7 @@ fn restore_regenerated(
         ops.push(crate::cmd::missing::relink_op(sibling.id, &ready.stored));
         repair_dng_facts(sibling, &ready.info, input, ops);
     }
-    ops.push(Op::SetDeleted { id, deleted: false });
+    ops.push(Op::SetDeleted { id, deleted: false, deleted_at: None });
     Some(id)
 }
 
@@ -1118,8 +1124,13 @@ pub fn commit_batch(
                     Some(id) if opts.on_deleted == OnDeleted::Restore && !opts.local => {
                         if !batch.restored.contains(&id) {
                             let Some(photo) = s.catalog.photo(id) else { continue };
-                            let source =
-                                DuplicateSource { path: &path, reason, hash: hash.as_deref(), replacement: prepared.replacements.get(&path) };
+                            let source = DuplicateSource {
+                                path: &path,
+                                reason,
+                                hash: hash.as_deref(),
+                                replacement: prepared.replacements.get(&path),
+                                temporary: opts.temporary_sources,
+                            };
                             match restore_duplicate(s, photo, source, &restore, prepared.restore_checks.get(&id), &mut held_paths, &mut ops) {
                                 Ok(()) => {
                                     batch.restored.insert(id);
@@ -1139,6 +1150,7 @@ pub fn commit_batch(
             PreparedItem::Kept(k) => report.kept.push(k),
             PreparedItem::Ready(r) => {
                 let ReadyFile { path, stored, info, input_hash, sidecar, placed: pl, backup, auto_read, scan, not_converted, .. } = *r;
+                s.note_orientation(&info);
                 let not_converted = not_converted.map(|reason| Kept { path: stored.clone(), reason });
                 let backed_up = note_backup(&mut report, &path, &stored, backup);
                 placed.extend(pl.map(|p| (p, backed_up)));
@@ -1680,7 +1692,7 @@ mod tests {
         let opts = ImportOptions::default();
         let report = crate::import::import_with(&mut s, std::slice::from_ref(&original), &opts).unwrap();
         let id = PhotoId(report.imported[0]);
-        s.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
+        s.catalog.apply(Op::SetDeleted { id, deleted: true, deleted_at: None }).unwrap();
         let hash = s.catalog.photo(id).unwrap().content_hash.clone().unwrap();
         std::fs::write(&original, b"a different file now occupies this path").unwrap();
 
@@ -1737,7 +1749,7 @@ mod tests {
         photo.deleted = true;
         s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
         let cleanup = RedundantCopy { path: copy.clone(), output: Some(output), hash: Some(hash.clone()), owner: id, owner_hash: Some(hash) };
-        s.commit("Restore", Op::SetDeleted { id, deleted: false }).unwrap();
+        s.commit("Restore", Op::SetDeleted { id, deleted: false, deleted_at: None }).unwrap();
         let job = ImportCleanup { copies: vec![cleanup], ..Default::default() }.job(&mut s).unwrap();
         std::fs::write(path, b"replaced since restore").unwrap();
         let failures = std::thread::spawn(job).join().unwrap();
