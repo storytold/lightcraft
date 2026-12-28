@@ -257,15 +257,25 @@ pub(crate) fn clicks_of(include: &[Point], exclude: &[Point]) -> Vec<Click> {
 }
 
 fn masks_edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut Vec<Mask>, &mut Option<u32>) -> Result<()>) -> Result<Value> {
+    masks_edit_or_replace(s, c, label, |masks, active| f(masks, active).map(|()| true))
+}
+
+/// [`masks_edit`] whose `f` says whether it edited the masks in place (`true`), or put a new component in the place of
+/// one (`false`: [`Session::set_develop`], not [`Session::set_develop_of_masks`]).
+fn masks_edit_or_replace(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut Vec<Mask>, &mut Option<u32>) -> Result<bool>) -> Result<Value> {
     let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
     let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
     let mut active = s.active_mask;
     // the Lens Blur focus follows its mask: a deleted one stops being the focus, so a new mask
     // that gets its id (the next id is the highest + 1) doesn't turn into it
     let focus = d.lens_blur.focus_mask.filter(|f| d.masks.iter().any(|m| m.id == *f));
-    f(&mut d.masks, &mut active)?;
+    let in_place = f(&mut d.masks, &mut active)?;
     d.lens_blur.focus_mask = focus.filter(|f| d.masks.iter().any(|m| m.id == *f));
-    s.set_develop(id, d, label)?;
+    if in_place {
+        s.set_develop_of_masks(id, d, label)?;
+    } else {
+        s.set_develop(id, d, label)?;
+    }
     s.active_mask = active;
     // (a deleted mask's Find Subject request must not fill a later mask that takes its id)
     s.forget_stale_subject_requests();
@@ -546,11 +556,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 cap_color_range_samples(&mut shape);
                 let comp = optional_index(p, "component", "mask.update")?.unwrap_or(0);
                 let mid = mask_id(p, s.active_mask, "mask.update")?;
-                masks_edit(s, "mask.update", "Edit Mask", |masks, _| {
+                masks_edit_or_replace(s, "mask.update", "Edit Mask", |masks, _| {
                     let i = find(masks, mid, "mask.update")?;
                     let c = masks[i].components.get_mut(comp).ok_or_else(|| bad("mask.update", "no such component"))?;
+                    // a shape of another kind is a new component in its place (a Color Range made again is another one)
+                    let same_kind = std::mem::discriminant(&c.shape) == std::mem::discriminant(&shape);
                     c.shape = shape;
-                    Ok(())
+                    Ok(same_kind)
                 })
             }
         ),
