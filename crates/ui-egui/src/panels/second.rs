@@ -109,6 +109,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
     // The main grid has already kept last frame's other visible cells.
     app.renderer.second_grid.clear();
     if !app.ui.second_window {
+        app.renderer.trim_second_thumbs(false);
         app.renderer.release_second_tiles();
         release_loupe(app);
         return;
@@ -126,6 +127,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         let t = crate::theme::Tokens::get(ui.ctx());
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.chrome)).show(ui, |ui| body(app, ui));
     });
+    app.renderer.trim_second_thumbs(app.ui.second_window && app.ui.second_view == SecondView::Grid);
 }
 
 fn body(app: &mut LightcraftApp, ui: &mut egui::Ui) {

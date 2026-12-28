@@ -66,6 +66,8 @@ pub enum Slot {
     Second,
     /// A stand-in in the second window's profile when it cannot share the main window's textures.
     SecondPreview,
+    /// A Grid thumbnail for the SDR window when the main window uses a different profile.
+    SecondThumb(PhotoId),
     /// Fitted Compare and Survey tiles in the second window have independent render sizes.
     SecondTile(usize),
     /// A stand-in for a Compare or Survey tile in the second window's profile.
@@ -817,6 +819,8 @@ pub struct Renderer {
     second_tiles: HashMap<PhotoId, usize>,
     /// Thumbnails on the other display stay visible when the main grid scrolls.
     pub(crate) second_grid: std::collections::HashSet<PhotoId>,
+    /// Visible thumbnails rendered for the second display, keyed like the main grid's thumb_inputs.
+    second_thumbs: HashMap<PhotoId, (std::sync::Weak<lightcraft_catalog::Photo>, usize, u64)>,
     /// Stage caches cleared to stay in budget or after a long idle period.
     stages_trimmed: u64,
     /// A budget other than the memory budget's share (tests).
@@ -1010,6 +1014,7 @@ impl Renderer {
             slides_live: false,
             second_tiles: HashMap::new(),
             second_grid: Default::default(),
+            second_thumbs: Default::default(),
             stages_trimmed: 0,
             #[cfg(test)]
             stage_budget_override: None,
@@ -1333,7 +1338,7 @@ impl Renderer {
     fn display_for(&self, slot: Slot) -> Option<&Arc<lightcraft_engine::display::Display>> {
         match slot {
             Slot::Scopes => None,
-            Slot::Second | Slot::SecondPreview | Slot::SecondTile(_) | Slot::SecondTilePreview(_) if self.scrgb_window => {
+            Slot::Second | Slot::SecondPreview | Slot::SecondThumb(_) | Slot::SecondTile(_) | Slot::SecondTilePreview(_) if self.scrgb_window => {
                 self.selected_display().filter(|d| d.path != crate::SCREEN_PROFILE)
             }
             _ => self.display(),
@@ -1371,6 +1376,7 @@ impl Renderer {
             self.forget(Slot::Second);
             self.forget(Slot::SecondPreview);
             self.release_second_tiles();
+            self.trim_second_thumbs(false);
         }
     }
 
@@ -2010,6 +2016,42 @@ impl Renderer {
         }
     }
 
+    /// Share the engine's sRGB thumbnail cache, but let the worker convert the result for this window.
+    pub(crate) fn request_second_thumb(&mut self, session: &mut Session, id: PhotoId, size: usize) {
+        let slot = Slot::SecondThumb(id);
+        let Some(photo) = session.catalog.photo(id) else { return };
+        if let Some((old, edge, key)) = self.second_thumbs.get(&id)
+            && old.as_ptr() == Arc::as_ptr(photo)
+            && *edge == size
+            && !self.request_needed(slot, *key, 10)
+        {
+            return;
+        }
+        if session.interaction.as_ref().is_some_and(|i| i.photo == id) && self.textures.contains_key(&slot) {
+            return;
+        }
+        let photo = Arc::downgrade(photo);
+        let Some(job) = session.thumb_job(id, size) else { return };
+        self.second_thumbs.insert(id, (photo, size, job.key));
+        if self.request_needed(slot, job.key, 10) {
+            self.quick_tried.remove(&slot);
+            if let Some(quick) = session.quick_thumb_job(&job) {
+                self.request_quick(slot, quick, 10);
+            } else {
+                self.request(slot, job, 10);
+            }
+        }
+    }
+
+    pub(crate) fn trim_second_thumbs(&mut self, grid_open: bool) {
+        let gone: Vec<_> = self.second_thumbs.keys().copied().filter(|id| !grid_open || !self.second_grid.contains(id)).collect();
+        for id in gone {
+            self.second_thumbs.remove(&id);
+            self.forget(Slot::SecondThumb(id));
+            self.failed.remove(&Slot::SecondThumb(id));
+        }
+    }
+
     /// Drop the slideshow slides other than `keep`: their textures and their requests that have
     /// not started (a slide that is no longer near is not worth rendering).
     pub fn release_slides(&mut self, keep: &[lightcraft_engine::slideshow::Item]) {
@@ -2056,6 +2098,7 @@ impl Renderer {
         self.thumbs_asked.clear();
         self.thumbs_asked_last.clear();
         self.second_grid.clear();
+        self.second_thumbs.clear();
         self.textures.clear();
         self.curve_histogram = None;
         self.scope_frame = None;
@@ -2339,6 +2382,8 @@ impl Renderer {
             }
             self.forget_quick_note(id);
         }
+        // Rebuild visible second-window thumbnails with the new camera or develop profile.
+        self.trim_second_thumbs(false);
         self.profiles_seen = Some(profiles.clone());
         if let Some(now) = cameras {
             self.cameras_seen = now;
