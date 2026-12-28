@@ -2056,6 +2056,125 @@ fn open_original_refuses_anything_that_is_not_a_photo_file() {
     h.settle(SETTLE);
 }
 
+/// Issue #7163: the window doesn't wait for a slow drive while Open Original looks for the files. The editor starts
+/// when the check is done, what was left out is said, a control caller is answered with the outcome, and stopping the
+/// check opens nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn open_original_checks_the_files_off_the_window_thread() {
+    use crate::control::{ControlRequest, Outcome};
+    use lightcraft_catalog::{Op, Photo, Source};
+    const COMMAND: &str = "photo.openOriginalInExternal";
+    let dir = tempfile::tempdir().unwrap();
+    let opened: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let o = opened.clone();
+    let services = Services {
+        open_with: Some(Box::new(move |path: &str, _: &str| {
+            o.lock().unwrap().push(path.to_string());
+            Ok(())
+        })),
+        ..Default::default()
+    };
+    let mut session = lightcraft_engine::Session::with_demo().with_fs();
+    let mut record = |name: &str| {
+        let path = dir.path().join(name).to_string_lossy().into_owned();
+        let id = session.catalog.alloc_photo_id();
+        let p = Photo::new(id, Source::File { path: path.clone() }, name, "NEF", 60, 40, "2026-01-01T10:00:00");
+        session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        (id.0, path)
+    };
+    let (here, path) = record("DSC_0001.NEF");
+    let (gone, _) = record("DSC_0002.NEF");
+    std::fs::write(&path, b"raw sensor data").unwrap();
+    let mut app = LightcraftApp::new(session, services);
+    let ctx = egui::Context::default();
+
+    // the call returns before the editor starts, and a second one is refused while the check runs
+    assert_eq!(app.run(COMMAND, json!({"ids": [here, gone]})).unwrap()["background"], true);
+    assert!(opened.lock().unwrap().is_empty(), "the files were looked at before the call returned");
+    assert!(app.run(COMMAND, json!({"ids": [here]})).is_err());
+    assert!(crate::tasks::wait(&mut app, &ctx, T));
+    assert_eq!(*opened.lock().unwrap(), std::slice::from_ref(&path));
+    let toast = app.ui.toast.take().map(|t| t.0).unwrap_or_default();
+    assert!(toast.contains("DSC_0001.NEF") && toast.contains("DSC_0002.NEF"), "what opened and what was left out: {toast}");
+
+    // a control caller is answered when it is done, with the outcome or the error
+    let ask = |app: &mut LightcraftApp, ids: serde_json::Value| {
+        let (request, reply) = ControlRequest::new("engine.execute", json!({"command": COMMAND, "params": {"ids": ids}}));
+        assert!(matches!(crate::control::handle(app, &ctx, &request), Outcome::Later));
+        assert!(crate::tasks::wait(app, &ctx, T));
+        reply.try_recv().unwrap()
+    };
+    let r = ask(&mut app, json!([here, gone]));
+    assert_eq!((&r["result"]["opened"][0]["id"], &r["result"]["skipped"][0]["id"]), (&json!(here), &json!(gone)), "{r}");
+    let r = ask(&mut app, json!([gone]));
+    assert!(r["ok"] == false && r["error"].as_str().is_some_and(|e| e.contains("missing")), "{r}");
+
+    // stopped from the activity list
+    let before = opened.lock().unwrap().len();
+    app.run(COMMAND, json!({"ids": [here]})).unwrap();
+    assert_eq!(app.session.activity.cancel_all(), 1);
+    assert!(crate::tasks::wait(&mut app, &ctx, T));
+    assert_eq!(opened.lock().unwrap().len(), before, "a stopped check opened the editor");
+
+    // the photo is given another file before the check is done: the one it had is not opened
+    app.run(COMMAND, json!({"ids": [here]})).unwrap();
+    let relink = |app: &mut LightcraftApp, path: String| {
+        let id = lightcraft_catalog::PhotoId(here);
+        app.session
+            .catalog
+            .apply(Op::Relink { id, file_name: "DSC_0001.NEF".into(), source: Source::File { path }, format: None, kind: None })
+            .unwrap();
+    };
+    relink(&mut app, dir.path().join("moved/DSC_0001.NEF").to_string_lossy().into_owned());
+    assert!(crate::tasks::wait(&mut app, &ctx, T));
+    assert_eq!(opened.lock().unwrap().len(), before, "the file the photo had before was opened");
+    relink(&mut app, path.clone());
+
+    // one photo is removed from the library before the check is done: only the other one opens. One that was already
+    // in Recently Deleted when it was asked for opens as before
+    let (kept, kept_path) = (here, path);
+    let removed_path = dir.path().join("DSC_0003.NEF").to_string_lossy().into_owned();
+    std::fs::write(&removed_path, b"raw sensor data").unwrap();
+    let removed = app.session.catalog.alloc_photo_id();
+    let photo = Photo::new(removed, Source::File { path: removed_path.clone() }, "DSC_0003.NEF", "NEF", 60, 40, "2026-01-01T10:00:00");
+    app.session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let leave: [fn(lightcraft_catalog::PhotoId) -> Op; 2] =
+        [|id| Op::SetDeleted { id, deleted: true, deleted_at: None }, |id| Op::SetLocal { id, local: true }];
+    for op in leave {
+        app.session.catalog.apply(Op::SetDeleted { id: removed, deleted: false, deleted_at: None }).unwrap();
+        app.session.catalog.apply(Op::SetLocal { id: removed, local: false }).unwrap();
+        opened.lock().unwrap().clear();
+        let (request, reply) = ControlRequest::new("engine.execute", json!({"command": COMMAND, "params": {"ids": [kept, removed.0]}}));
+        assert!(matches!(crate::control::handle(&mut app, &ctx, &request), Outcome::Later));
+        app.session.catalog.apply(op(removed)).unwrap();
+        assert!(crate::tasks::wait(&mut app, &ctx, T));
+        let r = reply.try_recv().unwrap();
+        assert_eq!(*opened.lock().unwrap(), std::slice::from_ref(&kept_path), "a photo removed during the check was opened");
+        assert_eq!(r["result"]["skipped"][0]["id"], json!(removed.0), "{r}");
+
+        // asked for as it is now, it opens
+        opened.lock().unwrap().clear();
+        app.run(COMMAND, json!({"ids": [removed.0]})).unwrap();
+        assert!(crate::tasks::wait(&mut app, &ctx, T));
+        assert_eq!(*opened.lock().unwrap(), std::slice::from_ref(&removed_path), "a photo asked for where it is was left out");
+    }
+    let before = opened.lock().unwrap().len();
+
+    // the user chooses another editor, then opens another library, before the check is done: neither the editor that
+    // was taken out nor the other library's photos are used
+    app.run(COMMAND, json!({"ids": [here]})).unwrap();
+    app.ui.settings.external_editor = "Another Editor".into();
+    assert!(crate::tasks::wait(&mut app, &ctx, T));
+    assert_eq!(opened.lock().unwrap().len(), before, "the editor before the change was started");
+    app.run(COMMAND, json!({"ids": [here]})).unwrap();
+    app.session.open_library(dir.path().join("other"), true).unwrap();
+    assert!(crate::tasks::wait(&mut app, &ctx, T));
+    assert_eq!(opened.lock().unwrap().len(), before, "a photo of the library before was opened");
+    let toast = app.ui.toast.take().map(|t| t.0).unwrap_or_default();
+    assert!(toast.contains("Another library"), "{toast}");
+}
+
 /// Issue #2551: a control or MCP client can't choose the program Edit In starts. `app` may only
 /// name the editor set in Settings ▸ External Editing again, or PhotoCraft: anything else is
 /// refused before a copy is made or anything starts, and `ui.set` changes neither setting.
@@ -2174,8 +2293,20 @@ fn show_external_editing(h: &mut Headless) {
     h.settle(SETTLE);
     let Some(window) = h.app.widgets.iter().find(|(w, _)| w == "dialog:window").map(|(_, r)| *r) else { panic!("no Settings window") };
     h.request("ui.move", json!({"x": window.center().x, "y": window.center().y}), T);
-    for _ in 0..6 {
-        h.request("ui.scroll", json!({"dy": -400.0}), T);
+    // scroll to the top, then down until both program fields are inside the window (the page's
+    // length changes whenever a section above or below them does)
+    h.request("ui.scroll", json!({"dy": 100000.0}), T);
+    h.step();
+    // (clear of the window's padding and the dialog's edge: a field on the border can't be pressed)
+    let body = window.shrink2(egui::vec2(0.0, 80.0));
+    let inside = |h: &Headless| {
+        ["field:externalEditor", "field:photocraftPath"].iter().all(|id| h.app.widgets.iter().any(|(w, r)| w == id && body.contains_rect(*r)))
+    };
+    for _ in 0..40 {
+        if inside(h) {
+            break;
+        }
+        h.request("ui.scroll", json!({"dy": -100.0}), T);
         h.step();
     }
     h.settle(SETTLE);

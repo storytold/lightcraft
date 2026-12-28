@@ -107,9 +107,9 @@ fn srgb_linear(v: f32) -> f32 {
     return pow((v + 0.055) / 1.055, 2.4);
 }
 
-// Above SDR white (an HDR render) the curves continue with slope 1 from their end point.
-fn curve(ch: u32, x: f32) -> f32 {
-    let o = pu(F_CURVE_OFF) + ch * CURVE_N;
+// The curve table at `o` in `aux` (`Lut1::eval`). Above SDR white (an HDR render) a curve
+// continues with slope 1 from its end point.
+fn curve_at(o: u32, x: f32) -> f32 {
     let f = clamp(x, 0.0, 1.0) * f32(CURVE_N - 1u);
     let i = min(u32(f), CURVE_N - 2u);
     let t = f - f32(i);
@@ -118,6 +118,23 @@ fn curve(ch: u32, x: f32) -> f32 {
         return v + (x - 1.0);
     }
     return v;
+}
+
+fn curve(ch: u32, x: f32) -> f32 {
+    return curve_at(pu(F_CURVE_OFF) + ch * CURVE_N, x);
+}
+
+// Channel `ch` of mask `m`'s local Curve (of `nm` masks) on the encoded value `v`, `a` of the way
+// (`finish::apply_local_curve`): a channel without a table keeps its value, one with a table starts
+// from the range the table covers (an SDR render's 0..1).
+fn local_curve(m: u32, ch: u32, v: f32, a: f32, nm: u32) -> f32 {
+    let slots = pu(F_LCURVE_OFF);
+    let slot = aux[slots + m * 3u + ch];
+    if (slot < 0.0) {
+        return v;
+    }
+    let from_v = select(clamp(v, 0.0, 1.0), max(v, 0.0), pf(F_PEAK) > 1.0);
+    return from_v + (curve_at(slots + (nm * 3u) + u32(slot) * CURVE_N, from_v) - from_v) * a;
 }
 
 // Process V4's calibrated Contrast, Blacks (`lightcraft_pipeline::light_v3`): operator `k`'s
@@ -1399,15 +1416,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // --- vignette (display linear, post-crop)
     if (pu(F_VIG) != 0u) {
-        // the vignette belongs to the whole output frame, not to the window being drawn
-        let fw = pf(F_VIG_VIEW + 2u);
-        let fh = pf(F_VIG_VIEW + 3u);
+        // the vignette belongs to its frame (the whole output, or the crop), not to the pixels drawn
+        let fw = pf(F_VIG_SIZE);
+        let fh = pf(F_VIG_SIZE + 1u);
         let aspect = fw / fh;
         let amount = pf(F_VIG_AMOUNT);
         let mixa = pf(F_VIG_ASPECT_MIX);
         let power = pf(F_VIG_POWER);
-        let u = (pf(F_VIG_VIEW) + f32(x) + 0.5) / fw * 2.0 - 1.0;
-        let vv = (pf(F_VIG_VIEW + 1u) + f32(y) + 0.5) / fh * 2.0 - 1.0;
+        let px = f32(x) + 0.5;
+        let py = f32(y) + 0.5;
+        let u = (pf(F_VIG_AFF) * px + pf(F_VIG_AFF + 2u) * py + pf(F_VIG_AFF + 4u)) / fw * 2.0 - 1.0;
+        let vv = (pf(F_VIG_AFF + 1u) * px + pf(F_VIG_AFF + 3u) * py + pf(F_VIG_AFF + 5u)) / fh * 2.0 - 1.0;
         let sx = 1.0 + (aspect - 1.0) * mixa;
         let sy = 1.0 + (1.0 / aspect - 1.0) * mixa;
         let ax = abs(u * max(sx, 1.0) / max(sx, sy));
@@ -1485,6 +1504,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let rs = pf(F_REFINE_SAT);
         if (rs < 1.0) {
             e = refine_saturation(e0, e, rs);
+        }
+    }
+    // --- the masks' local Curves, in mask order, each weighted by its mask (`finish::apply_local_curves`)
+    if (pu(F_LCURVES) != 0u) {
+        for (var m = 0u; m < nm; m++) {
+            let a = masks[m * n + i];
+            if (a > 0.0) {
+                e = vec3<f32>(local_curve(m, 0u, e.x, a, nm), local_curve(m, 1u, e.y, a, nm), local_curve(m, 2u, e.z, a, nm));
+            }
         }
     }
     // 1 with the photo's own Amount; with local grain the per-pixel amount (the model is at Amount 100)

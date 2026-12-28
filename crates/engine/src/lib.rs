@@ -2608,7 +2608,7 @@ impl Session {
         let moves = self.file_moves(op);
         // The step's own decisions first; a move it has none for (an older step, or one merged
         // from several renames of a photo) is decided by the library as it is now.
-        let (mut shares, displaces) = self.stem_shares(fs, &moves);
+        let (mut shares, displaces, arrives_owning) = self.stem_shares(fs, &moves);
         // (a file recorded as owner of a stem it had no packet at yet stays the owner only while the library still ranks
         // it first there: a file that ranks higher now owns the packet, and it is not this photo's to take)
         let decided: rename::StemShares = entry
@@ -2618,22 +2618,32 @@ impl Session {
             .map(|(k, s)| (k.clone(), *s))
             .collect();
         rename::overlay_shares(&mut shares, &decided);
-        if let Err(mut e) = rename::move_all_guarded(fs, &moves, &shares, &displaces) {
-            entry.retry_sidecars.append(&mut e.pending_sidecars);
-            if e.stuck.is_empty() {
-                undo_folder();
+        let completed = match rename::move_all_guarded(
+            fs,
+            &moves,
+            &shares,
+            &displaces,
+            &arrives_owning,
+            rename::OccupiedPackets::RefuseUnlessCopied(self.xmp.naming),
+        ) {
+            Ok(completed) => completed,
+            Err(mut e) => {
+                entry.retry_sidecars.append(&mut e.pending_sidecars);
+                if e.stuck.is_empty() {
+                    undo_folder();
+                }
+                let (message, mut inverses) = self.follow_stuck(op, e, false);
+                // A later successful retry observes the corrected paths. Retain their old paths
+                // now, so the opposite history direction still restores the entire original step.
+                inverses.append(&mut entry.retry_inverse);
+                entry.retry_inverse = inverses;
+                return Err(EngineError::Other(format!("can't move the files back: {message}")));
             }
-            let (message, mut inverses) = self.follow_stuck(op, e, false);
-            // A later successful retry observes the corrected paths. Retain their old paths
-            // now, so the opposite history direction still restores the entire original step.
-            inverses.append(&mut entry.retry_inverse);
-            entry.retry_inverse = inverses;
-            return Err(EngineError::Other(format!("can't move the files back: {message}")));
-        }
+        };
         match self.apply_through(op.clone(), Catalog::apply, true, verified.as_ref()) {
             Ok(mut inv) => {
                 self.remember_committed_develop(op);
-                if !moves.is_empty() {
+                if !completed.is_empty() {
                     rename::repair_inverse_names(&mut inv);
                 }
                 match folder {
@@ -2658,7 +2668,7 @@ impl Session {
                     self.remember_committed_develop(remaining);
                     self.pending_log.push(entry.op.clone());
                 }
-                let (moved_back, mut corrections) = self.move_back_after_rejection(fs, &moves, &shares, rename::file_sources(op), false);
+                let (moved_back, mut corrections) = self.move_back_after_rejection(fs, completed, rename::file_sources(op), false);
                 // (what is left of a rollback that failed part-way must follow the files as far as they went back,
                 // not move them again)
                 let e = match e {
