@@ -155,8 +155,10 @@ pub fn retry_on_x11(
         }
     };
     log::warn!("Wayland could not start the window ({error}). Retrying on X11.");
+    // Empty the marker so the X11 copy reads no failed start, but keep its lock until the exec
+    // succeeds: another copy cannot take it, and a failed exec can still try the next renderer.
     let armed = files.armed();
-    files.disarm();
+    files.empty_for_handoff();
     finish();
     let mut retry = std::process::Command::new(exe);
     retry.args(args).env("LIGHTCRAFT_WAYLAND", "0");

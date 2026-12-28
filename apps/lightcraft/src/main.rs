@@ -323,7 +323,10 @@ impl eframe::App for App {
         let mut metadata_drafts = Vec::new();
         let mut metadata_library = None;
         if let Some(window) = &self.2 {
-            if window.recovery.closing.load(std::sync::atomic::Ordering::Acquire) && !window.recovery.in_memory {
+            // A device lost after the close request passed the input hook leaves `closing` unset
+            // (it stays an ordinary teardown, see `window_loss`), but `logic` skipped the save.
+            let lost = window.recovery.loss.is_lost();
+            if (window.recovery.closing.load(std::sync::atomic::Ordering::Acquire) || lost) && !window.recovery.in_memory {
                 // The final completion drain can run edits whose fields disappeared. Take the
                 // Info drafts first so a refusal still has its original text and target at exit.
                 metadata_drafts = self.0.save_metadata_edits_for_recovery(&window.ctx);
