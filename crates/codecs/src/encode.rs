@@ -198,10 +198,29 @@ pub enum TiffCompression {
 /// Fields may share one text, which is read once. Other texts of a well-formed block do not overlap, so no more than
 /// its length is read in all: a hostile one can point many fields into the same bytes, and the fields past that are
 /// left out unread. A block that is not classic TIFF (BigTIFF) is returned as it is.
+///
+/// Only in a hostile block can rewriting a directory change bytes that a text or another directory shares with it,
+/// after they were checked. Such a block is left out whole.
 fn ascii_texts_only(exif: &[u8]) -> Vec<u8> {
+    let block = craft_metadata::strip_exif_header(exif);
+    // the encoder takes such a prefix off too, so a second one would hide the block from this check
+    if block.starts_with(b"Exif\0\0") {
+        return Vec::new();
+    }
+    let (kept, _) = leave_out_non_ascii(block);
+    // a pass that leaves nothing out changes no byte, so what it checks is what the encoder reads
+    if leave_out_non_ascii(&kept).1 { Vec::new() } else { kept }
+}
+
+/// One pass of [`ascii_texts_only`]: the block without the entries it leaves out, and whether there were any.
+fn leave_out_non_ascii(block: &[u8]) -> (Vec<u8>, bool) {
     const ASCII: u16 = 2;
-    let mut b = craft_metadata::strip_exif_header(exif).to_vec();
-    let Some((order, false)) = craft_tiff::Tiff::sniff(&b) else { return b };
+    const SHORT: u16 = 3;
+    const LONG: u16 = 4;
+    const IFD: u16 = 13;
+    let mut b = block.to_vec();
+    let mut left_out = false;
+    let Some((order, false)) = craft_tiff::Tiff::sniff(&b) else { return (b, left_out) };
     let long = |b: &[u8], at: usize| order.read_u32(b, at).and_then(|v| usize::try_from(v).ok());
     let mut unread = b.len();
     // whether the text at an offset, of a length, is kept
@@ -213,9 +232,12 @@ fn ascii_texts_only(exif: &[u8]) -> Vec<u8> {
         // the count, the entries, and the offset of the next directory, which follows them
         let Some(count) = order.read_u16(&b, dir).map(usize::from) else { continue };
         let (first, end) = (dir + 2, dir + 2 + 12 * count);
-        if end + 4 > b.len() {
+        // as the encoder, which reads no directory that starts in the header or is cut short
+        if dir < 8 || end + 4 > b.len() {
             continue;
         }
+        // the pointer tags of IFD0 followed so far
+        let mut pointers = Vec::with_capacity(2);
         let mut table = Vec::with_capacity(12 * count + 4);
         for at in (first..end).step_by(12) {
             if order.read_u16(&b, at + 2) == Some(ASCII) {
@@ -230,16 +252,29 @@ fn ascii_texts_only(exif: &[u8]) -> Vec<u8> {
                         within.is_some() && text.is_ascii()
                     });
                     if !keep {
+                        left_out = true;
                         continue;
                     }
                 }
             }
-            // the Exif and GPS directories, once each
-            if dirs.len() < 3
-                && matches!(order.read_u16(&b, at), Some(craft_tiff::tags::EXIF_IFD | craft_tiff::tags::GPS_IFD))
-                && let Some(d) = long(&b, at + 8).filter(|d| !dirs.contains(d))
+            // The Exif and GPS directories are IFD0's. Only the pointers followed here stay, so that the encoder finds
+            // no directory that went unchecked.
+            if next == 1
+                && let Some(tag @ (craft_tiff::tags::EXIF_IFD | craft_tiff::tags::GPS_IFD)) = order.read_u16(&b, at)
             {
-                dirs.push(d);
+                let target = match (order.read_u16(&b, at + 2), long(&b, at + 4)) {
+                    (Some(SHORT), Some(1)) => order.read_u16(&b, at + 8).map(usize::from),
+                    (Some(LONG | IFD), Some(1)) => long(&b, at + 8),
+                    _ => None,
+                };
+                let Some(target) = target.filter(|_| !pointers.contains(&tag)) else {
+                    left_out = true;
+                    continue;
+                };
+                pointers.push(tag);
+                if !dirs.contains(&target) {
+                    dirs.push(target);
+                }
             }
             table.extend_from_slice(&b[at..at + 12]);
         }
@@ -249,13 +284,13 @@ fn ascii_texts_only(exif: &[u8]) -> Vec<u8> {
         table.extend_from_slice(&b[end..end + 4]);
         b[first..first + table.len()].copy_from_slice(&table);
     }
-    b
+    (b, left_out)
 }
 
 /// Encode TIFF: 8/16-bit integer or 32-bit float, gray/RGB with optional (unassociated) alpha.
 /// ICC, EXIF and XMP are embedded: the EXIF block's Exif and GPS directories become the file's own (IFD0
 /// points to them), with its descriptive IFD0 tags (make, model, artist, copyright, ...). A text that is not plain
-/// ASCII is only in the XMP ([`ascii_texts_only`]).
+/// ASCII is only in the XMP, and a hostile block can lose all its EXIF ([`ascii_texts_only`]).
 pub fn encode_tiff(img: &EncodeImage, compression: TiffCompression, meta: &EncodeMeta) -> Result<Vec<u8>> {
     img.validate()?;
     let mut ic_img = shared_image(img, None)?;
@@ -610,6 +645,46 @@ mod hlg_tests {
             assert_eq!(text(ifd0, 271).as_deref(), Some("Testmaker"));
             assert_eq!(text(ifd0, 315).as_deref(), Some("A. Person"));
             assert_eq!(dir.u32(0x8827), Some(400));
+        }
+    }
+
+    /// A hostile block gets no text that is not ASCII into the file: not by a kept text lying where rewriting the
+    /// directory puts other bytes, and not by a pointer to the Exif directory in an unusual type.
+    #[test]
+    fn tiff_export_checks_the_exif_texts_the_encoder_reads() {
+        const MAKE: u16 = 0x010F;
+        const EXIF_IFD: u16 = 0x8769;
+        const LENS_MODEL: u16 = 0xA434;
+        // The make's 12 bytes are the second entry's own. Leaving out the caption moves the third entry, with its
+        // bytes above 127, there.
+        let mut moved = b"II*\0\x08\0\0\0\x03\0".to_vec();
+        moved.extend([0x0E, 0x01, 2, 0, 3, 0, 0, 0, 0xC3, 0xA9, 0, 0]);
+        moved.extend([0x0F, 0x01, 2, 0, 12, 0, 0, 0, 22, 0, 0, 0]);
+        moved.extend([0x3B, 0x01, 1, 0, 4, 0, 0, 0, 0xC3, 0xA9, 0xC3, 0xA9]);
+        moved.extend([0; 4]);
+        // big-endian, the Exif directory's offset (26) as a SHORT, and a lens name of "é" in it
+        let mut short = b"MM\0*\0\0\0\x08\0\x01".to_vec();
+        short.extend([0x87, 0x69, 0, 3, 0, 0, 0, 1, 0, 26, 0, 0]);
+        short.extend([0; 4]);
+        short.extend([0, 1, 0xA4, 0x34, 0, 2, 0, 0, 0, 3, 0xC3, 0xA9, 0, 0]);
+        short.extend([0; 4]);
+
+        let pixels = [10u8, 120, 230].repeat(4);
+        let img = EncodeImage::new(2, 2, 3, Samples::U8(&pixels));
+        for exif in [moved, short] {
+            let meta = EncodeMeta { exif: Some(&exif), ..Default::default() };
+            let file = encode_tiff(&img, TiffCompression::None, &meta).unwrap();
+            // the raw bytes: a reader that stops a text at its first NUL would hide the rest
+            let tiff = crate::exif::Tiff::new(&file).unwrap();
+            let (mut fields, _) = tiff.ifd(tiff.first_ifd().unwrap()).unwrap();
+            if let Some(pointer) = fields.iter().find(|e| e.tag == EXIF_IFD) {
+                let (dir, _) = tiff.ifd(tiff.uint(pointer).unwrap() as usize).unwrap();
+                fields.extend(dir);
+            }
+            for field in fields.iter().filter(|e| matches!(e.tag, MAKE | LENS_MODEL)) {
+                let text = tiff.bytes(field).unwrap();
+                assert!(text.is_ascii(), "tag {:#06x}: {text:?}", field.tag);
+            }
         }
     }
 
