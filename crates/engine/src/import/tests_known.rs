@@ -178,6 +178,7 @@ impl Card {
         }
         fn describe(path: &str, whole: bool) -> Result<ProbeInfo, String> {
             let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+            let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
             Ok(ProbeInfo {
                 format: "CR2".into(),
                 width: 6,
@@ -186,6 +187,7 @@ impl Card {
                 captured: String::from_utf8_lossy(&bytes).lines().next().map(str::to_string),
                 content_hash: whole.then(|| lightcraft_preview::hash_bytes(&bytes).to_string()),
                 sparse_header: !whole,
+                file_modified_stamp: crate::files::modified_stamp(&meta),
                 ..Default::default()
             })
         }
@@ -269,6 +271,42 @@ fn a_review_of_new_raws_reads_none_of_them_in_full() {
             let hash = card.s.catalog.photo(PhotoId(*id)).unwrap().content_hash.clone();
             assert_eq!(hash, (!headers_only).then(|| hash_of(content)));
         }
+    }
+}
+
+/// Given a raw that was reviewed by its headers, when another one of the same size takes its place before the Copy
+/// (taken at another time, or alike but written at another time), then it is not copied and the report says why; a
+/// review after that shows the new one, and it is copied.
+#[test]
+fn a_raw_replaced_after_its_review_is_not_copied() {
+    let reviewed = "2026-01-01T10:00:00\nfirst";
+    for (tag, replacement, age) in [("facts", "2026-01-01T10:00:09\nother", 60), ("stamp", "2026-01-01T10:00:00\nother", 30)] {
+        let mut card = Card::new(&format!("replaced-{tag}"), &[("a.cr2", reviewed), ("b.cr2", "2026-01-01T10:00:01\nsecond")]);
+        let dest = card.dir.join("copied");
+        let write = |content: &str, age: u64| {
+            let mut file = std::fs::File::create(card.dir.join("a.cr2")).unwrap();
+            std::io::Write::write_all(&mut file, content.as_bytes()).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 - age)).unwrap();
+        };
+        write(reviewed, 60);
+        let opts = ImportOptions { mode: ImportMode::Copy, destination: Some(dest.to_string_lossy().to_string()), ..Default::default() };
+        let files = |found: Vec<ImportCandidate>| -> Vec<String> { found.into_iter().filter(|c| c.duplicate.is_none()).map(|c| c.path).collect() };
+        let paths = files(scan(&mut card.s, &[card.dir.to_string_lossy().to_string()]));
+        assert_eq!((paths.len(), card.read()), (2, Vec::new()), "{tag}");
+        assert_eq!(reviewed.len(), replacement.len());
+        write(replacement, age);
+        let report = import_with(&mut card.s, &paths, &opts).unwrap();
+        assert_eq!(report.imported.len(), 1, "{tag}: the other raw is copied: {report:?}");
+        assert!(
+            report.failed.len() == 1 && format!("{:?}", report.failed).contains("a.cr2") && format!("{:?}", report.failed).contains("scan again"),
+            "{report:?}"
+        );
+
+        let again = files(scan(&mut card.s, &[card.dir.join("a.cr2").to_string_lossy().to_string()]));
+        let report = import_with(&mut card.s, &again, &opts).unwrap();
+        assert_eq!(report.imported.len(), 1, "{tag}: {report:?}");
+        let hash = card.s.catalog.photo(PhotoId(report.imported[0])).unwrap().content_hash.clone();
+        assert_eq!(hash, Some(hash_of(replacement)), "{tag}");
     }
 }
 

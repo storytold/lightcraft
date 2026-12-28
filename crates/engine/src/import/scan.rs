@@ -397,7 +397,7 @@ fn probe_new(
     // can't be looked at counts as unchanged (✕ set while they are checked: no more round trips to the
     // disk; what is not reached counts as not probed, like the files after it)
     let cached = reusable_probes(&todo, &mut input.cache, &progress.cancel, |seen, info| match seen {
-        Seen::At { len, .. } => len == info.file_size,
+        Seen::At { .. } => seen.is_as_probed(info),
         Seen::Gone => true,
         Seen::Unchecked => false,
     });

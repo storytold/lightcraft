@@ -1,6 +1,8 @@
 use super::claims::{ImportClaim, ImportClaims, ImportLibrary};
 use super::commit::{AsDng, How, Plan, Slot, Transfer, commit_prepared, name_family, presets_give_country_code, run_transfers, system_clock};
-use super::files::{BrowsedFile, Seen, browsed_files_changed, drop_header_probes, expand_report_knowing, probe_all, reusable_probes, sidecars_of};
+use super::files::{
+    BrowsedFile, Seen, browsed_files_changed, drop_header_probes, expand_report_knowing, is_as_reviewed, probe_all, reusable_probes, sidecars_of,
+};
 use super::types::{FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, Kept, OnDeleted};
 use super::{HashMap, ListedFolders, MediaKind, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
@@ -1561,10 +1563,10 @@ impl ImportJob {
         // The review knows most raws from their headers: they are read in full now, for the content hash that finds
         // duplicates and checks the copies (a header-only Add takes them as they are, as `probe_for_batch` does)
         let headers_only = self.header_probe.is_some();
-        drop_header_probes(&todo, &mut self.cache, |f, _| headers_only && !changed.contains_key(f));
+        let reviewed = drop_header_probes(&todo, &mut self.cache, |f, _| headers_only && !changed.contains_key(f));
         let cached = reusable_probes(&todo, &mut self.cache, cancel, |seen, info| {
             // (the web's files are not std::fs files: kept as probed)
-            cfg!(target_arch = "wasm32") || matches!(seen, Seen::At { is_file: true, len } if len == info.file_size)
+            cfg!(target_arch = "wasm32") || (matches!(seen, Seen::At { is_file: true, .. }) && seen.is_as_probed(info))
         });
         let missing: Vec<String> = todo.iter().zip(&cached).filter(|(_, c)| c.is_none()).map(|(f, _)| f.clone()).collect();
         // Reading the files is the slow part of adding them where they are: it is counted on its
@@ -1573,9 +1575,17 @@ impl ImportJob {
         let folders = self.count_sidecar_steps(&todo, cancel);
         let probe = self.probe_for_batch(&missing, &changed);
         let mut fresh = probe_all(probe.as_ref(), &missing, &self.read_done, cancel).into_iter();
-        let probed: Vec<Result<ProbeInfo, String>> =
+        let mut probed: Vec<Result<ProbeInfo, String>> =
             cached.into_iter().map(|c| c.map(Ok).unwrap_or_else(|| fresh.next().unwrap_or_else(|| Err("not probed".into())))).collect();
         crate::memory::release();
+        // no content hash was kept to refuse another raw that took the place of one the person looked at
+        for (path, read) in todo.iter().zip(&mut probed) {
+            if let (Some(shown), Ok(now)) = (reviewed.get(path), &*read)
+                && !is_as_reviewed(shown, now)
+            {
+                *read = Err("this file changed since the import listed it, so it was not imported: scan again to see what it is now".into());
+            }
+        }
         self.listed.list(&folders, &self.folder_done, cancel);
         let (stems, found) = self.batch_sidecars(&todo, &probed, cancel);
         let mut found = found.into_iter();
