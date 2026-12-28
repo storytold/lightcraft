@@ -853,16 +853,17 @@ fn auto_undo_target(undo: &[lightcraft_engine::UndoEntry], is_own: impl Fn(&ligh
     let last = undo.iter().rposition(&is_own)?;
     let n = undo.iter().filter(|entry| is_own(entry)).count();
     let mut range = (first + 1)..last;
-    let overlaps = |a: &lightcraft_engine::UndoEntry, b: &lightcraft_engine::UndoEntry| lightcraft_engine::undo_ops_overlap(&a.op, &b.op);
+    // What each step touches, collected once: every pair below only compares these.
+    let touched: Vec<lightcraft_engine::UndoTouch> = undo.iter().map(|entry| lightcraft_engine::UndoTouch::of(&entry.op)).collect();
     let can_place_at_first =
-        range.clone().all(|i| is_own(&undo[i]) || undo[i + 1..=last].iter().all(|later| !is_own(later) || !overlaps(&undo[i], later)));
+        range.clone().all(|i| is_own(&undo[i]) || (i + 1..=last).all(|later| !is_own(&undo[later]) || !touched[i].overlaps(&touched[later])));
     if can_place_at_first {
         return Some(first);
     }
     let can_place_at_last = range.all(|i| {
         is_own(&undo[i])
             || !lightcraft_engine::undo_op_may_need_unnamed_photos(&undo[i].op)
-                && undo[first..i].iter().all(|earlier| !is_own(earlier) || !overlaps(&undo[i], earlier))
+                && (first..i).all(|earlier| !is_own(&undo[earlier]) || !touched[i].overlaps(&touched[earlier]))
     });
     can_place_at_last.then(|| last + 1 - n)
 }

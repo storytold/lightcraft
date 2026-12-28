@@ -537,10 +537,31 @@ fn changed_albums(op: &Op) -> HashSet<lightcraft_catalog::AlbumId> {
     ids
 }
 
+/// The photos and albums an undo op touches, collected once so that many ops can be compared in pairs
+/// ([`UndoTouch::overlaps`]) without collecting them again for each pair.
+#[derive(Clone, Debug, Default)]
+pub struct UndoTouch {
+    photos: HashSet<PhotoId>,
+    albums: HashSet<lightcraft_catalog::AlbumId>,
+}
+
+impl UndoTouch {
+    pub fn of(op: &Op) -> Self {
+        Self { photos: changed_photos(op), albums: changed_albums(op) }
+    }
+
+    /// Whether the two ops touch any of the same photos or albums, so reordering one past the other
+    /// can restore stale state on Undo (see #7211).
+    pub fn overlaps(&self, other: &Self) -> bool {
+        !self.photos.is_disjoint(&other.photos) || !self.albums.is_disjoint(&other.albums)
+    }
+}
+
 /// Whether two undo ops touch any of the same photos or albums, so reordering one past the other
-/// can restore stale state on Undo (see #7211).
+/// can restore stale state on Undo (see #7211). To compare many ops in pairs, collect each op's
+/// [`UndoTouch`] once instead.
 pub fn undo_ops_overlap(a: &Op, b: &Op) -> bool {
-    !changed_photos(a).is_disjoint(&changed_photos(b)) || !changed_albums(a).is_disjoint(&changed_albums(b))
+    UndoTouch::of(a).overlaps(&UndoTouch::of(b))
 }
 
 /// Whether an undo op edits a stack or which photos an album holds. Undoing or redoing such a step can need photos
