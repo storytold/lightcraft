@@ -145,7 +145,7 @@ struct OpenLibrary {
 #[derive(Debug)]
 enum Identity {
     /// A thread resolves its folder.
-    Asked(Receiver<(ImportLibrary, bool)>),
+    Asked(Receiver<ImportLibrary>),
     /// `unresolved`: when its folder was found not to resolve. It goes by the path as given until it does.
     Known { library: ImportLibrary, unresolved: Option<Instant> },
 }
@@ -230,7 +230,7 @@ impl ImportLeftovers {
         let open = self.library.as_mut()?;
         if let Identity::Asked(answer) = &open.is {
             match answer.try_recv() {
-                Ok((library, resolved)) => open.is = Identity::Known { library, unresolved: (!resolved).then(Instant::now) },
+                Ok(library) => open.is = Identity::Known { unresolved: library.is_away().then(Instant::now), library },
                 Err(TryRecvError::Empty) => return None,
                 Err(TryRecvError::Disconnected) => {
                     self.library = None;
@@ -567,6 +567,29 @@ mod tests {
         std::fs::create_dir_all(&away).unwrap();
         assert!(resolves(&s), "it is there now");
         drop(s);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// An import began while the library's disk was away. The path the library was opened by leads elsewhere once the
+    /// disk is back (a link here, a mapped network drive), and it is the same library all the same.
+    #[test]
+    fn a_library_that_was_away_when_the_import_began_is_known_once_it_is_back() {
+        let base = std::env::temp_dir().join(format!("lc-import-leftovers-back-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("disk")).unwrap();
+        let folder = base.join("lib");
+        let began = ImportLibrary::at(Some(folder.clone()), 1);
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(base.join("disk"), &folder);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_dir(base.join("disk"), &folder);
+        if let Err(e) = made {
+            lightcraft_testkit::skip!(System, "can't make a folder link here: {e}");
+        } else {
+            let back = ImportLibrary::at(Some(folder), 2);
+            assert!(began.is_away() && !back.is_away());
+            assert!(began.same_as(&back) && back.same_as(&began));
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 

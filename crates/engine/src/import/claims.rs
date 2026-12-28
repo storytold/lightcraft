@@ -19,13 +19,17 @@ pub(crate) struct ImportClaims {
 pub(crate) struct ImportLibrary {
     /// The folder, resolved to compare by.
     dir: Option<PathBuf>,
+    /// The folder as it was opened.
+    opened: Option<PathBuf>,
+    /// Whether the folder could not be resolved (its disk was away): `dir` is only a guess then.
+    away: bool,
     generation: u64,
 }
 
 impl ImportLibrary {
     /// The open library. Resolving its folder asks the disk it is on: a slow one holds up who calls this.
     pub(crate) fn current(s: &Session) -> Self {
-        Self::at(Self::folder(s), s.library_generation()).0
+        Self::at(Self::folder(s), s.library_generation())
     }
 
     /// The folder of the open library, as it was opened; `None`: it is not on a disk.
@@ -33,18 +37,28 @@ impl ImportLibrary {
         s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone())
     }
 
-    /// The library in `folder`, which the session calls `generation`, and whether the folder could be resolved. If not
-    /// (its disk is away just then), it goes by the path as given, which a later look may correct.
-    pub(super) fn at(folder: Option<PathBuf>, generation: u64) -> (Self, bool) {
-        let Some(folder) = folder else { return (Self { dir: None, generation }, true) };
-        let real = std::fs::canonicalize(&folder);
-        (Self { dir: Some(compare_key(real.as_deref().unwrap_or(&folder))), generation }, real.is_ok())
+    /// The library in `folder`, which the session calls `generation`. If the folder can't be resolved it is
+    /// [away](Self::is_away).
+    pub(super) fn at(folder: Option<PathBuf>, generation: u64) -> Self {
+        let real = folder.as_ref().map(std::fs::canonicalize);
+        let away = matches!(real, Some(Err(_)));
+        let dir = real.and_then(|r| r.ok()).or_else(|| folder.clone()).map(|f| compare_key(&f));
+        Self { dir, opened: folder, away, generation }
+    }
+
+    /// Whether its folder was not there to resolve, so it goes by the path it was opened by. A later look may find it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn is_away(&self) -> bool {
+        self.away
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn same_as(&self, other: &Self) -> bool {
         // (as long as it is open it is the same one, whatever its folder resolved to)
-        self.generation == other.generation || self.dir.is_some() && self.dir == other.dir
+        self.generation == other.generation
+            || self.dir.is_some() && self.dir == other.dir
+            // (a mapped drive or a link leads elsewhere once its disk is back)
+            || (self.away || other.away) && self.opened.is_some() && self.opened == other.opened
     }
 }
 
