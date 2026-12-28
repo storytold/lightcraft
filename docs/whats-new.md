@@ -408,6 +408,8 @@
 ### Read Metadata from File no longer applies a sidecar that isn't the photo's any more
 - If the sidecar naming preference changed while the files were read, or a raw with the photo's name was imported, the
   photo got what the other sidecar said. It is now left as it is and listed as failed, to be read again (issue #7187).
+- The same goes for a folder's metadata read in the background: a photo read before such a change is left as it is
+  (issue #7271).
 
 ## 0.24.0 (2026-12-24)
 
