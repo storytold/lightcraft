@@ -90,6 +90,8 @@ struct Worker {
     /// The files it has not answered for yet.
     files: VecDeque<Waiting>,
     catalog: CatalogPaths,
+    /// The catalog ([`catalog_state`]) `catalog` was read from.
+    read_at: (u64, u64),
     answers: Receiver<Answer>,
     thread: JoinHandle<()>,
 }
@@ -149,13 +151,12 @@ impl ImportLeftovers {
         if files.is_empty() {
             return;
         }
-        #[cfg(test)]
-        hooks::CATALOG_PATH_SCANS.with(|n| n.set(n.get() + 1));
+        let read_at = catalog_state(s);
         let paths: Vec<String> = catalog_files(s).map(str::to_string).collect();
         let checks: Vec<Leftover> = files.iter().map(|w| w.file.clone()).collect();
         let (tx, answers) = sync_channel(AHEAD);
         match std::thread::Builder::new().name("import-cleanup".into()).spawn(move || check_all(&paths, &checks, &tx)) {
-            Ok(thread) => self.worker = Some(Worker { library, files: files.into(), catalog: CatalogPaths::default(), answers, thread }),
+            Ok(thread) => self.worker = Some(Worker { library, files: files.into(), catalog: CatalogPaths::default(), read_at, answers, thread }),
             Err(e) => {
                 log::warn!("import: the clean-up could not start: {e}");
                 self.waiting.extend(files);
@@ -171,14 +172,14 @@ impl ImportLeftovers {
             return self.stop(worker);
         }
         let started = Instant::now();
-        let mut catalog_is_current = false;
         while started.elapsed() < POLL_TIME {
             match worker.answers.try_recv() {
                 Ok(Answer::Catalog(catalog)) => worker.catalog = catalog,
                 Ok(Answer::File { key, spare }) => {
                     let Some(file) = worker.files.pop_front() else { break };
                     let Some(spare) = spare else { continue };
-                    if !std::mem::replace(&mut catalog_is_current, true) {
+                    let now = catalog_state(s);
+                    if std::mem::replace(&mut worker.read_at, now) != now {
                         // (photos can have joined since the worker started)
                         catalog_files(s).for_each(|p| worker.catalog.add(p));
                     }
@@ -241,7 +242,14 @@ impl Session {
     }
 }
 
+/// Which catalog the session has, and which of its changes: another value may mean other files.
+fn catalog_state(s: &Session) -> (u64, u64) {
+    (s.library_generation(), s.catalog.revision)
+}
+
 fn catalog_files(s: &Session) -> impl Iterator<Item = &str> {
+    #[cfg(test)]
+    hooks::CATALOG_PATH_SCANS.with(|n| n.set(n.get() + 1));
     s.catalog.photos().filter_map(|p| if let Source::File { path } = &p.source { Some(path.as_str()) } else { None })
 }
 
