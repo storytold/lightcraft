@@ -306,7 +306,7 @@ pub struct Library {
     /// Why the last write of prefs.json failed; `None` once one lands. While set, what it holds
     /// (such as which photos' GPS is LightCraft's) exists only in memory: retried by
     /// [`Session::persist`], and counted as unsaved ([`Session::unsaved`]).
-    prefs_error: Option<String>,
+    pub(crate) prefs_error: Option<String>,
     /// A `locations.json` write that failed: retried like `prefs_error`, reported by
     /// [`Session::unsaved`], and closing the library refuses while it stands.
     locations_error: Option<String>,
