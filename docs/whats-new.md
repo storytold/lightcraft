@@ -2,12 +2,12 @@
 
 ## Unreleased
 
-### A damaged Lightroom catalog imports everything it can
-- A Lightroom catalog with a few damaged records no longer fails the whole import. A second image with an id already
-  used, and a virtual copy whose master record is gone or is itself a virtual copy, are skipped and counted in the
-  result window, and their records stay in the recovery archive. Keywords or collections whose parents loop are
-  imported with a warning. A catalog that can't be read at all now says which file and what is wrong
-  ("the Lightroom catalog … is damaged: table Adobe_images can't be read: …") instead of "invalid parameters".
+### Two-finger swipes pan with a brush open
+- On macOS, with the Remove tool or the Masking brush, a two-finger swipe on a trackpad or a Magic Mouse now pans
+  the zoomed photo in any direction, as it does with no tool open. It used to resize the brush, or the Remove spot
+  under the pointer (#7215). The mouse wheel, `[` and `]` still change the brush size. Windows and Linux don't report
+  whether a scroll is a swipe, so there it still resizes.
+- On macOS, a swipe that starts right after a turn of the mouse wheel now pans instead of carrying on the wheel's zoom.
 
 ### Large libraries
 - The catalog takes less space on disk: a photo's record states only what was set (no empty fields, no default develop
@@ -262,6 +262,13 @@
   reuses the photo list and sidebar counts when the edit cannot change them.
 - Filters such as **Edited** and **Unedited**, sorting by **Edit Date** and smart albums that depend on
   edits still update as you drag. Photo Grid adjusts its rows when cropping or rotating changes a photo's shape.
+
+### A damaged Lightroom catalog imports everything it can
+- A Lightroom catalog with a few damaged records no longer fails the whole import. A second image with an id already
+  used, and a virtual copy whose master record is gone or is itself a virtual copy, are skipped and counted in the
+  result window, and their records stay in the recovery archive. Keywords or collections whose parents loop are
+  imported with a warning. A catalog that can't be read at all now says which file and what is wrong
+  ("the Lightroom catalog … is damaged: table Adobe_images can't be read: …") instead of "invalid parameters".
 
 ### Faster Lightroom catalog imports
 - LightCraft reads only the parts it needs from supported raw files. In one test, a 38,500-photo catalog
