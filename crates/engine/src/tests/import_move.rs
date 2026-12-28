@@ -1260,6 +1260,37 @@ fn an_undo_keeps_a_file_whose_original_went_away_while_they_were_compared() {
     }
 }
 
+/// The copy of a temporary download that is gone is removed, but not a file another program put in its place while the copy
+/// was read.
+#[test]
+fn a_file_put_in_place_of_a_dropped_copy_while_it_was_read_stays() {
+    use crate::import_move::{COMPARED, Written, remove_written};
+    let replace = |copy: &Path| {
+        let tmp = copy.with_extension("tmp");
+        std::fs::write(&tmp, b"someone else's photo").unwrap();
+        std::fs::rename(&tmp, copy).unwrap();
+    };
+    for replaced in [false, true] {
+        let dir = temp_dir(&format!("orphan-race-{replaced}"));
+        let (download, copy) = (dir.join("download.png"), dir.join("copy.png"));
+        write_png(&download, 1);
+        std::fs::copy(&download, &copy).unwrap();
+        let written = [Written::copy_of(&download, &copy, None).unwrap().with_temporary_original(true)];
+        std::fs::remove_file(&download).unwrap();
+
+        COMPARED.set(replaced.then(|| Box::new(replace) as Box<dyn FnMut(&Path)>));
+        let left = remove_written(&written);
+        COMPARED.set(None);
+        if replaced {
+            assert_eq!(left, std::slice::from_ref(&copy), "it is told as left behind");
+            assert_eq!(std::fs::read(&copy).unwrap(), b"someone else's photo");
+        } else {
+            assert!(left.is_empty() && !copy.exists(), "{left:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// What a Move placed for a photo that is not added, a duplicate or one of a batch whose commit failed, is read and taken back
 /// by the cleanup job, not by the commit, which runs on the UI thread. A file the library uses by then stays.
 #[test]
