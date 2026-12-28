@@ -577,7 +577,11 @@ fn wait_in_line(s: &Session, c: &str, p: &Value, what: &str, busy: bool, request
 
 /// List photo `id` as [`PreviewBuild::wrong_size`]: its stored size doesn't match its file. (What was kept of it before,
 /// the session drops: [`Session::learn_built_shapes`].)
-fn list_wrong_size(id: lightcraft_catalog::PhotoId, build: Option<&PreviewBuild>) {
+/// (Not after the file was read again: its size is stored anew then.)
+fn list_wrong_size(id: lightcraft_catalog::PhotoId, build: Option<&PreviewBuild>, shapes: &crate::media::ShapeWatch) {
+    if shapes.read_again() {
+        return;
+    }
     log::warn!("building previews: no view of photo {} is kept: its stored size doesn't match its file (Reload from Disk)", id.0);
     if let Some(build) = build {
         let mut listed = build.wrong_size.lock().unwrap_or_else(PoisonError::into_inner);
@@ -591,7 +595,11 @@ fn list_wrong_size(id: lightcraft_catalog::PhotoId, build: Option<&PreviewBuild>
 /// (the grid thumbnail is made from the view's source instead of decoding the file again).
 /// `None` when `cancel` was asked for before a job started: that photo is not counted as done.
 /// `force`: the grid thumbnail is rendered too, not taken from the cache it is written to.
-pub(crate) fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, force: bool) -> Option<bool> {
+pub(crate) fn run_photo_cancellable(mut jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, force: bool) -> Option<bool> {
+    // (the jobs may have been planned long ago: a Reload until now is no reason not to keep what they read from here on)
+    for j in jobs.iter_mut().filter(|j| !matches!(j.source, crate::media::SourceRef::Loaded(_) | crate::media::SourceRef::Fit { .. })) {
+        j.last_read = j.shapes.reads_now();
+    }
     let mut decoded: Option<crate::media::DecodedSource> = None;
     let mut ok = true;
     let mut outdated = false;
@@ -631,6 +639,12 @@ pub(crate) fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&Preview
         if let (Some(build), Some(shape)) = (build, r.loaded.as_ref().and_then(|l| l.shape())) {
             build.shapes.lock().unwrap_or_else(PoisonError::into_inner).push((r.photo, r.source_key, r.last_read, shape));
         }
+        // (what was read may be a picture that was in the photo's place until a Reload: the photo isn't built)
+        if shapes.read_again() {
+            log::warn!("building previews: photo {} was reloaded while it was built: build it again", r.photo.0);
+            ok = false;
+            break;
+        }
         // a Smart Preview standing in for an original that failed to read is not the original's preview; the
         // photo's other jobs would read the same unreadable file, so they are left
         // (nor is the plain picture, when the photo's denoised one is gone: #7260)
@@ -650,7 +664,7 @@ pub(crate) fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&Preview
         // says so, whichever job finds it, or a render of the session's meanwhile)
         if !outdated && (!fits || shapes.file_is_another()) {
             outdated = true;
-            list_wrong_size(r.photo, build);
+            list_wrong_size(r.photo, build, &shapes);
         }
         let keep = keep.filter(|_| !outdated);
         if let (Some(((cache, key), generation, photo, requested)), Ok(img)) = (keep, r.rendered.as_ref()) {
@@ -667,7 +681,7 @@ pub(crate) fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&Preview
                 }
             } else if kept.is_none() {
                 outdated = true;
-                list_wrong_size(photo, build);
+                list_wrong_size(photo, build, &shapes);
             } else {
                 if cache.generation() == generation {
                     log::warn!("building previews: the view preview could not be written to the cache folder");
@@ -677,7 +691,7 @@ pub(crate) fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&Preview
                 ok = false;
             }
         }
-        ok &= r.rendered.is_ok();
+        ok &= r.rendered.is_ok() && !shapes.read_again();
         if decoded.is_none() {
             decoded = r.loaded;
         }

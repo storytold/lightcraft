@@ -15,6 +15,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+use lightcraft_preview::Hash128;
 use serde_json::{Value, json};
 
 use crate::media::{FileProbe, ProbeInfo};
@@ -60,7 +61,7 @@ impl Item {
     }
 
     pub(super) fn source_is_current(&self, tickets: &Tickets) -> bool {
-        tickets.applied.get(&(self.family, self.path.clone())).is_none_or(|latest| *latest <= self.ticket)
+        tickets.files().applied.get(&(self.family, self.path.clone())).is_none_or(|latest| *latest <= self.ticket)
     }
 
     /// Newer source facts win for the whole family. A verified older read may still fill gaps in
@@ -108,13 +109,83 @@ impl Item {
 #[derive(Debug, Default)]
 pub struct Tickets {
     last: u64,
-    applied: std::collections::BTreeMap<(PhotoId, String), u64>,
+    files: std::sync::Arc<std::sync::Mutex<FileReads>>,
+    /// Keys of pictures to drop from the preview cache ([`FileReads::strangers`]).
+    strangers: Vec<Hash128>,
     names_applied: std::collections::BTreeMap<(PhotoId, String), u64>,
     metadata_applied: std::collections::BTreeMap<PhotoId, u64>,
     invalidated: std::collections::BTreeMap<PhotoId, u64>,
 }
 
+/// What [`Tickets`] shares with the render jobs under way ([`ReadWatch`]), by a file's first photo and its path.
+#[derive(Debug, Default)]
+struct FileReads {
+    /// The Reload or recheck that the file's photos last took their file information from.
+    applied: std::collections::BTreeMap<(PhotoId, String), u64>,
+    /// The preview cache keys that got a picture of another shape than the photo's since: it shows what was in the
+    /// file's place, and may not answer for the photo once the file was read again.
+    strangers: std::collections::BTreeMap<(PhotoId, String), Vec<Hash128>>,
+}
+
+/// Tells a render job whether its photo's file was read again since the job was made. What the job decoded may then be a
+/// picture that was in the photo's place meanwhile, also when the photo's facts, and so the job's keys, are as before.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ReadWatch {
+    files: std::sync::Arc<std::sync::Mutex<FileReads>>,
+    file: Option<(PhotoId, String)>,
+    read: u64,
+}
+
+impl ReadWatch {
+    fn files(&self) -> std::sync::MutexGuard<'_, FileReads> {
+        self.files.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn last(&self, files: &FileReads) -> u64 {
+        self.file.as_ref().and_then(|file| files.applied.get(file)).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn outdated(&self) -> bool {
+        self.last(&self.files()) != self.read
+    }
+
+    /// The job starts to read the file only now: the reads until now don't make it outdated. Returns the last of them.
+    pub(crate) fn from_now(&mut self) -> u64 {
+        let last = self.last(&self.files());
+        self.read = last;
+        last
+    }
+
+    /// The job kept its picture under `key`, one of another shape than the photo's when it is a `stranger`. `false`:
+    /// the file was read again, so the picture must go.
+    pub(crate) fn kept(&self, key: Hash128, stranger: bool) -> bool {
+        let mut files = self.files();
+        if self.last(&files) != self.read {
+            return false;
+        }
+        if let Some(file) = self.file.as_ref().filter(|_| stranger) {
+            let strangers = files.strangers.entry(file.clone()).or_default();
+            if !strangers.contains(&key) {
+                strangers.push(key);
+            }
+        }
+        true
+    }
+}
+
 impl Tickets {
+    fn files(&self) -> std::sync::MutexGuard<'_, FileReads> {
+        self.files.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// What tells a render job of photo `p` that its file was read again.
+    pub(crate) fn watch(&self, p: &Photo) -> ReadWatch {
+        let file = if let Source::File { path } = &p.source { Some((p.copy_of.unwrap_or(p.id), path.clone())) } else { None };
+        let mut watch = ReadWatch { files: self.files.clone(), file, read: 0 };
+        watch.from_now();
+        watch
+    }
+
     /// Planning order shared by Reload and automatic raw rechecks.
     pub(crate) fn next(&mut self) -> u64 {
         self.last = self.last.saturating_add(1);
@@ -144,7 +215,15 @@ impl Tickets {
     /// may be of the file that was there then, also when the photo's facts stayed as they were: the file was put back.
     pub(crate) fn last_read(&self, p: &Photo) -> u64 {
         let Source::File { path } = &p.source else { return 0 };
-        self.applied.get(&(p.copy_of.unwrap_or(p.id), path.clone())).copied().unwrap_or(0)
+        self.files().applied.get(&(p.copy_of.unwrap_or(p.id), path.clone())).copied().unwrap_or(0)
+    }
+}
+
+/// Drop the kept pictures that [`finish_reads`] found to be of what was in a photo's place before.
+pub(crate) fn drop_strangers(s: &mut Session) {
+    let cache = &s.media.rendered;
+    for key in std::mem::take(&mut s.reload_tickets.strangers) {
+        cache.remove_at(cache.generation(), key);
     }
 }
 
@@ -171,8 +250,14 @@ pub(crate) fn finish_reads(tickets: &mut Tickets, accepted: Vec<Item>, result: R
             let latest = tickets.names_applied.entry(key.clone()).or_default();
             *latest = (*latest).max(item.ticket);
         }
-        let latest = tickets.applied.entry(key).or_default();
-        *latest = (*latest).max(item.ticket);
+        let gone = {
+            let mut files = tickets.files();
+            let gone = files.strangers.remove(&key).unwrap_or_default();
+            let latest = files.applied.entry(key).or_default();
+            *latest = (*latest).max(item.ticket);
+            gone
+        };
+        tickets.strangers.extend(gone);
         for id in item.metadata_targets {
             if retained.as_ref().is_none_or(|ids| ids.contains(&id)) {
                 let latest = tickets.metadata_applied.entry(id).or_default();
@@ -432,6 +517,7 @@ pub fn apply(s: &mut Session, items: Vec<Item>, results: Vec<std::result::Result
     }
     let result = if ops.is_empty() { Ok(()) } else { s.commit_with_read_invalidation("Reload Changed Files", Op::Batch { ops }, false) };
     finish_reads(&mut s.reload_tickets, accepted, result)?;
+    drop_strangers(s);
     // (a file put back as the catalog has it changes no facts, but what was decoded of the one in its place goes)
     for id in &out.checked {
         if s.catalog.photo(*id).is_some_and(|p| s.media.decoded_shape_differs(p)) {

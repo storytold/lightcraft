@@ -240,16 +240,29 @@ pub(crate) struct ShapeWatch {
     /// Only what was learnt after this tick counts. For a preview-only raw, whose embedded previews may be trimmed in
     /// different ways: what an earlier one looked like must not keep every later view out of the cache.
     after: Option<u64>,
+    read: crate::cmd::reload::ReadWatch,
 }
 
 impl ShapeWatch {
-    pub(super) fn new(p: &Photo, known: KnownShapes) -> Self {
+    pub(super) fn new(p: &Photo, known: KnownShapes, read: crate::cmd::reload::ReadWatch) -> Self {
         ShapeWatch {
             known,
+            read,
             stored: (p.width as usize, p.height as usize),
             develops_raw: p.develops_raw(),
             after: p.preview_only.is_some().then(lightcraft_preview::next_tick),
         }
+    }
+
+    /// Whether the photo's file was read again, by a Reload say, since the job was made or [`Self::reads_now`]: nothing
+    /// the job makes is kept.
+    pub(crate) fn read_again(&self) -> bool {
+        self.read.outdated()
+    }
+
+    /// The job reads the photo's file only now. Returns the last read of it before ([`super::RenderJob::last_read`]).
+    pub(crate) fn reads_now(&mut self) -> u64 {
+        self.read.from_now()
     }
 
     /// Whether the photo's file is known to be another by now.
@@ -265,9 +278,9 @@ impl ShapeWatch {
         known.shapes.iter().any(another).then_some(known.droppable)
     }
 
-    /// Keep a job's picture in `cache` under `key` with `put`. `None`, and nothing is kept, when the picture has the
-    /// stored shape (`fits`) but the file is known to be another: it shows the earlier one. That may be found while the
-    /// picture is written, so it is asked again after.
+    /// Keep a job's picture in `cache` under `key` with `put`. `None`, and nothing is kept, when the file was read again
+    /// ([`Self::read_again`]), or the picture has the stored shape (`fits`) but the file is known to be another: it shows
+    /// the earlier one. Either may happen while the picture is written, so it is asked again after.
     pub(crate) fn keep<T>(
         &self,
         fits: bool,
@@ -276,17 +289,16 @@ impl ShapeWatch {
         key: super::Hash128,
         put: impl FnOnce() -> T,
     ) -> Option<T> {
-        if fits && self.file_is_another() {
+        if self.read_again() || (fits && self.file_is_another()) {
             return None;
         }
         let kept = put();
-        if let Some(droppable) = self.another().filter(|_| fits) {
-            if droppable {
-                cache.remove_at(generation, key);
-            }
-            return None;
+        let current = self.read.kept(key, !fits);
+        let another = self.another().filter(|_| fits);
+        if !current || another == Some(true) {
+            cache.remove_at(generation, key);
         }
-        Some(kept)
+        (current && another.is_none()).then_some(kept)
     }
 }
 

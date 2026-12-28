@@ -294,7 +294,7 @@ impl crate::Session {
             curve_input: None,
             cache_only,
             source_edge: None,
-            shapes: self.media.shape_watch(&p),
+            shapes: self.media.shape_watch(&p, self.reload_tickets.watch(&p)),
         })
     }
 
@@ -434,7 +434,7 @@ impl crate::Session {
             curve_input: None,
             cache_only: None,
             source_edge: None,
-            shapes: self.media.shape_watch(&p),
+            shapes: self.media.shape_watch(&p, self.reload_tickets.watch(&p)),
         })
     }
 
@@ -512,7 +512,7 @@ impl crate::Session {
             curve_input: None,
             cache_only: None,
             source_edge: None,
-            shapes: self.media.shape_watch(&p),
+            shapes: self.media.shape_watch(&p, self.reload_tickets.watch(&p)),
         })
     }
 

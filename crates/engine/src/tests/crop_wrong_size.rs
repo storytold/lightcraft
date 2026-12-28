@@ -307,6 +307,115 @@ fn a_decode_from_before_the_reload_does_not_bring_the_warning_back() {
     }
 }
 
+/// A picture of one colour that tells the photo's own file (`own`) from the one in its place.
+fn plain_png(w: usize, h: usize, own: bool) -> Vec<u8> {
+    let image = lightcraft_raster::Rgba8 { width: w, height: h, data: vec![if own { [40, 90, 200, 255] } else { [200, 90, 40, 255] }; w * h] };
+    lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&image), &lightcraft_codecs::EncodeMeta::default()).unwrap()
+}
+
+/// The thumbnail and the view that photo `id` gets next show its own file, as [`plain_png`] made it.
+fn shows_its_own_file(s: &mut Session, id: lightcraft_catalog::PhotoId, what: &str) {
+    for job in [s.thumb_job(id, 64), s.loupe_job(id, 300, 300, true)] {
+        let shown = job.unwrap().run().rendered.unwrap().image;
+        assert!(shown.width < shown.height, "{what}: {} × {}", shown.width, shown.height);
+        let [red, _, blue, _] = shown.data[shown.data.len() / 2];
+        assert!(red < blue, "{what}: the picture that was in its place");
+    }
+}
+
+/// A render that decoded the picture in the photo's place, and ends after the photo's own file was put back and reloaded,
+/// leaves nothing for the next request: the photo's cache keys are the same as before. Neither does a thumbnail that was
+/// kept before the reload, whether the session took it in before or after.
+#[test]
+fn a_reload_leaves_nothing_kept_of_the_picture_in_the_photos_place() {
+    let dir = TestDir::new("crop-late-kept");
+    for (kind, same_shape) in [("thumbnail", true), ("thumbnail", false), ("loupe", true), ("loupe", false)] {
+        let what = format!("{kind}-{same_shape}");
+        let file = dir.join(format!("{what}.png"));
+        let own = plain_png(400, 600, true);
+        std::fs::write(&file, &own).unwrap();
+        let mut s = Session::new().with_fs();
+        let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+        let id = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+        s.media.rendered.clear();
+        s.media.forget(id);
+        let replace = || std::fs::write(&file, if same_shape { plain_png(400, 600, false) } else { plain_png(600, 400, false) }).unwrap();
+        let put_back = |s: &mut Session| {
+            std::fs::write(&file, &own).unwrap();
+            s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
+        };
+        let job = |s: &mut Session| if kind == "thumbnail" { s.thumb_job(id, 64) } else { s.loupe_job(id, 300, 300, true) }.unwrap();
+        replace();
+        let late = job(&mut s).run_staged(&mut |_| {
+            // (the file is read, its picture not yet made)
+            put_back(&mut s);
+            Ok(false)
+        });
+        assert!(late.rendered.is_ok(), "{what}");
+        s.accept(&late);
+        shows_its_own_file(&mut s, id, &what);
+        // (another picture of the same shape, all done before the reload, is not told apart)
+        for accepted_before in [true, false].into_iter().filter(|_| !same_shape) {
+            s.media.rendered.clear();
+            s.media.forget(id);
+            replace();
+            let done = job(&mut s).run();
+            if accepted_before {
+                s.accept(&done);
+            }
+            put_back(&mut s);
+            s.accept(&done);
+            shows_its_own_file(&mut s, id, &format!("{what}, done before the reload, accepted before: {accepted_before}"));
+        }
+    }
+}
+
+/// The same for a build, which counts the photo as not built; the next build builds it. Its size is not said to be wrong:
+/// it was read again.
+#[test]
+fn a_build_keeps_nothing_it_read_before_a_reload() {
+    use std::sync::{Arc, mpsc};
+    let dir = TestDir::new("crop-build-reloaded");
+    for (force, same_shape) in [(false, true), (false, false), (true, true), (true, false)] {
+        let what = format!("{force}-{same_shape}");
+        let file = dir.join(format!("{what}.png"));
+        std::fs::write(&file, plain_png(400, 600, true)).unwrap();
+        let mut s = Session::new().with_fs();
+        let r = s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+        let id = lightcraft_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+        s.media.rendered.clear();
+        s.media.forget(id);
+        let (loader, reduced) = (s.media.file_loader.clone(), s.media.reduced_loader.take());
+        let (reading, started) = mpsc::channel();
+        let (go_on, wait) = mpsc::channel::<()>();
+        let (reading, wait) = (std::sync::Mutex::new(reading), std::sync::Mutex::new(wait));
+        s.media.file_loader = Some(Arc::new(move |_, _, _| {
+            let _ = reading.lock().unwrap().send(());
+            let _ = wait.lock().unwrap().recv();
+            let (w, h) = if same_shape { (400, 600) } else { (600, 400) };
+            Ok((lightcraft_raster::Rgb32f::filled(w, h, [0.6, 0.1, 0.02]), Default::default()))
+        }));
+        let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(300));
+        let slots: Vec<_> = jobs.iter().filter_map(|j| j.view_cache.clone().or(j.cache.clone())).collect();
+        let build = Arc::new(crate::cmd::previews::PreviewBuild { shapes: s.media.built_shapes.clone(), ..Default::default() });
+        let running = build.clone();
+        let worker = std::thread::spawn(move || crate::cmd::previews::run_photo_cancellable(jobs, Some(&running), force));
+        started.recv().unwrap();
+        s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
+        drop(go_on);
+        assert_eq!(worker.join().unwrap(), Some(false), "{what}: the photo isn't built");
+        assert_eq!(build.json()["wrongSize"], json!([]), "{what}");
+        assert!(!slots.is_empty() && slots.iter().all(|(cache, key)| cache.get(*key).is_none()), "{what}");
+        (s.media.file_loader, s.media.reduced_loader) = (loader, reduced);
+        // (planned before a reload, but started after it)
+        let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(300));
+        s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap();
+        assert!(crate::cmd::previews::run_photo(jobs, force), "{what}");
+        assert!(slots.iter().all(|(cache, key)| cache.get(*key).is_some()), "{what}");
+        shows_its_own_file(&mut s, id, &what);
+    }
+}
+
 /// A build that renders the thumbnail first and is cancelled before the view still lists the photo, and drops the view.
 #[test]
 fn a_build_cancelled_after_the_thumbnail_still_lists_the_photo() {

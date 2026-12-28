@@ -437,8 +437,8 @@ impl MediaCache {
     }
 
     /// What tells a render job of photo `p` that its file is another ([`super::ShapeWatch`]).
-    pub(super) fn shape_watch(&mut self, p: &Photo) -> super::ShapeWatch {
-        super::ShapeWatch::new(p, self.shapes.entry(p.id).or_default().clone())
+    pub(super) fn shape_watch(&mut self, p: &Photo, read: crate::cmd::reload::ReadWatch) -> super::ShapeWatch {
+        super::ShapeWatch::new(p, self.shapes.entry(p.id).or_default().clone(), read)
     }
 
     pub fn insert(&mut self, id: PhotoId, level: SourceLevel, img: Arc<Rgb32f>) {
