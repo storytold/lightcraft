@@ -2089,7 +2089,7 @@ fn open_original_checks_the_files_off_the_window_thread() {
     let mut app = LightcraftApp::new(session, services);
     let ctx = egui::Context::default();
 
-    // the call returns before the editor starts, and a second one waits its turn
+    // the call returns before the editor starts, and a second one is refused while the check runs
     assert_eq!(app.run(COMMAND, json!({"ids": [here, gone]})).unwrap()["background"], true);
     assert!(opened.lock().unwrap().is_empty(), "the files were looked at before the call returned");
     assert!(app.run(COMMAND, json!({"ids": [here]})).is_err());
@@ -2116,6 +2116,19 @@ fn open_original_checks_the_files_off_the_window_thread() {
     assert_eq!(app.session.activity.cancel_all(), 1);
     assert!(crate::tasks::wait(&mut app, &ctx, T));
     assert_eq!(opened.lock().unwrap().len(), before, "a stopped check opened the editor");
+
+    // the user chooses another editor, then opens another library, before the check is done: neither the editor that
+    // was taken out nor the other library's photos are used
+    app.run(COMMAND, json!({"ids": [here]})).unwrap();
+    app.ui.settings.external_editor = "Another Editor".into();
+    assert!(crate::tasks::wait(&mut app, &ctx, T));
+    assert_eq!(opened.lock().unwrap().len(), before, "the editor before the change was started");
+    app.run(COMMAND, json!({"ids": [here]})).unwrap();
+    app.session.open_library(dir.path().join("other"), true).unwrap();
+    assert!(crate::tasks::wait(&mut app, &ctx, T));
+    assert_eq!(opened.lock().unwrap().len(), before, "a photo of the library before was opened");
+    let toast = app.ui.toast.take().map(|t| t.0).unwrap_or_default();
+    assert!(toast.contains("Another library"), "{toast}");
 }
 
 /// Issue #2551: a control or MCP client can't choose the program Edit In starts. `app` may only

@@ -381,8 +381,9 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
 /// Most originals one Open Original hands the editor (each starts it once).
 const MAX_ORIGINALS: usize = 50;
 
-/// The task that checks the files of an Open Original ([`open_original_in`]).
-const CHECKING_ORIGINALS: &str = "Checking original files";
+/// The task that checks the files of an Open Original ([`open_original_in`]), named with words Move Files to Trash
+/// already has translations of.
+const CHECKING_ORIGINALS: &str = "Checking original files…";
 
 /// A photo asked for in an Open Original: its file's path and name, or why it has no file to open.
 type Original = (lightcraft_catalog::PhotoId, Result<(String, String), &'static str>);
@@ -461,12 +462,14 @@ fn open_originals(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     if app.headless_host || photos.iter().all(|(_, file)| file.is_err()) {
         return hand_over_originals(app, check_originals(photos, &cancel, |_, _| {}), &editor);
     }
-    if app.tasks.is_running(CHECKING_ORIGINALS) {
+    let library = app.session.library_generation();
+    if app.tasks.is_running_for(CHECKING_ORIGINALS, library) {
         return Err(crate::i18n::tr("The original files are still being checked. Try again when the check finishes.").to_string());
     }
     // a control request waiting for this command is answered when the editor was started, or with the error
     let reply = app.tasks.reply_later.take();
     let (stop, total) = (cancel.clone(), photos.len() as u64);
+    let (stop_with_library, asked) = (cancel.clone(), p.clone());
     crate::tasks::spawn_tracked(
         app,
         CHECKING_ORIGINALS,
@@ -479,9 +482,17 @@ fn open_originals(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
             })
         },
         move |app, ctx, checked| {
-            // (also when it was stopped while the last file was checked)
-            let r = if cancel.load(Ordering::Relaxed) {
+            // the library and the editor may have been changed since: the photos' ids are the library's before, and
+            // an editor the user took out of Settings is not started
+            let editor_now = requested_editor(&asked, app.ui.settings.external_editor.clone(), &app.ui.settings);
+            let r = if app.session.library_generation() != library {
+                Err(crate::i18n::tr("Another library was opened while the original files were being checked. No original was opened.").to_string())
+            } else if cancel.load(Ordering::Relaxed) {
+                // (also when it was stopped while the last file was checked)
                 Err(crate::i18n::tr("Stopped: no original was opened.").to_string())
+            } else if editor_now.as_ref() != Ok(&editor) {
+                Err(crate::i18n::tr("The editor was changed in Settings while the original files were being checked. No original was opened.")
+                    .to_string())
             } else {
                 hand_over_originals(app, checked, &editor)
             };
@@ -492,6 +503,12 @@ fn open_originals(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
             }
         },
     )?;
+    // with another library open the rest of the files needn't be looked at
+    crate::tasks::follow(app, library, move |_, open_now| {
+        if open_now != library {
+            stop_with_library.store(true, Ordering::Relaxed);
+        }
+    });
     Ok(json!({"background": true}))
 }
 
