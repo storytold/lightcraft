@@ -40,6 +40,7 @@ use std::cell::{Cell, RefCell};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Open the regular file at `path` when it is no larger than `max` bytes, returning it and its length.
@@ -97,7 +98,8 @@ fn open_to_read(path: &Path) -> io::Result<(File, fs::Metadata)> {
 thread_local! {
     static FAIL_AFTER: Cell<Option<u64>> = const { Cell::new(None) };
     static SYNCS: Cell<u64> = const { Cell::new(0) };
-    static RENAME_WAIT_HOOK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    /// The [`on_rename_wait`] hooks whose guards live, the newest last.
+    static RENAME_WAIT_HOOKS: RefCell<Vec<RenameWaitHook>> = const { RefCell::new(Vec::new()) };
     #[cfg(feature = "fault-injection")]
     static NO_HARD_LINKS: Cell<bool> = const { Cell::new(false) };
     #[cfg(feature = "fault-injection")]
@@ -191,37 +193,35 @@ impl Drop for FaultGuard {
 /// thread** each time a Windows rename that another program's open file refused is about to be
 /// waited out and tried again (see [`rename_over`]). A test can thereby end that hold exactly when
 /// a retry was seen, not after a guessed time. Nothing calls it where renames are not retried.
+/// Of several hooks only the newest whose guard lives is called.
 #[doc(hidden)]
 pub fn on_rename_wait(hook: impl FnMut() + 'static) -> RenameWaitGuard {
-    let previous = RENAME_WAIT_HOOK.with(|c| c.borrow_mut().replace(Box::new(hook)));
-    RenameWaitGuard { previous, _same_thread: std::marker::PhantomData }
+    let hook: RenameWaitHook = Rc::new(RefCell::new(hook));
+    RENAME_WAIT_HOOKS.with(|c| c.borrow_mut().push(Rc::clone(&hook)));
+    RenameWaitGuard(hook)
 }
 
-/// Ends an [`on_rename_wait`] when dropped, putting back the hook that was set before. It stays on
-/// the thread whose hook it set (not `Send`).
+type RenameWaitHook = Rc<RefCell<dyn FnMut()>>;
+
+/// Ends its own [`on_rename_wait`] when dropped, and no other, in whatever order guards are
+/// dropped. It stays on the thread whose hook it set (not `Send`).
 #[doc(hidden)]
-pub struct RenameWaitGuard {
-    previous: Option<Box<dyn FnMut()>>,
-    _same_thread: std::marker::PhantomData<*const ()>,
-}
+pub struct RenameWaitGuard(RenameWaitHook);
 
 impl Drop for RenameWaitGuard {
     fn drop(&mut self) {
-        let previous = self.previous.take();
-        RENAME_WAIT_HOOK.with(|c| *c.borrow_mut() = previous);
+        RENAME_WAIT_HOOKS.with(|c| c.borrow_mut().retain(|hook| !Rc::ptr_eq(hook, &self.0)));
     }
 }
 
 /// What a retried rename waits with: the [`on_rename_wait`] hook of this thread, if any, then the sleep.
 fn wait_before_retry(duration: std::time::Duration) {
-    if let Some(mut hook) = RENAME_WAIT_HOOK.with(|c| c.borrow_mut().take()) {
+    // (the list is not borrowed while the hook runs: it may set or end a hook, or panic)
+    let newest = RENAME_WAIT_HOOKS.with(|c| c.borrow().last().cloned());
+    if let Some(newest) = newest
+        && let Ok(mut hook) = newest.try_borrow_mut()
+    {
         hook();
-        RENAME_WAIT_HOOK.with(|c| {
-            let mut slot = c.borrow_mut();
-            if slot.is_none() {
-                *slot = Some(hook);
-            }
-        });
     }
     std::thread::sleep(duration);
 }
@@ -1503,6 +1503,52 @@ mod tests {
         replace_waiting(&path, false, false, &mut |w| w.write_all(b"new"), &mut |_| held = None).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A rename-wait hook is called exactly while its guard lives: after it panicked too, and no
+    /// longer once the guard was dropped, by the hook itself or before a newer hook's guard.
+    #[test]
+    fn a_rename_wait_hook_lives_as_long_as_its_guard() {
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let note = |name| {
+            let calls = calls.clone();
+            move || calls.borrow_mut().push(name)
+        };
+        let wait = || wait_before_retry(std::time::Duration::ZERO);
+        let ran = || calls.take();
+
+        let older = on_rename_wait(note("older"));
+        let newer = on_rename_wait(note("newer"));
+        drop(older);
+        wait();
+        assert_eq!(ran(), ["newer"]);
+        drop(newer);
+        wait();
+        assert!(ran().is_empty());
+
+        let own = Rc::new(RefCell::new(None));
+        let ending = note("ending");
+        let guard = on_rename_wait({
+            let own = own.clone();
+            move || {
+                ending();
+                drop(own.borrow_mut().take());
+            }
+        });
+        *own.borrow_mut() = Some(guard);
+        wait();
+        wait();
+        assert_eq!(ran(), ["ending"]);
+
+        let panicking = note("panicking");
+        let _guard = on_rename_wait(move || {
+            panicking();
+            panic!("the hook failed");
+        });
+        for _ in 0..2 {
+            assert!(std::panic::catch_unwind(wait).is_err());
+        }
+        assert_eq!(ran(), ["panicking", "panicking"]);
     }
 
     #[cfg(any(unix, windows))]
