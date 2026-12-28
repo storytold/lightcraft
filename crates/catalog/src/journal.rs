@@ -1649,6 +1649,12 @@ impl Journal {
         false
     }
 
+    /// Whether saving `ops` could keep the caller waiting for the drive: they need a snapshot first, one that upgrades the
+    /// library is under way, or an append before them failed and the log has to be cut back. Never waits.
+    pub fn save_waits(&self, ops: &[Op]) -> bool {
+        self.tail_dirty || self.store.unwritten().is_some() || (self.behind.is_some() && self.snapshot_running()) || self.needs_snapshot_for(ops)
+    }
+
     /// Append ops (already applied to the live catalog) durably, in order.
     pub fn append(&mut self, ops: &[Op]) -> Result<()> {
         if ops.is_empty() {

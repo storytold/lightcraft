@@ -318,7 +318,7 @@ pub struct Library {
     retry_at: Option<web_time::Instant>,
     /// When a failed format-upgrade snapshot may be tried again: until then [`Session::persist`] keeps the ops
     /// queued instead of cloning and writing the whole catalog on every command.
-    snapshot_retry_at: Option<web_time::Instant>,
+    pub(crate) snapshot_retry_at: Option<web_time::Instant>,
     /// What forgetting untouched Local records did when the library opened.
     pub forgot_local: Option<lightcraft_catalog::ForgetPlan>,
     /// What presets.json holds (see [`PresetsSaved`]).
@@ -1736,11 +1736,21 @@ impl Session {
     }
 
     /// Ask whether the open library's catalog can be saved now, before work that would leave files behind if its photos
-    /// then couldn't be. Catalog changes waiting to be saved are handed over first; where that is known to fail, that is
-    /// the error. Otherwise the answer comes from the library's drive, in its own time (`None`: no library is open).
+    /// then couldn't be. Catalog changes waiting to be saved are handed over first; where that is known to fail, or could
+    /// itself wait for the drive (they need a format upgrade), that is the error, and [`Session::persist_if_dirty`] goes
+    /// on trying. Otherwise the answer comes from the library's drive, in its own time (`None`: no library is open).
     /// Nothing else that is due is retried here (preferences, presets, whose GPS is LightCraft's): the caller's window
     /// would wait for each of them on a slow drive.
     pub fn check_catalog_saves(&mut self) -> Result<Option<lightcraft_catalog::WriteCheck>> {
+        self.refresh_unsaved();
+        if let Some(lib) = &self.library
+            && !self.pending_log.is_empty()
+            && lib.journal.save_waits(&self.pending_log)
+        {
+            let held = lib.log_held.as_ref().map(|(_, why)| why);
+            let why = lib.unsaved_error.as_ref().or(held).cloned();
+            return Err(EngineError::NotSaved(why.unwrap_or_else(|| "the library's last changes are still waiting to be saved".into())));
+        }
         self.save_queued_ops()?;
         self.refresh_unsaved();
         let Some(lib) = self.library.as_mut() else { return Ok(None) };

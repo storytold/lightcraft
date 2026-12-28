@@ -407,3 +407,64 @@ fn asking_whether_the_folder_takes_writes_waits_for_nothing_and_leaves_nothing()
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A drive that stalls while it is asked whether it takes writes holds nothing else up: with the question dropped (a copy
+/// that was cancelled), what was handed over is flushed, as quitting does, the next question is asked, and the store
+/// closes. A thread that comes back to a dropped question makes no file (review of #6905).
+#[test]
+fn a_stalled_check_that_was_dropped_holds_up_no_flush_and_no_close() {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    let long = Duration::from_secs(20);
+    let dir = temp_dir("check-stalled");
+    let mut store = FsStore::open(&dir).unwrap();
+    // (so that the log has its thread)
+    store.append(LOG, b"0\n").unwrap();
+    store.flush().unwrap();
+    let (arrive, arrived) = channel::<()>();
+    let (release, gate) = channel::<()>();
+    let gate = std::sync::Mutex::new(gate);
+    let went_on = Arc::new(AtomicBool::new(false));
+    let passed = went_on.clone();
+    fault::install(
+        &dir,
+        Arc::new(move |_| {
+            let _ = arrive.send(());
+            // (until `release` is dropped; the limit only ends a test that failed)
+            let waited = gate.lock().unwrap().recv_timeout(long);
+            passed.store(true, Ordering::SeqCst);
+            if waited == Err(RecvTimeoutError::Timeout) { Err(std::io::Error::other("never released (test)")) } else { Ok(()) }
+        }),
+    );
+    let cancelled = store.check_writes();
+    arrived.recv_timeout(long).unwrap();
+    drop(cancelled);
+    store.flush().unwrap();
+    assert!(!went_on.load(Ordering::SeqCst), "the flush waited for the drive");
+    let again = store.check_writes();
+    arrived.recv_timeout(long).unwrap();
+    assert!(again.poll().is_none(), "the drive hasn't answered");
+    let folder = store.folder().clone();
+    drop(store);
+    assert!(!went_on.load(Ordering::SeqCst), "closing waited for the drive");
+    drop(release);
+    let mut answer = None;
+    wait_until("the answer", || {
+        answer = again.poll();
+        answer.is_some()
+    });
+    answer.unwrap().unwrap();
+    // what the first thread does once the drive answers, with no one left to tell
+    let synced = Arc::new(AtomicBool::new(false));
+    let s = synced.clone();
+    fault::install(
+        &dir,
+        Arc::new(move |step| {
+            s.fetch_or(step == Step::Sync, Ordering::SeqCst);
+            Ok(())
+        }),
+    );
+    assert!(crate::store::try_write(&folder, &dir.join(LOG), &std::sync::Weak::new()).is_err());
+    assert!(!synced.load(Ordering::SeqCst), "it made its file");
+    fault::remove(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}

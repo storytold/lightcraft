@@ -33,7 +33,8 @@ const CHECK_BYTES: usize = 64 << 10;
 #[derive(Debug)]
 pub struct WriteCheck {
     answer: Receiver<io::Result<()>>,
-    asked: web_time::Instant,
+    /// When it was asked. Dropped with the check, which tells a thread still at it that no one waits for the answer.
+    asked: Arc<web_time::Instant>,
 }
 
 impl WriteCheck {
@@ -43,7 +44,7 @@ impl WriteCheck {
     /// A check, and where its answer goes.
     pub fn new() -> (Sender<io::Result<()>>, WriteCheck) {
         let (tx, answer) = channel();
-        (tx, WriteCheck { answer, asked: web_time::Instant::now() })
+        (tx, WriteCheck { answer, asked: Arc::new(web_time::Instant::now()) })
     }
 
     /// A check that is answered already.
@@ -67,14 +68,19 @@ impl WriteCheck {
 }
 
 /// Whether the catalog can be saved in the folder now, on the caller's thread: its `log` opens for writing (a missing one
-/// is made by the first append), and a new file can be written, synced and removed.
+/// is made by the first append), and a new file can be written, synced and removed. The drive can take any time to get
+/// there: once `asked` is gone (the check was dropped, the library may be closed), no file is made.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn try_write(folder: &OpenedFolder, log: &Path) -> io::Result<()> {
+pub(crate) fn try_write(folder: &OpenedFolder, log: &Path, asked: &std::sync::Weak<web_time::Instant>) -> io::Result<()> {
     use std::io::Write;
     folder.check()?;
     crate::fault::check(folder.path(), crate::fault::Step::Write)?;
-    // (as an append opens it; nothing is written)
-    crate::safe_file::open_regular(log, std::fs::OpenOptions::new().write(true))?;
+    // (as an append opens it; nothing is written. Looked at twice: the log's thread may be replacing the file just now)
+    let open_log = || crate::safe_file::open_regular(log, std::fs::OpenOptions::new().write(true));
+    open_log().or_else(|_| open_log())?;
+    if asked.strong_count() == 0 {
+        return Err(io::Error::other("the check of the library's folder was dropped"));
+    }
     let (tmp, mut file) = create_check_file(folder.path())?;
     let written = file
         .write_all(&vec![0; CHECK_BYTES])
@@ -773,15 +779,16 @@ impl Store for FsStore {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn check_writes(&mut self) -> WriteCheck {
+        // (the log's thread only says when what it was handed is written. A drive that stalls would keep it from its next
+        // flush, and quitting or closing the library from ending, so the folder is tried on a thread nothing waits for)
+        let flushed = match self.flush_later() {
+            Ok(flushed) => flushed,
+            Err(e) => return WriteCheck::answered(Err(e)),
+        };
         let (tx, check) = WriteCheck::new();
-        if let Some(w) = &self.log {
-            // (a thread that has stopped drops `tx`, which is an answer too)
-            w.check(tx);
-            return check;
-        }
-        let (folder, log) = (self.folder.clone(), self.path(crate::journal::LOG));
+        let (folder, log, asked) = (self.folder.clone(), self.path(crate::journal::LOG), Arc::downgrade(&check.asked));
         let started = std::thread::Builder::new().name("catalog-check".into()).spawn(move || {
-            let _ = tx.send(try_write(&folder, &log));
+            let _ = tx.send(flushed().and_then(|()| try_write(&folder, &log, &asked)));
         });
         match started {
             Ok(_) => check,

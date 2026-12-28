@@ -131,6 +131,44 @@ fn asking_whether_the_catalog_saves_retries_no_other_file() {
     assert!(s.gps_unconfirmed.contains(&id), "whose GPS it is waits for the next save");
 }
 
+/// A queued change that needs a format upgrade is a snapshot of the whole catalog: asking whether the catalog can be
+/// saved never writes it on the caller's thread, whether it failed before (and is due again) or wasn't tried yet. It says
+/// why the change isn't saved, and leaves it to the next save (review of #6905).
+#[test]
+fn asking_whether_the_catalog_saves_writes_no_format_upgrade() {
+    use lightcraft_catalog::{Catalog, MediaKind, Op, Photo, Source};
+
+    for tried in [true, false] {
+        let mut catalog = Catalog::new();
+        let id = catalog.alloc_photo_id();
+        let photo = Photo::new(id, Source::File { path: "old.png".into() }, "old.png", "PNG", 4, 3, "");
+        catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        let store = Flaky { snapshots_only: true, ..Default::default() };
+        let snapshot = format!(r#"{{"format":"lightcraft-catalog","version":15,"seq":0,"catalog":{}}}"#, catalog.to_snapshot());
+        store.files.set("catalog.snap", snapshot.clone().into_bytes());
+        store.set_failing(true);
+        let mut s = open(&store, false);
+        let source = Source::File { path: "new.dng".into() };
+        let classify = Op::Relink { id, file_name: "new.dng".into(), source, format: Some("DNG".into()), kind: Some(MediaKind::Raw) };
+        s.commit("Refresh classification", classify).unwrap();
+        if tried {
+            assert!(s.persist().is_err());
+            // (the delay after the failure is over)
+            s.library.as_mut().unwrap().snapshot_retry_at = Some(web_time::Instant::now());
+        }
+        // (the upgrade would go through now, on a drive that may take any time for it)
+        store.set_failing(false);
+        let Err(EngineError::NotSaved(why)) = s.check_catalog_saves() else { panic!("tried {tried}: a change is still waiting") };
+        assert!(!why.is_empty() && (!tried || why.contains("disk full")), "tried {tried}: {why}");
+        assert_eq!(store.files.get("catalog.snap"), Some(snapshot.into_bytes()), "tried {tried}: no snapshot was written");
+        assert!(!s.pending_log.is_empty(), "tried {tried}: the change still waits");
+        s.persist().unwrap();
+        let check = s.check_catalog_saves().unwrap().expect("a library is open");
+        assert!(matches!(check.poll(), Some(Ok(()))), "tried {tried}");
+        assert_eq!(open(&store.crash_copy(), false).catalog.photo(id).unwrap().kind, MediaKind::Raw, "tried {tried}");
+    }
+}
+
 #[test]
 fn failed_append_fails_the_command_and_is_retried() {
     let store = Flaky::default();
