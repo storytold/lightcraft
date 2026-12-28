@@ -339,14 +339,14 @@ fn a_whole_photo_mask_goes_with_a_sync_and_a_preset() {
     s.execute("library.select", &json!({"ids": [ids[0].0], "active": ids[0].0})).unwrap();
     s.execute("mask.deleteAll", &json!({})).unwrap();
     s.execute("mask.add", &json!({"kind": "wholePhoto"})).unwrap();
-    s.execute("mask.adjust", &json!({"path": "exposure", "value": 0.5})).unwrap();
+    s.execute("mask.adjust", &json!({"values": {"exposure": 0.5}})).unwrap();
     s.execute("mask.addComponent", &json!({"kind": "radial", "op": "subtract"})).unwrap();
     let made = active_dev(&s).masks[0].clone();
     assert_eq!(made.components[0].shape, MaskShape::WholePhoto);
 
-    let preset = s.execute("preset.create", &json!({"name": "Around the middle"})).unwrap()["id"].clone();
+    let preset = s.execute("preset.create", &json!({"name": "Around the middle", "groups": ["masks"]})).unwrap()["id"].clone();
     s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0], "active": ids[0].0})).unwrap();
-    s.execute("develop.sync", &json!({})).unwrap();
+    s.execute("develop.sync", &json!({"groups": ["masks"]})).unwrap();
     s.execute("library.select", &json!({"ids": [ids[2].0], "active": ids[2].0})).unwrap();
     s.execute("preset.apply", &json!({"id": preset})).unwrap();
     for id in &ids[1..] {

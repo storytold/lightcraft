@@ -1526,7 +1526,7 @@ fn snapshot_leaves_desktop_gpu_preferences_untouched() {
         assert_eq!(replies[0]["result"]["adapter"], Value::Null);
         assert_eq!(replies[1]["result"]["ui"]["settings"]["gpu"], false);
         assert_eq!(std::fs::read(&ui_path).unwrap(), saved, "snapshot changed the desktop preferences");
-        assert!(!app_config.join("ui.json.tmp").exists());
+        assert!(std::fs::read_dir(&app_config).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
         assert!(image.exists());
     }
 }
