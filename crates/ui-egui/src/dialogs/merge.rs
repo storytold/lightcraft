@@ -658,10 +658,12 @@ pub(crate) fn smaller_notice(forecast: &Value) -> Option<String> {
         return Some(crate::i18n::tr_format!("This panorama can't be merged: {e}. If more memory is free now, open the merge again.", e = e));
     }
     // whole megapixels, as the merge's own message names them; tenths under 10 MP, where a whole
-    // one would hide much of the difference, and where whole ones would name the same size twice
-    let round = |k: &str| forecast[k].as_f64().map(f64::round);
-    let tenths = round("megapixels") == round("nativeMegapixels");
-    let size = |k: &str| forecast[k].as_f64().map(|mp| if tenths || mp < 10.0 { format!("{mp:.1} MP") } else { format!("{mp:.0} MP") });
+    // one would hide much of the difference, and as many more decimals as tell the two sizes apart
+    let mp = |k: &str| forecast[k].as_f64().unwrap_or(0.0);
+    let (made, full) = (mp("megapixels"), mp("nativeMegapixels"));
+    let least = if made.min(full) < 10.0 { 1 } else { 0 };
+    let decimals = (least..3).find(|&d| format!("{made:.d$}") != format!("{full:.d$}")).unwrap_or(3);
+    let size = |k: &str| forecast[k].as_f64().map(|mp| format!("{mp:.decimals$} MP"));
     match (forecast["limit"].as_str(), size("megapixels"), size("nativeMegapixels")) {
         (Some("memory"), Some(mp), Some(full)) => Some(crate::i18n::tr_format!(
             "Not enough memory for the full size, {full}: the panorama will be made at about {mp}",
@@ -1212,6 +1214,16 @@ mod tests {
         assert!(app.merge.retiring.is_none() && app.merge.preview_task.is_none());
         assert!(app.merge.preview_pixels.is_none(), "the cancelled preview's result was discarded");
         read_started.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    }
+
+    /// The user agrees to a size only when the notice shows it is another than the full one.
+    #[test]
+    fn the_smaller_notice_tells_the_two_sizes_apart() {
+        for (made, full) in [(2.4, 6.1), (2.42, 2.44), (19.99, 20.0), (39.7, 40.2), (99.0, 100.0)] {
+            let notice = smaller_notice(&json!({"megapixels": made, "nativeMegapixels": full, "limit": "memory"})).unwrap();
+            let sizes: Vec<&str> = notice.split(" MP").filter_map(|s| s.rsplit(' ').next()).filter(|s| s.parse::<f64>().is_ok()).collect();
+            assert!(sizes.len() == 2 && sizes[0] != sizes[1], "{notice}");
+        }
     }
 
     /// A merge refused once its dialog has closed, for memory that dropped since its preview, says why where any failed

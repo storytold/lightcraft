@@ -1550,6 +1550,32 @@ fn a_panorama_agreed_to_from_smaller_photos_is_made_with_other_memory_too() {
     }
 }
 
+/// Raws whose sensor is larger than their picture, which the catalog keeps: with a little more memory
+/// than the preview had, the catalog's sizes say they fit at full size and their headers that they
+/// don't. A size agreed to is still made: its photos are decoded as the forecast had them.
+#[test]
+fn a_panorama_agreed_to_is_not_refused_by_its_headers_with_more_memory() {
+    use crate::merge::{Agreed, Laid, PhotoSize, Photos, forecast, holds};
+    let photos = photos_24mp(5);
+    let headers: Vec<PhotoSize> =
+        photos.iter().map(|&s| PhotoSize { samples: s.samples * 5 / 4, active: s.active * 5 / 4, whole: true, ..s }).collect();
+    let before = 2.0e9;
+    let laid = Laid { native: 25.0, largest: f64::INFINITY, used: &[0, 1, 2, 3, 4] };
+    let f = forecast(&panorama(), &Photos { planned: &photos, headers: &headers, group: 1 }, &laid, known(before)).unwrap().unwrap();
+    assert!(f.photo_edge.is_some(), "{f:?}");
+    let mut unagreed_refused = false;
+    for percent in 100..130 {
+        let room = known(before * f64::from(percent) / 100.0);
+        let (mut job, _) = counted_job(panorama(), photos.iter().copied().map(Some).collect(), None, room.bytes);
+        job.fit_memory = true;
+        let edge = |job: &crate::merge::MergeJob| job.plan(room, &|_, _| true).unwrap().0.edge;
+        unagreed_refused |= holds(&panorama(), &headers, room, edge(&job), None).is_err();
+        job.agreed = Some(Agreed { megapixels: f.megapixels, photo_edge: f.photo_edge });
+        assert_eq!(holds(&panorama(), &headers, room, edge(&job), None), Ok(()), "{percent} % of the memory");
+    }
+    assert!(unagreed_refused, "the headers never mattered");
+}
+
 /// Photos that overlap more at full size than in the preview make a smaller panorama whatever the
 /// memory: not refused, at full size or decoded smaller as the forecast had them. Memory that has
 /// them decoded smaller than that is another matter: refused, naming the size the preview showed.

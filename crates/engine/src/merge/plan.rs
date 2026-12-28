@@ -388,18 +388,16 @@ pub(crate) fn plan_memory(kind: &MergeKind, sizes: &[PhotoSize], memory: Memory,
 }
 
 /// The edge a merge held to a size `agreed` to decodes its photos at, `planned` ([`plan_memory`]) in
-/// today's `memory`: the forecast's own when `planned` may miss that size and the forecast's still
-/// makes it. The plan takes photos at full size as soon as they fit, which leaves the stitch less room
-/// than smaller ones did, and smaller ones as soon as memory shrinks a little: either could miss a size
-/// this memory allows.
+/// today's `memory`: the forecast's own while it still makes that size, or as much of it as `planned`
+/// would. The plan takes photos at full size as soon as they fit by the sizes the catalog has, which
+/// leaves the stitch less room than smaller ones did, and a photo whose header needs more is refused
+/// ([`holds`]); and it takes smaller ones as soon as memory shrinks a little. Any of these could miss a
+/// size this memory allows, where the forecast went through the headers at its own edge.
 pub(super) fn agreed_edge(kind: &MergeKind, sizes: &[PhotoSize], memory: Memory, planned: Option<usize>, agreed: Agreed) -> Option<usize> {
     let fits = |edge| memory_fit(need(kind, sizes, edge).1.unwrap_or(0.0), memory.bytes);
-    let long = |edge: Option<usize>| edge.unwrap_or(usize::MAX);
     let forecast = agreed.photo_edge;
-    // (its canvas is no smaller than the forecast's)
-    let keeps_size = long(planned) >= long(forecast) && fits(planned) >= agreed.megapixels;
-    let forecast_keeps = || holds(kind, sizes, memory, forecast, None).is_ok() && fits(forecast) >= agreed.megapixels * (1.0 - AGREED_SLACK);
-    if !keeps_size && forecast_keeps() { forecast } else { planned }
+    let enough = (agreed.megapixels * (1.0 - AGREED_SLACK)).min(fits(planned));
+    if holds(kind, sizes, memory, forecast, None).is_ok() && fits(forecast) >= enough { forecast } else { planned }
 }
 
 /// Plan a preview (its frames are [`PREVIEW_EDGE`] px, but each photo is decoded at full size

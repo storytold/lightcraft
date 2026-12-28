@@ -232,7 +232,7 @@ RGB space.
   A panorama whose photos' decode and merges fit at full size is decoded at full size, whatever its floor: smaller
   frames make a smaller canvas, so at full size the stitch decides as it did before merges were planned. (Such a
   panorama isn't made from smaller frames to leave room for a larger one, unless it is held to a preview's size: then
-  its photos are decoded as the forecast had them when that size needs it.) Photos whose decode and merges don't fit
+  its photos are decoded as the forecast had them while that still makes the size, also when more memory is free now.) Photos whose decode and merges don't fit
   at full size are decoded smaller, never under 1024 px on the long side (the preview's frames), and while the stitch
   still reaches its floor as the plan estimates it, from the sum of the photos' own pixels (not the smaller frames'),
   which overlap makes larger than the panorama's own size; when that estimate fits at no size, as large as their
