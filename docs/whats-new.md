@@ -384,6 +384,10 @@
 - Mask effects that were imported but could not be written to disk were reported only as an error, as if nothing had
   been imported. The import now says what it added, and that it isn't on disk yet (issue #7125).
 
+### Remove: undoing while a pin is dragged
+- Undoing with the button still down could make the rest of the drag move another spot. The drag ends now, and the rest
+  of it moves nothing (issue #7122).
+
 ### Build Previews no longer keeps a photo without its camera look
 - A photo with a measured camera look, whose original was offline and whose Smart Preview was too old to show that
   look, was built without it, and that picture was kept as the photo's preview. Such a photo now counts as failed and
