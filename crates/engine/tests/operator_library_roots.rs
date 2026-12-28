@@ -49,13 +49,15 @@ fn a_profile_elsewhere_is_judged_by_the_roots_while_the_library_opens() {
         name: id.into(),
         group: "Imported".into(),
         file: file.to_string_lossy().to_string(),
+        look: None,
+        imported_as: None,
     };
     s.lut_profiles = vec![entry("lut:operator-own", &own), entry("lut:operator-elsewhere", &elsewhere)];
     s.save_prefs().unwrap();
     drop(s);
     let mut again = Session::new().with_fs();
     again.open_operator_library(&lib, false).unwrap();
-    assert!(lightcraft_pipeline::lut::get("lut:operator-own").is_some(), "the library's own profile loads");
-    assert!(lightcraft_pipeline::lut::get("lut:operator-elsewhere").is_none(), "a profile elsewhere is judged by the roots");
+    assert!(again.media.imported_profiles.lut("lut:operator-own").is_some(), "the library's own profile loads");
+    assert!(again.media.imported_profiles.lut("lut:operator-elsewhere").is_none(), "a profile elsewhere is judged by the roots");
     let _ = std::fs::remove_dir_all(&base);
 }

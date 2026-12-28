@@ -109,7 +109,8 @@ impl Review {
                 photo.kind = MediaKind::Raw;
                 photo.format = "ARW".into();
                 photo.file_name = format!("quick-{id}.arw");
-                photo.meta.camera = if id == 103 { "SONY ILCE-7M2" } else { "SONY ILCE-7M3" }.into();
+                // 103 names no camera, so neither matrices nor presets give its file a Kelvin scale.
+                photo.meta.camera = if id == 103 { "" } else { "SONY ILCE-7M3" }.into();
                 photo.as_shot_wb = Some(if id == 101 {
                     (4986.0, -2.0)
                 } else if id == 102 {
@@ -124,7 +125,7 @@ impl Review {
             }
             photo.develop = Arc::new(d);
             photo.edited = Some(format!("2026-11-20T10:00:0{}", id - 100));
-            photo.history = vec![HistoryStep { label: format!("Existing {id}"), settings: photo.develop.clone() }];
+            photo.history = vec![HistoryStep { label: format!("Existing {id}"), settings: photo.develop.clone(), start: false }];
             photo.versions = vec![Version { name: format!("Saved {id}"), created: CLOCK.into(), settings: photo.develop.clone(), auto: false }];
             initial.insert(id, photo.clone());
             session.commit("Quick Develop fixture", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
@@ -547,7 +548,7 @@ impl Review {
                 Op::Batch {
                     ops: vec![
                         Op::SetDevelop { id: *id, settings: settings.clone(), label: label.clone(), edited: Some(CLOCK.into()) },
-                        Op::PushHistory { id: *id, step: HistoryStep { label: label.clone(), settings } },
+                        Op::PushHistory { id: *id, step: HistoryStep { label: label.clone(), settings, start: false } },
                     ],
                 }
             })

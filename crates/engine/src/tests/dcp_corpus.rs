@@ -28,7 +28,7 @@ const MAX_LIMIT: f64 = 10.0;
 fn set_dir() -> PathBuf {
     std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("d750-colorchecker")
 }
 

@@ -15,6 +15,24 @@ fn a_lens_without_a_name_is_shown_by_its_range() {
     assert_eq!(super::meta_of(&lightcraft_meta::Metadata::default()).0.lens, "");
 }
 
+/// A file that holds the film camera and lens as its Model and LensModel names the scanner in `lc:scan*`; reading it
+/// again (Reload from Disk, Relink) gives the photo the scanner's camera and lens, a blank one included.
+#[test]
+fn a_probe_prefers_the_recorded_scanner_over_the_film_camera_in_exif() {
+    let film = lightcraft_meta::FilmNotes {
+        scan_camera: Some("Epson V600".into()),
+        scan_lens: Some(String::new()),
+        scan_make: Some("Epson".into()),
+        ..Default::default()
+    };
+    let m = lightcraft_meta::Metadata { model: Some("Pentax K1000".into()), lens_model: Some("SMC 50mm f/2".into()), film, ..Default::default() };
+    let meta = super::meta_of(&m).0;
+    assert_eq!((meta.camera.as_str(), meta.make.as_str(), meta.lens.as_str()), ("Epson V600", "Epson", ""));
+    // a file with no record keeps what its Exif says
+    let plain = lightcraft_meta::Metadata { model: Some("Pentax K1000".into()), ..Default::default() };
+    assert_eq!(super::meta_of(&plain).0.camera, "Pentax K1000");
+}
+
 #[test]
 fn imported_keywords_keep_their_hierarchy() {
     let m = lightcraft_meta::Metadata {
@@ -44,13 +62,76 @@ fn psd_probe_reads_embedded_capture_time_gps_and_title() {
 use super::*;
 use lightcraft_codecs::{ChromaSubsampling, EncodeImage, EncodeMeta, Samples, encode_jpeg};
 
+pub(crate) fn sensor_orf() -> Vec<u8> {
+    orf_strip(8, vec![17; 8 * 8 * 2])
+}
+
+/// Our synthetic lossless strip, following the 12-bit layout in craft-raw's orfc module
+/// (craft-libs#2356). Ten zero residuals per row: six 8-bit codes then four 6-bit codes.
+/// No embedded JPEG, so this also exercises sensor decoding in CI without a camera corpus.
+pub(crate) fn compressed_orf() -> Vec<u8> {
+    let mut strip = vec![0, 0, 0, 0, 1, 0, 0];
+    for _ in 0..8 {
+        strip.extend_from_slice(&[0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x41, 0x04]);
+    }
+    orf_strip(10, strip)
+}
+
+fn orf_strip(width: u32, strip: Vec<u8>) -> Vec<u8> {
+    use craft_tiff::{IfdBuilder, ImageData, TiffWriter, Value, tags as t};
+    let mut raw = IfdBuilder::new();
+    raw.set(t::IMAGE_WIDTH, Value::Long(vec![width]));
+    raw.set(t::IMAGE_LENGTH, Value::Long(vec![8]));
+    raw.set(t::BITS_PER_SAMPLE, Value::Short(vec![16]));
+    raw.set(t::COMPRESSION, Value::Short(vec![1]));
+    raw.set(t::PHOTOMETRIC, Value::Short(vec![1]));
+    raw.set(t::MAKE, Value::Ascii("OLYMPUS IMAGING CORP.".into()));
+    raw.set_image(ImageData::Strips { rows_per_strip: 8, strips: vec![strip] });
+    let mut sensor = TiffWriter::default().write(&[raw]).unwrap();
+    sensor[..4].copy_from_slice(b"IIRO");
+    sensor
+}
+
+#[test]
+fn orf_probes_keep_the_detected_container_when_the_file_is_renamed() {
+    let rgb = vec![128; 48 * 32 * 3];
+    let jpeg = encode_jpeg(&EncodeImage::new(48, 32, 3, Samples::U8(&rgb)), 90, ChromaSubsampling::S420, &EncodeMeta::default()).unwrap();
+    let mut preview = tiff_with_preview_strip(&jpeg, 0, Fixture::default());
+    preview[..4].copy_from_slice(b"IIRO");
+    for (bytes, preview_only) in [(sensor_orf(), false), (preview, true)] {
+        assert_eq!(lightcraft_raw::probe(&bytes), Some(lightcraft_raw::RawFormat::Orf));
+        for name in ["camera.orf", "renamed.dng", "renamed.jpg", "renamed.nef", "renamed"] {
+            let info = probe_bytes(name, &bytes).unwrap();
+            assert_eq!((info.kind, info.format.as_str()), (MediaKind::Raw, "ORF"), "{name}");
+            assert_eq!(info.preview_only.is_some(), preview_only, "{name}");
+            assert_eq!(info.content_hash, Some(lightcraft_preview::hash_bytes(&bytes).to_string()));
+        }
+    }
+}
+
+#[test]
+fn followup_dng_named_orf_keeps_its_detected_format() {
+    let bytes = crate::tests_xmp::synthetic_dng_with(None, Default::default());
+    let info = probe_bytes("sensor.orf", &bytes).unwrap();
+    assert_eq!((info.kind, info.format.as_str()), (MediaKind::Raw, "DNG"));
+    assert_eq!(probe_bytes("sensor.nef", &bytes).unwrap().format, "NEF", "unrelated extension policy is unchanged");
+}
+
+#[test]
+fn followup_rendered_image_named_orf_keeps_its_detected_format() {
+    let image = lightcraft_raster::Rgba8 { width: 2, height: 2, data: vec![[20, 40, 60, 255]; 4] };
+    let bytes = lightcraft_codecs::encode_png(&EncodeImage::rgba8(&image), &EncodeMeta::default()).unwrap();
+    let info = probe_bytes("rendered.orf", &bytes).unwrap();
+    assert_eq!((info.kind, info.format.as_str()), (MediaKind::Image, "PNG"));
+}
+
 #[test]
 fn crw_probes_name_their_camera_from_the_ciff_records() {
     // no Exif in a CRW: the camera and capture time come from the decoder's records, and the catalog's camera
     // string decides the white-balance scale (the D60 has chart-measured matrices, the 10D none)
     let dir = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw");
     for (name, camera, kelvin) in [("crw-canon-eos-d60.crw", "Canon Canon EOS D60", true), ("crw-canon-eos-10d-a.crw", "Canon Canon EOS 10D", false)]
     {
@@ -66,6 +147,69 @@ fn crw_probes_name_their_camera_from_the_ciff_records() {
         let (t, _) = info.as_shot_wb.unwrap();
         assert_eq!(t != 6500.0, kelvin, "{name}: {t}");
     }
+}
+
+/// Issue #4078: a Sony downsized (M / S) ARW stores linear YCbCr already balanced to as shot, so it hands over unit
+/// multipliers. Its As Shot is the white it was balanced to, as for the full-size file with those multipliers, not
+/// the unit multipliers read through the camera's matrices (an ILCE-7M4 file showed 1691 K / -190).
+#[test]
+fn a_pre_balanced_raw_reads_as_shot_from_the_white_it_was_balanced_to() {
+    use lightcraft_raw::{ColorData, RawFormat};
+    let meta = lightcraft_meta::Metadata { make: Some("SONY".into()), model: Some("ILCE-7M4".into()), ..Default::default() };
+    let d65 = lightcraft_color::D65;
+    let mul = [2.2f32, 1.0, 1.6];
+    let full = WbScaleOf::new(RawFormat::Arw, &ColorData::default(), Some(mul), &meta).as_shot(d65);
+    let balanced = ColorData { balanced_with: Some(mul), ..Default::default() };
+    let small = WbScaleOf::new(RawFormat::Arw, &balanced, Some([1.0; 3]), &meta);
+    assert_eq!(small.as_shot(d65), full);
+    // without the white it was balanced to, the unit multipliers read as a warmer, greener white
+    let unit = WbScaleOf::new(RawFormat::Arw, &ColorData::default(), Some([1.0; 3]), &meta).as_shot(d65);
+    assert!(unit.0 < full.0 && unit.1 < full.1, "{unit:?} {full:?}");
+    // a body without measured matrices whose presets give the scale reads the balanced white through them too
+    let g = |r: f32, b: f32| [r / 1024.0, 1.0, b / 1024.0];
+    let presets = lightcraft_raw::kelvin_presets::KelvinPresets::new([
+        (2500.0, g(1336.0, 3672.0)),
+        (3200.0, g(1720.0, 2620.0)),
+        (4500.0, g(2256.0, 1880.0)),
+        (6000.0, g(2680.0, 1544.0)),
+        (8500.0, g(3136.0, 1300.0)),
+    ]);
+    let a99m2 = lightcraft_meta::Metadata { make: Some("SONY".into()), model: Some("ILCA-99M2".into()), ..Default::default() };
+    let with = ColorData { kelvin_presets: presets, ..Default::default() };
+    let daylight = g(2500.0, 1668.0);
+    let full_99 = WbScaleOf::new(RawFormat::Arw, &with, Some(daylight), &a99m2).as_shot(d65);
+    let balanced_99 = ColorData { balanced_with: Some(daylight), ..with.clone() };
+    assert_eq!(WbScaleOf::new(RawFormat::Arw, &balanced_99, Some([1.0; 3]), &a99m2).as_shot(d65), full_99);
+    assert_ne!(WbScaleOf::new(RawFormat::Arw, &with, Some([1.0; 3]), &a99m2).as_shot(d65), full_99);
+    // a recorded balance that is not usable (a zero, negative or non-finite gain) leaves the file's multipliers
+    for bad in [[0.0, 1.0, 1.0], [-2.2, 1.0, 1.6], [f32::NAN, 1.0, 1.6], [f32::INFINITY, 1.0, 1.6]] {
+        let broken = ColorData { balanced_with: Some(bad), ..Default::default() };
+        assert_eq!(WbScaleOf::new(RawFormat::Arw, &broken, Some(mul), &meta).as_shot(d65), full, "{bad:?}");
+    }
+}
+
+/// With an imported camera profile the scale has no white of its own and reads As Shot from the profile's matrices:
+/// a pre-balanced raw's is the white its samples were balanced to there too, not the unit multipliers'.
+#[test]
+fn a_pre_balanced_raw_under_a_camera_profile_reads_the_white_it_was_balanced_to() {
+    use lightcraft_raw::ColorData;
+    let camera = lightcraft_raw::spectral::find(Some("SONY"), "ILCE-7M4").unwrap();
+    // a colour model with matrices, standing in for an imported profile's
+    let mut color = ColorData::default();
+    assert!(camera.fill(&mut color));
+    let mul = [2.2f32, 1.0, 1.6];
+    let unit = lightcraft_raw::color::as_shot_white_of(&color, Some([1.0; 3]));
+    let balanced = ColorData { balanced_with: Some(mul), ..color.clone() };
+    let white = super::load::balanced_white(&balanced, unit);
+    assert_eq!(white, lightcraft_raw::color::as_shot_white_of(&color, Some(mul)));
+    assert_ne!(white, unit);
+    // nothing recorded, or nothing usable: the white given
+    assert_eq!(super::load::balanced_white(&color, unit), unit);
+    let broken = ColorData { balanced_with: Some([0.0, 1.0, 1.0]), ..color.clone() };
+    assert_eq!(super::load::balanced_white(&broken, unit), unit);
+    // the file's own as-shot tag comes first
+    let tagged = ColorData { as_shot_neutral: Some([0.5, 1.0, 0.7]), ..balanced };
+    assert_eq!(super::load::balanced_white(&tagged, unit), lightcraft_raw::color::as_shot_white_of(&tagged, None));
 }
 
 /// Which white-balance scale a raw gets (issue #730): a file with matrices of its own is absolute from them; a
@@ -91,11 +235,11 @@ fn white_balance_scale_follows_the_files_matrices_then_the_cameras() {
         let (t, tint) = xy_to_temp_tint(d65);
         (t.round(), tint.round())
     });
-    // a camera without measured matrices: relative, whatever the multipliers
-    let a7m2 = WbScaleOf::new(RawFormat::Arw, &ColorData::default(), mul, &meta("SONY", "ILCE-7M2"));
-    assert!(a7m2.relative && !a7m2.legacy_relative && a7m2.scale_white.is_none());
-    assert_eq!(a7m2.as_shot(d65), (6500.0, 0.0));
-    assert!(lightcraft_catalog::relative_wb_camera("ARW", "SONY ILCE-7M2"));
+    // a camera without measured matrices: relative, whatever the multipliers (SR2 decodes as Arw)
+    let r1 = WbScaleOf::new(RawFormat::Arw, &ColorData::default(), mul, &meta("SONY", "DSC-R1"));
+    assert!(r1.relative && !r1.legacy_relative && r1.scale_white.is_none());
+    assert_eq!(r1.as_shot(d65), (6500.0, 0.0));
+    assert!(lightcraft_catalog::relative_wb_camera("SR2", "SONY DSC-R1"));
     // a camera without matrices whose presets give the scale: Kelvin through them, Sony's daylight preset as
     // 5500 K or so; without presets in the file the scale is Kelvin still, the white the tags' (D65)
     let g = |r: f32, b: f32| [r / 1024.0, 1.0, b / 1024.0];
@@ -130,7 +274,7 @@ fn white_balance_scale_follows_the_files_matrices_then_the_cameras() {
     let bare = WbScaleOf::new(RawFormat::Arw, &ColorData::default(), mul, &meta("SONY", "ILCA-99M2"));
     assert!(bare.legacy_relative && bare.scale_white.is_none());
     // presets in a file of a camera not listed: relative, as the catalog decides from the camera alone
-    let other = WbScaleOf::new(RawFormat::Arw, &with, mul, &meta("SONY", "ILCE-1"));
+    let other = WbScaleOf::new(RawFormat::Arw, &with, mul, &meta("SONY", "DSC-R1"));
     assert!(other.relative && other.scale_white.is_none());
     let unknown = WbScaleOf::new(RawFormat::Nef, &ColorData::default(), mul, &lightcraft_meta::Metadata::default());
     assert!(unknown.relative && unknown.as_shot(d65) == (6500.0, 0.0));
@@ -175,9 +319,9 @@ fn a_fujifilm_x_trans_iii_raf_reads_kelvin_through_its_neutral_pair() {
 }
 
 /// A merged DNG (Photo Merge) of a raw without colour matrices shows the As Shot temperature and tint its source
-/// shows, on every scale: through the measured matrices (ILCE-7M3), through the presets (ILCA-99M2), the relative
-/// scale's 6500 K / 0 (ILCE-7M2) and a file's own white (an unfitted format). Merges of real ILCE-7M3 brackets
-/// opened at 6113–7307 K / +115 where the ARWs show 3932–5268 K / +7.
+/// shows, on every scale: through the measured matrices (ILCE-7M3 and the RX1RM3 with AnalogBalance), through the
+/// presets (ILCA-99M2), the relative scale's 6500 K / 0 (DSC-R1) and a file's own white (an unfitted format).
+/// Merges of real ILCE-7M3 brackets opened at 6113–7307 K / +115 where the ARWs show 3932–5268 K / +7.
 #[test]
 fn a_merged_dng_shows_the_white_balance_its_source_shows() {
     use lightcraft_raw::{ColorData, RawFormat};
@@ -191,10 +335,24 @@ fn a_merged_dng_shows_the_white_balance_its_source_shows() {
         (8500.0, g(3136.0, 1300.0)),
     ]);
     let with_presets = ColorData { kelvin_presets: presets, ..Default::default() };
+    let rx1rm3 = meta("SONY", "DSC-RX1RM3");
+    let sensor_wb = [2.2929688f32, 1.0, 1.8417969];
+    let remaining_wb = [1.7126185f32, 1.0, 0.4980195];
+    let analog_balance = std::array::from_fn(|i| f64::from(sensor_wb[i]) / f64::from(remaining_wb[i]));
+    let balanced = ColorData { analog_balance: Some(analog_balance), ..Default::default() };
+    let camera = lightcraft_raw::spectral::find(rx1rm3.make.as_deref(), "DSC-RX1RM3").unwrap();
+    let expected = lightcraft_raw::spectral::as_shot_white_through(camera, &ColorData::default(), Some(sensor_wb)).unwrap();
+    let scale = WbScaleOf::new(RawFormat::Arw, &balanced, Some(remaining_wb), &rx1rm3);
+    let actual = scale.scale_white.unwrap();
+    assert!((actual.x - expected.x).abs() < 1e-6 && (actual.y - expected.y).abs() < 1e-6, "{actual:?} vs {expected:?}");
+
     let cases = [
         (RawFormat::Arw, ColorData::default(), [2.5039f32, 1.0, 1.5078], meta("SONY", "ILCE-7M3")),
+        // Downsized lossless ARWs already carry the shot balance, so their remaining gains are unit.
+        (RawFormat::Arw, ColorData { analog_balance: Some([2.2, 1.0, 1.6]), ..Default::default() }, [1.0; 3], meta("SONY", "ILCE-7M4")),
+        (RawFormat::Arw, balanced, remaining_wb, rx1rm3),
         (RawFormat::Arw, with_presets, g(2500.0, 1668.0), meta("SONY", "ILCA-99M2")),
-        (RawFormat::Arw, ColorData::default(), [2.2, 1.0, 1.6], meta("SONY", "ILCE-7M2")),
+        (RawFormat::Arw, ColorData::default(), [2.2, 1.0, 1.6], meta("SONY", "DSC-R1")),
         (RawFormat::Rw2, ColorData::default(), [2.0, 1.0, 1.4], meta("Panasonic", "DC-G9")),
     ];
     for (format, color, mul, meta) in cases {
@@ -202,6 +360,7 @@ fn a_merged_dng_shows_the_white_balance_its_source_shows() {
         let source = WbScaleOf::new(format, &color, Some(mul), &meta);
         let t = lightcraft_raw::color::camera_transform_of(&color, own);
         let dng = crate::camera_preview::dng_colour(&color, &source.dng_white(&color, own), &t, None).unwrap();
+        assert_eq!(dng.analog_balance, color.analog_balance);
         let merged = WbScaleOf::new(RawFormat::Dng, &dng, None, &meta);
         let shown = source.as_shot(own);
         assert_eq!(merged.as_shot(lightcraft_raw::color::as_shot_white_of(&dng, None)), shown, "{:?}", meta.model);
@@ -584,6 +743,83 @@ fn coarse_binning_keeps_specular_points_neutral() {
     assert!(worst < 1.12, "green speckles: green {worst:.2}× the other channels");
 }
 
+/// An import that adds files where they are describes a raw from its headers: the same as
+/// reading all of it, but without a content hash; a file too small to gain is read whole.
+#[test]
+fn header_probe_describes_a_raw_as_reading_all_of_it_does() {
+    let dir = crate::tests_xmp::temp_dir("header-probe");
+    let (w, h) = (2000usize, 1500usize);
+    let mut x = 0x9e37_79b9u32;
+    let data: Vec<u16> = (0..w * h)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            256 + (x % 15000) as u16
+        })
+        .collect();
+    let meta = lightcraft_meta::Metadata {
+        make: Some("Example".into()),
+        model: Some("Camera".into()),
+        keywords: vec!["Travel".into()],
+        ..Default::default()
+    };
+    let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4"/></rdf:RDF></x:xmpmeta>"#;
+    let bytes = crate::tests_xmp::synthetic_dng_of(w, h, "RGGB", data, Some(xmp), meta);
+    assert!(bytes.len() as u64 > PARTIAL_MIN, "{} bytes", bytes.len());
+    let big = dir.join("big.dng");
+    std::fs::write(&big, &bytes).unwrap();
+    let big = big.to_string_lossy();
+    assert!(probe_partial(&big).unwrap().is_some(), "described from its headers");
+    let partial = fs_header_probe()(&big).unwrap();
+    let whole = probe_file(&big).unwrap();
+    assert!(whole.content_hash.is_some() && partial.content_hash.is_none());
+    assert!(partial.sparse_header && !whole.sparse_header);
+    assert!(partial.file_modified.is_some(), "the file's date, as a whole read gives it");
+    assert!(partial.file_modified_stamp.is_some());
+    assert_eq!(partial.file_modified_stamp, whole.file_modified_stamp);
+    assert_eq!(format!("{partial:?}"), format!("{:?}", ProbeInfo { content_hash: None, sparse_header: true, ..whole }));
+    assert_eq!(partial.meta.camera, "Example Camera");
+    assert!(partial.xmp.is_some_and(|x| x.contains("Rating")));
+    let small = dir.join("small.dng");
+    std::fs::write(&small, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    let small = small.to_string_lossy();
+    assert!(probe_partial(&small).unwrap().is_none());
+    let fallback = fs_header_probe()(&small).unwrap();
+    assert!(fallback.content_hash.is_some() && !fallback.sparse_header, "read whole, hashed");
+    assert!(fs_header_probe()(&dir.join("gone.dng").to_string_lossy()).is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The header probe opens a photo as the whole probe does (#3703): a FIFO in a photo's place is
+/// refused, not waited on for a writer that never comes, and so is a folder.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn the_header_probe_refuses_a_fifo_or_a_folder_without_waiting() {
+    let dir = std::env::temp_dir().join(format!("lc-header-probe-fifo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let fifo = dir.join("pipe.dng");
+    // (no unsafe code in this crate: the coreutils tool makes the FIFO)
+    if !std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success()) {
+        let _ = std::fs::remove_dir_all(&dir);
+        lightcraft_testkit::skip!(System, "no mkfifo");
+        return;
+    }
+    let paths = [fifo.to_string_lossy().to_string(), dir.to_string_lossy().to_string()];
+    // (on a thread: a probe that waits for a writer fails the test instead of hanging it)
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(paths.map(|p| (probe_partial(&p).ok().flatten().is_some(), fs_header_probe()(&p))));
+    });
+    let results = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the probe waited for a writer");
+    for (described, probed) in results {
+        assert!(!described, "not described from its headers");
+        assert!(probed.is_err_and(|e| e.contains("not a regular file")), "refused");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A neutral scene (`level` white balanced, at sub-pixel positions) as `tests_xmp::synthetic_dng_of`'s RGGB DNG
 /// (as-shot neutral 0.5 : 1 : 0.7) records it: through a lens (each pixel the mean of its area, then a binomial
 /// blur of about a pixel), divided by the white balance, clipped at the white level.
@@ -936,7 +1172,7 @@ fn corpus_a7cr_warp_keeps_coordinates_after_orientation_and_resizing() {
     use lightcraft_pipeline::optics::Warp;
     let root = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"));
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"));
     for name in ["arw-sony-a7cr-compressed.arw", "arw-sony-a7cr-lossless-l.arw"] {
         let Ok(mut bytes) = std::fs::read(root.join("raw").join(name)) else { continue };
         let off = lightcraft_raw::probe_info(&bytes).unwrap();
@@ -981,7 +1217,7 @@ fn corpus_a7cr_warp_keeps_coordinates_after_orientation_and_resizing() {
 fn corpus_rw2_distortion_matches_the_camera_jpeg() {
     let dir = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw");
     let Ok(gh1) = std::fs::read(dir.join("rw2-panasonic-gh1.rw2")) else {
         lightcraft_testkit::skip!(Corpus, "{} absent", dir.display());
@@ -1067,6 +1303,15 @@ pub(crate) fn cr3_with_preview(w: u32, h: u32) -> Vec<u8> {
     b.extend_from_slice(&(jpeg.len() as u32).to_be_bytes());
     b.extend_from_slice(&jpeg);
     b
+}
+
+/// A preview-only CR3 large enough for the sparse filesystem probe. The media data box
+/// extends to EOF and holds no referenced samples, so the planner can skip its payload.
+pub(crate) fn sparse_cr3_with_preview() -> Vec<u8> {
+    let mut bytes = cr3_with_preview(96, 64);
+    bytes.extend_from_slice(b"\0\0\0\0mdat");
+    bytes.resize(PARTIAL_MIN as usize + 1, 0);
+    bytes
 }
 
 /// [`cr3_with_preview`] plus a full-size CRX raw track whose `CMP1` coding header is garbage:
@@ -1190,12 +1435,9 @@ fn dng_preview_corrections_leave_the_render_source_uncorrected() {
     assert_eq!(info.camera_tone, expected.camera_tone, "the file's own tone is preserved");
 }
 
-/// A camera JPEG made from the corrected scene teaches one tone to the DNG's existing fit.
-/// The source pixels stay uncorrected, including when the file is rotated.
-#[test]
-fn dng_lens_corrected_preview_teaches_one_tone_without_baking_in_the_lens() {
-    use lightcraft_color::{REC2020, SRGB, luminance_2020, transfer::linear_to_srgb};
-    use lightcraft_raw::{Opcode, Orientation};
+fn dng_fit_scene() -> lightcraft_raw::RawImage {
+    use lightcraft_color::REC2020;
+    use lightcraft_raw::Opcode;
     let (w, h) = (384usize, 256usize);
     let data = (0..w * h)
         .map(|i| {
@@ -1217,12 +1459,16 @@ fn dng_lens_corrected_preview_teaches_one_tone_without_baking_in_the_lens() {
         as_shot_neutral: Some([1.0; 3]),
         ..Default::default()
     };
-    let plain = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
     raw.opcodes.list3 = vec![
         Opcode::FixVignetteRadial { k: [0.8, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5] },
         Opcode::WarpRectilinear { planes: vec![[0.7, 0.2, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] },
     ];
-    let t = lightcraft_raw::color::camera_transform(&raw, lightcraft_raw::color::as_shot_white_xy(&raw));
+    raw
+}
+
+fn dng_fit_jpeg(raw: &lightcraft_raw::RawImage) -> Vec<u8> {
+    use lightcraft_color::{REC2020, SRGB, luminance_2020, transfer::linear_to_srgb};
+    let t = lightcraft_raw::color::camera_transform(raw, lightcraft_raw::color::as_shot_white_xy(raw));
     let corrected = raw.develop(lightcraft_raw::Method::Bilinear).unwrap();
     let to_srgb = REC2020.to_space(&SRGB);
     let pixels: Vec<u8> = corrected
@@ -1235,27 +1481,65 @@ fn dng_lens_corrected_preview_teaches_one_tone_without_baking_in_the_lens() {
             to_srgb.apply_f32(p.map(|v| v * gain)).map(|v| (255.0 * linear_to_srgb(v).clamp(0.0, 1.0)).round() as u8)
         })
         .collect();
-    let image = lightcraft_codecs::EncodeImage::new(w as u32, h as u32, 3, lightcraft_codecs::Samples::U8(&pixels));
-    let jpeg = lightcraft_codecs::encode_jpeg(&image, 98, lightcraft_codecs::ChromaSubsampling::S444, &Default::default()).unwrap();
+    let image = lightcraft_codecs::EncodeImage::new(raw.width as u32, raw.height as u32, 3, lightcraft_codecs::Samples::U8(&pixels));
+    lightcraft_codecs::encode_jpeg(&image, 98, lightcraft_codecs::ChromaSubsampling::S444, &Default::default()).unwrap()
+}
+
+/// A DNG with `jpeg` as its preview. `application` is the preview's `PreviewApplicationName`; a camera's JPEG has none.
+fn dng_with_preview(raw: &lightcraft_raw::RawImage, jpeg: &[u8], xmp: Option<String>, application: Option<&str>) -> Vec<u8> {
+    let mut file = lightcraft_raw::write_dng(raw, &lightcraft_raw::DngWriteOptions { xmp, ..Default::default() }).unwrap();
+    // Append a preview IFD to the little-endian DNG written above.
+    let root = u32::from_le_bytes(file[4..8].try_into().unwrap()) as usize;
+    let count = u16::from_le_bytes(file[root..root + 2].try_into().unwrap()) as usize;
+    let next = root + 2 + 12 * count;
+    let start = file.len() as u32;
+    file[next..next + 4].copy_from_slice(&start.to_le_bytes());
+    let entries = 4 + u16::from(application.is_some());
+    let jpeg_at = start + 2 + u32::from(entries) * 12 + 4;
+    file.extend(entries.to_le_bytes());
+    for (tag, value) in [(256u16, raw.width as u32), (257, raw.height as u32), (0x201, jpeg_at), (0x202, jpeg.len() as u32)] {
+        file.extend(tag.to_le_bytes());
+        file.extend(4u16.to_le_bytes());
+        file.extend(1u32.to_le_bytes());
+        file.extend(value.to_le_bytes());
+    }
+    // ASCII with its NUL, after the JPEG when it doesn't fit in the entry
+    let name = application.map(|name| [name.as_bytes(), &[0]].concat());
+    if let Some(name) = &name {
+        file.extend(50966u16.to_le_bytes());
+        file.extend(2u16.to_le_bytes());
+        file.extend((name.len() as u32).to_le_bytes());
+        if name.len() <= 4 {
+            let mut inline = [0; 4];
+            inline[..name.len()].copy_from_slice(name);
+            file.extend(inline);
+        } else {
+            file.extend((jpeg_at + jpeg.len() as u32).to_le_bytes());
+        }
+    }
+    file.extend(0u32.to_le_bytes());
+    file.extend(jpeg);
+    if let Some(name) = name.filter(|name| name.len() > 4) {
+        file.extend(name);
+    }
+    file
+}
+
+const CONVERTER: Option<&str> = Some("Adobe DNG Converter");
+
+/// A camera JPEG made from the corrected scene teaches one tone to the DNG's existing fit.
+/// The source pixels stay uncorrected, including when the file is rotated.
+#[test]
+fn dng_lens_corrected_preview_teaches_one_tone_without_baking_in_the_lens() {
+    use lightcraft_raw::Orientation;
+    let mut raw = dng_fit_scene();
+    let mut plain = raw.clone();
+    plain.opcodes.list3.clear();
+    let plain = lightcraft_raw::write_dng(&plain, &Default::default()).unwrap();
+    let jpeg = dng_fit_jpeg(&raw);
     for orientation in [Orientation::Normal, Orientation::Rotate90] {
         raw.orientation = orientation;
-        let mut file = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
-        // Append a preview IFD to the little-endian DNG written above.
-        let root = u32::from_le_bytes(file[4..8].try_into().unwrap()) as usize;
-        let count = u16::from_le_bytes(file[root..root + 2].try_into().unwrap()) as usize;
-        let next = root + 2 + 12 * count;
-        let start = file.len() as u32;
-        file[next..next + 4].copy_from_slice(&start.to_le_bytes());
-        let jpeg_at = start + 2 + 4 * 12 + 4;
-        file.extend(4u16.to_le_bytes());
-        for (tag, value) in [(256u16, w as u32), (257, h as u32), (0x201, jpeg_at), (0x202, jpeg.len() as u32)] {
-            file.extend(tag.to_le_bytes());
-            file.extend(4u16.to_le_bytes());
-            file.extend(1u32.to_le_bytes());
-            file.extend(value.to_le_bytes());
-        }
-        file.extend(0u32.to_le_bytes());
-        file.extend(&jpeg);
+        let file = dng_with_preview(&raw, &jpeg, None, None);
         let (source, info) = load_bytes(&file, 96).unwrap();
         let tone = info.camera_tone.expect("one DNG look fitted to the lens-corrected preview");
         let target = 1.0 - (-3.0f32 * 0.18).exp();
@@ -1263,6 +1547,119 @@ fn dng_lens_corrected_preview_teaches_one_tone_without_baking_in_the_lens() {
         let expected = load_bytes(&plain, 96).unwrap().0.into_oriented(orientation);
         assert_eq!(source.data, expected.data, "the editable source is not lens-corrected");
     }
+}
+
+fn dng_packet(fields: &str) -> String {
+    format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+            <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+            xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" {fields}/></rdf:RDF></x:xmpmeta>"#
+    )
+}
+
+fn dng_edit() -> String {
+    dng_packet(r#"crs:HasSettings="True" crs:CameraProfile="Adobe Standard" crs:Exposure2012="+1.02" crs:Shadows2012="66" crs:Highlights2012="-73""#)
+}
+
+/// The same settings apply in both imports. Only embedded edits suggest a converter's JPEG already shows them.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dng_preview_fit_distinguishes_embedded_edits_from_a_sidecar() {
+    let raw = dng_fit_scene();
+    let jpeg = dng_fit_jpeg(&raw);
+    let edited = dng_edit();
+    let unedited = dng_with_preview(&raw, &jpeg, None, CONVERTER);
+    let file = dng_with_preview(&raw, &jpeg, Some(edited.clone()), CONVERTER);
+    let dir = crate::tests_xmp::temp_dir("dng-fit-sidecar");
+    let path = dir.join("shot.dng");
+    std::fs::write(&path, unedited).unwrap();
+    std::fs::write(path.with_extension("xmp"), &edited).unwrap();
+    std::fs::write(dir.join("embedded.dng"), &file).unwrap();
+    let mut session = crate::Session::new().with_fs();
+    session.execute("library.import", &serde_json::json!({"paths": [dir]})).unwrap();
+    let photos: Vec<_> = session.catalog.photos().map(|photo| photo.id).collect();
+    assert_eq!(photos.len(), 2);
+    for id in photos {
+        let photo = session.catalog.photo(id).unwrap();
+        let sidecar = photo.file_name == "shot.dng";
+        let light = &photo.develop.light;
+        assert_eq!((light.exposure, light.shadows, light.highlights), (1.02, 66.0, -73.0));
+        let loaded = session.render_job(id, 96, 96, false, true).unwrap().run().loaded.unwrap();
+        let info = loaded.info.as_ref().unwrap();
+        assert_eq!(info.camera_tone.is_some(), sidecar, "only a sidecar leaves the camera JPEG usable");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Without a preview the fit has nothing to learn from, so embedded edits change nothing about the starting look.
+#[test]
+fn dng_embedded_develop_edits_without_a_preview_keep_the_plain_look() {
+    let raw = dng_fit_scene();
+    let file = lightcraft_raw::write_dng(&raw, &lightcraft_raw::DngWriteOptions { xmp: Some(dng_edit()), ..Default::default() }).unwrap();
+    let info = load_bytes(&file, 96).unwrap().1;
+    assert!(info.camera_tone.is_none());
+    assert!(info.default_tone.is_none(), "no preview could have shown the edits");
+}
+
+#[test]
+fn dng_embedded_develop_edits_prevent_preview_fitting() {
+    use lightcraft_develop::{DevelopSettings, Process};
+    use lightcraft_raw::{dcp::DcpProfile, profile::ToneCurve};
+    let mut raw = dng_fit_scene();
+    raw.metadata.make = Some("Panasonic".into());
+    raw.metadata.model = Some("DC-S9".into());
+    let dcp = DcpProfile { name: "Tone test".into(), camera_model: "DC-S9".into(), color: raw.color.clone(), default_black_render: 0 };
+    let jpeg = dng_fit_jpeg(&raw);
+    let edited = dng_edit();
+    let unedited = dng_with_preview(&raw, &jpeg, None, CONVERTER);
+    let (plain, info) = load_bytes(&unedited, 96).unwrap();
+    let fit = info.camera_tone.expect("the same JPEG can teach a tone curve without develop edits");
+    assert!(info.default_tone.is_none());
+    assert!(super::load_bytes_with(&unedited, 96, Some(&dcp)).unwrap().1.camera_tone.is_some(), "the imported profile can keep the fit");
+    for fields in [
+        r#"xmp:Rating="4""#,
+        r#"crs:AlreadyApplied="True" crs:Exposure2012="1.02""#,
+        r#"crs:HasSettings="True" crs:ProcessVersion="11.0" crs:Exposure2012="0" crs:Shadows2012="0"
+            crs:Highlights2012="0" crs:WhiteBalance="As Shot" crs:Sharpness="40" crs:ColorGradeBlending="50""#,
+    ] {
+        let info = load_bytes(&dng_with_preview(&raw, &jpeg, Some(dng_packet(fields)), CONVERTER), 96).unwrap().1;
+        assert_eq!(info.camera_tone, Some(fit));
+        assert!(info.default_tone.is_none());
+    }
+    // Settings saved into a camera's DNG leave its own JPEG, which shows none of them.
+    for application in [None, Some("")] {
+        let info = load_bytes(&dng_with_preview(&raw, &jpeg, Some(edited.clone()), application), 96).unwrap().1;
+        assert_eq!(info.camera_tone, Some(fit), "{application:?}");
+        assert!(info.default_tone.is_none(), "{application:?}");
+    }
+    // A name short enough to sit in the tag's entry counts too.
+    let info = load_bytes(&dng_with_preview(&raw, &jpeg, Some(edited.clone()), Some("LR")), 96).unwrap().1;
+    assert!(info.camera_tone.is_none());
+    let file = dng_with_preview(&raw, &jpeg, Some(edited.clone()), CONVERTER);
+    let (source, info) = load_bytes(&file, 96).unwrap();
+    assert_eq!(source.data, plain.data);
+    assert!(info.camera_tone.is_none(), "neither tone nor chroma is fitted to the edited preview");
+    assert!(super::load_bytes_with(&file, 96, Some(&dcp)).unwrap().1.camera_tone.is_none(), "the kept-tone fit is skipped too");
+    let ev = lightcraft_pipeline::default_tone::camera_ev("Panasonic", "DC-S9");
+    assert_eq!(info.default_tone, Some(ev));
+    let at = |process: Process| DevelopSettings { process: process.version(), ..Default::default() };
+    let v18 = lightcraft_pipeline::finish::base_tone(&at(Process::V18), &info, 1.0);
+    assert!((v18.apply(0.18) - lightcraft_pipeline::default_tone::curve(ev).unwrap().apply(0.18)).abs() < 0.01);
+    assert!(lightcraft_pipeline::default_tone::for_source(&at(Process::V17), &info).is_none());
+
+    raw.color.profile.tone_curve = ToneCurve::from_tag(&[0.0, 0.0, 1.0, 1.0]);
+    let file = dng_with_preview(&raw, &jpeg, Some(edited.clone()), CONVERTER);
+    assert_eq!(load_bytes(&file, 96).unwrap().1.default_tone, Some(ev), "an identity tone curve has no base contrast");
+    raw.color.profile.tone_curve = ToneCurve::from_tag(&[0.0, 0.0, 0.18, 0.4, 1.0, 1.0]);
+    let file = dng_with_preview(&raw, &jpeg, Some(edited), CONVERTER);
+    let info = load_bytes(&file, 96).unwrap().1;
+    assert!(info.default_tone.is_none());
+    assert!((info.camera_tone.unwrap().apply(0.18) - 0.4).abs() < 0.01);
+    let mut dcp = dcp;
+    dcp.color.profile.tone_curve = ToneCurve::from_tag(&[0.0, 0.0, 0.18, 0.45, 1.0, 1.0]);
+    let info = super::load_bytes_with(&file, 96, Some(&dcp)).unwrap().1;
+    assert!(info.default_tone.is_none() && info.camera_tone_rgb);
+    assert!((info.camera_tone.unwrap().apply(0.18) - 0.45).abs() < 0.01);
 }
 
 /// A look fitted to a camera's JPEG, as `camera_preview` makes them: its rows don't sum to one, so the camera's
@@ -1327,6 +1724,28 @@ fn camera_look_in_lanes_matches_pixel_by_pixel() {
     let m = colour.matrix.to_f32();
     for (p, got) in img.data.iter().zip(&lanes.data) {
         assert_eq!(got.map(f32::to_bits), colour.pixel(&m, *p).map(f32::to_bits), "{p:?}");
+    }
+}
+
+/// A decode for a measured look keeps the channel a saturated colour has below 0, so the camera colour comes back out of
+/// the pixels. Clipping the channel would give another colour.
+#[test]
+fn a_decode_for_a_look_gives_back_saturated_camera_colours() {
+    let matrix = crate::camera_profiles::get("X-T4").expect("the bundled X-T4 profile").matrix();
+    let wb = [1.9, 1.0, 1.6];
+    let camera =
+        lightcraft_pipeline::looks::CameraRgb { model: "X-T4".into(), matrix: matrix.to_f32(), hue_sat: None, deferred: true, exposure: 1.0 };
+    let inverse = camera.inverse().unwrap();
+    let saturated = [[0.10f32, 0.35, 0.08], [0.50, 0.30, 0.05], [0.02, 0.30, 0.35]];
+    let mut kept = Rgb32f::from_fn(3, 1, |x, _| std::array::from_fn(|k| saturated[x][k] / wb[k]));
+    CameraColourModel { wb, matrix, gain: 1.0, tables: None, hue_sat: None }.apply(&mut kept);
+    let mut clipped = kept.clone();
+    clipped.map_in_place(|rgb| rgb.map(|v| v.max(0.0)));
+    let error = |img: &Rgb32f, x: usize| (0..3).map(|k| (inverse.camera_rgb(img.data[x])[k] - saturated[x][k]).abs()).fold(0.0f32, f32::max);
+    for x in 0..3 {
+        assert!(kept.data[x].iter().any(|v| *v < 0.0), "outside Rec.2020: {:?}", kept.data[x]);
+        assert!(error(&kept, x) < 1e-5, "{:?} comes back {:?}", saturated[x], inverse.camera_rgb(kept.data[x]));
+        assert!(clipped.data[x].iter().all(|v| *v >= 0.0) && error(&clipped, x) > 0.01, "clipped, it doesn't");
     }
 }
 
@@ -1510,7 +1929,7 @@ fn rendered_colour_is_continuous_where_a_second_channel_clips() {
 fn corpus_clipped_sky_beside_a_tree_has_no_coloured_halo() {
     let dir = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw");
     let Ok(bytes) = std::fs::read(dir.join("arw-sony-a7rm4-14bit-compressed.arw")) else {
         lightcraft_testkit::skip!(Corpus, "{} absent", dir.display());
@@ -1800,6 +2219,39 @@ fn dng_gain_table_map_renders_when_asked() {
     assert!(!lightcraft_pipeline::local_tone::enabled(&jpeg, &s));
 }
 
+/// Import learns from the file's header alone whether a raw is an Apple ProRAW carrying its gain
+/// table map, which turns Camera local tone mapping on in its defaults (`Photo::camera_defaults`).
+/// Another DNG with a map keeps it off (rendering the map runs the scene-linear stage on the CPU).
+#[test]
+fn probing_a_dng_tells_whether_it_is_a_proraw_with_a_gain_table_map() {
+    use lightcraft_raw::gaintable::GainTableMap;
+    let plain = crate::tests_xmp::synthetic_dng_with(None, Default::default());
+    let mut raw = lightcraft_raw::decode(&plain).unwrap();
+    raw.color.profile.gain_table_map = Some(GainTableMap {
+        points_v: 1,
+        points_h: 1,
+        points_n: 1,
+        spacing_v: 1.0,
+        spacing_h: 1.0,
+        origin_v: 0.0,
+        origin_h: 0.0,
+        weights: [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.0, 0.0],
+        gamma: 1.0,
+        gains: vec![2.0],
+    });
+    // each negative case differs from the ProRAW by one thing: the tone curve, or the camera's make
+    raw.metadata.make = Some("Apple".into());
+    let no_curve = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
+    raw.color.profile.tone_curve = Some(lightcraft_raw::profile::ToneCurve { points: vec![[0.0, 0.0], [0.5, 0.3], [1.0, 1.0]] });
+    let proraw = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
+    raw.metadata.make = Some("Example Camera".into());
+    let other_camera = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
+    assert!(probe_bytes("a.dng", &proraw).unwrap().proraw_local_tone, "Apple ProRAW");
+    assert!(!probe_bytes("b.dng", &other_camera).unwrap().proraw_local_tone, "another camera's DNG with a map");
+    assert!(!probe_bytes("c.dng", &no_curve).unwrap().proraw_local_tone, "Apple without the ProRAW tone curve");
+    assert!(!probe_bytes("d.dng", &plain).unwrap().proraw_local_tone, "no map");
+}
+
 #[test]
 fn unsupported_raw_falls_back_to_embedded_preview() {
     let b = cr3_with_preview(48, 32);
@@ -1840,12 +2292,17 @@ fn unsupported_raw_imports_as_preview_only_and_survives_reopen() {
     assert_eq!(p.kind, MediaKind::Raw, "still a raw file (filters, Convert to DNG…)");
     assert!(!p.develops_raw());
     // rendered like the JPEG it is: relative white balance, display tone curve, no raw defaults
-    assert_eq!(SourceInfo { native_long: None, ..crate::media::source_info(&p) }, SourceInfo::default());
+    assert_eq!(SourceInfo { native_long: None, native_size: None, ..crate::media::source_info(&p) }, SourceInfo::default());
     assert_eq!(*p.develop, lightcraft_develop::DevelopSettings::default());
     assert!(s.render_job(id, 48, 48, false, true).unwrap().run().rendered.is_ok());
     // agents see it
     let q = s.execute("catalog.query", &json!({"filter": {}})).unwrap();
+    assert_eq!(q["photos"][0]["path"], json!(path));
     assert_eq!(q["photos"][0]["previewOnly"], json!(why), "{q}");
+    // a sample could help; a session that checks files synchronously looks for no original during a query, so
+    // whether this one is there is not known (#650)
+    assert!(q["photos"][0]["previewOnlySample"]["url"].is_string(), "{q}");
+    assert!(q["photos"][0]["previewOnlySample"]["originalFound"].is_null(), "{q}");
     let i = s.execute("photo.inspect", &json!({"id": id.0})).unwrap();
     assert_eq!(i["preview_only"], json!(why), "{i}");
     // a library reopen keeps it
@@ -2013,6 +2470,14 @@ fn gopro_vc5_dng_imports_and_fails_to_load_with_a_clear_reason() {
     assert!(e.contains("GoPro VC-5") && e.contains("not decoded yet"), "{e}");
 }
 
+#[test]
+fn a_damaged_raw_without_a_preview_is_not_called_unsupported() {
+    let err = |e| super::probe::no_preview_error(&preview_reason(b"x", e).unwrap_or_default());
+    let damaged = err(lightcraft_raw::RawError::Corrupt("bad strip".into()));
+    assert!(damaged.contains("bad strip") && !damaged.contains("unsupported") && !damaged.contains("corrupt raw data"), "{damaged}");
+    assert!(err(lightcraft_raw::RawError::Unsupported("odd variant".into())).starts_with("unsupported raw (odd variant)"));
+}
+
 /// Any failure of a recognised raw (not only an unsupported variant) can fall back to its preview;
 /// CR3 keeps its own wording.
 #[test]
@@ -2025,6 +2490,182 @@ fn decode_failures_of_recognised_raws_may_fall_back_to_the_preview() {
     assert!(preview_reason(b"x", RawError::Tiff(craft_tiff::TiffError::MissingTag(256))).is_ok());
     assert!(preview_reason(b"x", RawError::NotRaw).is_err());
     assert!(preview_reason(cr3, RawError::Corrupt("bad".into())).is_ok_and(|w| w.starts_with("CR3 ")));
+    let damaged = |bytes: &[u8], e| preview_reason(bytes, e).is_ok_and(|w| preview_only_damaged(&w));
+    assert!(damaged(b"x", RawError::Corrupt("bad strip".into())));
+    assert!(damaged(b"x", RawError::Tiff(craft_tiff::TiffError::Truncated(8))));
+    assert!(!damaged(b"x", RawError::Unsupported("x".into())));
+    assert!(!damaged(b"x", RawError::Limit("too big")));
+    assert!(!damaged(b"x", RawError::Tiff(craft_tiff::TiffError::MissingTag(256))));
+    assert!(!damaged(cr3, RawError::Corrupt("bad".into())));
+}
+
+/// A sample file is asked for only where one helps: the stored reason of an unsupported variant (CR3 too) reads
+/// back as one; that of every other decoder failure (damage, an invalid structure, a size limit, any CR3 failure),
+/// also as earlier versions stored it, or a codec refused for licensing does not.
+#[test]
+fn a_sample_is_asked_for_only_for_an_unsupported_variant() {
+    use super::{PreviewOnlyCause as Cause, preview_only_cause, raw_sample_wanted};
+    use craft_tiff::TiffError;
+    use lightcraft_raw::RawError;
+    let cr3: &[u8] = b"\0\0\0\x18ftypcrx \0\0\0\x01";
+    let stored = |bytes: &[u8], e: RawError| preview_reason(bytes, e).unwrap();
+    for (bytes, why) in [(&b"x"[..], "compression 99"), (cr3, "CR3 without a Bayer raw track")] {
+        let why = stored(bytes, RawError::Unsupported(why.into()));
+        assert_eq!(preview_only_cause(&why), Cause::Variant, "{why}");
+        assert!(raw_sample_wanted(&why), "{why}");
+    }
+    let failures = [
+        RawError::Corrupt("bad strip".into()),
+        RawError::Limit("lossless JPEG frame larger than expected"),
+        RawError::Tiff(TiffError::Truncated(4096)),
+        RawError::Tiff(TiffError::Invalid("IFD loop".into())),
+        RawError::Tiff(TiffError::Limit("too many IFDs")),
+        RawError::Tiff(TiffError::MissingTag(273)),
+        RawError::Tiff(TiffError::NotTiff),
+    ];
+    for (bytes, e) in failures.iter().map(|e| (&b"x"[..], e.clone())).chain(failures.iter().chain([&RawError::NotRaw]).map(|e| (cr3, e.clone()))) {
+        let why = stored(bytes, e.clone());
+        assert_ne!(preview_only_cause(&why), Cause::Variant, "{e:?}: {why}");
+        assert!(!raw_sample_wanted(&why), "{e:?}: {why}");
+    }
+    // whatever says the file is damaged (`previewOnlyDamaged`) reads back as damaged
+    for e in [RawError::Corrupt("bad strip".into()), RawError::Tiff(TiffError::Truncated(4096))] {
+        let why = stored(b"x", e.clone());
+        assert!(preview_only_damaged(&why), "{e:?}");
+        assert_eq!(preview_only_cause(&why), Cause::Damaged, "{e:?}");
+    }
+    // reasons stored by earlier versions that say the same don't start asking either
+    for why in [
+        "data truncated at offset 4096",
+        "resource limit exceeded: too many IFDs",
+        "missing required tag 273",
+        "CR3 data truncated at offset 8",
+        "CR3 not a recognised raw file",
+    ] {
+        assert!(!raw_sample_wanted(why), "{why}");
+    }
+    let licensed = stored(b"x", RawError::Unsupported("Nikon High Efficiency NEF (HE / HE★, no public specification)".into()));
+    assert_eq!(preview_only_cause(&licensed), Cause::Licensed);
+    assert!(!raw_sample_wanted(&licensed));
+}
+
+/// `catalog.query` gives automation the same answer as the notice: where to send a sample of an unsupported
+/// variant, and none for a damaged raw or one over a size limit.
+#[test]
+fn catalog_query_offers_no_sample_link_for_a_damaged_raw() {
+    use serde_json::json;
+    let mut s = crate::Session::with_demo();
+    let id = s.visible_cloned()[0];
+    let mark = |s: &mut crate::Session, why: String| {
+        let p = s.catalog.photo(id).unwrap().clone();
+        s.catalog
+            .apply(lightcraft_catalog::Op::SetContent {
+                id,
+                width: p.width,
+                height: p.height,
+                file_size: p.file_size,
+                content_hash: p.content_hash.clone(),
+                preview_only: Some(why),
+                preview_checked: lightcraft_catalog::APP_VERSION.into(),
+            })
+            .unwrap();
+    };
+    let query = |s: &mut crate::Session| {
+        let q = s.execute("catalog.query", &json!({"filter": {}})).unwrap();
+        q["photos"].as_array().unwrap().iter().find(|p| p["id"] == json!(id.0)).cloned().unwrap()
+    };
+    mark(&mut s, preview_reason(b"x", lightcraft_raw::RawError::Unsupported("compression 99".into())).unwrap());
+    let variant = query(&mut s);
+    assert!(variant["previewOnlySample"]["guidance"].as_str().is_some_and(|g| g.contains("CC0")), "{variant}");
+    assert_eq!(variant["previewOnlySample"]["originalFound"], json!(true), "a demo photo is always there: {variant}");
+    mark(&mut s, preview_reason(b"x", lightcraft_raw::RawError::Corrupt("bad strip".into())).unwrap());
+    let damaged = query(&mut s);
+    assert_eq!(damaged["previewOnlyDamaged"], json!(true), "{damaged}");
+    assert!(damaged["previewOnlySample"].is_null(), "{damaged}");
+    mark(&mut s, preview_reason(b"x", lightcraft_raw::RawError::Limit("lossless JPEG frame larger than expected")).unwrap());
+    let over_limit = query(&mut s);
+    assert!(over_limit["previewOnlySample"].is_null(), "{over_limit}");
+}
+
+/// `catalog.query` offers a sample of an eligible file-backed raw whatever is known of its original, and says
+/// apart whether that original was found (`originalFound`), without any query waiting on the file system: a
+/// first check that hangs doesn't hold the page and answers null, a missing original false, one found again
+/// true; a session that checks synchronously checks nothing during a query (null), and an ineligible row is never
+/// asked about (#650).
+#[test]
+fn catalog_query_says_apart_whether_a_sample_helps_and_the_original_was_found() {
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+    let mut s = crate::Session::with_demo();
+    let ids = s.visible_cloned();
+    let (variant, damaged) = (ids[0], ids[1]);
+    let (here, broken) = ("/volume/DSC_0001.cr3".to_owned(), "/volume/DSC_0002.cr3".to_owned());
+    for (id, path, why) in [
+        (variant, &here, lightcraft_raw::RawError::Unsupported("compression 99".into())),
+        (damaged, &broken, lightcraft_raw::RawError::Corrupt("bad strip".into())),
+    ] {
+        let p = s.catalog.photo(id).unwrap().clone();
+        let source = lightcraft_catalog::Source::File { path: path.clone() };
+        s.catalog.apply(lightcraft_catalog::Op::Relink { id, file_name: "f.cr3".into(), source, format: None, kind: None }).unwrap();
+        let preview_only = Some(preview_reason(b"x", why).unwrap());
+        let (width, height, file_size, content_hash) = (p.width, p.height, p.file_size, p.content_hash.clone());
+        let preview_checked = lightcraft_catalog::APP_VERSION.into();
+        s.catalog.apply(lightcraft_catalog::Op::SetContent { id, width, height, file_size, content_hash, preview_only, preview_checked }).unwrap();
+    }
+    // the probe says whether the original is there, holds its first check while `gate` is set, and records who asked
+    let there = Arc::new(AtomicBool::new(true));
+    let gate: Arc<Mutex<Option<mpsc::Receiver<()>>>> = Arc::default();
+    let asked: Arc<Mutex<Vec<(String, std::thread::ThreadId)>>> = Arc::default();
+    let (t, g, a) = (there.clone(), gate.clone(), asked.clone());
+    s.media.availability.set_probe(Arc::new(move |path: &str| {
+        a.lock().unwrap().push((path.to_owned(), std::thread::current().id()));
+        if let Some(wait) = g.lock().unwrap().take() {
+            let _ = wait.recv_timeout(Duration::from_secs(60));
+        }
+        t.load(Ordering::SeqCst)
+    }));
+    // the eligible row always has its sample, the damaged one never; the answer is whether the original was found
+    let sample = |s: &mut crate::Session| {
+        let q = s.execute("catalog.query", &json!({"filter": {}})).unwrap();
+        let row = |id: lightcraft_catalog::PhotoId| q["photos"].as_array().unwrap().iter().find(|p| p["id"] == json!(id.0)).cloned().unwrap();
+        assert!(row(damaged)["previewOnlySample"].is_null(), "{q}");
+        assert!(row(variant)["previewOnlySample"]["url"].is_string(), "{q}");
+        row(variant)["previewOnlySample"]["originalFound"].as_bool()
+    };
+    let me = std::thread::current().id();
+    // synchronous (CLI, headless MCP): nothing is checked during the query, so nothing is known
+    assert_eq!(sample(&mut s), None, "not checked");
+    assert!(asked.lock().unwrap().is_empty(), "{:?}", asked.lock().unwrap());
+    // background (the app): the first check hangs on a sleeping share; the page comes back at once without a sample
+    s.media.availability.run_in_background(Arc::new(|| {}));
+    let (release, wait) = mpsc::channel();
+    *gate.lock().unwrap() = Some(wait);
+    assert_eq!(sample(&mut s), None, "unknown is not online");
+    let until = |s: &crate::Session, want: Option<bool>| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while s.media.availability.known(&here) != want && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(s.media.availability.known(&here), want);
+    };
+    release.send(()).unwrap();
+    until(&s, Some(true));
+    assert_eq!(sample(&mut s), Some(true), "found there");
+    // the drive is unplugged, then plugged back in
+    there.store(false, Ordering::SeqCst);
+    s.media.availability.invalidate(&here);
+    assert_ne!(sample(&mut s), Some(true), "being checked again");
+    until(&s, Some(false));
+    assert_eq!(sample(&mut s), Some(false), "missing");
+    there.store(true, Ordering::SeqCst);
+    s.media.availability.invalidate(&here);
+    until(&s, Some(true));
+    assert_eq!(sample(&mut s), Some(true), "found back");
+    let asked = asked.lock().unwrap();
+    assert!(asked.iter().all(|(path, _)| *path == here), "only the eligible original is looked for: {asked:?}");
+    assert!(asked.iter().all(|(_, thread)| *thread != me), "never by the query itself: {asked:?}");
 }
 
 #[test]
@@ -2193,6 +2834,83 @@ fn existing_photo_settings_are_not_rewritten() {
 }
 
 #[test]
+fn review_preview_only_probe_keeps_the_rendered_frame_orientation() {
+    let bytes = cr3_with_preview(48, 32);
+    let probe = probe_bytes("preview.cr3", &bytes).unwrap();
+    assert!(probe.preview_only.is_some());
+    let frame = probe.stored_frame().expect("the preview's decoder has a known frame");
+    assert_eq!(frame.orientation, lightcraft_geom::Orientation::Normal);
+    assert_eq!((frame.width, frame.height), (48.0, 32.0));
+}
+
+#[test]
+fn review_rotated_preview_orientation_wins_over_the_raw() {
+    let (w, h) = (48, 32);
+    let exif = lightcraft_codecs::exif::minimal_exif(8);
+    // dark, with a bright marker in the stored top-left: it shows which way the preview was turned
+    let pixels: Vec<u8> = (0..w * h * 3).map(|i| if i / 3 % w < 16 && i / 3 / w < 16 { 230 } else { 20 }).collect();
+    let jpeg = encode_jpeg(
+        &EncodeImage::new(w as u32, h as u32, 3, Samples::U8(&pixels)),
+        90,
+        ChromaSubsampling::S444,
+        &EncodeMeta { exif: Some(&exif), ..Default::default() },
+    )
+    .unwrap();
+    let bx = |kind: &[u8; 4], body: &[u8]| [&((body.len() + 8) as u32).to_be_bytes()[..], kind, body].concat();
+    let mut bytes = cr3_with_preview(w as u32, h as u32);
+    bytes.truncate(24);
+    let canon = [0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48];
+    let raw_exif = lightcraft_codecs::exif::minimal_exif(6);
+    bytes.extend(bx(b"moov", &bx(b"uuid", &[&canon[..], &bx(b"CMT1", &raw_exif)].concat())));
+    let body =
+        [b"\0\0\0\0\0\x01".as_slice(), &(w as u16).to_be_bytes(), &(h as u16).to_be_bytes(), b"\0\x01", &(jpeg.len() as u32).to_be_bytes(), &jpeg]
+            .concat();
+    bytes.extend(bx(b"PRVW", &body));
+    assert_eq!(lightcraft_meta::extract(&bytes).orientation, Some(Orientation::Rotate90));
+    let probe = probe_bytes("rotated.cr3", &bytes).unwrap();
+    assert!(probe.preview_only.is_some());
+    assert_eq!(probe.frame_orientation, Some(Orientation::Rotate270));
+    assert_eq!((probe.width, probe.height), (32, 48));
+    let (image, _) = load_bytes(&bytes, usize::MAX).unwrap();
+    assert_eq!((image.width, image.height), (32, 48));
+    // a quarter turn counterclockwise puts the stored top-left in the bottom-left corner
+    let brightness = |x0: usize, y0: usize| -> f32 {
+        (y0..y0 + 16).flat_map(|y| (x0..x0 + 16).map(move |x| (x, y))).map(|(x, y)| image.data[y * image.width + x].iter().sum::<f32>()).sum()
+    };
+    let marker = brightness(0, 32);
+    for (x, y) in [(0, 0), (16, 0), (16, 32)] {
+        assert!(marker > 3.0 * brightness(x, y), "corner ({x}, {y}): {} against {marker}", brightness(x, y));
+    }
+    let frame = probe.stored_frame().unwrap();
+    assert_eq!((frame.width, frame.height, frame.orientation), (48.0, 32.0, Orientation::Rotate270));
+}
+
+#[test]
+fn a_probe_knows_a_dng_lightcraft_wrote_by_its_software_tag() {
+    let raw = lightcraft_raw::decode(&crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    let ours = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
+    assert!(super::probe_bytes("a.dng", &ours).unwrap().generated_dng);
+    // the same file, as another program's Software tag says it was written
+    let tag = lightcraft_raw::dngwrite::SOFTWARE.as_bytes();
+    let at = ours.windows(tag.len()).position(|w| w == tag).expect("the Software tag is stored as text");
+    let mut other = ours.clone();
+    other[at..at + 5].copy_from_slice(b"Other");
+    assert!(!super::probe_bytes("a.dng", &other).unwrap().generated_dng, "a DNG made by something else");
+}
+
+#[test]
+fn a_probe_keeps_the_fuji_recipe_it_already_parsed() {
+    let recipe =
+        lightcraft_meta::FujiRecipe { rows: vec![lightcraft_meta::FujiRow { tag: 0x1401, label: "Film simulation".into(), value: "Eterna".into() }] };
+    let found = lightcraft_meta::Metadata { fuji_recipe: Some(recipe), ..Default::default() };
+    let meta = super::meta_of(&found).0;
+    assert!(meta.fuji_recipe_known);
+    assert_eq!(meta.fuji_recipe.as_ref().map(|r| r.rows[0].value.as_str()), Some("Eterna"));
+    let empty = super::meta_of(&lightcraft_meta::Metadata::default()).0;
+    assert!(empty.fuji_recipe_known && empty.fuji_recipe.is_none(), "a file with no recipe is not read again later");
+}
+
+#[test]
 fn imported_shutter_times_survive_catalog_and_export_metadata() {
     use lightcraft_catalog::{Catalog, Photo, PhotoId};
     for (t, shown) in [
@@ -2260,4 +2978,31 @@ fn v5_extends_a_dng_tone_curve_past_white_in_stops() {
     assert_eq!(at(Process::V4, 1.0), 255.0, "V4 is frozen");
     let (white, beyond) = (at(Process::V5, 0.0), at(Process::V5, 1.0));
     assert!(beyond < 254.0 && beyond - white >= 3.0, "{white} then {beyond} a stop past the sensor's white");
+}
+
+/// `std::time::Instant::now()` panics on wasm32-unknown-unknown ("time not implemented on this platform"), and the
+/// web build develops every raw through these loaders: the hot-pixel timer in `load.rs` (on for newly imported raws)
+/// made raws fail there with `RuntimeError: unreachable`, after showing the camera preview. No CI job runs tests on
+/// wasm32, so this reads the sources instead.
+#[test]
+fn raw_loaders_read_the_clock_through_web_time() {
+    for (file, src) in [("load.rs", include_str!("load.rs")), ("preview.rs", include_str!("preview.rs"))] {
+        assert!(!src.contains("std::time::Instant"), "{file}: use web_time::Instant, std's panics on wasm32");
+    }
+}
+
+/// A header read longer than memory can hold fails for that photo instead of aborting the app (#5535): the
+/// preview falls back to the whole-file read, which fails on its own.
+#[test]
+fn a_header_read_longer_than_memory_fails_without_aborting() {
+    let dir = crate::tests_xmp::temp_dir("prefix-memory");
+    let path = dir.join("short.raw");
+    std::fs::write(&path, b"abcd").unwrap();
+    let mut file = std::fs::File::open(&path).unwrap();
+    let path = path.to_string_lossy().to_string();
+    let err = super::fs::read_prefix_at(&mut file, &path, u64::MAX).unwrap_err();
+    assert!(err.contains("memory"), "{err}");
+    assert!(super::fs::read_prefix_at(&mut file, &path, 8).is_err(), "a file shorter than the prefix asked for is an error");
+    assert_eq!(super::fs::read_prefix_at(&mut file, &path, 2).unwrap(), b"ab");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

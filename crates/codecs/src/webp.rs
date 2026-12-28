@@ -20,7 +20,7 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
         },
         keep_orientation: true,
     };
-    let img = craft_image_codecs::decode_as_with(craft_image_codecs::Format::WebP, bytes, &ic_opts).map_err(|e| match e {
+    let mut img = craft_image_codecs::decode_as_with(craft_image_codecs::Format::WebP, bytes, &ic_opts).map_err(|e| match e {
         craft_image_codecs::CodecError::LimitExceeded(_) => Error::TooLarge(0, 0),
         other => err(other),
     })?;
@@ -28,10 +28,13 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     check_size(F, w as u64, h as u64, opts)?;
     let alpha = img.layout().has_alpha();
     let model = if img.layout().is_gray() { Model::Gray } else { Model::Rgb };
-    let buf = Buf::U8(img.as_u8().ok_or_else(|| err("expected 8-bit WebP samples"))?.to_vec());
-    let icc = img.icc;
-    let exif = img.meta.exif.map(|e| if e.starts_with(b"Exif\0\0") { e[6..].to_vec() } else { e });
-    let xmp = img.meta.xmp.map(|x| x.trim_end_matches('\0').to_string());
+    if img.sample_type() != craft_image_codecs::SampleType::U8 {
+        return Err(err("expected 8-bit WebP samples"));
+    }
+    let icc = img.icc.take();
+    let exif = img.meta.exif.take().map(|e| if e.starts_with(b"Exif\0\0") { e[6..].to_vec() } else { e });
+    let xmp = img.meta.xmp.take().map(|x| x.trim_end_matches('\0').to_string());
+    let buf = Buf::U8(img.into_data());
     let raw = Raw { width: w as usize, height: h as usize, model, alpha, premultiplied: false, buf, bit_depth: 8 };
     finish(F, raw, Meta { icc, exif, xmp, ..Default::default() }, (w, h), opts)
 }

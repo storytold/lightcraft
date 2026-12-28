@@ -2,7 +2,9 @@
 
 mod automation_escape;
 mod cli;
+mod mcp_empty_folder;
 mod mcp_shutdown;
+mod upright_round_trip;
 
 /// Nextest archives relocate the executable; plain Cargo uses its compile-time path.
 fn binary() -> std::ffi::OsString {

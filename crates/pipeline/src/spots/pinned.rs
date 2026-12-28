@@ -47,16 +47,55 @@ pub(super) struct Patch<'a> {
     pub tgt: &'a [[f32; 3]],
     pub dist: &'a [f32],
     pub r: f32,
+    pub log: LogSpace,
 }
 
-/// A linear value into the log space the heal works in (negative values count as black).
-fn enc(v: f32) -> f32 {
-    (v.max(0.0) + LOG_FLOOR).ln()
+/// The log space the heal works in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LogSpace {
+    /// `ln(max(v, 0) + LOG_FLOOR)`: negative values count as black (before process V19, and
+    /// whenever the image is clamped before the spots).
+    Floor,
+    /// A generalized log for signed samples (process V19 with colour noise reduction, which clamps
+    /// after it): `ln((v + √(v² + c²)) / 2)`, `c` the image's noise at black. It is `ln v` well above
+    /// the noise, close to linear in `v` within about `c` of black (slope `1 / c` at 0), and only
+    /// logarithmic again far below it, so the heal pins the noise floor additively instead of
+    /// reading it as black and a lone deep outlier is compressed. Its inverse is unbounded below, so
+    /// a healed value is never darker than the darkest sample of the photo or source in the box
+    /// ([`heal`]): the detail gain would otherwise stretch a negative noise tail exponentially.
+    Signed(f32),
 }
 
-/// A log-space value back to linear, never below black: the inverse of [`enc`].
-fn dec(v: f32) -> f32 {
-    (v.exp() - LOG_FLOOR).max(0.0)
+impl LogSpace {
+    /// [`LogSpace::Signed`] at the image's noise at black `sigma` (linear), never finer than
+    /// [`LOG_FLOOR`].
+    pub fn signed(sigma: f32) -> LogSpace {
+        LogSpace::Signed(if sigma.is_finite() { sigma.max(LOG_FLOOR) } else { LOG_FLOOR })
+    }
+
+    /// A linear value into this log space.
+    fn enc(self, v: f32) -> f32 {
+        match self {
+            LogSpace::Floor => (v.max(0.0) + LOG_FLOOR).ln(),
+            LogSpace::Signed(c) => {
+                let s = v.hypot(c);
+                // (below zero the same value without the cancellation of v + s)
+                if v >= 0.0 { ((v + s) * 0.5).ln() } else { (c * c / (2.0 * (s - v))).ln() }
+            }
+        }
+    }
+
+    /// A log-space value back to linear: the inverse of [`LogSpace::enc`] (under `Floor` never below
+    /// black).
+    fn dec(self, u: f32) -> f32 {
+        match self {
+            LogSpace::Floor => (u.exp() - LOG_FLOOR).max(0.0),
+            LogSpace::Signed(c) => {
+                let e = u.exp();
+                e - c * c / (4.0 * e)
+            }
+        }
+    }
 }
 
 /// The most pixels a spot's box may hold for the pinned heal. At its peak the heal keeps about 16
@@ -73,7 +112,9 @@ pub(super) fn fits(w: usize, h: usize) -> bool {
 
 /// The healed box: inside the spot (distance below `r`) the source with its detail matched, pinned to
 /// the photo at the spot's edge; outside it the photo. Inputs of mismatched sizes give the photo back;
-/// `None` when the box holds more than [`MAX_PIXELS`] pixels (nothing is allocated then).
+/// `None` when the box holds more than [`MAX_PIXELS`] pixels (nothing is allocated then). Under
+/// [`LogSpace::Signed`] a healed value is never darker than the darkest sample of the photo or source
+/// in the box ([`darkest`]): the detail gain would stretch a negative noise tail exponentially.
 pub(super) fn heal(p: &Patch<'_>) -> Option<Vec<[f32; 3]>> {
     let n = p.w.checked_mul(p.h).filter(|_| fits(p.w, p.h))?;
     if p.src.len() != n || p.tgt.len() != n || p.dist.len() != n {
@@ -84,6 +125,7 @@ pub(super) fn heal(p: &Patch<'_>) -> Option<Vec<[f32; 3]>> {
     let source = source_log(p, detail_gain(p, &cover));
     // (the edge ratio is freed before the output is allocated)
     let fill = solve(p, &cover, &edge_ratio(p, &cover, &source), &sub);
+    let lo = darkest(p);
     let mut out = p.tgt.to_vec();
     for yy in 0..sub.h {
         for xx in 0..sub.w {
@@ -92,7 +134,10 @@ pub(super) fn heal(p: &Patch<'_>) -> Option<Vec<[f32; 3]>> {
                 continue;
             }
             let j = (yy * sub.w + xx) * 3;
-            let v: [f32; 3] = std::array::from_fn(|c| dec(source[c][i] + fill.get(j + c).copied().unwrap_or(0.0)));
+            let v: [f32; 3] = std::array::from_fn(|c| {
+                let v = p.log.dec(source[c][i] + fill.get(j + c).copied().unwrap_or(0.0));
+                lo.map_or(v, |lo| v.max(lo[c]))
+            });
             if v.iter().all(|c| c.is_finite()) {
                 out[i] = v;
             }
@@ -101,12 +146,20 @@ pub(super) fn heal(p: &Patch<'_>) -> Option<Vec<[f32; 3]>> {
     Some(out)
 }
 
+/// Per channel the lowest finite sample of the photo and source in the box under [`LogSpace::Signed`]
+/// (what a healed value is bounded below by); `None` under `Floor`, whose decode is already never
+/// below black, so older process versions stay as they were.
+fn darkest(p: &Patch<'_>) -> Option<[f32; 3]> {
+    let LogSpace::Signed(_) = p.log else { return None };
+    Some(std::array::from_fn(|c| p.src.iter().chain(p.tgt).map(|v| v[c]).filter(|v| v.is_finite()).fold(f32::INFINITY, f32::min)))
+}
+
 /// How much the source's fine detail is scaled so that it matches the photo's around the spot: the
 /// median absolute fine detail of log luminance there over the same inside the source, within
 /// [`GAIN_RANGE`]; 1 when either has too few pixels or no detail at all.
 fn detail_gain(p: &Patch<'_>, cover: &[bool]) -> f32 {
     let fine = |px: &[[f32; 3]]| {
-        let l = Plane { width: p.w, height: p.h, data: px.iter().map(|c| enc(luminance_2020(*c))).collect() };
+        let l = Plane { width: p.w, height: p.h, data: px.iter().map(|c| p.log.enc(luminance_2020(*c))).collect() };
         let base = gaussian(&l, DETAIL_SIGMA);
         l.data.iter().zip(&base.data).map(|(v, b)| (v - b).abs()).collect::<Vec<f32>>()
     };
@@ -133,7 +186,7 @@ fn median(mut v: Vec<f32>) -> Option<f32> {
 /// The source in log space, per channel, its fine detail scaled by `gain`.
 fn source_log(p: &Patch<'_>, gain: f32) -> [Vec<f32>; 3] {
     std::array::from_fn(|c| {
-        let l = Plane { width: p.w, height: p.h, data: p.src.iter().map(|v| enc(v[c])).collect() };
+        let l = Plane { width: p.w, height: p.h, data: p.src.iter().map(|v| p.log.enc(v[c])).collect() };
         if (gain - 1.0).abs() < 1e-3 {
             return l.data;
         }
@@ -151,7 +204,7 @@ fn edge_ratio(p: &Patch<'_>, cover: &[bool], source: &[Vec<f32>; 3]) -> [Vec<f32
         let ratio = Plane {
             width: p.w,
             height: p.h,
-            data: p.tgt.iter().zip(&source[c]).zip(cover).map(|((t, s), inside)| if *inside { 0.0 } else { enc(t[c]) - s }).collect(),
+            data: p.tgt.iter().zip(&source[c]).zip(cover).map(|((t, s), inside)| if *inside { 0.0 } else { p.log.enc(t[c]) - s }).collect(),
         };
         let blurred = gaussian(&ratio, DETAIL_SIGMA);
         blurred.data.iter().zip(&weight.data).map(|(v, m)| v / m.max(1e-4)).collect()
@@ -448,11 +501,38 @@ mod tests {
     /// before anything is allocated; one at the limit is not.
     #[test]
     fn a_box_too_big_for_the_working_memory_is_left_to_the_averaged_heal() {
-        let patch = |w, h| Patch { w, h, src: &[], tgt: &[], dist: &[], r: 1.0 };
+        let patch = |w, h| Patch { w, h, src: &[], tgt: &[], dist: &[], r: 1.0, log: super::LogSpace::Floor };
         assert!(heal(&patch(MAX_PIXELS + 1, 1)).is_none());
         assert!(heal(&patch(MAX_SPOT_SPAN, MAX_SPOT_SPAN)).is_none());
         assert!(heal(&patch(usize::MAX, 2)).is_none());
         // (at the limit, the empty slices are a size mismatch: the photo comes back as it is)
         assert_eq!(heal(&patch(MAX_PIXELS, 1)), Some(Vec::new()));
+    }
+
+    /// Under the signed log the detail gain (up to 2) must not stretch a negative noise sample of the
+    /// source into a value far darker than anything in the photo or source.
+    #[test]
+    fn a_signed_heal_never_goes_below_the_darkest_sample() {
+        let (w, h, c, r) = (64usize, 64usize, 0.01f32, 12.0f32);
+        let mut state = 0x9e37_79b9u32;
+        let mut uniform = |amp: f32| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state as f32 / u32::MAX as f32 * 2.0 - 1.0) * amp
+        };
+        let tgt: Vec<[f32; 3]> = (0..w * h).map(|_| [uniform(2.0 * c), uniform(2.0 * c), uniform(2.0 * c)]).collect();
+        let mut src: Vec<[f32; 3]> = (0..w * h).map(|_| [uniform(0.5 * c), uniform(0.5 * c), uniform(0.5 * c)]).collect();
+        let mid = (w / 2, h / 2);
+        src[mid.1 * w + mid.0] = [-3.0 * c; 3];
+        let dist: Vec<f32> = (0..w * h).map(|i| ((i % w) as f32 - mid.0 as f32).hypot((i / w) as f32 - mid.1 as f32)).collect();
+        let patch = Patch { w, h, src: &src, tgt: &tgt, dist: &dist, r, log: super::LogSpace::signed(c) };
+        let out = heal(&patch).expect("the box fits");
+        for ch in 0..3 {
+            let lo = src.iter().chain(&tgt).map(|v| v[ch]).fold(f32::INFINITY, f32::min);
+            for (i, v) in out.iter().enumerate().filter(|(i, _)| dist[*i] < r) {
+                assert!(v[ch].is_finite() && v[ch] >= lo - 1e-6, "pixel {i} channel {ch}: {} below {lo}", v[ch]);
+            }
+        }
     }
 }

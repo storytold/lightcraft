@@ -3,12 +3,17 @@
 use crate::Metadata;
 use crate::convert::{to_craft, xmp_from_craft};
 pub use craft_metadata::{CRS_NS, XmpError, XmpNamespace, XmpValue, XmpWrite, parse_xmp_with, write_xmp_with};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// LightCraft's XMP namespace URI (prefix `lc`).
 pub const LC_NS: &str = "http://ns.lightcraft.app/lc/1.0/";
 
-const LC_NAMESPACES: &[XmpNamespace<'static>] = &[XmpNamespace { prefix: "lc", uri: LC_NS }];
+/// Camera Raw's defaults namespace: what a camera writes into its own raws as Camera Raw slider values (Nikon Z
+/// bodies, from their Picture Control and noise reduction). Named so its properties read as `crd:…` whatever prefix
+/// the file binds it to.
+pub const CRD_NS: &str = "http://ns.adobe.com/camera-raw-defaults/1.0/";
+const LC_NAMESPACES: &[XmpNamespace<'static>] = &[XmpNamespace { prefix: "lc", uri: LC_NS }, XmpNamespace { prefix: "crd", uri: CRD_NS }];
 
 /// Result of [`parse_xmp`].
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -22,13 +27,36 @@ pub struct XmpData {
     pub values: BTreeMap<String, XmpValue>,
 }
 
+/// Which frame face regions that don't say how the photo was turned (no `mwg-rs:Rotation`) are drawn on. Apps differ:
+/// some draw on the upright photo (MWG's own frame), others on the stored pixels, before the Exif orientation turns them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RegionFrame {
+    /// Tell from the shape of `AppliedToDimensions`: only a quarter turn whose size has the shape of the stored photo
+    /// is turned ([`crate::upright_regions`]).
+    #[default]
+    Detect,
+    /// The boxes are on the photo as stored: every orientation but Normal turns them, whether or not a size is stated,
+    /// except a quarter turn whose stated size has the upright photo's shape.
+    Stored,
+}
+
 impl XmpData {
+    /// Whether the packet's regions leave their frame open: `None` when there are no regions or one of them says how
+    /// the photo was turned (`mwg-rs:Rotation`, Lightroom's: those boxes are upright already), else `Some` of the
+    /// pixel size they were drawn on (`mwg-rs:AppliedToDimensions`), if the packet states one. So when any box in a
+    /// packet has a `mwg-rs:Rotation`, none of the packet's boxes is turned by [`crate::upright_regions`] under either
+    /// [`RegionFrame`].
+    pub fn region_frame_hint(&self) -> Option<Option<(f64, f64)>> {
+        let regions = self.values.get("mwg-rs:Regions")?;
+        let turned = regions.field("mwg-rs:RegionList").is_some_and(|l| l.items().iter().any(|r| r.field("mwg-rs:Rotation").is_some()));
+        if turned { None } else { Some(applied_to(regions)) }
+    }
+
     /// The pixel size the packet's regions were drawn on (`mwg-rs:AppliedToDimensions`), unless one of them says how
     /// the photo was turned (`mwg-rs:Rotation`).
     pub fn regions_drawn_on(&self) -> Option<(f64, f64)> {
-        let regions = self.values.get("mwg-rs:Regions")?;
-        let turned = regions.field("mwg-rs:RegionList").is_some_and(|l| l.items().iter().any(|r| r.field("mwg-rs:Rotation").is_some()));
-        if turned { None } else { applied_to(regions) }
+        self.region_frame_hint().flatten()
     }
 }
 
@@ -49,6 +77,9 @@ pub fn write_xmp(meta: &Metadata, lc_settings: Option<&str>) -> String {
     write_xmp_lc(meta, settings.as_ref().map_or(&[], |a| a.as_slice()))
 }
 
+/// [`write_xmp`] with more `lc:` properties. The film notes of `meta` are written too, unless `lc` names one itself.
 pub fn write_xmp_lc(meta: &Metadata, lc: &[(&str, &str)]) -> String {
-    write_xmp_with(&to_craft(meta), &XmpWrite { toolkit: "LightCraft", namespace: Some(XmpNamespace { prefix: "lc", uri: LC_NS }), properties: lc })
+    let film = meta.film.properties();
+    let all: Vec<(&str, &str)> = lc.iter().copied().chain(film.into_iter().filter(|(name, _)| !lc.iter().any(|(k, _)| k == name))).collect();
+    write_xmp_with(&to_craft(meta), &XmpWrite { toolkit: "LightCraft", namespace: Some(XmpNamespace { prefix: "lc", uri: LC_NS }), properties: &all })
 }

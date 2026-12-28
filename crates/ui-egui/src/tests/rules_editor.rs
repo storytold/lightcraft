@@ -14,10 +14,11 @@ const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
 /// The rule editor holding `rules`, opened after a narrower dialog: the dialogs share one window,
-/// which keeps the width the last one left it at.
+/// which keeps the width the last one left it at. The window is tall enough for the open field menu,
+/// whose last group would otherwise sit under the window's bottom edge.
 fn editor(rules: serde_json::Value) -> Headless {
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
-    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
     let r = h.request("engine.execute", json!({"command": "dialog.newSmartAlbum", "params": {}}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
