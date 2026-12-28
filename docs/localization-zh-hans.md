@@ -25,12 +25,12 @@ LightCraft 支持多种界面语言（完整列表见 [localization.md](localiza
 | Exposure / Vibrance / Dehaze | 曝光度 / 自然饱和度 / 去除薄雾 | 调色滑块标准译名；拍摄参数叠加中的 `Exposure` 保留“曝光” |
 | Highlights / Lights / Darks / Shadows | 高光 / 亮色调 / 暗色调 / 阴影 | 色调曲线四区间，避免 `Lights` 与 `Highlights` 重名 |
 | Luminance | 明亮度 | HSL、颜色分级与蒙版范围统一使用“明亮度”，不混用“明度”“亮度” |
-| Distortion / Vignette (Vignetting) | 畸变 / 晕影 | 镜头光学统一用“畸变”“晕影”，不用“扭曲” |
+| Distortion / Vignette (Vignetting) | 畸变 / 暗角 | 镜头光学统一用“畸变”“暗角”，不用“扭曲” |
 | Targeted Adjustment | 目标调整 | 对应画布上直接拖动调整色相/曲线的目标调整工具，勿译为“局部调整” |
 | Visualize Spots / Spots | 显示污点 / 污点 | 统一使用“污点”，不用“斑点” |
 | Crop / Straighten / Constrain Crop | 裁剪 / 拉直 / 限制裁剪 | 统一使用“裁剪”，不用“裁切” |
-| Paint overlay (Vignette style) | 绘画叠加 | 晕影样式（高光优先 / 颜色优先 / 绘画叠加） |
-| Intent / Perceptual / Relative | 渲染意图 / 感知 / 相对 | 软打样与色彩管理术语 |
+| Paint overlay (Vignette style) | 绘画叠加 | 暗角样式（高光优先 / 颜色优先 / 绘画叠加） |
+| Intent / Perceptual / Relative | 渲染意图 / 可感知 / 相对 | 软打样与色彩管理术语 |
 | Detail View / Loupe Overlay | 放大视图 / 放大视图叠加 | 与“细节”编辑分区区分 |
 | Photo Grid / Square Grid / Filmstrip | 照片网格 / 方形网格 / 胶片窗格 | 视图与底部缩略图条名称保持一致 |
 | Culling / Assisted Culling / Survey | 挑片 / 辅助挑片 / 筛选视图 | 区分挑片、筛选视图与筛选器 |
