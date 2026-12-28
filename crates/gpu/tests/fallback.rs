@@ -45,7 +45,8 @@ fn failed_gpu_renders_fall_back_with_a_reason() {
     let (w, h) = (1200, 800);
     let src = Arc::new(lightcraft_scenes::demo_library()[0].render(w, h));
     let info = SourceInfo { raw: true, ..Default::default() };
-    let mut s = DevelopSettings::default();
+    // (V46's Clarity map alone is larger than the limits below)
+    let mut s = DevelopSettings { process: lightcraft_develop::Process::V41.version(), ..Default::default() };
     s.light.exposure = 0.3;
     s.effects.clarity = 20.0;
     masked(&mut s, 2);

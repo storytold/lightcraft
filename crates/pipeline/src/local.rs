@@ -432,7 +432,7 @@ pub struct PlaneSigmas {
     pub base_gaussian: bool,
     /// Median radius (px) of that base ([`tone_base_detail`]: 0 under V1).
     pub base_detail: usize,
-    /// Clarity band (fast guided filter, [`CLARITY_EPS`]).
+    /// Clarity band up to V41 (fast guided filter, [`CLARITY_EPS`]).
     pub clarity: Option<f32>,
     /// Texture / sharpening band (Gaussian).
     pub texture: Option<f32>,
@@ -465,7 +465,8 @@ pub fn plane_sigmas(s: &DevelopSettings, px_per_long: f64, native_long: f64, q: 
         base,
         base_gaussian: lr_tone,
         base_detail: if lr_tone { 0 } else { inner.base_detail },
-        clarity: inner.clarity,
+        // (V46's Clarity reads its map of the whole photo instead)
+        clarity: if crate::clarity::active(s) { None } else { inner.clarity },
         texture: inner.texture,
         sharpen: inner.sharpen,
         dark: if crate::haze::active(s) { None } else { inner.dark },
@@ -573,6 +574,7 @@ pub(crate) fn prepare(img: Arc<Rgb32f>, plan: &Plan<'_>, q: Quality, planes: &mu
         sharpen_blur,
         dark,
         haze: plan.haze.clone(),
+        clarity: plan.clarity.clone(),
         chroma_blur,
         air,
         hs_range: None,

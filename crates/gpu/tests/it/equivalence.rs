@@ -1410,6 +1410,88 @@ fn v30_dehaze_uploads_once_per_map() {
     assert_eq!(lightcraft_gpu::haze_uploads(&cache), 2, "white balance changes the proxy");
 }
 
+/// V46's Clarity reads one map of the uncropped photo, whatever the render shows of it.
+#[test]
+fn v46_clarity_matches_cpu() {
+    use lightcraft_gpu::{Fault, inject_fault};
+    use lightcraft_pipeline::PixelWindow;
+
+    if !gpu() {
+        return;
+    }
+    let src = scene(1, 900, 600);
+    let info = SourceInfo::default();
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let whole = RenderRequest::fit(660, 440);
+    let mut s = DevelopSettings { process: Process::V46.version(), ..Default::default() };
+    for amount in [-100.0, -30.0, 30.0, 100.0] {
+        s.effects.clarity = amount;
+        check(&format!("V46 Clarity {amount}"), &src, &info, &s, &whole);
+        check(&format!("V46 raw Clarity {amount}"), &src, &raw, &s, &whole);
+        check_hdr(&format!("V46 raw HDR Clarity {amount}"), &src, &raw, &s, &whole, false);
+    }
+
+    // what follows it: Exposure with its shoulder, Dehaze, local tone
+    s.light.exposure = 1.2;
+    s.light.highlights = -60.0;
+    s.effects.dehaze = 40.0;
+    s.effects.texture = 30.0;
+    check("V46 Clarity 100 with later edits", &src, &raw, &s, &whole);
+
+    // a turned, flipped crop under a perspective correction, whose map covers the whole photo
+    s.crop.geometry.rect = lightcraft_geom::Rect::new(0.3, 0.1, 0.8, 0.7);
+    s.crop.geometry.angle = 7.0;
+    s.crop.flip_h = true;
+    s.geometry.vertical = 25.0;
+    check("V46 Clarity 100, cropped and warped", &src, &raw, &s, &whole);
+
+    let mask = |clarity| Mask {
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::Linear { start: Point::new(0.5, 0.2), end: Point::new(0.5, 0.7) },
+        }],
+        adjust: lightcraft_develop::LocalAdjustments { clarity, ..Default::default() },
+        ..Default::default()
+    };
+    let mut s = DevelopSettings { process: Process::V46.version(), ..Default::default() };
+    s.effects.clarity = 60.0;
+    s.masks = vec![mask(-160.0)];
+    let window = PixelWindow { x: 390, y: 270, w: 1500, h: 1000 };
+    let req = RenderRequest { window: Some(window), ..RenderRequest::fit(2400, 1600) };
+    check("V46 Clarity 60, a mask down to -100, in a window", &src, &raw, &s, &req);
+    // The map fits in this binding limit; the window's RGB doesn't and is rendered in bands.
+    inject_fault(Fault::Limit(16 << 20));
+    check("V46 Clarity in a banded window", &src, &raw, &s, &req);
+}
+
+/// A slider drag keeps the map on the device; only what comes before Clarity measures a new one.
+#[test]
+fn v46_clarity_uploads_once_per_map() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(1, 240, 160);
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let req = RenderRequest::fit(240, 160);
+    let cache = StageCache::default();
+    let mut s = DevelopSettings { process: Process::V46.version(), ..Default::default() };
+    let render = |s: &DevelopSettings| lightcraft_gpu::render(&src, &info, s, &req, Some(&cache)).expect("GPU render");
+    render(&s);
+    assert_eq!(lightcraft_gpu::clarity_uploads(&cache), 0);
+    for (exposure, amount) in [(0.0, 50.0), (0.2, 80.0), (0.4, -70.0)] {
+        s.light.exposure = exposure;
+        s.effects.clarity = amount;
+        render(&s);
+    }
+    assert_eq!(lightcraft_gpu::clarity_uploads(&cache), 1, "Exposure and Clarity changes reuse the map");
+    s.wb.mode = WbMode::Custom;
+    s.wb.temp = 4000.0;
+    render(&s);
+    assert_eq!(lightcraft_gpu::clarity_uploads(&cache), 2, "white balance changes the map");
+}
+
 /// Calibrated Contrast and Blacks, legacy Whites, combined edits, windows and cache reuse.
 #[test]
 fn light_v3_operators_match() {

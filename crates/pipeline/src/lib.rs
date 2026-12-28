@@ -28,6 +28,7 @@
 pub mod auto;
 pub mod blemish;
 mod bridge;
+pub mod clarity;
 pub mod color_table;
 pub mod colorops;
 pub mod crystal;
@@ -318,7 +319,7 @@ pub fn check_brush_budget(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, 
     if !s.masks.iter().any(brush) {
         return Ok(());
     }
-    let p = plan_with(src, info, s, req, false);
+    let p = plan_with(&Src::Borrowed(src), info, s, req, false);
     for m in s.masks.iter().filter(|m| brush(m)) {
         for c in &m.components {
             if let lightcraft_develop::MaskShape::Brush { strokes } = &c.shape
@@ -416,6 +417,8 @@ pub struct Prepared {
     pub dark: Option<Arc<Plane>>,
     /// The whole-frame haze map for V30 Dehaze ([`Plan::haze`]).
     pub haze: Option<Arc<haze::HazeMap>>,
+    /// The whole photo's map for V46 Clarity ([`Plan::clarity`]).
+    pub clarity: Option<Arc<clarity::ClarityMap>>,
     /// Blurred chromaticity (`rgb / Y`) for local Moiré / Noise.
     pub chroma_blur: Option<Arc<Rgb32f>>,
     /// Airlight of `dark` (before exposure).
@@ -645,6 +648,9 @@ pub struct Plan<'a> {
     pub fixed_air: Option<f32>,
     /// V30 Dehaze's proxy of the whole output frame, shared across sizes and windows.
     pub haze: Option<Arc<haze::HazeMap>>,
+    /// V46 Clarity's map of the whole uncropped photo, shared across crops, sizes and windows. `None` without Clarity
+    /// and for a photo of one tone, which it leaves alone.
+    pub clarity: Option<Arc<clarity::ClarityMap>>,
     /// Process V18 with Highlights: the whole frame's tonal range ([`hs_range`]), from a small render of it so that
     /// every render of the photo (a window, a preview, an export) shares it.
     pub hs_range: Option<hs_range::FrameRange>,
@@ -672,11 +678,17 @@ const CONTEXT_PROXY_EDGE: usize = 512;
 
 /// Resolve `s` against `src` for `req` (see [`Plan`]).
 pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &RenderRequest) -> Plan<'a> {
-    plan_with(src, info, s, req, true)
+    plan_with(&Src::Borrowed(src), info, s, req, true)
 }
 
-// Scene-linear taps and brush validation use the frame without measuring a haze map.
-fn plan_with<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &RenderRequest, dehaze: bool) -> Plan<'a> {
+/// [`plan`] for a shared source, whose Clarity map every later plan of the same source reuses.
+pub fn plan_shared<'a>(src: &Arc<Rgb32f>, info: &SourceInfo, s: &'a DevelopSettings, req: &RenderRequest) -> Plan<'a> {
+    plan_with(&Src::Shared(src), info, s, req, true)
+}
+
+// Scene-linear taps and brush validation use the frame without measuring the haze and Clarity maps (`maps`).
+fn plan_with<'a>(source: &Src<'_>, info: &SourceInfo, s: &'a DevelopSettings, req: &RenderRequest, maps: bool) -> Plan<'a> {
+    let src = source.image();
     let (resolved, profile_look_applied) = profiles::resolve(s, info);
     let mut settings: Cow<'a, DevelopSettings> = match resolved {
         Cow::Borrowed(b) => upright::resolve(src, info, b),
@@ -713,7 +725,8 @@ fn plan_with<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &
         local::frame_range(src, info, s, &frame, pw.max(1), ph.max(1))
     });
     let hs_range = hs_range.flatten();
-    let haze = (dehaze && haze::wanted(s)).then(|| haze::for_frame(src, info, s, &frame));
+    let haze = (maps && haze::wanted(s)).then(|| haze::for_frame(src, info, s, &frame));
+    let clarity = if maps && clarity::wanted(s) { clarity::for_frame(source, info, s, &frame) } else { None };
     let full = (frame.clone(), full_w, full_h);
     let (frame, w, h) = match req.window {
         Some(win) => {
@@ -809,6 +822,7 @@ fn plan_with<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &
         eyes,
         fixed_air,
         haze,
+        clarity,
         hs_range,
         keep,
         mattes: info.mattes.clone(),
@@ -851,6 +865,7 @@ pub fn colour_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc
                     eyes: Vec::new(),
                     fixed_air: None,
                     haze: None,
+                    clarity: None,
                     hs_range: None,
                     keep: None,
                     mattes: None,
@@ -903,6 +918,7 @@ pub fn black_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<f32>
                 eyes: Vec::new(),
                 fixed_air: None,
                 haze: None,
+                clarity: None,
                 keep: None,
                 mattes: None,
                 full: p.full.clone(),
@@ -974,7 +990,7 @@ pub fn defringe_tap(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &
     rendition.optics.defringe_purple_amount = 0.0;
     rendition.optics.defringe_green_amount = 0.0;
     rendition.optics.remove_ca = true;
-    let plan = plan_with(src, info, &rendition, req, false);
+    let plan = plan_with(&Src::Borrowed(src), info, &rendition, req, false);
     let mut img = plan.frame.sample(src, plan.w, plan.h);
     // `lin_cpu` up to the Defringe stage: retouching and red-eye come after it
     negative::apply_in(&mut img, &plan.settings, Some(&plan.frame));
@@ -1036,16 +1052,23 @@ pub fn render_cached(src: &Arc<Rgb32f>, info: &SourceInfo, s: &DevelopSettings, 
     render_impl(Src::Shared(src), info, s, req, Some(cache), None)
 }
 
-enum Src<'a> {
+pub(crate) enum Src<'a> {
     Borrowed(&'a Rgb32f),
     Shared(&'a Arc<Rgb32f>),
 }
 
 impl Src<'_> {
-    fn image(&self) -> &Rgb32f {
+    pub(crate) fn image(&self) -> &Rgb32f {
         match self {
             Src::Borrowed(r) => r,
             Src::Shared(a) => a,
+        }
+    }
+
+    pub(crate) fn shared(&self) -> Option<&Arc<Rgb32f>> {
+        match self {
+            Src::Borrowed(_) => None,
+            Src::Shared(a) => Some(a),
         }
     }
 }
@@ -1170,8 +1193,7 @@ fn render_impl(
     let rendition = settings_for(edit, req);
     let s: &DevelopSettings = &rendition;
     let mut t = profiling().then(std::time::Instant::now);
-    let src_img = src.image();
-    let plan = plan(src_img, info, s, req);
+    let plan = plan_with(&src, info, s, req, true);
     let (prep, alpha) = prepare_cpu(&src, info, &plan, req, cache, &mut t);
     if let Some(input) = input {
         return curve_input::finish(&prep, &plan, info, req, input);
@@ -1210,7 +1232,7 @@ fn render_impl(
     if req.overlay == Overlay::HdrRange && edit.hdr.enabled {
         // the HDR rendition of the same request says how far above SDR white each pixel goes
         let hreq = RenderRequest { depth: OutputDepth::F32Hdr, overlay: Overlay::None, proof: None, ..*req };
-        if let Some(hdr) = render(src_img, info, edit, &hreq).deep {
+        if let Some(hdr) = render_impl(src, info, edit, &hreq, None, None).deep {
             visualize::hdr_range(&mut image, &hdr, req.space.luma());
         }
         lap("visualize hdr", &mut t);
@@ -1319,7 +1341,7 @@ fn with_select_image<R>(
     // SDR preview of an HDR edit includes the SDR rendition's exposure offset.
     let effective = s.effective();
     let rendition = settings_for(&effective, req);
-    let plan = plan_with(src, info, &rendition, req, false);
+    let plan = plan_with(&Src::Borrowed(src), info, &rendition, req, false);
     let mut img = plan.frame.sample(src, plan.w, plan.h);
     lin_cpu(&mut img, info, &plan, black_noise(src, info, &plan));
     if plan.signed_nr {
@@ -1505,6 +1527,8 @@ mod color_table_tests;
 mod tests;
 #[cfg(test)]
 mod tests_blacks;
+#[cfg(test)]
+mod tests_clarity;
 #[cfg(test)]
 mod tests_dehaze;
 #[cfg(test)]

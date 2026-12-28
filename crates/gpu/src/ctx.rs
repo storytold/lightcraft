@@ -506,6 +506,32 @@ fn constants() -> String {
         }
         s += &format!("const HZ_COMP_N: u32 = {}u;\n", haze::COMP_N);
     }
+    {
+        use lightcraft_pipeline::clarity;
+        for (name, value) in [
+            ("CL_DETAIL", clarity::DETAIL),
+            ("CL_WIDTH", clarity::WIDTH),
+            ("CL_FAR", clarity::FAR),
+            ("CL_DOWN", clarity::DOWN),
+            ("CL_UP", clarity::UP),
+            ("CL_SPREAD", clarity::SPREAD),
+            ("CL_BEND", clarity::BEND),
+            ("CL_FLOOR", clarity::FLOOR),
+            ("CL_SHOULDER", clarity::SHOULDER),
+            ("CL_SHOULDER_TOP", clarity::shoulder_top()),
+            ("CL_RAW_TOE", clarity::RAW_TOE),
+            ("CL_MAX_STOPS", clarity::MAX_STOPS),
+            ("CL_EV_LO", clarity::CURVE_EV.0),
+            ("CL_EV_HI", clarity::CURVE_EV.1),
+        ] {
+            s += &format!("const {name}: f32 = {value:?};\n");
+        }
+        for (name, value) in
+            [("CL_TONES", clarity::TONES), ("CL_STRIDE", clarity::STRIDE), ("CL_CURVE_N", clarity::CURVE_N), ("CL_WEIGHTS_N", clarity::WEIGHTS.len())]
+        {
+            s += &format!("const {name}: u32 = {value}u;\n");
+        }
+    }
     s += &format!("const GAMUT_WARN: f32 = {:?};\n", lightcraft_pipeline::finish::GAMUT_WARN);
     s += &format!("const NCAND: u32 = {}u;\n", lightcraft_pipeline::spots::candidates(1.0).len());
     use lightcraft_pipeline::output::{PROOF_DEST_WARNING, PROOF_DISPLAY_WARNING};

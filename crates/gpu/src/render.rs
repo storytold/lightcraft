@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use lightcraft_develop::DevelopSettings;
 use lightcraft_geom::Orientation;
+use lightcraft_pipeline::clarity::ClarityMap;
 use lightcraft_pipeline::finish::{FinishParams, FinishParamsInput, MASK_TERMS, mask_terms};
 use lightcraft_pipeline::geometry::SampleMode;
 use lightcraft_pipeline::haze::HazeMap;
@@ -22,7 +23,7 @@ use lightcraft_raster::resample::Filter;
 use lightcraft_raster::{Histogram, Plane, Rgb32f, Rgba8};
 
 use crate::ctx::{Buf, FailKind, Gpu, fail, groups1, groups2};
-use crate::params::{DEEP_WRITTEN, Present, finish_block};
+use crate::params::{DEEP_WRITTEN, Maps, Present, finish_block};
 
 /// Device-resident stages of one view, kept next to the CPU [`lightcraft_pipeline::StageCache`]
 /// (as its extension). Holds the last two output sizes, like the CPU cache.
@@ -32,9 +33,57 @@ pub struct GpuStages {
     /// The uploaded source (a view renders one photo at several sizes).
     source: Mutex<Option<(Weak<Rgb32f>, Arc<Buf>)>>,
     /// V30's whole-frame coefficients, identified by the CPU map that generated them.
-    haze: Mutex<Option<(Weak<HazeMap>, Arc<Buf>)>>,
+    haze: MapSlot<HazeMap>,
+    /// V46 Clarity's map of the whole photo, likewise.
+    clarity: MapSlot<ClarityMap>,
+}
+
+/// The device's copy of the last map of the whole photo that a view's renders read, kept while the map lives.
+struct MapSlot<T> {
+    held: Mutex<Option<(Weak<T>, Arc<Buf>)>>,
     #[cfg(feature = "test-support")]
-    haze_uploads: AtomicU64,
+    uploads: AtomicU64,
+}
+
+impl<T> Default for MapSlot<T> {
+    fn default() -> Self {
+        Self {
+            held: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            uploads: AtomicU64::new(0),
+        }
+    }
+}
+
+impl<T> MapSlot<T> {
+    fn get(&self, map: &Arc<T>, upload: impl FnOnce() -> Buf) -> Arc<Buf> {
+        let mut slot = self.lock();
+        if let Some((key, buffer)) = &*slot
+            && std::ptr::eq(key.as_ptr(), Arc::as_ptr(map))
+        {
+            return buffer.clone();
+        }
+        *slot = None;
+        let buffer = Arc::new(upload());
+        if !crate::ctx::failed() {
+            *slot = Some((Arc::downgrade(map), buffer.clone()));
+            #[cfg(feature = "test-support")]
+            self.uploads.fetch_add(1, Ordering::Relaxed);
+        }
+        buffer
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<(Weak<T>, Arc<Buf>)>> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Free the copy of a map that is gone.
+    fn prune(&self) {
+        let mut slot = self.lock();
+        if slot.as_ref().is_some_and(|(map, _)| map.strong_count() == 0) {
+            *slot = None;
+        }
+    }
 }
 
 const CAPACITY: usize = 2;
@@ -96,26 +145,14 @@ impl GpuStages {
         }
     }
 
-    fn haze(&self, map: &Arc<HazeMap>, upload: impl FnOnce() -> Buf) -> Arc<Buf> {
-        let mut slot = self.haze.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((key, buffer)) = &*slot
-            && std::ptr::eq(key.as_ptr(), Arc::as_ptr(map))
-        {
-            return buffer.clone();
-        }
-        *slot = None;
-        let buffer = Arc::new(upload());
-        if !crate::ctx::failed() {
-            *slot = Some((Arc::downgrade(map), buffer.clone()));
-            #[cfg(feature = "test-support")]
-            self.haze_uploads.fetch_add(1, Ordering::Relaxed);
-        }
-        buffer
+    #[cfg(feature = "test-support")]
+    pub fn haze_uploads(&self) -> u64 {
+        self.haze.uploads.load(Ordering::Relaxed)
     }
 
     #[cfg(feature = "test-support")]
-    pub fn haze_uploads(&self) -> u64 {
-        self.haze_uploads.load(Ordering::Relaxed)
+    pub fn clarity_uploads(&self) -> u64 {
+        self.clarity.uploads.load(Ordering::Relaxed)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Entry>> {
@@ -126,10 +163,8 @@ impl GpuStages {
             *s = None; // free the dead source's device upload
         }
         drop(s);
-        let mut haze = self.haze.lock().unwrap_or_else(|e| e.into_inner());
-        if haze.as_ref().is_some_and(|(map, _)| map.strong_count() == 0) {
-            *haze = None;
-        }
+        self.haze.prune();
+        self.clarity.prune();
         g
     }
 
@@ -167,9 +202,8 @@ impl GpuStages {
         if let Some((_, b)) = &*self.source.lock().unwrap_or_else(|e| e.into_inner()) {
             add(b);
         }
-        if let Some((_, b)) = &*self.haze.lock().unwrap_or_else(|e| e.into_inner()) {
-            add(b);
-        }
+        self.haze.lock().iter().for_each(|(_, b)| add(b));
+        self.clarity.lock().iter().for_each(|(_, b)| add(b));
         total
     }
 
@@ -177,7 +211,8 @@ impl GpuStages {
     pub fn clear(&self) {
         self.lock().clear();
         *self.source.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.haze.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.haze.lock() = None;
+        *self.clarity.lock() = None;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -960,7 +995,7 @@ pub(crate) fn render(
         fail(FailKind::Limit, format!("invalid {}×{} source with {} pixels", src.width, src.height, src.data.len()));
         return None;
     }
-    let plan = lightcraft_pipeline::plan(src, info, s, req);
+    let plan = lightcraft_pipeline::plan_shared(src, info, s, req);
     let (w, h) = (plan.w, plan.h);
     // only the masks this output evaluates go into the kernel's Point Color table
     if !crate::mask_points_fit(&plan.settings, lightcraft_pipeline::masks::evaluated(&plan.settings.masks, &plan.frame, w, h)) {
@@ -979,6 +1014,10 @@ pub(crate) fn render(
         && !gpu.fits(2 * map.a.data.len())
     {
         fail(FailKind::Limit, format!("the Dehaze proxy exceeds the device's {} MiB storage-buffer limit", gpu.limit() >> 20));
+        return None;
+    }
+    if plan.clarity.as_ref().is_some_and(|map| !gpu.fits(map.cells.len())) {
+        fail(FailKind::Limit, format!("the Clarity map exceeds the device's {} MiB storage-buffer limit", gpu.limit() >> 20));
         return None;
     }
     // The largest image binding is either RGB or all visible mask alphas
@@ -1091,7 +1130,11 @@ pub(crate) fn render(
     let mut finish = Finish::new(&mut cx, &plan, info, req, prep.air, &terms, &present)?;
     let haze = plan.haze.as_ref().map(|map| {
         let upload = || upload_haze(gpu, map);
-        stages.map_or_else(|| Arc::new(upload()), |cache| cache.haze(map, upload))
+        stages.map_or_else(|| Arc::new(upload()), |cache| cache.haze.get(map, upload))
+    });
+    let clarity_map = plan.clarity.as_ref().map(|map| {
+        let upload = || gpu.upload(&map.cells);
+        stages.map_or_else(|| Arc::new(upload()), |cache| cache.clarity.get(map, upload))
     });
     // the finish kernel's `tex` binding: the texture plane, then the sharpening plane (one binding
     // for both keeps the kernel within the storage-buffer count every supported device has)
@@ -1110,7 +1153,7 @@ pub(crate) fn render(
         lin: &lin,
         log_l: &prep.log_l,
         base: &prep.base,
-        clarity: prep.clarity.as_deref(),
+        clarity: clarity_map.as_deref().or(prep.clarity.as_deref()),
         tex: tex_buf.as_deref(),
         dark: haze.as_deref().or(prep.dark.as_deref()),
         masks: masks.as_ref(),
@@ -1301,6 +1344,7 @@ struct FinishInputs<'a> {
     lin: &'a Buf,
     log_l: &'a Buf,
     base: &'a Buf,
+    /// The plane processes up to V41 read, or V46's map of the whole photo.
     clarity: Option<&'a Buf>,
     tex: Option<&'a Buf>,
     /// Legacy dark plane or the V30 whole-frame haze map's interleaved coefficients.
@@ -1342,7 +1386,8 @@ impl Finish {
             lightcraft_pipeline::masks::evaluated(&plan.settings.masks, &plan.frame, plan.w, plan.h)
                 .map(|m| fp.mask_points.iter().find(|(id, _)| *id == m.id).map_or(&[][..], |(_, k)| k.as_slice()))
                 .collect();
-        let (p, aux) = finish_block(&fp, terms, &mask_points, present, req.depth, cx.grid_groups, plan.haze.as_deref());
+        let maps = Maps { haze: plan.haze.as_deref(), clarity: plan.clarity.as_deref() };
+        let (p, aux) = finish_block(&fp, terms, &mask_points, present, req.depth, cx.grid_groups, maps);
         if crate::ctx::failed() {
             return None; // a malformed parameter block failed the render: the CPU fallback redoes it
         }
@@ -1448,6 +1493,7 @@ fn banded(
     };
     let mut finish = Finish::new(&mut cx, plan, info, req, 0., &terms, &present)?;
     let haze = plan.haze.as_deref().map(|map| upload_haze(gpu, map));
+    let clarity_map = plan.clarity.as_deref().map(|map| gpu.upload(&map.cells));
     if crate::ctx::failed() {
         return None;
     }
@@ -1474,7 +1520,7 @@ fn banded(
         lin: &lin,
         log_l: &log_l,
         base: base.as_ref().unwrap_or(&log_l),
-        clarity: clarity.as_ref(),
+        clarity: clarity_map.as_ref().or(clarity.as_ref()),
         tex: tex.as_ref(),
         dark: haze.as_ref().or(dark.as_ref()),
         masks: masks.as_ref(),

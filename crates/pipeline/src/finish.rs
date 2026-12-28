@@ -213,6 +213,7 @@ impl GrainModel {
             | Process::V31
             | Process::V37
             | Process::V41
+            | Process::V46
                 if draft =>
             {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
@@ -235,7 +236,8 @@ impl GrainModel {
             | Process::V30
             | Process::V31
             | Process::V37
-            | Process::V41 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
+            | Process::V41
+            | Process::V46 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
 }
@@ -838,7 +840,8 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         | Process::V30
         | Process::V31
         | Process::V37
-        | Process::V41 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
+        | Process::V41
+        | Process::V46 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
             Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
             None if crate::light_v3::even_blacks(s, info) => ToneMap::rolloff_hdr(l.contrast, 0.0, 0.0, peak),
             None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
@@ -1309,10 +1312,11 @@ fn scene_for_tone(
     let SceneShared { range, haze } = shared;
     let l_pre = p.log_l.data[i];
     let l0 = l_pre + fp.ev;
-    let (mut c, l1) = adjust_scene_pixel(p, fp, i, raw, local, haze, signed);
+    let (mut c, l1, clarity) = adjust_scene_pixel(p, fp, i, raw, local, haze, signed);
 
-    // --- local tone in log luminance
-    let shift = l1 - l0;
+    // --- local tone in log luminance (the base stays the one before V46's Clarity: a neighbourhood's tone, which
+    // the pixel's own detail must not move)
+    let shift = l1 - l0 - clarity;
     let base = p.base.data[i] + fp.ev + shift;
     let delta = local_tone_delta(p, fp, i, base, l1, local, range);
     if delta != 0.0 {
@@ -1359,14 +1363,15 @@ fn finish_sdr_rows(p: &Prepared, fp: &FinishParams) -> Vec<[u8; 4]> {
             let lanes = &mut lanes[..dst.len()];
             let mut luma = [0.0; 32];
             let mut delta = [0.0; 32];
+            let mut clarity = [0.0; 32];
             for (j, (c, l1)) in lanes.iter_mut().zip(&mut luma).enumerate() {
-                (*c, *l1) = adjust_scene_pixel(p, fp, start + j, p.img.data[start + j], &local, haze.as_ref(), false);
+                (*c, *l1, clarity[j]) = adjust_scene_pixel(p, fp, start + j, p.img.data[start + j], &local, haze.as_ref(), false);
             }
             let mut bases = [0.0; 32];
             for (j, base) in bases[..lanes.len()].iter_mut().enumerate() {
                 let i = start + j;
                 let l0 = p.log_l.data[i] + fp.ev;
-                *base = p.base.data[i] + fp.ev + (luma[j] - l0);
+                *base = p.base.data[i] + fp.ev + (luma[j] - l0 - clarity[j]);
             }
             global_tone_deltas(p, fp, start, &bases[..lanes.len()], &mut delta[..lanes.len()], range);
             for (c, d) in lanes.iter_mut().zip(delta) {
@@ -1490,8 +1495,9 @@ fn pixel_local_terms(p: &Prepared, terms: &[[f32; MASK_TERMS]], index: usize) ->
     PixelLocalTerms { values, tint }
 }
 
-/// Noise, haze, exposure and white balance edits of scene colour `raw`, and its log luminance after them. `signed`: a
-/// source decoded for a look, whose channels may lie below 0 and stay there.
+/// The pixel's scene colour after everything that comes before the local tone, its log luminance, and the stops of it
+/// that process V46's Clarity made.
+/// `signed`: a source decoded for a look, whose channels may lie below 0 and stay there.
 #[inline(always)]
 fn adjust_scene_pixel(
     p: &Prepared,
@@ -1501,15 +1507,26 @@ fn adjust_scene_pixel(
     local: &PixelLocalTerms,
     haze: Option<&crate::haze::Render<'_>>,
     signed: bool,
-) -> ([f32; 3], f32) {
+) -> ([f32; 3], f32, f32) {
     let clip = |v: f32| if signed { v } else { v.max(0.0) };
-    let [l_exp, l_temp, l_tint, _, _, _, _, _, _, _, l_dehaze, _, _, _, l_noise, l_moire, l_defringe, _] = local.values;
+    let [l_exp, l_temp, l_tint, _, _, _, _, _, _, l_clarity, l_dehaze, _, _, _, l_noise, l_moire, l_defringe, _] = local.values;
+    // V46's Clarity comes first: one gain on the scene light, before Exposure and all that follows.
+    let clarity = match &p.clarity {
+        Some(map) if fp.clar + l_clarity != 0.0 => {
+            let (x, y) = (index % p.img.width, index / p.img.width);
+            let n = fp.out_to_norm.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5));
+            map.stops(p.log_l.data[index], (n.x as f32, n.y as f32), fp.clar + l_clarity)
+        }
+        _ => 0.0,
+    };
+    // (`raw` stays the source's pixel: Moiré reads its chromaticity below, as the GPU does)
+    let lit = if clarity == 0.0 { raw } else { raw.map(|value| value * clarity.exp2()) };
     // The plain gain here. Process V22's compression towards white is read off this pixel (`exposure_scale`, so the
     // source's white lands on white also with Dehaze on) and applied after Dehaze, so Moiré, Defringe and Dehaze see
     // the plain gain's pixel exactly as V19's, and V22 is V19's result compressed instead of clipped. A negative
     // Dehaze is the exception: it adds its haze after the compression. A brush or mask's local Exposure takes the
     // same shoulder on its own gain, after it.
-    let mut color = if fp.gain == 1.0 { raw } else { raw.map(|value| value * fp.gain) };
+    let mut color = if fp.gain == 1.0 { lit } else { lit.map(|value| value * fp.gain) };
     let mut shoulder = exposure_scale(color, fp.gain, fp.expo_knee);
 
     let moire = (l_moire + 0.5 * l_noise.max(0.0)).clamp(-1.0, 1.0);
@@ -1601,10 +1618,10 @@ fn adjust_scene_pixel(
         }
     }
 
-    let l0 = p.log_l.data[index] + fp.ev;
+    let l0 = p.log_l.data[index] + fp.ev + clarity;
     // (Exposure's compression towards white changes the pixel's luminance from `l0`'s plain gain)
     let log_luminance = if dehaze != 0.0 || l_exp != 0.0 || (fp.expo_knee > 0.0 && fp.gain > 1.0) { log_lum(color) } else { l0 };
-    (color, log_luminance)
+    (color, log_luminance, clarity)
 }
 
 /// The derivative of x*k(x) is linear on each interval, so its extrema

@@ -32,6 +32,12 @@
   that already have a tint at saturation 100. Release Alt to see your actual colours again while you keep dragging
   (#6526).
 
+### Clarity, both ways
+- Clarity now brings out detail of every size without the wide halos it used to draw, and negative Clarity softens the
+  middle tones and leaves black and white nearly as they are (issue #209). It works on the whole photo, so a crop, a
+  zoomed view and the export all show the same.
+- Photos you have already edited keep their look. Photo ▸ Update to Current Process moves one to the new Clarity.
+
 ### A library this LightCraft already has open says so
 - When a library can't be opened because this same window or program already has it open, the message now says
   that, instead of naming another LightCraft with this window's own process number (#2683). This is told from the

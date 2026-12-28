@@ -754,6 +754,12 @@ pub fn haze_uploads(stages: &StageCache) -> u64 {
     stages.peek_extension::<GpuStages>().map_or(0, |g| g.haze_uploads())
 }
 
+/// Number of V46 Clarity map uploads made by the view's GPU stages.
+#[cfg(all(feature = "test-support", not(target_arch = "wasm32")))]
+pub fn clarity_uploads(stages: &StageCache) -> u64 {
+    stages.peek_extension::<GpuStages>().map_or(0, |g| g.clarity_uploads())
+}
+
 /// Render `src` with `s` on the GPU, reusing the device-resident stages kept with `stages` (the
 /// view's CPU stage cache). `None`: render on the CPU instead. [`try_render`] also says why.
 pub fn render(src: &Arc<Rgb32f>, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest, stages: Option<&StageCache>) -> Option<Rendered> {

@@ -45,6 +45,8 @@ fn stages_are_counted_and_the_pool_is_bounded_and_trimmed() {
 
     // A long export under a small binding limit should reuse the same band
     // buffers. A generous pool makes fresh allocations visible after readback.
+    // (V46's Clarity map alone is larger than the limit)
+    s.process = lightcraft_develop::Process::V41.version();
     let src = Arc::new(lightcraft_scenes::demo_library()[0].render(1537, 1025));
     lightcraft_gpu::inject_fault(lightcraft_gpu::Fault::Limit(1 << 20));
     lightcraft_gpu::try_render(&src, &info, &s, &RenderRequest::fit(1537, 1025), None).expect("banded render");

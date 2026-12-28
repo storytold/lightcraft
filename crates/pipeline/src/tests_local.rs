@@ -1,6 +1,6 @@
 //! Pixel tests of the local (mask) adjustment sliders.
 
-use lightcraft_develop::{DevelopSettings, LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape};
+use lightcraft_develop::{DevelopSettings, LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape, Process};
 use lightcraft_geom::Point;
 use lightcraft_raster::{Rgb32f, Rgba8};
 use std::sync::Arc;
@@ -50,21 +50,28 @@ fn chroma(p: [u8; 4]) -> f32 {
 fn local_clarity_changes_only_the_visible_mask() {
     // Two identical midtone edges, well inside and well outside the mask.
     let src = Rgb32f::from_fn(W, H, |x, _| [if x % (W / 2) < W / 4 { 0.10 } else { 0.28 }; 3]);
-    let mut s = left_mask(LocalAdjustments::default());
-    let neutral = shot(&src, &s);
-    let clarity_plane = |s: &DevelopSettings| crate::local::plane_sigmas(s, W as f64, W as f64, crate::Quality::Full, false).clarity;
-    assert!(clarity_plane(&s).is_none());
+    // (up to V41 Clarity reads a plane of the render, from V46 on a map of the whole photo)
+    for process in [Process::V41, Process::LATEST] {
+        let mut s = left_mask(LocalAdjustments::default());
+        s.process = process.version();
+        let neutral = shot(&src, &s);
+        let measured = |s: &DevelopSettings| {
+            let plane = crate::local::plane_sigmas(s, W as f64, W as f64, crate::Quality::Full, false).clarity;
+            if process == Process::V41 { plane.is_some() } else { crate::clarity::wanted(s) }
+        };
+        assert!(!measured(&s));
 
-    s.masks[0].adjust.clarity = 100.0;
-    assert!(clarity_plane(&s).is_some());
-    let visible = shot(&src, &s);
-    let peak = |center| (center - 4..=center + 4).map(|x| visible.get(x, H / 2)[1].abs_diff(neutral.get(x, H / 2)[1])).max().unwrap_or(0);
-    assert!(peak(W / 4) >= 3, "visible Clarity must move the inside edge by at least 3/255");
-    assert!(peak(3 * W / 4) <= 1, "the far outside edge must stay within 1/255");
+        s.masks[0].adjust.clarity = 100.0;
+        assert!(measured(&s));
+        let visible = shot(&src, &s);
+        let peak = |center| (center - 4..=center + 4).map(|x| visible.get(x, H / 2)[1].abs_diff(neutral.get(x, H / 2)[1])).max().unwrap_or(0);
+        assert!(peak(W / 4) >= 3, "{process:?}: visible Clarity must move the inside edge by at least 3/255");
+        assert!(peak(3 * W / 4) <= 1, "{process:?}: the far outside edge must stay within 1/255");
 
-    s.masks[0].visible = false;
-    assert!(clarity_plane(&s).is_none());
-    assert!(shot(&src, &s).data == neutral.data, "hidden Clarity must not affect the render");
+        s.masks[0].visible = false;
+        assert!(!measured(&s));
+        assert!(shot(&src, &s).data == neutral.data, "{process:?}: hidden Clarity must not affect the render");
+    }
 }
 
 #[test]

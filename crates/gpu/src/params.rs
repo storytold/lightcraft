@@ -3,6 +3,7 @@
 
 use lightcraft_develop::VignetteStyle;
 use lightcraft_pipeline::OutputDepth;
+use lightcraft_pipeline::clarity::{self, ClarityMap};
 use lightcraft_pipeline::colorops::{POINT_WORDS, PointK};
 use lightcraft_pipeline::finish::{FinishParams, GrainModel, MASK_TERMS, srgb_lut};
 use lightcraft_pipeline::haze::{self, HazeMap};
@@ -73,6 +74,24 @@ const FIELDS: &[(&str, usize)] = &[
     // Encoded exposed and compressed veil RGB, then its pre-exposure linear luminance.
     ("HAZE_VEIL", 4),
     ("HAZE_COMP_OFF", 1),
+    // Nonzero width selects V46 Clarity: the clarity binding holds the map's cells, `aux` its tables from CLM_OFF
+    // (rendered light over scene light, the way back, negative Clarity's weights).
+    ("CLM_W", 1),
+    ("CLM_H", 1),
+    ("CLM_OFF", 1),
+    ("CLM_RAW", 1),
+    // output pixels to places in the uncropped photo
+    ("CLM_AFF", 6),
+    ("CLM_TONE0", 1),
+    ("CLM_TONE_STEP", 1),
+    ("CLM_DARK", 1),
+    ("CLM_RANGE", 1),
+    ("CLM_MEAN", 1),
+    ("CLM_SPREAD", 1),
+    ("CLM_ROOM_UP", 1),
+    ("CLM_ROOM_DOWN", 1),
+    ("CLM_HOLD_LIGHT", 1),
+    ("CLM_HOLD_DARK", 1),
     ("HAS_CHROMA", 1),
     ("OPS_IDENTITY", 1),
     ("VIBRANCE", 1),
@@ -358,8 +377,43 @@ fn haze_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams, haze: Optio
     }
 }
 
+fn clarity_fields(p: &mut Block, aux: &mut Vec<f32>, fp: &FinishParams, map: Option<&ClarityMap>) {
+    let Some(map) = map else { return };
+    p.u("CLM_W", map.width as u32);
+    p.u("CLM_H", map.height as u32);
+    p.u("CLM_OFF", aux.len() as u32);
+    aux.extend_from_slice(&map.curve.light);
+    aux.extend_from_slice(&map.curve.scene);
+    aux.extend_from_slice(&clarity::WEIGHTS);
+    p.b("CLM_RAW", map.curve.raw);
+    p.fs("CLM_AFF", &fp.out_to_norm.0.map(|v| v as f32));
+    p.f("CLM_TONE0", map.tone0);
+    p.f("CLM_TONE_STEP", map.tone_step);
+    let s = &map.stats;
+    for (name, value) in [
+        ("CLM_DARK", s.dark),
+        ("CLM_RANGE", s.range),
+        ("CLM_MEAN", s.mean),
+        ("CLM_SPREAD", s.spread),
+        ("CLM_ROOM_UP", s.room_up),
+        ("CLM_ROOM_DOWN", s.room_down),
+        ("CLM_HOLD_LIGHT", s.hold_light),
+        ("CLM_HOLD_DARK", s.hold_dark),
+    ] {
+        p.f(name, value);
+    }
+}
+
+/// The maps of the whole photo a render reads ([`lightcraft_pipeline::Plan`]).
+#[derive(Clone, Copy, Default)]
+pub struct Maps<'a> {
+    pub haze: Option<&'a HazeMap>,
+    pub clarity: Option<&'a ClarityMap>,
+}
+
 /// The `finish` kernel's parameter block and auxiliary table (tone LUT | chroma curve | sRGB LUT | curve LUTs |
-/// mask terms | mask Point Color | light operator tables | ProRAW tone tables | LUT profile | haze compensation) for
+/// mask terms | mask Point Color | light operator tables | ProRAW tone tables | LUT profile | haze compensation |
+/// Clarity curves) for
 /// `fp` with `masks` (their local adjustments' terms) and `mask_points` (each mask's Point Color samples, in the same
 /// order). The crystal
 /// grain's tables go after `aux` in the kernel's buffer ([`crate::render`] copies them there).
@@ -373,7 +427,7 @@ pub fn finish_block(
     present: &Present,
     depth: OutputDepth,
     grid_groups: u32,
-    haze: Option<&HazeMap>,
+    maps: Maps<'_>,
 ) -> (Vec<u32>, Vec<f32>) {
     let (tone, chroma): (&[f32], &[f32]) = match &fp.proraw {
         Some(map) => (map.lut(), &[1.0; lightcraft_pipeline::tone::CHROMA_N]),
@@ -441,7 +495,8 @@ pub fn finish_block(
     if let Some((l, _)) = fp.lut() {
         aux.extend(l.data.iter().flatten());
     }
-    haze_fields(&mut p, &mut aux, fp, haze);
+    haze_fields(&mut p, &mut aux, fp, maps.haze);
+    clarity_fields(&mut p, &mut aux, fp, maps.clarity);
     // the crystal grain's tables follow `aux` on the GPU without being part of it: they stay
     // resident between renders ([`crate::Gpu::grain_tables`]) and the render copies them in
     let mut sat_off = [0u32; 2];

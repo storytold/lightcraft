@@ -1978,6 +1978,7 @@ impl Renderer {
         self.curve_input_request = None;
         self.stages.clear();
         lightcraft_pipeline::haze::clear_cache();
+        lightcraft_pipeline::clarity::clear_cache();
         self.quick_tried.clear();
         self.failed.clear();
         self.prefetched.clear();
@@ -3137,6 +3138,7 @@ impl Renderer {
                 }
             }
             lightcraft_pipeline::haze::clear_cache();
+            lightcraft_pipeline::clarity::clear_cache();
             *next = IdleTrim::Done;
             None
         } else {
@@ -3175,7 +3177,7 @@ impl Renderer {
         let tex = self.textures.values().map(Tex::bytes).fold(0, usize::saturating_add);
         let copies = self.textures.values().filter_map(|t| t.pixels.as_ref()).map(RetainedPixels::bytes).fold(0, usize::saturating_add);
         serde_json::json!({
-            "stageCaches": {"count": self.stages.len(), "cpuBytes": cpu, "gpuBytes": gpu, "budgetBytes": self.stage_budget(), "trimmed": self.stages_trimmed, "sharedSourceBytes": lightcraft_engine::gpu::shared_source_bytes(), "hazeMapBytes": lightcraft_pipeline::haze::cache_bytes()},
+            "stageCaches": {"count": self.stages.len(), "cpuBytes": cpu, "gpuBytes": gpu, "budgetBytes": self.stage_budget(), "trimmed": self.stages_trimmed, "sharedSourceBytes": lightcraft_engine::gpu::shared_source_bytes(), "hazeMapBytes": lightcraft_pipeline::haze::cache_bytes(), "clarityMapBytes": lightcraft_pipeline::clarity::cache_bytes()},
             "textures": {"count": self.textures.len(), "bytes": tex, "cpuCopyBytes": copies},
         })
     }
