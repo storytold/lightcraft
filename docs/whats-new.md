@@ -380,6 +380,11 @@
   when the library opens. That downloaded originals a cloud folder keeps online only. Now their older Smart Previews
   stay, and **Build Smart Previews** renews them when you ask for it (issue #7148).
 
+### Converting to DNG beside a virtual copy with a file of its own
+- **Convert to DNG** refused a photo when one of its virtual copies used a measured camera look, even if that copy had
+  been relinked to another raw and would have stayed as it was. Only copies on the photo's own file count now
+  (issue #7207).
+
 ### Open Original no longer holds up the window
 - Photo ▸ Edit In ▸ Open Original in Other Editor now looks for the original files in the background, so the window
   keeps answering while a sleeping or disconnected drive is asked; the editor starts when the check is done. A check
