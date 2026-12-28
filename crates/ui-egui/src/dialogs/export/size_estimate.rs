@@ -1,5 +1,5 @@
-//! The file size at the top of the Export dialog: the first photo is exported in memory with the dialog's settings, on a worker
-//! thread, once they have been left alone for a moment. Nothing is written.
+//! The file size at the top of the Export dialog: a few of the photos are exported in memory with the dialog's settings, on a
+//! worker thread, once they have been left alone for a moment. The figure is updated after each one. Nothing is written.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use super::{LightcraftApp, Tokens};
 
-/// How long the settings stay as they are before the photo is rendered (seconds): a slider drag asks once, at its end.
+/// How long the settings stay as they are before a photo is rendered (seconds): a slider drag asks once, at its end.
 const SETTLE: f64 = 0.6;
 
 /// How long an estimate there was no memory for waits before it is tried again (seconds).
@@ -29,8 +29,14 @@ const STOPPED: &str = "the estimate stopped";
 /// The params that name and place files, and so don't change their size.
 const NOT_SIZE: [&str; 7] = ["naming", "startNumber", "destinationMode", "subfolder", "conflict", "addToPhotos", "photosAlbum"];
 
+/// What the worker sends: the estimate as it stands after each photo, then the answer.
+enum Sent {
+    Sofar(SizeEstimate),
+    Done(Result<Option<SizeEstimate>, String>),
+}
+
 struct Run {
-    rx: Receiver<Result<Option<SizeEstimate>, String>>,
+    rx: Receiver<Sent>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -128,7 +134,11 @@ fn start(app: &mut LightcraftApp, ctx: &egui::Context, params: &Value, ids: &[Ph
     std::thread::Builder::new()
         .name("lc-export-size".into())
         .spawn(move || {
-            let _ = tx.send(job.run(&stop));
+            let done = job.run(&stop, |size| {
+                let _ = tx.send(Sent::Sofar(size));
+                repaint.request_repaint();
+            });
+            let _ = tx.send(Sent::Done(done));
             repaint.request_repaint();
         })
         .map_err(|e| e.to_string())?;
@@ -154,18 +164,25 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, count
             let bytes = crate::panels::right::human_size(size.bytes);
             let why = match size.basis {
                 SizeBasis::Measured => None,
-                SizeBasis::Projected => Some("Projected from the first photo. Photos with more detail take more room."),
-                SizeBasis::Originals => Some("The size of the original files, without their XMP sidecars."),
+                SizeBasis::Projected => Some(crate::i18n::tr_format!(
+                    "Projected from {sampled} of {photos} photos. Photos with more detail take more room.",
+                    sampled = size.sampled,
+                    photos = size.photos
+                )),
+                SizeBasis::Originals => Some(crate::i18n::tr("The size of the original files, without their XMP sidecars.").to_owned()),
             };
             let text = if why.is_some() { crate::i18n::tr_format!("about {size}", size = bytes) } else { bytes };
-            (text, why.map(|why| crate::i18n::tr(why).to_owned()))
+            (text, why)
         }
     };
     let visible = format!("{count} · {text}");
     let shown = ui.label(egui::RichText::new(&visible).color(t.text_dim));
     if !measuring {
         crate::widgets::register_response("label:exportFileSize", shown.rect, &shown);
-        crate::widgets::announce_live(&shown);
+        // (read out once, not after every photo)
+        if app.export_size.run.is_none() {
+            crate::widgets::announce_live(&shown);
+        }
         // the reason in the tooltip is read and announced with the text
         if let Some(why) = &why {
             shown.ctx.accesskit_node_builder(shown.id, |node| node.set_value(format!("{visible}. {why}")));
@@ -218,13 +235,19 @@ fn update(app: &mut LightcraftApp, ctx: &egui::Context, params: &Value, photos: 
             Some(_) => app.export_size.again = None,
         }
     }
-    let result = match app.export_size.run.as_ref().map(|run| run.rx.try_recv()) {
-        Some(Err(TryRecvError::Empty)) => return,
-        Some(Ok(Ok(Some(size)))) => Some(Ok(size)),
-        Some(Ok(Ok(None)) | Err(TryRecvError::Disconnected)) => Some(Err(STOPPED.to_owned())),
-        Some(Ok(Err(e))) => Some(Err(e)),
-        None => None,
-    };
+    let mut result = None;
+    while let Some(run) = app.export_size.run.as_ref() {
+        match run.rx.try_recv() {
+            Ok(Sent::Sofar(size)) => app.export_size.done = Some(Ok(size)),
+            Err(TryRecvError::Empty) => return,
+            Ok(Sent::Done(Ok(Some(size)))) => result = Some(Ok(size)),
+            Ok(Sent::Done(Ok(None))) | Err(TryRecvError::Disconnected) => result = Some(Err(STOPPED.to_owned())),
+            Ok(Sent::Done(Err(e))) => result = Some(Err(e)),
+        }
+        if result.is_some() {
+            break;
+        }
+    }
     if let Some(result) = result {
         app.export_size.take(result, now);
         if app.export_size.again.is_some() {

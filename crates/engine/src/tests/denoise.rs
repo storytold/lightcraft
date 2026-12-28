@@ -901,10 +901,10 @@ fn a_size_estimate_makes_no_denoised_picture() {
     let o = ExportOptions::default();
     set_amount(&mut x.s, 100.0);
     let job = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap();
-    assert_eq!(job.run(&Default::default()), Err(crate::export::NOT_DENOISED.to_string()));
+    assert_eq!(job.run(&Default::default(), |_| ()), Err(crate::export::NOT_DENOISED.to_string()));
     assert_eq!(x.runs.load(Ordering::Relaxed), 0);
     let file = export_photo(&mut x.s, id, &o, 1).unwrap();
-    let size = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap().run(&Default::default()).unwrap().unwrap();
+    let size = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap().run(&Default::default(), |_| ()).unwrap().unwrap();
     assert_eq!(size.bytes, file.bytes.len() as u64, "made by the export, the picture is used");
     // a damaged picture is not made again for a size, nor one that goes before the estimate runs
     let job = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap();
@@ -912,8 +912,8 @@ fn a_size_estimate_makes_no_denoised_picture() {
     for file in std::fs::read_dir(x.dir.join("library").join("denoise")).unwrap().flatten() {
         std::fs::write(file.path(), b"damaged").unwrap();
     }
-    assert!(job.run(&Default::default()).is_err());
-    assert!(crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap().run(&Default::default()).is_err());
+    assert!(job.run(&Default::default(), |_| ()).is_err());
+    assert!(crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap().run(&Default::default(), |_| ()).is_err());
     assert_eq!(x.runs.load(Ordering::Relaxed), runs);
     x.s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(x.dir);
@@ -931,7 +931,7 @@ fn a_file_denoise_does_not_apply_to_has_a_size() {
     let o = ExportOptions::default();
     set_amount(&mut x.s, 100.0);
     let file = export_photo(&mut x.s, id, &o, 1).unwrap();
-    let size = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap().run(&Default::default()).unwrap().unwrap();
+    let size = crate::export::prepare_size_estimate(&mut x.s, &[id], &o).unwrap().run(&Default::default(), |_| ()).unwrap().unwrap();
     assert_eq!((size.bytes, x.runs.load(Ordering::Relaxed)), (file.bytes.len() as u64, 0));
     x.s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(x.dir);

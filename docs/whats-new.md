@@ -4,7 +4,7 @@
 
 ### Export shows the file size before you export
 - The Export dialog says how large the export will be, next to the number of photos, in every format. For one photo it is the size the file will have with the
-  settings chosen. For several it is projected from the first photo. It is worked out in the background a moment after
+  settings chosen. For several, up to eight spread through them are exported in memory and the rest projected from those. It is worked out in the background a moment after
   the settings change, and nothing is written. When the first photo has AI Denoise or AI Defringe on and it hasn't run yet,
   the dialog says to open that photo.
 ### Large libraries

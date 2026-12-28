@@ -25,18 +25,30 @@ pub enum SizeBasis {
 pub struct SizeEstimate {
     pub bytes: u64,
     pub photos: usize,
+    /// How many of them were rendered.
+    pub sampled: usize,
     pub basis: SizeBasis,
+}
+
+/// The most photos of a batch that are rendered for its estimate.
+const SAMPLES: usize = 8;
+
+/// Which of `photos` are rendered: up to [`SAMPLES`], spread from the first to the last, since neighbours tend to look
+/// alike.
+fn sample_indices(photos: usize) -> impl Iterator<Item = usize> {
+    let n = photos.min(SAMPLES);
+    (0..n).map(move |i| if n < 2 { 0 } else { (i * (photos - 1) + (n - 1) / 2) / (n - 1) })
 }
 
 /// What is left of an estimate once it is set up from the session ([`prepare_size_estimate`]): [`SizeJob::run`] renders
 /// and encodes, so it belongs on a worker thread.
 pub struct SizeJob {
-    /// The first photo's export; `None` when the files' sizes are known already (copies of the originals).
-    sample: Option<Box<PreparedExport>>,
+    /// The exports to render, each with its file's pixels, the first photo's first; none when the files' sizes are known
+    /// already (copies of the originals).
+    samples: Vec<(PreparedExport, f64)>,
     /// Bytes known without rendering.
     known: u64,
     /// Pixels written for the sample, and for every photo.
-    sample_pixels: f64,
     pixels: f64,
     photos: usize,
     /// The most one file may take ([`ExportOptions::limit_kb`]).
@@ -71,14 +83,14 @@ fn pixels(photo: &Photo, o: &ExportOptions) -> f64 {
 }
 
 /// What the estimate of `ids` with `o` takes from the catalog, hashed: it changes when the size could, not with every
-/// change to the library. The first photo is what is rendered; of the others only their pixels and file sizes count.
+/// change to the library. The sampled photos are what is rendered; of the others only their pixels and file sizes count.
 pub fn size_inputs(session: &crate::Session, ids: &[PhotoId], o: &ExportOptions) -> u64 {
     use std::hash::{Hash as _, Hasher as _};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for id in ids {
         session.catalog.photo(*id).map(|p| (pixels(p, o).to_bits(), p.file_size)).hash(&mut h);
     }
-    if let Some(p) = ids.first().and_then(|id| session.catalog.photo(*id)) {
+    for p in sample_indices(ids.len()).filter_map(|i| ids.get(i)).filter_map(|id| session.catalog.photo(*id)) {
         serde_json::to_string(&**p).ok().hash(&mut h);
         // (its keywords are written with their parents and synonyms, which the photo doesn't hold)
         format!("{:?}", export_metadata(p, &session.catalog, o)).hash(&mut h);
@@ -87,15 +99,18 @@ pub fn size_inputs(session: &crate::Session, ids: &[PhotoId], o: &ExportOptions)
 }
 
 /// Set up the estimate of exporting `ids` with `o`. An error when there is nothing to export, when a photo is gone, or
-/// when the first photo's own export would be refused. [`SizeJob::run`] refuses what only an export the user asked for
+/// when the first photo's own export would be refused; another sampled photo whose export would be is left out.
+/// [`SizeJob::run`] refuses what only an export the user asked for
 /// may do: run AI Denoise or AI Defringe, or download an original.
 pub fn prepare_size_estimate(session: &mut crate::Session, ids: &[PhotoId], o: &ExportOptions) -> Result<SizeJob, String> {
     let photos = ids.iter().map(|id| session.catalog.photo(*id).map(|p| &**p)).collect::<Option<Vec<&Photo>>>().ok_or(NO_SUCH_PHOTO)?;
-    let first = photos.first().ok_or(NO_PHOTOS)?.id;
+    if photos.is_empty() {
+        return Err(NO_PHOTOS.into());
+    }
+    let picked: Vec<(PhotoId, f64)> = sample_indices(photos.len()).filter_map(|i| photos.get(i)).map(|p| (p.id, pixels(p, o))).collect();
     let mut job = SizeJob {
-        sample: None,
+        samples: Vec::new(),
         known: 0,
-        sample_pixels: photos.first().map_or(1.0, |p| pixels(p, o)),
         pixels: photos.iter().map(|p| pixels(p, o)).sum(),
         photos: photos.len(),
         limit: o.limit_kb.filter(|_| o.format == ExportFormat::Jpeg).map(|kb| u64::from(kb) * 1024),
@@ -108,7 +123,14 @@ pub fn prepare_size_estimate(session: &mut crate::Session, ids: &[PhotoId], o: &
         job.known = photos.iter().map(|p| p.file_size).fold(0, u64::saturating_add);
         return Ok(job);
     }
-    job.sample = Some(Box::new(prepare_in_memory(session, first, o)?));
+    // (the first is among them: its refusal is the estimate's)
+    for (i, (id, pixels)) in picked.into_iter().enumerate() {
+        match prepare_in_memory(session, id, o) {
+            Ok(sample) => job.samples.push((sample, pixels)),
+            Err(e) if i == 0 => return Err(e),
+            Err(_) => {}
+        }
+    }
     Ok(job)
 }
 
@@ -129,30 +151,51 @@ fn fits(weight: usize, available: Option<u64>, total: Option<usize>, shared: usi
 }
 
 impl SizeJob {
-    /// Export the sample in memory, holding its share of the export memory limit, and project the rest. `None` when
-    /// `cancel` was set before the render began (one under way finishes). An error when it needs more memory than there is:
-    /// nobody asked for this render.
-    pub fn run(self, cancel: &AtomicBool) -> Result<Option<SizeEstimate>, String> {
-        let SizeJob { sample, known, sample_pixels, pixels, photos, limit, online_only } = self;
-        let Some(sample) = sample else { return Ok(Some(SizeEstimate { bytes: known, photos, basis: SizeBasis::Originals })) };
-        // reading it would download it, and nobody asked for that
-        if sample.original_read().is_some_and(|path| online_only(std::path::Path::new(path))) {
-            return Err(ONLINE_ONLY.into());
+    /// Export the samples in memory, one at a time, each holding its share of the export memory limit, and project the
+    /// rest from those done so far. `progress` gets each projection but the last, which is the answer. `None` when
+    /// `cancel` was set before a render began (one under way finishes). An error when the first photo's render fails or
+    /// needs more memory than there is (nobody asked for this render); a later one that does is left out.
+    pub fn run(self, cancel: &AtomicBool, mut progress: impl FnMut(SizeEstimate)) -> Result<Option<SizeEstimate>, String> {
+        let SizeJob { samples, known, pixels, photos, limit, online_only } = self;
+        if samples.is_empty() {
+            return Ok(Some(SizeEstimate { bytes: known, photos, sampled: 0, basis: SizeBasis::Originals }));
         }
-        let Some(_held) = crate::memory::export_gate().acquire_unless(sample.weight, cancel) else { return Ok(None) };
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(None);
+        let (mut bytes, mut measured, mut sampled) = (0u64, 0.0, 0usize);
+        let mut so_far = None;
+        for (sample, of) in samples {
+            if let Some(estimate) = so_far {
+                progress(estimate);
+            }
+            match render(sample, cancel, online_only) {
+                Ok(Some(one)) => (bytes, measured, sampled) = (bytes.saturating_add(one), measured + of, sampled + 1),
+                Ok(None) => return Ok(None),
+                Err(e) if sampled == 0 => return Err(e),
+                Err(_) => continue,
+            }
+            let mut all = if sampled == photos { bytes } else { (bytes as f64 * pixels / measured) as u64 };
+            if let Some(limit) = limit.filter(|_| photos > 1) {
+                all = all.min(limit.saturating_mul(photos as u64));
+            }
+            let basis = if sampled == photos { SizeBasis::Measured } else { SizeBasis::Projected };
+            so_far = Some(SizeEstimate { bytes: all, photos, sampled, basis });
         }
-        fits(sample.weight, crate::memory::available_ram(), crate::memory::total_ram(), crate::memory::export_gate().usage().1)?;
-        let file = crate::guard::catch("estimating an export's size", || sample.run())??;
-        let one = file.bytes.len() as u64;
-        let mut bytes = if photos == 1 { one } else { (one as f64 * pixels / sample_pixels) as u64 };
-        if let Some(limit) = limit.filter(|_| photos > 1) {
-            bytes = bytes.min(limit.saturating_mul(photos as u64));
-        }
-        let basis = if photos == 1 { SizeBasis::Measured } else { SizeBasis::Projected };
-        Ok(Some(SizeEstimate { bytes, photos, basis }))
+        Ok(so_far)
     }
+}
+
+/// The size of the file `sample` writes; `None` when `cancel` was set before the render began.
+fn render(sample: PreparedExport, cancel: &AtomicBool, online_only: fn(&std::path::Path) -> bool) -> Result<Option<u64>, String> {
+    // reading it would download it, and nobody asked for that
+    if sample.original_read().is_some_and(|path| online_only(std::path::Path::new(path))) {
+        return Err(ONLINE_ONLY.into());
+    }
+    let Some(_held) = crate::memory::export_gate().acquire_unless(sample.weight, cancel) else { return Ok(None) };
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    fits(sample.weight, crate::memory::available_ram(), crate::memory::total_ram(), crate::memory::export_gate().usage().1)?;
+    let file = crate::guard::catch("estimating an export's size", || sample.run())??;
+    Ok(Some(file.bytes.len() as u64))
 }
 
 #[cfg(test)]
@@ -161,7 +204,7 @@ mod tests {
     use crate::export::{Resize, export_photo};
 
     fn estimate(s: &mut crate::Session, ids: &[PhotoId], o: &ExportOptions) -> SizeEstimate {
-        prepare_size_estimate(s, ids, o).unwrap().run(&AtomicBool::new(false)).unwrap().unwrap()
+        prepare_size_estimate(s, ids, o).unwrap().run(&AtomicBool::new(false), |_| ()).unwrap().unwrap()
     }
 
     /// One photo's estimate is the size of the file its export writes, in every rendered format.
@@ -177,19 +220,46 @@ mod tests {
         }
     }
 
+    /// A batch small enough to be rendered whole is measured, however little its first photo says about the rest.
+    #[test]
+    fn a_small_batch_is_measured_whole() {
+        let mut s = crate::Session::with_demo();
+        let ids: Vec<PhotoId> = s.visible().iter().copied().take(3).collect();
+        let o = ExportOptions { resize: Some(Resize::long_edge(300)), ..Default::default() };
+        let files: u64 = ids.iter().map(|id| export_photo(&mut s, *id, &o, 1).unwrap().bytes.len() as u64).sum();
+        let size = estimate(&mut s, &ids, &o);
+        assert_eq!((size.bytes, size.sampled, size.basis), (files, 3, SizeBasis::Measured));
+    }
+
+    /// A larger batch is projected from photos spread through it, each adding to the answer as it is rendered.
+    #[test]
+    fn a_large_batch_is_sampled_from_first_to_last() {
+        let picked: Vec<usize> = sample_indices(19).collect();
+        assert!(picked.len() == SAMPLES && picked.first() == Some(&0) && picked.last() == Some(&18), "{picked:?}");
+        assert!(picked.windows(2).all(|w| w[0] < w[1]), "{picked:?}");
+        let mut s = crate::Session::with_demo();
+        let ids: Vec<PhotoId> = s.visible().iter().copied().take(SAMPLES + 2).collect();
+        assert_eq!(ids.len(), SAMPLES + 2);
+        let o = ExportOptions { resize: Some(Resize::long_edge(100)), ..Default::default() };
+        let mut seen = Vec::new();
+        let job = prepare_size_estimate(&mut s, &ids, &o).unwrap();
+        let last = job.run(&AtomicBool::new(false), |size| seen.push(size.sampled)).unwrap().unwrap();
+        assert_eq!((seen, last.sampled, last.basis), ((1..SAMPLES).collect(), SAMPLES, SizeBasis::Projected));
+    }
+
     /// A batch grows with its pixels, says it is a projection, and stays under a size limit's total.
     #[test]
     fn a_batch_is_projected_by_pixels_and_held_to_the_limit() {
         let mut s = crate::Session::with_demo();
-        let ids: Vec<PhotoId> = s.visible().iter().copied().take(4).collect();
+        let ids: Vec<PhotoId> = s.visible().iter().copied().take(SAMPLES + 2).collect();
         let o = ExportOptions { resize: Some(Resize::long_edge(300)), ..Default::default() };
         let one = estimate(&mut s, &ids[..1], &o);
         let all = estimate(&mut s, &ids, &o);
-        assert_eq!((all.basis, all.photos), (SizeBasis::Projected, 4));
-        assert!(all.bytes > 2 * one.bytes && all.bytes < 8 * one.bytes, "{all:?} from {one:?}");
+        assert_eq!((all.basis, all.photos), (SizeBasis::Projected, ids.len()));
+        assert!(all.bytes > 4 * one.bytes && all.bytes < 25 * one.bytes, "{all:?} from {one:?}");
         let limit = u64::from((one.bytes / 2048) as u32) * 1024;
         let limited = estimate(&mut s, &ids, &ExportOptions { limit_kb: Some((limit / 1024) as u32), ..o });
-        assert!(limited.bytes <= 4 * limit, "{limited:?}, at most {limit} a file");
+        assert!(limited.bytes <= ids.len() as u64 * limit, "{limited:?}, at most {limit} a file");
     }
 
     /// Originals are copied, so their recorded sizes add up without a render; one that isn't recorded makes no guess.
@@ -208,7 +278,7 @@ mod tests {
             })
             .collect();
         assert!(prepare_size_estimate(&mut s, &ids, &o).is_err());
-        assert_eq!(estimate(&mut s, &ids[..2], &o), SizeEstimate { bytes: 12_000_000, photos: 2, basis: SizeBasis::Originals });
+        assert_eq!(estimate(&mut s, &ids[..2], &o), SizeEstimate { bytes: 12_000_000, photos: 2, sampled: 0, basis: SizeBasis::Originals });
     }
 
     /// A render nobody asked for never takes more memory than there is, nor, where that isn't known, more than exports
@@ -273,7 +343,7 @@ mod tests {
         }));
         for format in [ExportFormat::Jpeg, ExportFormat::Dng] {
             let job = prepare_size_estimate(&mut s, &[id], &ExportOptions { format, ..Default::default() }).unwrap();
-            assert_eq!(job.run(&AtomicBool::new(false)), Err(ONLINE_ONLY.into()), "{format:?}");
+            assert_eq!(job.run(&AtomicBool::new(false), |_| ()), Err(ONLINE_ONLY.into()), "{format:?}");
         }
         assert_eq!(reads.load(Ordering::Relaxed), 0);
     }
@@ -284,6 +354,6 @@ mod tests {
         let mut s = crate::Session::with_demo();
         let id = s.active().unwrap();
         let job = prepare_size_estimate(&mut s, &[id], &ExportOptions::default()).unwrap();
-        assert_eq!(job.run(&AtomicBool::new(true)), Ok(None));
+        assert_eq!(job.run(&AtomicBool::new(true), |_| ()), Ok(None));
     }
 }
