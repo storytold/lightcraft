@@ -280,7 +280,15 @@ fn a_snapshots_grid_table_is_used_whatever_was_written_before() {
     assert!(before.contains("eJxjYAAAAAEAAQ=="), "{before}");
     let table = HashMap::from([("eJxjYAAAAAEAAQ==".to_string(), 0)]);
     let inside = lightcraft_develop::with_grid_interner(table, || serde_json::to_string(&r).unwrap()).unwrap();
-    assert!(inside.contains(r#""grid":0"#) && !inside.contains("eJxjYAAAAAEAAQ=="), "{inside}");
+    // settings with masks in the table are stored whole: the whole form, each mask's data
+    // replaced by its reference (side, grid, rect), and nothing else changed
+    let whole = {
+        let _full = stored::writing_full();
+        serde_json::to_string(&r).unwrap()
+    };
+    let data = r#""data":"eJxjYAAAAAEAAQ==""#;
+    assert!(whole.contains(data), "{whole}");
+    assert_eq!(inside, whole.replace(data, r#""grid":0"#));
     // and what follows is as it was
     assert_eq!(serde_json::to_string(&r).unwrap(), before);
 }
