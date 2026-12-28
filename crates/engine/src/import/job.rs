@@ -1,6 +1,6 @@
 use super::claims::{ImportClaim, ImportClaims, ImportLibrary};
 use super::commit::{AsDng, How, Plan, Slot, Transfer, commit_prepared, name_family, presets_give_country_code, run_transfers, system_clock};
-use super::files::{BrowsedFile, Seen, browsed_files_changed, expand_report_knowing, probe_all, reusable_probes, sidecars_of};
+use super::files::{BrowsedFile, Seen, browsed_files_changed, drop_header_probes, expand_report_knowing, probe_all, reusable_probes, sidecars_of};
 use super::types::{FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, Kept, OnDeleted};
 use super::{HashMap, ListedFolders, MediaKind, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
@@ -64,7 +64,8 @@ pub struct ImportJob {
     claims: ImportClaims,
     /// The library this job prepares into: it can differ from the session's current one by the time a batch comes back.
     library_identity: ImportLibrary,
-    /// Probes from a preceding scan (not read again). Taken back by the caller when the import ends.
+    /// Probes from a preceding scan (such a file is not read again, unless only its headers were read). Taken back by
+    /// the caller when the import ends.
     pub(crate) cache: HashMap<String, ProbeInfo>,
     pub(super) naming: crate::sidecar::SidecarNaming,
     /// How face regions that don't say how the photo was turned are read ([`crate::sidecar::XmpPrefs::region_frame`]).
@@ -1556,7 +1557,11 @@ impl ImportJob {
         let (todo, mut changed) = self.sort_by_library(files, cancel, &mut out);
 
         // files a preceding scan already probed are not read again (a network share is slow to read),
-        // as long as they are still there, as they were: a file gone or changed since is probed again
+        // as long as they are still there, as they were: a file gone or changed since is probed again.
+        // The review knows most raws from their headers: they are read in full now, for the content hash that finds
+        // duplicates and checks the copies (a header-only Add takes them as they are, as `probe_for_batch` does)
+        let headers_only = self.header_probe.is_some();
+        drop_header_probes(&todo, &mut self.cache, |f, _| headers_only && !changed.contains_key(f));
         let cached = reusable_probes(&todo, &mut self.cache, cancel, |seen, info| {
             // (the web's files are not std::fs files: kept as probed)
             cfg!(target_arch = "wasm32") || matches!(seen, Seen::At { is_file: true, len } if len == info.file_size)

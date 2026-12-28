@@ -159,3 +159,213 @@ fn a_batch_cancel_stopped_before_a_file_is_cut_short() {
     assert_eq!(out.items.len(), 1, "only the known file has its item");
     assert!(out.cut_short, "the new file was left undone");
 }
+
+/// A folder of files for a review, and a session that notes which of them it reads in full. The files are made up: the
+/// first line is the capture time. Like the native ones, the header probe gives no content hash and the whole probe does.
+struct Card {
+    dir: PathBuf,
+    s: Session,
+    read_in_full: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl Card {
+    fn new(tag: &str, files: &[(&str, &str)]) -> Card {
+        let dir = std::env::temp_dir().join(format!("lc-card-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, content) in files {
+            std::fs::write(dir.join(name), content).unwrap();
+        }
+        fn describe(path: &str, whole: bool) -> Result<ProbeInfo, String> {
+            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+            Ok(ProbeInfo {
+                format: "CR2".into(),
+                width: 6,
+                height: 4,
+                file_size: bytes.len() as u64,
+                captured: String::from_utf8_lossy(&bytes).lines().next().map(str::to_string),
+                content_hash: whole.then(|| lightcraft_preview::hash_bytes(&bytes).to_string()),
+                sparse_header: !whole,
+                ..Default::default()
+            })
+        }
+        let read_in_full = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let noted = read_in_full.clone();
+        let mut s = Session::new();
+        s.media.file_probe = Some(std::sync::Arc::new(move |path: &str| {
+            noted.lock().unwrap().push(name_of(path));
+            describe(path, true)
+        }));
+        s.media.header_probe =
+            Some(std::sync::Arc::new(move |path: &str| if path.ends_with("odd.cr2") { Err("not understood".into()) } else { describe(path, false) }));
+        Card { dir, s, read_in_full }
+    }
+
+    /// A photo of the library with `content`, whose file (elsewhere) is not there.
+    fn add_photo(&mut self, name: &str, content: &str, with: impl FnOnce(&mut Photo)) -> PhotoId {
+        let id = self.s.catalog.alloc_photo_id();
+        let mut p = Photo::new(id, Source::File { path: format!("/pics/{name}") }, name, "CR2", 6, 4, "2026-01-01");
+        p.file_size = content.len() as u64;
+        p.content_hash = Some(hash_of(content));
+        with(&mut p);
+        self.s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        id
+    }
+
+    fn review(&mut self) -> Vec<ImportCandidate> {
+        scan(&mut self.s, &[self.dir.to_string_lossy().to_string()])
+    }
+
+    /// The files read in full since the last time this was asked, by name.
+    fn read(&self) -> Vec<String> {
+        let mut read = std::mem::take(&mut *self.read_in_full.lock().unwrap());
+        read.sort();
+        read
+    }
+}
+
+impl Drop for Card {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn name_of(path: &str) -> String {
+    Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+}
+
+fn hash_of(content: &str) -> String {
+    lightcraft_preview::hash_bytes(content.as_bytes()).to_string()
+}
+
+/// How the review marks the file `name`: the kind of duplicate, and the photo that has it.
+fn mark_of(found: &[ImportCandidate], name: &str) -> (Option<String>, Option<u64>) {
+    found.iter().find(|c| c.name == name).map(|c| (c.duplicate.clone(), c.existing)).unwrap()
+}
+
+/// Given a card of new raws (two of one size, taken at different times), when it is reviewed, then no file is read in
+/// full and each is described; the import that follows reads each once and stores its content hash, unless it is one
+/// that adds files by their headers alone.
+#[test]
+fn a_review_of_new_raws_reads_none_of_them_in_full() {
+    let files = [("a.cr2", "2026-01-01T10:00:00\nfirst"), ("b.cr2", "2026-01-01T10:00:01\nother"), ("c.cr2", "2026-01-01T10:00:02\nlonger one")];
+    for headers_only in [false, true] {
+        let mut card = Card::new("new", &files);
+        card.add_photo("had.cr2", "2025-01-01T10:00:00\na photo of another size", |_| {});
+        let found = card.review();
+        assert_eq!(card.read(), Vec::<String>::new());
+        assert_eq!(found.len(), files.len());
+        for c in &found {
+            assert!(c.duplicate.is_none() && c.error.is_none() && c.width > 0 && c.file_size > 0 && c.captured.is_some(), "{c:?}");
+        }
+        // (reviewed again: the probes that were kept will do)
+        assert_eq!(card.review(), found);
+        assert_eq!(card.read(), Vec::<String>::new());
+        let paths: Vec<String> = found.into_iter().map(|c| c.path).collect();
+        let report = import_with(&mut card.s, &paths, &ImportOptions { headers_only, ..Default::default() }).unwrap();
+        assert_eq!(report.imported.len(), files.len(), "{report:?}");
+        assert_eq!(card.read(), if headers_only { Vec::new() } else { files.map(|(name, _)| name.to_string()).to_vec() });
+        for (id, (_, content)) in report.imported.iter().zip(files) {
+            let hash = card.s.catalog.photo(PhotoId(*id)).unwrap().content_hash.clone();
+            assert_eq!(hash, (!headers_only).then(|| hash_of(content)));
+        }
+    }
+}
+
+/// Given files of the size of a library photo, when they are reviewed, then they are read in full and only the one with
+/// the photo's content is marked, also when a review before the photo was imported knew them by their headers.
+#[test]
+fn a_review_reads_a_file_of_a_library_photos_size_in_full() {
+    let had = "2026-01-01T10:00:00\nsame";
+    let mut card = Card::new("size", &[("copy.cr2", had), ("new.cr2", "2026-01-01T10:00:02\nlonger"), ("other.cr2", "2026-01-01T10:00:01\nelse")]);
+    card.review();
+    assert_eq!(card.read(), Vec::<String>::new(), "nothing to compare with yet");
+    // (its capture time was edited: the size alone decides)
+    let id = card.add_photo("had.cr2", had, |p| p.captured = Some("2020-01-01T00:00:00".into()));
+    let found = card.review();
+    assert_eq!(card.read(), ["copy.cr2", "other.cr2"]);
+    assert_eq!(mark_of(&found, "copy.cr2"), (Some("content".into()), Some(id.0)));
+    assert_eq!(mark_of(&found, "other.cr2"), (None, None));
+    assert_eq!(mark_of(&found, "new.cr2"), (None, None));
+}
+
+/// Given two copies of one new raw on a card, and a third of their size taken at another time, when the card is reviewed,
+/// then the copies are read in full and the second is marked; every file is counted once.
+#[test]
+fn a_review_tells_copies_on_the_card_apart() {
+    let twin = "2026-01-01T10:00:00\nsame";
+    let mut card = Card::new("twins", &[("a.cr2", twin), ("b.cr2", twin), ("c.cr2", "2026-01-01T10:00:01\nelse")]);
+    let (input, paths) = ScanInput::new(&mut card.s, &[card.dir.to_string_lossy().to_string()]);
+    let progress = ScanProgress::default();
+    let found = scan_with(input, &paths, &progress).candidates;
+    assert_eq!(card.read(), ["a.cr2", "b.cr2"]);
+    assert_eq!(mark_of(&found, "a.cr2"), (None, None));
+    assert_eq!(mark_of(&found, "b.cr2"), (Some("content".into()), None));
+    assert_eq!(mark_of(&found, "c.cr2"), (None, None));
+    let count = |n: &std::sync::atomic::AtomicUsize| n.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!((count(&progress.done), count(&progress.total)), (3, 3));
+}
+
+/// Given a raw that was only browsed in Local and a copy of it beside it, when the folder is reviewed, then the copy is
+/// read in full and marked as the browsed one's.
+#[test]
+fn a_review_finds_the_copy_of_a_browsed_raw() {
+    let content = "2026-01-01T10:00:00\nsame";
+    let mut card = Card::new("browsed", &[("a.cr2", content), ("copy.cr2", content)]);
+    let browsed = card.dir.join("a.cr2").to_string_lossy().to_string();
+    card.add_photo("a.cr2", content, |p| (p.source, p.local) = (Source::File { path: browsed.clone() }, true));
+    let found = card.review();
+    assert_eq!(card.read(), ["copy.cr2"]);
+    let copy = found.iter().find(|c| c.name == "copy.cr2").unwrap();
+    assert_eq!((copy.duplicate.as_deref(), copy.browsed_twin.as_ref()), (Some("content"), Some(&browsed)));
+}
+
+/// Given a raw whose headers can't be read, when it is reviewed, then it is read in full instead of listed as unreadable.
+#[test]
+fn a_review_reads_a_file_in_full_when_its_headers_fail() {
+    let mut card = Card::new("odd", &[("a.cr2", "2026-01-01T10:00:00\nfirst"), ("odd.cr2", "2026-01-01T10:00:01\nsecond one")]);
+    let found = card.review();
+    assert_eq!(card.read(), ["odd.cr2"]);
+    assert!(found.iter().all(|c| c.error.is_none() && c.width > 0), "{found:?}");
+}
+
+/// Given a photo in Recently Deleted whose record states no size, when its file is reviewed, then the file is read in
+/// full, and offered for the restore.
+#[test]
+fn a_review_reads_a_deleted_photos_file_in_full() {
+    let content = "2026-01-01T10:00:00\nsame";
+    let mut card = Card::new("deleted", &[("a.cr2", content)]);
+    let path = card.dir.join("a.cr2").to_string_lossy().to_string();
+    let id = card.add_photo("a.cr2", content, |p| {
+        (p.source, p.file_size, p.captured, p.deleted) = (Source::File { path }, 0, Some("2020-01-01T00:00:00".into()), true);
+    });
+    let found = card.review();
+    assert_eq!(card.read(), ["a.cr2"]);
+    assert_eq!(mark_of(&found, "a.cr2"), (Some("path".into()), Some(id.0)));
+    assert!(found[0].restore_refused.is_none(), "{found:?}");
+}
+
+/// Given library photos that don't state the size of the raw they came from (one without a size, one converted to DNG),
+/// when copies of those raws are reviewed, then the ones taken when a photo was are read in full and marked. The copy of
+/// the photo whose capture time was edited is listed as new, and the import still skips it and says so.
+#[test]
+fn a_duplicate_the_review_cannot_tell_is_skipped_by_the_import() {
+    let (unsized_, converted, edited) = ("2026-01-01T10:00:00\na", "2026-01-01T10:00:01.250+02:00\nbb", "2026-01-01T10:00:02\nccc");
+    let mut card = Card::new("untold", &[("converted.cr2", converted), ("edited.cr2", edited), ("unsized.cr2", unsized_)]);
+    let of_unsized = card.add_photo("1.cr2", unsized_, |p| (p.file_size, p.captured) = (0, Some("2026-01-01T10:00:00".into())));
+    let of_converted = card.add_photo("2.dng", "the DNG of it", |p| {
+        p.dng_origin = Some(Box::new((hash_of(converted), hash_of("the DNG of it"))));
+        p.captured = Some("2026-01-01T10:00:01".into());
+    });
+    let of_edited = card.add_photo("3.cr2", edited, |p| (p.file_size, p.captured) = (0, Some("2020-01-01T00:00:00".into())));
+    let found = card.review();
+    assert_eq!(card.read(), ["converted.cr2", "unsized.cr2"]);
+    assert_eq!(mark_of(&found, "unsized.cr2"), (Some("content".into()), Some(of_unsized.0)));
+    assert_eq!(mark_of(&found, "converted.cr2"), (Some("content".into()), Some(of_converted.0)));
+    assert_eq!(mark_of(&found, "edited.cr2"), (None, None));
+
+    let path = card.dir.join("edited.cr2").to_string_lossy().to_string();
+    let report = import(&mut card.s, &[path], ImportMode::Add).unwrap();
+    assert!(report.imported.is_empty() && report.failed.is_empty(), "{report:?}");
+    assert_eq!(report.duplicates.iter().map(|d| (d.existing, d.reason)).collect::<Vec<_>>(), [(Some(of_edited.0), "content")]);
+}

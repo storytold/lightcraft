@@ -1,6 +1,8 @@
 use super::files::{
-    BrowsedFile, Expansion, Seen, browsed_files_changed, expand_report, expand_report_knowing, is_supported, probe_all, reusable_probes,
+    BrowsedFile, Expansion, Seen, browsed_files_changed, drop_header_probes, expand_report, expand_report_knowing, is_supported, probe_all,
+    reusable_probes,
 };
+use super::scan_headers::HeaderReads;
 use super::types::ImportCandidate;
 use super::{HashMap, ListedFolders, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
@@ -8,6 +10,8 @@ use super::{HashMap, ListedFolders, Path, PathBuf, Photo, PhotoId, ProbeInfo, Se
 /// share can take minutes to read).
 pub struct ScanInput {
     probe: Option<crate::media::FileProbe>,
+    /// How [`scan_with`] reads a raw where its headers are enough ([`HeaderReads`]); `None`: every file in full.
+    header_probe: Option<crate::media::FileProbe>,
     skip: Option<PathBuf>,
     /// The library as it is now (photos are shared with the session, not copied): looked up for
     /// the files the scan finds ([`library_files`]) and the contents it probes
@@ -112,6 +116,7 @@ impl ScanInput {
         let library = std::sync::Arc::new(s.catalog.clone());
         let input = ScanInput {
             probe: s.media.file_probe.clone(),
+            header_probe: s.media.header_probe.clone(),
             skip,
             library,
             cache: std::mem::take(&mut s.import_probes),
@@ -328,7 +333,10 @@ fn browse_order_until(files: &mut [String], sort: &lightcraft_catalog::Sort, can
 
 /// Find and probe what importing `paths` would add, marking duplicates (by path, or by content
 /// against the library and earlier candidates). Nothing is added; the probes are kept for the
-/// import that follows.
+/// import that follows. A raw is read in full only where its size and capture time leave open
+/// whether it is a duplicate ([`HeaderReads`]). One this misses (the size of its photo's raw isn't
+/// recorded, as for a converted DNG, and the photo's capture time was edited) is listed as new;
+/// the import that follows reads it in full, skips it and reports it.
 pub fn scan(s: &mut Session, paths: &[String]) -> Vec<ImportCandidate> {
     scan_report(s, paths).candidates
 }
@@ -351,7 +359,7 @@ pub fn scan_with(mut input: ScanInput, paths: &[String], progress: &ScanProgress
         input.skip.as_deref(),
         crate::walk::Limits::default(),
         // (always `true`: nothing here stops the walk. `progress.cancel` is read only once it is over, in
-        // `scan_files`, which stops the probing and returns what it has)
+        // `probe_new`, which stops the probing and returns what it has)
         Some(&mut |dir, names, complete, modified| {
             listed.note(dir, names, complete, modified);
             true
@@ -359,7 +367,7 @@ pub fn scan_with(mut input: ScanInput, paths: &[String], progress: &ScanProgress
         true,
         &|_| false,
     );
-    let mut out = scan_files(input, expansion.files, progress);
+    let mut out = scan_found(input, expansion.files, progress);
     out.truncated = expansion.truncated;
     out.unreadable = expansion.unreadable;
     out.inaccessible = expansion.inaccessible;
@@ -369,9 +377,45 @@ pub fn scan_with(mut input: ScanInput, paths: &[String], progress: &ScanProgress
 
 /// [`scan_with`] for files that were found already (`paths` expanded, [`super::expand`]). The walks'
 /// diagnostics ([`ScanOutput::truncated`] and friends) are left empty: who expanded the paths has
-/// them ([`expand_report`](super::files::expand_report)).
-pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &ScanProgress) -> ScanOutput {
+/// them ([`expand_report`](super::files::expand_report)). Every new file is read in full, for its
+/// content hash (Synchronize Folder tells a moved photo by it).
+pub(crate) fn scan_files(input: ScanInput, files: Vec<String>, progress: &ScanProgress) -> ScanOutput {
+    scan_found(ScanInput { header_probe: None, ..input }, files, progress)
+}
+
+/// Probe the files `todo`: as [`HeaderReads`] says when there is one, else in full.
+fn probe_new(
+    input: &mut ScanInput,
+    todo: Vec<String>,
+    headers: Option<&HeaderReads>,
+    progress: &ScanProgress,
+) -> HashMap<String, Result<ProbeInfo, String>> {
     use std::sync::atomic::Ordering::Relaxed;
+    drop_header_probes(&todo, &mut input.cache, |f, info| headers.is_some_and(|h| h.is_enough(f, info)));
+    progress.total.store(todo.len(), Relaxed);
+    // probes from a preceding `scan` are reused when the file is unchanged (same size); a file that
+    // can't be looked at counts as unchanged (✕ set while they are checked: no more round trips to the
+    // disk; what is not reached counts as not probed, like the files after it)
+    let cached = reusable_probes(&todo, &mut input.cache, &progress.cancel, |seen, info| match seen {
+        Seen::At { len, .. } => len == info.file_size,
+        Seen::Gone => true,
+        Seen::Unchecked => false,
+    });
+    let missing: Vec<String> = todo.iter().zip(&cached).filter(|(_, c)| c.is_none()).map(|(f, _)| f.clone()).collect();
+    progress.done.store(todo.len() - missing.len(), Relaxed);
+    let probe = headers.map(HeaderReads::probe).or_else(|| input.probe.clone());
+    let mut fresh = probe_all(probe.as_ref(), &missing, &progress.done, &progress.cancel).into_iter();
+    let mut probed: Vec<Result<ProbeInfo, String>> =
+        cached.into_iter().map(|c| c.map(Ok).unwrap_or_else(|| fresh.next().unwrap_or_else(|| Err("not probed".into())))).collect();
+    if let Some(headers) = headers {
+        headers.tell_twins_apart(&todo, &mut probed, progress);
+    }
+    crate::memory::release();
+    todo.into_iter().zip(probed).collect()
+}
+
+/// [`scan_with`] once its folders are expanded into `files`.
+fn scan_found(mut input: ScanInput, files: Vec<String>, progress: &ScanProgress) -> ScanOutput {
     let mut by_path = library_files(&input.library, &files);
     // a browsed file that was replaced since is not the one its record describes: it is read again like a new file
     // (the record's stored content, kept from the browse, would give the wrong answer against the library), and
@@ -405,22 +449,14 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
         }
         todo.push(file.clone());
     }
-    progress.total.store(todo.len(), Relaxed);
-    // probes from a preceding `scan` are reused when the file is unchanged (same size); a file that
-    // can't be looked at counts as unchanged (✕ set while they are checked: no more round trips to the
-    // disk; what is not reached counts as not probed, like the files after it)
-    let cached = reusable_probes(&todo, &mut input.cache, &progress.cancel, |seen, info| match seen {
-        Seen::At { len, .. } => len == info.file_size,
-        Seen::Gone => true,
-        Seen::Unchecked => false,
+    let headers = input.header_probe.clone().zip(input.probe.clone()).map(|(header, whole)| {
+        // (still in `by_path`: a deleted photo's file, which a restore goes by the content of)
+        let in_full = todo.iter().filter(|f| by_path.contains_key(Path::new(f))).cloned().collect();
+        // (a new file can also be a copy of a browsed one listed here)
+        let browsed = by_path.values().filter(|(_, c, _)| c.local).filter_map(|(id, ..)| input.library.photo(*id));
+        HeaderReads::new(header, whole, in_full, input.library.photos().filter(|p| !p.local).chain(browsed))
     });
-    let missing: Vec<String> = todo.iter().zip(&cached).filter(|(_, c)| c.is_none()).map(|(f, _)| f.clone()).collect();
-    progress.done.store(todo.len() - missing.len(), Relaxed);
-    let mut fresh = probe_all(input.probe.as_ref(), &missing, &progress.done, &progress.cancel).into_iter();
-    let probed: Vec<Result<ProbeInfo, String>> =
-        cached.into_iter().map(|c| c.map(Ok).unwrap_or_else(|| fresh.next().unwrap_or_else(|| Err("not probed".into())))).collect();
-    crate::memory::release();
-    let mut probes: HashMap<String, Result<ProbeInfo, String>> = todo.into_iter().zip(probed).collect();
+    let mut probes = probe_new(&mut input, todo, headers.as_ref(), progress);
     // (who in the library has a content that was probed: asked once the probes are in)
     let probed_hashes = probes
         .values()

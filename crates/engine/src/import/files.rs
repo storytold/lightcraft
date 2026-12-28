@@ -485,6 +485,16 @@ pub(super) fn sidecars_of(
     at_once(files, cancel, |f| find(f)).into_iter().map(Option::flatten).collect()
 }
 
+/// Take the probes in `cache` of `files` out that describe a raw from its headers alone, without a content hash
+/// ([`ProbeInfo::sparse_header`]), unless `enough` says one will do: those files are then probed again.
+pub(super) fn drop_header_probes(files: &[String], cache: &mut HashMap<String, ProbeInfo>, enough: impl Fn(&str, &ProbeInfo) -> bool) {
+    for f in files {
+        if cache.get(f).is_some_and(|info| info.sparse_header && !enough(f, info)) {
+            cache.remove(f);
+        }
+    }
+}
+
 /// The probes in `cache` of `files` that are still true: the file is looked at ([`stat_all`]) and
 /// `ok` says it is as it was probed. `None` for a file with no probe in `cache`, one that changed,
 /// and one not looked at because `cancel` was set.

@@ -109,8 +109,8 @@ const PARTIAL_ROUNDS: usize = 16;
 /// Reading more than this many tenths of a file in part is slower than one read of all of it.
 const PARTIAL_SHARE: u64 = 6;
 
-/// The probe of an import that adds files where they are (a Lightroom catalog's originals): a raw
-/// is described from its headers ([`lightcraft_raw::sparse`]), so its pixel data, nearly all of its
+/// The probe of an import that adds files where they are (a Lightroom catalog's originals) and of
+/// the import review ([`crate::import::scan_with`]): a raw is described from its headers ([`lightcraft_raw::sparse`]), so its pixel data, nearly all of its
 /// bytes, is never read, and it gets no content hash; a raw shown from its embedded preview (a
 /// coding not decoded yet) is read with that preview. Anything else — other formats, raws whose
 /// description needs their samples (NEF, ORF, PEF), a partial read that fails or would read most of
