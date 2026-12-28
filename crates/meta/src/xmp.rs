@@ -9,11 +9,15 @@ use std::collections::BTreeMap;
 /// LightCraft's XMP namespace URI (prefix `lc`).
 pub const LC_NS: &str = "http://ns.lightcraft.app/lc/1.0/";
 
+/// A separate namespace so older writers preserve the photo's depth grid as an unknown property.
+pub const LC_DEPTH_NS: &str = "http://ns.lightcraft.app/depth/1.0/";
+pub(crate) const LC_DEPTH: XmpNamespace<'static> = XmpNamespace { prefix: "lcd", uri: LC_DEPTH_NS };
+
 /// Camera Raw's defaults namespace: what a camera writes into its own raws as Camera Raw slider values (Nikon Z
 /// bodies, from their Picture Control and noise reduction). Named so its properties read as `crd:…` whatever prefix
 /// the file binds it to.
 pub const CRD_NS: &str = "http://ns.adobe.com/camera-raw-defaults/1.0/";
-const LC_NAMESPACES: &[XmpNamespace<'static>] = &[XmpNamespace { prefix: "lc", uri: LC_NS }, XmpNamespace { prefix: "crd", uri: CRD_NS }];
+const LC_NAMESPACES: &[XmpNamespace<'static>] = &[XmpNamespace { prefix: "lc", uri: LC_NS }, XmpNamespace { prefix: "crd", uri: CRD_NS }, LC_DEPTH];
 
 /// Result of [`parse_xmp`].
 #[derive(Clone, Debug, Default, PartialEq)]

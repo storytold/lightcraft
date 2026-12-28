@@ -134,7 +134,8 @@
 //!   album with a Custom Order (`Op::AddAlbum`, alone or in a batch) uses a tag that every build
 //!   before format 26 refuses. Develop settings with a Lens Blur bokeh shape other than Circle (in a
 //!   photo, its versions, history or import look, alone or in a batch) use a tag that every build before
-//!   format 35 refuses. Otherwise they would accept the op and silently drop the new field. An op that
+//!   format 35 refuses, and develop settings with a depth map use a tag that every build before format 38
+//!   refuses. Otherwise they would accept the op and silently drop the new field. An op that
 //!   holds more than one of these takes the tag of the newest format among them.
 //!   If an older snapshot or a replayed log record already carries enabled infrared settings,
 //!   sensor promotion history or mask effects, or the snapshot states other develop defaults than
@@ -243,6 +244,7 @@ pub const FORMATS: &[Format] = &[
     format(35, "Lens Blur bokeh shapes", FIELDS, "`LensBlur.bokeh` (develop settings, left out while Circle)"),
     format(36, "when a photo moved to Recently Deleted (#2690)", FIELDS, "`Photo.deleted_at`, `Op::SetDeleted.deleted_at`"),
     format(37, "Reload recognizes the unchanged file described by a header import", FIELDS, "`Photo.header_probe_source`"),
+    format(38, "a depth map kept with the photo (#3278)", FIELDS, "`DevelopSettings.depth_map`"),
 ];
 
 /// The catalog format this build writes (and the newest it reads): the newest of [`FORMATS`]
@@ -302,6 +304,9 @@ pub(crate) const DELETION_DATE_FORMAT_VERSION: u32 = 36;
 /// The format that keeps the original file's identity from a native header import.
 #[cfg(test)]
 pub(crate) const HEADER_PROBE_FORMAT_VERSION: u32 = 37;
+/// The format that records and replays a photo's depth map (`DevelopSettings.depth_map`); an older reader
+/// silently drops it.
+pub(crate) const DEPTH_MAP_FORMAT_VERSION: u32 = 38;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -566,6 +571,9 @@ enum ProtectedOp<T> {
     /// Develop settings with a Lens Blur bokeh shape other than Circle (format 35): a build from format 15 to 34
     /// reads the tags above and would keep the settings and drop the shape, so this tag is new.
     BokehShape { change: T },
+    /// Develop settings with a depth map (format 38): a build from format 15 to 37 reads the tags above and would
+    /// keep the settings and drop the map, so this tag is new.
+    DepthMap { change: T },
 }
 
 impl<T> ProtectedOp<T> {
@@ -574,7 +582,8 @@ impl<T> ProtectedOp<T> {
             ProtectedOp::PinnedDenoise { change }
             | ProtectedOp::StartStep { change }
             | ProtectedOp::PinnedAlbumOrder { change }
-            | ProtectedOp::BokehShape { change } => change,
+            | ProtectedOp::BokehShape { change }
+            | ProtectedOp::DepthMap { change } => change,
         }
     }
 }
@@ -611,6 +620,10 @@ fn has_denoiser_pin(op: &Op) -> bool {
 
 fn has_infrared(op: &Op) -> bool {
     any_settings(op, |s| s.infrared)
+}
+
+fn has_depth_map(op: &Op) -> bool {
+    any_settings(op, |s| s.depth_map.is_some())
 }
 
 /// A mask with its own Grain, a section eye off or Point Color samples.
@@ -1666,7 +1679,9 @@ impl Journal {
             seq = seq.checked_add(1).ok_or_else(|| CatalogError::Corrupt(format!("{LOG}: op counter overflow")))?;
             // newest format first: an op can hold several of these, and its one tag must be refused by every build
             // that would drop any of them
-            let line = if self.behind.is_some_and(|version| version < BOKEH_FORMAT_VERSION) && has_bokeh_shape(op) {
+            let line = if self.behind.is_some_and(|version| version < DEPTH_MAP_FORMAT_VERSION) && has_depth_map(op) {
+                record(seq, serde_json::to_string(&ProtectedOp::DepthMap { change: op }).unwrap_or_default())
+            } else if self.behind.is_some_and(|version| version < BOKEH_FORMAT_VERSION) && has_bokeh_shape(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::BokehShape { change: op }).unwrap_or_default())
             } else if self.behind.is_some_and(|version| version < ALBUM_ORDER_FORMAT_VERSION) && has_album_order(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::PinnedAlbumOrder { change: op }).unwrap_or_default())

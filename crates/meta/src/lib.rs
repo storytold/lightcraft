@@ -72,7 +72,7 @@ pub use focus::FocusPoint;
 pub use fujifilm::fujifilm_dynamic_range;
 pub use iptc::parse_iptc;
 pub use lightcraft_geom::{Orientation, Rect};
-pub use xmp::{CRS_NS, LC_NS, RegionFrame, XmpData, XmpError, XmpValue, parse_xmp, write_xmp, write_xmp_lc};
+pub use xmp::{CRS_NS, LC_DEPTH_NS, LC_NS, RegionFrame, XmpData, XmpError, XmpValue, parse_xmp, write_xmp, write_xmp_lc};
 
 /// Which properties [`merge_xmp`] takes from the fresh packet.
 #[derive(Clone, Copy, Debug, Default)]
@@ -85,7 +85,7 @@ pub struct MergeRules<'a> {
 
 /// Merge `fresh` into `existing` following `rules`.
 pub fn merge_xmp(existing: &str, fresh: &str, rules: MergeRules) -> Result<String, XmpError> {
-    let namespaces = [craft_metadata::XmpNamespace { prefix: "lc", uri: LC_NS }];
+    let namespaces = [craft_metadata::XmpNamespace { prefix: "lc", uri: LC_NS }, xmp::LC_DEPTH];
     craft_metadata::merge_xmp(
         existing,
         fresh,

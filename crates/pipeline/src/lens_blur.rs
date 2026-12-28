@@ -171,9 +171,15 @@ pub fn key(s: &DevelopSettings, limit: usize) -> String {
         k = format!("{:?}", s.lens_blur);
     }
     let mut masked = false;
+    let mut by_depth = false;
     for m in focus_mask(s).filter(|_| active(s)).into_iter().chain(blurring_masks(s, limit)) {
         k.push_str(&format!("|{m:?}"));
         masked = true;
+        by_depth |= m.components.iter().any(|c| matches!(c.shape, MaskShape::DepthRange { .. }));
+    }
+    // a depth range among them also reads the photo's depth map
+    if let Some(map) = s.depth_map.as_ref().filter(|_| by_depth) {
+        k.push_str(&format!("|{}|{:?}|{}", map.side, map.rect, crate::hash_of(&map.data)));
     }
     // a mask's luminance / colour ranges select on the exposed image; nothing else here reads the exposure, so
     // without a mask an exposure drag keeps the blurred image (#5346)

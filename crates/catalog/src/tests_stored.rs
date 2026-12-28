@@ -209,8 +209,8 @@ fn kelvin_ops() -> Vec<Op> {
 }
 
 /// The changes a fixture's log holds: [`later_ops`], from format 7 on [`kelvin_ops`], from format 8 on a move of the
-/// History cursor, from format 9 on a preview-only recheck, from format 36 on a dated deletion and from
-/// format 37 on a photo described by a header probe.
+/// History cursor, from format 9 on a preview-only recheck, from format 36 on a dated deletion, from
+/// format 37 on a photo described by a header probe and from format 38 on a depth map.
 fn fixture_ops(version: u32) -> Vec<Op> {
     let mut ops = later_ops();
     if version >= 7 {
@@ -240,6 +240,11 @@ fn fixture_ops(version: u32) -> Vec<Op> {
         photo.file_size = 24_000_000;
         photo.header_probe_source = Some(Box::new(HeaderProbeSource { path, modified: std::time::Duration::new(1_602_650_000, 123_456_789) }));
         ops.push(Op::AddPhoto { photo: Box::new(photo) });
+    }
+    if version >= crate::journal::DEPTH_MAP_FORMAT_VERSION {
+        // (the grid's bytes written out, so the fixture doesn't depend on the compressor)
+        let depth = edited(|s| s.depth_map = Some(lightcraft_develop::SegMask { side: 2, data: "a7yqXQ8A".into(), rect: None, grid: None }));
+        ops.push(Op::SetDevelop { id: PhotoId(8), settings: depth, label: "Depth".into(), edited: Some("2026-10-11T11:00:00".into()) });
     }
     ops
 }

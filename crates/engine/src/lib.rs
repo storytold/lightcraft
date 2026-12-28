@@ -2990,7 +2990,7 @@ impl Session {
         let mut delta = json_delta(&old_json, &new_json)?;
         if let Some(o) = delta.as_object_mut() {
             // A selection can mix converted and ordinary cameras, even of the same model.
-            for k in ["spots", "red_eye", "version", "process", "infrared"] {
+            for k in ["spots", "red_eye", "version", "process", "infrared", "depth_map"] {
                 o.remove(k);
             }
             // Automatic assignment follows each photo's own choice. Explicit Detail copy/paste can carry it.

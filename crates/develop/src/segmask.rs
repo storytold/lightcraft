@@ -53,6 +53,30 @@ impl SegMask {
         SegMask { rect: Some(rect), ..SegMask::from_logits(side, logits) }
     }
 
+    /// A depth map ([`crate::DevelopSettings::depth_map`]) from `side × side` depths over the whole image, 0 the
+    /// nearest and 1 the farthest (clamped; a depth that isn't a number counts as farthest). It is stored like a
+    /// segmentation, 0..1 over the full ±127 range.
+    pub fn from_depth(side: usize, depth: &[f32]) -> SegMask {
+        let logits: Vec<f32> = depth
+            .iter()
+            .take(side.saturating_mul(side))
+            .map(|d| {
+                let d = if d.is_finite() { d.clamp(0.0, 1.0) } else { 1.0 };
+                (d * 2.0 - 1.0) * (127.0 / SCALE)
+            })
+            .collect();
+        SegMask::from_logits(side, &logits)
+    }
+
+    /// The depths [`SegMask::from_depth`] stored, or `None` when the data is damaged or claims an absurd size, or
+    /// covers only part of the image (a depth map covers all of it).
+    pub fn depth(&self) -> Option<Vec<f32>> {
+        if self.rect.is_some() {
+            return None;
+        }
+        Some(self.logits()?.into_iter().map(|l| ((l * SCALE / 127.0 + 1.0) * 0.5).clamp(0.0, 1.0)).collect())
+    }
+
     /// The covered part, normalized (the whole image without a `rect`); `None` when damaged.
     pub fn bounds(&self) -> Option<[f64; 4]> {
         let r = self.rect.unwrap_or([0.0, 0.0, 1.0, 1.0]);
@@ -257,6 +281,28 @@ mod tests {
         assert!(m.logits().is_none(), "absurd size");
         assert!(SegMask { side: 8, data: "not base64 !".into(), rect: None, grid: None }.logits().is_none());
         assert!(SegMask { rect: Some([0.5, 0.0, 0.2, 1.0]), ..SegMask::from_logits(2, &[0.0; 4]) }.bounds().is_none());
+    }
+
+    #[test]
+    fn depth_round_trips_and_damaged_maps_are_none() {
+        let near_to_far: Vec<f32> = (0..16).map(|i| i as f32 / 15.0).collect();
+        let back = SegMask::from_depth(4, &near_to_far).depth().unwrap();
+        assert!(back.iter().zip(&near_to_far).all(|(a, b)| (a - b).abs() < 0.01), "{back:?}");
+        let odd = SegMask::from_depth(2, &[f32::NAN, f32::INFINITY, -3.0, 7.0]).depth().unwrap();
+        assert!(odd[0] > 0.99 && odd[1] > 0.99 && odd[2] < 0.01 && odd[3] > 0.99, "{odd:?}");
+        let mut m = SegMask::from_depth(4, &near_to_far);
+        assert!(SegMask { rect: Some([0.0, 0.0, 0.5, 0.5]), ..m.clone() }.depth().is_none(), "part of the image");
+        assert!(SegMask { data: "not base64 !".into(), ..m.clone() }.depth().is_none());
+        m.side = 5;
+        assert!(m.depth().is_none(), "size mismatch");
+        m.side = u32::MAX;
+        assert!(m.depth().is_none(), "absurd size");
+        assert!(SegMask::from_depth(4, &[0.5; 3]).depth().is_none(), "too few depths");
+        // settings without a map don't mention one
+        assert!(serde_json::to_value(crate::DevelopSettings::default()).unwrap().get("depth_map").is_none());
+        // and a map alone is not an edit
+        let mapped = crate::DevelopSettings { depth_map: Some(m), ..Default::default() };
+        assert!(mapped.is_unedited() && mapped.matches_default_look(crate::DevelopSettings::default()));
     }
 
     /// A `grid` read from a document is never written outside the snapshot interner, with or

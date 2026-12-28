@@ -87,6 +87,31 @@ fn masked_catalog(steps: usize) -> (Catalog, Vec<Op>, PhotoId, String) {
     (c, ops, id, blob)
 }
 
+#[test]
+fn history_steps_share_one_depth_map() {
+    let map = SegMask::from_depth(64, &vec![0.5f32; 64 * 64]);
+    let mut c = Catalog::new();
+    let id = c.alloc_photo_id();
+    c.apply(Op::AddPhoto { photo: Box::new(Photo::new(id, Source::File { path: "/p/1.jpg".into() }, "1.jpg", "JPEG", 60, 40, "2026-01-01")) })
+        .unwrap();
+    for i in 1..=3 {
+        let mut s = DevelopSettings { depth_map: Some(map.clone()), ..DevelopSettings::default() };
+        s.light.exposure = f64::from(i) * 0.1;
+        let settings = Arc::new(s);
+        c.apply(Op::SetDevelop { id, settings: settings.clone(), label: "Exposure".into(), edited: None }).unwrap();
+        c.apply(Op::PushHistory { id, step: HistoryStep { label: "Exposure".into(), settings, start: false } }).unwrap();
+    }
+    let m = MemStore::new();
+    let (mut j, _, _) = open(&m);
+    j.snapshot(&c).unwrap();
+    let text = String::from_utf8(m.get(SNAPSHOT).unwrap()).unwrap();
+    assert_eq!(text.matches(&*map.data).count(), 1, "the map is written once");
+    let (_, loaded, _) = open(&m);
+    let photo = loaded.photo(id).unwrap();
+    assert_eq!(photo.develop.depth_map.as_ref(), Some(&map));
+    assert!(photo.history.iter().all(|h| h.settings.depth_map.as_ref() == Some(&map)));
+}
+
 /// N history steps over one mask store the grid exactly once and load back identical.
 #[test]
 fn snapshot_deduplicates_shared_grid() {
