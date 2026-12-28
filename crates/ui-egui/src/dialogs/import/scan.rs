@@ -106,6 +106,15 @@ fn collect_stopped(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
 }
 
+/// The probes of the scan that just ended go to the session. No stopped scan's may take their place any more: it
+/// started before this one, whichever put the probes there before.
+fn keep_probes(app: &mut LightcraftApp, probes: std::collections::HashMap<String, lightcraft_engine::media::ProbeInfo>) {
+    for path in probes.keys() {
+        app.scans_stopping.from.remove(path);
+    }
+    app.session.import_probes.extend(probes);
+}
+
 /// The activity row of a scan: the review's ("Scanning folder") or the Local view's ("Reading folder").
 fn scan_guard(app: &LightcraftApp, progress: &ScanProgress, browse: bool) -> lightcraft_engine::activity::TaskGuard {
     let label = if browse { "Reading folder" } else { "Scanning folder" };
@@ -400,7 +409,7 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
     let out = match end {
         ScanEnd::Done(out) => out,
         ScanEnd::Stopped { probes, failed } => {
-            app.session.import_probes.extend(probes);
+            keep_probes(app, probes);
             if failed && !cancelled {
                 app.toast(ctx, crate::i18n::tr("Scan failed"));
             }
@@ -408,7 +417,7 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
         }
     };
     // the probes go back to the session however the scan ended (the ones of a scan stopped earlier may be there)
-    app.session.import_probes.extend(out.probes);
+    keep_probes(app, out.probes);
     if cancelled {
         return;
     }

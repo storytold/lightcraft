@@ -129,6 +129,33 @@ fn the_later_stopped_scans_probe_wins_whichever_worker_ends_first() {
     }
 }
 
+/// A scan that ran to its end read the file after every scan stopped before it, so none of those takes its probe's
+/// place, even when it says what one of theirs said (a file that was changed and put back between the scans).
+#[test]
+fn a_finished_scans_probe_stays_when_an_earlier_stopped_scan_ends_after_it() {
+    let probe = |hash: &str| {
+        let p = lightcraft_engine::media::ProbeInfo { file_size: 7, content_hash: Some(hash.into()), ..Default::default() };
+        ScanEnd::Stopped { probes: [(KEPT.to_string(), p)].into_iter().collect(), failed: false }
+    };
+    let mut h = demo();
+    let mut stopped = || {
+        let tx = crate::import::scan_by_hand(&mut h.app, true);
+        cancel_scan(&mut h);
+        h.step();
+        tx
+    };
+    let (first, second) = (stopped(), stopped());
+    first.send(probe("as it is")).unwrap();
+    h.step();
+    let last = crate::import::scan_by_hand(&mut h.app, true);
+    last.send(probe("as it is")).unwrap();
+    h.step();
+    second.send(probe("changed")).unwrap();
+    h.step();
+    let hash = h.app.session.import_probes.get(KEPT).and_then(|p| p.content_hash.clone());
+    assert_eq!(hash.as_deref(), Some("as it is"));
+}
+
 /// Browsing reads the disk only on its worker (CodeRabbit on #3077): a folder whose resolution is held (a link on
 /// a stalled network mount) still lets `browse` return at once, the view shows the folder as given, and the scan
 /// waits; once resolved, the folder is read.
