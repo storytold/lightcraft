@@ -87,6 +87,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("map.locationFilter", "Location Filter", None, ""),
     ("map.showPins", "Map Pins", None, ""),
     ("map.showLocations", "Saved Locations List", None, ""),
+    ("map.navigatorWidth", "Map Navigator Width", None, ""),
     ("map.showAlbums", "Map Albums", None, ""),
     ("map.hoverCard", "Map Hover Card", None, ""),
     ("map.toolbar", "Map Toolbar Items", None, ""),
@@ -153,11 +154,14 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     // in grids S expands/collapses stacks (the engine command it shadows)
     ("view.softProof", "Soft Proofing", Some("S"), "View"),
     ("view.histogram", "Histogram", Some("Cmd+Shift+H"), "Window"),
+    ("view.setHistogram", "Set Histogram Mode and Channels", None, ""),
     ("view.pixelValues", "Pixel Values", None, "Window"),
     ("view.vectorscope", "Vectorscope", None, "Window"),
     ("view.waveform", "Waveform", None, "Window"),
     // {scope: vectorscope | waveform}: the scope in front of the tabs under the histogram (one that is on)
     ("view.scopeFront", "Bring Scope to Front", None, ""),
+    // {scope, place: histogram | column | below | floating, rect?}: where a scope is drawn
+    ("view.scopePlace", "Move Scope", None, ""),
     ("view.maskOverlay", "Mask Overlay", Some("O"), "View>Mask Overlay"),
     ("view.maskEffects", "Mask Adjustments", None, "View>Mask Overlay"),
     // Ctrl+Shift+O / Cmd+Shift+O: every mask's region at once, not just the selected one
@@ -184,11 +188,16 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("local.addRoot", "Add Folder to Local", None, ""),
     ("local.hide", "Remove from Local", None, ""),
     ("local.restoreHidden", "Show Hidden Local Locations", None, ""),
+    ("folder.expandAll", "Expand All Subfolders", Some("Cmd+Right"), ""),
+    ("folder.collapseAll", "Collapse All Subfolders", Some("Cmd+Left"), ""),
     // {on?}: the Info panel's Target Photo / Selected Photos choice (on = Selected Photos)
     ("view.infoSelectedPhotos", "Show Metadata for Selected Photos", None, ""),
     ("view.fullScreenPreview", "Full Screen Preview", Some("F"), "View"),
     ("view.lightsOut", "Lights Out", Some("Shift+L"), "View"),
-    ("view.enterFullScreen", "Enter Full Screen", Some("Cmd+Shift+F"), "View"),
+    // {color?: theme|black|darkGray|mediumGray|lightGray|white}; {} reads it (issue #4102)
+    ("view.loupeBackground", "Loupe Background", None, ""),
+    // macOS: the system's own key for window full screen (⌃⌘F, 🌐F on newer keyboards)
+    ("view.enterFullScreen", "Enter Full Screen", Some(if cfg!(target_os = "macos") { "Ctrl+Cmd+F" } else { "Cmd+Shift+F" }), "View"),
     ("view.infoOverlay", "Cycle Info Overlay", Some("Cmd+I"), "View>Loupe Overlay"),
     ("view.viewOptions", "View Options…", Some("Cmd+J"), "View>Loupe Overlay"),
     ("view.chooseLayoutImage", "Choose Layout Image…", None, "View"),
@@ -198,7 +207,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.navigator", "Navigator", None, "Window"),
     ("panel.edit", "Edit Panel", Some("E"), "Window"),
     ("panel.profiles", "Profile Browser", None, "Window"),
-    ("panel.crop", "Crop & Rotate", Some("C"), "Window"),
+    ("panel.crop", "Crop & Geometry", Some("C"), "Window"),
     ("panel.remove", "Remove", Some("H"), "Window"),
     ("panel.masking", "Masking", Some("M"), "Window"),
     ("panel.redeye", "Red Eye", None, "Window"),
@@ -234,6 +243,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("tool.wbPicker", "White Balance Selector", Some("W"), "Window>Tools"),
     // the Channel Mixer's eyedropper (its button is in the section itself)
     ("tool.mixerPicker", "Channel Mixer Neutral", None, "Window>Tools"),
+    ("tool.wbOptions", "White Balance Selector Options", None, ""),
     ("tool.negBase", "Film Base Selector", None, ""),
     ("tool.negGray", "Gray Point Selector", None, ""),
     ("tool.none", "No Tool", None, ""),
@@ -276,6 +286,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("dialog.pasteSettings", "Paste Selected Settings…", Some("Cmd+Shift+V"), "Edit"),
     ("view.focusSearch", "Find…", Some("Cmd+F"), "Edit"),
     ("dialog.export", "Export…", None, "File"),
+    ("app.copyPhoto", "Copy Photo to Clipboard", None, "File"),
     ("dialog.print", "Print…", Some("Cmd+P"), "File"),
     ("app.print", "Print to PDF", None, ""),
     ("dialog.contactSheet", "Contact Sheet PDF…", None, "File"),
@@ -288,7 +299,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("dialog.mergeHdr", "HDR…", Some("Ctrl+H"), "Photo>Photo Merge"),
     ("dialog.mergePanorama", "Panorama…", Some("Ctrl+M"), "Photo>Photo Merge"),
     ("dialog.mergeHdrPanorama", "HDR Panorama…", None, "Photo>Photo Merge"),
-    ("merge.hdrLast", "HDR with Last Settings", Some("Ctrl+Shift+H"), "Photo>Photo Merge"),
+    // off macOS Control is Cmd, and Cmd+Shift+H is the Histogram
+    ("merge.hdrLast", "HDR with Last Settings", Some(if cfg!(target_os = "macos") { "Ctrl+Shift+H" } else { "Ctrl+Alt+H" }), "Photo>Photo Merge"),
     ("merge.panoramaLast", "Panorama with Last Settings", Some("Ctrl+Shift+M"), "Photo>Photo Merge"),
     ("merge.hdrPanoramaLast", "HDR Panorama with Last Settings", None, "Photo>Photo Merge"),
     ("file.addPhotos", "Import Photos…", Some("Cmd+Shift+I"), "File"),
@@ -296,16 +308,21 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     // {path?, into?: open | new, name?, location?, fileTypes?}: asks where the catalog goes unless `into` (or
     // Settings) says (#2672, `lightroom_destination`)
     ("file.importLightroom", "Import Lightroom Catalog…", None, "File"),
+    ("file.importImmich", "Import from Photo Server…", None, "File"),
     ("file.addFromDevice", "Import from Device", None, ""),
     ("file.findMissing", "Find Missing Photos…", None, "File"),
+    ("file.findMissingOnOtherDrives", "Find Missing Photos on Other Drives", None, "File"),
     ("file.backupLibrary", "Back Up Library…", None, "File"),
     ("file.restoreLibrary", "Restore Library from Backup…", None, "File"),
+    // {id?, path?}: the active photo unless `id` names one; asks for the file unless `path` gives it
     ("photo.locate", "Locate Missing File…", None, ""),
     ("dialog.saveMetadataPreset", "Save Metadata Preset…", None, ""),
     // the keywords ⇧K adds or removes, typed with commas between them
     ("dialog.keywordShortcut", "Set Keyword Shortcut…", Some("Cmd+Alt+Shift+K"), ""),
     ("app.quit", "Quit LightCraft", Some("Cmd+Q"), "File"),
     ("file.importPresets", "Import Profiles & Presets…", None, "File"),
+    // the profile menu's and browser's Import Profiles…: only .cube and .dcp files (alone or in a folder; a zip for its .cube files)
+    ("file.importProfiles", "Import Profiles…", None, ""),
     ("file.exportPresets", "Export Presets…", None, "File"),
     // Masking panel ▸ Effect menu
     ("dialog.saveMaskEffect", "Save Current Settings as New Effect Preset…", None, ""),
@@ -346,10 +363,23 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("app.showInFolders", "Show in Folders", None, "Photo"),
     ("app.openSamModelFolder", "Show in File Manager", None, ""),
     ("dialog.rename", "Rename Photos…", Some("F2"), "Photo"),
+    ("dialog.trashFiles", "Move Files to Trash…", None, "Photo"),
     ("dialog.labelNames", "Edit Color Label Names…", None, ""),
     ("dialog.captureTime", "Edit Capture Time…", None, "Photo>Metadata"),
     ("photo.tagFromTracklog", "Auto-Tag from Tracklog…", None, "Photo>Metadata"),
     // the active photo is a film negative: switch the conversion on and open its panel
     ("photo.convertNegative", "Convert Negative", None, "Photo"),
     ("app.exportPrevious", "Export with Previous", Some("Cmd+Alt+Shift+E"), "File"),
+    // the rating keys (0–5) and the color-label keys (6–9), a command each so each can have another key in Help ▸ Keyboard
+    // Shortcuts; they run `photo.rate` / `photo.label` as the Photo menu's rows do (`crate::shortcuts::culling_command`)
+    ("photo.rate0", "Clear rating", Some("0"), ""),
+    ("photo.rate1", "Rate ★", Some("1"), ""),
+    ("photo.rate2", "Rate ★★", Some("2"), ""),
+    ("photo.rate3", "Rate ★★★", Some("3"), ""),
+    ("photo.rate4", "Rate ★★★★", Some("4"), ""),
+    ("photo.rate5", "Rate ★★★★★", Some("5"), ""),
+    ("photo.labelRed", "Red label", Some("6"), ""),
+    ("photo.labelYellow", "Yellow label", Some("7"), ""),
+    ("photo.labelGreen", "Green label", Some("8"), ""),
+    ("photo.labelBlue", "Blue label", Some("9"), ""),
 ];

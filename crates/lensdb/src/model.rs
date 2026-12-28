@@ -168,6 +168,12 @@ pub fn fit_even4_as(ratio: &impl Fn(f64) -> f64, method: WarpFit) -> Option<([f6
     err.is_finite().then_some((k, err))
 }
 
+/// Largest radial displacement `max |r·(ratio − 1)|` over `r ∈ [0, 1]`, in the same units as `r`: what a warp
+/// for `ratio` removes.
+pub fn max_displacement(ratio: &impl Fn(f64) -> f64) -> f64 {
+    (0..=8 * SAMPLES).map(|i| i as f64 / (8 * SAMPLES) as f64).map(|r| (r * (ratio(r) - 1.0)).abs()).fold(0.0, f64::max)
+}
+
 /// Check the reweighted fit between the radii used to obtain its coefficients.
 fn refit_error(ratio: &impl Fn(f64) -> f64, [k0, k1, k2, k3]: [f64; 4]) -> Option<f64> {
     // The derivative of r·fit(r) is a cubic in u = r². On each interval its

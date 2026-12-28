@@ -31,6 +31,22 @@ run time, never bundled and never committed. Adobe LCP profiles are never used.
    distribution's `/usr/share/lensfun/version_1/`); then the app doesn't offer the download, and that folder is read
    even after `lens.downloadDatabase` fetches the app's own copy.
 
+**Looking up lens profiles** shows how many files LightCraft has checked and how many it plans to check.
+To stop the lookup, use the × on its activity row. Reads already in progress can finish. LightCraft saves
+results in batches, so the next time you open the library it can skip files already checked against the same
+database. If you stop the lookup after a database update or an original is offline, LightCraft keeps the
+existing correction. The desktop app retries unfinished replacements when you reopen the library with the
+same database contents and lookup rules, even after you relocate a folder or relink an original. This
+includes photos with a complete profile from the previous database and photos that named no lens.
+If enabling lens corrections finishes the lookup for a photo and its same-file virtual copies, reopening
+skips that work. A copy that still needs its database correction replaced keeps the lookup queued.
+For a copy linked to a different file, use **Reload from Disk** on that copy.
+Database replacements can change or remove automatic corrections without adding an undo step.
+Stopping the lookup leaves saved changes in place.
+
+The startup preference controls the offer to download the database. Turning it off still lets LightCraft
+use an installed database.
+
 When the database arrives (or changes), every library raw without a profile whose lens it knows is read again in the
 background and gets its profile; a photo still as imported gets the correction switched on, as import would, and an
 edited one keeps its settings. When a download replaced the database's files, the raws whose profile came from the
@@ -52,8 +68,10 @@ result until the database or lookup rules change. This check leaves file correct
 Strong shading that these library-wide checks find is not saved while the library's format upgrade is deferred; it is
 tried again after the upgrade.
 
-`library.refreshLensProfiles` (`all: true` for the wider pass), `lens.downloadDatabase` (which also selects the
-downloaded folder) and `lens.databaseStatus` do the same for agents.
+For automation, `library.refreshLensProfiles` requires `all: true` to replace or remove an existing database
+correction, even when the desktop app has an unfinished replacement for that photo. A successful replacement
+supersedes the older queued lookup, including when the command uses a different database.
+Use `lens.downloadDatabase` to download and select the database and `lens.databaseStatus` to check its status.
 
 A database profile is pinned to the photo: every render (fresh decode, cached preview, thumbnail, export) uses the
 profile the catalog holds, never one a decode looked up in a newer database, and the profile is part of the render
@@ -76,6 +94,14 @@ The lens is identified from EXIF: camera make / model (for the mount and crop fa
 length is used when the camera isn't listed or its crop factor is unknown) and the lens model string. Lens names match on their words; every
 number (focal lengths, apertures) in the database name must appear in the EXIF name, and the lens maker must agree
 when the file names one.
+
+A panorama merged in Lightroom (`aux:IsMergedPanorama` is true in the XMP embedded in the file; a sidecar's flag
+does not count here) gets no database profile: its source frames were corrected before they were stitched (#7059).
+A correction in the file itself and a profile chosen by hand still apply. Just opening a library does not remove a
+database profile that a panorama got earlier, and neither does a render that reads the file again: a render keeps
+using the profile the catalog holds. It is removed when the catalog's copy is refreshed from the file, by a successful
+Reload from Disk or `library.refreshLensProfiles` with `all: true`, and when the desktop app looks database profiles
+up again after a database download.
 
 Some cameras record no lens model at all, only the lens specification: Nikon DSLRs write the lens's focal range and
 maximum apertures in their maker note (tag `0x0084`) and no Exif `LensModel`, whatever lens is mounted. For such a
@@ -106,8 +132,9 @@ calibration still requires the independent geometry gates described in
 
 Fisheye and other non-rectilinear lenses get no distortion correction. For rectilinear lenses, LightCraft fits the
 distortion and lateral CA as a DNG `WarpRectilinear` polynomial. A fit that misses the error limit gets a second
-fit weighted toward its largest displacements. The accepted warp must stay within 0.001 of the half diagonal and
-preserve radial order.
+fit weighted toward its largest displacements. The accepted warp must stay within 0.001 of the half diagonal, or
+for a strong distortion within a twentieth of the displacement it removes and never more than 0.002; it must preserve
+radial order.
 
 Vignetting normally uses a DNG `FixVignetteRadial` gain polynomial. When that fit misses the 1% tolerance, the CPU
 and GPU can evaluate the calibrated attenuation directly, with the same 20× gain ceiling. This keeps distortion
@@ -121,6 +148,15 @@ lens, not what the camera did to its JPEG relative to the raw (a Sony JPEG with 
 none of it). With an accepted CR3 lens warp, the fit follows the JPEG framing and warp back to the sensor
 position for each gain. It keeps the whole correction when the share cannot be measured, for example when too few
 usable pixels remain or the warp's source positions are unavailable. The render still applies the profile at the Vignetting amount.
+
+A distortion that stretches the frame past its edges (pincushion, or a wave that turns outward toward the corners)
+is zoomed in until the corrected photo fills the frame again, as the cameras' own corrections are, instead of
+leaving an empty border for the crop to cut off (#3547). The zoom is the frame-filling zoom of the Sony in-file
+correction, zoom in only (`lightcraft_geom::fill_zoom_in`), the largest one any of the three planes needs, so a red or
+blue plane with TCA stays inside the photo too: red and blue keep their TCA scale to green, and vignetting is unchanged. A distortion whose frame already reads inside the photo (barrel) is not zoomed, and the
+Distortion amount scales the zoom with the rest of the warp. A photo keeps the profile stored when it was looked up:
+one looked up before this change keeps its border until Reload from Disk (or `library.refreshLensProfiles` with
+`all: true`) looks it up again.
 
 Normalisation follows lensfun's documentation: distortion and TCA radii are 1 at half the shorter side of the
 calibration frame (its `cropfactor` and `aspect-ratio`), vignetting radii 1 at its corner; the optical centre is

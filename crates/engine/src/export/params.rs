@@ -26,6 +26,7 @@ impl Default for ExportOptions {
             dng_compression: DngCompression::Lossless,
             metadata: MetadataPolicy::All,
             remove_location: false,
+            film_camera_as_exif: false,
             rights: None,
             watermark: None,
             color_space: OutputSpace::Srgb,
@@ -72,6 +73,7 @@ pub const OPTION_PARAMS: &[&str] = &[
     "dngCompression",
     "metadata",
     "removeLocation",
+    "filmCameraAsExif",
     "rights",
     "watermark",
     "colorSpace",
@@ -313,7 +315,7 @@ impl ExportOptions {
                     }
                     serde_json::from_value::<Resize>(v.clone()).map_err(|e| bad(format!("`{k}`: {e}")))?;
                 }
-                "dontEnlarge" | "removeLocation" | "background" | "hdr" | "jxlLossless" | "jxlProgressive" => {
+                "dontEnlarge" | "removeLocation" | "filmCameraAsExif" | "background" | "hdr" | "jxlLossless" | "jxlProgressive" => {
                     boolean(k, v)?;
                 }
                 "addToPhotos" => {
@@ -478,7 +480,7 @@ impl ExportOptions {
     }
 
     /// Read options from command params (`format`, `quality`, `limitKb`, `sharpen`, `sharpenAmount`,
-    /// `naming`, `metadata`, `removeLocation`, `rights`, `watermark`, `colorSpace`, `bitDepth`, `ppi`,
+    /// `naming`, `metadata`, `removeLocation`, `filmCameraAsExif`, `rights`, `watermark`, `colorSpace`, `bitDepth`, `ppi`,
     /// `addToPhotos`, `photosAlbum`) and the
     /// size: one of `longEdge`, `shortEdge`, `width`, `height` (both = fit inside W × H),
     /// `megapixels`, `percent` (absent or 0 = full size), or a [`Resize`] object as `resize`; plus
@@ -527,6 +529,7 @@ impl ExportOptions {
             dng_compression: enm(p, "dngCompression").unwrap_or(d.dng_compression),
             metadata: s("metadata").and_then(MetadataPolicy::parse).unwrap_or(d.metadata),
             remove_location: p.get("removeLocation").and_then(Value::as_bool).unwrap_or(d.remove_location),
+            film_camera_as_exif: p.get("filmCameraAsExif").and_then(Value::as_bool).unwrap_or(d.film_camera_as_exif),
             rights: p
                 .get("rights")
                 .and_then(Value::as_object)
@@ -630,9 +633,13 @@ impl ExportOptions {
         (!used.is_empty()).then(|| Box::new(used))
     }
 
+    /// The params that each name an output size ([`ExportOptions::from_json`] reads the first given, in
+    /// this order; `width` and `height` together).
+    pub(crate) const SIZE_PARAMS: &[&str] = &["resize", "width", "height", "longEdge", "shortEdge", "megapixels", "percent"];
+
     /// Whether `p` names an output size (any of the size params, even 0 = full size).
     pub fn has_size_param(p: &serde_json::Value) -> bool {
-        ["resize", "longEdge", "shortEdge", "width", "height", "megapixels", "percent"].iter().any(|k| p.get(k).is_some())
+        Self::SIZE_PARAMS.iter().any(|k| p.get(k).is_some())
     }
 
     /// The size params of [`ExportOptions::from_json`] for `resize` (`{}` = full size).

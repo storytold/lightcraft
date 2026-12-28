@@ -16,6 +16,7 @@ use crate::caches::{READS_CAPTURED, still_right};
 use crate::panels::detail::host::{Target, target};
 use crate::theme::Tokens;
 use crate::widgets::{announce_live, register_response};
+use craft::theme::TypeRole;
 
 const SLICE: usize = 512;
 
@@ -226,8 +227,8 @@ impl Timeline {
                 painter.rect_filled(rect, 3.0, t.hover);
             }
             painter.rect_filled(bar, 2.0, if chosen { t.accent } else { t.text_label });
-            painter.text(pos2(x, rect.top() + 3.0), Align2::CENTER_TOP, count.to_string(), t.semibold(12.0), t.text);
-            painter.text(pos2(x, rect.bottom() - 3.0), Align2::CENTER_BOTTOM, key, t.font(11.0), t.text);
+            painter.text(pos2(x, rect.top() + 3.0), Align2::CENTER_TOP, count.to_string(), Tokens::role(ui, TypeRole::Label), t.text);
+            painter.text(pos2(x, rect.bottom() - 3.0), Align2::CENTER_BOTTOM, key, Tokens::role(ui, TypeRole::Caption), t.text);
             if chosen || hit.has_focus() {
                 let stroke = Stroke::new(if hit.has_focus() { 2.0 } else { 1.0 }, if hit.has_focus() { t.focus } else { t.accent });
                 painter.rect_stroke(rect, 3.0, stroke, StrokeKind::Inside);

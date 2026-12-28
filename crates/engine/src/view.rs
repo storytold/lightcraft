@@ -1,6 +1,6 @@
 //! Library view state: what the grid shows and what is selected.
 
-use lightcraft_catalog::{AlbumId, Catalog, Filter, PhotoId, SortKey};
+use lightcraft_catalog::{AlbumId, Catalog, Filter, PhotoId, Sort, SortKey};
 use serde::{Deserialize, Serialize};
 
 /// The "My Photos" source in the left panel.
@@ -30,6 +30,11 @@ pub enum LibrarySource {
 pub struct Browse {
     pub path: String,
     pub subfolders: bool,
+}
+
+/// The order Recently Deleted starts in: the latest deletion first.
+pub fn recently_deleted_sort() -> Sort {
+    Sort { key: SortKey::DeleteDate, ascending: false, ..Sort::default() }
 }
 
 /// How far back Recently Added reaches from the latest import.
@@ -200,13 +205,20 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
         };
         add(format!("Label: {names}"), json!({"label": Null, "labels": [], "unlabeled": false}));
     }
-    if let Some(k) = f.kind {
+    // JPEG is already a subset of Photos. Clearing a separate Photos chip
+    // would reset the file type as well.
+    if let Some(k) = f.kind
+        && (!f.jpeg_only || k != MediaKind::Image)
+    {
         let n = match k {
             MediaKind::Image => "Photos",
             MediaKind::Raw => "Raw",
             MediaKind::Video => "Videos",
         };
         add(format!("Type: {n}"), json!({"kind": Null}));
+    }
+    if f.jpeg_only {
+        add("Type: JPEG".into(), json!({"jpegOnly": false}));
     }
     if let Some(m) = &f.merged {
         let n = match m.as_str() {
@@ -228,9 +240,15 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
     {
         add(format!("Missing {label}"), json!({"missing": Null}));
     }
-    for (name, key, val) in
-        [("Camera", "camera", &f.camera), ("Lens", "lens", &f.lens), ("Keyword", "keyword", &f.keyword), ("Person", "person", &f.person)]
-    {
+    for (name, key, val) in [
+        ("Camera", "camera", &f.camera),
+        ("Lens", "lens", &f.lens),
+        ("Film stock", "filmStock", &f.film_stock),
+        ("Film camera", "filmCamera", &f.film_camera),
+        ("Film lens", "filmLens", &f.film_lens),
+        ("Keyword", "keyword", &f.keyword),
+        ("Person", "person", &f.person),
+    ] {
         if let Some(x) = val {
             add(format!("{name}: {x}"), json!({key: Null}));
         }

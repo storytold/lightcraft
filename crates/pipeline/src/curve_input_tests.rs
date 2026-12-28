@@ -72,7 +72,7 @@ fn each_curve_sees_exactly_its_predecessors_including_profile_contributions() {
         let input = sample(&s, ch);
         // In this fixture, remove every operation after the desired boundary explicitly.
         // Expanding the profile first preserves its upstream tone/colour and preceding curves.
-        let mut previous = crate::profiles::effective(&s).into_owned();
+        let mut previous = crate::profiles::effective(&s, &SourceInfo::default()).into_owned();
         previous.profile.id = "lc.color".into();
         previous.curve = ch.predecessors(&previous.curve);
         let reference = crate::render(&source(), &SourceInfo::default(), &previous, &req);
@@ -93,13 +93,11 @@ fn grain_lut_and_proof_warning_colours_are_after_the_sample() {
     let mut changed = s.clone();
     changed.grain.amount = 100.0;
     changed.profile.id = "lut:curve-input-regression".into();
-    crate::lut::register(
-        &changed.profile.id,
-        crate::lut::Lut3d { size: 2, data: vec![[0.9, 0.1, 0.8]; 8], domain_min: [0.0; 3], domain_max: [1.0; 3], title: None },
-    );
-    let after = sample(&changed, CurveInput::Master);
-    let output = crate::render(&source(), &SourceInfo::default(), &changed, &RenderRequest::fit(128, 32));
-    crate::lut::unregister(&changed.profile.id);
+    let mut info = SourceInfo::default();
+    let lut = crate::lut::Lut3d { size: 2, data: vec![[0.9, 0.1, 0.8]; 8], domain_min: [0.0; 3], domain_max: [1.0; 3], title: None };
+    info.profiles.set(&changed.profile.id, crate::imported::Registration { lut: Some(lut), ..Default::default() });
+    let after = render(&source(), &info, &changed, &RenderRequest::fit(128, 32), None, CurveInput::Master).unwrap();
+    let output = crate::render(&source(), &info, &changed, &RenderRequest::fit(128, 32));
     assert_eq!(before.histogram, after.histogram);
     assert_ne!(output.image, after.image);
     let mut req = RenderRequest::fit(128, 32);
@@ -321,4 +319,20 @@ fn proraw_whites_moves_the_input_histogram_once() {
     let (moved_in, moved_out) = (i1 - i0, o1 - o0);
     assert!(moved_out > 1.0, "Whites brightens the ProRAW render: {o0} -> {o1}");
     assert!(moved_in < 1.15 * moved_out, "the input histogram moves {moved_in} bins for the render's {moved_out}");
+}
+
+/// From V41 a raw's Vibrance runs before the tone map, so it changes both the curves' input and its key (#521).
+#[test]
+fn v41_key_keeps_vibrance_before_the_tone_map() {
+    use lightcraft_develop::Process;
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let histogram = |s: &DevelopSettings, ch| render(&source(), &raw, s, &RenderRequest::fit(128, 32), None, ch).unwrap().histogram;
+    for ch in [CurveInput::Parametric, CurveInput::Master, CurveInput::Red] {
+        let base = DevelopSettings { process: Process::V41.version(), ..DevelopSettings::default() };
+        let mut vivid = base.clone();
+        vivid.color.vibrance = 80.0;
+        let same_key = ch.settings_key(&base) == ch.settings_key(&vivid);
+        let same_sample = histogram(&base, ch) == histogram(&vivid, ch);
+        assert!(!same_key && !same_sample, "{ch:?}: key {same_key}, sample {same_sample}");
+    }
 }
