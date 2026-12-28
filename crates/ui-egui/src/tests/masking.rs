@@ -5676,3 +5676,47 @@ fn ui_set_keeps_an_open_component_rename() {
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(h.app.ui.renaming_component, Some((1, 0, "Sk".into())));
 }
+
+/// Issue #7051: Intersect > Brush is offered in the masking component menu, arms the brush
+/// in positive mode on a new `MaskOp::Intersect` brush component, and painted strokes keep
+/// only the overlap with the existing mask (with undo removing the stroke, then the component).
+#[test]
+fn intersect_with_brush_adds_intersecting_brush_component_and_paints_into_it() {
+    use lightcraft_develop::MaskOp;
+
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5], "rx": 0.4, "ry": 0.4}));
+    let undo_before = h.app.session.undo.len();
+
+    h.step();
+    click(&mut h, "button:maskIntComp");
+    click(&mut h, "maskComp:intersect:brush");
+
+    assert_eq!(h.app.ui.tool, "brush");
+    assert!(!h.app.ui.brush_erase);
+    let m = &develop(&h).masks[0];
+    assert_eq!(m.components.len(), 2);
+    assert_eq!(m.components[1].op, MaskOp::Intersect);
+    assert!(matches!(&m.components[1].shape, MaskShape::Brush { strokes } if strokes.is_empty()));
+
+    // Paint positively at the center of the radial mask; the stroke lands on the Intersect brush component.
+    brush_at(&mut h, 0.5, 0.5);
+    let d = develop(&h);
+    let comp = &d.masks[0].components[1];
+    assert_eq!(comp.op, MaskOp::Intersect);
+    match &comp.shape {
+        MaskShape::Brush { strokes } => {
+            assert_eq!(strokes.len(), 1);
+            assert!(!strokes[0].erase);
+        }
+        other => panic!("expected brush component, got {other:?}"),
+    }
+    assert!(mask_coverage(&h, 0, 50, 50) > 0.25, "painted center inside radial stays covered");
+    assert!(mask_coverage(&h, 0, 15, 50) < 0.01, "unpainted region inside radial is excluded");
+
+    // Undo removes the stroke, then the Intersect brush component.
+    assert_eq!(h.app.session.undo.len(), undo_before + 2);
+    exec(&mut h, "edit.undo", json!({}));
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(develop(&h).masks[0].components.len(), 1);
+}

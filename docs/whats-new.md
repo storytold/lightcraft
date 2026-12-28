@@ -390,6 +390,10 @@
   file in a copy's place while the copy was being read, that file was removed. Each copy is now looked at once more
   right before it is removed, and a file that is no longer the copy stays (issue #7208).
 
+### Importing mask effects when the disk is full
+- Mask effects that were imported but could not be written to disk were reported only as an error, as if nothing had
+  been imported. The import now says what it added, and that it isn't on disk yet (issue #7125).
+
 ### Soft proofing with a printer profile whose file is gone
 - When the file of the printer profile you proof with was moved, deleted or on a drive that is no longer connected, soft
   proofing couldn't be switched off, and its warnings couldn't be switched. Both work now, with the profile as it was
