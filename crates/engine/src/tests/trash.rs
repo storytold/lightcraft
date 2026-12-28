@@ -1491,7 +1491,7 @@ fn a_file_a_redo_loses_is_not_said_to_be_where_it_was() {
     trash(&mut s, &[id]);
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(exists(&a) && exists(&sidecar));
-    let mut run = |s: &mut Session, command: &str, key: &str| s.execute(command, &json!({})).unwrap()[key].as_str().unwrap().to_string();
+    let run = |s: &mut Session, command: &str, key: &str| s.execute(command, &json!({})).unwrap()[key].as_str().unwrap().to_string();
     let redone = run(&mut s, "edit.redo", "redone");
     assert!(redone.contains("1 file is gone from its folder (look in the Recycle Bin)") && !redone.contains("where it was"), "{redone}");
     assert!(!exists(&a) && !exists(&sidecar) && !has(&s, id));
