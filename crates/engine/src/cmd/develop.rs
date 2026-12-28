@@ -1347,7 +1347,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Point Curve",
             [],
             None,
-            "{channel: master|red|green|blue, points: [[x,y],...] in 0..1, mask?: id (that mask's local Curve instead of the Tone Curve), interaction?: number}",
+            "{channel: master|red|green|blue, points: [[x,y],...] in 0..1 (a point that is not exactly two numbers refuses the whole request), mask?: id (that mask's local Curve instead of the Tone Curve), interaction?: number}",
             has_active,
             |s, p| {
                 let ch = str_param(p, "channel").unwrap_or("master").to_string();

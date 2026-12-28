@@ -324,11 +324,8 @@ fn a_masks_curve_editor_edits_that_masks_curve_only() {
     assert!((c[1].0 - 0.5).abs() < 0.03 && (c[1].1 - 0.7).abs() < 0.03, "{c:?}");
     assert_eq!(h.app.session.undo.len(), undo_before + 1, "one undo step per drag");
     assert_eq!(develop(&h).curve, lightcraft_develop::ToneCurve::default(), "the Tone Curve stays linear");
-    assert!(!h.app.ui.mask_overlay, "a mask curve edit hides the overlay, as a mask slider does");
-    // `mask: null` edits the photo's Tone Curve: the overlay stays as it is
-    h.app.ui.mask_overlay = true;
+    // `mask: null` edits the photo's Tone Curve
     exec(&mut h, "develop.curve", json!({"channel": "master", "points": [[0.0, 0.05], [1.0, 1.0]], "mask": null}));
-    assert!(h.app.ui.mask_overlay, "a Tone Curve edit leaves the overlay alone");
     assert_eq!(develop(&h).curve.master.len(), 2, "mask: null is the Tone Curve");
     // another channel, then double-click resets only it
     click_widget(&mut h, "maskCurveChannel:red", 1);
@@ -374,8 +371,8 @@ fn a_masks_curve_takes_the_point_curve_presets_and_resets() {
 }
 
 /// A mask's Curve follows the overlay rules of its sliders (`panels::detail::overlay_mask`): a mask whose only
-/// setting is its curve shows its effect rather than its overlay, and a drag on its curve hides even an overlay
-/// switched on with O until the point is let go.
+/// setting is its curve shows its effect rather than its overlay (the photo's Tone Curve doesn't count), and a drag on
+/// its curve hides even an overlay switched on with O until the point is let go.
 #[test]
 fn a_masks_curve_is_judged_without_the_overlay() {
     use crate::panels::detail::view_overlay;
@@ -387,6 +384,8 @@ fn a_masks_curve_is_judged_without_the_overlay() {
         matches!(view_overlay(&h.app, &develop(h)), Overlay::Mask { .. })
     };
     assert!(shown(&mut h), "a new mask without settings shows its overlay");
+    exec(&mut h, "develop.curve", json!({"channel": "master", "points": S_CURVE, "mask": null}));
+    assert!(!develop(&h).curve.master.is_empty() && shown(&mut h), "a Tone Curve edit is no setting of the mask: its overlay stays");
     exec(&mut h, "develop.curve", json!({"channel": "master", "points": S_CURVE, "mask": mask}));
     assert!(!shown(&mut h), "with a curve it shows its effect");
     let r = h.request("ui.key", json!({"key": "o"}), T);

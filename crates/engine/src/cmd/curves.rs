@@ -42,16 +42,17 @@ pub fn reset_channel(c: &mut ToneCurve, channel: &str) -> std::result::Result<()
     Ok(())
 }
 
-/// Channels `curve.reset` accepts for a mask's local Curve.
-pub const MASK_RESET_CHANNELS: [&str; 5] = ["all", "master", "red", "green", "blue"];
+/// Channels `curve.reset` accepts for a mask's local Curve, with the other names of `all` and `master`.
+pub const MASK_RESET_CHANNELS: [&str; 8] = ["all", "point", "master", "rgb", "luma", "red", "green", "blue"];
 
-/// A mask's local Curve `c` with `channel` linear again: `all` (also `point`) or one channel.
+/// A mask's local Curve `c` with `channel` linear again: `all` (also `point`) or one channel (`master` also as `rgb` or
+/// `luma`, as in [`reset_channel`]).
 pub fn reset_points(c: &mut PointCurves, channel: &str) -> std::result::Result<(), String> {
     if matches!(channel, "all" | "point") {
         *c = PointCurves::default();
         return Ok(());
     }
-    c.channel_mut(channel)
+    c.channel_mut(if channel == "luma" { "master" } else { channel })
         .map(Vec::clear)
         .ok_or_else(|| format!("unknown channel `{channel}` for a mask's curve (one of {})", MASK_RESET_CHANNELS.join(", ")))
 }

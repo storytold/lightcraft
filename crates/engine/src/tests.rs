@@ -3219,7 +3219,13 @@ fn a_masks_local_curve_through_the_curve_commands() {
     s.execute("curve.applyPreset", &json!({"name": "Inset", "mask": third})).unwrap();
     assert_eq!(curve_of(&s, 2).master.first().map(|p| (p.x, p.y)), Some((0.25, 0.25)));
     assert_eq!(s.execute("curve.presets", &json!({"mask": third})).unwrap()["current"], "Inset");
-    // reset: one channel, then all of it
+    // reset: the RGB curve by each name the Tone Curve's reset takes, another channel, then all of it
+    for name in ["master", "rgb", "luma"] {
+        s.execute("develop.curve", &json!({"channel": "master", "points": s_curve, "mask": ids[0]})).unwrap();
+        assert_eq!(curve_of(&s, 0).master.len(), 4);
+        s.execute("curve.reset", &json!({"channel": name, "mask": ids[0]})).unwrap();
+        assert!(curve_of(&s, 0).master.is_empty() && curve_of(&s, 0).red.len() == 4, "{name} resets the RGB curve only");
+    }
     s.execute("curve.reset", &json!({"channel": "red", "mask": ids[0]})).unwrap();
     assert!(curve_of(&s, 0).is_empty());
     s.execute("curve.reset", &json!({"mask": ids[1]})).unwrap();
