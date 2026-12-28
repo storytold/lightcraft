@@ -119,6 +119,25 @@ fn a_re_export_does_not_report_an_unsaved_history_boundary_as_saved() {
     assert_eq!(s.unsaved(), None);
 }
 
+/// The sheet is on disk: a library that can't save its History boundary says so beside the reply, not as an error.
+#[test]
+fn a_contact_sheet_that_cannot_save_its_boundary_still_replies() {
+    let store = Flaky::default();
+    let mut s = open(&store, true);
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1})).unwrap();
+    let dir = super::TestDir::new("contact-sheet-unsaved");
+    let path = dir.join("sheet.pdf").to_string_lossy().into_owned();
+    store.set_failing(true);
+    let reply = s.execute("export.contactSheet", &json!({"path": path})).unwrap();
+    assert!(reply["notSaved"].as_str().is_some_and(|e| e.contains("disk full")), "{reply}");
+    assert_eq!(reply["path"], json!(path));
+    assert!(std::path::Path::new(&path).is_file());
+    assert!(s.unsaved().is_some(), "the boundary stays queued");
+    store.set_failing(false);
+    s.execute("library.info", &json!({})).unwrap();
+    assert_eq!(s.unsaved(), None);
+}
+
 #[test]
 fn failed_append_fails_the_command_and_is_retried() {
     let store = Flaky::default();
