@@ -266,6 +266,18 @@
   Classic's mask Point Color, and are rendered on the GPU. Lightroom's `LocalPointColors` is reported when a sidecar has
   it, not imported. Photos without mask Point Color render as before.
 
+### A Curve in every mask
+- Masks have a Curve of their own (issue #1932): open the Curve group under Light in a mask's adjustments. It is the
+  Tone Curve's editor with the RGB, Red, Green and Blue point curves (click to add a point, drag it, double-click to
+  remove it, double-click a channel to reset it) and the same Point Curve presets, so a curve saved from the Tone
+  Curve can be used in a mask and the other way round. It works inside the mask only, faded by its feather and
+  Amount, on the rendered tones after the photo's own curves. The group's eye switches it off without losing its
+  points. Local adjustment presets don't keep it yet.
+- The catalog format is now version 38 (`Mask.curve`). Once this version has opened a library, older LightCraft
+  versions refuse it ("written by a newer version") instead of dropping the masks' curves. While a library can't be
+  upgraded, a mask's curve is refused rather than saved where an older version would lose it. XMP sidecars keep a second
+  copy of the curves, so they come back after an older version has saved the file.
+
 ### A folder's menu has one order, in Folders and in Local
 - Right-clicking a folder in Folders or in Local opens a menu in the same order, in groups: what it does with the
   library's photos (Synchronize Folder…, Locate Missing Files…, Find Missing Photos Here), then reorganizing the disk
@@ -442,6 +454,10 @@
 ### Virtual copies from a Lightroom catalog
 - A new virtual copy of a photo you already have no longer lists that photo's **History** steps and **Versions** as its
   own.
+
+### Soft proofing uses exactly the profile you picked
+- When a profile's file name ended in a space, such as a non-breaking one, soft proofing looked for the name without it:
+  it used another profile of that name, or said the file was missing. The name is now used as it is (issue #7227).
 
 ### Locate Missing File says when a raw keeps its embedded preview
 - A raw shown from its embedded preview is developed from its raw data once a version of LightCraft can read it. When

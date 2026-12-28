@@ -72,7 +72,7 @@ pub use focus::FocusPoint;
 pub use fujifilm::fujifilm_dynamic_range;
 pub use iptc::parse_iptc;
 pub use lightcraft_geom::{Orientation, Rect};
-pub use xmp::{CRS_NS, LC_NS, RegionFrame, XmpData, XmpError, XmpValue, parse_xmp, write_xmp, write_xmp_lc};
+pub use xmp::{CRS_NS, LC_KEEP_NS, LC_NS, RegionFrame, XmpData, XmpError, XmpValue, parse_xmp, write_xmp, write_xmp_lc};
 
 /// Which properties [`merge_xmp`] takes from the fresh packet.
 #[derive(Clone, Copy, Debug, Default)]
@@ -85,7 +85,7 @@ pub struct MergeRules<'a> {
 
 /// Merge `fresh` into `existing` following `rules`.
 pub fn merge_xmp(existing: &str, fresh: &str, rules: MergeRules) -> Result<String, XmpError> {
-    let namespaces = [craft_metadata::XmpNamespace { prefix: "lc", uri: LC_NS }];
+    let namespaces = [craft_metadata::XmpNamespace { prefix: "lc", uri: LC_NS }, xmp::LC_KEEP];
     craft_metadata::merge_xmp(
         existing,
         fresh,
@@ -889,6 +889,23 @@ mod tests {
         let m = extract(&craft_tiff::TiffWriter::default().write(&[ifd0]).unwrap());
         assert_eq!(m.orientation, Some(Orientation::Rotate90));
         assert!(near(m.regions[0].rect, DRAWN), "TIFF: {:?}", m.regions[0].rect);
+    }
+
+    /// Released versions merge with only `lc` as their own namespace: their save replaces `lc:` and leaves `lcKeep:`.
+    #[test]
+    fn a_released_versions_save_leaves_the_keep_namespace() {
+        let kept = "<lcKeep:maskCurves>[{\"id\":1}]</lcKeep:maskCurves>";
+        let ours = write_xmp_lc(&Metadata::default(), &[("settings", "{\"a\":1}")])
+            .replacen("<rdf:Description", &format!("<rdf:Description xmlns:lcKeep=\"{LC_KEEP_NS}\""), 1)
+            .replacen("</rdf:Description>", &format!("{kept}</rdf:Description>"), 1);
+        let theirs = write_xmp_lc(&Metadata { rating: Some(2), ..Default::default() }, &[("settings", "{}")]);
+        let namespaces = [craft_metadata::XmpNamespace { prefix: "lc", uri: LC_NS }];
+        let rules = craft_metadata::MergeRules { owned: &["xmp:Rating", "lc:*"], owned_if_present: &[], namespaces: &namespaces };
+        let saved = craft_metadata::merge_xmp(&ours, &theirs, rules).unwrap();
+        assert!(saved.contains(kept), "{saved}");
+        let read = parse_xmp(&saved).unwrap();
+        assert_eq!((read.lc_settings.as_deref(), read.metadata.rating), (Some("{}"), Some(2)));
+        assert_eq!(read.properties["lcKeep:maskCurves"], ["[{\"id\":1}]"]);
     }
 
     /// Film notes in a file's embedded XMP come back from `extract`, each filling a member the file's other
