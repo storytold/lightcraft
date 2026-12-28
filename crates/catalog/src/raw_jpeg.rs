@@ -35,10 +35,11 @@ pub struct RawJpegPair {
 impl RawJpegPair {
     /// The pair as a stack, top first: the raw, unless the raw can only be shown from its embedded
     /// preview (`preview_only`, e.g. a Nikon High Efficiency NEF this build does not decode). Then
-    /// the camera's full-size JPEG is the better photo to look at and edit, and goes on top.
+    /// the camera's full-size JPEG is the better photo to look at and edit, and goes on top. A raw the user edited is
+    /// their version of the picture and stays on top either way.
     pub fn stack_order(&self, cat: &Catalog) -> [PhotoId; 2] {
-        let raw_decodes = cat.photo(self.raw).is_some_and(|p| p.develops_raw());
-        if raw_decodes { [self.raw, self.jpeg] } else { [self.jpeg, self.raw] }
+        let raw_first = cat.photo(self.raw).is_some_and(|p| p.develops_raw() || p.is_edited());
+        if raw_first { [self.raw, self.jpeg] } else { [self.jpeg, self.raw] }
     }
 }
 
@@ -103,6 +104,14 @@ impl Catalog {
     /// companion; otherwise one pass over the catalog that only looks closer at photos with a
     /// stem asked about.
     pub fn raw_jpeg_pairs(&self, ids: &[PhotoId]) -> Vec<RawJpegPair> {
+        let stacked = self.stack_index();
+        let mut pairs = self.raw_jpeg_pairs_stacked_or_not(ids);
+        pairs.retain(|p| !stacked.contains_key(&p.raw) && !stacked.contains_key(&p.jpeg));
+        pairs
+    }
+
+    /// [`Catalog::raw_jpeg_pairs`], with the pairs whose photos are in a stack too.
+    pub fn raw_jpeg_pairs_stacked_or_not(&self, ids: &[PhotoId]) -> Vec<RawJpegPair> {
         let wanted: HashSet<(String, String)> = ids.iter().filter_map(|id| self.photos.get(id)).filter_map(|p| pair_key(p)).collect();
         if wanted.is_empty() {
             return Vec::new();
@@ -120,15 +129,12 @@ impl Catalog {
             let g = groups.entry(key).or_default();
             if p.kind == MediaKind::Raw { g.0.push(p.id) } else { g.1.push(p.id) }
         }
-        let stacked = self.stack_index();
         let mut seen: HashSet<PhotoId> = HashSet::new();
         let mut out = Vec::new();
         for id in ids {
             let Some(key) = self.photos.get(id).and_then(|p| pair_key(p)) else { continue };
             let Some((raws, jpegs)) = groups.get(&key) else { continue };
             if let ([raw], [jpeg]) = (raws.as_slice(), jpegs.as_slice())
-                && !stacked.contains_key(raw)
-                && !stacked.contains_key(jpeg)
                 && seen.insert(*raw)
             {
                 out.push(RawJpegPair { raw: *raw, jpeg: *jpeg });
@@ -165,6 +171,12 @@ impl Catalog {
             (false, true) => Some(RawJpegPair { raw: *b, jpeg: *a }),
             _ => None,
         }
+    }
+
+    /// Ops that take every RAW+JPEG pair's stack apart ([`Catalog::raw_jpeg_pair_stack`]); a stack with any other photo
+    /// in it stays.
+    pub fn raw_jpeg_unstack_ops(&self) -> Vec<Op> {
+        self.stacks.values().filter(|s| self.raw_jpeg_pair_stack(s.top()).is_some()).map(|s| Op::RemoveStack { id: s.id }).collect()
     }
 
     /// After `photos` were re-probed (a raw now decodes, or only shows its preview): ops that put the

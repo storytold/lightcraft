@@ -502,6 +502,7 @@ fn host_supports(app: &LightcraftApp, id: &str) -> bool {
         "file.restoreLibrary" => app.services.restore_library.is_some(),
         "photo.restore" | "photo.deletePermanently" => selection_deleted(app),
         "photo.delete" => trash_files::local_delete(app) || !selection_deleted(app),
+        "photo.deletePairJpegs" => !trash_files::local_delete(app) && !selection_deleted(app),
         // only in an album that holds its photos (not a smart one)
         "album.removePhotos" => in_normal_album(app) && !selection_deleted(app),
         // only where the trash is on screen
@@ -631,6 +632,7 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "view.navigator" => Some(u.navigator),
         "view.layoutImage" => Some(u.layout_image.show && !u.layout_image.path.trim().is_empty()),
         "library.holdView" => Some(app.session.hold_view),
+        "stack.keepRawJpegPairs" => Some(app.session.import_defaults.pair_raw_jpeg),
         "view.fullScreenPreview" => Some(u.fullscreen),
         "view.lightsOut" => Some(u.lights_out != crate::state::LightsOut::On),
         // macOS says it in the label instead (`live_label`), as AppKit's own row does

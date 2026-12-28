@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### A raw and its JPEG can show as one photo
+- A camera set to RAW+JPEG writes `DSC_0001.NEF` and `DSC_0001.JPG`, and the library showed every picture twice. Turn on
+  View ▸ Stacks ▸ Keep RAW+JPEG Pairs Stacked (also in Settings ▸ Import), and each such pair becomes a collapsed stack with the
+  raw on top, in the library and in later imports (issues #332, #3439). A pair is a raw and a JPEG or HEIF in the same
+  folder with the same name, one of each; letter case doesn't matter. When the raw shows only its embedded preview, the
+  JPEG goes on top, unless you edited the raw. Ratings, flags and deletes still apply to each file on its own.
+- Turning it off takes the pairs apart again. Photo ▸ Stack ▸ Stack RAW+JPEG Pairs stacks the pairs of the selected
+  photos, or of the photos shown, without turning it on.
+- Photo ▸ Stack ▸ Delete JPEGs, Keep Raws (also in the right-click menu) moves the JPEG of each selected pair to Recently
+  Deleted, stacked or not, and leaves every other photo alone. A JPEG whose raw shows only its embedded preview stays.
+- Undoing or redoing a change to a stack no longer leaves a photo selected that the grid hides.
+
 ### Lens database profiles fill the frame
 - A lens database profile whose distortion correction stretches the frame past its edges (for example a zoom at its
   long end) now zooms the corrected photo in to fill the frame, as the cameras' own corrections do. It used to leave

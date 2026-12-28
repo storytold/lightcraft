@@ -388,6 +388,15 @@ pub(crate) struct SortSwap {
     pub(crate) to: lightcraft_catalog::Sort,
 }
 
+/// Whether `op` makes a stack or changes one.
+fn touches_stacks(op: &Op) -> bool {
+    match op {
+        Op::Batch { ops } => ops.iter().any(touches_stacks),
+        Op::AddStack { .. } | Op::SetStack { .. } => true,
+        _ => false,
+    }
+}
+
 /// The one photo an undo step changes, when it changes exactly one through its edit, rating, flag,
 /// label, metadata or versions (`depth` bounds nested batches).
 fn single_photo(op: &Op, depth: usize) -> Option<PhotoId> {
@@ -2352,6 +2361,10 @@ impl Session {
         let album_selection = self.follow_album_change(album_order, e.album_selection);
         let sort = self.put_back_sort(e.sort);
         self.show_undone(&e.op);
+        if touches_stacks(&e.op) {
+            // (a photo now under another one of its collapsed stack can't stay selected: the grid doesn't show it)
+            cmd::fix_selection(self);
+        }
         self.reconcile_view();
         self.forget_stale_subject_requests();
         // (consumed when the command ends: a call outside one must not hold back a later command's write)
@@ -2494,6 +2507,10 @@ impl Session {
         // white balance from before the redo back)
         self.follow_edit_in_interaction(&e.op);
         self.show_undone(&e.op);
+        if touches_stacks(&e.op) {
+            // (a photo now under another one of its collapsed stack can't stay selected: the grid doesn't show it)
+            cmd::fix_selection(self);
+        }
         self.reconcile_view();
         self.forget_stale_subject_requests();
         // (consumed when the command ends: a call outside one must not hold back a later command's write)

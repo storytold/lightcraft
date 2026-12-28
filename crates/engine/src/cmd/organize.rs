@@ -363,5 +363,40 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(out)
             }
         ),
+        cmd!(
+            "stack.keepRawJpegPairs",
+            "Keep RAW+JPEG Pairs Stacked",
+            ["View", "Stacks"],
+            None,
+            "{on?: bool (toggles when omitted)} → {on, stacks} — on: every RAW+JPEG pair in the library is stacked (as stack.rawJpegPairs {all: true}), and so are the pairs imports and folder.synchronize add from then on (the library preference import.pairRawJpeg). Off: the pairs' stacks are taken apart; a stack with any other photo in it stays. `stacks` is how many stacks the call made or took apart, in one undo step; undo leaves the preference as it is. Off by default. Asking for the state it already has changes nothing",
+            always,
+            |s, p| {
+                let was = s.import_defaults.pair_raw_jpeg;
+                let on = match p.get("on") {
+                    None | Some(Value::Null) => !was,
+                    Some(Value::Bool(on)) => *on,
+                    Some(_) => return Err(bad("stack.keepRawJpegPairs", "on must be true or false")),
+                };
+                if on == was {
+                    return Ok(json!({"on": on, "stacks": 0}));
+                }
+                s.import_defaults.pair_raw_jpeg = on;
+                if let Err(e) = s.save_prefs() {
+                    // not kept, so not changed: asking again does what was asked
+                    s.import_defaults.pair_raw_jpeg = was;
+                    return Err(e);
+                }
+                let (label, ops) = if on {
+                    let ids: Vec<PhotoId> = s.catalog.photos().map(|ph| ph.id).collect();
+                    let pairs = s.catalog.raw_jpeg_pairs(&ids);
+                    (crate::import::RAW_JPEG_UNDO, s.catalog.raw_jpeg_stack_ops(&pairs))
+                } else {
+                    ("Unstack RAW+JPEG Pairs", s.catalog.raw_jpeg_unstack_ops())
+                };
+                let stacks = commit_ops(s, label, ops)?;
+                fix_selection(s);
+                Ok(json!({"on": on, "stacks": stacks}))
+            }
+        ),
     ]
 }

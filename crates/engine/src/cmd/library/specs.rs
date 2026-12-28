@@ -997,6 +997,41 @@ pub fn specs() -> Vec<CommandSpec> {
         },
         CommandSpec {
             explicit_targets: true,
+            ..cmd!(
+                "photo.deletePairJpegs",
+                "Delete JPEGs, Keep Raws",
+                ["Photo", "Stack"],
+                None,
+                "{ids?} — of each RAW+JPEG pair (see stack.rawJpegPairs; stacked or not) with a photo among the targets, moves the JPEG or HEIF to Recently Deleted and keeps the raw; every other photo is left alone, and so is a pair whose raw shows only its embedded preview, as its JPEG is the better picture. One undo step; no file is touched → {changed, kept: pairs left whole for that reason}",
+                has_selection,
+                |s, p| {
+                    let before = s.visible_cloned();
+                    let targets = s.targets(p)?;
+                    s.end_interaction()?;
+                    let pairs = s.catalog.raw_jpeg_pairs_stacked_or_not(&targets);
+                    let (delete, kept): (Vec<_>, Vec<_>) =
+                        pairs.into_iter().partition(|pair| s.catalog.photo(pair.raw).is_some_and(|raw| raw.develops_raw()));
+                    let jpegs: Vec<PhotoId> = delete.iter().map(|pair| pair.jpeg).collect();
+                    let n = mark_deleted(s, &jpegs, "Delete JPEGs of RAW+JPEG Pairs")?;
+                    if n > 0 {
+                        // where only the JPEG was selected, its raw is what is left of the picture
+                        for pair in &delete {
+                            for id in s.selection.ids.iter_mut().chain(s.selection.active.as_mut()) {
+                                if *id == pair.jpeg {
+                                    *id = pair.raw;
+                                }
+                            }
+                        }
+                        let mut seen = std::collections::HashSet::new();
+                        s.selection.ids.retain(|id| seen.insert(*id));
+                        select_after_deletion(s, &before);
+                    }
+                    Ok(json!({"changed": n, "kept": kept.len()}))
+                }
+            )
+        },
+        CommandSpec {
+            explicit_targets: true,
             ..cmd!("photo.restore", "Restore", ["Photo"], None, "{ids?}", has_selection, |s, p| {
                 // a photo restored while its file is on the way to the Trash would be taken out again
                 s.refuse_while_trashing("photo.restore")?;

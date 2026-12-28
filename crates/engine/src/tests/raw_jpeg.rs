@@ -412,3 +412,91 @@ fn an_import_that_lists_the_jpeg_first_selects_the_raw_on_top() {
     assert_eq!((s.selection.ids.clone(), s.selection.active), (vec![raw], Some(raw)));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// On stacks the pairs there are and those that arrive later; off takes them apart, but not a stack somebody made with
+/// another photo in it.
+#[test]
+fn keeping_pairs_stacked_covers_the_library_and_later_imports_and_can_be_turned_off() {
+    let dir = temp_dir("keep");
+    for (i, name) in ["DSC_0001", "DSC_0002"].into_iter().enumerate() {
+        write_raw_n(&dir.join(format!("{name}.DNG")), 20 + i as u8);
+        write_jpeg(&dir.join(format!("{name}.JPG")), 20 + i as u8);
+    }
+    let mut s = Session::new().with_fs();
+    import(&mut s, &dir, json!({}));
+    let id = |s: &Session, name: &str| id_named(s, &dir, name);
+    let (raw, jpg) = (id(&s, "DSC_0001.DNG"), id(&s, "DSC_0001.JPG"));
+    let undo0 = s.undo.len();
+    assert_eq!(s.execute("stack.keepRawJpegPairs", &json!({})).unwrap(), json!({"on": true, "stacks": 2}));
+    assert_eq!(s.catalog.stack_of(jpg).unwrap().photos, vec![raw, jpg]);
+    assert_eq!(s.undo.len(), undo0 + 1);
+    let later = temp_dir("keep-later");
+    write_raw_n(&later.join("DSC_0003.DNG"), 22);
+    write_jpeg(&later.join("DSC_0003.JPG"), 22);
+    assert_eq!(import(&mut s, &later, json!({}))["paired"], 1);
+    // a third photo joins the second pair
+    let (second, third) = (id(&s, "DSC_0002.DNG"), id_named(&s, &later, "DSC_0003.DNG"));
+    let mixed = s.catalog.stack_of(second).unwrap().photos.iter().chain([&third]).map(|p| p.0).collect::<Vec<_>>();
+    s.execute("stack.group", &json!({"ids": mixed})).unwrap();
+    s.execute("stack.keepRawJpegPairs", &json!({"on": false})).unwrap();
+    assert!(s.catalog.stack_of(raw).is_none());
+    assert!(s.catalog.stack_of(second).is_some_and(|st| st.photos.contains(&third)));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&later);
+}
+
+/// Undo and redo of a stack's order leave the photo the grid shows selected, not the one now under it.
+#[test]
+fn undoing_a_new_top_selects_the_photo_the_grid_shows() {
+    let dir = shoot("undo-top");
+    let mut s = Session::new().with_fs();
+    import(&mut s, &dir, json!({"pairRawJpeg": true}));
+    let (raw, jpg) = (id_named(&s, &dir, "IMG_0001.DNG"), id_named(&s, &dir, "img_0001.jpg"));
+    s.execute("stack.setTop", &json!({"id": jpg.0})).unwrap();
+    s.selection = crate::Selection::single(jpg);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((s.selection.ids.clone(), s.selection.active), (vec![raw], Some(raw)));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!((s.selection.ids.clone(), s.selection.active), (vec![jpg], Some(jpg)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Of what is selected, only the JPEGs of pairs go, stacked or not, and the raws stay selected; a raw that can't be
+/// developed keeps its JPEG.
+#[test]
+fn deleting_the_jpegs_of_pairs_keeps_the_raws_and_every_other_photo() {
+    let dir = shoot("delete-jpegs");
+    let mut s = Session::new().with_fs();
+    import(&mut s, &dir, json!({}));
+    let id = |name: &str| id_named(&s, &dir, name);
+    let (raw, jpg, lone) = (id("IMG_0001.DNG"), id("img_0001.jpg"), id("IMG_0002.JPG"));
+    for stacked in [false, true] {
+        if stacked {
+            s.execute("stack.rawJpegPairs", &json!({"all": true})).unwrap();
+        }
+        s.selection = crate::Selection { ids: vec![if stacked { raw } else { jpg }, lone], active: Some(lone) };
+        assert_eq!(s.execute("photo.deletePairJpegs", &json!({})).unwrap(), json!({"changed": 1, "kept": 0}));
+        let deleted: Vec<_> = s.catalog.photos().filter(|p| p.deleted).map(|p| p.id).collect();
+        assert_eq!(deleted, vec![jpg], "stacked: {stacked}");
+        assert_eq!(s.selection.ids, vec![raw, lone]);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(!s.catalog.photo(jpg).unwrap().deleted);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (mut s, dir, raw, _) = pair_with_preview_only_raw("delete-jpegs-preview");
+    assert_eq!(s.execute("photo.deletePairJpegs", &json!({"ids": [raw.0]})).unwrap(), json!({"changed": 0, "kept": 1}));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The raw somebody edited is their version of the picture: it is on top even when only its preview shows.
+#[test]
+fn an_edited_raw_is_on_top_of_its_pair() {
+    let (mut s, dir, raw, jpg) = pair_with_preview_only_raw("edited-top");
+    s.execute("stack.ungroup", &json!({"ids": [raw.0]})).unwrap();
+    s.selection = crate::Selection::single(raw);
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+    s.execute("stack.rawJpegPairs", &json!({"all": true})).unwrap();
+    assert_eq!(s.catalog.stack_of(raw).unwrap().photos, vec![raw, jpg]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
