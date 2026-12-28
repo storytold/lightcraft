@@ -195,6 +195,8 @@ pub(crate) fn desktop_method<'a>(method: &'a str, request: &Value) -> &'a str {
             Some("mask.sampleColor") if ["x2", "y2"].iter().any(|k| options.get(k).is_some_and(|v| !v.is_null())) => {
                 return "engine.executeWithColorArea";
             }
+            // an older app switches the warnings of both ends and answers success
+            Some("view.clipping") if options.get("which").is_some_and(|v| !v.is_null()) => return "engine.executeWithClippingEnd",
             _ => {}
         }
     }
@@ -310,12 +312,18 @@ mod tests {
             ("engine.execute", "library.importLightroom", json!({"path":"filtered", "fileTypes":["arw"]})),
             ("ui.menu.invoke", "file.importLightroom", json!({"path":"filtered", "fileTypes":["psd"]})),
             ("command", "library.inspectLightroom", json!({"path":"count", "typesOnly":true})),
+            ("engine.execute", "view.clipping", json!({"which":"shadows"})),
+            ("ui.menu.invoke", "view.clipping", json!({"which":"highlights"})),
+            ("command", "view.clipping", json!({"which":"nothing"})),
         ] {
             assert!(remote.call(method, json!({"command":command,"params":options})).is_err());
         }
         remote.call("engine.execute", json!({"command":"library.importLightroom","params":{"path":"all"}})).unwrap();
+        // both ends together, with no end or a null one, is as it was
+        remote.call("engine.execute", json!({"command":"view.clipping","params":{"which":null}})).unwrap();
+        remote.call("engine.execute", json!({"command":"view.clipping"})).unwrap();
         drop(remote);
-        assert_eq!(worker.join().unwrap(), [json!("all")]);
+        assert_eq!(worker.join().unwrap(), [json!("all"), Value::Null, Value::Null]);
     }
 
     #[test]
