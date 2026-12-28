@@ -394,6 +394,7 @@ mod tests {
         let p2 = egui::pos2(p0.x + 30.0, p0.y + 20.0);
         let btn = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
 
+        run(&[egui::Event::PointerMoved(p0)]);
         run(&[btn(p0, true)]);
         run(&[egui::Event::PointerMoved(p_mid)]);
         run(&[egui::Event::PointerMoved(p1)]);
