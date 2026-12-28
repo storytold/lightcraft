@@ -200,7 +200,9 @@ fn download_source(
         return Err(DownloadError::NoMirrors);
     }
     let mut before: u64 = files.iter().filter(|f| !todo.contains(f)).filter_map(|f| f.size).sum();
-    for f in todo {
+    // what is there now, to replace: a file put in its place while the download runs is somebody's newer one
+    let there: Vec<Stamp> = todo.iter().map(|f| stamp(&dir.join(f.name))).collect();
+    for (f, there) in todo.into_iter().zip(there) {
         let mut errors = Vec::new();
         let mut ok = false;
         'mirrors: for m in mirrors {
@@ -218,7 +220,7 @@ fn download_source(
                         mirror,
                     })
                 };
-                match fetch_file(f, &url, dir, opts, cancel, &mut report) {
+                match fetch_file(f, there, &url, dir, opts, cancel, &mut report) {
                     Ok(()) => {
                         ok = true;
                         break 'mirrors;
@@ -355,9 +357,24 @@ fn part_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.part"))
 }
 
+/// A file's size and time, to tell whether it is still the same one; `None` when there is none.
+type Stamp = Option<(u64, Option<std::time::SystemTime>)>;
+
+fn stamp(path: &Path) -> Stamp {
+    std::fs::symlink_metadata(path).ok().map(|m| (m.len(), m.modified().ok()))
+}
+
 /// Fetch one file from one mirror into `<name>.part` (resuming it when its size is pinned),
-/// check it and move it into place.
-fn fetch_file(f: &FileSpec<'_>, url: &str, dir: &Path, opts: &Options, cancel: &AtomicBool, report: &mut dyn FnMut(u64, u64)) -> Result<(), Fail> {
+/// check it and move it into place, unless the file there is no longer `there`.
+fn fetch_file(
+    f: &FileSpec<'_>,
+    there: Stamp,
+    url: &str,
+    dir: &Path,
+    opts: &Options,
+    cancel: &AtomicBool,
+    report: &mut dyn FnMut(u64, u64),
+) -> Result<(), Fail> {
     let part = part_path(dir, f.name);
     let limit = f.size.unwrap_or(f.max);
     let disk = |e: std::io::Error| Fail::Disk(format!("{}: {e}", part.display()));
@@ -489,7 +506,16 @@ fn fetch_file(f: &FileSpec<'_>, url: &str, dir: &Path, opts: &Options, cancel: &
             return Err(if fetched && !resumed { Fail::NextMirror(why) } else { Fail::Retry(why) });
         }
     }
-    std::fs::rename(&part, dir.join(f.name)).map_err(disk)?;
+    let place = dir.join(f.name);
+    if stamp(&place) != there {
+        std::fs::remove_file(&part).map_err(disk)?;
+        // (another download may have brought this very file)
+        return match verified(f, &place) {
+            Ok(true) => Ok(()),
+            _ => Err(Fail::Disk(format!("{}: another file was put here during the download, and was kept", place.display()))),
+        };
+    }
+    std::fs::rename(&part, place).map_err(disk)?;
     Ok(())
 }
 

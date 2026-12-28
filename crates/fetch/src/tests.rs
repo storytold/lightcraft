@@ -267,6 +267,26 @@ fn resumes_partial_files_and_restarts_bad_ones() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A file put in the destination while the download runs is kept: it is newer than the choice to download.
+#[test]
+fn a_file_put_there_during_the_download_is_kept() {
+    let srv = server();
+    let dir = tmp("meanwhile");
+    std::fs::create_dir_all(&dir).unwrap();
+    let place = dir.join("model.bin");
+    std::fs::write(&place, b"an older one").unwrap();
+    let mine = b"put here by hand, and longer than before";
+    let mut once = false;
+    let r = download(&[pinned()], &[format!("{}/good", srv.base)], &dir, &Options::default(), &AtomicBool::new(false), &mut |_| {
+        if !std::mem::replace(&mut once, true) {
+            std::fs::write(&place, mine).unwrap();
+        }
+    });
+    assert!(matches!(&r, Err(DownloadError::Disk(e)) if e.contains("was kept")), "{r:?}");
+    assert_eq!(std::fs::read(&place).unwrap(), mine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A link planted at the partial download's name is removed, never written or appended through: the file it points
 /// to keeps its bytes and the download completes (issue #1502).
 #[cfg(unix)]

@@ -195,7 +195,7 @@ enum Request {
 
 /// A photo's model input ([`Session::segment_key_for`]: photo, file and look) and the request.
 #[cfg(feature = "sam")]
-type MemoKey = (u64, Request);
+type MemoKey = (u64, worker::Stamp, Request);
 
 /// How many pasted selections are remembered (each holds a compressed 288² grid, ~10–30 KB).
 #[cfg(feature = "sam")]
@@ -364,7 +364,8 @@ impl Pending {
             let model = s.segment_key_for(id, &target.settings);
             target.settings.masks = masks;
             let (key, settings) = model.ok_or("no such photo")?;
-            let memo = (key, request);
+            // (the answer of the weights there now: others may select something else)
+            let memo = (key, worker::stamp(&s.segmenter.model_dir()?), request);
             if let Some(seg) = s.segmenter.memo.get(&memo) {
                 self.store(selection, seg)?;
                 continue;

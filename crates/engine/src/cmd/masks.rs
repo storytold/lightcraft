@@ -819,7 +819,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Download AI Mask Model",
             [],
             None,
-            "{acknowledged: true} — download the SAM 3 model (Meta's SAM License, not LightCraft's) in the background: the whole model (about 3.4 GB) from the user's mirrors, or without any the text detector alone (about 1.7 GB) from its public repository, which selects from descriptions but not the object at a point; only after the user agreed to it. Watch segment.model.status; segment.model.cancel stops it (it resumes later) → {started, installed, downloading}",
+            "{acknowledged: true, sizeBytes?: the size the user agreed to (segment.model.status → sizeBytes): refused when another model would come} — download the SAM 3 model (Meta's SAM License, not LightCraft's) in the background: the whole model (about 3.4 GB) from the user's mirrors, or without any the text detector alone (about 1.7 GB) from its public repository, which selects from descriptions but not the object at a point; only after the user agreed to it. Watch segment.model.status; segment.model.cancel stops it (it resumes later) → {started, installed, downloading}",
             super::always,
             |s, p| {
                 let c = "segment.model.download";
@@ -834,7 +834,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         ),
                     ));
                 }
-                let started = s.segmenter.start_download(&s.activity).map_err(ai_err)?;
+                let started = s.segmenter.start_download(&s.activity, p.get("sizeBytes").and_then(Value::as_u64)).map_err(ai_err)?;
                 Ok(json!({"started": started, "installed": s.segmenter.installed(), "downloading": s.segmenter.download_status().running}))
             }
         ),

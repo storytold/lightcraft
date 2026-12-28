@@ -425,7 +425,7 @@ impl Worker {
 struct State {
     model: Option<(PathBuf, Sam3)>,
     /// The weights file's size and time when the model was loaded: another one put in its place is loaded instead.
-    stamp: Option<(u64, std::time::SystemTime)>,
+    stamp: Stamp,
     /// Where the model was loaded to run, and whether candle's best device was the CPU then.
     placement: Option<(Placement, bool)>,
     cache: Option<(u64, Encoded)>,
@@ -434,7 +434,10 @@ struct State {
     held: Option<Arc<()>>,
 }
 
-fn stamp(dir: &Path) -> Option<(u64, std::time::SystemTime)> {
+/// Which weights are in `dir`: their size and time, `None` without any.
+pub(super) type Stamp = Option<(u64, std::time::SystemTime)>;
+
+pub(super) fn stamp(dir: &Path) -> Stamp {
     let m = std::fs::metadata(dir.join(lightcraft_segment::WEIGHTS_FILE)).ok()?;
     Some((m.len(), m.modified().ok()?))
 }

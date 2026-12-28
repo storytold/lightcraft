@@ -608,11 +608,10 @@ fn the_choice_of_where_ai_masks_run_is_kept() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A model folder that looks like the public download (the text detector alone): told by the size of the weights, which
-/// take no room on disk (a sparse file).
+/// A model folder that looks like the public download (the text detector alone).
 fn detector_only(name: &str) -> std::path::PathBuf {
     let d = damaged_model(name);
-    std::fs::File::create(d.join("model.safetensors")).unwrap().set_len(crate::segment::DETECTOR_BYTES).unwrap();
+    std::fs::write(d.join("model.safetensors"), crate::segment::detector_stand_in()).unwrap();
     d
 }
 
@@ -671,5 +670,9 @@ fn the_public_download_is_used_only_without_a_mirror_and_when_turned_on() {
     g.mirrors_file = Some(list);
     assert_eq!((g.downloadable(true), g.download_bytes()), (true, MODEL_BYTES));
     assert_eq!(g.mirrors(), ["https://mirror.example/sam3"], "the public files are not the mirror's: never mixed");
+    // the user agreed to the public one, shown before the mirror was set: the mirror's doesn't start in its place
+    g.dir = Some(dir.join("model"));
+    let e = s.execute("segment.model.download", &json!({"acknowledged": true, "sizeBytes": DETECTOR_BYTES})).unwrap_err().to_string();
+    assert!(e.contains("changed") && !s.segmenter.download_status().running, "{e}");
     let _ = std::fs::remove_dir_all(dir);
 }

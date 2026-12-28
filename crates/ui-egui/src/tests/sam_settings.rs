@@ -161,7 +161,7 @@ fn a_mirror_for_the_whole_model_replaces_the_public_download() {
         return;
     }
     std::fs::create_dir_all(&dir.0).unwrap();
-    std::fs::File::create(dir.0.join("model.safetensors")).unwrap().set_len(lightcraft_engine::segment::DETECTOR_BYTES).unwrap();
+    std::fs::write(dir.0.join("model.safetensors"), lightcraft_engine::segment::detector_stand_in()).unwrap();
     for name in ["vocab.json", "merges.txt"] {
         std::fs::write(dir.0.join(name), "{}").unwrap();
     }

@@ -1220,7 +1220,7 @@ impl LightcraftApp {
             return;
         }
         self.ui.legacy_subject_noticed = true;
-        self.sam_notice(if self.session.segmenter.installed() {
+        self.sam_notice(if self.session.segmenter.installed() || self.session.segmenter.remote_endpoint().is_some() {
             "Nobody was found, so Subject used basic detection. The whole SAM 3 model can select other subjects."
         } else {
             "Subject used basic detection. Install the SAM 3 model for better results."

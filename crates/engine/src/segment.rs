@@ -233,6 +233,9 @@ pub struct Segmenter {
     /// Selections pastes computed, reused by identical ones.
     #[cfg(feature = "sam")]
     memo: paste::Memo,
+    /// Whether the weights at a stamp ([`worker::stamp`]) are the text detector alone: read from the file once.
+    #[cfg(feature = "sam")]
+    detector_alone: std::sync::Mutex<Option<(worker::Stamp, bool)>>,
     #[cfg(feature = "sam")]
     worker: worker::Worker,
     #[cfg(feature = "sam")]
@@ -264,6 +267,8 @@ impl Default for Segmenter {
             paste_queue: std::collections::VecDeque::new(),
             #[cfg(feature = "sam")]
             memo: paste::Memo::default(),
+            #[cfg(feature = "sam")]
+            detector_alone: std::sync::Mutex::new(None),
             #[cfg(feature = "sam")]
             worker: worker::Worker::default(),
             #[cfg(feature = "sam")]
@@ -322,12 +327,19 @@ impl Segmenter {
     }
 
     /// The installed model is the text detector alone: Describe, Sky and Subject (people and animals) work, selecting
-    /// the object at a point does not. Told by the size of the weights, which the download pins; other weights
-    /// without the click decoder are refused by the model itself.
+    /// the object at a point does not. Told by what the weights hold, whatever file they came from. What a remote
+    /// worker has is not known here.
     pub fn only_descriptions(&self) -> bool {
-        self.remote_endpoint().is_none()
-            && self.installed()
-            && self.dir.as_ref().and_then(|d| std::fs::metadata(d.join(MODEL_FILES[0])).ok()).is_some_and(|m| m.len() == DETECTOR_BYTES)
+        #[cfg(feature = "sam")]
+        if let Some(dir) = self.dir.as_ref().filter(|_| self.remote_endpoint().is_none() && self.installed()) {
+            let stamp = worker::stamp(dir);
+            let mut known = self.detector_alone.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            return match *known {
+                Some((of, alone)) if of == stamp => alone,
+                _ => known.insert((stamp, lightcraft_segment::is_detector_alone(dir))).1,
+            };
+        }
+        false
     }
 
     /// The model can do what is asked: it is there, and selects at a point when `objects` is wanted.
@@ -355,7 +367,12 @@ impl Segmenter {
     /// link's target stays, and another program that has a file open can keep its space.
     /// While a stop that timed out is still running, new requests are refused (see `Worker::submit`).
     pub fn remove_files(&mut self) -> Result<(Vec<String>, u64), String> {
-        if self.busy() || self.detail_busy() || self.download_status().running {
+        // (a Find Subject whose first answer is in may still need the model for the object at a point)
+        #[cfg(feature = "sam")]
+        let unfinished = !self.subjects.is_empty();
+        #[cfg(not(feature = "sam"))]
+        let unfinished = false;
+        if self.busy() || self.detail_busy() || unfinished || self.download_status().running {
             return Err(
                 "the SAM 3 model is in use (a download or an AI mask is running); wait for it to finish (or stop the download), then remove it"
                     .into(),
@@ -553,8 +570,9 @@ impl Segmenter {
 
     /// Start downloading the model (on a background thread; see `segment.model.download`).
     /// `Ok(false)` when it is installed or downloading already. The text detector alone is replaced by the whole model
-    /// when the user has a mirror for it.
-    pub fn start_download(&self, activity: &crate::activity::Activity) -> Result<bool, String> {
+    /// when the user has a mirror for it. `agreed`: the size the user was shown; when the mirrors changed since and another
+    /// model would come, nothing starts.
+    pub fn start_download(&self, activity: &crate::activity::Activity, agreed: Option<u64>) -> Result<bool, String> {
         if !Self::AVAILABLE {
             return Err("AI masks are not available in this build".into());
         }
@@ -575,11 +593,17 @@ impl Segmenter {
             } else {
                 return Err(lightcraft_segment::fetch::no_mirrors_message());
             };
+            let bytes = files.iter().filter(|f| f.name == lightcraft_segment::WEIGHTS_FILE).find_map(|f| f.size);
+            if agreed.is_some() && agreed != bytes {
+                return Err(
+                    "the download locations changed: another SAM 3 model would be downloaded than the one offered. Look at the offer again.".into()
+                );
+            }
             self.download.start(files, mirrors, dir, options, activity, "SAM 3")
         }
         #[cfg(not(feature = "sam"))]
         {
-            let _ = (dir, activity);
+            let _ = (dir, activity, agreed);
             Ok(false)
         }
     }
@@ -591,6 +615,13 @@ impl Segmenter {
         #[cfg(not(feature = "sam"))]
         false
     }
+}
+
+/// Weights that hold the name of one tensor of the text detector and no click decoder (tests here and in the UI).
+#[doc(hidden)]
+pub fn detector_stand_in() -> Vec<u8> {
+    let header = br#"{"vision_encoder.backbone.embeddings.patch_embeddings.projection.weight":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+    [&(header.len() as u64).to_le_bytes()[..], header, &[0; 4]].concat()
 }
 
 /// Mix `v` into a 64-bit hash.
@@ -984,6 +1015,21 @@ impl Session {
         }
     }
 
+    /// Fill the component waiting at `slot` with the estimate Subject makes without a model: nobody is in the photo, and the
+    /// model can't select at a point.
+    #[cfg(feature = "sam")]
+    fn estimate_subject(&mut self, (photo, mask, comp): (PhotoId, u32, usize), fill: SubjectFill, polled: &mut Polled) {
+        let Some(d) = self.develop_of(photo) else { return };
+        let mut d = (*d).clone();
+        let Some(c) = d.masks.iter_mut().find(|m| m.id == mask).and_then(|m| m.components.get_mut(comp)) else { return };
+        c.shape = MaskShape::Subject;
+        c.invert = fill.invert.unwrap_or(c.invert);
+        match self.set_develop(photo, d, "Find Subject") {
+            Ok(()) => (polled.changed, polled.estimated_subject) = (true, true),
+            Err(e) => polled.messages.push(e.to_string()),
+        }
+    }
+
     /// A Subject / Background tile's component still waiting for its selection after its request
     /// failed: removed (with its mask when it was the only component), so nothing half-made stays.
     /// The other waiting requests of the mask move with their components. Lens Blur's Find Subject
@@ -1099,6 +1145,10 @@ impl Session {
                         });
                     }
                     Err(e) => {
+                        // (a remote worker's model may have no click decoder, which only its answer tells)
+                        if let Some(f) = fill.filter(|_| e.contains(lightcraft_segment::NO_CLICK_DECODER)) {
+                            return self.estimate_subject((photo, mask, comp), f, polled);
+                        }
                         fill.into_iter().for_each(|f| self.drop_waiting((photo, mask, comp), f, polled));
                         return polled.messages.push(e);
                     }
@@ -1209,13 +1259,7 @@ impl Session {
                     // Subject makes without a model
                     None if self.segmenter.only_descriptions() => {
                         self.segmenter.subjects.remove(&slot);
-                        c.shape = MaskShape::Subject;
-                        c.invert = fill.invert.unwrap_or(c.invert);
-                        match self.set_develop(photo, d, "Find Subject") {
-                            Ok(()) => (polled.changed, polled.estimated_subject) = (true, true),
-                            Err(e) => polled.messages.push(e.to_string()),
-                        }
-                        return;
+                        return self.estimate_subject(slot, fill, polled);
                     }
                     // neither a person nor an animal: the object at the point (the fill stays
                     // for the clicks' result, which inverts Background)
@@ -1245,6 +1289,7 @@ impl Session {
                                 };
                                 c.invert = fill.invert.unwrap_or(c.invert);
                             }
+                            Err(e) if e.contains(lightcraft_segment::NO_CLICK_DECODER) => return self.estimate_subject(slot, fill, polled),
                             Err(e) => {
                                 self.drop_waiting(slot, fill, polled);
                                 return polled.messages.push(e);
@@ -1665,13 +1710,39 @@ mod tests {
         assert_eq!(send(&mut s, Err("boom".into())).messages, vec!["boom".to_string()]);
     }
 
+    /// A remote worker without the click decoder tells so only when it is asked for the object at a point: Subject still
+    /// becomes the estimate, instead of going away. While that is open, the model stays.
+    #[cfg(feature = "sam")]
+    #[test]
+    fn a_refused_click_for_a_subject_falls_back_to_the_estimate() {
+        let dir = looks_installed("refused-click");
+        let mut s = Session::with_demo();
+        s.segmenter.background = true;
+        s.segmenter.dir = Some(dir.clone());
+        let id = s.active().unwrap();
+        s.execute("mask.add", &serde_json::json!({"kind": "background"})).unwrap();
+        let mask = s.develop_of(id).unwrap().masks[0].id;
+        let at = Point::new(0.5, 0.5);
+        s.segmenter.subjects.insert((id, mask, 0), SubjectFill { request: 999, invert: Some(true), at: Some(at) });
+        assert!(s.segmenter.remove_files().is_err() && dir.join("vocab.json").exists());
+        s.segmenter.pending.push(PendingClicks { photo: id, mask, comp: 0, hint: vec![at], exclude: vec![], sent_as: 0 });
+        let tag = Tag::Clicks { photo: id, mask, comp: 0, hint: vec![at], exclude: vec![] };
+        let refused = Err(format!("Remote SAM 3 failed: SAM 3 model: {}; and so on", lightcraft_segment::NO_CLICK_DECODER));
+        let mut polled = Polled::default();
+        s.apply_outcome(worker::Outcome { tag, result: refused, superseded: false, notice: None }, &mut polled);
+        let c = s.develop_of(id).unwrap().masks[0].components[0].clone();
+        assert_eq!((c.shape, c.invert), (MaskShape::Subject, true));
+        assert!(polled.estimated_subject && polled.messages.is_empty(), "{:?}", polled.messages);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Nobody in the photo and no click decoder: Subject becomes the estimate made without a model, Background its
     /// inverse, and the poll says so.
     #[cfg(feature = "sam")]
     #[test]
     fn a_subject_that_is_nobody_falls_back_to_the_estimate_without_the_click_decoder() {
         let dir = looks_installed("estimate");
-        std::fs::File::create(dir.join("model.safetensors")).unwrap().set_len(DETECTOR_BYTES).unwrap();
+        std::fs::write(dir.join("model.safetensors"), detector_stand_in()).unwrap();
         for (kind, invert) in [("subject", false), ("background", true)] {
             let mut s = Session::with_demo();
             s.segmenter.background = true;

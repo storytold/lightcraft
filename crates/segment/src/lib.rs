@@ -103,6 +103,20 @@ pub fn is_model_dir(dir: &Path) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+/// Whether the checkpoint in `dir` is the text detector without the click decoder, told by the names in its header. `false`
+/// for one that can't be read: loading it says why.
+pub fn is_detector_alone(dir: &Path) -> bool {
+    weights::Weights::open(&dir.join(WEIGHTS_FILE)).is_ok_and(|w| w.has_prefix(BACKBONE_PREFIX) && !w.has_prefix(CLICK_DECODER))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// What the names of the click decoder's tensors start with.
+const CLICK_DECODER: &str = "tracker_model.";
+
+/// How the error of a click on a model without the click decoder starts (a remote worker passes on only the words).
+pub const NO_CLICK_DECODER: &str = "the installed model only selects from a description";
+
+#[cfg(not(target_arch = "wasm32"))]
 /// Whether [`best_device`] can be a GPU in this build (Metal on macOS). Where it can, a caller that
 /// sees the model fail there can load it again with [`Sam3::load_cpu`].
 pub const GPU_BUILD: bool = cfg!(target_os = "macos");
@@ -552,7 +566,7 @@ impl Sam3 {
     /// Whether the checkpoint has the click decoder ([`Sam3::segment_clicks`]): one of the text detector alone
     /// (`unsloth/sam3.1`) does not.
     pub fn has_clicks(&self) -> bool {
-        self.weights.has_prefix("tracker_model.")
+        self.weights.has_prefix(CLICK_DECODER)
     }
 
     /// Compute the click decoder's features for `enc` now (so the first click is fast). Nothing to do for a checkpoint
@@ -571,10 +585,7 @@ impl Sam3 {
             return Err(Error::Model("no clicks".into()));
         }
         if !self.has_clicks() {
-            return Err(Error::Model(
-                "the installed model only selects from a description; selecting the object at a point needs model.safetensors from facebook/sam3"
-                    .into(),
-            ));
+            return Err(Error::Model(format!("{NO_CLICK_DECODER}; selecting the object at a point needs model.safetensors from facebook/sam3")));
         }
         // the prompt grows with every click: the editor takes at most this many (the engine's `MAX_CLICKS`)
         if clicks.len() > MAX_CLICKS {
