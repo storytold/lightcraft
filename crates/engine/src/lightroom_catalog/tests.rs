@@ -1017,10 +1017,17 @@ fn a_cached_packet_starts_from_the_import_look_only_over_the_files_own_settings(
     };
     let caption_only = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:description><rdf:Alt><rdf:li xml:lang="x-default">Harbour</rdf:li></rdf:Alt></dc:description></rdf:Description></rdf:RDF></x:xmpmeta>"#;
     let unusable = xmp(r#"crs:Contrast2012="lots""#);
+    // (a saved Upright matrix with no Upright mode, malformed or well formed, is no setting the merge takes: it
+    // discards the matrix)
+    let malformed_matrix = xmp(r#"crs:UprightTransform_1="1,0,zero,0,1""#);
+    let modeless_matrix = xmp(r#"crs:UprightVersion="151388160" crs:UprightTransformCount="6" crs:UprightTransform_1="1,0,0.1,0,1,0,0,0,1""#);
     for same_bytes in [false, true] {
-        for (after_edited_row, packet) in [(false, caption_only), (false, unusable.as_str()), (true, "")] {
+        for (n, (after_edited_row, packet)) in
+            [(false, caption_only), (false, unusable.as_str()), (false, malformed_matrix.as_str()), (false, modeless_matrix.as_str()), (true, "")]
+                .into_iter()
+                .enumerate()
+        {
             let case = format!("same bytes {same_bytes}, after an edited row {after_edited_row}, packet {packet:.40}");
-            let n = if packet == caption_only { "caption" } else { "unusable" };
             let dir =
                 std::env::temp_dir().join(format!("lightcraft-lrcat-6885-files-own-{same_bytes}-{after_edited_row}-{n}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
@@ -6294,6 +6301,53 @@ fn origin_record(s: &mut crate::Session, origin: Origin, id: Option<PhotoId>, di
         }
         _ => {}
     }
+}
+
+/// Review of #6885: a person's Reset to the import look, saved to the photo's sidecar (`lc:edited` true), is a person's
+/// settings in a fresh library with the same defaults, though they equal the import look there: History lists them, so
+/// a later catalogue import keeps them. A sidecar that doesn't say who made such settings, or says nobody did, stays
+/// nobody's.
+#[test]
+fn a_reset_saved_to_the_sidecar_is_a_persons_settings_on_import() {
+    use lightcraft_catalog::SettingsBy;
+    let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-6885-reset-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("test.ARW");
+    std::fs::write(&file, b"original").unwrap();
+    let path = file.to_str().unwrap();
+    let xmp = dir.join("test.xmp");
+    let mut old = arw_session();
+    let id = import_file(&mut old, path, false);
+    let mut d = (*old.catalog.photo(id).unwrap().develop).clone();
+    d.light.exposure = 1.0;
+    old.set_develop(id, d, "Exposure").unwrap();
+    old.selection = crate::Selection { ids: vec![id], active: Some(id) };
+    old.execute("develop.reset", &json!({})).unwrap();
+    let reset = old.catalog.photo(id).unwrap();
+    assert!(!reset.is_edited(), "the Reset gives back the import look");
+    assert_eq!(reset.settings_by(), SettingsBy::Person);
+    old.save_sidecar(id).unwrap();
+    let text = std::fs::read_to_string(&xmp).unwrap();
+    assert_eq!(crate::sidecar::parse_sidecar(&text, crate::crs::Target::RawAbsolute).unwrap().settings_edited, Some(true), "{text}");
+    for (said, want) in [("True", SettingsBy::Person), ("", SettingsBy::NoOne), ("False", SettingsBy::NoOne)] {
+        let marked = if said == "True" {
+            text.clone()
+        } else {
+            text.replace("<lc:edited>True</lc:edited>", &if said.is_empty() { String::new() } else { format!("<lc:edited>{said}</lc:edited>") })
+        };
+        assert!(said == "True" || marked != text, "{said:?}: {text}");
+        std::fs::write(&xmp, &marked).unwrap();
+        let mut s = arw_session();
+        let id = import_file(&mut s, path, false);
+        let p = s.catalog.photo(id).unwrap();
+        assert!(!p.is_edited(), "{said:?}: the settings are the import look");
+        assert_eq!(p.settings_by(), want, "{said:?}: {:?}", labels(&p));
+        if want == SettingsBy::Person {
+            assert_eq!(labels(&p).last().copied(), Some(crate::sidecar::SETTINGS_FROM_XMP));
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Review of #6885: a sidecar LightCraft saves says whether a person made the settings beside them, at every save and

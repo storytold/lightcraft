@@ -686,12 +686,20 @@ fn merge_develop(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profil
 ///   read;
 /// - LightCraft's own settings the sidecar doesn't say who made (a sidecar of an earlier version): nothing, so the
 ///   record says it doesn't know, as one an earlier version wrote, and a catalogue import keeps and counts them;
-/// - anything else (another app's settings, ours that nobody made, settings that are the import look): nobody made
-///   them ([`Photo::settings_by_no_one`]).
+/// - anything else (another app's settings, ours that nobody made, ours the sidecar doesn't say who made that are the
+///   import look): nobody made them ([`Photo::settings_by_no_one`]).
+///
+/// A sidecar that says a person made them is believed when they equal the import look too: a Reset is a person's.
 ///
 /// Read Metadata from File adds a step of its own for any settings ([`Session::sidecar_op`]).
 pub(crate) fn settings_by_after_read(p: &mut Photo, sc: &SidecarData, merged: Merged, before: Arc<DevelopSettings>) {
-    let own = (matches!(sc.develop, Some(DevelopPatch::Full(_))) && merged.develop && p.is_edited()).then_some(sc.settings_edited);
+    // what the sidecar says decides; the value comparison only infers who made the settings of a sidecar that says
+    // nothing (a person's Reset to the import look says a person made them)
+    let full = matches!(sc.develop, Some(DevelopPatch::Full(_)));
+    let own = match sc.settings_edited {
+        Some(said) => full.then_some(Some(said)),
+        None => (full && merged.develop && p.is_edited()).then_some(None),
+    };
     match own {
         Some(Some(true)) => {
             p.history = vec![

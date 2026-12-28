@@ -2228,18 +2228,16 @@ fn packet_on_import_look(p: &mut Photo, src: &CatalogPhoto, keep_develop: bool) 
     }
 }
 
-/// Whether row `src`'s cached packet gives photo `p` a develop setting. A packet of bookkeeping alone, such as a digest,
-/// maps to no setting and warns of nothing but skipped metadata; a saved Upright transform is an edit; an adjustment no
-/// setting maps warns of itself; a slider, curve or crop left unset, Lightroom's deferred value, or holding an invalid one warns
-/// as unmapped but changes nothing.
+/// Whether row `src`'s cached packet gives photo `p` a develop setting, as the catalogue merge reads it. A packet of
+/// bookkeeping alone, such as a digest, maps to no setting and warns of nothing but skipped metadata; an adjustment no
+/// setting maps warns of itself; a slider, curve or crop left unset, Lightroom's deferred value, or holding an invalid one
+/// warns as unmapped but changes nothing. A saved Upright matrix is no setting: the merge never takes one
+/// ([`merge_catalog_xmp`]), and an Upright mode it can't give warns of itself.
 fn packet_edit(src: &CatalogPhoto, p: &Photo) -> bool {
     if src.xmp.is_empty() {
         return false;
     }
     let props = lightcraft_meta::parse_xmp(&src.xmp).map(|d| d.properties).unwrap_or_default();
-    if crate::crs::has_saved_upright_transform(&props) {
-        return true;
-    }
     let nothing = |field: &String| crate::crs::gives_nothing(&props, field);
     crate::sidecar::parse_sidecar(&src.xmp, crate::crs::Target::for_photo(p)).is_ok_and(|sc| match &sc.develop {
         Some(crate::sidecar::DevelopPatch::Full(_)) => true,
@@ -2273,7 +2271,12 @@ fn library_row_start(
 ) -> Photo {
     let Some(staged) = planned.get(&stored.id) else { return stored.clone() };
     let mut p = staged.clone();
-    if (src.untouched && added_by_files) || (!src.untouched && (!src.settings.is_empty() || packet_edit(src, stored))) {
+    // (a later row with a saved Upright matrix starts over too, as on main, though the merge doesn't take the matrix)
+    let upright_matrix = || {
+        !src.xmp.is_empty()
+            && crate::crs::has_saved_upright_transform(&lightcraft_meta::parse_xmp(&src.xmp).map(|d| d.properties).unwrap_or_default())
+    };
+    if (src.untouched && added_by_files) || (!src.untouched && (!src.settings.is_empty() || upright_matrix() || packet_edit(src, stored))) {
         StartState::of(stored, files.kept_own_profile_photos.contains(&stored.id.0)).restore(&mut p, kept);
     }
     p
