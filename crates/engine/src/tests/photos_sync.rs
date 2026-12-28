@@ -10,13 +10,15 @@ use lightcraft_catalog::PhotoId;
 use serde_json::{Value, json};
 
 use crate::Session;
-use crate::photos_sync::{Access, Library, PhotosError, RECORD_FILE, Replacement, SETTLE_SECS, Status, look_now, status};
+use crate::photos_sync::{Access, LEAVE_SECS, Library, PhotosError, RECORD_FILE, Replacement, SETTLE_SECS, Status, look_now, status};
 
 #[derive(Default)]
 struct Photos {
     allowed: bool,
     /// macOS's question was put to the user this many times.
     asked: usize,
+    /// Looking for the copies fails for good, though the permission reads as given.
+    broken: bool,
     /// "Don't Allow" is the answer to a deletion.
     refuse_deletion: bool,
     /// No picture can be added.
@@ -51,7 +53,12 @@ impl Library for Fake {
         })
     }
     fn present(&self, ids: &[String]) -> Result<Vec<bool>, PhotosError> {
-        self.look(|p| Ok(ids.iter().map(|id| p.pictures.contains_key(id)).collect()))
+        self.look(|p| {
+            if p.broken {
+                return Err(PhotosError::NoAccess(Access::Denied));
+            }
+            Ok(ids.iter().map(|id| p.pictures.contains_key(id)).collect())
+        })
     }
     fn album(&self, known: Option<&str>, title: &str) -> Result<String, PhotosError> {
         self.look(|p| {
@@ -386,4 +393,100 @@ fn a_session_without_photos_refuses() {
     let e = f.s.execute("applePhotos.keep", &json!({"ids": [a.0]})).unwrap_err().to_string();
     assert!(e.contains("Apple Photos"), "{e}");
     assert_eq!(f.run("applePhotos.status", json!({}))["available"], false);
+}
+
+impl Fixture {
+    /// Pump as the app does with `open` on screen, until no run goes on.
+    fn pump_on(&mut self, open: Option<PhotoId>) {
+        look_now(&mut self.s);
+        let started = Instant::now();
+        while self.run("applePhotos.pump", json!({"open": open.map(|id| id.0)}))["active"] == true {
+            assert!(started.elapsed() < Duration::from_secs(60), "the run never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// The photo open for editing is sent once the user leaves it, or once its last change has settled while they stay:
+/// not while they are working on it, and not after waiting out the settle time when they have moved on.
+#[test]
+fn a_copy_updates_when_the_photo_is_left_or_has_settled() {
+    let mut f = fixture("leave", true);
+    let (a, _) = f.two();
+    f.run("applePhotos.keep", json!({"ids": [a.0], "wait": true}));
+    f.pump_on(Some(a));
+    f.edit(a, 0.5);
+    f.pump_on(Some(a));
+    f.later(LEAVE_SECS + 1);
+    f.pump_on(Some(a));
+    assert_eq!(f.status(a), Status::Outdated, "still open");
+    f.pump_on(None);
+    assert_eq!(f.status(a), Status::Current, "left");
+
+    f.pump_on(Some(a));
+    f.edit(a, 0.7);
+    f.pump_on(Some(a));
+    f.later(SETTLE_SECS + 1);
+    f.pump_on(Some(a));
+    assert_eq!(f.status(a), Status::Current, "settled while open");
+    // going back to an earlier state is a change too, though its edit time is an old one
+    f.run("edit.undo", json!({}));
+    f.pump_on(Some(a));
+    assert_eq!(f.status(a), Status::Outdated);
+}
+
+/// An edit made just before quitting is sent when the library is next opened, without a setting to tick first.
+#[test]
+fn what_was_left_over_is_sent_at_the_next_start() {
+    let mut f = fixture("leftover", true);
+    let (a, _) = f.two();
+    f.run("applePhotos.keep", json!({"ids": [a.0], "wait": true}));
+    f.edit(a, 0.5);
+    f.later(1);
+    let Fixture { s, photos, clock, dir } = f;
+    drop(s);
+
+    let s = open(&dir, &photos, &clock);
+    let mut f = Fixture { s, photos, clock, dir };
+    f.pump_on(Some(a));
+    assert_eq!(f.status(a), Status::Current);
+    // turned off, nothing goes by itself
+    f.run("applePhotos.settings", json!({"automatic": false}));
+    f.edit(a, 0.9);
+    f.later(SETTLE_SECS + 1);
+    f.pump_on(None);
+    assert_eq!(f.status(a), Status::Outdated);
+}
+
+/// A run the user stops with ✕ does not start again by itself; neither does one that could not go on.
+#[test]
+fn a_stopped_automatic_run_is_not_started_again() {
+    let mut f = fixture("stopped", true);
+    let (a, b) = f.two();
+    f.run("applePhotos.keep", json!({"ids": [a.0, b.0], "wait": true}));
+    f.edit(a, 0.5);
+    f.later(LEAVE_SECS + 1);
+    look_now(&mut f.s);
+    assert_eq!(f.run("applePhotos.pump", json!({}))["active"], true);
+    assert_eq!(f.s.activity.cancel_all(), 1);
+    f.pump_on(None);
+    f.pump_on(None);
+    assert_eq!(f.status(a), Status::Outdated, "stopped by the user");
+
+    f.photos.look(|p| p.broken = true);
+    f.edit(b, 0.5);
+    f.later(LEAVE_SECS + 1);
+    f.pump_on(None);
+    let finished = f.run("applePhotos.pump", json!({}))["finished"].clone();
+    f.edit(b, 0.8);
+    f.later(LEAVE_SECS + 1);
+    f.pump_on(None);
+    assert_eq!(f.run("applePhotos.pump", json!({}))["finished"], finished, "no run after one that could not go on");
+    // a sync the user asks for starts them again
+    f.photos.look(|p| p.broken = false);
+    f.run("applePhotos.sync", json!({"wait": true}));
+    f.edit(b, 0.2);
+    f.later(LEAVE_SECS + 1);
+    f.pump_on(None);
+    assert_eq!(f.status(b), Status::Current);
 }

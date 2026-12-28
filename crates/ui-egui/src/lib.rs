@@ -903,6 +903,8 @@ pub struct Caches {
     /// have ended.
     pub photos_next_pump: f64,
     pub photos_finished: u64,
+    /// The photo the sync was last told is open for editing.
+    pub photos_open: Option<u64>,
     /// When the user last dragged, typed or scrolled, and when they last moved the pointer (egui time).
     pub last_input: f64,
     /// The pace the face scan was last given, and whether the window was in front then (for `ui.inspect`).

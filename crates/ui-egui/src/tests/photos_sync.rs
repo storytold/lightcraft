@@ -2,6 +2,7 @@
 //! says. The Photos library is a stand-in.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -200,4 +201,64 @@ fn a_finished_run_says_what_it_did() {
     assert_eq!(crate::photos_sync::outcome(&nothing(true)), None);
     let stopped = json!({"stopped": "LightCraft isn't allowed to use your Photos library."});
     assert!(crate::photos_sync::outcome(&stopped).is_some_and(|(text, error)| text.contains("allowed") && error));
+}
+
+/// A clock the test moves, in seconds past ten o'clock, well after the library was opened.
+fn clock(h: &mut Headless) -> Arc<AtomicU64> {
+    let now = Arc::new(AtomicU64::new(0));
+    let read = now.clone();
+    h.app.session.clock = Box::new(move || {
+        let s = read.load(Ordering::Relaxed);
+        format!("2999-01-01T10:{:02}:{:02}", s / 60, s % 60)
+    });
+    now
+}
+
+/// The app tells the sync which photo is on screen: an edited one waits while it is, and is sent on the way back to
+/// the grid.
+#[test]
+fn going_back_to_the_grid_sends_the_edited_photo() {
+    let (mut h, _dir) = app("leave", Some(Arc::default()));
+    let now = clock(&mut h);
+    let a = h.app.session.visible_cloned()[0];
+    keep(&mut h, &[a]);
+    h.app.run("library.select", json!({"ids": [a.0]})).unwrap();
+    h.app.ui.view = crate::state::ViewMode::Detail;
+    h.settle(T);
+    h.app.run("develop.set", json!({"control": "light.exposure", "value": 0.8})).unwrap();
+    h.step();
+    now.fetch_add(30, Ordering::Relaxed);
+    // (long enough for the sync's next look)
+    std::thread::sleep(lightcraft_engine::photos_sync::AUTO_EVERY);
+    // (a run shows as running in the frame that starts it)
+    for _ in 0..60 {
+        h.step();
+        assert!(!lightcraft_engine::photos_sync::running(&h.app.session), "sent while still on screen");
+    }
+    assert_eq!(crate::photos_sync::mark(&mut h.app, a), PhotosMark::Pending);
+    h.app.ui.view = crate::state::ViewMode::PhotoGrid;
+    h.app.ui.right = crate::state::RightPanel::None;
+    let started = std::time::Instant::now();
+    while crate::photos_sync::mark(&mut h.app, a) != PhotosMark::Current {
+        assert!(started.elapsed() < T, "not sent on leaving");
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Quitting while a sync runs by itself asks nothing.
+#[test]
+fn an_automatic_sync_does_not_hold_up_quitting() {
+    let (mut h, _dir) = app("quit", Some(Arc::default()));
+    h.app.session.execute("applePhotos.settings", &json!({"add": "picked"})).unwrap();
+    // (the run that is allowed: a first sync, by hand)
+    h.app.session.execute("applePhotos.sync", &json!({"wait": true})).unwrap();
+    let a = h.app.session.visible_cloned()[0];
+    h.app.session.execute("photo.flag", &json!({"ids": [a.0], "flag": "none"})).unwrap();
+    h.app.session.execute("photo.flag", &json!({"ids": [a.0], "flag": "pick"})).unwrap();
+    std::thread::sleep(lightcraft_engine::photos_sync::AUTO_EVERY);
+    let v = h.app.session.execute("applePhotos.pump", &json!({})).unwrap();
+    assert_eq!(v["active"], true, "{v}");
+    let ctx = h.view.ctx.clone();
+    assert!(h.app.may_close_after_saving_edits(&ctx), "quitting waits: {:?}", h.app.quit_prompt.as_ref().map(crate::QuitPrompt::text));
 }

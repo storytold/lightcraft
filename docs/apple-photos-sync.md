@@ -18,14 +18,32 @@ build doesn't include it.
   right-click menu). Or let a rule choose: **Settings → Integrations → Apple Photos → Photos to copy**: edited photos,
   picked photos, or photos rated at least so many stars.
 - **Send them.** **File → Sync with Apple Photos Now** sends every photo that has no copy yet, or whose copy shows an
-  earlier state. With **Sync automatically** on, LightCraft does that by itself two minutes after a photo's last edit.
-  The first sync asks, through macOS, whether LightCraft may use your Photos library.
+  earlier state. The first sync asks, through macOS, whether LightCraft may use your Photos library.
+- **Let it follow.** With **Settings → Integrations → Apple Photos → Sync automatically** (on unless you untick it),
+  the sync runs by itself once a first one has been allowed. See [When it syncs by itself](#when-it-syncs-by-itself).
 - **See where a photo stands.** Its thumbnail wears a cloud in the marks row, in the grid and the filmstrip: filled
   when the copy is up to date, an outline with an arrow when a copy is still to be sent (the first, or a newer one),
   an outline with an exclamation mark when the last try failed. Pointing at it says which, and why it failed.
   Settings shows the counts for the whole library.
 - **Take a photo out.** **Photo → Apple Photos → Remove the Copy from Apple Photos** deletes the copy, which macOS
   asks you to confirm, and keeps the photo out of the sync: the rule no longer adds it. Keep a Copy brings it back.
+
+### When it syncs by itself
+
+- The photo you have open (a photo view, or an editing panel) is sent when you leave it: back to the grid, or to another
+  photo. If you stay on it, two minutes after its last change.
+- A photo edited without being open (quick develop in the grid, settings pasted to many) is sent five seconds after its
+  last edit.
+- When LightCraft starts, or the library is opened, whatever is left over is sent, including an edit made just before
+  quitting.
+- A photo that the rule now picks (a new pick, a rating, a change of rule) counts too. So does a change of format,
+  quality or size, which sends every copy again.
+
+Choosing a rule such as **Edited** therefore sends every photo it picks within seconds, when a sync has been allowed
+before. An automatic run is silent when it goes well. It never asks for the Photos library and never deletes a copy. A
+photo that failed is not tried again until it changes; a run stopped with ✕ is not started again for the photos it
+had left; after a run that could not go on, automatic syncs wait for one you start. Quitting does not ask about an
+automatic run.
 
 ### The copy
 
@@ -54,7 +72,7 @@ A photo moved to Recently Deleted in LightCraft keeps its copy in Photos; it is 
 
 Videos, photos only browsed in a folder and photos in Recently Deleted have no copy. A photo whose original is
 offline waits, without an error, until its drive is back. A photo that could not be sent is tried again by Sync with
-Apple Photos Now, and by the automatic sync once the photo has changed.
+Apple Photos Now, and by the automatic sync once the photo has changed or LightCraft starts again.
 
 The copies go to the System Photo Library, the one iCloud Photos uses, whichever library is open in the Photos app:
 PhotoKit reaches no other.
@@ -68,7 +86,7 @@ PhotoKit reaches no other.
 | `applePhotos.sync {ids?, wait?}` | Send what is waiting, of `ids` or of the whole library. |
 | `applePhotos.settings {automatic?, add?, minRating?, album?, format?, quality?, longEdge?}` | Read or change the library's settings. |
 | `applePhotos.status {id?}` | Counts, the run in progress, the last run, and one photo's state. |
-| `applePhotos.pump {}` | Called by the app every frame: takes in what a run has done and hands it more. |
+| `applePhotos.pump {open?}` | Called by the app as it runs: takes in what a run has done, hands it more, and starts an automatic run. `open` is the photo on screen for editing. |
 
 A run is a background job with a row of kind `applePhotosSync` in the activity stack
 ([background-tasks.md](background-tasks.md)); ✕ there, or `activity.cancel`, stops it before its next photo.
@@ -127,8 +145,10 @@ On a Mac whose Photos library may take a few test pictures:
 5. Choose Remove the Copy from Apple Photos for one photo. Expected: macOS asks to confirm the deletion; after it, the
    picture is in Photos' Recently Deleted and the thumbnail wears no cloud. Answer Don't Allow on a second try.
    Expected: nothing changes and a toast says so.
-6. Settings → Integrations → Apple Photos: choose Edited and tick Sync automatically. Edit a photo that has no copy.
-   Expected: about two minutes after the last edit it is sent without being asked for.
+6. Settings → Integrations → Apple Photos: choose Edited, with Sync automatically ticked. Open a photo that has no
+   copy, edit it and go back to the grid. Expected: it is sent within a few seconds, and macOS asks nothing. Edit
+   again, stay on the photo: it is sent about two minutes after the last change. Edit and quit at once, then start
+   LightCraft again: it is sent at start.
 7. In System Settings → Privacy & Security → Photos set LightCraft to None and sync. Expected: the run stops with the
    text of the first row above; set it back.
 
@@ -139,4 +159,6 @@ On a Mac whose Photos library may take a few test pictures:
 - One Mac: the record is per library folder and per Photos library. Two Macs syncing the same library into one
   iCloud Photos library each add their own copies.
 - Changing the album in Settings does not move the copies already made.
-- Quitting the app during a run stops it at the photo in progress; the next sync goes on from there.
+- Quitting the app during a run stops it at the photo in progress; the next sync goes on from there. A picture that
+  Photos was adding at that moment may be added a second time.
+- Replacing a copy has not been checked for a question from macOS. Deleting one asks, and only you start that.

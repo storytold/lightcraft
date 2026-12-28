@@ -269,7 +269,8 @@ Apple Photos sync (macOS, [apple-photos-sync.md](apple-photos-sync.md)): `appleP
 copy in the Mac's Photos library, `applePhotos.remove {ids?, wait?}` deletes copies, `applePhotos.sync {ids?, wait?}`
 sends what is waiting, `applePhotos.settings {…}` reads or changes the library's settings and `applePhotos.status {id?}`
 reports the counts and one photo's state. Runs are background jobs (activity kind `applePhotosSync`); the app calls
-`applePhotos.pump` every frame to drive them.
+`applePhotos.pump {open?}` as it runs to drive them and to start automatic ones (`open`: the photo on screen for
+editing, which waits until it is left or has settled).
 
 With several photos selected, the Info panel's Show Metadata For is `view.infoSelectedPhotos {on?}` (no `on`, or
 `on: null`, toggles; any other value that is not true or false is refused; replies `{on}`;

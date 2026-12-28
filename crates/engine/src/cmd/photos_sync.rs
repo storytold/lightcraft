@@ -38,7 +38,7 @@ mod run {
         Ok(json!({"available": false, "active": false}))
     }
     pub(super) fn pump(_: &mut Session, _: &Value) -> Result<Value> {
-        Ok(json!({"active": false, "finished": 0, "automatic": false}))
+        Ok(json!({"active": false, "finished": 0, "automatic": false, "watching": false}))
     }
 }
 
@@ -110,7 +110,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Apple Photos Sync Settings",
             [],
             None,
-            "{automatic?: bool, add?: chosen | edited | picked | rated, minRating?: 1-5, album?: text, format?: jpg, quality?: 1-100, longEdge?: pixels | null} → {automatic, add, minRating, album, format, quality, longEdge, formats} — this library's Apple Photos sync settings, saved with the library; without params, read them. `automatic`: send new and changed photos by itself, two minutes after their last edit. `add`: which photos get a copy without being chosen one by one (`chosen`: none). `album`: the Photos album new copies go into, made when missing (empty: none). `longEdge`: the copy's long edge (null: the photo's own size). A change of format, quality or size makes every copy out of date",
+            "{automatic?: bool, add?: chosen | edited | picked | rated, minRating?: 1-5, album?: text, format?: jpg, quality?: 1-100, longEdge?: pixels | null} → {automatic, add, minRating, album, format, quality, longEdge, formats} — this library's Apple Photos sync settings, saved with the library; without params, read them. `automatic`: (on unless turned off) send new and changed photos by itself: a photo being edited once it is left or two minutes after its last change, others a few seconds after their last edit, and at start whatever is left over. It never asks for the Photos library (the first sync is started by hand) and never deletes. `add`: which photos get a copy without being chosen one by one (`chosen`: none). `album`: the Photos album new copies go into, made when missing (empty: none). `longEdge`: the copy's long edge (null: the photo's own size). A change of format, quality or size makes every copy out of date",
             super::always,
             settings
         ),
@@ -128,7 +128,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sync with Apple Photos in the Background",
             [],
             None,
-            "{} → {active, done?, total?, revision, finished, automatic, last?} — cheap to call every frame (the app does): takes in what the Apple Photos sync has done, hands it its next photos and, when the settings say `automatic`, starts a run for photos that are waiting. `revision` changes whenever a photo's status may have",
+            "{open?: id} → {active, done?, total?, revision, finished, automatic, watching, last?} — cheap to call every frame (the app does): takes in what the Apple Photos sync has done, hands it its next photos and, when the settings say `automatic`, starts a run for photos that are waiting (`open`: the photo the user has open for editing, which waits until it is left or has settled; `watching`: keep calling while nothing runs). `revision` changes whenever a photo's status may have",
             super::always,
             pump
         ),

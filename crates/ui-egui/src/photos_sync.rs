@@ -12,8 +12,6 @@ use crate::thumb::PhotosMark;
 const BUSY_SECS: f64 = 0.25;
 /// How often an idle sync is asked whether a run has started (a script can start one).
 const IDLE_SECS: f64 = 0.5;
-/// How often the window wakes to let an automatic sync look for photos to send.
-const AUTOMATIC_SECS: f64 = 15.0;
 
 /// Whether this app has a Photos library to sync with (the Mac app).
 pub(crate) fn available(app: &LightcraftApp) -> bool {
@@ -109,12 +107,25 @@ pub(crate) fn outcome(last: &Value) -> Option<(String, bool)> {
     Some((format!("{}: {}", tr("Apple Photos"), parts.join(", ")), failed > 0))
 }
 
+/// The photo the user has open for editing: the active one, in a view of one photo or with an editing panel out.
+fn open_photo(app: &LightcraftApp) -> Option<u64> {
+    use crate::state::ViewMode;
+    let editing = matches!(app.ui.view, ViewMode::Detail | ViewMode::Compare | ViewMode::Reference) || app.ui.right.is_edit_tool();
+    app.session.active().filter(|_| editing).map(|id| id.0)
+}
+
 /// Called every frame: cheap while nothing runs.
 pub fn pump(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
-    if !available(app) || now < app.caches.photos_next_pump {
+    if !available(app) {
         return;
     }
-    let Ok(v) = app.session.execute("applePhotos.pump", &json!({})) else { return };
+    let open = open_photo(app);
+    // (leaving a photo is when its copy is brought up to date: told at once)
+    if now < app.caches.photos_next_pump && open == app.caches.photos_open {
+        return;
+    }
+    app.caches.photos_open = open;
+    let Ok(v) = app.session.execute("applePhotos.pump", &json!({"open": open})) else { return };
     let finished = v["finished"].as_u64().unwrap_or(0);
     if finished != app.caches.photos_finished {
         // (a library just opened starts at 0 again: nothing ended)
@@ -130,8 +141,9 @@ pub fn pump(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(BUSY_SECS));
     } else {
         app.caches.photos_next_pump = now + IDLE_SECS;
-        if v["automatic"] == true {
-            ctx.request_repaint_after(std::time::Duration::from_secs_f64(AUTOMATIC_SECS));
+        #[cfg(not(target_arch = "wasm32"))]
+        if v["watching"] == true {
+            ctx.request_repaint_after(lightcraft_engine::photos_sync::AUTO_EVERY);
         }
     }
 }

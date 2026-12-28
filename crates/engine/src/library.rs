@@ -1347,6 +1347,7 @@ impl Session {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.photos_sync.settings = prefs.apple_photos_sync.unwrap_or_default().sanitized();
+            self.photos_sync.opened = (self.clock)();
         }
         self.load_locations(files.as_mut(), &mut settings, prefs.saved_locations);
         // (only ids of this library's photos: the file may be older than the catalog)

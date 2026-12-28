@@ -54,7 +54,7 @@ pub(super) fn section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             let _ = app.run("applePhotos.sync", json!({}));
         }
     }
-    hint(ui, t, "New and changed photos are sent two minutes after their last edit. Without it: File → Sync with Apple Photos Now.");
+    hint(ui, t, "Copies update when you leave a photo, and when LightCraft starts. The first sync, when macOS asks for your Photos library, is started with Sync Now.");
 
     row(ui, t, "Album", |ui| {
         let id = egui::Id::unique(("apple-photos-album", app.session.library_generation()));

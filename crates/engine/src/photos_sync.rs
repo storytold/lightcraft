@@ -18,10 +18,15 @@
 //! - **Offline originals** are left waiting, without an error, until their drive is back.
 //! - **Runs** off the caller's thread, one photo after another, with a row in the activity stack ("Syncing with Apple
 //!   Photos", n of N, ✕ stops it). The per-frame `applePhotos.pump` takes in what the worker has done, hands it the
-//!   next photos (each prepared from the photo as it is then) and, with [`Settings::automatic`], starts a run when
-//!   photos are waiting whose last edit is [`SETTLE_SECS`] old.
+//!   next photos (each prepared from the photo as it is then) and, with [`Settings::automatic`] (on unless turned off),
+//!   starts a run for the photos that are waiting.
+//! - **When an automatic run sends a photo.** The pump is told which photo the user has open for editing: that one is
+//!   sent once it has been left, or [`SETTLE_SECS`] after its last change. Another photo edited since the library was
+//!   opened is sent [`LEAVE_SECS`] after its last edit; what was left over from before is sent at once. A photo that
+//!   failed, or whose run was stopped, is not tried again by itself until it changes; after a run that could not go on,
+//!   automatic runs wait for one the user starts.
 //! - **Permission.** The first run asks the user for the Photos library through macOS; an automatic run never asks, it
-//!   waits until a run the user started has been allowed. Deleting copies is confirmed by the user in macOS each time.
+//!   waits until a run the user started has been allowed. It never deletes: macOS asks the user to confirm that.
 //!
 //! The Photos library is behind [`Library`]: [`System`] in the app (`lightcraft-applephotos`, PhotoKit), a fake in
 //! tests. Not in the web build.
@@ -47,11 +52,13 @@ use crate::export::{ExportFormat, ExportOptions, PreparedExport, Resize, ResizeM
 /// The record of the copies, beside the library.
 pub const RECORD_FILE: &str = "apple-photos.json";
 const RECORD_VERSION: u32 = 1;
-/// How long a photo's last edit must be past before an automatic run sends it: a photo still being worked on is not
-/// sent after every slider.
+/// How long the open photo's last change must be past before an automatic run sends it while the user stays on it:
+/// a photo still being worked on is not sent after every slider.
 pub const SETTLE_SECS: i64 = 120;
+/// The same for a photo that is not open: edits that come one after another (quick develop keys) make one send.
+pub const LEAVE_SECS: i64 = 5;
 /// How often an idle pump looks for photos an automatic run should send.
-const AUTO_EVERY: Duration = Duration::from_secs(15);
+pub const AUTO_EVERY: Duration = Duration::from_secs(5);
 /// Photos handed to the worker ahead of the one it is on.
 const AHEAD: usize = 2;
 /// Changes when a render of the same settings would come out differently for sync's own reasons (how it names or tags
@@ -148,7 +155,7 @@ pub fn formats() -> &'static [ExportFormat] {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
-    /// Send new and changed photos without being asked ([`SETTLE_SECS`] after their last edit).
+    /// Send new and changed photos without being asked.
     pub automatic: bool,
     /// Which photos get a copy by the rule.
     pub add: Auto,
@@ -166,7 +173,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            automatic: false,
+            automatic: true,
             add: Auto::Chosen,
             min_rating: 1,
             album: "LightCraft".into(),
@@ -492,6 +499,22 @@ pub(crate) struct PhotosSync {
     auto_next: Option<Instant>,
     /// Whether the last look at the Photos library's permission allowed automatic runs.
     allowed: Option<bool>,
+    /// When the library was opened (the session's clock): edits from before are left over, not being worked on.
+    pub(crate) opened: String,
+    /// The photo the front end has open for editing.
+    open: Option<Open>,
+    /// Photos a stopped run didn't send, with their [`stamp`] then: an automatic run leaves them until they change.
+    skipped: HashMap<PhotoId, String>,
+    /// An automatic run could not go on: no more of them until the user starts one.
+    halted: bool,
+}
+
+/// The photo the user is working on.
+struct Open {
+    id: PhotoId,
+    stamp: String,
+    /// When it was last seen to change in this session.
+    changed: Option<String>,
 }
 
 /// A try to send a photo that failed.
@@ -526,6 +549,24 @@ impl PhotosSync {
             return false;
         }
         self.record.copies.contains_key(&p.id.0) || self.record.kept.contains(&p.id.0) || self.settings.matches(p)
+    }
+
+    /// Whether this library uses the sync at all.
+    fn in_use(&self) -> bool {
+        self.settings.add != Auto::Chosen || !self.record.kept.is_empty() || !self.record.copies.is_empty()
+    }
+
+    /// Whether an automatic run leaves `p`, whose stamp is `stamp`, for later at `now`: it is being worked on, or
+    /// trying again by itself would repeat a failure or undo a stop.
+    fn held(&self, p: &Photo, stamp: &str, now: &str) -> bool {
+        let (changed, wait) = match &self.open {
+            Some(open) if open.id == p.id => (open.changed.as_deref(), SETTLE_SECS),
+            _ => (p.edited.as_deref().filter(|at| *at >= self.opened.as_str()), LEAVE_SECS),
+        };
+        // (a change dated in the future, a clock set back: it has settled)
+        changed.and_then(|at| seconds_since(now, at)).is_some_and(|age| (0..wait).contains(&age))
+            || self.failures.get(&p.id).is_some_and(|f| f.stamp == stamp)
+            || self.skipped.get(&p.id).is_some_and(|s| s == stamp)
     }
 
     fn status(&mut self, p: &Photo) -> Status {
@@ -594,6 +635,9 @@ fn follow_library(s: &mut Session) {
     st.remove_next.clear();
     st.auto_next = None;
     st.allowed = None;
+    st.open = None;
+    st.skipped.clear();
+    st.halted = false;
     st.unsaved = false;
     st.path = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join(RECORD_FILE));
     st.record = st.path.as_deref().map(read_record).unwrap_or_default();
@@ -633,9 +677,42 @@ fn seconds_since(now: &str, then: &str) -> Option<i64> {
     Some((parse(now)? - parse(then)?).num_seconds())
 }
 
+/// Whether the run going on started by itself and holds nothing the user asked for: quitting needn't ask about it.
+pub fn running_by_itself(s: &Session) -> bool {
+    let st = &s.photos_sync;
+    st.job.as_ref().is_some_and(|j| j.summary.automatic) && !st.again && st.remove_next.is_empty()
+}
+
+/// Follow which photo is open for editing, and when it was last seen to change.
+fn track_open(s: &mut Session, id: Option<PhotoId>) {
+    let photo = id.and_then(|id| s.catalog.photo(id).cloned());
+    let now = (s.clock)();
+    let st = &mut s.photos_sync;
+    let Some(p) = photo else {
+        if st.open.take().is_some() {
+            st.auto_next = None;
+        }
+        return;
+    };
+    let stamp = st.stamp(&p);
+    match &mut st.open {
+        Some(open) if open.id == p.id => {
+            if open.stamp != stamp {
+                (open.stamp, open.changed) = (stamp, Some(now));
+            }
+        }
+        _ => {
+            let changed = p.edited.clone().filter(|at| *at >= st.opened);
+            st.open = Some(Open { id: p.id, stamp, changed });
+            // (the photo left behind may be due now)
+            st.auto_next = None;
+        }
+    }
+}
+
 /// The photos to send: those of `only` (or of the whole library) that should have a copy and have none or an outdated
-/// one, in catalog order. With `settled` (an automatic run), only photos whose last edit is [`SETTLE_SECS`] old, and
-/// not those whose last try failed as they are now: trying again by itself would fail again.
+/// one, in catalog order. With `settled` (an automatic run), without those it leaves for later
+/// ([`PhotosSync::held`]).
 fn due(s: &mut Session, only: Option<&[PhotoId]>, settled: bool) -> Vec<PhotoId> {
     let now = (s.clock)();
     let st = &mut s.photos_sync;
@@ -647,10 +724,7 @@ fn due(s: &mut Session, only: Option<&[PhotoId]>, settled: bool) -> Vec<PhotoId>
         }
         let stamp = st.stamp(p);
         let current = st.record.copies.get(&p.id.0).is_some_and(|c| c.stamp == stamp);
-        // (an edit dated in the future, a clock set back: it has settled)
-        let settling = settled && p.edited.as_deref().and_then(|at| seconds_since(&now, at)).is_some_and(|age| (0..SETTLE_SECS).contains(&age));
-        let failed = settled && st.failures.get(&p.id).is_some_and(|f| f.stamp == stamp);
-        if !current && !settling && !failed {
+        if !current && !(settled && st.held(p, &stamp, &now)) {
             out.push(p.id);
         }
     };
@@ -857,6 +931,8 @@ fn start(s: &mut Session, photos: Vec<PhotoId>, remove: Vec<PhotoId>, automatic:
     let guard = s.activity.start("applePhotosSync", "Syncing with Apple Photos", Cancel::Flag(cancel.clone()));
     if automatic {
         guard.set_automatic();
+    } else {
+        s.photos_sync.halted = false;
     }
     let total = (photos.len() + removals.len()) as u64;
     guard.progress(0, total);
@@ -887,6 +963,7 @@ fn start(s: &mut Session, photos: Vec<PhotoId>, remove: Vec<PhotoId>, automatic:
 /// (edited back, removed, deleted meanwhile) is counted as done.
 fn feed(s: &mut Session, job: &mut Job) {
     let options = s.photos_sync.settings.export_options();
+    let now = (s.clock)();
     while job.out < AHEAD {
         let Some(id) = job.queue.pop_front() else { break };
         let Some(p) = s.catalog.photo(id).cloned() else {
@@ -897,7 +974,9 @@ fn feed(s: &mut Session, job: &mut Job) {
         let stamp = st.stamp(&p);
         let copy = st.record.copies.get(&id.0).cloned();
         let gone = job.missing.contains(&id);
-        if !st.wanted(&p) || (!gone && copy.as_ref().is_some_and(|c| c.stamp == stamp)) {
+        // (an automatic run leaves a photo the user has started on since it was planned)
+        let left = job.summary.automatic && st.held(&p, &stamp, &now);
+        if left || !st.wanted(&p) || (!gone && copy.as_ref().is_some_and(|c| c.stamp == stamp)) {
             job.summary.done += 1;
             continue;
         }
@@ -1057,6 +1136,14 @@ fn step(s: &mut Session) -> bool {
     }
     let mut summary = job.summary.clone();
     summary.cancelled = cancelled && summary.done < summary.total;
+    if summary.cancelled {
+        for id in job.queue.iter().chain(&job.flying) {
+            if let Some(p) = s.catalog.photo(*id) {
+                let stamp = s.photos_sync.stamp(p);
+                s.photos_sync.skipped.insert(*id, stamp);
+            }
+        }
+    }
     summary.seconds = job.started.elapsed().as_secs_f64();
     log::info!(
         "Apple Photos sync: {} added, {} updated, {} removed, {} failed of {} in {:.1} s{}",
@@ -1070,6 +1157,7 @@ fn step(s: &mut Session) -> bool {
     );
     if summary.stopped.is_some() {
         s.photos_sync.allowed = Some(false);
+        s.photos_sync.halted |= summary.automatic;
     } else if summary.added + summary.updated + summary.removed > 0 {
         s.photos_sync.allowed = Some(true);
     }
@@ -1101,7 +1189,7 @@ fn follow_up(s: &mut Session) {
 /// user started was allowed, it only looks whether the library may be used.
 fn automatic(s: &mut Session) {
     let st = &s.photos_sync;
-    if !st.settings.automatic || st.job.is_some() || st.path.is_none() {
+    if !st.settings.automatic || st.halted || st.job.is_some() || st.path.is_none() || !st.in_use() {
         return;
     }
     let Some(lib) = s.photos_library.clone() else { return };
@@ -1153,9 +1241,10 @@ fn status_json(s: &mut Session) -> Value {
     })
 }
 
-/// `applePhotos.pump`: cheap to call every frame.
-pub(crate) fn pump(s: &mut Session, _: &Value) -> crate::Result<Value> {
+/// `applePhotos.pump {open?}`: cheap to call every frame.
+pub(crate) fn pump(s: &mut Session, p: &Value) -> crate::Result<Value> {
     follow_library(s);
+    track_open(s, p.get("open").and_then(Value::as_u64).map(PhotoId));
     let active = step(s);
     if !active {
         automatic(s);
@@ -1169,6 +1258,7 @@ pub(crate) fn pump(s: &mut Session, _: &Value) -> crate::Result<Value> {
         "revision": st.revision,
         "finished": st.finished,
         "automatic": st.settings.automatic,
+        "watching": st.settings.automatic && st.in_use() && s.photos_library.is_some(),
         "last": st.last.as_ref().map(Summary::json),
     }))
 }
@@ -1210,7 +1300,9 @@ pub(crate) fn sync(s: &mut Session, p: &Value) -> crate::Result<Value> {
     };
     let wait_for_it = p.get("wait").and_then(Value::as_bool) == Some(true);
     let photos = due(s, only.as_deref(), false);
-    if s.photos_sync.job.is_some() {
+    if let Some(job) = &mut s.photos_sync.job {
+        // (what was asked for is said when it ends, also by a run that started by itself)
+        job.summary.automatic = false;
         s.photos_sync.again |= !photos.is_empty();
         return Ok(answer(s, photos.len(), wait_for_it));
     }
@@ -1243,7 +1335,8 @@ pub(crate) fn keep(s: &mut Session, p: &Value) -> crate::Result<Value> {
     st.save();
     let wait_for_it = p.get("wait").and_then(Value::as_bool) == Some(true);
     let photos = due(s, Some(&chosen), false);
-    if s.photos_sync.job.is_some() {
+    if let Some(job) = &mut s.photos_sync.job {
+        job.summary.automatic = false;
         s.photos_sync.again |= !photos.is_empty();
         return Ok(answer(s, photos.len(), wait_for_it));
     }
@@ -1351,7 +1444,7 @@ pub(crate) fn settings(s: &mut Session, p: &Value) -> crate::Result<Value> {
     if next != s.photos_sync.settings {
         let before = std::mem::replace(&mut s.photos_sync.settings, next);
         s.photos_sync.touched();
-        s.photos_sync.auto_next = None;
+        s.photos_sync.halted = false;
         s.save_prefs_or_undo(|s| s.photos_sync.settings = before)?;
     }
     Ok(s.photos_sync.settings.json())
