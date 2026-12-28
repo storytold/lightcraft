@@ -2342,7 +2342,11 @@ fn paint_brush(
     let heavy = dabs.iter().map(|d| d.dabs.len()).sum::<usize>() > MAX_DABS;
     // (never written into what is kept)
     let plane = match &base {
-        Some(p) => cx.copy(&p.plane),
+        Some(p) => {
+            // another thread may release the cache's reference before this copy is submitted
+            cx.held.push(p.plane.clone());
+            cx.copy(&p.plane)
+        }
         None => cx.zeroed(w * h),
     };
     let run = |cx: &mut Cx<'_>, batch: &[BrushDabs], range: std::ops::Range<usize>, part: u32, state: Option<&Buf>| {
