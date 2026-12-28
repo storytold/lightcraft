@@ -583,6 +583,13 @@ impl PreparedExport {
         })?
     }
 
+    /// [`Self::run`], holding its working memory from [`crate::memory::export_gate`] meanwhile, as a batch does for
+    /// each of its photos: for a caller that renders one photo at a time beside whatever else is exporting.
+    pub fn run_within_memory(self) -> Result<Exported, String> {
+        let _memory = crate::memory::export_gate().acquire(self.weight);
+        self.run()
+    }
+
     pub fn run(self) -> Result<Exported, String> {
         let file_name = self.file_name;
         match self.work {
