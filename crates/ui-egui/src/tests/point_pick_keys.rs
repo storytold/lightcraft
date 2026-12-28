@@ -208,6 +208,27 @@ fn arm_grading_with_mouse(h: &mut Headless) {
 }
 
 #[test]
+fn the_grading_picker_survives_ui_updates_but_not_losing_its_photo() {
+    let mut h = grading_edit();
+    let photo = h.app.session.active().unwrap();
+    arm_grading_with_mouse(&mut h);
+    let r = h.request("ui.set", json!({"histogram": false}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.ui.tool, "gradingPicker");
+
+    h.app.run("library.select", json!({"ids": []})).unwrap();
+    assert!(h.app.session.active().is_none());
+    h.app.run("library.select", json!({"ids": [photo.0]})).unwrap();
+    assert!(h.app.ui.tool.is_empty());
+
+    arm_grading_with_mouse(&mut h);
+    h.app.session = lightcraft_engine::Session::with_demo();
+    assert_eq!(h.app.session.active(), Some(photo), "the new library reuses the ID");
+    h.step();
+    assert!(h.app.ui.tool.is_empty());
+}
+
+#[test]
 fn the_grading_eyedropper_can_be_opened_and_used_by_keyboard() {
     let mut h = grading_edit();
     let swatch = crate::control::widget_hit(&h.app, "icon:gradingColor").unwrap().id;

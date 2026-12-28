@@ -40,9 +40,9 @@ struct WheelSwatch {
 }
 
 impl Glyph for WheelSwatch {
-    fn paint(&self, painter: &egui::Painter, _: &UiTokens, rect: Rect, ink: Color32, _: bool) {
+    fn paint(&self, painter: &egui::Painter, _: &UiTokens, rect: Rect, _: Color32, _: bool) {
         painter.rect_filled(rect, 2.0, self.color);
-        painter.rect_stroke(rect, 2.0, Stroke::new(1.0, ink), egui::StrokeKind::Inside);
+        painter.rect_stroke(rect, 2.0, Stroke::new(1.0, Tokens::get(painter.ctx()).swatch_border), egui::StrokeKind::Inside);
     }
 }
 
@@ -375,7 +375,7 @@ fn wheel_swatch(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, (key
         if !eye_measuring(ui) {
             crate::widgets::register_response("gradingColor:photo", pick.response.rect, &pick.response);
             if pick.ran {
-                app.ui.grading_pick_target = Some((photo, key));
+                app.ui.grading_pick_target = Some((app.session.library_generation(), photo, key));
                 app.ui.tool = "gradingPicker".into();
             }
         }

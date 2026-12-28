@@ -90,7 +90,14 @@ fn pick_wheel_color(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "grading.pickWheelColor";
     let wheel = wheel_param(p, C)?;
     let (x, y) = (f64_req(p, "x", C)?, f64_req(p, "y", C)?);
-    let rgb = super::color::probe(s, C, x, y, super::color::no_grain)?;
+    let hidden = match p.get("hidden") {
+        Some(value) => serde_json::from_value::<[bool; 4]>(value.clone()).map_err(|_| bad(C, "`hidden` must contain four booleans"))?,
+        None => [false; 4],
+    };
+    let rgb = super::color::probe(s, C, x, y, |d| {
+        super::color::no_grain(d);
+        crate::media::hide_grading_wheels(&mut d.grading, hidden);
+    })?;
     let [h, sat, _] = lightcraft_color::perceptual::rgb_to_hsv(rgb);
     apply_wheel_color(s, C, wheel, f64::from(h.round().rem_euclid(360.0)), f64::from((sat * 100.0).round()))
 }
@@ -152,7 +159,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Pick Grading Wheel Color",
             [],
             None,
-            "{wheel: shadows|midtones|highlights|global, x, y: normalized corrected photo coordinates} — sample hue and saturation → {hue, sat}",
+            "{wheel: shadows|midtones|highlights|global, x, y: normalized corrected photo coordinates, hidden?: [shadows, midtones, highlights, global] booleans} — sample hue and saturation → {hue, sat}",
             can_edit_wheel,
             pick_wheel_color
         ),

@@ -210,7 +210,6 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         filmstrip(app, ui, Rect::from_min_max(pos2(full.left(), canvas.bottom()), full.max), full.height());
     }
     let Some(id) = app.session.active() else {
-        look_ahead::clear(app);
         show_no_photo(app, ui, canvas);
         return;
     };
@@ -1271,14 +1270,7 @@ fn general_route(right: RightPanel, tool: &str) -> bool {
 /// Route the pointer to the right panel's tool on the photo, or to the general interactions.
 fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, tv: &ToolView, v: &Views) {
     let (map, d) = (tv.map, tv.d);
-    if app.ui.tool == "gradingPicker"
-        && (tv.right != RightPanel::Edit
-            || !app.ui.section_open("color")
-            || !app.ui.flyout_open("grading")
-            || app.ui.grading_pick_target != Some((tv.id, app.ui.grading_mode.as_str())))
-    {
-        app.ui.tool.clear();
-        app.ui.grading_pick_target = None;
+    if app.ui.cancel_stale_grading_pick(&app.session) {
         point_pick::forget_focus(ui);
         return;
     }
@@ -1819,6 +1811,10 @@ fn paint_badge(p: &egui::Painter, bg: Rect, g: std::sync::Arc<egui::Galley>) {
 
 /// No photo is active: the empty-library message if the library is empty, else "No photo selected".
 fn show_no_photo(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect) {
+    if app.ui.cancel_stale_grading_pick(&app.session) {
+        point_pick::forget_focus(ui);
+    }
+    look_ahead::clear(app);
     // on the chosen Loupe Background, in text that reads on it
     let t = background_text(app, &Tokens::get(ui.ctx()));
     if super::empty_library::shown(&app.session) {

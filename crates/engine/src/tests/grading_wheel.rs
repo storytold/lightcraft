@@ -87,6 +87,10 @@ fn setting_and_sampling_a_wheel_color_each_take_one_undo_step() {
         ("grading.pickWheelColor", json!({"wheel": "shadows", "x": 0.5, "y": 0.5})),
     ] {
         let result = s.execute(command, &params).unwrap();
+        if command == "grading.setWheelColor" {
+            assert_eq!(result["hue"], params["hue"].as_f64().unwrap());
+            assert_eq!(result["sat"], params["sat"].as_f64().unwrap());
+        }
         let changed = grading(&s);
         assert_ne!((changed.shadows.hue, changed.shadows.sat), (before.shadows.hue, before.shadows.sat));
         assert_eq!(changed.shadows.lum, before.shadows.lum);
@@ -101,6 +105,24 @@ fn setting_and_sampling_a_wheel_color_each_take_one_undo_step() {
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(grading(&s), before);
     }
+}
+
+#[test]
+fn wheel_pick_with_an_eye_off_samples_as_if_that_wheel_were_neutral() {
+    let mut s = tinted();
+    s.execute("develop.set", &json!({"values": {"grading.global.hue": 120, "grading.global.sat": 95, "grading.global.lum": -30}})).unwrap();
+    let before = grading(&s);
+    let args = json!({"wheel": "shadows", "x": 0.5, "y": 0.5});
+    let shown = s.execute("grading.pickWheelColor", &args).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let mut hidden = args.clone();
+    hidden["hidden"] = json!([false, false, false, true]);
+    let from_hidden = s.execute("grading.pickWheelColor", &hidden).unwrap();
+    assert_eq!(grading(&s).global, before.global);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("grading.resetWheel", &json!({"wheel": "global"})).unwrap();
+    assert_eq!(s.execute("grading.pickWheelColor", &args).unwrap(), from_hidden);
+    assert_ne!(shown, from_hidden);
 }
 
 #[test]

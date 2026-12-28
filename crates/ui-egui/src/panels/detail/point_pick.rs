@@ -108,7 +108,7 @@ pub(super) fn cursor(app: &mut LightcraftApp, ui: &mut egui::Ui, map: &CanvasMap
         ui.data_mut(|d| d.remove_temp::<String>(focused_key()));
     }
     if keys.activated {
-        pick_at(app, ui, map, at);
+        pick_at(app, ui, map, pos2(at.x.clamp(shown.left(), shown.right()), at.y.clamp(shown.top(), shown.bottom())));
     }
 }
 
@@ -194,11 +194,12 @@ pub(super) fn pick_at(app: &mut LightcraftApp, ui: &egui::Ui, map: &CanvasMap, q
             if !map.rect.contains(q) {
                 return;
             }
-            if let Some((photo, wheel)) = app.ui.grading_pick_target.take()
-                && app.session.active() == Some(photo)
+            if let Some(wheel) = app.ui.grading_pick_wheel(&app.session)
+                && let Some(photo) = app.session.active()
             {
                 let n = map.norm(q);
-                match app.run("grading.pickWheelColor", json!({"wheel": wheel, "x": n.x, "y": n.y})) {
+                let hidden = app.ui.grading_hidden_for(photo);
+                match app.run("grading.pickWheelColor", json!({"wheel": wheel, "x": n.x, "y": n.y, "hidden": hidden})) {
                     Ok(color) => {
                         let hue = color["hue"].as_f64().unwrap_or_default();
                         let sat = color["sat"].as_f64().unwrap_or_default();
@@ -207,6 +208,7 @@ pub(super) fn pick_at(app: &mut LightcraftApp, ui: &egui::Ui, map: &CanvasMap, q
                     Err(e) => app.toast_error(ui.ctx(), e),
                 }
             }
+            app.ui.grading_pick_target = None;
             app.ui.tool.clear();
         }
         "pointColor" => {
