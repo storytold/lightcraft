@@ -8,7 +8,7 @@ use super::claims::ImportLibrary;
 #[cfg(test)]
 use super::claims::hooks;
 use super::{HashMap, Path, PathBuf, Photo, Session, Source};
-use crate::import_move::{FileId, Spare, Written, compare_key_in, find_spare};
+use crate::import_move::{FileId, Spare, Written, compare_key, compare_key_in, find_spare};
 use lightcraft_catalog::Aspects;
 use std::collections::{HashSet, VecDeque};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
@@ -127,11 +127,12 @@ impl ImportLeftovers {
 
     fn poll(&mut self, s: &Session) {
         self.take_answers(s);
-        if self.worker.is_none() {
-            self.start(s);
-        }
         if self.removing.as_ref().is_some_and(JoinHandle::is_finished) {
             self.removing = None;
+        }
+        // (not beside the removal of a folder: a copy compared with a download that goes meanwhile would stay for good)
+        if self.worker.is_none() && self.removing.is_none() {
+            self.start(s);
         }
         if self.worker.is_none() && self.removing.is_none() && !self.folders.is_empty() {
             self.remove_folders();
@@ -266,18 +267,20 @@ fn file_of(photo: &Photo) -> Option<&str> {
 fn check_all(paths: &[String], files: &[Leftover], answers: &SyncSender<Answer>) {
     let mut catalog = CatalogPaths::default();
     paths.iter().for_each(|p| catalog.add(p));
-    let keyed: Vec<(PathBuf, bool)> = files
+    // (these needn't be read)
+    let cataloged: Vec<bool> = files
         .iter()
         .map(|f| {
             let key = compare_key_in(f.path(), &mut catalog.parents);
-            let cataloged = catalog.keys.contains(&key);
-            (key, cataloged)
+            catalog.keys.contains(&key)
         })
         .collect();
     if answers.send(Answer::Catalog(catalog)).is_err() {
         return;
     }
-    for (file, (key, cataloged)) in files.iter().zip(keyed) {
+    for (file, cataloged) in files.iter().zip(cataloged) {
+        // (resolved when it is the file's turn: reading the others takes long enough for a link to lead elsewhere)
+        let key = compare_key(file.path());
         let spare = if cataloged { None } else { file.check() };
         if answers.send(Answer::File { key, spare }).is_err() {
             return;
