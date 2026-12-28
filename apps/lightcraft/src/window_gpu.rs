@@ -181,6 +181,7 @@ impl Files {
     /// copy that replaces this process reads no failed start, and no other copy can take the marker
     /// meanwhile. A successful exec closes the file and releases the lock; if the handoff fails, this
     /// copy is still armed and can go on to the next renderer.
+    #[cfg(any(all(unix, not(target_os = "macos")), test))]
     pub fn empty_for_handoff(&self) {
         if let Some(f) = self.held().as_ref() {
             Self::clear(f, self.marker());
@@ -523,10 +524,12 @@ fn build_respawn_command(
 /// Count a hand-off that starts this program again outside [`relaunch_after_failure`] (the X11
 /// retry) against the same bound: `false` when the relaunches are used up, else `command` carries
 /// the next count.
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn charge_relaunch(command: &mut Command) -> bool {
     charge_retry(retries(), command)
 }
 
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
 fn charge_retry(tries: u32, command: &mut Command) -> bool {
     if tries >= MAX_RETRIES {
         log::error!("window: relaunched {tries} times already; not again");
