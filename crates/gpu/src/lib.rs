@@ -114,7 +114,8 @@ fn record_fallback(reason: String) {
 
 /// Why renders do not use the GPU, or `None` when they do (or will, once the device is created).
 /// E.g. "disabled by LIGHTCRAFT_GPU=0", "software adapter (llvmpipe …) skipped", "device lost …".
-/// Never blocks.
+/// While the render device is turned away because another device's creation passed its time limit
+/// ([`creation_refused`]), that creation's reason. Never blocks.
 pub fn unavailable_reason() -> Option<String> {
     if let Some(why) = env_off_reason() {
         return Some(why.into());
@@ -136,12 +137,31 @@ pub fn unavailable_reason() -> Option<String> {
     {
         match GPU.get() {
             Some(Err(e)) => Some(e.clone()),
-            _ => None,
+            Some(Ok(_)) => None,
+            // no render device yet: still to be created, or turned away for now ([`creation_refused`])
+            None => init::refused(),
         }
     }
     #[cfg(target_arch = "wasm32")]
     {
         Some("the browser build has no GPU path yet".into())
+    }
+}
+
+/// Why the render device is not being created now, when it does not exist yet: another device's
+/// creation (faces, AI Denoise, SAM 3) passed its time limit and is still in the driver
+/// ([`init::once`]). That is no outcome ([`ready`] stays `false`, and a later request creates the
+/// device once that creation has left), but status displays show it instead of "starting", which it
+/// would otherwise say for as long as the driver hangs. `None` once a device or failure is settled.
+/// Never blocks.
+pub fn creation_refused() -> Option<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if GPU.get().is_some() { None } else { init::refused() }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
     }
 }
 

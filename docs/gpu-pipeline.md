@@ -172,7 +172,10 @@ the GPU work in flight and the crash sentinel while it is still inside the drive
 another kind of device fail immediately with the same reason until all admitted creation workers
 have left the driver. That refusal is temporary and is not remembered: the device it turned away
 is created on a later request, once the workers have left (the warm-up thread stops when its try
-is refused, and the next render creates the device). Only the device whose own creation
+is refused, and the next render creates the device). While the render device is turned away like
+this, the status displays (Settings ▸ Performance, Help ▸ System Info, `app.gpu`, `perf.gpuReason`) show
+the stuck creation's reason (`gpu::creation_refused`, `gpu::unavailable_reason`) instead of "starting…";
+`gpu::ready` stays `false`. Only the device whose own creation
 passed the limit stays unavailable for the process. If a worker returns after its caller times
 out, it releases its marker scope and leaks any late device to avoid calling back into the driver.
 
