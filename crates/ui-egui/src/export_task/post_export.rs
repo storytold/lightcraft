@@ -47,7 +47,7 @@ impl OpenWith {
         Ok(())
     }
 
-    pub(super) fn open(self, app: &mut LightcraftApp, files: &[Value], cancelled: bool) -> Result<(), String> {
+    pub(crate) fn open(self, app: &mut LightcraftApp, files: &[Value], cancelled: bool) -> Result<(), String> {
         if cancelled {
             return Ok(());
         }
