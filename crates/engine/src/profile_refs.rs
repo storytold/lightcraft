@@ -168,7 +168,7 @@ pub fn refresh(s: &mut Session) {
         .presets
         .iter()
         .enumerate()
-        .filter(|(_, p)| !p.builtin)
+        .filter(|(_, p)| !p.builtin && p.settings.get("profile").is_some_and(|x| x.get("look").is_some()))
         .filter(|(_, p)| {
             let mut settings = p.settings.clone();
             apply(&mut settings, &luts).is_some_and(|(_, changed)| changed)

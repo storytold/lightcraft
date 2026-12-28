@@ -1385,6 +1385,11 @@ impl Session {
             self.profile_favorites = f.profile_favorites.into_iter().filter(known).collect();
             self.profile_recent = f.profile_recent.into_iter().filter(known).take(crate::presets::RECENT_PROFILES).collect();
         }
+        // a preset names its profile by reference (UUID, name, group), and by the id that reference resolved to when it
+        // was last saved: that id may be one the prefs read above don't have, or no longer have (presets.json saved
+        // while prefs.json couldn't be, or by an older version). Resolved again against the profiles there are, as
+        // after every import and deletion, so a preset never applies a profile the library doesn't hold (issue #5769)
+        crate::profile_refs::refresh(self);
         // view state
         // (a library with no saved view must not take over the last one's order here)
         self.deleted_sort = crate::view::recently_deleted_sort();

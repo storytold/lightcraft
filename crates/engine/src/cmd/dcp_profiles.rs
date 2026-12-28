@@ -154,15 +154,17 @@ pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Ve
         };
         let file = match &dir {
             Some(d) => {
-                let to = d.join(format!("{copy}.dcp"));
                 // a copy that fails (disk full, no access, no folder) fails this file only: the profiles
-                // copied before it stay imported, and nothing half-written is left behind
-                if let Err(e) = super::lut_profiles::write_profile_copy(&to, &bytes, dir_error.as_deref()) {
-                    taken.remove(&id);
-                    failed.push(json!([shown, e]));
-                    continue;
+                // copied before it stay imported, and nothing half-written is left behind. A file already under
+                // the name stays as it is ([`super::lut_profiles::write_profile_copy`])
+                match super::lut_profiles::write_profile_copy(d, &copy, "dcp", &bytes, dir_error.as_deref()) {
+                    Ok(to) => to.to_string_lossy().to_string(),
+                    Err(e) => {
+                        taken.remove(&id);
+                        failed.push(json!([shown, e]));
+                        continue;
+                    }
                 }
-                to.to_string_lossy().to_string()
             }
             // no library on disk: remember the original (the in-memory session ends with the app)
             None => f.to_string_lossy().to_string(),

@@ -27,6 +27,24 @@
 - Agents show a folder with `library.source {"kind": "album", "id": <folder id>}`; `albums.list` reports a folder's
   `count`.
 
+### A profile import that can't save its list finishes the batch
+- Import Profiles and Import Presets no longer stop partway when the library's preferences can't be written (a
+  read-only or full disk): every profile, preset and effect of the batch is added, and the import says the save's
+  error beside what became of each file (`notSaved` for agents, which count the step as failed). Before, the import stopped after its XMP profiles, and the
+  camera profiles, presets and effects of the same batch were left out.
+- A profile imported again with new settings no longer overwrites its copy in the library before the list naming
+  those settings is saved: if the save fails and the app is closed, the profile reopens as it was, with its own
+  colour table. The earlier version's copy stays in the library's Profiles folder: LightCraft never removes a file
+  there on its own (deleting an imported profile still removes its copy).
+- A profile's copy in the library's Profiles folder is now named after its content, so a name never comes to hold
+  another version: a library opened again never reads one version's colour table or camera profile with another
+  version's settings, also when its copy was missing, when its preferences couldn't be read, or when another session
+  of the same library saved them. Importing the same version again writes nothing new, and brings back a missing
+  copy under the name the preferences give it. An import never writes over a file already in the Profiles folder.
+  Copies made by earlier versions keep their names.
+- A preset imported beside a profile whose save failed no longer applies a profile the library doesn't have after it
+  is opened again: the preset waits for the profile to be imported.
+
 ### Preview Color Grading Blending at full saturation
 - Hold Alt (Option on macOS) while dragging **Blending** to see how the tonal ranges mix. The preview shows wheels
   that already have a tint at saturation 100. Release Alt to see your actual colours again while you keep dragging

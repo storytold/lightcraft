@@ -38,10 +38,15 @@ pub use server::{PROTOCOL_VERSION, Server};
 pub use tools::{COMMAND_TOOL_PREFIX, ToolResult, call_tool, command_tool_name, helper_tools, tool_definitions};
 
 /// Whether a command's result carries `notSaved` (the library couldn't be saved) beside what it did: Edit In's copies,
-/// or the report of files erased for good. The command answers with that instead of an error, so a runner of several
-/// commands counts the step as failed, as it does a failed save of any other command.
+/// the report of files erased for good, or a profile or preset import's rows per file. The command answers with that
+/// instead of an error, so a runner of several commands counts the step as failed, as it does a failed save of any
+/// other command. The desktop app's own import commands (`file.importProfiles`, `file.importPresets`) put the profile
+/// half's answer one level down, under `profiles`: its `notSaved` counts too.
 fn result_not_saved(result: &serde_json::Value) -> bool {
-    (result["copies"].is_array() || result["erased"].as_u64().is_some_and(|n| n > 0)) && result["notSaved"].is_string()
+    let not_saved = |r: &serde_json::Value| {
+        (r["copies"].is_array() || r["erased"].as_u64().is_some_and(|n| n > 0) || r["imported"].is_array()) && r["notSaved"].is_string()
+    };
+    not_saved(result) || not_saved(&result["profiles"])
 }
 
 /// Whether an export's result lists a photo that failed (`{photo, file, error}` in `files`) beside the files it wrote.

@@ -404,16 +404,75 @@ pub(crate) fn ready_profiles_dir(dir: Option<&Path>) -> Option<String> {
     std::fs::create_dir_all(d).err().map(|e| format!("{}: {e}", d.display()))
 }
 
-/// Write `bytes` as a profile's copy `f` in the Profiles folder: a new file renamed into place, so an
-/// entry already under the name (a link planted in the folder) is replaced, never written through, and
-/// nothing half-written is left. `dir_error`: the folder couldn't be made ([`ready_profiles_dir`]).
-/// The error is the file's `failed` row; the batch goes on. The one writer of `.cube`, XMP and `.dcp`
-/// copies.
-pub(crate) fn write_profile_copy(f: &Path, bytes: &[u8], dir_error: Option<&str>) -> std::result::Result<(), String> {
+/// Hex digits of a copy's content hash in its name ([`copy_name`]): 64 bits. Two copies with one stem get one name only
+/// when their bytes agree in the first 64 bits of their SHA-256 (about n²/2^65 for n versions of a profile). A name
+/// can also be one an earlier version gave (`<id>.xmp` for an id that itself ends in `-` and 16 hex digits). Either
+/// way the later copy is refused, never mixed up ([`write_profile_copy`]).
+const COPY_HASH_HEX: usize = 16;
+
+/// The name of the copy of `bytes` for the profile whose copy stem ([`copy_stem`]) is `stem`: `<stem>-<hash>.<ext>`,
+/// the hash being the first [`COPY_HASH_HEX`] lower-case hex digits of the bytes' SHA-256. The name says what the copy
+/// holds, so it never comes to hold anything else: whatever prefs name it (saved by this session, by another process,
+/// ones that couldn't be read, a copy put back by hand) either find it missing or find exactly the bytes they were saved
+/// with (issue #5769). Lower-case ASCII, `-` and `_`, at most [`MAX_COPY_STEM`] + 21 bytes: valid on every file system,
+/// whatever its case rule. (Earlier versions named copies `<stem>.<ext>` or `<stem>_<n>.<ext>`; libraries keep those as
+/// they are, and no name of this form is one of them.)
+pub(crate) fn copy_name(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> PathBuf {
+    let hash = lightcraft_denoise_core::hash::sha256_hex(bytes);
+    dir.join(format!("{stem}-{}.{ext}", hash.get(..COPY_HASH_HEX).unwrap_or(&hash)))
+}
+
+/// The library's copy of `bytes` for the profile whose copy stem ([`copy_stem`]) is `stem`, in the Profiles folder `dir`,
+/// at its content name ([`copy_name`]). A file there with the same bytes is that copy, and is left as it is; one with
+/// other bytes (edited or damaged by hand, or a 64-bit clash) is never replaced either: this file's copy fails, and the
+/// error says which file is in the way. A missing copy is written at the name, published without replacing anything
+/// ([`lightcraft_catalog::safe_file::write_new_group_durable`]: a hard link, or on a volume without them an exclusive
+/// create), so a file another writer puts there meanwhile is never replaced: it is compared as above. Nothing
+/// half-written is left, and a link planted under the name is never written through. `dir_error`: the folder couldn't
+/// be made ([`ready_profiles_dir`]). The error is the file's `failed` row; the batch goes on. The one writer of
+/// `.cube`, XMP and `.dcp` copies.
+pub(crate) fn write_profile_copy(dir: &Path, stem: &str, ext: &str, bytes: &[u8], dir_error: Option<&str>) -> std::result::Result<PathBuf, String> {
     if let Some(e) = dir_error {
         return Err(e.to_string());
     }
-    lightcraft_catalog::safe_file::write_atomic(f, bytes).map_err(|e| format!("{}: {e}", f.display()))
+    let f = copy_name(dir, stem, ext, bytes);
+    match std::fs::symlink_metadata(&f) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(test)]
+            if let Some(hook) = BEFORE_PUBLISH.with(std::cell::Cell::take) {
+                hook(&f);
+            }
+            match lightcraft_catalog::safe_file::write_new_group_durable(&[(&f, bytes)]) {
+                Ok(()) => return Ok(f),
+                // put there since it was looked at: compared below
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("{}: {e}", f.display())),
+            }
+        }
+        Err(e) => return Err(format!("{}: {e}", f.display())),
+        Ok(_) => {}
+    }
+    match lightcraft_catalog::safe_file::read_regular(&f, (bytes.len() as u64).saturating_add(1)) {
+        Ok(there) if there == bytes => Ok(f),
+        Ok(_) => Err(format!(
+            "{}: another file already has the name of this profile's copy; it is left as it is (an earlier LightCraft may have written another version over it: move that file out of the Profiles folder, then import this one again)",
+            f.display()
+        )),
+        Err(e) => Err(format!("{}: {e}; the file under the name of this profile's copy is left as it is", f.display())),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once, on this thread, between [`write_profile_copy`]'s look at a missing copy and its publication.
+    static BEFORE_PUBLISH: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+}
+
+/// For tests: `hook` runs with the name of the copy the next [`write_profile_copy`] on this thread found missing, just
+/// before the copy is published there (another writer putting a file there meanwhile).
+#[cfg(test)]
+pub(crate) fn before_publish(hook: fn(&Path)) {
+    BEFORE_PUBLISH.with(|c| c.set(Some(hook)));
 }
 
 /// Whether Windows takes file name `stem` for a device, whatever follows its first `.`: `con`, `prn`,
@@ -654,14 +713,15 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
                     failed.push(json!([name, format!("profile id `{}` can't name a file", id.escape_debug())]));
                     continue;
                 };
-                let f = d.join(format!("{stem}.cube"));
                 // a copy that can't be written (disk full, no access, no folder) fails this file only
-                if let Err(e) = write_profile_copy(&f, text.as_bytes(), dir_error.as_deref()) {
-                    taken.remove(&id);
-                    failed.push(json!([name, e]));
-                    continue;
+                match write_profile_copy(d, &stem, "cube", text.as_bytes(), dir_error.as_deref()) {
+                    Ok(f) => f.to_string_lossy().to_string(),
+                    Err(e) => {
+                        taken.remove(&id);
+                        failed.push(json!([name, e]));
+                        continue;
+                    }
                 }
-                f.to_string_lossy().to_string()
             }
             // no library on disk: the registered LUT is all this session needs (a copy would only
             // be read back when a library opens, and that takes its own list from its prefs)
@@ -678,7 +738,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let look_paths: Vec<String> = paths.iter().filter(|p| !failed_zips.contains(*p)).cloned().collect();
     let (looks, look_failed) = crate::look_profiles::files(&look_paths);
     failed.extend(look_failed);
-    let looks = crate::look_profiles::add(s, looks, false)?;
+    let looks = crate::look_profiles::add(s, looks, false);
     imported.extend(looks.rows);
     failed.extend(looks.failed);
     let skipped = looks.skipped;
@@ -687,10 +747,15 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     imported.extend(cameras);
     failed.extend(camera_failed);
     // presets that name these profiles use them now, also when the list can't be saved (the profiles are this
-    // session's either way; the failed save is the command's error)
+    // session's either way)
     crate::profile_refs::refresh(s);
-    s.save_prefs()?;
-    Ok(json!({"imported": imported, "failed": failed, "skipped": skipped}))
+    // one save for the whole batch (a failed save leaves the saved profiles and their copies as they were)
+    let mut out = json!({"imported": imported, "failed": failed, "skipped": skipped});
+    // the batch is this session's: a save that fails (retried until it lands) is said beside what each file did
+    if let Err(e) = s.save_prefs() {
+        out["notSaved"] = json!(e.to_string());
+    }
+    Ok(out)
 }
 
 /// A required text parameter: trimmed and not empty.
@@ -810,7 +875,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Profiles",
             [],
             None,
-            "{paths: [.cube / .xmp / .dcp file, folder or .zip]} — 3D LUTs become creative profiles (Amount 0–200 %; rendered on the CPU) in the profile browser's groups (folder / zip name, else Imported); profiles written as XMP (crs:PresetType=\"Look\") become creative profiles in their own group whose develop settings apply at the Amount and whose colour table, when they have one, applies too (a row has colorTable: supported | notSupported | missing, and a note when it can't be used); DNG camera profiles (.dcp, the user's own) become camera profiles (dcp: ids, group Camera Profiles) that replace a raw file's colour model when it is decoded → {imported: [{id, name, group | cameraModel, existing?, colorTable?, note?}], failed, skipped: [[file, \"replaced by <file>\" | \"not imported: …\"]]} (existing: true when that profile was already imported and nothing was added; updated: true beside it when the file is a new version of a profile read from XMP that changes what it is or renders with; skipped: profile XMP files a later file of the batch stands in for, the same profile, the last one read wins; or one without a UUID that two profiles with different UUIDs share a name and group with; or one whose profile's versions replace different profiles of the library, none with its UUID)",
+            "{paths: [.cube / .xmp / .dcp file, folder or .zip]} — 3D LUTs become creative profiles (Amount 0–200 %; rendered on the CPU) in the profile browser's groups (folder / zip name, else Imported); profiles written as XMP (crs:PresetType=\"Look\") become creative profiles in their own group whose develop settings apply at the Amount and whose colour table, when they have one, applies too (a row has colorTable: supported | notSupported | missing, and a note when it can't be used); DNG camera profiles (.dcp, the user's own) become camera profiles (dcp: ids, group Camera Profiles) that replace a raw file's colour model when it is decoded → {imported: [{id, name, group | cameraModel, existing?, colorTable?, note?}], failed, skipped: [[file, \"replaced by <file>\" | \"not imported: …\"]], notSaved?} (notSaved: why the library's preferences couldn't be saved; the batch is imported in this session and the save is retried, and a runner of several commands counts the step as failed; existing: true when that profile was already imported and nothing was added; updated: true beside it when the file is a new version of a profile read from XMP that changes what it is or renders with; skipped: profile XMP files a later file of the batch stands in for, the same profile, the last one read wins; or one without a UUID that two profiles with different UUIDs share a name and group with; or one whose profile's versions replace different profiles of the library, none with its UUID)",
             always,
             import
         ),
@@ -1040,5 +1105,76 @@ mod tests {
             assert!(!super::windows_device_name(fine), "{fine}");
             assert_eq!(super::copy_stem(&format!("lut:{fine}"), super::LUT_PREFIX).as_deref(), Some(fine));
         }
+    }
+
+    /// A copy's name is its profile's stem and a hash of the very bytes written, for every kind of copy: the same bytes
+    /// always come back to the same name, written once (the file there is the copy), and other bytes never take it.
+    /// The name is valid on every file system: lower-case ASCII and bounded in length.
+    #[test]
+    fn a_copy_is_named_after_its_bytes() {
+        let root = std::env::temp_dir().join(format!("lc-lutprofiles-named-{}", std::process::id()));
+        for ext in ["xmp", "cube", "dcp"] {
+            let dir = root.join(ext);
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let v1 = super::write_profile_copy(&dir, "pack", ext, b"v1", None).unwrap();
+            let again = super::write_profile_copy(&dir, "pack", ext, b"v1", None).unwrap();
+            assert_eq!(again, v1, ".{ext}: the same bytes are the copy there");
+            let v2 = super::write_profile_copy(&dir, "pack", ext, b"v2", None).unwrap();
+            assert_ne!(v2, v1, ".{ext}: other bytes have another name");
+            assert_eq!((std::fs::read(&v1).unwrap(), std::fs::read(&v2).unwrap()), (b"v1".to_vec(), b"v2".to_vec()), ".{ext}");
+            let other = super::write_profile_copy(&dir, "other", ext, b"v1", None).unwrap();
+            assert_ne!(other, v1, ".{ext}: another profile's copy of the same bytes is its own");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, ".{ext}: no other file written");
+            // (each name is the profile's stem, then the hash: one profile's names are never another's)
+            for f in [&v1, &v2] {
+                let name = f.file_name().unwrap().to_str().unwrap();
+                assert!(name.starts_with("pack-") && name.ends_with(&format!(".{ext}")), "{name}");
+                assert!(name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.'), "{name}");
+            }
+        }
+        // the longest stem a copy may have still names a file every file system takes
+        let long = "a".repeat(super::MAX_COPY_STEM);
+        let name = super::copy_name(&root, &long, "cube", b"v1");
+        assert!(name.file_name().unwrap().len() < 255, "{name:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A file under a copy's name with other bytes is never replaced, also when another writer puts it there between
+    /// the look and the copy's publication: the copy fails, saying which file is in the way. One with the same bytes is
+    /// the copy. For every kind of copy, on a volume with hard links, one without them, and one without file ids.
+    #[test]
+    fn a_copy_never_replaces_a_file_under_its_name() {
+        fn theirs(f: &std::path::Path) {
+            std::fs::write(f, "theirs").unwrap();
+        }
+        fn same(f: &std::path::Path) {
+            std::fs::write(f, "ours").unwrap();
+        }
+        let root = std::env::temp_dir().join(format!("lc-lutprofiles-race-{}", std::process::id()));
+        for (mode, volume) in ["hard links", "no hard links", "no file ids"].into_iter().enumerate() {
+            let _links = (mode == 1).then(lightcraft_catalog::safe_file::without_hard_links);
+            let _ids = (mode == 2).then(lightcraft_catalog::safe_file::without_file_ids);
+            for ext in ["xmp", "cube", "dcp"] {
+                let dir = root.join(format!("{mode}-{ext}"));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                let name = super::copy_name(&dir, "pack", ext, b"ours");
+                super::before_publish(theirs);
+                let e = super::write_profile_copy(&dir, "pack", ext, b"ours", None).unwrap_err();
+                assert!(e.contains(&name.display().to_string()), "{volume}, .{ext}: {e}");
+                assert_eq!(std::fs::read_to_string(&name).unwrap(), "theirs", "{volume}, .{ext}: the other writer's file stays");
+                // (and when it was there before the look)
+                assert!(super::write_profile_copy(&dir, "pack", ext, b"ours", None).is_err(), "{volume}, .{ext}");
+                assert_eq!(std::fs::read_to_string(&name).unwrap(), "theirs", "{volume}, .{ext}");
+                assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "{volume}, .{ext}: no temp file left");
+                std::fs::remove_file(&name).unwrap();
+                super::before_publish(same);
+                let ours = super::write_profile_copy(&dir, "pack", ext, b"ours", None).unwrap();
+                assert_eq!(ours, name, "{volume}, .{ext}: the same bytes are the copy");
+                assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "{volume}, .{ext}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

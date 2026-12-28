@@ -283,8 +283,8 @@ fn a_failed_prefs_save_still_resolves_the_presets_naming_a_profile() {
     assert_eq!(named(&s), None, "not imported yet");
     fail.store(true, std::sync::atomic::Ordering::SeqCst);
     for cmd in ["profile.import", "preset.import"] {
-        let r = s.execute(cmd, &json!({"paths": [&profile]}));
-        assert!(r.is_err(), "{cmd}: the save failed and the command says so: {r:?}");
+        let r = s.execute(cmd, &json!({"paths": [&profile]})).unwrap();
+        assert!(r["notSaved"].is_string(), "{cmd}: the save failed and the command says so: {r}");
         let p = the_profile(&s);
         assert_eq!(named(&s), Some(json!(p.id)), "{cmd}: the preset uses the profile the session has");
         let r = s.execute("profile.deleteImported", &json!({"id": p.id}));
@@ -299,6 +299,480 @@ fn a_failed_prefs_save_still_resolves_the_presets_naming_a_profile() {
         fail.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Issue #5769: a batch that reimports a changed profile while the library's preferences can't be written is still
+/// imported whole (the presets beside the profile too), and the saved profile and its library copy stay together:
+/// the library opened again has the profile as last saved, with the colour table of that save. Before, the import
+/// stopped at the profile's own save, and the copy had already been overwritten with the new file's table. With the
+/// save working again, the new version is saved, and the copy of the old one stays.
+#[test]
+fn a_failed_prefs_save_keeps_the_batch_going_and_the_saved_copy_with_its_settings() {
+    let src = temp_dir("savepoint");
+    let lib = temp_dir("savepointlib");
+    let group = "Failed Save Batch";
+    let v1 = look_xmp("mb1 profile", Some(group), UUID, SETTINGS, Some(&bw_table()));
+    let v2 = look_xmp("mb1 profile", Some(group), UUID, r#"crs:Contrast2012="+70""#, Some(&swap_table()));
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, true).unwrap();
+    s.execute("profile.import", &json!({"paths": [write(&src, "v1.xmp", &v1)]})).unwrap();
+    let saved = the_profile(&s);
+    let contrast = |p: &crate::cmd::lut_profiles::LutProfile| p.look.as_ref().unwrap().settings["light"]["contrast"].clone();
+    // the preferences can't be written (a folder in the way)
+    let prefs = lib.join("prefs.json");
+    std::fs::rename(&prefs, lib.join("prefs.bak")).unwrap();
+    std::fs::create_dir_all(prefs.join("in-the-way")).unwrap();
+    let bad = write(&src, "damaged.lcpreset", "{not a preset");
+    let batch = json!({"paths": [write(&src, "v2.xmp", &v2), write(&src, "preset.xmp", &preset_naming_mb1(UUID)), bad.clone()]});
+    let r = s.execute("preset.import", &batch).unwrap();
+    // the save's error comes with what became of each file: the profile and the preset in, the damaged file not
+    assert!(r["notSaved"].as_str().is_some_and(|e| e.contains("prefs")), "the failed save is said: {r}");
+    assert!(r["lookProfiles"].as_array().unwrap().iter().any(|p| p["name"] == "mb1 profile"), "{r}");
+    assert!(r["imported"].as_array().unwrap().iter().any(|p| p["name"] == "mb1 preset"), "{r}");
+    assert!(r["failed"].as_array().unwrap().iter().any(|f| f[0] == bad.as_str()), "the rejected file is listed: {r}");
+    assert!(user_presets(&s).contains(&"mb1 preset".to_string()), "the rest of the batch was imported");
+    let now = the_profile(&s);
+    assert_ne!(contrast(&now), contrast(&saved), "the session has the new version");
+    assert_eq!(std::fs::read_to_string(&saved.file).unwrap(), v1, "the copy the saved prefs name is unchanged");
+    assert_eq!(std::fs::read_to_string(&now.file).unwrap(), v2, "the new version's copy is a file of its own");
+    // the app ends before any save succeeds: the library opens with the profile as saved, settings and table together
+    std::fs::remove_dir_all(&prefs).unwrap();
+    std::fs::rename(lib.join("prefs.bak"), &prefs).unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let reopened = the_profile(&s);
+    assert_eq!(contrast(&reopened), contrast(&saved), "the saved settings");
+    assert_eq!(std::fs::read_to_string(&reopened.file).unwrap(), v1, "and the copy saved with them");
+    // saved this time: the new copy is the profile's, and the one it replaced stays
+    s.execute("profile.import", &json!({"paths": [write(&src, "v2.xmp", &v2)]})).unwrap();
+    let now = the_profile(&s);
+    assert_eq!(std::fs::read_to_string(&now.file).unwrap(), v2);
+    assert_ne!(now.file, reopened.file);
+    assert_eq!(std::fs::read_to_string(&reopened.file).unwrap(), v1, "the replaced copy stays");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// Issue #5769: a batch whose profile couldn't be saved with the preferences still imports the preset beside it, and the
+/// preset list is saved. The library opened again (the app ended before the preferences could be saved) has the preset
+/// but not the profile: the preset applies no profile the library doesn't have, and takes the profile again once it is
+/// imported. Before, the saved preset kept the id of the profile that was never saved, and applied it.
+#[test]
+fn a_preset_saved_without_its_profile_applies_no_profile_the_library_lacks() {
+    let src = temp_dir("lookunsaved");
+    let lib = temp_dir("lookunsavedlib");
+    let profile = write(&src, "mb1.xmp", &mb1("lookunsaved"));
+    let preset = write(&src, "preset.xmp", &preset_naming_mb1(UUID));
+    let named = |s: &Session| s.presets.iter().find(|x| x.name == "mb1 preset").unwrap().settings["profile"].get("id").cloned();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, true).unwrap();
+    // the preferences can't be written (a folder in the way); the preset list can
+    let prefs = lib.join("prefs.json");
+    let _ = std::fs::remove_file(&prefs);
+    std::fs::create_dir_all(prefs.join("in-the-way")).unwrap();
+    let r = s.execute("preset.import", &json!({"paths": [&profile, &preset]})).unwrap();
+    assert!(r["notSaved"].is_string(), "{r}");
+    let id = the_profile(&s).id;
+    assert_eq!(named(&s), Some(json!(id)), "the session's preset uses the profile the session has");
+    assert!(std::fs::read_to_string(lib.join("presets.json")).unwrap().contains("mb1 preset"), "the preset list was saved");
+    drop(s);
+    std::fs::remove_dir_all(&prefs).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert!(s.lut_profiles.iter().all(|p| p.id != id), "the profile was never saved");
+    assert_eq!(named(&s), None, "the preset applies no profile the library doesn't have");
+    s.execute("profile.import", &json!({"paths": [&profile]})).unwrap();
+    let id = the_profile(&s).id;
+    assert_eq!(named(&s), Some(json!(id)), "and takes it once it is imported");
+    // saved together this time: the library opened again keeps the preset's profile
+    s.close_library().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert_eq!(named(&s), Some(json!(id)), "a preset whose profile the library holds keeps it");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// Issue #5769: a copy's name says what it holds, so preferences that name a copy never read another version's colour
+/// table with their settings, whatever this session could read. A saved Look profile's copy goes missing; the library
+/// opens with its preferences readable (and their saves failing) or unreadable, and a changed version is imported: its
+/// copy takes a name of its own. Opened again with the saved preferences, the profile has its old settings and its
+/// table is reported missing, not the other version's. Its own text imported again, while saves fail, brings back the
+/// very name the saved entry gives, and the library opened again is whole. Before, the changed version's copy took
+/// the missing copy's name, when the preferences couldn't be read at open.
+#[test]
+fn a_copys_name_always_holds_the_bytes_its_preferences_were_saved_with() {
+    for unreadable in [false, true] {
+        let src = temp_dir(&format!("contentname{unreadable}"));
+        let lib = temp_dir(&format!("contentnamelib{unreadable}"));
+        let group = "Content Name Batch";
+        let v1 = look_xmp("cn profile", Some(group), UUID, SETTINGS, Some(&bw_table()));
+        let v2 = look_xmp("cn profile", Some(group), UUID, r#"crs:Contrast2012="+70""#, Some(&swap_table()));
+        let (prefs, aside) = (lib.join("prefs.json"), lib.join("prefs.json.away"));
+        // a folder at prefs.json's name: it can be neither read nor written
+        let block = || {
+            std::fs::rename(&prefs, &aside).unwrap();
+            std::fs::create_dir_all(prefs.join("in-the-way")).unwrap();
+        };
+        let unblock = || {
+            std::fs::remove_dir_all(&prefs).unwrap();
+            std::fs::rename(&aside, &prefs).unwrap();
+        };
+        let open = || {
+            let mut s = Session::new().with_fs();
+            s.open_library(&lib, false).unwrap();
+            s
+        };
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, true).unwrap();
+        s.execute("profile.import", &json!({"paths": [write(&src, "v1.xmp", &v1)]})).unwrap();
+        let saved = the_profile(&s);
+        s.close_library().unwrap();
+        drop(s);
+        std::fs::remove_file(&saved.file).unwrap();
+        if unreadable {
+            block();
+        }
+        let mut s = open();
+        if !unreadable {
+            block();
+        }
+        let r = s.execute("profile.import", &json!({"paths": [write(&src, "v2.xmp", &v2)]})).unwrap();
+        assert!(r["notSaved"].is_string(), "{r}");
+        assert_eq!(the_profile(&s).id, saved.id, "unreadable {unreadable}");
+        assert_ne!(the_profile(&s).file, saved.file, "unreadable {unreadable}: the other version's copy has a name of its own");
+        assert!(!Path::new(&saved.file).exists());
+        drop(s);
+        unblock();
+        let s = open();
+        let reopened = the_profile(&s);
+        assert_eq!(reopened.file, saved.file, "unreadable {unreadable}: the saved preferences name the old copy");
+        let (was, is) = (saved.look.clone().unwrap(), reopened.look.unwrap());
+        assert_eq!(is.settings, was.settings, "unreadable {unreadable}: with the old settings");
+        assert!(
+            !is.table_error.is_empty() && s.media.imported_profiles.table(&saved.id).is_none(),
+            "unreadable {unreadable}: its table is reported missing, not the other version's: {is:?}"
+        );
+        drop(s);
+        // its own text again (from another file), while saves fail: the name the saved entry gives comes back
+        let mut s = open();
+        block();
+        let r = s.execute("profile.import", &json!({"paths": [write(&src, "v1 again.xmp", &v1)]})).unwrap();
+        assert!(r["notSaved"].is_string(), "{r}");
+        assert_eq!(the_profile(&s).file, saved.file, "unreadable {unreadable}");
+        assert_eq!(std::fs::read_to_string(&saved.file).unwrap(), v1);
+        drop(s);
+        unblock();
+        let s = open();
+        assert_eq!(the_profile(&s).file, saved.file);
+        assert!(s.media.imported_profiles.table(&saved.id).is_some(), "unreadable {unreadable}: the saved entry is whole again");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&lib);
+    }
+}
+
+/// Issue #5769, a library open in two processes (each opened it without its lock, as on a file system that can't
+/// lock): the other process's saved preferences name a copy that is missing now, which this session knows nothing of.
+/// A changed version imported here, under the same id, still never takes that name, so the library opened with the
+/// other process's preferences reads no other version's table with their settings.
+#[test]
+fn a_copy_never_takes_the_name_another_process_saved() {
+    let src = temp_dir("twoprocesses");
+    let lib = temp_dir("twoprocesseslib");
+    std::fs::create_dir_all(lib.join(lightcraft_catalog::lock::LOCK)).unwrap();
+    let group = "Two Processes Batch";
+    let v1 = look_xmp("tp profile", Some(group), UUID, SETTINGS, Some(&bw_table()));
+    let v2 = look_xmp("tp profile", Some(group), UUID, r#"crs:Contrast2012="+70""#, Some(&swap_table()));
+    let mut ours = Session::new().with_fs();
+    ours.open_library(&lib, true).unwrap();
+    let mut theirs = Session::new().with_fs();
+    theirs.open_library(&lib, false).unwrap();
+    assert!(theirs.library.as_ref().and_then(|l| l.lock.as_ref()).is_some_and(|k| !k.held()), "opened without its lock");
+    theirs.execute("profile.import", &json!({"paths": [write(&src, "v1.xmp", &v1)]})).unwrap();
+    let saved = the_profile(&theirs);
+    let their_prefs = std::fs::read(lib.join("prefs.json")).unwrap();
+    std::fs::remove_file(&saved.file).unwrap();
+    let r = ours.execute("profile.import", &json!({"paths": [write(&src, "v2.xmp", &v2)]})).unwrap();
+    assert!(r["notSaved"].is_null(), "{r}");
+    assert_eq!(the_profile(&ours).id, saved.id, "the id their profile has");
+    assert_ne!(the_profile(&ours).file, saved.file, "not the name their preferences give");
+    drop((ours, theirs));
+    // their save was the last
+    std::fs::write(lib.join("prefs.json"), their_prefs).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let reopened = the_profile(&s);
+    assert_eq!(reopened.file, saved.file);
+    assert_eq!(reopened.look.unwrap().settings, saved.look.unwrap().settings);
+    assert!(s.media.imported_profiles.table(&saved.id).is_none(), "no other version's table is read under their name");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// Issue #5769, the ordinary cases of copies named after their content: the same text imported again, also from a
+/// file of another name, writes nothing new; a changed version gets a copy of its own, and the old one stays. Going
+/// back and forth between versions, or importing the same `.cube` again and again, never grows the folder past one
+/// copy per version. Two `.cube` files with the same bytes under two names are two profiles with a copy each (so two
+/// profiles never share one copy), and deleting one leaves the other its copy and its table.
+#[test]
+fn ordinary_reimports_with_copies_named_after_their_content() {
+    let src = temp_dir("contentordinary");
+    let lib = temp_dir("contentordinarylib");
+    let group = "Ordinary Batch";
+    let v1 = look_xmp("or profile", Some(group), UUID, SETTINGS, Some(&bw_table()));
+    let v2 = look_xmp("or profile", Some(group), UUID, r#"crs:Contrast2012="+70""#, Some(&swap_table()));
+    let profiles = lib.join("Profiles");
+    let listing = || std::fs::read_dir(&profiles).unwrap().map(|e| e.unwrap().file_name()).collect::<std::collections::BTreeSet<_>>();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, true).unwrap();
+    s.execute("profile.import", &json!({"paths": [write(&src, "a.xmp", &v1)]})).unwrap();
+    let first = the_profile(&s).file;
+    let before = listing();
+    for name in ["a.xmp", "b.xmp"] {
+        let r = s.execute("profile.import", &json!({"paths": [write(&src, name, &v1)]})).unwrap();
+        assert!(r["notSaved"].is_null(), "{r}");
+        assert_eq!(the_profile(&s).file, first, "{name}: the same text is the copy there");
+        assert_eq!(listing(), before, "{name}: nothing new written");
+    }
+    s.execute("profile.import", &json!({"paths": [write(&src, "c.xmp", &v2)]})).unwrap();
+    let second = the_profile(&s).file;
+    assert_ne!(second, first);
+    assert_eq!(std::fs::read_to_string(&first).unwrap(), v1, "the replaced copy stays");
+    assert_eq!(std::fs::read_to_string(&second).unwrap(), v2);
+    let both = listing();
+    assert_eq!(both.len(), before.len() + 1, "{both:?}");
+    // back and forth, from files of any name: each version is the copy already there
+    for (i, (text, copy)) in [(&v1, &first), (&v2, &second), (&v1, &first), (&v2, &second)].into_iter().enumerate() {
+        s.execute("profile.import", &json!({"paths": [write(&src, &format!("again{i}.xmp"), text)]})).unwrap();
+        assert_eq!(&the_profile(&s).file, copy, "import {i}");
+        assert_eq!(listing(), both, "import {i}: nothing new written");
+    }
+    // the same .cube over and over: one profile, one copy
+    let lone = write(&src, "lone.cube", &cube(0.7));
+    s.execute("profile.import", &json!({"paths": [&lone]})).unwrap();
+    let with_cube = listing();
+    assert_eq!(with_cube.len(), both.len() + 1, "{with_cube:?}");
+    for i in 0..3 {
+        let r = s.execute("profile.import", &json!({"paths": [&lone]})).unwrap();
+        assert_eq!(r["imported"][0]["existing"], true, "import {i}: {r}");
+        assert_eq!(listing(), with_cube, "import {i}: nothing new written");
+    }
+    // two files with the same bytes under two names
+    let twins = src.join("Twins");
+    std::fs::create_dir_all(&twins).unwrap();
+    let paths = [write(&twins, "one.cube", &cube(0.4)), write(&twins, "two.cube", &cube(0.4))];
+    let had: Vec<String> = s.lut_profiles.iter().map(|p| p.id.clone()).collect();
+    s.execute("profile.import", &json!({"paths": paths})).unwrap();
+    let cubes: Vec<_> = s.lut_profiles.iter().filter(|p| !had.contains(&p.id)).cloned().collect();
+    assert_eq!(cubes.len(), 2, "{:?}", s.lut_profiles);
+    assert_ne!(cubes[0].file, cubes[1].file, "a copy each");
+    s.execute("profile.deleteImported", &json!({"id": cubes[0].id})).unwrap();
+    assert!(!Path::new(&cubes[0].file).exists());
+    assert_eq!(std::fs::read_to_string(&cubes[1].file).unwrap(), cube(0.4), "the other keeps its copy");
+    assert!(s.media.imported_profiles.lut(&cubes[1].id).is_some(), "and its table");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// Issue #5769: a changed reimport while the preferences can't be written, then a save that lands (another command's)
+/// and a reopen, through both import commands: every copy stays, the one the saved preferences named before and the
+/// new one alike, and the library opened again has the new version with its own copy. The app never removes a file
+/// from the Profiles folder on its own.
+#[test]
+fn a_changed_reimport_keeps_every_copy_with_failing_and_landing_saves() {
+    for (n, cmd) in ["profile.import", "preset.import"].into_iter().enumerate() {
+        let src = temp_dir(&format!("savelater{n}"));
+        let lib = temp_dir(&format!("savelaterlib{n}"));
+        let group = "Save Later Batch";
+        let v1 = look_xmp("sl1 profile", Some(group), UUID, SETTINGS, Some(&bw_table()));
+        let v2 = look_xmp("sl1 profile", Some(group), UUID, r#"crs:Contrast2012="+70""#, Some(&swap_table()));
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, true).unwrap();
+        s.execute(cmd, &json!({"paths": [write(&src, "v1.xmp", &v1)]})).unwrap();
+        let saved = the_profile(&s);
+        let prefs = lib.join("prefs.json");
+        std::fs::rename(&prefs, lib.join("prefs.bak")).unwrap();
+        std::fs::create_dir_all(prefs.join("in-the-way")).unwrap();
+        let r = s.execute(cmd, &json!({"paths": [write(&src, "v2.xmp", &v2)]})).unwrap();
+        assert!(r["notSaved"].is_string(), "{cmd}: {r}");
+        let now = the_profile(&s);
+        assert_ne!(now.file, saved.file, "{cmd}");
+        assert_eq!(std::fs::read_to_string(&saved.file).unwrap(), v1, "{cmd}: kept while saves fail");
+        std::fs::remove_dir_all(&prefs).unwrap();
+        std::fs::rename(lib.join("prefs.bak"), &prefs).unwrap();
+        // another command's save lands: the preferences name the new copy now, and the old one stays all the same
+        s.execute("profile.renameImported", &json!({"id": now.id, "name": "sl1 renamed"})).unwrap();
+        assert!(std::fs::read_to_string(&prefs).unwrap().contains(Path::new(&now.file).file_name().unwrap().to_str().unwrap()), "{cmd}");
+        s.close_library().unwrap();
+        drop(s);
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        assert_eq!(the_profile(&s).file, now.file, "{cmd}: the saved version");
+        assert!(s.media.imported_profiles.table(&now.id).is_some(), "{cmd}: with its own table");
+        assert_eq!(std::fs::read_to_string(&saved.file).unwrap(), v1, "{cmd}: the replaced copy stays after the save and the open");
+        assert_eq!(std::fs::read_to_string(&now.file).unwrap(), v2, "{cmd}");
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&lib);
+    }
+}
+
+/// Issue #5769: the app never removes a file from the library's Profiles folder on its own. "No profile in this
+/// session names it" proves nothing about who needs a copy, and here each copy is the only one (its source files are
+/// gone): ordinary saves and opens keep every file when `prefs.json` went missing, when an older backup of it is put
+/// back, when a copy arrives from another computer through a synced folder, and when two libraries share one Profiles
+/// folder through a link.
+#[test]
+fn saves_and_opens_keep_every_file_in_the_profiles_folder() {
+    type Files = std::collections::BTreeMap<std::ffi::OsString, Vec<u8>>;
+    let snapshot = |dir: &Path| -> Files {
+        std::fs::read_dir(dir).unwrap().map(|e| e.unwrap()).map(|e| (e.file_name(), std::fs::read(e.path()).unwrap())).collect()
+    };
+    // each case's lost files, so every case is checked whatever the others do
+    let mut lost: Vec<String> = Vec::new();
+    let mut check = |before: &Files, dir: &Path, case: &str| {
+        lost.extend(
+            before
+                .iter()
+                .filter(|(name, bytes)| std::fs::read(dir.join(name)).ok().as_ref() != Some(*bytes))
+                .map(|(name, _)| format!("{case}: {name:?}")),
+        );
+    };
+    let open = |dir: &Path| {
+        let mut s = Session::new().with_fs();
+        s.open_library(dir, false).unwrap();
+        s
+    };
+    // an ordinary save of the preferences, then another open
+    let save_and_reopen = |dir: &Path| {
+        let mut s = open(dir);
+        s.execute("library.preferences", &json!({"cacheMb": 100})).unwrap();
+        s.close_library().unwrap();
+        drop(s);
+        drop(open(dir));
+    };
+    // a library with three imported copies, the last imported after a backup of its prefs.json; the source files gone
+    let library = |tag: &str| {
+        let (src, lib) = (temp_dir(&format!("keepall{tag}")), temp_dir(&format!("keepalllib{tag}")));
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, true).unwrap();
+        let look = look_xmp("ka profile", Some("Keep All"), UUID, SETTINGS, Some(&bw_table()));
+        s.execute("profile.import", &json!({"paths": [write(&src, "look.xmp", &look), write(&src, "first.cube", &cube(0.3))]})).unwrap();
+        let backup = std::fs::read(lib.join("prefs.json")).unwrap();
+        s.execute("profile.import", &json!({"paths": [write(&src, "later.cube", &cube(0.6))]})).unwrap();
+        assert_eq!(s.lut_profiles.len(), 3, "{:?}", s.lut_profiles);
+        s.close_library().unwrap();
+        drop(s);
+        std::fs::remove_dir_all(&src).unwrap();
+        let profiles = lib.join("Profiles");
+        assert_eq!(snapshot(&profiles).len(), 3);
+        (lib, profiles, backup)
+    };
+    // a: prefs.json lost (or synced late, or a library restored without it); put back afterwards, it finds every copy
+    let (lib, profiles, _) = library("a");
+    let all = snapshot(&profiles);
+    std::fs::rename(lib.join("prefs.json"), lib.join("prefs.kept")).unwrap();
+    save_and_reopen(&lib);
+    check(&all, &profiles, "prefs.json missing");
+    std::fs::rename(lib.join("prefs.kept"), lib.join("prefs.json")).unwrap();
+    assert_eq!(open(&lib).lut_profiles.len(), 3);
+    check(&all, &profiles, "prefs.json put back");
+    let _ = std::fs::remove_dir_all(&lib);
+    // b: an older backup of prefs.json put back
+    let (lib, profiles, backup) = library("b");
+    let all = snapshot(&profiles);
+    std::fs::write(lib.join("prefs.json"), &backup).unwrap();
+    save_and_reopen(&lib);
+    check(&all, &profiles, "older prefs.json");
+    let _ = std::fs::remove_dir_all(&lib);
+    // c: a copy written on another computer arrives before that computer's prefs.json
+    let (lib, profiles, _) = library("c");
+    let theirs = crate::cmd::lut_profiles::copy_name(&profiles, "from-elsewhere", "cube", cube(0.9).as_bytes());
+    std::fs::write(&theirs, cube(0.9)).unwrap();
+    let all = snapshot(&profiles);
+    save_and_reopen(&lib);
+    check(&all, &profiles, "a copy from another computer");
+    let _ = std::fs::remove_dir_all(&lib);
+    // d: two libraries share one Profiles folder through a link; each imports and saves
+    #[cfg(unix)]
+    {
+        let (lib, profiles, _) = library("d");
+        let other = temp_dir("keepallother");
+        std::os::unix::fs::symlink(&profiles, other.join("Profiles")).unwrap();
+        let more = temp_dir("keepallsrc");
+        let all = snapshot(&profiles);
+        let mut s = Session::new().with_fs();
+        s.open_library(&other, true).unwrap();
+        s.execute("profile.import", &json!({"paths": [write(&more, "other.cube", &cube(0.1))]})).unwrap();
+        s.close_library().unwrap();
+        drop(s);
+        save_and_reopen(&other);
+        check(&all, &profiles, "the other library's saves");
+        let all = snapshot(&profiles);
+        assert!(all.keys().any(|n| n.to_string_lossy().contains("other")), "the other library's copy is in the shared folder: {:?}", all.keys());
+        let mut s = open(&lib);
+        s.execute("profile.import", &json!({"paths": [write(&more, "mine.cube", &cube(0.2))]})).unwrap();
+        s.close_library().unwrap();
+        drop(s);
+        save_and_reopen(&lib);
+        check(&all, &profiles, "this library's saves");
+        let _ = std::fs::remove_dir_all(&lib);
+        let _ = std::fs::remove_dir_all(&other);
+        let _ = std::fs::remove_dir_all(&more);
+    }
+    assert!(lost.is_empty(), "files removed from the Profiles folder: {lost:#?}");
+}
+
+/// Issue #5769: the library opens while the saved `prefs.json` can't be read, so the session knows none of its profiles
+/// and mints the ids they had. Importing a changed version of a saved XMP profile or `.cube` LUT then writes its copy
+/// under another name: the copy the unread prefs name keeps its bytes, and renders as before once they are readable
+/// again. Before, the copy was written over in place (only a profile with a copy of its own looked for a free name).
+#[test]
+fn a_changed_import_never_overwrites_a_copy_unread_prefs_name() {
+    let src = temp_dir("unreadchanged");
+    let lib = temp_dir("unreadchangedlib");
+    let version =
+        |contrast: u32| look_xmp("urc profile", Some("Unread Changed"), UUID, &format!(r#"crs:Contrast2012="+{contrast}""#), Some(&bw_table()));
+    let cube = |hi: &str| format!("TITLE \"Unread Cube\"\nLUT_3D_SIZE 2\n0 0 0\n{hi} 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n");
+    let paths = |xmp: &str, lut: &str| json!({"paths": [write(&src, "look.xmp", xmp), write(&src, "unread.cube", lut)]});
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, true).unwrap();
+    let r = s.execute("profile.import", &paths(&version(10), &cube("1"))).unwrap();
+    assert!(r["notSaved"].is_null(), "{r}");
+    let saved: Vec<(String, String, Vec<u8>)> =
+        s.lut_profiles.iter().map(|p| (p.id.clone(), p.file.clone(), std::fs::read(&p.file).unwrap())).collect();
+    assert_eq!(saved.len(), 2, "{:?}", s.lut_profiles);
+    s.persist().unwrap();
+    s.close_library().unwrap();
+    drop(s);
+    let prefs = lib.join("prefs.json");
+    let aside = lib.join("prefs.json.away");
+    std::fs::rename(&prefs, &aside).unwrap();
+    std::fs::create_dir_all(prefs.join("in-the-way")).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert!(s.lut_profiles.is_empty(), "{:?}", s.lut_profiles);
+    let r = s.execute("profile.import", &paths(&version(40), &cube("0.5"))).unwrap();
+    assert_eq!(s.lut_profiles.len(), 2, "{r}");
+    for (id, file, bytes) in &saved {
+        let now = s.lut_profiles.iter().find(|p| &p.id == id).unwrap();
+        assert_ne!(&now.file, file, "{id}: the changed version has a copy of its own");
+        assert_ne!(&std::fs::read(&now.file).unwrap(), bytes, "{id}");
+        assert_eq!(&std::fs::read(file).unwrap(), bytes, "{id}: the copy the unread prefs.json names keeps its bytes");
+    }
+    drop(s);
+    std::fs::remove_dir_all(&prefs).unwrap();
+    std::fs::rename(&aside, &prefs).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    for (id, file, bytes) in &saved {
+        let p = s.lut_profiles.iter().find(|p| &p.id == id).unwrap();
+        assert_eq!((&p.file, &std::fs::read(&p.file).unwrap()), (file, bytes), "{id}");
+    }
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
 }
 
 /// A profile imported again by its UUID from a file that changes it (a new version) is reported as `updated`, not
@@ -1862,8 +2336,14 @@ fn a_copy_that_cant_be_written_fails_that_file_only() {
     let mut s = Session::new().with_fs();
     s.open_library(&lib, true).unwrap();
     let profiles = lib.join("Profiles");
-    std::fs::create_dir_all(profiles.join("copy-fail-b-blocked.cube")).unwrap();
-    std::fs::create_dir_all(profiles.join("copy-fail-blocked.xmp")).unwrap();
+    // (an entry under a copy's name is never replaced)
+    let read = |f: &Path| std::fs::read(f).unwrap();
+    for f in [
+        crate::cmd::lut_profiles::copy_name(&profiles, "copy-fail-b-blocked", "cube", &read(&pack.join("b-blocked.cube"))),
+        crate::cmd::lut_profiles::copy_name(&profiles, "copy-fail-blocked", "xmp", &read(Path::new(&look_blocked))),
+    ] {
+        std::fs::create_dir_all(f).unwrap();
+    }
     let r = s.execute("profile.import", &json!({"paths": [pack.to_string_lossy(), look_blocked, look_ok]})).unwrap();
     // each blocked file is one failed row, named by its file like every other failed row
     let mut failed: Vec<&str> = r["failed"].as_array().unwrap().iter().filter_map(|f| f[0].as_str()).collect();
@@ -2735,12 +3215,12 @@ fn a_large_batch_of_profiles_groups_in_linear_time() {
     let around_one: Vec<_> = (0..N).map(|i| batch_file(i, "One Name", if i % 2 == 0 { "ab12" } else { "" })).collect();
     let mut s = Session::with_demo();
     let started = std::time::Instant::now();
-    let all = crate::look_profiles::add(&mut s, distinct, true).unwrap();
+    let all = crate::look_profiles::add(&mut s, distinct, true);
     assert_eq!((all.rows.len(), all.skipped.len()), (N, 0));
-    let one = crate::look_profiles::add(&mut s, namesakes, true).unwrap();
+    let one = crate::look_profiles::add(&mut s, namesakes, true);
     assert_eq!((one.rows.len(), one.skipped.len()), (1, N - 1), "one profile, the last file kept");
     assert_eq!(one.rows[0]["name"], "Same Name");
-    let one = crate::look_profiles::add(&mut s, around_one, true).unwrap();
+    let one = crate::look_profiles::add(&mut s, around_one, true);
     assert_eq!((one.rows.len(), one.skipped.len()), (1, N - 1));
     let took = started.elapsed();
     eprintln!("{N} files, three batches: {took:?}");
@@ -2769,7 +3249,7 @@ fn a_batch_left_out_for_many_candidates_says_so_in_bounded_rows() {
     }));
     let started = std::time::Instant::now();
     let versions: Vec<_> = (0..N).map(|i| batch_file(i, &format!("Lib {i}"), "5768")).collect();
-    let r = crate::look_profiles::add(&mut s, versions, true).unwrap();
+    let r = crate::look_profiles::add(&mut s, versions, true);
     assert_eq!((r.rows.len(), r.skipped.len()), (0, N), "one row per file");
     bound(&r.skipped);
     let why = r.skipped[0][1].as_str().unwrap();
@@ -2777,7 +3257,7 @@ fn a_batch_left_out_for_many_candidates_says_so_in_bounded_rows() {
     let mut s = Session::with_demo();
     let namesakes: Vec<_> =
         (0..2 * N).map(|i| if i < N { batch_file(i, "Shared", &format!("{i:032x}")) } else { batch_file(i, "Shared", "") }).collect();
-    let r = crate::look_profiles::add(&mut s, namesakes, true).unwrap();
+    let r = crate::look_profiles::add(&mut s, namesakes, true);
     assert_eq!((r.rows.len(), r.skipped.len()), (N, N), "one row per file");
     bound(&r.skipped);
     let why = r.skipped[0][1].as_str().unwrap();

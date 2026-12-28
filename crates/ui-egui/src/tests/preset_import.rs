@@ -275,3 +275,70 @@ fn a_newer_file_of_a_zipped_profile_is_said_once_with_its_notes() {
     assert_eq!(p.camera_model(), Some("Test Cam X1"), "the newer version is the one kept");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Issue #5769: when the library's preferences can't be written, the import still says what became of each file, with
+/// the save's error beside them, once though both halves of the import met it. Before, the toast was the save's error
+/// alone, and the profile that was imported and the file that failed went unsaid.
+#[test]
+fn a_failed_save_is_said_beside_each_files_outcome() {
+    let dir = temp_dir("notsaved");
+    let lib = temp_dir("notsaved-lib");
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    session.open_library(&lib, true).unwrap();
+    let app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    assert!(h.settle(SETTLE), "the empty library settles before importing profiles");
+    // the preferences can't be written (a folder in the way)
+    let prefs = lib.join("prefs.json");
+    let _ = std::fs::remove_file(&prefs);
+    std::fs::create_dir_all(prefs.join("in-the-way")).unwrap();
+    let (good, bad, look) = (dir.join("Good.cube"), dir.join("Broken.cube"), dir.join("look.xmp"));
+    std::fs::write(&good, identity_cube()).unwrap();
+    std::fs::write(&bad, "LUT_3D_SIZE 2\n0 0 0\n").unwrap();
+    std::fs::write(&look, look_file("Saved Later", "CCCC0003")).unwrap();
+    let r = import(&mut h, &[&good, &bad, &look]);
+    assert_eq!(r["ok"], true, "{r}");
+    let e = r["result"]["profiles"]["notSaved"].as_str().unwrap_or_else(|| panic!("the save's error: {r}")).to_string();
+    let t = toast(&h);
+    assert!(t.contains("profile") && t.contains("Broken"), "each file's outcome: {t}");
+    assert_eq!(t.matches(e.as_str()).count(), 1, "the save's error, once: {t}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// Issue #5769: the save's error is said past the files' list, which shows two failures, so more failed files never hide
+/// it; and a save that lands while the toast is up takes only it off, leaving what became of each file. Before, a third
+/// problem cut the save's error off, and the save that landed replaced the whole toast with "Library saved".
+#[test]
+fn a_failed_save_stays_said_past_many_failed_files_and_goes_alone() {
+    let dir = temp_dir("notsaved-many");
+    let lib = temp_dir("notsaved-many-lib");
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    session.open_library(&lib, true).unwrap();
+    let app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    assert!(h.settle(SETTLE), "the empty library settles before importing profiles");
+    let prefs = lib.join("prefs.json");
+    let _ = std::fs::remove_file(&prefs);
+    std::fs::create_dir_all(prefs.join("in-the-way")).unwrap();
+    let (good, bad1, bad2) = (dir.join("Good.cube"), dir.join("Broken1.cube"), dir.join("Broken2.cube"));
+    std::fs::write(&good, identity_cube()).unwrap();
+    std::fs::write(&bad1, "LUT_3D_SIZE 2\n0 0 0\n").unwrap();
+    std::fs::write(&bad2, "LUT_3D_SIZE 2\n0 0 0\n").unwrap();
+    let r = import(&mut h, &[&good, &bad1, &bad2]);
+    assert_eq!(r["ok"], true, "{r}");
+    let e = r["result"]["profiles"]["notSaved"].as_str().unwrap_or_else(|| panic!("the save's error: {r}")).to_string();
+    let t = toast(&h);
+    assert!(t.contains("Broken1") && t.contains(e.as_str()), "the files and the save's error: {t}");
+    // the preferences can be written again: the next command's save lands
+    std::fs::remove_dir_all(&prefs).unwrap();
+    let r = h.request("engine.execute", json!({"command": "library.info"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    // (until the frame loop has seen the save land and taken its error off the toast)
+    let settled = h.step_until(SETTLE, |h| h.app.session.unsaved().is_none() && !toast(h).contains(e.as_str()));
+    assert!(settled, "saved, and the toast caught up: {}", toast(&h));
+    let after = toast(&h);
+    assert!(after.contains("Broken1") && !after.contains(e.as_str()), "only the save's error goes: {after}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&lib);
+}
