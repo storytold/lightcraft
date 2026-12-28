@@ -162,7 +162,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, count
         }
     };
     let visible = format!("{count} · {text}");
-    let mut shown = ui.label(egui::RichText::new(&visible).color(t.text_dim));
+    let shown = ui.label(egui::RichText::new(&visible).color(t.text_dim));
     if !measuring {
         crate::widgets::register_response("label:exportFileSize", shown.rect, &shown);
         crate::widgets::announce_live(&shown);
@@ -172,7 +172,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, count
         }
     }
     if let Some(why) = why {
-        shown = shown.on_hover_text(why);
+        shown.on_hover_text(why);
     }
 }
 
