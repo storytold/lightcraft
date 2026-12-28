@@ -684,12 +684,14 @@ struct StoredStep<'a> {
     settings: StoredSettings<'a>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     start: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    control: Option<&'a crate::HistoryControl>,
 }
 
 impl<'a> StoredStep<'a> {
     fn of(step: &'a HistoryStep) -> Self {
-        let HistoryStep { label, settings, start } = step;
-        StoredStep { label, settings: StoredSettings(settings), start: *start }
+        let HistoryStep { label, settings, start, control } = step;
+        StoredStep { label, settings: StoredSettings(settings), start: *start, control: control.as_ref() }
     }
 }
 

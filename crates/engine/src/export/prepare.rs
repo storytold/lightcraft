@@ -1,4 +1,4 @@
-use super::batch::run_batch;
+use super::batch::{PublishedBatch, run_batch_with_history};
 use super::encoding::{encode_gain_map_with_quality, encode_rendered_with_quality, export_metadata, removes_location};
 use super::options::{DestinationMode, ExportFormat};
 use super::params::apple_photos_unsupported;
@@ -50,6 +50,7 @@ pub fn export_photo(session: &mut crate::Session, id: lightcraft_catalog::PhotoI
 /// thread.
 pub struct PreparedExport {
     pub photo: lightcraft_catalog::PhotoId,
+    pub(super) history: Option<super::HistoryExport>,
     pub file_name: String,
     /// The folder of the photo's original on disk ([`DestinationMode::SameAsOriginal`]); `None`
     /// for a demo photo or one in the browser's storage.
@@ -423,7 +424,8 @@ fn prepare_guarded(
         };
         (work, weight)
     };
-    Ok(PreparedExport { photo: id, file_name, source_dir, subfolder, work, guard, weight })
+    let history = session.prepare_history_export(id);
+    Ok(PreparedExport { photo: id, history, file_name, source_dir, subfolder, work, guard, weight })
 }
 
 /// The folder a photo's original is in, for [`DestinationMode::SameAsOriginal`]. None for a demo
@@ -823,7 +825,7 @@ impl crate::Session {
     }
 }
 
-/// Export `ids` in order ([`prepare_batch`] + [`run_batch`]), stopping at the first error.
+/// Export `ids` in order, stopping at the first error and recording the files already written.
 pub fn export_batch(
     session: &mut crate::Session,
     ids: &[lightcraft_catalog::PhotoId],
@@ -833,5 +835,7 @@ pub fn export_batch(
     disk: super::Disk<'_>,
 ) -> Result<Vec<serde_json::Value>, String> {
     let items = prepare_batch(session, ids, o)?;
-    run_batch(items, o, to, write, disk, true, &mut |_, _| true)
+    let PublishedBatch { files, history } = run_batch_with_history(items, o, to, write, disk, true, &mut |_, _| true);
+    let saved = session.record_history_exports(history);
+    files.and_then(|files| saved.map(|()| files).map_err(|e| e.to_string()))
 }

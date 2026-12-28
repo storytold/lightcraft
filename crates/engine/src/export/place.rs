@@ -158,6 +158,7 @@ pub(super) struct Placer<'a> {
     /// form may be.
     taken_folded: std::collections::HashMap<String, Vec<String>>,
     pub(super) out: Vec<serde_json::Value>,
+    pub(super) published: Vec<lightcraft_catalog::PhotoId>,
     write: &'a mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
     disk: Disk<'a>,
     stop_on_error: bool,
@@ -292,7 +293,7 @@ impl<'a> Placer<'a> {
         stop_on_error: bool,
     ) -> Placer<'a> {
         let (taken, taken_folded) = Default::default();
-        Placer { o, to, taken, taken_folded, out: Vec::new(), write, disk, stop_on_error }
+        Placer { o, to, taken, taken_folded, out: Vec::new(), published: Vec::new(), write, disk, stop_on_error }
     }
 
     /// The folder photo `name` (its original in `source_dir`) is written to: the batch's folder or
@@ -432,6 +433,7 @@ impl<'a> Placer<'a> {
                     entry["transparencyWarning"] = json!(warning);
                 }
                 self.out.push(entry);
+                self.published.push(photo);
             }
             Err(err) if self.stop_on_error => return Err(err),
             Err(err) => self.out.push(json!({"photo": photo.0, "file": file, "error": err})),

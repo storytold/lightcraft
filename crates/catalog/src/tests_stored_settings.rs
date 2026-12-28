@@ -26,7 +26,7 @@ struct Record {
 }
 
 fn record_of(develop: Arc<DevelopSettings>) -> Record {
-    let history = vec![HistoryStep { label: "x".into(), settings: develop.clone(), start: false }];
+    let history = vec![HistoryStep { label: "x".into(), settings: develop.clone(), start: false, control: None }];
     let versions = vec![Version { name: "V".into(), created: "2026-10-10".into(), settings: develop.clone(), auto: false }];
     let step = history[0].clone();
     Record { develop, step, history, versions }

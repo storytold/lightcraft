@@ -78,7 +78,7 @@ fn masked_catalog(steps: usize) -> (Catalog, Vec<Op>, PhotoId, String) {
         let op = Op::Batch {
             ops: vec![
                 Op::SetDevelop { id, settings: settings.clone(), label: "Exposure".into(), edited: Some(format!("t{i}")) },
-                Op::PushHistory { id, step: HistoryStep { label: "Exposure".into(), settings, start: false } },
+                Op::PushHistory { id, step: HistoryStep { label: "Exposure".into(), settings, start: false, control: None } },
             ],
         };
         c.apply(op.clone()).unwrap();
@@ -251,7 +251,7 @@ fn versions_share_the_grid_too() {
     let settings = Arc::new(settings_with_seg(seg, 0.5));
     let versions =
         Op::SetVersions { id, versions: vec![Version { name: "v".into(), created: "2026-01-01".into(), settings: settings.clone(), auto: false }] };
-    let history = Op::PushHistory { id, step: HistoryStep { label: "e".into(), settings, start: false } };
+    let history = Op::PushHistory { id, step: HistoryStep { label: "e".into(), settings, start: false, control: None } };
     let mut live = Catalog::new();
     for op in [&add, &versions, &history] {
         live.apply(op.clone()).unwrap();
@@ -288,7 +288,7 @@ fn import_look_masks_share_the_table_and_resolve_on_load() {
     let mut photo = Photo::new(id, Source::File { path: "/p/2.jpg".into() }, "2.jpg", "JPEG", 60, 40, "2026-01-01");
     photo.develop = edit.clone();
     photo.import_look = Some(Arc::new(look));
-    photo.history.push(HistoryStep { label: "Exposure".into(), settings: edit, start: false });
+    photo.history.push(HistoryStep { label: "Exposure".into(), settings: edit, start: false, control: None });
     let add = Op::AddPhoto { photo: Box::new(photo) };
     let mut live = Catalog::new();
     live.apply(add.clone()).unwrap();
@@ -430,7 +430,7 @@ fn resolved_grid_references_share_equal_settings() {
         let name = format!("{n}.jpg");
         ops.push(Op::AddPhoto { photo: Box::new(Photo::new(id, Source::Demo { scene: 0 }, &name, "JPEG", 60, 40, "2026-01-01")) });
         ops.push(Op::SetDevelop { id, settings: settings.clone(), label: "Exposure".into(), edited: Some("t".into()) });
-        ops.push(Op::PushHistory { id, step: HistoryStep { label: "Exposure".into(), settings: settings.clone(), start: false } });
+        ops.push(Op::PushHistory { id, step: HistoryStep { label: "Exposure".into(), settings: settings.clone(), start: false, control: None } });
         ops.push(Op::SetVersions {
             id,
             versions: vec![Version { name: "v".into(), created: "2026-01-01".into(), settings: settings.clone(), auto: false }],
@@ -473,7 +473,7 @@ fn a_masked_photos_settings_share_with_its_last_step_after_a_long_history() {
     let mut last = Arc::new(DevelopSettings::default());
     for i in 1..=10u32 {
         last = Arc::new(settings_with_seg(seg.clone(), f64::from(i) * 0.1));
-        ops.push(Op::PushHistory { id, step: HistoryStep { label: "Exposure".into(), settings: last.clone(), start: false } });
+        ops.push(Op::PushHistory { id, step: HistoryStep { label: "Exposure".into(), settings: last.clone(), start: false, control: None } });
     }
     ops.push(Op::SetDevelop { id, settings: last, label: "Exposure".into(), edited: Some("t".into()) });
     for op in &ops {

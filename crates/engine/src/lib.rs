@@ -445,6 +445,7 @@ fn changed_photos(op: &Op) -> HashSet<PhotoId> {
             | Op::SetHistory { id, .. }
             | Op::PushHistory { id, .. }
             | Op::SetHistoryCursor { id, .. }
+            | Op::SetHistoryExports { id, .. }
             | Op::SetCaptured { id, .. }
             | Op::SetAnalysis { id, .. }
             | Op::SetFile { id, .. }
@@ -514,6 +515,7 @@ fn changed_albums(op: &Op) -> HashSet<lightcraft_catalog::AlbumId> {
             | Op::SetHistory { .. }
             | Op::PushHistory { .. }
             | Op::SetHistoryCursor { .. }
+            | Op::SetHistoryExports { .. }
             | Op::AddStack { .. }
             | Op::RemoveStack { .. }
             | Op::SetStack { .. }
@@ -561,6 +563,8 @@ pub struct Interaction {
     /// can tell that another began over it ([`Session::interaction_serial`]).
     pub serial: u64,
     pub label: String,
+    /// No preview yet, or the control shared by every preview (`None` for a mixed edit).
+    history_control: Option<Option<String>>,
     pub photo: PhotoId,
     pub original: Arc<DevelopSettings>,
     /// The timestamp paired with the original settings, including an originally unedited photo.
@@ -703,6 +707,8 @@ pub(crate) enum AutoWb {
 
 pub struct Session {
     library_generation: u64,
+    history_serial: u64,
+    pending_history_exports: Vec<std::sync::Weak<export::PreparedHistoryExport>>,
     /// Opaque crop choices can outlive the process, whose library counter restarts.
     crop_session: u64,
     /// Auto Sync: edits to the active photo also change the other selected photos (the settings
@@ -1119,6 +1125,8 @@ impl Session {
     pub fn new() -> Session {
         Session {
             library_generation: LIBRARY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            history_serial: 0,
+            pending_history_exports: Vec::new(),
             crop_session: RandomState::new().hash_one(web_time::SystemTime::now()),
             auto_sync: false,
             kept_own_profile: Default::default(),
@@ -2731,12 +2739,28 @@ impl Session {
     /// Change a photo's develop settings. During an interaction the change is previewed without an
     /// undo step; otherwise it is committed with a history entry.
     pub fn set_develop(&mut self, id: PhotoId, settings: DevelopSettings, label: &str) -> Result<()> {
-        self.set_develop_with(id, settings, label, AutoWb::Refresh)
+        self.set_develop_with(id, settings, label, AutoWb::Refresh, None)
+    }
+
+    fn set_develop_control(&mut self, id: PhotoId, settings: DevelopSettings, label: &str, control: Option<String>) -> Result<()> {
+        self.set_develop_with(id, settings, label, AutoWb::Refresh, control)
+    }
+
+    fn note_history_control(&mut self, op: &mut Op, control: Option<String>) {
+        let Some(control) = control else { return };
+        let Op::Batch { ops } = op else { return };
+        let Some(Op::PushHistory { id, step }) = ops.last_mut() else { return };
+        let Some(photo) = self.catalog.photo(*id) else { return };
+        let last = photo.history.iter().filter_map(|step| step.control.as_ref().map(|c| c.serial)).chain(photo.history_exports.iter().copied()).max();
+        // A reopened library can contain older serials. During a session the counter also covers edits in undo/redo.
+        let Some(serial) = last.unwrap_or(0).max(self.history_serial).checked_add(1) else { return };
+        self.history_serial = serial;
+        step.control = Some(lightcraft_catalog::HistoryControl { id: control, serial });
     }
 
     /// [`Session::set_develop`] for settings that bring their own white balance (a version restore).
     pub(crate) fn set_develop_keeping_wb(&mut self, id: PhotoId, settings: DevelopSettings, label: &str) -> Result<()> {
-        self.set_develop_with(id, settings, label, AutoWb::Keep)
+        self.set_develop_with(id, settings, label, AutoWb::Keep, None)
     }
 
     /// [`Session::set_develop`] for white balance numbers set on a photo already on Auto (a merge naming numbers and
@@ -2746,10 +2770,10 @@ impl Session {
         if self.develop_of(id).is_some_and(|before| before.infrared != settings.infrared) {
             return self.set_develop(id, settings, label);
         }
-        self.set_develop_with(id, settings, label, AutoWb::Numbers)
+        self.set_develop_with(id, settings, label, AutoWb::Numbers, None)
     }
 
-    fn set_develop_with(&mut self, id: PhotoId, mut settings: DevelopSettings, label: &str, auto_wb: AutoWb) -> Result<()> {
+    fn set_develop_with(&mut self, id: PhotoId, mut settings: DevelopSettings, label: &str, auto_wb: AutoWb, control: Option<String>) -> Result<()> {
         // taken first, so no path leaves the marker for a later edit
         let names_wb = std::mem::take(&mut self.names_wb);
         // settings that bring their own white balance are a step of their own: after the drag's, not a preview in it
@@ -2826,6 +2850,10 @@ impl Session {
             }
             let settings = Arc::new(shown);
             if let Some(i) = &mut self.interaction {
+                let previous = i.history_control.get_or_insert_with(|| control.clone());
+                if *previous != control {
+                    *previous = None;
+                }
                 i.crop_edited |= crop_edited;
                 // an Auto request that the preview shows as itself has nothing left to work out
                 i.auto_unresolved &= settings.wb != i.requested_wb;
@@ -2837,6 +2865,10 @@ impl Session {
         let supplied = if auto_wb == AutoWb::Keep { Supplied::ALL } else { Supplied::default() };
         let mut ops = vec![self.develop_op_supplied(id, settings, label, supplied).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?];
         ops.extend(self.auto_sync_ops(id, &requested, label, &own_auto, supplied));
+        // Carrying a change to other photos makes it a boundary for the source as well as the recipients.
+        if ops.len() == 1 {
+            self.note_history_control(&mut ops[0], control);
+        }
         let op = if ops.len() == 1 { ops.remove(0) } else { Op::Batch { ops } };
         match auto_wb {
             AutoWb::Refresh => self.commit(label, op),
@@ -3292,13 +3324,13 @@ impl Session {
             return None;
         }
         let settings = Arc::new(settings);
-        let step = lightcraft_catalog::HistoryStep { label: label.into(), settings: settings.clone(), start: false };
+        let step = lightcraft_catalog::HistoryStep { label: label.into(), settings: settings.clone(), start: false, control: None };
         let mut ops = vec![Op::SetDevelop { id, settings, label: label.into(), edited: Some((self.clock)()) }];
         // a photo's first edit also lists where it started, as Lightroom's "Import" step: there to go back to (#4203)
         if let Some(start) = before.filter(|_| self.catalog.photo(id).is_some_and(|p| p.history.is_empty())) {
             ops.push(Op::PushHistory {
                 id,
-                step: lightcraft_catalog::HistoryStep { label: lightcraft_catalog::IMPORT_STEP.into(), settings: start, start: true },
+                step: lightcraft_catalog::HistoryStep { label: lightcraft_catalog::IMPORT_STEP.into(), settings: start, start: true, control: None },
             });
         }
         ops.push(Op::PushHistory { id, step });
@@ -3344,6 +3376,7 @@ impl Session {
         self.interaction = Some(Interaction {
             serial,
             label: label.into(),
+            history_control: None,
             photo: id,
             requested_wb: original.wb,
             auto_unresolved: false,
@@ -3422,7 +3455,7 @@ impl Session {
         if i.numbers_wb && cmd::converts_alike(&start, &last) {
             self.set_develop_with_wb_numbers(i.photo, last, &i.label)?;
         } else {
-            self.set_develop(i.photo, last, &i.label)?;
+            self.set_develop_control(i.photo, last, &i.label, i.history_control.flatten())?;
         }
         if let Some(image) = failed.and_then(|image| image.upgrade()) {
             self.media.remember_unmeasurable(i.photo, &image, frame);

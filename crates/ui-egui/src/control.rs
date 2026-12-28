@@ -1020,12 +1020,16 @@ fn export_here(
     opts: &lightcraft_engine::export::ExportOptions,
     to: &lightcraft_engine::export::Destination,
 ) -> Result<Vec<Value>, String> {
-    use lightcraft_engine::export::{Disk, all_failed, prepare_batch, run_batch};
+    use lightcraft_engine::export::{Disk, PublishedBatch, all_failed, prepare_batch, run_batch_with_history};
     let write = app.services.write.as_mut().ok_or("no writer")?;
     let disk = Disk { publish_new: app.services.publish_new, ..Disk::native() };
     let items = prepare_batch(&mut app.session, ids, opts)?;
     let single = items.len() == 1;
-    let files = run_batch(items, opts, to, &mut |path, bytes| write(path, bytes), disk, single, &mut |_, _| true)?;
+    let PublishedBatch { files, history } =
+        run_batch_with_history(items, opts, to, &mut |path, bytes| write(path, bytes), disk, single, &mut |_, _| true);
+    let saved = app.session.record_history_exports(history);
+    let files = files?;
+    saved.map_err(|e| e.to_string())?;
     all_failed(&files).map_or(Ok(files), Err)
 }
 

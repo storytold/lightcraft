@@ -161,8 +161,8 @@ fn full() -> Photo {
     p.edited = Some("2026-10-10T13:00:00".into());
     p.versions = vec![Version { name: "Warm".into(), created: "2026-10-10T12:30:00".into(), settings: look.clone(), auto: true }];
     p.history = vec![
-        HistoryStep { label: "Contrast".into(), settings: look.clone(), start: false },
-        HistoryStep { label: "Exposure".into(), settings: now, start: false },
+        HistoryStep { label: "Contrast".into(), settings: look.clone(), start: false, control: None },
+        HistoryStep { label: "Exposure".into(), settings: now, start: false, control: None },
     ];
     p.deleted = true;
     p.local = true;
@@ -184,7 +184,7 @@ fn later_ops() -> Vec<Op> {
     let warm = edited(|s| s.wb.temp += 500.0);
     vec![
         Op::SetDevelop { id: PhotoId(8), settings: warm.clone(), label: "Temperature".into(), edited: Some("2026-10-10T14:00:00".into()) },
-        Op::PushHistory { id: PhotoId(8), step: HistoryStep { label: "Temperature".into(), settings: warm, start: false } },
+        Op::PushHistory { id: PhotoId(8), step: HistoryStep { label: "Temperature".into(), settings: warm, start: false, control: None } },
         Op::SetMeta { id: PhotoId(8), meta: Box::new(Meta { title: "Harbour".into(), keywords: vec!["boats".into()], ..Default::default() }) },
         Op::SetRating { id: PhotoId(9), rating: 3 },
         Op::SetVersions {
@@ -240,6 +240,13 @@ fn fixture_ops(version: u32) -> Vec<Op> {
         photo.file_size = 24_000_000;
         photo.header_probe_source = Some(Box::new(HeaderProbeSource { path, modified: std::time::Duration::new(1_602_650_000, 123_456_789) }));
         ops.push(Op::AddPhoto { photo: Box::new(photo) });
+    }
+    if version >= crate::journal::HISTORY_EXPORTS_FORMAT_VERSION {
+        let id = PhotoId(8);
+        let settings = edited(|s| s.wb.temp += 500.0);
+        let control = Some(HistoryControl { id: "wb.temp".into(), serial: 7 });
+        ops.push(Op::SetHistoryExports { id, serials: vec![7] });
+        ops.push(Op::PushHistory { id, step: HistoryStep { label: "Temp".into(), settings, start: false, control } });
     }
     ops
 }

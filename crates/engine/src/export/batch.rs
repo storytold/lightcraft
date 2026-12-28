@@ -37,6 +37,30 @@ pub fn run_batch(
     run_batch_with(items, &mut Placer::new(o, to, write, disk, stop_on_error), progress, lanes)
 }
 
+pub struct PublishedBatch {
+    pub files: Result<Vec<serde_json::Value>, String>,
+    /// Looks that were actually published, even when a later file failed or the batch was cancelled.
+    pub history: Vec<super::HistoryExport>,
+}
+
+/// Run a catalog export and return the successful publications for the owning session to record.
+pub fn run_batch_with_history(
+    items: Vec<PreparedExport>,
+    o: &ExportOptions,
+    to: &Destination,
+    write: &mut dyn FnMut(&str, &[u8]) -> Result<(), String>,
+    disk: Disk<'_>,
+    stop_on_error: bool,
+    progress: &mut dyn FnMut(usize, &str) -> bool,
+) -> PublishedBatch {
+    let mut looks: std::collections::HashMap<_, _> = items.iter().filter_map(|item| Some((item.photo, item.history.clone()?))).collect();
+    let lanes = export_parallelism(items.len());
+    let mut placer = Placer::new(o, to, write, disk, stop_on_error);
+    let files = run_batch_with(items, &mut placer, progress, lanes);
+    let history = placer.published.into_iter().filter_map(|id| looks.remove(&id)).collect();
+    PublishedBatch { files, history }
+}
+
 /// The error of a batch of several photos whose results `files` ([`run_batch`]) are all errors: it is no success, however
 /// many photos it reports (issue #5413). `None` when a photo was exported or skipped.
 pub fn all_failed(files: &[serde_json::Value]) -> Option<String> {

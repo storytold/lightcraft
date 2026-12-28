@@ -539,6 +539,13 @@ can add what](apple-photos.md#how-it-works).
 
 ## Export progress and cancellation
 
+Successful photo file writes through `app.export` and successful `export.contactSheet` writes establish
+boundaries for `history.compress` at the prepared edit while the originating catalog session is open.
+Partial batches establish boundaries for the photos whose files were written. Compression treats older History
+steps without control IDs as boundaries too. The standalone `lightcraft-cli render INPUT -o OUTPUT`
+command has no persistent catalog. Print PDFs, slideshows, clipboard copies, and calls that return
+encoded image bytes without publishing a photo export do not mark the catalog's History.
+
 A successful SDR export to PNG, TIFF or WebP from a Smart Preview reports `transparencyWarning` on its entry in
 `files` when the original format can carry transparency. Reconnect the original and export again to retain
 its transparency.
