@@ -1,6 +1,6 @@
 use super::geometry::CanvasMap;
 use super::masks::{pin, pins_live};
-use super::{DevelopSettings, Gesture, LightcraftApp, PhotoId, Point, Pos2, Rect, Stroke, ToolOverlay, json, register, vec2};
+use super::{DevelopSettings, Frame, Gesture, LightcraftApp, PhotoId, Point, Pos2, Rect, Stroke, ToolOverlay, json, register, vec2};
 use crate::panels::spot_outline;
 use crate::theme::Tokens;
 use lightcraft_develop::SpotMode;
@@ -13,12 +13,37 @@ use lightcraft_develop::SpotMode;
 /// `brush_wheel` finds the spot under the pointer in it.
 #[derive(Clone, Debug)]
 pub(super) struct SpotBodies {
+    /// A captured adjustment refreshed the cache while navigation skipped the overlay.
+    pub(super) captured: bool,
     pub(super) photo: Option<PhotoId>,
     pub(super) revision: std::sync::Weak<DevelopSettings>,
     pub(super) image: Rect,
     pub(super) bodies: Vec<(usize, bool, Vec<Pos2>, f32)>,
     pub(super) active: Option<usize>,
     pub(super) long: f64,
+}
+
+fn source_points(s: &lightcraft_develop::Spot, map: &CanvasMap) -> Option<Vec<Pos2>> {
+    let o = s.source_offset?;
+    Some(s.points.iter().map(|q| map.screen(Point::new(q.x + o.x, q.y + o.y))).collect())
+}
+
+impl SpotBodies {
+    /// Only the selected spot wins overlaps and exposes its source.
+    pub(super) fn reselect(&mut self, app: &LightcraftApp, d: &DevelopSettings, frame: &Frame) {
+        let active = app.session.active_spot.filter(|i| *i < d.spots.len());
+        if self.active == active {
+            return;
+        }
+        self.active = active;
+        self.bodies.retain(|(_, source, ..)| !source);
+        if let Some(i) = active
+            && self.bodies.iter().any(|b| b.0 == i)
+            && let Some(source) = source_points(&d.spots[i], &CanvasMap::new(frame, self.image))
+        {
+            self.bodies.push((i, true, source, grab_radius(&d.spots[i], self.long)));
+        }
+    }
 }
 
 /// How far from its stroke a spot is drawn (its outline) and can be grabbed, with `long` screen points per unit of the uncropped photo's long edge ([`CanvasMap::per_long`]).
@@ -91,8 +116,7 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
             draw_spot(p, &t, &target, band, light, false, sel);
         }
         let Some(&tq) = target.first() else { continue };
-        if let Some(o) = s.source_offset.filter(|_| sel) {
-            let source: Vec<Pos2> = s.points.iter().map(|q| map.screen(Point::new(q.x + o.x, q.y + o.y))).collect();
+        if sel && let Some(source) = source_points(s, map) {
             if touches(&source, r, clip) {
                 draw_spot(p, &t, &source, band, Stroke::new(1.0, t.mark(150)), true, false);
             }
@@ -121,7 +145,7 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
     let hit = |q: Pos2| spot_under(&bodies, active, q);
     let hover = resp.hover_pos().and_then(hit);
     // the mouse wheel resizes the spot under the pointer instead of the brush (`brush_wheel`, next frame)
-    let cached = SpotBodies { photo, revision, image: map.rect, bodies: bodies.clone(), active, long };
+    let cached = SpotBodies { captured: false, photo, revision, image: map.rect, bodies: bodies.clone(), active, long };
     ui.data_mut(|m| m.insert_temp(egui::Id::unique(SPOT_BODIES), cached));
     let brush = spot_brush(&app.ui.tool);
     if let Some(h) = resp.hover_pos() {

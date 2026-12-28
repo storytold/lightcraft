@@ -1,6 +1,6 @@
 use super::geometry::{CanvasMap, Contact, WheelMode, hand_contact};
 use super::retouch::{SPOT_BODIES, SpotBodies, brush_circles, feather_band, grab_radius, spot_band, spot_under};
-use super::{LightcraftApp, PhotoId, Pos2, Rect, RightPanel, Tokens, json, vec2};
+use super::{Frame, LightcraftApp, PhotoId, Pos2, Rect, RightPanel, Tokens, json, vec2};
 use crate::state::ViewMode;
 use craft::theme::TypeRole;
 
@@ -60,23 +60,21 @@ fn split_notches(app: &LightcraftApp, ctx: &egui::Context, raw: &mut egui::RawIn
         return;
     }
     let (previous, dragging) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.any_down()));
+    let navigator = ctx.read_response(egui::Id::unique("navigator"));
+    // A move from the Navigator enters the photo just like a move from a side panel.
+    let over_photo = |r: &egui::Response, p: Pos2| r.rect.contains(p) && !navigator.as_ref().is_some_and(|nav| nav.rect.contains(p));
     let Some(target) = [crate::space_hand::hand_id(), egui::Id::unique("loupe")]
         .into_iter()
         .filter_map(|id| ctx.read_response(id))
-        .find(|r| crate::panels::wheel_hovered(ctx, r) || (!dragging && r.enabled() && previous.is_none_or(|p| !r.rect.contains(p))))
+        .find(|r| crate::panels::wheel_hovered(ctx, r) || (!dragging && r.enabled() && previous.is_none_or(|p| !over_photo(r, p))))
     else {
         return;
     };
-    let navigator = ctx.read_response(egui::Id::unique("navigator"));
     let mut pointer = crate::panels::wheel_hover_pos(ctx, &target);
-    // A move into the canvas can precede the notch in this batch. The previous
-    // hover then belongs to a panel, so check the layer at the new position.
+    // A move into the canvas can precede the notch in this batch. Check the layer
+    // at the new position when the canvas did not already own hover.
     let was_hovered = pointer.is_some();
-    let on_photo = |p: &Pos2| {
-        target.rect.contains(*p)
-            && !navigator.as_ref().is_some_and(|nav| nav.rect.contains(*p))
-            && (was_hovered || ctx.layer_id_at(*p) == Some(target.layer_id))
-    };
+    let on_photo = |p: &Pos2| over_photo(&target, *p) && (was_hovered || ctx.layer_id_at(*p) == Some(target.layer_id));
     let motion = |e: &egui::Event| match e {
         egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } => Some(Some(*pos)),
         egui::Event::PointerGone => Some(None),
@@ -156,7 +154,14 @@ pub(crate) fn prepare_brush_wheel(app: &LightcraftApp, ctx: &egui::Context, raw:
 /// of the selected spot, whose settings the brush otherwise follows.
 /// As in Lightroom, a smooth-scrolling mouse and a two-finger trackpad swipe do the same (a line's
 /// worth of points a notch) instead of zooming or panning; pinch and ⌘-wheel still zoom.
-pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, right: RightPanel, mode: Option<WheelMode>) {
+pub(super) fn brush_wheel(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    resp: &egui::Response,
+    right: RightPanel,
+    mode: Option<WheelMode>,
+    frame: &Frame,
+) {
     let id = brush_wheel_id();
     let now = ui.input(|i| i.time);
     // A later pointer move must not redirect or discard an already captured notch.
@@ -166,16 +171,14 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
     let settings = bodies.as_ref().and(photo).and_then(|id| app.session.catalog.photo(id)).map(|p| &p.develop);
     // Shortcuts can change the photo, crop or spot indices before this pass.
     // Discard the whole Remove notch if the last outlines describe another edit.
-    let released =
-        ui.data_mut(|d| d.remove_temp::<ReleasedNotches>(released_notches())).filter(|r| r.photo == photo && r.panel == right).filter(|_| {
-            if right != RightPanel::Remove {
-                return true;
-            }
-            let (Some(b), Some(d), Some(image)) = (&bodies, settings, app.image_rect) else { return false };
-            b.photo == photo
-                && b.revision.ptr_eq(&std::sync::Arc::downgrade(d))
-                && [b.image, image].iter().all(|rect| rect.is_positive() && rect.is_finite())
-        });
+    let valid = matches!((&bodies, settings, app.image_rect), (Some(b), Some(d), Some(image))
+        if b.photo == photo
+            && b.revision.ptr_eq(&std::sync::Arc::downgrade(d))
+            && [b.image, image].iter().all(|rect| rect.is_positive() && rect.is_finite()));
+    let released = ui
+        .data_mut(|d| d.remove_temp::<ReleasedNotches>(released_notches()))
+        .filter(|r| r.photo == photo && r.panel == right && (right != RightPanel::Remove || valid));
+    let captured = released.is_some() || bodies.as_ref().is_some_and(|b| b.captured);
     let at = released.map(|r| r.at).or_else(|| crate::panels::wheel_hover_pos(ui.ctx(), resp));
     // with each spot's radius as it is now: the wheel may have just resized it
     let hovered = bodies
@@ -183,7 +186,12 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
         .and_then(|b| {
             // Navigation skips the overlay. Match a released notch against the
             // image shown at capture, before this pass applies any further zoom.
-            if released.is_some() {
+            let settings = settings?;
+            // The very next notch can be a direct one, before the overlay has caught up.
+            if captured {
+                if !valid {
+                    return None;
+                }
                 let image = app.image_rect?;
                 if image != b.image {
                     let transform = egui::emath::RectTransform::from_to(b.image, image);
@@ -195,14 +203,15 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
                         }
                     }
                 }
+                b.reselect(app, settings, frame);
             }
-            let spots = &settings?.spots;
+            let spots = &settings.spots;
             for (spot, _, _, r) in &mut b.bodies {
                 if let Some(s) = spots.get(*spot) {
                     *r = grab_radius(s, b.long);
                 }
             }
-            spot_under(&b.bodies, b.active, at?)
+            spot_under(&b.bodies, b.active, at?).filter(|(i, ..)| !captured || app.ui.tool_overlay.shows(Some(*i) == b.active, true))
         })
         .map(|(index, ..)| index);
     let from_tool = matches!(mode, Some(WheelMode::Brush(_)));
@@ -241,7 +250,7 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
             ui.data_mut(|d| d.insert_temp(id, true));
         }
         let (k, df) = (1.1f32.powf(size.clamp(-10.0, 10.0)), 5.0 * feather.clamp(-10.0, 10.0));
-        match hovered {
+        let updated = match hovered {
             Some(index) => {
                 // the spot as it is now: the overlay saw it before this frame's edits
                 let current =
@@ -262,21 +271,25 @@ pub(super) fn brush_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egu
                 if df != 0.0 {
                     p["feather"] = json!((feather + df as f64).clamp(0.0, 100.0));
                 }
-                // This edit only changes size and feather. Keep the outlines valid
-                // for another notch even if zoom skips drawing them again.
-                if app.run("spot.update", p).is_ok()
-                    && released.is_some()
-                    && let Some(mut b) = bodies
-                    && let Some(current) = photo.and_then(|id| app.session.catalog.photo(id))
-                {
-                    b.revision = std::sync::Arc::downgrade(&current.develop);
-                    ui.data_mut(|d| d.insert_temp(bodies_id, b));
-                }
+                app.run("spot.update", p).is_ok()
             }
             None => {
                 deselect_spot(app, right);
                 let _ = crate::menus::resize_brush(app, k, df);
+                true
             }
+        };
+        // Navigation can skip the overlay again. Recheck the selection and
+        // geometry on the next hit, including after deselection over empty space.
+        if updated
+            && captured
+            && valid
+            && let Some(mut b) = bodies
+            && let Some(current) = photo.and_then(|id| app.session.catalog.photo(id))
+        {
+            b.captured = true;
+            b.revision = std::sync::Arc::downgrade(&current.develop);
+            ui.data_mut(|d| d.insert_temp(bodies_id, b));
         }
     }
     // egui glides a wheel's scroll over the next frames: none of it may pan or zoom the photo

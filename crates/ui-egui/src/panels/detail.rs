@@ -247,7 +247,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let wheel_target = hand.as_ref().unwrap_or(&resp);
     crate::space_hand::note_scroll(app, ui.ctx(), wheel_target);
     let mode = wheel_mode(app, ui, wheel_target, brush::brush_in_use(app, right));
-    brush_wheel(app, ui, wheel_target, right, mode);
+    brush_wheel(app, ui, wheel_target, right, mode, &frame);
     let navigating = areas.iter().any(|&view_area| {
         let view_img = in_pane(view_area, img_rect);
         // A zoomed photo fills the hand's canvas beyond the inset fit rectangle.

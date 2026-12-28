@@ -1648,6 +1648,35 @@ fn a_release_notch_cannot_edit_the_next_photo() {
 }
 
 #[test]
+fn leaving_the_navigator_only_applies_notches_over_the_photo() {
+    use egui::{Event::PointerMoved, MouseWheelSource::Wheel, TouchPhase::Move};
+    for (release, on_photo) in [(false, true), (false, false), (true, true), (true, false)] {
+        let mut h = over_brush();
+        let nav = h.app.widgets.iter().find(|(id, _)| id == "canvas:navigator").unwrap().1.center();
+        h.events.push(PointerMoved(nav));
+        h.step();
+        if release {
+            space(&mut h, "down");
+            h.time += 0.5;
+            h.events.push(space_key(false));
+        }
+        let (size, zoom) = (h.app.ui.remove_size, h.app.ui.zoom);
+        let mut turn = [PointerMoved(h.app.canvas_rect.unwrap().center()), scroll(1.0, Move, Wheel)];
+        if !on_photo {
+            turn.reverse();
+        }
+        h.events.extend(turn);
+        if !release {
+            h.events.push(space_key(true));
+        }
+        h.step();
+        assert_eq!(h.app.ui.zoom, zoom, "release={release}, on_photo={on_photo}");
+        let expected = if on_photo { size * 1.1 } else { size };
+        assert!((h.app.ui.remove_size - expected).abs() < f32::EPSILON, "release={release}, on_photo={on_photo}");
+    }
+}
+
+#[test]
 fn a_release_notch_over_the_navigator_is_not_a_brush_edit() {
     use egui::{Event, MouseWheelSource::Wheel, TouchPhase::Move};
     for move_first in [true, false] {
@@ -1697,4 +1726,95 @@ fn a_zero_trackpad_start_does_not_swallow_an_ordinary_brush_notch() {
     h.step();
     assert_ne!(h.app.ui.pan.0, pan.0);
     assert!((h.app.ui.remove_size - size * 1.1).abs() < f32::EPSILON);
+}
+
+#[test]
+fn consecutive_hand_zooms_follow_the_newly_selected_spot_and_its_source() {
+    use egui::{Event::PointerMoved, MouseWheelSource::Wheel, TouchPhase::Move};
+    let mut h = detail(Some("panel.remove"));
+    h.app.ui.tool_overlay = crate::state::ToolOverlay::Always;
+    let image = h.app.image_rect.unwrap();
+    let radius = 0.052 * image.width() / image.size().max_elem();
+    for (x, dy) in [(0.42, 0.2), (0.5, -0.2)] {
+        h.app.run("spot.add", json!({"mode":"heal", "points":[[x,0.5]], "size":radius, "source":[0.0,dy]})).unwrap();
+    }
+    h.app.run("spot.select", json!({"index":0})).unwrap();
+    h.events.push(PointerMoved(h.app.image_rect.unwrap().center()));
+    h.step();
+    let before = develop(&h);
+    let undo = h.app.session.undo.len();
+    // Only B, then both spots (closer to A), then B's source. Zoom skips the overlay redraw.
+    for (x, y) in [(0.5, 0.5), (0.455, 0.5), (0.5, 0.3)] {
+        let q = h.app.image_rect.unwrap().lerp_inside(egui::vec2(x, y));
+        let size = develop(&h).spots[1].size;
+        h.events.extend([PointerMoved(q), space_key(true), scroll(1.0, Move, Wheel), space_key(false), scroll(1.0, Move, Wheel)]);
+        h.step();
+        let after = develop(&h);
+        assert_eq!(h.app.session.active_spot, Some(1), "at {x}, {y}");
+        assert_eq!(after.spots[0], before.spots[0]);
+        assert!(after.spots[1].size > size);
+    }
+    h.time += 0.7;
+    h.step();
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(develop(&h).spots, before.spots);
+}
+
+#[test]
+fn the_next_notch_uses_the_visible_spots_at_their_new_positions() {
+    use crate::state::ToolOverlay::{Always, Never, Selected};
+    use egui::{Event::PointerMoved, MouseWheelSource::Wheel, TouchPhase::Move};
+    for (mode, old, target) in
+        [(Never, false, false), (Selected, false, true), (Selected, false, false), (Always, true, false), (Always, false, false)]
+    {
+        let mut h = detail(Some("panel.remove"));
+        h.app.ui.tool_overlay = Always;
+        for x in [0.3, 0.5] {
+            h.app.run("spot.add", json!({"mode":"heal", "points":[[x,0.5]], "size":0.009, "source":[0.0,-0.2]})).unwrap();
+        }
+        h.app.run("spot.select", json!({"index":0})).unwrap();
+        let image = h.app.image_rect.unwrap();
+        h.events.push(PointerMoved(image.center()));
+        h.step();
+        // Zoom skips the overlay. The release notch selects B and exposes its source.
+        let previous = image.lerp_inside(egui::vec2(0.5, 0.3));
+        h.events.extend([space_key(true), scroll(4.0, Move, Wheel), space_key(false), scroll(1.0, Move, Wheel)]);
+        h.step();
+        assert_eq!(h.app.session.active_spot, Some(1));
+        let before = develop(&h);
+        let image = h.app.image_rect.unwrap();
+        let source = image.lerp_inside(egui::vec2(0.5, 0.3));
+        assert!(source.distance(previous) > 20.0);
+        let q = if target {
+            image.lerp_inside(egui::vec2(0.3, 0.5))
+        } else if old {
+            previous
+        } else {
+            source
+        };
+        h.events.push(PointerMoved(q));
+        if mode != Always {
+            h.app.run("view.toolOverlay", json!({"mode":mode.name()})).unwrap();
+            h.events.extend([space_key(true), scroll(1.0, Move, Wheel), space_key(false)]);
+        } else if !old {
+            // A simultaneous pinch skips the overlay for one more direct notch.
+            h.events.push(egui::Event::Zoom(1.15));
+        }
+        h.events.push(scroll(1.0, Move, Wheel));
+        h.step();
+        let after = develop(&h);
+        assert_eq!(after.spots[0], before.spots[0]);
+        if mode == Never || target || old {
+            assert_eq!(after.spots[1], before.spots[1]);
+        } else {
+            assert!(after.spots[1].size > before.spots[1].size);
+            if mode == Always {
+                let current = h.app.image_rect.unwrap().lerp_inside(egui::vec2(0.5, 0.3));
+                h.events.extend([PointerMoved(current), scroll(1.0, Move, Wheel)]);
+                h.step();
+                assert!(develop(&h).spots[1].size > after.spots[1].size);
+            }
+        }
+    }
 }
