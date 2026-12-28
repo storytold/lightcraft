@@ -136,10 +136,21 @@ fn white_balance_and_color_mixer_fit_the_edit_panel_in_every_language() {
         app.ui.right = crate::state::RightPanel::Edit;
         app.ui.toggle_section("color");
         app.ui.toggle_flyout("mixer");
-        app.ui.mixer_adjust = "color".into();
         crate::i18n::set_language(locale);
         for width in [crate::state::RIGHT_WIDTH.min, crate::state::RIGHT_WIDTH.default] {
             let mut view = HeadlessView::new();
+            app.ui.mixer_adjust = "hsl".into();
+            let raw = HeadlessView::raw_input(vec2(width, 1700.0), 1.0, 0.0, vec![]);
+            view.run(raw, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| crate::panels::right::show(&mut app, ui));
+            });
+            let widgets = crate::widgets::take_registry(&view.ctx);
+            for key in ["hue", "sat", "lum", "all"] {
+                let id = format!("button:mixerGroup-{key}");
+                let (_, rect) = widgets.iter().find(|(w, _)| w == &id).unwrap_or_else(|| panic!("{locale:?} {width}: {id} not drawn"));
+                assert!(rect.right() <= width + 0.5, "{locale:?} {width}: {id} runs past the panel: {rect:?}");
+            }
+            app.ui.mixer_adjust = "color".into();
             for mode in WbMode::ALL {
                 app.run("develop.wb", json!({"mode": mode})).unwrap();
                 // Include the panel border and scroll area in the available width.

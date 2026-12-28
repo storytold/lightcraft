@@ -164,7 +164,7 @@ pub(super) fn mixer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSetti
     }
     // HSL: Hue | Saturation | Luminance | All
     egui::Frame::NONE.inner_margin(crate::widgets::panel_row(ui)).show(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             // the tabs are bare words, so they need more than a bar's gap to read apart
             ui.spacing_mut().item_spacing.x = gap.section;
             for (label, key) in MIXER_GROUPS {
@@ -276,11 +276,12 @@ fn mixer_by_color(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSetting
             for &(k, label, icon) in items {
                 let tool = format!("tat:{k}");
                 let active = app.ui.tool == tool;
-                // (the button translates its name itself)
-                if crate::widgets::icon_button_filled(ui, &format!("tatMixer-{k}"), icon, vec2(36.0, 28.0), active, true, label)
-                    .on_hover_text(crate::i18n::tr("Targeted adjustment: drag up/down on the photo to adjust the colours there"))
-                    .clicked()
-                {
+                let name = crate::i18n::tr(label);
+                let hint = crate::i18n::tr("Targeted adjustment: drag up/down on the photo to adjust the colours there");
+                let tip = format!("{name}\n{hint}");
+                let button = crate::widgets::icon_button_filled(ui, &format!("tatMixer-{k}"), icon, vec2(36.0, 28.0), active, true, &tip);
+                crate::widgets::screen_reader_name(ui.ctx(), button.id, name);
+                if button.clicked() {
                     set_tat(app, ui.ctx(), &tool, active);
                 }
             }
