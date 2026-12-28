@@ -87,24 +87,30 @@ pub fn specs() -> Vec<CommandSpec> {
             connected,
             sync
         ),
-        cmd!(
-            query "applePhotos.keep",
-            "Keep a Copy in Apple Photos",
-            ["Photo", "Apple Photos"],
-            None,
-            "{ids?, wait?: false} → {queued, running, last?} — macOS: give the selected photos (or `ids`) a copy in the Mac's Photos library, whatever the rule in the settings says, and send them now. From then on the copy follows the photo: it is replaced when the photo is edited again. Videos have no copy",
-            connected_with_selection,
-            keep
-        ),
-        cmd!(
-            query "applePhotos.remove",
-            "Remove the Copy from Apple Photos",
-            ["Photo", "Apple Photos"],
-            None,
-            "{ids?, wait?: false} → {queued, running, last?} — macOS: delete the copies of the selected photos (or `ids`) from the Mac's Photos library, which macOS asks the user to confirm, and keep those photos out of the sync (the rule in the settings no longer adds them; `applePhotos.keep` brings one back). The photos themselves are not touched. A photo without a copy is only kept out",
-            connected_with_selection,
-            remove
-        ),
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                query "applePhotos.keep",
+                "Keep a Copy in Apple Photos",
+                ["Photo", "Apple Photos"],
+                None,
+                "{ids?, wait?: false} → {queued, running, last?} — macOS: give the selected photos (or `ids`) a copy in the Mac's Photos library, whatever the rule in the settings says, and send them now. From then on the copy follows the photo: it is replaced when the photo is edited again. Videos have no copy",
+                connected_with_selection,
+                keep
+            )
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                query "applePhotos.remove",
+                "Remove the Copy from Apple Photos",
+                ["Photo", "Apple Photos"],
+                None,
+                "{ids?, wait?: false} → {queued, running, last?} — macOS: delete the copies of the selected photos (or `ids`) from the Mac's Photos library, which macOS asks the user to confirm, and keep those photos out of the sync (the rule in the settings no longer adds them; `applePhotos.keep` brings one back). The photos themselves are not touched. A photo without a copy is only kept out",
+                connected_with_selection,
+                remove
+            )
+        },
         cmd!(
             query "applePhotos.settings",
             "Apple Photos Sync Settings",
@@ -119,7 +125,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Apple Photos Sync Status",
             [],
             None,
-            "{id?} → {available, active, running?: {done, total, automatic}, last?, copies, current, outdated, waiting, failed, album?, settings, photo?: {id, status: none | waiting | outdated | current | failed, copy?: {asset, at}, error?}} — how the library stands with the Mac's Photos library: how many photos have a copy that shows them as they are (`current`), an earlier state (`outdated`), none yet (`waiting`) or failed the last time; with `id`, that photo's state",
+            "{id?} → {available, active, running?: {done, total, automatic}, last?, copies, current, outdated, waiting, failed, album?, error?, settings, photo?: {id, status: none | waiting | outdated | current | failed, copy?: {asset, at}, error?}} — how the library stands with the Mac's Photos library: how many photos have a copy that shows them as they are (`current`), an earlier state (`outdated`), none yet (`waiting`) or failed the last time; with `id`, that photo's state. `error`: why the record of the copies can't be read or saved; nothing is sent meanwhile",
             super::always,
             status
         ),

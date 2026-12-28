@@ -41,7 +41,7 @@ build doesn't include it.
 
 Choosing a rule such as **Edited** therefore sends every photo it picks within seconds, when a sync has been allowed
 before. An automatic run is silent when it goes well. It never asks for the Photos library and never deletes a copy. A
-photo that failed is not tried again until it changes; a run stopped with ✕ is not started again for the photos it
+photo that failed is not tried again until it changes or LightCraft starts again; a run stopped with ✕ is not started again for the photos it
 had left; after a run that could not go on, automatic syncs wait for one you start. Quitting does not ask about an
 automatic run.
 
@@ -63,16 +63,26 @@ its place, its albums and its favorite mark. Photos keeps the content the pictur
 
 `apple-photos.json` beside the library lists each photo's copy (the picture's id in this Mac's Photos library, what it
 was rendered from, when it was sent), the photos chosen by hand and the photos taken out. It is not part of the
-catalog: the ids mean nothing on another Mac. A library opened on a second Mac starts with no copies there.
+catalog: the ids mean nothing on another Mac. A library copied to a second Mac brings the record with it, so its
+photos read as up to date there although that Mac's Photos has no such pictures: after moving a library, run Sync with
+Apple Photos Now on the whole library.
 
-LightCraft decides what is in Photos. Each sync first asks Photos which copies are still there, and makes again the
-ones deleted in Photos. Sync with Apple Photos Now does that even when no photo has changed. To stop that, remove the
+LightCraft decides what is in Photos. A run first asks Photos which copies are still there, and makes again the ones
+deleted in Photos. Sync with Apple Photos Now does that even when no photo has changed; an automatic run starts only
+when something is to be sent. To stop that, remove the
 photo from the sync in LightCraft.
 A photo moved to Recently Deleted in LightCraft keeps its copy in Photos; it is neither replaced nor deleted.
 
 Videos, photos only browsed in a folder and photos in Recently Deleted have no copy. A photo whose original is
 offline waits, without an error, until its drive is back. A photo that could not be sent is tried again by Sync with
 Apple Photos Now, and by the automatic sync once the photo has changed or LightCraft starts again.
+
+**Never twice.** While a picture is being added, a file in `apple-photos-adding/` beside the library claims the photo,
+and gets the picture's id when Photos answers. It is deleted once the id is in `apple-photos.json`, so a save that
+fails, a stopped run, another library or a quit loses no id. If Photos never answered (or LightCraft ended first), the
+photo is marked and not sent again by any sync: look for it in Photos, delete it there if it is, then choose Keep a
+Copy. An `apple-photos.json` that can't be read, or comes from a newer LightCraft, is left as it is and the sync stops,
+saying why. A record that can't be saved is retried, and no run starts until it is.
 
 The copies go to the System Photo Library, the one iCloud Photos uses, whichever library is open in the Photos app:
 PhotoKit reaches no other.
@@ -128,7 +138,9 @@ The sync only ever replaces or deletes pictures it added itself, by the ids it r
 | "Apple Photos can only be used from the LightCraft app…" | The sync was started from a `lightcraft-cli`, an MCP server or a `cargo run` build outside the app bundle. Use the packaged app. |
 | "the change was not allowed when macOS asked" | Don't Allow was answered when macOS asked to confirm. Nothing changed. |
 | A cloud with an exclamation mark on a thumbnail | That photo could not be rendered or sent; point at it for the reason. The next sync tries again. |
-| "Photos didn't answer in time" | A question from macOS stayed unanswered for ten minutes, or Photos is busy. Sync again. |
+| "Photos didn't answer in time" | A question from macOS stayed unanswered for ten minutes, or Photos is busy. Sync again. If a picture was being added, see the next row. |
+| "Photos may already have this picture…" | Photos was asked to add it and no answer was recorded. Look for it in Photos, delete it there if it is, then Keep a Copy. |
+| "could not read …apple-photos.json" | Restore the file, or move it away: then the copies already in Photos are unknown to LightCraft, and are added again. |
 
 ## Manual test
 
@@ -143,8 +155,8 @@ On a Mac whose Photos library may take a few test pictures:
    Expected: "Apple Photos: 1 photo updated"; in Photos the same picture shows the edit and is marked as edited.
 4. Delete the other picture in Photos, then sync again. Expected: it is added again.
 5. Choose Remove the Copy from Apple Photos for one photo. Expected: macOS asks to confirm the deletion; after it, the
-   picture is in Photos' Recently Deleted and the thumbnail wears no cloud. Answer Don't Allow on a second try.
-   Expected: nothing changes and a toast says so.
+   picture is in Photos' Recently Deleted and the thumbnail wears no cloud. Then remove the other photo's copy and
+   answer Don't Allow. Expected: nothing changes and a toast says so.
 6. Settings → Integrations → Apple Photos: choose Edited, with Sync automatically ticked. Open a photo that has no
    copy, edit it and go back to the grid. Expected: it is sent within a few seconds, and macOS asks nothing. Edit
    again, stay on the photo: it is sent about two minutes after the last change. Edit and quit at once, then start
@@ -160,5 +172,5 @@ On a Mac whose Photos library may take a few test pictures:
   iCloud Photos library each add their own copies.
 - Changing the album in Settings does not move the copies already made.
 - Quitting the app during a run stops it at the photo in progress; the next sync goes on from there. A picture that
-  Photos was adding at that moment may be added a second time.
+  Photos was adding at that moment is marked (see **Never twice** above) instead of being added again.
 - Replacing a copy has not been checked for a question from macOS. Deleting one asks, and only you start that.

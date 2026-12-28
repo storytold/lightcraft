@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -10,7 +11,7 @@ use lightcraft_catalog::PhotoId;
 use serde_json::{Value, json};
 
 use crate::Session;
-use crate::photos_sync::{Access, LEAVE_SECS, Library, PhotosError, RECORD_FILE, Replacement, SETTLE_SECS, Status, look_now, status};
+use crate::photos_sync::{ADDING_DIR, Access, LEAVE_SECS, Library, PhotosError, RECORD_FILE, Replacement, SETTLE_SECS, Status, look_now, status};
 
 #[derive(Default)]
 struct Photos {
@@ -32,16 +33,31 @@ struct Photos {
     made: usize,
     /// How many times a picture was handed over to be added.
     tried: usize,
+    /// Pictures are made and Photos never says so.
+    silent: bool,
+    /// Adding a picture makes a folder here, in the way of the record's next save.
+    block: Option<PathBuf>,
 }
 
-struct Fake(Mutex<Photos>);
+struct Fake {
+    photos: Mutex<Photos>,
+    /// While set, adding and replacing don't answer.
+    held: AtomicBool,
+    /// How many times one of the two was entered.
+    entered: AtomicUsize,
+}
 
 impl Fake {
     fn new(allowed: bool) -> Arc<Fake> {
-        Arc::new(Fake(Mutex::new(Photos { allowed, ..Default::default() })))
+        let photos = Mutex::new(Photos { allowed, ..Default::default() });
+        Arc::new(Fake { photos, held: AtomicBool::new(false), entered: AtomicUsize::new(0) })
     }
     fn look<R>(&self, f: impl FnOnce(&mut Photos) -> R) -> R {
-        f(&mut self.0.lock().unwrap())
+        f(&mut self.photos.lock().unwrap())
+    }
+    fn wait_while_held(&self) {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        wait_for("the stand-in to be released", || !self.held.load(Ordering::SeqCst));
     }
 }
 
@@ -72,8 +88,12 @@ impl Library for Fake {
     }
     fn add(&self, file: &Path, album: Option<&str>) -> Result<String, PhotosError> {
         let bytes = std::fs::read(file).map_err(|e| PhotosError::File(e.to_string()))?;
+        self.wait_while_held();
         self.look(|p| {
             p.tried += 1;
+            if let Some(path) = &p.block {
+                std::fs::create_dir_all(path).unwrap();
+            }
             if p.full {
                 return Err(PhotosError::Photos("no room".into()));
             }
@@ -84,12 +104,16 @@ impl Library for Fake {
             if let Some(a) = p.albums.iter_mut().find(|a| Some(a.0.as_str()) == album) {
                 a.2.push(id.clone());
             }
+            if p.silent {
+                return Err(PhotosError::Timeout);
+            }
             Ok(id)
         })
     }
     fn replace(&self, items: &[Replacement]) -> Result<(), PhotosError> {
         let read: Vec<Vec<u8>> =
             items.iter().map(|i| std::fs::read(&i.file).map_err(|e| PhotosError::File(e.to_string()))).collect::<Result<_, _>>()?;
+        self.wait_while_held();
         self.look(|p| {
             if let Some(gone) = items.iter().find(|i| !p.pictures.contains_key(&i.id)) {
                 return Err(PhotosError::Gone(gone.id.clone()));
@@ -113,6 +137,14 @@ impl Library for Fake {
     }
 }
 
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        assert!(started.elapsed() < Duration::from_secs(60), "waited too long for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn temp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("lc-photos-sync-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
@@ -128,7 +160,8 @@ struct Fixture {
 }
 
 fn open(dir: &Path, photos: &Arc<Fake>, clock: &Arc<Mutex<chrono::NaiveDateTime>>) -> Session {
-    let mut s = Session::new();
+    // (the file system, for the test that imports a file)
+    let mut s = Session::new().with_fs();
     let now = clock.clone();
     s.clock = Box::new(move || now.lock().unwrap().format("%Y-%m-%dT%H:%M:%S").to_string());
     s.photos_library = Some(photos.clone());
@@ -489,4 +522,219 @@ fn a_stopped_automatic_run_is_not_started_again() {
     f.later(LEAVE_SECS + 1);
     f.pump_on(None);
     assert_eq!(f.status(b), Status::Current);
+}
+
+impl Fixture {
+    /// Hold Photos, start `command`, and pump until Photos has been handed a picture.
+    fn start_held(&mut self, command: &str, params: Value) {
+        self.photos.held.store(true, Ordering::SeqCst);
+        let before = self.photos.entered.load(Ordering::SeqCst);
+        self.run(command, params);
+        let started = Instant::now();
+        while self.photos.entered.load(Ordering::SeqCst) == before {
+            assert!(started.elapsed() < Duration::from_secs(60), "nothing reached Photos");
+            self.run("applePhotos.pump", json!({}));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn release(&self) {
+        self.photos.held.store(false, Ordering::SeqCst);
+    }
+    fn reopen(self) -> Fixture {
+        let Fixture { s, photos, clock, dir } = self;
+        drop(s);
+        let s = open(&dir, &photos, &clock);
+        Fixture { s, photos, clock, dir }
+    }
+}
+
+/// A script that names photos needs no selection.
+#[test]
+fn named_photos_need_no_selection() {
+    let mut f = fixture("ids", true);
+    let (a, _) = f.two();
+    f.run("library.select", json!({"ids": []}));
+    f.run("applePhotos.keep", json!({"ids": [a.0], "wait": true}));
+    assert_eq!(f.status(a), Status::Current);
+    f.run("library.select", json!({"ids": []}));
+    f.run("applePhotos.remove", json!({"ids": [a.0], "wait": true}));
+    assert_eq!((f.status(a), f.pictures()), (Status::None, 0));
+}
+
+#[test]
+fn a_photo_left_right_after_an_edit_is_sent_at_once() {
+    let mut f = fixture("left-early", true);
+    let (a, _) = f.two();
+    f.run("applePhotos.keep", json!({"ids": [a.0], "wait": true}));
+    f.pump_on(Some(a));
+    f.edit(a, 0.5);
+    f.pump_on(Some(a));
+    f.pump_on(None);
+    assert_eq!(f.status(a), Status::Current);
+}
+
+/// A record that can't be written keeps the picture's id: saved later, or found again at the next start.
+#[test]
+fn a_record_that_cannot_be_saved_loses_no_picture() {
+    let mut f = fixture("unsaved", true);
+    let (a, b) = f.two();
+    let part = f.dir.join(RECORD_FILE).with_extension("json.part");
+    f.photos.look(|p| p.block = Some(part.clone()));
+    let r = f.run("applePhotos.keep", json!({"ids": [a.0], "wait": true}));
+    assert!(r["last"]["stopped"].is_string(), "{r}");
+    assert!(f.run("applePhotos.status", json!({}))["error"].is_string());
+    // nothing more is added while it lasts
+    f.photos.look(|p| p.block = None);
+    assert!(f.s.execute("applePhotos.keep", &json!({"ids": [b.0], "wait": true})).is_err());
+    assert_eq!(f.pictures(), 1);
+
+    let mut f = f.reopen();
+    std::fs::remove_dir(&part).unwrap();
+    f.run("applePhotos.sync", json!({"ids": [a.0], "wait": true}));
+    assert_eq!((f.status(a), f.pictures()), (Status::Current, 1));
+    assert_eq!(std::fs::read_dir(f.dir.join(ADDING_DIR)).unwrap().count(), 0, "recorded, so no claim is left");
+}
+
+#[test]
+fn a_record_that_cannot_be_read_is_left_as_it_is() {
+    let mut f = fixture("unreadable", true);
+    let (a, _) = f.two();
+    f.run("applePhotos.keep", json!({"ids": [a.0], "wait": true}));
+    let record = f.dir.join(RECORD_FILE);
+    let newer = r#"{"version": 999}"#;
+    std::fs::write(&record, newer).unwrap();
+    let mut f = f.reopen();
+    assert!(f.s.execute("applePhotos.keep", &json!({"ids": [a.0], "wait": true})).is_err());
+    f.pump_on(None);
+    assert!(f.run("applePhotos.status", json!({}))["error"].is_string());
+    assert_eq!((std::fs::read_to_string(&record).unwrap().as_str(), f.pictures()), (newer, 1));
+}
+
+/// Photos that never answers may have made the picture: no sync adds it again, only the user asking for that photo.
+#[test]
+fn an_unanswered_add_is_not_repeated() {
+    let mut f = fixture("silent", true);
+    let (a, _) = f.two();
+    f.photos.look(|p| p.silent = true);
+    f.run("applePhotos.keep", json!({"ids": [a.0], "wait": true}));
+    f.photos.look(|p| p.silent = false);
+    f.run("applePhotos.sync", json!({"wait": true}));
+    let mut f = f.reopen();
+    f.run("applePhotos.sync", json!({"wait": true}));
+    f.pump_on(None);
+    assert_eq!((f.status(a), f.pictures()), (Status::Failed, 1));
+    f.run("applePhotos.keep", json!({"ids": [a.0], "wait": true}));
+    assert_eq!((f.status(a), f.pictures()), (Status::Current, 2));
+}
+
+/// A run stopped, or left behind with its library, while Photos is adding: the picture is recorded all the same.
+#[test]
+fn an_add_in_flight_is_not_lost_with_its_run() {
+    for stop in [true, false] {
+        let mut f = fixture(if stop { "flight-stop" } else { "flight-drop" }, true);
+        let (a, _) = f.two();
+        f.start_held("applePhotos.keep", json!({"ids": [a.0]}));
+        let mut f = if stop {
+            f.s.activity.cancel_all();
+            f
+        } else {
+            f.reopen()
+        };
+        f.run("applePhotos.keep", json!({"ids": [a.0]}));
+        f.release();
+        wait_for("the picture's id", || {
+            std::fs::read_to_string(f.dir.join(ADDING_DIR).join(a.0.to_string())).map_or(true, |c| c.contains("picture-"))
+        });
+        f.settle();
+        f.run("applePhotos.sync", json!({"wait": true}));
+        assert_eq!((f.status(a), f.pictures()), (Status::Current, 1), "stopped: {stop}");
+    }
+}
+
+#[test]
+fn a_photo_removed_while_it_is_added_leaves_no_copy() {
+    let mut f = fixture("remove-flight", true);
+    let (a, _) = f.two();
+    f.start_held("applePhotos.keep", json!({"ids": [a.0]}));
+    f.run("applePhotos.remove", json!({"ids": [a.0]}));
+    f.release();
+    f.settle();
+    assert_eq!((f.status(a), f.pictures()), (Status::None, 0));
+}
+
+/// A sync asked for by name while another runs sends that photo, not everything that waits.
+#[test]
+fn a_queued_sync_keeps_to_the_photos_asked_for() {
+    let mut f = fixture("queued", true);
+    let (a, b) = f.two();
+    let c = f.s.catalog.photos().map(|p| p.id).find(|id| *id != a && *id != b).unwrap();
+    f.run("applePhotos.settings", json!({"automatic": false}));
+    f.run("applePhotos.keep", json!({"ids": [a.0, b.0, c.0], "wait": true}));
+    for id in [a, b, c] {
+        f.edit(id, 0.5);
+    }
+    f.start_held("applePhotos.sync", json!({"ids": [a.0]}));
+    f.run("applePhotos.sync", json!({"ids": [b.0]}));
+    f.release();
+    f.settle();
+    assert_eq!((f.status(a), f.status(b), f.status(c)), (Status::Current, Status::Current, Status::Outdated));
+}
+
+#[test]
+fn a_named_sync_restores_that_copy_only() {
+    let mut f = fixture("named-gone", true);
+    let (a, b) = f.two();
+    f.run("applePhotos.keep", json!({"ids": [a.0, b.0], "wait": true}));
+    f.photos.look(|p| p.pictures.clear());
+    f.run("applePhotos.sync", json!({"ids": [a.0], "wait": true}));
+    assert_eq!(f.pictures(), 1);
+}
+
+/// What changed while a run was on its way belongs to the next one: a failure is of the state tried, and an album
+/// id of the name it was looked up by.
+#[test]
+fn a_run_reports_on_what_it_was_given() {
+    let mut f = fixture("given", true);
+    let (a, b) = f.two();
+    f.photos.look(|p| p.full = true);
+    f.start_held("applePhotos.keep", json!({"ids": [a.0]}));
+    f.edit(a, 0.5);
+    f.release();
+    f.settle();
+    f.photos.look(|p| p.full = false);
+    f.later(SETTLE_SECS + 1);
+    f.pump_on(None);
+    assert_eq!(f.status(a), Status::Current, "the edited state was never tried");
+
+    f.start_held("applePhotos.keep", json!({"ids": [b.0]}));
+    f.run("applePhotos.settings", json!({"album": "Trip"}));
+    f.release();
+    f.settle();
+    let c = f.s.catalog.photos().map(|p| p.id).find(|id| *id != a && *id != b).unwrap();
+    f.run("applePhotos.keep", json!({"ids": [c.0], "wait": true}));
+    f.photos.look(|p| assert!(p.albums.iter().any(|album| album.1 == "Trip" && !album.2.is_empty()), "{:?}", p.albums));
+}
+
+/// A photo whose drive is away is sent when it is back, with nothing else changing.
+#[test]
+fn an_offline_original_is_sent_when_it_is_back() {
+    let mut f = fixture("offline", true);
+    let (a, _) = f.two();
+    f.run("applePhotos.keep", json!({"ids": [a.0], "wait": true}));
+    let file = temp_dir("offline-original").with_extension("jpg");
+    std::fs::write(&file, f.photos.look(|p| p.pictures.values().next().unwrap().clone())).unwrap();
+    let there = Arc::new(AtomicBool::new(true));
+    let probe = there.clone();
+    f.s.media.availability.set_probe(Arc::new(move |_| probe.load(Ordering::SeqCst)));
+    let added = f.run("library.import", json!({"paths": [file.to_str().unwrap()], "mode": "add"}));
+    let id = f.s.catalog.photos().find(|p| matches!(&p.source, lightcraft_catalog::Source::File { .. })).unwrap_or_else(|| panic!("{added}")).id;
+    f.run("applePhotos.keep", json!({"ids": [id.0], "wait": true}));
+    f.edit(id, 0.5);
+    there.store(false, Ordering::SeqCst);
+    f.later(LEAVE_SECS + 1);
+    f.pump_on(None);
+    f.pump_on(None);
+    there.store(true, Ordering::SeqCst);
+    f.pump_on(None);
+    assert_eq!(f.status(id), Status::Current);
 }

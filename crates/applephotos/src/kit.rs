@@ -158,7 +158,8 @@ fn perform(changes: impl Fn() + 'static) -> Result<(), Error> {
     // SAFETY: the shared library object; `block` is a valid block that Photos copies, and `done` is
     // called once when the change is over. Both own what they use.
     unsafe { PHPhotoLibrary::sharedPhotoLibrary().performChanges_completionHandler(RcBlock::as_ptr(&block), Some(&done)) };
-    recv(&rx, CHANGE_WAIT)?
+    // (no answer, or a dropped one: the change may still be made)
+    recv(&rx, CHANGE_WAIT).map_err(|_| Error::Timeout)?
 }
 
 fn id_list(ids: &[String]) -> Retained<NSArray<NSString>> {

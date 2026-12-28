@@ -177,13 +177,15 @@ fn status(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         let r = ui.push_id("apple-photos-standing", |ui| ui.label(RichText::new(&text).color(if caution { t.caution } else { t.text }))).inner;
         crate::widgets::announce_live(&r);
         crate::widgets::register(ui, "label:applePhotosStanding", r.rect);
-        controls::button(ui, "applePhotosSyncNow", "Sync Now", v["active"] != true && pending > 0)
+        // (with copies and nothing pending, a sync still looks whether they are all in Photos)
+        let can = pending > 0 || v["copies"].as_u64().unwrap_or(0) > 0;
+        controls::button(ui, "applePhotosSyncNow", "Sync Now", v["active"] != true && can)
     });
     if start && let Err(e) = app.run("applePhotos.sync", json!({})) {
         app.toast_error(ui.ctx(), e);
     }
     // what stopped the last run stays readable here after its toast is gone
-    if let Some(why) = v["last"]["stopped"].as_str() {
+    if let Some(why) = v["error"].as_str().or_else(|| v["last"]["stopped"].as_str()) {
         ui.label(RichText::new(why).color(t.caution));
     } else if v["failed"].as_u64().unwrap_or(0) > 0
         && let Some(why) = v["last"]["firstError"].as_str()

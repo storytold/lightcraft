@@ -110,8 +110,10 @@ pub(crate) fn outcome(last: &Value) -> Option<(String, bool)> {
 /// The photo the user has open: the active one, in a view of one photo. Back in the grid it has been left, also while
 /// an editing panel stays out.
 fn open_photo(app: &LightcraftApp) -> Option<u64> {
-    use crate::state::ViewMode;
-    let one = matches!(app.ui.view, ViewMode::Detail | ViewMode::Compare | ViewMode::Reference);
+    use crate::state::{RightPanel, ViewMode};
+    // (Survey is a view of several, but its Edit panel works on one)
+    let one = matches!(app.ui.view, ViewMode::Detail | ViewMode::Compare | ViewMode::Reference)
+        || (app.ui.view == ViewMode::Survey && app.ui.right == RightPanel::Edit);
     app.session.active().filter(|_| one).map(|id| id.0)
 }
 
