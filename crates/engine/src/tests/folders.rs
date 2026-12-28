@@ -770,14 +770,52 @@ fn removing_an_empty_made_folder_leaves_the_selection_alone() {
 fn a_made_folder_can_be_chosen_empty_and_undoing_its_creation_leaves_the_choice() {
     let dir = Scratch::new("made-source");
     let mut s = Session::new();
+    add(&mut s, &dir.path("elsewhere.jpg"));
     s.execute("folder.create", &json!({"parent": dir.path(""), "name": "b"})).unwrap();
     let r = s.execute("library.source", &json!({"kind": "libraryFolder", "path": dir.path("b")}));
     assert_eq!(r.as_ref().map(|r| r["count"].clone()).ok(), Some(json!(0)), "{r:?}");
     assert_eq!(s.visible().len(), 0);
     assert_eq!(s.source, LibrarySource::LibraryFolder, "an empty grid under the folder's own name, not everything");
     s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(s.visible().len(), 0);
+    assert_eq!(s.visible().len(), 1);
     assert_eq!((s.source, s.library_folder.as_deref()), (LibrarySource::All, None), "the folder is gone");
+}
+
+#[test]
+fn undoing_the_creation_of_a_browsed_folder_leaves_it_and_redo_shows_nothing_new() {
+    let dir = Scratch::new("made-browsed");
+    let mut s = Session::new();
+    s.execute("folder.create", &json!({"parent": dir.path(""), "name": "b"})).unwrap();
+    s.execute("library.browse", &json!({"path": dir.path("b")})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((s.source, s.browse.as_ref(), s.filter.folder.as_deref()), (LibrarySource::All, None, None));
+    // another folder browsed since: making the first one again moves nothing
+    s.execute("library.browse", &json!({"path": dir.path("")})).unwrap();
+    s.execute("library.source", &json!({"kind": "all"})).unwrap();
+    let filter = s.filter.clone();
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.filter, filter);
+}
+
+/// A folder made under another letter case of the library's own path is recorded under the library's spelling, so
+/// its row follows a rename. On a case-sensitive volume the flipped path is not a folder, so nothing is made there.
+#[test]
+fn a_folder_made_with_different_letter_case_in_the_library_path_follows_a_rename() {
+    let dir = Scratch::new("made-case");
+    let lib = dir.0.join("lib");
+    let mut s = Session::new();
+    s.open_library(&lib, false).unwrap();
+    std::fs::create_dir_all(lib.join("Originals")).unwrap();
+    let flipped = dir.0.join("LIB").join("Originals");
+    if !flipped.is_dir() {
+        return;
+    }
+    let r = s.execute("folder.create", &json!({"parent": flipped.to_string_lossy(), "name": "new"})).unwrap();
+    let made = lib.join("Originals").join("new");
+    assert_eq!(Path::new(r["path"].as_str().unwrap()), made);
+    s.execute("folder.rename", &json!({"path": made.to_string_lossy(), "name": "Beach"})).unwrap();
+    assert_eq!(rows_for(&mut s, &lib.join("Originals").join("Beach").to_string_lossy()).len(), 1);
+    assert!(rows_for(&mut s, &made.to_string_lossy()).is_empty());
 }
 
 /// Every row of `library.folders` for `path` (a folder spelled any way), at any depth, as

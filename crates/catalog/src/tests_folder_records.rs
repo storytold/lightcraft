@@ -327,6 +327,37 @@ fn the_made_flag_follows_a_moved_folder_and_keeps_the_label_it_has() {
 }
 
 #[test]
+fn an_unlabeled_made_folder_located_at_a_labelled_one_keeps_both() {
+    let mut c = library();
+    let op = c.folder_made_op("/pics/new");
+    c.apply(op).unwrap();
+    label(&mut c, "/pics/home", Some(ColorLabel::Red));
+    let before = c.to_snapshot();
+    let ops = c.folder_records_located("/pics/new", "/pics/home");
+    let undo = c.apply(Op::Batch { ops }).unwrap();
+    assert_eq!(c.folder_color_label("/pics/home"), Some(ColorLabel::Red), "the carried record says no label");
+    assert!(c.holds_made_folder("/pics/home"));
+    assert_eq!(c.folder_record("/pics/new"), None);
+    c.apply(undo).unwrap();
+    assert_eq!(c.to_snapshot(), before);
+}
+
+#[test]
+fn a_labelled_folder_located_at_a_made_one_keeps_both() {
+    let mut c = library();
+    label(&mut c, "/pics/trip", Some(ColorLabel::Red));
+    let op = c.folder_made_op("/pics/new");
+    c.apply(op).unwrap();
+    let before = c.to_snapshot();
+    let ops = c.folder_records_located("/pics/trip", "/pics/new");
+    let undo = c.apply(Op::Batch { ops }).unwrap();
+    assert_eq!(c.folder_color_label("/pics/new"), Some(ColorLabel::Red));
+    assert_eq!(c.folder_record("/pics/new").and_then(|r| r.made.as_deref()), Some("/pics/new"), "the row there stays");
+    c.apply(undo).unwrap();
+    assert_eq!(c.to_snapshot(), before);
+}
+
+#[test]
 fn a_made_folders_spelling_follows_a_rename_that_keeps_its_identity() {
     // (on Windows `new` → `New` is one folder: keys are lower case; here a spelling that reads the same)
     let mut c = library();

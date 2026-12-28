@@ -874,9 +874,11 @@ impl Session {
     }
 
     /// The last scan ([`Session::folder_changes`]) if it is of folder `path` and still current:
-    /// the folder holds the same photos, none of them changed, and the library's imported profiles
-    /// (which the scan read the sidecars in) are the ones it had. What the person was shown is what
-    /// gets done. Used once. (Changes elsewhere in the library don't matter.) What the app fills in by itself doesn't
+    /// the folder is still in the folder list (it holds photos, or was made through LightCraft and
+    /// not removed from the library since), it holds the same photos, none of them changed, and the
+    /// library's imported profiles (which the scan read the sidecars in) are the ones it had. What
+    /// the person was shown is what gets done. Used once. (Changes elsewhere in the library don't
+    /// matter.) What the app fills in by itself doesn't
     /// count, regions the background detector made among it, but any change to those regions through an undo step (a user's resize or
     /// removal, a manual Detect Faces, an undo or a redo) does, also when it came while the scan ran.
     pub fn take_folder_changes(&mut self, path: &str) -> Option<FolderChanges> {
@@ -890,8 +892,11 @@ impl Session {
         now.sort();
         then.sort();
         // (the scan read the sidecars in the profiles the library had: an import or deletion since changes what is news)
+        // (an empty made folder removed from the library since holds the same photos, none, but a new scan of it
+        // would be refused)
         let unchanged = *c.luts == *self.lut_profiles
             && now == then
+            && (!now.is_empty() || self.catalog.holds_made_folder(path))
             && c.seen.iter().all(|p| c.detector_edits.get(&p.id).copied().unwrap_or(0) == region_edits(self, p.id))
             && c.seen.iter().all(|p| self.catalog.photo(p.id).is_some_and(|q| same_for_sync(p, q)));
         unchanged.then_some(c)

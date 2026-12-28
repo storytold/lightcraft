@@ -354,6 +354,18 @@ fn a_folder_made_in_the_library_can_be_synchronized_before_it_holds_a_photo() {
     assert!(s.execute("folder.scanChanges", &json!({"path": dir.path("nowhere")})).is_err(), "a folder the library never listed is still refused");
 }
 
+#[test]
+fn a_kept_scan_of_an_empty_made_folder_is_stale_once_the_folder_is_removed_from_the_library() {
+    let dir = Scratch::new("made-removed");
+    let mut s = Session::new().with_fs();
+    s.execute("folder.create", &json!({"parent": dir.path(""), "name": "fresh"})).unwrap();
+    write_png(&dir.path("fresh/a.png"), 7);
+    scan(&mut s, &dir.path("fresh"));
+    s.execute("library.removeFolder", &json!({"path": dir.path("fresh")})).unwrap();
+    assert!(s.execute("folder.synchronize", &json!({"path": dir.path("fresh"), "scanned": true})).is_err());
+    assert_eq!(s.catalog.photos().count(), 0, "nothing came into the removed folder");
+}
+
 #[cfg(windows)]
 #[test]
 fn importing_and_synchronizing_with_different_windows_separators_keeps_photo_identity() {

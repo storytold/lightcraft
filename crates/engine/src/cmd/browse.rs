@@ -430,7 +430,9 @@ fn create_folder(s: &mut Session, p: &Value) -> Result<Value> {
     // (the library keeps absolute paths only: a relative `parent` is taken from the working folder, and
     // `..` is read as the system reads it, so what is recorded is the folder that is made)
     let parent = crate::import::browse_path(Path::new(parent)).map_err(|e| bad(C, format!("{parent}: {e}")))?;
-    let path = parent.join(name).to_string_lossy().to_string();
+    // inside the open library, the library's own spelling, as a rename or move looks the folder up
+    let parent = rewrite_case_only_library_path(s, &parent.to_string_lossy());
+    let path = Path::new(&parent).join(name).to_string_lossy().to_string();
     if Path::new(&path).exists() {
         return Err(bad(C, format!("{path} already exists: choose another name")));
     }
@@ -580,8 +582,13 @@ fn rest_under(path: &Path, from: &Path, fold_case: bool) -> Option<PathBuf> {
     path.strip_prefix(from).ok().map(|rel| rel.to_path_buf()).or_else(|| fold_case.then(|| strip_prefix_ignore_case(path, from)).flatten())
 }
 
-/// After a folder moved from `from` to `to`: a browsed folder at or below it follows.
+/// After a folder moved from `from` to `to`: a browsed folder at or below it follows. An empty
+/// `to` is a folder removed (its creation undone): what showed it is forgotten. An empty `from` is
+/// one made again (redo): nothing was showing it.
 pub(crate) fn follow_folder(s: &mut Session, from: &str, to: &str) {
+    if from.is_empty() {
+        return;
+    }
     // a library folder chosen at or below it follows too, as a source or as a filter
     // letter case in a library prefix may differ; a folder outside the library is matched as written
     let fold_case = s.library.as_ref().is_some_and(|l| Path::new(from).starts_with(&l.dir));
@@ -592,9 +599,20 @@ pub(crate) fn follow_folder(s: &mut Session, from: &str, to: &str) {
         follow_library_folder(&mut f.library_folder, from, to, fold_case);
         follow_library_folder(&mut f.folder, from, to, fold_case);
     }
+    // a filter put aside that only chose the removed folder has nothing left to bring back
+    if to.is_empty() && s.shelved_filter.as_ref() == Some(&lightcraft_catalog::Filter::default()) {
+        s.shelved_filter = None;
+    }
     if let Some(b) = &mut s.browse
         && let Some(rel) = rest_under(Path::new(&b.path), Path::new(from), fold_case)
     {
+        if to.is_empty() {
+            s.browse = None;
+            if s.source == LibrarySource::Folder {
+                s.source = LibrarySource::All;
+            }
+            return;
+        }
         b.path = if rel.as_os_str().is_empty() { to.to_string() } else { Path::new(to).join(rel).to_string_lossy().to_string() };
         // with filters off the filter stays empty: Cmd+L brings back the one put aside
         if s.shelved_filter.is_none() {
@@ -604,9 +622,9 @@ pub(crate) fn follow_folder(s: &mut Session, from: &str, to: &str) {
     }
 }
 
-/// A chosen library folder at or below `from` becomes the same place below `to`. Compared the
-/// way the filter does, by folder identity, so a differently spelled choice is not widened to
-/// the folder itself.
+/// A chosen library folder at or below `from` becomes the same place below `to`, or no choice
+/// when `to` is empty (the folder was removed, not moved). Compared the way the filter does, by
+/// folder identity, so a differently spelled choice is not widened to the folder itself.
 fn follow_library_folder(chosen: &mut Option<String>, from: &str, to: &str, fold_case: bool) {
     let Some(c) = chosen.as_deref() else { return };
     let rest = lightcraft_catalog::query::folder_rest(c, from).or_else(|| {
@@ -616,7 +634,7 @@ fn follow_library_folder(chosen: &mut Option<String>, from: &str, to: &str, fold
     });
     if let Some(rest) = rest {
         // joined by the platform, so the result is spelled like `to` and like a path read from disk
-        *chosen = Some(rest.iter().fold(PathBuf::from(to), |p, name| p.join(name)).to_string_lossy().to_string());
+        *chosen = (!to.is_empty()).then(|| rest.iter().fold(PathBuf::from(to), |p, name| p.join(name)).to_string_lossy().to_string());
     }
 }
 

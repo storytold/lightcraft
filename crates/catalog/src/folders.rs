@@ -267,7 +267,8 @@ impl Catalog {
     /// [`Catalog::folder_records_follow`] for a folder located where it already is on disk
     /// (`folder.updateLocation`): nothing arrived at `to`, the library only learned that the
     /// folder is there. So what it knows about folders at or below `to` (other folders of the
-    /// library there) stays; a record carried over replaces the one at the same place.
+    /// library there) stays; a record carried over onto one of them is merged with it: what the
+    /// carried record says wins, what it does not say keeps the value already there.
     pub fn folder_records_located(&self, from: &str, to: &str) -> Vec<Op> {
         self.folder_records_carried(from, to, false)
     }
@@ -281,7 +282,7 @@ impl Catalog {
         }
         // a folder located below itself: what is already at or below `to` belongs to the folders
         // of the library there, not to the folder located, so it is neither carried nor cleared
-        // (the record of `from` itself still lands at `to`, replacing the one there)
+        // (the record of `from` itself still lands at `to`, merged with the one there)
         let nested = !clear_destination && key_within(&dest, &root);
         let carried = |k: &str| key_within(k, &root) && !(nested && key_within(k, &dest));
         let moved: Vec<(String, FolderRecord)> = self
@@ -300,7 +301,18 @@ impl Catalog {
                     let base = to.trim_end_matches(['/', '\\']);
                     record.made = Some(if rest.is_empty() { base.to_string() } else { format!("{base}/{}", rest.join("/")) });
                 }
-                Some((folder_key(&path), record))
+                let key = folder_key(&path);
+                // located: the record already at that place is about the folder that is there, so it
+                // fills what the carried one does not say (one that is being carried away itself is
+                // about a folder that was not there)
+                if !clear_destination
+                    && !carried(&key)
+                    && let Some(there) = self.folder_records.get(&key)
+                {
+                    record.label = record.label.or(there.label);
+                    record.made = record.made.or_else(|| there.made.clone());
+                }
+                Some((key, record))
             })
             .collect();
         // what was known at the old place goes, and so does what is left at the new one (also

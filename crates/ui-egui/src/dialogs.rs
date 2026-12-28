@@ -2557,8 +2557,8 @@ fn lightroom_catalog_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
 /// The body of the RemoveFolder dialog.
 fn remove_folder_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     let Dialog::RemoveFolder { name, count, path, disk } = dlg else { return };
-    // a folder made through LightCraft (or one above it) that holds no photo: only its row goes
-    if *count == 0 && !*disk {
+    // a folder made through LightCraft, or a folder or disk above one, that holds no photo: only rows go
+    if *count == 0 {
         ui.label(crate::i18n::tr_format!("Remove “{name}” from the library?", name = name));
         ui.label(egui::RichText::new(path.as_str()).color(t.text_dim));
         ui.label(egui::RichText::new(crate::i18n::tr("It holds no photos in the library; nothing on disk is touched.")).color(t.text_dim));
