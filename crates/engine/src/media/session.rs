@@ -603,10 +603,8 @@ impl crate::Session {
         let p = self.catalog.photo(id)?;
         // The proxy can still be decoded in memory after a build invalidated its availability.
         let (key, original) = self.view_keys_for(p, apply_crop, Some(&job.source));
-        let (other, other_original) = self.view_keys_for(p, !apply_crop, Some(&job.source));
         job.view_cache = Some((self.media.rendered.clone(), key));
         job.original_keys.view = original;
-        job.original_keys.other_view = [Some(other), other_original];
         job.original_keys.views_outdated = self.media.decoded_shape_differs(p);
         Some(job)
     }
@@ -857,9 +855,8 @@ impl crate::Session {
         if let Some(info) = self.cache_source(r) {
             self.learn_as_shot_wb(r.photo, info);
         }
-        if r.loaded.is_some() || r.decoded.is_some() {
-            self.drop_outdated_views(r.photo);
-        }
+        // (also after a render from a picture in memory: it may be of other settings than the one that found the difference)
+        self.drop_outdated_views(r.photo);
     }
 
     /// Photo `id`'s original decoded to `shape`, on a worker whose job had `source_key`. (A decode of the file as it was
@@ -874,19 +871,38 @@ impl crate::Session {
     /// a build lists as `wrongSize` then says so everywhere, and none of its older views is shown.
     pub(crate) fn learn_built_shapes(&mut self) {
         let found = std::mem::take(&mut *self.media.built_shapes.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-        for (id, source_key, shape) in found {
-            self.learn_shape(id, source_key, shape);
+        for (id, source_key, shape) in &found {
+            self.learn_shape(*id, *source_key, *shape);
+        }
+        for (id, ..) in found {
             self.drop_outdated_views(id);
         }
     }
 
+    /// The photos with the content the catalog has for `p`, `p` too: with the same settings, they share their views.
+    fn of_same_content<'a>(&'a self, p: &Photo) -> impl Iterator<Item = &'a Photo> + 'a {
+        let content = content_key(p);
+        self.catalog.photos().map(|o| &**o).filter(move |o| content_key(o) == content)
+    }
+
+    /// Whether what is kept of photo `p`'s file, as the catalog has it, is another photo's too: one with the same content
+    /// in a file of its own, not known to be another by now. That photo may be offline and have nothing else to show.
+    fn views_shared(&self, p: &Photo) -> bool {
+        self.of_same_content(p).any(|o| o.source != p.source && !self.media.decoded_shape_differs(o))
+    }
+
     /// Drop the views kept of photo `id` as it is edited now when its file turned out to be another than they were made
-    /// from: a thumbnail may be what finds it, and a later session would show them until it decodes the file.
+    /// from: a thumbnail may be what finds it, and a later session would show them until it decodes the file. While
+    /// another photo needs them ([`Self::views_shared`]) they stay, and only photo `id` doesn't show them; once the last
+    /// of those photos turns out to have another file too, the views of all of them go.
     fn drop_outdated_views(&self, id: PhotoId) {
-        let Some(p) = self.catalog.photo(id).filter(|p| self.media.decoded_shape_differs(p)) else { return };
+        let Some(p) = self.catalog.photo(id).filter(|p| self.media.decoded_shape_differs(p) && !self.views_shared(p)) else { return };
         let cache = &self.media.rendered;
-        for (own, original) in [true, false].map(|apply_crop| self.view_keys(p, apply_crop)) {
-            original.into_iter().chain([own]).for_each(|key| cache.remove_at(cache.generation(), key));
+        for outdated in self.of_same_content(p).filter(|o| self.media.decoded_shape_differs(o)) {
+            self.media.drop_earlier(outdated.id);
+            for (own, original) in [true, false].map(|apply_crop| self.view_keys(outdated, apply_crop)) {
+                original.into_iter().chain([own]).for_each(|key| cache.remove_at(cache.generation(), key));
+            }
         }
     }
 

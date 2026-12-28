@@ -217,10 +217,18 @@ impl DecodedShape {
     }
 }
 
-/// The shapes a photo's original decoded to since its sources were last forgotten ([`super::MediaCache::forget`]), each
-/// once, with the tick it was last learnt at and in that order. All of them count: a decode of the file as it was, that
-/// comes in late, says nothing against one that found another file there.
-pub(super) type KnownShapes = Arc<std::sync::Mutex<Vec<(DecodedShape, u64)>>>;
+/// What a photo's original decoded to since its sources were last forgotten ([`super::MediaCache::forget`]).
+#[derive(Default)]
+pub(super) struct Known {
+    /// Each shape once, with the tick it was last learnt at and in that order. All of them count: a decode of the file
+    /// as it was, that comes in late, says nothing against one that found another file there.
+    pub(super) shapes: Vec<(DecodedShape, u64)>,
+    /// What is kept of the earlier file may go: the session found that no other photo needs it
+    /// ([`super::MediaCache::drop_earlier`]).
+    pub(super) droppable: bool,
+}
+
+pub(super) type KnownShapes = Arc<std::sync::Mutex<Known>>;
 
 /// Tells a render job, while it runs, that its photo's file was found to be another than the catalog has. A job made
 /// before that may still render the earlier file.
@@ -246,8 +254,15 @@ impl ShapeWatch {
 
     /// Whether the photo's file is known to be another by now.
     pub(crate) fn file_is_another(&self) -> bool {
+        self.another().is_some()
+    }
+
+    /// [`Self::file_is_another`], with whether what is kept of the earlier file may go ([`Known::droppable`]).
+    fn another(&self) -> Option<bool> {
         let known = self.known.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        known.iter().any(|(shape, learnt)| self.after.is_none_or(|after| *learnt > after) && !shape.fits(self.stored, self.develops_raw))
+        let another =
+            |(shape, learnt): &(DecodedShape, u64)| self.after.is_none_or(|after| *learnt > after) && !shape.fits(self.stored, self.develops_raw);
+        known.shapes.iter().any(another).then_some(known.droppable)
     }
 
     /// Keep a job's picture in `cache` under `key` with `put`. `None`, and nothing is kept, when the picture has the
@@ -265,8 +280,10 @@ impl ShapeWatch {
             return None;
         }
         let kept = put();
-        if fits && self.file_is_another() {
-            cache.remove_at(generation, key);
+        if let Some(droppable) = self.another().filter(|_| fits) {
+            if droppable {
+                cache.remove_at(generation, key);
+            }
             return None;
         }
         Some(kept)

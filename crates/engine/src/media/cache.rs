@@ -418,15 +418,22 @@ impl MediaCache {
     pub(crate) fn decoded_shape_differs(&self, p: &Photo) -> bool {
         let Some(known) = self.shapes.get(&p.id) else { return false };
         let known = known.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let first = if p.preview_only.is_some() { known.len().saturating_sub(1) } else { 0 };
-        known.iter().skip(first).any(|(shape, _)| !shape.fits((p.width as usize, p.height as usize), p.develops_raw()))
+        let first = if p.preview_only.is_some() { known.shapes.len().saturating_sub(1) } else { 0 };
+        known.shapes.iter().skip(first).any(|(shape, _)| !shape.fits((p.width as usize, p.height as usize), p.develops_raw()))
     }
 
     /// Photo `id`'s original decoded to `shape`.
     pub(super) fn learn_shape(&mut self, id: PhotoId, shape: super::DecodedShape) {
         let mut known = self.shapes.entry(id).or_default().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        known.retain(|(k, _)| *k != shape);
-        known.push((shape, lightcraft_preview::next_tick()));
+        known.shapes.retain(|(k, _)| *k != shape);
+        known.shapes.push((shape, lightcraft_preview::next_tick()));
+    }
+
+    /// No other photo needs what is kept of photo `id`'s earlier file: its render jobs under way remove that too.
+    pub(super) fn drop_earlier(&self, id: PhotoId) {
+        if let Some(known) = self.shapes.get(&id) {
+            known.lock().unwrap_or_else(std::sync::PoisonError::into_inner).droppable = true;
+        }
     }
 
     /// What tells a render job of photo `p` that its file is another ([`super::ShapeWatch`]).

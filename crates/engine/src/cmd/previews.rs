@@ -575,14 +575,10 @@ fn wait_in_line(s: &Session, c: &str, p: &Value, what: &str, busy: bool, request
     Some(s.activity.enqueue(kind, label, request.clone()).map(|(id, place)| json!({"queued": id, "place": place})).map_err(|e| bad(c, e)))
 }
 
-/// Drop the `views` kept of photo `id`, and list it as [`PreviewBuild::wrong_size`]: its stored size doesn't match its file.
-fn leave_views_out(
-    views: &[(Arc<lightcraft_preview::PreviewCache>, u64, lightcraft_preview::Hash128)],
-    id: lightcraft_catalog::PhotoId,
-    build: Option<&PreviewBuild>,
-) {
+/// List photo `id` as [`PreviewBuild::wrong_size`]: its stored size doesn't match its file. (What was kept of it before,
+/// the session drops: [`Session::learn_built_shapes`].)
+fn list_wrong_size(id: lightcraft_catalog::PhotoId, build: Option<&PreviewBuild>) {
     log::warn!("building previews: no view of photo {} is kept: its stored size doesn't match its file (Reload from Disk)", id.0);
-    views.iter().for_each(|(cache, generation, key)| cache.remove_at(*generation, *key));
     if let Some(build) = build {
         let mut listed = build.wrong_size.lock().unwrap_or_else(PoisonError::into_inner);
         if !listed.contains(&id.0) {
@@ -598,8 +594,6 @@ fn leave_views_out(
 pub(crate) fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&PreviewBuild>, force: bool) -> Option<bool> {
     let mut decoded: Option<crate::media::DecodedSource> = None;
     let mut ok = true;
-    // (of the view's job, which the thumbnail's may come before, and a cancel then leaves out)
-    let views: Vec<_> = jobs.iter().flat_map(|j| j.kept_views().map(|(cache, key)| (cache.clone(), j.cache_generation, key))).collect();
     let mut outdated = false;
     for mut j in jobs {
         // between a photo's own previews too (a cancelled 1:1 view skips its grid thumbnail)
@@ -650,12 +644,11 @@ pub(crate) fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&Preview
             log::warn!("building previews: the grid thumbnail could not be kept");
             ok = false;
         }
-        // (the view of a photo whose stored size is wrong isn't kept, as for the loupe, nor is one from before, which
-        // shows the file that was there then; that is no failure, but the build says so, whichever job finds it, or a
-        // render of the session's meanwhile)
+        // (the view of a photo whose stored size is wrong isn't kept, as for the loupe; that is no failure, but the build
+        // says so, whichever job finds it, or a render of the session's meanwhile)
         if !outdated && (!fits || shapes.file_is_another()) {
             outdated = true;
-            leave_views_out(&views, r.photo, build);
+            list_wrong_size(r.photo, build);
         }
         let keep = keep.filter(|_| !outdated);
         if let (Some(((cache, key), generation, photo, requested)), Ok(img)) = (keep, r.rendered.as_ref()) {
@@ -672,7 +665,7 @@ pub(crate) fn run_photo_cancellable(jobs: Vec<RenderJob>, build: Option<&Preview
                 }
             } else if kept.is_none() {
                 outdated = true;
-                leave_views_out(&views, photo, build);
+                list_wrong_size(photo, build);
             } else {
                 if cache.generation() == generation {
                     log::warn!("building previews: the view preview could not be written to the cache folder");

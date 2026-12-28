@@ -118,7 +118,9 @@ fn the_view_of_the_earlier_file_is_dropped() {
         let before = s.loupe_job(id, 400, 400, true).unwrap();
         let (cache, key) = before.view_cache.clone().unwrap();
         assert!(cache.get(key).is_some() && before.cached_view().is_none(), "{found_by}");
-        let shown = before.run().rendered.unwrap().image;
+        let shown = before.run();
+        s.accept(&shown);
+        let shown = shown.rendered.unwrap().image;
         assert!(shown.width > shown.height && cache.get(key).is_none(), "{found_by}");
     }
 }
@@ -278,7 +280,7 @@ fn a_build_cancelled_after_the_thumbnail_still_lists_the_photo() {
     let (cache, key) = view.view_cache.clone().unwrap();
     assert!(view.run().rendered.is_ok() && cache.get(key).is_some());
 
-    let build = crate::cmd::previews::PreviewBuild::default();
+    let build = crate::cmd::previews::PreviewBuild { shapes: s.media.built_shapes.clone(), ..Default::default() };
     let cancel = build.cancel.clone();
     s.media.file_loader = Some(Arc::new(move |_, _, _| {
         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -290,7 +292,88 @@ fn a_build_cancelled_after_the_thumbnail_still_lists_the_photo() {
     assert!(jobs.len() == 2 && jobs[0].view_cache.is_none(), "the thumbnail comes first");
     assert_eq!(crate::cmd::previews::run_photo_cancellable(jobs, Some(&build), true), None);
     assert_eq!(build.json()["wrongSize"], json!([id.0]));
+    s.learn_built_shapes();
     assert!(cache.get(key).is_none());
+}
+
+/// Two photos of the same picture, each in a file of its own, share the views kept of it. When the file of one turns out
+/// to be another by now, that photo no longer shows them, but the other one, offline, still does; an undo changes
+/// neither. Once the other's file was replaced too, nothing needs them and they go.
+#[test]
+fn a_view_that_another_photo_shares_stays_for_that_photo() {
+    let dir = TestDir::new("crop-shared-view");
+    for found_by in ["loupe", "whole view", "thumbnail", "build", "late render"] {
+        let files = ["replaced", "offline"].map(|name| dir.join(format!("{found_by} {name}.png")));
+        std::fs::write(&files[0], png(1200, 1800)).unwrap();
+        std::fs::write(&files[1], png(1000, 1500)).unwrap();
+        let mut s = Session::new().with_fs();
+        let paths = files.each_ref().map(|f| f.to_string_lossy());
+        let r = s.execute("library.import", &json!({"paths": paths})).unwrap();
+        let [replaced, offline] = [0, 1].map(|i| lightcraft_catalog::PhotoId(r["imported"][i].as_u64().unwrap()));
+        // (an import leaves a file with content it knows out; a reload doesn't)
+        std::fs::copy(&files[0], &files[1]).unwrap();
+        s.execute("photo.reload", &json!({"ids": [offline.0]})).unwrap();
+        let mut shared = Vec::new();
+        for apply_crop in [true, false] {
+            let view = s.loupe_job(offline, 400, 400, apply_crop).unwrap();
+            shared.push(view.view_cache.clone().unwrap());
+            assert!(view.run().rendered.is_ok());
+            let own = s.loupe_job(replaced, 400, 400, apply_crop).unwrap();
+            assert!(own.view_cache.as_ref().unwrap().1 == shared.last().unwrap().1 && own.cached_view().is_some(), "{found_by}");
+        }
+        let still_shown = |s: &mut Session, what: &str| {
+            for apply_crop in [true, false] {
+                assert!(s.loupe_job(replaced, 400, 400, apply_crop).unwrap().cached_view().is_none(), "{found_by}, {what}");
+                let shown = s.loupe_job(offline, 400, 400, apply_crop).unwrap().run().rendered.unwrap().image;
+                assert!(shown.width < shown.height, "{found_by}, {what}: {} × {}", shown.width, shown.height);
+            }
+            assert!(s.stored_shape_is_wrong(replaced) && !s.stored_shape_is_wrong(offline), "{found_by}, {what}");
+        };
+
+        let find = |s: &mut Session, id, found_by| match found_by {
+            "build" => {
+                let params = json!({"size": "standard", "edge": 1200, "ids": [id], "wait": true, "force": true});
+                assert_eq!(s.execute("library.buildPreviews", &params).unwrap()["wrongSize"], json!([id]));
+            }
+            _ => {
+                let id = lightcraft_catalog::PhotoId(id);
+                let job = match found_by {
+                    "loupe" | "late render" => s.loupe_job(id, 1200, 1200, true),
+                    "whole view" => s.loupe_job(id, 1200, 1200, false),
+                    _ => s.thumb_job(id, 64),
+                };
+                let r = job.unwrap().run();
+                assert!(r.rendered.is_ok(), "{found_by}");
+                s.accept(&r);
+            }
+        };
+        std::fs::remove_file(&files[1]).unwrap();
+        s.media.forget(offline);
+        if found_by == "late render" {
+            // (it read the file before the other picture took its place)
+            let earlier = s.loupe_job(replaced, 1200, 1200, true).unwrap().run_staged(&mut |_| {
+                std::fs::write(&files[0], png(1800, 1200)).unwrap();
+                find(&mut s, replaced.0, found_by);
+                Ok(false)
+            });
+            s.accept(&earlier);
+        } else {
+            std::fs::write(&files[0], png(1800, 1200)).unwrap();
+            s.media.forget(replaced);
+            find(&mut s, replaced.0, found_by);
+        }
+        still_shown(&mut s, "found");
+        s.selection = crate::Selection { ids: vec![replaced], active: Some(replaced) };
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        still_shown(&mut s, "undone");
+
+        std::fs::write(&files[1], png(1800, 1200)).unwrap();
+        s.media.forget(offline);
+        // (the thumbnail made of the other photo's new file is kept for this one too, and says nothing about its file)
+        find(&mut s, offline.0, if found_by == "thumbnail" { "loupe" } else { found_by });
+        assert!(shared.iter().all(|(cache, key)| cache.get(*key).is_none()), "{found_by}: both replaced");
+    }
 }
 
 /// A picture only a little off the stored shape is told by its own size: a thumbnail made after the preview, too small
