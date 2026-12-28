@@ -25,9 +25,9 @@
 //! layout is assumed (v2 at [`CGROUP_ROOT`], v1 at `CGROUP_ROOT/memory`); when it can be read and
 //! lists no cgroup mount, there is no cgroup file system to read and so no limit.
 //!
-//! Std only, and never panics: a missing, unreadable or malformed file, or a failed Windows call,
-//! means "no limit known there". The parsing takes file contents and a root directory, so it is tested on synthetic
-//! trees ([`cgroup_memory_at`]).
+//! Std only but for those Windows calls, and never panics: a missing, unreadable or malformed file,
+//! or a failed Windows call, means "no limit known there". The parsing takes file contents and a root
+//! directory, so it is tested on synthetic trees ([`cgroup_memory_at`]).
 #![forbid(unsafe_code)]
 
 use std::path::{Path, PathBuf};
