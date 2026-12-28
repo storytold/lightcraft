@@ -7,7 +7,7 @@ use crate::wb_sample::{WbLoadJob, WbLoaded, WbSourceKey};
 
 /// Every render uses the same interpretation, including original-cache fallback
 /// and relative white balance. Keep the existing decoder-specific ORF identity.
-fn render_interpretation(p: &Photo, settings: &DevelopSettings) -> u64 {
+pub(super) fn render_interpretation(p: &Photo, settings: &DevelopSettings) -> u64 {
     // (what earlier versions kept of a turned photo with the camera's local tone mapping has it in the wrong places
     // (#7278): only the photos that use it are rendered again)
     let local_tone = if settings.profile.camera_local_tone && p.develops_raw() { 0x7278_0000_0000_0001 } else { 0 };

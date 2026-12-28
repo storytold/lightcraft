@@ -926,3 +926,29 @@ fn a_kept_embedded_thumbnail_is_shown_without_asking_whether_the_original_is_onl
     assert!(s.quick_thumb_job(&job).unwrap().run().rendered.is_ok());
     assert_eq!(ASKED.load(SeqCst), 0, "the file was not looked at");
 }
+
+/// Issue #7278: a raw developed from its sensor data with the camera's local tone mapping on has another
+/// interpretation (so other thumbnail, loupe and variant keys) than before; every other photo keeps its own.
+#[test]
+fn the_camera_local_tone_changes_the_keys_of_a_developed_raw_only() {
+    use super::session::render_interpretation;
+    let off = DevelopSettings::default();
+    let mut on = off.clone();
+    on.profile.camera_local_tone = true;
+    let photo = |format: &str, kind: MediaKind, preview_only: Option<&str>| {
+        let mut p = Photo::new(PhotoId(1), Source::File { path: format!("a.{format}") }, format, format, 6000, 4000, "2026-01-01");
+        p.kind = kind;
+        p.preview_only = preview_only.map(str::to_string);
+        p
+    };
+    // (a raw with a decoder of its own, ORF, and one without)
+    for format in ["DNG", "ORF"] {
+        let raw = photo(format, MediaKind::Raw, None);
+        assert_ne!(render_interpretation(&raw, &on), render_interpretation(&raw, &off), "{format}: developed from the sensor");
+        let embedded = photo(format, MediaKind::Raw, Some("a preview"));
+        assert_eq!(render_interpretation(&embedded, &on), render_interpretation(&embedded, &off), "{format}: shown from its preview");
+    }
+    let jpeg = photo("JPEG", MediaKind::Image, None);
+    assert_eq!(render_interpretation(&jpeg, &on), render_interpretation(&jpeg, &off), "a rendered image");
+    assert_eq!(render_interpretation(&jpeg, &off), 0, "other photos keep their keys");
+}
