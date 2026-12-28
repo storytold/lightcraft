@@ -409,6 +409,10 @@
   been relinked to another raw and would have stayed as it was. Only copies on the photo's own file count now
   (issue #7207).
 
+### Virtual copies from a Lightroom catalog
+- A new virtual copy of a photo you already have no longer lists that photo's **History** steps and **Versions** as its
+  own.
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory
