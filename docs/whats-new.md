@@ -437,6 +437,10 @@
   been relinked to another raw and would have stayed as it was. Only copies on the photo's own file count now
   (issue #7207).
 
+### Read Metadata from File no longer applies a sidecar that isn't the photo's any more
+- If the sidecar naming preference changed while the files were read, or a raw with the photo's name was imported, the
+  photo got what the other sidecar said. It is now left as it is and listed as failed, to be read again (issue #7187).
+
 ### Open Original no longer holds up the window
 - Photo ▸ Edit In ▸ Open Original in Other Editor now looks for the original files in the background, so the window
   keeps answering while a sleeping or disconnected drive is asked; the editor starts when the check is done. A check
