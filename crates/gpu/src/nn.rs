@@ -69,6 +69,12 @@ pub(crate) fn dev() -> Result<&'static Dev, String> {
         Some(_) => None,
         None => Some(crate::exit::enter().ok_or(CLOSING)?),
     };
+    // a creation given up on is still in the driver: refuse now, without caching it (`init::refused`)
+    if DEV.get().is_none()
+        && let Some(why) = crate::init::refused()
+    {
+        return Err(why);
+    }
     DEV.get_or_init(create_device).as_ref().map_err(|e| e.clone())
 }
 

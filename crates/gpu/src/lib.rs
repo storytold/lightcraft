@@ -441,11 +441,20 @@ pub(crate) fn device() -> Option<&'static ctx::Gpu> {
 }
 
 /// Create the device (once; later calls return the first outcome), or `None` when creating it
-/// failed or the process is ending.
+/// failed or the process is ending. Also `None`, without creating or remembering anything, while
+/// another device's creation that was given up on is still in the driver ([`init::refused`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn create_device() -> Option<&'static ctx::Gpu> {
     // creating the device is a long call into the driver: not once the process is ending
     let _work = exit::enter()?;
+    // another device's creation, given up on, is still in the driver: not tried now, and not cached
+    // either (the refusal ends with that creation; the render device may be created after it)
+    if GPU.get().is_none()
+        && let Some(why) = init::refused()
+    {
+        log::debug!("gpu: not creating the render device now: {why}");
+        return None;
+    }
     GPU.get_or_init(|| {
         let Some(backends) = backend::compute_backends() else { return Err("disabled by LIGHTCRAFT_GPU_BACKEND=off".into()) };
         // on a thread of its own (under the crash sentinel, counted as GPU work), waited for at most
@@ -477,7 +486,8 @@ pub(crate) fn existing_device() -> Option<&'static ctx::Gpu> {
 /// (which other tests switch: `app.gpu`), and waits while the window's device is being adopted. So
 /// `None` means no render device can exist in this process any more: the environment switches the
 /// GPU off, creating the device failed, or the process is ending. Only then may a test create a
-/// device of its own without racing this one.
+/// device of its own without racing this one. (The exception is a creation given up on that is
+/// still in the driver: that makes this `None` for now, and the device may exist later.)
 ///
 /// What the caller does on the device is its own: [`wait_idle`] doesn't count it, and an error
 /// outside the caller's error scopes stops GPU rendering for the whole process.
@@ -879,6 +889,14 @@ pub fn adopt_window_device(device: wgpu::Device, queue: wgpu::Queue, info: wgpu:
         return Err("GPU rendering is off".into());
     }
     let _work = exit::enter().ok_or("LightCraft is closing")?;
+    // another device's creation, given up on, is still in the driver: neither the window's device nor
+    // one of our own is tried now, and the refusal is not cached (renders may create the device
+    // once that creation has left)
+    if GPU.get().is_none()
+        && let Some(why) = init::refused()
+    {
+        return Err(why);
+    }
     let mut declined = None;
     let g = GPU.get_or_init(|| {
         let adopted = if info.device_type == wgpu::DeviceType::Cpu {

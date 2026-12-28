@@ -14,7 +14,8 @@
 //! If the process exits while that work is still in flight, the marker stays and the next launch
 //! starts on the CPU. While an abandoned creation is still working, requests for other devices
 //! fail immediately with the same reason. The block lasts until all admitted creation threads
-//! have left the driver. A worker that returns after its caller times out leaks the late device.
+//! have left the driver, and callers must not cache it ([`refused`]): only the device whose own
+//! creation passed the limit stays unavailable. A worker that returns after its caller times out leaks the late device.
 //!
 //! The error scopes popped after creation (`scope.pop()`) need no limit: on native wgpu they
 //! resolve at once, and they are thread-local, so they could not move to another thread anyway.
@@ -121,6 +122,15 @@ impl StuckState {
 
 /// The process's stuck device creations (every kind of device: they share the driver).
 static STUCK: Stuck = Stuck::new();
+
+/// Why a device creation would be refused now without being tried (another creation, given up on,
+/// is still in the driver), or `None`. That refusal is temporary: a caller that keeps its device
+/// (or its failure) in a `OnceLock` must return it before `get_or_init`, so that it is not cached
+/// and the creation is tried again once the stuck one has left. (A creation given up on fails its
+/// own caller with the same reason; that failure is that device's own and is cached.)
+pub(crate) fn refused() -> Option<String> {
+    STUCK.lock().reason.clone()
+}
 
 /// An attempt's state, changed only under the [`Stuck`] lock.
 const WAITING: u8 = 0;
@@ -362,14 +372,18 @@ mod tests {
         static ACTIVE: Mutex<u32> = Mutex::new(0);
         let local = Local::new("busy", &STUCK, &GATE, &ACTIVE);
         let (release, blocked) = mpsc::channel::<()>();
+        let (entered_tx, entered) = mpsc::channel::<()>();
         let scope = local.scope();
         let r = within_20_s(move || {
             create_on(scope, Duration::from_millis(100), B, move || -> Result<u32, String> {
+                let _ = entered_tx.send(());
                 let _ = blocked.recv();
                 Ok(1)
             })
         });
         assert!(r.is_err(), "given up on");
+        // (the worker writes the marker when it starts, which on a busy machine may be after the limit)
+        entered.recv_timeout(Duration::from_secs(20)).expect("the creation never reached the driver");
         let marker = local.marker();
         assert!(marker.exists(), "the sentinel stays while the driver work runs");
         let text = std::fs::read_to_string(&marker).unwrap_or_default();

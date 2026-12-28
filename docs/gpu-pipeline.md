@@ -108,7 +108,9 @@ Overrides (read once at launch):
   without a GPU (below); the app never sets it.
 - `LIGHTCRAFT_GPU_INIT_TIMEOUT=<seconds>` (whole seconds, 1–3600; default 120): how long creating a
   compute device (rendering, AI Denoise, faces, SAM 3 for AI masks) may take, including kernels
-  compiled during initialization. See *Device creation time limit* below.
+  compiled during initialization. AI Denoise creates its device inside the card setup's own 30 s
+  limit, so a value above 30 gives it no extra time; only a shorter one makes it give up sooner. See
+  *Device creation time limit* below.
 
 **DX12 shader compiler (issue #471).** Every instance (window and compute) compiles DX12 shaders with
 FXC (`d3dcompiler_47.dll`, part of Windows; `lightcraft_gpu::backend::backend_options`). wgpu's
@@ -152,18 +154,24 @@ at most `LIGHTCRAFT_GPU_INIT_TIMEOUT` seconds (default 120: normally well under 
 seconds on a first run that compiles every kernel with FXC, and a slow driver compiler can take much
 longer). The desktop app waits off the UI thread. The limit also covers kernels compiled during
 initialization for rendering, faces and SAM 3, including the rendering kernels built on the window's
-device during `adopt_window_device`. Denoise compiles a model's kernels later under the card setup's
-separate 30 s limit (`set_up_card`, `crates/engine/src/denoise/gpu.rs`).
+device during `adopt_window_device`. AI Denoise is different: it creates its device and compiles its
+model's kernels inside the card setup's separate 30 s limit (`set_up_card`,
+`crates/engine/src/denoise/gpu.rs`), because the setup's first step is `nn::runner`, which creates the
+device. The setup gives up after 30 s whatever `LIGHTCRAFT_GPU_INIT_TIMEOUT` says, so a longer value does
+not extend denoise, and only a shorter one makes it give up sooner.
 The desktop window creates its own device outside the compute time limit (#410). DX12 adapter
 selection has its own 30 s deadline and marker scope (see *The window's renderer and its fallback* below).
 
 Past the limit that device is unavailable for the process. The reason
-`GPU device creation did not finish in 120 s (LIGHTCRAFT_GPU_INIT_TIMEOUT): …` appears where creation
-failures are reported (`perf.gpuReason`, the no-GPU notice, the log). The worker keeps its share of
+`GPU device creation did not finish in 120 s (LIGHTCRAFT_GPU_INIT_TIMEOUT): …` appears in Settings ▸
+Performance, Help ▸ System Info, `perf.gpuReason` and the log. The no-GPU notice does not show it: that
+notice is only for a machine where no graphics adapter was found. The worker keeps its share of
 the GPU work in flight and the crash sentinel while it is still inside the driver. Requests to create
 another kind of device fail immediately with the same reason until all admitted creation workers
-have left the driver. If a worker returns after its caller times out, it releases its marker scope
-and leaks any late device to avoid calling back into the driver.
+have left the driver. That refusal is temporary and is not remembered: the device it turned away
+is created on a later request, once the workers have left. Only the device whose own creation
+passed the limit stays unavailable for the process. If a worker returns after its caller times
+out, it releases its marker scope and leaks any late device to avoid calling back into the driver.
 
 **Quitting.** The devices are never dropped, and renders run on worker threads: a render still inside
 the driver while the process exits crashes there (a SIGSEGV in the NVIDIA Vulkan driver on Linux,
