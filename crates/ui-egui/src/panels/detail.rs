@@ -98,6 +98,9 @@ pub enum Gesture {
     SpotMove {
         spot: usize,
         source: bool,
+        /// `None` once something else (an undo, a script) ended the drag's undo step or changed its spot: the rest
+        /// of the drag moves nothing.
+        held: Option<retouch::HeldSpot>,
     },
     CropHandle {
         handle: u8,
