@@ -463,6 +463,12 @@ fn a_library_whose_defaults_cannot_be_restated_writes_whole_records_until_it_can
     let log = String::from_utf8(m.get(LOG).unwrap()).unwrap();
     assert!(log.contains("lens_blur"), "whole while the header can't give its default: {log}");
     assert!(j.snapshot(&c).is_err(), "still full");
+    // closing wants the snapshot that ends the whole records, but only for that: a close whose
+    // snapshot fails loses nothing, since the log holds every record (the snapshot is large
+    // enough that closing wouldn't rewrite it for any other reason)
+    j.policy.close_bytes = 0;
+    assert!(j.wants_snapshot_on_close());
+    assert!(j.snapshot_on_close_only_restates_header());
     let op = edit(&c, 0.6);
     c.apply(op.clone()).unwrap();
     j.append(&[op]).unwrap();
@@ -470,6 +476,7 @@ fn a_library_whose_defaults_cannot_be_restated_writes_whole_records_until_it_can
 
     DISK_FULL.store(false, std::sync::atomic::Ordering::SeqCst);
     j.snapshot(&c).unwrap();
+    assert!(!j.wants_snapshot_on_close() && !j.snapshot_on_close_only_restates_header(), "the header is whole again");
     assert_eq!(stated_defaults(&m), stored::base().1, "now states every setting");
     let op = edit(&c, 0.7);
     c.apply(op.clone()).unwrap();

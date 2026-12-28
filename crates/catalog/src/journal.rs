@@ -1985,8 +1985,19 @@ impl Journal {
     /// isn't left that long). Nothing is lost either way: what isn't compacted stays in the log
     /// and is replayed on open.
     pub fn wants_snapshot_on_close(&self) -> bool {
+        self.header_incomplete || self.wants_snapshot_on_close_apart_from_header()
+    }
+
+    /// Whether the closing snapshot is wanted only to restate a header that lacks a setting
+    /// (`header_incomplete`), and for no other reason in [`Self::wants_snapshot_on_close`]. The log
+    /// then holds everything, as whole records, so a snapshot that fails loses nothing: the caller
+    /// may close all the same, and the next open tries the restatement again.
+    pub fn snapshot_on_close_only_restates_header(&self) -> bool {
+        self.header_incomplete && !self.wants_snapshot_on_close_apart_from_header()
+    }
+
+    fn wants_snapshot_on_close_apart_from_header(&self) -> bool {
         self.behind.is_some()
-            || self.header_incomplete
             || self.snapshot_due
             || self.unwritten().is_some()
             || (self.log_records > 0 && (self.snapshot_bytes <= self.policy.close_bytes || self.policy.long(self.log_records, self.log_bytes)))
