@@ -2056,6 +2056,68 @@ fn open_original_refuses_anything_that_is_not_a_photo_file() {
     h.settle(SETTLE);
 }
 
+/// Issue #7163: the window doesn't wait for a slow drive while Open Original looks for the files. The editor starts
+/// when the check is done, what was left out is said, a control caller is answered with the outcome, and stopping the
+/// check opens nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn open_original_checks_the_files_off_the_window_thread() {
+    use crate::control::{ControlRequest, Outcome};
+    use lightcraft_catalog::{Op, Photo, Source};
+    const COMMAND: &str = "photo.openOriginalInExternal";
+    let dir = tempfile::tempdir().unwrap();
+    let opened: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let o = opened.clone();
+    let services = Services {
+        open_with: Some(Box::new(move |path: &str, _: &str| {
+            o.lock().unwrap().push(path.to_string());
+            Ok(())
+        })),
+        ..Default::default()
+    };
+    let mut session = lightcraft_engine::Session::with_demo().with_fs();
+    let mut record = |name: &str| {
+        let path = dir.path().join(name).to_string_lossy().into_owned();
+        let id = session.catalog.alloc_photo_id();
+        let p = Photo::new(id, Source::File { path: path.clone() }, name, "NEF", 60, 40, "2026-01-01T10:00:00");
+        session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        (id.0, path)
+    };
+    let (here, path) = record("DSC_0001.NEF");
+    let (gone, _) = record("DSC_0002.NEF");
+    std::fs::write(&path, b"raw sensor data").unwrap();
+    let mut app = LightcraftApp::new(session, services);
+    let ctx = egui::Context::default();
+
+    // the call returns before the editor starts, and a second one waits its turn
+    assert_eq!(app.run(COMMAND, json!({"ids": [here, gone]})).unwrap()["background"], true);
+    assert!(opened.lock().unwrap().is_empty(), "the files were looked at before the call returned");
+    assert!(app.run(COMMAND, json!({"ids": [here]})).is_err());
+    assert!(crate::tasks::wait(&mut app, &ctx, T));
+    assert_eq!(*opened.lock().unwrap(), std::slice::from_ref(&path));
+    let toast = app.ui.toast.take().map(|t| t.0).unwrap_or_default();
+    assert!(toast.contains("DSC_0001.NEF") && toast.contains("DSC_0002.NEF"), "what opened and what was left out: {toast}");
+
+    // a control caller is answered when it is done, with the outcome or the error
+    let ask = |app: &mut LightcraftApp, ids: serde_json::Value| {
+        let (request, reply) = ControlRequest::new("engine.execute", json!({"command": COMMAND, "params": {"ids": ids}}));
+        assert!(matches!(crate::control::handle(app, &ctx, &request), Outcome::Later));
+        assert!(crate::tasks::wait(app, &ctx, T));
+        reply.try_recv().unwrap()
+    };
+    let r = ask(&mut app, json!([here, gone]));
+    assert_eq!((&r["result"]["opened"][0]["id"], &r["result"]["skipped"][0]["id"]), (&json!(here), &json!(gone)), "{r}");
+    let r = ask(&mut app, json!([gone]));
+    assert!(r["ok"] == false && r["error"].as_str().is_some_and(|e| e.contains("missing")), "{r}");
+
+    // stopped from the activity list
+    let before = opened.lock().unwrap().len();
+    app.run(COMMAND, json!({"ids": [here]})).unwrap();
+    assert_eq!(app.session.activity.cancel_all(), 1);
+    assert!(crate::tasks::wait(&mut app, &ctx, T));
+    assert_eq!(opened.lock().unwrap().len(), before, "a stopped check opened the editor");
+}
+
 /// Issue #2551: a control or MCP client can't choose the program Edit In starts. `app` may only
 /// name the editor set in Settings ▸ External Editing again, or PhotoCraft: anything else is
 /// refused before a copy is made or anything starts, and `ui.set` changes neither setting.
