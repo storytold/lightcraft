@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use lightcraft_catalog::query::in_folder;
-use lightcraft_catalog::{Filter, Op, PhotoId, Sort, Source};
+use lightcraft_catalog::{Filter, Op, Photo, PhotoId, Sort, Source};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, str_param};
@@ -297,7 +297,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move to Folder",
             [],
             None,
-            "{folder, ids?, addToLibrary?: bool} — move the photos' files (default: the selection) with their XMP sidecars into `folder` on disk and relink them; virtual copies follow their master; across volumes the file is copied, verified and only then removed; never overwrites (a name taken in `folder` refuses the whole move); missing/offline photos are refused; Local photos move too, and join the library in the same step when `folder` is listed in library.folders or library photos move along (`addToLibrary` true or false decides it instead), else stay Local; one undo step (undo moves them back) → {moved, folder, added: Local photos added, local: photos that stay Local}",
+            "{folder, ids?, addToLibrary?: bool} — move the photos' files (default: the selection) with their XMP sidecars into `folder` on disk and relink them; virtual copies follow their master; across volumes the file is copied, verified and only then removed; never overwrites (a name taken in `folder` refuses the whole move); missing/offline photos are refused; Local photos move too, and join the library with their virtual copies in the same step when `folder` is listed in library.folders or library photos move along (`addToLibrary` true or false decides it instead), else stay Local; one undo step (undo moves them back) → {moved, folder, added: Local photos added, local: photos that stay Local}",
             always,
             move_to_folder
         ),
@@ -472,30 +472,35 @@ impl Clashes {
     }
 }
 
-/// The Local photos among `ids`, each once.
-fn local_among(s: &Session, ids: &[PhotoId]) -> Vec<PhotoId> {
-    let mut seen = HashSet::new();
-    ids.iter().copied().filter(|id| s.catalog.photo(*id).is_some_and(|ph| ph.local) && seen.insert(*id)).collect()
+/// The path of a photo's file (demo photos have none).
+fn file_of(ph: &Photo) -> Option<&str> {
+    match &ph.source {
+        Source::File { path } => Some(path),
+        Source::Demo { .. } => None,
+    }
+}
+
+/// The photos whose files move with `ids`: those, and the ones sharing a file with them (virtual copies).
+fn sharing_files<'a>(s: &'a Session, ids: &[PhotoId]) -> impl Iterator<Item = &'a Photo> {
+    let moving: HashSet<&str> = ids.iter().filter_map(|id| s.catalog.photo(*id).and_then(|ph| file_of(ph))).collect();
+    s.catalog.photos().map(|ph| &**ph).filter(move |ph| file_of(ph).is_some_and(|path| moving.contains(path)))
+}
+
+/// The Local photos whose files move with `ids`.
+fn local_moving(s: &Session, ids: &[PhotoId]) -> Vec<PhotoId> {
+    sharing_files(s, ids).filter(|ph| ph.local).map(|ph| ph.id).collect()
 }
 
 impl Session {
-    /// The Local photos among `ids` that join the library when `photo.moveToFolder` moves them to `folder`
-    /// without being told: all of them when Folders lists `folder` after the move, else none. It does when the
-    /// folder, or one inside it, holds library photos, or when one moves along: also a library photo not among
-    /// `ids` that shares its file with one that is (a virtual copy).
+    /// The Local photos that join the library when `photo.moveToFolder` moves `ids` to `folder` without being
+    /// told: all whose files move (virtual copies not among `ids` too) when Folders lists `folder` after the
+    /// move, else none. It does when the folder, or one inside it, holds library photos, or when one moves along.
     pub fn local_joining(&self, ids: &[PhotoId], folder: &str) -> Vec<PhotoId> {
-        let local = local_among(self, ids);
+        let local = local_moving(self, ids);
         if local.is_empty() {
             return local;
         }
-        fn path_of(ph: &lightcraft_catalog::Photo) -> Option<&str> {
-            match &ph.source {
-                Source::File { path } => Some(path),
-                Source::Demo { .. } => None,
-            }
-        }
-        let moving: HashSet<&str> = ids.iter().filter_map(|id| self.catalog.photo(*id).and_then(|ph| path_of(ph))).collect();
-        let along = self.catalog.photos().any(|ph| ph.in_library() && path_of(ph).is_some_and(|path| moving.contains(path)));
+        let along = sharing_files(self, ids).any(|ph| ph.in_library());
         let listed = Filter { library_folder: Some(folder.to_string()), ..Default::default() };
         if along || !self.catalog.query(&listed, &Sort::default()).is_empty() { local } else { Vec::new() }
     }
@@ -520,7 +525,7 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(bad(C, "no photos to move: select some or give ids"));
     }
-    let local = local_among(s, &ids);
+    let local = local_moving(s, &ids);
     let joining = match p.get("addToLibrary").and_then(Value::as_bool) {
         Some(true) => local.clone(),
         Some(false) => Vec::new(),

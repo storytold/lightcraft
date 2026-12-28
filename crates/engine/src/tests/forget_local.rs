@@ -455,3 +455,37 @@ fn a_local_photo_joins_the_library_with_the_library_copy_of_its_file() {
     assert!(s.catalog.photo(master).unwrap().in_library());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Virtual copies share their master's file, so whichever of them is moved, all join the library or none does.
+#[test]
+fn local_virtual_copies_join_the_library_together() {
+    let root = temp_dir("move-virtual");
+    let (from, to, loose) = (root.join("from"), root.join("to"), root.join("loose"));
+    png(&from.join("a.png"), 1);
+    png(&from.join("b.png"), 2);
+    png(&to.join("p.png"), 3);
+    std::fs::create_dir_all(&loose).unwrap();
+    let mut s = open(&root.join("lib"), &Arc::new(Mutex::new("2026-10-01T10:00:00".to_string())));
+    s.execute("library.import", &json!({"paths": [to.to_string_lossy()], "mode": "add"})).unwrap();
+    s.execute("library.browse", &json!({"path": from.to_string_lossy()})).unwrap();
+    let masters: Vec<_> = s.catalog.photos().filter(|p| p.local).map(|p| p.id).collect();
+    for m in &masters {
+        s.execute("photo.virtualCopy", &json!({"ids": [m.0]})).unwrap();
+    }
+    let copy_of = |s: &Session, m| s.catalog.photos().find(|p| p.copy_of == Some(m)).unwrap().id;
+    let pairs = [[masters[0], copy_of(&s, masters[0])], [copy_of(&s, masters[1]), masters[1]]];
+    let local = |s: &Session, pair: [lightcraft_catalog::PhotoId; 2]| pair.map(|id| s.catalog.photo(id).unwrap().local);
+    // only the first of each pair is asked for: a master, then a copy
+    for pair in pairs {
+        let mut go = |to: &Path| {
+            let r = s.execute("photo.moveToFolder", &json!({"ids": [pair[0].0], "folder": to.to_string_lossy()})).unwrap();
+            (r["moved"].as_u64().unwrap(), r["added"].as_u64().unwrap(), r["local"].as_u64().unwrap())
+        };
+        assert_eq!(go(&loose), (1, 0, 2), "a folder Folders doesn't list");
+        assert_eq!(go(&to), (1, 2, 0), "a listed one");
+        assert_eq!(local(&s, pair), [false; 2]);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(local(&s, pair), [true; 2], "one undo takes both back");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
