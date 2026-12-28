@@ -33,7 +33,11 @@ fn main() -> Run {
 
 fn raw(dir: &Path, input: &Path, width: usize, height: usize, out: &Path) -> Run {
     let bytes = std::fs::read(input)?;
-    let planes: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+    let (samples, remainder) = bytes.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return Err("input is not a whole number of little-endian f32 samples".into());
+    }
+    let planes = samples.iter().map(|b| f32::from_le_bytes(*b)).collect();
     let depth = DepthModel::load(dir)?.infer_planar(planes, width, height)?;
     std::fs::write(out, depth.disparity.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
     Ok(())

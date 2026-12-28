@@ -35,7 +35,7 @@ pub fn relative_depth(depth: &Depth, side: usize) -> Vec<f32> {
         .map(|&d| {
             [if !d.is_finite() {
                 1.0
-            } else if span > 1e-6 {
+            } else if span > 0.0 {
                 (1.0 - (f64::from(d) - far) / span).clamp(0.0, 1.0) as f32
             } else {
                 0.0
@@ -66,6 +66,13 @@ mod tests {
             assert_eq!(d.len(), side * side);
             assert!(d.chunks(side).all(|row| row.windows(2).all(|p| p[0] <= p[1]) && row[0] < row[side - 1]), "{side}");
         }
+    }
+
+    #[test]
+    fn tiny_disparities_keep_their_ordering() {
+        let d = relative_depth(&scene(1, 4, |_, y| y as f32 * 1e-8), 4);
+        let rows: Vec<_> = d.chunks_exact(4).map(|row| row[0]).collect();
+        assert!(rows.windows(2).all(|p| p[0] > p[1]));
     }
 
     #[test]

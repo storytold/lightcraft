@@ -5995,6 +5995,7 @@ dependencies = [
  "candle-nn",
  "lightcraft-codecs",
  "lightcraft-fetch",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
 ]
 

@@ -51,7 +51,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// The checkpoint file of a model directory.
 pub const WEIGHTS_FILE: &str = "model.safetensors";
 
-/// Whether `dir` holds the checkpoint.
+/// Whether the checkpoint path exists. The loader verifies its contents.
 pub fn is_model_dir(dir: &Path) -> bool {
     dir.join(WEIGHTS_FILE).is_file()
 }
@@ -59,8 +59,7 @@ pub fn is_model_dir(dir: &Path) -> bool {
 /// Most ViT tokens (14 × 14 pixel patches of the network's input) an analysis uses, which bounds
 /// its memory.
 pub const MAX_TOKENS: usize = 3600;
-/// Longest edge of an image handed to the model (larger ones gain nothing: the model resamples
-/// its input to about 518 pixels on the short side).
+/// Longest edge of an image handed to the model before input resampling.
 pub const MAX_INPUT_EDGE: usize = 4096;
 
 /// What the model sees in a photo, on the grid of the network's input, row-major.

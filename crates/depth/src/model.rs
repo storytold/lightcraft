@@ -7,20 +7,22 @@
 //! the Apache License, Version 2.0; translated to Rust on candle and reduced to inference of the
 //! Depth Anything V2 Small checkpoint. See NOTICE.
 
-use std::path::Path;
+use std::{fs::File, io::Read, path::Path};
 
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
+use sha2::{Digest, Sha256};
 
 use crate::dpt::Dpt;
-use crate::resample::resize;
+use crate::fetch::{FILES, WEIGHTS_SIZE};
+use crate::resample::resize_photo;
 use crate::vit::{PATCH, Vit};
 use crate::{Depth, Error, MAX_INPUT_EDGE, MAX_TOKENS, Result, WEIGHTS_FILE};
 
 /// The backbone blocks whose tokens the decoder reads.
 const TAKE: [usize; 4] = [2, 5, 8, 11];
-/// The network's input has about this many pixels on its short side.
-const SHORT_SIDE: f64 = 518.0;
+/// Target for each axis before preserving aspect ratio.
+const TARGET_EDGE: f64 = 518.0;
 /// ImageNet statistics the backbone's input is normalized with.
 const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const STD: [f32; 3] = [0.229, 0.224, 0.225];
@@ -34,11 +36,12 @@ pub fn best_device() -> Device {
     Device::Cpu
 }
 
-/// The network's input size `(width, height)` for a photo of `width × height`: the short side
-/// becomes [`SHORT_SIDE`] with the aspect kept, each side a multiple of [`PATCH`], then both
-/// shrink together if that is more than [`MAX_TOKENS`] patches.
+/// Keep the aspect ratio with the scale closest to 1, round to whole patches, and stay within
+/// the model's token budget.
 fn input_size(width: usize, height: usize) -> (usize, usize) {
-    let scale = SHORT_SIDE / width.min(height).max(1) as f64;
+    let sx = TARGET_EDGE / width.max(1) as f64;
+    let sy = TARGET_EDGE / height.max(1) as f64;
+    let scale = if (1.0 - sx).abs() < (1.0 - sy).abs() { sx } else { sy };
     let patches = |side: usize| (side as f64 * scale / PATCH as f64).round_ties_even().max(1.0);
     let (mut cols, mut rows) = (patches(width), patches(height));
     if cols * rows > MAX_TOKENS as f64 {
@@ -64,12 +67,27 @@ impl DepthModel {
         Self::load_on(dir, best_device())
     }
 
+    /// Verify the pinned checkpoint and load those same bytes on the chosen device.
     pub fn load_on(dir: &Path, device: Device) -> Result<Self> {
         let path = dir.join(WEIGHTS_FILE);
         if !path.is_file() {
             return Err(Error::Missing(dir.to_path_buf()));
         }
-        let data = std::fs::read(&path).map_err(|e| Error::Model(format!("{}: {e}", path.display())))?;
+        let io_error = |e| Error::Model(format!("{}: {e}", path.display()));
+        let wrong_size = || Error::Model(format!("{}: expected {WEIGHTS_SIZE} bytes", path.display()));
+        let file = File::open(&path).map_err(io_error)?;
+        if file.metadata().map_err(io_error)?.len() != WEIGHTS_SIZE {
+            return Err(wrong_size());
+        }
+        let mut data = Vec::with_capacity(WEIGHTS_SIZE as usize + 1);
+        file.take(WEIGHTS_SIZE + 1).read_to_end(&mut data).map_err(io_error)?;
+        if data.len() != WEIGHTS_SIZE as usize {
+            return Err(wrong_size());
+        }
+        let hash: String = Sha256::digest(&data).iter().map(|b| format!("{b:02x}")).collect();
+        if FILES.first().and_then(|f| f.sha256) != Some(hash.as_str()) {
+            return Err(Error::Model(format!("{}: checkpoint SHA-256 does not match", path.display())));
+        }
         let vb = VarBuilder::from_buffered_safetensors(data, DType::F32, &device)?;
         Ok(Self { backbone: Vit::new(vb.pp("backbone"))?, decoder: Dpt::new(vb)?, device })
     }
@@ -80,17 +98,7 @@ impl DepthModel {
             return Err(Error::Size(width, height));
         }
         let (in_w, in_h) = input_size(width, height);
-        let resized = resize(rgb, width, height, in_w, in_h);
-        // planar, normalized
-        let mut planes = vec![0f32; 3 * in_w * in_h];
-        for (c, plane) in planes.chunks_mut(in_w * in_h).enumerate() {
-            let (mean, std) = (MEAN.get(c).copied().unwrap_or(0.5), STD.get(c).copied().unwrap_or(0.25));
-            for (v, px) in plane.iter_mut().zip(&resized) {
-                let value = px.get(c).copied().filter(|x| x.is_finite()).unwrap_or(0.0).clamp(0.0, 1.0);
-                *v = (value - mean) / std;
-            }
-        }
-        self.infer_planar(planes, in_w, in_h)
+        self.infer_planar(normalized_photo(rgb, width, height, in_w, in_h), in_w, in_h)
     }
 
     /// Run the network on an input that is already sized and normalized: `planes` is
@@ -113,6 +121,20 @@ impl DepthModel {
     }
 }
 
+fn normalized_photo(rgb: &[[f32; 3]], width: usize, height: usize, in_w: usize, in_h: usize) -> Vec<f32> {
+    let resized = resize_photo(rgb, width, height, in_w, in_h);
+    // planar, normalized
+    let mut planes = vec![0f32; 3 * in_w * in_h];
+    for (c, plane) in planes.chunks_mut(in_w * in_h).enumerate() {
+        let (mean, std) = (MEAN.get(c).copied().unwrap_or(0.5), STD.get(c).copied().unwrap_or(0.25));
+        for (v, px) in plane.iter_mut().zip(&resized) {
+            let value = px.get(c).copied().filter(|x| x.is_finite()).unwrap_or(0.0).clamp(0.0, 1.0);
+            *v = (value - mean) / std;
+        }
+    }
+    planes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,7 +148,18 @@ mod tests {
             assert_eq!(in_w > in_h, w > h, "{w}×{h}: {in_w}×{in_h}");
         }
         let (w, h) = input_size(3000, 2000);
-        assert!((w as f64 / h as f64 - 1.5).abs() < 0.05 && h.abs_diff(518) < PATCH, "{w}×{h}");
+        assert!((w as f64 / h as f64 - 1.5).abs() < 0.05 && w.abs_diff(518) < PATCH, "{w}×{h}");
+        let (w, h) = input_size(4096, 300);
+        assert!(w.abs_diff(518) < PATCH && h < 300, "{w}×{h}");
+    }
+
+    #[test]
+    fn photo_preprocessing_uses_bicubic_before_normalization() {
+        let rgb = [[0.5; 3], [0.5; 3], [1.0; 3], [1.0; 3]];
+        let planes = normalized_photo(&rgb, 4, 1, 8, 1);
+        // The cubic filter's negative lobe undershoots on the flat side of the transition.
+        assert!(planes[2] < (0.5 - MEAN[0]) / STD[0]);
+        assert!(planes[4] > planes[2]);
     }
 
     #[test]
