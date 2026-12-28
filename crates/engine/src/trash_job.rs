@@ -817,6 +817,8 @@ pub(crate) fn library_holds(s: &Session) -> impl FnMut(&Path) -> bool + '_ {
 #[must_use = "the files are put back or moved only when this is run"]
 pub struct HistoryFiles {
     step: TrashStep,
+    /// See [`TrashStep::run`].
+    stands_in: Option<crate::trash::Raws>,
     /// Whether the entry waits on the undo stack (a redo) or on the redo stack (an undo).
     on_undo: bool,
     label: String,
@@ -829,7 +831,7 @@ pub struct HistoryFiles {
 
 impl HistoryFiles {
     /// Take the lease for `step`. `None`: another job holds it.
-    pub(crate) fn begin(s: &Session, step: &TrashStep, on_undo: bool, label: &str) -> Option<Self> {
+    pub(crate) fn begin(s: &Session, step: &TrashStep, stands_in: Option<&crate::trash::Raws>, on_undo: bool, label: &str) -> Option<Self> {
         let lease = TrashLease::take(s, "edit.undo").ok()?;
         let mut library_kept = LibraryKept::default();
         if let TrashStep::Again(groups) = step {
@@ -841,6 +843,7 @@ impl HistoryFiles {
         }
         Some(Self {
             step: step.clone(),
+            stands_in: stands_in.cloned(),
             on_undo,
             label: label.to_string(),
             bin: Arc::clone(&s.trash),
@@ -853,9 +856,9 @@ impl HistoryFiles {
     /// Do the file work. It never touches the catalog, and a panic is reported by
     /// [`HistoryDone::finish`].
     pub fn run(self) -> HistoryDone {
-        let Self { step, on_undo, label, bin, library_kept, library, lease } = self;
+        let Self { step, stands_in, on_undo, label, bin, library_kept, library, lease } = self;
         let ran = crate::guard::catch(WHAT, || {
-            let ran = step.run(bin.as_ref(), |sidecar| library_kept.holds(sidecar));
+            let ran = step.run(bin.as_ref(), stands_in.as_ref(), |sidecar| library_kept.holds(sidecar));
             for path in ran.back.iter().filter(|p| p.is_file()).filter_map(|p| p.to_str()) {
                 lease.availability.found(path);
             }

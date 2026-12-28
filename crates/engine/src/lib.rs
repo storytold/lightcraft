@@ -2380,10 +2380,16 @@ impl Session {
     /// Under [`Session::execute_trash_history_apart`] the work is not done here: it is kept for
     /// the caller, and the step is [`trash::TrashStep::Pending`] until that is finished.
     /// `on_undo`: the step's entry goes on the undo stack (a redo).
-    fn trash_step(&mut self, step: Option<&trash::TrashStep>, on_undo: bool, label: &str) -> (Option<trash::TrashStep>, Option<String>) {
+    fn trash_step(
+        &mut self,
+        step: Option<&trash::TrashStep>,
+        stands_in: Option<&trash::Raws>,
+        on_undo: bool,
+        label: &str,
+    ) -> (Option<trash::TrashStep>, Option<String>) {
         let Some(step) = step else { return (None, None) };
         if self.trash_history_apart
-            && let Some(files) = trash_job::HistoryFiles::begin(self, step, on_undo, label)
+            && let Some(files) = trash_job::HistoryFiles::begin(self, step, stands_in, on_undo, label)
         {
             self.trash_history_files = Some(files);
             // no sidecar is written where one is about to be put back
@@ -2391,7 +2397,7 @@ impl Session {
             return (Some(trash::TrashStep::Pending), None);
         }
         let bin = self.trash.clone();
-        let ran = step.run(bin.as_ref(), trash_job::library_holds(self));
+        let ran = step.run(bin.as_ref(), stands_in, trash_job::library_holds(self));
         // (a file that did not come back is left alone: it is checked again as any other)
         self.files_found(&ran.back);
         // what a redo took to the Trash is not there now, whatever was cached about it (an undo that
@@ -2445,7 +2451,7 @@ impl Session {
                 return Err(err);
             }
         };
-        let (trash, note) = self.trash_step(e.trash.as_ref(), false, undo_label_text(&e.label));
+        let (trash, note) = self.trash_step(e.trash.as_ref(), None, false, undo_label_text(&e.label));
         let album_selection = self.follow_album_change(album_order, e.album_selection);
         let sort = self.put_back_sort(e.sort);
         self.show_undone(&e.op);
@@ -2566,9 +2572,10 @@ impl Session {
     }
 
     fn redo_checked_step(&mut self, fs: &dyn rename::MoveFs) -> Result<String> {
-        if let Some(e) = self.redo.last().filter(|e| e.label == KEEP_RAWS_LABEL) {
-            self.refuse_redo_without_raws(&e.op)?;
-        }
+        let stands_in = match self.redo.last().filter(|e| e.label == KEEP_RAWS_LABEL) {
+            Some(e) => Some(self.refuse_redo_without_raws(&e.op)?),
+            None => None,
+        };
         let mut e = self.redo.pop().ok_or_else(|| EngineError::Other("nothing to redo".into()))?;
         match e.label.as_str() {
             cmd::missing::RELINK_LABEL => e.op = cmd::missing::redo_relink(&self.catalog, e.op),
@@ -2596,7 +2603,7 @@ impl Session {
                 return Err(err);
             }
         };
-        let (trash, note) = self.trash_step(e.trash.as_ref(), true, undo_label_text(&e.label));
+        let (trash, note) = self.trash_step(e.trash.as_ref(), stands_in.as_ref(), true, undo_label_text(&e.label));
         let album_selection = self.follow_album_change(album_order, e.album_selection);
         let sort = self.put_back_sort(e.sort);
         // (a drag still open takes the redone edit as its start, as a committed one: its end must not put the
@@ -4174,7 +4181,7 @@ impl Session {
 
     /// Refuse to redo a Delete JPEGs, Keep Raws step (`op`, not applied yet) when a JPEG it removes has no raw to stand in
     /// for it any more.
-    fn refuse_redo_without_raws(&self, op: &Op) -> Result<()> {
+    fn refuse_redo_without_raws(&self, op: &Op) -> Result<trash::Raws> {
         fn removed(op: &Op, out: &mut Vec<PhotoId>) {
             match op {
                 Op::RemovePhoto { id } | Op::SetDeleted { id, deleted: true, .. } => out.push(*id),
@@ -4184,9 +4191,12 @@ impl Session {
         }
         let mut ids = Vec::new();
         removed(op, &mut ids);
-        let jpegs: std::collections::HashSet<PhotoId> = self.pairs_that_keep_their_raw(&ids).0.iter().map(|pair| pair.jpeg).collect();
+        let pairs = self.pairs_that_keep_their_raw(&ids).0;
+        let jpegs: std::collections::HashSet<PhotoId> = pairs.iter().map(|pair| pair.jpeg).collect();
         if ids.iter().all(|id| jpegs.contains(id)) {
-            Ok(())
+            // (for the files of a step that goes to the Trash: the records are gone by then)
+            let file = |id| self.catalog.photo(id).and_then(|p| p.library_file());
+            Ok(pairs.iter().filter_map(|pair| Some((file(pair.jpeg)?.into(), file(pair.raw)?.to_string()))).collect())
         } else {
             Err(EngineError::Other("not redone: a JPEG's raw cannot be opened now, so the JPEG stays".into()))
         }

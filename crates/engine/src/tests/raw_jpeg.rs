@@ -757,6 +757,16 @@ fn trashing_the_jpeg_of_a_pair_looks_at_the_raw_as_the_file_goes() {
     std::fs::remove_file(&raw_file).unwrap();
     assert!(s.execute("edit.redo", &json!({})).is_err());
     assert!(jpg_file.exists() && s.catalog.photo(jpg).is_some());
+
+    // and when the raw goes after the redo was accepted, before the file is moved (the app moves it on another thread)
+    write_raw(&raw_file);
+    let (redone, files) = s.execute_trash_history_apart("edit.redo", &json!({}));
+    redone.unwrap();
+    std::fs::remove_file(&raw_file).unwrap();
+    let said = files.expect("files to move").run().finish(&mut s).unwrap_or_default();
+    assert!(jpg_file.exists() && said.contains("raw"), "{said}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(jpg_file.exists() && s.catalog.photo(jpg).is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -422,6 +422,9 @@ pub(crate) struct Ran {
     pub left: Vec<PathBuf>,
 }
 
+/// The raw file that stands in for each JPEG file.
+pub(crate) type Raws = HashMap<PathBuf, String>;
+
 /// "1 file" / "3 files".
 pub(crate) fn files(n: usize) -> String {
     if n == 1 { "1 file".into() } else { format!("{n} files") }
@@ -561,7 +564,16 @@ impl TrashStep {
     /// when not everything could be done, a sentence saying what was not. It never fails as a
     /// whole: the catalog step goes ahead, and a photo whose file did not come back shows as
     /// missing.
-    pub(crate) fn run(&self, bin: &dyn Bin, mut library_uses: impl FnMut(&Path) -> bool) -> Ran {
+    ///
+    /// `stands_in` is for Delete JPEGs, Keep Raws: each JPEG's raw file. A redo then takes an original only if its raw
+    /// still opens as it goes, as the first deletion did.
+    pub(crate) fn run(&self, bin: &dyn Bin, stands_in: Option<&Raws>, mut library_uses: impl FnMut(&Path) -> bool) -> Ran {
+        let raw_gone = |from: &Path, aliases: &[PathBuf]| {
+            stands_in.is_some_and(|raws| {
+                let raw = std::iter::once(from).chain(aliases.iter().map(PathBuf::as_path)).find_map(|p| raws.get(p));
+                !raw.is_some_and(|raw| crate::file_opens(raw))
+            })
+        };
         match self {
             TrashStep::Pending => Ran { next: TrashStep::Pending, note: None, back: Vec::new(), left: Vec::new() },
             TrashStep::PutBack(list) => {
@@ -577,7 +589,7 @@ impl TrashStep {
                 Ran { next: TrashStep::Again(returned), note: undone.note(), back, left: Vec::new() }
             }
             TrashStep::Again(groups) => {
-                let (mut failed, mut stays) = (0usize, 0usize);
+                let (mut failed, mut stays, mut kept) = (0usize, 0usize, 0usize);
                 let mut left = Vec::new();
                 // every original first, then the sidecars: one may be shared by an original of
                 // another group, and what is beside it is known only when they have moved
@@ -585,6 +597,10 @@ impl TrashStep {
                 for g in groups {
                     let (original, state) = match &g.original {
                         Place::Out(t) => (t.clone(), Original::Out),
+                        Place::Back(r) if raw_gone(&r.from, &g.aliases) => {
+                            kept += 1;
+                            (in_place(r), Original::Stayed)
+                        }
                         Place::Back(r) => {
                             let (t, went) = take_again(r, bin);
                             if went {
@@ -629,6 +645,10 @@ impl TrashStep {
                     }
                 }
                 let mut notes = Vec::new();
+                if kept > 0 {
+                    let stay = if kept == 1 { "stays" } else { "stay" };
+                    notes.push(format!("{} {stay} where it was: its raw cannot be opened now", files(kept)));
+                }
                 if failed > 0 {
                     let (stay, it) = if failed == 1 { ("stays", "it was") } else { ("stay", "they were") };
                     notes.push(format!("{} could not be moved to the Trash and {stay} where {it}", files(failed)));
@@ -2130,7 +2150,7 @@ mod tests {
             taken(in_trash(&b), vec![trashed(&c, Whereabouts::InTrash)]),
             taken(trashed(&x, Whereabouts::Erased), vec![trashed(&e, Whereabouts::InPlace { mark: None })]),
         ]);
-        let ran = step.run(&bin, |_| false);
+        let ran = step.run(&bin, None, |_| false);
         assert_eq!(
             ran.note.as_deref(),
             Some(
@@ -2147,7 +2167,7 @@ mod tests {
                 Returned { original: Place::Out(trashed(&x, Whereabouts::Erased)), sidecars: vec![Place::Back(restored(&e))], aliases: vec![] },
             ]
         );
-        let again = ran.next.run(&bin, |_| false);
+        let again = ran.next.run(&bin, None, |_| false);
         assert_eq!(again.note, None);
         let TrashStep::PutBack(list) = &again.next else { panic!("{:?}", again.next) };
         assert_eq!(
@@ -2176,7 +2196,7 @@ mod tests {
         let puts_back = |parent: RestoreParent| {
             let from = trashed(&photo, Whereabouts::At { path: in_bin(&photo).into(), mark: None, parent });
             let bin = FakeBin::default();
-            let ran = TrashStep::PutBack(vec![taken(from, vec![])]).run(&bin, |_| false);
+            let ran = TrashStep::PutBack(vec![taken(from, vec![])]).run(&bin, None, |_| false);
             assert_eq!(ran.back.is_empty(), bin.calls.lock().unwrap().is_empty(), "the Trash is asked only for what may go back");
             !ran.back.is_empty()
         };
@@ -2207,7 +2227,7 @@ mod tests {
             Returned { original: Place::Back(restored(&c)), sidecars: vec![], aliases: vec![] },
             Returned { original: Place::Out(trashed(&x, Whereabouts::InTrash)), sidecars: vec![], aliases: vec![] },
         ]);
-        let ran = step.run(&bin, |_| false);
+        let ran = step.run(&bin, None, |_| false);
         assert_eq!(ran.note.as_deref(), Some("3 files could not be moved to the Trash and stay where they were"));
         let TrashStep::PutBack(list) = &ran.next else { panic!("{:?}", ran.next) };
         let in_place = |p: &str| trashed(p, Whereabouts::InPlace { mark: None });
@@ -2223,7 +2243,8 @@ mod tests {
         let calls = bin.calls.lock().unwrap().clone();
         assert_eq!(calls, [format!("trash {a}"), format!("trash {b}"), format!("trash {c}")], "the sidecar of a file that stayed is not offered");
         let one = FakeBin { refuse: vec![c.clone()], ..Default::default() };
-        let ran = TrashStep::Again(vec![Returned { original: Place::Back(restored(&c)), sidecars: vec![], aliases: vec![] }]).run(&one, |_| false);
+        let ran =
+            TrashStep::Again(vec![Returned { original: Place::Back(restored(&c)), sidecars: vec![], aliases: vec![] }]).run(&one, None, |_| false);
         assert_eq!(ran.note.as_deref(), Some("1 file could not be moved to the Trash and stays where it was"));
     }
 
@@ -2250,7 +2271,7 @@ mod tests {
         let step = TrashStep::Again(vec![group(&a, &ax), group(&b, &bx), group(&c, &cx)]);
         // b.xmp may be used by a photo of the library
         let b_text = bx.clone();
-        let ran = step.run(&bin, |p| p == Path::new(&b_text));
+        let ran = step.run(&bin, None, |p| p == Path::new(&b_text));
         assert_eq!(ran.note.as_deref(), Some("2 sidecars stay: another file may use them"));
         let TrashStep::PutBack(list) = &ran.next else { panic!("{:?}", ran.next) };
         let in_place = |p: &str| trashed(p, Whereabouts::InPlace { mark: None });
