@@ -779,3 +779,80 @@ fn an_edit_committed_in_the_drag_ends_what_a_replaced_range_says() {
     };
     assert_eq!(run(1, &committed, 1), [false, false], "a Redo after bookkeeping in the drag, and the Undo of it after");
 }
+
+/// PR #7005: a Redo in a drag whose previews replaced a mask brings that preview back with its Undo, so the older steps
+/// no longer go back to the masks it holds: they lose their mark. A drag of other settings leaves them.
+#[test]
+fn a_redo_over_a_replaced_mask_in_a_drag_ends_the_marks_of_older_steps() {
+    let older_marked = |replace: bool| {
+        let mut s = Session::with_demo();
+        let a = s.active().unwrap();
+        s.execute("mask.add", &json!({"kind": "colorRange"})).unwrap();
+        s.execute("mask.sampleColor", &json!({"x": 0.05, "y": 0.05})).unwrap();
+        s.execute("mask.sampleColor", &json!({"x": 0.5, "y": 0.5, "add": true})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("develop.beginInteraction", &json!({"label": "Edit Mask"})).unwrap();
+        if replace {
+            s.execute("mask.delete", &json!({})).unwrap();
+            s.execute("mask.add", &json!({"kind": "colorRange"})).unwrap();
+        } else {
+            s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+        }
+        s.execute("edit.redo", &json!({})).unwrap();
+        let older = s.undo[s.undo.len() - 2].edits_masks_in_place(a);
+        s.execute("develop.endInteraction", &json!({})).unwrap();
+        older
+    };
+    assert!(older_marked(false), "an Exposure drag");
+    assert!(!older_marked(true), "a mask made anew in the drag");
+}
+
+/// PR #7005: an effect applied to the other selected photos commits in a drag, and takes the masks the drag's previews
+/// replaced as what its Undo brings back: the older steps lose their mark.
+#[test]
+fn an_effect_on_selected_photos_over_a_replaced_mask_ends_the_marks_of_older_steps() {
+    let mut s = Session::with_demo();
+    with_effect(&mut s, "Bright", json!({"exposure": 1}));
+    let ids: Vec<u64> = s.catalog.photos().take(2).map(|p| p.id.0).collect();
+    let (a, b) = (lightcraft_catalog::PhotoId(ids[0]), lightcraft_catalog::PhotoId(ids[1]));
+    s.execute("library.select", &json!({"ids": ids, "active": ids[1]})).unwrap();
+    s.execute("mask.add", &json!({"kind": "radial", "name": "Face"})).unwrap();
+    s.execute("library.select", &json!({"ids": ids, "active": ids[0]})).unwrap();
+    s.execute("mask.add", &json!({"kind": "colorRange", "name": "Face"})).unwrap();
+    assert!(s.undo.last().unwrap().edits_masks_in_place(a));
+    s.execute("develop.beginInteraction", &json!({"label": "Edit Mask"})).unwrap();
+    s.execute("mask.delete", &json!({})).unwrap();
+    s.execute("mask.add", &json!({"kind": "colorRange", "name": "Face"})).unwrap();
+    s.execute("mask.applyEffect", &json!({"name": "Bright", "photos": "selected", "remember": false})).unwrap();
+    let (step, older) = s.undo.split_last().unwrap();
+    assert!(step.edits_masks_in_place(a), "the effect edits the masks of its photo in place");
+    assert!(older.iter().all(|e| !e.edits_masks_in_place(a)), "the steps below go back to other masks than the ones shown");
+    assert!(older.iter().any(|e| e.edits_masks_in_place(b)), "other photos' steps are left");
+    s.execute("develop.endInteraction", &json!({})).unwrap();
+}
+
+/// PR #7005: two mask steps folded into one can be a mask deleted and another made under its id: no mark. One does.
+#[test]
+fn two_mask_steps_folded_into_one_edit_no_masks_in_place() {
+    let mut s = Session::with_demo();
+    let a = s.active().unwrap();
+    s.execute("mask.add", &json!({"kind": "colorRange"})).unwrap();
+    s.execute("mask.sampleColor", &json!({"x": 0.05, "y": 0.05})).unwrap();
+    assert!(s.undo.last().unwrap().edits_masks_in_place(a));
+    s.merge_undo(2, "Folded");
+    assert!(!s.undo.last().unwrap().edits_masks_in_place(a));
+}
+
+/// PR #7005: the mark of the photo whose masks an edit changes in place is put back when the edit panics, so the next
+/// step is not marked.
+#[test]
+fn a_panic_in_a_mask_edit_leaves_no_mark_for_the_next_step() {
+    let mut s = Session::with_demo();
+    let a = s.active().unwrap();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = s.editing_masks_of(a, |_| -> crate::Result<()> { panic!("an edit that panics") });
+    }));
+    assert!(panicked.is_err());
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.0})).unwrap();
+    assert!(!s.undo.last().unwrap().edits_masks_in_place(a));
+}
