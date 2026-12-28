@@ -416,8 +416,8 @@ pub(crate) fn profiles_dir(s: &Session) -> Option<PathBuf> {
 /// earlier would stop registering.
 const MAX_CUBE_BYTES: u64 = 1 << 30;
 
-/// Most bytes of parsed colour tables a library keeps loaded when it opens (a 65-point table is 3.3 MiB, so some 300 of
-/// those, or thousands of 33-point ones); the profiles past it open unloaded, with a warning.
+/// Maximum retained allocation of imported cube tables, including spare RGB slots.
+/// Profiles beyond the limit open unloaded and can be re-imported once space is available.
 const MAX_RETAINED_TABLE_BYTES: usize = 1 << 30;
 
 /// Whether a table of `samples` floats (three per entry) still fits the budget `retained` counts; adds it when it does.
@@ -480,7 +480,7 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) -> Vec<String> {
         let mut lut = read_cube(Path::new(&p.file)).ok().and_then(|t| lightcraft_pipeline::lut::Lut3d::parse_cube(&t).ok());
         // Each stored reference holds its own parsed table, also when many ids name one file: a library's total is bounded
         if let Some(table) = &lut
-            && !admit_table(&mut retained, table.data.len().saturating_mul(3))
+            && !admit_table(&mut retained, table.data.capacity().saturating_mul(3))
         {
             warnings.push(format!(
                 "Profile “{}”: not loaded, the library's profiles already hold {} MiB of colour tables. Remove profiles you don't use.",
@@ -584,6 +584,11 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let dir_error = ready_profiles_dir(dir.as_deref());
     let (files, mut failed, failed_zips) = cube_files(&paths);
     let mut imported: Vec<Value> = Vec::new();
+    let mut retained = s
+        .lut_profiles
+        .iter()
+        .filter_map(|p| s.media.imported_profiles.lut(&p.id))
+        .fold(0usize, |bytes, table| bytes.saturating_add(table.data.capacity().saturating_mul(3 * std::mem::size_of::<f32>())));
     // the ids taken and the next suffix per slug: a bundle of same-titled LUTs doesn't probe the
     // whole list from 2 for each one
     let mut taken: std::collections::HashSet<String> = s.lut_profiles.iter().map(|x| x.id.clone()).collect();
@@ -606,7 +611,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let same_copy = |p: &LutProfile| {
             if dir.is_some() {
-                std::fs::read_to_string(&p.file)
+                read_cube(Path::new(&p.file))
                     .ok()
                     .and_then(|t| lightcraft_pipeline::lut::Lut3d::parse_cube(&t).ok())
                     .is_some_and(|l| same_table(&l))
@@ -615,11 +620,27 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             }
         };
         let same = s.lut_profiles.iter().find(|p| p.look.is_none() && p.name == display && p.group == group && same_copy(p));
+        let mut next = retained;
+        let fits = admit_table(&mut next, lut.data.capacity().saturating_mul(3));
+        let full = "profile tables exceed the library memory limit, remove unused profiles and try again";
         if let Some(p) = same {
+            // A library copy can still be on disk after registration ran out of space.
+            if s.media.imported_profiles.lut(&p.id).is_none() {
+                if !fits {
+                    failed.push(json!([name, full]));
+                    continue;
+                }
+                p.publish(&mut s.media.imported_profiles, Some(lut), None);
+                retained = next;
+            }
             // twice in one batch (a folder and its zip): one entry
             if !imported.iter().any(|i| i["id"] == p.id.as_str()) {
                 imported.push(json!({"id": p.id, "name": p.name, "group": p.group, "existing": true}));
             }
+            continue;
+        }
+        if !fits {
+            failed.push(json!([name, full]));
             continue;
         }
         let Some(id) = mint_id(LUT_PREFIX, &format!("{group}-{display}"), &mut taken, &mut next_suffix) else {
@@ -648,6 +669,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let p = LutProfile { id: id.clone(), name: display.clone(), group: group.clone(), file, look: None };
         p.publish(&mut s.media.imported_profiles, Some(lut), None);
+        retained = next;
         s.lut_profiles.push(p);
         imported.push(json!({"id": id, "name": display, "group": group}));
     }
