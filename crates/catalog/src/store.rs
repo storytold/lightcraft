@@ -29,6 +29,13 @@ const CHECK: &str = "catalog.check";
 #[cfg(not(target_arch = "wasm32"))]
 const CHECK_BYTES: usize = 64 << 10;
 
+/// An answer that is there already.
+fn answered(r: io::Result<()>) -> Receiver<io::Result<()>> {
+    let (tx, answer) = channel();
+    let _ = tx.send(r);
+    answer
+}
+
 /// The answer to [`Store::check_writes`], which can take as long as the drive does.
 #[derive(Debug)]
 pub struct WriteCheck {
@@ -49,9 +56,7 @@ impl WriteCheck {
 
     /// A check that is answered already.
     fn answered(r: io::Result<()>) -> WriteCheck {
-        let (tx, check) = WriteCheck::new();
-        let _ = tx.send(r);
-        check
+        WriteCheck { answer: answered(r), asked: Arc::new(web_time::Instant::now()) }
     }
 
     /// The answer, once there is one (never waits; ask no more once it came).
@@ -163,6 +168,12 @@ pub trait Store: Send {
     /// read through the store sees every byte handed over). On an error, part of `data` may have
     /// been written (a full disk, a dropped network share): the journal cuts the file back to its
     /// previous length with [`Store::truncate`] before appending again.
+    /// [`Store::write_atomic`] without waiting for the drive: the answer comes once it is done. What is appended to the
+    /// file before then comes after `data`, or after what was there if the write fails. ([`FsStore`] does the log's on
+    /// the log's own thread; the default writes before it returns.)
+    fn write_atomic_later(&mut self, name: &str, data: &[u8]) -> Receiver<io::Result<()>> {
+        answered(self.write_atomic(name, data))
+    }
     fn append(&mut self, name: &str, data: &[u8]) -> io::Result<()>;
     /// Cut a file to `len` bytes (drop a torn tail before appending again). A missing file is
     /// left missing.
@@ -423,11 +434,15 @@ impl FsStore {
     }
 
     fn sync_dir(&self) {
-        // Makes the rename durable on POSIX; opening a directory fails on Windows (where
-        // `rename` is already journaled by NTFS), so errors are ignored.
-        if let Ok(d) = std::fs::File::open(&self.dir) {
-            let _ = d.sync_all();
-        }
+        sync_dir(&self.dir);
+    }
+}
+
+/// Makes a rename or a new file in `dir` durable on POSIX; opening a directory fails on Windows (where `rename` is
+/// already journaled by NTFS), so errors are ignored.
+pub(crate) fn sync_dir(dir: &Path) {
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
     }
 }
 
@@ -550,9 +565,7 @@ impl Store for FsStore {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(w) = self.log_for(name) {
             // (after the appends handed over before)
-            w.replace(data)?;
-            self.sync_dir();
-            return Ok(());
+            return w.replace(data);
         }
         self.folder.check()?;
         let tmp = self.path(&format!("{name}.tmp"));
@@ -572,6 +585,18 @@ impl Store for FsStore {
         self.sync_dir();
         self.reset_sync_log(name, data.len() as u64);
         Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn write_atomic_later(&mut self, name: &str, data: &[u8]) -> Receiver<io::Result<()>> {
+        // (a log nothing was appended to yet gets its thread here)
+        if name == crate::journal::LOG && self.log.is_none() && self.sync_log.is_none() && !crate::fault::on_caller(&self.dir) {
+            self.log = crate::log_writer::LogWriter::start(self.folder.clone(), name, self.known_log_len);
+        }
+        match self.log_for(name) {
+            Some(w) => w.replace_later(data).unwrap_or_else(|e| answered(Err(e))),
+            None => answered(self.write_atomic(name, data)),
+        }
     }
 
     fn len(&mut self, name: &str) -> io::Result<Option<u64>> {
@@ -610,7 +635,6 @@ impl Store for FsStore {
             let mut buf = Vec::new();
             fill(&mut buf)?;
             w.replace(&buf)?;
-            self.sync_dir();
             return Ok(buf.len() as u64);
         }
         self.folder.check()?;

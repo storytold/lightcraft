@@ -515,6 +515,18 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
         // (before the answer: both can have come since the last frame)
         if task.guard.as_ref().is_some_and(|g| g.is_cancelled()) {
             task.cancelled = true;
+            // The library's upgrade goes on. The import stays until it is done, and with it its row and what an import
+            // refuses (`can_switch_library`): a switch would wait for the drive on the window's thread.
+            if app.session.upgrade_under_way() {
+                if let Some(guard) = &task.guard {
+                    guard.label("Updating the library to the current format");
+                    guard.set_cancellable(false);
+                }
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                task.check = Some(check);
+                app.import = Some(task);
+                return;
+            }
             finish(app, ctx, task);
             return;
         }

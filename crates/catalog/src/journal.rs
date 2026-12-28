@@ -510,6 +510,8 @@ pub struct Journal {
     stats: PersistStats,
     /// The background snapshot in flight.
     pending: Option<Pending>,
+    /// Once that is written: the log's replacement, which holds only what came after it.
+    reset: Option<LogReset>,
     /// After a failed background snapshot: don't retry before the log has this many records.
     retry_at_records: u64,
     /// A failed append may have left part of its records after `log_bytes`, and cutting them off
@@ -535,6 +537,45 @@ struct Pending {
     start_ms: f64,
     /// The files it kept before an upgrade (see [`Journal::keep_as_opened`]), and how the snapshot went.
     worker: std::thread::JoinHandle<(Option<Vec<String>>, Result<SnapshotTiming>)>,
+    /// It upgrades a library left in an older format.
+    upgrades: bool,
+}
+
+/// The log's replacement after a background snapshot, handed to the store ([`Store::write_atomic_later`]). Until its answer
+/// comes the log counts as whole, with the records the snapshot holds in it (a load skips them).
+struct LogReset {
+    done: std::sync::mpsc::Receiver<std::io::Result<()>>,
+    /// Records and bytes the log loses by it.
+    records: u64,
+    bytes: u64,
+    timing: SnapshotTiming,
+    /// When the snapshot was started, and the replacement handed over.
+    started: web_time::Instant,
+    handed: web_time::Instant,
+    upgrades: bool,
+    /// A cut of the log failed since (see [`Journal::tail_dirty`]).
+    cut_failed: bool,
+}
+
+impl LogReset {
+    /// How long [`Journal::wait`] waits for it.
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// The store's answer; `None` when it isn't there yet (with `wait`, after a minute).
+    fn answer(&self, wait: bool) -> Option<std::io::Result<()>> {
+        use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+        let stopped = || Some(Err(std::io::Error::other("the catalog log writer stopped")));
+        match self.done.try_recv() {
+            Ok(done) => Some(done),
+            Err(TryRecvError::Disconnected) => stopped(),
+            Err(TryRecvError::Empty) if !wait => None,
+            Err(TryRecvError::Empty) => match self.done.recv_timeout(Self::WAIT) {
+                Ok(done) => Some(done),
+                Err(RecvTimeoutError::Disconnected) => stopped(),
+                Err(RecvTimeoutError::Timeout) => None,
+            },
+        }
+    }
 }
 
 fn io(e: std::io::Error) -> CatalogError {
@@ -1164,6 +1205,7 @@ impl Journal {
             policy,
             stats: PersistStats::default(),
             pending: None,
+            reset: None,
             retry_at_records: 0,
             tail_dirty: false,
             // a repaired snapshot is only repaired in memory: the next compaction or the quit writes it
@@ -1695,17 +1737,19 @@ impl Journal {
             buf.push('\n');
         }
         if self.tail_dirty {
-            self.store.truncate(LOG, self.log_bytes).map_err(io)?;
-            self.tail_dirty = false;
+            self.cut_log_back()?;
         }
         if let Err(e) = self.store.append(LOG, buf.as_bytes()) {
             self.snapshot_due = true;
             // Part of the batch may be in the file. Cut it back to the last whole record, so the
             // retry (same seqs) starts on a clean line instead of after a fragment that would
             // read back as damage.
-            if let Err(t) = self.store.truncate(LOG, self.log_bytes) {
+            if let Err(t) = self.cut_log_back() {
                 log::error!("catalog: can't cut the log back after a failed append: {t}");
                 self.tail_dirty = true;
+                if let Some(reset) = self.reset.as_mut() {
+                    reset.cut_failed = true;
+                }
             }
             return Err(io(e));
         }
@@ -1723,6 +1767,20 @@ impl Journal {
         if profiling() {
             eprintln!("catalog: append {} op(s), {} B: {ms:.2} ms", ops.len(), buf.len());
         }
+        Ok(())
+    }
+
+    /// Cut the log back to its last whole record.
+    fn cut_log_back(&mut self) -> Result<()> {
+        // (how long the log is depends on how its replacement goes; if that fails, all of it is still there)
+        if let Err(e) = self.settle_reset(true) {
+            log::warn!("catalog: {e}");
+        }
+        if self.reset.is_some() {
+            return Err(CatalogError::Io("the log is still being replaced".into()));
+        }
+        self.store.truncate(LOG, self.log_bytes).map_err(io)?;
+        self.tail_dirty = false;
         Ok(())
     }
 
@@ -1765,6 +1823,8 @@ impl Journal {
         self.snapshot_bytes = timing.bytes;
         self.upgraded_later();
         let t2 = web_time::Instant::now();
+        // (one still under way, which `wait` gave up on, is done before this one)
+        self.reset = None;
         // A crash here leaves old records in the log; they are skipped by seq on load.
         self.store.write_atomic(LOG, b"").map_err(io)?;
         timing.reset_ms = ms_since(t2);
@@ -1785,7 +1845,7 @@ impl Journal {
     /// Appends go on meanwhile; [`Journal::poll`] finishes the compaction. No-op while a snapshot is
     /// already in flight.
     pub fn snapshot_in_background(&mut self, catalog: &Catalog) -> Result<()> {
-        if self.pending.is_some() {
+        if self.snapshot_running() {
             return Ok(());
         }
         let t0 = web_time::Instant::now();
@@ -1812,32 +1872,40 @@ impl Journal {
                 return self.snapshot(catalog);
             }
         };
-        self.pending =
-            Some(Pending { seq, tail: Vec::new(), tail_records: 0, records: self.log_records, started: t0, start_ms: ms_since(t0), worker });
+        let (records, start_ms, upgrades) = (self.log_records, ms_since(t0), self.behind.is_some());
+        self.pending = Some(Pending { seq, tail: Vec::new(), tail_records: 0, records, started: t0, start_ms, worker, upgrades });
         Ok(())
     }
 
-    /// Finish a background snapshot if its worker is done (cheap otherwise). Returns whether one
-    /// finished. An error means the snapshot failed: nothing was lost (the log is whole), and
-    /// compaction is retried once the log has grown by another [`SnapshotPolicy::max_records`].
+    /// Finish a background snapshot if its worker is done and the store has replaced the log (cheap
+    /// otherwise, and never waits for the drive). Returns whether one finished. An error means the
+    /// snapshot failed: nothing was lost (the log is whole), and compaction is retried once the log
+    /// has grown by another [`SnapshotPolicy::max_records`].
     pub fn poll(&mut self) -> Result<bool> {
-        if !self.pending.as_ref().is_some_and(|p| p.worker.is_finished()) {
-            return Ok(false);
+        if self.snapshot_written() {
+            self.apply_snapshot()?;
         }
-        self.finish().map(|()| true)
+        self.settle_reset(false)
     }
 
     /// Wait for the background snapshot in flight, if any, and finish it.
     pub fn wait(&mut self) -> Result<()> {
-        if self.pending.is_none() {
-            return Ok(());
+        self.apply_snapshot()?;
+        self.settle_reset(true)?;
+        if self.reset.is_some() {
+            return Err(CatalogError::Io("the drive took over a minute to write the catalog log".into()));
         }
-        self.finish()
+        Ok(())
     }
 
     /// A background snapshot is in flight (until [`Journal::poll`] or [`Journal::wait`] finish it).
     pub fn snapshot_running(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.reset.is_some()
+    }
+
+    /// The background snapshot in flight upgrades a library left in an older format.
+    pub fn upgrade_running(&self) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.upgrades) || self.reset.as_ref().is_some_and(|r| r.upgrades)
     }
 
     /// The background worker is done (its result not yet applied by [`Journal::poll`]).
@@ -1845,8 +1913,8 @@ impl Journal {
         self.pending.as_ref().is_some_and(|p| p.worker.is_finished())
     }
 
-    /// Join the worker; on success replace the log with the records appended meanwhile.
-    fn finish(&mut self) -> Result<()> {
+    /// Join the worker; on success hand the store the log with the records appended meanwhile only.
+    fn apply_snapshot(&mut self) -> Result<()> {
         let Some(p) = self.pending.take() else { return Ok(()) };
         let t0 = web_time::Instant::now();
         let (kept, written) = p.worker.join().unwrap_or_else(|_| (None, Err(CatalogError::Io("snapshot thread panicked".into()))));
@@ -1866,27 +1934,46 @@ impl Journal {
         };
         // `catalog.snap` (op `p.seq`) is durable; the log's records `<= p.seq` are now stale.
         // Keep exactly the ones appended since (a crash before this rewrite skips the stale ones).
-        let t1 = web_time::Instant::now();
+        let handed = web_time::Instant::now();
         self.snapshot_seq = p.seq;
         self.snapshot_bytes = timing.bytes;
         self.upgraded_later();
-        if let Err(e) = self.store.write_atomic(LOG, &p.tail) {
-            // the log stays whole (stale records are skipped on load); compact again later
-            self.retry_at_records = self.log_records + self.policy.max_records;
-            log::error!("catalog: can't trim the log after a snapshot: {e}");
-            return Err(io(e));
-        }
-        timing.reset_ms = ms_since(t1);
-        timing.total_ms = ms_since(p.started);
+        let done = self.store.write_atomic_later(LOG, &p.tail);
         timing.blocking_ms = p.start_ms + ms_since(t0);
         timing.background = true;
         timing.records = p.records;
-        self.record_snapshot(timing);
-        self.log_records = p.tail_records;
-        self.log_bytes = p.tail.len() as u64;
-        self.retry_at_records = 0;
-        self.tail_dirty = false;
+        let records = self.log_records.saturating_sub(p.tail_records);
+        let bytes = self.log_bytes.saturating_sub(p.tail.len() as u64);
+        self.reset = Some(LogReset { done, records, bytes, timing, started: p.started, handed, upgrades: p.upgrades, cut_failed: false });
         Ok(())
+    }
+
+    /// Take the store's answer to the log's replacement, once it is there (`wait`: wait for it, a minute at most).
+    /// Returns whether it was.
+    fn settle_reset(&mut self, wait: bool) -> Result<bool> {
+        let Some(mut r) = self.reset.take() else { return Ok(false) };
+        match r.answer(wait) {
+            None => {
+                self.reset = Some(r);
+                return Ok(false);
+            }
+            Some(Err(e)) => {
+                // the log stays whole (stale records are skipped on load); compact again later
+                self.retry_at_records = self.log_records + self.policy.max_records;
+                log::error!("catalog: can't trim the log after a snapshot: {e}");
+                return Err(io(e));
+            }
+            Some(Ok(())) => {}
+        }
+        r.timing.reset_ms = ms_since(r.handed);
+        r.timing.total_ms = ms_since(r.started);
+        self.record_snapshot(r.timing);
+        // (what was appended since is behind it)
+        self.log_records = self.log_records.saturating_sub(r.records);
+        self.log_bytes = self.log_bytes.saturating_sub(r.bytes);
+        self.retry_at_records = 0;
+        self.tail_dirty = r.cut_failed;
+        Ok(true)
     }
 
     fn record_snapshot(&mut self, t: SnapshotTiming) {
@@ -1940,12 +2027,12 @@ impl Journal {
 
     /// Where persistence time went so far.
     pub fn stats(&self) -> PersistStats {
-        PersistStats { snapshot_running: self.pending.is_some(), ..self.stats }
+        PersistStats { snapshot_running: self.snapshot_running(), ..self.stats }
     }
 
     /// The log is long enough to be worth compacting.
     pub fn wants_snapshot(&self) -> bool {
-        self.pending.is_none()
+        !self.snapshot_running()
             && self.log_records >= self.retry_at_records
             && (self.snapshot_due || self.unwritten().is_some() || self.policy.due(self.log_records, self.log_bytes, self.snapshot_bytes))
     }

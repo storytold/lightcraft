@@ -245,6 +245,34 @@ struct HeldUpgrade {
     /// A snapshot waits for `released`.
     waits: Arc<AtomicBool>,
     released: Arc<AtomicBool>,
+    /// The log's replacement after it waits for `log_released`.
+    log_waits: Arc<AtomicBool>,
+    log_released: Arc<AtomicBool>,
+}
+
+impl HeldUpgrade {
+    /// Holding an empty library in an older format, and what its snapshot file holds.
+    fn new(fails: bool) -> (HeldUpgrade, Vec<u8>) {
+        let flag = |on: bool| Arc::new(AtomicBool::new(on));
+        let files = MemStore::new();
+        let old = format!(r#"{{"format":"lightcraft-catalog","version":26,"seq":0,"catalog":{}}}"#, Catalog::new().to_snapshot()).into_bytes();
+        files.set("catalog.snap", old.clone());
+        let (waits, released, log_waits, log_released) = (flag(false), flag(false), flag(false), flag(false));
+        (HeldUpgrade { files, background: false, fails: flag(fails), waits, released, log_waits, log_released }, old)
+    }
+
+    /// Say so in `waits`, and wait for `released`.
+    fn hold(waits: &AtomicBool, released: &AtomicBool) -> std::io::Result<()> {
+        waits.store(true, Ordering::SeqCst);
+        let t0 = std::time::Instant::now();
+        while !released.load(Ordering::SeqCst) {
+            if t0.elapsed() > T {
+                return Err(std::io::Error::other("never released"));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
 }
 
 impl Store for HeldUpgrade {
@@ -259,16 +287,19 @@ impl Store for HeldUpgrade {
             if self.fails.load(Ordering::SeqCst) {
                 return Err(std::io::Error::other("disk full"));
             }
-            self.waits.store(true, Ordering::SeqCst);
-            let t0 = std::time::Instant::now();
-            while !self.released.load(Ordering::SeqCst) {
-                if t0.elapsed() > T {
-                    return Err(std::io::Error::other("never released"));
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            Self::hold(&self.waits, &self.released)?;
+        } else if name == "catalog.log" && !self.background && !self.log_released.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("replaced on the window's thread"));
         }
         self.files.write_atomic(name, data)
+    }
+    fn write_atomic_later(&mut self, name: &str, data: &[u8]) -> std::sync::mpsc::Receiver<std::io::Result<()>> {
+        let (tx, done) = std::sync::mpsc::channel();
+        let (mut later, name, data) = (HeldUpgrade { background: true, ..self.clone() }, name.to_owned(), data.to_vec());
+        std::thread::spawn(move || {
+            let _ = tx.send(Self::hold(&later.log_waits, &later.log_released).and_then(|()| later.write_atomic(&name, &data)));
+        });
+        done
     }
     fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
         self.files.append(name, data)
@@ -292,10 +323,7 @@ fn a_copy_that_needs_a_newer_library_format_upgrades_it_without_holding_the_wind
     for dng in [true, false] {
         let dir = card(&format!("copy-upgrade-{dng}"), 2);
         let copies = dir.join("copies");
-        let flag = |on: bool| Arc::new(AtomicBool::new(on));
-        let store = HeldUpgrade { files: MemStore::new(), background: false, fails: flag(true), waits: flag(false), released: flag(false) };
-        let old = format!(r#"{{"format":"lightcraft-catalog","version":26,"seq":0,"catalog":{}}}"#, Catalog::new().to_snapshot());
-        store.files.set("catalog.snap", old.clone().into_bytes());
+        let (store, old) = HeldUpgrade::new(true);
         let mut h = review(&dir, Box::new(store.clone()), true);
         if let Some(Dialog::Import { opts }) = &mut h.app.ui.dialog {
             opts.copy = true;
@@ -318,9 +346,55 @@ fn a_copy_that_needs_a_newer_library_format_upgrades_it_without_holding_the_wind
         }
         assert!(h.app.import.is_some() && !copies.exists(), "dng {dng}: the import waits for it");
         store.released.store(true, Ordering::SeqCst);
+        assert!(h.step_until(T, |_| store.log_waits.load(Ordering::SeqCst)), "dng {dng}: the log is being reset");
+        for _ in 0..5 {
+            h.step();
+        }
+        assert!(h.app.import.is_some() && !copies.exists(), "dng {dng}: the import waits for that too");
+        store.log_released.store(true, Ordering::SeqCst);
         assert!(h.step_until(SETTLE, |h| h.app.import.is_none()), "dng {dng}: the import ends");
         assert_eq!((copies.exists(), h.app.session.catalog.len()), (true, 2), "dng {dng}");
-        assert_eq!(store.files.get("catalog.snap.v26-0"), Some(old.into_bytes()), "dng {dng}: the way back is kept");
+        assert_eq!(store.files.get("catalog.snap.v26-0"), Some(old), "dng {dng}: the way back is kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// An import cancelled while it upgrades the library stays in the activity list until the upgrade is done, and another
+/// library is not opened before that: closing this one would hold the window until the drive answers (review of #6905).
+#[test]
+fn a_cancelled_import_keeps_its_upgrade_in_the_list_and_the_library_open() {
+    for log in [false, true] {
+        let dir = card(&format!("copy-upgrade-cancelled-{log}"), 2);
+        let (store, _) = HeldUpgrade::new(false);
+        let mut h = review(&dir, Box::new(store.clone()), true);
+        if let Some(Dialog::Import { opts }) = &mut h.app.ui.dialog {
+            opts.copy = true;
+            opts.destination = dir.join("copies").to_string_lossy().into_owned();
+            opts.dng = true;
+        }
+        let r = h.request("ui.dialog.confirm", json!({}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        store.released.store(log, Ordering::SeqCst);
+        let held = if log { store.log_waits.clone() } else { store.waits.clone() };
+        assert!(h.step_until(T, |_| held.load(Ordering::SeqCst)), "log {log}: the upgrade is under way");
+        let import_row = |h: &Headless| h.app.session.activity.list().into_iter().find(|t| t.kind == "import");
+        let row = import_row(&h).expect("the import is in the activity list");
+        h.app.session.activity.cancel(row.id).unwrap();
+        for _ in 0..5 {
+            h.step();
+        }
+        let row = import_row(&h).expect("the upgrade is in the activity list");
+        assert!(!row.cancellable && row.label.contains("library"), "log {log}: {row:?}");
+        let open = json!({"command": "app.openLibrary", "params": {"path": dir.join("other").to_string_lossy()}});
+        let r = h.request("engine.execute", open.clone(), T);
+        assert!(r["error"].to_string().contains("before switching libraries"), "log {log}: {r}");
+        assert!(!store.log_released.load(Ordering::SeqCst) && h.app.import.is_some(), "log {log}: nothing waited for the drive");
+        store.released.store(true, Ordering::SeqCst);
+        store.log_released.store(true, Ordering::SeqCst);
+        assert!(h.step_until(SETTLE, |h| h.app.import.is_none()), "log {log}: the import ends");
+        assert_eq!((dir.join("copies").exists(), h.app.session.catalog.len()), (false, 0), "log {log}");
+        let r = h.request("engine.execute", open, T);
+        assert_eq!(r["ok"], true, "log {log}: {r}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

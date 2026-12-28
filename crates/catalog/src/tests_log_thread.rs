@@ -332,6 +332,73 @@ fn the_log_thread_never_reads_through_a_link_at_the_journal() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Once a background snapshot is written, the log is replaced on its own thread: neither a poll nor an append waits for a
+/// drive that stalls there, whether the log was opened before or not, and what is appended meanwhile stays in the log,
+/// also when the replacement fails (review of #6905).
+#[test]
+fn the_log_is_replaced_after_a_snapshot_without_waiting_for_the_drive() {
+    use crate::journal::Journal;
+    use crate::{Album, AlbumId};
+    let album = |id: u64| crate::Op::AddAlbum { album: Album::new(AlbumId(id), format!("Album {id}")) };
+    for (opened, fails) in [(true, false), (true, true), (false, false), (false, true)] {
+        let what = format!("opened {opened}, fails {fails}");
+        let dir = temp_dir(&format!("reset-{opened}-{fails}"));
+        let (mut j, mut cat, _) = Journal::open(Box::new(FsStore::open(&dir).unwrap())).unwrap();
+        let add = |j: &mut Journal, cat: &mut crate::Catalog, id: u64| {
+            let op = album(id);
+            cat.apply(op.clone()).unwrap();
+            j.append(std::slice::from_ref(&op)).unwrap();
+        };
+        add(&mut j, &mut cat, 1);
+        j.flush().unwrap();
+        if !opened {
+            drop(j);
+            (j, cat, _) = Journal::open(Box::new(FsStore::open(&dir).unwrap())).unwrap();
+        }
+        let whole = (j.log_records(), j.log_bytes());
+        let (stalled, failing) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(fails)));
+        let (s, f) = (stalled.clone(), failing.clone());
+        let on = std::thread::current().id();
+        fault::install(
+            &dir,
+            Arc::new(move |_| {
+                assert_ne!(std::thread::current().id(), on, "the drive is waited for");
+                let t = Instant::now();
+                while s.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(20) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if f.load(Ordering::SeqCst) { Err(std::io::Error::other("the drive is gone (test)")) } else { Ok(()) }
+            }),
+        );
+        j.snapshot_in_background(&cat).unwrap();
+        wait_until("the snapshot is written", || j.snapshot_written());
+        for _ in 0..3 {
+            assert!(!j.poll().unwrap(), "{what}");
+        }
+        assert!(j.snapshot_running() && !j.wants_snapshot(), "{what}");
+        assert_eq!((j.log_records(), j.log_bytes()), whole, "{what}: the log counts as whole");
+        add(&mut j, &mut cat, 2);
+        assert!(stalled.load(Ordering::SeqCst));
+        stalled.store(false, Ordering::SeqCst);
+        let mut polled = Ok(false);
+        wait_until("the log is replaced", || {
+            polled = j.poll();
+            !matches!(polled, Ok(false))
+        });
+        assert_eq!(polled.is_err(), fails, "{what}");
+        assert!(!j.snapshot_running());
+        failing.store(false, Ordering::SeqCst);
+        wait_until("the log is written", || j.flush().is_ok());
+        assert_eq!(j.log_records(), if fails { 2 } else { 1 }, "{what}");
+        assert_eq!(j.log_bytes(), std::fs::metadata(dir.join(LOG)).unwrap().len(), "{what}");
+        fault::remove(&dir);
+        drop(j);
+        let (_, reopened, _) = Journal::open(Box::new(FsStore::open(&dir).unwrap())).unwrap();
+        assert_eq!(reopened.albums().map(|a| a.id.0).collect::<Vec<_>>(), [1, 2], "{what}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// A folder that takes new files isn't enough: the log itself must open for writing. And no file that is there already
 /// is taken for the check's own.
 #[test]

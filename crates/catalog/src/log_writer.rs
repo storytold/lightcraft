@@ -131,7 +131,12 @@ impl LogWriter {
 
     /// Replace the log with `data` (atomically, durably), after everything handed over; waits.
     pub(crate) fn replace(&self, data: &[u8]) -> io::Result<()> {
-        self.ask(|r| Msg::Replace(data.to_vec(), r))
+        receive(self.replace_later(data)?)
+    }
+
+    /// [`Self::replace`], leaving the caller free to ask for the answer when it likes.
+    pub(crate) fn replace_later(&self, data: &[u8]) -> io::Result<Receiver<io::Result<()>>> {
+        self.request(|r| Msg::Replace(data.to_vec(), r))
     }
 
     /// The log as appended so far (written or still held), after everything handed over.
@@ -213,7 +218,10 @@ impl Writer {
         // (a link or a device planted at the name meanwhile is refused, as at the first append)
         crate::store::check_regular_directory_entry(&self.path)?;
         // the system's no-follow open, and the handle checked to be a regular file (#2552)
-        let (mut f, _) = crate::safe_file::open_or_create_regular(&self.path, std::fs::OpenOptions::new().write(true).truncate(false))?;
+        let (mut f, created) = crate::safe_file::open_or_create_regular(&self.path, std::fs::OpenOptions::new().write(true).truncate(false))?;
+        if created {
+            crate::store::sync_dir(&self.dir);
+        }
         let len = f.metadata()?.len();
         let good = match self.good {
             None => len,
@@ -296,6 +304,7 @@ impl Writer {
         })();
         match written {
             Ok(()) => {
+                crate::store::sync_dir(&self.dir);
                 // what was held is part of what the caller replaced the log with (a snapshot holds
                 // the records before it, `data` the ones after)
                 self.good = Some(data.len() as u64);

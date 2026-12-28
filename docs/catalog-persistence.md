@@ -6,7 +6,7 @@ its command returns; natively the log's own thread writes and fsyncs it right af
 drive (a write that fails is held and retried, and switching the library or quitting waits for it). `library.compact` does
 wait: it writes and syncs its snapshot before it returns, and the first snapshot after a deferred upgrade copies the files
 it keeps before that. Now and then the log is compacted into a new snapshot, natively on a worker thread, which copies
-those files too. This page covers when the log is compacted, what it costs, and what happens to a library's files when a newer version opens it.
+those files too; the log's own thread then replaces the log with what was changed since. This page covers when the log is compacted, what it costs, and what happens to a library's files when a newer version opens it.
 
 ## When the log is compacted
 

@@ -2527,6 +2527,10 @@ impl Session {
     /// says `true`: nothing (more) to upgrade. `started` is the caller's to keep meanwhile, `false` at first. An error is
     /// why the library can't be upgraded now; asked anew, it is tried again.
     pub fn upgrade_for_import(&mut self, opts: &crate::import::ImportOptions, started: &mut bool) -> Result<bool> {
+        // (the upgrade is done once the log is reset too: until then the drive keeps whoever closes the library waiting)
+        if *started && self.upgrade_under_way() {
+            return Ok(false);
+        }
         if !crate::import::needs_upgrade(self, opts) {
             return Ok(true);
         }
@@ -2549,6 +2553,14 @@ impl Session {
         begun?;
         *started = true;
         Ok(!lib.journal.snapshot_running())
+    }
+
+    /// Whether the library is being upgraded from an older format on the snapshot's own thread: until that is done, a
+    /// switch to another library would wait for the drive. Never waits.
+    pub fn upgrade_under_way(&mut self) -> bool {
+        let Some(lib) = self.library.as_mut() else { return false };
+        poll_compaction(lib);
+        lib.journal.upgrade_running()
     }
 
     /// Compact the log into a snapshot now.
