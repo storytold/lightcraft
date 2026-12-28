@@ -365,6 +365,83 @@ fn a_window_moved_over_a_floating_album_blocks_release_until_library_is_raised()
     assert_eq!(h.app.session.catalog.album(lightcraft_catalog::AlbumId(album)).unwrap().photos, vec![id]);
 }
 
+/// Drags `ids` over the row `key` of the floating Library, runs `command`, and lets the photos go in the pass that
+/// follows it. Returns the pass's pointer position after checking that the row is still under it and that nothing
+/// was selected or put on the Undo history.
+fn release_after_command(h: &mut Headless, key: &str, press: egui::Pos2, ids: &[u64], command: serde_json::Value) -> egui::Pos2 {
+    let pos = rect(h, key).center();
+    h.app.synthetic.push(Event::PointerButton { pos: press, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    h.app.synthetic.push(Event::PointerMoved(pos));
+    h.step();
+    h.app.ui.dragging_photos = Some(ids.to_vec());
+    let selection = h.app.session.selection.clone();
+    let revision = h.app.session.catalog.revision;
+    let undo = h.app.session.undo.len();
+    h.app.run("ui.dock", command).unwrap();
+    h.app.synthetic.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.step();
+    assert!(rect(h, key).contains(pos));
+    assert_eq!(h.app.session.selection, selection);
+    assert_eq!(h.app.session.catalog.revision, revision);
+    assert_eq!(h.app.session.undo.len(), undo);
+    pos
+}
+
+#[test]
+fn a_window_floated_over_part_of_a_floating_album_blocks_release() {
+    let mut h = app();
+    let album = h.app.run("album.create", json!({"name":"A Dock Target","addSelected":false})).unwrap()["id"].as_u64().unwrap();
+    let key = format!("source:album:{album}");
+    dock(&mut h, json!({"operation":"float","panel":"library","rect":[100,100,400,750]}));
+    let row = rect(&h, &key);
+    let ids = [h.app.session.visible_cloned()[0].0];
+    let command = json!({"operation":"float","panel":"tools","rect":[row.center().x - 40.0, row.top() - 60.0, 330, 700]});
+    let pos = release_after_command(&mut h, &key, egui::pos2(900.0, 500.0), &ids, command);
+    // Tools covers the pointer but not the row's left end
+    assert!(rect(&h, "panel:right_panel").contains(pos));
+    assert!(!rect(&h, "panel:right_panel").contains(rect(&h, &key).left_center()));
+    assert!(h.app.session.catalog.album(lightcraft_catalog::AlbumId(album)).unwrap().photos.is_empty());
+}
+
+#[test]
+fn a_window_moved_over_the_whole_floating_album_row_blocks_release() {
+    let mut h = app();
+    let album = h.app.run("album.create", json!({"name":"A Dock Target","addSelected":false})).unwrap()["id"].as_u64().unwrap();
+    let key = format!("source:album:{album}");
+    dock(&mut h, json!({"operation":"float","panel":"library","rect":[100,100,400,750]}));
+    dock(&mut h, json!({"operation":"float","panel":"tools","rect":[900,100,330,700]}));
+    let row = rect(&h, &key);
+    let ids = [h.app.session.visible_cloned()[0].0];
+    let command = json!({"operation":"moveFloating","panel":"tools","rect":[row.left() - 20.0, row.top() - 40.0, 480, 500]});
+    let pos = release_after_command(&mut h, &key, egui::pos2(1300.0, 500.0), &ids, command);
+    let row = rect(&h, &key);
+    assert!(crate::docking::floating_frame_at(&h.view.ctx, row.left_top()));
+    assert!(crate::docking::floating_frame_at(&h.view.ctx, row.right_bottom()));
+    assert!(crate::docking::floating_frame_at(&h.view.ctx, pos));
+    assert!(h.app.session.catalog.album(lightcraft_catalog::AlbumId(album)).unwrap().photos.is_empty());
+}
+
+#[test]
+fn a_minimized_window_restored_over_part_of_a_floating_album_blocks_release() {
+    let mut h = app();
+    let album = h.app.run("album.create", json!({"name":"A Dock Target","addSelected":false})).unwrap()["id"].as_u64().unwrap();
+    let key = format!("source:album:{album}");
+    dock(&mut h, json!({"operation":"float","panel":"library","rect":[100,100,400,750]}));
+    let row = rect(&h, &key);
+    let pos = row.center();
+    dock(&mut h, json!({"operation":"float","panel":"tools","rect":[pos.x - 40.0, row.top() - 60.0, 330, 700]}));
+    dock(&mut h, json!({"action": craft::behavior::dock::Action::set_minimized(Panel::Tools, true)}));
+    // the strip does not reach the pointer: the saved rect is the expanded one, the frame on screen the strip
+    let library = h.view.ctx.layer_id_at(pos);
+    assert_eq!(library, h.view.ctx.layer_id_at(row.left_center()));
+    let ids = [h.app.session.visible_cloned()[0].0];
+    let command = json!({"action": craft::behavior::dock::Action::set_minimized(Panel::Tools, false)});
+    release_after_command(&mut h, &key, egui::pos2(900.0, 500.0), &ids, command);
+    assert!(rect(&h, "panel:right_panel").contains(pos));
+    assert!(h.app.session.catalog.album(lightcraft_catalog::AlbumId(album)).unwrap().photos.is_empty());
+}
+
 #[test]
 fn fully_covered_keyword_rejects_photos_but_floating_tools_accepts_them() {
     let mut h = app();
