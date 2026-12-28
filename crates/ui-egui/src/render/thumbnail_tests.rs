@@ -3917,8 +3917,7 @@ fn a_profiled_second_grid_uses_the_larger_thumbnail_held_for_an_online_only_orig
     let mut image = lightcraft_raster::Rgba8::from_fn(384, 256, |_, _| [245, 20, 50, 255]);
     assert!(cache.put_at(job.cache_generation, *key, Arc::new(image.clone())));
     let p3 = Display::from_bytes("p3.icc", &icc::write_named(NamedSpace::DisplayP3)).unwrap();
-    let mut renderer = Renderer::default();
-    renderer.keep_pixels = true;
+    let mut renderer = Renderer { keep_pixels: true, ..Renderer::default() };
     renderer.set_scrgb_window(true);
     p3.profile.from_srgb(&mut image).unwrap();
     renderer.set_display(Some(Arc::new(p3)));
