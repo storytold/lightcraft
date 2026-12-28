@@ -898,6 +898,28 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn a_dangling_photo_link_reserves_both_sidecars_under_its_unicode_alias() {
+        let d = crate::trash::Scratch::claim("sidecar-alias");
+        let link = d.0.join("Café.jpg");
+        let missing = d.0.join("missing.jpg");
+        std::os::unix::fs::symlink(&missing, &link).unwrap();
+        // Check the volume's spelling rules without following the dangling link.
+        match std::fs::read_link(d.0.join("Cafe\u{301}.jpg")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                lightcraft_testkit::skip!(System, "this volume distinguishes composed and decomposed accents");
+                return;
+            }
+            alias => assert_eq!(alias.unwrap(), missing),
+        }
+        let mut g = OriginalGuard::default();
+        g.add(&link, "Café.jpg");
+        for name in ["Cafe\u{301}.xmp", "Cafe\u{301}.jpg.xmp"] {
+            assert!(g.check(&d.0.join(name)).is_err_and(|e| e.contains("XMP sidecar")), "{name}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn temporarily_missing_symlink_referent_does_not_prove_distinct_spellings() {
         let d = crate::tests_xmp::temp_dir("sidecar-dangling-sibling");
         let referents = d.join("referents");
