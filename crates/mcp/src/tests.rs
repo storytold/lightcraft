@@ -384,7 +384,7 @@ fn export_tool_forwards_every_argument_it_lists() {
 fn an_export_of_one_photo_names_it() {
     let cases = [
         (json!({"id": 7}), json!([7])),
-        (json!({"id": 7, "ids": []}), json!([7])),
+        (json!({"id": 7, "ids": null}), json!([7])),
         (json!({"id": 7, "ids": [8, 9]}), json!([8, 9])),
         (json!({}), Value::Null),
     ];
@@ -395,6 +395,31 @@ fn an_export_of_one_photo_names_it() {
         assert!(!call_tool(&mut b, "export", &call).is_error);
         let sent = b.0.iter().find(|(_, p)| p["command"] == "app.export").map(|(_, p)| &p["params"]).expect("app.export ran");
         assert_eq!(sent["ids"], ids, "{call}");
+    }
+}
+
+/// An empty list of photos exports none: not the photo given as `id` beside it, nor the selected one, whichever way the
+/// export is called.
+#[test]
+fn an_export_of_an_empty_list_writes_nothing() {
+    let mut b = Headless::demo();
+    let base = std::env::temp_dir().join(format!("lc-mcp-export-empty-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let ids: Vec<u64> = b.session.catalog.photos().map(|p| p.id.0).take(2).collect();
+    b.session.execute("library.select", &json!({"ids": [ids[0]]})).unwrap();
+    for id in [None, Some(ids[1])] {
+        let mut params = json!({"ids": [], "dir": base.to_string_lossy(), "longEdge": 32, "format": "png", "allowPreviewOnly": true});
+        if let Some(id) = id {
+            params["id"] = json!(id);
+        }
+        for (tool, args) in
+            [("export", params.clone()), ("cmd_app_export", params.clone()), ("command_run", json!({"id": "app.export", "params": params}))]
+        {
+            let r = call_tool(&mut b, tool, &args);
+            assert!(r.is_error && format!("{:?}", r.content).contains("`ids` is empty"), "{tool} {args}: {r:?}");
+            assert!(!base.exists(), "{tool} {args}: nothing is written");
+        }
+        assert_eq!(b.session.selected().iter().map(|id| id.0).collect::<Vec<_>>(), [ids[0]], "the selection stays");
     }
 }
 

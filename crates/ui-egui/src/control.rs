@@ -1038,7 +1038,9 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
         },
     };
     if ids.is_empty() {
-        return Err("no photo selected".into());
+        return Err(
+            if p.get("ids").is_some_and(Value::is_array) { "app.export: `ids` is empty: nothing was exported" } else { "no photo selected" }.into()
+        );
     }
     crate::dialogs::check_preview_only(&app.session.catalog, &ids, &opts)?;
     // An exact output file needs no folder. A folder given but left blank (the Export dialog's Folder

@@ -243,8 +243,8 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
             // two objects: one `json!` with every key passes the macro recursion limit
             merged(
                 json!({
-                    "id": photo_id,
-                    "ids": {"type": "array", "items": {"type": "integer"}, "description": "Photos to export (default: the photo `id`; without it the selected photos, or the active one when none is selected)"},
+                    "id": {"type": "integer", "description": "One photo to export, when `ids` is left out. It becomes the selected and active photo"},
+                    "ids": {"type": "array", "items": {"type": "integer"}, "minItems": 1, "description": "Photos to export. Left out: the photo `id`; without that too, the selected photos in the grid's order, or the active one when none is selected. An empty list is an error and exports nothing"},
                     "path": {"type": "string"},
                     "dir": {"type": "string"},
                     "preset": {"type": "string", "description": "Export preset id or name"},
@@ -1066,6 +1066,10 @@ pub(crate) fn call_tool_with_access(b: &mut dyn Backend, name: &str, args: &Valu
             }
         })),
         "render_photo" => render_photo(b, args),
+        // (before the photo `id` is selected: no photo is exported in place of the ones an empty list doesn't name)
+        "export" if args.get("ids").and_then(Value::as_array).is_some_and(Vec::is_empty) => {
+            ToolResult::error("`ids` is empty: nothing was exported. Leave it out to export the photo `id` or the selected photos")
+        }
         "export" => ToolResult::from(activate(b, args).and_then(|_| {
             let mut params = obj(
                 args,
@@ -1118,7 +1122,7 @@ pub(crate) fn call_tool_with_access(b: &mut dyn Backend, name: &str, args: &Valu
             // the photo itself goes along: another client may change the selection before the export runs, and a
             // permission given for this photo (`allowPreviewOnly`) is not for that one
             if let Some(id) = args.get("id").and_then(Value::as_u64)
-                && args.get("ids").is_none_or(|ids| ids.is_null() || ids.as_array().is_some_and(Vec::is_empty))
+                && args.get("ids").is_none_or(Value::is_null)
             {
                 params["ids"] = json!([id]);
             }
