@@ -2,10 +2,49 @@
 
 ## Unreleased
 
+### The two keyword lists say what they do
+- The left sidebar's By Keyword section browses photos by keyword. Pointing at a row says “Show photos with …”
+  and tells you when child keywords are included. The chosen row says “Stop showing only photos with …”
+  because clicking it clears the keyword filter. Your saved sidebar arrangement stays in place.
+- In the Keywords panel's Keyword List, a tick box says “Add … to the selected photos (3)” or “Take … off …”
+  once all of them have the keyword. With no photo selected it says “Select photos to tick”.
+
+### Lens database profiles fill the frame
+- A lens database profile whose distortion correction stretches the frame past its edges (for example a zoom at its
+  long end) now zooms the corrected photo in to fill the frame, as the cameras' own corrections do. It used to leave
+  a curved empty border along the edges (issue #3547). Barrel corrections are unchanged. A photo whose profile was
+  looked up earlier gets the new correction after Photo ▸ Reload from Disk.
+
+### Fujifilm X-T5 film simulation looks
+- Open the profile browser on an X-T5 raw and choose from eleven colour film simulations under **X-T5 looks, fitted**,
+  including REALA ACE and Nostalgic Neg. On 18 photos held out of the fit, the median difference from the camera's
+  conversion was 0.9 to 1.3 ΔE2000 depending on the simulation. The looks account for the camera's one-stop
+  exposure difference at ISO 125 and 200. LightCraft fitted the looks independently from the camera's own conversions.
+- Smart Previews of X-T5 raws made before this update can't show these looks while the original is offline. They are
+  rebuilt when the library is opened with the originals online; for one that was offline then, run Build Smart Previews
+  once it is back. X-T4 Smart Previews made before this update are rebuilt the same way.
+
+### Folders of albums show their photos
+- Clicking a folder in the sidebar's Albums section shows the photos of every album and smart album inside it,
+  folders inside it included, each photo once. The grid is titled with the folder's name and follows the sort and
+  the filter bar. The triangle beside the folder opens and closes it; a click on the row no longer does.
+- A folder's view can be saved as a smart album that follows the folder. It can't be made in, or moved into, the
+  folder it shows (it would include itself): that folder is no place to drop it, isn't offered under Move to, and
+  commands say why.
+- Agents show a folder with `library.source {"kind": "album", "id": <folder id>}`; `albums.list` reports a folder's
+  `count`.
+
 ### Preview Color Grading Blending at full saturation
 - Hold Alt (Option on macOS) while dragging **Blending** to see how the tonal ranges mix. The preview shows wheels
   that already have a tint at saturation 100. Release Alt to see your actual colours again while you keep dragging
   (#6526).
+
+### A library this LightCraft already has open says so
+- When a library can't be opened because this same window or program already has it open, the message now says
+  that, instead of naming another LightCraft with this window's own process number (#2683). This is told from the
+  locks the program holds, so where the system can tell the lock file's identity it holds also when the library's
+  owner note is missing. When no one can tell who has the library open, the message says the program can't be
+  identified instead of calling it another LightCraft.
 
 ### Lightroom Upright comes across
 - Photos edited in Lightroom with Upright Auto, Full, Level or Vertical now keep the correction Lightroom saved
@@ -33,6 +72,16 @@
   Vertical and Full.
 - Guided Upright doesn't come across yet (Lightroom's guides aren't read), and the import report says so. The
   report no longer lists Lightroom's Upright analysis fields as adjustments that weren't imported.
+
+### Export with Previous tells automation how it went
+- In the desktop app, a control or MCP client that runs Export with Previous to a saved folder now gets its answer
+  once the folder has been checked: what the export gave, the Export dialog that opened to choose another folder, or
+  the error, instead of an early "running in the background" answer. When the previous settings came from the Export
+  dialog (they ask for a background export), what the export gives is only that it was accepted,
+  `{background: true, total}`, with `queued` when another export is running or waiting; the answer does not wait
+  for the files. Follow it in `ui.inspect` → `export`; `export.last` is the most recent export to finish (or a
+  waiting export that could not start), which may be another one when exports overlap. The window shows the same
+  messages as before.
 
 ### The import review keeps up with big scans
 - The import review no longer copies its whole list of files on every frame, and its counts and file type buttons
@@ -131,6 +180,20 @@
   limit, one whose original hasn't been found on its drive (yet), or a codec LightCraft has no licence for gets
   no such link (issue #650).
 
+### Choosing the Smart Previews folder again by another name keeps its previews
+- Settings → Performance → Smart previews: choosing the folder already in use by another name (a link to it or to
+  the library, a `..` spelling, another letter case, a network share reached under another server name or a second
+  mount) no longer deletes its smart previews with **Move them** or **Delete them**. A smart preview is never
+  removed from the old folder while the new folder shows it under another name; when LightCraft can't
+  check the new folder, the preview is kept and the error reported (#6896).
+- Moving or deleting smart previews, and putting back one a crash left aside, never moves, replaces or deletes a
+  file in either folder that is not a smart preview of LightCraft (another name or other contents, a link, a
+  folder). It stays where it is, and the change of folder lists it as not handled. A smart preview that an earlier
+  version left cut short by a full drive or a crash, even an empty one, is still moved or deleted with the others.
+- A smart preview that a crash left set aside while previews were moved or deleted is counted with the folder's
+  previews, so the change of folder asks what to do with it. Move and Delete take it with the others even when its
+  name is taken; with Leave it goes back under its name when it can, or stays in the old folder.
+
 ### Imported virtual copies keep their own keywords and caption
 - File ▸ Import Lightroom Catalog… no longer gives a virtual copy its original's keywords or caption when the copy
   has none of its own in Lightroom. Such a copy showed up under keywords it never had, in filters, smart albums and
@@ -167,6 +230,12 @@
   reuses the photo list and sidebar counts when the edit cannot change them.
 - Filters such as **Edited** and **Unedited**, sorting by **Edit Date** and smart albums that depend on
   edits still update as you drag. Photo Grid adjusts its rows when cropping or rotating changes a photo's shape.
+
+### Faster Lightroom catalog imports
+- LightCraft reads only the parts it needs from supported raw files. In one test, a 38,500-photo catalog
+  with 1.1 TB of originals on a USB SSD imported in about two minutes, down from about half an hour.
+- Photos appear batch by batch while LightCraft prepares the rest in the background. Cancelling keeps
+  the photos already added. Importing the catalog again continues and adds its collections.
 
 ### Run face models on the CPU only, chosen during a check
 - When the switch was turned on while LightCraft was still checking the GPU for a face model, the model ran on the GPU
@@ -261,6 +330,11 @@
   stood at "0 of 31503 · Adding photos…". Now it lists each folder once, and both the folders and the
   sidecars are counted (issue #6971).
 
+### Clipping warnings for shadows and highlights on their own
+- Each of the two buttons in the corners of the histogram now switches its own clipping warnings: the left one those for
+  shadows, the right one those for highlights. **J** and a click on the histogram itself still switch both together
+  (issue #6890).
+
 ### Merges use the memory they can get under a memory limit (Linux)
 - In a container, or with another memory limit set, photos read more than once stayed in the file cache and were counted
   as used memory, so a photo merge could be made smaller or refused although it would have fit. The system can take that
@@ -317,6 +391,39 @@
 - An update that changes how raws are decoded or how camera looks are fitted renews the Smart Previews made before it
   when the library opens. That downloaded originals a cloud folder keeps online only. Now their older Smart Previews
   stay, and **Build Smart Previews** renews them when you ask for it (issue #7148).
+
+### Dropping an import looks at its copies again before removing them
+- When an import from the Photo Server is dropped, the copies it had made are cleaned up. If another program put its own
+  file in a copy's place while the copy was being read, that file was removed. Each copy is now looked at once more
+  right before it is removed, and a file that is no longer the copy stays (issue #7208).
+
+### Resetting Lens Blur puts the bokeh shape back
+- `develop.resetSection` for Lens Blur reset the sliders but kept the bokeh shape, such as Ring. The shape goes back to
+  Circle with them (issue #7206).
+
+### Importing mask effects when the disk is full
+- Mask effects that were imported but could not be written to disk were reported only as an error, as if nothing had
+  been imported. The import now says what it added, and that it isn't on disk yet (issue #7125).
+
+### Soft proofing with a printer profile whose file is gone
+- When the file of the printer profile you proof with was moved, deleted or on a drive that is no longer connected, soft
+  proofing couldn't be switched off, and its warnings couldn't be switched. Both work now, with the profile as it was
+  read before. A choice that needs the file is refused with the reason, and the controls keep showing what is in use
+  (issue #7245).
+
+### Remove: undoing while a pin is dragged
+- Undoing with the button still down could make the rest of the drag move another spot. The drag ends now, and the rest
+  of it moves nothing (issue #7122).
+
+### Build Previews no longer keeps a photo without its camera look
+- A photo with a measured camera look, whose original was offline and whose Smart Preview was too old to show that
+  look, was built without it, and that picture was kept as the photo's preview. Such a photo now counts as failed and
+  nothing is kept; build it again once the original is back (issue #7210).
+
+### Converting to DNG beside a virtual copy with a file of its own
+- **Convert to DNG** refused a photo when one of its virtual copies used a measured camera look, even if that copy had
+  been relinked to another raw and would have stayed as it was. Only copies on the photo's own file count now
+  (issue #7207).
 
 ### Reading a camera again keeps a library photo's original
 - A photo's only file could be deleted, or replaced by another shot of the same name, when a camera connected by cable
