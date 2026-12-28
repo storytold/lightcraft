@@ -689,7 +689,18 @@ fn resolved_develop<'a>(sc: &'a SidecarData, luts: &[crate::cmd::lut_profiles::L
         // a `.cube` profile of this library never has a reference of ours beside it: a `crs:Look` there is another app's
         && !luts.iter().any(|p| p.id == s.profile.id && p.look.is_none())
     {
-        let id = match crate::profile_refs::resolve(look, luts) {
+        // the settings' reference when the file's names the same profile ([`crate::profile_refs::same_profile`]): the
+        // file's is looked up with the UUID only the settings' has, so a profile here with that name and group and
+        // another UUID is not taken for it (another profile, as for a reference with that UUID anywhere)
+        let kept = s.profile.unresolved().filter(|r| crate::profile_refs::same_profile(&crate::profile_refs::look_of(r), look));
+        let mut lookup = std::borrow::Cow::Borrowed(look);
+        if let Some(uuid) = kept.and_then(|r| r.uuid.as_ref())
+            && crate::profile_refs::reference_of(look).uuid.is_none()
+            && let Some(l) = lookup.to_mut().as_object_mut()
+        {
+            l.insert("uuid".into(), Value::String(uuid.clone()));
+        }
+        let id = match crate::profile_refs::resolve(&lookup, luts) {
             crate::profile_refs::Resolved::Imported(id) => id,
             // one of the other app's own profiles: ours never writes a reference for those, so it is not ours and the
             // settings stay as they are
@@ -706,8 +717,8 @@ fn resolved_develop<'a>(sc: &'a SidecarData, luts: &[crate::cmd::lut_profiles::L
             // only the settings have is. The amount is the settings', as for any profile this library doesn't have.
             crate::profile_refs::Resolved::NotImported => {
                 let file = crate::profile_refs::reference_of(look);
-                let reference = match s.profile.unresolved() {
-                    Some(r) if crate::profile_refs::same_profile(&crate::profile_refs::look_of(r), look) => {
+                let reference = match kept {
+                    Some(r) => {
                         if r.uuid.is_some() || file.uuid.is_none() {
                             return std::borrow::Cow::Borrowed(&sc.develop);
                         }

@@ -3908,6 +3908,57 @@ fn a_reference_with_a_new_uuid_survives_a_save_and_a_read() {
     }
 }
 
+/// Issue #5771 review (the saved UUID before the lookup): the photo names Profile A with its UUID, and its sidecar names
+/// it by name and group alone; saved over that sidecar, which keeps the file's reference, and read again once a
+/// profile with that name and group and another UUID is imported, the photo keeps its reference, its id and its
+/// amount. Before, the read found the other profile by name and group and put the photo on it, losing the UUID.
+#[test]
+fn a_same_named_profile_with_another_uuid_doesnt_take_the_saved_reference() {
+    use lightcraft_develop::ProfileReference;
+    let (name, group) = ("Profile W", "Pack W otheruuid");
+    let a = json!({"name": name, "group": group, "amount": 100.0});
+    let with_uuid = ProfileReference { name: name.into(), group: Some(group.into()), uuid: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()) };
+    let src = temp_dir("otheruuid");
+    let lib = temp_dir("otheruuid-lib");
+    let (mut s, photo, file) = photo_with_sidecar(&src, &lib);
+    read_their_sidecar(&mut s, photo, &file, &a, |t| t);
+    s.execute("develop.merge", &json!({"settings": {"profile": {"id": with_uuid.id(), "reference": with_uuid, "amount": 60.0}}})).unwrap();
+    s.save_sidecar(photo).unwrap();
+    let text = std::fs::read_to_string(&file).unwrap();
+    let props = lightcraft_meta::parse_xmp(text.strip_prefix('\u{feff}').unwrap_or(&text)).unwrap().properties;
+    let look = crate::profile_refs::look_ref(&props).expect("the file's reference");
+    assert_eq!((look["name"].as_str(), look.get("uuid")), (Some(name), None), "the save keeps the file's reference, without the UUID");
+    let other = look_xmp(name, Some(group), "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", "", None);
+    s.execute("profile.import", &json!({"paths": [write(&src, "other.xmp", &other)]})).unwrap();
+    let other_id = s.lut_profiles.iter().find(|p| p.name == name).unwrap().id.clone();
+    for round in 0..2 {
+        s.execute("photo.readMetadataFromFile", &json!({"ids": [photo.0]})).unwrap();
+        let read = s.develop_of(photo).unwrap();
+        assert_ne!(read.profile.id, other_id, "{round}: not the other profile");
+        assert_eq!(read.profile.unresolved(), Some(&with_uuid), "{round}: the saved reference");
+        assert_eq!((read.profile.id.as_str(), read.profile.amount), (with_uuid.id().as_str(), 60.0), "{round}");
+        s.save_sidecar(photo).unwrap();
+    }
+    // the profile with the saved UUID, once here, is the one found
+    let mine = look_xmp("Profile W renamed", Some(group), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "", None);
+    s.execute("profile.import", &json!({"paths": [write(&src, "mine.xmp", &mine)]})).unwrap();
+    let mine_id = s.lut_profiles.iter().find(|p| p.name == "Profile W renamed").unwrap().id.clone();
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [photo.0]})).unwrap();
+    assert_eq!(s.develop_of(photo).unwrap().profile.id, mine_id, "the profile with the saved UUID");
+    // the other app choosing another profile by name: that one, not the settings' UUID
+    let theirs = look_xmp("Profile V", Some(group), "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC", "", None);
+    s.execute("profile.import", &json!({"paths": [write(&src, "theirs.xmp", &theirs)]})).unwrap();
+    let theirs_id = s.lut_profiles.iter().find(|p| p.name == "Profile V").unwrap().id.clone();
+    let text = std::fs::read_to_string(&file).unwrap();
+    let edited = text.replacen(&format!("crs:Name=\"{name}\""), "crs:Name=\"Profile V\"", 1);
+    assert_ne!(edited, text, "the edit applies");
+    std::fs::write(&file, edited).unwrap();
+    s.execute("photo.readMetadataFromFile", &json!({"ids": [photo.0]})).unwrap();
+    assert_eq!(s.develop_of(photo).unwrap().profile.id, theirs_id, "the profile the other app chose");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// Issue #5771: whichever app saved last, a read keeps the reference LightCraft's settings name as long as the file
 /// names the same profile, at the settings' amount (as for any profile this library doesn't have); another profile in
 /// the file replaces it. The other app changing only the amount of the file's reference leaves the photo as it was; a
