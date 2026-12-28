@@ -1737,8 +1737,9 @@ impl Session {
 
     /// Ask whether the open library's catalog can be saved now, before work that would leave files behind if its photos
     /// then couldn't be. Catalog changes waiting to be saved are handed over first; where that is known to fail, or could
-    /// itself wait for the drive (they need a format upgrade), that is the error, and [`Session::persist_if_dirty`] goes
-    /// on trying. Otherwise the answer comes from the library's drive, in its own time (`None`: no library is open).
+    /// itself wait for the drive (they need a format upgrade, or the log is still to be opened), that is the error, and
+    /// [`Session::persist_if_dirty`] goes on trying. Otherwise the answer comes from the library's drive, in its own time
+    /// (`None`: no library is open).
     /// Nothing else that is due is retried here (preferences, presets, whose GPS is LightCraft's): the caller's window
     /// would wait for each of them on a slow drive.
     pub fn check_catalog_saves(&mut self) -> Result<Option<lightcraft_catalog::WriteCheck>> {
@@ -2519,6 +2520,35 @@ impl Session {
             saved?;
         }
         Ok(())
+    }
+
+    /// Upgrade a library in an older format for a copy or move with `opts`, on the snapshot's own thread:
+    /// [`crate::import::ImportJob::new`] would otherwise do it, and keep its caller waiting for the drive. Ask until it
+    /// says `true`: nothing (more) to upgrade. `started` is the caller's to keep meanwhile, `false` at first. An error is
+    /// why the library can't be upgraded now; asked anew, it is tried again.
+    pub fn upgrade_for_import(&mut self, opts: &crate::import::ImportOptions, started: &mut bool) -> Result<bool> {
+        if !crate::import::needs_upgrade(self, opts) {
+            return Ok(true);
+        }
+        let Some(lib) = self.library.as_mut() else { return Ok(true) };
+        if lib.journal.snapshot_running() {
+            poll_compaction(lib);
+            return Ok(false);
+        }
+        if std::mem::take(started) {
+            // (the frame's own save may have been the one to find out: the reason is where both leave it)
+            let why = lib.last_error.clone();
+            return Err(EngineError::Other(why.unwrap_or_else(|| "the library could not be upgraded".into())));
+        }
+        // the snapshot is of what the log has, and never of a preview: a change that isn't saved yet goes first
+        if !self.pending_log.is_empty() || self.interaction.is_some() {
+            return lib.unsaved_error.clone().map_or(Ok(false), |why| Err(EngineError::NotSaved(why)));
+        }
+        let begun = lib.journal.snapshot_in_background(&self.catalog);
+        note_upgrade_kept(lib);
+        begun?;
+        *started = true;
+        Ok(!lib.journal.snapshot_running())
     }
 
     /// Compact the log into a snapshot now.

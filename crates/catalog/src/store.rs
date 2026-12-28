@@ -204,6 +204,11 @@ pub trait Store: Send {
     fn unwritten(&self) -> Option<(usize, String)> {
         None
     }
+    /// Whether the next [`Store::append`] could keep its caller waiting for the drive: [`FsStore`] opens the log on the
+    /// caller's thread before its own thread takes over. Never waits.
+    fn append_waits(&self) -> bool {
+        false
+    }
     /// Ask whether the store takes writes now, after everything handed over before. No file of the catalog is touched.
     /// [`FsStore`] answers from another thread; the default writes a file and removes it before it returns.
     fn check_writes(&mut self) -> WriteCheck {
@@ -799,6 +804,12 @@ impl Store for FsStore {
     #[cfg(not(target_arch = "wasm32"))]
     fn unwritten(&self) -> Option<(usize, String)> {
         self.log.as_ref().and_then(|w| w.unwritten())
+    }
+
+    /// (also where no thread could start: every append is then the caller's)
+    #[cfg(not(target_arch = "wasm32"))]
+    fn append_waits(&self) -> bool {
+        self.log.is_none()
     }
 
     fn has_folder(&mut self, name: &str) -> io::Result<bool> {

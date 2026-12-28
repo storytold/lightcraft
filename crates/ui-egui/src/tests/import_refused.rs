@@ -235,6 +235,96 @@ fn a_copy_waits_for_a_stalled_drive_without_holding_the_window() {
     }
 }
 
+/// A library in an older format that takes other writes at once, while its snapshot, and the copies kept before one, are
+/// only written on the snapshot's own thread, once the test lets them: from the window's thread they are refused.
+#[derive(Clone)]
+struct HeldUpgrade {
+    files: MemStore,
+    background: bool,
+    fails: Arc<AtomicBool>,
+    /// A snapshot waits for `released`.
+    waits: Arc<AtomicBool>,
+    released: Arc<AtomicBool>,
+}
+
+impl Store for HeldUpgrade {
+    fn read(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+        self.files.read(name)
+    }
+    fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        if name.starts_with("catalog.snap") {
+            if !self.background {
+                return Err(std::io::Error::other("written on the window's thread"));
+            }
+            if self.fails.load(Ordering::SeqCst) {
+                return Err(std::io::Error::other("disk full"));
+            }
+            self.waits.store(true, Ordering::SeqCst);
+            let t0 = std::time::Instant::now();
+            while !self.released.load(Ordering::SeqCst) {
+                if t0.elapsed() > T {
+                    return Err(std::io::Error::other("never released"));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        self.files.write_atomic(name, data)
+    }
+    fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        self.files.append(name, data)
+    }
+    fn truncate(&mut self, name: &str, len: u64) -> std::io::Result<()> {
+        self.files.truncate(name, len)
+    }
+    fn background_writer(&self) -> Option<Box<dyn Store>> {
+        Some(Box::new(HeldUpgrade { background: true, ..self.clone() }))
+    }
+    fn describe(&self) -> String {
+        "held upgrade".into()
+    }
+}
+
+/// A copy that a library in an older format can't hold yet (a DNG's origin, a preset's country code) upgrades it first,
+/// without holding the window when the drive takes a small write but not the snapshot. An upgrade that fails says why and
+/// brings the review back, and the next try goes through (review of #6905).
+#[test]
+fn a_copy_that_needs_a_newer_library_format_upgrades_it_without_holding_the_window() {
+    for dng in [true, false] {
+        let dir = card(&format!("copy-upgrade-{dng}"), 2);
+        let copies = dir.join("copies");
+        let flag = |on: bool| Arc::new(AtomicBool::new(on));
+        let store = HeldUpgrade { files: MemStore::new(), background: false, fails: flag(true), waits: flag(false), released: flag(false) };
+        let old = format!(r#"{{"format":"lightcraft-catalog","version":26,"seq":0,"catalog":{}}}"#, Catalog::new().to_snapshot());
+        store.files.set("catalog.snap", old.clone().into_bytes());
+        let mut h = review(&dir, Box::new(store.clone()), true);
+        if let Some(Dialog::Import { opts }) = &mut h.app.ui.dialog {
+            opts.copy = true;
+            opts.destination = copies.to_string_lossy().into_owned();
+            opts.dng = dng;
+            if !dng {
+                opts.metadata_preset = "Place".into();
+            }
+        }
+        let toast = import(&mut h);
+        assert!(toast.contains("disk full"), "dng {dng}: {toast}");
+        assert!(h.step_until(SETTLE, |h| h.app.ui.dialog.is_some()), "dng {dng}: the review is back");
+        assert!(!copies.exists());
+        store.fails.store(false, Ordering::SeqCst);
+        let r = h.request("ui.dialog.confirm", json!({}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(h.step_until(T, |_| store.waits.load(Ordering::SeqCst)), "dng {dng}: the upgrade is under way");
+        for _ in 0..5 {
+            h.step();
+        }
+        assert!(h.app.import.is_some() && !copies.exists(), "dng {dng}: the import waits for it");
+        store.released.store(true, Ordering::SeqCst);
+        assert!(h.step_until(SETTLE, |h| h.app.import.is_none()), "dng {dng}: the import ends");
+        assert_eq!((copies.exists(), h.app.session.catalog.len()), (true, 2), "dng {dng}");
+        assert_eq!(store.files.get("catalog.snap.v26-0"), Some(old.into_bytes()), "dng {dng}: the way back is kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// Photos the library has taken but can't write to disk yet are added, and those after them join the same new album.
 #[test]
 fn an_import_that_cannot_be_saved_yet_keeps_its_photos_in_one_album() {

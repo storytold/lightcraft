@@ -533,7 +533,8 @@ struct Pending {
     started: web_time::Instant,
     /// Time the caller spent starting it.
     start_ms: f64,
-    worker: std::thread::JoinHandle<std::io::Result<SnapshotTiming>>,
+    /// The files it kept before an upgrade (see [`Journal::keep_as_opened`]), and how the snapshot went.
+    worker: std::thread::JoinHandle<(Option<Vec<String>>, Result<SnapshotTiming>)>,
 }
 
 fn io(e: std::io::Error) -> CatalogError {
@@ -1346,7 +1347,7 @@ impl Journal {
     /// by its pairing record if the old format is still on disk.
     fn upgrade(&mut self, catalog: &Catalog, from: u32, snap: Option<&[u8]>, log: &[u8], how: Upgrade<'_>) -> Result<Option<Vec<String>>> {
         let refused = |what: &str, e: String| CatalogError::Io(format!("the library is in an older format (v{from}) and {what}: {e}"));
-        let kept = match self.keep_replaced(from, snap, log) {
+        let kept = match Self::keep_replaced(self.store.as_mut(), self.seq, from, snap, log) {
             Ok(kept) => kept,
             Err(e) if how == Upgrade::May => {
                 // not upgraded without its way back: it opens as it is; retried on next open
@@ -1397,7 +1398,7 @@ impl Journal {
                 // The old files are intact. Keep the copies named in a repair's pairing record.
                 Some(_) => {
                     if !matches!(how, Upgrade::Repair { .. }) {
-                        self.forget_kept(&kept.created);
+                        Self::forget_kept(self.store.as_mut(), &kept.created);
                     }
                     if how != Upgrade::May {
                         return Err(refused("can't be upgraded", e.to_string()));
@@ -1422,7 +1423,7 @@ impl Journal {
     }
 
     /// Keep the files of a library in format `from` before an upgrade replaces them: `snap` and
-    /// `log` as they were read, under names that say their format and the last change they hold.
+    /// `log` as they were read, under names that say their format and the last change they hold (`seq`).
     /// Returns the names (none where the store keeps none). All or nothing: on an error, what
     /// this call wrote is removed again.
     ///
@@ -1430,12 +1431,11 @@ impl Journal {
     /// backup can reach the same format and change as a set kept before, with other bytes. The
     /// names then end `-2`, `-3`, … (for both files alike), the first that holds nothing, or
     /// these very bytes (that file is reused, and is not this call's to remove).
-    fn keep_replaced(&mut self, from: u32, snap: Option<&[u8]>, log: &[u8]) -> std::io::Result<Kept> {
+    fn keep_replaced(store: &mut dyn Store, seq: u64, from: u32, snap: Option<&[u8]>, log: &[u8]) -> std::io::Result<Kept> {
         let mut kept = Kept::default();
-        if !self.store.keeps_replaced_formats() {
+        if !store.keeps_replaced_formats() {
             return Ok(kept);
         }
-        let seq = self.seq;
         let files: Vec<(&str, &[u8])> =
             [(SNAPSHOT, snap), (LOG, (!log.is_empty()).then_some(log))].into_iter().filter_map(|(name, bytes)| Some((name, bytes?))).collect();
         // (nothing is written until every name of the set is known to be free or ours)
@@ -1444,7 +1444,7 @@ impl Journal {
             plan.clear();
             for &(name, bytes) in &files {
                 let name = if copy == 1 { format!("{name}.v{from}-{seq}") } else { format!("{name}.v{from}-{seq}-{copy}") };
-                match self.store.read(&name)? {
+                match store.read(&name)? {
                     None => plan.push((name, bytes, true)),
                     Some(there) if there == bytes => plan.push((name, bytes, false)),
                     Some(_) => continue 'sets,
@@ -1457,11 +1457,11 @@ impl Journal {
         }
         for (name, bytes, write) in plan {
             if write {
-                if let Err(e) = self.store.write_atomic(&name, bytes) {
+                if let Err(e) = store.write_atomic(&name, bytes) {
                     // (a write that says it failed may have landed all the same, a network share that
                     // dropped its answer: the name was free, so what is there now is this call's)
                     kept.created.push(name);
-                    self.forget_kept(&kept.created);
+                    Self::forget_kept(store, &kept.created);
                     return Err(e);
                 }
                 kept.created.push(name.clone());
@@ -1473,9 +1473,9 @@ impl Journal {
 
     /// Remove kept files that keep nothing (the upgrade they were for did not happen): only
     /// those a call of [`Journal::keep_replaced`] wrote, never one that was there before.
-    fn forget_kept(&mut self, created: &[String]) {
+    fn forget_kept(store: &mut dyn Store, created: &[String]) {
         for name in created {
-            if let Err(e) = self.store.remove(name) {
+            if let Err(e) = store.remove(name) {
                 log::warn!("catalog: can't remove {name}: {e}");
             }
         }
@@ -1497,28 +1497,31 @@ impl Journal {
         if self.kept_pending.is_some() {
             return Ok(());
         }
-        let snap = self.store.read(SNAPSHOT).map_err(io)?;
+        match Self::keep_as_opened(self.store.as_mut(), from, self.behind_at)? {
+            Some(kept) => self.kept_pending = Some(kept),
+            None => self.upgraded_later(),
+        }
+        Ok(())
+    }
+
+    /// The files' part of [`Journal::keep_before_upgrade`], also for a snapshot's own thread: keep the library in format
+    /// `from` as it was `at` open (see `behind_at`). `None`: the snapshot is in this build's format already.
+    fn keep_as_opened(store: &mut dyn Store, from: u32, at: (u64, u64)) -> Result<Option<Vec<String>>> {
+        let snap = store.read(SNAPSHOT).map_err(io)?;
         if let Some(bytes) = snap.as_deref() {
             match serde_json::from_slice::<SnapHeader>(bytes).ok().map(|h| h.version) {
                 Some(v) if v == from => {}
                 // the upgrade is written already: the snapshot after it is a plain one
-                Some(VERSION) => {
-                    self.upgraded_later();
-                    return Ok(());
-                }
+                Some(VERSION) => return Ok(None),
                 _ => return Err(CatalogError::Io(format!("the snapshot is no longer in format v{from}, and can't be kept as it was"))),
             }
         }
-        let mut log = self.store.read(LOG).map_err(io)?.unwrap_or_default();
-        let (seq, log_len) = self.behind_at;
+        let mut log = store.read(LOG).map_err(io)?.unwrap_or_default();
+        let (seq, log_len) = at;
         log.truncate(usize::try_from(log_len).unwrap_or(usize::MAX));
-        let at = std::mem::replace(&mut self.seq, seq);
-        let kept = self.keep_replaced(from, snap.as_deref(), &log);
-        self.seq = at;
-        let kept = kept.map_err(io)?;
+        let kept = Self::keep_replaced(store, seq, from, snap.as_deref(), &log).map_err(io)?;
         log::info!("catalog: the files of format v{from} are kept as {:?} before the upgrade", kept.names);
-        self.kept_pending = Some(kept.names);
-        Ok(())
+        Ok(Some(kept.names))
     }
 
     /// The snapshot that upgrades a library left behind is durable: the files kept for it are
@@ -1650,9 +1653,14 @@ impl Journal {
     }
 
     /// Whether saving `ops` could keep the caller waiting for the drive: they need a snapshot first, one that upgrades the
-    /// library is under way, or an append before them failed and the log has to be cut back. Never waits.
+    /// library is under way, an append before them failed and the log has to be cut back, or the log is still to be opened
+    /// ([`Store::append_waits`]). Never waits.
     pub fn save_waits(&self, ops: &[Op]) -> bool {
-        self.tail_dirty || self.store.unwritten().is_some() || (self.behind.is_some() && self.snapshot_running()) || self.needs_snapshot_for(ops)
+        self.tail_dirty
+            || self.store.unwritten().is_some()
+            || self.store.append_waits()
+            || (self.behind.is_some() && self.snapshot_running())
+            || self.needs_snapshot_for(ops)
     }
 
     /// Append ops (already applied to the live catalog) durably, in order.
@@ -1772,23 +1780,31 @@ impl Journal {
     }
 
     /// Compact like [`Journal::snapshot`], but write the snapshot on a worker thread from a copy
-    /// of `catalog` (cheap: photos are shared) when the store supports it (else synchronously).
-    /// `catalog` must reflect every appended op. Appends go on meanwhile; [`Journal::poll`]
-    /// finishes the compaction. No-op while a snapshot is already in flight.
+    /// of `catalog` (cheap: photos are shared) when the store supports it (else synchronously); the
+    /// worker also keeps the files an upgrade replaces. `catalog` must reflect every appended op.
+    /// Appends go on meanwhile; [`Journal::poll`] finishes the compaction. No-op while a snapshot is
+    /// already in flight.
     pub fn snapshot_in_background(&mut self, catalog: &Catalog) -> Result<()> {
         if self.pending.is_some() {
             return Ok(());
         }
         let t0 = web_time::Instant::now();
-        if let Err(e) = self.keep_before_upgrade() {
-            self.stats.failed_snapshots += 1;
-            self.retry_at_records = self.log_records + self.policy.max_records;
-            return Err(e);
-        }
         let Some(mut writer) = self.store.background_writer() else { return self.snapshot(catalog) };
         let copy = catalog.clone();
         let seq = self.seq;
-        let spawned = std::thread::Builder::new().name("catalog-snapshot".into()).spawn(move || write_snapshot_owned(writer.as_mut(), seq, copy));
+        // (once kept they stay as they are, see `keep_before_upgrade`)
+        let keep = self.behind.filter(|_| self.kept_pending.is_none());
+        let opened_at = self.behind_at;
+        let work = move || {
+            let kept = match keep.map(|from| Self::keep_as_opened(writer.as_mut(), from, opened_at)) {
+                Some(Ok(kept)) => kept,
+                // not upgraded without its way back
+                Some(Err(e)) => return (None, Err(e)),
+                None => None,
+            };
+            (kept, write_snapshot_owned(writer.as_mut(), seq, copy).map_err(io))
+        };
+        let spawned = std::thread::Builder::new().name("catalog-snapshot".into()).spawn(work);
         let worker = match spawned {
             Ok(w) => w,
             Err(e) => {
@@ -1833,7 +1849,10 @@ impl Journal {
     fn finish(&mut self) -> Result<()> {
         let Some(p) = self.pending.take() else { return Ok(()) };
         let t0 = web_time::Instant::now();
-        let written = p.worker.join().unwrap_or_else(|_| Err(std::io::Error::other("snapshot thread panicked")));
+        let (kept, written) = p.worker.join().unwrap_or_else(|_| (None, Err(CatalogError::Io("snapshot thread panicked".into()))));
+        if kept.is_some() {
+            self.kept_pending = kept;
+        }
         let mut timing = match written {
             Ok(t) => t,
             Err(e) => {
@@ -1842,7 +1861,7 @@ impl Journal {
                 self.stats.failed_snapshots += 1;
                 self.retry_at_records = self.log_records + self.policy.max_records;
                 log::error!("catalog: background snapshot failed: {e}");
-                return Err(io(e));
+                return Err(e);
             }
         };
         // `catalog.snap` (op `p.seq`) is durable; the log's records `<= p.seq` are now stale.

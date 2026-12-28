@@ -1147,6 +1147,14 @@ struct MatchedSource<'a> {
     changed: bool,
 }
 
+/// Whether [`ImportJob::new`] would first have to upgrade the library's format for a copy or move with `opts`.
+pub(crate) fn needs_upgrade(s: &Session, opts: &ImportOptions) -> bool {
+    let Some(journal) = s.library.as_ref().map(|l| l.journal()) else { return false };
+    let mode = opts.mode.for_library(s);
+    let code = matches!(mode, ImportMode::Copy | ImportMode::Move) && journal.needs_snapshot_for_country_code();
+    (code && presets_give_country_code(s, opts)) || (mode == ImportMode::Copy && opts.convert_dng && journal.needs_snapshot_for_dng_origin())
+}
+
 impl ImportJob {
     /// Snapshot what an import with `opts` needs from the session. Takes the probes a preceding scan left
     /// ([`Session::import_probes`]). Reads no file to be imported; a copy or move whose metadata preset gives a

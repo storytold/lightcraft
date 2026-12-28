@@ -49,9 +49,8 @@ pub struct ImportTask {
     pub(super) params: Value,
     /// What the review that started this import listed, for its job.
     listed: Option<lightcraft_engine::import::ListedFolders>,
-    /// A copy starts once the library's drive has said that it takes writes: until then the question, and the review,
-    /// which comes back if it doesn't.
-    check: Option<(lightcraft_catalog::WriteCheck, Box<ImportDialog>)>,
+    /// What a copy waits for before it starts.
+    check: Option<CopyCheck>,
     pub imported: usize,
     /// Brought back from Recently Deleted (`onDeleted: restore`).
     pub restored: usize,
@@ -113,6 +112,33 @@ pub struct ImportTask {
     cleanup_result: Option<std::sync::mpsc::Receiver<usize>>,
     /// The import's row in the activity stack (its ✕ and `activity.cancel` set the run's cancel flag).
     guard: Option<lightcraft_engine::activity::TaskGuard>,
+}
+
+/// A copy starts once the library's drive has said that it takes writes, and the library is in a format that can hold the
+/// photos. The review comes back if either fails.
+#[derive(Debug)]
+struct CopyCheck {
+    /// The question to the drive (`None`: answered).
+    writes: Option<lightcraft_catalog::WriteCheck>,
+    opts: lightcraft_engine::import::ImportOptions,
+    upgrading: bool,
+    review: Box<ImportDialog>,
+}
+
+impl CopyCheck {
+    /// The outcome, once there is one (never waits for the drive).
+    fn poll(&mut self, session: &mut lightcraft_engine::Session) -> Option<Result<(), String>> {
+        if let Some(writes) = &self.writes {
+            if let Err(e) = writes.poll()? {
+                return Some(Err(e.to_string()));
+            }
+            self.writes = None;
+        }
+        match session.upgrade_for_import(&self.opts, &mut self.upgrading) {
+            Ok(done) => done.then_some(Ok(())),
+            Err(e) => Some(Err(e.to_string())),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -457,13 +483,13 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
     }
     let mut check = params.clone();
     check["paths"] = json!(queue);
-    lightcraft_engine::cmd::library::import_params(&app.session, &check).map_err(|e| e.to_string())?;
+    let opts = lightcraft_engine::cmd::library::import_params(&app.session, &check).map_err(|e| e.to_string())?.opts;
     // (nothing is copied or moved for a library that can't be saved: if the app ended, no library would know the files)
     let check = if d.copy { app.session.check_catalog_saves().map_err(|e| e.to_string())? } else { None };
     let total = queue.len();
     let mut task = ImportTask::new(queue, params, undo0, false);
     task.listed = app.review_listed.take();
-    task.check = check.map(|check| (check, Box::new(d.clone())));
+    task.check = check.map(|writes| CopyCheck { writes: Some(writes), opts, upgrading: false, review: Box::new(d.clone()) });
     app.import = Some(task);
     app.renderer.forget_imports();
     Ok(json!({"importing": total}))
@@ -485,19 +511,19 @@ pub fn start_paths(app: &mut LightcraftApp, paths: Vec<String>) -> Result<Value,
 /// has readied to the catalog.
 pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     let Some(mut task) = app.import.take() else { return };
-    if let Some((check, review)) = task.check.take() {
+    if let Some(mut check) = task.check.take() {
         // (before the answer: both can have come since the last frame)
         if task.guard.as_ref().is_some_and(|g| g.is_cancelled()) {
             task.cancelled = true;
             finish(app, ctx, task);
             return;
         }
-        match check.poll() {
+        match check.poll(&mut app.session) {
             None => {
                 let start = || app.session.activity.start("import", "Importing", lightcraft_engine::activity::Cancel::Flag(Default::default()));
                 task.guard.get_or_insert_with(start);
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
-                task.check = Some((check, review));
+                task.check = Some(check);
                 app.import = Some(task);
                 return;
             }
@@ -506,7 +532,7 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
                 app.toast(ctx, crate::i18n::tr_format!("Import failed: {e}", e = e));
                 // (what was chosen in the review is still there for another try)
                 app.review_pending_listed = task.listed.take();
-                app.review_pending = Some(crate::state::Dialog::Import { opts: review });
+                app.review_pending = Some(crate::state::Dialog::Import { opts: check.review });
                 return;
             }
             // (what was edited while this waited stays its own undo step)

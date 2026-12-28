@@ -169,6 +169,64 @@ fn asking_whether_the_catalog_saves_writes_no_format_upgrade() {
     }
 }
 
+/// The first change of a session opens the log on the caller's thread (with `on_caller` the whole append is there, where
+/// the test can hold it): asking whether the catalog can be saved leaves it to the next save. A library with nothing to
+/// save is asked all the same (review of #6905).
+#[test]
+fn asking_whether_the_catalog_saves_makes_no_first_append() {
+    use lightcraft_catalog::{Op, Photo, Source, fault};
+    use std::time::{Duration, Instant};
+
+    let limit = Duration::from_secs(20);
+    let answer = |s: &mut Session| {
+        let check = s.check_catalog_saves().unwrap().expect("a library is open");
+        let t0 = Instant::now();
+        loop {
+            if let Some(answer) = check.poll() {
+                return answer;
+            }
+            assert!(t0.elapsed() < limit, "the drive answers");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    for on_caller in [true, false] {
+        let dir = super::TestDir::new("first-append");
+        let mut s = Session::new();
+        s.open_library(&*dir, false).unwrap();
+        fault::write_on_caller(&dir, on_caller);
+        answer(&mut s).unwrap();
+        let id = s.catalog.alloc_photo_id();
+        let photo = Photo::new(id, Source::File { path: "a.png".into() }, "a.png", "PNG", 4, 3, "");
+        s.commit("Import", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        let (held, reached) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
+        let (h, r) = (held.clone(), reached.clone());
+        fault::install(
+            &dir,
+            Arc::new(move |_| {
+                r.store(true, Ordering::SeqCst);
+                let t0 = Instant::now();
+                while h.load(Ordering::SeqCst) && t0.elapsed() < limit {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(())
+            }),
+        );
+        assert!(matches!(s.check_catalog_saves(), Err(EngineError::NotSaved(_))), "on_caller {on_caller}");
+        assert!(!reached.load(Ordering::SeqCst), "on_caller {on_caller}: nothing was written");
+        assert!(!s.pending_log.is_empty(), "on_caller {on_caller}: the change still waits");
+        held.store(false, Ordering::SeqCst);
+        s.persist_if_dirty();
+        assert!(s.pending_log.is_empty(), "on_caller {on_caller}: the next save takes it");
+        answer(&mut s).unwrap();
+        fault::remove(&dir);
+        fault::write_on_caller(&dir, false);
+        drop(s);
+        let mut again = Session::new();
+        again.open_library(&*dir, false).unwrap();
+        assert!(again.catalog.photo(id).is_some(), "on_caller {on_caller}");
+    }
+}
+
 #[test]
 fn failed_append_fails_the_command_and_is_retried() {
     let store = Flaky::default();
