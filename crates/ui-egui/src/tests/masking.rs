@@ -3056,6 +3056,36 @@ fn reference_view_pins_a_photo_beside_the_active_one() {
     assert!(h.app.renderer.textures.get(&crate::render::Slot::Compare(0)).is_some_and(|t| t.photo == first), "the reference is drawn");
 }
 
+/// A refused choice leaves the proof as it was, and a profile whose file is gone by now still proofs and switches off.
+#[test]
+fn a_refused_soft_proof_choice_changes_nothing() {
+    let mut h = detail("panel.edit");
+    let dir = std::env::temp_dir().join(format!("proof-refused-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let icc = dir.join("printer.icc");
+    std::fs::write(&icc, lightcraft_codecs::icc::write_named(lightcraft_codecs::NamedSpace::Srgb)).unwrap();
+    exec(&mut h, "view.softProof", json!({"on": true, "space": "adobeRgb", "profile": icc.to_string_lossy()}));
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let state = |h: &Headless| (h.app.ui.soft_proof, h.app.ui.proof, h.app.ui.proof_profile.clone(), h.app.ui.proof_intent, h.app.ui.proof_paper_ink);
+    let before = state(&h);
+    assert!(before.2.is_some());
+    let refused = [
+        json!({"space": "srgb", "profile": "/nonexistent.icc"}),
+        json!({"space": "srgb", "intent": "x"}),
+        json!({"intent": "relative"}),
+        json!({"paperInk": true}),
+    ];
+    for params in refused {
+        assert!(h.app.run("view.softProof", params.clone()).is_err(), "{params}");
+        assert_eq!(state(&h), before, "{params}");
+    }
+    let st = exec(&mut h, "view.softProof", json!({"destWarning": true}));
+    assert_eq!((&st["destWarning"], &st["profile"]["path"]), (&json!(true), &json!(icc.to_string_lossy())), "{st}");
+    let st = exec(&mut h, "view.softProof", json!({}));
+    assert_eq!(st["on"], false, "{st}");
+}
+
 #[test]
 fn soft_proofing_flags_out_of_gamut_colours_and_makes_proof_copies() {
     let mut h = detail("panel.edit");
