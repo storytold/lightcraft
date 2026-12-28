@@ -467,6 +467,41 @@ fn update_existing_adds_the_new_settings_to_history() {
     assert_eq!(s.catalog.photo(id).unwrap().history, updated.history, "the same settings again add no step");
 }
 
+/// The app can commit a batch while a slider is dragged on one of its photos: the settings the photo had are the ones
+/// from before the drag, not a value the drag passed through (review of #7274).
+#[test]
+fn update_existing_in_a_drag_lists_the_settings_from_before_it() {
+    let mut s = crate::Session::new();
+    let first = apply(&mut s, sample(), false).unwrap();
+    let id = PhotoId(first["mapping"]["1"].as_u64().unwrap());
+    let imported = s.develop_of(id).unwrap();
+    let dragged = |s: &mut crate::Session, exposure| {
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        d.light.exposure = exposure;
+        s.set_develop(id, d, "Exposure").unwrap();
+        s.develop_of(id).unwrap()
+    };
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.begin_interaction("Exposure").unwrap();
+    dragged(&mut s, -1.0);
+    apply(&mut s, sample(), true).unwrap();
+    assert_eq!(s.develop_of(id).unwrap(), imported);
+    assert!(s.catalog.photo(id).unwrap().history.is_empty(), "the import brought the settings the photo had");
+    s.end_interaction().unwrap();
+
+    // a photo with settings of its own and no History, as an earlier version left them
+    let mut own = (*imported).clone();
+    own.light.exposure = -2.0;
+    s.catalog.apply(Op::SetDevelop { id, settings: Arc::new(own), label: "Exposure".into(), edited: None }).unwrap();
+    let before = s.develop_of(id).unwrap();
+    s.begin_interaction("Exposure").unwrap();
+    let preview = dragged(&mut s, -1.0);
+    apply(&mut s, sample(), true).unwrap();
+    let steps: Vec<_> = s.catalog.photo(id).unwrap().history.iter().map(|step| step.settings.clone()).collect();
+    assert!(!steps.contains(&preview), "no step holds a value the drag passed through");
+    assert_eq!(steps, [before, imported]);
+}
+
 /// The look `updateExisting` gives an untouched photo already in the library keeps the photo's own
 /// rendering process, and its new virtual copy takes its master's: going back to a file import's
 /// look is not a move to a newer process (review of #5062).

@@ -1989,15 +1989,25 @@ fn stage_existing(ops: &mut Vec<Op>, before: &Photo, p: &Photo, promoted: bool) 
 
 /// The History steps of photos the library had before this import, for the settings it gave them (`updated`), as an edit
 /// adds them: History shows the settings a photo has, and the ones it had stay listed. A photo that got no other
-/// settings than it had gets no step.
-fn stage_history(ops: &mut Vec<Op>, catalog: &lightcraft_catalog::Catalog, updated: BTreeMap<PhotoId, Arc<lightcraft_develop::DevelopSettings>>) {
+/// settings than it had gets no step. The one a slider is being dragged on (`drag`) had those from before the drag: the
+/// catalog holds the drag's preview.
+fn stage_history(
+    ops: &mut Vec<Op>,
+    catalog: &lightcraft_catalog::Catalog,
+    drag: Option<&crate::Interaction>,
+    updated: BTreeMap<PhotoId, Arc<lightcraft_develop::DevelopSettings>>,
+) {
     for (id, settings) in updated {
-        let Some(stored) = catalog.photo(id).filter(|stored| stored.develop != settings) else { continue };
+        let Some(stored) = catalog.photo(id) else { continue };
+        let had = drag.filter(|i| i.photo == id).map_or(&stored.develop, |i| i.superseded.as_ref().map_or(&i.original, |(committed, _)| committed));
+        if *had == settings {
+            continue;
+        }
         let mut push = |label: &str, settings, start| {
             ops.push(Op::PushHistory { id, step: lightcraft_catalog::HistoryStep { label: label.into(), settings, start } });
         };
         if stored.history.is_empty() {
-            push(lightcraft_catalog::IMPORT_STEP, stored.develop.clone(), true);
+            push(lightcraft_catalog::IMPORT_STEP, had.clone(), true);
         }
         push("Import Lightroom Catalog", settings, false);
     }
@@ -2355,7 +2365,7 @@ impl LightroomApply {
                 by_path.entry(path).or_insert(photo_id);
             }
         }
-        stage_history(&mut ops, &s.catalog, updated);
+        stage_history(&mut ops, &s.catalog, s.interaction.as_ref(), updated);
         if !ops.is_empty() {
             s.prepare_additions(&ops)?;
             s.commit_keeping_wb("Import Lightroom Catalog", Op::Batch { ops })?;
