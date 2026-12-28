@@ -8,6 +8,12 @@
   spot, mask handle, guide or straighten line. What a drag had already changed on its own photo stays, as one undo
   step (#7085).
 
+### Lens database profiles fill the frame
+- A lens database profile whose distortion correction stretches the frame past its edges (for example a zoom at its
+  long end) now zooms the corrected photo in to fill the frame, as the cameras' own corrections do. It used to leave
+  a curved empty border along the edges (issue #3547). Barrel corrections are unchanged. A photo whose profile was
+  looked up earlier gets the new correction after Photo ▸ Reload from Disk.
+
 ### Fujifilm X-T5 film simulation looks
 - Open the profile browser on an X-T5 raw and choose from eleven colour film simulations under **X-T5 looks, fitted**,
   including REALA ACE and Nostalgic Neg. On 18 photos held out of the fit, the median difference from the camera's
@@ -31,6 +37,13 @@
 - Hold Alt (Option on macOS) while dragging **Blending** to see how the tonal ranges mix. The preview shows wheels
   that already have a tint at saturation 100. Release Alt to see your actual colours again while you keep dragging
   (#6526).
+
+### A library this LightCraft already has open says so
+- When a library can't be opened because this same window or program already has it open, the message now says
+  that, instead of naming another LightCraft with this window's own process number (#2683). This is told from the
+  locks the program holds, so where the system can tell the lock file's identity it holds also when the library's
+  owner note is missing. When no one can tell who has the library open, the message says the program can't be
+  identified instead of calling it another LightCraft.
 
 ### Lightroom Upright comes across
 - Photos edited in Lightroom with Upright Auto, Full, Level or Vertical now keep the correction Lightroom saved
@@ -216,6 +229,12 @@
   reuses the photo list and sidebar counts when the edit cannot change them.
 - Filters such as **Edited** and **Unedited**, sorting by **Edit Date** and smart albums that depend on
   edits still update as you drag. Photo Grid adjusts its rows when cropping or rotating changes a photo's shape.
+
+### Faster Lightroom catalog imports
+- LightCraft reads only the parts it needs from supported raw files. In one test, a 38,500-photo catalog
+  with 1.1 TB of originals on a USB SSD imported in about two minutes, down from about half an hour.
+- Photos appear batch by batch while LightCraft prepares the rest in the background. Cancelling keeps
+  the photos already added. Importing the catalog again continues and adds its collections.
 
 ### Run face models on the CPU only, chosen during a check
 - When the switch was turned on while LightCraft was still checking the GPU for a face model, the model ran on the GPU

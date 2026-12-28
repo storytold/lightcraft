@@ -94,6 +94,34 @@ fn an_append_never_waits_for_a_slow_sync() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A caller can queue a flush even while the log thread is still syncing.
+#[test]
+fn a_deferred_flush_can_be_requested_during_a_sync() {
+    let dir = temp_dir("deferred-flush");
+    let mut store = FsStore::open(&dir).unwrap();
+    let (release, resume) = std::sync::mpsc::channel::<()>();
+    let resume = std::sync::Mutex::new(Some(resume));
+    fault::install(
+        &dir,
+        Arc::new(move |step| {
+            if step == Step::Sync
+                && let Some(resume) = resume.lock().unwrap().take()
+            {
+                resume.recv_timeout(Duration::from_secs(20)).map_err(std::io::Error::other)?;
+            }
+            Ok(())
+        }),
+    );
+    store.append(LOG, b"record\n").unwrap();
+    let finish = store.flush_later().unwrap();
+    release.send(()).unwrap();
+    finish().unwrap();
+    assert_eq!(std::fs::read(dir.join(LOG)).unwrap(), b"record\n");
+    fault::remove(&dir);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// (c) Writes fail for a while: what was handed over is held (reported, with the reason), later
 /// appends are refused so the caller keeps them, and once writes work again the held bytes land,
 /// in order, with no fragment of the failed attempts and no gap.
@@ -129,6 +157,7 @@ fn a_failed_write_is_held_reported_and_retried() {
     let refused = store.append(LOG, b"3\n");
     assert!(refused.is_err(), "refused while held");
     assert!(store.flush().is_err(), "a flush says it isn't written");
+    assert!(store.flush_later().unwrap()().is_err(), "the waiting worker gets the failure");
     // a read through the store still sees what was handed over
     assert_eq!(store.read(LOG).unwrap().unwrap(), b"0\n1\n2\n");
     // a cut within what is held keeps it (the journal cuts back to its own length on an error)
