@@ -568,6 +568,19 @@ impl LightcraftApp {
         }
     }
 
+    /// A located raw that could be developed now but stays on its embedded preview, because its old Smart Preview
+    /// couldn't be replaced: says why. The reload tries that again.
+    fn toast_relinked_preview_only(&mut self, id: &str, r: &Result<Value, CommandError>) {
+        if id == "photo.relink"
+            && let Some(why) = r.as_ref().ok().and_then(|v| v["warnings"][0].as_str())
+        {
+            self.toast_error_now(i18n::tr_format!(
+                "Located, but not yet developed from the raw data. Choose Photo → Reload from Disk to try again. {why}",
+                why = why
+            ));
+        }
+    }
+
     /// The toast for a command that measured several frames: how many could not be measured (a conversion of a
     /// selection, a paste or a sync), or how many a roll measurement used.
     /// A keyboard move in a Custom Order with nothing to move says so, instead of looking like it did nothing.
@@ -863,6 +876,7 @@ impl LightcraftApp {
             }
         }
         self.toast_unmoved(id, r);
+        self.toast_relinked_preview_only(id, r);
         self.toast_kept_notices(r.as_ref().ok());
         // a conversion that went on without a measurement: the scan could not be measured (rule: no partial result as success)
         if matches!(id, "develop.negative" | "develop.negativePick")

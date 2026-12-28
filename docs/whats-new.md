@@ -443,6 +443,11 @@
 - A new virtual copy of a photo you already have no longer lists that photo's **History** steps and **Versions** as its
   own.
 
+### Locate Missing File says when a raw keeps its embedded preview
+- A raw shown from its embedded preview is developed from its raw data once a version of LightCraft can read it. When
+  you located such a photo's moved file and its old Smart Preview couldn't be replaced, the photo kept the embedded
+  preview without a word. A notice now says so, why, and how to try again (issue #7342).
+
 ## 0.24.0 (2026-12-24)
 
 ### Faces stay on the GPU after it once runs out of memory

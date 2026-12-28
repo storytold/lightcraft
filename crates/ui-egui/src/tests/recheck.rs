@@ -518,3 +518,17 @@ fn a_rendered_replacement_gets_no_raw_recovery_notice() {
         assert!(app.ui.toast.is_none(), "{reload}/{raw}: {:?}", app.ui.toast);
     }
 }
+
+/// Locate relinks a raw even when it can't be switched to its raw data yet: the window says so, and why (issue #7342).
+#[test]
+fn locating_a_raw_that_stays_preview_only_says_why() {
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), Default::default());
+    let notice = |app: &mut LightcraftApp, answer: serde_json::Value| {
+        app.ui.toast = None;
+        app.after_command("photo.relink", &json!({}), &Ok(answer));
+        app.ui.toast.take().map(|(text, _, _)| text)
+    };
+    let held = notice(&mut app, json!({"id": 1, "path": "a.dng", "warnings": ["the folder is read-only"]}));
+    assert!(held.is_some_and(|text| text.contains("the folder is read-only")));
+    assert_eq!(notice(&mut app, json!({"id": 1, "path": "a.dng"})), None);
+}
