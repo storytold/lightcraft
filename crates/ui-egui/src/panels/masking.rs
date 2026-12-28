@@ -2403,7 +2403,7 @@ pub(crate) fn color_range_target_after(app: &mut LightcraftApp, id: &str, params
     let told_apart = same(old) == same(new) && (old.len() == new.len() || same(new) == 1);
     // (an edit changes one component; an undo can also bring back one that the background has taken away since)
     let one_edited = old.len() != new.len() || old.iter().zip(new).filter(|(a, b)| a != b).count() <= 1;
-    let in_place = one_edited && edits_masks_in_place(app, id);
+    let in_place = one_edited && edits_masks_in_place(app, id, target.mask);
     let still_it = |k: &usize| is_range(k) && (in_place || (told_apart && old.get(target.component) == new.get(*k)));
     let here = app.session.active() == Some(target.photo) && app.session.active_mask == Some(target.mask);
     match moved_to(old, new, target.component, edited).filter(still_it) {
@@ -2420,11 +2420,11 @@ pub(crate) fn color_range_target_after(app: &mut LightcraftApp, id: &str, params
 
 /// Command `id`, or the step it took back or did again, changes the masks that are there. Any other (a paste, a History
 /// step, a preset, or no `id`: what the background finished) can put others in their place under the same ids.
-fn edits_masks_in_place(app: &LightcraftApp, id: &str) -> bool {
+fn edits_masks_in_place(app: &LightcraftApp, id: &str, mask: u64) -> bool {
     let step = match id {
         "edit.undo" => app.session.redo.last(),
         "edit.redo" => app.session.undo.last(),
-        "develop.cancelInteraction" => return app.session.last_cancel_masks_in_place,
+        "develop.cancelInteraction" => return !app.session.last_cancel_replaced_masks.contains(&mask),
         _ => return id.starts_with("mask."),
     };
     // (the labels of the edits of a mask's components)
@@ -2553,7 +2553,7 @@ mod tests {
         app.ui.tool = "colorRange".into();
         aim_color_range(&mut app, 0);
         app.run("develop.cancelInteraction", json!({})).unwrap();
-        assert!(app.session.last_cancel_masks_in_place);
+        assert!(app.session.last_cancel_replaced_masks.is_empty());
         assert_eq!(app.ui.tool, "colorRange");
         assert!(app.ui.color_range_target.is_some());
 
@@ -2565,9 +2565,39 @@ mod tests {
         app.ui.tool = "colorRange".into();
         aim_color_range(&mut app, 0);
         app.run("develop.cancelInteraction", json!({})).unwrap();
-        assert!(!app.session.last_cancel_masks_in_place);
+        assert!(app.session.last_cancel_replaced_masks.contains(&original_mask));
         assert!(app.ui.tool.is_empty(), "Pick must be released when cancel restores a different range");
         assert!(app.ui.color_range_target.is_none());
+
+        // A committed edit inside the interaction moves the cancellation baseline past earlier replacements.
+        let photo_id = app.session.active().unwrap();
+        app.run("develop.beginInteraction", json!({"label": "Edit Mask"})).unwrap();
+        app.run("mask.delete", json!({})).unwrap();
+        app.run("mask.add", json!({"kind": "colorRange", "samples": [[0.8, 0.8, 0.8]]})).unwrap();
+        app.run("develop.set", json!({"ids": [photo_id.0], "control": "light.exposure", "value": 0.25})).unwrap();
+        app.run("mask.update", json!({"shape": {"kind": "colorRange", "samples": [[0.8, 0.8, 0.8]], "refine": 70.0}})).unwrap();
+        app.ui.tool = "colorRange".into();
+        aim_color_range(&mut app, 0);
+        app.run("develop.cancelInteraction", json!({})).unwrap();
+        assert!(app.session.last_cancel_replaced_masks.is_empty());
+        assert_eq!(app.ui.tool, "colorRange");
+        assert!(app.ui.color_range_target.is_some());
+
+        // Deleting a different mask by id leaves Pick armed for the untouched selected range.
+        app.run("mask.add", json!({"kind": "colorRange", "samples": [[0.4, 0.4, 0.4]]})).unwrap();
+        let other_mask = app.session.active_mask.unwrap();
+        assert_ne!(other_mask, original_mask);
+        app.run("mask.select", json!({"id": original_mask})).unwrap();
+        app.run("develop.beginInteraction", json!({"label": "Edit Mask"})).unwrap();
+        app.run("mask.delete", json!({"id": other_mask})).unwrap();
+        app.run("mask.update", json!({"shape": {"kind": "colorRange", "samples": [[0.8, 0.8, 0.8]], "refine": 60.0}})).unwrap();
+        app.ui.tool = "colorRange".into();
+        aim_color_range(&mut app, 0);
+        app.run("develop.cancelInteraction", json!({})).unwrap();
+        assert!(app.session.last_cancel_replaced_masks.contains(&other_mask));
+        assert!(!app.session.last_cancel_replaced_masks.contains(&original_mask));
+        assert_eq!(app.ui.tool, "colorRange");
+        assert!(app.ui.color_range_target.is_some());
     }
 }
 
