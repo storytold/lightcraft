@@ -999,6 +999,8 @@ impl<'a> Worker<'a> {
     /// `p`'s file is gone, and it is not known where it is. Its photo stays, shown as missing, for the person to locate,
     /// and so do the photos of `others` that are the same file.
     fn lose(&mut self, p: &'a Planned, others: &[&'a Planned], why: &str) {
+        // (the job may be dropped before anyone hears its answer)
+        log::warn!("{} is gone from its folder: {why}", p.path);
         self.first_lost.get_or_insert(self.failed.len());
         let same = others.iter().copied().filter(|q| went_with(q, p));
         for q in std::iter::once(p).chain(same) {
@@ -2102,9 +2104,16 @@ impl TrashWork {
         self.stopped
     }
 
-    /// Put the moved files back, keeping unresolved restores available in the original session.
+    /// Put the moved files back, keeping unresolved restores available in the original session. What did not come back
+    /// is said, and so is why a file whose place isn't known can't.
     pub fn put_back(mut self, s: &mut Session) -> Option<String> {
-        self.moved.put_back(Some(s))
+        let notes: Vec<String> = [self.moved.put_back(Some(s)), self.why_lost()].into_iter().flatten().collect();
+        (!notes.is_empty()).then(|| notes.join("; "))
+    }
+
+    /// Why the first original that is gone without a known place is.
+    fn why_lost(&self) -> Option<String> {
+        self.failed.get(self.first_lost?)?["why"].as_str().map(str::to_string)
     }
 
     /// Take the photos whose files went out of the library as one undo step. Keep the
@@ -2129,6 +2138,7 @@ impl TrashWork {
         recovery: &mut TrashRecovery,
         commit: impl FnOnce(&mut Session, &str, Op) -> Result<()>,
     ) -> Result<Value> {
+        let why_lost = self.why_lost();
         let TrashWork {
             mut removed,
             planned,
@@ -2151,8 +2161,7 @@ impl TrashWork {
         } = self;
         if !Arc::ptr_eq(&moved.library, &s.library_identity) {
             let why = "the library changed before the Trash operation could finish";
-            let lost = first_lost.and_then(|i| failed[i]["why"].as_str()).map(str::to_string);
-            let notes = [Some(why.to_string()), moved.restore_all(None, recovery), lost];
+            let notes = [Some(why.to_string()), moved.restore_all(None, recovery), why_lost];
             return Err(bad(c, notes.into_iter().flatten().collect::<Vec<_>>().join("; ")));
         }
         let groups = std::mem::take(&mut moved.groups);
