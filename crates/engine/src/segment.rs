@@ -153,11 +153,11 @@ pub struct DownloadStatus {
 /// [`Segmenter::settings_file`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RunOn {
-    /// The GPU when there is one: Metal on macOS, elsewhere the image encoder through wgpu unless
-    /// the GPU is switched off ("Use the GPU for rendering", `LIGHTCRAFT_GPU=0`, …).
+    /// The GPU when there is one: Metal on a Mac where candle's Metal backend can run, elsewhere the
+    /// image encoder through wgpu unless the GPU is switched off ("Use the GPU for rendering", `LIGHTCRAFT_GPU=0`, …).
     #[default]
     Auto,
-    /// The CPU for all of it, on every platform (on macOS candle's CPU device instead of Metal).
+    /// The CPU for all of it, on every platform (candle's CPU device instead of Metal too).
     Cpu,
 }
 
@@ -264,6 +264,16 @@ impl Segmenter {
     /// Whether this build can compute AI masks at all.
     pub const AVAILABLE: bool = cfg!(feature = "sam");
 
+    /// Whether Automatic runs the model through candle's Metal backend, on a Mac that can
+    /// (`lightcraft_segment::metal_usable`): there the GPU preference doesn't move it. Elsewhere, Macs included, it
+    /// runs as on Linux and Windows, where turning off the GPU preference puts it on the CPU.
+    pub fn candle_on_metal() -> bool {
+        #[cfg(feature = "sam")]
+        return lightcraft_segment::GPU_BUILD && lightcraft_segment::metal_usable().is_ok();
+        #[cfg(not(feature = "sam"))]
+        false
+    }
+
     /// Where SAM 3 runs: the user's choice.
     pub fn run_on(&self) -> RunOn {
         self.run_on
@@ -334,8 +344,8 @@ impl Segmenter {
             if b.device.is_none() {
                 b.fallback = match self.run_on {
                     RunOn::Cpu => Some(CPU_CHOSEN.into()),
-                    // macOS: Metal, unless the environment switches the GPU off (the preference is wgpu's)
-                    RunOn::Auto if cfg!(target_os = "macos") => lightcraft_gpu::env_off_reason().map(Into::into),
+                    // candle on Metal, the worker's question: only the environment switches it off (the preference is wgpu's)
+                    RunOn::Auto if lightcraft_segment::metal_usable().is_ok() => lightcraft_gpu::env_off_reason().map(Into::into),
                     RunOn::Auto => lightcraft_gpu::switched_off(),
                 };
             }
@@ -892,9 +902,7 @@ impl Session {
         if self.committed_step(&before).is_some() {
             self.undo.pop();
         }
-        if let Some(oldest) = before.oldest {
-            self.undo.insert(0, oldest);
-        }
+        drop(self.undo.splice(..0, before.oldest));
         self.restore_redo(before.redo);
         match done {
             Ok(()) => polled.changed = true,

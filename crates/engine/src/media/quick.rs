@@ -8,7 +8,7 @@ use super::{Arc, Deserialize, Hash128, Hasher128, Histogram, Photo, PhotoId, Pre
 pub enum QuickSource {
     /// The photo's own develop render for its current settings (cached view or thumbnail render).
     Cached,
-    /// Grid-only stand-in from the previous render version, never a current render.
+    /// Grid-only stand-in from an earlier render version, never a current render.
     Previous,
     /// The camera's embedded JPEG (unedited raws).
     Embedded,
@@ -152,7 +152,9 @@ impl QuickJob {
         if let Some(job) = self.small.filter(|_| !cache_only()) {
             let r = job.run();
             if r.rendered.is_ok() || embedded_fallback.is_none() {
-                return RenderResult { request_id, key, quick: Some(QuickSource::Small), ..r };
+                // The file can become an online-only placeholder between checks.
+                let quick = if r.quick == Some(QuickSource::Previous) { QuickSource::Previous } else { QuickSource::Small };
+                return RenderResult { request_id, key, quick: Some(quick), ..r };
             }
         }
         if let Some(image) = embedded_fallback {

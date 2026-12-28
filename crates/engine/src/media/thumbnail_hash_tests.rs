@@ -915,9 +915,13 @@ fn a_grid_upgrade_can_show_the_previous_thumbnail_without_opening_the_original()
     let mut raw = Photo::new(id, Source::File { path: path.into() }, "upgrade.cr3", "CR3", 6000, 4000, "2026-01-01");
     raw.kind = MediaKind::Raw;
     raw.develop = Arc::new(raw.camera_defaults());
-    let mut hash = Hasher128::new();
-    hash.str(&content_key(&raw)).u64(raw.develop.hash64() ^ crate::files::hot_pixel_key(&raw.develop)).u64(512).u64(RENDER_CACHE_VERSION - 1);
-    let previous = super::settings_hash::with_process(&mut hash, &raw.develop).u64(crate::camera_profiles::cache_key()).finish();
+    let prior = |version| {
+        let mut hash = Hasher128::new();
+        hash.str(&content_key(&raw)).u64(raw.develop.hash64() ^ crate::files::hot_pixel_key(&raw.develop)).u64(512).u64(version);
+        super::settings_hash::with_process(&mut hash, &raw.develop).u64(crate::camera_profiles::cache_key()).finish()
+    };
+    let previous = prior(RENDER_CACHE_VERSION - 1);
+    let earlier = prior(RENDER_CACHE_VERSION - 2);
     s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
     s.media.online_only = |_| true;
     let reads = Arc::new(AtomicUsize::new(0));
@@ -935,7 +939,7 @@ fn a_grid_upgrade_can_show_the_previous_thumbnail_without_opening_the_original()
     let dir = std::env::temp_dir().join(format!("thumb-upgrade-{}-{}", std::process::id(), lightcraft_preview::next_tick()));
     std::fs::create_dir(&dir).unwrap();
     let disk = || PreviewCache::with_disk(4 << 20, &dir, 32 << 20);
-    disk().put(previous, Arc::new(Rgba8 { width: 512, height: 340, data: vec![[200, 30, 30, 255]; 512 * 340] }));
+    disk().put(earlier, Arc::new(Rgba8 { width: 512, height: 340, data: vec![[200, 30, 30, 255]; 512 * 340] }));
     s.media.rendered = Arc::new(disk());
     let opened = crate::read_file::count_opens(std::path::Path::new(path), || {
         for edge in [256, 512] {
@@ -949,6 +953,14 @@ fn a_grid_upgrade_can_show_the_previous_thumbnail_without_opening_the_original()
             }
             assert!(cache.get(current).is_none());
             assert_eq!(s.thumb_job(id, edge).unwrap().run().rendered.err().as_deref(), Some(ONLINE_ONLY));
+        }
+        // A more recent provisional image takes priority over an older one.
+        s.media.rendered.put(previous, Arc::new(Rgba8 { width: 512, height: 340, data: vec![[20, 200, 30, 255]; 512 * 340] }));
+        let job = s.grid_thumb_job(id, 256).unwrap();
+        for r in [s.quick_thumb_job(&job).unwrap().run(), job.run()] {
+            assert_eq!(r.quick, Some(QuickSource::Previous));
+            let pixel = r.rendered.unwrap().image.data[0];
+            assert!(pixel[1] > pixel[0] && pixel[1] > pixel[2]);
         }
         // An up-to-date Build Previews image beats the matching old tile.
         let current = s.thumb_job(id, 512).unwrap().cache.unwrap().1;
@@ -999,4 +1011,61 @@ fn a_kept_embedded_thumbnail_is_shown_without_asking_whether_the_original_is_onl
     cache.put(super::quick::embedded_thumb_key(key), Arc::new(Rgba8 { width: 4, height: 2, data: vec![[1, 2, 3, 255]; 8] }));
     assert!(s.quick_thumb_job(&job).unwrap().run().rendered.is_ok());
     assert_eq!(ASKED.load(SeqCst), 0, "the file was not looked at");
+}
+
+/// Issue #7278: a raw developed from its sensor data with the camera's local tone mapping on has another
+/// interpretation (so other thumbnail, loupe and variant keys) than before; every other photo keeps its own.
+#[test]
+fn the_camera_local_tone_changes_the_keys_of_a_developed_raw_only() {
+    use super::session::render_interpretation;
+    let off = DevelopSettings::default();
+    let mut on = off.clone();
+    on.profile.camera_local_tone = true;
+    let photo = |format: &str, kind: MediaKind, preview_only: Option<&str>| {
+        let mut p = Photo::new(PhotoId(1), Source::File { path: format!("a.{format}") }, format, format, 6000, 4000, "2026-01-01");
+        p.kind = kind;
+        p.preview_only = preview_only.map(str::to_string);
+        p
+    };
+    // (a raw with a decoder of its own, ORF, and one without)
+    for format in ["DNG", "ORF"] {
+        let raw = photo(format, MediaKind::Raw, None);
+        assert_ne!(render_interpretation(&raw, &on), render_interpretation(&raw, &off), "{format}: developed from the sensor");
+        let embedded = photo(format, MediaKind::Raw, Some("a preview"));
+        assert_eq!(render_interpretation(&embedded, &on), render_interpretation(&embedded, &off), "{format}: shown from its preview");
+    }
+    let jpeg = photo("JPEG", MediaKind::Image, None);
+    assert_eq!(render_interpretation(&jpeg, &on), render_interpretation(&jpeg, &off), "a rendered image");
+    assert_eq!(render_interpretation(&jpeg, &off), 0, "other photos keep their keys");
+}
+
+/// Issue #7278: the camera's own JPEG of an unedited raw never went through the sensor render, so the one kept before
+/// stays its thumbnail, shown for an online-only original without reading it; only the renders are made again.
+#[test]
+fn a_kept_camera_jpeg_of_a_raw_with_the_camera_local_tone_keeps_its_key() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    static READ: AtomicUsize = AtomicUsize::new(0);
+    let mut s = crate::Session::new();
+    s.media.preview_loader = Some(Arc::new(|_: &str, _| {
+        READ.fetch_add(1, SeqCst);
+        None
+    }));
+    s.media.online_only = |_| true;
+    for (id, local_tone) in [(1, true), (2, false)] {
+        let mut raw = Photo::new(PhotoId(id), Source::File { path: "cloud/a.dng".into() }, "a.dng", "DNG", 6000, 4000, "2026-01-01");
+        raw.kind = MediaKind::Raw;
+        raw.proraw_local_tone = local_tone;
+        raw.develop = Arc::new(raw.camera_defaults());
+        assert_eq!(raw.develop.profile.camera_local_tone, local_tone);
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    }
+    let without = s.thumb_job(PhotoId(2), 256).unwrap();
+    assert_eq!(without.original_keys.embedded, None, "without it the keys are the render's");
+    let job = s.thumb_job(PhotoId(1), 256).unwrap();
+    let kept = job.original_keys.embedded.expect("the camera JPEG has a key of its own");
+    assert_ne!(Some(kept), job.cache.as_ref().map(|c| c.1), "the render's key has the local tone mapping in it");
+    let (cache, _) = job.cache.clone().unwrap();
+    cache.put(super::quick::embedded_thumb_key(kept), Arc::new(Rgba8 { width: 4, height: 2, data: vec![[1, 2, 3, 255]; 8] }));
+    assert!(s.quick_thumb_job(&job).unwrap().run().rendered.is_ok(), "the kept camera JPEG answers");
+    assert_eq!(READ.load(SeqCst), 0, "the original was not read");
 }

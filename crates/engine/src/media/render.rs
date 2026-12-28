@@ -75,6 +75,9 @@ pub struct RenderJob {
 pub struct OriginalKeys {
     pub cache: Option<Hash128>,
     pub view: Option<Hash128>,
+    /// The thumbnail key the camera's own JPEG stands under, when it is not [`Self::cache`] or the job's own: a
+    /// photo's local tone mapping salts the keys of its renders, not of a picture that never went through them.
+    pub embedded: Option<Hash128>,
 }
 
 /// Whether the file at a path is online only ([`crate::cloud_files::path_is_placeholder`]).
@@ -88,8 +91,9 @@ pub struct CacheOnly {
     /// The job's key in the thumbnail cache at the largest size, which Build Previews keeps: shrunk, it answers a
     /// job for a smaller size whose own picture is not kept.
     pub larger: Option<Hash128>,
-    /// Grid only: the same edit and source at the previous render version, at both sizes.
-    pub previous: Option<(Hash128, Option<Hash128>)>,
+    /// Grid only: the last two render versions for this edit and source, newest first.
+    /// The vignette and reflection changes each invalidated the cache.
+    pub previous: Option<[(Hash128, Option<Hash128>); 2]>,
 }
 
 impl CacheOnly {
@@ -100,9 +104,10 @@ impl CacheOnly {
         if let Some(image) = self.larger.and_then(larger) {
             return Some((image, QuickSource::Cached));
         }
-        let (key, large) = self.previous?;
-        let image = cache.get(key).map(Arc::unwrap_or_clone).or_else(|| large.and_then(larger))?;
-        Some((image, QuickSource::Previous))
+        self.previous?.into_iter().find_map(|(key, large)| {
+            let image = cache.get(key).map(Arc::unwrap_or_clone).or_else(|| large.and_then(larger))?;
+            Some((image, QuickSource::Previous))
+        })
     }
 }
 
@@ -168,6 +173,12 @@ impl RenderJob {
                 SourceRef::File { .. } | SourceRef::Demo { .. } => true,
                 SourceRef::Fit { .. } | SourceRef::Smart { .. } => false,
             }
+    }
+
+    /// Whether the job reads the photo's file with its denoised picture, and shows it. When the source comes back without
+    /// that picture (it can go after the job was made), what the job renders isn't what its keys stand for.
+    pub(crate) fn reads_denoised(&self) -> bool {
+        self.settings.denoise_amount() > 0.0 && matches!(self.source, SourceRef::File { denoise: Some(_), .. })
     }
 
     /// Where the job's thumbnail may already be: under the original's key (see [`OriginalKeys`]), then its own.
@@ -308,6 +319,22 @@ impl RenderJob {
         }
         let bits = hidden.iter().enumerate().fold(0u64, |b, (i, h)| b | ((*h as u64) << i));
         self.view_settings(s, bits)
+    }
+
+    /// Preview Blending at full saturation for wheels that already have a tint.
+    /// Like the wheel eyes, this affects only the view render and skips its persistent caches.
+    pub fn with_saturated_grading(self) -> Self {
+        let mut grading = self.settings.grading;
+        for wheel in [&mut grading.shadows, &mut grading.midtones, &mut grading.highlights, &mut grading.global] {
+            if wheel.sat > 0.0 {
+                wheel.sat = 100.0;
+            }
+        }
+        if grading == self.settings.grading {
+            return self;
+        }
+        let s = DevelopSettings { grading, ..(*self.settings).clone() };
+        self.view_settings(s, 1 << 5)
     }
 
     /// Preview the global edits alone. The masks and their individual visibility stay on the
@@ -585,7 +612,8 @@ impl RenderJob {
                 let src = corrected.as_ref().unwrap_or(src);
                 let info = source.info_or(std::mem::take(&mut self.info));
                 let missing_look = crate::camera_looks::missing(&self.settings, &info, source.from_proxy);
-                if let Some(why) = missing_look.as_ref().filter(|_| self.needs_look) {
+                // (a preview build keeps the picture itself, and must not keep one without the look as the photo's)
+                if let Some(why) = missing_look.as_ref().filter(|_| self.needs_look || require_thumbnail) {
                     return RenderResult {
                         request_id: self.request_id,
                         source_key: self.source_key,
@@ -594,7 +622,7 @@ impl RenderJob {
                         key: self.key,
                         rendered: Err(why.to_string()),
                         gpu_fallback: None,
-                        loaded: None,
+                        loaded: (!was_loaded).then_some(source),
                         quick: None,
                         display: None,
                         frame: None,
@@ -741,9 +769,7 @@ impl RenderJob {
                 };
                 // A product can disappear after this job gets its key. Show the plain fallback, but
                 // keep it out of the slots reserved for the denoised render.
-                let missing_denoise = self.settings.denoise_amount() > 0.0
-                    && source.denoised.is_none()
-                    && matches!(&self.source, SourceRef::File { denoise: Some(_), .. });
+                let missing_denoise = self.reads_denoised() && source.denoised.is_none();
                 // A Smart Preview used after a failed original read can use different
                 // color facts. The job's keys were reserved for the original.
                 let proxy_fallback = source.from_proxy && matches!(self.source, SourceRef::File { .. });

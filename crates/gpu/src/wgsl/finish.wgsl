@@ -107,9 +107,9 @@ fn srgb_linear(v: f32) -> f32 {
     return pow((v + 0.055) / 1.055, 2.4);
 }
 
-// Above SDR white (an HDR render) the curves continue with slope 1 from their end point.
-fn curve(ch: u32, x: f32) -> f32 {
-    let o = pu(F_CURVE_OFF) + ch * CURVE_N;
+// The curve table at `o` in `aux` (`Lut1::eval`). Above SDR white (an HDR render) a curve
+// continues with slope 1 from its end point.
+fn curve_at(o: u32, x: f32) -> f32 {
     let f = clamp(x, 0.0, 1.0) * f32(CURVE_N - 1u);
     let i = min(u32(f), CURVE_N - 2u);
     let t = f - f32(i);
@@ -118,6 +118,23 @@ fn curve(ch: u32, x: f32) -> f32 {
         return v + (x - 1.0);
     }
     return v;
+}
+
+fn curve(ch: u32, x: f32) -> f32 {
+    return curve_at(pu(F_CURVE_OFF) + ch * CURVE_N, x);
+}
+
+// Channel `ch` of mask `m`'s local Curve (of `nm` masks) on the encoded value `v`, `a` of the way
+// (`finish::apply_local_curve`): a channel without a table keeps its value, one with a table starts
+// from the range the table covers (an SDR render's 0..1).
+fn local_curve(m: u32, ch: u32, v: f32, a: f32, nm: u32) -> f32 {
+    let slots = pu(F_LCURVE_OFF);
+    let slot = aux[slots + m * 3u + ch];
+    if (slot < 0.0) {
+        return v;
+    }
+    let from_v = select(clamp(v, 0.0, 1.0), max(v, 0.0), pf(F_PEAK) > 1.0);
+    return from_v + (curve_at(slots + (nm * 3u) + u32(slot) * CURVE_N, from_v) - from_v) * a;
 }
 
 // Process V4's calibrated Contrast, Blacks (`lightcraft_pipeline::light_v3`): operator `k`'s
@@ -168,6 +185,48 @@ fn rgb_tone(c: vec3<f32>) -> vec3<f32> {
         o = vec3<f32>(fb) + vec3<f32>(fa - fb) * (p - vec3<f32>(b)) / (a - b);
     }
     return mul3(PRO_TO_2020, o);
+}
+
+// `vibrance_stage::VibranceStage::apply`: process V41's Vibrance on the scene's light.
+fn vibrance_stage(c: vec3<f32>) -> vec3<f32> {
+    let gain = pf(F_VSTAGE_GAIN);
+    let p = max(mul3(PRO_FROM_2020, c), vec3<f32>(0.0)) * gain;
+    let hi = max(p.x, max(p.y, p.z));
+    let lo = min(p.x, min(p.y, p.z));
+    let span = hi - lo;
+    if (!(span > 0.0 && hi <= 3.4e38)) {
+        return c;
+    }
+    let s = span / hi;
+    let v = pf(F_VSTAGE);
+    var s1 = 0.0;
+    var hi1 = 0.0;
+    if (v > 0.0) {
+        var h = 0.0;
+        if (p.x == hi) {
+            h = 60.0 * (p.y - p.z) / span;
+        } else if (p.y == hi) {
+            h = 120.0 + 60.0 * (p.z - p.x) / span;
+        } else {
+            h = 240.0 + 60.0 * (p.x - p.y) / span;
+        }
+        if (h < 0.0) {
+            h += 360.0;
+        }
+        let skin = select(max((h - 285.0) / 75.0, 0.0), min((45.0 - h) / 15.0, 1.0), h < 45.0);
+        let dark = 1.0 - min(hi / 0.075, 1.0);
+        let share = 1.0 - skin * (1.0 - s * s) * (1.0 - 0.52 * v);
+        let k = 0.85 * v * (1.0 - dark * dark) * share * max(1.0 - lo, 0.0);
+        s1 = s / (1.0 - k * (1.0 - s));
+        hi1 = hi * (1.0 + 0.75 * k * s * (1.0 - s) * max(1.0 - 0.75 * hi, 0.0));
+    } else {
+        s1 = s * (1.0 - pf(F_VSTAGE_FADE) * (1.0 - 0.38 * s - 0.28 * s * s));
+        let t = 0.02 / max(hi, 1e-9);
+        let stops = -2.9 * pf(F_VSTAGE_DARKEN) * s * (1.0 - 0.9 * s) * (1.0 - 0.95 * min(hi, 1.0)) / (1.0 + t * t);
+        hi1 = hi * exp2(stops);
+    }
+    let q = hi1 * (vec3<f32>(1.0) - s1 * ((vec3<f32>(hi) - p) / span));
+    return mul3(PRO_TO_2020, q / gain);
 }
 
 // `Operator::luminance`: scaled by F of the ProPhoto luminance over it.
@@ -1302,6 +1361,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (pu(F_TONE_RGB) != 0u) {
         d = proraw_tone(c, base);
     } else {
+        // --- process V41: Vibrance on the scene's light
+        if (pf(F_VSTAGE) != 0.0) {
+            c = vibrance_stage(c);
+        }
         let yl = lum2020(c);
         let o = tone_apply(yl);
         if (pu(F_MONOTONE_CHROMA) != 0u) {
@@ -1353,15 +1416,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // --- vignette (display linear, post-crop)
     if (pu(F_VIG) != 0u) {
-        // the vignette belongs to the whole output frame, not to the window being drawn
-        let fw = pf(F_VIG_VIEW + 2u);
-        let fh = pf(F_VIG_VIEW + 3u);
+        // the vignette belongs to its frame (the whole output, or the crop), not to the pixels drawn
+        let fw = pf(F_VIG_SIZE);
+        let fh = pf(F_VIG_SIZE + 1u);
         let aspect = fw / fh;
         let amount = pf(F_VIG_AMOUNT);
         let mixa = pf(F_VIG_ASPECT_MIX);
         let power = pf(F_VIG_POWER);
-        let u = (pf(F_VIG_VIEW) + f32(x) + 0.5) / fw * 2.0 - 1.0;
-        let vv = (pf(F_VIG_VIEW + 1u) + f32(y) + 0.5) / fh * 2.0 - 1.0;
+        let px = f32(x) + 0.5;
+        let py = f32(y) + 0.5;
+        let u = (pf(F_VIG_AFF) * px + pf(F_VIG_AFF + 2u) * py + pf(F_VIG_AFF + 4u)) / fw * 2.0 - 1.0;
+        let vv = (pf(F_VIG_AFF + 1u) * px + pf(F_VIG_AFF + 3u) * py + pf(F_VIG_AFF + 5u)) / fh * 2.0 - 1.0;
         let sx = 1.0 + (aspect - 1.0) * mixa;
         let sy = 1.0 + (1.0 / aspect - 1.0) * mixa;
         let ax = abs(u * max(sx, 1.0) / max(sx, sy));
@@ -1439,6 +1504,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let rs = pf(F_REFINE_SAT);
         if (rs < 1.0) {
             e = refine_saturation(e0, e, rs);
+        }
+    }
+    // --- the masks' local Curves, in mask order, each weighted by its mask (`finish::apply_local_curves`)
+    if (pu(F_LCURVES) != 0u) {
+        for (var m = 0u; m < nm; m++) {
+            let a = masks[m * n + i];
+            if (a > 0.0) {
+                e = vec3<f32>(local_curve(m, 0u, e.x, a, nm), local_curve(m, 1u, e.y, a, nm), local_curve(m, 2u, e.z, a, nm));
+            }
         }
     }
     // 1 with the photo's own Amount; with local grain the per-pixel amount (the model is at Amount 100)

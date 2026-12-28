@@ -295,8 +295,12 @@ fn cache_key_for(db: Option<&LensDb>) -> u64 {
 /// re-expressed after `orientation`. Without a lens name, a fixed-lens camera's own mount may identify it: by the
 /// lens specification's focal range, or as the mount's only profile when the file has no specification (or one with
 /// an unknown value).
-/// `None` without a database, focal length or unambiguous matching profile.
+/// `None` without a database, for a merged panorama (whose source frames were already corrected before stitching,
+/// issue #7059), without a focal length, or without an unambiguous matching profile.
 pub fn lookup(db: &LensDb, m: &lightcraft_meta::Metadata, w: f64, h: f64, orientation: lightcraft_geom::Orientation) -> Option<EmbeddedLens> {
+    if m.merged_panorama {
+        return None;
+    }
     let focal = m.focal_length.filter(|f| f.is_finite() && *f > 0.0)?;
     let camera = db.find_camera(m.make.as_deref().unwrap_or_default(), m.model.as_deref().unwrap_or_default());
     let lens = match m.lens_model.as_deref() {
@@ -680,6 +684,32 @@ mod tests {
         assert!(lookup(&db, &other, 6000.0, 4000.0, Orientation::Normal).is_none());
     }
 
+    /// A panorama merged in Lightroom already had its source frames lens-corrected, so it must not
+    /// receive a database lens profile on top (#7059).
+    #[test]
+    fn merged_panorama_skips_database_lookup() {
+        let db = LensDb::parse(DB).unwrap();
+        let base = meta();
+        let expected = lookup(&db, &base, 6000.0, 4000.0, Orientation::Normal).expect("non-panorama gets database profile");
+        assert_eq!(expected.source, LensSource::Database);
+
+        let packet = |attr: &str| {
+            format!(
+                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:aux="http://ns.adobe.com/exif/1.0/aux/" {attr}/></rdf:RDF></x:xmpmeta>"#
+            )
+        };
+        let with_xmp = |xml: &str| {
+            let mut m = base.clone();
+            m.fill_missing(&lightcraft_meta::parse_xmp(xml).unwrap().metadata);
+            m
+        };
+
+        assert!(lookup(&db, &with_xmp(&packet(r#"aux:IsMergedPanorama="True""#)), 6000.0, 4000.0, Orientation::Normal).is_none());
+        assert_eq!(lookup(&db, &base, 6000.0, 4000.0, Orientation::Normal), Some(expected));
+        assert_eq!(lookup(&db, &with_xmp(&packet(r#"aux:IsMergedPanorama="False""#)), 6000.0, 4000.0, Orientation::Normal), Some(expected));
+        assert_eq!(lookup(&db, &with_xmp(&packet("")), 6000.0, 4000.0, Orientation::Normal), Some(expected));
+    }
+
     /// A Nikon DSLR raw names no lens, only its specification (maker note `0x0084`): it is looked up by the name
     /// built from it, and only a profile named exactly that is used, never another maker's lens that merely shares
     /// the focal range and aperture.
@@ -963,6 +993,33 @@ mod tests {
     fn lens_database_summary_child() {
         crate::logging::install("lightcraft");
         let _ = database();
+    }
+
+    /// A profile that stretches the corners past the frame (made-up PTLens coefficients shaped like the
+    /// Tamron 17-70 B070 profile of issue #3547, on a portrait raw) is zoomed in to fill the frame: the photo
+    /// reaches every edge pixel without the crop shrinking, at a preview's size as at the original's.
+    #[test]
+    fn a_stretching_profile_fills_the_frame_without_a_crop() {
+        const STRETCH: &str = r#"<lensdatabase>
+          <camera><maker>Testcam</maker><model>TC-1</model><mount>T</mount><cropfactor>1.5</cropfactor></camera>
+          <lens><maker>Testcam</maker><model>Testcam 17-70mm f/2.8</model><mount>T</mount><cropfactor>1.5</cropfactor>
+            <calibration><distortion model="ptlens" focal="70" a="0.005" b="0.003" c="0.003" /></calibration>
+          </lens></lensdatabase>"#;
+        let db = LensDb::parse(STRETCH).unwrap();
+        let m = lightcraft_meta::Metadata { lens_model: Some("17-70mm F2.8".into()), focal_length: Some(70.0), ..meta() };
+        let mut s = lightcraft_develop::DevelopSettings::default();
+        s.optics.lens_profile = true;
+        for (w, h) in [(6000usize, 4000usize), (600, 400)] {
+            // the profile is expressed for the unrotated sensor image, then turned upright
+            let lens = lookup(&db, &m, w as f64, h as f64, Orientation::Rotate90).unwrap();
+            let (ow, oh) = (h, w);
+            let framed = lightcraft_pipeline::geometry::Frame::with_lens(ow, oh, &s, true, Some(&lens));
+            assert_eq!(framed.crop.rect, lightcraft_geom::Rect::UNIT, "{w}×{h}: the crop had to shrink to hide a blank border");
+            let warp = framed.warp.unwrap();
+            let edge = (0..ow).flat_map(|x| [(x, 0), (x, oh - 1)]).chain((0..oh).flat_map(|y| [(0, y), (ow - 1, y)]));
+            let blank = edge.filter(|&(x, y)| !warp.covers(&lightcraft_geom::Affine::IDENTITY, x, y)).count();
+            assert_eq!(blank, 0, "{w}×{h}: {blank} edge pixels show no photo");
+        }
     }
 
     /// A synthetic grid recorded through the profile's barrel distortion comes out of the pipeline's geometry

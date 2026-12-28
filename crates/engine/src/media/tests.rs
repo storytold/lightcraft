@@ -344,6 +344,44 @@ fn hidden_grading_wheels_render_neutral_without_touching_the_photo() {
 }
 
 #[test]
+fn blending_preview_saturates_only_visible_coloured_wheels_and_bypasses_the_photo_caches() {
+    let mut s = crate::Session::with_demo();
+    let id = s.active().unwrap();
+    s.execute(
+        "develop.set",
+        &serde_json::json!({"values": {
+            "grading.shadows.hue": 220, "grading.shadows.lum": -10, "grading.shadows.sat": 20,
+            "grading.midtones.hue": 60, "grading.midtones.lum": 5,
+            "grading.highlights.hue": 30, "grading.highlights.sat": 35,
+            "grading.global.hue": 150, "grading.global.sat": 15,
+            "grading.blending": 75, "grading.balance": -20,
+        }}),
+    )
+    .unwrap();
+    let job = s.loupe_job(id, 64, 64, true).unwrap();
+    let thumb = s.thumb_job(id, 64).unwrap();
+    let mut expected = (*job.settings).clone();
+    expected.grading.shadows.sat = 100.0;
+    expected.grading.highlights.sat = 100.0;
+    expected.grading.global.sat = 100.0;
+
+    let preview = job.clone().with_saturated_grading();
+    assert_eq!(*preview.settings, expected, "keep hue, luminance, Blending, Balance and the zero-saturation wheel");
+    assert_ne!(preview.key, job.key);
+    assert!(job.view_cache.is_some() && preview.view_cache.is_none());
+    assert!(thumb.cache.is_some() && thumb.with_saturated_grading().cache.is_none());
+    assert_eq!(s.catalog.photo(id).unwrap().develop, job.settings);
+
+    let hidden = job.clone().with_hidden_grading([true, false, false, false]).with_saturated_grading();
+    expected.grading.shadows = Default::default();
+    assert_eq!(*hidden.settings, expected, "the preview respects wheel visibility");
+    assert_ne!(hidden.key, preview.key);
+
+    let no_tints = job.with_hidden_grading([true, false, true, true]);
+    assert_eq!(no_tints.clone().with_saturated_grading().key, no_tints.key);
+}
+
+#[test]
 fn a_measurement_can_leave_out_the_edit_an_overlay_preview_leaves_out() {
     use lightcraft_pipeline::Overlay;
     let mut s = crate::Session::with_demo();

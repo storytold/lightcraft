@@ -1509,6 +1509,104 @@ fn a_drag_gets_its_live_hdr_histogram_beside_the_drafts() {
 }
 
 #[test]
+fn a_draft_asked_with_the_other_blending_preview_answer_is_not_kept() {
+    let (mut app, work, ctx) = fixture();
+    let mut jobs = Vec::new();
+    for exposure in [1.0, 2.0, 3.0] {
+        let mut edit = lightcraft_develop::DevelopSettings::default();
+        edit.hdr.enabled = true;
+        edit.light.exposure = exposure;
+        app.session.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(edit), label: "drag".into(), edited: None }).unwrap();
+        let job = app.session.render_job(PhotoId(1), 32, 32, false, true).unwrap();
+        // the first two are asked with Alt held, the last after it was released
+        app.renderer.want_preview_state(Slot::HdrHistogram, Some(job.key), exposure < 3.0);
+        app.renderer.request(Slot::HdrHistogram, job, 95);
+        jobs.push(take_job(&work).1);
+    }
+    let mut jobs = jobs.into_iter();
+    let (first, _second, last) = (jobs.next().unwrap(), jobs.next().unwrap(), jobs.next().unwrap());
+    // more keys asked for later, short of the limit: the ones still running keep their answer
+    for key in 0..100u64 {
+        app.renderer.want_preview_state(Slot::HdrHistogram, Some(key), false);
+    }
+    app.renderer.want_preview_state(Slot::HdrHistogram, Some(last.key), false);
+    // a saturated draft that finishes after Alt was released is dropped (the same photo, the same drag)
+    finish(&mut app, &work, &ctx, Slot::HdrHistogram, first.run());
+    assert!(app.renderer.live_hdr_histogram.is_none(), "a saturated draft is not shown after Alt was released");
+    let last_key = last.key;
+    finish(&mut app, &work, &ctx, Slot::HdrHistogram, last.run());
+    assert_eq!(app.renderer.live_hdr_histogram.as_ref().map(|l| l.1), Some(last_key));
+    assert!(!app.renderer.live_hdr_histogram_saturated());
+    // a stored histogram of the other answer is dropped when the wanted one changes
+    app.renderer.want_preview_state(Slot::HdrHistogram, Some(1_000), true);
+    assert!(app.renderer.live_hdr_histogram.is_none());
+}
+
+#[test]
+fn a_job_still_running_keeps_its_blending_preview_answer_however_many_keys_follow() {
+    let (mut app, _work, _ctx) = fixture();
+    app.renderer.want_preview_state(Slot::Main, Some(1), true);
+    app.renderer.want_preview_state(Slot::Main, Some(2), true);
+    app.renderer.preview_ask_done(Slot::Main, 2);
+    for key in 10..10 + 400u64 {
+        app.renderer.want_preview_state(Slot::Main, Some(key), false);
+        // (every later job but the first has come back)
+        app.renderer.preview_ask_done(Slot::Main, key);
+    }
+    assert!(app.renderer.preview_superseded(Slot::Main, 1), "its job has not come back: the answer is kept");
+    assert!(!app.renderer.preview_superseded(Slot::Main, 2), "a job that came back is forgotten when room is needed");
+    let kept = app.renderer.preview_asks[&Slot::Main].keys.len();
+    assert!(kept <= PREVIEW_ASKS_KEPT, "{kept} answers kept");
+}
+
+#[test]
+fn jobs_replaced_while_they_wait_do_not_crowd_out_the_answers_that_matter() {
+    let (mut app, _work, _ctx) = fixture();
+    // a job that runs for the whole drag, asked with Alt held
+    app.renderer.want_preview_state(Slot::Region, Some(1), true);
+    // then far more asks than the limit, each replaced by the next before it ran
+    for key in 10..10 + 3 * PREVIEW_ASKS_LIMIT as u64 {
+        app.renderer.want_preview_state(Slot::Region, Some(key), false);
+        app.renderer.preview_ask_never_runs(Slot::Region, Some(key));
+    }
+    assert!(app.renderer.preview_superseded(Slot::Region, 1), "the running job keeps its answer");
+    let kept = app.renderer.preview_asks[&Slot::Region].keys.len();
+    assert!(kept <= PREVIEW_ASKS_KEPT, "{kept} answers kept");
+    // the newest ask is remembered, not thrown out by the next one
+    let newest = 9 + 3 * PREVIEW_ASKS_LIMIT as u64;
+    app.renderer.want_preview_state(Slot::Region, Some(newest + 1), false);
+    assert!(app.renderer.preview_asks[&Slot::Region].keys.iter().any(|ask| ask.key == newest));
+}
+
+#[test]
+fn the_newest_request_asked_with_the_other_blending_preview_answer_is_not_shown_and_is_asked_again() {
+    let (mut app, work, ctx) = fixture();
+    let job = app.session.render_job(PhotoId(1), 32, 32, false, true).unwrap();
+    app.renderer.want_preview_state(Slot::Main, Some(job.key), true);
+    app.renderer.request(Slot::Main, job.clone(), 100);
+    let (slot, queued) = take_job(&work);
+    // Alt was released before the frame that collects the result
+    app.renderer.want_preview_states(false);
+    finish(&mut app, &work, &ctx, slot, queued.run());
+    assert!(!app.renderer.textures.contains_key(&Slot::Main), "the saturated render is not shown");
+    assert!(!app.renderer.is_pending(Slot::Main), "its request is over");
+    app.renderer.want_preview_state(Slot::Main, Some(job.key), false);
+    app.renderer.request(Slot::Main, job, 100);
+    assert!(app.renderer.is_pending(Slot::Main), "the view can ask again");
+}
+
+#[test]
+fn a_zoomed_tile_asked_with_the_other_blending_preview_answer_is_superseded() {
+    let (mut app, _work, _ctx) = fixture();
+    app.renderer.want_preview_state(Slot::Region, Some(7), true);
+    assert!(!app.renderer.preview_superseded(Slot::Region, 7), "asked with what is wanted");
+    app.renderer.want_preview_state(Slot::Region, Some(8), false);
+    assert!(app.renderer.preview_superseded(Slot::Region, 7), "Alt released: the saturated tile is out of date");
+    assert!(!app.renderer.preview_superseded(Slot::Region, 8));
+    assert!(!app.renderer.preview_superseded(Slot::Region, 9), "a key never asked for is not judged");
+}
+
+#[test]
 fn library_reset_rejects_old_job_even_when_photo_id_and_key_are_reused() {
     let (mut app, work, ctx) = fixture();
     request(&mut app);
@@ -3373,12 +3471,39 @@ fn native_small_main_stays_linear_in_fit() {
 }
 
 #[test]
+fn a_quick_grid_fallback_stays_provisional_if_the_file_goes_online_only() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    let (mut app, _, ctx) = raw_quick_fixture();
+    app.renderer = Renderer { pool: JobPool::new(0), ..Default::default() };
+    app.session.media.availability.set_probe(Arc::new(|_| true));
+    app.session.media.preview_loader = Some(Arc::new(|_, _| None));
+    // The preview and the decision to try a small render see a local file.
+    // By the time the render itself checks, the original is online only.
+    static CHECKS: AtomicUsize = AtomicUsize::new(0);
+    app.session.media.online_only = |_| CHECKS.fetch_add(1, SeqCst) >= 2;
+    app.renderer.poll(&ctx, &mut app.session);
+    let id = PhotoId(1);
+    let job = app.session.grid_thumb_job(id, 256).unwrap();
+    let old = job.cache_only.unwrap().previous.unwrap()[0].0;
+    let image = lightcraft_raster::Rgba8 { width: 4, height: 2, data: vec![[220, 20, 20, 255]; 8] };
+    job.cache.unwrap().0.put(old, Arc::new(image));
+    request(&mut app);
+    assert_eq!(app.renderer.pool.run_inline(4), 1);
+    app.renderer.poll(&ctx, &mut app.session);
+    assert_eq!(CHECKS.load(SeqCst), 3);
+    assert_eq!(app.renderer.thumb(id).unwrap().quick, Some(QuickSource::Previous));
+    app.renderer.retry_online_only(Some(id));
+    assert!(app.renderer.thumb(id).is_none());
+}
+
+#[test]
 fn a_previous_grid_picture_follows_edits_undo_and_current_previews() {
     use lightcraft_raster::Rgba8;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
     let id = PhotoId(1);
-    for raw in [false, true] {
+    for (raw, prior) in [(false, 0), (true, 0), (false, 1), (true, 1)] {
         let (mut app, _, ctx) = if raw { raw_quick_fixture() } else { fixture() };
         app.renderer = Renderer { pool: JobPool::new(0), ..Default::default() };
         app.session.media.availability.set_probe(Arc::new(|_| true));
@@ -3398,7 +3523,7 @@ fn a_previous_grid_picture_follows_edits_undo_and_current_previews() {
         let job = app.session.grid_thumb_job(id, 256).unwrap();
         assert_eq!(app.session.quick_thumb_job(&job).is_some(), raw);
         let (cache, current) = job.cache.unwrap();
-        let old = job.cache_only.unwrap().previous.unwrap().0;
+        let old = job.cache_only.unwrap().previous.unwrap()[prior].0;
         let tile = |colour| Arc::new(Rgba8 { width: 256, height: 128, data: vec![colour; 256 * 128] });
         cache.put(old, tile([220, 20, 20, 255]));
         let frame = |app: &mut crate::LightcraftApp| {
@@ -3414,6 +3539,24 @@ fn a_previous_grid_picture_follows_edits_undo_and_current_previews() {
         assert!(app.renderer.thumb_of_current(app.session.catalog.photo(id).unwrap()).is_none());
         assert!(cache.get(current).is_none());
 
+        // The larger bucket has no kept picture. Keep the smaller one while
+        // asking for it and after the online-only answer, until the edit changes.
+        let resize = |app: &mut crate::LightcraftApp, edge| {
+            crate::panels::grid::request_thumb(app, id, edge, 10);
+            assert_eq!(app.renderer.thumb(id).and_then(|t| t.first_pixel), Some(pixel));
+            let jobs = app.renderer.pool.run_inline(4);
+            app.renderer.poll(&ctx, &mut app.session);
+            assert_eq!(app.renderer.thumb(id).and_then(|t| t.first_pixel), Some(pixel));
+            assert!(app.renderer.thumb_of_current(app.session.catalog.photo(id).unwrap()).is_none());
+            jobs
+        };
+        assert_eq!(resize(&mut app, 512), 1);
+        assert_eq!(resize(&mut app, 512), 0);
+        for edge in [256, 512] {
+            resize(&mut app, edge);
+            assert_eq!(resize(&mut app, edge), 0);
+        }
+
         let mut settings = (*app.session.catalog.photo(id).unwrap().develop).clone();
         settings.light.exposure += 1.0;
         let undo = app.session.catalog.apply(Op::SetDevelop { id, settings: Arc::new(settings), label: "edit".into(), edited: None }).unwrap();
@@ -3427,6 +3570,7 @@ fn a_previous_grid_picture_follows_edits_undo_and_current_previews() {
         // A restored original or a completed Build Previews can replace the
         // stand-in without changing the catalog. Ignore an older reply in flight.
         app.renderer.retry_online_only(Some(id));
+        assert!(app.renderer.thumb(id).is_none());
         request(&mut app);
         assert_eq!(app.renderer.pool.run_inline(4), 1);
         cache.put(current, tile([20, 20, 220, 255]));

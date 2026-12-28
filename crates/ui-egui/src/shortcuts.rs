@@ -402,8 +402,12 @@ pub fn parse(s: &str) -> Option<(Modifiers, Key)> {
 /// alias uses the same key. Without this the key stage takes the press for the pane move and the app never sees it.
 /// Its Quit key is always unbound: LightCraft's own Quit asks about unfinished work, and the framework's would close the
 /// window when the app takes the frame's output (`LightcraftApp::open_requested_links`).
+/// Its screen-mode cycle keys (`F` / `Shift+F`) are always unbound: `AppShell` stays in `Standard` mode
+/// (`app/shell.rs`) and LightCraft owns `F` / `Shift+F`, so leaving them bound sends a spurious OS full-screen
+/// transition that reverts on the next frame (#5725).
 pub(crate) fn framework_commands(keymap: &Keymap) -> craft::ui::runtime::commands::CommandInput {
     use craft::ui::runtime::commands::{CommandInput, CommandSet as _, NavCommand, QuitCommand};
+    use craft::ui::shell::ScreenModeCommands;
     let uses = |sc: &str| {
         let chord = parse(sc);
         chord.is_some()
@@ -414,7 +418,7 @@ pub(crate) fn framework_commands(keymap: &Keymap) -> craft::ui::runtime::command
         .into_iter()
         .filter(|(_, sc)| uses(sc))
         .map(|(command, _)| command.id())
-        .chain([QuitCommand::Quit.id()])
+        .chain([QuitCommand::Quit.id(), ScreenModeCommands::Cycle.id(), ScreenModeCommands::CycleBack.id()])
         .collect();
     // One `Arc` per unbound set: the runtime rebuilds its keymap only when the `Arc` changes.
     static LAST: std::sync::Mutex<Option<(Vec<&'static str>, std::sync::Arc<craft::keymap::Overrides>)>> = std::sync::Mutex::new(None);
@@ -717,14 +721,14 @@ fn keyboard_owned(app: &LightcraftApp, ctx: &egui::Context) -> bool {
         });
     }
     // A framework stop keeps the keys it uses (the runtime takes them); only one that types owns the rest.
-    if craft::ui::runtime::focus::focused_rec(ctx).is_some() {
+    if let Some(focused) = craft::ui::runtime::focus::focused_rec(ctx) {
         // A focused control that doesn't type still owns activation and navigation (Enter, Space, Tab and the
         // arrows: a host target reads them from egui's input too); its letters and Escape stay the app's.
+        let platform = craft::keymap::Platform::of_egui(ctx.os());
         return crate::text_field::typing(ctx)
             || ctx.input(|input| {
-                [Key::Enter, Key::Space, Key::Tab, Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown]
-                    .iter()
-                    .any(|key| input.key_pressed(*key))
+                [Key::Enter, Key::Space, Key::Tab].iter().any(|key| input.key_pressed(*key))
+                    || owns_pressed_arrow(input, platform, &focused.stop.keys)
             });
     }
     if !ctx.egui_wants_keyboard_input() {
@@ -744,6 +748,18 @@ fn keyboard_owned(app: &LightcraftApp, ctx: &egui::Context) -> bool {
     }
     // (dock tabs and dividers are framework stops now, handled above)
     true
+}
+
+/// Whether an arrow pressed in `input` belongs to the focused control with `keys`. One that names the modifiers it uses
+/// with the arrows (a colour wheel: none, or Shift) leaves an arrow with any other to the shortcuts (Cmd+Up flags).
+fn owns_pressed_arrow(input: &egui::InputState, platform: craft::keymap::Platform, keys: &craft::ui::runtime::focus::KeyUse) -> bool {
+    input.events.iter().any(|event| {
+        matches!(
+            event,
+            egui::Event::Key { key: Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown, pressed: true, modifiers, .. }
+                if keys.keeps_arrow_mods(craft::keymap::Mods::from_egui(modifiers, platform))
+        )
+    })
 }
 
 /// The digits an Alt chord of the app's can use (the keyword set keys ⌥0–⌥9, and what the keymap binds there).
@@ -854,6 +870,26 @@ pub(crate) fn folder_branch_batch_end<'a>(app: &LightcraftApp, ctx: &egui::Conte
         modifiers_at = None;
     }
     None
+}
+
+/// Where to end a batch around its first Tab press, so that no Left or Right press shares a pass with a Tab (#7023).
+/// Whether a Left/Right press goes on to the photos depends on what holds the focus when the key is pressed: a slider
+/// passes it on, a button does not. The pass that takes a Tab moves the focus, and the key pass judged the presses of
+/// that pass by the focus from before. So a press before the Tab ends the batch before the Tab (it was made on the old
+/// focus and runs first), and a press after the Tab waits in the batch after it, with the Tab's releases, for the pass
+/// that sees the new focus. Later Tab presses are cut the same way once the earlier events have run.
+pub(crate) fn tab_batch_end<'a>(events: impl Iterator<Item = &'a egui::Event>) -> Option<usize> {
+    let events: Vec<_> = events.collect();
+    let is_arrow = |event: &&egui::Event| matches!(event, egui::Event::Key { key: Key::ArrowLeft | Key::ArrowRight, pressed: true, .. });
+    let tab = events.iter().position(|event| matches!(event, egui::Event::Key { key: Key::Tab, pressed: true, .. }))?;
+    if events[..tab].iter().any(is_arrow) {
+        return Some(tab);
+    }
+    if !events[tab + 1..].iter().any(is_arrow) {
+        return None;
+    }
+    let released = events[tab + 1..].iter().take_while(|event| matches!(event, egui::Event::Key { key: Key::Tab, pressed: false, .. })).count();
+    Some(tab + 1 + released)
 }
 
 /// Holds the active shortcuts for `folder.expandAll` and `folder.collapseAll` so the
